@@ -254,7 +254,7 @@ KIANA_SANDBOX=none kiana
 
 - `KIANA_SANDBOX=none` 是显式放行；如果没有显式关闭，而策略需要沙箱但后端不可用，则**不会**自动放行。
 - 只读权限模式本身要求沙箱；但只读模式通常先在权限层拒绝执行/写入，看到的是权限拒绝而不是沙箱错误。
-- MCP stdio 服务器在会话内也会按权限模式安装默认沙箱；后端不可用时 MCP 会连接失败。见下一节。
+- MCP stdio 服务器在 `kiana` / `kiana-rpc` 会话内会按权限模式安装默认沙箱；后端不可用时 MCP 会连接失败。SDK/嵌入式宿主需自行注入 `SandboxManager` 或设置 `KIANA_SANDBOX_POLICY`。见下一节。
 
 ## MCP 连接失败
 

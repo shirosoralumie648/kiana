@@ -323,7 +323,7 @@ kiana mcp logout <server>
 | 权限模式 | MCP stdio 的默认策略 |
 | --- | --- |
 | `read-only` | `read-only` |
-| `default` / `accept-edits` | `workspace-write`，可写根为当前工作区 + `--add-dir` |
+| `workspace` / `default` / `accept-edits` | `workspace-write`，可写根为当前工作区 + `--add-dir` |
 | `bypass` | `danger-full-access` |
 
 优先级与例外：
@@ -333,6 +333,7 @@ kiana mcp logout <server>
 - `KIANA_SANDBOX_POLICY` 非空时，启动阶段不会安装权限模式对应的默认 manager，由传输层直接按该变量构造策略。也就是说，**显式 policy 环境变量优先于权限模式**。
 - `KIANA_SANDBOX=none`（及 `off`、`disabled`、`false`）显式关闭沙箱。
 - 策略要求隔离但后端不可用时，`spawn` 失败，连接进入 `failed`；不会回退到无沙箱执行。
+- 进程级默认 manager 只由 `kiana` / `kiana-rpc` 产品入口安装。SDK/嵌入式宿主必须显式注入 `SandboxManager` 或设置 `KIANA_SANDBOX_POLICY`；两者都缺失时 MCP stdio 按宿主权限启动（宿主责任）。
 - 只有 stdio 服务器有子进程；HTTP 服务器不涉及进程沙箱。
 - `kiana mcp list/login/logout` 这类提前返回的 CLI 子命令不经过会话的默认 manager 安装点，默认只按 `KIANA_SANDBOX_POLICY` 决定沙箱；未设置该变量时这些命令启动的 stdio 服务器不受沙箱约束。
 

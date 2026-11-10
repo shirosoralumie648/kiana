@@ -271,7 +271,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 
 1. **工具集合**：有效集合 = 父代理可调用工具表 ∩ 父允许集合 ∩ 子代理 `tools`，再减去 `disallowedTools`。
 2. **显式 denylist**：`disallowedTools` 在 schema 与 dispatch 两处都检查，先于权限引擎规则。
-3. **权限引擎**：复用父策略的规则与工作区，但模式取 `min(parent, requested)`。严格度顺序为 `read-only < default < accept-edits < bypass`。
+3. **权限引擎**：复用父策略的规则与工作区，模式取更严者。四个非 Workspace 模式的严格度顺序为 `read-only < default < accept-edits < bypass`；`Workspace` 按读/写/执行分维度处理：非 Workspace 父会话不能把子代理提升为 `Workspace`，`Workspace` 父会话只允许收窄为 `read-only`。
 
 关键行为：
 
@@ -279,7 +279,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - headless 子代理没有交互 UI：权限引擎返回 `Ask` 时一律转换成 `Deny`，不会触及工具实现。
 - 交互式审批模式（`SubagentApprovalMode::Interactive`）会把 `Ask` 返回为 `NeedsApproval`；但当前 `run_subagent` 会把它变成 failed tool result，交互式审批卡尚未接线。
 - 隔离模式下，权限策略的 `workspace_roots` 会被替换为子代理工作区；相对路径规则按子代理 cwd 重新解析，依赖绝对路径的规则不受影响。
-- 父会话工具注册表里的 MCP annotations 会随父上下文快照传给子代理：`destructiveHint`/`openWorldHint` 仍强制 `Ask`（headless 下转 `Deny`），`readOnlyHint` 只在 read-only 模式放宽；显式 deny 规则优先于任何 hint。
+- 父会话工具注册表里的 MCP annotations 会随父上下文快照传给子代理：`destructiveHint`/`openWorldHint` 仍强制 `Ask`（headless 下转 `Deny`），`readOnlyHint` 只收紧、不放行；显式 deny 规则优先于任何 hint。
 - **已知限制**：扩展工具在子代理内通过 `ctx.executeTool` 发起的嵌套调用仍走父会话的工具管线与权限引擎（桥接在 `SessionNestedHost` 上），而不是子代理收窄后的权限上下文。扩展不应把嵌套调用当作子代理权限的边界；要收敛到子代理上下文需要重新设计 `kiana-extensions` / `kiana-session-core` 的桥接，目前未实现。
 
 ## 并发、取消与队列

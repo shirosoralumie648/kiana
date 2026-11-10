@@ -292,7 +292,7 @@ kiana --permission-mode default \
 
 | 变量 | 取值 | 说明 |
 | --- | --- | --- |
-| `KIANA_PERMISSIONS` | `read-only` / `default` / `accept-edits` / `bypass` / `off` | 主变量；空值按未设置处理 |
+| `KIANA_PERMISSIONS` | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` / `off` | 主变量；空值按未设置处理 |
 | `KIANA_PERMISSION_MODE` | 同上 | 别名；两个都设置时按顺序先命中的非空值优先 |
 
 未知值按 `default` 处理；`off`、`disabled`、`none`、`false`、`0` 表示关闭权限检查。这两个变量未出现在 `kiana --help` 的 Environment Variables 段，但由权限层直接读取。
@@ -335,7 +335,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 
 ## 限制与排查
 
-- **默认不启用**：没有 `permissions`、权限 flag 或环境变量时，不会弹出审批，也不会拒绝任何工具调用。需要审批请显式设置模式。
+- **默认启用**：没有 `permissions`、权限 flag 或环境变量时使用 `workspace` 模式，并安装 `workspace-write` 沙箱；工作区外与不可分析的调用会询问（无 UI 时拒绝）。只有显式 `mode: "off"` / `KIANA_PERMISSIONS=off` 才关闭权限层。
 - **`read-only` 不是不可覆盖的硬拒绝**：显式 `allow` 规则（包括之前「总是允许」写下的 `approved` 规则）仍可放行匹配的调用。要强制阻止某类操作，请写 `deny` 规则。
 - **`bypass` 不是无条件放行**：显式 `deny` 规则仍然生效；`disableBypassPermissionsMode` 为真时会被降级为 `default`。
 - **非交互模式没有自动批准**：`--print`、`--mode json`、`--mode rpc` 没有审批通道时，「询问」一律转为拒绝。当前没有专门的 `--yes`。
@@ -347,7 +347,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **并发审批不去重**：同时发起的两个相同调用会各自询问一次。
 - **CLI 规则不持久化**：`--allow` / `--deny` / `--add-dir` 只影响当前进程。
 - **`/permissions` 面板**：TUI 中输入 `/permissions` 打开权限面板，可查看/新增/删除规则、切换模式、管理工作区目录；`--print` 文本模式会直接输出权限文本。启动参数与 settings 仍然优先；工作区目录删除当前版本尚未接线，会提示不支持。可以用 `/trust` 管理项目信任。
-- **`apply_patch` 的权限分类**：当前按「其它」处理，`accept-edits` 不会像 `edit` 那样自动放行工作区内修改。
+- **`apply_patch` 的权限分类**：与 `edit`/`write` 同为「写」，`workspace` / `accept-edits` 对工作区内目标自动放行；目标路径来自补丁解析，客户端自报的路径会被忽略。
 - **MCP 服务器开关尚未接线**：`permissions.enabledMcpjsonServers`、`disabledMcpjsonServers`、`allowedMcpServers`、`deniedMcpServers` 目前只参与配置解析与合并，未发现运行期的 MCP 服务器过滤调用；不要依赖它们做访问控制。
 
 排查建议：

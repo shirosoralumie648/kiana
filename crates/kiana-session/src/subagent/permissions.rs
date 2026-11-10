@@ -263,7 +263,12 @@ fn mode_rank(mode: PermissionMode) -> u8 {
 /// - 其余组合按 `mode_rank` 取更严者。
 pub fn stricter_mode(parent: PermissionMode, requested: PermissionMode) -> PermissionMode {
     use PermissionMode::{ReadOnly, Workspace};
-    if requested == Workspace && parent != Workspace {
+    if requested == Workspace
+        && matches!(
+            parent,
+            PermissionMode::Default | PermissionMode::AcceptEdits
+        )
+    {
         return parent;
     }
     if parent == Workspace {
@@ -296,18 +301,22 @@ mod tests {
 
     #[test]
     fn child_cannot_gain_workspace_from_a_non_workspace_parent() {
-        for parent in [
-            PermissionMode::Default,
-            PermissionMode::AcceptEdits,
-            PermissionMode::ReadOnly,
-            PermissionMode::BypassPermissions,
-        ] {
+        for parent in [PermissionMode::Default, PermissionMode::AcceptEdits] {
             assert_eq!(
                 stricter_mode(parent, PermissionMode::Workspace),
                 parent,
                 "a subagent must not gain workspace-mode write/execute from {parent:?}"
             );
         }
+        assert_eq!(
+            stricter_mode(PermissionMode::BypassPermissions, PermissionMode::Workspace),
+            PermissionMode::Workspace,
+            "an explicit Workspace request must still narrow a bypass parent"
+        );
+        assert_eq!(
+            stricter_mode(PermissionMode::ReadOnly, PermissionMode::Workspace),
+            PermissionMode::ReadOnly
+        );
     }
 
     #[test]

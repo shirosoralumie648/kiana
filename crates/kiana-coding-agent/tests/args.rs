@@ -1052,7 +1052,7 @@ fn invalid_permission_mode_is_an_error() {
     assert_eq!(
         parsed.diagnostics,
         vec![error(
-            "Invalid permission mode \"nonsense\". Valid values: read-only, default, accept-edits, bypass"
+            "Invalid permission mode \"nonsense\". Valid values: read-only, workspace, default, accept-edits, bypass"
         )]
     );
 }
@@ -1102,7 +1102,7 @@ fn permission_flags_reject_a_following_option_as_value() {
     assert_eq!(
         parsed.diagnostics,
         vec![error(
-            "--permission-mode requires read-only, default, accept-edits, or bypass"
+            "--permission-mode requires read-only, workspace, default, accept-edits, or bypass"
         )]
     );
 }

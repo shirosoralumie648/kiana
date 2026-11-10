@@ -222,7 +222,7 @@ command hook 的 stdin 是**一行 JSON**；HTTP hook 的 POST body 是同一个
 | `transcript_path` | 有会话文件时 | 会话记录路径 |
 | `cwd` | 全部 | 固定为项目根（不是调用方任意给出的值） |
 | `hook_event_name` | 全部 | 事件名 |
-| `permission_mode` | 权限引擎存在时 | `read-only` / `default` / `accept-edits` / `bypass` |
+| `permission_mode` | 权限引擎存在时 | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` |
 | `tool_name` | 工具事件 | 工具名 |
 | `tool_input` | 工具事件 | 工具参数；`updatedInput` 会沿 hook 顺序更新这个字段 |
 | `tool_response` | `PostToolUse` | 形如 `{"content": …, "details": …, "isError": false}` |

@@ -178,7 +178,7 @@ kiana --no-mcp
 
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
-| `--permission-mode <mode>` | `read-only` / `default` / `accept-edits` / `bypass` | 覆盖本次运行的权限模式 |
+| `--permission-mode <mode>` | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` | 覆盖本次运行的权限模式 |
 | `--allow <rule>` | 规则文本 | 追加允许规则；可重复 |
 | `--deny <rule>` | 规则文本 | 追加拒绝规则；可重复；deny 永远优先 |
 | `--add-dir <dir>` | 目录 | 追加可写工作区根；可重复 |
@@ -189,7 +189,8 @@ kiana --no-mcp
 
 | 模式 | 行为 |
 | --- | --- |
-| `read-only` | 读允许；写、执行、网络、MCP/其它全部拒绝 |
+| `read-only` | 工作区内读允许、区外拒绝；写、执行、网络、MCP/其它全部拒绝 |
+| `workspace`（默认） | 工作区内读/写/可分析执行允许；区外与不可分析调用询问；MCP 询问；无 UI 时询问转拒绝 |
 | `default` | 读允许；其余询问 |
 | `accept-edits` | 工作区内写允许；区外写、执行、网络、MCP/其它询问 |
 | `bypass` | 全部放行（仍记录决策；灾难性命令也放行） |
@@ -697,7 +698,7 @@ kiana --permission-mode read-only -p "Review src/"
 
 | 变量 | 作用 | 取值 |
 | --- | --- | --- |
-| `KIANA_PERMISSIONS` | 权限模式 | `read-only` / `default` / `accept-edits` / `bypass` / `off`；空值按未设置；未知值按 `default` |
+| `KIANA_PERMISSIONS` | 权限模式 | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` / `off`；空值按未设置；未知值按 `default` |
 | `KIANA_PERMISSION_MODE` | `KIANA_PERMISSIONS` 的别名 | 同上；两者都设置时按数组顺序先命中者优先 |
 
 完整的 provider 凭据变量（逐字来自 `kiana --help`）：
@@ -751,7 +752,7 @@ kiana --permission-mode read-only -p "Review src/"
 | 以 `-` 开头的 prompt 被当成选项 | 用 `kiana -p -- "- ..."` |
 | `--list-models -foo` 没有按搜索串处理 | 搜索串不能以 `-` 或 `@` 开头，否则退化为无搜索 |
 | print 模式里写文件/执行命令被拒绝 | 非交互模式没有审批 UI，`Ask` 按拒绝处理；改用 `--allow`、`accept-edits` 或在可信环境用 `bypass` |
-| 没有配置权限却期望审批 | 权限层需要显式启用；设置 `--permission-mode default` 或 `permissions.mode` |
+| 没有配置权限却期望审批 | 默认 `workspace`：工作区内自动放行，区外/不可分析调用才询问；需要逐次询问请显式 `--permission-mode default` |
 | `--fork` / `--session-id` 报冲突 | 按“会话”一节的互斥规则去掉冲突项 |
 | `--serve` 启动失败 | 先确认有可用模型；再检查 `--serve-addr` 是否是合法的 `host:port` |
 | daemon 只能在 loopback 访问 | 默认绑定 `127.0.0.1:0`；跨主机部署需要反向代理提供 TLS 与认证 |

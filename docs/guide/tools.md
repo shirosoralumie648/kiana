@@ -350,7 +350,7 @@ kiana --exclude-tools web_fetch
 
 说明：
 
-- 模式表给的是默认结论；显式 `allow` / `deny` 规则会改变具体调用的结果，受保护目录与灾难性命令另有约束，完整顺序见[权限与审批](permissions.md)。`read-only` 下声明 `readOnlyHint: true` 的 MCP 工具可以放行。
+- 模式表给的是默认结论；显式 `allow` / `deny` 规则会改变具体调用的结果，受保护目录与灾难性命令另有约束，完整顺序见[权限与审批](permissions.md)。`readOnlyHint` 只用于收紧（不会把 MCP 工具提升为放行）；`read-only` 下 MCP 工具仍被拒绝。
 - 内建工具按名字归类；扩展/SDK 工具一般归为 `Other`，同名 `bash`/`powershell` 仍归为执行类。
 - `accept-edits` 的“工作区内”按工作区根判断；`.git` 与 `.kiana` 的写入不会因为“在工作区内”而自动放行。
 - 决策顺序大致为：灾难性命令拒绝 → 显式 Deny 规则 → 受保护目录检查 → “总是允许”的批准 → 会话批准 → Ask 规则 → Allow 规则 → 模式默认。

@@ -374,7 +374,7 @@ $EDITOR ~/.kiana/agent/settings.json
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `mode` / `defaultMode` | `read-only` / `default` / `accept-edits` / `bypass` / `off` | 权限模式；未知值按 `default` 处理（fail-closed）；`mode` 优先于 `defaultMode` |
+| `mode` / `defaultMode` | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` / `off` | 权限模式；未知值按 `default` 处理（fail-closed）；`mode` 优先于 `defaultMode` |
 | `rules` | 规则数组 | 支持 `{tool, decision, reason}`、`{command, decision, reason}`、`{path, decision, reason}`；也支持 `{allow: [...]}` / `{deny: [...]}` / `{ask: [...]}` 简写 |
 | `allow` / `deny` / `ask` | 规则数组 | 简写形式 |
 | `addDirs` / `workspaceRoots` / `additionalDirectories` | string[] | 额外可写根目录 |
