@@ -90,7 +90,8 @@ async fn work_command_lists_and_switches_the_active_scope() {
             .expect("panel command")
             .expect("ok");
         assert!(list.starts_with("Works (2):"), "{list}");
-        assert!(list.contains("[failed] 1  general-purpose"), "{list}");
+        assert!(list.contains("[1] submitted"), "{list}");
+        assert!(list.contains("tip=failed"), "{list}");
         assert!(list.contains("ship the release"), "{list}");
 
         let used = execute_headless(&harness.session, "/work use 2")
@@ -104,7 +105,7 @@ async fn work_command_lists_and_switches_the_active_scope() {
             .await
             .expect("panel command")
             .expect("ok");
-        assert!(status.contains("Work 2 [failed] (active)"), "{status}");
+        assert!(status.contains("Work 2 [submitted] (active)"), "{status}");
         assert!(status.contains("fix the flaky test"), "{status}");
 
         let list = execute_headless(&harness.session, "/work list")
@@ -169,6 +170,111 @@ async fn restore_requires_checkpoints_and_an_explicit_confirmation() {
             .expect("panel command")
             .expect_err("bad usage");
         assert_eq!(usage, RESTORE_COMMAND_USAGE);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// P1：用户直接创建 Work、追加 Run、独立验证、关闭/归档与 fork_copy。
+#[tokio::test]
+async fn work_command_creates_runs_verifies_closes_and_forks() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+
+        let created = execute_headless(
+            &harness.session,
+            "/work create ship the release --accept tests_passed:cargo test --accept file:README exists",
+        )
+        .await
+        .expect("panel command")
+        .expect("create");
+        assert!(created.contains("Created work 1"), "{created}");
+        assert!(created.contains("state: open"), "{created}");
+
+        let list = execute_headless(&harness.session, "/work list")
+            .await
+            .expect("panel command")
+            .expect("ok");
+        assert!(list.contains("[1] open"), "{list}");
+        assert!(list.contains("runs=0"), "{list}");
+
+        // 通过账本 API 追加 Run（模型路径由 task 工具/子代理写入同一 Work）。
+        let request = request(1, "ship the release");
+        store
+            .begin_run(WorkRecord::new(
+                request.clone(),
+                session_id.clone(),
+                None,
+                None,
+                1,
+            ))
+            .await
+            .expect("begin run");
+        let result = WorkResult::failure(&request, "boom", 1, 2);
+        store.finish(&session_id, &result).await.expect("finish");
+
+        let status = execute_headless(&harness.session, "/work status 1")
+            .await
+            .expect("panel command")
+            .expect("ok");
+        assert!(status.contains("Work 1 [submitted]"), "{status}");
+        assert!(status.contains("runs: 1"), "{status}");
+
+        let runs = execute_headless(&harness.session, "/work runs 1")
+            .await
+            .expect("panel command")
+            .expect("ok");
+        assert!(runs.contains("run-1"), "{runs}");
+        assert!(runs.contains("failed"), "{runs}");
+
+        let accepted = execute_headless(&harness.session, "/work accept 1")
+            .await
+            .expect("panel command")
+            .expect("accept");
+        assert_eq!(accepted, "Work 1: accepted");
+
+        let forked = execute_headless(&harness.session, "/work fork 1")
+            .await
+            .expect("panel command")
+            .expect("fork");
+        assert!(forked.contains("Forked work 1 -> 2"), "{forked}");
+        let headers = harness.session.work_headers().await.expect("headers");
+        let fork = headers
+            .iter()
+            .find(|header| header.work_id == WorkId(2))
+            .expect("forked header");
+        let original = headers
+            .iter()
+            .find(|header| header.work_id == WorkId(1))
+            .expect("original header");
+        assert_ne!(fork.work_uid, original.work_uid);
+        assert_eq!(fork.forked_from.as_deref(), Some(original.work_uid.as_str()));
+        assert_eq!(fork.runs.len(), 1, "fork copies the run snapshot");
+
+        let closed = execute_headless(&harness.session, "/work close 1")
+            .await
+            .expect("panel command")
+            .expect("close");
+        assert_eq!(closed, "Work 1: closed");
+        let archived = execute_headless(&harness.session, "/work archive 1")
+            .await
+            .expect("panel command")
+            .expect("archive");
+        assert_eq!(archived, "Work 1: archived");
+
+        let usage = execute_headless(&harness.session, "/work create")
+            .await
+            .expect("panel command")
+            .expect_err("missing objective must be a usage error");
+        assert_eq!(usage, WORK_COMMAND_USAGE);
+
         harness.cleanup();
     })
     .await;

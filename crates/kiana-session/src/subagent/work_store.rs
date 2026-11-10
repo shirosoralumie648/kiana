@@ -13,7 +13,7 @@
 //! `TaskScheduler`（它绑定完整 Harness 且 phase handler 要求 `Send`，见
 //! `docs/adr/work-orchestration.md` Phase 1 调研结论）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -40,8 +40,10 @@ static WORK_DOC: LazyLock<DocToken> = LazyLock::new(|| {
         DocDefinition::new("kiana.work_records", 1, DocumentSemantics::SESSION).with_initial(
             |_| {
                 let mut value = JsonObject::new();
+                value.insert("version".to_owned(), JsonValue::from(2_u32));
                 value.insert("nextWorkId".to_owned(), JsonValue::from(1_i64));
                 value.insert("records".to_owned(), JsonValue::Object(Map::new()));
+                value.insert("works".to_owned(), JsonValue::Object(Map::new()));
                 value
             },
         ),
@@ -54,29 +56,6 @@ fn work_target() -> DocTarget {
 
 fn records_of(value: &JsonObject) -> Option<&Map<String, JsonValue>> {
     value.get("records").and_then(JsonValue::as_object)
-}
-
-/// 记录里的 `resumedFrom`。
-///
-/// 编码时身份字段写成十进制字符串；这里兼容旧记录的数字形态。只读这一个字段是
-/// 为了在 `begin` 的锚点扫描里避免把每条记录都完整反序列化一遍。
-///
-/// 无法解析或类型非法时返回错误而不是 `None`：损坏的锚点字段若被当成“没有后继”，
-/// one-anchor-one-successor 守卫会 fail open，允许创建第二个 successor。
-fn resumed_from_of(value: &JsonValue) -> Result<Option<WorkId>, WorkStoreError> {
-    match value.get("resumedFrom") {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::String(text)) => text.parse().map(|id| Some(WorkId(id))).map_err(|_| {
-            WorkStoreError::new(format!("work record has an invalid `resumedFrom` `{text}`"))
-        }),
-        Some(JsonValue::Number(number)) => number
-            .as_i64()
-            .map(|id| Some(WorkId(id)))
-            .ok_or_else(|| WorkStoreError::new("work record has a non-integer `resumedFrom`")),
-        Some(_) => Err(WorkStoreError::new(
-            "work record has a non-scalar `resumedFrom`",
-        )),
-    }
 }
 
 /// 读取侧的 fail-closed 校验：账本文档永远带 `records` 对象，缺失即损坏。
@@ -110,7 +89,7 @@ fn max_record_work_id(records: &Map<String, JsonValue>) -> Result<i64, BoxError>
 /// fail closed；静默修正会把损坏转成 id 复用。
 fn next_work_id_of(value: &JsonObject) -> Result<i64, BoxError> {
     let records = records_of_ledger(value)?;
-    let max_existing = max_record_work_id(records)?;
+    let max_existing = max_record_work_id(records)?.max(max_work_id(works_of(value))?);
     let Some(stored) = value.get("nextWorkId") else {
         return Ok(max_existing.saturating_add(1).max(1));
     };
@@ -137,6 +116,24 @@ fn next_work_id_of(value: &JsonObject) -> Result<i64, BoxError> {
     Ok(next)
 }
 
+/// 记录里的 `resumedFrom`（测试用：校验旧锚点字段的损坏形态）。
+#[cfg(test)]
+fn resumed_from_of(value: &JsonValue) -> Result<Option<WorkId>, WorkStoreError> {
+    match value.get("resumedFrom") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => text.parse().map(|id| Some(WorkId(id))).map_err(|_| {
+            WorkStoreError::new(format!("work record has an invalid `resumedFrom` `{text}`"))
+        }),
+        Some(JsonValue::Number(number)) => number
+            .as_i64()
+            .map(|id| Some(WorkId(id)))
+            .ok_or_else(|| WorkStoreError::new("work record has a non-integer `resumedFrom`")),
+        Some(_) => Err(WorkStoreError::new(
+            "work record has a non-scalar `resumedFrom`",
+        )),
+    }
+}
+
 /// 写路径与读路径使用同一 fail-closed 校验：缺失 `records` 的文档是损坏账本，
 /// 不能由 `begin` 静默重建一个空表（那会丢掉旧记录并绕过锚点检查）。
 fn records_mut(value: &mut JsonObject) -> Result<&mut Map<String, JsonValue>, BoxError> {
@@ -148,6 +145,387 @@ fn records_mut(value: &mut JsonObject) -> Result<&mut Map<String, JsonValue>, Bo
                 "work ledger is missing the `records` object",
             ))
         })
+}
+
+/// v2 `works` map（可能不存在：旧文档在首次写事务时迁移）。
+fn works_of(value: &JsonObject) -> Option<&Map<String, JsonValue>> {
+    value.get("works").and_then(JsonValue::as_object)
+}
+
+fn works_mut(value: &mut JsonObject) -> Result<&mut Map<String, JsonValue>, BoxError> {
+    value
+        .get_mut("works")
+        .and_then(JsonValue::as_object_mut)
+        .ok_or_else(|| -> BoxError {
+            Box::new(std::io::Error::other(
+                "work ledger is missing the `works` object",
+            ))
+        })
+}
+
+/// v2 header 编码：内部 run 使用与 v1 记录相同的 JS 数字/身份处理。
+fn encode_header(header: &WorkHeader) -> Result<JsonValue, BoxError> {
+    let mut value =
+        serde_json::to_value(header).map_err(|error| -> BoxError { Box::new(error) })?;
+    let Some(object) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    let mut runs = Map::new();
+    for (run_id, record) in &header.runs {
+        runs.insert(run_id.clone(), encode_record(record)?);
+    }
+    object.insert("runs".to_owned(), JsonValue::Object(runs));
+    if let Some(id) = object.get_mut("workId") {
+        work_id_to_string(id);
+    }
+    if let Some(id) = object.get_mut("legacyResumedFrom") {
+        work_id_to_string(id);
+    }
+    Ok(value)
+}
+
+fn decode_header(value: &JsonValue) -> Result<WorkHeader, serde_json::Error> {
+    let mut value = value.clone();
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| serde_json::Error::custom("work header must be a JSON object"))?;
+    if let Some(id) = object.get_mut("workId") {
+        work_id_from_string(id)?;
+    }
+    if let Some(id) = object.get_mut("legacyResumedFrom") {
+        work_id_from_string(id)?;
+    }
+    let mut runs = BTreeMap::new();
+    if let Some(stored) = object.get("runs").and_then(JsonValue::as_object) {
+        for (run_id, run) in stored {
+            runs.insert(run_id.clone(), decode_record(run)?);
+        }
+    }
+    object.insert("runs".to_owned(), JsonValue::Object(Map::new()));
+    let mut header: WorkHeader = serde_json::from_value(value)?;
+    header.runs = runs;
+    Ok(header)
+}
+
+/// 把 v1 `records` 迁移为 v2 `works`（同一事务内、一次性、保留只读备份）。
+///
+/// 迁移只在新事务首次写入时发生；读路径可以继续用 v1 记录，不产生隐式写。
+/// `records` 保持原样一个 release，作为回滚/双读窗口；`works` 是新的唯一写权威。
+fn ensure_works_migrated(value: &mut JsonObject) -> Result<(), BoxError> {
+    if value.get("works").is_some() {
+        // `records` 仍然必须在：它是回滚/双读窗口，缺失说明文档被外部改写。
+        records_of(value).ok_or_else(|| -> BoxError {
+            Box::new(std::io::Error::other(
+                "work ledger is missing the `records` object",
+            ))
+        })?;
+        return Ok(());
+    }
+    let records = records_of(value).cloned().ok_or_else(|| -> BoxError {
+        Box::new(std::io::Error::other(
+            "work ledger is missing the `records` object",
+        ))
+    })?;
+    let mut works = Map::new();
+    for (key, stored) in &records {
+        let record = decode_record(stored).map_err(|error| -> BoxError { Box::new(error) })?;
+        works.insert(
+            key.clone(),
+            encode_header(&WorkHeader::from_legacy(&record))?,
+        );
+    }
+    value.insert("works".to_owned(), JsonValue::Object(works));
+    value.insert("version".to_owned(), JsonValue::from(2_u32));
+    value.insert(
+        "legacyBackup".to_owned(),
+        JsonValue::Object(records.clone()),
+    );
+    let mut migration = JsonObject::new();
+    migration.insert("fromVersion".to_owned(), JsonValue::from(1_u32));
+    migration.insert("toVersion".to_owned(), JsonValue::from(2_u32));
+    migration.insert(
+        "recordCount".to_owned(),
+        JsonValue::from(records.len() as u64),
+    );
+    value.insert(
+        "migration".to_owned(),
+        JsonValue::Object(migration.into_iter().collect()),
+    );
+    Ok(())
+}
+
+/// v2 header 里最大的 work id（没有 works 时为 0）。
+fn max_work_id(works: Option<&Map<String, JsonValue>>) -> Result<i64, BoxError> {
+    let mut max = 0i64;
+    for key in works.into_iter().flat_map(|works| works.keys()) {
+        let id = key.parse::<i64>().map_err(|_| -> BoxError {
+            Box::new(std::io::Error::other(format!(
+                "work ledger has a non-numeric work key `{key}`"
+            )))
+        })?;
+        max = max.max(id);
+    }
+    Ok(max)
+}
+
+fn boxed_json(error: serde_json::Error) -> BoxError {
+    Box::new(error)
+}
+
+/// 把计数器推进到 `used + 1` 之后。
+///
+/// 这里**不**复用 `next_work_id_of`：它在 `used` 已经写入 `works` 之后会看到
+/// “计数器不大于现有最大 id 就报损坏”，而正常写入恰好处于这个中间状态。
+fn bump_next_work_id(value: &mut JsonObject, used: i64) -> Result<(), BoxError> {
+    let next = used
+        .checked_add(1)
+        .ok_or_else(|| -> BoxError { Box::new(std::io::Error::other("work id exhausted")) })?;
+    let current = match value.get("nextWorkId") {
+        None => Some(1),
+        Some(JsonValue::Number(number)) => number.as_i64(),
+        Some(JsonValue::String(text)) => text.parse().ok(),
+        Some(_) => None,
+    }
+    .filter(|next| *next >= 1)
+    .ok_or_else(|| -> BoxError {
+        Box::new(std::io::Error::other(
+            "work ledger has an invalid `nextWorkId`",
+        ))
+    })?;
+    if next > current {
+        value.insert("nextWorkId".to_owned(), JsonValue::String(next.to_string()));
+    }
+    Ok(())
+}
+
+/// 把 tip run 同步到 v1 `records` 镜像（只读兼容窗口，不是第二权威）。
+fn mirror_tip(value: &mut JsonObject, header: &WorkHeader) -> Result<(), BoxError> {
+    if let Some(tip) = header.tip_run() {
+        records_mut(value)?.insert(header.work_id.0.to_string(), encode_record(tip)?);
+    }
+    Ok(())
+}
+
+/// 在 v2 `works` 上执行 `begin`：同一 Work 允许追加 Run，但活动 Run 至多一个。
+fn begin_record(
+    value: &mut JsonObject,
+    record: &WorkRecord,
+    require_existing: bool,
+) -> Result<WorkBegin, BoxError> {
+    ensure_works_migrated(value)?;
+    let key = record.work_id.0.to_string();
+    let stored = works_of(value).and_then(|works| works.get(&key)).cloned();
+    let Some(stored) = stored else {
+        if require_existing {
+            return Err(Box::new(std::io::Error::other(format!(
+                "work {} does not exist",
+                record.work_id.0
+            ))));
+        }
+        // 新 Work：先做旧 v1 恢复锚点检查，再把这条 Run 作为第一条历史。
+        if let Some(origin) = record.resumed_from {
+            for other in works_of(value).into_iter().flat_map(|works| works.values()) {
+                let other = decode_header(other).map_err(boxed_json)?;
+                if let Some(successor) = other
+                    .runs
+                    .values()
+                    .find(|run| run.resumed_from == Some(origin))
+                {
+                    return Ok(WorkBegin::AlreadyResumed(successor.clone()));
+                }
+            }
+        }
+        let header = WorkHeader::from_record(record, "delegate");
+        works_mut(value)?.insert(key, encode_header(&header)?);
+        mirror_tip(value, &header)?;
+        bump_next_work_id(value, record.work_id.0)?;
+        return Ok(WorkBegin::Started(record.clone()));
+    };
+
+    let mut header = decode_header(&stored).map_err(boxed_json)?;
+    if !header.is_writable_by(&record.parent_session_id) {
+        return Err(Box::new(std::io::Error::other(format!(
+            "work {} is owned by conversation `{}`; `{}` cannot write it",
+            record.work_id.0, header.owner_conversation_id, record.parent_session_id
+        ))));
+    }
+    if let Some(existing) = header.runs.get(&record.run_id.0) {
+        return Ok(WorkBegin::Existing(existing.clone()));
+    }
+    if let Some(active) = header.active_run() {
+        return Ok(WorkBegin::Existing(active.clone()));
+    }
+    // 旧 v1 的恢复锚点：resumedFrom 指向**另一条** Work 时，同一锚点只能有一个后继。
+    // v2 同一 Work 的续跑同样不能绕过既有后继（历史链上的另一个 Work 仍占着锚点）。
+    if record.resumed_from == Some(record.work_id) {
+        for other in works_of(value).into_iter().flat_map(|works| works.values()) {
+            let other = decode_header(other).map_err(boxed_json)?;
+            if other.work_id == header.work_id {
+                continue;
+            }
+            if let Some(successor) = other
+                .runs
+                .values()
+                .find(|run| run.resumed_from == Some(record.work_id))
+            {
+                return Ok(WorkBegin::AlreadyResumed(successor.clone()));
+            }
+        }
+    }
+    if let Some(origin) = record.resumed_from
+        && origin != record.work_id
+    {
+        for other in works_of(value).into_iter().flat_map(|works| works.values()) {
+            let other = decode_header(other).map_err(boxed_json)?;
+            if let Some(successor) = other
+                .runs
+                .values()
+                .find(|run| run.resumed_from == Some(origin))
+            {
+                return Ok(WorkBegin::AlreadyResumed(successor.clone()));
+            }
+        }
+    }
+    // 可追加 Run 的情形：零 Run 的新 Work、显式 resume 同一 Work、或宿主向一个
+    // 没有活动 Run 且仍可运行的 Work 继续委派（多 Run/多 Agent 的 v2 语义）。
+    let can_append = (header.runs.is_empty() && header.state == WorkLifecycle::Open)
+        || record.resumed_from == Some(record.work_id)
+        || (header.active_run().is_none() && header.state.accepts_new_run());
+    if !can_append {
+        let tip = header.tip_run().cloned().ok_or_else(|| -> BoxError {
+            Box::new(std::io::Error::other(format!(
+                "work {} has no run to report for a duplicate begin",
+                record.work_id.0
+            )))
+        })?;
+        return Ok(WorkBegin::Existing(tip));
+    }
+    header.runs.insert(record.run_id.0.clone(), record.clone());
+    header.active_run_id = Some(record.run_id.clone());
+    header.state = WorkLifecycle::Running;
+    header.updated_at_ms = record.updated_at_ms;
+    works_mut(value)?.insert(key, encode_header(&header)?);
+    mirror_tip(value, &header)?;
+    bump_next_work_id(value, record.work_id.0)?;
+    Ok(WorkBegin::Started(record.clone()))
+}
+
+fn finish_record(
+    value: &mut JsonObject,
+    work_id: WorkId,
+    run_id: Option<&RunId>,
+    result: &WorkResult,
+    updated_at_ms: u64,
+) -> Result<WorkFinish, BoxError> {
+    ensure_works_migrated(value)?;
+    let key = work_id.0.to_string();
+    let Some(stored) = works_of(value).and_then(|works| works.get(&key)).cloned() else {
+        return Ok(WorkFinish::Missing);
+    };
+    let mut header = decode_header(&stored).map_err(boxed_json)?;
+    let target = run_id
+        .filter(|run_id| header.runs.contains_key(&run_id.0))
+        .cloned()
+        .or_else(|| header.active_run_id.clone())
+        .or_else(|| header.tip_run().map(|run| run.run_id.clone()));
+    let Some(target) = target else {
+        return Ok(WorkFinish::Missing);
+    };
+    let Some(run) = header.runs.get_mut(&target.0) else {
+        return Ok(WorkFinish::Missing);
+    };
+    let run_matches = run_id.is_none_or(|run_id| run.run_id == *run_id);
+    if !run_matches || run.is_terminal() {
+        return Ok(WorkFinish::NotApplied(run.clone()));
+    }
+    run.state = WorkState::Terminal {
+        result: Box::new(result.clone()),
+        terminal_seq: run.terminal_seq().saturating_add(1),
+    };
+    run.updated_at_ms = updated_at_ms;
+    let finished = run.clone();
+    if header.active_run_id.as_ref() == Some(&target) {
+        header.active_run_id = None;
+    }
+    if matches!(
+        header.state,
+        WorkLifecycle::Open | WorkLifecycle::Running | WorkLifecycle::AwaitingApproval
+    ) {
+        header.state = WorkLifecycle::Submitted;
+    }
+    header.updated_at_ms = updated_at_ms;
+    works_mut(value)?.insert(key, encode_header(&header)?);
+    mirror_tip(value, &header)?;
+    Ok(WorkFinish::Finished(finished))
+}
+
+fn attach_session_in_works(
+    value: &mut JsonObject,
+    work_id: WorkId,
+    run_id: &RunId,
+    session_file: &str,
+    updated_at_ms: u64,
+) -> Result<Option<WorkRecord>, BoxError> {
+    ensure_works_migrated(value)?;
+    let key = work_id.0.to_string();
+    let Some(stored) = works_of(value).and_then(|works| works.get(&key)).cloned() else {
+        return Ok(None);
+    };
+    let mut header = decode_header(&stored).map_err(boxed_json)?;
+    let Some(record) = header.runs.get_mut(&run_id.0) else {
+        return Ok(None);
+    };
+    let WorkState::Running {
+        session_file: current,
+    } = &mut record.state
+    else {
+        return Ok(None);
+    };
+    *current = Some(session_file.to_owned());
+    record.updated_at_ms = updated_at_ms;
+    let updated = record.clone();
+    header.updated_at_ms = updated_at_ms;
+    works_mut(value)?.insert(key, encode_header(&header)?);
+    mirror_tip(value, &header)?;
+    Ok(Some(updated))
+}
+
+fn release_resume_in_works(
+    value: &mut JsonObject,
+    work_id: WorkId,
+    run_id: &RunId,
+    updated_at_ms: u64,
+) -> Result<bool, BoxError> {
+    ensure_works_migrated(value)?;
+    let key = work_id.0.to_string();
+    let Some(stored) = works_of(value).and_then(|works| works.get(&key)).cloned() else {
+        return Ok(false);
+    };
+    let mut header = decode_header(&stored).map_err(boxed_json)?;
+    // 同一锚点的后继可能在**另一条** Work（旧 v1 resume 链）里；全局扫描后再归还。
+    for other in works_of(value).into_iter().flat_map(|works| works.values()) {
+        let other = decode_header(other).map_err(boxed_json)?;
+        if other.work_id != work_id
+            && other
+                .runs
+                .values()
+                .any(|run| run.resumed_from == Some(work_id))
+        {
+            return Ok(false);
+        }
+    }
+    let Some(record) = header.runs.get_mut(&run_id.0) else {
+        return Ok(false);
+    };
+    if record.resumed_from.is_none() {
+        return Ok(false);
+    }
+    record.resumed_from = None;
+    record.updated_at_ms = updated_at_ms;
+    header.updated_at_ms = updated_at_ms;
+    works_mut(value)?.insert(key, encode_header(&header)?);
+    mirror_tip(value, &header)?;
+    Ok(true)
 }
 
 /// 把 durable 文档里的 `workId` / `resumedFrom` 还原成数字。
@@ -514,6 +892,196 @@ impl WorkRecord {
     }
 }
 
+/// Work v2 生命周期状态（header 是唯一权威）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkLifecycle {
+    /// 已创建、尚无运行。
+    Open,
+    /// 有活动 Run。
+    Running,
+    /// 活动 Run 在等待审批（同一 Run 的子状态）。
+    AwaitingApproval,
+    /// Run 已终态，等待验证。
+    Submitted,
+    /// 验收通过。
+    Accepted,
+    /// 验收确定性失败。
+    Rejected,
+    /// 用户关闭（可再归档）。
+    Closed,
+    /// 已归档。
+    Archived,
+}
+
+impl WorkLifecycle {
+    /// 稳定字符串（wire/命令使用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Submitted => "submitted",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Closed => "closed",
+            Self::Archived => "archived",
+        }
+    }
+
+    /// 解析稳定字符串。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "running" => Some(Self::Running),
+            "awaiting_approval" | "awaiting-approval" => Some(Self::AwaitingApproval),
+            "submitted" => Some(Self::Submitted),
+            "accepted" => Some(Self::Accepted),
+            "rejected" => Some(Self::Rejected),
+            "closed" => Some(Self::Closed),
+            "archived" => Some(Self::Archived),
+            _ => None,
+        }
+    }
+
+    /// 是否仍可追加 Run（open/submitted/rejected 可重新运行）。
+    pub fn accepts_new_run(self) -> bool {
+        matches!(self, Self::Open | Self::Submitted | Self::Rejected)
+    }
+
+    /// 是否终态（不再自动演进）。
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Accepted | Self::Closed | Self::Archived)
+    }
+}
+
+/// Work v2 header：Work 状态的唯一权威，包含按 runId 索引的 Run 历史。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkHeader {
+    /// 全局稳定身份（跨会话/fork/import 不变）。
+    pub work_uid: String,
+    /// 会话内数字身份；同一 Work 的所有 Run 共享。
+    pub work_id: WorkId,
+    /// 创建该 Work 的会话（关联，不是身份的一部分）。
+    pub conversation_id: String,
+    /// 唯一可写权威会话。
+    pub owner_conversation_id: String,
+    /// 只读引用（非 owner 的 fork_reference）。
+    #[serde(default)]
+    pub reference_only: bool,
+    /// fork_copy 的来源 workUid。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
+    /// 目标/任务描述。
+    pub objective: String,
+    /// 约束。
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    /// 验收标准。
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    /// 默认 agent profile。
+    pub default_profile: String,
+    /// 生命周期状态。
+    pub state: WorkLifecycle,
+    /// 当前非终态 Run（最多一个）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<RunId>,
+    /// 创建时间。
+    pub created_at_ms: u64,
+    /// 更新时间。
+    pub updated_at_ms: u64,
+    /// user / delegate / migration / fork / import。
+    pub created_by: String,
+    /// 旧 v1 的 `resumedFrom` 链（迁移保留）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_resumed_from: Option<WorkId>,
+    /// 引用无法解析（owner 不可读/uid 不匹配）。
+    #[serde(default)]
+    pub detached: bool,
+    /// Run 历史，key = runId。
+    #[serde(default)]
+    pub runs: BTreeMap<String, WorkRecord>,
+}
+
+/// 生成新的全局 Work uid。
+pub fn new_work_uid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+impl WorkHeader {
+    /// 从一条 v1 记录迁移出 header。
+    pub fn from_legacy(record: &WorkRecord) -> Self {
+        let state = if record.is_terminal() {
+            WorkLifecycle::Submitted
+        } else {
+            WorkLifecycle::Running
+        };
+        let mut runs = BTreeMap::new();
+        runs.insert(record.run_id.0.clone(), record.clone());
+        Self {
+            // v1 没有 uid；用会话 + workId 生成确定性占位符，保证迁移前后读到的
+            // uid 一致（迁移时不需要额外写入才能稳定）。
+            work_uid: format!("legacy:{}:{}", record.parent_session_id, record.work_id.0),
+            work_id: record.work_id,
+            conversation_id: record.parent_session_id.clone(),
+            owner_conversation_id: record.parent_session_id.clone(),
+            reference_only: false,
+            forked_from: None,
+            objective: record.request.prompt.clone(),
+            constraints: Vec::new(),
+            acceptance_criteria: record.request.acceptance_criteria.clone(),
+            default_profile: record.request.profile.clone(),
+            state,
+            active_run_id: (!record.is_terminal()).then(|| record.run_id.clone()),
+            created_at_ms: record.created_at_ms,
+            updated_at_ms: record.updated_at_ms,
+            created_by: "migration".to_string(),
+            legacy_resumed_from: record.resumed_from,
+            detached: false,
+            runs,
+        }
+    }
+
+    /// 从一次委派/运行记录创建新 header。
+    pub fn from_record(record: &WorkRecord, created_by: impl Into<String>) -> Self {
+        let mut header = Self::from_legacy(record);
+        header.work_uid = new_work_uid();
+        header.created_by = created_by.into();
+        header
+    }
+
+    /// 选择一个 tip run：活动 Run 优先，否则 finishedAt 最大的终态 Run。
+    pub fn tip_run(&self) -> Option<&WorkRecord> {
+        if let Some(active) = &self.active_run_id
+            && let Some(run) = self.runs.get(&active.0)
+            && !run.is_terminal()
+        {
+            return Some(run);
+        }
+        self.runs
+            .values()
+            .filter(|run| run.is_terminal())
+            .max_by_key(|run| {
+                run.terminal_result()
+                    .map(|result| result.finished_at_ms)
+                    .unwrap_or(run.updated_at_ms)
+            })
+    }
+
+    /// 当前是否有一个非终态 Run。
+    pub fn active_run(&self) -> Option<&WorkRecord> {
+        let active = self.active_run_id.as_ref()?;
+        self.runs.get(&active.0).filter(|run| !run.is_terminal())
+    }
+
+    /// 会话是否有写权。
+    pub fn is_writable_by(&self, conversation_id: &str) -> bool {
+        !self.reference_only && !self.detached && self.owner_conversation_id == conversation_id
+    }
+}
+
 /// `begin` 的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkBegin {
@@ -645,6 +1213,25 @@ enum WorkOp {
         result: Box<WorkResult>,
         updated_at_ms: u64,
     },
+    /// 用户/宿主直接创建一个零 Run 的 Work。
+    CreateWork(Box<WorkHeader>),
+    /// 在已存在的 Work 上追加 Run（拒绝未创建的 Work）。
+    BeginRun(Box<WorkRecord>),
+    /// header 状态转移（submit/verify/close/archive）。
+    SetState {
+        work_id: WorkId,
+        owner: String,
+        expected: Vec<WorkLifecycle>,
+        next: WorkLifecycle,
+        updated_at_ms: u64,
+    },
+    /// fork_copy：复制 header + runs 到本会话，生成新 workUid。
+    Fork {
+        source: WorkId,
+        owner: String,
+        fork_uid: Option<String>,
+        updated_at_ms: u64,
+    },
 }
 
 impl WorkOp {
@@ -656,6 +1243,10 @@ impl WorkOp {
             Self::AttachSession { .. } => "attach_session",
             Self::ReleaseResume { .. } => "release_resume",
             Self::Finish { .. } => "finish",
+            Self::CreateWork(_) => "create_work",
+            Self::BeginRun(_) => "begin_run",
+            Self::SetState { .. } => "set_state",
+            Self::Fork { .. } => "fork",
         }
     }
 
@@ -673,6 +1264,10 @@ impl WorkOp {
             Self::Finish {
                 work_id, run_id, ..
             } => Some((*work_id, run_id.clone())),
+            Self::CreateWork(header) => Some((header.work_id, None)),
+            Self::BeginRun(record) => Some((record.work_id, Some(record.run_id.clone()))),
+            Self::SetState { work_id, .. } => Some((*work_id, None)),
+            Self::Fork { source, .. } => Some((*source, None)),
         }
     }
 }
@@ -688,8 +1283,9 @@ impl SessionChange for WorkChange {
         let value = draft.value_mut();
         match &self.op {
             WorkOp::Allocate => {
-                // 损坏账本不能继续分配编号：`next_work_id_of` 同时校验 `records`
-                // 与计数器，失败时调用方不会拿到一个随后 `begin` 必失败的 id。
+                ensure_works_migrated(value)?;
+                // 损坏账本不能继续分配编号：`next_work_id_of` 同时校验 `records`/
+                // `works` 与计数器，失败时调用方不会拿到一个随后 `begin` 必失败的 id。
                 let current = next_work_id_of(value)?;
                 let Some(next) = current.checked_add(1) else {
                     return Err(Box::new(std::io::Error::other("work id exhausted")));
@@ -710,138 +1306,196 @@ impl SessionChange for WorkChange {
                         "work record must start in running state",
                     )));
                 }
-                let key = record.work_id.0.to_string();
-                if let Some(stored) = records_of(value).and_then(|records| records.get(&key)) {
-                    let existing =
-                        decode_record(stored).map_err(|error| -> BoxError { Box::new(error) })?;
-                    return Ok(Box::new(WorkBegin::Existing(existing)));
-                }
-                // 一个恢复锚点只能有一个后继：并发的 `resume_work` 如果不是在
-                // 同一个事务里检查，会各自建一条记录并在同一 transcript 上跑两个
-                // 运行时。检查与插入都在本事务内，因此是原子的。
-                if let Some(origin) = record.resumed_from {
-                    for stored in records_of(value).into_iter().flat_map(|map| map.values()) {
-                        if resumed_from_of(stored)
-                            .map_err(|error| -> BoxError { Box::new(error) })?
-                            != Some(origin)
-                        {
-                            continue;
-                        }
-                        // 只有命中锚点时才是这次 begin 的拒绝理由。
-                        let existing = decode_record(stored)
-                            .map_err(|error| -> BoxError { Box::new(error) })?;
-                        return Ok(Box::new(WorkBegin::AlreadyResumed(existing)));
-                    }
-                }
-                // 显式 workId 可能大于事务计数器；把计数器推到它之后，避免下一次
-                // `allocate_work_id` 返回一个已经存在的 id。`i64::MAX` 没有可推进的
-                // 计数器（写回 max 会让 `next_work_id_of` 以“behind existing
-                // records”拒绝之后所有 begin/allocate），因此在写入前就报告耗尽。
-                let next = record.work_id.0.checked_add(1).ok_or_else(|| -> BoxError {
-                    Box::new(std::io::Error::other("work id exhausted"))
-                })?;
-                if next > next_work_id_of(value)? {
-                    value.insert("nextWorkId".to_owned(), JsonValue::String(next.to_string()));
-                }
-                let encoded = encode_record(record)?;
-                records_mut(value)?.insert(key, encoded);
-                Ok(Box::new(WorkBegin::Started(record.as_ref().clone())))
+                Ok(Box::new(begin_record(value, record, false)?))
             }
             WorkOp::AttachSession {
                 work_id,
                 run_id,
                 session_file,
                 updated_at_ms,
-            } => {
-                let key = work_id.0.to_string();
-                let Some(stored) = records_of(value)
-                    .and_then(|records| records.get(&key))
-                    .cloned()
-                else {
-                    return Ok(Box::new(None::<WorkRecord>));
-                };
-                let mut record =
-                    decode_record(&stored).map_err(|error| -> BoxError { Box::new(error) })?;
-                if record.run_id != *run_id {
-                    return Ok(Box::new(None::<WorkRecord>));
-                }
-                let WorkState::Running {
-                    session_file: current,
-                } = &mut record.state
-                else {
-                    return Ok(Box::new(None::<WorkRecord>));
-                };
-                *current = Some(session_file.clone());
-                record.updated_at_ms = *updated_at_ms;
-                let encoded = encode_record(&record)?;
-                records_mut(value)?.insert(key, encoded);
-                Ok(Box::new(Some(record)))
-            }
+            } => Ok(Box::new(attach_session_in_works(
+                value,
+                *work_id,
+                run_id,
+                session_file,
+                *updated_at_ms,
+            )?)),
             WorkOp::ReleaseResume {
                 work_id,
                 run_id,
                 updated_at_ms,
-            } => {
-                let key = work_id.0.to_string();
-                let Some(stored) = records_of(value)
-                    .and_then(|records| records.get(&key))
-                    .cloned()
-                else {
-                    return Ok(Box::new(false));
-                };
-                let mut record =
-                    decode_record(&stored).map_err(|error| -> BoxError { Box::new(error) })?;
-                if record.run_id != *run_id || record.resumed_from.is_none() {
-                    return Ok(Box::new(false));
-                }
-                // 记录本身还有后继时不能归还锚点：后继（或它的后继）可能正在写同一
-                // transcript/工作区，提前释放会让上游记录被并发恢复。检查与清除在
-                // 同一条事务里完成，`begin` 无法在快照之间插入新的后继。
-                for other in records_of(value)
-                    .into_iter()
-                    .flat_map(|records| records.values())
-                {
-                    if resumed_from_of(other).map_err(|error| -> BoxError { Box::new(error) })?
-                        == Some(*work_id)
-                    {
-                        return Ok(Box::new(false));
-                    }
-                }
-                record.resumed_from = None;
-                record.updated_at_ms = *updated_at_ms;
-                let encoded = encode_record(&record)?;
-                records_mut(value)?.insert(key, encoded);
-                Ok(Box::new(true))
-            }
+            } => Ok(Box::new(release_resume_in_works(
+                value,
+                *work_id,
+                run_id,
+                *updated_at_ms,
+            )?)),
             WorkOp::Finish {
                 work_id,
                 run_id,
                 result,
                 updated_at_ms,
+            } => Ok(Box::new(finish_record(
+                value,
+                *work_id,
+                run_id.as_ref(),
+                result,
+                *updated_at_ms,
+            )?)),
+            WorkOp::CreateWork(header) => {
+                if header.work_uid.trim().is_empty()
+                    || header.owner_conversation_id.trim().is_empty()
+                    || header.objective.trim().is_empty()
+                    || header.conversation_id.trim().is_empty()
+                {
+                    return Err(Box::new(std::io::Error::other(
+                        "work header requires workUid, conversationId, ownerConversationId and objective",
+                    )));
+                }
+                if header.owner_conversation_id != header.conversation_id {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} must be created by its owner conversation",
+                        header.work_id.0
+                    ))));
+                }
+                ensure_works_migrated(value)?;
+                let key = header.work_id.0.to_string();
+                let exists = works_of(value).is_some_and(|works| works.contains_key(&key))
+                    || records_of(value).is_some_and(|records| records.contains_key(&key));
+                if exists {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} already exists",
+                        header.work_id.0
+                    ))));
+                }
+                works_mut(value)?.insert(key, encode_header(header)?);
+                bump_next_work_id(value, header.work_id.0)?;
+                Ok(Box::new(header.as_ref().clone()))
+            }
+            WorkOp::BeginRun(record) => {
+                if record.work_id != record.request.work_id
+                    || record.run_id != record.request.run_id
+                {
+                    return Err(Box::new(std::io::Error::other(
+                        "work record identity does not match request",
+                    )));
+                }
+                if !matches!(record.state, WorkState::Running { .. }) {
+                    return Err(Box::new(std::io::Error::other(
+                        "work record must start in running state",
+                    )));
+                }
+                Ok(Box::new(begin_record(value, record, true)?))
+            }
+            WorkOp::SetState {
+                work_id,
+                owner,
+                expected,
+                next,
+                updated_at_ms,
             } => {
+                ensure_works_migrated(value)?;
                 let key = work_id.0.to_string();
-                let Some(stored) = records_of(value)
-                    .and_then(|records| records.get(&key))
+                let Some(stored) = works_of(value).and_then(|works| works.get(&key)).cloned()
+                else {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} does not exist",
+                        work_id.0
+                    ))));
+                };
+                let mut header = decode_header(&stored).map_err(boxed_json)?;
+                if header.owner_conversation_id != *owner {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} is owned by conversation `{}`; `{owner}` cannot write it",
+                        work_id.0, header.owner_conversation_id
+                    ))));
+                }
+                if !expected.is_empty() && !expected.contains(&header.state) {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} is {}; expected one of {:?}",
+                        work_id.0,
+                        header.state.as_str(),
+                        expected
+                            .iter()
+                            .map(|state| state.as_str())
+                            .collect::<Vec<_>>()
+                    ))));
+                }
+                if matches!(next, WorkLifecycle::Closed | WorkLifecycle::Archived)
+                    && header.active_run().is_some()
+                {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} still has a running run",
+                        work_id.0
+                    ))));
+                }
+                if *next == WorkLifecycle::Running && header.active_run().is_none() {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} has no running run to mark running",
+                        work_id.0
+                    ))));
+                }
+                header.state = *next;
+                header.updated_at_ms = *updated_at_ms;
+                works_mut(value)?.insert(key, encode_header(&header)?);
+                Ok(Box::new(header))
+            }
+            WorkOp::Fork {
+                source,
+                owner,
+                fork_uid,
+                updated_at_ms,
+            } => {
+                ensure_works_migrated(value)?;
+                let source_key = source.0.to_string();
+                let Some(stored) = works_of(value)
+                    .and_then(|works| works.get(&source_key))
                     .cloned()
                 else {
-                    return Ok(Box::new(WorkFinish::Missing));
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} does not exist",
+                        source.0
+                    ))));
                 };
-                let mut record =
-                    decode_record(&stored).map_err(|error| -> BoxError { Box::new(error) })?;
-                let run_matches = run_id
-                    .as_ref()
-                    .is_none_or(|run_id| record.run_id == *run_id);
-                if !run_matches || record.is_terminal() {
-                    return Ok(Box::new(WorkFinish::NotApplied(record)));
+                let source_header = decode_header(&stored).map_err(boxed_json)?;
+                if source_header.owner_conversation_id != *owner {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "work {} is owned by conversation `{}`",
+                        source.0, source_header.owner_conversation_id
+                    ))));
                 }
-                record.state = WorkState::Terminal {
-                    result: result.clone(),
-                    terminal_seq: record.terminal_seq().saturating_add(1),
-                };
-                record.updated_at_ms = *updated_at_ms;
-                let encoded = encode_record(&record)?;
-                records_mut(value)?.insert(key, encoded);
-                Ok(Box::new(WorkFinish::Finished(record)))
+                if source_header.active_run().is_some() {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "cannot fork work {} while it is running",
+                        source.0
+                    ))));
+                }
+                let new_id = next_work_id_of(value)?;
+                let new_uid = fork_uid
+                    .clone()
+                    .filter(|uid| !uid.trim().is_empty())
+                    .unwrap_or_else(new_work_uid);
+                if new_uid == source_header.work_uid {
+                    return Err(Box::new(std::io::Error::other(
+                        "fork_copy must allocate a new workUid",
+                    )));
+                }
+                let mut forked = source_header.clone();
+                forked.work_id = WorkId(new_id);
+                forked.work_uid = new_uid;
+                forked.conversation_id = owner.clone();
+                forked.owner_conversation_id = owner.clone();
+                forked.reference_only = false;
+                forked.detached = false;
+                forked.forked_from = Some(source_header.work_uid.clone());
+                forked.active_run_id = None;
+                forked.legacy_resumed_from = None;
+                forked.created_by = "fork".to_string();
+                forked.created_at_ms = *updated_at_ms;
+                forked.updated_at_ms = *updated_at_ms;
+                works_mut(value)?.insert(new_id.to_string(), encode_header(&forked)?);
+                bump_next_work_id(value, new_id)?;
+                Ok(Box::new(forked))
             }
         }
     }
@@ -959,7 +1613,21 @@ impl DurableWorkStore {
             else {
                 continue;
             };
-            for stored in records_of_ledger(&value)?.values() {
+            let works = works_of(&value);
+            for stored in works.into_iter().flat_map(|works| works.values()) {
+                let header = decode_header(stored).map_err(|error| {
+                    WorkStoreError::new(format!("decoding work header: {error}"))
+                })?;
+                if let Some(tip) = header.tip_run() {
+                    records.push(tip.clone());
+                }
+            }
+            let work_keys: std::collections::HashSet<&String> =
+                works.into_iter().flat_map(|works| works.keys()).collect();
+            for (key, stored) in records_of_ledger(&value)? {
+                if work_keys.contains(key) {
+                    continue;
+                }
                 records.push(decode_record(stored).map_err(|error| {
                     WorkStoreError::new(format!("decoding work record: {error}"))
                 })?);
@@ -995,6 +1663,154 @@ impl DurableWorkStore {
                 .collect(),
             skipped_sessions: skipped,
         })
+    }
+
+    /// 创建一个零 Run 的 Work header（用户 `/work create` 或 SDK）。
+    pub async fn create_work(&self, header: WorkHeader) -> Result<WorkHeader, WorkStoreError> {
+        let session = header.owner_conversation_id.clone();
+        let value = self
+            .commit(&session, WorkOp::CreateWork(Box::new(header)))
+            .await?;
+        downcast::<WorkHeader>(value)
+    }
+
+    /// 在已存在的 Work 上追加一次运行；不存在时拒绝（不会隐式创建 Work）。
+    pub async fn begin_run(&self, record: WorkRecord) -> Result<WorkBegin, WorkStoreError> {
+        let session = record.parent_session_id.clone();
+        let value = self
+            .commit(&session, WorkOp::BeginRun(Box::new(record)))
+            .await?;
+        downcast::<WorkBegin>(value)
+    }
+
+    /// header 状态转移；`expected` 为空表示不限制当前状态。
+    pub async fn set_work_state(
+        &self,
+        owner: &str,
+        work_id: WorkId,
+        expected: &[WorkLifecycle],
+        next: WorkLifecycle,
+    ) -> Result<WorkHeader, WorkStoreError> {
+        let value = self
+            .commit(
+                owner,
+                WorkOp::SetState {
+                    work_id,
+                    owner: owner.to_owned(),
+                    expected: expected.to_vec(),
+                    next,
+                    updated_at_ms: self.clock.now_ms(),
+                },
+            )
+            .await?;
+        downcast::<WorkHeader>(value)
+    }
+
+    /// fork_copy：复制一个已结束的 Work，生成新的 workUid。
+    pub async fn fork_work(
+        &self,
+        owner: &str,
+        source: WorkId,
+        fork_uid: Option<String>,
+    ) -> Result<WorkHeader, WorkStoreError> {
+        let value = self
+            .commit(
+                owner,
+                WorkOp::Fork {
+                    source,
+                    owner: owner.to_owned(),
+                    fork_uid,
+                    updated_at_ms: self.clock.now_ms(),
+                },
+            )
+            .await?;
+        downcast::<WorkHeader>(value)
+    }
+
+    /// 读取 v2 header（不存在时回退到 v1 记录并即时适配，不写盘）。
+    pub async fn load_work(
+        &self,
+        parent_session_id: &str,
+        work_id: WorkId,
+    ) -> Result<Option<WorkHeader>, WorkStoreError> {
+        let Some(value) = self
+            .store
+            .snapshot(parent_session_id, &work_target())
+            .await
+            .map_err(WorkStoreError::new)?
+        else {
+            return Ok(None);
+        };
+        records_of_ledger(&value)?;
+        let key = work_id.0.to_string();
+        if let Some(stored) = works_of(&value).and_then(|works| works.get(&key)) {
+            return decode_header(stored)
+                .map(Some)
+                .map_err(|error| WorkStoreError::new(format!("decoding work header: {error}")));
+        }
+        match records_of(&value).and_then(|records| records.get(&key)) {
+            Some(stored) => decode_record(stored)
+                .map(|record| Some(WorkHeader::from_legacy(&record)))
+                .map_err(|error| WorkStoreError::new(format!("decoding work record: {error}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// 列出本会话创建或拥有的全部 Work header（按创建时间升序）。
+    pub async fn list_work_headers(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<WorkHeader>, WorkStoreError> {
+        let Some(value) = self
+            .store
+            .snapshot(parent_session_id, &work_target())
+            .await
+            .map_err(WorkStoreError::new)?
+        else {
+            return Ok(Vec::new());
+        };
+        records_of_ledger(&value)?;
+        let mut headers = Vec::new();
+        for stored in works_of(&value)
+            .into_iter()
+            .flat_map(|works| works.values())
+        {
+            let header = decode_header(stored)
+                .map_err(|error| WorkStoreError::new(format!("decoding work header: {error}")))?;
+            if header.conversation_id == parent_session_id
+                || header.owner_conversation_id == parent_session_id
+            {
+                headers.push(header);
+            }
+        }
+        // 旧文档尚未迁移：用 v1 记录适配，读路径不写盘。
+        let work_keys: std::collections::HashSet<i64> =
+            headers.iter().map(|header| header.work_id.0).collect();
+        for stored in records_of_ledger(&value)?.values() {
+            let record = decode_record(stored)
+                .map_err(|error| WorkStoreError::new(format!("decoding work record: {error}")))?;
+            if record.parent_session_id == parent_session_id
+                && !work_keys.contains(&record.work_id.0)
+            {
+                headers.push(WorkHeader::from_legacy(&record));
+            }
+        }
+        headers.sort_by_key(|header| (header.created_at_ms, header.work_id.0));
+        Ok(headers)
+    }
+
+    /// 列出某个 Work 的全部 Run（按开始时间升序）。
+    pub async fn list_work_runs(
+        &self,
+        parent_session_id: &str,
+        work_id: WorkId,
+    ) -> Result<Vec<WorkRecord>, WorkStoreError> {
+        let Some(header) = self.load_work(parent_session_id, work_id).await? else {
+            return Ok(Vec::new());
+        };
+        let mut runs: Vec<WorkRecord> = header.runs.into_values().collect();
+        runs.sort_by_key(|run| (run.created_at_ms, run.run_id.0.clone()));
+        Ok(runs)
     }
 
     async fn commit(
@@ -1107,28 +1923,53 @@ impl DurableWorkStore {
         else {
             return Ok(Vec::new());
         };
-        // 文档只可能由本模块创建/更新，`records` 缺失或不是对象意味着账本已损坏：
-        // 与 `begin`/`finish` 一致 fail-closed，不能当作空账本静默通过。
+        // `works` 是 v2 的唯一写权威；`records` 是迁移前的只读窗口。两者都损坏时
+        // fail-closed（不能把有记录的账本静默当成空表）。
         let records = records_of_ledger(&value)?;
-        // 与 background journal 一致：账本是权威状态，单条记录损坏必须整体报错，
-        // 不能静默丢弃（否则 `recover_work` 会漏掉损坏记录旁边的遗留 Running）。
-        // Work 账本没有 TS 参照实现，这里选择 fail-closed 而不是宽松扫描。
-        let mut records = records
-            .values()
-            .map(decode_record)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| WorkStoreError::new(format!("decoding work record: {error}")))?
-            .into_iter()
-            .filter(|record| record.parent_session_id == parent_session_id)
-            .filter(|record| !only_running || !record.is_terminal())
-            .collect::<Vec<_>>();
-        records.sort_by(|left, right| {
+        let works = works_of(&value);
+        let mut out = Vec::new();
+        for stored in works.into_iter().flat_map(|works| works.values()) {
+            let header = decode_header(stored)
+                .map_err(|error| WorkStoreError::new(format!("decoding work header: {error}")))?;
+            if header.conversation_id != parent_session_id
+                && header.owner_conversation_id != parent_session_id
+                && !header.reference_only
+            {
+                continue;
+            }
+            if only_running {
+                if let Some(run) = header.active_run() {
+                    out.push(run.clone());
+                }
+            } else if let Some(tip) = header.tip_run() {
+                out.push(tip.clone());
+            }
+        }
+        // 迁移尚未发生时 `works` 为空：全部走 v1 记录；迁移后仍有记录镜像，但
+        // 同一 work id 以 works 为准，避免双读出现两条 tip。
+        let work_keys: std::collections::HashSet<&String> =
+            works.into_iter().flat_map(|works| works.keys()).collect();
+        for (key, stored) in records {
+            if work_keys.contains(key) {
+                continue;
+            }
+            let record = decode_record(stored)
+                .map_err(|error| WorkStoreError::new(format!("decoding work record: {error}")))?;
+            if record.parent_session_id != parent_session_id {
+                continue;
+            }
+            if only_running && record.is_terminal() {
+                continue;
+            }
+            out.push(record);
+        }
+        out.sort_by(|left, right| {
             left.created_at_ms
                 .cmp(&right.created_at_ms)
                 .then_with(|| left.work_id.0.cmp(&right.work_id.0))
                 .then_with(|| left.run_id.0.cmp(&right.run_id.0))
         });
-        Ok(records)
+        Ok(out)
     }
 }
 
@@ -1217,8 +2058,16 @@ impl WorkStore for DurableWorkStore {
         else {
             return Ok(None);
         };
+        let key = work_id.0.to_string();
+        // 即使 v2 `works` 已存在，`records` 缺失仍是损坏账本（fail-closed）。
+        records_of_ledger(&value)?;
+        if let Some(stored) = works_of(&value).and_then(|works| works.get(&key)) {
+            let header = decode_header(stored)
+                .map_err(|error| WorkStoreError::new(format!("decoding work header: {error}")))?;
+            return Ok(header.tip_run().cloned());
+        }
         let records = records_of_ledger(&value)?;
-        let Some(stored) = records.get(&work_id.0.to_string()) else {
+        let Some(stored) = records.get(&key) else {
             return Ok(None);
         };
         decode_record(stored)
@@ -1341,9 +2190,9 @@ mod tests {
     impl SessionChange for NullCost {
         async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn std::any::Any + Send>, BoxError> {
             let mut draft = tx.doc(&work_target()).await?;
-            let records = records_mut(draft.value_mut())?;
-            records.get_mut("1").expect("record")["state"]["result"]["usage"]["cost"] =
-                JsonValue::Null;
+            let works = works_mut(draft.value_mut())?;
+            let work = works.get_mut("1").expect("work");
+            work["runs"]["run-1"]["state"]["result"]["usage"]["cost"] = JsonValue::Null;
             Ok(Box::new(()))
         }
     }
@@ -2141,5 +2990,346 @@ mod tests {
             .expect("drop records");
         assert!(store.list_for_session("session-missing").await.is_err());
         assert!(store.load("session-missing", WorkId(61)).await.is_err());
+    }
+    fn v2_header(work_id: i64, owner: &str) -> WorkHeader {
+        WorkHeader {
+            work_uid: new_work_uid(),
+            work_id: WorkId(work_id),
+            conversation_id: owner.to_string(),
+            owner_conversation_id: owner.to_string(),
+            reference_only: false,
+            forked_from: None,
+            objective: "ship the release".to_string(),
+            constraints: Vec::new(),
+            acceptance_criteria: vec!["tests_passed:cargo test".to_string()],
+            default_profile: "general-purpose".to_string(),
+            state: WorkLifecycle::Open,
+            active_run_id: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            created_by: "user".to_string(),
+            legacy_resumed_from: None,
+            detached: false,
+            runs: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_work_supports_multiple_runs_with_a_stable_work_id() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = DurableWorkStore::new(temp.path());
+        let created = store
+            .create_work(v2_header(5, "session-v2"))
+            .await
+            .expect("create");
+        assert_eq!(created.state, WorkLifecycle::Open);
+        assert!(created.runs.is_empty(), "zero-run work");
+
+        assert!(matches!(
+            store
+                .begin_run(WorkRecord::new(
+                    request(5, "run-a"),
+                    "session-v2",
+                    None,
+                    None,
+                    10,
+                ))
+                .await
+                .expect("first run"),
+            WorkBegin::Started(_)
+        ));
+        store
+            .finish("session-v2", &failure(5, "run-a"))
+            .await
+            .expect("finish first");
+
+        assert!(matches!(
+            store
+                .begin_run(
+                    WorkRecord::new(request(5, "run-b"), "session-v2", None, None, 20)
+                        .with_resumed_from(WorkId(5))
+                )
+                .await
+                .expect("second run"),
+            WorkBegin::Started(_)
+        ));
+        let loaded = store
+            .load_work("session-v2", WorkId(5))
+            .await
+            .expect("load")
+            .expect("header");
+        assert_eq!(loaded.work_id, WorkId(5), "the Work id must stay stable");
+        assert_eq!(loaded.runs.len(), 2, "both runs are retained");
+        assert_eq!(loaded.state, WorkLifecycle::Running);
+        assert_eq!(
+            loaded.active_run_id.as_ref().map(|run| run.0.as_str()),
+            Some("run-b")
+        );
+        // v1 适配器读到的仍是 tip run（同一 WorkId）。
+        let tip = store
+            .load("session-v2", WorkId(5))
+            .await
+            .expect("load v1 adapter")
+            .expect("tip");
+        assert_eq!(tip.run_id, RunId::new("run-b"));
+    }
+
+    #[test]
+    fn non_owner_cannot_append_runs() {
+        // 事务 helper 直接验证 owner 守卫：非 owner 的 record 即使能看到同一账本
+        // 也不能追加 Run（存储目录隔离是另一层）。
+        let mut value = JsonObject::new();
+        value.insert("version".to_owned(), JsonValue::from(2_u32));
+        value.insert("nextWorkId".to_owned(), JsonValue::from(1_i64));
+        value.insert("records".to_owned(), JsonValue::Object(Map::new()));
+        value.insert("works".to_owned(), JsonValue::Object(Map::new()));
+        let owner = WorkRecord::new(request(7, "run-owner"), "owner-session", None, None, 1);
+        assert!(matches!(
+            begin_record(&mut value, &owner, false).expect("owner begin"),
+            WorkBegin::Started(_)
+        ));
+        let intruder = WorkRecord::new(
+            request(7, "run-intruder"),
+            "intruder-session",
+            None,
+            None,
+            2,
+        );
+        let error =
+            begin_record(&mut value, &intruder, false).expect_err("non-owner must be rejected");
+        assert!(
+            error.to_string().contains("owned by conversation"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_copy_allocates_a_new_uid_and_keeps_runs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = DurableWorkStore::new(temp.path());
+        let original = store
+            .create_work(v2_header(3, "session-fork"))
+            .await
+            .expect("create");
+        store
+            .begin_run(WorkRecord::new(
+                request(3, "run-3"),
+                "session-fork",
+                None,
+                None,
+                1,
+            ))
+            .await
+            .expect("begin");
+        store
+            .finish("session-fork", &failure(3, "run-3"))
+            .await
+            .expect("finish");
+
+        let forked = store
+            .fork_work("session-fork", WorkId(3), None)
+            .await
+            .expect("fork");
+        assert_ne!(forked.work_uid, original.work_uid);
+        assert_eq!(
+            forked.forked_from.as_deref(),
+            Some(original.work_uid.as_str())
+        );
+        assert_ne!(forked.work_id, original.work_id);
+        assert_eq!(forked.runs.len(), 1, "runs snapshot is copied");
+        assert_eq!(forked.owner_conversation_id, "session-fork");
+
+        // 运行中的 Work 不能 fork（否则会出现第二个 running 权威）。
+        assert!(matches!(
+            store
+                .begin_run(
+                    WorkRecord::new(
+                        request(forked.work_id.0, "run-fork-live"),
+                        "session-fork",
+                        None,
+                        None,
+                        3,
+                    )
+                    .with_resumed_from(forked.work_id)
+                )
+                .await
+                .expect("begin on the fork"),
+            WorkBegin::Started(_)
+        ));
+        let error = store
+            .fork_work("session-fork", forked.work_id, None)
+            .await
+            .expect_err("running work must not fork");
+        assert!(error.to_string().contains("while it is running"), "{error}");
+        // fork_copy 必须生成新 uid：显式传入原 uid 必须拒绝。
+        assert!(
+            store
+                .fork_work("session-fork", WorkId(3), Some(original.work_uid.clone()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn work_state_transitions_are_owner_checked_and_close_rejects_running() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = DurableWorkStore::new(temp.path());
+        store
+            .create_work(v2_header(8, "session-state"))
+            .await
+            .expect("create");
+        store
+            .begin_run(WorkRecord::new(
+                request(8, "run-8"),
+                "session-state",
+                None,
+                None,
+                1,
+            ))
+            .await
+            .expect("begin");
+        assert!(
+            store
+                .set_work_state(
+                    "session-state",
+                    WorkId(8),
+                    &[WorkLifecycle::Submitted],
+                    WorkLifecycle::Closed
+                )
+                .await
+                .is_err()
+        );
+        let header = store
+            .load_work("session-state", WorkId(8))
+            .await
+            .expect("load")
+            .expect("header");
+        assert!(!header.is_writable_by("intruder"));
+        assert!(header.is_writable_by("session-state"));
+        store
+            .finish("session-state", &failure(8, "run-8"))
+            .await
+            .expect("finish");
+        let accepted = store
+            .set_work_state(
+                "session-state",
+                WorkId(8),
+                &[WorkLifecycle::Submitted],
+                WorkLifecycle::Accepted,
+            )
+            .await
+            .expect("accept");
+        assert_eq!(accepted.state, WorkLifecycle::Accepted);
+    }
+
+    struct SeedV1(WorkRecord);
+
+    #[async_trait]
+    impl SessionChange for SeedV1 {
+        async fn run(&self, tx: &dyn Tx) -> Result<Box<dyn std::any::Any + Send>, BoxError> {
+            let mut draft = tx.doc(&work_target()).await?;
+            let encoded = encode_record(&self.0)?;
+            let value = draft.value_mut();
+            value.clear();
+            value.insert("version".to_owned(), JsonValue::from(1_u32));
+            value.insert("nextWorkId".to_owned(), JsonValue::String("6".to_owned()));
+            let mut records = Map::new();
+            records.insert(self.0.work_id.0.to_string(), encoded);
+            value.insert("records".to_owned(), JsonValue::Object(records));
+            Ok(Box::new(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_work_id_uid_and_runs_survive_reopen() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = DurableWorkStore::new(temp.path());
+        let work = store
+            .create_work(v2_header(11, "session-reopen"))
+            .await
+            .expect("create");
+        store
+            .begin_run(WorkRecord::new(
+                request(11, "run-11"),
+                "session-reopen",
+                None,
+                None,
+                1,
+            ))
+            .await
+            .expect("begin");
+        store
+            .finish("session-reopen", &failure(11, "run-11"))
+            .await
+            .expect("finish");
+        drop(store);
+
+        let reopened = DurableWorkStore::new(temp.path());
+        let loaded = reopened
+            .load_work("session-reopen", WorkId(11))
+            .await
+            .expect("load")
+            .expect("header");
+        assert_eq!(loaded.work_id, work.work_id);
+        assert_eq!(loaded.work_uid, work.work_uid, "workUid survives restart");
+        assert_eq!(loaded.runs.len(), 1);
+        assert_eq!(loaded.state, WorkLifecycle::Submitted);
+    }
+
+    #[tokio::test]
+    async fn v1_records_are_readable_and_migrate_on_the_next_write() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = DurableWorkStore::new(temp.path());
+        let legacy = WorkRecord::new(request(5, "run-5"), "session-v1", None, None, 1);
+        store
+            .store
+            .commit("session-v1", &SeedV1(legacy))
+            .await
+            .expect("seed v1");
+
+        // 读路径：不写盘也能适配成 v2 header。
+        let adapted = store
+            .load_work("session-v1", WorkId(5))
+            .await
+            .expect("load v1")
+            .expect("header");
+        assert_eq!(adapted.work_id, WorkId(5));
+        assert_eq!(adapted.objective, "do the work");
+        assert_eq!(adapted.created_by, "migration");
+
+        // 第一次写事务触发迁移：works + legacyBackup + migration 记录。
+        let allocated = store
+            .allocate_work_id("session-v1")
+            .await
+            .expect("allocate triggers migration");
+        assert_eq!(allocated, WorkId(6));
+        let value = store
+            .store
+            .snapshot("session-v1", &work_target())
+            .await
+            .expect("snapshot")
+            .expect("doc");
+        assert_eq!(value.get("version").and_then(JsonValue::as_u64), Some(2));
+        assert!(works_of(&value).is_some_and(|works| works.contains_key("5")));
+        assert!(
+            value
+                .get("legacyBackup")
+                .and_then(JsonValue::as_object)
+                .is_some_and(|backup| backup.contains_key("5"))
+        );
+        assert_eq!(
+            value
+                .get("migration")
+                .and_then(|migration| migration.get("fromVersion"))
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        // 迁移后的 header 保持同一 work id / uid 稳定。
+        let after = store
+            .load_work("session-v1", WorkId(5))
+            .await
+            .expect("load after")
+            .expect("header");
+        assert_eq!(after.work_uid, adapted.work_uid);
     }
 }

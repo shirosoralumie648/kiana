@@ -11152,7 +11152,10 @@ impl AgentSession {
                 .load(&parent_session_id, work_id)
                 .await
                 .map_err(work_store_subagent_error)?
+            && !existing.is_terminal()
         {
+            // 终态的 Work 可以追加新 Run（多 Run 委派）；仍在运行的同一 Work
+            // 不能并发追加（activeRunId 唯一）。
             return Err(crate::subagent::SubagentError::WorkAlreadyExists {
                 work_id: existing.work_id.0,
                 status: existing.status().to_string(),
@@ -12564,9 +12567,9 @@ impl AgentSession {
 
     /// 与 [`Self::resume_work`] 相同，但允许宿主提供事件接收器与时钟。
     ///
-    /// 恢复会分配新的 `WorkId`；没有 `event_sink` 时宿主收不到任何 `WorkEvent`，
-    /// 因此需要事件流的宿主应使用本方法。请求快照、`timeoutSeconds` 与审批语义以
-    /// 原记录为准，`work_options` 的同名字段被忽略。
+    /// 恢复**复用原 `WorkId`**，只追加新的 Run；没有 `event_sink` 时宿主收不到任何
+    /// `WorkEvent`，因此需要事件流的宿主应使用本方法。请求快照、`timeoutSeconds`
+    /// 与审批语义以原记录为准，`work_options` 的同名字段被忽略。
     pub async fn resume_work_with_options(
         &self,
         work_id: crate::subagent::WorkId,
@@ -12719,10 +12722,8 @@ impl AgentSession {
             }
         }
 
-        request.work_id = store
-            .allocate_work_id(&parent_session_id)
-            .await
-            .map_err(work_store_subagent_error)?;
+        // v2：WorkId 在恢复时保持不变，只追加 Run（WORK-DOMAIN-MODEL §1/§3）。
+        request.work_id = original.work_id;
         request.run_id = new_run_id();
         let mut record = WorkRecord::new(
             request.clone(),
@@ -14395,6 +14396,176 @@ impl AgentSession {
     pub fn work_graph_set_view(&self) -> Option<crate::subagent::WorkGraphView> {
         self.durable_work_store()
             .map(crate::subagent::WorkGraphView::all_sessions)
+    }
+
+    /// 用户直接创建一个零 Run 的 Work（`/work create` 的编程入口）。
+    pub async fn create_work(
+        &self,
+        objective: impl Into<String>,
+        acceptance_criteria: Vec<String>,
+    ) -> Result<crate::subagent::work_store::WorkHeader, String> {
+        use crate::subagent::work::WorkStore as _;
+        use crate::subagent::work_store::{WorkHeader, WorkLifecycle};
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        let objective = objective.into();
+        let objective = objective.trim();
+        if objective.is_empty() {
+            return Err("work objective must not be empty".to_string());
+        }
+        let session_id = self.session_id();
+        let work_id = store
+            .allocate_work_id(&session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let now = crate::subagent::work::WorkClock::now_ms(&crate::subagent::work::SystemWorkClock);
+        let header = WorkHeader {
+            work_uid: crate::subagent::work_store::new_work_uid(),
+            work_id,
+            conversation_id: session_id.clone(),
+            owner_conversation_id: session_id,
+            reference_only: false,
+            forked_from: None,
+            objective: objective.to_string(),
+            constraints: Vec::new(),
+            acceptance_criteria,
+            default_profile: "general-purpose".to_string(),
+            state: WorkLifecycle::Open,
+            active_run_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            created_by: "user".to_string(),
+            legacy_resumed_from: None,
+            detached: false,
+            runs: std::collections::BTreeMap::new(),
+        };
+        store
+            .create_work(header)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 本会话创建/拥有的 Work header 列表。
+    pub async fn work_headers(
+        &self,
+    ) -> Result<Vec<crate::subagent::work_store::WorkHeader>, String> {
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        store
+            .list_work_headers(&self.session_id())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 某个 Work 的全部 Run（按创建时间升序）。
+    pub async fn work_runs(
+        &self,
+        work_id: crate::subagent::WorkId,
+    ) -> Result<Vec<crate::subagent::WorkRecord>, String> {
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        store
+            .list_work_runs(&self.session_id(), work_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 把零 Run / 已拒绝的 Work 标记为 `submitted`（等待验证）。
+    ///
+    /// 有活动 Run 时拒绝：运行中的 Work 由 Run 终态自动进入 `submitted`。
+    pub async fn submit_work(
+        &self,
+        work_id: crate::subagent::WorkId,
+    ) -> Result<crate::subagent::work_store::WorkHeader, String> {
+        use crate::subagent::work_store::WorkLifecycle;
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        store
+            .set_work_state(
+                &self.session_id(),
+                work_id,
+                &[WorkLifecycle::Open, WorkLifecycle::Rejected],
+                WorkLifecycle::Submitted,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 独立验证结论：通过 → `accepted`，失败 → `rejected`。
+    pub async fn finish_work_verification(
+        &self,
+        work_id: crate::subagent::WorkId,
+        accepted: bool,
+    ) -> Result<crate::subagent::work_store::WorkHeader, String> {
+        use crate::subagent::work_store::WorkLifecycle;
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        let next = if accepted {
+            WorkLifecycle::Accepted
+        } else {
+            WorkLifecycle::Rejected
+        };
+        store
+            .set_work_state(
+                &self.session_id(),
+                work_id,
+                &[WorkLifecycle::Submitted],
+                next,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 用户关闭一个 Work；`archive=true` 再归档。
+    pub async fn close_work(
+        &self,
+        work_id: crate::subagent::WorkId,
+        archive: bool,
+    ) -> Result<crate::subagent::work_store::WorkHeader, String> {
+        use crate::subagent::work_store::WorkLifecycle;
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        let session_id = self.session_id();
+        let next = if archive {
+            WorkLifecycle::Archived
+        } else {
+            WorkLifecycle::Closed
+        };
+        store
+            .set_work_state(
+                &session_id,
+                work_id,
+                &[
+                    WorkLifecycle::Open,
+                    WorkLifecycle::Submitted,
+                    WorkLifecycle::Accepted,
+                    WorkLifecycle::Rejected,
+                    WorkLifecycle::Closed,
+                ],
+                next,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// fork_copy：复制一个已结束的 Work 到本会话（新 workUid）。
+    pub async fn fork_work(
+        &self,
+        work_id: crate::subagent::WorkId,
+    ) -> Result<crate::subagent::work_store::WorkHeader, String> {
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        store
+            .fork_work(&self.session_id(), work_id, None)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// 当前会话 Work 图的快照。

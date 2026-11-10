@@ -92,8 +92,10 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
     },
     PanelCommandInfo {
         name: "work",
-        description: "Inspect or switch the active Work context scope",
-        argument_hint: Some("list | use <id> | clear"),
+        description: "Create, inspect, run, verify, close or switch Work",
+        argument_hint: Some(
+            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/accept/reject/close/fork <id>",
+        ),
         tui: false,
     },
     PanelCommandInfo {
@@ -105,7 +107,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
 ];
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
-pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | use <id> | clear]";
+pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | accept <id> | reject <id> | close <id> | archive <id> | fork <id> | clear]";
 
 /// `/restore` 的用法错误文本。
 pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [confirm]";
@@ -177,24 +179,104 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
     match parts.as_slice() {
         [] => format_work_status(session).await,
         ["list"] => format_work_list(session).await,
+        ["create", rest @ ..] => {
+            let (objective, criteria) = parse_work_create(rest)?;
+            let header = session.create_work(objective, criteria).await?;
+            Ok(format!(
+                "Created work {} ({})\n  uid: {}\n  state: {}",
+                header.work_id.0,
+                sanitize_status_text(&header.objective),
+                header.work_uid,
+                header.state.as_str()
+            ))
+        }
         ["use", raw] => {
-            let work_id = raw
-                .parse::<i64>()
-                .ok()
-                .filter(|id| *id > 0)
-                .ok_or_else(|| WORK_COMMAND_USAGE.to_string())?;
+            let work_id = parse_work_id(raw)?;
             let Some(store) = session.durable_work_store() else {
                 return Err("Work ledger is not enabled for this session.".to_string());
             };
             let record = store
-                .load(&session.session_id(), crate::subagent::WorkId(work_id))
+                .load(&session.session_id(), work_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            if record.is_none() {
-                return Err(format!("Work {work_id} was not found in this session."));
+            let exists = if record.is_some() {
+                true
+            } else {
+                store
+                    .load_work(&session.session_id(), work_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            };
+            if !exists {
+                return Err(format!("Work {} was not found in this session.", work_id.0));
             }
-            session.set_active_work(Some(crate::subagent::WorkId(work_id)));
-            Ok(format!("Active work: {work_id}"))
+            session.set_active_work(Some(work_id));
+            Ok(format!("Active work: {}", work_id.0))
+        }
+        ["status"] => format_work_status(session).await,
+        ["status", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let headers = session.work_headers().await?;
+            let header = headers
+                .into_iter()
+                .find(|header| header.work_id == work_id)
+                .ok_or_else(|| format!("Work {} was not found in this session.", work_id.0))?;
+            Ok(format_work_header(&header, session.active_work()))
+        }
+        ["runs", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let runs = session.work_runs(work_id).await?;
+            if runs.is_empty() {
+                return Ok(format!("Work {} has no runs.", work_id.0));
+            }
+            let mut lines = vec![format!("Runs for work {} ({}):", work_id.0, runs.len())];
+            for run in &runs {
+                lines.push(format!(
+                    "  {}  {}  attempts={}  {}",
+                    run.run_id.0,
+                    work_status(run),
+                    run.attempts,
+                    work_summary(run)
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        ["submit", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let header = session.submit_work(work_id).await?;
+            Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
+        }
+        ["accept", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let header = session.finish_work_verification(work_id, true).await?;
+            Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
+        }
+        ["reject", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let header = session.finish_work_verification(work_id, false).await?;
+            Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
+        }
+        ["close", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let header = session.close_work(work_id, false).await?;
+            Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
+        }
+        ["archive", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let header = session.close_work(work_id, true).await?;
+            Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
+        }
+        ["fork", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let header = session.fork_work(work_id).await?;
+            Ok(format!(
+                "Forked work {} -> {} ({})\n  uid: {}",
+                work_id.0,
+                header.work_id.0,
+                sanitize_status_text(&header.objective),
+                header.work_uid
+            ))
         }
         ["clear"] => {
             session.set_active_work(None);
@@ -202,6 +284,85 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
         }
         _ => Err(WORK_COMMAND_USAGE.to_string()),
     }
+}
+
+fn parse_work_id(raw: &str) -> Result<crate::subagent::WorkId, String> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .map(crate::subagent::WorkId)
+        .ok_or_else(|| WORK_COMMAND_USAGE.to_string())
+}
+
+/// 解析 `create <objective> [--accept <criterion>]...`。
+fn parse_work_create(rest: &[&str]) -> Result<(String, Vec<String>), String> {
+    let mut objective = Vec::new();
+    let mut criteria = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    for word in rest {
+        let word = *word;
+        if word == "--accept" {
+            if let Some(previous) = current.take() {
+                let text = previous.join(" ");
+                if !text.trim().is_empty() {
+                    criteria.push(text);
+                }
+            }
+            current = Some(Vec::new());
+            continue;
+        }
+        match &mut current {
+            Some(parts) => parts.push(word),
+            None => objective.push(word),
+        }
+    }
+    if let Some(parts) = current {
+        let text = parts.join(" ");
+        if !text.trim().is_empty() {
+            criteria.push(text);
+        }
+    }
+    let objective = objective.join(" ");
+    if objective.trim().is_empty() {
+        return Err(WORK_COMMAND_USAGE.to_string());
+    }
+    Ok((objective, criteria))
+}
+
+fn format_work_header(
+    header: &crate::subagent::work_store::WorkHeader,
+    active: Option<crate::subagent::WorkId>,
+) -> String {
+    let marker = if active == Some(header.work_id) {
+        " (active)"
+    } else {
+        ""
+    };
+    let mut lines = vec![format!(
+        "Work {} [{}]{marker}",
+        header.work_id.0,
+        header.state.as_str()
+    )];
+    lines.push(format!("  uid: {}", header.work_uid));
+    lines.push(format!("  owner: {}", header.owner_conversation_id));
+    lines.push(format!(
+        "  objective: {}",
+        sanitize_status_text(&header.objective)
+    ));
+    lines.push(format!(
+        "  acceptance: {}",
+        header.acceptance_criteria.len()
+    ));
+    lines.push(format!("  runs: {}", header.runs.len()));
+    if let Some(tip) = header.tip_run() {
+        lines.push(format!(
+            "  tip: {}  {}  {}",
+            tip.run_id.0,
+            work_status(tip),
+            work_summary(tip)
+        ));
+    }
+    lines.join("\n")
 }
 
 /// `/restore`：不带参数只预览；只有显式 `confirm` 才写工作区（W-05 的确认门槛）。
@@ -258,8 +419,6 @@ pub fn execute_restore(session: &AgentSession, args: &str) -> Result<String, Str
 }
 
 async fn format_work_status(session: &AgentSession) -> Result<String, String> {
-    use crate::subagent::WorkStore as _;
-
     let Some(work_id) = session.active_work() else {
         return Ok("Active work: (none)".to_string());
     };
@@ -269,8 +428,8 @@ async fn format_work_status(session: &AgentSession) -> Result<String, String> {
             work_id.0
         ));
     };
-    match store.load(&session.session_id(), work_id).await {
-        Ok(Some(record)) => Ok(format_work_record(&record, true)),
+    match store.load_work(&session.session_id(), work_id).await {
+        Ok(Some(header)) => Ok(format_work_header(&header, Some(work_id))),
         Ok(None) => Ok(format!(
             "Active work: {} (record not found in this session)",
             work_id.0
@@ -280,45 +439,34 @@ async fn format_work_status(session: &AgentSession) -> Result<String, String> {
 }
 
 async fn format_work_list(session: &AgentSession) -> Result<String, String> {
-    use crate::subagent::WorkStore as _;
-
-    let Some(store) = session.durable_work_store() else {
+    if session.durable_work_store().is_none() {
         return Ok("Work ledger is not enabled for this session.".to_string());
-    };
-    let mut records = store
-        .list_for_session(&session.session_id())
-        .await
-        .map_err(|error| error.to_string())?;
-    records.sort_by_key(|record| record.work_id.0);
-    if records.is_empty() {
+    }
+    let headers = session.work_headers().await?;
+    if headers.is_empty() {
         return Ok("No works.".to_string());
     }
     let active = session.active_work();
-    let mut lines = vec![format!("Works ({}):", records.len())];
-    for record in &records {
-        let marker = if active == Some(record.work_id) {
+    let mut lines = vec![format!("Works ({}):", headers.len())];
+    for header in &headers {
+        let marker = if active == Some(header.work_id) {
             " (active)"
         } else {
             ""
         };
+        let tip = header
+            .tip_run()
+            .map(|run| format!("  tip={}", work_status(run)))
+            .unwrap_or_default();
         lines.push(format!(
-            "  [{}] {}  {}{marker}",
-            work_status(record),
-            record.work_id.0,
-            work_summary(record)
+            "  [{}] {}{marker}  runs={}{tip}  \"{}\"",
+            header.work_id.0,
+            header.state.as_str(),
+            header.runs.len(),
+            sanitize_status_text(&header.objective)
         ));
     }
     Ok(lines.join("\n"))
-}
-
-fn format_work_record(record: &crate::subagent::WorkRecord, active: bool) -> String {
-    let marker = if active { " (active)" } else { "" };
-    format!(
-        "Work {} [{}]{marker}\n  {}",
-        record.work_id.0,
-        work_status(record),
-        work_summary(record)
-    )
 }
 
 fn work_status(record: &crate::subagent::WorkRecord) -> &'static str {

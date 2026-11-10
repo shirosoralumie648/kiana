@@ -208,6 +208,7 @@ async fn duplicate_work_id_is_rejected_before_the_subagent_runs() {
         ]);
 
         let store = harness.session.durable_work_store().expect("work store");
+        let parent_session_id = harness.session.session_id();
         let first = WorkOptions {
             work_id: Some(WorkId(42)),
             run_id: Some(RunId::new("run-42")),
@@ -227,11 +228,11 @@ async fn duplicate_work_id_is_rejected_before_the_subagent_runs() {
             .expect("first run");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // 同 workId、不同 runId：幂等键是 workId，必须在准备/运行前拒绝。
+        // 同一 workId + 同一 runId：幂等键冲突，必须在执行前拒绝。
         let duplicate = WorkOptions {
             work_id: Some(WorkId(42)),
-            run_id: Some(RunId::new("run-42b")),
-            store: Some(store),
+            run_id: Some(RunId::new("run-42")),
+            store: Some(store.clone()),
             ..Default::default()
         };
         let error = harness
@@ -239,12 +240,12 @@ async fn duplicate_work_id_is_rejected_before_the_subagent_runs() {
             .spawn_subagent_with_work(
                 general_purpose(),
                 SubagentRuntimeOptions::default(),
-                "second run",
+                "duplicate run",
                 None,
                 duplicate,
             )
             .await
-            .expect_err("duplicate work id must fail");
+            .expect_err("duplicate run id must fail");
         match &error {
             kiana_session::subagent::SubagentError::WorkAlreadyExists {
                 work_id,
@@ -263,6 +264,37 @@ async fn duplicate_work_id_is_rejected_before_the_subagent_runs() {
             1,
             "duplicate must not execute the subagent again"
         );
+
+        // v2：同 workId、不同 runId 是**允许**的多 Run 委派，WorkId 保持稳定。
+        harness.set_responses(vec![text_message("second run done")]);
+        let second = WorkOptions {
+            work_id: Some(WorkId(42)),
+            run_id: Some(RunId::new("run-42b")),
+            store: Some(store),
+            ..Default::default()
+        };
+        let outcome = harness
+            .session
+            .spawn_subagent_with_work(
+                general_purpose(),
+                SubagentRuntimeOptions::default(),
+                "second run",
+                None,
+                second,
+            )
+            .await
+            .expect("a new run id may be appended to the same work");
+        assert_eq!(outcome.result.work_id, WorkId(42));
+        let header = harness
+            .session
+            .durable_work_store()
+            .expect("store")
+            .load_work(&parent_session_id, WorkId(42))
+            .await
+            .expect("load")
+            .expect("header");
+        assert_eq!(header.runs.len(), 2, "both runs are retained");
+        assert_eq!(header.work_id, WorkId(42));
 
         harness.cleanup();
     })
@@ -637,18 +669,25 @@ async fn resume_work_continues_an_interrupted_transcript() {
 
         assert_eq!(resumed.result.terminal.status(), "success");
         assert_eq!(resumed.request.prompt, "continue please");
-        assert_ne!(resumed.request.work_id, WorkId(48));
+        assert_eq!(
+            resumed.request.work_id,
+            WorkId(48),
+            "v2 keeps the WorkId stable across resume"
+        );
         assert!(
             resumed.outcome.messages.len() > first_messages,
             "resume must append to the existing transcript instead of starting over"
         );
 
-        // 原记录闭合为 interrupted，保留 transcript 供审计。
-        let original = store
-            .load(&parent_session_id, WorkId(48))
+        // 原 Run 闭合为 interrupted，保留 transcript 供审计（历史仍在 runs 中）。
+        let runs = store
+            .list_work_runs(&parent_session_id, WorkId(48))
             .await
-            .expect("load")
-            .expect("original");
+            .expect("runs");
+        let original = runs
+            .iter()
+            .find(|run| run.run_id == RunId::new("run-48"))
+            .expect("original run");
         assert!(original.is_terminal());
         match &original.terminal_result().expect("terminal").terminal {
             WorkTerminal::Failed { stop_reason, .. } => {
@@ -673,7 +712,8 @@ async fn resume_work_continues_an_interrupted_transcript() {
             .await
             .expect_err("an anchor can only be resumed once");
         assert!(
-            error.to_string().contains("already been resumed"),
+            error.to_string().contains("not interrupted")
+                || error.to_string().contains("already been resumed"),
             "{error}"
         );
         assert_eq!(
@@ -1175,7 +1215,7 @@ async fn recover_work_releases_the_anchor_of_a_crashed_successor() {
             .await
             .expect("the anchor must be reusable after recovery");
         assert_eq!(resumed.result.terminal.status(), "success");
-        assert_eq!(resumed.request.work_id, WorkId(57));
+        assert_eq!(resumed.request.work_id, WorkId(55));
 
         harness.cleanup();
     })
@@ -1324,7 +1364,7 @@ async fn recover_work_repairs_a_terminal_successor_that_still_holds_the_anchor()
             .await
             .expect("the repaired anchor must be resumable");
         assert_eq!(resumed.result.terminal.status(), "success");
-        assert_eq!(resumed.request.work_id, WorkId(63));
+        assert_eq!(resumed.request.work_id, WorkId(61));
 
         harness.cleanup();
     })

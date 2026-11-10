@@ -382,3 +382,78 @@ async fn unverifiable_acceptance_fails_the_delegated_work() {
     })
     .await;
 }
+
+/// P1：有 active Work 时，`task` 委派追加为该 Work 的 Run，WorkId 保持稳定。
+#[tokio::test]
+async fn delegation_appends_a_run_to_the_active_work() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(
+                ["task", "read", "bash", "edit", "write"]
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work = harness
+            .session
+            .create_work(
+                "ship the release",
+                vec!["file:acceptance.txt exists".to_string()],
+            )
+            .await
+            .expect("create work");
+        assert_eq!(work.work_id.0, 1);
+        harness.session.set_active_work(Some(work.work_id));
+
+        std::fs::write(harness.temp_dir.path().join("acceptance.txt"), "ok")
+            .expect("acceptance fixture");
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "inspect fixture",
+                    "prompt": "Report the fixture state in one line.",
+                    "subagent_type": "general-purpose",
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
+                }),
+            ),
+            text_message("child result"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let result = get_tool_result(&harness, "task");
+        assert!(!result.is_error, "{result:?}");
+        let details = result.details.expect("task details");
+        assert_eq!(
+            details["workId"].as_i64(),
+            Some(1),
+            "delegation must reuse the active WorkId: {details:?}"
+        );
+
+        let store = harness.session.durable_work_store().expect("work store");
+        let header = store
+            .load_work(&harness.session.session_id(), work.work_id)
+            .await
+            .expect("load work")
+            .expect("header");
+        assert_eq!(header.work_id, work.work_id, "WorkId stays stable");
+        assert_eq!(header.work_uid, work.work_uid, "workUid stays stable");
+        assert_eq!(header.runs.len(), 1, "the delegation appended one run");
+        assert_eq!(
+            header.state,
+            kiana_session::subagent::work_store::WorkLifecycle::Submitted
+        );
+        harness.cleanup();
+    })
+    .await;
+}

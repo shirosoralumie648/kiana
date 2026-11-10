@@ -250,6 +250,9 @@ pub async fn run_delegation(
     let mut runtime_options = crate::subagent::SubagentRuntimeOptions::default();
     runtime_options.acceptance_criteria = request.acceptance_criteria.clone();
     let mut work_options = WorkOptions::default();
+    // P1：有显式 active Work 时，委派追加为该 Work 的 Run（WorkId 稳定）；
+    // 没有焦点时保持旧行为（每次委派创建新 Work）。
+    work_options.work_id = session.active_work();
     // 产品委派默认严格：Worker 成功只是提交，Unverified/Failed 都拒绝。
     work_options.acceptance_policy = crate::subagent::WorkAcceptancePolicy::RequirePassed;
     let store = session.durable_work_store();
