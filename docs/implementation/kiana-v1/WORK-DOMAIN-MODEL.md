@@ -198,7 +198,20 @@ registry）提供单一写入口；在引入它之前，不使用“多个会话
 - 新 API：`Work`, `WorkHeader`, `WorkRun`, `VerificationVerdict`, `ApprovalRequest`。
 - 旧 `WorkRecord`/`WorkResult`/`WorkStore::load` 保留一个 release 的适配器；
   deprecated 标注；禁止新旧 API 写同一 Work（内部同一实现）。
-## 11. V1.1 评审补充（2026-11-11）
+## 11. 实现状态（2026-11-11，提交 `4834cce`）
+
+| 能力 | 状态 | 入口/证据 |
+|---|---|---|
+| 同一文档 v2 `works`（header + nested runs） | 已实现 | `subagent/work_store.rs`；35 个工作簿单测 |
+| v1 只读适配 + 首次写迁移（legacyBackup/migration） | 已实现 | `v1_records_are_readable_and_migrate_on_the_next_write` |
+| 稳定 WorkId：`resume_work` 追加 Run、不换 id | 已实现 | `resume_work_continues_an_interrupted_transcript` |
+| 用户创建/多 Run/fork_copy/状态转移 | 已实现 | `create_work`/`begin_run`/`fork_work`/`set_work_state`；`/work create|list|status|runs|submit|accept|reject|close|archive|fork` |
+| 委派追加到 active Work | 已实现 | `task` 工具 + `delegation_appends_a_run_to_the_active_work` |
+| owner 单一写权 | 已实现 | header `ownerConversationId` + 事务校验；非 owner 拒绝 |
+| fork_reference / import | **未实现** | 设计见 §7；当前只有 fork_copy |
+| 跨 Work 并行多 Agent | 未实现（同一 Work 串行 Run） | activeRunId 唯一 |
+
+## 12. V1.1 评审补充（2026-11-11）
 
 - 原“fork 复制同 workUid 到目标账本”的设计会产生两个可独立修改的权威副本，已
   废弃。默认 `fork_copy` 新 uid；共享语义只能通过 `fork_reference` + owner 写入口。

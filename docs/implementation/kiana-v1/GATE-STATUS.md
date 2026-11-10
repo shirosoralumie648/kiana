@@ -10,7 +10,7 @@
 | Gate | 要求 | 本地判定 | 派生状态 | 记录/证据 | 阻断项 |
 |---|---|---|---|---|---|
 | G0 | I-01 原子写/租约；I-02 恢复顺序；I-03 默认安全（Stage 1+2，含 P0-SECURITY-BASELINE）；I-04 请求路径；I-05 daemon | **PASS** | **PASS** | `gate-records/G0/2026-11-11T05-18-00Z-0dac36c.json`；全量 13,705/0/394（5 flaky 重试通过，exit 0）；`evidence/G0/full-workspace-0dac36c.log` | —（S0-A..F 已实现并通过独立复审；CI 真实执行仍未验证，保持 UNVERIFIED，不影响本地判定） |
-| G1 | SDK-01 profile 源注册/发现；W-01 task 委派；稳定 WorkId/多 Run | **UNVERIFIED** | **UNVERIFIED** | W-01 定向通过；审计 F-01 confirmed | G0 已 PASS；SDK-01 未完成；P1 Work 域未实施 |
+| G1 | SDK-01 profile 源注册/发现；W-01 task 委派；稳定 WorkId/多 Run | **UNVERIFIED** | **UNVERIFIED** | W-01 定向通过；P1 v2 核心 `4834cce`（971/971）；审计 F-01 已关闭核心部分 | G0 已 PASS；SDK-01 未完成；fork_reference/import 与并行 Run 未完成 |
 | G2 | CTX-01；CTX-02；W-02/W-06；单一 Context Compiler | **UNVERIFIED** | **BLOCKED** | CTX-01/02 定向通过；审计 F-02 confirmed | 依赖 G1；P2 attestation 与无焦点策略未实施 |
 | G3 | WORK-01；VER-01；REC-01；Approval Broker；Submitted/Accepted；后台恢复 | **UNVERIFIED** | **BLOCKED** | W-03/W-04/W-05 定向通过；审计 F-03/F-04/F-05 confirmed | 依赖 G2；Approval Broker、Submitted/Accepted、后台跨进程语义未完成；P3–P5 未实施 |
 | G4 | COMP-01；产品 E2E；基线评测 | **UNVERIFIED** | **BLOCKED** | 旧 JSON 解码定向通过；G0 全量 13,705/0/394（5 flaky） | 依赖 G3；产品 E2E/评测未执行；真实模型未授权 |

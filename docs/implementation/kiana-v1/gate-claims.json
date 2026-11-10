@@ -83,7 +83,7 @@
     {
       "package": "P1-WORK-DOMAIN",
       "gate": "G1",
-      "status": "planned"
+      "status": "implemented"
     },
     {
       "package": "CTX-01",

@@ -160,6 +160,11 @@
 | 85 | 审查修复 | `cargo nextest run -p kiana-permissions -p kiana-session --lib --test security_baseline --test permissions_integration --test task_tool -p kiana-coding-agent --test cli_smoke` | 0 | 732/0/4 | 子代理模式偏序、拒绝审计、读路径严格化、CLI 帮助与 golden |
 | 86 | 回归 | `cargo nextest run -p kiana-session` | 0 | 964/0/5 | 审查修复后全 crate 回归；耗时 94.1s。增量包含会话安全集成测试与 2 个子代理模式单测；精确总数以 #88 全量日志为准 |
 | 87 | B3/args 回归 | `cargo nextest run -p kiana-coding-agent --test args --test cli_smoke -p kiana-session --lib --test security_baseline -p kiana-permissions --test security_baseline` | 0 | 827/0/4 | CLI 帮助 golden、无效模式文案、Workspace 子代理单测与安全基线全部通过 |
+| 89 | P1 工作簿 | `cargo nextest run -p kiana-session --lib work_store` | 0 | 35/0/0 | v2 多 Run、owner、fork、state、v1 迁移、重启稳定性 |
+| 90 | P1 命令 | `cargo nextest run -p kiana-session --test work_command` | 0 | 4/0/0 | create/status/runs/accept/fork/close/archive 全流程 |
+| 91 | P1 委派 | `cargo nextest run -p kiana-session --test task_tool` | 0 | 7/0/0 | active Work 追加 Run，WorkId/workUid 稳定 |
+| 92 | P1 resume | `cargo nextest run -p kiana-session --test subagent_work_durable` | 0 | 22/0/0 | resume 复用 WorkId、多 Run 追加、旧锚点链仍受保护 |
+| 93 | 回归 | `cargo nextest run -p kiana-session` | 0 | 971/0/5 | P1 全量回归；耗时 94.1s |
 | 88 | G0 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13705/0/394（5 flaky，均重试通过） | commit `0dac36c`，tree `71c4a33`，工作树干净；耗时 1249.8s；日志 `evidence/G0/full-workspace-0dac36c.log` |
 
 ## 环境事件
