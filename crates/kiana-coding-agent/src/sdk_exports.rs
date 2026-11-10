@@ -513,3 +513,14 @@ pub use kiana_core::shell::{
 pub use kiana_agent_core::types::AgentMessage;
 pub use kiana_ext_api::events::{ExtensionEventKind, ExtensionEventResult};
 pub use kiana_resources::loader::DefaultResourceLoaderOptions;
+
+// ============================================================================
+// agents/task + Work 账本（ADR-006/ADR-007；SDK/嵌入方创建与读取 Work）
+// ============================================================================
+
+pub use kiana_session::subagent::task_tool::{TaskDelegator, TaskOutcome, TaskRequest};
+pub use kiana_session::subagent::{
+    EvidenceVerdict, EvidenceVerification, ReviewGateSummary, WorkId, WorkOptions, WorkRecord,
+    WorkRequest, WorkResult, WorkStore, WorkTerminal, WorkVerification, verify_work,
+};
+pub use kiana_session::work_context::{ACTIVE_WORK_CUSTOM_TYPE, ContextRevision};

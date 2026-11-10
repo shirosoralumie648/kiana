@@ -1,4 +1,4 @@
-//! 面板命令注册表与 headless 文本回退（`/permissions`、`/tasks`）。
+//! 面板命令注册表与 headless 文本回退（`/permissions`、`/tasks`、`/work`）。
 //!
 //! `docs/history/porting/tui-panels-design.md` §9.1 要求把面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
@@ -33,6 +33,14 @@
 //! ```text
 //! Background tasks (2):
 //!   [running] shell  "cargo test --all"  task_8f...  output: /path/task_8f....output
+//! ```
+//!
+//! `/work`（唯一接受参数的面板命令）：
+//!
+//! ```text
+//! Works (2):
+//!   [success] 1  general-purpose  "ship the release" (active)
+//!   [failed] 2  general-purpose  "fix the flaky test"
 //! ```
 //!
 //! 两条文本都不写 golden fixture 目录（避免与 TS fixture 混淆），由本文档与单元测试锁定。
@@ -82,7 +90,25 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         argument_hint: None,
         tui: true,
     },
+    PanelCommandInfo {
+        name: "work",
+        description: "Inspect or switch the active Work context scope",
+        argument_hint: Some("list | use <id> | clear"),
+        tui: false,
+    },
+    PanelCommandInfo {
+        name: "restore",
+        description: "Preview or restore the latest checkpoint (requires explicit confirmation)",
+        argument_hint: Some("confirm"),
+        tui: false,
+    },
 ];
+
+/// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
+pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | use <id> | clear]";
+
+/// `/restore` 的用法错误文本。
+pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [confirm]";
 
 /// 命令名是否是面板命令（不含前导 `/`；精确匹配，大小写敏感）。
 pub fn is_panel_command(name: &str) -> bool {
@@ -109,8 +135,8 @@ pub fn panel_command_names() -> impl Iterator<Item = &'static str> {
 /// 返回 `None` 表示这条文本不是面板命令（调用方继续原有的 `prompt` 流程）；
 /// `Some(Ok(text))` 是可直接写入 stdout 的文本；`Some(Err(message))` 是用法错误。
 ///
-/// `text` 不必预先 trim；内部同时接受 `"/tasks"` 与 `"/tasks   "`，但不接受
-/// `/tasks foo`（面板命令没有参数）。
+/// `text` 不必预先 trim；内部同时接受 `"/tasks"` 与 `"/tasks   "`。除 `/work`
+/// （`list` / `use <id>` / `clear`）外，面板命令不接受参数。
 pub async fn execute_headless(
     session: &AgentSession,
     text: &str,
@@ -124,6 +150,12 @@ pub async fn execute_headless(
     if !is_panel_command(name) {
         return None;
     }
+    if name == "work" {
+        return Some(execute_work(session, args).await);
+    }
+    if name == "restore" {
+        return Some(execute_restore(session, args));
+    }
     if !args.is_empty() {
         return Some(Err(format!("Usage: /{name}")));
     }
@@ -132,6 +164,181 @@ pub async fn execute_headless(
         "tasks" => Some(format_tasks(session).await),
         _ => None,
     }
+}
+
+/// `/work` 的 headless 实现：`list` / `use <id>` / `clear` / 无参数显示状态。
+///
+/// `use` 必须能在本会话账本里读到该 Work；没有账本时明确报错，避免用户以为
+/// 切换成功但下一次请求其实没有作用域。
+pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
+    use crate::subagent::WorkStore as _;
+
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => format_work_status(session).await,
+        ["list"] => format_work_list(session).await,
+        ["use", raw] => {
+            let work_id = raw
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| WORK_COMMAND_USAGE.to_string())?;
+            let Some(store) = session.durable_work_store() else {
+                return Err("Work ledger is not enabled for this session.".to_string());
+            };
+            let record = store
+                .load(&session.session_id(), crate::subagent::WorkId(work_id))
+                .await
+                .map_err(|error| error.to_string())?;
+            if record.is_none() {
+                return Err(format!("Work {work_id} was not found in this session."));
+            }
+            session.set_active_work(Some(crate::subagent::WorkId(work_id)));
+            Ok(format!("Active work: {work_id}"))
+        }
+        ["clear"] => {
+            session.set_active_work(None);
+            Ok("Active work: (none)".to_string())
+        }
+        _ => Err(WORK_COMMAND_USAGE.to_string()),
+    }
+}
+
+/// `/restore`：不带参数只预览；只有显式 `confirm` 才写工作区（W-05 的确认门槛）。
+pub fn execute_restore(session: &AgentSession, args: &str) -> Result<String, String> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if !matches!(parts.as_slice(), [] | ["confirm"]) {
+        return Err(RESTORE_COMMAND_USAGE.to_string());
+    }
+    let Some(manager) = session.checkpoint_manager() else {
+        return Ok("Checkpoints are not enabled for this session.".to_string());
+    };
+    let cwd = session.session_manager().get_cwd().to_string();
+    match parts.as_slice() {
+        [] => {
+            let latest = manager
+                .latest_checkpoint(&cwd)
+                .map_err(|error| error.to_string())?;
+            let Some(metadata) = latest else {
+                return Ok("No checkpoint is available for this workspace.".to_string());
+            };
+            Ok(format!(
+                "Latest checkpoint: {}\n  snapshots: {}\n  last touch: {}\nRun `/restore confirm` to restore it. Files edited by the user are skipped.",
+                metadata.commit, metadata.snapshots, metadata.last_touch_ms
+            ))
+        }
+        ["confirm"] => match session
+            .restore_checkpoint()
+            .map_err(|error| error.to_string())?
+        {
+            Some(report) => {
+                let mut lines = vec![
+                    "Restored the latest checkpoint.".to_string(),
+                    format!("  checkpoint: {}", report.checkpoint.commit),
+                    format!("  restored files: {}", report.restored.len()),
+                ];
+                for (label, paths) in [
+                    ("skipped user edits", &report.skipped_user_edits),
+                    ("skipped no ledger", &report.skipped_no_ledger),
+                    ("skipped unsupported", &report.skipped_unsupported),
+                ] {
+                    if !paths.is_empty() {
+                        lines.push(format!("  {label}: {}", paths.len()));
+                        for path in paths.iter().take(20) {
+                            lines.push(format!("    {}", sanitize_status_text(path)));
+                        }
+                    }
+                }
+                Ok(lines.join("\n"))
+            }
+            None => Ok("No checkpoint is available for this workspace.".to_string()),
+        },
+        _ => unreachable!("validated above"),
+    }
+}
+
+async fn format_work_status(session: &AgentSession) -> Result<String, String> {
+    use crate::subagent::WorkStore as _;
+
+    let Some(work_id) = session.active_work() else {
+        return Ok("Active work: (none)".to_string());
+    };
+    let Some(store) = session.durable_work_store() else {
+        return Ok(format!(
+            "Active work: {} (work ledger is not enabled; state unavailable)",
+            work_id.0
+        ));
+    };
+    match store.load(&session.session_id(), work_id).await {
+        Ok(Some(record)) => Ok(format_work_record(&record, true)),
+        Ok(None) => Ok(format!(
+            "Active work: {} (record not found in this session)",
+            work_id.0
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn format_work_list(session: &AgentSession) -> Result<String, String> {
+    use crate::subagent::WorkStore as _;
+
+    let Some(store) = session.durable_work_store() else {
+        return Ok("Work ledger is not enabled for this session.".to_string());
+    };
+    let mut records = store
+        .list_for_session(&session.session_id())
+        .await
+        .map_err(|error| error.to_string())?;
+    records.sort_by_key(|record| record.work_id.0);
+    if records.is_empty() {
+        return Ok("No works.".to_string());
+    }
+    let active = session.active_work();
+    let mut lines = vec![format!("Works ({}):", records.len())];
+    for record in &records {
+        let marker = if active == Some(record.work_id) {
+            " (active)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  [{}] {}  {}{marker}",
+            work_status(record),
+            record.work_id.0,
+            work_summary(record)
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn format_work_record(record: &crate::subagent::WorkRecord, active: bool) -> String {
+    let marker = if active { " (active)" } else { "" };
+    format!(
+        "Work {} [{}]{marker}\n  {}",
+        record.work_id.0,
+        work_status(record),
+        work_summary(record)
+    )
+}
+
+fn work_status(record: &crate::subagent::WorkRecord) -> &'static str {
+    match &record.state {
+        crate::subagent::WorkState::Running { .. } => "running",
+        crate::subagent::WorkState::Terminal { result, .. } => result.terminal.status(),
+    }
+}
+
+fn work_summary(record: &crate::subagent::WorkRecord) -> String {
+    let profile = sanitize_status_text(&record.request.profile);
+    let objective = sanitize_status_text(&record.request.prompt);
+    let objective = if objective.chars().count() > 80 {
+        let mut bounded: String = objective.chars().take(77).collect();
+        bounded.push_str("...");
+        bounded
+    } else {
+        objective
+    };
+    format!("{profile}  \"{objective}\"")
 }
 
 /// `/permissions` 的 headless 文本。

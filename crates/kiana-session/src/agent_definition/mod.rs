@@ -1265,6 +1265,12 @@ fn parse_permission_mode(raw: &str) -> Result<PermissionMode, String> {
 }
 
 /// 内置 agent。名字与 prompt 按 Kiana 的工具集合重写，不复制参考实现的文案。
+/// 只读内建评审代理的名字（ADR-009）。
+///
+/// 产出 `review_findings` 的 stage 如果没有显式声明 owner，必须使用这个定义，
+/// 不能落回声明者——声明者通常带写/执行工具，评审就失去了独立性。
+pub const REVIEWER_AGENT_NAME: &str = "reviewer";
+
 pub fn builtin_agent_definitions() -> Vec<AgentDefinition> {
     vec![
         AgentDefinition {
@@ -1335,6 +1341,38 @@ pub fn builtin_agent_definitions() -> Vec<AgentDefinition> {
             schema_version: None,
             description: "Read-only planning subagent that proposes an implementation plan.".to_string(),
             prompt: "You are a planning subagent. Inspect the codebase and produce a concrete implementation plan. Do not modify files.".to_string(),
+            tools: Some(ToolSelection::from_items([
+                "read".to_string(),
+                "ls".to_string(),
+                "grep".to_string(),
+                "find".to_string(),
+            ])),
+            disallowed_tools: Vec::new(),
+            model: AgentModel::Inherit,
+            effort: None,
+            permission_mode: Some(PermissionMode::ReadOnly),
+            mcp_servers: Vec::new(),
+            hooks: None,
+            skills: Vec::new(),
+            max_turns: None,
+            memory: None,
+            background: false,
+            isolation: IsolationMode::Shared,
+            initial_prompt: None,
+            omit_claude_md: true,
+            stages: None,
+            source: AgentDefinitionSource::Builtin,
+            file_path: None,
+        },
+        AgentDefinition {
+            name: REVIEWER_AGENT_NAME.to_string(),
+            id: None,
+            revision: None,
+            kind: None,
+            capabilities: Vec::new(),
+            schema_version: None,
+            description: "Read-only review subagent that reports severity-tagged findings.".to_string(),
+            prompt: "You are a read-only review subagent. Inspect the work and report concrete findings. Never modify files or run commands that write to the workspace.".to_string(),
             tools: Some(ToolSelection::from_items([
                 "read".to_string(),
                 "ls".to_string(),
@@ -1724,6 +1762,13 @@ mod tests {
         let explore = report.get("explore").expect("explore");
         assert!(explore.omit_claude_md);
         assert_eq!(explore.permission_mode, Some(PermissionMode::ReadOnly));
+        // review stage 的缺省 owner 必须只读（ADR-009）。
+        let reviewer = report.get(REVIEWER_AGENT_NAME).expect("reviewer");
+        assert_eq!(reviewer.permission_mode, Some(PermissionMode::ReadOnly));
+        assert!(reviewer.omit_claude_md);
+        assert!(reviewer.allows_tool(&CanonicalToolId::parse("read"), "read"));
+        assert!(!reviewer.allows_tool(&CanonicalToolId::parse("write"), "write"));
+        assert!(!reviewer.allows_tool(&CanonicalToolId::parse("bash"), "bash"));
     }
 
     #[test]

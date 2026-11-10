@@ -279,7 +279,7 @@ impl CheckpointManager {
         }
         let key = (turn_id.to_string(), workdir.to_string_lossy().into_owned());
         {
-            let mut checked = self
+            let checked = self
                 .checked_turns
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -289,9 +289,16 @@ impl CheckpointManager {
                     workdir: key.1,
                 });
             }
-            checked.insert(key);
         }
-        match self.take(&workdir, "automatic checkpoint", true)? {
+        // 去重标记只在 `take` 成功后写入：git/IO 失败不能把这个 (turn, workdir) 永久
+        // 标记为“已检查”，否则同一 turn 的后续 mutating tool 再也不会重试 checkpoint，
+        // 工作区从此失去恢复点（W-05 的“失败 checkpoint 不污染 dedup”）。
+        let outcome = self.take(&workdir, "automatic checkpoint", true)?;
+        self.checked_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key);
+        match outcome {
             TakeOutcome::Created(metadata) => Ok(CheckpointOutcome::Created(metadata)),
             TakeOutcome::Unchanged(metadata) => Ok(CheckpointOutcome::Unchanged(metadata)),
             TakeOutcome::Skipped(reason) => Ok(CheckpointOutcome::Skipped(reason)),

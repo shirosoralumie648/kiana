@@ -577,6 +577,7 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         })),
         transform_context: Some(Arc::new(move |messages, _signal| {
             let runner = lock(&transform_runner).clone();
+            let fallback = messages.clone();
             Box::pin(async move {
                 let Some(runner) = runner else {
                     return messages;
@@ -586,7 +587,7 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
                 })
                 .await
                 .and_then(Result::ok)
-                .unwrap_or_default()
+                .unwrap_or(fallback)
             })
         })),
         ..Default::default()

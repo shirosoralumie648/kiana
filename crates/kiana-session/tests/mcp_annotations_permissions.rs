@@ -5,7 +5,7 @@
 //! `PermissionDenied`/工具结果。覆盖：
 //!
 //! - `destructiveHint` 强制 ask（无 UI 时 fail-closed）；
-//! - `readOnlyHint` 只在 read-only 模式放行；
+//! - `readOnlyHint` 不产生授权（read-only 模式仍然拒绝）；
 //! - 显式 deny 规则优先于任何 hint；
 //! - destructive 工具的 `AllowAlways` 被拒绝（不产生持久授权）。
 
@@ -86,9 +86,10 @@ fn permission_denied_reasons(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// `readOnlyHint = true` 在 read-only 模式把模式级拒绝放宽为 allow，工具真正执行。
+/// ADR-005 Stage 1：`readOnlyHint = true` 不再是授权。read-only 模式下 MCP 工具
+/// 仍按模式拒绝，工具不会执行。
 #[tokio::test]
-async fn read_only_hint_allows_an_mcp_tool_in_read_only_mode() {
+async fn read_only_hint_does_not_allow_an_mcp_tool_in_read_only_mode() {
     run(async {
         let harness = create_harness(HarnessOptions {
             settings: Some(settings_with_permissions(json!({"mode": "read-only"}))),
@@ -106,13 +107,21 @@ async fn read_only_hint_allows_an_mcp_tool_in_read_only_mode() {
             .await
             .expect("prompt");
 
-        assert!(permission_denied_reasons(&harness).is_empty());
+        assert_eq!(
+            permission_denied_reasons(&harness).len(),
+            1,
+            "read-only mode must deny the MCP tool regardless of readOnlyHint"
+        );
         assert_eq!(
             harness.events_of_type("permission_requested").len(),
             0,
-            "readOnlyHint must allow without asking in read-only mode"
+            "read-only mode denies directly instead of asking"
         );
-        assert_eq!(tool_result_text(&harness, "mcp__fixture__read"), "ok");
+        assert_ne!(
+            tool_result_text(&harness, "mcp__fixture__read"),
+            "ok",
+            "hint must not let the tool execute"
+        );
         harness.cleanup();
     })
     .await;

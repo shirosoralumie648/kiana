@@ -1841,3 +1841,106 @@ async fn recover_work_releases_the_anchor_of_a_cancelled_successor() {
     })
     .await;
 }
+
+/// ADR-006：profile 行为字段变化后，`resume_work` 必须在改动账本之前拒绝。
+#[tokio::test]
+async fn resume_work_rejects_profile_drift_before_touching_the_ledger() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let state_dir = state.path().join("continuity");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state_dir)),
+            ..Default::default()
+        })
+        .await;
+        let parent_session_id = harness.session.session_id();
+        let store = harness.session.durable_work_store().expect("work store");
+
+        // 先真实跑一次，得到一个可复用的子会话文件。
+        harness.set_responses(vec![text_message("first")]);
+        let first = harness
+            .session
+            .spawn_subagent_with_work(
+                general_purpose(),
+                SubagentRuntimeOptions {
+                    session_dir: Some(state.path().join("subagent-sessions")),
+                    ..Default::default()
+                },
+                "start",
+                None,
+                WorkOptions {
+                    work_id: Some(WorkId(71)),
+                    run_id: Some(RunId::new("run-71")),
+                    recovery: WorkRecovery::Resume,
+                    store: Some(store.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first run");
+        let session_file = first
+            .outcome
+            .session_file
+            .clone()
+            .expect("persistent child session");
+
+        // 模拟旧进程写下的记录：profile hash 与当前定义不一致。
+        let mut request = build_work_request(
+            &general_purpose(),
+            &SubagentRuntimeOptions::default(),
+            "crashed work",
+            state.path(),
+            &WorkOptions {
+                work_id: Some(WorkId(72)),
+                run_id: Some(RunId::new("run-72")),
+                recovery: WorkRecovery::Resume,
+                ..Default::default()
+            },
+        );
+        request.profile_hash = Some("0".repeat(64));
+        store
+            .begin(WorkRecord::new(
+                request,
+                parent_session_id.clone(),
+                None,
+                None,
+                100,
+            ))
+            .await
+            .expect("begin");
+        store
+            .attach_session(
+                &parent_session_id,
+                WorkId(72),
+                &RunId::new("run-72"),
+                &session_file,
+            )
+            .await
+            .expect("attach");
+
+        let error = harness
+            .session
+            .resume_work(WorkId(72), "continue please", None)
+            .await
+            .expect_err("profile drift must reject resume");
+        assert!(
+            error.to_string().contains("profile"),
+            "unexpected error: {error}"
+        );
+        let record = store
+            .load(&parent_session_id, WorkId(72))
+            .await
+            .expect("load")
+            .expect("record");
+        assert!(
+            matches!(
+                record.state,
+                kiana_session::subagent::WorkState::Running { .. }
+            ),
+            "drift rejection must not close the original record: {:?}",
+            record.state
+        );
+        harness.cleanup();
+    })
+    .await;
+}

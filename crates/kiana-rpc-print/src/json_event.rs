@@ -127,6 +127,15 @@ pub enum WireError {
     Serialize(#[from] serde_json::Error),
 }
 
+/// 从已序列化的 `AgentSessionEvent` 读取 serde tag 的值。
+///
+/// 不能取 JSON 对象的第一键名：`#[serde(tag = "type")]` 让第一个键恒为 `"type"`，
+/// daemon 曾因此把所有事件都标成 `type`。这里显式读 `"type"` 的值，并对非字符串值
+/// 返回 `None`。
+pub fn event_type_from_value(value: &serde_json::Value) -> Option<&str> {
+    value.get("type").and_then(serde_json::Value::as_str)
+}
+
 /// `toJsonEvent(event)`：会话事件 -> wire 事件。
 ///
 /// 非 `message_update` 直接 `serde_json::to_value`（TS 返回同一引用；Rust 侧克隆成 [`Value`]）。
@@ -350,5 +359,19 @@ mod tests {
         assert_eq!(inner["id"], "call_x");
         assert_eq!(inner["toolName"], "write");
         assert!(inner.get("partial").is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod event_type_tests {
+    use super::event_type_from_value;
+
+    #[test]
+    fn reads_the_serde_tag_value_not_the_first_key_name() {
+        let value = serde_json::json!({"type": "message_update", "seq": 1});
+        assert_eq!(event_type_from_value(&value), Some("message_update"));
+        assert_eq!(event_type_from_value(&serde_json::json!({"seq": 1})), None);
+        assert_eq!(event_type_from_value(&serde_json::json!({"type": 1})), None);
     }
 }

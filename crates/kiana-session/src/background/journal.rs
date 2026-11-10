@@ -28,6 +28,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundTaskStatus {
+    /// 已创建、在进程级并发队列中等待执行（W-03）。
+    ///
+    /// 与 `Running` 一样是非终态；记录在等待期间已经持久化，宿主可以显示队列。
+    Queued,
     /// 运行中。
     Running,
     /// 正常完成。
@@ -45,12 +49,13 @@ pub enum BackgroundTaskStatus {
 impl BackgroundTaskStatus {
     /// 是否是终态。
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Running)
+        !matches!(self, Self::Running | Self::Queued)
     }
 
     /// 稳定字符串。
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Queued => "queued",
             Self::Running => "running",
             Self::Completed => "completed",
             Self::Failed => "failed",
@@ -209,6 +214,12 @@ pub struct BackgroundTaskNotification {
     /// 终态验收报告。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<crate::acceptance::AcceptanceReport>,
+    /// 关联 Work id（workBacked 任务；W-03 起随通知下发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<i64>,
+    /// 关联 Work run id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// 任务最终产出。

@@ -354,7 +354,7 @@ pub async fn create_agent_session(
     };
     let settings_manager =
         settings_manager_option.unwrap_or_else(|| SettingsManager::create(&cwd, &agent_dir));
-    let mut session_manager = match session_manager_option {
+    let session_manager = match session_manager_option {
         Some(session_manager) => session_manager,
         None => {
             let session_dir = kiana_session_core::session_manager::get_default_session_dir(
@@ -781,21 +781,6 @@ pub async fn create_agent_session(
     .map_err(|error| CreateAgentSessionError::Other(error.to_string()))?;
     let _ = agent_ref.set(agent.clone());
 
-    // I33-I34：会话元数据落盘。两条规则：恢复的会话只在缺 thinking 条目时补一条
-    // （不重复记录）；全新会话则先记 model 再记 thinking level，顺序即 spec 的
-    // 条目顺序。这里的 append_* 失败会让整个创建失败（`?` 透传）。
-    let thinking_level_name = thinking_level_name(thinking_level);
-    if has_existing_session {
-        if !has_thinking_entry {
-            session_manager.append_thinking_level_change(thinking_level_name)?;
-        }
-    } else {
-        if let Some(found) = &model {
-            session_manager.append_model_change(&found.provider, &found.id)?;
-        }
-        session_manager.append_thinking_level_change(thinking_level_name)?;
-    }
-
     // J35：AgentSession。到此为止所有零件都已就绪：Agent（带钩子）、两个管理器、
     // 资源加载器、CacheWarmer。构造内部会装入扩展 runner（G 组闭包因此可用）并按
     // initial_active_tool_names 注入工具——这解释了 H32 里 Agent 的 tools 为何为空。
@@ -831,6 +816,31 @@ pub async fn create_agent_session(
         continuity_disabled,
         telemetry: None,
     });
+
+    // I02：会话元数据落盘后移到 AgentSession 构造之后。AgentSession::new 先取 writer
+    // lease + execution claim，再做恢复修复；元数据写入不能在 claim 之前发生，否则被
+    // 拒绝的进程仍会改别人的会话文件。两条规则保持不变：恢复的会话只在缺 thinking
+    // 条目时补一条；全新会话先记 model 再记 thinking level。写入失败仍使创建失败。
+    if session.execution_refusal().is_none() {
+        let thinking_level_name = thinking_level_name(thinking_level);
+        let metadata_result: Result<(), kiana_session_core::session_manager::SessionManagerError> =
+            session.with_session_manager_mut(|manager| {
+                if has_existing_session {
+                    if !has_thinking_entry {
+                        manager.append_thinking_level_change(thinking_level_name)?;
+                    }
+                    Ok(())
+                } else {
+                    if let Some(found) = &model {
+                        manager.append_model_change(&found.provider, &found.id)?;
+                    }
+                    manager.append_thinking_level_change(thinking_level_name)?;
+                    Ok(())
+                }
+            });
+        metadata_result?;
+    }
+
     // 第 11 周后半：连续性启用时在启动阶段 sweep 后台任务（默认关闭时是 no-op）。
     // Phase 1a：接管本会话崩溃遗留的 Work Running 记录（默认 Fail 落定为 interrupted）。
     //

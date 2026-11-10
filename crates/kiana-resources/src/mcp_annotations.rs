@@ -6,8 +6,8 @@
 //!
 //! # 语义
 //!
-//! - `readOnlyHint = true`：**只在** `read-only` 模式把 MCP 工具的模式级拒绝放宽为 allow；
-//!   其它模式不因该 hint 放行（default 模式仍然 ask）。
+//! - `readOnlyHint = true`：**只用于标注**，不产生任何授权。read-only 模式下 MCP 工具
+//!   仍按模式拒绝（ADR-005 Stage 1：hint 只能收紧，不能把未标注工具提升为 allow）。
 //! - `destructiveHint = true`：在 `default`/`accept-edits` 模式强制 ask —— 即使已有 allow
 //!   规则命中也必须再次确认。
 //! - `openWorldHint = true`：额外 ask，同样可以覆盖 allow 规则。
@@ -26,9 +26,6 @@ pub const DESTRUCTIVE_HINT_REASON: &str =
 /// `openWorldHint` 额外 ask 时使用的决策原因。
 pub const OPEN_WORLD_HINT_REASON: &str =
     "MCP tool declares openWorldHint; an extra confirmation is required.";
-/// read-only 模式下 `readOnlyHint` 放行时使用的决策原因。
-pub const READ_ONLY_HINT_REASON: &str =
-    "read-only mode allows an MCP tool that declares readOnlyHint.";
 
 /// 把一个 MCP 工具的 annotations 应用到引擎给出的基础决策上。
 ///
@@ -47,22 +44,15 @@ pub fn apply_mcp_annotations(
     if explicit_deny || mode.is_bypass() {
         return base;
     }
-    let read_only = annotations.is_some_and(|annotations| annotations.read_only_hint == Some(true));
     let destructive =
         annotations.is_some_and(|annotations| annotations.destructive_hint == Some(true));
     let open_world =
         annotations.is_some_and(|annotations| annotations.open_world_hint == Some(true));
 
     match mode {
-        PermissionMode::ReadOnly => {
-            if read_only {
-                PermissionDecision::Allow {
-                    reason: READ_ONLY_HINT_REASON.to_string(),
-                }
-            } else {
-                base
-            }
-        }
+        // `readOnlyHint` 不能把模式级拒绝翻成 allow；read-only 模式下 MCP 工具仍需
+        // 显式 allow 规则/审批。这个 hint 只保留给 UI 展示。
+        PermissionMode::ReadOnly => base,
         PermissionMode::Default | PermissionMode::AcceptEdits => {
             // 引擎的 Deny（规则/灾难性命令）不能被 hint 翻案。
             if matches!(base, PermissionDecision::Deny { .. }) {
@@ -160,11 +150,12 @@ mod tests {
     }
 
     #[test]
-    fn read_only_hint_only_allows_in_read_only_mode() {
+    fn read_only_hint_never_grants_permission() {
         let hints = annotations(Some(true), None, None);
         let mode_denial = PermissionDecision::Deny {
             reason: "Permission mode 'read-only' does not allow mcp actions".to_string(),
         };
+        // read-only 模式保持模式级拒绝：hint 不是授权。
         assert_eq!(
             apply_mcp_annotations(
                 Some(&hints),
@@ -172,11 +163,9 @@ mod tests {
                 mode_denial.clone(),
                 false
             ),
-            PermissionDecision::Allow {
-                reason: READ_ONLY_HINT_REASON.to_string()
-            }
+            mode_denial
         );
-        // default 模式不因 readOnlyHint 放行。
+        // default 模式同样不因 readOnlyHint 放行。
         assert_eq!(
             apply_mcp_annotations(Some(&hints), PermissionMode::Default, ask(), false),
             ask()

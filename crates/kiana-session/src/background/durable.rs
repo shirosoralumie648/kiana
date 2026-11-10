@@ -797,6 +797,8 @@ mod tests {
             output_truncated: false,
             usage: TaskUsage::default(),
             acceptance: None,
+            work_id: None,
+            run_id: None,
         }
     }
 
@@ -843,6 +845,8 @@ mod tests {
             output_truncated: false,
             usage: TaskUsage::default(),
             acceptance: None,
+            work_id: None,
+            run_id: None,
         };
         {
             let first = DurableTaskJournal::new(temp.path());
@@ -922,6 +926,8 @@ mod tests {
                 output_truncated: false,
                 usage: TaskUsage::default(),
                 acceptance: None,
+                work_id: None,
+                run_id: None,
             };
             journal.notify(&notification).await.expect("notify");
             journal
@@ -975,6 +981,8 @@ mod tests {
             output_truncated: false,
             usage: TaskUsage::default(),
             acceptance: None,
+            work_id: None,
+            run_id: None,
         };
         journal.notify(&notification).await.expect("notify");
         journal.notify(&notification).await.expect("notify again");

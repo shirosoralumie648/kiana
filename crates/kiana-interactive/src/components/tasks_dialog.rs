@@ -170,6 +170,7 @@ impl TaskKind {
 /// 或未来的 footer 指示器复用同一套视觉，而不是复制状态匹配。
 pub fn status_visual(status: BackgroundTaskStatus) -> (&'static str, ThemeColor) {
     match status {
+        BackgroundTaskStatus::Queued => ("◷", ThemeColor::Dim),
         BackgroundTaskStatus::Running => ("●", ThemeColor::Warning),
         BackgroundTaskStatus::Completed => ("✓", ThemeColor::Success),
         BackgroundTaskStatus::Failed | BackgroundTaskStatus::Interrupted => {
@@ -263,6 +264,7 @@ impl TasksDialogRow {
             .filter(|reason| !reason.is_empty());
 
         let mut label = match status {
+            BackgroundTaskStatus::Queued => "queued".to_string(),
             BackgroundTaskStatus::Running => "running".to_string(),
             BackgroundTaskStatus::Completed => {
                 if self.kind.has_exit_code() {

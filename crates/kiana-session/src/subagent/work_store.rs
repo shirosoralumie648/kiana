@@ -1270,6 +1270,7 @@ mod tests {
             max_calls: None,
             read_only: false,
             resumable: false,
+            profile_hash: None,
         }
     }
 
@@ -2077,8 +2078,11 @@ mod tests {
         result.evidence.push(WorkEvidence {
             seq: u64::MAX - 9,
             tool: "bash".to_string(),
+            tool_call_id: Some("call-1".to_string()),
             args_sha256: "args".to_string(),
             output_sha256: "output".to_string(),
+            arguments: None,
+            output: None,
             status: "completed".to_string(),
         });
         store.finish("session-u64", &result).await.expect("finish");

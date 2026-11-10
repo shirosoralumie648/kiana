@@ -30,6 +30,9 @@ pub use crate::agent_session_runtime::{
     create_agent_session_runtime,
 };
 
+// W-02：active Work 请求作用域与 ContextRevision（新增能力，无 TS 对应面）。
+pub use crate::work_context::{ACTIVE_WORK_CUSTOM_TYPE, ContextRevision};
+
 // TS: agent-session-services.ts#AgentSessionRuntimeDiagnostic
 pub use crate::agent_session_services::{
     AgentSessionRuntimeDiagnostic, AgentSessionServices, CreateAgentSessionFromServicesOptions,

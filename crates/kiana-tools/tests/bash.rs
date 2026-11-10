@@ -987,6 +987,81 @@ async fn should_expose_local_bash_operations_for_extension_reuse() {
     );
 }
 
+const ENV_SCRUB_CHILD: &str = "KIANA_BASH_ENV_SCRUB_CHILD";
+
+/// I-03 Stage 1：真实 `bash` 工具的 spawn 上下文必须剥离敏感宿主变量。
+///
+/// 用子进程注入环境变量，避免 `std::env::set_var` 的进程级竞争。
+#[test]
+fn bash_spawn_context_scrubs_sensitive_host_environment() {
+    if std::env::var_os(ENV_SCRUB_CHILD).is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("child_bash_spawn_context_scrubs_sensitive_host_environment")
+        .arg("--nocapture")
+        .env(ENV_SCRUB_CHILD, "1")
+        .env("ACME_API_TOKEN", "token-value")
+        .env("KIANA_BASH_ENV_VISIBLE", "visible")
+        .output()
+        .expect("spawn child test process");
+    assert!(
+        output.status.success(),
+        "child failed; status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("CHILD_OK"),
+        "child test did not run; stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[tokio::test]
+async fn child_bash_spawn_context_scrubs_sensitive_host_environment() {
+    if std::env::var_os(ENV_SCRUB_CHILD).is_none() {
+        return;
+    }
+    let temp = TempDir::new().expect("temp");
+    let captured: Arc<Mutex<Option<BashSpawnContext>>> = Arc::new(Mutex::new(None));
+    let capture_hook = {
+        let captured = Arc::clone(&captured);
+        Arc::new(move |context: BashSpawnContext| {
+            *captured.lock().unwrap() = Some(context.clone());
+            context
+        })
+    };
+    let definition = create_bash_tool_definition(
+        temp.path().to_string_lossy().into_owned(),
+        Some(BashToolOptions {
+            operations: Some(scripted(|_command, _cwd, _on_data| Ok(Some(0)))),
+            spawn_hook: Some(capture_hook),
+            ..BashToolOptions::default()
+        }),
+    );
+    execute(
+        &definition,
+        json!({ "command": "printf ok" }),
+        &TestContext::new(temp.path()),
+    )
+    .await
+    .expect("execute");
+    let environment = captured.lock().unwrap().clone().expect("hook ran").env;
+    assert!(
+        !environment.contains_key("ACME_API_TOKEN"),
+        "sensitive variable leaked to bash spawn context"
+    );
+    assert_eq!(
+        environment.get("KIANA_BASH_ENV_VISIBLE"),
+        Some(&"visible".to_string())
+    );
+    println!("CHILD_OK");
+}
+
 #[tokio::test]
 async fn bash_uses_ctx_cwd_when_provided() {
     let temp = TempDir::new().expect("temp");

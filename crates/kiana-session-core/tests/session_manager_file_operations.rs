@@ -120,34 +120,32 @@ mod load_entries_from_file {
         assert_eq!(load_entries_from_file(&file).unwrap().len(), 2);
     }
 
-    /// TS: "adds a newline after an unterminated valid record"
+    /// ADR-002 有意偏离 TS：读取不修改文件。
+    ///
+    /// TS 的 `loadEntriesFromFile` 会在读取时给缺少末尾换行的文件补 `\n`；Kiana 的读路径
+    /// 不取 writer lease，因此禁止写文件。换行修复推迟到持锁 append（见下面
+    /// `append_repairs_missing_trailing_newline_under_lease`）。
     #[test]
-    fn adds_a_newline_after_an_unterminated_valid_record() {
+    fn does_not_modify_an_unterminated_valid_record_on_load() {
         let (_temp, dir) = temp_path("session-test-");
         let content = "{\"type\":\"session\",\"id\":\"abc\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n\
                        {\"type\":\"message\",\"id\":\"1\",\"parentId\":null,\"timestamp\":\"2025-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}";
         let file = file_with(&dir, "unterminated.jsonl", content);
 
         assert_eq!(load_entries_from_file(&file).unwrap().len(), 2);
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            format!("{content}\n")
-        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
     }
 
-    /// TS: "adds a newline after an unterminated malformed final fragment"
+    /// ADR-002：畸形尾部片段同样不在读取时修复。
     #[test]
-    fn adds_a_newline_after_an_unterminated_malformed_final_fragment() {
+    fn does_not_modify_an_unterminated_malformed_final_fragment_on_load() {
         let (_temp, dir) = temp_path("session-test-");
         let content = "{\"type\":\"session\",\"id\":\"abc\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n\
                        {\"type\":\"message\"";
         let file = file_with(&dir, "malformed-tail.jsonl", content);
 
         assert_eq!(load_entries_from_file(&file).unwrap().len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            format!("{content}\n")
-        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
     }
 
     /// TS: "does not modify an unterminated non-session file"
@@ -631,6 +629,29 @@ mod session_manager_session_file_creation {
         );
         let reopened = SessionManager::open(&file, Some(&dir), None).unwrap();
         assert_eq!(reopened.build_session_context().messages.len(), 1);
+    }
+
+    /// ADR-002：读取不补末尾换行；持锁 append 在写入前补，避免两条记录粘行。
+    #[test]
+    fn append_repairs_missing_trailing_newline_under_lease() {
+        let (_temp, dir) = temp_path("kiana-session-persist-");
+        let file = format!("{dir}/unterminated.jsonl");
+        let header = "{\"type\":\"session\",\"id\":\"abc\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}";
+        let first = "{\"type\":\"message\",\"id\":\"1\",\"parentId\":null,\"timestamp\":\"2025-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}";
+        std::fs::write(&file, format!("{header}\n{first}")).unwrap();
+
+        let mut manager = SessionManager::open(&file, Some(&dir), None).unwrap();
+        manager
+            .append_message(user_message("second question", 2))
+            .unwrap();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.lines().count(), 3, "header + first + second must be separate lines: {text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("\"type\":\"session\""));
+        assert!(lines[1].contains("\"content\":\"hi\""));
+        assert!(lines[2].contains("second question"));
     }
 
     /// TS: "appends later entries to the file without rewriting earlier ones"

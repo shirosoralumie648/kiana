@@ -155,6 +155,7 @@ async fn uses_the_configured_list_as_the_initial_builtin_selection() {
                 "ls",
                 "powershell",
                 "read",
+                "task",
                 "write"
             ]
         );
@@ -457,6 +458,7 @@ async fn applies_through_service_based_session_creation() {
                 "ls",
                 "powershell",
                 "read",
+                "task",
                 "write"
             ]
         );

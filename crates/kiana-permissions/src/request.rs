@@ -383,7 +383,7 @@ pub fn classify_with(tool_name: &str, builtin: bool) -> ActionKind {
     if builtin {
         return match tool_name {
             "read" | "ls" | "grep" | "find" => ActionKind::Read,
-            "edit" | "write" => ActionKind::Write,
+            "edit" | "write" | "apply_patch" => ActionKind::Write,
             "bash" | "powershell" => ActionKind::Execute,
             _ => ActionKind::Other,
         };
@@ -444,7 +444,21 @@ fn generic_path_arguments(args: &Value, cwd: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// 会话层预解析出的目标路径（`apply_patch` 等参数里没有结构化路径的工具）。
+///
+/// 约定：值是字符串数组，元素与工具参数使用同一套路径语义（相对 cwd / `~` / `@`）。
+/// 由 `kiana-session` 用真正的补丁解析器生成，`kiana-permissions` 只消费，避免在两处
+/// 维护两份补丁语法。
+pub const PERMISSION_PATHS_ARG: &str = "kiana_permission_paths";
+
 fn path_argument(args: &Value, cwd: &Path) -> Vec<PathBuf> {
+    if let Some(values) = args.get(PERMISSION_PATHS_ARG).and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|value| resolve_path(cwd, value))
+            .collect();
+    }
     for key in ["path", "file_path", "filePath"] {
         if let Some(value) = args.get(key).and_then(Value::as_str) {
             return vec![resolve_path(cwd, value)];
@@ -845,6 +859,46 @@ mod tests {
         assert_eq!(classify("bash"), ActionKind::Execute);
         assert_eq!(classify("mcp__docs__search"), ActionKind::Mcp);
         assert_eq!(classify("custom_tool"), ActionKind::Other);
+    }
+
+    #[test]
+    fn apply_patch_is_a_write_with_preparsed_paths() {
+        assert_eq!(classify("apply_patch"), ActionKind::Write);
+        // 自定义工具覆盖内建名时不能享受内建写语义。
+        assert_eq!(classify_with("apply_patch", false), ActionKind::Other);
+        let request = PermissionRequest::from_tool_call(
+            "apply_patch",
+            &json!({
+                "patch": "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch",
+                "kiana_permission_paths": ["a.txt", "../outside/b.txt"],
+            }),
+            "/workspace",
+        );
+        assert_eq!(request.action, ActionKind::Write);
+        // `from_tool_call_with` 对路径排序去重。
+        assert_eq!(
+            request.paths,
+            vec![
+                PathBuf::from("/outside/b.txt"),
+                PathBuf::from("/workspace/a.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_patch_without_paths_has_an_unusable_approval_target() {
+        let request = PermissionRequest::from_tool_call(
+            "apply_patch",
+            &json!({"patch": "malformed"}),
+            "/workspace",
+        );
+        assert_eq!(request.action, ActionKind::Write);
+        assert!(request.paths.is_empty());
+        // 空路径不能退化成整个工具的持久 Allow。
+        assert!(
+            crate::approval::approval_rules(&request).is_empty(),
+            "malformed patch must not create a tool-wide allow rule"
+        );
     }
 
     #[test]

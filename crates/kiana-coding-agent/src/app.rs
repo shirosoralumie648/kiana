@@ -839,7 +839,11 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // 因此无人值守任务与事件服务可以同时工作。
     if parsed.serve {
         print_timings();
-        return run_daemon_mode(session, &parsed, output).await;
+        let result = run_daemon_mode(session, &parsed, output).await;
+        // daemon 退出（正常/Ctrl-C/错误）都必须走 AgentSessionRuntime::dispose：
+        // SessionEnd hook、扩展 shutdown、遥测 flush 与 CacheWarmer 引用环清理都在里面。
+        runtime.dispose().await;
+        return result;
     }
 
     // 43. 分发。
@@ -2683,22 +2687,24 @@ async fn run_daemon_mode(
 ) -> CliResult<i32> {
     use kiana_rpc_print::daemon::{DaemonConfig, bind_daemon, channel_for_event_type};
     use kiana_rpc_print::event_feed::EventFeed;
+    use kiana_rpc_print::json_event::event_type_from_value;
 
-    let feed = EventFeed::new();
+    // durable 事件写 append-only 日志，重启后按 seq 补放；streaming update 不落盘。
+    let event_log = kiana_core::config::get_agent_dir()
+        .join("daemon-events")
+        .join(format!("{}.jsonl", session.session_id()));
+    let feed = EventFeed::with_log(event_log);
     let feed_for_events = feed.clone();
     let _unsubscribe = session.subscribe(std::sync::Arc::new(move |event| {
         let Ok(value) = serde_json::to_value(event) else {
             return;
         };
-        let Some(event_type) = value
-            .as_object()
-            .and_then(|object| object.keys().next())
-            .cloned()
-        else {
+        // serde tag 的**值**，不是对象首键名（首键恒为 "type"）。
+        let Some(event_type) = event_type_from_value(&value) else {
             return;
         };
-        let channel = channel_for_event_type(&event_type);
-        let _ = feed_for_events.publish(channel, &event_type, &value);
+        let channel = channel_for_event_type(event_type);
+        let _ = feed_for_events.publish(channel, event_type, &value);
     }));
 
     let token = parsed

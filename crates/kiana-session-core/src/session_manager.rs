@@ -63,8 +63,10 @@
 //! 常量与错误 → 条目结构体（`SessionEntry` / `FileEntry`）→ 解析与迁移 →
 //! `SessionManager` 的构造/追加/投影/树遍历 → 会话发现（`list*`）。
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,6 +79,7 @@ use kiana_ai::utils::abort::AbortScope;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::session_writer_lease::{SessionWriterLease, SessionWriterLeaseError};
 use crate::messages::{
     convert_to_llm, create_branch_summary_message, create_compaction_summary_message,
     create_custom_message, js_date_time,
@@ -150,6 +153,12 @@ pub enum SessionManagerError {
     ForkNoHeader { path: String },
     /// `Session header exceeds ${MAX_SESSION_HEADER_SCAN_BYTES}-byte scan limit: ${path}`
     HeaderScanLimit { path: String },
+    /// 另一个持有者（进程内共享 lease 之外）正在写该会话文件。
+    SessionBusy { path: String },
+    /// 打开期间磁盘上的会话文件被替换、截断或换成了另一个会话。
+    SessionFileConflict { path: String, reason: String },
+    /// 打开期间会话文件被删除（不再用 `create(true)` 复活成残缺文件）。
+    SessionFileMissing { path: String },
 }
 
 impl std::fmt::Display for SessionManagerError {
@@ -189,6 +198,15 @@ impl std::fmt::Display for SessionManagerError {
                 f,
                 "Session header exceeds {MAX_SESSION_HEADER_SCAN_BYTES}-byte scan limit: {path}"
             ),
+            SessionManagerError::SessionBusy { path } => {
+                write!(f, "Session file is busy (locked by another writer): {path}")
+            }
+            SessionManagerError::SessionFileConflict { path, reason } => {
+                write!(f, "Session file changed while open ({reason}): {path}")
+            }
+            SessionManagerError::SessionFileMissing { path } => {
+                write!(f, "Session file was removed while open: {path}")
+            }
         }
     }
 }
@@ -2328,17 +2346,16 @@ fn incomplete_utf8_suffix_len(bytes: &[u8]) -> usize {
 
 /// 读取整个文件并按行解析（流式；1 MiB 块 + 增量解码）。
 ///
-/// 与 [`parse_session_entries`] 的差别：补写末尾换行、校验首个条目是合法 header。
+/// 与 [`parse_session_entries`] 的差别：校验首个条目是合法 header。
 ///
 /// 返回值：文件不存在返回空 `Vec`（不报错）；首个**成功解析且为真值**的条目不是合法
 /// header 时同样返回空 `Vec`，并把该文件视为“不是会话文件”。前导的空行/畸形行会被跳过，
 /// 因此 header 不必出现在第一行（测试 `reads cwd from a session with leading malformed
-/// lines` 锁定该行为）。真实 IO 失败（打开/读取/补写换行）返回
-/// [`SessionManagerError::Io`]。
+/// lines` 锁定该行为）。真实 IO 失败（打开/读取）返回 [`SessionManagerError::Io`]。
 ///
-/// 副作用：文件以合法 header 开头且最后一行没有换行符时，会以追加模式向文件补一个
-/// `\n`（即使最后一行是畸形片段）。这是 TS 的 `appendFileSync(...,"\n")` 行为，目的是
-/// 让后续 append 不会与最后一条记录粘在同一行。header 校验失败时不会触碰文件。
+/// **不修改文件**。TS 会在读取时给缺少末尾换行的文件补 `\n`；本实现把该修复推迟到
+/// 持 writer lease 的 append 路径（写前检查末字节），避免读路径在无锁情况下写文件。
+/// 行为差异见 `docs/implementation/kiana-v1/ARCHITECTURE-ADR.md` ADR-002。
 ///
 /// TS: `session-manager.ts#loadEntriesFromFile`
 pub fn load_entries_from_file(file_path: &str) -> Result<Vec<FileEntry>, SessionManagerError> {
@@ -2406,15 +2423,7 @@ fn load_stored_entries_from_file(
         return Ok(Vec::new());
     }
 
-    // 末尾无换行：追加一个 `\n`，保证之后 append 的记录不会粘在最后一行上。
-    // `pending` 非空恰表示“最后一条记录没有以换行结束”（即使它解析失败）。
-    if !pending.is_empty() {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&resolved)
-            .map_err(|error| node_fs_error(error, "open", &resolved))?;
-        file.write_all(b"\n")?;
-    }
+    // 末尾无换行由持锁的 append 路径修复；读取路径不写文件。
     Ok(entries)
 }
 
@@ -4206,12 +4215,107 @@ pub(crate) enum LeafPointer {
     Id(String),
 }
 
+/// 会话文件在磁盘上的身份快照。
+///
+/// `dev`/`ino` 只有 Unix 有；`len` 全平台可用。写入前用它发现外部替换/追加/截断，
+/// 并在变化时 adopt 外部条目（见 `SessionManager::refresh_file_identity`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionFileIdentity {
+    /// 路径不存在。
+    Absent,
+    /// 路径存在；`len` 是最后一次观察/写入后的字节数。
+    Present {
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        len: u64,
+    },
+}
+
+fn stat_session_file(path: &str) -> Result<SessionFileIdentity, SessionManagerError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(SessionFileIdentity::Present {
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            len: metadata.len(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(SessionFileIdentity::Absent)
+        }
+        Err(error) => Err(SessionManagerError::Io(error)),
+    }
+}
+
+/// 同目录原子替换的临时路径：`.<name>.tmp.<pid>.<nanos>`。
+///
+/// 不以 `.jsonl` 结尾，会话发现/列表按 `*.jsonl` 扫描时会忽略残留文件。
+fn atomic_temp_path(session_file: &Path) -> PathBuf {
+    let parent = session_file.parent().unwrap_or_else(|| Path::new("."));
+    let name = session_file.file_name().unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".tmp.{}.{nanos}", std::process::id()));
+    parent.join(temp_name)
+}
+
+/// 清理同一会话的陈旧临时文件。
+///
+/// 调用方已持有该会话的 writer lease，因此这些临时文件只可能来自崩溃的旧进程；
+/// 删除它们是安全的。失败静默（清理不是正确性前提）。
+fn cleanup_stale_session_temps(session_file: &Path) {
+    let Some(parent) = session_file.parent() else {
+        return;
+    };
+    let Some(name) = session_file.file_name() else {
+        return;
+    };
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(name);
+    prefix.push(".tmp.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if file_name
+            .as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// rename 后同步父目录，保证目录项落盘（`rename` 本身不是 durable 的）。
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
 /// 会话管理器。
 ///
 /// 职责：持有会话文件的全部条目（`file_entries`）与派生索引（`by_id`、标签表、leaf
 /// 指针），提供追加、投影、树遍历与分支操作。除显式调用 `set_session_file` 重新加载外，
 /// 读取都基于内存副本；写操作只有两种——`persist_last_entry` 追加一条，或
 /// `rewrite_file` 全量覆盖（迁移 / 分支切分）。
+///
+/// 并发：持久化写路径必须先持有 [`SessionWriterLease`]（见 `ensure_writer_lease`）。
+/// lease 是进程内共享、跨进程独占的；进程内同一 lease 的写入由 `SessionWriterLease::lock`
+/// 串行化。读取路径不取 lease。
 ///
 /// 不变量（正常加载的持久化会话）：
 /// - `file_entries` 的顺序与文件行序一致，header 是首个 `type:"session"` 的条目；
@@ -4226,7 +4330,7 @@ pub(crate) enum LeafPointer {
 /// [`ReadonlySessionManager`] 的 `&self` 视图。
 ///
 /// TS: `session-manager.ts#SessionManager`
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SessionManager {
     session_id: String,
     session_file: Option<String>,
@@ -4246,6 +4350,36 @@ pub struct SessionManager {
     /// （键存在但来源条目没有 `timestamp`），其余保留原始 JSON 值。
     label_timestamps_by_id: IndexMap<String, Option<JsonValue>>,
     leaf_id: LeafPointer,
+    /// 当前持有的 writer lease；切换会话文件/新建会话时清空。
+    writer_lease: Option<SessionWriterLease>,
+    /// 加载/上次写入时观察到的文件身份；`None` 表示尚未观察。
+    file_identity: Option<SessionFileIdentity>,
+}
+
+impl Clone for SessionManager {
+    /// 复制内存视图，但**不复制 lease 与文件身份**。
+    ///
+    /// 克隆体第一次写入时必须重新 `ensure_writer_lease` 并观察磁盘，避免两个克隆共享
+    /// 同一份过期快照后互相覆盖。
+    fn clone(&self) -> Self {
+        Self {
+            session_id: self.session_id.clone(),
+            session_file: self.session_file.clone(),
+            session_dir: self.session_dir.clone(),
+            cwd: self.cwd.clone(),
+            persist: self.persist,
+            flushed: self.flushed,
+            file_entries: self.file_entries.clone(),
+            by_id: self.by_id.clone(),
+            other_index_keys: self.other_index_keys.clone(),
+            undefined_index_key: self.undefined_index_key,
+            labels_by_id: self.labels_by_id.clone(),
+            label_timestamps_by_id: self.label_timestamps_by_id.clone(),
+            leaf_id: self.leaf_id.clone(),
+            writer_lease: None,
+            file_identity: None,
+        }
+    }
 }
 
 /// 只读会话管理器视图（扩展上下文与压缩单元使用）。
@@ -4319,6 +4453,8 @@ impl SessionManager {
             labels_by_id: IndexMap::new(),
             label_timestamps_by_id: IndexMap::new(),
             leaf_id: LeafPointer::Null,
+            writer_lease: None,
+            file_identity: None,
         };
         if manager.persist
             && !manager.session_dir.is_empty()
@@ -4339,6 +4475,164 @@ impl SessionManager {
             manager.new_session(new_session_options)?;
         }
         Ok(manager)
+    }
+
+    /// 为一个**已存在**的会话文件获取 writer lease；新会话在第一次写入时再取，
+    /// 避免为从未落盘的会话留下锁文件。
+    pub fn acquire_existing_writer_lease(&mut self) -> Result<(), SessionManagerError> {
+        if self.persist
+            && self
+                .session_file
+                .as_deref()
+                .is_some_and(|path| Path::new(path).exists())
+        {
+            self.ensure_writer_lease()?;
+        }
+        Ok(())
+    }
+
+    /// 确保当前会话文件有 writer lease。
+    ///
+    /// 必须在修改 `file_entries`/`by_id`/`leaf_id` **之前**调用。进程内多个 manager
+    /// 共享同一把 lease；跨进程第二个持有者得到 [`SessionManagerError::SessionBusy`]。
+    fn ensure_writer_lease(&mut self) -> Result<(), SessionManagerError> {
+        if !self.persist {
+            return Ok(());
+        }
+        let Some(session_file) = self.session_file.clone() else {
+            return Ok(());
+        };
+        let key = crate::session_writer_lease::lease_key(Path::new(&session_file));
+        if self
+            .writer_lease
+            .as_ref()
+            .is_some_and(|lease| lease.key() == key)
+        {
+            return Ok(());
+        }
+        let lease = SessionWriterLease::acquire(Path::new(&session_file)).map_err(|error| {
+            match error {
+                SessionWriterLeaseError::Busy { path } => {
+                    SessionManagerError::SessionBusy { path }
+                }
+                SessionWriterLeaseError::Io { error, path } => {
+                    node_fs_error(error, "open", &path)
+                }
+            }
+        })?;
+        self.writer_lease = Some(lease);
+        // 上次观察属于旧文件；写入前必须重新 stat。
+        self.file_identity = None;
+        Ok(())
+    }
+
+    /// 在持锁且尚未修改内存前观察磁盘身份；外部 append/rewrite 时 adopt 其条目。
+    ///
+    /// 行为矩阵：
+    /// - 上次不存在、现在不存在：继续（新会话尚未落盘）。
+    /// - 上次不存在、现在存在：另一个 manager 先创建了文件；adopt（header id 必须相同）。
+    /// - 上次存在、现在不存在：返回 `SessionFileMissing`，不复活文件。
+    /// - 两次都存在但 `(dev, ino, len)` 变化：adopt 外部条目；长度变为 0 视为截断冲突。
+    fn refresh_file_identity(&mut self) -> Result<(), SessionManagerError> {
+        if !self.persist {
+            return Ok(());
+        }
+        let Some(session_file) = self.session_file.clone() else {
+            return Ok(());
+        };
+        let current = stat_session_file(&session_file)?;
+        let previous = self.file_identity.clone();
+        match (previous, current) {
+            (None, identity) => {
+                self.file_identity = Some(identity);
+                Ok(())
+            }
+            (Some(SessionFileIdentity::Absent), SessionFileIdentity::Absent) => Ok(()),
+            (
+                Some(SessionFileIdentity::Absent),
+                identity @ SessionFileIdentity::Present { .. },
+            ) => {
+                self.adopt_entries_from_disk(&session_file)?;
+                self.file_identity = Some(identity);
+                Ok(())
+            }
+            (Some(SessionFileIdentity::Present { .. }), SessionFileIdentity::Absent) => {
+                Err(SessionManagerError::SessionFileMissing {
+                    path: session_file,
+                })
+            }
+            (
+                Some(previous),
+                identity @ SessionFileIdentity::Present { .. },
+            ) => {
+                if previous == identity {
+                    return Ok(());
+                }
+                if matches!(
+                    identity,
+                    SessionFileIdentity::Present { len: 0, .. }
+                ) {
+                    return Err(SessionManagerError::SessionFileConflict {
+                        path: session_file,
+                        reason: "file was truncated to zero bytes".to_string(),
+                    });
+                }
+                self.adopt_entries_from_disk(&session_file)?;
+                self.file_identity = Some(identity);
+                Ok(())
+            }
+        }
+    }
+
+    /// 从磁盘重新装载条目并重建索引；只接受同 session id 的文件。
+    fn adopt_entries_from_disk(&mut self, path: &str) -> Result<(), SessionManagerError> {
+        let entries = load_stored_entries_from_file(path)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let Some(header) = entries.iter().find(|entry| entry.kind() == "session") else {
+            return Err(SessionManagerError::SessionFileConflict {
+                path: path.to_string(),
+                reason: "file has no session header".to_string(),
+            });
+        };
+        if header.id() != self.session_id {
+            return Err(SessionManagerError::SessionFileConflict {
+                path: path.to_string(),
+                reason: "header session id changed".to_string(),
+            });
+        }
+        self.file_entries = entries;
+        self.build_index();
+        self.flushed = true;
+        Ok(())
+    }
+
+    /// 把待追加条目的 `parentId` 对齐到刷新后的当前 leaf。
+    ///
+    /// 公共 `append_*` 在调用 `append_entry` 前就构造好了条目；`refresh_file_identity`
+    /// 可能 adopt 了外部条目并推进 leaf，因此这里必须重写 parentId。
+    fn set_entry_parent_to_current_leaf(&self, entry: &mut SessionEntry) {
+        let parent = match &self.leaf_id {
+            LeafPointer::Id(id) => Some(id.clone()),
+            LeafPointer::Null | LeafPointer::Undefined | LeafPointer::Other(_) => None,
+        };
+        entry.set_parent_id(parent);
+    }
+
+    /// 写入成功后刷新文件身份；路径消失视为冲突。
+    fn update_file_identity_after_write(
+        &mut self,
+        path: &str,
+    ) -> Result<(), SessionManagerError> {
+        let identity = stat_session_file(path)?;
+        if matches!(identity, SessionFileIdentity::Absent) {
+            return Err(SessionManagerError::SessionFileMissing {
+                path: path.to_string(),
+            });
+        }
+        self.file_identity = Some(identity);
+        Ok(())
     }
 
     /// `SessionManager.create(cwd, sessionDir?, options?)`。
@@ -4533,7 +4827,9 @@ impl SessionManager {
             }
         }
         writer.flush()?;
+        writer.get_ref().sync_all()?;
         drop(writer);
+        sync_parent_dir(Path::new(&new_session_file));
         Self::new(
             &resolved_target_cwd,
             &dir,
@@ -4820,7 +5116,13 @@ impl SessionManager {
         session_file: &str,
         preloaded_file_entries: Option<Vec<StoredFileEntry>>,
     ) -> Result<(), SessionManagerError> {
-        self.session_file = Some(resolve_path_default(session_file));
+        let resolved = resolve_path_default(session_file);
+        if self.session_file.as_deref() != Some(resolved.as_str()) {
+            // 切换路径：旧 lease/旧文件身份都不再适用。
+            self.writer_lease = None;
+            self.file_identity = None;
+        }
+        self.session_file = Some(resolved);
         let explicit_path = self.session_file.clone().unwrap_or_default();
         if Path::new(&explicit_path).exists() {
             let entries = match preloaded_file_entries {
@@ -4843,8 +5145,9 @@ impl SessionManager {
             self.flushed = true;
         } else {
             self.new_session(None)?;
-            self.session_file = Some(explicit_path);
+            self.session_file = Some(explicit_path.clone());
         }
+        self.file_identity = Some(stat_session_file(&explicit_path)?);
         Ok(())
     }
 
@@ -4882,12 +5185,17 @@ impl SessionManager {
         self.label_timestamps_by_id.clear();
         self.leaf_id = LeafPointer::Null;
         self.flushed = false;
+        self.writer_lease = None;
+        self.file_identity = None;
         if self.persist {
             let file_timestamp = timestamp.replace([':', '.'], "-");
             self.session_file = Some(path_join(&[
                 &self.session_dir,
                 &format!("{file_timestamp}_{}.jsonl", self.session_id),
             ]));
+            if let Some(path) = self.session_file.clone() {
+                self.file_identity = Some(stat_session_file(&path)?);
+            }
         }
         Ok(self.session_file.clone())
     }
@@ -4997,21 +5305,53 @@ impl SessionManager {
     /// `File::create` 会截断已有文件；非持久化或没有 `session_file` 时是 no-op。每条记录
     /// 一行、行尾 `\n`。写入过程中失败可能留下截断文件——TS 也没有临时文件 + rename 的
     /// 原子替换步骤。
-    fn rewrite_file(&self) -> Result<(), SessionManagerError> {
+    fn rewrite_file(&mut self) -> Result<(), SessionManagerError> {
         if !self.persist {
             return Ok(());
         }
-        let Some(session_file) = &self.session_file else {
+        let Some(session_file) = self.session_file.clone() else {
             return Ok(());
         };
-        let file = std::fs::File::create(session_file)
-            .map_err(|error| node_fs_error(error, "open", session_file))?;
-        let mut writer = std::io::BufWriter::new(file);
-        for entry in &self.file_entries {
-            writer.write_all(entry.json_string().as_bytes())?;
-            writer.write_all(b"\n")?;
+        self.ensure_writer_lease()?;
+        let lease = self.writer_lease.clone();
+        let _guard = lease.as_ref().map(SessionWriterLease::lock);
+        self.refresh_file_identity()?;
+
+        let path = Path::new(&session_file);
+        cleanup_stale_session_temps(path);
+        let temp_path = atomic_temp_path(path);
+        let result = (|| -> Result<(), SessionManagerError> {
+            let temp_display = temp_path.to_string_lossy();
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|error| node_fs_error(error, "open", &temp_display))?;
+            let mut writer = std::io::BufWriter::new(file);
+            for entry in &self.file_entries {
+                writer.write_all(entry.json_string().as_bytes())?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|error| node_fs_error(error, "fsync", &temp_display))?;
+            drop(writer);
+            // 保留原文件权限（会话文件通常是 0600）；失败不阻断替换。
+            if let Ok(metadata) = std::fs::metadata(path) {
+                let _ = std::fs::set_permissions(&temp_path, metadata.permissions());
+            }
+            std::fs::rename(&temp_path, path)
+                .map_err(|error| node_fs_error(error, "rename", &session_file))?;
+            sync_parent_dir(path);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
         }
-        writer.flush()?;
+        self.update_file_identity_after_write(&session_file)?;
         Ok(())
     }
 
@@ -5081,6 +5421,7 @@ impl SessionManager {
         let Some(session_file) = self.session_file.clone() else {
             return Ok(());
         };
+        // 调用方（`append_entry`）已经取 lease、持进程内写锁并 refresh；这里只负责写。
         if !self.flushed {
             if !self.has_conversation() {
                 return Ok(());
@@ -5102,21 +5443,44 @@ impl SessionManager {
             writer
                 .flush()
                 .map_err(|error| node_fs_error(error, "write", &session_file))?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|error| node_fs_error(error, "fsync", &session_file))?;
             self.flushed = true;
         } else {
             let Some(entry) = self.file_entries.last() else {
                 return Ok(());
             };
             let mut file = std::fs::OpenOptions::new()
+                .read(true)
                 .append(true)
-                .create(true)
                 .open(&session_file)
                 .map_err(|error| node_fs_error(error, "open", &session_file))?;
+            let length = file
+                .metadata()
+                .map_err(|error| node_fs_error(error, "stat", &session_file))?
+                .len();
+            // 读取路径不再补换行；写入前补，保证本次 append 不粘在最后一行。
+            if length > 0 {
+                let mut last = [0u8; 1];
+                file.seek(SeekFrom::Start(length - 1))
+                    .map_err(|error| node_fs_error(error, "read", &session_file))?;
+                file.read_exact(&mut last)
+                    .map_err(|error| node_fs_error(error, "read", &session_file))?;
+                if last[0] != b'\n' {
+                    file.write_all(b"\n")
+                        .map_err(|error| node_fs_error(error, "write", &session_file))?;
+                }
+            }
             file.write_all(entry.json_string().as_bytes())
                 .map_err(|error| node_fs_error(error, "write", &session_file))?;
             file.write_all(b"\n")
                 .map_err(|error| node_fs_error(error, "write", &session_file))?;
+            file.sync_all()
+                .map_err(|error| node_fs_error(error, "fsync", &session_file))?;
         }
+        self.update_file_identity_after_write(&session_file)?;
         Ok(())
     }
 
@@ -5127,7 +5491,14 @@ impl SessionManager {
     /// `"parentId":null`；为复刻 TS 的 `undefined`（键被 `JSON.stringify` 省略），这里额外
     /// 保存一份去掉 `parentId` 键的原始对象用于落盘。`Other` 的原始值无法写入 typed 字段，
     /// 也只能按 `undefined` 处理（能力边界，见 `LeafPointer`）。
-    fn append_entry(&mut self, entry: SessionEntry) -> Result<String, SessionManagerError> {
+    fn append_entry(&mut self, mut entry: SessionEntry) -> Result<String, SessionManagerError> {
+        // 顺序不可交换：先取 lease（不碰内存），再持进程内写锁观察/采纳磁盘条目，
+        // 然后用刷新后的 leaf 修正 parentId，最后才修改内存并落盘。
+        self.ensure_writer_lease()?;
+        let lease = self.writer_lease.clone();
+        let _guard = lease.as_ref().map(SessionWriterLease::lock);
+        self.refresh_file_identity()?;
+        self.set_entry_parent_to_current_leaf(&mut entry);
         let id = entry.id().to_string();
         // TS `parentId: this.leafId`：leaf 为 `undefined` 时该键被 `JSON.stringify` 省略，
         // `null` 时写 `"parentId":null`。typed 视图两者都是 `None`，因此 undefined 情形
@@ -6274,6 +6645,9 @@ impl SessionManager {
             self.file_entries = file_entries;
             self.session_id = new_session_id;
             self.session_file = Some(new_session_file.clone());
+            // 目标文件是新路径；旧 lease/旧身份不再适用。
+            self.writer_lease = None;
+            self.file_identity = None;
             self.build_index();
 
             // 与 `_persist()` 相同规则：路径上已有对话才立即写盘。

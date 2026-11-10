@@ -175,6 +175,15 @@ async fn a_sequential_workflow_runs_each_stage_and_persists_the_review() {
         .expect("review must round-trip");
         assert_eq!(stored, findings);
 
+        // info 级 finding 只记录，不阻断也不要求确认。
+        let gate = work
+            .result
+            .review_gate
+            .expect("info finding must be recorded");
+        assert_eq!(gate.info_count, 1);
+        assert!(!gate.blocks());
+        assert!(!gate.requires_confirmation);
+
         harness.cleanup();
     })
     .await;
@@ -962,9 +971,13 @@ async fn execution_sequences_stay_monotonic_across_stages() {
         .await;
         let store = harness.session.durable_work_store().expect("work store");
         let mut definition = general_purpose();
+        // 本用例要验证跨 stage 的执行序号重编号，verify 必须能跑 bash：显式把
+        // owner 指回声明者（缺省 reviewer 是只读的，不会执行 bash）。
+        let mut verify = stage("verify", &[], &[StageArtifact::ReviewFindings]);
+        verify.owner = Some("general-purpose".to_string());
         definition.stages = Some(vec![
             stage("implement", &[], &[StageArtifact::ChangedFiles]),
-            stage("verify", &[], &[StageArtifact::ReviewFindings]),
+            verify,
         ]);
         harness.set_responses(vec![
             // implement：两次通过的测试执行（seq 1、2）。
@@ -1211,6 +1224,185 @@ async fn spawn_rejects_an_invalid_programmatic_stage_graph() {
                 .to_string()
                 .contains("before any earlier stage produces it"),
             "{error}"
+        );
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_error_review_finding_blocks_the_work() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let store = harness.session.durable_work_store().expect("work store");
+        let findings = json!([{"severity": "error", "summary": "wrong exit code"}]);
+        let mut definition = general_purpose();
+        definition.stages = Some(vec![stage("verify", &[], &[StageArtifact::ReviewFindings])]);
+        harness.set_responses(vec![
+            tool_call_message("yield", json!({"review_findings": findings})),
+            text_message("reviewed"),
+        ]);
+
+        let work = harness
+            .session
+            .spawn_subagent_with_work(
+                definition,
+                SubagentRuntimeOptions {
+                    session_dir: Some(state.path().join("subagent-sessions")),
+                    ..Default::default()
+                },
+                "verify the change",
+                None,
+                WorkOptions {
+                    work_id: Some(WorkId(21)),
+                    run_id: Some(RunId::new("run-21")),
+                    store: Some(store),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("work returns a terminal result");
+
+        assert_eq!(work.result.terminal.status(), "failed");
+        match &work.result.terminal {
+            WorkTerminal::Failed { error, .. } => {
+                assert!(
+                    error.contains("review findings blocked the work: 1 error finding"),
+                    "{error}"
+                );
+                assert!(error.contains("wrong exit code"), "{error}");
+            }
+            other => panic!("expected failed terminal, got {other:?}"),
+        }
+        let gate = work
+            .result
+            .review_gate
+            .expect("review gate must be recorded");
+        assert_eq!(gate.errors, vec!["wrong exit code"]);
+        assert!(!gate.requires_confirmation);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_warning_review_finding_succeeds_but_requires_confirmation() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let store = harness.session.durable_work_store().expect("work store");
+        let findings = json!([{"severity": "warning", "summary": "missing regression test"}]);
+        let mut definition = general_purpose();
+        definition.stages = Some(vec![stage("verify", &[], &[StageArtifact::ReviewFindings])]);
+        harness.set_responses(vec![
+            tool_call_message("yield", json!({"review_findings": findings})),
+            text_message("reviewed"),
+        ]);
+
+        let work = harness
+            .session
+            .spawn_subagent_with_work(
+                definition,
+                SubagentRuntimeOptions {
+                    session_dir: Some(state.path().join("subagent-sessions")),
+                    ..Default::default()
+                },
+                "verify the change",
+                None,
+                WorkOptions {
+                    work_id: Some(WorkId(22)),
+                    run_id: Some(RunId::new("run-22")),
+                    store: Some(store),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("work returns a terminal result");
+
+        assert_eq!(work.result.terminal.status(), "success");
+        let gate = work
+            .result
+            .review_gate
+            .expect("review gate must be recorded");
+        assert_eq!(gate.warnings, vec!["missing regression test"]);
+        assert!(gate.errors.is_empty());
+        assert!(gate.requires_confirmation);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_default_reviewer_cannot_modify_the_workspace() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let store = harness.session.durable_work_store().expect("work store");
+        let sentinel = harness.temp_dir.path().join("reviewer-wrote-this.txt");
+        let mut definition = general_purpose();
+        definition.stages = Some(vec![stage("verify", &[], &[StageArtifact::ReviewFindings])]);
+        // 未显式指定 owner 的 review stage 缺省使用内建只读 reviewer：`write` 不在
+        // 工具池里，agent loop 只能产出 “not found” 结果，绝不落盘。
+        harness.set_responses(vec![
+            tool_call_message(
+                "write",
+                json!({
+                    "file_path": sentinel.to_string_lossy(),
+                    "content": "reviewer must not write",
+                }),
+            ),
+            tool_call_message(
+                "yield",
+                json!({"review_findings": [{"severity": "info", "summary": "ok"}]}),
+            ),
+            text_message("reviewed"),
+        ]);
+
+        let work = harness
+            .session
+            .spawn_subagent_with_work(
+                definition,
+                SubagentRuntimeOptions {
+                    session_dir: Some(state.path().join("subagent-sessions")),
+                    ..Default::default()
+                },
+                "verify the change",
+                None,
+                WorkOptions {
+                    work_id: Some(WorkId(23)),
+                    run_id: Some(RunId::new("run-23")),
+                    store: Some(store),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("work returns a terminal result");
+
+        assert_eq!(work.result.terminal.status(), "success");
+        assert!(
+            !sentinel.exists(),
+            "the default reviewer must not be able to modify the workspace"
+        );
+        let messages = serde_json::to_string(&work.outcome.messages).expect("messages");
+        assert!(
+            messages.contains("Tool write not found"),
+            "the write call must not resolve to a tool: {messages}"
         );
 
         harness.cleanup();

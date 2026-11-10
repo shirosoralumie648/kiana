@@ -27,6 +27,83 @@ use crate::subagent::yield_tool::{YieldContract, YieldValidationMode};
 /// `review.json` 的 schema 版本。
 pub const REVIEW_RECORD_VERSION: u32 = 1;
 
+/// review findings 的严重度汇总（ADR-009 第 3 条）。
+///
+/// `error` 是阻断级：staged Work 的终态必须从 Success 改写为 Failed；`warning`
+/// 不阻断，但宿主在采信结果前必须确认；`info` 只计数。汇总会跨多个 stage 累积，
+/// 顺序与产出顺序一致，便于审计。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewGateSummary {
+    /// error 级 finding（含可选 `file:line` 前缀）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    /// warning 级 finding（含可选 `file:line` 前缀）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// info 级 finding 数量。
+    #[serde(default)]
+    pub info_count: u64,
+    /// 是否有 warning 需要宿主确认（error 已单独阻断）。
+    #[serde(default)]
+    pub requires_confirmation: bool,
+}
+
+impl ReviewGateSummary {
+    /// 吸收一个 stage 的 findings；调用方必须先通过
+    /// [`review_findings_from_output`] 的 schema 校验。
+    pub fn observe(&mut self, findings: &JsonValue) {
+        let Some(items) = findings.as_array() else {
+            return;
+        };
+        for item in items {
+            let summary = item
+                .get("summary")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let label = match item.get("file").and_then(JsonValue::as_str) {
+                Some(file) => match item.get("line").and_then(JsonValue::as_u64) {
+                    Some(line) => format!("{file}:{line}: {summary}"),
+                    None => format!("{file}: {summary}"),
+                },
+                None => summary.to_string(),
+            };
+            match item.get("severity").and_then(JsonValue::as_str) {
+                Some("error") => self.errors.push(label),
+                Some("warning") => self.warnings.push(label),
+                Some("info") => self.info_count = self.info_count.saturating_add(1),
+                _ => {}
+            }
+        }
+        self.requires_confirmation = !self.warnings.is_empty();
+    }
+
+    /// 是否有阻断级 finding。
+    pub fn blocks(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    /// 是否完全没有 finding。
+    pub fn is_empty(&self) -> bool {
+        self.errors.is_empty() && self.warnings.is_empty() && self.info_count == 0
+    }
+
+    /// 阻断失败时给宿主/模型的错误文本（有界：最多列出前 3 条）。
+    pub fn blocking_message(&self) -> String {
+        let shown = self
+            .errors
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "review findings blocked the work: {} error finding(s): {shown}",
+            self.errors.len()
+        )
+    }
+}
+
 /// artifact 的固定 JSON Schema。
 pub fn artifact_schema(artifact: StageArtifact) -> JsonValue {
     match artifact {
@@ -75,6 +152,18 @@ pub fn artifact_schema(artifact: StageArtifact) -> JsonValue {
                 }
             }
         }),
+    }
+}
+
+/// 未显式声明 owner 的 review stage 的缺省 owner（ADR-009）。
+///
+/// 评审必须独立：声明者通常带写/执行工具，把它当缺省 reviewer 会让“评审”变成
+/// 自评。调用方显式写 `owner`（包括写声明者自己）仍然被尊重。
+pub fn default_stage_owner(stage: &AgentStage) -> Option<&'static str> {
+    if stage.owner.is_none() && stage.produces.contains(&StageArtifact::ReviewFindings) {
+        Some(crate::agent_definition::REVIEWER_AGENT_NAME)
+    } else {
+        None
     }
 }
 
@@ -816,5 +905,42 @@ mod tests {
             !outside.join("reviews").exists(),
             "review.json must never be written outside the workspace"
         );
+    }
+
+    #[test]
+    fn only_implicit_review_stages_default_to_the_read_only_reviewer() {
+        let review = stage("verify", &[], &[StageArtifact::ReviewFindings]);
+        assert_eq!(default_stage_owner(&review), Some("reviewer"));
+
+        let mut explicit = review.clone();
+        explicit.owner = Some("custom-reviewer".to_string());
+        assert_eq!(default_stage_owner(&explicit), None);
+
+        let plan = stage("plan", &[], &[StageArtifact::Plan]);
+        assert_eq!(default_stage_owner(&plan), None);
+    }
+
+    #[test]
+    fn review_gate_accumulates_severities_and_blocks_only_on_errors() {
+        let mut gate = ReviewGateSummary::default();
+        assert!(gate.is_empty());
+        gate.observe(&serde_json::json!([
+            {"severity": "info", "summary": "looks good"},
+            {"severity": "warning", "summary": "missing test", "file": "src/lib.rs", "line": 7},
+        ]));
+        assert!(!gate.blocks());
+        assert!(gate.requires_confirmation);
+        assert_eq!(gate.info_count, 1);
+        assert_eq!(gate.warnings, vec!["src/lib.rs:7: missing test"]);
+        assert!(gate.errors.is_empty());
+
+        gate.observe(&serde_json::json!([
+            {"severity": "error", "summary": "wrong exit code"}
+        ]));
+        assert!(gate.blocks());
+        assert_eq!(gate.errors, vec!["wrong exit code"]);
+        let message = gate.blocking_message();
+        assert!(message.contains("1 error finding"), "{message}");
+        assert!(message.contains("wrong exit code"), "{message}");
     }
 }

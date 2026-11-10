@@ -22,8 +22,10 @@ pub mod result;
 pub mod runner;
 pub mod runtime;
 pub mod stages;
+pub mod task_tool;
 pub mod tool_pool;
 pub mod transcript;
+pub mod verify;
 pub mod work;
 pub mod work_graph;
 pub mod work_store;
@@ -54,11 +56,14 @@ pub use runtime::{
     ProviderCapabilities, SubagentError, SubagentParentContext, SubagentRuntime,
     SubagentRuntimeOptions, TokenBudget,
 };
+pub use stages::ReviewGateSummary;
+pub use task_tool::{TASK_TOOL_NAME, TaskDelegator, TaskOutcome, TaskRequest};
 pub use tool_pool::{ToolAccessError, ToolPool, ToolSchema};
 pub use transcript::{
     SUBAGENT_LINK_CUSTOM_TYPE, SUBAGENT_SPAWNED_CUSTOM_TYPE, SubagentLink, SubagentTranscript,
     TranscriptError, record_spawn_in_parent,
 };
+pub use verify::{EvidenceVerdict, EvidenceVerification, WorkVerification, verify_work};
 pub use work::{
     BackgroundWorkHandle, MemoryWorkStore, RunId, SystemWorkClock, WORK_PROTOCOL_VERSION,
     WorkAcceptance, WorkAcceptancePolicy, WorkApproval, WorkClock, WorkEvent, WorkEventKind,

@@ -87,6 +87,37 @@ fn run_cli(
 }
 
 #[test]
+fn print_mode_work_command_reports_state_without_a_model_request() {
+    let root = create_workspace();
+    let binary = env!("CARGO_BIN_EXE_kiana");
+
+    let list = run_cli(binary, &["--print", "/work list"], &root, &[], "work-list");
+    assert_eq!(list.code, 0, "stderr: {}", list.stderr_text());
+    assert_eq!(
+        list.stdout_text(),
+        "Work ledger is not enabled for this session.\n"
+    );
+    assert!(list.stderr_text().is_empty(), "{}", list.stderr_text());
+
+    let status = run_cli(binary, &["--print", "/work"], &root, &[], "work-status");
+    assert_eq!(status.code, 0, "stderr: {}", status.stderr_text());
+    assert_eq!(status.stdout_text(), "Active work: (none)\n");
+
+    let usage = run_cli(
+        binary,
+        &["--print", "/work bogus"],
+        &root,
+        &[],
+        "work-usage",
+    );
+    assert_eq!(usage.code, 1);
+    assert_eq!(
+        usage.stderr_text().trim(),
+        "Usage: /work [list | use <id> | clear]"
+    );
+}
+
+#[test]
 fn version_prints_the_release_and_exits_zero() {
     let root = create_workspace();
     let result = run_cli(
@@ -384,5 +415,116 @@ fn empty_session_value_is_falsy_for_conflict_validation() {
         !session_id.stderr_text().contains("cannot be combined"),
         "empty --session must not conflict: {}",
         session_id.stderr_text()
+    );
+}
+
+/// I-05：`--serve` 的真实产品路径。启动二进制 → 读取监听地址 → HTTP `/healthz` 与
+/// `/events/latest` → SIGINT 走 dispose 并以 0 退出。
+#[cfg(unix)]
+#[test]
+fn serve_mode_serves_health_and_events_then_shuts_down_on_sigint() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let root = create_workspace();
+    let stdout_path = root.join("serve.out");
+    let stderr_path = root.join("serve.err");
+    let stdout = fs::File::create(&stdout_path).expect("stdout file");
+    let stderr = fs::File::create(&stderr_path).expect("stderr file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kiana"))
+        .args([
+            "--serve",
+            "--serve-addr",
+            "127.0.0.1:0",
+            "--serve-token",
+            "cli-smoke-token",
+        ])
+        .current_dir(root.join("project"))
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", &root)
+        .env("KIANA_CODING_AGENT_DIR", root.join("agent"))
+        .env("KIANA_PACKAGE_DIR", package_root())
+        .env("KIANA_SKIP_VERSION_CHECK", "1")
+        .env("KIANA_OFFLINE", "1")
+        .env("FORCE_COLOR", "0")
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn kiana --serve");
+
+    let started = Instant::now();
+    let address = loop {
+        let text = fs::read_to_string(&stderr_path).unwrap_or_default();
+        if let Some(index) = text.find("Daemon listening on http://") {
+            let rest = &text[index + "Daemon listening on http://".len()..];
+            let address = rest.split_whitespace().next().expect("address").to_string();
+            break address;
+        }
+        if let Some(status) = child.try_wait().expect("wait") {
+            panic!(
+                "daemon exited before listening: {status:?}\nstderr={}",
+                fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "daemon did not start within 10s; stderr={}",
+                fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let http_get = |path: &str| {
+        let mut stream = TcpStream::connect(&address).expect("connect daemon");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cli-smoke-token\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read response");
+        String::from_utf8_lossy(&response).into_owned()
+    };
+
+    let health = http_get("/healthz");
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert!(health.ends_with("ok"), "{health}");
+
+    let latest = http_get("/events/latest?limit=5");
+    assert!(latest.starts_with("HTTP/1.1 200"), "{latest}");
+    let body = latest.split("\r\n\r\n").nth(1).expect("body");
+    let value: serde_json::Value = serde_json::from_str(body).expect("latest json");
+    assert!(value["events"].is_array(), "latest payload: {value}");
+
+    // SIGINT：daemon 必须走 dispose 路径并正常退出。
+    // SAFETY: `child.id()` 是仍然存活的子进程 pid；只发送 SIGINT。
+    let result = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(result, 0, "failed to send SIGINT");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait after SIGINT") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("daemon did not exit after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(0), "SIGINT must exit cleanly");
+    let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        stderr_text.contains("Daemon shutting down."),
+        "stderr: {stderr_text}"
     );
 }

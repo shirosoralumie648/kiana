@@ -69,8 +69,10 @@ pub mod execution;
 pub mod index;
 pub mod memory_wiring;
 pub mod panel_commands;
+mod permission_audit;
 pub mod sdk;
 pub mod subagent;
+pub mod work_context;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;

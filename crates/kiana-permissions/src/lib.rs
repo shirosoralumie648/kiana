@@ -25,6 +25,8 @@
 //!
 //! # 决策顺序
 //!
+//! 0. **安全地板**（ADR-005 Stage 1）：凭据目录、工作区外 `.env*` 与 `auth.json` → Deny；
+//!    不依赖本引擎是否启用，显式 `bypass` 是唯一关闭方式。
 //! 1. 灾难性命令（`rm -rf /`、`mkfs`、`dd of=/dev/...`、fork bomb、`curl | sh`）→ Deny；
 //!    只有 `bypass` 模式跳过这一步。
 //! 2. `Deny` 规则。
@@ -71,6 +73,7 @@ mod command;
 mod mode;
 mod policy;
 mod request;
+mod sensitive;
 mod shell;
 
 pub use approval::{ApprovalDecision, ApprovalScope, approval_rules};
@@ -79,7 +82,8 @@ pub use policy::{
     PermissionDecision, PermissionEngine, PermissionFlags, PermissionPolicy, PermissionRule,
     RuleDecision, parse_cli_rule,
 };
-pub use request::{ActionKind, PermissionRequest, resolve_permission_path};
+pub use request::{ActionKind, PERMISSION_PATHS_ARG, PermissionRequest, resolve_permission_path};
+pub use sensitive::{request_floor_denial, sensitive_path_reason};
 pub use shell::{
     MAX_SUBCOMMANDS, Redirection, RedirectionKind, ShellAnalysis, ShellAnalysisStatus,
     ShellAnalyzer, ShellKind, ShellRuleSuggestion, ShellSubcommand, VirtualOperation,

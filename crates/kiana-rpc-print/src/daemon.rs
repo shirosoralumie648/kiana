@@ -95,12 +95,12 @@ fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Response<ServerB
 }
 
 fn json_response(value: &serde_json::Value) -> Response<ServerBody> {
+    // 协议 JSON 走 kiana-json（JS 数字/键序/转义语义），与 SSE/WS 帧保持同一编码器。
+    let body = kiana_json::js_object::stringify(value).into_bytes();
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
-        .body(full_body(
-            serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
-        ))
+        .body(full_body(body))
         .expect("json response")
 }
 
@@ -433,11 +433,15 @@ impl DaemonServer {
 
 /// 把 `AgentSessionEvent` 映射为 daemon 事件时的通道建议：
 /// 流式增量用 volatile，最终消息/工具终态/错误用 durable。
+///
+/// 事件名是 `AgentSessionEvent` 的 serde tag 值（如 `message_update`），不是以
+/// `.delta`/`.update` 结尾的点号命名；按精确名字匹配，避免全部事件落进 durable。
 pub fn channel_for_event_type(event_type: &str) -> EventChannel {
-    if event_type.ends_with(".delta") || event_type.ends_with(".update") {
-        EventChannel::Volatile
-    } else {
-        EventChannel::Durable
+    match event_type {
+        "message_update" | "tool_execution_update" | "bash_execution_update" => {
+            EventChannel::Volatile
+        }
+        _ => EventChannel::Durable,
     }
 }
 
@@ -635,13 +639,23 @@ mod tests {
         );
         assert_eq!(query_param(Some("x=a+b"), "x"), Some("a b".into()));
         assert_eq!(query_param(None, "since"), None);
-        assert_eq!(
-            channel_for_event_type("session.delta"),
-            EventChannel::Volatile
-        );
-        assert_eq!(
-            channel_for_event_type("tool.completed"),
-            EventChannel::Durable
-        );
+        for volatile in [
+            "message_update",
+            "tool_execution_update",
+            "bash_execution_update",
+        ] {
+            assert_eq!(
+                channel_for_event_type(volatile),
+                EventChannel::Volatile,
+                "{volatile}"
+            );
+        }
+        for durable in ["agent_end", "message_end", "tool_execution_end", "queue_update"] {
+            assert_eq!(
+                channel_for_event_type(durable),
+                EventChannel::Durable,
+                "{durable}"
+            );
+        }
     }
 }

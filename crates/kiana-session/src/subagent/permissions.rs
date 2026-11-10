@@ -191,6 +191,16 @@ impl SubagentPermissionContext {
                 ),
             };
         }
+        // ADR-005 Stage 1：凭据路径地板不依赖权限引擎；只有显式 bypass 才跳过。
+        if !self.mode.is_bypass()
+            && let Some(reason) = kiana_permissions::request_floor_denial(
+                request,
+                std::slice::from_ref(&self.workspace_root),
+                false,
+            )
+        {
+            return SubagentPermissionDecision::Deny { reason };
+        }
         let Some(engine) = &self.engine else {
             return SubagentPermissionDecision::Allow {
                 reason: "parent session has no permission layer".to_string(),

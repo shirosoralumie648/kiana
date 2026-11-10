@@ -15,7 +15,9 @@
 //!
 //! # 与 kiana-durable 的关系
 //!
-//! 本模块**不实现队列**。持久化与通知分别通过
+//! W-03 起 `start` / `start_local` 共享**进程级**并发上限：拿到许可的任务写
+//! `Running`，其余先写 `Queued` 并在 tokio `Semaphore` 的 FIFO 队列里等待；许可
+//! 释放后由等待任务自己把记录改成 `Running`。持久化与通知分别通过
 //! [`BackgroundTaskJournal`] / [`BackgroundTaskNotifier`] 注入，生产实现应落在
 //! `kiana-durable` 的 inbox/scheduler 上。内存实现只用于测试与嵌入参考。
 //!
@@ -37,6 +39,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use std::sync::OnceLock;
+
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +56,37 @@ pub use tool::wrap_bash_background;
 
 /// 默认恢复尝试上限。
 pub const DEFAULT_MAX_RESUME_ATTEMPTS: u32 = 3;
+
+/// 进程级后台并发默认上限（W-03）。可用 `KIANA_BACKGROUND_CONCURRENCY` 或
+/// [`configure_background_concurrency`] 覆盖。
+pub const DEFAULT_BACKGROUND_CONCURRENCY: usize = 8;
+
+static BACKGROUND_CONCURRENCY: OnceLock<usize> = OnceLock::new();
+static BACKGROUND_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// 显式设置进程级后台并发上限（必须在第一次启动后台任务之前调用）。
+///
+/// 返回 `false` 表示已经初始化过（包括已经被环境变量/首次使用初始化），本次调用
+/// 不生效。测试用它把上限固定成 2，验证 3 个 Worker 的第 3 个进入 `Queued`。
+pub fn configure_background_concurrency(limit: usize) -> bool {
+    limit > 0 && BACKGROUND_CONCURRENCY.set(limit).is_ok()
+}
+
+/// 进程级许可池（所有会话、所有 manager 共享）。
+fn background_permits() -> Arc<Semaphore> {
+    BACKGROUND_PERMITS
+        .get_or_init(|| {
+            let limit = BACKGROUND_CONCURRENCY.get().copied().unwrap_or_else(|| {
+                std::env::var("KIANA_BACKGROUND_CONCURRENCY")
+                    .ok()
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .filter(|value| *value > 0)
+                    .unwrap_or(DEFAULT_BACKGROUND_CONCURRENCY)
+            });
+            Arc::new(Semaphore::new(limit))
+        })
+        .clone()
+}
 
 /// 取消时留给任务执行协作式清理的时间；超时后 abort。
 const CANCEL_CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -468,7 +504,20 @@ impl BackgroundTaskManager {
         Fut: std::future::Future<Output = TaskOutcome> + Send + 'static,
     {
         tokio::runtime::Handle::try_current().map_err(|_| BackgroundTaskError::NoRuntime)?;
-        let prepared = self.prepare(spec, true).await?;
+        let permits = background_permits();
+        let immediate = permits.clone().try_acquire_owned().ok();
+        let queued = immediate.is_none();
+        let prepared = self
+            .prepare(
+                spec,
+                true,
+                if queued {
+                    BackgroundTaskStatus::Queued
+                } else {
+                    BackgroundTaskStatus::Running
+                },
+            )
+            .await?;
         let PreparedTask {
             task_id,
             output_path,
@@ -480,6 +529,26 @@ impl BackgroundTaskManager {
         let spawn_task_id = task_id.clone();
         let join = tokio::spawn(async move {
             let _live_guard = live_guard;
+            // 进程级并发上限：拿不到许可时记录已经是 Queued，等 FIFO 队列；拿到后
+            // 由本任务自己把记录推进到 Running（不依赖另一个线程的 CAS）。
+            let _permit = match immediate {
+                Some(permit) => permit,
+                None => {
+                    let permit = permits
+                        .acquire_owned()
+                        .await
+                        .expect("background semaphore is never closed");
+                    if let Err(error) = manager.mark_running(&spawn_task_id).await {
+                        *manager
+                            .inner
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(error.to_string());
+                    }
+                    permit
+                }
+            };
             let outcome = work(context).await;
             if let Err(error) = manager.finish_task(&spawn_task_id, outcome).await {
                 *manager
@@ -532,7 +601,20 @@ impl BackgroundTaskManager {
         if !crate::agent_session::session_local_driver_is_live().await {
             return Err(BackgroundTaskError::NoRuntime);
         }
-        let prepared = self.prepare(spec, false).await?;
+        let permits = background_permits();
+        let immediate = permits.clone().try_acquire_owned().ok();
+        let queued = immediate.is_none();
+        let prepared = self
+            .prepare(
+                spec,
+                false,
+                if queued {
+                    BackgroundTaskStatus::Queued
+                } else {
+                    BackgroundTaskStatus::Running
+                },
+            )
+            .await?;
         let PreparedTask {
             task_id,
             output_path,
@@ -544,6 +626,24 @@ impl BackgroundTaskManager {
         let finish_task_id = task_id.clone();
         let join = local.spawn_local(async move {
             let _live_guard = live_guard;
+            let _permit = match immediate {
+                Some(permit) => permit,
+                None => {
+                    let permit = permits
+                        .acquire_owned()
+                        .await
+                        .expect("background semaphore is never closed");
+                    if let Err(error) = manager.mark_running(&finish_task_id).await {
+                        *manager
+                            .inner
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(error.to_string());
+                    }
+                    permit
+                }
+            };
             let outcome = work(context).await;
             if let Err(error) = manager.finish_task(&finish_task_id, outcome).await {
                 *manager
@@ -563,11 +663,30 @@ impl BackgroundTaskManager {
         })
     }
 
-    /// 打开输出文件、登记活任务并写入 journal Running 记录；执行器由调用方负责。
+    /// 排队任务拿到进程级许可后，把 journal 记录从 `Queued` 推进到 `Running`。
+    ///
+    /// 已是终态（等待期间被取消/被 sweep）或不是 `Queued` 时是 no-op；权限/磁盘
+    /// 失败只记 `last_error`，任务仍可继续，终态 CAS 会覆盖记录。
+    async fn mark_running(&self, task_id: &str) -> Result<(), BackgroundTaskError> {
+        let Some(mut record) = self.inner.options.journal.load(task_id).await? else {
+            return Ok(());
+        };
+        if record.is_terminal() || record.status != BackgroundTaskStatus::Queued {
+            return Ok(());
+        }
+        record.status = BackgroundTaskStatus::Running;
+        record.updated_at_ms = now_millis();
+        record.pid = Some(std::process::id());
+        self.inner.options.journal.save(record).await
+    }
+
+    /// 打开输出文件、登记活任务并写入 journal 初始记录（`Queued` 或 `Running`）；
+    /// 执行器由调用方负责。
     async fn prepare(
         &self,
         spec: BackgroundTaskSpec,
         abort_on_cancel: bool,
+        initial_status: BackgroundTaskStatus,
     ) -> Result<PreparedTask, BackgroundTaskError> {
         let task_id = format!("task_{}", uuid::Uuid::new_v4());
         // 先登记再写 Running 记录：否则另一个会话的 sweep 可能在这两步之间把记录
@@ -597,7 +716,7 @@ impl BackgroundTaskManager {
             parent_turn_id: spec.parent_turn_id,
             tool: spec.tool,
             description: spec.description,
-            status: BackgroundTaskStatus::Running,
+            status: initial_status,
             terminal_seq: 0,
             terminal: None,
             output_path: output_path.to_string_lossy().into_owned(),
@@ -1058,6 +1177,8 @@ impl BackgroundTaskManager {
             output_truncated: current.output_truncated,
             usage: terminal.usage,
             acceptance: terminal.acceptance.clone(),
+            work_id: current.work_id,
+            run_id: current.run_id.clone(),
         };
         self.inner
             .options

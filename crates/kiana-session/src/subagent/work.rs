@@ -29,6 +29,7 @@ use crate::subagent::isolation::{IsolationBackend, IsolationMode};
 use crate::subagent::result::{SubagentTerminal, SubagentUsage, ToolReceipt};
 use crate::subagent::runner::{SubagentIsolationOutcome, SubagentRunOutcome};
 use crate::subagent::runtime::SubagentRuntimeOptions;
+use crate::subagent::stages::ReviewGateSummary;
 use crate::subagent::work_store::{WorkBegin, WorkFinish, WorkRecord, WorkState};
 
 /// Work 协议版本。
@@ -116,8 +117,27 @@ pub enum WorkAcceptancePolicy {
     /// 只报告验收结果，不因失败改变 Work 终态（默认）。
     #[default]
     ReportOnly,
-    /// 任一可判定 leaf 失败即 Work 失败；要求 criteria 非空。
+    /// `Failed` 或 `Unverified` 都使 Work 失败；要求 criteria 非空。
+    ///
+    /// ADR-009：UNVERIFIED 不能当成成功。需要兼容旧宿主时显式选择
+    /// [`Self::AllowUnverified`]。
     RequirePassed,
+    /// `Failed` 使 Work 失败，但 `Unverified` 放行（旧 `RequirePassed` 语义）。
+    AllowUnverified,
+}
+
+impl WorkAcceptancePolicy {
+    /// 验收报告是否应把成功的 Work 改写成失败。
+    pub fn rejects(self, status: AcceptanceStatus) -> bool {
+        match self {
+            Self::ReportOnly => false,
+            Self::RequirePassed => matches!(
+                status,
+                AcceptanceStatus::Failed | AcceptanceStatus::Unverified
+            ),
+            Self::AllowUnverified => status == AcceptanceStatus::Failed,
+        }
+    }
 }
 
 /// 单次 Work 的请求信封。
@@ -174,6 +194,9 @@ pub struct WorkRequest {
     /// 是否允许恢复。
     #[serde(default)]
     pub resumable: bool,
+    /// profile 行为指纹（ADR-006）；旧记录没有该字段时允许恢复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_hash: Option<String>,
 }
 
 impl WorkRequest {
@@ -194,11 +217,13 @@ impl WorkRequest {
             Some("prompt cannot be empty".to_string())
         } else if self.approval == WorkApproval::Interactive {
             Some("interactive approval is not supported in work protocol v1".to_string())
-        } else if self.acceptance_policy == WorkAcceptancePolicy::RequirePassed
-            && self
-                .acceptance_criteria
-                .iter()
-                .all(|criterion| criterion.trim().is_empty())
+        } else if matches!(
+            self.acceptance_policy,
+            WorkAcceptancePolicy::RequirePassed | WorkAcceptancePolicy::AllowUnverified
+        ) && self
+            .acceptance_criteria
+            .iter()
+            .all(|criterion| criterion.trim().is_empty())
         {
             Some("require_passed needs at least one acceptance criterion".to_string())
         } else if self.timeout_seconds == Some(0) {
@@ -347,17 +372,30 @@ impl WorkUsage {
 }
 
 /// 一条可审计的工具执行证据。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `tool_call_id` + [`WorkResult::session_file`] 是原始结果的定位引用；`arguments`
+/// 与 `output` 在不超过 [`crate::subagent::result::EVIDENCE_RAW_CAP_BYTES`] 时保留
+/// 原始 JSON，供 `verify_work` 重算哈希。字段都带 serde default，旧账本可直接读回。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkEvidence {
     /// 稳定序号。
     pub seq: u64,
     /// 工具名。
     pub tool: String,
+    /// 工具调用 id（子会话 transcript 的 `toolCallId`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// 参数 JSON 的 sha256。
     pub args_sha256: String,
     /// 输出 JSON 的 sha256。
     pub output_sha256: String,
+    /// 原始参数（有界；超过上限时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<JsonValue>,
+    /// 原始输出（有界；超过上限或流里没有结果时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<JsonValue>,
     /// 执行状态。
     pub status: String,
 }
@@ -367,8 +405,11 @@ impl From<&ToolReceipt> for WorkEvidence {
         Self {
             seq: receipt.seq,
             tool: receipt.tool.clone(),
+            tool_call_id: (!receipt.tool_call_id.is_empty()).then(|| receipt.tool_call_id.clone()),
             args_sha256: receipt.args_sha256.clone(),
             output_sha256: receipt.output_sha256.clone(),
+            arguments: receipt.arguments.clone(),
+            output: receipt.output.clone(),
             status: receipt.status.as_str().to_string(),
         }
     }
@@ -440,6 +481,10 @@ pub struct WorkResult {
     /// 隔离工作区。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<WorkIsolation>,
+    /// staged review 门禁汇总（ADR-009）；非 staged Work 或没有 review findings
+    /// 时为 `None`。旧账本没有该字段，反序列化为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_gate: Option<ReviewGateSummary>,
     /// 开始时间（毫秒）。
     pub started_at_ms: u64,
     /// 结束时间（毫秒）。
@@ -459,11 +504,12 @@ impl WorkResult {
         // `RequirePassed` 是宿主声明的硬约束，但只覆盖“本来成功”的 Work：取消/超时/
         // 失败是更高优先级的事实，不能被验收失败改写成 Failed（否则
         // `spawn_subagent_with_work` 就再也无法把超时映射成 TimedOut）。
-        if request.acceptance_policy == WorkAcceptancePolicy::RequirePassed
-            && matches!(terminal, WorkTerminal::Success { .. })
+        // ADR-009：`RequirePassed` 把 `Unverified` 也视为失败；
+        // `AllowUnverified` 保留旧行为供兼容宿主显式选择。
+        if matches!(terminal, WorkTerminal::Success { .. })
             && acceptance
                 .as_ref()
-                .is_some_and(|report| report.status == AcceptanceStatus::Failed)
+                .is_some_and(|report| request.acceptance_policy.rejects(report.status))
         {
             terminal = WorkTerminal::Failed {
                 error: "acceptance criteria failed".to_string(),
@@ -486,6 +532,7 @@ impl WorkResult {
             evidence: outcome.receipts.iter().map(WorkEvidence::from).collect(),
             session_file: outcome.session_file.clone(),
             isolation: outcome.isolation.as_ref().map(WorkIsolation::from),
+            review_gate: outcome.review_gate.clone(),
             started_at_ms,
             finished_at_ms,
         }
@@ -511,6 +558,7 @@ impl WorkResult {
             evidence: Vec::new(),
             session_file: None,
             isolation: None,
+            review_gate: None,
             started_at_ms,
             finished_at_ms,
         }
@@ -540,6 +588,7 @@ impl WorkResult {
             evidence: Vec::new(),
             session_file,
             isolation: None,
+            review_gate: None,
             started_at_ms,
             finished_at_ms,
         }
@@ -1165,7 +1214,45 @@ pub fn build_work_request(
         max_calls: None,
         read_only: definition.is_read_only(),
         resumable: matches!(options.recovery, WorkRecovery::Resume),
+        profile_hash: Some(compute_profile_hash(definition)),
     }
+}
+
+/// profile 的**行为字段**指纹（ADR-006）。
+///
+/// 不含 `source`/`file_path`/`description` 这类不改变执行行为的字段；跨机器恢复时
+/// 路径不能造成假漂移。prompt、工具集合、模型、权限模式、隔离与 stages 都参与哈希，
+/// 因为这些变化会让“同一个名字”实际执行不同的 Worker。
+///
+/// 不可序列化的内部类型用稳定的 `Debug` 文本参与 canonical JSON：漂移检测只要求
+/// 同版本内可复现，不要求跨版本字节兼容。
+pub fn compute_profile_hash(definition: &AgentDefinition) -> String {
+    let value = serde_json::json!({
+        "name": definition.name,
+        "id": definition.id,
+        "revision": definition.revision,
+        "prompt": definition.prompt,
+        "tools": format!("{:?}", definition.tools),
+        "disallowedTools": definition
+            .disallowed_tools
+            .iter()
+            .map(|pattern| pattern.0.clone())
+            .collect::<Vec<_>>(),
+        "model": format!("{:?}", definition.model),
+        "effort": format!("{:?}", definition.effort),
+        "permissionMode": format!("{:?}", definition.permission_mode),
+        "skills": definition.skills,
+        "maxTurns": definition.max_turns,
+        "memory": format!("{:?}", definition.memory),
+        "background": definition.background,
+        "isolation": definition.isolation,
+        "omitClaudeMd": definition.omit_claude_md,
+        "initialPrompt": definition.initial_prompt,
+        "stages": format!("{:?}", definition.stages),
+        "mcpServers": format!("{:?}", definition.mcp_servers),
+    });
+    let encoded = kiana_json::stringify(&kiana_json::normalize_numbers(value));
+    crate::subagent::result::sha256_hex(encoded.as_bytes())
 }
 
 /// 分配一个进程内 WorkId。
@@ -1270,6 +1357,7 @@ mod tests {
             max_calls: None,
             read_only: false,
             resumable: false,
+            profile_hash: None,
         }
     }
 
@@ -1287,8 +1375,11 @@ mod tests {
             },
             receipts: vec![ToolReceipt {
                 tool: "bash".to_string(),
+                tool_call_id: "call-1".to_string(),
                 args_sha256: "a".repeat(64),
                 output_sha256: "b".repeat(64),
+                arguments: Some(json!({"command": "cargo test"})),
+                output: Some(json!({"content": []})),
                 status: ReceiptStatus::Succeeded,
                 seq: 1,
             }],
@@ -1296,6 +1387,14 @@ mod tests {
             acceptance: None,
             session_file: None,
             isolation: None,
+            link: crate::subagent::transcript::SubagentLink::new(
+                "parent",
+                "child",
+                "side",
+                "general-purpose",
+                1,
+            ),
+            review_gate: None,
         }
     }
 
@@ -1391,6 +1490,7 @@ mod tests {
                 leaves: Vec::new(),
                 status: AcceptanceStatus::Failed,
                 unchecked: Vec::new(),
+                workdir: String::new(),
             });
             let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
             assert_eq!(
@@ -1411,6 +1511,7 @@ mod tests {
             leaves: Vec::new(),
             status: AcceptanceStatus::Failed,
             unchecked: Vec::new(),
+            workdir: String::new(),
         });
 
         let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
@@ -1425,11 +1526,23 @@ mod tests {
         let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
         assert_eq!(result.terminal.status(), "success");
 
-        // Unverified（没有可判定 leaf）不算失败断言：策略只约束可判定失败。
+        // ADR-009：RequirePassed 把 Unverified 视为失败；AllowUnverified 显式放行。
         outcome.acceptance.as_mut().expect("acceptance").status = AcceptanceStatus::Unverified;
         request.acceptance_policy = WorkAcceptancePolicy::RequirePassed;
         let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
+        assert!(
+            matches!(result.terminal, WorkTerminal::Failed { .. }),
+            "RequirePassed must fail Unverified: {:?}",
+            result.terminal
+        );
+        request.acceptance_policy = WorkAcceptancePolicy::AllowUnverified;
+        let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
         assert_eq!(result.terminal.status(), "success");
+
+        // AllowUnverified 仍然拒绝 Failed。
+        outcome.acceptance.as_mut().expect("acceptance").status = AcceptanceStatus::Failed;
+        let result = WorkResult::from_outcome(&request, &outcome, 1, 2);
+        assert!(matches!(result.terminal, WorkTerminal::Failed { .. }));
     }
 
     #[test]
@@ -1455,6 +1568,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_work_evidence_without_raw_references_still_decodes() {
+        let legacy = json!({
+            "seq": 1,
+            "tool": "bash",
+            "argsSha256": "a".repeat(64),
+            "outputSha256": "b".repeat(64),
+            "status": "succeeded"
+        });
+        let evidence: WorkEvidence =
+            serde_json::from_value(legacy).expect("legacy evidence must decode");
+        assert!(evidence.tool_call_id.is_none());
+        assert!(evidence.arguments.is_none());
+        assert!(evidence.output.is_none());
+    }
+
+    #[test]
+    fn legacy_work_result_without_review_gate_still_decodes() {
+        let result = WorkResult::failure(&request(), "boom", 1, 2);
+        let mut wire = serde_json::to_value(&result).expect("serialize");
+        wire.as_object_mut().expect("object").remove("reviewGate");
+        let decoded: WorkResult = serde_json::from_value(wire).expect("legacy result must decode");
+        assert!(decoded.review_gate.is_none());
+    }
+
+    #[test]
     fn skipped_result_has_no_run_id() {
         let mut value = request();
         value.run_id = RunId::new("run-1");
@@ -1470,6 +1608,7 @@ mod tests {
             evidence: Vec::new(),
             session_file: None,
             isolation: None,
+            review_gate: None,
             started_at_ms: 1,
             finished_at_ms: 2,
         };
@@ -1890,5 +2029,31 @@ mod tests {
             finished.updated_at_ms > released.updated_at_ms,
             "finish must advance updatedAtMs"
         );
+    }
+
+    #[test]
+    fn profile_hash_tracks_behavior_but_not_source_paths() {
+        let definition = crate::agent_definition::builtin_agent_definitions()
+            .into_iter()
+            .find(|definition| definition.name == "general-purpose")
+            .expect("builtin general-purpose");
+        let base = compute_profile_hash(&definition);
+        assert_eq!(base.len(), 64);
+
+        // system prompt 变化会改变 Worker 行为。
+        let mut changed_prompt = definition.clone();
+        changed_prompt.prompt.push_str(" Be extra careful.");
+        assert_ne!(base, compute_profile_hash(&changed_prompt));
+
+        // 模型/工具/权限模式同样属于行为字段。
+        let mut changed_model = definition.clone();
+        changed_model.model = crate::agent_definition::AgentModel::Named("other/model".into());
+        assert_ne!(base, compute_profile_hash(&changed_model));
+
+        // source/file_path/description 不影响执行行为，不能造成跨机器假漂移。
+        let mut relocated = definition.clone();
+        relocated.file_path = Some(std::path::PathBuf::from("/other/machine/agent.md"));
+        relocated.description = "different prose".to_string();
+        assert_eq!(base, compute_profile_hash(&relocated));
     }
 }

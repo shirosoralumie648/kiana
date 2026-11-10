@@ -57,10 +57,11 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
     }
     assert_eq!(
         panel_command_names().collect::<Vec<_>>(),
-        vec!["permissions", "tasks"]
+        vec!["permissions", "tasks", "work", "restore"]
     );
     assert!(is_panel_command("permissions"));
     assert!(is_panel_command("tasks"));
+    assert!(is_panel_command("work"));
     assert!(!is_panel_command("mcp"));
 }
 
@@ -69,6 +70,7 @@ fn command_text_matching_is_exact_and_ignores_surrounding_space() {
     assert!(is_panel_command_text("/tasks"));
     assert!(is_panel_command_text("  /tasks   "));
     assert!(is_panel_command_text("/tasks all"));
+    assert!(is_panel_command_text("/work use 3"));
     assert!(!is_panel_command_text("/tasksfoo"));
     assert!(!is_panel_command_text("/mcp"));
     assert!(!is_panel_command_text("hello /tasks"));

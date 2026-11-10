@@ -183,8 +183,8 @@ use kiana_hooks::{
     HookRunnerConfig, HookSource, HookTurnState, HooksConfig, HttpHookPolicy,
 };
 use kiana_permissions::{
-    ApprovalDecision, ApprovalScope, PermissionDecision, PermissionEngine, PermissionFlags,
-    PermissionMode, PermissionPolicy, PermissionRequest, PermissionRule,
+    ApprovalDecision, ApprovalScope, PERMISSION_PATHS_ARG, PermissionDecision, PermissionEngine,
+    PermissionFlags, PermissionMode, PermissionPolicy, PermissionRequest, PermissionRule,
 };
 use kiana_resources::loader::{ResourceExtensionPath, ResourceExtensionPaths, ResourceLoader};
 use kiana_resources::mcp_annotations::{allows_persistent_approval, apply_mcp_annotations};
@@ -1049,6 +1049,17 @@ struct RecoveryReplaySeed {
     message: kiana_agent_core::AgentMessage,
 }
 
+/// 本轮召回注入的 `<memory-context>` 消息（typed per-run overlay）。
+///
+/// 保留完整 `AgentMessage` 与消息键：`prepare_request` 在重建请求时按消息键识别并
+/// 重新附加；`MessageEnd`/`AgentEnd` 按同一键跳过持久化与公开事件。队列在每次 run
+/// 开始时清空，因此不会跨轮泄漏。
+#[derive(Debug, Clone)]
+struct PendingMemoryContext {
+    message: kiana_agent_core::AgentMessage,
+    message_key: String,
+}
+
 impl AgentSessionError {
     /// 包装任意错误文本（TS 的 `Error.message`）。
     pub fn other(message: impl Into<String>) -> Self {
@@ -1748,7 +1759,7 @@ pub(crate) struct Core {
     run_sequence: AtomicU64,
     /// 由召回注入的瞬时 user 消息正文。它们在 `MessageEnd` 时被识别并跳过持久化，
     /// 对外事件也不展示（`<memory-context>` 是参考数据，不是用户真实输入）。
-    pending_memory_contexts: Mutex<Vec<String>>,
+    pending_memory_contexts: Mutex<Vec<PendingMemoryContext>>,
     /// settings/env 是否显式关闭了权限检查（`permissions.off`）。
     permissions_disabled: bool,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
@@ -1883,6 +1894,9 @@ pub(crate) struct Core {
     /// 键仍是 8 个内建 `ToolName`，但 `edit` 槽的 `definition.name` 可能按模型路由为
     /// `apply_patch`（见 week 7）。需要模型可见名字时读 `definition.name`。
     base_tool_definitions: Mutex<IndexMap<String, ToolDefinition>>,
+    /// 模型可见 `task` 工具的委派桥；`Core::new` 时为 `None`，由
+    /// `AgentSession::new` 在构造出会话门面后安装。
+    task_delegator: Mutex<Option<Arc<dyn crate::subagent::task_tool::TaskDelegator>>>,
     /// `edit` 槽当前实际的模型可见工具名（`edit` 或 `apply_patch`）。
     ///
     /// `base_tool_definitions` 的键不随模型路由变化，因此激活名单/允许列表必须借助
@@ -1938,6 +1952,8 @@ pub(crate) struct Core {
     pending_hook_contexts: Mutex<Vec<String>>,
     /// 最近一次手动压缩的收敛观测（`compact()` 成功提交后写入）。
     last_condensation: Mutex<Option<CondensationEvent>>,
+    /// 最近一次已组装请求的上下文版本（W-02；只读诊断，不含请求正文）。
+    last_context_revision: Mutex<Option<crate::work_context::ContextRevision>>,
     /// 第 9 周：会话级 OTel 埋点（无 exporter 时为内存 context，仍可测试）。
     telemetry: Arc<SessionTelemetry>,
     /// 当前 run 的 collector（TUI/评测汇总）；每个 run 新建。
@@ -2348,20 +2364,6 @@ impl Core {
                     .filter(|value| !value.trim().is_empty())
             })
             .or_else(|| settings_language(&settings_manager));
-        // 第 11 周后半：恢复分类先于任何修复。只对 InterruptedTurn 写 canonical
-        // （合成 failed tool result + turn 标记）；InterruptedPrompt/DegradedHistory
-        // 只影响请求视图。分类结果保存在 Core 上供宿主读取 continuation。
-        let initial_recovery = plan_manager_recovery(&session_manager);
-        let recovery_diagnostic = match initial_recovery.classification.class {
-            RecoveryClass::InterruptedTurn => match initial_recovery.apply(&mut session_manager) {
-                Ok(_) => None,
-                Err(error) => Some(format!("session recovery repair failed: {error}")),
-            },
-            _ => None,
-        };
-        let pending_recovery = initial_recovery.continuation();
-        // plan / plan-mode 状态从会话里的 `plan-mode` 自定义条目恢复（最新的生效）。
-        let plan_state = plan_state_from_entries(&session_manager.get_branch(None));
         // 连续性接线默认关闭；KIANA_CONTINUITY=1 时才创建状态目录与执行 claim。
         let continuity_options = if continuity_disabled {
             // settings 显式关闭：环境变量只是部署侧的额外开关，不能把它重新打开。
@@ -2374,11 +2376,41 @@ impl Core {
             }
         };
         let continuity = continuity_options.map(ContinuityRuntime::new);
-        let execution_refusal = continuity.as_ref().and_then(|runtime| {
-            runtime
-                .begin_session(session_manager.get_session_id())
-                .err()
+        // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
+        // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成
+        // tool result；Busy 路径必须零写入。`acquire_existing_writer_lease` 只对已存在
+        // 的会话文件取锁，新会话在第一次 append 时再取。
+        let writer_lease_refusal = session_manager
+            .acquire_existing_writer_lease()
+            .err()
+            .map(|error| error.to_string());
+        let execution_refusal = writer_lease_refusal.or_else(|| {
+            continuity.as_ref().and_then(|runtime| {
+                runtime
+                    .begin_session(session_manager.get_session_id())
+                    .err()
+            })
         });
+        // 恢复分类先于任何修复。只对 InterruptedTurn 写 canonical（合成 failed tool
+        // result + turn 标记）；InterruptedPrompt/DegradedHistory 只影响请求视图。
+        // 分类结果保存在 Core 上供宿主读取 continuation；执行权被拒时只分类不应用。
+        let initial_recovery = plan_manager_recovery(&session_manager);
+        let recovery_diagnostic = if execution_refusal.is_some() {
+            None
+        } else {
+            match initial_recovery.classification.class {
+                RecoveryClass::InterruptedTurn => {
+                    match initial_recovery.apply(&mut session_manager) {
+                        Ok(_) => None,
+                        Err(error) => Some(format!("session recovery repair failed: {error}")),
+                    }
+                }
+                _ => None,
+            }
+        };
+        let pending_recovery = initial_recovery.continuation();
+        // plan / plan-mode 状态从会话里的 `plan-mode` 自定义条目恢复（最新的生效）。
+        let plan_state = plan_state_from_entries(&session_manager.get_branch(None));
         let snapshot = Arc::new(SessionSnapshot::new(&session_manager));
         let (allowed_tools, allowlist_filters_mcp) = match allowed_tool_names {
             Some(names) => {
@@ -2404,12 +2436,22 @@ impl Core {
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
             Arc::new(Mutex::new(None));
         let error_slot = Arc::clone(&pending_stream_error);
+        // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
+        // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
+        // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
+        let apply_policy_in_wrapper = !builtin_stream_function;
         let standard_stream_function: StreamFn = Arc::new(move |model, context, options| {
             let original = Arc::clone(&original_stream);
             let pending = lock(&error_slot).take();
             Box::pin(async move {
                 if let Some(error) = pending {
                     return Err(error);
+                }
+                let mut options = options;
+                if apply_policy_in_wrapper {
+                    let mut simple = options.take().unwrap_or_default();
+                    apply_session_request_policy(&model, &context, &mut simple)?;
+                    options = Some(simple);
                 }
                 original(model, context, options).await
             })
@@ -2603,6 +2645,7 @@ impl Core {
             last_activity_outcome: Mutex::new(AgentActivityOutcome::Completed),
             deferred_settled_actions: Mutex::new(Vec::new()),
             base_tool_definitions: Mutex::new(IndexMap::new()),
+            task_delegator: Mutex::new(None),
             edit_tool_name: Mutex::new("edit".to_string()),
             tool_registry: Mutex::new(IndexMap::new()),
             custom_tool_names: Mutex::new(HashSet::new()),
@@ -2623,6 +2666,7 @@ impl Core {
             pending_recovery_attachment: Mutex::new(None),
             pending_hook_contexts: Mutex::new(Vec::new()),
             last_condensation: Mutex::new(None),
+            last_context_revision: Mutex::new(None),
             telemetry,
             run_collector: Mutex::new(None),
             agent_run_span: Mutex::new(None),
@@ -2654,29 +2698,36 @@ impl Core {
     }
 
     /// 该消息是否是召回注入的 `<memory-context>` 参考消息。
+    ///
+    /// 用消息键（role/content/timestamp）而不是纯文本匹配：同一段文本可能是用户真实
+    /// 输入，不能因为内容相同就被当成召回数据跳过持久化。
     fn is_pending_memory_context(&self, message: &AgentMessage) -> bool {
         if message.role() != "user" {
             return false;
         }
-        let text = agent_message_text(message);
+        let key = message_key(message);
         lock(&self.pending_memory_contexts)
             .iter()
-            .any(|content| content == &text)
+            .any(|pending| pending.message_key == key)
     }
 
-    /// 取出（消费）一条待注入消息；只用于 MessageEnd 的持久化分支。
-    fn take_pending_memory_context(&self, message: &AgentMessage) -> bool {
-        if message.role() != "user" {
-            return false;
-        }
-        let text = agent_message_text(message);
-        let mut pending = lock(&self.pending_memory_contexts);
-        match pending.iter().position(|content| content == &text) {
-            Some(index) => {
-                pending.remove(index);
-                true
+    /// 把本轮召回消息追加到请求副本（已存在同键消息时不重复）。
+    ///
+    /// 只修改请求副本，不写 canonical；`prepare_request` 的每条返回分支都要调用。
+    fn attach_pending_memory_overlays(&self, context: &mut AgentContext) {
+        let overlays: Vec<AgentMessage> = lock(&self.pending_memory_contexts)
+            .iter()
+            .map(|pending| pending.message.clone())
+            .collect();
+        for overlay in overlays {
+            let key = message_key(&overlay);
+            if !context
+                .messages
+                .iter()
+                .any(|message| message_key(message) == key)
+            {
+                context.messages.push(overlay);
             }
-            None => false,
         }
     }
 
@@ -2703,6 +2754,78 @@ impl Core {
 
     fn projection(&self) -> SessionProjection {
         self.with_session(SessionManager::build_session_projection)
+    }
+
+    /// 当前分支上最后一次显式选择的 Work（W-02）。
+    ///
+    /// 标记是 custom entry：不进入 LLM 上下文，只用于把历史片段归属到 Work。
+    fn active_work_id(&self) -> Option<crate::subagent::WorkId> {
+        crate::work_context::active_work_from_entries(&self.branch())
+    }
+
+    /// 把 active Work 的状态/验收/证据摘要注入本次请求副本（W-02）。
+    ///
+    /// 只影响请求副本，不写会话；账本不可读时降级为“没有摘要”并留下诊断。
+    async fn attach_active_work_context(
+        &self,
+        context: &mut AgentContext,
+        active_work: Option<crate::subagent::WorkId>,
+    ) {
+        use crate::subagent::work::WorkStore as _;
+
+        let Some(work_id) = active_work else {
+            return;
+        };
+        let Some(store) = self
+            .continuity
+            .as_ref()
+            .and_then(|continuity| continuity.work_store())
+            .cloned()
+        else {
+            return;
+        };
+        let session_id = self.session_id();
+        let record = match store.load(&session_id, work_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return,
+            Err(error) => {
+                if let Some(continuity) = &self.continuity {
+                    continuity.push_diagnostic(format!(
+                        "active work {} context is unavailable: {error}",
+                        work_id.0
+                    ));
+                }
+                return;
+            }
+        };
+        let text = crate::work_context::work_context_attachment(&record);
+        context
+            .messages
+            .push(AgentMessage::Standard(Message::System(SystemMessage {
+                role: SystemRole::System,
+                content: SystemContent::Text(text),
+                sections: None,
+                tools_added: None,
+                tools_removed: None,
+                timestamp: now_ms(),
+            })));
+    }
+
+    /// 记录本次实际组装的请求副本摘要（W-02 可观测性）。
+    fn record_context_revision(
+        &self,
+        scoped: &crate::work_context::ScopedProjection,
+        context: &AgentContext,
+    ) {
+        let token_estimate = estimate_messages_tokens(&context.messages);
+        let revision = crate::work_context::build_context_revision(
+            &self.session_id(),
+            scoped,
+            context,
+            token_estimate,
+            now_ms().max(0) as u64,
+        );
+        *lock(&self.last_context_revision) = Some(revision);
     }
 
     /// `newEntries.find((e) => e.type === "compaction" && e.summary === summary)`。
@@ -3324,7 +3447,7 @@ impl Core {
             let final_message = replaced_message.clone().unwrap_or_else(|| message.clone());
             let mut entry_id: Option<String> = None;
             // 召回注入的 `<memory-context>` 只参与当前请求，不写会话文件。
-            if !self.take_pending_memory_context(&final_message) {
+            if !self.is_pending_memory_context(&final_message) {
                 // InterruptedPrompt 的重放：原 user 消息已经是一条 canonical entry，这里
                 // 只建立消息键到原 entry id 的映射，绝不 append 新 user entry。
                 let replay_entry_id = if final_message.role() == "user" {
@@ -3711,7 +3834,9 @@ impl Core {
             .is_some_and(|plan| plan.classification.class != RecoveryClass::Clean)
     }
 
-    /// 该 entry id 是否已经重放过（canonical 里的 `kiana.recovery-replay` 标记）。
+    /// 该 entry id 是否已经**派发过**重放（canonical 里的 `kiana.recovery-replay` 标记）。
+    ///
+    /// 只看 dispatched，不看 intent：intent 表示“计划重放”，失败后允许重试。
     fn recovery_replay_recorded(&self, entry_id: &str) -> bool {
         self.branch().iter().any(|entry| match entry {
             kiana_session_core::session_manager::SessionEntry::Custom(custom) => {
@@ -3726,11 +3851,36 @@ impl Core {
         })
     }
 
-    /// 持久化“已重放”标记（custom entry，不进入 LLM 上下文）。
+    /// 持久化“已派发”标记（custom entry，不进入 LLM 上下文）。
     fn record_recovery_replay(&self, entry_id: &str) -> Result<(), AgentSessionError> {
         let data = JsonValue::String(entry_id.to_string());
         self.with_session_mut(|manager| {
             manager.append_custom_entry(RECOVERY_REPLAY_MARKER, Some(data.clone()))
+        })
+        .map_err(|error| AgentSessionError::other(error.to_string()))?;
+        Ok(())
+    }
+
+    /// 该 entry id 是否已有重放意图（避免重试时重复写 intent）。
+    fn recovery_replay_intent_recorded(&self, entry_id: &str) -> bool {
+        self.branch().iter().any(|entry| match entry {
+            kiana_session_core::session_manager::SessionEntry::Custom(custom) => {
+                custom.custom_type == RECOVERY_REPLAY_INTENT
+                    && custom
+                        .data
+                        .as_ref()
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|value| value == entry_id)
+            }
+            _ => false,
+        })
+    }
+
+    /// 持久化重放意图（发请求前写入；失败不阻止本次尝试）。
+    fn record_recovery_replay_intent(&self, entry_id: &str) -> Result<(), AgentSessionError> {
+        let data = JsonValue::String(entry_id.to_string());
+        self.with_session_mut(|manager| {
+            manager.append_custom_entry(RECOVERY_REPLAY_INTENT, Some(data.clone()))
         })
         .map_err(|error| AgentSessionError::other(error.to_string()))?;
         Ok(())
@@ -4075,6 +4225,49 @@ impl Core {
 }
 
 /// 权限层阻止工具调用时的统一返回。
+/// 把 `apply_patch` 的补丁文本解析成权限层可见的目标路径。
+///
+/// `apply_patch` 的参数只有一段补丁文本，权限分类器原本看不到任何路径（只能按
+/// `Other` 整个工具批准）。这里复用真正的补丁解析器，把 Add/Delete/Update/Move
+/// 的目标路径写成 [`PERMISSION_PATHS_ARG`]，让写策略、受保护目录、PathPrefix 规则与
+/// 持久批准的路径范围都能生效。解析失败时不注入路径：请求仍是 `Write`，但没有可批准
+/// 的目标，审批只能“允许一次”，不会退化成整个工具放行。
+fn with_apply_patch_permission_paths(mut args: JsonValue) -> JsonValue {
+    if let Some(folded) = kiana_tools::apply_patch::prepare_apply_patch_arguments(&mut args) {
+        args = folded;
+    }
+    let Some(patch) = args.get("patch").and_then(JsonValue::as_str) else {
+        return args;
+    };
+    let Ok(hunks) = kiana_tools::streaming_parser::parse_patch(patch) else {
+        return args;
+    };
+    let mut paths: Vec<JsonValue> = Vec::new();
+    for hunk in hunks {
+        match hunk {
+            kiana_tools::streaming_parser::Hunk::AddFile { path, .. }
+            | kiana_tools::streaming_parser::Hunk::DeleteFile { path } => {
+                paths.push(JsonValue::String(path));
+            }
+            kiana_tools::streaming_parser::Hunk::UpdateFile {
+                path, move_path, ..
+            } => {
+                paths.push(JsonValue::String(path));
+                if let Some(move_path) = move_path {
+                    paths.push(JsonValue::String(move_path));
+                }
+            }
+        }
+    }
+    if paths.is_empty() {
+        return args;
+    }
+    if let Some(object) = args.as_object_mut() {
+        object.insert(PERMISSION_PATHS_ARG.to_string(), JsonValue::Array(paths));
+    }
+    args
+}
+
 fn blocked_tool_result(reason: String) -> BeforeToolCallResult {
     BeforeToolCallResult {
         block: Some(true),
@@ -4102,6 +4295,10 @@ pub(crate) fn with_shell_command_prefix(args: &JsonValue, prefix: &str) -> JsonV
 /// 审批对话框的固定选项文本（UI 返回同一字符串）。
 /// InterruptedPrompt 重放标记（custom entry，不进入 LLM 上下文）。
 const RECOVERY_REPLAY_MARKER: &str = "kiana.recovery-replay";
+/// 重放意图标记：在发请求前写入；只有 [RECOVERY_REPLAY_MARKER] 才表示“已派发”。
+///
+/// 两阶段标记避免 `start_run` 失败后永久抑制重放（旧实现先写 dispatched 再发请求）。
+const RECOVERY_REPLAY_INTENT: &str = "kiana.recovery-replay-intent";
 const APPROVAL_ALLOW_ONCE: &str = "Allow once";
 const APPROVAL_ALWAYS: &str = "Always allow";
 const APPROVAL_REJECT: &str = "Reject";
@@ -4717,7 +4914,6 @@ impl Core {
         context: &BeforeToolCallContext,
         hook_allowed: bool,
     ) -> Option<BeforeToolCallResult> {
-        let engine = lock(&self.permissions).clone()?;
         let builtin = !lock(&self.custom_tool_names).contains(&context.tool_call.name);
         let args = self.permission_args(&context.tool_call.name, builtin, context.args.get());
         let request = PermissionRequest::from_tool_call_with(
@@ -4726,6 +4922,11 @@ impl Core {
             self.cwd.as_str(),
             builtin,
         );
+        // ADR-005 Stage 1：凭据路径地板先于权限引擎，也先于“没有引擎”的早退。
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            return Some(blocked_tool_result(reason));
+        }
+        let engine = lock(&self.permissions).clone()?;
         self.refusal_for(&engine, &request, hook_allowed)
             .await
             .map(blocked_tool_result)
@@ -4734,12 +4935,15 @@ impl Core {
     /// 扩展**直接**执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）时的权限
     /// 检查。这两条路径不经过 `before_tool_call`，必须由扩展宿主回调到这里。
     async fn tool_permission_refusal(&self, tool_name: String, args: JsonValue) -> Option<String> {
-        let engine = lock(&self.permissions).clone()?;
         let builtin = !lock(&self.custom_tool_names).contains(&tool_name);
         let args = self.permission_args(&tool_name, builtin, args);
         let request =
             PermissionRequest::from_tool_call_with(&tool_name, &args, self.cwd.as_str(), builtin);
         self.record_touched_paths(&request);
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            return Some(reason);
+        }
+        let engine = lock(&self.permissions).clone()?;
         // 扩展直接执行的工具没有 PreToolUse hook 的 allow 结论。
         self.refusal_for(&engine, &request, false).await
     }
@@ -4917,6 +5121,17 @@ impl Core {
         definitions
     }
 
+    /// 当前会话的 `task` 工具定义；委派桥尚未安装时返回 `None`。
+    ///
+    /// 工具默认 `default_active = false`，是否可见由激活名单决定（ADR-007）。
+    fn task_tool_definition(&self) -> Option<(String, ToolDefinition)> {
+        let delegator = lock(&self.task_delegator).clone()?;
+        Some((
+            crate::subagent::task_tool::TASK_TOOL_NAME.to_string(),
+            crate::subagent::task_tool::create_task_tool_definition(delegator),
+        ))
+    }
+
     /// 用当前选项重建 `base_tool_definitions`。
     ///
     /// 调用方提供了 `base_tools_override` 时不重建（宿主完全接管工具集）。
@@ -4931,6 +5146,9 @@ impl Core {
             base.clear();
             for (name, definition) in definitions {
                 base.insert(name.as_str().to_string(), definition);
+            }
+            if let Some((name, definition)) = self.task_tool_definition() {
+                base.insert(name, definition);
             }
         }
         if self.is_agent_run_active.load(Ordering::SeqCst) {
@@ -5096,6 +5314,9 @@ impl Core {
         {
             return with_shell_command_prefix(&args, &prefix);
         }
+        if builtin && tool_name == "apply_patch" {
+            return with_apply_patch_permission_paths(args);
+        }
         args
     }
 
@@ -5103,7 +5324,6 @@ impl Core {
     ///
     /// 返回拒绝/未确认时的提示文本。
     async fn bash_refusal(&self, command: &str) -> Option<String> {
-        let engine = lock(&self.permissions).clone()?;
         let args = JsonValue::Object(
             [(
                 "command".to_string(),
@@ -5113,6 +5333,10 @@ impl Core {
             .collect(),
         );
         let request = PermissionRequest::from_tool_call("bash", &args, self.cwd.as_str());
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            return Some(reason);
+        }
+        let engine = lock(&self.permissions).clone()?;
         self.refusal_for(&engine, &request, false).await
     }
 
@@ -5133,11 +5357,20 @@ impl Core {
         let reason = self
             .permission_refusal_inner(engine, request, hook_allowed)
             .await?;
+        Some(self.permission_denied_message(request, reason).await)
+    }
+
+    /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
+    async fn permission_denied_message(
+        &self,
+        request: &PermissionRequest,
+        reason: String,
+    ) -> String {
         let Some(outcome) = self
             .permission_denied_hook(&request.tool_name, &request.args, &reason)
             .await
         else {
-            return Some(reason);
+            return reason;
         };
         let mut message = reason;
         if outcome.retry == Some(true) {
@@ -5149,7 +5382,56 @@ impl Core {
             message.push('\n');
             message.push_str(&feedback);
         }
-        Some(message)
+        message
+    }
+
+    /// ADR-005 Stage 1 安全地板：凭据路径先于权限引擎与会话批准拒绝。
+    ///
+    /// 显式 `bypass` 模式是用户关闭全部检查的授权；没有权限引擎的默认会话仍受地板
+    /// 保护。地板的拒绝同样运行 `PermissionDenied` hook 并写结构化审计。
+    async fn safety_floor_refusal(&self, request: &PermissionRequest) -> Option<String> {
+        let allow_bypass = lock(&self.permissions)
+            .as_ref()
+            .is_some_and(|engine| engine.mode().is_bypass());
+        let mut roots = vec![std::path::PathBuf::from(&self.cwd)];
+        roots.extend(lock(&self.additional_writable_roots).iter().cloned());
+        if let Some(engine) = lock(&self.permissions).as_ref() {
+            roots.extend(engine.policy().workspace_roots.iter().cloned());
+        }
+        roots.sort();
+        roots.dedup();
+        let reason = kiana_permissions::request_floor_denial(request, &roots, allow_bypass)?;
+        self.emit(AgentSessionEvent::PermissionDenied {
+            tool_name: request.tool_name.clone(),
+            reason: reason.clone(),
+            target: request.target_summary(),
+        });
+        self.record_permission_audit(request, "safety-floor", &reason);
+        Some(self.permission_denied_message(request, reason).await)
+    }
+
+    /// 追加一条结构化权限审计记录（best effort；失败只写诊断）。
+    fn record_permission_audit(&self, request: &PermissionRequest, source: &str, reason: &str) {
+        let Some(session_file) = lock(&self.session_manager)
+            .get_session_file()
+            .map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let record = serde_json::json!({
+            "timestampMs": now_ms(),
+            "sessionId": self.session_id(),
+            "toolName": request.tool_name,
+            "action": request.action.as_str(),
+            "decision": "deny",
+            "source": source,
+            "reason": reason,
+            "target": request.target_summary(),
+            "argsSummary": request.redacted_args_summary(),
+        });
+        if let Err(error) = crate::permission_audit::append(&session_file, &record) {
+            eprintln!("kiana: failed to append permission audit record: {error}");
+        }
     }
 
     async fn permission_refusal_inner(
@@ -5191,6 +5473,7 @@ impl Core {
                     reason: reason.clone(),
                     target,
                 });
+                self.record_permission_audit(request, "policy", &reason);
                 Some(reason)
             }
             PermissionDecision::Ask { prompt, reason } => {
@@ -5214,6 +5497,11 @@ impl Core {
                         ),
                         target,
                     });
+                    self.record_permission_audit(
+                        request,
+                        "no-interactive-ui",
+                        &format!("{reason} No interactive UI is available to approve this action."),
+                    );
                     return Some(message);
                 };
                 // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
@@ -5806,6 +6094,7 @@ impl Core {
         self.run_auto_compaction(CompactionReason::Overflow, false)
             .await;
         context.messages = self.projection().messages;
+        self.attach_pending_memory_overlays(context);
         let transcript = transcript_for_context(context);
         match precheck_input_with_defaults(&transcript, model) {
             Ok(_) => None,
@@ -5835,8 +6124,12 @@ impl Core {
             let previous = previous_prepare.clone();
             async move {
                 let projection = self.projection();
+                // W-02：显式 active Work 时只投影该 Work 的片段到请求副本；
+                // 没有 active Work 时与旧行为逐字节一致。
+                let scoped =
+                    crate::work_context::scope_projection(&projection, self.active_work_id());
                 let canonical_context = AgentContext {
-                    messages: projection.messages.clone(),
+                    messages: scoped.messages.clone(),
                     tools: Some(self.agent.tools()),
                 };
                 let previous = match &previous {
@@ -5865,10 +6158,18 @@ impl Core {
                     .as_ref()
                     .and_then(|update| update.thinking_level)
                     .unwrap_or_else(|| self.agent.thinking_level());
-                (previous, context, projection, model, thinking_level, failed)
+                (
+                    previous,
+                    context,
+                    projection,
+                    scoped,
+                    model,
+                    thinking_level,
+                    failed,
+                )
             }
         };
-        let (previous, mut context, projection, model, thinking_level, failed) =
+        let (previous, mut context, projection, mut scoped, model, thinking_level, failed) =
             prepare(request.context, signal.clone(), failed).await;
         // 压缩后的 hidden context：作为 system 消息注入本次请求副本，不写入会话、
         // 不伪造 tool result；放不进模型窗口时丢弃（避免恢复附件本身触发 overflow）。
@@ -5877,14 +6178,19 @@ impl Core {
             self.attach_hook_contexts(&mut context);
             self.attach_recovery_context(&mut context, model.as_ref());
         }
+        // 召回消息不在 canonical projection 里；每次重建请求都要重新附加。
+        self.attach_pending_memory_overlays(&mut context);
         let Some(model) = model else {
             return previous;
         };
         if !is_virtual_model(&model) {
+            self.attach_active_work_context(&mut context, scoped.work_id)
+                .await;
             // 第 9 周输入预检：超窗时先压缩，仍超窗则让本次请求在流函数入口失败（零请求）。
             if let Some(error) = self.ensure_request_fits_context(&model, &mut context).await {
                 *lock(&self.pending_stream_error) = Some(error);
             }
+            self.record_context_revision(&scoped, &context);
             return Some(kiana_agent_core::types::AgentRequestUpdate {
                 context: Some(context),
                 model: Some(model),
@@ -5932,6 +6238,7 @@ impl Core {
                     kiana_ai::AiErrorKind::Other,
                     error.message(),
                 ));
+                self.record_context_revision(&scoped, &context);
                 return Some(kiana_agent_core::types::AgentRequestUpdate {
                     context: Some(context),
                     model: Some(model),
@@ -5967,17 +6274,23 @@ impl Core {
         if self.exceeds_compaction_threshold(&route.model, &projection) {
             self.run_auto_compaction(CompactionReason::Threshold, false)
                 .await;
-            let (_, new_context, _, _, _, _) = prepare(context.clone(), signal.clone(), None).await;
+            let (_, new_context, _, new_scoped, _, _, _) =
+                prepare(context.clone(), signal.clone(), None).await;
             context = new_context;
+            scoped = new_scoped;
         }
         self.attach_hook_contexts(&mut context);
         self.attach_recovery_context(&mut context, Some(&route.model));
+        self.attach_pending_memory_overlays(&mut context);
+        self.attach_active_work_context(&mut context, scoped.work_id)
+            .await;
         if let Some(error) = self
             .ensure_request_fits_context(&route.model, &mut context)
             .await
         {
             *lock(&self.pending_stream_error) = Some(error);
         }
+        self.record_context_revision(&scoped, &context);
         Some(kiana_agent_core::types::AgentRequestUpdate {
             context: Some(context),
             model: Some(route.model),
@@ -5989,23 +6302,29 @@ impl Core {
         let projection = self.projection();
         let model = self.current_model();
         let Some(model) = model else {
-            return AgentContext {
+            let mut next = AgentContext {
                 messages: projection.messages,
                 ..context
             };
+            self.attach_pending_memory_overlays(&mut next);
+            return next;
         };
         if is_virtual_model(&model) || !self.exceeds_compaction_threshold(&model, &projection) {
-            return AgentContext {
+            let mut next = AgentContext {
                 messages: projection.messages,
                 ..context
             };
+            self.attach_pending_memory_overlays(&mut next);
+            return next;
         }
         self.run_auto_compaction(CompactionReason::Threshold, false)
             .await;
-        AgentContext {
+        let mut next = AgentContext {
             messages: self.projection().messages,
             ..context
-        }
+        };
+        self.attach_pending_memory_overlays(&mut next);
+        next
     }
 
     // -- 压缩 ---------------------------------------------------------------
@@ -8590,12 +8909,16 @@ impl Core {
             && let Some(memory) = &self.memory
             && let Some(content) = memory.recall(query).await
         {
-            lock(&self.pending_memory_contexts).push(content.clone());
-            messages.push(AgentMessage::Standard(Message::User(UserMessage {
+            let memory_message = AgentMessage::Standard(Message::User(UserMessage {
                 role: UserRole::User,
                 content: UserContent::Blocks(vec![text_content(content)]),
                 timestamp: now_ms(),
-            })));
+            }));
+            lock(&self.pending_memory_contexts).push(PendingMemoryContext {
+                message_key: message_key(&memory_message),
+                message: memory_message.clone(),
+            });
+            messages.push(memory_message);
         }
         messages.extend(
             std::mem::take(&mut *lock(&self.pending_next_turn_messages))
@@ -10432,12 +10755,28 @@ pub struct AgentSession {
 /// - 权限策略取当前引擎的 policy，父会话的 `session_allow` 记录**不**复制；
 /// - 模型取 `agent.model()`（无模型时为默认模型），子代理的 `model: inherit` 使用它。
 impl AgentSession {
+    /// 当前 turn 的稳定身份（`<runSequence>:<turnIndex>`），用于 WorkRecord.parentTurnId。
+    pub fn current_turn_id(&self) -> String {
+        format!(
+            "{}:{}",
+            self.core.run_sequence.load(Ordering::SeqCst),
+            self.core.turn_index.load(Ordering::SeqCst)
+        )
+    }
+
     /// 构造子代理父上下文快照。
     pub fn subagent_parent_context(&self) -> crate::subagent::SubagentParentContext {
         let session_id = lock(&self.core.session_manager)
             .get_session_id()
             .to_string();
-        let tools = crate::subagent::ToolPool::new(self.core.get_callable_tools());
+        // ADR-007：子代理不能再次调用 task，否则会把父会话当成新的委派根。
+        let callable: Vec<kiana_agent_core::types::AgentTool> = self
+            .core
+            .get_callable_tools()
+            .into_iter()
+            .filter(|tool| !crate::subagent::task_tool::is_delegation_tool_name(&tool.name))
+            .collect();
+        let tools = crate::subagent::ToolPool::new(callable);
         let policy = lock(&self.core.permissions)
             .as_ref()
             .map(|engine| engine.policy());
@@ -10967,7 +11306,7 @@ impl AgentSession {
         let mut record = crate::subagent::WorkRecord::new(
             request.clone(),
             parent_session_id,
-            None,
+            Some(self.current_turn_id()),
             Some(std::process::id()),
             clock.now_ms(),
         );
@@ -11368,6 +11707,8 @@ impl AgentSession {
         let mut work_budget_used = 0u64;
         let mut last_outcome: Option<crate::subagent::SubagentRunOutcome> = None;
         let mut last_session_file: Option<String> = None;
+        // staged review 的严重度门禁（ADR-009）：跨 stage 累积，收尾时统一应用。
+        let mut review_gate = crate::subagent::stages::ReviewGateSummary::default();
 
         for (index, stage) in stages.iter().enumerate() {
             // 取消/超时后不再为后续 stage 解析 owner、准备运行时。准备失败会被合成
@@ -11384,10 +11725,17 @@ impl AgentSession {
                     receipts,
                     &executions,
                     last_session_file,
+                    &review_gate,
                 ));
             }
             // owner 定义不递归执行自己的 `stages`；owner 名不存在时由加载器报错。
-            let mut owner = match match stage.owner.as_deref() {
+            // 未显式指定 owner 的 review stage 缺省使用只读内建 reviewer（ADR-009），
+            // 不能落回可能带写/执行工具的声明者。
+            let owner_name = stage
+                .owner
+                .as_deref()
+                .or_else(|| crate::subagent::stages::default_stage_owner(stage));
+            let mut owner = match match owner_name {
                 Some(owner) if owner != definition.name => self.load_subagent_definition(owner),
                 _ => Ok(definition.clone()),
             } {
@@ -11404,6 +11752,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
             };
@@ -11426,6 +11775,7 @@ impl AgentSession {
                     receipts,
                     &executions,
                     last_session_file,
+                    &review_gate,
                 ));
             }
             if let Some(max_turns) = stage.budget.max_turns {
@@ -11445,6 +11795,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
             };
@@ -11475,6 +11826,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
             };
@@ -11539,6 +11891,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
             };
@@ -11577,6 +11930,9 @@ impl AgentSession {
             ) {
                 Ok(None) => {}
                 Ok(Some(findings)) => {
+                    // 即使随后 persist 失败，finding 也已经进入门禁汇总：Work 本来
+                    // 就会因 persist 失败而失败，汇总保证审计视图不丢。
+                    review_gate.observe(&findings);
                     if let Err(message) = crate::subagent::stages::persist_review(
                         std::path::Path::new(&self.core.cwd),
                         &self.session_id(),
@@ -11599,6 +11955,7 @@ impl AgentSession {
                             receipts,
                             &executions,
                             last_session_file,
+                            &review_gate,
                         ));
                     }
                 }
@@ -11612,6 +11969,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
             }
@@ -11638,6 +11996,7 @@ impl AgentSession {
                     receipts,
                     &executions,
                     last_session_file,
+                    &review_gate,
                 ));
             }
             match outcome.terminal.terminal {
@@ -11653,6 +12012,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
                 SubagentTerminal::Failed => {
@@ -11670,6 +12030,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
                 SubagentTerminal::Completed => {}
@@ -11709,6 +12070,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
             }
@@ -11727,6 +12089,7 @@ impl AgentSession {
                         receipts,
                         &executions,
                         last_session_file,
+                        &review_gate,
                     ));
                 }
             };
@@ -11750,6 +12113,7 @@ impl AgentSession {
             receipts,
             &executions,
             last_session_file,
+            &review_gate,
         );
         outcome.output = Some(crate::subagent::stages::artifacts_to_json(&artifacts));
         Ok(outcome)
@@ -11771,6 +12135,7 @@ impl AgentSession {
         receipts: Vec<crate::subagent::ToolReceipt>,
         executions: &[crate::acceptance::ExecutionRecord],
         session_file: Option<String>,
+        review_gate: &crate::subagent::stages::ReviewGateSummary,
     ) -> crate::subagent::SubagentRunOutcome {
         let acceptance = crate::acceptance::evaluate_acceptance(
             &request.acceptance_criteria,
@@ -11788,6 +12153,14 @@ impl AgentSession {
             acceptance: None,
             session_file: None,
             isolation: None,
+            link: crate::subagent::SubagentLink::new(
+                self.session_id(),
+                format!("work:{}", request.work_id.0),
+                format!("work:{}-sidechain", request.work_id.0),
+                request.profile.clone(),
+                request.depth,
+            ),
+            review_gate: None,
         });
         match terminal {
             Some(terminal) => outcome.terminal = terminal.with_usage(usage),
@@ -11797,6 +12170,17 @@ impl AgentSession {
         outcome.receipts = receipts;
         outcome.acceptance = Some(acceptance);
         outcome.session_file = session_file;
+        outcome.review_gate = (!review_gate.is_empty()).then(|| review_gate.clone());
+        // ADR-009：review 的 error finding 是阻断级。Cancelled / TimedOut / Failed
+        // 是更高优先级的运行事实，只有“本来成功”的 Work 会被改写成 Failed。
+        if review_gate.blocks()
+            && outcome.terminal.terminal == crate::subagent::SubagentTerminal::Completed
+        {
+            let usage = outcome.terminal.usage;
+            outcome.terminal =
+                crate::subagent::SubagentTerminalState::failed(review_gate.blocking_message())
+                    .with_usage(usage);
+        }
         outcome
     }
 
@@ -12172,6 +12556,20 @@ impl AgentSession {
             });
         }
 
+        // ADR-006：profile 行为字段变化后不能把旧 transcript 当作同一位 Worker 续跑。
+        // 旧记录没有 hash 时允许恢复（兼容已发出的 Work 账本）。
+        if let Some(expected) = &original.request.profile_hash {
+            let actual = crate::subagent::work::compute_profile_hash(&definition);
+            if &actual != expected {
+                return Err(crate::subagent::SubagentError::Agent {
+                    message: format!(
+                        "work {} cannot be resumed: agent profile `{}` changed since the work was created",
+                        work_id.0, original.request.profile
+                    ),
+                });
+            }
+        }
+
         // 先校验宿主给出的续跑输入，再改动账本：空 prompt 不该让原记录先被落定。
         let mut request = original.request.clone();
         request.prompt = continuation_prompt.into();
@@ -12498,6 +12896,52 @@ impl Drop for BashAbortRegistration {
     }
 }
 
+/// `task` 工具的会话线程桥。
+struct SessionTaskDelegator {
+    core: std::sync::Weak<Core>,
+    resource_loader_id: usize,
+}
+
+impl crate::subagent::task_tool::TaskDelegator for SessionTaskDelegator {
+    fn delegate(
+        &self,
+        request: crate::subagent::task_tool::TaskRequest,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> kiana_agent_core::types::BoxFuture<
+        'static,
+        Result<crate::subagent::task_tool::TaskOutcome, kiana_agent_core::types::AgentToolError>,
+    > {
+        let core = self.core.upgrade();
+        let resource_loader_id = self.resource_loader_id;
+        Box::pin(async move {
+            let Some(core) = core else {
+                return Err(kiana_agent_core::types::AgentToolError {
+                    message: "the parent session has been dropped".to_string(),
+                    name: None,
+                    stack: None,
+                });
+            };
+            let session = AgentSession {
+                core,
+                resource_loader_id,
+            };
+            match run_on_session_thread(async move {
+                crate::subagent::task_tool::run_delegation(&session, request, cancel).await
+            })
+            .await
+            {
+                Some(result) => result,
+                None => Err(kiana_agent_core::types::AgentToolError {
+                    message: "the session LocalSet is not running; cannot delegate a task"
+                        .to_string(),
+                    name: None,
+                    stack: None,
+                }),
+            }
+        })
+    }
+}
+
 impl AgentSession {
     /// `new AgentSession(config)`。
     pub fn new(config: AgentSessionConfig) -> Self {
@@ -12522,6 +12966,12 @@ impl AgentSession {
             core: Arc::clone(&core),
             resource_loader_id,
         };
+        // task 工具的执行桥：持有 Core 的 Weak，避免 Core → delegator → AgentSession
+        // 的循环引用；真正的执行在 `run_on_session_thread` 上驱动。
+        *lock(&core.task_delegator) = Some(Arc::new(SessionTaskDelegator {
+            core: Arc::downgrade(&core),
+            resource_loader_id,
+        }));
         if let Some(warmer) = &core.cache_warmer {
             let weak = Arc::downgrade(&core);
             warmer.set_on_warmed(Some(Arc::new(move |entry| {
@@ -12577,12 +13027,18 @@ impl AgentSession {
                 // `ReadStateRegistry`，write/edit/bash 共用同一份 `ExecutionPolicy`；
                 // 权限模式/addDirs 变化后由 `Core::rebuild_builtin_tool_definitions`
                 // 走同一条构造路径。
-                None => self
-                    .core
-                    .builtin_tool_definitions()
-                    .into_iter()
-                    .map(|(name, definition)| (name.as_str().to_string(), definition))
-                    .collect(),
+                None => {
+                    let mut definitions: Vec<(String, ToolDefinition)> = self
+                        .core
+                        .builtin_tool_definitions()
+                        .into_iter()
+                        .map(|(name, definition)| (name.as_str().to_string(), definition))
+                        .collect();
+                    if let Some(task) = self.core.task_tool_definition() {
+                        definitions.push(task);
+                    }
+                    definitions
+                }
             };
         {
             let mut definitions = lock(&self.core.base_tool_definitions);
@@ -13648,6 +14104,11 @@ impl AgentSession {
     /// 返回 `true` 表示确实重放了一次。continuation 只交付一次：调用后
     /// [`Self::take_recovery_continuation`] 为 `None`。
     pub async fn resume_recovery_continuation(&self) -> Result<bool, AgentSessionError> {
+        // I-02：执行权被拒（另一个 writer/执行者）时不得重放；否则会在别人的会话上
+        // 追加 canonical 条目。
+        if self.execution_refusal().is_some() {
+            return Ok(false);
+        }
         let Some(continuation) = self.take_recovery_continuation() else {
             return Ok(false);
         };
@@ -13656,10 +14117,17 @@ impl AgentSession {
                 if self.core.recovery_replay_recorded(&entry_id) {
                     return Ok(false);
                 }
-                // 先持久化标记再发请求：即使进程在响应前被杀，重启也不会再次重放
-                // （at-most-once；标记本身不进入模型上下文）。
+                // 两阶段：先写 intent（计划重放），成功启动并完成后再写 dispatched。
+                // 若 `start_run` 失败，只剩 intent；下次启动仍可重试，不会被永久抑制。
+                // 反过来，若进程在 run 中途被杀，canonical 里的 assistant/tool_call 会让
+                // 分类变成 InterruptedTurn，走合成结果而不是再次重放 user。
+                if !self.core.recovery_replay_intent_recorded(&entry_id) {
+                    self.core.record_recovery_replay_intent(&entry_id)?;
+                }
+                self.core
+                    .start_recovery_replay(message, entry_id.clone())
+                    .await?;
                 self.core.record_recovery_replay(&entry_id)?;
-                self.core.start_recovery_replay(message, entry_id).await?;
                 Ok(true)
             }
             RecoveryContinuation::SyntheticToolResults { .. } => Ok(false),
@@ -15083,6 +15551,37 @@ impl AgentSession {
     }
 
     // -- 会话管理 -----------------------------------------------------------
+
+    /// 显式选择（或清除）active Work（W-02）。
+    ///
+    /// 追加一条 `kiana.work.focus` custom entry；不进入 LLM 上下文，也不修改历史
+    /// 消息。写入失败走 `record_persistence_error`，在 run 结束点暴露。
+    pub fn set_active_work(&self, work_id: Option<crate::subagent::WorkId>) {
+        let data = crate::work_context::focus_marker_data(work_id);
+        match self.core.with_session_mut(|manager| {
+            manager.append_custom_entry(crate::work_context::ACTIVE_WORK_CUSTOM_TYPE, Some(data))
+        }) {
+            Ok(entry_id) => {
+                if let Some(entry) = self
+                    .core
+                    .with_session(|manager| manager.get_entry(&entry_id).cloned())
+                {
+                    self.core.emit(AgentSessionEvent::EntryAppended { entry });
+                }
+            }
+            Err(error) => self.core.record_persistence_error(error),
+        }
+    }
+
+    /// 当前分支上最后一次显式选择的 Work。
+    pub fn active_work(&self) -> Option<crate::subagent::WorkId> {
+        self.core.active_work_id()
+    }
+
+    /// 最近一次请求的上下文版本（W-02）；尚未发出请求时为 `None`。
+    pub fn last_context_revision(&self) -> Option<crate::work_context::ContextRevision> {
+        lock(&self.core.last_context_revision).clone()
+    }
 
     /// `setSessionName(name)`。
     pub fn set_session_name(&self, name: &str) {

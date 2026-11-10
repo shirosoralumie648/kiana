@@ -443,3 +443,24 @@ fn mutating_tool_helper_only_checkpoints_writes_and_exec() {
         .expect("some outcome");
     assert!(matches!(outcome, CheckpointOutcome::Created(_)));
 }
+
+#[test]
+fn a_failed_checkpoint_does_not_poison_turn_deduplication() {
+    let temp = tempfile::tempdir().expect("temp");
+    let workdir = temp.path().join("work");
+    fs::create_dir_all(&workdir).expect("workdir");
+    fs::write(workdir.join("a.txt"), "one").expect("file");
+    // state_dir 的父路径是普通文件：`create_dir_all` 必然失败，模拟磁盘/权限故障。
+    let blocker = temp.path().join("state-file");
+    fs::write(&blocker, "not a directory").expect("blocker");
+    let manager = CheckpointManager::new(blocker.join("child"), CheckpointOptions::default());
+
+    assert!(
+        manager.ensure_checkpoint(&workdir, "turn-1").is_err(),
+        "the first checkpoint must fail"
+    );
+    assert!(
+        manager.ensure_checkpoint(&workdir, "turn-1").is_err(),
+        "a failed checkpoint must not be remembered as AlreadyCheckedThisTurn"
+    );
+}

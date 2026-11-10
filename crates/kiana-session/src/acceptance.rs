@@ -116,6 +116,10 @@ pub struct AcceptanceReport {
     pub status: AcceptanceStatus,
     /// 没有确定性检查的 criterion。
     pub unchecked: Vec<String>,
+    /// 判定时解析到的工作目录（`canonicalize` 成功时是绝对真实路径，否则是原始
+    /// 声明值）。旧记录没有该字段，反序列化为空字符串。
+    #[serde(default)]
+    pub workdir: String,
 }
 
 impl AcceptanceReport {
@@ -129,7 +133,7 @@ impl AcceptanceReport {
 ///
 /// 只有通过 [`Self::record`] 构造（运行时计算哈希）且 [`Self::verify`] 通过的记录
 /// 才能作为 `tests_passed` 的证据。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionRecord {
     /// 工具名。
     pub tool: String,
@@ -154,8 +158,11 @@ impl ExecutionRecord {
         let output = output.into();
         let receipt = ToolReceipt {
             tool: tool.clone(),
+            tool_call_id: String::new(),
             args_sha256: sha256_json(&arguments),
             output_sha256: sha256_hex(output.as_bytes()),
+            arguments: Some(arguments.clone()),
+            output: None,
             status,
             seq,
         };
@@ -245,10 +252,15 @@ pub fn evaluate_acceptance(
     } else {
         AcceptanceStatus::Passed
     };
+    let workdir = fs::canonicalize(&context.workdir)
+        .unwrap_or_else(|_| context.workdir.clone())
+        .to_string_lossy()
+        .into_owned();
     AcceptanceReport {
         leaves,
         status,
         unchecked,
+        workdir,
     }
 }
 
@@ -1978,4 +1990,31 @@ fn bound_detail(text: &str, max_chars: usize) -> String {
     let mut bounded: String = text.chars().take(max_chars.saturating_sub(3)).collect();
     bounded.push_str("...");
     bounded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_records_the_resolved_workdir() {
+        let temp = tempfile::tempdir().expect("temp");
+        let context = AcceptanceContext::new(temp.path(), &[]);
+        let report = evaluate_acceptance(&["file:missing.txt exists".to_string()], &context);
+        assert_eq!(
+            report.workdir,
+            temp.path()
+                .canonicalize()
+                .expect("canonical")
+                .to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn legacy_report_without_workdir_decodes() {
+        let legacy = serde_json::json!({"leaves": [], "status": "unverified", "unchecked": []});
+        let report: AcceptanceReport =
+            serde_json::from_value(legacy).expect("legacy report must decode");
+        assert!(report.workdir.is_empty());
+    }
 }

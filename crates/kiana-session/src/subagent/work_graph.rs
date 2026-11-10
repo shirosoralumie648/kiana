@@ -457,6 +457,7 @@ mod tests {
             max_calls: None,
             read_only: false,
             resumable: true,
+            profile_hash: None,
         }
     }
 

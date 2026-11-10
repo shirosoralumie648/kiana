@@ -221,6 +221,49 @@ fn shell_env_map() -> IndexMap<String, String> {
     env
 }
 
+/// 名字是否看起来持有凭据（ADR-005 Stage 1 环境剥离）。
+///
+/// 与 MCP stdio 的 `is_sensitive_env_name` 使用同一组后缀规则，并额外覆盖几个常见的
+/// 连接串变量。比较前统一转大写，因此 `openai_api_key` 也会命中。
+///
+/// 刻意保留 `SSH_AUTH_SOCK`、`KUBECONFIG` 这类“指向凭据的代理/配置”变量：它们本身
+/// 不是秘密，剥离会让正常的 git/kubectl 工作流断掉；真正的私钥文件由凭据路径地板
+/// （`kiana_permissions::sensitive`）保护。
+pub fn is_sensitive_subprocess_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("_KEY")
+        || upper.contains("_TOKEN")
+        || upper.contains("_SECRET")
+        || upper.contains("_PASSWORD")
+        || upper.contains("_CREDENTIAL")
+        || matches!(
+            upper.as_str(),
+            "DATABASE_URL" | "REDIS_URL" | "MONGODB_URI" | "DOCKER_AUTH_CONFIG"
+        )
+}
+
+/// 原地剥离敏感环境变量；保留其余键的插入顺序。
+pub fn scrub_sensitive_env(env: &mut IndexMap<String, String>) {
+    let keys: Vec<String> = env
+        .keys()
+        .filter(|key| is_sensitive_subprocess_env_name(key))
+        .cloned()
+        .collect();
+    for key in keys {
+        remove_env(env, &key);
+    }
+}
+
+/// bash/powershell 子进程使用的环境快照：完整宿主环境减去敏感凭据变量。
+///
+/// 这是 ADR-005 Stage 1 的默认行为，不依赖权限引擎。显式 `spawn_hook` 仍可在之后
+/// 增删变量（受信任的宿主代码）。
+pub fn scrubbed_shell_env() -> IndexMap<String, String> {
+    let mut env = shell_env_map();
+    scrub_sensitive_env(&mut env);
+    env
+}
+
 /// `BashSpawnContext`：spawn hook 看到的命令、cwd 与环境变量。
 ///
 /// TS: `bash.ts#BashSpawnContext`（`env: NodeJS.ProcessEnv`）。
@@ -1015,7 +1058,7 @@ fn resolve_spawn_context(
     expose_session_environment: bool,
     ctx: &Arc<dyn ExtensionToolContextApi>,
 ) -> BashSpawnContext {
-    let mut env = shell_env_map();
+    let mut env = scrubbed_shell_env();
     for key in [
         "KIANA_SESSION_ID",
         "KIANA_SESSION_FILE",

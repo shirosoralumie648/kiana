@@ -1300,6 +1300,26 @@ impl InteractiveMode {
         self.request_render();
     }
 
+    /// 面板命令的多行稳定文本输出（`muted` 色、逐行加入聊天区）。
+    ///
+    /// 与 `show_status` 的 spinner 不同：命令结果必须留在滚动历史里，用户可以回看。
+    pub(crate) fn show_panel_text(&mut self, text: &str) {
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let chat = Rc::clone(&self.inner.borrow().chat_container);
+        {
+            let mut chat = chat.borrow_mut();
+            chat.add_child(Box::new(Spacer::new()));
+            for line in lines {
+                chat.add_child(Box::new(ThemedText::with_padding(
+                    Box::new(move || fg(ThemeColor::Muted, &line)),
+                    1,
+                    0,
+                )));
+            }
+        }
+        self.request_render();
+    }
+
     /// `showWarning(warningMessage)`：`warning` 色、`paddingX = 1`。
     pub(crate) fn show_warning(&mut self, warning_message: &str) {
         let line = format!("Warning: {warning_message}");

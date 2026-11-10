@@ -30,6 +30,9 @@
 //! [`Subscription::try_recv`] 的帧写到 SSE/WS。
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -204,6 +207,8 @@ struct FeedInner {
     durable_capacity: usize,
     subscribers: HashMap<u64, Arc<SubscriptionState>>,
     durable: VecDeque<Arc<FeedEvent>>,
+    /// durable 事件的 append-only JSONL 日志；`None` 表示纯内存（测试/嵌入）。
+    log_path: Option<PathBuf>,
 }
 
 /// 订阅结果。
@@ -254,7 +259,28 @@ impl EventFeed {
 
     /// 自定义容量。
     pub fn with_limits(queue_capacity: usize, durable_capacity: usize) -> Self {
-        Self {
+        Self::with_limits_and_log(queue_capacity, durable_capacity, None)
+    }
+
+    /// 带 append-only durable 日志的 feed；启动时从日志恢复 replay 与 seq。
+    ///
+    /// 日志只记录 [`EventChannel::Durable`] 事件（streaming update 不入盘，避免把
+    /// 每个 delta 写进磁盘）。每行都是完整的 wire JSON，由 `kiana-json` 编码。
+    pub fn with_log(path: impl Into<PathBuf>) -> Self {
+        Self::with_limits_and_log(
+            DEFAULT_QUEUE_CAPACITY,
+            DEFAULT_DURABLE_CAPACITY,
+            Some(path.into()),
+        )
+    }
+
+    /// 自定义容量 + 可选日志。
+    pub fn with_limits_and_log(
+        queue_capacity: usize,
+        durable_capacity: usize,
+        log_path: Option<PathBuf>,
+    ) -> Self {
+        let feed = Self {
             inner: Arc::new(Mutex::new(FeedInner {
                 next_seq: 1,
                 next_subscriber_id: 1,
@@ -262,7 +288,67 @@ impl EventFeed {
                 durable_capacity: durable_capacity.max(1),
                 subscribers: HashMap::new(),
                 durable: VecDeque::new(),
+                log_path,
             })),
+        };
+        // 显式结束 guard 的作用域：`if let` 的 scrutinee 临时量在 then 分支内仍存活，
+        // 直接在条件里加锁会让 `restore_log` 再次 `lock` 时自死锁。
+        let log_path = {
+            let inner = feed.inner.lock().expect("feed");
+            inner.log_path.clone()
+        };
+        if let Some(path) = log_path {
+            feed.restore_log(&path);
+        }
+        feed
+    }
+
+    /// 从日志恢复 durable replay 与 `next_seq`；损坏/半行跳过。
+    fn restore_log(&self, path: &Path) {
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let mut inner = self.inner.lock().expect("feed");
+        for line in bytes.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(line) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            let Some(seq) = value.get("seq").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(channel) = value
+                .get("channel")
+                .and_then(Value::as_str)
+                .and_then(|channel| match channel {
+                    "durable" => Some(EventChannel::Durable),
+                    "volatile" => Some(EventChannel::Volatile),
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let Some(event_type) = value.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            let event = Arc::new(FeedEvent {
+                seq,
+                channel,
+                event_type: event_type.to_string(),
+                json: Arc::from(text),
+            });
+            inner.next_seq = inner.next_seq.max(seq.saturating_add(1));
+            if channel == EventChannel::Durable {
+                inner.durable.push_back(event);
+            }
+        }
+        while inner.durable.len() > inner.durable_capacity {
+            inner.durable.pop_front();
         }
     }
 
@@ -281,8 +367,11 @@ impl EventFeed {
             event_type,
             data,
         };
-        let json =
-            serde_json::to_string(&wire).map_err(|error| FeedError::Encode(error.to_string()))?;
+        let value =
+            serde_json::to_value(&wire).map_err(|error| FeedError::Encode(error.to_string()))?;
+        // 协议 JSON 必须走 kiana-json（JS 数字/键序/转义语义）；不能用 serde_json 直接
+        // 字符串化。
+        let json = kiana_json::js_object::stringify(&value);
         let event = Arc::new(FeedEvent {
             seq,
             channel,
@@ -294,6 +383,9 @@ impl EventFeed {
             inner.durable.push_back(Arc::clone(&event));
             while inner.durable.len() > inner.durable_capacity {
                 inner.durable.pop_front();
+            }
+            if let Some(path) = &inner.log_path {
+                append_log_line(path, &event.json);
             }
         }
         let mut failed = Vec::new();
@@ -338,16 +430,13 @@ impl EventFeed {
             seq: connected_seq,
             channel: EventChannel::Volatile,
             event_type: CONNECTED_EVENT.to_string(),
-            json: Arc::from(
-                serde_json::json!({
-                    "seq": connected_seq,
-                    "type": CONNECTED_EVENT,
-                    "data": {
-                        "heartbeatIntervalSeconds": HEARTBEAT_INTERVAL_SECS,
-                    }
-                })
-                .to_string(),
-            ),
+            json: Arc::from(kiana_json::js_object::stringify(&serde_json::json!({
+                "seq": connected_seq,
+                "type": CONNECTED_EVENT,
+                "data": {
+                    "heartbeatIntervalSeconds": HEARTBEAT_INTERVAL_SECS,
+                }
+            }))),
         });
         let _ = state.push(connected);
 
@@ -419,6 +508,21 @@ impl EventFeed {
     pub fn next_seq(&self) -> u64 {
         self.inner.lock().expect("feed").next_seq
     }
+}
+
+/// 追加一行 durable 事件到日志。目录/写入失败不影响内存 feed。
+fn append_log_line(path: &Path, json: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    if file.write_all(json.as_bytes()).is_err() || file.write_all(b"\n").is_err() {
+        return;
+    }
+    // durable 事件低频；sync_data 保证崩溃后仍可重放。失败只意味着这一行可能丢。
+    let _ = file.sync_data();
 }
 
 /// `SeqCursor` 错误。
@@ -666,6 +770,57 @@ mod tests {
         feed.publish(EventChannel::Volatile, "e", &1)
             .expect("publish");
         assert!(subscription.is_failed());
+    }
+
+    #[test]
+    fn durable_events_replay_from_log_and_sequence_continues() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiana-event-feed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("events.jsonl");
+        {
+            let feed = EventFeed::with_limits_and_log(16, 16, Some(path.clone()));
+            feed.publish(
+                EventChannel::Volatile,
+                "message_update",
+                &serde_json::json!({"delta": "a"}),
+            )
+            .expect("volatile");
+            feed.publish(
+                EventChannel::Durable,
+                "message_end",
+                &serde_json::json!({"text": "hi"}),
+            )
+            .expect("durable");
+            feed.publish(
+                EventChannel::Durable,
+                "tool_execution_end",
+                &serde_json::json!({"cost": 0.000005}),
+            )
+            .expect("durable");
+            assert_eq!(feed.next_seq(), 4);
+        }
+
+        let feed = EventFeed::with_limits_and_log(16, 16, Some(path));
+        assert_eq!(feed.next_seq(), 4, "sequence must continue after restart");
+        let page = feed.latest_page(10);
+        assert_eq!(page.events.len(), 2, "only durable events are logged");
+        assert_eq!(page.events[0].event_type(), "message_end");
+        assert_eq!(page.events[0].seq(), 2);
+        assert_eq!(page.events[1].event_type(), "tool_execution_end");
+        // kiana-json 必须保留 JS 数字格式：0.000005，而不是 serde_json 的 5e-6。
+        assert!(
+            page.events[1].json().contains("0.000005"),
+            "unexpected wire bytes: {}",
+            page.events[1].json()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

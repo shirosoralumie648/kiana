@@ -43,6 +43,7 @@ use crate::background::{BackgroundTaskManager, BackgroundTaskOptions, DurableTas
 use crate::checkpoint::{CheckpointManager, CheckpointOptions};
 use crate::execution::{
     ExecutionController, ExecutionLease, ExecutionStatus, FileExecutionStore, RecoverResult,
+    claim_is_live,
 };
 use crate::subagent::result::ReceiptStatus;
 use crate::subagent::work_store::DurableWorkStore;
@@ -341,7 +342,7 @@ impl ContinuityRuntime {
                 if let Some(claim) = &state.claim {
                     // `clean_shutdown` 是主动交接：即使进程仍存活也允许下一个会话接管
                     // （不消耗 attempt）。其余活 claim 视为 Busy，避免两个存活进程并发。
-                    if !claim.clean_shutdown && claim.pid.is_none_or(process_is_alive) {
+                    if !claim.clean_shutdown && claim_is_live(claim) {
                         return Err(format!(
                             "session is already being executed by {} (pid {})",
                             claim.owner,
@@ -669,32 +670,6 @@ impl Drop for ContinuityRuntime {
             let _ = lease.clean_shutdown();
         }
     }
-}
-
-/// 进程存活检查。
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    // `pid_t` 是 i32：直接 `as` 会让超出范围的 pid 回绕成负数，而
-    // `kill(-1, 0)` 探测的是“所有可见进程”，会把崩溃遗留的 claim 永久当成活的。
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // 信号 0 只做权限/存在性检查，不发送信号。
-    (unsafe { libc::kill(pid, 0) == 0 })
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// 非 unix 平台没有可靠的存活探测，与 `background` / `isolation` 一致按“不存活”
-/// 处理；否则崩溃遗留的 claim 会让会话永远无法接管。
-#[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    false
 }
 
 /// 一次工具执行是否应记录 agent 写入的路径。

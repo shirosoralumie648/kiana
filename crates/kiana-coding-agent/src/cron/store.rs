@@ -146,37 +146,8 @@ impl ProcessFingerprint {
     }
 }
 
-/// 读取 `/proc/<pid>/stat` 的 starttime（第 22 字段）。
-#[cfg(target_os = "linux")]
-pub fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // comm 可能包含空格/括号；以最后一个 ')' 为界，其后从 state（第 3 字段）开始。
-    let close = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-    // fields[0] = state（字段 3），starttime 是字段 22 → 下标 19。
-    fields.get(19)?.parse::<u64>().ok()
-}
-
-/// 非 Linux 平台没有 `/proc`。
-#[cfg(not(target_os = "linux"))]
-pub fn process_start_time(_pid: u32) -> Option<u64> {
-    None
-}
-
-#[cfg(unix)]
-fn pid_exists(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    // SAFETY: `kill` 只读取 pid。
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn pid_exists(_pid: u32) -> bool {
-    true
-}
+// 进程指纹/存活判断统一由 `kiana-core::process` 提供（Linux starttime + kill/EPERM）。
+pub use kiana_core::process::{pid_exists, process_start_time};
 
 /// 一个 cron job（落盘形状）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -37,6 +37,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use kiana_core::process::{pid_exists, process_start_time};
+
 use crate::subagent::result::sha256_hex;
 
 /// 默认最大尝试次数。
@@ -90,6 +92,9 @@ pub struct ExecutionClaim {
     pub owner: String,
     /// 进程 id（可选）。
     pub pid: Option<u32>,
+    /// 进程启动时间（Linux `/proc/<pid>/stat` 第 22 字段）；用于区分 pid 复用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<u64>,
     /// 开始时间（Unix 毫秒）。
     pub started_at_ms: u64,
     /// 已尝试次数（首次为 1）。
@@ -358,11 +363,13 @@ impl<S: ExecutionStore> ExecutionController<S> {
         session_id: &str,
         owner: impl Into<String>,
     ) -> Result<AcquireResult<S>, ExecutionStoreError> {
+        let pid = std::process::id();
         let claim = ExecutionClaim {
             session_id: session_id.to_string(),
             execution_id: new_execution_id(),
             owner: owner.into(),
-            pid: Some(std::process::id()),
+            pid: Some(pid),
+            start_time: process_start_time(pid),
             started_at_ms: now_millis(),
             attempts: 1,
             clean_shutdown: false,
@@ -380,6 +387,15 @@ impl<S: ExecutionStore> ExecutionController<S> {
         owner: impl Into<String>,
     ) -> Result<RecoverResult<S>, ExecutionStoreError> {
         let owner = owner.into();
+        // 防御性检查：即使调用方没有先做 `begin_session` 的存活检查，也不能接管一个
+        // 仍然存活的 claim。真正活跃的持有者由 pid + starttime 判断。
+        if let Some(state) = self.store.load(session_id)?
+            && let Some(claim) = &state.claim
+            && !claim.clean_shutdown
+            && claim_is_live(claim)
+        {
+            return Ok(RecoverResult::Busy(claim.clone()));
+        }
         let sweep = self
             .store
             .sweep(session_id, now_millis(), self.max_attempts)?;
@@ -927,7 +943,23 @@ fn adopt_claim(
     }
     claim.owner = owner.to_string();
     claim.pid = pid;
+    claim.start_time = pid.and_then(process_start_time);
     Ok(claim.clone())
+}
+
+/// claim 是否指向一个仍然存活的进程。
+///
+/// - 有 pid + starttime：starttime 必须完全一致（防止 pid 复用）。
+/// - 有 pid、无 starttime（旧记录或非 Linux）：退回 `kill(pid, 0)`。
+/// - 无 pid（旧记录）：视为不可存活/可回收；`recover` 会消耗一次 attempt。
+pub(crate) fn claim_is_live(claim: &ExecutionClaim) -> bool {
+    let Some(pid) = claim.pid else {
+        return false;
+    };
+    match claim.start_time {
+        Some(expected) => process_start_time(pid) == Some(expected),
+        None => pid_exists(pid),
+    }
 }
 
 fn new_execution_id() -> String {

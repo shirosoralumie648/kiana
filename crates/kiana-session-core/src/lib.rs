@@ -128,6 +128,8 @@ pub mod session_cwd;
 pub mod session_export;
 /// TS: session-manager.ts#SessionManager
 pub mod session_manager;
+
+pub mod session_writer_lease;
 /// TS: usage-totals.ts#combineUsage
 pub mod usage_totals;
 /// TS: virtual-models.ts#getBranchSelection

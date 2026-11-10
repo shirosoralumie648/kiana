@@ -124,6 +124,7 @@ async fn keeps_extension_tools_active_when_builtin_defaults_are_disabled() {
                 "ls",
                 "powershell",
                 "read",
+                "task",
                 "write"
             ]
         );

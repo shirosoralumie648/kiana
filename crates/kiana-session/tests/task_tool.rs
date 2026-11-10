@@ -1,0 +1,306 @@
+//! W-01：模型可见 `task` 工具垂直切片（ADR-007）。
+
+mod common;
+
+use common::*;
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
+};
+use kiana_ai::types::{JsonObject, StopReason};
+use kiana_session::agent_session::PromptOptions;
+use kiana_session::continuity::ContinuityOptions;
+use kiana_session::subagent::WorkStore;
+use serde_json::json;
+
+fn tool_call_message(name: &str, arguments: serde_json::Value) -> FauxResponseStep {
+    let arguments: JsonObject = serde_json::from_value(arguments).expect("object");
+    FauxResponseStep::Message(faux_assistant_message(
+        faux_tool_call(name, arguments),
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        },
+    ))
+}
+
+fn text_message(text: &str) -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message(text, Default::default()))
+}
+
+fn work_continuity(state_dir: &std::path::Path) -> ContinuityOptions {
+    ContinuityOptions {
+        execution: false,
+        checkpoints: false,
+        background: false,
+        ..ContinuityOptions::new(state_dir)
+    }
+}
+
+fn tool_result_text(harness: &Harness, name: &str) -> String {
+    get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
+        kiana_ai::types::Message::ToolResult(get_tool_result(harness, name)),
+    ))
+}
+
+#[tokio::test]
+async fn task_is_registered_but_inactive_by_default() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        assert!(
+            harness.session.get_tool_definition("task").is_some(),
+            "task definition must exist for explicit activation"
+        );
+        assert!(
+            !harness
+                .session
+                .get_active_tool_names()
+                .iter()
+                .any(|name| name == "task"),
+            "task must not be active by default"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn model_can_delegate_to_a_named_subagent_and_the_parent_records_it() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(
+                ["task", "read", "bash", "edit", "write"]
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            harness
+                .session
+                .get_active_tool_names()
+                .iter()
+                .any(|name| name == "task"),
+            "task must be active when explicitly selected"
+        );
+        // 子代理不能再次调用 task。
+        assert!(
+            !harness
+                .session
+                .subagent_parent_context()
+                .tools
+                .names()
+                .iter()
+                .any(|name| name == "task"),
+            "subagent tool pool must exclude task"
+        );
+
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "inspect fixture",
+                    "prompt": "Report the fixture state in one line.",
+                    "subagent_type": "general-purpose",
+                }),
+            ),
+            text_message("child result"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let result = get_tool_result(&harness, "task");
+        assert!(!result.is_error, "{result:?}");
+        let text = tool_result_text(&harness, "task");
+        assert!(text.contains("child result"), "task result: {text}");
+        let details = result.details.expect("task details");
+        assert_eq!(details["agent"], "general-purpose");
+        assert_eq!(details["persisted"], true);
+        assert_eq!(details["status"], "success");
+        let work_id = details["workId"].as_i64().expect("work id");
+
+        // 父会话追加 spawn 条目，Worker 树可从会话文件重建。
+        let spawn_entries: Vec<_> = harness
+            .session_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                kiana_session_core::session_manager::SessionEntry::Custom(custom)
+                    if custom.custom_type == "kiana.subagent.spawned" =>
+                {
+                    Some(custom)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spawn_entries.len(), 1, "expected one spawn entry");
+        let link = spawn_entries[0].data.clone().expect("spawn link data");
+        assert_eq!(link["agent"], "general-purpose");
+        assert!(
+            link["childSessionId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "spawn link must carry the child session id: {link}"
+        );
+
+        // Work 账本有 profile hash 与 parent turn。
+        let store = harness.session.durable_work_store().expect("work store");
+        let records = store
+            .list_for_session(&harness.session.session_id())
+            .await
+            .expect("list work records");
+        let record = records
+            .iter()
+            .find(|record| record.work_id.0 == work_id)
+            .unwrap_or_else(|| panic!("work {work_id} not in ledger: {records:?}"));
+        assert_eq!(record.request.profile, "general-purpose");
+        assert!(
+            record
+                .request
+                .profile_hash
+                .as_deref()
+                .is_some_and(|hash| hash.len() == 64),
+            "profile hash missing: {:?}",
+            record.request.profile_hash
+        );
+        assert!(
+            record.parent_turn_id.is_some(),
+            "WorkRecord.parentTurnId must be recorded"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn background_requests_without_continuity_return_an_explicit_error() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string()]),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "background",
+                    "prompt": "do work",
+                    "run_in_background": true,
+                }),
+            ),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "task");
+        assert!(result.is_error);
+        assert!(
+            tool_result_text(&harness, "task").contains("background work requires continuity"),
+            "background requests must fail explicitly, not silently run in the foreground"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn background_delegation_returns_work_identity_and_runs_to_terminal() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string()]),
+            continuity: Some(ContinuityOptions {
+                background: true,
+                ..work_continuity(&state.path().join("continuity"))
+            }),
+            ..Default::default()
+        })
+        .await;
+        let session_id = harness.session.session_id();
+
+        // 父/子共享同一个 faux 队列；工厂按上下文里的标记决定返回谁的内容，
+        // 避免后台子代理与父代理抢下一条脚本响应。
+        let dispatch = FauxResponseStep::message_factory(|input| async move {
+            let text = serde_json::to_string(&input.context).unwrap_or_default();
+            if text.contains("child task marker") {
+                faux_assistant_message("child finished", Default::default())
+            } else {
+                faux_assistant_message("parent finished", Default::default())
+            }
+        });
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "background",
+                    "prompt": "child task marker: do work",
+                    "run_in_background": true,
+                }),
+            ),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch,
+        ]);
+
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let result_text = tool_result_text(&harness, "task");
+        assert!(
+            result_text.contains("queued in the background"),
+            "{result_text}"
+        );
+        let details = get_tool_result(&harness, "task").details.expect("details");
+        assert_eq!(details["background"], json!(true));
+        assert!(
+            details["taskId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("task_"))
+        );
+        let work_id = details["workId"].as_i64().expect("work id");
+
+        // 等 Work 账本落定（后台任务在常驻 LocalSet 上完成）。
+        let store = harness.session.durable_work_store().expect("work store");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let record = loop {
+            let records = store
+                .list_for_session(&session_id)
+                .await
+                .expect("list works");
+            if let Some(record) = records
+                .into_iter()
+                .find(|record| record.work_id.0 == work_id && record.is_terminal())
+            {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background work {work_id} did not reach a terminal state"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        match &record.state {
+            kiana_session::subagent::WorkState::Terminal { result, .. } => {
+                assert_eq!(result.terminal.status(), "success");
+            }
+            other => panic!("expected terminal work state, got {other:?}"),
+        }
+
+        harness.cleanup();
+    })
+    .await;
+}

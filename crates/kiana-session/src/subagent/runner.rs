@@ -35,6 +35,7 @@ use super::result::{
     ToolReceipt,
 };
 use super::runtime::{SubagentError, SubagentRuntime};
+use super::stages::ReviewGateSummary;
 use super::yield_tool::create_yield_tool_with_state;
 
 /// 一次子代理运行的输入。
@@ -71,6 +72,14 @@ pub struct SubagentRunOutcome {
     pub session_file: Option<String>,
     /// 隔离工作区收尾结果（Shared / 无隔离时为 `None`）。
     pub isolation: Option<SubagentIsolationOutcome>,
+    /// 子会话链接（父/子 session id、sidechain、agent 名与深度）。
+    ///
+    /// 产品的 `task` 工具据此在父会话追加 `kiana.subagent.spawned`，让 Worker 树
+    /// 可以从会话文件重建（ADR-006）。
+    pub link: crate::subagent::transcript::SubagentLink,
+    /// staged review 门禁汇总（ADR-009）；非 staged 运行或未产出 review findings
+    /// 时为 `None`。
+    pub review_gate: Option<ReviewGateSummary>,
 }
 
 /// 隔离子代理工作区的收尾结果。
@@ -132,7 +141,7 @@ fn wrap_tool(tool: &AgentTool, runtime: &Arc<SubagentRuntime>) -> AgentTool {
 }
 
 /// assistant 消息里的可见文本。
-fn assistant_text(message: Option<&AssistantMessage>) -> Option<String> {
+pub(crate) fn assistant_text(message: Option<&AssistantMessage>) -> Option<String> {
     let message = message?;
     let text = message
         .content
@@ -200,7 +209,7 @@ pub async fn run_subagent(
         model: Some(options.model.clone()),
         thinking_level: None,
         tools: Some(tools),
-        messages: Some(runtime.messages()),
+        messages: Some(repaired_initial_messages(runtime.messages())),
     };
     let agent = Agent::new(AgentOptions {
         initial_state: Some(state),
@@ -405,7 +414,108 @@ pub async fn run_subagent(
         acceptance: Some(acceptance),
         session_file: runtime.session_file(),
         isolation,
+        link: runtime.transcript_link(),
+        review_gate: None,
     })
+}
+
+/// 恢复运行时修复 tool_call / tool_result 配对（W-05）。
+///
+/// 崩溃可能留下“assistant 发起了 toolCall，但没有对应 toolResult”的 transcript。
+/// 直接把这种历史放进 provider 请求会被拒绝（Anthropic 要求 tool_use 后紧跟
+/// tool_result）。这里在**本次运行的初始状态**里为每个悬挂调用补一条失败结果，
+/// 并丢弃找不到调用的孤儿结果；transcript 文件本身不写、不改，下次恢复会再次
+/// 确定性地修复。
+///
+/// 合成结果明确说明“没有记录结果”，要求模型先检查工作区再重试，避免把不确定的
+/// 副作用当成已完成。
+pub fn repaired_initial_messages(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+    use kiana_ai::types::{
+        AssistantContentBlock, Message, TextContent, TextKind, ToolResultMessage, ToolResultRole,
+        UserContentBlock,
+    };
+    use std::collections::HashSet;
+
+    use std::collections::HashMap;
+
+    let mut call_ids: HashSet<String> = HashSet::new();
+    for message in &messages {
+        if let AgentMessage::Standard(Message::Assistant(assistant)) = message {
+            for block in &assistant.content {
+                if let AssistantContentBlock::ToolCall(call) = block {
+                    call_ids.insert(call.id.clone());
+                }
+            }
+        }
+    }
+    let mut results_by_id: HashMap<String, ToolResultMessage> = HashMap::new();
+    for message in &messages {
+        if let AgentMessage::Standard(Message::ToolResult(result)) = message {
+            if call_ids.contains(&result.tool_call_id) {
+                results_by_id.insert(result.tool_call_id.clone(), result.clone());
+            }
+        }
+    }
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    // 结果统一在所属 assistant 消息之后、按 toolCall 顺序发出：悬空调用补合成的
+    // 失败结果，已有结果原样移动。这样 provider 看到的永远是“assistant 调用 →
+    // 按序结果”，后续遇到的真实 toolResult 都已消费（或是孤儿）而跳过。
+    let mut repaired = Vec::with_capacity(messages.len());
+    let mut consumed: HashSet<String> = HashSet::new();
+    for message in messages {
+        match message {
+            AgentMessage::Standard(Message::ToolResult(_)) => {
+                // 正常结果已在 assistant 处发出；走到这里的是孤儿或重复结果。
+                continue;
+            }
+            AgentMessage::Standard(Message::Assistant(assistant)) => {
+                let calls: Vec<(String, String)> = assistant
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        AssistantContentBlock::ToolCall(call) => {
+                            Some((call.id.clone(), call.name.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                repaired.push(AgentMessage::Standard(Message::Assistant(assistant)));
+                for (tool_call_id, tool_name) in calls {
+                    if !consumed.insert(tool_call_id.clone()) {
+                        continue;
+                    }
+                    if let Some(result) = results_by_id.remove(&tool_call_id) {
+                        repaired.push(AgentMessage::Standard(Message::ToolResult(result)));
+                    } else {
+                        repaired.push(AgentMessage::Standard(Message::ToolResult(
+                            ToolResultMessage {
+                                role: ToolResultRole::ToolResult,
+                                tool_call_id,
+                                tool_name,
+                                content: vec![UserContentBlock::Text(TextContent {
+                                    kind_text: TextKind::Text,
+                                    text: "Tool call was interrupted before it completed; no result was recorded. Re-check the workspace state before retrying.".to_string(),
+                                    text_signature: None,
+                                })],
+                                details: None,
+                                usage: None,
+                                nested_calls: None,
+                                is_error: true,
+                                timestamp,
+                                duration_ms: None,
+                            },
+                        )));
+                    }
+                }
+            }
+            other => repaired.push(other),
+        }
+    }
+    repaired
 }
 
 /// 从累计 usage 估算（测试/诊断用；运行路径直接使用 agent 上报的 usage）。

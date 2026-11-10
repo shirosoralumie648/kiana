@@ -138,24 +138,21 @@ fn clean_shutdown_keeps_the_claim_without_spending_an_attempt() {
         other => panic!("expected busy, got {other:?}"),
     }
 
-    // sweep 不增加 attempt，返回 Resume。
-    let store_sweep = store.sweep("session", 123, 10).expect("sweep");
-    assert_eq!(store_sweep.actions.len(), 1);
-    match &store_sweep.actions[0] {
-        SweepAction::Resume { claim, attempt } => {
-            assert_eq!(claim.execution_id, execution_id);
-            assert_eq!(*attempt, 1);
-        }
-        other => panic!("expected resume, got {other:?}"),
-    }
-
-    // recover 接管原 claim（不 acquire 新的 execution）。
+    // recover 接管原 claim（不 acquire 新的 execution）。`clean_shutdown` 让 liveness
+    // 检查放行，sweep 不增加 attempt。不要在 recover 前手工 sweep：那会清除
+    // `clean_shutdown` 标记，使 claim 看起来仍是普通活 claim（I-02 的正确行为是拒绝）。
     let controller2 = ExecutionController::new(Arc::clone(&store));
     let mut resumed = match controller2.recover("session", "owner-2").expect("recover") {
         RecoverResult::Resumed(lease) => lease,
         other => panic!("expected resumed, got {other:?}"),
     };
     assert_eq!(resumed.execution_id(), execution_id);
+    let state = store.load("session").expect("load").expect("state");
+    assert_eq!(
+        state.claim.as_ref().map(|claim| claim.attempts),
+        Some(1),
+        "clean shutdown must not spend an attempt"
+    );
     resumed
         .finish(ExecutionStatus::Completed, None)
         .expect("finish");
@@ -280,6 +277,7 @@ fn finish_with_a_stale_execution_id_does_not_release_the_claim() {
         execution_id: "exec_one".to_string(),
         owner: "owner".to_string(),
         pid: None,
+        start_time: None,
         started_at_ms: 1,
         attempts: 1,
         clean_shutdown: false,
@@ -300,5 +298,76 @@ fn finish_with_a_stale_execution_id_does_not_release_the_claim() {
             .expect("state")
             .claim
             .is_some()
+    );
+}
+
+#[test]
+fn recover_refuses_a_claim_whose_owner_is_still_alive() {
+    let store = Arc::new(MemoryExecutionStore::new());
+    let controller = ExecutionController::new(Arc::clone(&store));
+    let AcquireResult::Acquired(_lease) = controller
+        .acquire("session", "other-process")
+        .expect("acquire")
+    else {
+        panic!("first claim must be acquired");
+    };
+
+    // `acquire` records pid + Linux starttime; a direct `recover` must not steal it even
+    // if the caller forgot the `begin_session` pre-check.
+    match controller
+        .recover("session", "this-process")
+        .expect("recover")
+    {
+        RecoverResult::Busy(claim) => assert_eq!(claim.owner, "other-process"),
+        other => panic!("expected Busy, got {other:?}"),
+    }
+}
+
+#[test]
+fn recover_reclaims_a_legacy_claim_without_a_pid() {
+    let store = Arc::new(MemoryExecutionStore::new());
+    let claim = kiana_session::execution::ExecutionClaim {
+        session_id: "session".to_string(),
+        execution_id: "legacy".to_string(),
+        owner: "old-process".to_string(),
+        pid: None,
+        start_time: None,
+        started_at_ms: 1,
+        attempts: 1,
+        clean_shutdown: false,
+    };
+    assert!(matches!(
+        store.begin(claim).expect("begin"),
+        AcquireOutcome::Acquired(_)
+    ));
+    let controller = ExecutionController::new(Arc::clone(&store));
+
+    match controller
+        .recover("session", "this-process")
+        .expect("recover")
+    {
+        RecoverResult::Resumed(lease) => assert_eq!(lease.execution_id(), "legacy"),
+        other => panic!("expected Resumed, got {other:?}"),
+    }
+}
+
+#[test]
+fn legacy_claim_json_without_start_time_still_decodes() {
+    let json = r#"{
+        "sessionId": "s",
+        "executionId": "e",
+        "owner": "old",
+        "pid": null,
+        "startedAtMs": 1,
+        "attempts": 1,
+        "cleanShutdown": false
+    }"#;
+    let claim: kiana_session::execution::ExecutionClaim =
+        serde_json::from_str(json).expect("legacy claim must decode");
+    assert_eq!(claim.start_time, None);
+    let roundtrip = serde_json::to_value(&claim).unwrap();
+    assert!(
+        roundtrip.get("startTime").is_none(),
+        "None startTime must be omitted for backward-compatible bytes"
     );
 }

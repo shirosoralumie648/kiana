@@ -321,20 +321,43 @@ impl ReceiptStatus {
     }
 }
 
+/// 原始参数/输出在凭证里保留的上限（字节）。
+///
+/// 超过上限时只保留 sha256：账本不能被一次工具输出撑爆。`verify_work` 对没有
+/// 原始数据的条目返回 `Unverifiable`，绝不把“只有 hash”冒充成“已复核”。
+pub const EVIDENCE_RAW_CAP_BYTES: usize = 8 * 1024;
+
 /// 从流式 chunk 累积出的工具执行凭证。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolReceipt {
     /// 工具名。
     pub tool: String,
+    /// 工具调用 id（会话 transcript 中 `toolResult.toolCallId` 的原值）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_call_id: String,
     /// 参数 JSON 的 sha256。
     pub args_sha256: String,
     /// 输出 JSON 的 sha256。
     pub output_sha256: String,
+    /// 原始参数（有界；超过上限时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<JsonValue>,
+    /// 原始输出（有界；超过上限或流里没有结果时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<JsonValue>,
     /// 状态。
     pub status: ReceiptStatus,
     /// 稳定的完成序号（1-based）。
     pub seq: u64,
+}
+
+/// 仅在序列化后不超过 [`EVIDENCE_RAW_CAP_BYTES`] 时保留原始值。
+fn bounded_evidence_value(value: &JsonValue) -> Option<JsonValue> {
+    serde_json::to_vec(value)
+        .ok()
+        .filter(|bytes| bytes.len() <= EVIDENCE_RAW_CAP_BYTES)
+        .map(|_| value.clone())
 }
 
 /// 子代理流式 chunk（只覆盖结果累积需要的字段）。
@@ -417,7 +440,9 @@ impl UsageAccumulator {
 #[derive(Debug, Clone)]
 struct PendingReceipt {
     tool: String,
+    tool_call_id: String,
     args_sha256: String,
+    arguments: Option<JsonValue>,
 }
 
 /// 工具凭证累积器。
@@ -446,7 +471,9 @@ impl ReceiptAccumulator {
                     tool_call_id.clone(),
                     PendingReceipt {
                         tool: tool.clone(),
+                        tool_call_id: tool_call_id.clone(),
                         args_sha256: sha256_json(arguments),
+                        arguments: bounded_evidence_value(arguments),
                     },
                 );
             }
@@ -456,15 +483,28 @@ impl ReceiptAccumulator {
                 status,
             } => {
                 let pending = self.pending.remove(tool_call_id);
-                let (tool, args_sha256) = match pending {
-                    Some(pending) => (pending.tool, pending.args_sha256),
-                    None => (String::new(), sha256_json(&JsonValue::Null)),
+                let (tool, stored_call_id, args_sha256, arguments) = match pending {
+                    Some(pending) => (
+                        pending.tool,
+                        pending.tool_call_id,
+                        pending.args_sha256,
+                        pending.arguments,
+                    ),
+                    None => (
+                        String::new(),
+                        tool_call_id.clone(),
+                        sha256_json(&JsonValue::Null),
+                        None,
+                    ),
                 };
                 self.next_seq += 1;
                 self.receipts.push(ToolReceipt {
                     tool,
+                    tool_call_id: stored_call_id,
                     args_sha256,
                     output_sha256: sha256_json(output),
+                    arguments,
+                    output: bounded_evidence_value(output),
                     status: *status,
                     seq: self.next_seq,
                 });
@@ -477,12 +517,19 @@ impl ReceiptAccumulator {
     pub fn finalize_pending(&mut self, status: ReceiptStatus) {
         let pending: Vec<(String, PendingReceipt)> =
             std::mem::take(&mut self.pending).into_iter().collect();
-        for (_tool_call_id, pending) in pending {
+        for (tool_call_id, pending) in pending {
             self.next_seq += 1;
             self.receipts.push(ToolReceipt {
                 tool: pending.tool,
+                tool_call_id: if pending.tool_call_id.is_empty() {
+                    tool_call_id
+                } else {
+                    pending.tool_call_id
+                },
                 args_sha256: pending.args_sha256,
                 output_sha256: sha256_json(&JsonValue::Null),
+                arguments: pending.arguments,
+                output: None,
                 status,
                 seq: self.next_seq,
             });
@@ -752,6 +799,36 @@ mod tests {
             sha256_json(&serde_json::json!({"text": "hello"}))
         );
         assert_eq!(values[1].status, ReceiptStatus::Failed);
+        // 原始参数/输出与调用 id 进入证据，供 verify_work 重算哈希。
+        assert_eq!(values[0].tool_call_id, "call-1");
+        assert_eq!(
+            values[0].arguments,
+            Some(serde_json::json!({"path": "a.txt"}))
+        );
+        assert_eq!(values[0].output, Some(serde_json::json!({"text": "hello"})));
+    }
+
+    #[test]
+    fn oversized_tool_outputs_keep_only_the_digest() {
+        let mut receipts = ReceiptAccumulator::new();
+        let big = "x".repeat(EVIDENCE_RAW_CAP_BYTES + 1);
+        receipts.observe(&SubagentStreamChunk::ToolCallStarted {
+            tool_call_id: "call-big".to_string(),
+            tool: "bash".to_string(),
+            arguments: serde_json::json!({"command": "cat big.txt"}),
+        });
+        receipts.observe(&SubagentStreamChunk::ToolCallFinished {
+            tool_call_id: "call-big".to_string(),
+            output: serde_json::json!({"text": big}),
+            status: ReceiptStatus::Succeeded,
+        });
+        let receipt = &receipts.receipts()[0];
+        assert!(
+            receipt.output.is_none(),
+            "outputs over the cap must not be stored verbatim"
+        );
+        assert_eq!(receipt.output_sha256.len(), 64);
+        assert_eq!(receipt.tool_call_id, "call-big");
     }
 
     #[test]
