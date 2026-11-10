@@ -37,7 +37,8 @@ impl Core {
   `RequestAttestation`：digest 必须等于即将发送的 context；缺失/不匹配 →
   typed `ContextAttestationMissing`，零请求失败。
 - 子代理/reviewer 的 `run_prepared_subagent` 也安装同一 wrapper：其 initial state
-  由自己的 transcript 经编译器（无 active Work 时为完整投影）生成 attestation。
+  由自己的 transcript 经编译器生成 attestation（LegacyChat 为完整投影；已有 Work
+  但无焦点 → `WorkFocusRequired`）。
 - SDK 自定义 `stream_fn` 经现有 session policy wrapper；wrapper 必须要求 attestation。
 - RPC/print/interactive 不直接构造请求。
 
@@ -85,7 +86,7 @@ enum ScopeStatus {
 
 1. `projection = SessionManager::build_session_projection()`
 2. `scope = work_context::scope_projection(projection, active_work)`
-3. 基础消息 = scope.messages（或无 active Work 的 projection.messages）
+3. 基础消息 = scope.messages（或 LegacyChat 的 projection.messages）
 4. 附加 trusted/ephemeral：hook、recovery、memory、`<work-context>`
 5. 预算/裁剪：保留 tool 对；必要时触发压缩循环
 6. 压缩后：回到步骤 1（最多 N 次；N 次仍超窗 → typed error）
@@ -106,7 +107,7 @@ V1 的全局 compaction entry 会把摘要写入会话，后续所有 Work 都�
    "createdAtMs":0,"policyVersion":1}
   ```
   编译器只用该 Work 最新 checkpoint 作为基线；全局 compaction entry 不写入。
-- **无 active Work 时**：保留全局 compaction（旧行为）。
+- **LegacyChat（从未启用 Work 的会话）**：保留全局 compaction（旧行为）。
 - checkpoint 只覆盖“请求视图”，不改变原始 JSONL；原始消息仍可按 id 审计。
 - 切换 Work 时各自使用自己的 checkpoint；不会互相污染。
 - 已知限制：checkpoint 生成需要模型摘要；失败时回退到未压缩的 scoped 消息，

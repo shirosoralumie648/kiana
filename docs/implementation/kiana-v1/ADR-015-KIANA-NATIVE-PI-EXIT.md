@@ -76,7 +76,8 @@ Domain；Orchestration 不被某一种 Coding Agent 的内部模型限制。
   `works[workId]` + `runs[workId][runId]`；一次性、fail-closed、保留旧 JSON 只读
   兼容窗口；回滚依赖迁移前导出（见 `MIGRATION-AND-COMPATIBILITY.md`）。
 - **Session JSONL**：保持 v3；新增 Work context/approval 条目使用 custom entry，
-  不改变已有条目语义。Fork/Import 由 `workUid` 判定复制/重绑/脱钩。
+  不改变已有条目语义。Fork/Import：`fork_copy`（默认）生成新 `workUid` +
+  `forkedFrom`；`fork_reference` 显式只读共享 owner 的 Work；owner 不可读 → detached。
 - **事件**：现有事件不改名；新增 Kiana 事件使用新 `type` 并在 RPC 能力握手中声明。
 - **SDK**：旧 `WorkRecord` API 保留一个 release 作为适配器；新 API 以
   `Work`/`Run`/`Verifier`/`Approval` 命名，禁止双写两套账本。

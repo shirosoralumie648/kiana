@@ -198,36 +198,6 @@ registry）提供单一写入口；在引入它之前，不使用“多个会话
 - 新 API：`Work`, `WorkHeader`, `WorkRun`, `VerificationVerdict`, `ApprovalRequest`。
 - 旧 `WorkRecord`/`WorkResult`/`WorkStore::load` 保留一个 release 的适配器；
   deprecated 标注；禁止新旧 API 写同一 Work（内部同一实现）。
-## 8. 迁移 v1 → v2
-
-1. 读取旧文档（`records` map + `nextWorkId`）。
-2. 每个 `records[workId]` → `works[workId]` header（objective=request.prompt,
-   acceptance=request.acceptanceCriteria, state 由 run terminal 推导为
-   submitted/accepted? **迁移裁定：terminal Success→submitted；Failed/Cancelled/
-   TimedOut→submitted（等待验证）**，不伪造 accepted） + `runs[runId]`。
-3. `resumedFrom` 链：每个旧工作保持独立 Work，header 记
-   `legacyResumedFrom=<old workId>`；不合并历史 Run（避免改变 id 语义）。
-4. 保留 `nextWorkId`，并取 max(records keys, nextWorkId) 防重复。
-5. 迁移写入前导出旧文档（`works-v1.backup.json`），失败 fail-closed；迁移完成写
-   `migration` 记录（版本、时间、旧文档哈希）。
-6. 旧二进制读到 v2：`check_record_version` 拒绝并提示回滚；回滚使用备份导入。
-
-测试：真实 v1 fixture（含 >2^53 WorkId、缺 nextWorkId、损坏记录、resume 链）迁移后
-字节稳定；旧 API 适配器读取一致；双读窗口验证。
-
-## 9. 与 WorkGraph / 事件 / 面板
-
-- WorkGraph 节点：Work（header）+ Run（子节点）；边 = parentRunId / resumed 关系。
-- `WorkEventKind::Created` 只在 create_work 发一次；`RunStarted/RunTerminal` 新增
-  （以事件协议版本门控）；旧消费者忽略未知 type。
-- `/work list` 显示 Work 状态 + Run 数 + 最新 Run 状态；`/work runs` 列出 Run。
-
-## 10. SDK 兼容
-
-- 新 API：`Work`, `WorkHeader`, `WorkRun`, `VerificationVerdict`, `ApprovalRequest`。
-- 旧 `WorkRecord`/`WorkResult`/`WorkStore::load` 保留一个 release 的适配器；
-  deprecated 标注；禁止新旧 API 写同一 Work（内部同一实现）。
-
 ## 11. V1.1 评审补充（2026-11-11）
 
 - 原“fork 复制同 workUid 到目标账本”的设计会产生两个可独立修改的权威副本，已

@@ -1,7 +1,7 @@
 {
   "schema": "kiana.gate-claims/v1",
   "commit": "3772dae30ed38979ac4802dd8278ee908f509d51",
-  "note": "V1 packages are provisional: implemented and tested, but their gates are not PASS under the V1.1 gate contract.",
+  "note": "V1 packages are provisional. P0-SECURITY-BASELINE is split into S0-A..F; the aggregate is complete only when all six claims are complete and G0 PASSes.",
   "claims": [
     {
       "package": "I-01",
@@ -29,8 +29,45 @@
       "status": "provisional"
     },
     {
-      "package": "P0-SECURITY-BASELINE",
+      "package": "S0-A",
       "gate": "G0",
+      "parent": "P0-SECURITY-BASELINE",
+      "summary": "default PermissionEngine (workspace default, sensitive deny, headless ask->deny)",
+      "status": "planned"
+    },
+    {
+      "package": "S0-B",
+      "gate": "G0",
+      "parent": "P0-SECURITY-BASELINE",
+      "summary": "default read boundary outside workspace",
+      "status": "planned"
+    },
+    {
+      "package": "S0-C",
+      "gate": "G0",
+      "parent": "P0-SECURITY-BASELINE",
+      "summary": "default OS sandbox for shell execution",
+      "status": "planned"
+    },
+    {
+      "package": "S0-D",
+      "gate": "G0",
+      "parent": "P0-SECURITY-BASELINE",
+      "summary": "subprocess environment scrubbing",
+      "status": "planned"
+    },
+    {
+      "package": "S0-E",
+      "gate": "G0",
+      "parent": "P0-SECURITY-BASELINE",
+      "summary": "extension/MCP permission boundary",
+      "status": "planned"
+    },
+    {
+      "package": "S0-F",
+      "gate": "G0",
+      "parent": "P0-SECURITY-BASELINE",
+      "summary": "approval preflight: ask never silently allowed",
       "status": "planned"
     },
     {

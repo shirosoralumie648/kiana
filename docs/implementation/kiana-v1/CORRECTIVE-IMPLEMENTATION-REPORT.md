@@ -49,14 +49,14 @@
 G0 的唯一硬阻断是 I-03 Stage 2。没有工作包承接会让 G1–G4 永久 BLOCKED，因此把它
 拆成可测试的子包，先于 P1 实施：
 
-| 子包 | 内容 | 文件 | 测试 |
-|---|---|---|---|
-| S0-A 默认 PermissionEngine | 无 settings 时安装安全默认策略：工作区内读写/执行允许；工作区外读 Ask；敏感路径 Deny；headless Ask→Deny | `kiana-permissions/policy.rs`、`kiana-session/agent_session.rs` | `security_baseline.rs` 正/负例 |
-| S0-B 默认读边界 | 工作区外普通文件读取默认拒绝（凭据路径已有地板）；显式 `additionalDirectories` 才放行 | `kiana-permissions/sensitive.rs`、`request.rs`、tools | `read_boundary.rs` |
-| S0-C 默认沙箱 | 默认对 bash/powershell 应用可用的 OS 沙箱策略；不可用时 fail-closed 或显式降级诊断 | `kiana-tools/bash.rs`、`kiana-config` | sandbox 可用/不可用测试 |
-| S0-D 子进程环境 | 敏感 env 剥离已实现，补默认策略与回归 | `kiana-tools/bash.rs` | `env_scrub.rs` |
-| S0-E Extension/MCP 边界 | Extension 工具走同一 engine；MCP hint 只收紧；破坏性/openWorld 强制确认 | `kiana-extensions`、`kiana-resources`、`kiana-session` | `mcp_annotations_permissions.rs`、extension 负例 |
-| S0-F 审批前置 | 默认模式下 Ask 必须进入 Broker 或显式 Deny，不得静默放行 | 依赖 P3 接口（可先 fail-closed） | `security_baseline.rs` |
+| 子包 | 内容 | 文件 | Owner | 测试（可执行路径） |
+|---|---|---|---|---|
+| S0-A 默认 PermissionEngine | 无 settings 时安装安全默认策略：工作区内读写/执行允许；工作区外读 Ask；敏感路径 Deny；headless Ask→Deny | `kiana-permissions/policy.rs`、`kiana-session/agent_session.rs` | core/security | `crates/kiana-permissions/tests/security_baseline.rs`（正/负例） |
+| S0-B 默认读边界 | 工作区外普通文件读取默认拒绝（凭据路径已有地板）；显式 `additionalDirectories` 才放行 | `kiana-permissions/sensitive.rs`、`request.rs`、tools | core/security | `crates/kiana-permissions/tests/read_boundary.rs` |
+| S0-C 默认沙箱 | 默认对 bash/powershell 应用可用的 OS 沙箱策略；不可用时 fail-closed 或显式降级诊断 | `kiana-tools/bash.rs`、`kiana-config` | core/security | `crates/kiana-tools/tests/sandbox_default.rs`（可用/不可用） |
+| S0-D 子进程环境 | 敏感 env 剥离已实现，补默认策略与回归 | `kiana-tools/bash.rs` | core/security | `crates/kiana-tools/tests/env_scrub.rs` |
+| S0-E Extension/MCP 边界 | Extension 工具走同一 engine；MCP hint 只收紧；破坏性/openWorld 强制确认 | `kiana-extensions`、`kiana-resources`、`kiana-session` | core/security | `crates/kiana-session/tests/mcp_annotations_permissions.rs`、`crates/kiana-extensions/tests/extension_permissions.rs`（负例） |
+| S0-F 审批前置 | 默认模式下 Ask 必须进入 Broker 或显式 Deny，不得静默放行 | 依赖 P3 接口（先 fail-closed） | core/security | `crates/kiana-permissions/tests/security_baseline.rs`（headless Ask→Deny） |
 
 **退出条件**：默认配置下（a）凭据路径拒绝并审计；（b）工作区外普通读 Ask/Deny；
 （c）bash 看不到敏感 env；（d）Extension/MCP 不能绕过 engine；（e）正常区内读写/
@@ -70,7 +70,8 @@ G0 的唯一硬阻断是 I-03 Stage 2。没有工作包承接会让 G1–G4 永�
   迁移通过；旧 API adapter 编译/行为等价。
 - P2：强制压缩/超窗口/多分支下无全量回退；revision digest 与捕获请求一致；注入
   不提升为 system；custom stream_fn 无 attestation 被拒绝。
-- P3：Worker Ask 持久化→通知→批准→同一 Work continuation；拒绝/超时/重启可见；
+- P3：Worker Ask 持久化→通知→批准→同一 Run 恢复（Running→AwaitingApproval→
+  Running|Failed，不创建 continuation Run）；拒绝/超时/重启可见；
   无全局 bypass；正向授权成功。
 - P4：Worker 只能 Submitted；规则/独立测试/产物/receipt/reviewer 决定 Accepted；
   伪造证据负例失败。
@@ -106,7 +107,7 @@ G0 的唯一硬阻断是 I-03 Stage 2。没有工作包承接会让 G1–G4 永�
 | 热点文件冲突 | 串行 P1/P2/P3；接口先行；单条 Cargo 流水线 |
 | 范围膨胀 | 明确非目标：无第二 Runtime/Store/DAG；不做全仓重写 |
 
-## 9. 实施进度（2026-11-11）
+## 8. 实施进度（2026-11-11）
 
 | 提交 | 内容 | 证据 |
 |---|---|---|
@@ -120,7 +121,7 @@ G0 的唯一硬阻断是 I-03 Stage 2。没有工作包承接会让 G1–G4 永�
 P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、P6 产品 E2E/评测。G0–G4
 仍按 `GATE-STATUS.md` 为 FAIL/BLOCKED，未因上述修复提升。
 
-## 8. 下一步执行顺序
+## 9. 下一步执行顺序
 
 1. P0-GATE：checker 接入 CI/合并流程（已提供脚本与 workflow，本地执行待验证）。
 2. **P0-SECURITY**：按 S0-A..F 实施 I-03 Stage 2，解除 G0 死锁。

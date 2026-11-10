@@ -16,13 +16,13 @@
 | DUR-01 会话原子写 | 已实现 temp+fsync+rename+父目录 fsync，失败删除 temp；loader 读路径不写盘 | `session_atomic_write.rs`、`session_manager_file_operations.rs` | 3/3 原子写（失败字节不变、无 temp、stale temp 回收）；35/35 文件操作 | `D` | G0 |
 | DUR-02 单写者/恢复顺序 | 已实现 SessionWriterLease（进程内共享 + 跨进程 sidecar flock）、append/rewrite 前取租约、execution claim 先于恢复修复、replay intent/dispatched 分写 | `session_writer_lease.rs`、`recovery_ordering.rs`、`execution.rs` | 4/4 租约（含真实子进程 Busy）；1/1 恢复顺序；10/10 execution | `D` | G0 |
 | SEC-01 默认安全边界 | Stage 1 已实现：凭据路径地板（无 engine 也生效，含符号链接解析）、bash/powershell 敏感 env 剥离、`apply_patch`=Write + 解析目标路径、MCP hint 只收紧、拒绝审计 JSONL；`PermissionEngine` 默认仍未 always-on、默认沙箱/读边界属 Stage 2 | `security_floor.rs`、`read_boundary.rs`、`env_scrub.rs`、`execution_policy_gate.rs` | 3/3 + 3/3 + 2/2 + 43/43 + 22/22 | `D` | G0 |
-| CTX-01 请求级 memory | 已实现 typed pending overlay：`prepare_request`/压缩后重建均重附着，持久化仍跳过；自定义 stream_fn 也经 session policy wrapper | `memory_wiring_integration.rs`、`request_policy_wiring.rs` | 3/3 单轮 + 跨 tool turn 恰好 1 份；3/3 policy | `D` | G0/G2 |
+| CTX-01 请求级 memory | 已实现 typed pending overlay：`prepare_request`/压缩后重建均重附着，持久化仍跳过；自定义 stream_fn 也经 session policy wrapper | `memory_wiring_integration.rs`、`request_policy_wiring.rs` | 3/3 单轮 + 跨 tool turn 恰好 1 份；3/3 policy | `D` | G2 |
 | CTX-02 Work 作用域/A→B→A | 已实现显式 `kiana.work.focus` 标记、按段请求投影（时间线不删改）、`<work-context>` 注入、`ContextRevision`（来源 id/排除数/请求摘要）；SDK 入口 `set_active_work`/`active_work`/`last_context_revision` | `work_context_projection.rs`（3：A→B→A canary、无 active Work 不变、状态注入+digest）、`work_context` 单测（3） | 6/6 + 全 crate 941/941（`TEST-LEDGER.md` #53–#56） | `D` | G2 |
 | SDK-01 新 Agent Profile | loader 支持 8 源；产品只用默认根（`agent_definition/mod.rs:469-489`）；`--agents` 未接线 | 计划 `sdk_surface.rs` 扩展 | 无 | `U` | G1 |
-| ORCH-01 真实委派 | 已实现 opt-in `task` 工具：session-level builtin、`default_active=false`、LocalSet 桥、Work 账本（profileHash/parentTurnId）、父会话 spawn 条目、子代理排除 task、background 明确拒绝 | `task_tool.rs`、`subagent_work_durable.rs` | 3/3 + 71/71 + 321/321 + 61/61 | `D` | G1 |
+| ORCH-01 真实委派 | 已实现 opt-in `task` 工具：session-level builtin、`default_active=false`、LocalSet 桥、Work 账本（profileHash/parentTurnId）、父会话 spawn 条目、子代理排除 task、background 明确拒绝 | `task_tool.rs`、`subagent_work_durable.rs` | 3/3 + 71/71 + 321/321 + 61/61 | `D` | G3 |
 | WORK-01 后台 3 Worker | 已实现进程级 Semaphore（默认 8，可配）、`Queued/Running/terminal`、队列许可后自推进、通知携带 workId/runId、`task` 工具 `run_in_background` 走 durable Work；Queued 崩溃记录 sweep 一次 `Interrupted` | `background_concurrency.rs`（2）、`task_tool.rs`（后台用例）、既有 `background.rs`/`background_durable.rs` | 2/2 + 26/26 + 全 crate 946/946（`TEST-LEDGER.md` #62–#65） | `D` | G3 |
 | VER-01 验证门禁 | 已实现：`RequirePassed` 拒绝 Failed+Unverified、`AllowUnverified` 仅拒 Failed；review gate error 阻断/warning 记 `requiresConfirmation`/info 计数；缺省 review stage 用只读内建 `reviewer`；`WorkEvidence` 存 toolCallId+有界原始参数/输出；`verify_work` 重算哈希且 raw 缺失=Unverifiable；`AcceptanceReport.workdir` | `subagent_stages.rs`（20 用例含 4 新增）、`verify_work.rs`（6）、`acceptance.rs`/`work.rs`/`result.rs` 单测 | 20/20 + 6/6 + 67/67 + 42/42；sdk_surface 1/1 | `D` | G1 |
-| REC-01 kill/resume | 已实现 pid+starttime liveness、claim 先于恢复修复、replay 标记；子代理 resume 修复悬挂 tool 对；checkpoint 失败不污染去重；`/restore` 需显式 confirm；profile drift 前置拒绝 | `execution.rs`、`recovery_ordering.rs`、`replay_marker.rs`、`subagent_recovery.rs`、`checkpoint.rs` | 10/10 + 1/1 + 1/1 + 3/3 + 10/10（`TEST-LEDGER.md` #66–#70） | `D` | G0/G3 |
+| REC-01 kill/resume | 已实现 pid+starttime liveness、claim 先于恢复修复、replay 标记；子代理 resume 修复悬挂 tool 对；checkpoint 失败不污染去重；`/restore` 需显式 confirm；profile drift 前置拒绝 | `execution.rs`、`recovery_ordering.rs`、`replay_marker.rs`、`subagent_recovery.rs`、`checkpoint.rs` | 10/10 + 1/1 + 1/1 + 3/3 + 10/10（`TEST-LEDGER.md` #66–#70） | `D` | G3 |
 | COMP-01 兼容/回归 | 旧 Work/evidence/AcceptanceReport JSON 已补 serde default 并有定向解码测试；全量回归已复跑 | `work.rs`/`acceptance.rs`/`verify_work.rs` 旧记录用例 + 全量回归 | 定向解码通过；全量 13,660/0/394（`TEST-LEDGER.md` #52） | `D` | G4 |
 
 ## 2. 审计 Gate 映射
@@ -30,9 +30,9 @@
 | Gate | 内容 | 当前证据 | 状态 |
 |---|---|---|---|
 | G0 | I-01/I-02/I-03 Stage1/I-04/I-05 | 定向测试与全量回归通过；I-03 Stage 2 未实施 | `FAIL`（Gate Contract） |
-| G1 | SDK-01、ORCH-01、W-01/W-04 | ORCH-01/W-04 定向通过；SDK-01 与 P1 未完成 | `BLOCKED` |
-| G2 | CTX-01/CTX-02、W-02/W-06 | 定向通过；F-02 未修复 | `BLOCKED` |
-| G3 | WORK-01、VER-01、REC-01、W-03/W-05 | 定向通过；F-03/F-04/F-05 未修复 | `BLOCKED` |
+| G1 | SDK-01、W-01（ORCH-01 即 task 委派）、P1-WORK-DOMAIN | W-01 定向通过；SDK-01 与 P1 未完成 | `BLOCKED` |
+| G2 | CTX-01/CTX-02、W-02/W-06、P2-CONTEXT | 定向通过；F-02 已修复；单一编译器 attestation 与无焦点策略未完成 | `BLOCKED` |
+| G3 | WORK-01、VER-01、REC-01、P3-APPROVAL、P4-VERIFY、P5-BACKGROUND | 定向通过；F-04/F-05 部分修复（59cc644/5934341）；F-03 未修复 | `BLOCKED` |
 | G4 | COMP-01 + E2E | 全量回归通过；产品 E2E/评测未运行 | `BLOCKED` |
 
 ## 3. 证据记录格式

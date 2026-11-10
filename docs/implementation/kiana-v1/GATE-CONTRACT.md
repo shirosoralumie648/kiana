@@ -20,32 +20,40 @@
 
 ## 2. Gate 图（固定）
 
+权威来源：`gate-graph.json`；本节必须与它逐项一致。
+
 ```
 G0 完整性/安全
  ├─ I-01 原子写+lease
  ├─ I-02 恢复顺序
  ├─ I-03 默认安全（Stage 1+2）
  ├─ I-04 请求路径
- └─ I-05 daemon 契约
+ ├─ I-05 daemon 契约
+ └─ P0-SECURITY-BASELINE（S0-A..F）
 G1 委派与 SDK
  ├─ SDK-01 profile 源注册/发现
- └─ W-01 task 委派
+ ├─ W-01 task 委派
+ └─ P1-WORK-DOMAIN（稳定 WorkId/多 Run/用户创建）
 G2 上下文
  ├─ CTX-01 请求级 memory
  ├─ CTX-02 Work 作用域/A→B→A
- └─ W-02/W-06 Context Compiler + /work
+ ├─ W-02/W-06 Context Compiler + /work
+ └─ P2-CONTEXT（attestation/无焦点策略）
 G3 后台/验证/恢复
  ├─ WORK-01 有界后台
  ├─ VER-01 独立验证
- └─ REC-01 kill/resume
+ ├─ REC-01 kill/resume
+ ├─ P3-APPROVAL（同一 Run 审批）
+ ├─ P4-VERIFY（Submitted→Accepted）
+ └─ P5-BACKGROUND（跨进程恢复语义）
 G4 产品与兼容
  ├─ COMP-01 兼容/迁移
  └─ E2E-01..03 产品 E2E + 基线评测
 ```
 
 依赖：`G0 → G1 → G2 → G3 → G4`；同一 Gate 内包可并行，但任一包未完成则该 Gate
-不得 PASS。V1.1 新增包（Work 域 v2、Approval Broker、Context Compiler）挂在
-G1/G2/G3 下，未完成前相关 Gate 保持 FAIL/BLOCKED。
+不得 PASS。P0-SECURITY-BASELINE 属于 G0；它未完成时 G0 不得 PASS，G1–G4 派生
+BLOCKED。
 
 ## 3. 记录格式（机器可读）
 

@@ -258,8 +258,9 @@
 
 1. 验收 receipt 是主证据；review findings 是辅助证据，不能替代 receipt。
 2. `RequirePassed` 收紧为：`Failed` **和** `Unverified` 都使 Work 失败；新增显式
-   `AllowUnverified` 供兼容旧宿主。`ReportOnly` 仍是默认，避免在没有产品入口时
-   改变现有 SDK 行为。
+   `AllowUnverified` 供兼容旧宿主。**（V1.1 Superseded，见 SPEC-V1.1-DELTA D5 与
+   `APPROVAL-AND-VERIFICATION.md`）** 产品委派路径默认 `RequirePassed` 且 criteria
+   必填；`ReportOnly` 仅保留给旧 SDK/legacy 适配器。
 3. staged verify 阶段：`severity == "error"` 的 finding 使 Work 失败；warning 记录并
    要求确认；info 只记录。reviewer 必须是只读内建定义，或由调用方显式指定 owner；
    不能默认落回全工具声明者。
@@ -321,12 +322,16 @@ W-06；`verify_work` 不重新读取子会话 JSONL（ledger 内有界原始副�
 1. active Work 的选择是**显式**的：`AgentSession::set_active_work(Option<WorkId>)`
    追加一条 `kiana.work.focus` custom entry（data `{"workId":"<十进制>"|null}`）。
    custom entry 不进入 LLM 上下文，只作为历史归属分界；选择随会话文件持久化，
-   重启后 `active_work()` 仍可读回。
+   重启后 `active_work()` 仍可读回。**（V1.1 Superseded，见 `WORK-DOMAIN-MODEL.md` §7）**
+   v2 focus 保存 `workUid` + `ownerConversationId`；旧数字 id 仅在能按当前会话账本
+   解析时重绑，否则 `detached=true` 且不进入请求。
 2. 请求投影按标记划段：第一条标记之前是公共基线，始终保留；两个标记之间的消息
    属于对应 Work；当前 Work 的片段与 system/compaction 条目保留，其它 Work 的片段
    **只从请求副本移除**。持久化 JSONL 不删改（CTX-02 的时间线不变）。
-3. 投影里找不到 focus 标记（被压缩裁剪或旧会话）时退化为完整投影，revision 记录
-   `focusApplied=false`；绝不因标记缺失丢上下文。
+3. **（V1.1 Superseded，见 `CONTEXT-INVARIANTS.md` §3）** 投影里找不到 focus 标记
+   （被压缩裁剪/旧会话/owner 不匹配）时不得退化为完整投影：Work-enabled 会话返回
+   typed `ContextScopeUnavailable`（`Degraded`），仅当调用方显式
+   `allow_degraded_scope` 才允许完整投影并记录 `degradedReason`。
 4. active Work 且账本可读时，向请求副本追加有界的 `<work-context>` system 消息
    （objective、acceptance、acceptanceStatus、terminalError、evidenceCount，均做
    XML 转义与字符上限）。账本不可读时静默降级并写 continuity 诊断。
@@ -334,10 +339,13 @@ W-06；`verify_work` 不重新读取子会话 JSONL（ledger 内有界原始副�
    memory/work context）后计算：来源条目 id、排除条目数、token 估算，
    `final_request_digest = sha256(kiana-json({"messages","tools"}))`。该摘要与测试
    捕获的实际请求副本一致；不保存请求正文，不写会话文件。
-6. 没有 active Work 时投影与旧行为逐字节一致（全量回归 13,660 通过后作为基线）。
+6. **（V1.1 Superseded，见 `CONTEXT-INVARIANTS.md` §3）** 仅 `LegacyChat`（从未启用
+   Work）的投影与旧行为逐字节一致；已有 Work 但无焦点必须返回 `WorkFocusRequired`，
+   不得回退全量历史。
 
-**已知边界**：压缩摘要是公共基线，若摘要生成于 B 片段之后可能包含 B 的信息；
-按 Work 分别压缩不在 MVP 范围。`transformContext` 中晚于 `prepare_request` 的
+**已知边界（V1.1 Superseded，见 `CONTEXT-INVARIANTS.md` §5）**：全局压缩摘要会跨
+Work 污染；V1.1 要求活动 Work 写 `kiana.work.context_checkpoint` 并按 Work 作用域
+重建，禁止把其它 Work 内容带入当前 Work。`transformContext` 中晚于 `prepare_request` 的
 改写（强制 system prompt 等）不在 digest 内——当前产品路径下这些改写只影响
 system 消息，测试以恒等 transform 验证 digest 与实际副本一致。
 

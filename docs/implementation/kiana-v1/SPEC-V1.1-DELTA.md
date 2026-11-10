@@ -185,7 +185,7 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
    fail-closed + 导出回滚；旧 API 适配器；分阶段 P0–P6，每阶段独立 Gate 与
    产品 E2E，不允许一次性全仓重写。
 
-## 13. 2026-11-11 评审补充裁决
+## 12. 2026-11-11 评审补充裁决
 
 1. **G0 死锁**：新增 `P0-SECURITY-BASELINE` 工作包（默认 PermissionEngine、默认
    沙箱/读边界、子进程 env、Extension/MCP 边界、审批前置），在 P1 之前实施；G0
@@ -203,7 +203,7 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
 6. **Gate 执行**：Checker 进入 CI/合并流程；FAIL 是本地判定，BLOCKED 是依赖派生，
    文档分列显示。
 
-## 12. 非目标
+## 13. 非目标
 
 - 不新增第二套 Runtime/WorkStore/Scheduler/通用 DAG。
 - 不在本阶段实现远程 Agent 集群、语义焦点分类器、大规模知识图谱。

@@ -30,7 +30,9 @@
   - `kiana.work.context_checkpoint`（Work-scoped 摘要）
   - `kiana.approval.request` / `kiana.approval.decision`
   - `kiana.work.focus` 扩展 `workUid`（旧数字 id 可解析则重绑，否则 detached）
-- Fork/Import：复制同 `workUid` 的 Work/Run；目标已有则重绑；缺失则 detached。
+- Fork/Import：`fork_copy`（默认）创建**新的 `workUid`** + `forkedFrom`；
+  `fork_reference`（显式）由非 owner 只读共享同一 owner 的 Work；任何时刻只有一个
+  可写权威。目标已有同 uid 且 owner 匹配 → 引用；不可读/owner 不匹配 → detached。
 - 旧 focus 条目迁移：按当前会话账本解析；解析失败不猜测。
 - Session 迁移（v1→v3）已有实现与测试，保持不变。
 
@@ -51,7 +53,7 @@
 | 旧 Work 账本打开 | 自动迁移；旧 `load` 可读；新 `load_work` 一致 |
 | 迁移中断 | 备份存在；重试幂等；不产生半迁移文档 |
 | 旧 focus 条目 | 能解析则重绑；不能则 detached 且可见 |
-| Fork/Import | workUid 重绑/复制/detached 三态 |
+| Fork/Import | fork_copy 新 uuid + forkedFrom；fork_reference 只读；detached 可见 |
 | 新事件旧客户端 | 不崩溃、忽略未知 type |
 | SDK 旧 API | 编译通过；行为等价；deprecation 可见 |
 
