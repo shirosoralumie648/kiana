@@ -28,8 +28,10 @@
 | Context | 针对 Work/Agent 的请求视图 | Context Compiler（每次请求） |
 | Event | 状态变化的可追踪投影 | Work 事件 + 会话事件 |
 
-WorkId 必须稳定：同一 Work 的所有 Run 共享 WorkId；`workUid` 是跨会话/跨 fork
-的稳定身份。RunId 每次尝试唯一。详见 `WORK-DOMAIN-MODEL.md`。
+WorkId 必须稳定：同一 Work 的所有 Run 共享 WorkId；`workUid` 是规范身份。
+**同一 work_uid 只有一个可写权威账本（ownerConversationId）**；其它会话只能只读
+引用。fork 默认 `fork_copy`（新 workUid + forkedFrom），共享同一 Work 必须显式
+`fork_reference`。RunId 每次尝试唯一。详见 `WORK-DOMAIN-MODEL.md`。
 
 ## 2. 用户直接创建 Work
 
@@ -66,8 +68,9 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
 - Worker 完成声明只能进入 **Submitted**；不得直接 Accepted。
 - Run 终态（Success/Failed/Cancelled/TimedOut）不等于 Work 验收结果。
 - `Accepted` 只能由独立 Verifier 在读取持久化证据后写入。
-- `AwaitingApproval` 是非终态；批准后在同一 Work 下创建 continuation Run，
-  携带审批决定与原始 tool_call_id。
+- `AwaitingApproval` 是同一个 Run 的非终态子状态；批准后同一 Run 回到 `Running`
+  并执行绑定的 tool_call_id，不创建 continuation Run（避免一个 Work 出现两个非终态
+  Run）。拒绝/超时使同一 Run 失败。
 - 终态 Run 不自动关闭 Work；用户显式 `close`/`archive`。
 - 旧 v1 账本中每个 WorkRecord 迁移为一个单 Run Work；历史 resume 链保持为独立
   Work（`legacyResumedFrom` 记录），新 resume 不再更换 WorkId。
@@ -89,6 +92,10 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
 8. 作用域失败必须 fail-closed：返回 typed 错误/要求用户选择，不得静默发送全量。
 9. 压缩摘要若跨 Work，必须按 Work 隔离或显式标注为共享基线并禁止进入其它 Work
    请求；V1.1 采用 Work-scoped context checkpoint（见 `CONTEXT-INVARIANTS.md`）。
+10. 会话已有 Work 但无 active focus 时，返回 `WorkFocusRequired`，不得把完整历史
+    当作已隔离；`legacy` 只能是用户显式打开的会话开关。
+11. Work objective/用户粘贴资料/外部文档摘要即使来自账本也是 `user_data` 或
+    `untrusted`，不得提升为 system 指令；XML 转义不等于解决指令权威混淆。
 
 ## 5. 安全与审批（覆盖 01 §5）
 
@@ -108,6 +115,8 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
   Reviewer findings。Worker 写入的日志/哈希/测试结果不可无条件信任。
 - `Unverified ≠ Passed`；`Failed` 与 `Unverified` 在严格模式下都拒绝 Accepted。
 - 产品路径（`task`、`/work verify`、后台完成）必须经过同一 Verification Gate。
+- 验收标准与测试来源在提交前冻结；Verifier 使用受保护来源并绑定 workspace revision
+  与 artifact digest；Worker 对测试/CI/验收脚本的修改必须被检测。
 - 详见 `APPROVAL-AND-VERIFICATION.md`。
 
 ## 7. 生命周期区分（覆盖 01 §3.3）
@@ -134,6 +143,13 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
 
 每个场景的可执行断言见 `PRODUCT-E2E-PLAN.md`；量化指标见 `BASELINE-EVALUATION.md`。
 
+### 8.1 自然语言 Work 识别路线（V1.2，不在 V1.1）
+
+- V1.1：显式 `/work use` / `/work create`；无焦点时 `WorkFocusRequired`。
+- V1.2：只读候选 Work 列表 + 检索摘要 + 预算；模型提议焦点，必须由确定性策略或
+  用户确认后生效；禁止静默切换。
+- 评测：候选召回率、误切换率、上下文污染率；不达标不启用。
+
 ## 9. 量化效果（先基线，后目标）
 
 必须测量并在报告中给出：完成率、上下文污染率、必需信息遗漏率、token 总消耗、
@@ -149,7 +165,9 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
 - 事件/API：新增 Kiana 事件以协议版本门控；旧 SDK `WorkRecord` API 保留一个
   release 作为适配器；禁止双写两套账本。
 - Pi 兼容面：仅保留“数据可读 + 工具名 + 基础 wire”；不再承诺 drop-in 扩展。
-- 详见 `MIGRATION-AND-COMPATIBILITY.md`。
+- Gate Checker 必须成为 CI/合并流程的强制检查（`scripts/run_gate_check.sh` +
+  `.github/workflows/gate-check.yml`）；本地自觉运行不算门禁。
+- 详见 `GATE-CONTRACT.md` 与 `MIGRATION-AND-COMPATIBILITY.md`。
 
 ## 11. 对审查 5 个问题的回答
 
@@ -166,6 +184,24 @@ Open/Submitted/Rejected ──user close──> Closed ──archive──> Arch
 5. **如何不破坏现有成果地迁移？** 检查点 `f902564` 保护现状；账本 v2 迁移
    fail-closed + 导出回滚；旧 API 适配器；分阶段 P0–P6，每阶段独立 Gate 与
    产品 E2E，不允许一次性全仓重写。
+
+## 13. 2026-11-11 评审补充裁决
+
+1. **G0 死锁**：新增 `P0-SECURITY-BASELINE` 工作包（默认 PermissionEngine、默认
+   沙箱/读边界、子进程 env、Extension/MCP 边界、审批前置），在 P1 之前实施；G0
+   不再依赖未分配的阶段。
+2. **Work 所有权**：`work_uid` 规范身份，单一 owner 账本；fork 默认新 uid，
+   `fork_reference` 显式共享；禁止两个可写权威副本。
+3. **审批状态**：同一 Run 的 `Running→AwaitingApproval→Running|Failed`；审批决定
+   事件重放 + 幂等；授权绑定 toolCallId/argsDigest/resourceScope/policyVersion/
+   profileHash，执行前重验。
+4. **无焦点策略**：已有 Work 的会话无 focus → `WorkFocusRequired`；自然语言自动
+   识别推迟到 V1.2 并给出路线；Work 字段按 `user_data/untrusted` 处理，不提升为
+   system。
+5. **验证独立性**：冻结 criteria、保护测试来源、检测测试/CI 修改、绑定 workspace
+   revision 与 artifact digest；独立模型不是信任来源。
+6. **Gate 执行**：Checker 进入 CI/合并流程；FAIL 是本地判定，BLOCKED 是依赖派生，
+   文档分列显示。
 
 ## 12. 非目标
 

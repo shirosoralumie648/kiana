@@ -39,28 +39,53 @@
    `WorkEvent::ApprovalRequested` + `AgentSessionEvent::PermissionRequested`。
 3. 后台任务通过现有 notifier 通知父会话；RPC 客户端收到事件；TUI 显示审批卡。
 4. 用户 `/work approve <id>` / `/work deny <id>` 或 RPC `work.approve` 写 decision。
-5. 批准 → 在同一 Work 下启动 continuation Run：`parentRunId` 指向原 Run，
-   `approvalId` 绑定；把决定作为该 `toolCallId` 的 permission token 注入工具执行
-   （仅该次调用、单次有效），安全地板仍重新检查。
-6. 拒绝/过期 → 原 Run 以 `Failed`（原因 approval_denied/expired）终态；工具不得
-   执行；transcript 保留。
+5. 批准 → **同一个 Run** 从 `AwaitingApproval` 回到 `Running`；执行前重新校验绑定，
+   把决定作为该 `toolCallId` 的单次 permission token 注入工具执行，安全地板仍重新
+   检查；工具结果写入 transcript 后继续 agent loop。**不创建 continuation Run**，
+   因此不会违反“一个 Work 最多一个非终态 Run”。
+6. 拒绝/过期 → 同一 Run 进入 `Failed`（approval_denied/expired）；工具不执行；
+   transcript 保留。
 
-### 2.3 重启顺序
+### 2.3 重启顺序与跨存储一致性
 
 - 启动恢复顺序必须是：**pending approval 扫描 → RecoveryPlan → dangling tool 修复**。
   否则悬挂 toolCall 会被合成为失败结果，pending 审批被吞掉。
-- 恢复后 `awaiting_approval` 的 Work/Run 保持可观察；不自动批准、不自动重放。
-- 批准后的 continuation Run 使用新的 run_id；原 Run 保持其终态/等待状态，审计链
-  完整。
+- 审批事件与 Work 状态属于不同持久化对象（Session JSONL vs Work 账本），**不假设
+  跨存储事务原子性**。采用事件重放 + 幂等状态更新：
+  1. `approval.request` / `approval.decision` 是 append-only 事实；
+  2. Work/Run 的 `awaiting_approval`/`running`/`failed` 是派生状态；
+  3. 启动时按 approvalId 折叠最新 decision，重新计算派生状态并写回；
+  4. 写入使用 `approvalId` 作为幂等键；重复应用无副作用。
+- 若 decision=approved 但工具尚未执行：恢复后在同一 Run 上执行一次；若工具已执行
+  但结果未写入 transcript：以 `(approvalId, toolCallId)` 去重，不重复执行副作用；
+  无法判定时进入 `NeedsManualReconciliation`（可观察），不自动重试。
+- 恢复后 `awaiting_approval`/待对账状态保持可见；不自动批准、不自动重放。
 
-### 2.4 策略继承
+### 2.4 授权绑定（不可被模型替换）
+
+一次批准必须绑定：
+
+| 字段 | 说明 |
+|---|---|
+| `approvalId` | 唯一审批 id |
+| `workUid` / `workId` / `runId` | 所属 Work/Run |
+| `toolCallId` | 原始工具调用 id |
+| `argsDigest` | 规范化参数（`kiana-json` 键序/数字规则）的 sha256 |
+| `resourceScope` | 工作区根/路径/命令摘要等权限请求范围 |
+| `policyVersion` | 产生 Ask 的策略版本 |
+| `profileHash` | 子代理行为指纹 |
+
+执行前逐项重算/重读并比对；任一项不匹配 → 拒绝执行并要求新的审批。模型不得在批准
+后替换命令、路径或工作区范围。
+
+### 2.5 策略继承
 
 - 子代理只能继承/收窄父策略；Broker 不扩大权限。
 - `WorkApproval::Interactive` 解禁并映射到 Broker；`Headless` 仍可用于明确不需要
   审批的自动化（Ask 仍拒绝）。
 - 不做全局 bypass；紧急人工操作走显式策略配置并留审计。
 
-### 2.5 产品入口
+### 2.6 产品入口
 
 ```
 /work approvals [--all]
@@ -97,6 +122,17 @@ context id）。输入：
 4. 工具执行收据（runtime-stamped，重算 digest）。
 5. 只读 Reviewer 的 structured findings（severity: error 阻断；warning 需确认）。
 
+**证据隔离（V1.1 评审补充）**
+
+- 验收标准在 Work 创建/提交时**冻结**：保存 criteria 列表与 hash；Worker 不得修改。
+- Verifier 使用**受保护的测试来源**：从 base revision 读取测试/CI/验收脚本，或在
+  只读快照中执行；不直接信任 Worker 工作区里被改过的测试。
+- 检测 Worker 对 `tests/`、CI 配置、验收脚本的修改：与声明的 base revision 比较；
+  未经策略允许的修改使验证失败（至少标记 `test_source_modified`）。
+- 验证结果绑定 `workspaceRevision`（git tree 或完整 diff digest）与每个产物的
+  `artifactDigest`；任一不匹配 → `Unverifiable`。
+- 独立模型不是信任来源；真正的信任来自受控执行环境 + 独立证据 + 版本绑定。
+
 禁止：直接信任 Worker 写入的日志、hash、测试摘要；`verify_work` 仅凭 hash 的条目
 返回 `Unverifiable`，不能计入通过。
 
@@ -121,4 +157,8 @@ context id）。输入：
 | reviewer error | Rejected |
 | reviewer warning | 需确认；未确认保持 Submitted |
 | 独立 Verifier 复用 Worker 上下文 | 测试/审计拒绝（context id 相同） |
-| 审批后继续 | 同一 Work 新 Run；原 toolCall 只执行一次 |
+| 审批后继续 | 同一 Run 恢复；原 toolCall 只执行一次 |
+| 批准后替换命令/路径 | 绑定校验失败，拒绝执行 |
+| decision 已写、Run 未更新 | 重启重放幂等收敛，不重复执行 |
+| Worker 修改测试/CI | 验证失败或需显式策略，结果绑定 base revision |
+| 产物/工作区在验证后变化 | digest 不匹配 → Unverifiable |

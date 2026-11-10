@@ -32,16 +32,37 @@
 
 | 阶段 | 内容 | 文件（主） | 测试 | Gate |
 |---|---|---|---|---|
-| P0 | 基线/审计/Gate 工具 | `docs/.../gate-*`、`scripts/check_gate_records.py`、`GATE-STATUS.md` | checker fixtures | G0 前置 |
-| P1 | Work 域 v2 | `subagent/work.rs`、`work_store.rs`、`agent_session.rs`、`panel_commands.rs`、`work_context.rs` | `work_domain.rs`、迁移 fixture | G1 |
-| P2 | Context Compiler | `agent_session.rs`、`work_context.rs`、`subagent/runner.rs` | `context_invariants.rs`、强制压缩/overflow/注入 | G2 |
-| P3 | Approval Broker | `agent_session.rs`、`subagent/permissions.rs`、`runtime.rs`、`panel_commands.rs`、事件 | `approval_broker.rs`、RPC/重启 | G3 |
-| P4 | Verification Gate | `subagent/task_tool.rs`、`verify.rs`、`work.rs`、`panel_commands.rs` | `verification_gate.rs`、伪造证据负例 | G3 |
+| P0-GATE | 基线/审计/Gate 工具 | `docs/.../gate-*`、`scripts/check_gate_records.py`、CI workflow | checker fixtures | G0 前置（已完成基础） |
+| **P0-SECURITY** | **I-03 Stage 2：默认安全基线** | `kiana-permissions`、`kiana-tools`、`kiana-session`、`kiana-config`、`kiana-resources` | `security_baseline.rs`、`read_boundary.rs`、`env_scrub.rs`、MCP/extension 负例 | **G0（解除死锁）** |
+| P1 | Work 域 v2（稳定 WorkId/多 Run/用户创建/迁移） | `subagent/work.rs`、`work_store.rs`、`agent_session.rs`、`panel_commands.rs`、`work_context.rs` | `work_domain.rs`、迁移 fixture | G1 |
+| P2 | Context Compiler（单一强制路径 + attestation） | `agent_session.rs`、`work_context.rs`、`subagent/runner.rs` | `context_invariants.rs`、强制压缩/overflow/注入 | G2 |
+| P3 | Approval Broker（同 Run 状态机） | `agent_session.rs`、`subagent/permissions.rs`、`runtime.rs`、`panel_commands.rs`、事件 | `approval_broker.rs`、RPC/重启/绑定负例 | G3 |
+| P4 | Verification Gate（Submitted/Accepted + 证据隔离） | `subagent/task_tool.rs`、`verify.rs`、`work.rs`、`panel_commands.rs` | `verification_gate.rs`、测试篡改/伪造证据负例 | G3 |
 | P5 | 后台恢复语义 | `background/*`、`continuity.rs`、`agent_session.rs` | `background_recovery.rs`、kill E2E | G3 |
 | P6 | 产品 E2E/评测 | `coding-agent/tests/e2e_*`、mock provider、`tests/product_effectiveness.rs` | `PRODUCT-E2E-PLAN` | G4 |
 
 **冲突规则**：`agent_session.rs` 是热点，P1/P2/P3 串行；每阶段先完成接口与
 所有权分析，其他文件可并行。只保留一条重型 Cargo 流水线。
+
+### 3.1 P0-SECURITY-BASELINE（解除 G0 死锁）
+
+G0 的唯一硬阻断是 I-03 Stage 2。没有工作包承接会让 G1–G4 永久 BLOCKED，因此把它
+拆成可测试的子包，先于 P1 实施：
+
+| 子包 | 内容 | 文件 | 测试 |
+|---|---|---|---|
+| S0-A 默认 PermissionEngine | 无 settings 时安装安全默认策略：工作区内读写/执行允许；工作区外读 Ask；敏感路径 Deny；headless Ask→Deny | `kiana-permissions/policy.rs`、`kiana-session/agent_session.rs` | `security_baseline.rs` 正/负例 |
+| S0-B 默认读边界 | 工作区外普通文件读取默认拒绝（凭据路径已有地板）；显式 `additionalDirectories` 才放行 | `kiana-permissions/sensitive.rs`、`request.rs`、tools | `read_boundary.rs` |
+| S0-C 默认沙箱 | 默认对 bash/powershell 应用可用的 OS 沙箱策略；不可用时 fail-closed 或显式降级诊断 | `kiana-tools/bash.rs`、`kiana-config` | sandbox 可用/不可用测试 |
+| S0-D 子进程环境 | 敏感 env 剥离已实现，补默认策略与回归 | `kiana-tools/bash.rs` | `env_scrub.rs` |
+| S0-E Extension/MCP 边界 | Extension 工具走同一 engine；MCP hint 只收紧；破坏性/openWorld 强制确认 | `kiana-extensions`、`kiana-resources`、`kiana-session` | `mcp_annotations_permissions.rs`、extension 负例 |
+| S0-F 审批前置 | 默认模式下 Ask 必须进入 Broker 或显式 Deny，不得静默放行 | 依赖 P3 接口（可先 fail-closed） | `security_baseline.rs` |
+
+**退出条件**：默认配置下（a）凭据路径拒绝并审计；（b）工作区外普通读 Ask/Deny；
+（c）bash 看不到敏感 env；（d）Extension/MCP 不能绕过 engine；（e）正常区内读写/
+执行成功；（f）所有负例无 `--permission-mode bypass`。完成后才能签 G0。
+
+**注意**：允许在隔离分支提前开发 P1+，但 G0 未 PASS 前不得宣称 G1–G4 验收。
 
 ## 4. 每阶段退出条件
 
@@ -101,9 +122,9 @@ P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、P6 产品 E2E
 
 ## 8. 下一步执行顺序
 
-1. P0：落地 gate-graph/gate-claims/checker，更新 GATE-STATUS 为 FAIL/BLOCKED。
-2. P1：Work 域 v2（先迁移与适配器，再 create/resume/多 Run）。
-3. P2：Context Compiler（先修 F-02，再统一子代理/reviewer）。
-4. P3/P4：Approval Broker 与 Verification Gate（同一 Work/Run 生命周期）。
-5. P5：后台恢复语义。
-6. P6：产品 E2E 与基线评测；真实模型部分待授权。
+1. P0-GATE：checker 接入 CI/合并流程（已提供脚本与 workflow，本地执行待验证）。
+2. **P0-SECURITY**：按 S0-A..F 实施 I-03 Stage 2，解除 G0 死锁。
+3. P1：Work 域 v2（先迁移与适配器，再 create/resume/多 Run；owner 单一权威）。
+4. P2：Context Compiler（F-02 已修，继续统一 attestation 与无焦点策略）。
+5. P3/P4：Approval Broker（同 Run）与 Verification Gate（证据隔离）。
+6. P5：后台恢复语义；P6：产品 E2E 与基线评测。

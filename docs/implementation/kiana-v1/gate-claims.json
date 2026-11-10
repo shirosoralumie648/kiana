@@ -29,6 +29,11 @@
       "status": "provisional"
     },
     {
+      "package": "P0-SECURITY-BASELINE",
+      "gate": "G0",
+      "status": "planned"
+    },
+    {
       "package": "SDK-01",
       "gate": "G1",
       "status": "planned"

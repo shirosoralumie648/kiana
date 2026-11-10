@@ -1,0 +1,27 @@
+name: gate-check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gate-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Validate gate records
+        run: python3 scripts/check_gate_records.py
+      - name: Preserve checker output
+        if: always()
+        run: |
+          mkdir -p target/gate-check
+          python3 scripts/check_gate_records.py > target/gate-check/ci.log 2>&1 || true
+          sha256sum target/gate-check/ci.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-check-log
+          path: target/gate-check/ci.log

@@ -4,6 +4,17 @@
 - 目标：所有最终 Provider Request 经过唯一强制路径，任何入口不能旁路
 - 证据：V1.1 审计 F-02（`agent_session.rs:6096`、`6193/6293`）
 
+## 0. 能力边界（V1.1 评审补充）
+
+| 能力 | V1.1 目标 | 状态 |
+|---|---|---|
+| 显式 Focus 下的上下文正确性 | 必须实现并验证（I1–I12） | 本轮目标 |
+| 无 Focus 时的隔离与历史选择策略 | 必须定义并执行（见 §3） | 本轮目标 |
+| 自然语言自动识别 Work（“继续之前那个项目”） | 不在 V1.1；路线见 `SPEC-V1.1-DELTA.md` §8.1 | 后续 |
+| 多 Work 显式比较 | V1.5，需 ACL 标注 | 后续 |
+
+无 Focus 不等于“自动具备 Work 级隔离”。V1.1 不得把完整历史当作已隔离。
+
 ## 1. 唯一编译器
 
 ```rust
@@ -51,18 +62,24 @@ impl Core {
 
 ```rust
 enum ScopeStatus {
-    None,                       // 无 active Work：完整投影（旧行为）
+    LegacyChat,                 // 从未启用 Work 的普通会话：完整投影（旧行为）
+    FocusRequired { works, .. },// 已有 Work 但未选择焦点：拒绝请求
     Applied { work_uid, .. },   // 找到 focus 标记并过滤
-    Degraded { reason },        // 标记缺失/账本不可读
+    Degraded { reason },        // 标记缺失/账本不可读/owner 不匹配
 }
 ```
 
-- `None`：焦点未设置 → 完整投影合法。
+- `LegacyChat`：会话从未创建/引用任何 Work（work ledger 为空且无 focus 历史）→
+  完整投影合法；revision 标 `workOnly=false`。
+- `FocusRequired`：会话已有至少一个 Work，但当前无 active focus。**不得回退全量**；
+  编译器返回 `WorkFocusRequired`，提示 `/work use <id>` 或显式 `/work legacy on`
+  （用户确认后进入 LegacyChat 请求视图，revision 标 `focusApplied=false`）。
 - `Applied`：正常。
-- `Degraded`：**不得静默发送**。编译器返回 `ContextScopeUnavailable`；UI/RPC 提示
-  `/work use` 重新选择或 `/work clear`。仅当调用方显式 `allow_degraded_scope`
-  （用户确认）才允许完整投影，并在 revision 标 `focusApplied=false`。
-- 旧会话/压缩裁剪导致标记消失时同样走 `Degraded`，不猜测归属。
+- `Degraded`：**不得静默发送**。返回 `ContextScopeUnavailable`；仅当调用方显式
+  `allow_degraded_scope`（用户确认）才允许完整投影，并在 revision 标
+  `focusApplied=false` + `degradedReason`。
+- 旧会话/压缩裁剪导致标记消失同样走 `Degraded`，不猜测归属。
+- `legacy on` 是显式会话开关（custom entry），不是默认；新建 Work 后自动关闭。
 
 ## 4. 编译顺序（固定）
 
@@ -95,7 +112,23 @@ V1 的全局 compaction entry 会把摘要写入会话，后续所有 Work 都�
 - 已知限制：checkpoint 生成需要模型摘要；失败时回退到未压缩的 scoped 消息，
   若仍超窗则 typed error（不发送全量）。
 
-## 6. 请求级 ephemeral
+## 6. 信任级别与指令权威
+
+| 来源 | 信任级别 | 可成为 system？ |
+|---|---|---|
+| 系统/开发者/权限策略 | trusted | 是 |
+| 当前用户消息 | user | 否（不提升） |
+| Work objective/acceptance（账本） | user_data | 否；作为带来源标签的数据注入 |
+| 工具输出/文件/网页/参考项目文档 | untrusted | 否 |
+| hook additionalContext | trusted_config（来源可审计） | 是，但需转义 |
+| Reviewer findings | verifier_data | 否（结构化证据） |
+
+- Work 字段由受信代码读取 **不等于** 指令可信：objective、用户粘贴的资料、外部文档
+  摘要必须标记 `source=user_data|untrusted`，并放在带边界标签的数据段中。
+- XML 转义只解决格式注入；指令权威混淆通过“永不提升不可信来源为 system”解决。
+- 编译器在 revision 中记录每个 ephemeral 的来源类型与信任级别（不含正文）。
+
+## 7. 请求级 ephemeral
 
 - `memory`：typed overlay，每次编译重新附加，不写会话。
 - `hook`：只来自可信 hook 配置；XML 转义；level 记录。
@@ -103,7 +136,7 @@ V1 的全局 compaction entry 会把摘要写入会话，后续所有 Work 都�
 - `work-context`：账本可信字段；有界、转义；零/多 Run 按 §4 选择规则。
 - 所有 ephemeral 在 revision 中记录来源类型/hash，不记录正文。
 
-## 7. revision 与 attestation
+## 8. revision 与 attestation
 
 ```text
 revision.final_request_digest = sha256(kiana-json({"messages","tools"}))
@@ -119,7 +152,7 @@ attestation = {token, digest, purpose, created_at}
 - 每次请求独立 token；并发压缩/子代理请求不得共享单个 slot。
 - 旧 `work_context_projection.rs` 的 digest 断言随 policy_version=2 更新。
 
-## 8. 测试矩阵（必须）
+## 9. 测试矩阵（必须）
 
 | 测试 | 断言 |
 |---|---|
@@ -133,3 +166,7 @@ attestation = {token, digest, purpose, created_at}
 | fork/import | detached 可见；不注入其它 Work |
 | revision 复算 | 捕获请求 digest == revision digest |
 | 预算裁剪 | 不产生孤儿 toolResult |
+| 已有 Work 但无 focus | 返回 `WorkFocusRequired`，不回退全量 |
+| legacy 显式开关 | 仅该会话生效；新建 Work 后自动关闭；revision 标记 |
+| Work objective 注入 | 以 user_data 边界注入，不能成为 system 指令 |
+| 其它 Work 的只读引用 | 标记 external/owner；不写状态；detached 不注入 |

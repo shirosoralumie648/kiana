@@ -46,6 +46,10 @@
 | T14 | 输出无界/终端注入 | DoS/显示欺骗 | 输出上限、ANSI/控制字符清洗、有界读取 | output/panel tests |
 | T15 | 证据文件被替换/符号链接 | 伪造验收 | O_NOFOLLOW、路径规范、inode/长度校验、重读 | atomic write/verify tests |
 | T16 | Writer lease 缺失导致并发写 | 会话损坏 | sidecar flock + 进程内共享；第二写者 Busy 零写入 | session_writer_lease tests |
+| T17 | Work objective/用户资料被当作系统指令 | Prompt injection | 信任级别标注；不可信来源永不提升为 system；边界标签+转义 | context injection tests |
+| T18 | Verifier 执行 Worker 修改过的测试/CI | 虚假通过 | criteria 冻结、受保护测试来源、base revision 对比、artifact digest | verification tamper tests |
+| T19 | 批准后模型替换命令/路径 | 越权执行 | approval 绑定 toolCallId/argsDigest/resourceScope/policyVersion/profileHash；执行前重验 | approval binding tests |
+| T20 | 两个会话各自修改同一 work_uid | 权威状态分裂 | 单一 owner 账本；非 owner 只读；fork 默认新 uid | work ownership tests |
 
 ## 4. 授权 Broker 的安全要求
 

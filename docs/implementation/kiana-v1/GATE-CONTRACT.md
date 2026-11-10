@@ -5,12 +5,15 @@
 
 ## 1. 状态定义（唯一权威）
 
-| 状态 | 含义 | 允许的下一步 |
-|---|---|---|
-| `PASS` | 该 Gate 的全部必需包在**同一 commit/tree** 上执行并通过；独立 reviewer 签署 | 依赖包可验收 |
-| `FAIL` | 已执行但必需项未满足（测试失败、验收缺失、产品 E2E 失败） | 修复后重跑 |
-| `BLOCKED` | 因上游 Gate 非 PASS、凭据/环境缺失而无法执行 | 解除依赖后重跑 |
-| `UNVERIFIED` | 未执行或证据不足；不得推导 PASS | 补证据 |
+| 状态 | 类别 | 含义 | 允许的下一步 |
+|---|---|---|---|
+| `PASS` | 本地判定 | 全部必需包在**同一 commit/tree** 上执行并通过；独立 reviewer 签署 | 依赖包可验收 |
+| `FAIL` | 本地判定 | 已执行但必需项未满足（测试失败、验收缺失、产品 E2E 失败） | 修复后重跑 |
+| `UNVERIFIED` | 本地判定 | 未执行或证据不足；不得推导 PASS | 补证据 |
+| `BLOCKED` | **派生状态** | 任一依赖 Gate 非 PASS，或凭据/环境缺失导致无法执行 | 解除依赖后重跑 |
+
+文档必须分列“本地判定”和“派生状态”：例如 G1 本地可能是 `UNVERIFIED`，但因 G0
+`FAIL` 而派生为 `BLOCKED`。`BLOCKED` 不是测试结果，不得写成“测试失败”。
 
 `BLOCKED` 是派生状态：若任一依赖 Gate 非 PASS，则本 Gate 为 BLOCKED（即使本地
 测试通过）。**不允许**通过修改依赖表、降低场景或引入临时状态绕过。
@@ -85,18 +88,22 @@ G1/G2/G3 下，未完成前相关 Gate 保持 FAIL/BLOCKED。
    commit/tree 相同，否则 exit 1；
 6. 不解析 Markdown 作为证据；Markdown 仅供人读。
 
-CI 未建立前，由 Build Coordinator 在每次 Gate 变更后运行并保存输出；退出码为 0
-才可更新 `GATE-STATUS.md`。
+**强制执行**：`scripts/run_gate_check.sh` 把 checker 输出写入
+`target/gate-check/<UTC>-<commit>.log` 并打印 sha256；`.github/workflows/gate-check.yml`
+在每次 push/PR 运行 checker 并上传日志。合并流程必须要求该 job 成功——本地自觉
+运行不算门禁。CI 在本地环境未执行时标 `UNVERIFIED`，不得声称已验证 CI。
 
 ## 5. 回溯裁定（2026-11-11）
 
-V1 的 G0–G4 **均不满足 PASS**：
+V1 的 G0–G4 **均不满足 PASS**（本地判定 / 派生状态）：
 
-- G0：I-03 Stage 2 未实施 → `FAIL`（已执行部分通过，但必需项缺失）。
-- G1：SDK-01 profile 发现/真实模型 E2E 缺失 → `FAIL`。
-- G2：F-02 context 绕过未修复 → `FAIL`。
-- G3：F-05 后台重启语义、F-03 审批、F-04 验收门禁未完成 → `FAIL`。
-- G4：产品 E2E/基线评测未执行 → `UNVERIFIED`。
+- G0：I-03 Stage 2 未实施 → 本地 `FAIL`；无依赖，派生 `FAIL`。
+- G1：SDK-01 profile 发现/真实模型 E2E 缺失 → 本地 `UNVERIFIED`；G0 FAIL → 派生
+  `BLOCKED`。
+- G2：F-02 已修复但 P2 attestation 未完成 → 本地 `UNVERIFIED`；派生 `BLOCKED`。
+- G3：F-03/F-04/F-05 部分修复，Submitted/Accepted 未实现 → 本地 `UNVERIFIED`；
+  派生 `BLOCKED`。
+- G4：产品 E2E/评测未执行 → 本地 `UNVERIFIED`；派生 `BLOCKED`。
 
 W-01..W-06 的既有实现标记为 **Provisional**，不得作为 Gate PASS 证据。此裁定
 写入 `GATE-STATUS.md`，历史报告保留但标注“不代表验收通过”。
