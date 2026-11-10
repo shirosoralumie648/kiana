@@ -138,6 +138,9 @@
 | 72 | F-04 Verification | `cargo nextest run -p kiana-session --test task_tool --test-threads 1` | 0 | 6/0/0 | 无 criteria 拒绝；Unverified 在 RequirePassed 下使 Work 失败；后台委派成功路径保留 |
 | 73 | 回归 | `cargo nextest run -p kiana-session --test-threads 4` | 0 | 954/0/5 | 全 crate 回归；耗时 186.0s |
 
+| 74 | F-05 Background | `cargo nextest run -p kiana-session --test background_concurrency --test task_tool --test-threads 1` | 0 | 8/0/0 | Queued/未 begin 的 work-backed attempt 以 `never_started` 收口；task 回归通过 |
+| 75 | V1.1 | `cargo fmt --check -p kiana-session` | 0 | — | 手工应用 rustfmt 建议后通过 |
+
 ## 环境事件
 
 - 2026-11-10：`/data/cargo-target` 194G 占满 `/data`（0 可用），`debug/deps` 180G、`incremental` 12G、残留 `.tmp*` 1.3G。全量 workspace 构建/测试在清理前不可执行。

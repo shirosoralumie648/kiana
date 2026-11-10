@@ -85,6 +85,20 @@
 | 热点文件冲突 | 串行 P1/P2/P3；接口先行；单条 Cargo 流水线 |
 | 范围膨胀 | 明确非目标：无第二 Runtime/Store/DAG；不做全仓重写 |
 
+## 9. 实施进度（2026-11-11）
+
+| 提交 | 内容 | 证据 |
+|---|---|---|
+| `f902564` | V1 代码检查点（86 路径） | `CURRENT-BASELINE.md` §7 |
+| `3772dae` | V1.1 审计结论 + 基线记录 | `V1.1-AUDIT.md` |
+| `eb1a549` | ADR-015、十份 V1.1 文档、Gate 图/checker、CLAUDE.md 修订 | 本文件与 `GATE-CONTRACT.md` |
+| `59cc644` | F-02 overflow 作用域/revision 修复；F-04 task 强制验收 | `TEST-LEDGER.md` #71–#73；954/954 |
+| `5934341`/`dace32a` | F-05 Queued `never_started` 可观察语义；格式 | #74–#75 |
+
+**仍未实施**：P1 Work 域 v2（稳定 WorkId/多 Run/用户创建/迁移）、P3 Approval Broker、
+P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、P6 产品 E2E/评测。G0–G4
+仍按 `GATE-STATUS.md` 为 FAIL/BLOCKED，未因上述修复提升。
+
 ## 8. 下一步执行顺序
 
 1. P0：落地 gate-graph/gate-claims/checker，更新 GATE-STATUS 为 FAIL/BLOCKED。
