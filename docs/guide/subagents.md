@@ -152,7 +152,7 @@ You are a read-only code review subagent. Report concrete problems with file pat
 
 | 字段 | 可用值 |
 | --- | --- |
-| `permissionMode` | `read-only`、`default`、`accept-edits`、`bypass`；另接受 `readonly`/`plan`/`ro`、`ask`、`acceptedits`/`accept`/`workspace-write`/`workspace`、`bypass-permissions`/`danger-full-access` 等别名；`dontAsk`/`auto` 映射到 `default` |
+| `permissionMode` | `read-only`、`workspace`、`default`、`accept-edits`、`bypass`；另接受 `readonly`/`plan`/`ro`、`ask`、`acceptedits`/`accept`/`workspace-write`、`bypass-permissions`/`danger-full-access` 等别名；`dontAsk`/`auto` 映射到 `default`。子代理不能从非 Workspace 父会话获得 `workspace` |
 | `isolation` | `shared`/`none`、`worktree`/`git-worktree`、`cow-clone`/`cowclone`/`reflink`/`overlayfs` |
 | `background` | YAML 布尔，或字符串 `true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0` |
 

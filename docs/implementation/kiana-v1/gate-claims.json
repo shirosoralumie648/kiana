@@ -1,74 +1,74 @@
 {
   "schema": "kiana.gate-claims/v1",
-  "commit": "3772dae30ed38979ac4802dd8278ee908f509d51",
-  "note": "V1 packages are provisional. P0-SECURITY-BASELINE is split into S0-A..F; the aggregate is complete only when all six claims are complete and G0 PASSes.",
+  "commit": "0dac36cb00889d3f764403d116039df51426c35a",
+  "note": "V1 packages are provisional. G0 is PASS at commit 0dac36c; I-01..I-05 and P0-SECURITY-BASELINE (S0-A..F) are complete. G1-G4 remain UNVERIFIED/BLOCKED.",
   "claims": [
     {
       "package": "I-01",
       "gate": "G0",
-      "status": "provisional"
+      "status": "complete"
     },
     {
       "package": "I-02",
       "gate": "G0",
-      "status": "provisional"
+      "status": "complete"
     },
     {
       "package": "I-03",
       "gate": "G0",
-      "status": "provisional"
+      "status": "complete"
     },
     {
       "package": "I-04",
       "gate": "G0",
-      "status": "provisional"
+      "status": "complete"
     },
     {
       "package": "I-05",
       "gate": "G0",
-      "status": "provisional"
+      "status": "complete"
     },
     {
       "package": "S0-A",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default PermissionEngine (workspace default, sensitive deny, headless ask->deny)",
-      "status": "implemented"
+      "status": "complete"
     },
     {
       "package": "S0-B",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default read boundary outside workspace",
-      "status": "implemented"
+      "status": "complete"
     },
     {
       "package": "S0-C",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default OS sandbox for shell execution",
-      "status": "implemented"
+      "status": "complete"
     },
     {
       "package": "S0-D",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "subprocess environment scrubbing",
-      "status": "implemented"
+      "status": "complete"
     },
     {
       "package": "S0-E",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "extension/MCP permission boundary",
-      "status": "implemented"
+      "status": "complete"
     },
     {
       "package": "S0-F",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "approval preflight: ask never silently allowed",
-      "status": "implemented"
+      "status": "complete"
     },
     {
       "package": "SDK-01",

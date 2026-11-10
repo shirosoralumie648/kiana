@@ -1,0 +1,50 @@
+{
+  "schema": "kiana.gate-record/v1",
+  "gate": "G0",
+  "status": "PASS",
+  "commit": "0dac36cb00889d3f764403d116039df51426c35a",
+  "tree": "71c4a33e408f52c5ead1c2cab4d114e3d80653ed",
+  "branch": "v1.1-baseline",
+  "toolchain": {
+    "rustc": "1.99.1",
+    "cargo": "1.99.1",
+    "nextest": "0.9.151"
+  },
+  "environment": {
+    "os": "linux",
+    "cpu": "16",
+    "ramGiB": 32,
+    "cwd": "/home/ctyun/code/kiana"
+  },
+  "command": "CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4",
+  "exit_code": 0,
+  "counts": {
+    "passed": 13705,
+    "failed": 0,
+    "skipped": 394,
+    "flaky": 5
+  },
+  "duration_ms": 1249823,
+  "evidence": [
+    {
+      "path": "evidence/G0/full-workspace-0dac36c.log",
+      "sha256": "c15b09ffe9b56fc64de7f7149115ba85a85bfefcc11f573a518c72de2b7cd24f"
+    },
+    {
+      "path": "evidence/G0/TEST-LEDGER-0dac36c.md",
+      "sha256": "57b33f11a4c5ea6c8fa6b4733350ab2664e4fa008382cfc7521238ff26961626"
+    }
+  ],
+  "reviewer": {
+    "id": "independent-security-review",
+    "context_id": "reviewer-5f8c2a7d91be",
+    "independent": true,
+    "verdict": "PASS"
+  },
+  "author_context_id": "impl-65f28d77",
+  "unverified": [
+    "GitHub Actions gate-check run: the workflow exists but no CI run artifact was produced in this environment; local checker only",
+    "real-model / paid-provider product E2E: not authorized, remains UNVERIFIED and outside G0"
+  ],
+  "notes": "G0 packages I-01..I-05 + P0-SECURITY-BASELINE (S0-A..F). The tested tree 71c4a33 is commit 0dac36c; later commits only add this record, claims/status docs and the archived evidence log. 5 flaky tests are kiana-extensions cases that passed on nextest retry (profile ci). Reviewer independently re-checked S0-A..F, B1-B3 and the subagent mode ordering. Non-blocking follow-ups: docs/guide/_inventory.md and some mode lists are internal/stale; publish-docs cleanup only."
+}

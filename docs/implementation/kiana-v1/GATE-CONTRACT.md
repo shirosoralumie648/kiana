@@ -105,7 +105,8 @@ BLOCKED。
 
 V1 的 G0–G4 **均不满足 PASS**（本地判定 / 派生状态）：
 
-- G0：I-03 Stage 2 未实施 → 本地 `FAIL`；无依赖，派生 `FAIL`。
+- G0（历史）：I-03 Stage 2 未实施 → 本地 `FAIL`；该缺口已由 `508ed93` 关闭，并在
+  `0dac36c` 上以全量回归 + 独立复审重判 `PASS`（记录见 `GATE-STATUS.md`）。
 - G1：SDK-01 profile 发现/真实模型 E2E 缺失 → 本地 `UNVERIFIED`；G0 FAIL → 派生
   `BLOCKED`。
 - G2：F-02 已修复但 P2 attestation 未完成 → 本地 `UNVERIFIED`；派生 `BLOCKED`。

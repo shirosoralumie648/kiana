@@ -1,8 +1,8 @@
 # Kiana v1 — Evidence Matrix
 
-> **V1.1 回溯裁定（2026-11-11）**：本矩阵中的 `D` 仅表示“定向测试通过”，
-> **不是 Gate PASS**。按 `GATE-CONTRACT.md`，G0=FAIL、G1–G4=BLOCKED；
-> 所有 V1 工作包在 `gate-claims.json` 中为 `provisional`。
+> **V1.1 状态（2026-11-11）**：G0 已 PASS（`gate-records/G0/2026-11-11T05-18-00Z-0dac36c.json`，
+> 全量 13,705/0/394，独立复审签署）；G1=UNVERIFIED、G2–G4=BLOCKED。本矩阵中的
+> `D` 仍只表示“定向测试通过”，不单独构成 Gate PASS。
 
 > 规则：`PASS` 只认从真实产品入口/真实调用链执行并记录的测试；接口、Mock、文档、测试数量
 > 不是完成证据。未运行项一律 `UNVERIFIED`。
@@ -29,8 +29,8 @@
 
 | Gate | 内容 | 当前证据 | 状态 |
 |---|---|---|---|
-| G0 | I-01/I-02/I-03 Stage1+2（P0-SECURITY S0-A..F）/I-04/I-05 | 定向测试与全量回归通过；S0-A..F 已实现，等待绑定 commit 的独立 Gate 记录 | `FAIL`（Gate Contract；未签署前不得写 PASS） |
-| G1 | SDK-01、W-01（ORCH-01 即 task 委派）、P1-WORK-DOMAIN | W-01 定向通过；SDK-01 与 P1 未完成 | `BLOCKED` |
+| G0 | I-01/I-02/I-03 Stage1+2（P0-SECURITY S0-A..F）/I-04/I-05 | 定向测试与全量 13,705/0/394 通过；S0-A..F 独立复审 PASS；记录绑定 `0dac36c` | `PASS` |
+| G1 | SDK-01、W-01（ORCH-01 即 task 委派）、P1-WORK-DOMAIN | W-01 定向通过；SDK-01 与 P1 未完成 | `UNVERIFIED` |
 | G2 | CTX-01/CTX-02、W-02/W-06、P2-CONTEXT | 定向通过；F-02 已修复；单一编译器 attestation 与无焦点策略未完成 | `BLOCKED` |
 | G3 | WORK-01、VER-01、REC-01、P3-APPROVAL、P4-VERIFY、P5-BACKGROUND | 定向通过；F-04/F-05 部分修复（59cc644/5934341）；F-03 未修复 | `BLOCKED` |
 | G4 | COMP-01 + E2E | 全量回归通过；产品 E2E/评测未运行 | `BLOCKED` |

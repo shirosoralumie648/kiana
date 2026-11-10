@@ -158,7 +158,7 @@
 | 83 | 格式 | `cargo fmt --check -p kiana-permissions -p kiana-tools -p kiana-session -p kiana-resources -p kiana-interactive -p kiana-coding-agent -p kiana-extensions` | 0 | — | 手工按 rustfmt 建议修正 |
 | 84 | S0-A 产品入口 | `cargo nextest run -p kiana-coding-agent --test cli_smoke` | 0 | 15/0/0 | `/permissions` 默认报告 `mode: workspace`；`KIANA_PERMISSIONS=off` 报告 `mode: off` |
 | 85 | 审查修复 | `cargo nextest run -p kiana-permissions -p kiana-session --lib --test security_baseline --test permissions_integration --test task_tool -p kiana-coding-agent --test cli_smoke` | 0 | 732/0/4 | 子代理模式偏序、拒绝审计、读路径严格化、CLI 帮助与 golden |
-| 86 | 回归 | `cargo nextest run -p kiana-session` | 0 | 964/0/5 | 审查修复后全 crate 回归；耗时 94.1s。相对 954：+8 会话安全集成测试、+2 子代理模式单测 |
+| 86 | 回归 | `cargo nextest run -p kiana-session` | 0 | 964/0/5 | 审查修复后全 crate 回归；耗时 94.1s。增量包含会话安全集成测试与 2 个子代理模式单测；精确总数以 #88 全量日志为准 |
 | 87 | B3/args 回归 | `cargo nextest run -p kiana-coding-agent --test args --test cli_smoke -p kiana-session --lib --test security_baseline -p kiana-permissions --test security_baseline` | 0 | 827/0/4 | CLI 帮助 golden、无效模式文案、Workspace 子代理单测与安全基线全部通过 |
 | 88 | G0 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13705/0/394（5 flaky，均重试通过） | commit `0dac36c`，tree `71c4a33`，工作树干净；耗时 1249.8s；日志 `evidence/G0/full-workspace-0dac36c.log` |
 

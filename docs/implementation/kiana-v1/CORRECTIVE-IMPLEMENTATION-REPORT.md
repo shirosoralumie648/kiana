@@ -101,7 +101,7 @@ FAIL，不得写成 PASS。
 - 任何代码修复（P1–P6）尚未实施；本报告是计划，不是完成声明。
 - 产品 E2E、基线评测未运行；真实模型/凭据未授权。
 - Work 账本 v2 迁移、Approval Broker、Context Compiler 仅有设计。
-- I-03 Stage 2（always-on PermissionEngine/默认沙箱）仍未实施。
+- I-03 Stage 2 已实施并随 G0 在 `0dac36c` PASS（S0-A..F）；剩余产品 E2E/评测仍属 P6。
 - Pi 兼容性取消后的 SDK/事件迁移未实施；旧 Pi 扩展 drop-in 已不承诺。
 
 ## 7. 风险与缓解
@@ -124,6 +124,10 @@ FAIL，不得写成 PASS。
 | `eb1a549` | ADR-015、十份 V1.1 文档、Gate 图/checker、CLAUDE.md 修订 | 本文件与 `GATE-CONTRACT.md` |
 | `59cc644` | F-02 overflow 作用域/revision 修复；F-04 task 强制验收 | `TEST-LEDGER.md` #71–#73；954/954 |
 | `5934341`/`dace32a` | F-05 Queued `never_started` 可观察语义；格式 | #74–#75 |
+| `508ed93` | P0-SECURITY S0-A..F：默认 Workspace 引擎、读边界、沙箱、env、扩展钩子 | #76–#82 |
+| `b149768`/`b1b3c8f` | 产品默认模式与 destructive MCP 默认会话测试 | #83–#84 |
+| `51a5632`/`0dac36c` | 独立复审 B1–B3 修复与子代理模式加固 | #85–#87 |
+| `0dac36c` | G0 全量回归 13,705/0/394 | #88；`gate-records/G0/2026-11-11T05-18-00Z-0dac36c.json` |
 
 **仍未实施**：P1 Work 域 v2（稳定 WorkId/多 Run/用户创建/迁移）、P3 Approval Broker、
 P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、P6 产品 E2E/评测。G0–G4

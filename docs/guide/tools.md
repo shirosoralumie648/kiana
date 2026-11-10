@@ -335,7 +335,7 @@ kiana --exclude-tools web_fetch
 | 环境变量 | `KIANA_PERMISSIONS=default`，或别名 `KIANA_PERMISSION_MODE=default` |
 | 命令行 | `--permission-mode default`；规则用 `--allow` / `--deny`；额外可写根用 `--add-dir` |
 
-`KIANA_PERMISSIONS` 可取 `read-only`、`default`、`accept-edits`、`bypass`、`off`。空值视为未设置；无法识别的值按 `default` 处理（fail-closed）。`off`（以及 `disabled`、`none`、`false`、`0`）关闭权限检查。
+`KIANA_PERMISSIONS` 可取 `read-only`、`workspace`、`default`、`accept-edits`、`bypass`、`off`。空值视为未设置；无法识别的值按 `default` 处理（fail-closed）。`off`（以及 `disabled`、`none`、`false`、`0`）关闭权限检查。
 
 ### 模式与动作
 
@@ -343,7 +343,8 @@ kiana --exclude-tools web_fetch
 
 | 模式 | `read`/`ls`/`grep`/`find` | `edit`/`write` | `bash`/`powershell` | MCP / 其它 |
 | --- | --- | --- | --- | --- |
-| `read-only` | 允许 | 拒绝 | 拒绝 | 拒绝 |
+| `read-only` | 工作区内允许；区外拒绝 | 拒绝 | 拒绝 | 拒绝 |
+| `workspace`（默认） | 工作区内允许；区外询问 | 工作区内允许；区外询问 | 区内且可分析时允许；否则询问 | MCP 询问；非文件系统工具允许 |
 | `default` | 允许 | 询问 | 询问 | 询问 |
 | `accept-edits` | 允许 | 工作区内允许，区外询问 | 询问 | 询问 |
 | `bypass` | 允许 | 允许 | 允许 | 允许 |

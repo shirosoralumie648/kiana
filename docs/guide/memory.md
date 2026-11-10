@@ -140,8 +140,8 @@ How to apply: Keep replies to three sentences.
 | `KIANA_MEMORY` | `1`/`true`/`yes`/`on`（trim、大小写不敏感） | 关闭 | 启用记忆；其他值视为 false |
 | `KIANA_MEMORY_AUTO_EXTRACT` | 同上 | 关闭 | 打开后台抽取；必须同时启用 `KIANA_MEMORY` |
 | `permissions`（settings） | 对象 | 无 | 写入所需的权限层（schema 外，运行时读取）；见 [权限与审批](permissions.md) |
-| `KIANA_PERMISSIONS` / `KIANA_PERMISSION_MODE` | `read-only`/`default`/`accept-edits`/`bypass`；`off`（以及 `disabled`/`none`/`false`/`0`）关闭权限层 | 未设置 | 启用权限层的一种方式 |
-| `--permission-mode <mode>` | `read-only`/`default`/`accept-edits`/`bypass` | 未给 | 显式给出时创建或切换权限引擎；不接受 `off` |
+| `KIANA_PERMISSIONS` / `KIANA_PERMISSION_MODE` | `read-only`/`workspace`/`default`/`accept-edits`/`bypass`；`off`（以及 `disabled`/`none`/`false`/`0`）关闭权限层 | 未设置（默认 `workspace`） | 覆盖默认权限模式 |
+| `--permission-mode <mode>` | `read-only`/`workspace`/`default`/`accept-edits`/`bypass` | 未给（默认 `workspace`） | 显式给出时切换权限引擎；不接受 `off` |
 
 补充：
 

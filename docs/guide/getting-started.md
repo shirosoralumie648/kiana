@@ -282,26 +282,28 @@ kiana --models claude-sonnet,claude-haiku,gpt-4o
 
 ## 5. 常用权限模式
 
-`--permission-mode` 接受四个值：
+`--permission-mode` 接受五个值；不显式指定时使用 `workspace`（默认安全基线）：
 
 | 模式 | 行为 |
 | --- | --- |
-| `read-only` | 只允许读；写、执行命令、网络、MCP 工具全部拒绝 |
+| `workspace`（默认） | 工作区内读/写/可静态分析执行允许；区外与不可分析调用询问；MCP 询问；无 UI 时询问转拒绝 |
+| `read-only` | 只允许工作区内读；区外读、写、执行命令、网络、MCP 工具全部拒绝 |
 | `default` | 读自由；写、执行命令、网络、MCP 工具先询问 |
 | `accept-edits` | 工作区内编辑直接允许；工作区外写入、执行命令、网络、MCP 工具先询问 |
 | `bypass` | 所有工具调用都放行，不再询问（只在可信环境使用） |
 
 ```bash
+kiana --permission-mode workspace
 kiana --permission-mode read-only -p "Review the code in src/"
 kiana --permission-mode default
 kiana --permission-mode accept-edits
 kiana --permission-mode bypass
 ```
 
-> 当前实现：权限层需要显式启用。`--permission-mode`、settings 里的
-> `permissions.mode` / `permissions.defaultMode`、或环境变量 `KIANA_PERMISSIONS` /
-> `KIANA_PERMISSION_MODE` 三者都没有时，不会创建权限引擎，工具按引入权限层之前的路径直接执行。
-> 需要审批行为时，请显式选择 `default` 或 `accept-edits`。
+> 当前实现：权限层默认启用（`workspace` + `workspace-write` 沙箱）。只有显式
+> `permissions.mode: "off"` 或 `KIANA_PERMISSIONS=off` 才会关闭权限层；不要用
+> `--permission-mode default` 代替默认值——它保留旧的“区外读自由、所有写/执行询问”
+> 语义，会弱化读边界。
 
 ### 5.1 规则与额外目录
 
