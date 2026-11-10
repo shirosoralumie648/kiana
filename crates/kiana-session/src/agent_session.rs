@@ -11445,6 +11445,17 @@ impl AgentSession {
     }
 
     /// 后台 attempt 已随进程丢失、但 Work 仍可能被显式恢复时写入的 task 终态。
+    fn background_attempt_never_started() -> crate::background::TaskOutcome {
+        crate::background::TaskOutcome {
+            status: crate::background::BackgroundTaskStatus::Interrupted,
+            reason: Some("never_started".to_string()),
+            exit_code: None,
+            output: String::new(),
+            usage: crate::background::TaskUsage::default(),
+            acceptance: None,
+        }
+    }
+
     fn background_attempt_interrupted() -> crate::background::TaskOutcome {
         crate::background::TaskOutcome {
             status: crate::background::BackgroundTaskStatus::Interrupted,
@@ -14807,7 +14818,11 @@ impl AgentSession {
                     }
                 }
                 // Work 从未 begin，或该 id 已被另一个 run 占用：这个 attempt 不会
-                // 再有权威终态。
+                // 再有权威终态。Queued 与会话重开后仍无 Work 的记录标记
+                // `never_started`，与执行中丢失区分，避免宿主误以为有副作用发生。
+                _ if attempt.status == crate::background::BackgroundTaskStatus::Queued => {
+                    Self::background_attempt_never_started()
+                }
                 _ => Self::background_attempt_interrupted(),
             };
             if let Err(error) = manager.finish_task(&attempt.task_id, outcome).await {

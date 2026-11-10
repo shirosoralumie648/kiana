@@ -1054,7 +1054,14 @@ impl BackgroundTaskManager {
                     report.resumed.push(updated.task_id);
                 }
                 None => {
-                    self.terminalize(&updated, BackgroundTaskStatus::Interrupted, "process_lost")
+                    // Queued 从未开始执行：与“执行中丢失”区分，便于宿主判断是否需要
+                    // 重新提交；两者都不是自动重放。
+                    let reason = if updated.status == BackgroundTaskStatus::Queued {
+                        "never_started"
+                    } else {
+                        "process_lost"
+                    };
+                    self.terminalize(&updated, BackgroundTaskStatus::Interrupted, reason)
                         .await?;
                     report.terminalized.push(updated.task_id);
                 }
