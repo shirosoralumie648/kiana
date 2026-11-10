@@ -2764,10 +2764,7 @@ impl Core {
         &self,
     ) -> (SessionProjection, crate::work_context::ScopedProjection) {
         let projection = self.projection();
-        let scoped = crate::work_context::scope_projection(
-            &projection,
-            self.active_work_id(),
-        );
+        let scoped = crate::work_context::scope_projection(&projection, self.active_work_id());
         (projection, scoped)
     }
 
