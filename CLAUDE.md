@@ -1,7 +1,10 @@
 # CLAUDE.md
 
-Kiana 是编程代理（coding agent）的 Rust 实现，对标 TypeScript 参照实现做**行为级**重写。
-workspace 含 32 个 crate、5 个二进制目标，edition 2024，`rust-version = "1.97"`。
+> 架构决策（2026-11-11）：Pi 长期兼容约束已取消，见 `docs/implementation/kiana-v1/ADR-015-KIANA-NATIVE-PI-EXIT.md`。硬约束 #1 已按此修订。
+
+Kiana 是 Work-Centric Heterogeneous Agent Platform 的 Rust 实现（Work / Agent / Run /
+Context / Event 五抽象）。Pi/TypeScript 实现是历史 bootstrap 与回归参考，不是长期兼容目标
+（ADR-015）。workspace 含 32 个 crate、5 个二进制目标，edition 2024，`rust-version = "1.97"`。
 
 ## 先读哪份文档
 
@@ -36,9 +39,11 @@ python3 scripts/comment_audit.py
 
 ## 硬性约束
 
-1. **行为保真是产品目标**：错误文案、事件顺序、JSON 键序、落盘格式、默认值、超时都要与
-   TS 参照实现一致。改动行为前先读对应的 `spec/*.md` 与测试。
-2. **`TS 源：packages/...` 注释不是遗留代码**，是保真溯源。不要删除或“清理”它。
+1. **Kiana Native 契约优先**（ADR-015）：以 Work/Agent/Run/Context/Event 五抽象与
+   `docs/implementation/kiana-v1/SPEC-V1.1-DELTA.md` 为准。Pi/TS 参考实现不再要求逐行为
+   一致；已持久化数据仍必须迁移、版本化、可回滚。
+2. **`TS 源：packages/...` 注释不是遗留代码**，是历史溯源与迁移参考。不要删除或“清理”
+   它；但注释不再构成行为兼容义务。
 3. **JSON 不要直接用 `serde_json` 序列化**。凡是写入磁盘、发给模型或进入协议流的 JSON，
    必须走 `kiana-json`（`stringify`、`format_js_number`、`sort_js_keys`），以复刻 JavaScript
    的数字格式、对象键序与转义行为。见 `ARCHITECTURE.md` §4.3。

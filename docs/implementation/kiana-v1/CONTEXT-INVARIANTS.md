@@ -1,0 +1,135 @@
+# Kiana V1.1 — Context Compiler Invariants
+
+- 状态：设计裁决；实现见 P2
+- 目标：所有最终 Provider Request 经过唯一强制路径，任何入口不能旁路
+- 证据：V1.1 审计 F-02（`agent_session.rs:6096`、`6193/6293`）
+
+## 1. 唯一编译器
+
+```rust
+struct CompiledRequest {
+    context: AgentContext,          // 最终消息 + 工具
+    revision: ContextRevision,      // 来源、排除、摘要、attestation
+    attestation: RequestAttestation, // 一次性 token + digest
+}
+
+impl Core {
+    async fn compile_request_view(&self, purpose: RequestPurpose)
+        -> Result<CompiledRequest, ContextCompileError>;
+}
+```
+
+- `prepare_request` **只**调用编译器，不再自行拼消息。
+- `ensure_request_fits_context` / `compact_before_next_assistant_response` 不再直接
+  赋值 `context.messages`；压缩由编译器循环完成并在循环后重新作用域。
+- provider 分发层（`dispatch_provider_request` / stream wrapper）校验
+  `RequestAttestation`：digest 必须等于即将发送的 context；缺失/不匹配 →
+  typed `ContextAttestationMissing`，零请求失败。
+- 子代理/reviewer 的 `run_prepared_subagent` 也安装同一 wrapper：其 initial state
+  由自己的 transcript 经编译器（无 active Work 时为完整投影）生成 attestation。
+- SDK 自定义 `stream_fn` 经现有 session policy wrapper；wrapper 必须要求 attestation。
+- RPC/print/interactive 不直接构造请求。
+
+## 2. 不变量
+
+| ID | 不变量 | 失败语义 |
+|---|---|---|
+| I1 | 活动 Work 的请求只包含基线 + 该 Work 片段 + 当前消息 + 必要引用 | fail-closed |
+| I2 | 无关 Work 片段仅从请求副本排除，JSONL 永不删改 | fail-closed |
+| I3 | 自动压缩/超窗口后重新作用域，不允许回退全量 | fail-closed |
+| I4 | `focusApplied=true` 仅当实际消息来自 scoped 投影 | fail-closed |
+| I5 | ContextRevision digest = 最终 payload（含 transform 后） | 失败即零请求 |
+| I6 | ephemeral（memory/hook/recovery/work）在每次重建后重新附加，永不持久化 | 丢弃时记诊断 |
+| I7 | 不可信内容不得成为 system；工具结果保持 toolResult | 拒绝提升 |
+| I8 | XML/标签注入被转义；Work context 仅来自账本可信字段 | 转义/拒绝 |
+| I9 | Fork/Import 的 Work 引用必须重绑或显式 detached | 不猜测 |
+| I10 | 编译器失败时不得发送“看起来正常”的全量请求 | typed error |
+| I11 | 压缩摘要不得把其它 Work 内容带入当前 Work | scoped checkpoint |
+| I12 | token 预算裁剪不得留下孤立 tool 对 | 修复或 fail-closed |
+
+## 3. 作用域判定
+
+```rust
+enum ScopeStatus {
+    None,                       // 无 active Work：完整投影（旧行为）
+    Applied { work_uid, .. },   // 找到 focus 标记并过滤
+    Degraded { reason },        // 标记缺失/账本不可读
+}
+```
+
+- `None`：焦点未设置 → 完整投影合法。
+- `Applied`：正常。
+- `Degraded`：**不得静默发送**。编译器返回 `ContextScopeUnavailable`；UI/RPC 提示
+  `/work use` 重新选择或 `/work clear`。仅当调用方显式 `allow_degraded_scope`
+  （用户确认）才允许完整投影，并在 revision 标 `focusApplied=false`。
+- 旧会话/压缩裁剪导致标记消失时同样走 `Degraded`，不猜测归属。
+
+## 4. 编译顺序（固定）
+
+1. `projection = SessionManager::build_session_projection()`
+2. `scope = work_context::scope_projection(projection, active_work)`
+3. 基础消息 = scope.messages（或无 active Work 的 projection.messages）
+4. 附加 trusted/ephemeral：hook、recovery、memory、`<work-context>`
+5. 预算/裁剪：保留 tool 对；必要时触发压缩循环
+6. 压缩后：回到步骤 1（最多 N 次；N 次仍超窗 → typed error）
+7. 最终 transformContext（隐藏声明/强制 system prompt）
+8. 计算 revision + attestation（digest 覆盖最终消息与工具名）
+
+注意：步骤 7 的 transform 由 session wrapper 执行；attestation 在 transform 之后
+生成/校验，确保 revision = 实际发出内容。
+
+## 5. 压缩与 Work 隔离
+
+V1 的全局 compaction entry 会把摘要写入会话，后续所有 Work 都可见；若摘要在 Work B
+期间生成，会把 B 的独有内容带入 A。V1.1 裁决：
+
+- **活动 Work 时**：压缩写 `kiana.work.context_checkpoint` custom entry：
+  ```json
+  {"workUid":"...","summary":"...","coveredEntryIds":["..."],
+   "createdAtMs":0,"policyVersion":1}
+  ```
+  编译器只用该 Work 最新 checkpoint 作为基线；全局 compaction entry 不写入。
+- **无 active Work 时**：保留全局 compaction（旧行为）。
+- checkpoint 只覆盖“请求视图”，不改变原始 JSONL；原始消息仍可按 id 审计。
+- 切换 Work 时各自使用自己的 checkpoint；不会互相污染。
+- 已知限制：checkpoint 生成需要模型摘要；失败时回退到未压缩的 scoped 消息，
+  若仍超窗则 typed error（不发送全量）。
+
+## 6. 请求级 ephemeral
+
+- `memory`：typed overlay，每次编译重新附加，不写会话。
+- `hook`：只来自可信 hook 配置；XML 转义；level 记录。
+- `recovery`：压缩恢复附件；放不下时丢弃并诊断。
+- `work-context`：账本可信字段；有界、转义；零/多 Run 按 §4 选择规则。
+- 所有 ephemeral 在 revision 中记录来源类型/hash，不记录正文。
+
+## 7. revision 与 attestation
+
+```text
+revision.final_request_digest = sha256(kiana-json({"messages","tools"}))
+revision.source_entry_ids     = scoped 来源 id
+revision.work_uid/work_id     = 活动 Work
+revision.focus_applied        = ScopeStatus::Applied
+revision.policy_version       = 2
+revision.degraded_reason      = optional
+attestation = {token, digest, purpose, created_at}
+```
+
+- digest 在 transform 之后计算；测试用同一函数对捕获的最终请求复算。
+- 每次请求独立 token；并发压缩/子代理请求不得共享单个 slot。
+- 旧 `work_context_projection.rs` 的 digest 断言随 policy_version=2 更新。
+
+## 8. 测试矩阵（必须）
+
+| 测试 | 断言 |
+|---|---|
+| 强制阈值压缩 + A→B→A | A 请求不含 B canary；revision 与 payload 一致 |
+| 超窗口 overflow + scope | 压缩后仍只含 A；无全量回退 |
+| 压缩 no-op/失败 | 返回 typed error 或保持 scoped，不得发送全量 |
+| 多分支交错 | 每分支 Work 归属正确；tool 对完整 |
+| 恶意注入 | `<system>`/`</work-context>` 等被转义，不提升为 system |
+| custom stream_fn | 旁路 wrapper 被拒绝（attestation missing） |
+| subagent/reviewer | 子会话请求有 attestation；无 Work 泄漏 |
+| fork/import | detached 可见；不注入其它 Work |
+| revision 复算 | 捕获请求 digest == revision digest |
+| 预算裁剪 | 不产生孤儿 toolResult |

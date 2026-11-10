@@ -1,0 +1,122 @@
+{
+  "schema": "kiana.gate-claims/v1",
+  "commit": "3772dae30ed38979ac4802dd8278ee908f509d51",
+  "note": "V1 packages are provisional: implemented and tested, but their gates are not PASS under the V1.1 gate contract.",
+  "claims": [
+    {
+      "package": "I-01",
+      "gate": "G0",
+      "status": "provisional"
+    },
+    {
+      "package": "I-02",
+      "gate": "G0",
+      "status": "provisional"
+    },
+    {
+      "package": "I-03",
+      "gate": "G0",
+      "status": "provisional"
+    },
+    {
+      "package": "I-04",
+      "gate": "G0",
+      "status": "provisional"
+    },
+    {
+      "package": "I-05",
+      "gate": "G0",
+      "status": "provisional"
+    },
+    {
+      "package": "SDK-01",
+      "gate": "G1",
+      "status": "planned"
+    },
+    {
+      "package": "W-01",
+      "gate": "G1",
+      "status": "provisional"
+    },
+    {
+      "package": "P1-WORK-DOMAIN",
+      "gate": "G1",
+      "status": "planned"
+    },
+    {
+      "package": "CTX-01",
+      "gate": "G2",
+      "status": "provisional"
+    },
+    {
+      "package": "CTX-02",
+      "gate": "G2",
+      "status": "provisional"
+    },
+    {
+      "package": "W-02",
+      "gate": "G2",
+      "status": "provisional"
+    },
+    {
+      "package": "W-06",
+      "gate": "G2",
+      "status": "provisional"
+    },
+    {
+      "package": "P2-CONTEXT",
+      "gate": "G2",
+      "status": "planned"
+    },
+    {
+      "package": "WORK-01",
+      "gate": "G3",
+      "status": "provisional"
+    },
+    {
+      "package": "VER-01",
+      "gate": "G3",
+      "status": "provisional"
+    },
+    {
+      "package": "REC-01",
+      "gate": "G3",
+      "status": "provisional"
+    },
+    {
+      "package": "P3-APPROVAL",
+      "gate": "G3",
+      "status": "planned"
+    },
+    {
+      "package": "P4-VERIFY",
+      "gate": "G3",
+      "status": "planned"
+    },
+    {
+      "package": "P5-BACKGROUND",
+      "gate": "G3",
+      "status": "planned"
+    },
+    {
+      "package": "COMP-01",
+      "gate": "G4",
+      "status": "provisional"
+    },
+    {
+      "package": "E2E-01",
+      "gate": "G4",
+      "status": "planned"
+    },
+    {
+      "package": "E2E-02",
+      "gate": "G4",
+      "status": "planned"
+    },
+    {
+      "package": "E2E-03",
+      "gate": "G4",
+      "status": "planned"
+    }
+  ]
+}

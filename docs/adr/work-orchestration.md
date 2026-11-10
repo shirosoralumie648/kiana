@@ -1,5 +1,7 @@
 # ADR: Work 编排与异构 Agent 的演进路线
 
+> **Superseded（Work 模型，2026-11-11）**：本文档的“一条 WorkRecord = 一个 Work、resume 分配新 WorkId”模型由 `docs/implementation/kiana-v1/WORK-DOMAIN-MODEL.md` 取代；事件/持久化机制仍可参考。
+
 - 状态：已接受（Phase 0、Phase 1a、Phase 1b、Phase 1c、Phase 2、Phase 3 已实施；Phase 4 的 profile facet 与只读 Context Shadow 已实施，其余按本文档延后）。
 - 日期：2026-11-08（2026-11-09 增补第二批参考并完成 Phase 1 调研）
 - 相关：`crates/kiana-session`、`crates/kiana-durable`、`agent_definition`、`subagent`、`acceptance`、`docs/adr/durable.md`

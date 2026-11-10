@@ -1,5 +1,9 @@
 # Kiana v1 — Evidence Matrix
 
+> **V1.1 回溯裁定（2026-11-11）**：本矩阵中的 `D` 仅表示“定向测试通过”，
+> **不是 Gate PASS**。按 `GATE-CONTRACT.md`，G0=FAIL、G1–G4=BLOCKED；
+> 所有 V1 工作包在 `gate-claims.json` 中为 `provisional`。
+
 > 规则：`PASS` 只认从真实产品入口/真实调用链执行并记录的测试；接口、Mock、文档、测试数量
 > 不是完成证据。未运行项一律 `UNVERIFIED`。
 > 标签：`S` 源码、`T` 测试存在、`R` 实际运行、`I` 人工检查、`U` 未验证。
@@ -25,11 +29,11 @@
 
 | Gate | 内容 | 当前证据 | 状态 |
 |---|---|---|---|
-| G0 | I-01/I-02/I-03 Stage1/I-04/I-05 | I-01/I-02/I-04/I-05 定向测试与 daemon `--serve` 产品 E2E 通过；I-03 Stage 1 定向测试通过；全量 workspace 13,660 通过（#52）；I-03 Stage 2（always-on engine/默认沙箱）未实施 | `IN PROGRESS` |
-| G1 | SDK-01、ORCH-01、W-01/W-04 | ORCH-01 定向测试通过（faux provider 全链路）；W-04 验证门禁定向测试通过；全量 workspace 13,660 通过；SDK-01 profile 发现未完成；真实模型产品 E2E 未跑 | `IN PROGRESS` |
-| G2 | CTX-01/CTX-02、W-02/W-06 | CTX-01/CTX-02 定向通过；`/work` 已接入 print/TUI（真实二进制 cli_smoke 通过）；四 crate 2527/2527 | `IN PROGRESS` |
-| G3 | WORK-01、VER-01、REC-01、W-03/W-05 | WORK-01/VER-01/REC-01 定向通过；W-05 最小切片完成；最终全量 13,677 通过 | `IN PROGRESS` |
-| G4 | COMP-01 + E2E | COMP-01 定向 + 全量回归通过；真实模型产品 E2E（创建 Work/委派/切换/重启）未运行 | `IN PROGRESS` |
+| G0 | I-01/I-02/I-03 Stage1/I-04/I-05 | 定向测试与全量回归通过；I-03 Stage 2 未实施 | `FAIL`（Gate Contract） |
+| G1 | SDK-01、ORCH-01、W-01/W-04 | ORCH-01/W-04 定向通过；SDK-01 与 P1 未完成 | `BLOCKED` |
+| G2 | CTX-01/CTX-02、W-02/W-06 | 定向通过；F-02 未修复 | `BLOCKED` |
+| G3 | WORK-01、VER-01、REC-01、W-03/W-05 | 定向通过；F-03/F-04/F-05 未修复 | `BLOCKED` |
+| G4 | COMP-01 + E2E | 全量回归通过；产品 E2E/评测未运行 | `BLOCKED` |
 
 ## 3. 证据记录格式
 

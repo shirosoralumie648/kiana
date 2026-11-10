@@ -1,5 +1,9 @@
 # Kiana v1 — 交付报告（2026-11-11）
 
+> **V1.1 更正（2026-11-11）**：本报告是 V1 时点记录，其中“可接受”结论不代表 Gate PASS。
+> 独立审计确认 F-01..F-08 成立/部分成立；按 `GATE-CONTRACT.md`，G0=FAIL、G1–G4=BLOCKED。
+> 后续以 `CORRECTIVE-IMPLEMENTATION-REPORT.md` 与 `GATE-STATUS.md` 为准。
+
 ## 1. 本轮完成范围
 
 | 工作项 | 结果 | 关键证据 |

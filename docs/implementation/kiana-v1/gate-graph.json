@@ -1,0 +1,30 @@
+{
+  "schema": "kiana.gate-graph/v1",
+  "gates": {
+    "G0": {
+      "depends_on": [],
+      "packages": ["I-01", "I-02", "I-03", "I-04", "I-05"],
+      "requirements": ["atomic-write", "writer-lease", "recovery-order", "default-security-stage1+2", "daemon-contract"]
+    },
+    "G1": {
+      "depends_on": ["G0"],
+      "packages": ["SDK-01", "W-01", "P1-WORK-DOMAIN"],
+      "requirements": ["profile-source-registration", "task-tool-delegation", "stable-work-id-multi-run"]
+    },
+    "G2": {
+      "depends_on": ["G1"],
+      "packages": ["CTX-01", "CTX-02", "W-02", "W-06", "P2-CONTEXT"],
+      "requirements": ["request-level-memory", "work-scoped-context", "single-compiler-attestation"]
+    },
+    "G3": {
+      "depends_on": ["G2"],
+      "packages": ["WORK-01", "VER-01", "REC-01", "P3-APPROVAL", "P4-VERIFY", "P5-BACKGROUND"],
+      "requirements": ["bounded-background", "independent-verification", "kill-resume", "approval-broker", "submitted-accepted"]
+    },
+    "G4": {
+      "depends_on": ["G3"],
+      "packages": ["COMP-01", "E2E-01", "E2E-02", "E2E-03"],
+      "requirements": ["migration-compatibility", "product-e2e", "baseline-evaluation"]
+    }
+  }
+}

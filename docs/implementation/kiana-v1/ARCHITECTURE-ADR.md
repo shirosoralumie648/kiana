@@ -1,5 +1,9 @@
 # Kiana v1 — Architecture Decisions (ADR)
 
+> **兼容性条款处置（2026-11-11）**：本文件涉及 Pi/TS 行为保真、Session/Context 模型冻结、
+> Agent Loop 接口冻结的条款，均 **Superseded by** `ADR-015-KIANA-NATIVE-PI-EXIT.md`。
+> 安全、原子写、恢复顺序等工程纪律继续有效；Work 单记录模型由 `WORK-DOMAIN-MODEL.md` 取代。
+
 > 状态：Accepted（2026-11-10，Implementation Lead）
 > 适用：G0–G4。所有 ADR 均为**实施裁决**，不是对 TS 参照实现的替代描述。
 > 证据标签：`S`=源码、`T`=测试、`R`=实际运行、`I`=人工检查、`U`=未验证。
@@ -306,7 +310,7 @@ W-06；`verify_work` 不重新读取子会话 JSONL（ledger 内有界原始副�
 3. 每个 Gate 变化必须同时更新 `EVIDENCE-MATRIX.md` 与 `TEST-LEDGER.md`，记录命令、
    退出码、时间、证据路径；没有运行证据的能力标 `UNVERIFIED`。
 4. 不新增依赖；确需新增时同步 `ARCHITECTURE.md` 附录 A 并给出 TS 溯源。
-5. 行为保真优先；有意偏离 TS 的安全修复必须在本文件记录理由与测试。
+5. ~~行为保真优先；有意偏离 TS 的安全修复必须在本文件记录理由与测试。~~ **Superseded by ADR-015**：安全修复仍须记录理由与测试，但行为保真不再是强制约束。
 6. 实现者不得自宣通过；核心改动由不同上下文的 reviewer 审查，Build Coordinator
    执行并记录测试。
 

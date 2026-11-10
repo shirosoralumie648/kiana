@@ -1,0 +1,95 @@
+# Kiana V1.1 — Corrective Implementation Report
+
+- 基线：检查点 `f902564`（代码）、`3772dae`（证据/审计）
+- 本报告状态：设计与整改计划已裁决；代码修复按 P1..P6 推进
+- 纪律：任何未运行的能力保持 `UNVERIFIED`；任何未满足的 Gate 不得宣布 PASS
+
+## 1. 审查发现与处理裁决
+
+| ID | 修正后的结论 | 处理阶段 | 主要改动 |
+|---|---|---|---|
+| F-01 | Work 与 Run 身份未分离；无用户直建/多 Run/稳定 WorkId | P1 | v2 header+runs、create_work、begin_run、resume 保持 WorkId、fork/import workUid |
+| F-02 | overflow/compact 后 scope 被重置；revision 虚报 | P2 | 单一 Context Compiler + dispatch attestation；压缩后重作用域 |
+| F-03 | Worker/后台无持久审批；headless Ask→Deny | P3 | Approval Broker（custom entries）+ AwaitingApproval + continuation Run |
+| F-04 | task 默认 ReportOnly 且无 criteria；验收非产品门禁 | P4 | task schema criteria 必填、RequirePassed、Submitted→Verifier |
+| F-05 | 后台 Queued 仅进程内；重启无重放 | P5 | 明确不可重放语义、never_started 收口、审批/恢复可观察 |
+| F-06 | Gate 未阻断依赖推进 | P0/P6 | Gate Contract + JSON 记录 + checker；回溯 FAIL/BLOCKED |
+| F-07 | 缺真实产品 E2E | P6 | 确定性 mock provider + 真实二进制 E2E |
+| F-08 | 无 commit 级基线 | 已完成 | `f902564`/`3772dae`；后续每阶段 commit |
+| F-09 | 缺长周期场景/量化基线/具体兼容 | P6 | 本文档 + BASELINE-EVALUATION + MIGRATION |
+
+## 2. 新架构裁决
+
+- ADR-015：取消 Pi 长期兼容约束；保留数据兼容与安全纪律。
+- Work 域：同一 durable 文档 v2（header + runs），不新建 WorkStore。
+- Context：唯一 `compile_request_view` + provider dispatch attestation；子代理/
+  reviewer 同 wrapper。
+- 审批：会话级 Broker，append-only custom entries；不新建审批数据库。
+- 验证：Submitted/Accepted 分离；Verifier 独立上下文；产品路径统一门禁。
+- Gate：静态图 + 机器记录 + checker；`BLOCKED` 派生，不允许 conditional PASS。
+
+## 3. 阶段计划与文件所有权
+
+| 阶段 | 内容 | 文件（主） | 测试 | Gate |
+|---|---|---|---|---|
+| P0 | 基线/审计/Gate 工具 | `docs/.../gate-*`、`scripts/check_gate_records.py`、`GATE-STATUS.md` | checker fixtures | G0 前置 |
+| P1 | Work 域 v2 | `subagent/work.rs`、`work_store.rs`、`agent_session.rs`、`panel_commands.rs`、`work_context.rs` | `work_domain.rs`、迁移 fixture | G1 |
+| P2 | Context Compiler | `agent_session.rs`、`work_context.rs`、`subagent/runner.rs` | `context_invariants.rs`、强制压缩/overflow/注入 | G2 |
+| P3 | Approval Broker | `agent_session.rs`、`subagent/permissions.rs`、`runtime.rs`、`panel_commands.rs`、事件 | `approval_broker.rs`、RPC/重启 | G3 |
+| P4 | Verification Gate | `subagent/task_tool.rs`、`verify.rs`、`work.rs`、`panel_commands.rs` | `verification_gate.rs`、伪造证据负例 | G3 |
+| P5 | 后台恢复语义 | `background/*`、`continuity.rs`、`agent_session.rs` | `background_recovery.rs`、kill E2E | G3 |
+| P6 | 产品 E2E/评测 | `coding-agent/tests/e2e_*`、mock provider、`tests/product_effectiveness.rs` | `PRODUCT-E2E-PLAN` | G4 |
+
+**冲突规则**：`agent_session.rs` 是热点，P1/P2/P3 串行；每阶段先完成接口与
+所有权分析，其他文件可并行。只保留一条重型 Cargo 流水线。
+
+## 4. 每阶段退出条件
+
+- P1：`/work create` 可用；一 Work 多 Run/多 Agent；重启后 WorkId 不变；v1 账本
+  迁移通过；旧 API adapter 编译/行为等价。
+- P2：强制压缩/超窗口/多分支下无全量回退；revision digest 与捕获请求一致；注入
+  不提升为 system；custom stream_fn 无 attestation 被拒绝。
+- P3：Worker Ask 持久化→通知→批准→同一 Work continuation；拒绝/超时/重启可见；
+  无全局 bypass；正向授权成功。
+- P4：Worker 只能 Submitted；规则/独立测试/产物/receipt/reviewer 决定 Accepted；
+  伪造证据负例失败。
+- P5：SIGKILL 后状态准确、无重复副作用；Queued 的 never_started 收口可观察；
+  不宣称自动重放。
+- P6：E2E-01..03（最低）在真实二进制 + 确定性 provider 通过；基线报告三场景×
+  三臂；真实模型列 UNVERIFIED 除非获授权。
+
+## 5. 已完成的纠偏动作
+
+1. 只读盘点：76 个未提交路径、无敏感泄露、独立 worktree 未触碰。
+2. 独立审计 9 项 + 反证（18 Agent）；结论见 `V1.1-AUDIT.md`。
+3. 用户授权后创建检查点 `f902564` 与证据提交 `3772dae`；工作树干净。
+4. 十份 V1.1 文档与 ADR-015 完成；`CLAUDE.md` 兼容条款修订。
+5. Gate 回溯裁定：V1 的 G0–G4 均非 PASS；W 包标记 Provisional。
+
+## 6. 明确未完成 / UNVERIFIED
+
+- 任何代码修复（P1–P6）尚未实施；本报告是计划，不是完成声明。
+- 产品 E2E、基线评测未运行；真实模型/凭据未授权。
+- Work 账本 v2 迁移、Approval Broker、Context Compiler 仅有设计。
+- I-03 Stage 2（always-on PermissionEngine/默认沙箱）仍未实施。
+- Pi 兼容性取消后的 SDK/事件迁移未实施；旧 Pi 扩展 drop-in 已不承诺。
+
+## 7. 风险与缓解
+
+| 风险 | 缓解 |
+|---|---|
+| v2 迁移不可逆 | 迁移前导出 + 备份 hash + 失败 fail-closed + 回滚演练 |
+| Context 重构影响所有请求 | 单一编译器 + attestation；先用回归/强制压缩测试锁行为 |
+| 审批恢复顺序吞掉 pending | 启动顺序：pending approval → RecoveryPlan → dangling repair |
+| Gate 记录自证 | 独立 reviewer context id、evidence hash、checker、禁止自签 |
+| 热点文件冲突 | 串行 P1/P2/P3；接口先行；单条 Cargo 流水线 |
+| 范围膨胀 | 明确非目标：无第二 Runtime/Store/DAG；不做全仓重写 |
+
+## 8. 下一步执行顺序
+
+1. P0：落地 gate-graph/gate-claims/checker，更新 GATE-STATUS 为 FAIL/BLOCKED。
+2. P1：Work 域 v2（先迁移与适配器，再 create/resume/多 Run）。
+3. P2：Context Compiler（先修 F-02，再统一子代理/reviewer）。
+4. P3/P4：Approval Broker 与 Verification Gate（同一 Work/Run 生命周期）。
+5. P5：后台恢复语义。
+6. P6：产品 E2E 与基线评测；真实模型部分待授权。

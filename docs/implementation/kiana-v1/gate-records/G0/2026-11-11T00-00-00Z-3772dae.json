@@ -1,0 +1,44 @@
+{
+  "schema": "kiana.gate-record/v1",
+  "gate": "G0",
+  "status": "FAIL",
+  "commit": "3772dae30ed38979ac4802dd8278ee908f509d51",
+  "tree": "29311a4c1cdd0718fae0283b9c74d0c5e515d7b9",
+  "branch": "v1.1-baseline",
+  "toolchain": {
+    "rustc": "1.99.1",
+    "cargo": "1.99.1",
+    "nextest": "0.9.151"
+  },
+  "environment": {
+    "os": "linux",
+    "cpu": "16",
+    "ramGiB": 32,
+    "cwd": "/home/ctyun/code/kiana"
+  },
+  "command": "cargo nextest run --workspace --profile ci --test-threads 4",
+  "exit_code": 0,
+  "counts": {
+    "passed": 13677,
+    "failed": 0,
+    "skipped": 394,
+    "flaky": 1
+  },
+  "duration_ms": 1284171,
+  "evidence": [
+    {
+      "path": "TEST-LEDGER.md",
+      "sha256": "9bf804414bac5b2da974ce209f710c11e538326b351b93ab9a6ff34f0a60d8f5"
+    }
+  ],
+  "reviewer": {
+    "id": "independent-audit-workflow",
+    "context_id": "wf_9d3de860-413",
+    "independent": true,
+    "verdict": "FAIL"
+  },
+  "unverified": [
+    "I-03 Stage 2: always-on PermissionEngine and default sandbox/read boundary"
+  ],
+  "notes": "All executed tests pass, but a required G0 package (I-03 Stage 2) is not implemented. Per the V1.1 gate contract this is FAIL, not PASS. The full-workspace run also predates the V1.1 checkpoint commit; the tested tree is preserved by f902564 and the worktree fingerprint recorded in CURRENT-BASELINE.md."
+}
