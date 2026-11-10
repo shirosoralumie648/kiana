@@ -69,14 +69,16 @@ kiana --permission-mode default \
 | 模式 | 读 | 写 | 执行 shell | MCP / 其它工具 |
 | --- | --- | --- | --- | --- |
 | `workspace`（默认） | 工作区内允许；区外询问 | 工作区内允许；区外/`.git`/`.kiana` 询问 | 区内且可静态分析时允许；区外/网络/危险命令询问 | MCP 询问；非文件系统内建/扩展工具允许 |
-| `read-only` | 工作区内允许；区外拒绝 | 拒绝 | 拒绝 | 拒绝；声明 `readOnlyHint: true` 的 MCP 工具可放行 |
+| `read-only` | 工作区内允许；区外拒绝 | 拒绝 | 拒绝 | 拒绝（`readOnlyHint` 只收紧，不能放行） |
 | `default` | 允许 | 询问 | 询问 | 询问 |
 | `accept-edits` | 允许 | 工作区内允许；区外与 `.git`/`.kiana` 询问 | 询问 | 询问 |
 | `bypass` | 允许 | 允许 | 允许 | 允许 |
 
 `workspace` 是产品默认：它把“允许”限制在可静态证明位于工作区内的操作，并把
 不可分析的命令（未闭合引号、变量重定向、`python -c` 等内联脚本）降级为询问。
-即使静态分析被绕过，`workspace-write` 沙箱仍是第二道边界。
+`workspace-write` 沙箱限制**写入与网络**；它不提供读隔离（全盘可读），读边界
+完全由权限层的静态分析执行。解释器/包装器漏报与 TOCTOU 属已知残余风险，见
+`docs/implementation/kiana-v1/THREAT-MODEL.md`。
 
 表中的「允许/询问/拒绝」是模式给出的默认结论，不是最终结论：
 
@@ -97,12 +99,13 @@ kiana --permission-mode default \
 | 工具名 | 动作类别 | 说明 |
 | --- | --- | --- |
 | `read`、`ls`、`grep`、`find` | 读 | 模式默认放行 |
-| `edit`、`write` | 写 | `accept-edits` 可在工作区内自动放行 |
+| `edit`、`write`、`apply_patch` | 写 | `workspace` / `accept-edits` 可在工作区内自动放行 |
 | `bash`、`powershell` | 执行 | 会做命令与写入路径分析 |
 | `mcp__<server>__<tool>` | MCP | 按 MCP 规则与 annotations 处理 |
-| 其它，包括内建 `task`/`skill`/记忆工具、扩展工具、Web 工具、`apply_patch` | 其它 | `workspace`：非文件系统工具允许（仍受显式 deny 规则约束）；`default`：询问；`read-only`：拒绝 |
+| 其它，包括内建 `task`/`skill`/记忆工具、扩展工具、Web 工具 | 其它 | `workspace`：非文件系统工具允许（仍受显式 deny 规则约束）；`default`：询问；`read-only`：拒绝 |
 
-当前实现中，当 `apply_patch` 取代 `edit` 作为模型可见的编辑工具时，权限层仍把它归为「其它」，因此不享受 `accept-edits` 的工作区内自动放行，需要单独批准或写规则。
+`apply_patch` 从补丁解析出的目标路径与会话注入的路径取并集；客户端自报的
+`kiana_permission_paths` 会被删除，不能用来隐藏真实目标。
 
 ## 审批交互
 

@@ -190,11 +190,9 @@ async fn default_shell_runs_in_the_workspace_sandbox() {
 
         // 负向：用变量间接写入 $HOME；静态分析看不到目标，沙箱必须阻止。
         let marker = format!(".kiana-sandbox-escape-{}", std::process::id());
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let Some(home) = home else {
-            harness.cleanup();
-            return;
-        };
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .expect("sandbox test requires HOME");
         // 变量重定向无法被静态分析证明在工作区内 → Ask；交互批准后命令必须由
         // 沙箱阻止，而不是直接在宿主上执行。
         let ui = ScriptedUi::new(vec![Some("Allow once".to_string())], Vec::new());
@@ -238,10 +236,9 @@ async fn default_shell_runs_in_the_workspace_sandbox() {
 async fn credential_reads_are_denied_by_the_floor_in_the_default_session() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;
-        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-            harness.cleanup();
-            return;
-        };
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .expect("credential floor test requires HOME");
         let secret = home.join(".ssh/id_rsa");
         let mut args = IndexMap::new();
         args.insert("path".to_string(), json!(secret.to_string_lossy()));

@@ -463,7 +463,7 @@ pub fn parse_args(args: &[String]) -> Args {
                 None => push_error(
                     &mut result,
                     format!(
-                        "Invalid permission mode \"{value}\". Valid values: read-only, default, accept-edits, bypass"
+                        "Invalid permission mode \"{value}\". Valid values: read-only, workspace, default, accept-edits, bypass"
                     ),
                 ),
             }
@@ -474,7 +474,7 @@ pub fn parse_args(args: &[String]) -> Args {
                 // 真正的模式和一条本不存在的规则。
                 Some(next) if next.starts_with('-') => push_error(
                     &mut result,
-                    "--permission-mode requires read-only, default, accept-edits, or bypass",
+                    "--permission-mode requires read-only, workspace, default, accept-edits, or bypass",
                 ),
                 Some(next) => {
                     i += 1;
@@ -483,14 +483,14 @@ pub fn parse_args(args: &[String]) -> Args {
                         None => push_error(
                             &mut result,
                             format!(
-                                "Invalid permission mode \"{next}\". Valid values: read-only, default, accept-edits, bypass"
+                                "Invalid permission mode \"{next}\". Valid values: read-only, workspace, default, accept-edits, bypass"
                             ),
                         ),
                     }
                 }
                 None => push_error(
                     &mut result,
-                    "--permission-mode requires read-only, default, accept-edits, or bypass",
+                    "--permission-mode requires read-only, workspace, default, accept-edits, or bypass",
                 ),
             }
         } else if let Some(value) = arg.strip_prefix("--allow=") {
@@ -767,7 +767,7 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
                                  Only +name/-name entries add to or remove from the defaults
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable
                                  Applies to all tools, MCP tools included
-  --permission-mode <mode>       Permission mode: read-only, default, accept-edits, or bypass
+  --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
   --allow <rule>                 Allow a tool/command/path rule (can be used multiple times)
   --deny <rule>                  Deny a tool/command/path rule (can be used multiple times)
   --add-dir <dir>                Add a writable workspace root (can be used multiple times)

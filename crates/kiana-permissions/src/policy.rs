@@ -1292,11 +1292,18 @@ fn is_neutral_io_path(path: &Path) -> bool {
 }
 
 /// 所有路径都在工作区内；空集合视为真（命令不显式触达路径）。
+///
+/// `/dev/null` 等中性路径只对 shell 执行豁免；文件读取必须先解析真实路径。
 fn paths_within_workspace(paths: &[PathBuf], roots: &[PathBuf]) -> bool {
     paths
         .iter()
         .filter(|path| !is_neutral_io_path(path))
         .all(|path| path_is_inside(path, roots))
+}
+
+/// 严格版本：包含中性路径在内，所有路径都必须在工作区内（用于 Read 动作）。
+fn paths_strictly_within_workspace(paths: &[PathBuf], roots: &[PathBuf]) -> bool {
+    paths.iter().all(|path| path_is_inside(path, roots))
 }
 
 fn base_decision(
@@ -1308,8 +1315,8 @@ fn base_decision(
         PermissionMode::ReadOnly => match request.action {
             ActionKind::Read => {
                 if !request.analysis_incomplete
-                    && paths_within_workspace(&request.paths, &policy.workspace_roots)
-                    && paths_within_workspace(&request.read_paths, &policy.workspace_roots)
+                    && paths_strictly_within_workspace(&request.paths, &policy.workspace_roots)
+                    && paths_strictly_within_workspace(&request.read_paths, &policy.workspace_roots)
                 {
                     PermissionDecision::Allow {
                         reason: "read-only mode allows reads inside the workspace".to_string(),
@@ -1331,8 +1338,8 @@ fn base_decision(
         PermissionMode::Workspace => match request.action {
             ActionKind::Read => {
                 if !request.analysis_incomplete
-                    && paths_within_workspace(&request.paths, &policy.workspace_roots)
-                    && paths_within_workspace(&request.read_paths, &policy.workspace_roots)
+                    && paths_strictly_within_workspace(&request.paths, &policy.workspace_roots)
+                    && paths_strictly_within_workspace(&request.read_paths, &policy.workspace_roots)
                 {
                     PermissionDecision::Allow {
                         reason: "read is inside the workspace".to_string(),

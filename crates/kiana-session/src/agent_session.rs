@@ -5611,6 +5611,7 @@ impl Core {
                             }
                             _ => "Permission denied by the user.".to_string(),
                         };
+                        self.record_permission_audit(request, "user-reject", &message);
                         self.emit(AgentSessionEvent::PermissionDenied {
                             tool_name: request.tool_name.clone(),
                             reason: message.clone(),

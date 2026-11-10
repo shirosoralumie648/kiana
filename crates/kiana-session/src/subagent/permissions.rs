@@ -240,11 +240,10 @@ impl SubagentPermissionContext {
     }
 }
 
-/// 模式严格度：`ReadOnly < Workspace < Default < AcceptEdits < BypassPermissions`。
+/// 四个非 Workspace 模式的严格度：`ReadOnly < Default < AcceptEdits < BypassPermissions`。
 ///
-/// `Workspace` 的读边界比 `Default` 紧（区外读 Ask），但区内执行比 `Default` 宽
-/// （可静态分析时 Allow）。子代理只能取父/请求中更严的一侧：父为 `Workspace` 时，
-/// 请求 `Default/AcceptEdits/Bypass` 都保持 `Workspace`，请求 `ReadOnly` 则降为只读。
+/// `Workspace` 与它们在读/写/执行三个维度上都不是全序（读边界更紧、区内执行更宽），
+/// 因此由 [`stricter_mode`] 单独处理，不能只靠 rank 比较。
 fn mode_rank(mode: PermissionMode) -> u8 {
     match mode {
         PermissionMode::ReadOnly => 0,
@@ -255,8 +254,25 @@ fn mode_rank(mode: PermissionMode) -> u8 {
     }
 }
 
-/// 取更严的模式。
+/// 取更严的模式（子代理永远不能获得父会话没有的授权）。
+///
+/// - 父不是 `Workspace`：请求 `Workspace` 一律降回父模式——否则子代理会凭空获得
+///   区内写/执行自动放行（ADR-005「Worker 权限不超过父会话」）。
+/// - 父是 `Workspace`：只有 `ReadOnly` 能进一步收窄；`Default`/`AcceptEdits` 的读边界
+///   反而更松（区外读 Allow），保持 `Workspace`；`Bypass` 永远不可能。
+/// - 其余组合按 `mode_rank` 取更严者。
 pub fn stricter_mode(parent: PermissionMode, requested: PermissionMode) -> PermissionMode {
+    use PermissionMode::{ReadOnly, Workspace};
+    if requested == Workspace && parent != Workspace {
+        return parent;
+    }
+    if parent == Workspace {
+        return if requested == ReadOnly {
+            ReadOnly
+        } else {
+            Workspace
+        };
+    }
     if mode_rank(requested) <= mode_rank(parent) {
         requested
     } else {
@@ -276,6 +292,41 @@ mod tests {
 
     fn all_tools() -> ToolPermissionSet {
         ToolPermissionSet::all()
+    }
+
+    #[test]
+    fn child_cannot_gain_workspace_from_a_non_workspace_parent() {
+        for parent in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::ReadOnly,
+            PermissionMode::BypassPermissions,
+        ] {
+            assert_eq!(
+                stricter_mode(parent, PermissionMode::Workspace),
+                parent,
+                "a subagent must not gain workspace-mode write/execute from {parent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_parent_only_narrows_to_read_only() {
+        assert_eq!(
+            stricter_mode(PermissionMode::Workspace, PermissionMode::ReadOnly),
+            PermissionMode::ReadOnly
+        );
+        for requested in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+        ] {
+            assert_eq!(
+                stricter_mode(PermissionMode::Workspace, requested),
+                PermissionMode::Workspace,
+                "requested {requested:?} must not loosen the workspace read boundary"
+            );
+        }
     }
 
     #[test]

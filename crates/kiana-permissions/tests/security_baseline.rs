@@ -141,10 +141,9 @@ fn shell_commands_touching_outside_paths_or_the_network_are_asked() {
 #[test]
 fn credential_paths_stay_denied_by_the_safety_floor() {
     let root = workspace();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let Some(home) = home else {
-        return;
-    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .expect("credential floor test requires HOME");
     let secret = home.join(".ssh/id_rsa");
     let request = PermissionRequest::from_tool_call(
         "read",
@@ -224,4 +223,54 @@ fn injected_permission_paths_cannot_hide_the_real_target() {
         engine.evaluate(&request).is_ask(),
         "spoofed permission paths must not turn an outside write into an allow"
     );
+}
+
+#[test]
+fn read_only_mode_denies_reads_outside_the_workspace() {
+    let root = workspace();
+    let engine =
+        PermissionEngine::new(PermissionPolicy::new(PermissionMode::ReadOnly, root.path()));
+    let outside = std::env::temp_dir().join("kiana-read-only-outside.txt");
+    let read = PermissionRequest::from_tool_call(
+        "read",
+        &json!({"path": outside.to_string_lossy()}),
+        root.path(),
+    );
+    let decision = engine.evaluate(&read);
+    assert!(
+        decision.is_deny(),
+        "read-only outside read must deny: {decision:?}"
+    );
+    let inside = PermissionRequest::from_tool_call(
+        "read",
+        &json!({"path": root.path().join("src/lib.rs").to_string_lossy()}),
+        root.path(),
+    );
+    assert!(engine.evaluate(&inside).is_allow());
+}
+
+#[test]
+fn search_tools_outside_the_workspace_ask_in_workspace_mode() {
+    let root = workspace();
+    let engine = engine(root.path());
+    let outside = std::env::temp_dir();
+    for (tool, args) in [
+        ("ls", json!({"path": outside.to_string_lossy()})),
+        (
+            "grep",
+            json!({"pattern": "x", "path": outside.to_string_lossy()}),
+        ),
+        (
+            "find",
+            json!({"pattern": "*.rs", "path": outside.to_string_lossy()}),
+        ),
+    ] {
+        let request = PermissionRequest::from_tool_call(tool, &args, root.path());
+        assert_eq!(request.action, ActionKind::Read, "{tool}");
+        let decision = engine.evaluate(&request);
+        assert!(
+            decision.is_ask(),
+            "{tool} outside the workspace must ask: {decision:?}"
+        );
+    }
 }

@@ -82,7 +82,7 @@ MCP stdio 子进程的沙箱按下面的顺序解析：
 - 用户显式设置了非空的 `KIANA_SANDBOX_POLICY` 时，不再安装进程级默认，直接按该环境变量构造；此时它优先于权限模式。
 - `KIANA_SANDBOX=none` 会关闭沙箱安装，stdio 子进程直接启动。
 
-进程级默认只把 CLI `--add-dir` 并入可写根；settings 的 `permissions.addDirs` 只影响会话 shell 与文件工具，不参与这次 MCP 默认策略计算。该默认值在进程内只安装一次（`OnceLock`），同一进程的后续会话沿用第一次的 manager。
+进程级默认只把 CLI `--add-dir` 并入可写根；settings 的 `permissions.addDirs` 只影响会话 shell 与文件工具，不参与这次 MCP 默认策略计算。该默认值在进程内只安装一次（`OnceLock`），同一进程的后续会话沿用第一次的 manager；运行期切换权限模式**不会**更新它。SDK/嵌入式宿主不经过 `kiana` 的安装点，必须显式注入 `SandboxManager` 或设置 `KIANA_SANDBOX_POLICY`，否则 MCP stdio 按宿主权限启动（宿主责任，不属于默认安全基线覆盖范围）。
 
 HTTP MCP 传输没有子进程，不经过这一层。后端不可用时 stdio 传输启动失败，不会静默回退到无沙箱启动。
 
