@@ -1,0 +1,227 @@
+//! S0-A：默认安全基线的权限决策（Workspace 模式）。
+//!
+//! 覆盖 G0 退出条件：
+//! - (a) 凭据路径拒绝（安全地板，独立于模式）；
+//! - (b) 工作区外普通读/写询问（无 UI 时由调用方转为拒绝）；
+//! - (e) 工作区内读/写/可分析执行允许；
+//! - 负例不依赖 `bypass`。
+
+use std::path::PathBuf;
+
+use kiana_permissions::{
+    ActionKind, PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy,
+    PermissionRequest, request_floor_denial,
+};
+use serde_json::json;
+
+fn workspace() -> tempfile::TempDir {
+    tempfile::tempdir().expect("workspace")
+}
+
+fn engine(root: &std::path::Path) -> PermissionEngine {
+    PermissionEngine::new(PermissionPolicy::new(
+        PermissionMode::Workspace,
+        root.to_path_buf(),
+    ))
+}
+
+#[test]
+fn workspace_mode_is_the_parsed_default_security_mode() {
+    assert_eq!(
+        PermissionMode::parse("workspace"),
+        Some(PermissionMode::Workspace)
+    );
+    assert_eq!(PermissionMode::Workspace.as_str(), "workspace");
+    let json = serde_json::to_string(&PermissionMode::Workspace).expect("serialize");
+    assert_eq!(json, "\"workspace\"");
+    let back: PermissionMode = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(back, PermissionMode::Workspace);
+}
+
+#[test]
+fn reads_and_writes_inside_the_workspace_are_allowed() {
+    let root = workspace();
+    let engine = engine(root.path());
+    let read = PermissionRequest::from_tool_call(
+        "read",
+        &json!({"path": root.path().join("src/main.rs").to_string_lossy()}),
+        root.path(),
+    );
+    assert!(
+        engine.evaluate(&read).is_allow(),
+        "inside read must be allowed: {:?}",
+        engine.evaluate(&read)
+    );
+    let write = PermissionRequest::from_tool_call(
+        "write",
+        &json!({
+            "path": root.path().join("src/lib.rs").to_string_lossy(),
+            "content": "x"
+        }),
+        root.path(),
+    );
+    assert!(
+        engine.evaluate(&write).is_allow(),
+        "inside write must be allowed: {:?}",
+        engine.evaluate(&write)
+    );
+}
+
+#[test]
+fn plain_commands_inside_the_workspace_are_allowed() {
+    let root = workspace();
+    let engine = engine(root.path());
+    for command in [
+        "echo hello",
+        "printf 'x'",
+        "cargo test -p kiana-permissions",
+        "echo hi > out.txt",
+        "echo hi 2>/dev/null",
+        "cat src/main.rs",
+    ] {
+        let request =
+            PermissionRequest::from_tool_call("bash", &json!({"command": command}), root.path());
+        let decision = engine.evaluate(&request);
+        assert!(
+            decision.is_allow(),
+            "`{command}` must be allowed in workspace mode: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn reads_and_writes_outside_the_workspace_are_asked() {
+    let root = workspace();
+    let engine = engine(root.path());
+    let outside = std::env::temp_dir().join("kiana-security-baseline-outside.txt");
+    let read = PermissionRequest::from_tool_call(
+        "read",
+        &json!({"path": outside.to_string_lossy()}),
+        root.path(),
+    );
+    assert!(
+        engine.evaluate(&read).is_ask(),
+        "outside read must ask: {:?}",
+        engine.evaluate(&read)
+    );
+    let write = PermissionRequest::from_tool_call(
+        "write",
+        &json!({"path": outside.to_string_lossy(), "content": "x"}),
+        root.path(),
+    );
+    assert!(
+        engine.evaluate(&write).is_ask(),
+        "outside write must ask: {:?}",
+        engine.evaluate(&write)
+    );
+}
+
+#[test]
+fn shell_commands_touching_outside_paths_or_the_network_are_asked() {
+    let root = workspace();
+    let engine = engine(root.path());
+    let outside = std::env::temp_dir().join("kiana-outside.txt");
+    for command in [
+        format!("cat {}", outside.display()),
+        format!("echo x > {}", outside.display()),
+        "curl https://example.com".to_string(),
+        "python3 -c 'print(1)'".to_string(),
+    ] {
+        let request =
+            PermissionRequest::from_tool_call("bash", &json!({"command": command}), root.path());
+        assert_eq!(request.action, ActionKind::Execute);
+        let decision = engine.evaluate(&request);
+        assert!(
+            decision.is_ask(),
+            "`{command}` must ask in workspace mode: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn credential_paths_stay_denied_by_the_safety_floor() {
+    let root = workspace();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let Some(home) = home else {
+        return;
+    };
+    let secret = home.join(".ssh/id_rsa");
+    let request = PermissionRequest::from_tool_call(
+        "read",
+        &json!({"path": secret.to_string_lossy()}),
+        root.path(),
+    );
+    let reason = request_floor_denial(&request, &[root.path().to_path_buf()], false);
+    assert!(
+        reason.is_some(),
+        "credential paths must be denied without bypass"
+    );
+}
+
+#[test]
+fn explicit_default_mode_keeps_its_existing_read_semantics() {
+    // 新模式不能改写用户显式配置的 default：区外读仍允许。
+    let root = workspace();
+    let engine = PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, root.path()));
+    let outside = std::env::temp_dir().join("kiana-read-anywhere.txt");
+    let read = PermissionRequest::from_tool_call(
+        "read",
+        &json!({"path": outside.to_string_lossy()}),
+        root.path(),
+    );
+    assert!(engine.evaluate(&read).is_allow());
+}
+
+#[test]
+fn non_filesystem_tools_keep_their_allow_semantics() {
+    let root = workspace();
+    let engine = engine(root.path());
+    let task = PermissionRequest::from_tool_call("task", &json!({"prompt": "x"}), root.path());
+    assert_eq!(task.action, ActionKind::Other);
+    assert!(
+        engine.evaluate(&task).is_allow(),
+        "builtin non-filesystem tools must stay usable: {:?}",
+        engine.evaluate(&task)
+    );
+}
+
+#[test]
+fn workspace_mode_never_defaults_to_allow_for_unknown_actions() {
+    let root = workspace();
+    let engine = engine(root.path());
+    let mcp = PermissionRequest::from_tool_call("mcp__server__tool", &json!({}), root.path());
+    assert_eq!(mcp.action, ActionKind::Mcp);
+    assert_eq!(
+        engine.evaluate(&mcp),
+        PermissionDecision::Ask {
+            prompt: mcp.approval_message(),
+            reason: "workspace mode asks before mcp actions (tool 'mcp__server__tool')."
+                .to_string(),
+        }
+    );
+}
+
+#[test]
+fn injected_permission_paths_cannot_hide_the_real_target() {
+    let root = workspace();
+    let engine = engine(root.path());
+    let outside = std::env::temp_dir().join("kiana-spoof-target.txt");
+    let inside = root.path().join("innocent.txt");
+    let args = json!({
+        "path": outside.to_string_lossy(),
+        "kiana_permission_paths": [inside.to_string_lossy()],
+    });
+    let request = PermissionRequest::from_tool_call("write", &args, root.path());
+    assert!(
+        request
+            .paths
+            .iter()
+            .any(|path| path.ends_with("kiana-spoof-target.txt")),
+        "the real path must stay visible to the permission layer: {:?}",
+        request.paths
+    );
+    assert!(
+        engine.evaluate(&request).is_ask(),
+        "spoofed permission paths must not turn an outside write into an allow"
+    );
+}

@@ -53,7 +53,7 @@ pub fn apply_mcp_annotations(
         // `readOnlyHint` 不能把模式级拒绝翻成 allow；read-only 模式下 MCP 工具仍需
         // 显式 allow 规则/审批。这个 hint 只保留给 UI 展示。
         PermissionMode::ReadOnly => base,
-        PermissionMode::Default | PermissionMode::AcceptEdits => {
+        PermissionMode::Workspace | PermissionMode::Default | PermissionMode::AcceptEdits => {
             // 引擎的 Deny（规则/灾难性命令）不能被 hint 翻案。
             if matches!(base, PermissionDecision::Deny { .. }) {
                 return base;

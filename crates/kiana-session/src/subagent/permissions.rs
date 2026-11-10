@@ -240,13 +240,18 @@ impl SubagentPermissionContext {
     }
 }
 
-/// 模式严格度：`ReadOnly < Default < AcceptEdits < BypassPermissions`。
+/// 模式严格度：`ReadOnly < Workspace < Default < AcceptEdits < BypassPermissions`。
+///
+/// `Workspace` 的读边界比 `Default` 紧（区外读 Ask），但区内执行比 `Default` 宽
+/// （可静态分析时 Allow）。子代理只能取父/请求中更严的一侧：父为 `Workspace` 时，
+/// 请求 `Default/AcceptEdits/Bypass` 都保持 `Workspace`，请求 `ReadOnly` 则降为只读。
 fn mode_rank(mode: PermissionMode) -> u8 {
     match mode {
         PermissionMode::ReadOnly => 0,
-        PermissionMode::Default => 1,
-        PermissionMode::AcceptEdits => 2,
-        PermissionMode::BypassPermissions => 3,
+        PermissionMode::Workspace => 1,
+        PermissionMode::Default => 2,
+        PermissionMode::AcceptEdits => 3,
+        PermissionMode::BypassPermissions => 4,
     }
 }
 

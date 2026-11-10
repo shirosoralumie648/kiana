@@ -28,6 +28,7 @@
 //! | 模式 | 文本 | 颜色 | 粗体 |
 //! |---|---|---|---|
 //! | [`PermissionMode::ReadOnly`] | `read-only` | `Success` | 否 |
+//! | [`PermissionMode::Workspace`] | `workspace` | `Accent` | 否 |
 //! | [`PermissionMode::Default`] | `default` | `Dim` | 否 |
 //! | [`PermissionMode::AcceptEdits`] | `accept-edits` | `Warning` | 否 |
 //! | [`PermissionMode::BypassPermissions`] | `bypass` | `Error` | 是 |
@@ -67,6 +68,11 @@ pub fn permission_mode_visual(mode: PermissionMode) -> PermissionModeVisual {
         PermissionMode::ReadOnly => PermissionModeVisual {
             text: mode.as_str(),
             color: ThemeColor::Success,
+            bold: false,
+        },
+        PermissionMode::Workspace => PermissionModeVisual {
+            text: mode.as_str(),
+            color: ThemeColor::Accent,
             bold: false,
         },
         PermissionMode::Default => PermissionModeVisual {

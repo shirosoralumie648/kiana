@@ -1273,6 +1273,32 @@ fn disable_flag_enabled(value: &serde_json::Value) -> bool {
     }
 }
 
+/// 设备/标准流伪路径不参与工作区边界判定（`2>/dev/null` 是常见写法）。
+fn is_neutral_io_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    matches!(
+        text,
+        "/dev/null"
+            | "/dev/zero"
+            | "/dev/stdin"
+            | "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/fd/0"
+            | "/dev/fd/1"
+            | "/dev/fd/2"
+    ) || text.starts_with("/proc/self/fd/")
+}
+
+/// 所有路径都在工作区内；空集合视为真（命令不显式触达路径）。
+fn paths_within_workspace(paths: &[PathBuf], roots: &[PathBuf]) -> bool {
+    paths
+        .iter()
+        .filter(|path| !is_neutral_io_path(path))
+        .all(|path| path_is_inside(path, roots))
+}
+
 fn base_decision(
     policy: &PermissionPolicy,
     mode: PermissionMode,
@@ -1280,12 +1306,118 @@ fn base_decision(
 ) -> PermissionDecision {
     match mode {
         PermissionMode::ReadOnly => match request.action {
-            ActionKind::Read => PermissionDecision::Allow {
-                reason: "read-only mode allows reads".to_string(),
-            },
+            ActionKind::Read => {
+                if !request.analysis_incomplete
+                    && paths_within_workspace(&request.paths, &policy.workspace_roots)
+                    && paths_within_workspace(&request.read_paths, &policy.workspace_roots)
+                {
+                    PermissionDecision::Allow {
+                        reason: "read-only mode allows reads inside the workspace".to_string(),
+                    }
+                } else {
+                    PermissionDecision::Deny {
+                        reason: "read-only mode only allows reads inside the workspace; the target is outside or cannot be proven inside.".to_string(),
+                    }
+                }
+            }
             action => PermissionDecision::Deny {
                 reason: format!(
                     "Permission mode 'read-only' does not allow {} actions (tool '{}').",
+                    action.as_str(),
+                    request.tool_name
+                ),
+            },
+        },
+        PermissionMode::Workspace => match request.action {
+            ActionKind::Read => {
+                if !request.analysis_incomplete
+                    && paths_within_workspace(&request.paths, &policy.workspace_roots)
+                    && paths_within_workspace(&request.read_paths, &policy.workspace_roots)
+                {
+                    PermissionDecision::Allow {
+                        reason: "read is inside the workspace".to_string(),
+                    }
+                } else {
+                    let reason = if request.analysis_incomplete {
+                        "read analysis is incomplete, so the target cannot be proven to be inside the workspace"
+                    } else {
+                        "read is outside the workspace"
+                    };
+                    PermissionDecision::Ask {
+                        prompt: request.approval_message(),
+                        reason: reason.to_string(),
+                    }
+                }
+            }
+            ActionKind::Write => {
+                if !request.analysis_incomplete
+                    && request.paths_inside(&policy.workspace_roots)
+                    && !request
+                        .paths
+                        .iter()
+                        .any(|path| is_protected_subpath(path, &policy.workspace_roots))
+                {
+                    PermissionDecision::Allow {
+                        reason: "write is inside the workspace".to_string(),
+                    }
+                } else {
+                    let reason = if request.analysis_incomplete {
+                        "write analysis is incomplete, so the target cannot be proven to be inside the workspace"
+                    } else if request
+                        .paths
+                        .iter()
+                        .any(|path| is_protected_subpath(path, &policy.workspace_roots))
+                    {
+                        "write targets a protected subdirectory (.git/.kiana)"
+                    } else {
+                        "write is outside the workspace"
+                    };
+                    PermissionDecision::Ask {
+                        prompt: request.approval_message(),
+                        reason: reason.to_string(),
+                    }
+                }
+            }
+            ActionKind::Execute => {
+                let untrustworthy = request.analysis_incomplete
+                    || request
+                        .shell
+                        .as_ref()
+                        .is_some_and(|shell| !shell.is_trustworthy())
+                    || command::has_inline_interpreter_script(&request.command_tokens);
+                if untrustworthy || request.is_dangerous() {
+                    PermissionDecision::Ask {
+                        prompt: request.approval_message(),
+                        reason: "shell command is dangerous or its analysis is incomplete; it cannot be proven to stay inside the workspace".to_string(),
+                    }
+                } else if request.network {
+                    PermissionDecision::Ask {
+                        prompt: request.approval_message(),
+                        reason: "command may access the network".to_string(),
+                    }
+                } else if !paths_within_workspace(&request.paths, &policy.workspace_roots)
+                    || !paths_within_workspace(&request.read_paths, &policy.workspace_roots)
+                {
+                    PermissionDecision::Ask {
+                        prompt: request.approval_message(),
+                        reason: "command reads or writes paths outside the workspace".to_string(),
+                    }
+                } else {
+                    PermissionDecision::Allow {
+                        reason: "command runs inside the workspace sandbox".to_string(),
+                    }
+                }
+            }
+            // 内建非文件工具（task/skill/memory 等）与扩展工具沿用既有放行语义：
+            // 它们不是路径/命令执行，具体风险由工具自身的 allowlist 与显式规则约束。
+            // MCP 工具仍必须确认（S0-E），网络动作同样先询问。
+            ActionKind::Other => PermissionDecision::Allow {
+                reason: "workspace mode allows non-filesystem tools".to_string(),
+            },
+            action => PermissionDecision::Ask {
+                prompt: request.approval_message(),
+                reason: format!(
+                    "workspace mode asks before {} actions (tool '{}').",
                     action.as_str(),
                     request.tool_name
                 ),

@@ -1412,7 +1412,11 @@ impl PermissionsDialog {
             return;
         };
         if get_keybindings().matches(key, "tui.select.up") {
-            let next = if selected == 0 { 3 } else { selected - 1 };
+            let next = if selected == 0 {
+                MODE_COUNT - 1
+            } else {
+                selected - 1
+            };
             self.view = PermissionsView::ModeSelect {
                 selected: next,
                 return_tab,
@@ -1420,7 +1424,11 @@ impl PermissionsDialog {
             return;
         }
         if get_keybindings().matches(key, "tui.select.down") {
-            let next = if selected + 1 >= 4 { 0 } else { selected + 1 };
+            let next = if selected + 1 >= MODE_COUNT {
+                0
+            } else {
+                selected + 1
+            };
             self.view = PermissionsView::ModeSelect {
                 selected: next,
                 return_tab,
@@ -2096,6 +2104,7 @@ impl PermissionsDialog {
         let mut lines = Vec::new();
         for (index, mode) in [
             PermissionMode::ReadOnly,
+            PermissionMode::Workspace,
             PermissionMode::Default,
             PermissionMode::AcceptEdits,
             PermissionMode::BypassPermissions,
@@ -2478,22 +2487,27 @@ impl Focusable for PermissionsDialog {
     }
 }
 
+/// `ModeSelect` 列表的长度（read-only / workspace / default / accept-edits / bypass）。
+const MODE_COUNT: usize = 5;
+
 /// 模式在 `ModeSelect` 列表里的顺序（与 [`PermissionMode`] 的语义顺序一致）。
 fn mode_index(mode: PermissionMode) -> usize {
     match mode {
         PermissionMode::ReadOnly => 0,
-        PermissionMode::Default => 1,
-        PermissionMode::AcceptEdits => 2,
-        PermissionMode::BypassPermissions => 3,
+        PermissionMode::Workspace => 1,
+        PermissionMode::Default => 2,
+        PermissionMode::AcceptEdits => 3,
+        PermissionMode::BypassPermissions => 4,
     }
 }
 
 /// 下标 → 模式；越界回绕。
 fn mode_at(index: usize) -> PermissionMode {
-    match index % 4 {
+    match index % MODE_COUNT {
         0 => PermissionMode::ReadOnly,
-        1 => PermissionMode::Default,
-        2 => PermissionMode::AcceptEdits,
+        1 => PermissionMode::Workspace,
+        2 => PermissionMode::Default,
+        3 => PermissionMode::AcceptEdits,
         _ => PermissionMode::BypassPermissions,
     }
 }

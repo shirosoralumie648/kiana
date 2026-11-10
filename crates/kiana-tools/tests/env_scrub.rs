@@ -65,3 +65,31 @@ fn sensitive_host_environment_is_not_visible_to_bash() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+/// S0-D：`execute_bash`（bash_executor 路径）同样必须剥离敏感环境变量。
+#[tokio::test]
+async fn execute_bash_path_scrubs_sensitive_environment() {
+    let operations = kiana_tools::bash::create_local_bash_operations(None);
+    let secret = "kiana-env-scrub-secret";
+    // SAFETY: 测试进程内设置；断言只关心子进程是否能读到该变量。
+    unsafe {
+        std::env::set_var("ACME_API_TOKEN", secret);
+    }
+    let result = kiana_tools::bash_executor::execute_bash_with_operations(
+        "printf '%s' \"${ACME_API_TOKEN:-absent}\"",
+        ".",
+        operations.as_ref(),
+        None,
+    )
+    .await
+    .expect("execute_bash");
+    unsafe {
+        std::env::remove_var("ACME_API_TOKEN");
+    }
+    assert!(
+        !result.output.contains(secret),
+        "sensitive env leaked into execute_bash child: {}",
+        result.output
+    );
+    assert_eq!(result.output, "absent");
+}

@@ -6,13 +6,18 @@
 
 ## 快速开始
 
-交互式会话中最常用的两种启动方式：
+不写任何权限配置时，会话默认使用 `workspace` 模式：工作区内读/写/可分析执行
+放行，工作区外与 MCP 询问，凭据路径拒绝；无交互 UI（print/RPC headless）时询问
+一律转为拒绝。需要更保守或更宽松时显式选择：
 
 ```bash
+# 默认安全工作区：区内读写/可分析执行放行，区外询问
+kiana --permission-mode workspace
+
 # 读放行；写、执行 shell、MCP 工具逐次询问
 kiana --permission-mode default
 
-# 只读：读放行，其余默认拒绝
+# 只读：工作区内读放行，其余默认拒绝
 kiana --permission-mode read-only
 ```
 
@@ -42,28 +47,36 @@ kiana --permission-mode default \
 
 ## 权限层什么时候启用
 
-当前实现中，权限层默认不启用。只有出现下面任一配置时才会创建权限引擎：
+权限层**默认启用**（S0-A / I-03 Stage 2）：没有任何 `permissions` 配置时，会话
+安装 `workspace` 模式的引擎，并同时安装 `workspace-write` 沙箱。只有显式关闭才
+会回到“没有权限层”的行为：
 
 | 配置来源 | 说明 |
 | --- | --- |
-| `permissions` 对象中存在有效的 `mode`、`rules`、`allow`、`deny`、`ask`、`addDirs`、`workspaceRoots`、`additionalDirectories` 或 `disableBypassPermissionsMode` | 从 settings 启用；没有写 `mode` 时按 `default` |
-| `--permission-mode <mode>` | 本次运行启用并覆盖 settings 的模式 |
-| `--allow <rule>` / `--deny <rule>` / `--add-dir <dir>` | 本次运行启用；没有 `--permission-mode` 时模式为 `default` |
-| `KIANA_PERMISSIONS` 或 `KIANA_PERMISSION_MODE` | settings 没有有效 `permissions` 配置时作为回退；值为 `off` 时关闭 |
-| `permissions.mode: "off"` 或环境变量 `off` | 显式关闭权限检查 |
+| 无 `permissions` 配置 | 安装 `workspace` 默认引擎（安全基线） |
+| `permissions` 对象中的 `mode`/`rules`/`allow`/`deny`/`ask`/`addDirs`/`workspaceRoots`/`additionalDirectories` | 按配置构造；没有写 `mode` 时按 `default` |
+| `--permission-mode <mode>` | 覆盖 settings 的模式 |
+| `--allow <rule>` / `--deny <rule>` / `--add-dir <dir>` | 追加规则/可写根；不会关闭引擎 |
+| `KIANA_PERMISSIONS` 或 `KIANA_PERMISSION_MODE` | settings 没有有效 `permissions` 配置时作为回退 |
+| `permissions.mode: "off"` 或环境变量 `off` | **显式关闭**权限检查（唯一关闭方式，需用户明确配置） |
 
-没有上述任何配置时，工具调用不会进入权限引擎；这不影响沙箱层，沙箱是否启用见 [沙箱与执行隔离](sandbox.md)。
+显式关闭后不会安装默认引擎；沙箱是否启用见 [沙箱与执行隔离](sandbox.md)。
 
 ## 权限模式
 
-`--permission-mode` 与 settings 的 `permissions.mode` 接受四个规范值：
+`--permission-mode` 与 settings 的 `permissions.mode` 接受五个规范值：
 
 | 模式 | 读 | 写 | 执行 shell | MCP / 其它工具 |
 | --- | --- | --- | --- | --- |
-| `read-only` | 允许 | 拒绝 | 拒绝 | 拒绝；声明 `readOnlyHint: true` 的 MCP 工具可放行 |
+| `workspace`（默认） | 工作区内允许；区外询问 | 工作区内允许；区外/`.git`/`.kiana` 询问 | 区内且可静态分析时允许；区外/网络/危险命令询问 | MCP 询问；非文件系统内建/扩展工具允许 |
+| `read-only` | 工作区内允许；区外拒绝 | 拒绝 | 拒绝 | 拒绝；声明 `readOnlyHint: true` 的 MCP 工具可放行 |
 | `default` | 允许 | 询问 | 询问 | 询问 |
 | `accept-edits` | 允许 | 工作区内允许；区外与 `.git`/`.kiana` 询问 | 询问 | 询问 |
 | `bypass` | 允许 | 允许 | 允许 | 允许 |
+
+`workspace` 是产品默认：它把“允许”限制在可静态证明位于工作区内的操作，并把
+不可分析的命令（未闭合引号、变量重定向、`python -c` 等内联脚本）降级为询问。
+即使静态分析被绕过，`workspace-write` 沙箱仍是第二道边界。
 
 表中的「允许/询问/拒绝」是模式给出的默认结论，不是最终结论：
 
@@ -73,9 +86,9 @@ kiana --permission-mode default \
 - 写入 `.git` / `.kiana` 是安全确认：在 `default` / `accept-edits` 下即使有 `allow` 规则也会每次询问；`read-only` 默认拒绝（显式 `allow` 规则仍可覆盖）；`bypass` 跳过确认。
 - `bypass` 可以被 `disableBypassPermissionsMode` 强制降级为 `default`（管理员层常用它做强制限制）。
 
-`accept-edits` 的「工作区内」按会话工作目录与 `addDirs` 计算；符号链接会先解析真实路径再判断。`accept-edits` 只影响审批，不会自动启用 `workspace-write` 沙箱。
+`workspace` / `accept-edits` 的「工作区内」按会话工作目录与 `addDirs` 计算；符号链接会先解析真实路径再判断。`workspace` 会同时安装 `workspace-write` 沙箱；`accept-edits` 只影响审批，不会自动启用沙箱。
 
-代码还接受一组兼容别名（如 `plan`、`workspace-write`、`danger-full-access`），但 `--help` 与本文以四个规范值为准。
+代码还接受一组兼容别名（`plan` → `read-only`，`workspace-write` → `accept-edits`，`danger-full-access` / `bypass-permissions` → `bypass`），但 `--help` 与本文以上述规范值为准。
 
 ## 工具如何分类
 
@@ -87,7 +100,7 @@ kiana --permission-mode default \
 | `edit`、`write` | 写 | `accept-edits` 可在工作区内自动放行 |
 | `bash`、`powershell` | 执行 | 会做命令与写入路径分析 |
 | `mcp__<server>__<tool>` | MCP | 按 MCP 规则与 annotations 处理 |
-| 其它，包括扩展工具、Web 工具、`apply_patch` | 其它 | 默认询问；`read-only` 下拒绝 |
+| 其它，包括内建 `task`/`skill`/记忆工具、扩展工具、Web 工具、`apply_patch` | 其它 | `workspace`：非文件系统工具允许（仍受显式 deny 规则约束）；`default`：询问；`read-only`：拒绝 |
 
 当前实现中，当 `apply_patch` 取代 `edit` 作为模型可见的编辑工具时，权限层仍把它归为「其它」，因此不享受 `accept-edits` 的工作区内自动放行，需要单独批准或写规则。
 

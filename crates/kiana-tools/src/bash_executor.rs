@@ -65,6 +65,7 @@ use kiana_core::shell::sanitize_binary_output;
 pub use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations, BashResult};
 use tokio_util::sync::CancellationToken;
 
+use crate::bash::scrubbed_shell_env;
 use crate::output_accumulator::Utf8StreamDecoder;
 use crate::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, truncate_tail, utf16_len};
 
@@ -326,7 +327,9 @@ pub async fn execute_bash_with_operations(
                 on_data: &on_data,
                 signal: signal.clone(),
                 timeout: None,
-                env: None,
+                // S0-D：`execute_bash` / RPC user_bash 与工具路径共用同一套敏感环境
+                // 剥离，不能因为调用方没有显式传 env 就退回原始宿主环境。
+                env: Some(scrubbed_shell_env()),
             },
         )
         .await;

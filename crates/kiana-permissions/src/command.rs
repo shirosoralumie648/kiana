@@ -998,6 +998,39 @@ fn path_like_operands(words: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// 解释器的内联脚本参数（`python -c`、`node -e`、`ruby -e`、`php -r` 等）。
+///
+/// shell 分析只能看到 `-c` 之后的字符串，无法静态证明它不读写工作区外的路径；
+/// Workspace 默认模式因此把这类命令当作分析不完整，要求确认（headless 直接拒绝）。
+pub(crate) fn has_inline_interpreter_script(tokens: &[String]) -> bool {
+    let Some(program) = tokens.first().map(|word| basename(word)) else {
+        return false;
+    };
+    if !matches!(
+        program,
+        "python"
+            | "python2"
+            | "python3"
+            | "node"
+            | "nodejs"
+            | "ruby"
+            | "php"
+            | "lua"
+            | "deno"
+            | "bun"
+    ) {
+        return false;
+    }
+    tokens.iter().skip(1).any(|word| {
+        matches!(word.as_str(), "-c" | "-e" | "--eval" | "--print" | "-r")
+            || (word.starts_with('-')
+                && !word.starts_with("--")
+                && word.len() > 1
+                && !word.starts_with("-m")
+                && (word[1..].contains('c') || word[1..].contains('e')))
+    })
+}
+
 /// 通过 stdin/参数间接决定目标的写命令（`xargs rm`、`xargs mv` 等）。
 fn is_indirect_writer(word: &str) -> bool {
     matches!(

@@ -2145,6 +2145,23 @@ fn execution_context_for(
             )),
             None,
         ),
+        Some(PermissionMode::Workspace) => {
+            // 默认安全基线：bash/powershell 在 workspace-write 沙箱里执行，
+            // 可写根来自权限策略（cwd + addDirs）；后端不可用时由
+            // SandboxManager 以 BackendUnavailable fail-closed。
+            let engine = permissions.expect("workspace mode is produced by an engine");
+            let mut roots = engine.policy().workspace_roots.clone();
+            roots.extend(additional_writable_roots.iter().cloned());
+            roots.sort();
+            roots.dedup();
+            if roots.is_empty() {
+                roots.push(PathBuf::from(cwd));
+            }
+            let policy =
+                ExecutionPolicy::new(SandboxPolicy::workspace_write_with_roots(roots), cwd);
+            let sandbox = sandbox_manager_for(&policy, cwd);
+            (Arc::new(policy), sandbox)
+        }
         _ => {
             let mut policy = ExecutionPolicy::from_env(cwd);
             let invalid_env = matches!(
@@ -2478,12 +2495,21 @@ impl Core {
             .map(strip_null_permission_fields);
         let permissions_disabled =
             PermissionEngine::configuration_disables(cwd.as_str(), permission_settings.as_ref());
-        let permissions = PermissionEngine::from_settings_and_flags(
+        let mut permissions = PermissionEngine::from_settings_and_flags(
             cwd.as_str(),
             permission_settings.as_ref(),
             &PermissionFlags::default(),
         )
         .map(Arc::new);
+        // S0-A（I-03 Stage 2）：没有任何配置时安装 always-on 的工作区默认策略，
+        // 不再回退到“没有权限层 = 全部放行”。`mode: "off"`（settings/env）是用户
+        // 显式关闭，保留旧行为；这是唯一的关闭授权。
+        if permissions.is_none() && !permissions_disabled {
+            permissions = Some(Arc::new(PermissionEngine::new(PermissionPolicy::new(
+                PermissionMode::Workspace,
+                cwd.as_str(),
+            ))));
+        }
 
         // 第 10 周：持久记忆。默认关闭；只有显式配置/环境变量才创建目录与 service。
         // 构造失败（目录不可写、快照损坏）不让会话启动失败：记忆是增强能力，不是
@@ -4245,6 +4271,11 @@ impl Core {
 /// 持久批准的路径范围都能生效。解析失败时不注入路径：请求仍是 `Write`，但没有可批准
 /// 的目标，审批只能“允许一次”，不会退化成整个工具放行。
 fn with_apply_patch_permission_paths(mut args: JsonValue) -> JsonValue {
+    // 该键只能由本函数从补丁中解析后注入。先无条件删除客户端传入的同名键，
+    // 否则解析失败/缺少 patch 时，模型自报的无害路径会原样进入权限层。
+    if let Some(object) = args.as_object_mut() {
+        object.remove(PERMISSION_PATHS_ARG);
+    }
     if let Some(folded) = kiana_tools::apply_patch::prepare_apply_patch_arguments(&mut args) {
         args = folded;
     }
@@ -5319,6 +5350,12 @@ impl Core {
     /// （`ShellExecute`），权限层必须看到同一份文本，否则前缀里的危险命令不会被检查，
     /// 审批 key 也与实际执行不一致。
     fn permission_args(&self, tool_name: &str, builtin: bool, args: JsonValue) -> JsonValue {
+        // 权限层只信任自己派生的路径：任何来自模型/客户端的
+        // `kiana_permission_paths` 都先删除；apply_patch 分支会从补丁重新注入。
+        let mut args = args;
+        if let Some(object) = args.as_object_mut() {
+            object.remove(PERMISSION_PATHS_ARG);
+        }
         if builtin
             && tool_name == "bash"
             && let Some(prefix) = self.settings_manager.get_shell_command_prefix()

@@ -2697,3 +2697,36 @@ mod cwd_override_tests {
         assert_eq!(nested.1.as_deref(), Some(Path::new("/inner")));
     }
 }
+
+#[cfg(test)]
+mod permission_hook_tests {
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// S0-E：扩展直连执行（`ctx.tools[i].execute`）在调用工具前必须运行会话安装的
+    /// 权限钩子；钩子返回原因时执行被拒绝。线程局部存储保证并行测试互不影响。
+    #[tokio::test(flavor = "current_thread")]
+    async fn tool_permission_hook_denies_before_execution() {
+        set_tool_permission_check(Some(Rc::new(|name: String, args: serde_json::Value| {
+            Box::pin(async move {
+                (name == "bash").then(|| {
+                    format!(
+                        "Permission denied: {}",
+                        args.get("command")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                    )
+                })
+            })
+        })));
+        let denied = check_tool_permission("bash", &serde_json::json!({"command": "rm -rf /"}))
+            .expect("hook installed");
+        assert_eq!(denied.await.as_deref(), Some("Permission denied: rm -rf /"));
+        let allowed = check_tool_permission("read", &serde_json::json!({"path": "x"}))
+            .expect("hook installed");
+        assert!(allowed.await.is_none(), "other tools are not denied");
+        set_tool_permission_check(None);
+        assert!(check_tool_permission("bash", &serde_json::json!({})).is_none());
+    }
+}

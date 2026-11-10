@@ -2368,7 +2368,7 @@ fn apply_cli_permission_overrides(
 ///
 /// - `read-only`：`SandboxPolicy::read_only()`；
 /// - `bypass`：`SandboxPolicy::danger_full_access()`（权限层已放行，沙箱不再额外限制）；
-/// - `default` / `accept-edits`：工作区可写，`--add-dir` 追加为可写根。
+/// - `workspace` / `default` / `accept-edits`：工作区可写，`--add-dir` 追加为可写根。
 fn mcp_sandbox_policy_for_mode(
     mode: PermissionMode,
     cwd: &Path,
@@ -2377,7 +2377,7 @@ fn mcp_sandbox_policy_for_mode(
     match mode {
         PermissionMode::ReadOnly => SandboxPolicy::read_only(),
         PermissionMode::BypassPermissions => SandboxPolicy::danger_full_access(),
-        PermissionMode::Default | PermissionMode::AcceptEdits => {
+        PermissionMode::Workspace | PermissionMode::Default | PermissionMode::AcceptEdits => {
             let mut roots = Vec::with_capacity(add_dirs.len() + 1);
             roots.push(cwd.to_path_buf());
             for dir in add_dirs {

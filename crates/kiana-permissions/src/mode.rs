@@ -10,6 +10,9 @@ use std::str::FromStr;
 pub enum PermissionMode {
     /// 只读：读允许；写、执行、网络、MCP/其它全部拒绝。
     ReadOnly,
+    /// 工作区（默认安全基线）：区内读写与可静态分析的执行允许；区外读/写/执行询问；
+    /// 敏感路径由安全地板拒绝；无交互 UI 时询问一律转为拒绝。
+    Workspace,
     /// 默认：读允许；其余询问。
     #[default]
     Default,
@@ -33,9 +36,10 @@ impl PermissionMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "read-only" | "readonly" | "plan" | "ro" => Some(Self::ReadOnly),
             "default" | "ask" => Some(Self::Default),
-            "accept-edits" | "acceptedits" | "accept" | "workspace-write" | "workspace" => {
+            "accept-edits" | "acceptedits" | "accept" | "workspace-write" => {
                 Some(Self::AcceptEdits)
             }
+            "workspace" => Some(Self::Workspace),
             "bypass" | "bypass-permissions" | "bypasspermissions" | "danger-full-access"
             | "danger" | "full-access" => Some(Self::BypassPermissions),
             _ => None,
@@ -46,6 +50,7 @@ impl PermissionMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read-only",
+            Self::Workspace => "workspace",
             Self::Default => "default",
             Self::AcceptEdits => "accept-edits",
             Self::BypassPermissions => "bypass",
@@ -56,6 +61,9 @@ impl PermissionMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::ReadOnly => "read files only; no writes, commands, network, or MCP tools",
+            Self::Workspace => {
+                "allow reads, edits, and analyzed commands inside the workspace; ask outside; deny credentials"
+            }
             Self::Default => "read freely; ask before writes, commands, network, and MCP tools",
             Self::AcceptEdits => {
                 "allow edits inside the workspace; ask before commands, network, and outside writes"
@@ -92,6 +100,7 @@ mod tests {
     fn serde_spelling_matches_as_str() {
         for mode in [
             PermissionMode::ReadOnly,
+            PermissionMode::Workspace,
             PermissionMode::Default,
             PermissionMode::AcceptEdits,
             PermissionMode::BypassPermissions,

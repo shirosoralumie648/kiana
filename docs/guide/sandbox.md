@@ -19,12 +19,16 @@ KIANA_SANDBOX_POLICY=workspace-write KIANA_SANDBOX=landlock kiana
 KIANA_SANDBOX_POLICY=workspace-write KIANA_SANDBOX=none kiana
 ```
 
-当前实现中，除下面两种例外，沙箱需要显式设置 `KIANA_SANDBOX_POLICY`：
+当前实现中，沙箱按权限模式自动安装：
 
+- 默认 `workspace` 模式会为会话 bash/PowerShell/`execute_bash` 安装
+  `workspace-write`，可写根为 cwd 与 `--add-dir`。
 - 权限模式 `read-only` 会为会话显式选择只读策略。
-- MCP stdio 子进程会按权限模式安装进程级默认沙箱（见下文「MCP stdio」）。
+- `bypass` 显式选择 `danger-full-access`（不隔离）。
+- MCP stdio 子进程按有效权限模式安装进程级默认沙箱（见下文「MCP stdio」）。
 
-没有设置 `KIANA_SANDBOX_POLICY`、也没有触发上面两种例外时，shell 直接在宿主机权限下运行。
+显式关闭权限层（`permissions.mode: "off"` 或 `KIANA_PERMISSIONS=off`）且没有设置
+`KIANA_SANDBOX_POLICY` 时，shell 才会直接在宿主机权限下运行。
 
 ## 常用操作
 
@@ -68,6 +72,7 @@ MCP stdio 子进程的沙箱按下面的顺序解析：
 | 权限模式 | MCP stdio 默认策略 |
 | --- | --- |
 | `read-only` | `read-only` |
+| `workspace` | `workspace-write`（cwd 与 `--add-dir` 作为可写根） |
 | `default` | `workspace-write`（cwd 与 `--add-dir` 作为可写根） |
 | `accept-edits` | `workspace-write`（cwd 与 `--add-dir` 作为可写根） |
 | `bypass` | `danger-full-access` |

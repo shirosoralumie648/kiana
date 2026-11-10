@@ -950,7 +950,7 @@ fn mode_select_applies_mode_with_session_scope() {
     dialog.handle_input("m");
     assert!(matches!(
         dialog.view(),
-        PermissionsView::ModeSelect { selected: 1, .. }
+        PermissionsView::ModeSelect { selected: 2, .. }
     ));
     let text = joined(&mut dialog, 120);
     assert_contains(&text, "Select permission mode");
@@ -959,7 +959,7 @@ fn mode_select_applies_mode_with_session_scope() {
     down(&mut dialog);
     assert!(matches!(
         dialog.view(),
-        PermissionsView::ModeSelect { selected: 2, .. }
+        PermissionsView::ModeSelect { selected: 3, .. }
     ));
     enter(&mut dialog);
     assert!(matches!(
@@ -1001,7 +1001,7 @@ fn bypass_is_rejected_when_disabled_by_policy() {
     down(&mut dialog);
     assert!(matches!(
         dialog.view(),
-        PermissionsView::ModeSelect { selected: 3, .. }
+        PermissionsView::ModeSelect { selected: 4, .. }
     ));
     enter(&mut dialog);
     assert!(matches!(dialog.view(), PermissionsView::ModeSelect { .. }));

@@ -452,19 +452,26 @@ fn generic_path_arguments(args: &Value, cwd: &Path) -> Vec<PathBuf> {
 pub const PERMISSION_PATHS_ARG: &str = "kiana_permission_paths";
 
 fn path_argument(args: &Value, cwd: &Path) -> Vec<PathBuf> {
+    // 会话层注入的路径（apply_patch）与工具真实参数**取并集**。不能让注入键替换
+    // 真实 `path`：否则模型可以同时发送一个无害的 `kiana_permission_paths` 和一个
+    // 恶意的真实路径，权限层检查前者、工具执行后者。
+    let mut paths = Vec::new();
     if let Some(values) = args.get(PERMISSION_PATHS_ARG).and_then(Value::as_array) {
-        return values
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|value| resolve_path(cwd, value))
-            .collect();
+        paths.extend(
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|value| resolve_path(cwd, value)),
+        );
     }
     for key in ["path", "file_path", "filePath"] {
         if let Some(value) = args.get(key).and_then(Value::as_str) {
-            return vec![resolve_path(cwd, value)];
+            paths.push(resolve_path(cwd, value));
         }
     }
-    Vec::new()
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// 相对路径按 cwd 解析，再做词法归一化（`.`/`..`）。

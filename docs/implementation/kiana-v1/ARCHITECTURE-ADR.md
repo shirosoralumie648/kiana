@@ -139,9 +139,12 @@
   3. `apply_patch` 走与 `write/edit` 相同的路径分类与权限决策，不再落入 `Other`；
   4. MCP `readOnlyHint` 只用于收紧（不能把未标注工具提升为 allow）；
   5. 所有拒绝写结构化 diagnostic/审计记录，不静默。
-- **Stage 2（G0 证据后、ADR 复审）**：`PermissionEngine` 默认 always-on，
-  `PermissionMode::Default`；交互式 Ask，headless Ask→deny；`bypass` 只能显式开启。
-  该阶段会改变现有脚本行为，必须单独跑 parity 与回归，并在 `GATE-STATUS` 记录。
+- **Stage 2（2026-11-11 实施，S0-A..F）**：`PermissionEngine` 默认 always-on；
+  新增 `PermissionMode::Workspace` 作为无配置默认（显式 `mode: "off"` 是唯一关闭
+  授权）。区内读/写/可静态分析执行放行；区外读/写/执行 Ask；凭据路径 Deny；
+  交互式 Ask 进入审批，headless Ask→Deny。默认同时安装 `workspace-write` 沙箱
+  （bash/PowerShell/`execute_bash`/MCP stdio）。显式 `default` 保留旧语义以兼容
+  既有配置；`bypass` 只能显式开启。
 
 **Stage 1 实现记录（2026-11-10）**
 
@@ -157,6 +160,18 @@
   复审时重新评估。
 - `.env*` 在工作区内是正常项目文件（TS sandbox-runtime fixture 建议连工作区内写也
   拒绝；Kiana 选择不打断本地开发，Stage 2 再收紧）。
+- **Stage 2 实现记录（2026-11-11）**：
+  1. `PermissionMode::Workspace`（`workspace`）由 `Core::new` 在无配置且未显式
+     `off` 时安装；子代理通过父策略继承；
+  2. `base_decision` 的 Workspace 分支按“路径可证明在区内 + 分析可信 + 非网络 +
+     非危险命令”放行执行；变量重定向、未闭合引号、解释器内联脚本与危险命令一律 Ask；
+  3. `ReadOnly` 的读边界收紧为工作区内，区外 Deny；
+  4. 修复 `kiana_permission_paths` 注入键可替换真实 `path` 的绕过（改为并集 +
+     会话层无条件删除客户端自报键）；
+  5. `execute_bash` / RPC user_bash 与工具路径共用 `scrubbed_shell_env`；
+  6. 测试：`kiana-permissions/tests/security_baseline.rs`、
+     `kiana-session/tests/security_baseline.rs`、`kiana-tools/tests/env_scrub.rs`、
+     `kiana-extensions` 权限钩子单测。G0 判定仍以绑定 commit 的 Gate 记录为准。
 - 环境剥离：bash/powershell 共用 `resolve_spawn_context` → `scrubbed_shell_env`。
   剥离 `*_KEY`/`*_TOKEN`/`*_SECRET`/`*_PASSWORD`/`*_CREDENTIAL` 与
   `DATABASE_URL`/`REDIS_URL`/`MONGODB_URI`/`DOCKER_AUTH_CONFIG`；保留 `PATH`/`HOME`/

@@ -33,42 +33,42 @@
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default PermissionEngine (workspace default, sensitive deny, headless ask->deny)",
-      "status": "planned"
+      "status": "implemented"
     },
     {
       "package": "S0-B",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default read boundary outside workspace",
-      "status": "planned"
+      "status": "implemented"
     },
     {
       "package": "S0-C",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default OS sandbox for shell execution",
-      "status": "planned"
+      "status": "implemented"
     },
     {
       "package": "S0-D",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "subprocess environment scrubbing",
-      "status": "planned"
+      "status": "implemented"
     },
     {
       "package": "S0-E",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "extension/MCP permission boundary",
-      "status": "planned"
+      "status": "implemented"
     },
     {
       "package": "S0-F",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "approval preflight: ask never silently allowed",
-      "status": "planned"
+      "status": "implemented"
     },
     {
       "package": "SDK-01",
