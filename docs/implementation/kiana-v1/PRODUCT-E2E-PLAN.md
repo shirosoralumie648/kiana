@@ -33,7 +33,7 @@
 | E2E-03 | A→B→A 隔离 | `/work use A` → B → A；mock 捕获请求 | A 请求含 A canary、不含 B secret；revision digest 复算一致；JSONL 时间线不变 |
 | E2E-04 | 强制压缩 | 小 contextWindow + 长历史；触发 threshold/overflow | 压缩后请求仍 scoped；无全量回退；Work checkpoint 不跨 Work |
 | E2E-05 | 后台 Worker + 终端 | `task run_in_background` + 等待 | Queued/Running/terminal 可观察；Work 落账；通知一次 |
-| E2E-06 | 审批往返 | Worker 触发 Ask；RPC `work.approve` | 批准前不执行；批准后同一 Work continuation Run；toolCall 只执行一次 |
+| E2E-06 | 审批往返 | Worker 触发 Ask；RPC `work.approve` | 批准前不执行；批准后同一 Run 恢复；toolCall 只执行一次；绑定校验通过 |
 | E2E-07 | 独立验收 | Worker 完成 → `/work verify` | 通过→Accepted；失败→Rejected；无证据→Unverified 且非 Accepted |
 | E2E-08 | SIGKILL 恢复 | 运行中 `kill -9` 子进程；重启 | Work/Run 状态准确；无重复副作用；pending 审批仍可见；可 resume |
 | E2E-09 | Fork/Import | `--fork`/`/import` | workUid 重绑或 detached；不引用其它会话 Work；无错误账本 |

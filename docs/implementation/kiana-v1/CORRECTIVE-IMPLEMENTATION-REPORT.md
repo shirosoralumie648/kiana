@@ -10,7 +10,7 @@
 |---|---|---|---|
 | F-01 | Work 与 Run 身份未分离；无用户直建/多 Run/稳定 WorkId | P1 | v2 header+runs、create_work、begin_run、resume 保持 WorkId、fork/import workUid |
 | F-02 | overflow/compact 后 scope 被重置；revision 虚报 | P2 | 单一 Context Compiler + dispatch attestation；压缩后重作用域 |
-| F-03 | Worker/后台无持久审批；headless Ask→Deny | P3 | Approval Broker（custom entries）+ AwaitingApproval + continuation Run |
+| F-03 | Worker/后台无持久审批；headless Ask→Deny | P3 | Approval Broker（custom entries）+ 同一 Run 的 AwaitingApproval 状态机 |
 | F-04 | task 默认 ReportOnly 且无 criteria；验收非产品门禁 | P4 | task schema criteria 必填、RequirePassed、Submitted→Verifier |
 | F-05 | 后台 Queued 仅进程内；重启无重放 | P5 | 明确不可重放语义、never_started 收口、审批/恢复可观察 |
 | F-06 | Gate 未阻断依赖推进 | P0/P6 | Gate Contract + JSON 记录 + checker；回溯 FAIL/BLOCKED |
