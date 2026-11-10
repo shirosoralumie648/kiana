@@ -15,7 +15,7 @@
 |---|---|---|---|---|---|
 | DUR-01 会话原子写 | 已实现 temp+fsync+rename+父目录 fsync，失败删除 temp；loader 读路径不写盘 | `session_atomic_write.rs`、`session_manager_file_operations.rs` | 3/3 原子写（失败字节不变、无 temp、stale temp 回收）；35/35 文件操作 | `D` | G0 |
 | DUR-02 单写者/恢复顺序 | 已实现 SessionWriterLease（进程内共享 + 跨进程 sidecar flock）、append/rewrite 前取租约、execution claim 先于恢复修复、replay intent/dispatched 分写 | `session_writer_lease.rs`、`recovery_ordering.rs`、`execution.rs` | 4/4 租约（含真实子进程 Busy）；1/1 恢复顺序；10/10 execution | `D` | G0 |
-| SEC-01 默认安全边界 | Stage 1 已实现：凭据路径地板（无 engine 也生效，含符号链接解析）、bash/powershell 敏感 env 剥离、`apply_patch`=Write + 解析目标路径、MCP hint 只收紧、拒绝审计 JSONL；`PermissionEngine` 默认仍未 always-on、默认沙箱/读边界属 Stage 2 | `security_floor.rs`、`read_boundary.rs`、`env_scrub.rs`、`execution_policy_gate.rs` | 3/3 + 3/3 + 2/2 + 43/43 + 22/22 | `D` | G0 |
+| SEC-01 默认安全边界 | Stage 1+2 已实现：凭据地板、敏感 env 剥离、`apply_patch`=Write、MCP hint 只收紧、拒绝审计；Stage 2：无配置默认 `PermissionMode::Workspace`（区内读写/可分析执行 Allow、区外 Ask、headless Deny）、`ReadOnly` 区外读 Deny、默认 `workspace-write` 沙箱、`execute_bash` env 清洗、`ctx.tools[i].execute` 权限钩子、修复 `kiana_permission_paths` 路径替换绕过 | `security_floor.rs`、`read_boundary.rs`、`env_scrub.rs`、`security_baseline.rs`（perms 9）、`security_baseline.rs`（session 7）、`cli_smoke` 默认模式、`execution_policy_gate.rs` | 3/3 + 3/3 + 3/3 + 9/9 + 7/7 + 1/1 + 43/43 + 22/22（`TEST-LEDGER.md` #76–#83） | `D` | G0 |
 | CTX-01 请求级 memory | 已实现 typed pending overlay：`prepare_request`/压缩后重建均重附着，持久化仍跳过；自定义 stream_fn 也经 session policy wrapper | `memory_wiring_integration.rs`、`request_policy_wiring.rs` | 3/3 单轮 + 跨 tool turn 恰好 1 份；3/3 policy | `D` | G2 |
 | CTX-02 Work 作用域/A→B→A | 已实现显式 `kiana.work.focus` 标记、按段请求投影（时间线不删改）、`<work-context>` 注入、`ContextRevision`（来源 id/排除数/请求摘要）；SDK 入口 `set_active_work`/`active_work`/`last_context_revision` | `work_context_projection.rs`（3：A→B→A canary、无 active Work 不变、状态注入+digest）、`work_context` 单测（3） | 6/6 + 全 crate 941/941（`TEST-LEDGER.md` #53–#56） | `D` | G2 |
 | SDK-01 新 Agent Profile | loader 支持 8 源；产品只用默认根（`agent_definition/mod.rs:469-489`）；`--agents` 未接线 | 计划 `sdk_surface.rs` 扩展 | 无 | `U` | G1 |
@@ -29,7 +29,7 @@
 
 | Gate | 内容 | 当前证据 | 状态 |
 |---|---|---|---|
-| G0 | I-01/I-02/I-03 Stage1/I-04/I-05 | 定向测试与全量回归通过；I-03 Stage 2 未实施 | `FAIL`（Gate Contract） |
+| G0 | I-01/I-02/I-03 Stage1+2（P0-SECURITY S0-A..F）/I-04/I-05 | 定向测试与全量回归通过；S0-A..F 已实现，等待绑定 commit 的独立 Gate 记录 | `FAIL`（Gate Contract；未签署前不得写 PASS） |
 | G1 | SDK-01、W-01（ORCH-01 即 task 委派）、P1-WORK-DOMAIN | W-01 定向通过；SDK-01 与 P1 未完成 | `BLOCKED` |
 | G2 | CTX-01/CTX-02、W-02/W-06、P2-CONTEXT | 定向通过；F-02 已修复；单一编译器 attestation 与无焦点策略未完成 | `BLOCKED` |
 | G3 | WORK-01、VER-01、REC-01、P3-APPROVAL、P4-VERIFY、P5-BACKGROUND | 定向通过；F-04/F-05 部分修复（59cc644/5934341）；F-03 未修复 | `BLOCKED` |

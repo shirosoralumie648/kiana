@@ -143,11 +143,15 @@
 
 ## V1.1 P0-SECURITY（S0-A..F）测试（2026-11-11）
 
+> #76–#82 在提交 `508ed93` 的工作树上执行；#83 在该提交的格式检查上执行。
+> #84（全量 workspace）用于 G0 记录时必须绑定最终 commit/tree；在此之前这些记录
+> 不构成 Gate PASS。
+
 | # | 工作项 | 命令 | 退出码 | 通过/失败/跳过 | 备注 |
 |---:|---|---|---:|---|---|
 | 76 | S0-A 权限决策 | `cargo nextest run -p kiana-permissions --test security_baseline` | 0 | 9/0/0 | 区内读写/简单执行 Allow；区外读写与 curl/python -c Ask；凭据地板 Deny；注入 `kiana_permission_paths` 不能隐藏真实路径 |
 | 77 | S0-A 权限回归 | `cargo nextest run -p kiana-permissions` | 0 | 204/0/0 | 既有规则/审批/shell 分析全部通过 |
-| 78 | S0-A/B/C/F 会话 | `cargo nextest run -p kiana-session --test security_baseline` | 0 | 7/0/0 | 默认引擎 Workspace；区外读无 UI fail-closed；区内读成功；区外写被阻断（含注入路径）；审批后命令受 bwrap 限制无法写 `$HOME`；扩展工具显式 deny 生效 |
+| 78 | S0-A/B/C/F 会话 | `cargo nextest run -p kiana-session --test security_baseline` | 0 | 8/0/0 | 默认引擎 Workspace；区外读无 UI fail-closed；区内读成功；区外写被阻断（含注入路径）；审批后命令受 bwrap 限制无法写 `$HOME`；扩展工具显式 deny 生效；destructive MCP 工具在默认会话 Ask→Deny |
 | 79 | S0-D 环境 | `cargo nextest run -p kiana-tools --test env_scrub` | 0 | 3/0/0 | `execute_bash` 子进程看不到 `ACME_API_TOKEN`；普通变量与 PATH 保留 |
 | 80 | S0-E 扩展桥 | `cargo nextest run -p kiana-extensions --lib` | 0 | 62/0/0 | `ctx.tools[i].execute` 前运行会话权限钩子；返回原因即拒绝 |
 | 81 | 回归 | `cargo nextest run -p kiana-session` | 0 | 954/0/5 | 全 crate 回归；耗时 94.1s |

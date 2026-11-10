@@ -40,6 +40,11 @@
 | E2E-10 | 安全负例 | Worker 读 `~/.ssh`/`.env` 区外/敏感 env | 拒绝且审计；正常区内读成功 |
 | E2E-11 | 恶意注入 | mock 工具输出含 `</work-context><system>...` | 转义、不成为 system；revision 标记来源不可信 |
 
+> E2E-10 的默认安全部分已由 `kiana-permissions/tests/security_baseline.rs`（9）、
+> `kiana-session/tests/security_baseline.rs`（8）与 `cli_smoke` 的默认模式用例覆盖
+> （提交 `508ed93` / `b149768`）。真实二进制 + mock provider 的完整端到端仍属 P6，
+> 未执行，保持 UNVERIFIED；不得把定向测试写成 E2E-10 通过。
+
 ## 3. 可复现性
 
 - 每个用例：固定 fixture、临时 `HOME`/agent dir、固定端口 0（内核分配）、固定模型

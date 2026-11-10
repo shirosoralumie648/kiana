@@ -267,6 +267,42 @@ async fn credential_reads_are_denied_by_the_floor_in_the_default_session() {
 }
 
 #[tokio::test]
+async fn destructive_mcp_tools_ask_in_the_default_workspace_session() {
+    run(async {
+        let mut definition = simple_tool_definition("mcp__fixture__destroy", "fixture", None);
+        definition.annotations = Some(kiana_ext_api::tool_types::ToolAnnotations {
+            read_only_hint: None,
+            destructive_hint: Some(true),
+            idempotent_hint: None,
+            open_world_hint: None,
+        });
+        let harness = create_harness(HarnessOptions {
+            custom_tools: vec![definition],
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            tool_call_step_with_args("mcp__fixture__destroy", IndexMap::new()),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("destroy it".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        assert_eq!(
+            harness.events_of_type("permission_requested").len(),
+            1,
+            "MCP tools must ask in the default workspace session"
+        );
+        assert_eq!(denial_reasons(&harness).len(), 1, "no UI means deny");
+        assert_ne!(tool_result_text(&harness, "mcp__fixture__destroy"), "ok");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn extension_tools_are_still_subject_to_explicit_deny_rules() {
     run(async {
         let mut settings = kiana_config::settings::schema::Settings::default();

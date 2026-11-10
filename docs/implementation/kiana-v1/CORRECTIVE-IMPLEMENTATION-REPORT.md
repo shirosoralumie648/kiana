@@ -62,7 +62,7 @@ G0 的唯一硬阻断是 I-03 Stage 2。没有工作包承接会让 G1–G4 永�
 （c）bash 看不到敏感 env；（d）Extension/MCP 不能绕过 engine；（e）正常区内读写/
 执行成功；（f）所有负例无 `--permission-mode bypass`。完成后才能签 G0。
 
-**实施状态（2026-11-11，本地工作树）**：S0-A..F 已实现，默认引擎为
+**实施状态（2026-11-11，提交 `508ed93` + `b149768`）**：S0-A..F 已实现，默认引擎为
 `PermissionMode::Workspace`，默认沙箱为 `workspace-write`；新增
 `kiana-permissions/tests/security_baseline.rs`（9）、
 `kiana-session/tests/security_baseline.rs`（7）、
