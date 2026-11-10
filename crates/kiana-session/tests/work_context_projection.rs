@@ -371,13 +371,19 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
         harness.session.set_active_work(Some(WorkId(1)));
         harness
             .session
-            .prompt("A-specific fact: alpha-token-123".to_string(), PromptOptions::default())
+            .prompt(
+                "A-specific fact: alpha-token-123".to_string(),
+                PromptOptions::default(),
+            )
             .await
             .expect("A prompt");
         harness.session.set_active_work(Some(WorkId(2)));
         harness
             .session
-            .prompt("B-only secret: bravo-secret-456".to_string(), PromptOptions::default())
+            .prompt(
+                "B-only secret: bravo-secret-456".to_string(),
+                PromptOptions::default(),
+            )
             .await
             .expect("B prompt");
         harness.session.set_active_work(Some(WorkId(1)));
@@ -405,7 +411,10 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let last = captured_text(requests.last().expect("request"));
         assert!(last.contains("current-token-999"), "{last}");
-        assert!(last.contains("alpha-token-123"), "A fact must survive: {last}");
+        assert!(
+            last.contains("alpha-token-123"),
+            "A fact must survive: {last}"
+        );
         assert!(
             !last.contains("bravo-secret-456"),
             "B content must not leak after overflow compaction: {last}"

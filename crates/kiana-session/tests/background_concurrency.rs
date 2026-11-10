@@ -208,7 +208,10 @@ async fn a_queued_record_from_a_dead_process_is_terminalized_once() {
         .expect("record");
     assert_eq!(loaded.status, BackgroundTaskStatus::Interrupted);
     assert_eq!(
-        loaded.terminal.as_ref().and_then(|terminal| terminal.reason.as_deref()),
+        loaded
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.reason.as_deref()),
         Some("never_started"),
         "a queued record that never started must be distinguishable from process_lost"
     );

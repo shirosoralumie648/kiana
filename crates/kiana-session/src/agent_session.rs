@@ -6086,7 +6086,10 @@ impl Core {
         &self,
         model: &Model,
         context: &mut AgentContext,
-    ) -> (Option<kiana_ai::AiError>, Option<crate::work_context::ScopedProjection>) {
+    ) -> (
+        Option<kiana_ai::AiError>,
+        Option<crate::work_context::ScopedProjection>,
+    ) {
         // faux provider 的 context_window 只用于驱动会话阈值测试，provider 本身不执行
         // 窗口限制；硬失败会改变脚本化轨迹的语义。非 faux provider（含测试用的独立
         // mock provider）仍然零请求失败。
@@ -6112,10 +6115,7 @@ impl Core {
         self.run_auto_compaction(CompactionReason::Overflow, false)
             .await;
         let projection = self.projection();
-        let refreshed = crate::work_context::scope_projection(
-            &projection,
-            self.active_work_id(),
-        );
+        let refreshed = crate::work_context::scope_projection(&projection, self.active_work_id());
         context.messages = refreshed.messages.clone();
         self.attach_pending_memory_overlays(context);
         let transcript = transcript_for_context(context);
@@ -6207,9 +6207,8 @@ impl Core {
         if !is_virtual_model(&model) {
             // 先做窗口预检/压缩，再附加一次性 hook/recovery/work context：压缩后的
             // 请求副本会重新作用域，若先附加会丢失这些一次性材料。
-            let (fit_error, refreshed) = self
-                .ensure_request_fits_context(&model, &mut context)
-                .await;
+            let (fit_error, refreshed) =
+                self.ensure_request_fits_context(&model, &mut context).await;
             if let Some(refreshed) = refreshed {
                 scoped = refreshed;
             }
