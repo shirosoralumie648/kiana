@@ -165,6 +165,7 @@
 | 91 | P1 委派 | `cargo nextest run -p kiana-session --test task_tool` | 0 | 7/0/0 | active Work 追加 Run，WorkId/workUid 稳定 |
 | 92 | P1 resume | `cargo nextest run -p kiana-session --test subagent_work_durable` | 0 | 22/0/0 | resume 复用 WorkId、多 Run 追加、旧锚点链仍受保护 |
 | 93 | 回归 | `cargo nextest run -p kiana-session` | 0 | 971/0/5 | P1 全量回归；耗时 94.1s |
+| 94 | P1 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13713/0/394（0 flaky） | commit `5929ad1`，tree `b958e01`，工作树干净；耗时 1209.4s；日志 `evidence/G0/full-workspace-p1-5929ad1.log` |
 | 88 | G0 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13705/0/394（5 flaky，均重试通过） | commit `0dac36c`，tree `71c4a33`，工作树干净；耗时 1249.8s；日志 `evidence/G0/full-workspace-0dac36c.log` |
 
 ## 环境事件
