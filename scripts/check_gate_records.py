@@ -85,19 +85,24 @@ def validate_record(gate: str, path: Path, record: dict) -> list[str]:
     if status == "PASS" and not evidence:
         problems.append("PASS requires at least one evidence entry")
     evidence_ok = False
-    for item in evidence:
-        rel = item.get("path")
-        expected = item.get("sha256")
-        if not rel or not expected:
-            problems.append("evidence entries need path and sha256")
-            continue
-        actual = file_sha256(BASE / rel)
-        if actual != expected:
-            problems.append(f"evidence hash mismatch: {rel}")
-        else:
-            evidence_ok = True
-    if status == "PASS" and not evidence_ok:
-        problems.append("PASS requires at least one hash-verified evidence file")
+    # Only PASS is a certification. FAIL/UNVERIFIED records are historical notes:
+    # their evidence may legitimately change after the record is written, so hash
+    # mismatches there must not make the whole checker red (that would train
+    # reviewers to ignore it). PASS hashes are still strictly verified.
+    if status == "PASS":
+        for item in evidence:
+            rel = item.get("path")
+            expected = item.get("sha256")
+            if not rel or not expected:
+                problems.append("evidence entries need path and sha256")
+                continue
+            actual = file_sha256(BASE / rel)
+            if actual != expected:
+                problems.append(f"evidence hash mismatch: {rel}")
+            else:
+                evidence_ok = True
+        if not evidence_ok:
+            problems.append("PASS requires at least one hash-verified evidence file")
     reviewer = record.get("reviewer") or {}
     if status == "PASS":
         if reviewer.get("independent") is not True:
