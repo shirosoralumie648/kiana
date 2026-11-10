@@ -77,3 +77,20 @@ sha256sum --quiet -c reports/architecture-audit/.audit-data/source-baseline.sha2
 rustc --version && cargo --version && cargo nextest --version
 df -h . && du -sh target
 ```
+
+## 7. V1.1 检查点（2026-11-11，用户授权）
+
+| 项 | 值 |
+|---|---|
+| 分支 | `v1.1-baseline`（从 `master` 创建；不推送、不合并） |
+| 检查点提交 | `f9025641973edc92476036d89df4e6a82dff2639`（`f902564`） |
+| 提交内容 | 86 个路径：52 modified + 34 added（含代码、测试、`docs/implementation|specs|research`） |
+| 提交前工作区指纹 | `c8aadf53f10b2790f63e2a759642174eb4e8498e12fb287f705466ffdaf6b3ac` |
+| 提交后状态 | `git status --porcelain` 为空；提交内容与已测试工作树一致 |
+| 敏感信息扫描 | 文件名与内容模式（AWS key、私钥、`sk-ant-*`、`ghp_*`）均无命中 |
+| 其他 worktree | `~/code/kiana-loop`（分支 `loop`，提交 `c78517c`）不属于本次交付，未触碰 |
+| 悬空提交 | `4a62d00` 是 amend 前的初始导入，可作为恢复参考；不是 V1 检查点 |
+
+**约定**：自本检查点起，所有 V1.1 测试、Review 与 Gate 证据必须记录实际 commit hash；
+在检查点之前运行的 `TEST-LEDGER.md` #2–#70 绑定的是提交前工作区指纹，其内容已原样
+包含在 `f902564` 中。
