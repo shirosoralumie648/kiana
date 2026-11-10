@@ -528,3 +528,42 @@ fn serve_mode_serves_health_and_events_then_shuts_down_on_sigint() {
         "stderr: {stderr_text}"
     );
 }
+
+/// S0-A 产品入口：没有权限配置的默认会话必须报告 `workspace` 模式，而不是 `off`。
+#[test]
+fn print_mode_reports_the_default_workspace_permission_mode() {
+    let root = create_workspace();
+    let binary = env!("CARGO_BIN_EXE_kiana");
+    let permissions = run_cli(
+        binary,
+        &["--print", "/permissions"],
+        &root,
+        &[],
+        "permissions",
+    );
+    assert_eq!(permissions.code, 0, "stderr: {}", permissions.stderr_text());
+    let text = permissions.stdout_text();
+    assert!(
+        text.contains("mode: workspace"),
+        "default session must expose the workspace engine: {text}"
+    );
+    assert!(
+        text.contains("workspace roots:"),
+        "workspace roots must be reported: {text}"
+    );
+
+    // 显式 off 仍然是唯一的关闭方式。
+    let off = run_cli(
+        binary,
+        &["--print", "/permissions"],
+        &root,
+        &[("KIANA_PERMISSIONS", "off")],
+        "permissions-off",
+    );
+    assert_eq!(off.code, 0, "stderr: {}", off.stderr_text());
+    assert!(
+        off.stdout_text().contains("mode: off"),
+        "explicit off must keep the legacy no-engine behaviour: {}",
+        off.stdout_text()
+    );
+}
