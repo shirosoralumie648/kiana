@@ -98,6 +98,8 @@ async fn model_can_delegate_to_a_named_subagent_and_the_parent_records_it() {
             "subagent tool pool must exclude task"
         );
 
+        std::fs::write(harness.temp_dir.path().join("acceptance.txt"), "ok")
+            .expect("acceptance fixture");
         harness.set_responses(vec![
             tool_call_message(
                 "task",
@@ -105,6 +107,7 @@ async fn model_can_delegate_to_a_named_subagent_and_the_parent_records_it() {
                     "description": "inspect fixture",
                     "prompt": "Report the fixture state in one line.",
                     "subagent_type": "general-purpose",
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
                 }),
             ),
             text_message("child result"),
@@ -193,6 +196,7 @@ async fn background_requests_without_continuity_return_an_explicit_error() {
                     "description": "background",
                     "prompt": "do work",
                     "run_in_background": true,
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
                 }),
             ),
             text_message("parent done"),
@@ -227,6 +231,8 @@ async fn background_delegation_returns_work_identity_and_runs_to_terminal() {
         })
         .await;
         let session_id = harness.session.session_id();
+        std::fs::write(harness.temp_dir.path().join("acceptance.txt"), "ok")
+            .expect("acceptance fixture");
 
         // 父/子共享同一个 faux 队列；工厂按上下文里的标记决定返回谁的内容，
         // 避免后台子代理与父代理抢下一条脚本响应。
@@ -245,6 +251,7 @@ async fn background_delegation_returns_work_identity_and_runs_to_terminal() {
                     "description": "background",
                     "prompt": "child task marker: do work",
                     "run_in_background": true,
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
                 }),
             ),
             dispatch.clone(),
@@ -300,6 +307,77 @@ async fn background_delegation_returns_work_identity_and_runs_to_terminal() {
             other => panic!("expected terminal work state, got {other:?}"),
         }
 
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn task_without_acceptance_criteria_is_rejected() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string()]),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({"description": "no criteria", "prompt": "do work"}),
+            ),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "task");
+        assert!(result.is_error);
+        assert!(
+            tool_result_text(&harness, "task").contains("acceptance_criteria"),
+            "{}",
+            tool_result_text(&harness, "task")
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unverifiable_acceptance_fails_the_delegated_work() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string()]),
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "missing artifact",
+                    "prompt": "report done",
+                    "acceptance_criteria": ["file:does-not-exist.txt exists"],
+                }),
+            ),
+            text_message("child claims success"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let result = get_tool_result(&harness, "task");
+        assert!(
+            result.is_error,
+            "Unverified acceptance must fail under RequirePassed: {result:?}"
+        );
+        let text = tool_result_text(&harness, "task");
+        assert!(text.contains("task failed"), "{text}");
+        let details = result.details.expect("details");
+        assert_eq!(details["acceptance"]["policy"], "require_passed");
         harness.cleanup();
     })
     .await;

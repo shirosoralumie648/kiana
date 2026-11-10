@@ -38,8 +38,10 @@ pub struct TaskRequest {
     pub prompt: String,
     /// agent profile 名；缺省 `general-purpose`。
     pub subagent_type: Option<String>,
-    /// W-03 之前只接受 false。
+    /// 是否后台执行（W-03）。
     pub run_in_background: bool,
+    /// 验收标准（与 Work acceptance 同一词汇）；为空时拒绝委派。
+    pub acceptance_criteria: Vec<String>,
 }
 
 /// 委派结果（已脱敏、可直接进入工具结果）。
@@ -123,11 +125,30 @@ fn parse_request(params: &Value) -> Result<TaskRequest, AgentToolError> {
         .get("run_in_background")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let acceptance_criteria = params
+        .get("acceptance_criteria")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|criterion| !criterion.is_empty())
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if acceptance_criteria.is_empty() {
+        return Err(tool_error(
+            "acceptance_criteria is required: state deterministic checks (e.g.              `tests_passed:cargo test`, `file:src/lib.rs exists`) so the result can be verified",
+        ));
+    }
     Ok(TaskRequest {
         description,
         prompt,
         subagent_type,
         run_in_background,
+        acceptance_criteria,
     })
 }
 
@@ -168,7 +189,7 @@ pub fn create_task_tool_definition(delegator: Arc<dyn TaskDelegator>) -> ToolDef
 pub fn task_parameters_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["description", "prompt"],
+        "required": ["description", "prompt", "acceptance_criteria"],
         "properties": {
             "description": {
                 "type": "string",
@@ -185,6 +206,12 @@ pub fn task_parameters_schema() -> Value {
             "run_in_background": {
                 "type": "boolean",
                 "description": "Run the Worker as a bounded background task and return immediately with task/work identities. Completion arrives as a background notification; requires continuity.background and a durable Work ledger."
+            },
+            "acceptance_criteria": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+                "description": "Required deterministic acceptance checks. The Worker's completion is only a submission; a failed or unverifiable criterion rejects the Work."
             }
         }
     })
@@ -198,6 +225,7 @@ parent conversation. The Worker cannot call task itself.";
 const TASK_TOOL_GUIDELINES: &[&str] = &[
     "Write the prompt as a complete brief: the subagent has not seen the parent conversation",
     "Give the subagent concrete success criteria and say what to report back",
+    "Always pass deterministic acceptance_criteria; without them the delegation is rejected",
     "Do not delegate understanding of your own task; delegate a well-scoped piece of work",
 ];
 
@@ -219,8 +247,11 @@ pub async fn run_delegation(
         .subagent_type
         .clone()
         .unwrap_or_else(|| "general-purpose".to_string());
-    let runtime_options = crate::subagent::SubagentRuntimeOptions::default();
+    let mut runtime_options = crate::subagent::SubagentRuntimeOptions::default();
+    runtime_options.acceptance_criteria = request.acceptance_criteria.clone();
     let mut work_options = WorkOptions::default();
+    // 产品委派默认严格：Worker 成功只是提交，Unverified/Failed 都拒绝。
+    work_options.acceptance_policy = crate::subagent::WorkAcceptancePolicy::RequirePassed;
     let store = session.durable_work_store();
     let persisted = store.is_some();
     work_options.store = store.map(|store| store as Arc<dyn crate::subagent::WorkStore>);
@@ -252,6 +283,7 @@ pub async fn run_delegation(
                 "description": request.description,
                 "parentTurnId": parent_turn_id,
                 "status": "background",
+                "acceptanceCriteria": request.acceptance_criteria,
                 "persisted": true,
             }),
             is_error: false,
@@ -305,6 +337,7 @@ pub async fn run_delegation(
         "parentTurnId": parent_turn_id,
         "sessionFile": outcome.result.session_file,
         "acceptance": outcome.result.acceptance,
+        "acceptanceCriteria": request.acceptance_criteria,
         "persisted": persisted && outcome.store_error.is_none(),
         "storeError": outcome.store_error,
         "spawnEntry": match &spawn_entry {

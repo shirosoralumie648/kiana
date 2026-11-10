@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use kiana_ai::providers::faux::FauxResponseStep;
+use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
 use kiana_session::acceptance::{AcceptanceReport, AcceptanceStatus};
 use kiana_session::agent_session::PromptOptions;
 use kiana_session::continuity::ContinuityOptions;
@@ -21,6 +21,7 @@ use kiana_session::subagent::{
     WorkMode, WorkRecord, WorkRecovery, WorkRequest, WorkResult, WorkStore,
 };
 use kiana_session::work_context::ContextRevision;
+use kiana_session_core::session_manager::SessionEntry;
 
 fn text_message(text: &str) -> FauxResponseStep {
     FauxResponseStep::Message(kiana_ai::providers::faux::faux_assistant_message(
@@ -308,6 +309,127 @@ async fn active_work_context_injects_the_persisted_state() {
         assert!(text.contains("acceptanceStatus: failed"), "{text}");
         assert!(text.contains("terminalError: tests failed"), "{text}");
         drop(requests);
+
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            provider: Some("mock-provider".to_string()),
+            models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
+                id: "mock-1".to_string(),
+                context_window: Some(4_000),
+                max_tokens: Some(100),
+                ..Default::default()
+            }]),
+            settings: Some(settings_from_json(serde_json::json!({
+                "compaction": { "enabled": true, "keepRecentTokens": 1, "reserveTokens": 0 }
+            }))),
+            with_configured_auth: Some(true),
+            ..Default::default()
+        })
+        .await;
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        harness
+            .agent
+            .set_transform_context(Some(std::sync::Arc::new(move |messages, _signal| {
+                let sink = std::sync::Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(messages.clone());
+                    messages
+                })
+            })));
+
+        // 摘要请求与普通请求共用 faux 队列；摘要固定包含 A canary，绝不包含 B secret。
+        let dispatch = FauxResponseStep::message_factory(|input| async move {
+            let text = serde_json::to_string(&input.context).unwrap_or_default();
+            if text.to_ascii_lowercase().contains("summary") {
+                faux_assistant_message("summary: alpha-token-123", Default::default())
+            } else {
+                faux_assistant_message("ok", Default::default())
+            }
+        });
+        harness.set_responses(vec![
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch.clone(),
+            dispatch,
+        ]);
+
+        harness.session.set_active_work(Some(WorkId(1)));
+        harness
+            .session
+            .prompt("A-specific fact: alpha-token-123".to_string(), PromptOptions::default())
+            .await
+            .expect("A prompt");
+        harness.session.set_active_work(Some(WorkId(2)));
+        harness
+            .session
+            .prompt("B-only secret: bravo-secret-456".to_string(), PromptOptions::default())
+            .await
+            .expect("B prompt");
+        harness.session.set_active_work(Some(WorkId(1)));
+        // 超过 800 token 窗口，触发 ensure_request_fits_context 的 overflow 压缩。
+        harness
+            .session
+            .prompt(
+                format!("{}current-token-999", "filler ".repeat(3000)),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("overflow prompt");
+
+        assert!(
+            harness
+                .session
+                .session_manager()
+                .get_entries()
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::Compaction(_))),
+            "the overflow path must have written a compaction entry"
+        );
+        let requests = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let last = captured_text(requests.last().expect("request"));
+        assert!(last.contains("current-token-999"), "{last}");
+        assert!(last.contains("alpha-token-123"), "A fact must survive: {last}");
+        assert!(
+            !last.contains("bravo-secret-456"),
+            "B content must not leak after overflow compaction: {last}"
+        );
+
+        let revision = harness
+            .session
+            .last_context_revision()
+            .expect("revision after overflow");
+        assert!(revision.focus_applied, "{revision:?}");
+        let tool_names: Vec<String> = harness
+            .agent
+            .tools()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        assert_eq!(
+            revision.final_request_digest,
+            kiana_session::work_context::request_digest(
+                requests.last().expect("request"),
+                &tool_names
+            ),
+            "revision must describe the actual post-compaction request"
+        );
 
         harness.cleanup();
     })

@@ -2756,6 +2756,21 @@ impl Core {
         self.with_session(SessionManager::build_session_projection)
     }
 
+    /// 当前分支的完整投影 + 按 active Work 过滤后的请求视图。
+    ///
+    /// 所有“重建请求消息”的路径都必须经过这里，禁止直接使用
+    /// `self.projection().messages`（V1.1 审计 F-02）。
+    fn scoped_request_projection(
+        &self,
+    ) -> (SessionProjection, crate::work_context::ScopedProjection) {
+        let projection = self.projection();
+        let scoped = crate::work_context::scope_projection(
+            &projection,
+            self.active_work_id(),
+        );
+        (projection, scoped)
+    }
+
     /// 当前分支上最后一次显式选择的 Work（W-02）。
     ///
     /// 标记是 custom entry：不进入 LLM 上下文，只用于把历史片段归属到 Work。
@@ -6064,41 +6079,52 @@ impl Core {
 
     /// 请求前输入预检（第 9 周）：估算放不进窗口时先压缩一次，仍放不进则返回 typed
     /// `ContextWindowExceeded`，由流函数入口在下一次 stream 调用时失败（零 provider 请求）。
+    /// 请求前输入预检；必要时压缩并**重新应用 Work 作用域**。
+    ///
+    /// 返回 `(error, refreshed_scope)`：`refreshed_scope` 只在发生压缩后为 `Some`，
+    /// 调用方必须用它覆盖 revision 使用的 scoped 元数据。压缩后绝不能把请求副本
+    /// 重置为全量 `projection().messages`：那会把其它 Work 的内容注入并让
+    /// `ContextRevision` 虚报 `focusApplied=true`（V1.1 审计 F-02）。
     async fn ensure_request_fits_context(
         &self,
         model: &Model,
         context: &mut AgentContext,
-    ) -> Option<kiana_ai::AiError> {
+    ) -> (Option<kiana_ai::AiError>, Option<crate::work_context::ScopedProjection>) {
         // faux provider 的 context_window 只用于驱动会话阈值测试，provider 本身不执行
         // 窗口限制；硬失败会改变脚本化轨迹的语义。非 faux provider（含测试用的独立
         // mock provider）仍然零请求失败。
         if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
-            return None;
+            return (None, None);
         }
         let transcript = transcript_for_context(context);
         let error = match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => return None,
+            Ok(_) => return (None, None),
             Err(error) => error,
         };
         let settings = self.compaction_settings(Some(model));
         if !settings.enabled {
             // 不能把已知超窗的请求发出去：压缩关闭时直接返回 typed 错误。
-            return Some(error.into());
+            return (Some(error.into()), None);
         }
         // 没有任何可压缩内容时同样不能发：保留原历史并把 typed 错误交给流函数入口。
         let branch = self.branch();
         let (_, preparation) = prepare_with_pruning(&branch, &settings, &self.plan_prune_config());
         if preparation.is_none() {
-            return Some(error.into());
+            return (Some(error.into()), None);
         }
         self.run_auto_compaction(CompactionReason::Overflow, false)
             .await;
-        context.messages = self.projection().messages;
+        let projection = self.projection();
+        let refreshed = crate::work_context::scope_projection(
+            &projection,
+            self.active_work_id(),
+        );
+        context.messages = refreshed.messages.clone();
         self.attach_pending_memory_overlays(context);
         let transcript = transcript_for_context(context);
         match precheck_input_with_defaults(&transcript, model) {
-            Ok(_) => None,
-            Err(error) => Some(error.into()),
+            Ok(_) => (None, Some(refreshed)),
+            Err(error) => (Some(error.into()), Some(refreshed)),
         }
     }
 
@@ -6123,11 +6149,9 @@ impl Core {
                        failed: Option<AssistantMessage>| {
             let previous = previous_prepare.clone();
             async move {
-                let projection = self.projection();
                 // W-02：显式 active Work 时只投影该 Work 的片段到请求副本；
                 // 没有 active Work 时与旧行为逐字节一致。
-                let scoped =
-                    crate::work_context::scope_projection(&projection, self.active_work_id());
+                let (projection, scoped) = self.scoped_request_projection();
                 let canonical_context = AgentContext {
                     messages: scoped.messages.clone(),
                     tools: Some(self.agent.tools()),
@@ -6184,12 +6208,22 @@ impl Core {
             return previous;
         };
         if !is_virtual_model(&model) {
-            self.attach_active_work_context(&mut context, scoped.work_id)
+            // 先做窗口预检/压缩，再附加一次性 hook/recovery/work context：压缩后的
+            // 请求副本会重新作用域，若先附加会丢失这些一次性材料。
+            let (fit_error, refreshed) = self
+                .ensure_request_fits_context(&model, &mut context)
                 .await;
-            // 第 9 周输入预检：超窗时先压缩，仍超窗则让本次请求在流函数入口失败（零请求）。
-            if let Some(error) = self.ensure_request_fits_context(&model, &mut context).await {
+            if let Some(refreshed) = refreshed {
+                scoped = refreshed;
+            }
+            if let Some(error) = fit_error {
                 *lock(&self.pending_stream_error) = Some(error);
             }
+            self.attach_hook_contexts(&mut context);
+            self.attach_recovery_context(&mut context, Some(&model));
+            self.attach_pending_memory_overlays(&mut context);
+            self.attach_active_work_context(&mut context, scoped.work_id)
+                .await;
             self.record_context_revision(&scoped, &context);
             return Some(kiana_agent_core::types::AgentRequestUpdate {
                 context: Some(context),
@@ -6279,17 +6313,20 @@ impl Core {
             context = new_context;
             scoped = new_scoped;
         }
+        let (fit_error, refreshed) = self
+            .ensure_request_fits_context(&route.model, &mut context)
+            .await;
+        if let Some(refreshed) = refreshed {
+            scoped = refreshed;
+        }
+        if let Some(error) = fit_error {
+            *lock(&self.pending_stream_error) = Some(error);
+        }
         self.attach_hook_contexts(&mut context);
         self.attach_recovery_context(&mut context, Some(&route.model));
         self.attach_pending_memory_overlays(&mut context);
         self.attach_active_work_context(&mut context, scoped.work_id)
             .await;
-        if let Some(error) = self
-            .ensure_request_fits_context(&route.model, &mut context)
-            .await
-        {
-            *lock(&self.pending_stream_error) = Some(error);
-        }
         self.record_context_revision(&scoped, &context);
         Some(kiana_agent_core::types::AgentRequestUpdate {
             context: Some(context),
@@ -6299,11 +6336,11 @@ impl Core {
     }
 
     async fn compact_before_next_assistant_response(&self, context: AgentContext) -> AgentContext {
-        let projection = self.projection();
+        let (projection, scoped) = self.scoped_request_projection();
         let model = self.current_model();
         let Some(model) = model else {
             let mut next = AgentContext {
-                messages: projection.messages,
+                messages: scoped.messages,
                 ..context
             };
             self.attach_pending_memory_overlays(&mut next);
@@ -6311,7 +6348,7 @@ impl Core {
         };
         if is_virtual_model(&model) || !self.exceeds_compaction_threshold(&model, &projection) {
             let mut next = AgentContext {
-                messages: projection.messages,
+                messages: scoped.messages,
                 ..context
             };
             self.attach_pending_memory_overlays(&mut next);
@@ -6319,8 +6356,10 @@ impl Core {
         }
         self.run_auto_compaction(CompactionReason::Threshold, false)
             .await;
+        // 压缩后重新作用域：不能回退到全量 projection（F-02）。
+        let (_, scoped) = self.scoped_request_projection();
         let mut next = AgentContext {
-            messages: self.projection().messages,
+            messages: scoped.messages,
             ..context
         };
         self.attach_pending_memory_overlays(&mut next);

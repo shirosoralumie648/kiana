@@ -130,6 +130,14 @@
 | 69 | W-05 | `cargo check -p kiana-interactive --tests`；`cargo fmt --check -p kiana-session -p kiana-interactive` | 0 | — | TUI `/restore` 路由与格式通过 |
 | 70 | 最终全量 | `cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13677/0/394（1 flaky） | 耗时 1284.2s；唯一 flaky 为 `kiana-durable::codemode journals_results_that_finish_together_in_one_commit`，第 2 次重试通过（已知时序用例）；覆盖 W-02/W-03/W-05/W-06 全部改动 |
 
+## V1.1 阻断修复测试（2026-11-11）
+
+| # | 工作项 | 命令 | 退出码 | 通过/失败/跳过 | 备注 |
+|---:|---|---|---:|---|---|
+| 71 | F-02 Context | `cargo nextest run -p kiana-session --test work_context_projection --test-threads 2` | 0 | 4/0/0 | 新增 overflow 强制压缩：A 请求含 alpha、不含 B secret；revision digest 与实际请求一致；确认写入 compaction entry |
+| 72 | F-04 Verification | `cargo nextest run -p kiana-session --test task_tool --test-threads 1` | 0 | 6/0/0 | 无 criteria 拒绝；Unverified 在 RequirePassed 下使 Work 失败；后台委派成功路径保留 |
+| 73 | 回归 | `cargo nextest run -p kiana-session --test-threads 4` | 0 | 954/0/5 | 全 crate 回归；耗时 186.0s |
+
 ## 环境事件
 
 - 2026-11-10：`/data/cargo-target` 194G 占满 `/data`（0 可用），`debug/deps` 180G、`incremental` 12G、残留 `.tmp*` 1.3G。全量 workspace 构建/测试在清理前不可执行。
