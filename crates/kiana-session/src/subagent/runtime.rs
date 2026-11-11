@@ -58,7 +58,7 @@ pub struct ProviderCapabilities {
 }
 
 /// 父会话传给子代理的上下文快照。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SubagentParentContext {
     /// 父会话 id。
     pub parent_session_id: String,
@@ -74,6 +74,11 @@ pub struct SubagentParentContext {
     pub permission_mode: PermissionMode,
     /// 父会话模型（用于统计/后续模型选择）。
     pub model: Option<Model>,
+    /// 父会话的 provider API key 解析器。
+    ///
+    /// 子代理 Agent 是独立实例，必须继承同一解析器；否则默认 `streamSimple`
+    /// 路径拿不到凭据（真实 provider 直接 `No API key for provider`）。
+    pub get_api_key: Option<kiana_agent_core::types::GetApiKeyFn>,
     /// provider 能力。
     pub provider_capabilities: ProviderCapabilities,
     /// 父会话里注册的扩展/SDK 工具名（可能遮蔽内建工具名）。
@@ -85,6 +90,27 @@ pub struct SubagentParentContext {
     /// destructive/openWorld 的强制确认与 read-only 模式的 readOnlyHint 放宽。
     pub mcp_annotations:
         std::collections::BTreeMap<String, kiana_ext_api::tool_types::ToolAnnotations>,
+}
+
+impl std::fmt::Debug for SubagentParentContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `GetApiKeyFn` 是 trait object，不实现 Debug；凭据解析器只报告是否存在，
+        // 不能把可执行闭包（及其捕获的凭据）带进日志。
+        f.debug_struct("SubagentParentContext")
+            .field("parent_session_id", &self.parent_session_id)
+            .field("cwd", &self.cwd)
+            .field("tools", &self.tools)
+            .field("allowed_tools", &self.allowed_tools)
+            .field("permission_policy", &self.permission_policy)
+            .field("permission_mode", &self.permission_mode)
+            .field("model", &self.model)
+            .field("get_api_key", &self.get_api_key.is_some())
+            .field("provider_capabilities", &self.provider_capabilities)
+            .field("custom_tools", &self.custom_tools)
+            .field("shell_command_prefix", &self.shell_command_prefix)
+            .field("mcp_annotations", &self.mcp_annotations)
+            .finish()
+    }
 }
 
 impl SubagentParentContext {
@@ -102,6 +128,7 @@ impl SubagentParentContext {
             permission_policy: None,
             permission_mode: PermissionMode::Default,
             model: None,
+            get_api_key: None,
             provider_capabilities: ProviderCapabilities::default(),
             custom_tools: Vec::new(),
             shell_command_prefix: None,

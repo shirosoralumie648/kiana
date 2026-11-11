@@ -214,6 +214,8 @@ pub async fn run_subagent(
     let agent = Agent::new(AgentOptions {
         initial_state: Some(state),
         stream_fn: options.stream_fn.clone(),
+        // 子 Agent 是独立实例：父会话的凭据解析器（轮换/过期 token）必须一并继承。
+        get_api_key: runtime.parent().get_api_key.clone(),
         session_id: Some(
             options
                 .session_id

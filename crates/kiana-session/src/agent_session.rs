@@ -2071,6 +2071,12 @@ pub(crate) struct Core {
     nested_result_replacements: Mutex<HashMap<String, ToolResultMessage>>,
     self_ref: Mutex<Weak<Core>>,
     registry_id: AtomicU64,
+    /// SDK/嵌入方传入的原始流函数（尚未套本会话的 attestation / request-policy 包装）。
+    ///
+    /// 子代理必须复用它而不是裸 `streamSimple`：真实 provider 的鉴权（models.json
+    /// apiKey / OAuth / headers）与虚拟模型路由都在 SDK 的流函数里，裸 `streamSimple`
+    /// 绕过了 ModelRuntime，子代理请求会以 `No API key for provider` 失败。
+    subagent_original_stream_function: StreamFn,
     /// `agent.streamFunction` 的「标准」形态：`AgentSession` 构造时安装的流函数包装。
     /// `_getSummarizationRequestAuth` 用它识别 `agent.streamFunction` 是否仍是我们安装的
     /// 那个包装（被宿主替换过时改看新函数本身）。
@@ -2655,6 +2661,8 @@ impl Core {
         // `prepareRequest` reject 后 `handleRunFailure` 生成的错误 assistant 消息。
         let original_stream = agent.stream_function();
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
+        // 子代理的模型请求必须走同一个鉴权入口；保存包装前的原始流函数。
+        let subagent_original_stream_function = Arc::clone(&original_stream);
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
             Arc::new(Mutex::new(None));
         let pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>> =
@@ -2938,6 +2946,7 @@ impl Core {
             nested_result_replacements: Mutex::new(HashMap::new()),
             self_ref: Mutex::new(Weak::new()),
             registry_id: AtomicU64::new(0),
+            subagent_original_stream_function,
             standard_stream_function,
             stream_replacement_builtin,
             builtin_stream_function,
@@ -3334,13 +3343,18 @@ impl Core {
     }
 
     /// 子代理 / reviewer 的分发 wrapper：按子上下文逐次签发 `SubagentTurn`，
-    /// 再用同一校验逻辑消费。内层固定 `streamSimple`（内部已应用 request policy），
-    /// 不复用父会话 wrapper，避免父会话的 pending 槽与 settings 头影响子请求。
+    /// 再用同一校验逻辑消费。
+    ///
+    /// 内层复用会话构造时的原始流函数（SDK 路径经 ModelRuntime 鉴权，内建
+    /// `streamSimple` 自带 request policy），不复用父会话的 attestation 包装，
+    /// 避免父会话的 pending 槽与 settings 头影响子请求。自定义流函数没有应用
+    /// request policy，这里按 `builtin_stream_function` 补齐，与父请求同一套门。
     fn attested_subagent_stream_fn(&self) -> StreamFn {
         let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
         let attestations = Arc::clone(&self.pending_attestations);
         let last_scope_error = Arc::clone(&self.last_context_error);
-        let inner = stream_simple_stream_fn();
+        let inner = Arc::clone(&self.subagent_original_stream_function);
+        let apply_policy = !self.builtin_stream_function;
         Arc::new(move |model, context, options| {
             let attestations = Arc::clone(&attestations);
             let last_scope_error = Arc::clone(&last_scope_error);
@@ -3357,6 +3371,12 @@ impl Core {
                     }
                 }
                 verify_dispatch_attestation(&model, &context, &attestations, &last_scope_error)?;
+                let mut options = options;
+                if apply_policy {
+                    let mut simple = options.take().unwrap_or_default();
+                    apply_session_request_policy(&model, &context, &mut simple)?;
+                    options = Some(simple);
+                }
                 inner(model, context, options).await
             })
         })
@@ -12053,6 +12073,7 @@ impl AgentSession {
         context.permission_policy = policy;
         context.permission_mode = permission_mode;
         context.model = Some(self.core.agent.model());
+        context.get_api_key = self.core.agent.get_api_key();
         context.custom_tools = lock(&self.core.custom_tool_names).iter().cloned().collect();
         context.shell_command_prefix = self.settings_manager().get_shell_command_prefix();
         // MCP annotations 是权限决策的一部分：子代理走自己的权限上下文，必须拿到
@@ -14339,6 +14360,80 @@ impl Drop for BashAbortRegistration {
     fn drop(&mut self) {
         lock(&self.core.bash_abort).retain(|(id, _)| *id != self.bash_id);
     }
+}
+
+/// 扩展 / SDK 工具的执行桥：把执行送回会话线程的常驻 `LocalSet`。
+///
+/// `Agent::begin_run` 用 `tokio::spawn` 驱动模型循环，任务不带 `LocalSet` 上下文；
+/// 扩展工具的 JavaScript 回调内部使用 `spawn_local`，直接在 agent 任务里执行会 panic
+/// （`spawn_local called from outside of a task::LocalSet`）。会话线程同时也是扩展
+/// 引擎所在线程，因此桥回会话 `LocalSet` 是唯一安全的位置。
+///
+/// task-local 不跨 `spawn_local` 传播：派生点必须捕获子代理的 cwd 覆盖与嵌套工具
+/// 作用域，并在桥内部重新安装。否则 `ctx.executeTool` 会退回父会话工具表，绕过
+/// SEC-01 的子代理授权边界。
+struct SessionThreadToolExecute {
+    inner: Arc<dyn kiana_agent_core::types::AgentToolExecute>,
+}
+
+impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
+    fn execute<'a>(
+        &'a self,
+        tool_call_id: &'a str,
+        params: kiana_ai::types::JsonValue,
+        signal: Option<&'a CancellationToken>,
+        on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+    ) -> kiana_agent_core::types::BoxFuture<
+        'a,
+        Result<
+            kiana_agent_core::types::AgentToolResult<kiana_ai::types::JsonValue>,
+            kiana_agent_core::types::AgentToolError,
+        >,
+    > {
+        let inner = Arc::clone(&self.inner);
+        let tool_call_id = tool_call_id.to_string();
+        let signal = signal.cloned();
+        Box::pin(async move {
+            // 作用域必须在 future 被 poll 时读取：调用方通常先构造 future、再用
+            // `with_nested_tool_scope` 包住它；在这里过早捕获只会拿到 None，嵌套调用
+            // 就会退回父会话工具表。
+            let cwd = kiana_extensions::current_cwd_override();
+            let nested_scope = kiana_extensions::current_nested_tool_scope();
+            let dispatch = async move {
+                let execution = inner.execute(&tool_call_id, params, signal.as_ref(), on_update);
+                match cwd {
+                    Some(cwd) => {
+                        kiana_extensions::with_optional_nested_tool_scope(
+                            nested_scope,
+                            kiana_extensions::with_cwd_override(cwd, execution),
+                        )
+                        .await
+                    }
+                    None => {
+                        kiana_extensions::with_optional_nested_tool_scope(nested_scope, execution)
+                            .await
+                    }
+                }
+            };
+            match run_on_session_thread(dispatch).await {
+                Some(result) => result,
+                None => Err(kiana_agent_core::types::AgentToolError {
+                    message: "the session LocalSet is not running; cannot execute the custom tool"
+                        .to_string(),
+                    name: Some("SessionThreadToolError".to_string()),
+                    stack: None,
+                }),
+            }
+        })
+    }
+}
+
+fn bridge_custom_tool_execute(
+    mut tool: kiana_agent_core::types::AgentTool,
+) -> kiana_agent_core::types::AgentTool {
+    let inner = tool.execute.clone();
+    tool.execute = Arc::new(SessionThreadToolExecute { inner });
+    tool
 }
 
 /// `task` 工具的会话线程桥。
@@ -18751,6 +18846,7 @@ impl Core {
         let wrapped_extension_tools: Vec<AgentTool> =
             wrap_registered_tools(&all_custom_tools, &runner)
                 .into_iter()
+                .map(bridge_custom_tool_execute)
                 .map(apply_output_budget)
                 .collect();
         let builtin_registered: Vec<RegisteredTool> = lock(&self.base_tool_definitions)

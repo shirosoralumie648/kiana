@@ -2998,9 +2998,19 @@ impl JsCallback {
     /// `kiana-extensions` 的单线程 `LocalSet` 上轮询（本 crate 的既定运行方式）。
     async fn call_async_send(&self, args: Vec<JsArg>) -> Result<JsonValue, JsCallbackError> {
         let callback = *self;
+        // task-local 不跨 `spawn_local` 传播。JS 回调（工具 / handler）内部可能调用
+        // `ctx.executeTool`：派生点必须把子代理的 cwd 覆盖与嵌套工具作用域带进
+        // 新任务，否则嵌套调用会退回父会话工具表（SEC-01 授权旁路）。
+        let cwd = crate::runner::current_cwd_override();
+        let nested_scope = crate::runner::current_nested_tool_scope();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
-            let result = callback.call_async(args).await;
+            let call = async move { callback.call_async(args).await };
+            let call = crate::runner::with_optional_nested_tool_scope(nested_scope, call);
+            let result = match cwd {
+                Some(cwd) => crate::runner::with_cwd_override(cwd, call).await,
+                None => call.await,
+            };
             let _ = sender.send(result);
         });
         receiver.await.map_err(|_| engine_missing_error())?
