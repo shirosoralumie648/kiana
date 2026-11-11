@@ -310,6 +310,63 @@ pub trait AgentSessionFacade: Send + Sync {
         self.agent_session().abort().await;
     }
 
+    /// `session.verifyWork(workId)`：统一 Verification Gate。
+    async fn verify_work(
+        &self,
+        work_id: kiana_session::subagent::WorkId,
+    ) -> Result<kiana_session::subagent::WorkAcceptanceDecision, String> {
+        self.agent_session().verify_work(work_id).await
+    }
+
+    /// `session.forceAcceptWork(workId, reason)`：用户覆盖，记录为未验证。
+    async fn force_accept_work(
+        &self,
+        work_id: kiana_session::subagent::WorkId,
+        reason: String,
+    ) -> Result<kiana_session::subagent::work_store::WorkHeader, String> {
+        self.agent_session()
+            .force_accept_work(work_id, reason)
+            .await
+    }
+
+    /// `session.finishWorkVerification(workId, accepted)`：人工拒绝/底层状态转换。
+    async fn finish_work_verification(
+        &self,
+        work_id: kiana_session::subagent::WorkId,
+        accepted: bool,
+    ) -> Result<kiana_session::subagent::work_store::WorkHeader, String> {
+        self.agent_session()
+            .finish_work_verification(work_id, accepted)
+            .await
+    }
+
+    /// `session.pendingApprovals(includeDecided)`。
+    async fn pending_approvals(
+        &self,
+        include_decided: bool,
+    ) -> Vec<kiana_session::approval_broker::ApprovalView> {
+        self.agent_session()
+            .pending_approvals(include_decided)
+            .await
+    }
+
+    /// `session.approveWork(approvalId)`：同一 Run 继续。
+    async fn approve_work(
+        &self,
+        approval_id: &str,
+    ) -> Result<kiana_session::approval_broker::ApprovalView, String> {
+        self.agent_session().approve_work(approval_id).await
+    }
+
+    /// `session.denyWork(approvalId, reason?)`：同一 Run 失败，工具不执行。
+    async fn deny_work(
+        &self,
+        approval_id: &str,
+        reason: Option<String>,
+    ) -> Result<kiana_session::approval_broker::ApprovalView, String> {
+        self.agent_session().deny_work(approval_id, reason).await
+    }
+
     /// `session.waitForIdle()`。
     async fn wait_for_idle(&self) {
         self.agent_session().wait_for_idle().await;
@@ -1319,6 +1376,134 @@ impl RpcServer {
                     id,
                     "follow_up",
                     Some(queued_disposition_data(disposition)),
+                )))
+            }
+
+            // =============================================================
+            // Work approvals (same semantics as /work approvals|approve|deny)
+            // =============================================================
+            "work.approvals" => {
+                let include_decided = command_field(command, "includeDecided")
+                    .is_some_and(|value| is_truthy(Some(value)));
+                let views = session.pending_approvals(include_decided).await;
+                let approvals: Vec<Value> = views.iter().map(approval_view_value).collect();
+                let mut data = Map::new();
+                data.insert("approvals".to_string(), Value::Array(approvals));
+                Ok(Some(success_response(
+                    id,
+                    "work.approvals",
+                    Some(Value::Object(data)),
+                )))
+            }
+
+            "work.approve" => {
+                let approval_id = required_text_field(command, "approvalId", "string", "trim")?;
+                let view = session
+                    .approve_work(&approval_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(Some(success_response(
+                    id,
+                    "work.approve",
+                    Some(approval_view_value(&view)),
+                )))
+            }
+
+            "work.deny" => {
+                let approval_id = required_text_field(command, "approvalId", "string", "trim")?;
+                let reason = command_field(command, "reason")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let view = session
+                    .deny_work(&approval_id, reason)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(Some(success_response(
+                    id,
+                    "work.deny",
+                    Some(approval_view_value(&view)),
+                )))
+            }
+
+            // =============================================================
+            // Work verification (same semantics as /work verify|accept|reject)
+            // =============================================================
+            "work.verify" => {
+                let work_id = work_id_field(command)?;
+                let decision = session
+                    .verify_work(work_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(Some(success_response(
+                    id,
+                    "work.verify",
+                    Some(work_decision_value(&decision)),
+                )))
+            }
+
+            "work.accept" => {
+                let work_id = work_id_field(command)?;
+                let force =
+                    command_field(command, "force").is_some_and(|value| is_truthy(Some(value)));
+                if force {
+                    // 用户覆盖必须有理由；不能把未验证的 Work 伪装成 Accepted。
+                    let reason = required_text_field(command, "reason", "string", "trim")?;
+                    if reason.trim().is_empty() {
+                        return Err("work.accept --force requires a non-empty reason".to_string());
+                    }
+                    let header = session
+                        .force_accept_work(work_id, reason)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let mut data = Map::new();
+                    data.insert("workId".to_string(), Value::String(work_id.0.to_string()));
+                    data.insert(
+                        "state".to_string(),
+                        Value::String(header.state.as_str().to_string()),
+                    );
+                    data.insert("verified".to_string(), Value::Bool(false));
+                    Ok(Some(success_response(
+                        id,
+                        "work.accept",
+                        Some(Value::Object(data)),
+                    )))
+                } else {
+                    let decision = session
+                        .verify_work(work_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if decision.verdict != kiana_session::subagent::WorkVerdict::Accepted {
+                        return Err(format!(
+                            "work {} verification: {} ({})",
+                            work_id.0,
+                            decision.verdict.as_str(),
+                            decision.reasons.join("; ")
+                        ));
+                    }
+                    Ok(Some(success_response(
+                        id,
+                        "work.accept",
+                        Some(work_decision_value(&decision)),
+                    )))
+                }
+            }
+
+            "work.reject" => {
+                let work_id = work_id_field(command)?;
+                let header = session
+                    .finish_work_verification(work_id, false)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut data = Map::new();
+                data.insert("workId".to_string(), Value::String(work_id.0.to_string()));
+                data.insert(
+                    "state".to_string(),
+                    Value::String(header.state.as_str().to_string()),
+                );
+                Ok(Some(success_response(
+                    id,
+                    "work.reject",
+                    Some(Value::Object(data)),
                 )))
             }
 
@@ -2717,6 +2902,173 @@ where
 /// `command.<key>`（非对象命令没有字段）。
 fn command_field<'a>(command: &'a Value, key: &str) -> Option<&'a Value> {
     command.as_object().and_then(|map| map.get(key))
+}
+
+/// RPC 的 `workId` 字段：接受 JSON number 或十进制字符串，拒绝 0/负数。
+fn work_id_field(command: &Value) -> Result<kiana_session::subagent::WorkId, String> {
+    let parsed = match command_field(command, "workId") {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    parsed
+        .filter(|id| *id > 0)
+        .map(kiana_session::subagent::WorkId)
+        .ok_or_else(|| "workId must be a positive integer".to_string())
+}
+
+/// 审批视图的 wire 形状（请求 + first decision + 派生状态）。
+fn approval_view_value(view: &kiana_session::approval_broker::ApprovalView) -> Value {
+    let record = &view.record;
+    let mut data = Map::new();
+    data.insert(
+        "approvalId".to_string(),
+        Value::String(record.approval_id.clone()),
+    );
+    data.insert(
+        "status".to_string(),
+        Value::String(view.status.as_str().to_string()),
+    );
+    data.insert(
+        "workId".to_string(),
+        Value::String(record.work_id.to_string()),
+    );
+    data.insert("runId".to_string(), Value::String(record.run_id.clone()));
+    data.insert(
+        "toolCallId".to_string(),
+        Value::String(record.tool_call_id.clone()),
+    );
+    data.insert("tool".to_string(), Value::String(record.tool.clone()));
+    data.insert("prompt".to_string(), Value::String(record.prompt.clone()));
+    data.insert("reason".to_string(), Value::String(record.reason.clone()));
+    data.insert(
+        "argsDigest".to_string(),
+        Value::String(record.args_digest.clone()),
+    );
+    data.insert("resourceScope".to_string(), record.resource_scope.clone());
+    data.insert(
+        "profileHash".to_string(),
+        record
+            .profile_hash
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    data.insert(
+        "policyVersion".to_string(),
+        Value::Number(record.policy_version.into()),
+    );
+    data.insert(
+        "permissionMode".to_string(),
+        Value::String(record.permission_mode.clone()),
+    );
+    data.insert(
+        "createdAtMs".to_string(),
+        Value::Number(record.created_at_ms.into()),
+    );
+    data.insert(
+        "expiresAtMs".to_string(),
+        Value::Number(record.expires_at_ms.into()),
+    );
+    let decision = match &view.decision {
+        Some(decision) => {
+            let mut value = Map::new();
+            value.insert(
+                "decision".to_string(),
+                Value::String(decision.decision.as_str().to_string()),
+            );
+            value.insert(
+                "decidedBy".to_string(),
+                Value::String(decision.decided_by.clone()),
+            );
+            value.insert(
+                "decidedAtMs".to_string(),
+                Value::Number(decision.decided_at_ms.into()),
+            );
+            value.insert(
+                "reason".to_string(),
+                decision
+                    .reason
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            Value::Object(value)
+        }
+        None => Value::Null,
+    };
+    data.insert("decision".to_string(), decision);
+    Value::Object(data)
+}
+
+/// 统一 Verification Gate 的 wire 形状（CLI/SDK/RPC 使用同一语义）。
+fn work_decision_value(decision: &kiana_session::subagent::WorkAcceptanceDecision) -> Value {
+    let mut evidence = Map::new();
+    evidence.insert(
+        "verified".to_string(),
+        Value::Number(decision.evidence_verified.into()),
+    );
+    evidence.insert(
+        "mismatches".to_string(),
+        Value::Number(decision.evidence_mismatches.into()),
+    );
+    evidence.insert(
+        "unverifiable".to_string(),
+        Value::Number(decision.evidence_unverifiable.into()),
+    );
+    let mut data = Map::new();
+    data.insert(
+        "workId".to_string(),
+        Value::String(decision.work_id.0.to_string()),
+    );
+    data.insert(
+        "runId".to_string(),
+        decision
+            .run_id
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    data.insert(
+        "verdict".to_string(),
+        Value::String(decision.verdict.as_str().to_string()),
+    );
+    data.insert(
+        "criteria".to_string(),
+        Value::Array(
+            decision
+                .criteria
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    data.insert(
+        "criteriaHash".to_string(),
+        Value::String(decision.criteria_hash.clone()),
+    );
+    data.insert(
+        "workspaceRevision".to_string(),
+        decision
+            .workspace_revision
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    data.insert("evidence".to_string(), Value::Object(evidence));
+    data.insert(
+        "reasons".to_string(),
+        Value::Array(
+            decision
+                .reasons
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    Value::Object(data)
 }
 
 /// JS 模板字符串里的 `String(value)`（`undefined` 用 `None`）。

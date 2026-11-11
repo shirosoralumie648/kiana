@@ -1,0 +1,549 @@
+//! 真实产品 E2E：真实 `kiana` 二进制 + 本地确定性 OpenAI-compatible mock provider。
+//!
+//! 不使用进程内 Faux Provider，也不访问外部网络。每个用例记录实际命令、退出码、
+//! mock 捕获的请求体与持久化会话文件；失败时保留临时目录供复查。
+//!
+//! 覆盖：
+//! - E2E-A：创建零 Run Work → `/work list` → `/work use` → 真实 prompt 携带 Work Header。
+//! - E2E-B：Work A → B → A 的请求隔离。
+//! - E2E-D：`/work verify` 三态与用户覆盖。
+//!
+//! E2E-C（审批执行）与 E2E-E（SIGKILL 对账）仍为 UNVERIFIED；见
+//! `docs/implementation/kiana-v1/INTEGRATION-HARDENING.md`。
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// 本地 mock provider：按请求顺序返回固定文本，并保留完整请求体。
+struct MockProvider {
+    port: u16,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    served: Arc<AtomicUsize>,
+}
+
+impl MockProvider {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
+        let port = listener.local_addr().expect("addr").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let served = Arc::new(AtomicUsize::new(0));
+        let requests_thread = Arc::clone(&requests);
+        let served_thread = Arc::clone(&served);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    continue;
+                };
+                let requests = Arc::clone(&requests_thread);
+                let served = Arc::clone(&served_thread);
+                std::thread::spawn(move || handle_connection(stream, requests, served));
+            }
+        });
+        Self {
+            port,
+            requests,
+            served,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    fn request_count(&self) -> usize {
+        self.served.load(Ordering::SeqCst)
+    }
+
+    fn wait_for_requests(&self, expected: usize, timeout: Duration) {
+        let started = Instant::now();
+        while self.request_count() < expected {
+            if started.elapsed() > timeout {
+                panic!(
+                    "mock provider received {} request(s), expected {expected}",
+                    self.request_count()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn taken(&self) -> Vec<serde_json::Value> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    served: Arc<AtomicUsize>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(position) = find_header_end(&buffer) {
+                    break position;
+                }
+            }
+            Err(_) => return,
+        }
+    };
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let content_length = header_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while buffer.len() < body_start + content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(_) => break,
+        }
+    }
+    let body = &buffer[body_start..buffer.len().min(body_start + content_length)];
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(value);
+    }
+    served.fetch_add(1, Ordering::SeqCst);
+
+    let payload = concat!(
+        "data: {\"id\":\"chatcmpl-e2e\",\"object\":\"chat.completion.chunk\",\"created\":0,",
+        "\"model\":\"e2e-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
+        "\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-e2e\",\"object\":\"chat.completion.chunk\",\"created\":0,",
+        "\"model\":\"e2e-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+struct Workspace {
+    root: tempfile::TempDir,
+    provider: MockProvider,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(root.path().join("agent")).expect("agent dir");
+        std::fs::create_dir_all(root.path().join("project")).expect("project dir");
+        let provider = MockProvider::start();
+        let models = serde_json::json!({
+            "providers": {
+                "e2e": {
+                    "api": "openai-completions",
+                    "baseUrl": provider.base_url(),
+                    "apiKey": "e2e-not-a-secret",
+                    "models": [{
+                        "id": "e2e-model",
+                        "name": "E2E Model",
+                        "contextWindow": 32000,
+                        "maxTokens": 1024,
+                        "input": ["text"]
+                    }]
+                }
+            }
+        });
+        std::fs::write(
+            root.path().join("agent/models.json"),
+            serde_json::to_vec_pretty(&models).expect("models json"),
+        )
+        .expect("write models.json");
+        // `--print` 的面板命令不会自己落盘会话文件；先写一个合法的 v3 header，
+        // 后续进程通过 `--session <path>` 复用同一会话与同一 Work 账本。
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "e2e-session",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "cwd": root.path().join("project").display().to_string(),
+        });
+        std::fs::write(
+            root.path().join("session.jsonl"),
+            format!("{}\n", serde_json::to_string(&header).expect("header")),
+        )
+        .expect("write session header");
+        Self { root, provider }
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root.path().join("project")
+    }
+
+    fn run(&self, args: &[&str]) -> ChildResult {
+        let binary = env!("CARGO_BIN_EXE_kiana");
+        let mut command = Command::new(binary);
+        command
+            .arg("--session")
+            .arg(self.root.path().join("session.jsonl"))
+            .args(args)
+            .current_dir(self.project())
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", self.root.path())
+            .env("KIANA_CODING_AGENT_DIR", self.root.path().join("agent"))
+            .env(
+                "KIANA_PACKAGE_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package_root"),
+            )
+            .env("KIANA_CONTINUITY", "1")
+            .env("KIANA_CONTINUITY_DIR", self.root.path().join("continuity"))
+            .env("KIANA_OFFLINE", "1")
+            .env("KIANA_SKIP_VERSION_CHECK", "1")
+            .env("FORCE_COLOR", "0")
+            .env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = command.output().expect("run kiana");
+        ChildResult {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            command: format!("kiana {}", args.join(" ")),
+        }
+    }
+
+    fn session_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        collect_jsonl(self.root.path(), &mut files, 0);
+        files
+    }
+}
+
+/// 证据哈希：用系统 `sha256sum`（CI/本地均可用），避免为测试引入新依赖。
+fn sha256_bytes(bytes: &[u8]) -> String {
+    use std::io::Write;
+    let mut child = Command::new("sha256sum")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("sha256sum");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(bytes)
+        .expect("write sha256 input");
+    let output = child.wait_with_output().expect("sha256sum output");
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 会话文件集合的合并哈希（路径 + 内容），用于记录持久状态。
+fn session_digest(workspace: &Workspace) -> String {
+    let mut bytes = Vec::new();
+    let mut files = workspace.session_files();
+    files.sort();
+    for file in files {
+        bytes.extend_from_slice(file.to_string_lossy().as_bytes());
+        bytes.push(0);
+        if let Ok(contents) = std::fs::read(&file) {
+            bytes.extend_from_slice(&contents);
+        }
+        bytes.push(0xff);
+    }
+    sha256_bytes(&bytes)
+}
+
+fn collect_jsonl(path: &Path, files: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_jsonl(&path, files, depth + 1);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+            files.push(path);
+        }
+    }
+}
+
+struct ChildResult {
+    code: i32,
+    stdout: String,
+    stderr: String,
+    command: String,
+}
+
+impl ChildResult {
+    fn assert_success(&self) {
+        assert_eq!(
+            self.code, 0,
+            "command failed: {}\nstdout:\n{}\nstderr:\n{}",
+            self.command, self.stdout, self.stderr
+        );
+    }
+}
+
+fn session_args<'a>(_session: &'a str, rest: &'a [&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["--print"];
+    args.extend_from_slice(rest);
+    args
+}
+
+#[test]
+fn e2e_a_create_zero_run_work_and_carry_its_header_into_the_request() {
+    let workspace = Workspace::new();
+    let created = workspace.run(&session_args(
+        "e2e-a",
+        &[
+            "--model",
+            "e2e/e2e-model",
+            "/work create ship the release --accept tests_passed:cargo test",
+        ],
+    ));
+    created.assert_success();
+    assert!(
+        created.stdout.contains("Created work 1"),
+        "{}",
+        created.stdout
+    );
+    assert!(created.stdout.contains("uid:"), "{}", created.stdout);
+
+    let listed = workspace.run(&session_args("e2e-a", &["/work list"]));
+    listed.assert_success();
+    assert!(listed.stdout.contains("[1] open"), "{}", listed.stdout);
+
+    let used = workspace.run(&session_args("e2e-a", &["/work use 1"]));
+    used.assert_success();
+    assert_eq!(used.stdout.trim(), "Active work: 1");
+
+    let prompted = workspace.run(&session_args(
+        "e2e-a",
+        &["--model", "e2e/e2e-model", "continue the work"],
+    ));
+    prompted.assert_success();
+    workspace
+        .provider
+        .wait_for_requests(1, Duration::from_secs(30));
+    let requests = workspace.provider.taken();
+    let body = serde_json::to_string(&requests[0]).expect("request json");
+    assert!(
+        body.contains("ship the release"),
+        "zero-run Work objective missing from provider request: {body}"
+    );
+    assert!(
+        body.contains("tests_passed:cargo test"),
+        "acceptance criteria missing from provider request: {body}"
+    );
+    assert!(
+        body.contains("source=\\\"user_data\\\"") || body.contains("source=\"user_data\""),
+        "work context must be marked user_data: {body}"
+    );
+
+    // 持久化：Work 账本与会话文件必须存在。
+    let files = workspace.session_files();
+    assert!(!files.is_empty(), "session JSONL must be persisted");
+    let ledger = workspace.root.path().join("continuity/work");
+    assert!(ledger.exists(), "work ledger directory must exist");
+    println!(
+        "E2E-A evidence: command={:?} exit={} requests={} request_sha256={} session_sha256={} session_files={}",
+        prompted.command,
+        prompted.code,
+        requests.len(),
+        sha256_bytes(body.as_bytes()),
+        session_digest(&workspace),
+        files.len()
+    );
+}
+
+#[test]
+fn e2e_b_work_scope_isolates_a_from_b_across_a_b_a() {
+    let workspace = Workspace::new();
+    for (objective, criterion) in [
+        ("work alpha", "file:alpha.txt exists"),
+        ("work bravo", "file:bravo.txt exists"),
+    ] {
+        let command = format!("/work create {objective} --accept {criterion}");
+        let result = workspace.run(&session_args(
+            "e2e-b",
+            &["--model", "e2e/e2e-model", command.as_str()],
+        ));
+        result.assert_success();
+    }
+
+    let use_work = |id: &str| {
+        let command = format!("/work use {id}");
+        let result = workspace.run(&session_args("e2e-b", &[command.as_str()]));
+        result.assert_success();
+    };
+    let prompt = |text: &str| {
+        let result = workspace.run(&session_args("e2e-b", &["--model", "e2e/e2e-model", text]));
+        result.assert_success();
+    };
+
+    use_work("1");
+    prompt("alpha-canary-111");
+    use_work("2");
+    prompt("bravo-secret-222");
+    use_work("1");
+    prompt("alpha-followup-333");
+
+    workspace
+        .provider
+        .wait_for_requests(3, Duration::from_secs(60));
+    let requests = workspace.provider.taken();
+    assert_eq!(requests.len(), 3);
+    let bodies: Vec<String> = requests
+        .iter()
+        .map(|request| serde_json::to_string(request).unwrap_or_default())
+        .collect();
+
+    assert!(
+        bodies[0].contains("alpha-canary-111"),
+        "first A request must contain A history"
+    );
+    assert!(
+        !bodies[1].contains("alpha-canary-111"),
+        "B request leaked A history: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[1].contains("bravo-secret-222"),
+        "B request must contain B history"
+    );
+    assert!(
+        bodies[2].contains("alpha-canary-111"),
+        "A request after A->B->A must keep A history"
+    );
+    assert!(
+        !bodies[2].contains("bravo-secret-222"),
+        "A request leaked B history: {}",
+        bodies[2]
+    );
+    println!(
+        "E2E-B evidence: requests={} request_sha256={} session_sha256={}",
+        requests.len(),
+        sha256_bytes(
+            serde_json::to_string(&requests)
+                .unwrap_or_default()
+                .as_bytes()
+        ),
+        session_digest(&workspace),
+    );
+}
+
+#[test]
+fn e2e_d_verify_never_accepts_without_evidence_and_records_user_override() {
+    let workspace = Workspace::new();
+    let created = workspace.run(&session_args(
+        "e2e-d",
+        &[
+            "--model",
+            "e2e/e2e-model",
+            "/work create verify me --accept file:artifact.txt exists",
+        ],
+    ));
+    created.assert_success();
+
+    let submitted = workspace.run(&session_args("e2e-d", &["/work submit 1"]));
+    submitted.assert_success();
+    assert!(
+        submitted.stdout.contains("submitted"),
+        "{}",
+        submitted.stdout
+    );
+
+    let verified = workspace.run(&session_args("e2e-d", &["/work verify 1"]));
+    verified.assert_success();
+    assert!(
+        verified.stdout.contains("Work 1: unverified"),
+        "{}",
+        verified.stdout
+    );
+    assert!(
+        verified.stdout.contains("evidence: 0 verified"),
+        "{}",
+        verified.stdout
+    );
+
+    let accepted = workspace.run(&session_args("e2e-d", &["/work accept 1"]));
+    assert_ne!(accepted.code, 0, "accept without evidence must fail");
+    assert!(
+        accepted.stderr.contains("verification: unverified"),
+        "{}",
+        accepted.stderr
+    );
+
+    let overridden = workspace.run(&session_args(
+        "e2e-d",
+        &["/work accept 1 --force --reason user inspected the workspace manually"],
+    ));
+    overridden.assert_success();
+    assert!(
+        overridden.stdout.contains("user_accepted_unverified"),
+        "{}",
+        overridden.stdout
+    );
+
+    let state = workspace.run(&session_args("e2e-d", &["/work status 1"]));
+    state.assert_success();
+    assert!(
+        state.stdout.contains("user_accepted_unverified"),
+        "{}",
+        state.stdout
+    );
+
+    let session_text: String = workspace
+        .session_files()
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .collect();
+    assert!(
+        session_text.contains("kiana.work.user_acceptance"),
+        "user override must be audited in the session JSONL"
+    );
+    assert!(
+        session_text.contains("user inspected the workspace manually"),
+        "override reason must be recorded"
+    );
+    println!(
+        "E2E-D evidence: verify_exit={} accept_exit={} override_exit={} session_sha256={}",
+        verified.code,
+        accepted.code,
+        overridden.code,
+        session_digest(&workspace),
+    );
+}

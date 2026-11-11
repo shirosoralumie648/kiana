@@ -520,7 +520,8 @@ pub use kiana_resources::loader::DefaultResourceLoaderOptions;
 
 pub use kiana_session::subagent::task_tool::{TaskDelegator, TaskOutcome, TaskRequest};
 pub use kiana_session::subagent::{
-    EvidenceVerdict, EvidenceVerification, ReviewGateSummary, WorkId, WorkOptions, WorkRecord,
-    WorkRequest, WorkResult, WorkStore, WorkTerminal, WorkVerification, verify_work,
+    EvidenceVerdict, EvidenceVerification, ReviewGateSummary, WorkAcceptanceDecision, WorkId,
+    WorkOptions, WorkRecord, WorkRequest, WorkResult, WorkStore, WorkTerminal, WorkVerdict,
+    WorkVerification, verify_work,
 };
 pub use kiana_session::work_context::{ACTIVE_WORK_CUSTOM_TYPE, ContextRevision};
