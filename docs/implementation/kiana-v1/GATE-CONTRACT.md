@@ -89,12 +89,24 @@ BLOCKED。
 `scripts/check_gate_records.py`（stdlib only）：
 
 1. 校验 schema、hash 格式、evidence 文件存在且 sha256 匹配；
-2. 校验 exit_code 与 counts 一致（failed=0 才能 PASS）；
-3. 校验 reviewer independent；
-4. 读取 `gate-graph.json`，计算传递依赖：任何依赖非 PASS → 当前 Gate BLOCKED；
-5. 读取 `gate-claims.json`：包声称 `complete` 时，其所属 Gate 必须 PASS 且
+2. PASS 必须带非空 command/toolchain/environment，exit_code == 0 且 failed == 0；
+3. PASS 的 `commit`/`tree` 必须等于**当前 HEAD**；旧记录标 `STALE`，该 Gate 降级为
+   `UNVERIFIED`；工作树 dirty 时 PASS 同样无效（`target/`、`gate-records/`、
+   `evidence/` 下的未跟踪产物除外）；
+4. PASS 必须有 `certification.kind == "ci"` 且 workflow/run_id/repository 非空；
+   本地 `kind=local` 的 PASS 一律降级为 `UNVERIFIED`。CI 字段仍可伪造，真正的
+   不可伪造性来自受控 CI 执行器与分支保护，不来自 JSON；
+5. 校验 reviewer independent 与 context id 不同；这些字段是声明，checker 只能做
+   一致性校验；
+6. 读取 `gate-graph.json`，计算传递依赖：任何依赖非 PASS → 当前 Gate BLOCKED；
+7. 读取 `gate-claims.json`：包声称 `complete` 时，其所属 Gate 必须 PASS 且
    commit/tree 相同，否则 exit 1；
-6. 不解析 Markdown 作为证据；Markdown 仅供人读。
+8. 不解析 Markdown 作为证据；Markdown 仅供人读。
+
+`scripts/write_gate_record.py` 负责生成绑定当前 commit/tree 的记录；CI 用
+`--certification ci`。`.github/workflows/gate-check.yml` 的 `verify` job 真实运行
+编译、定向测试与产品 smoke E2E，再生成记录并重跑 checker。本地没有执行
+GitHub Actions 时，CI 状态保持 `UNVERIFIED`。
 
 **强制执行**：`scripts/run_gate_check.sh` 把 checker 输出写入
 `target/gate-check/<UTC>-<commit>.log` 并打印 sha256；`.github/workflows/gate-check.yml`

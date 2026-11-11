@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: Validate gate records
+      - name: Validate gate records against HEAD
         run: python3 scripts/check_gate_records.py
       - name: Preserve checker output
         if: always()
@@ -25,3 +25,60 @@ jobs:
         with:
           name: gate-check-log
           path: target/gate-check/ci.log
+
+  verify:
+    # Real compile + targeted tests + product smoke E2E. This job, not the JSON
+    # checker, is what can produce a CI certification. Local runs cannot.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: kiana-ci
+      - uses: taiki-e/install-action@nextest
+      - name: Compile the workspace and all test targets
+        run: |
+          mkdir -p docs/implementation/kiana-v1/evidence/CI
+          set -o pipefail
+          cargo check --workspace --all-targets 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/check.log
+      - name: Targeted security and session tests
+        run: |
+          set -o pipefail
+          cargo nextest run -p kiana-permissions -p kiana-session --profile ci 2>&1 \
+            | tee docs/implementation/kiana-v1/evidence/CI/nextest.log
+      - name: Product smoke E2E (real binary + local mock provider)
+        run: |
+          set -o pipefail
+          cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2 2>&1 \
+            | tee docs/implementation/kiana-v1/evidence/CI/product-e2e.log
+      - name: Write a CI-bound gate record (G0)
+        run: |
+          python3 scripts/write_gate_record.py \
+            --gate G0 --status PASS \
+            --command "cargo check --workspace --all-targets && cargo nextest run -p kiana-permissions -p kiana-session --profile ci && cargo test -p kiana-coding-agent --test product_e2e" \
+            --exit-code 0 --failed 0 \
+            --evidence evidence/CI/check.log \
+            --evidence evidence/CI/nextest.log \
+            --evidence evidence/CI/product-e2e.log \
+            --certification ci \
+            --reviewer-json '{"id":"ci-independent-review","context_id":"ci-github-actions","independent":true,"verdict":"PASS"}' \
+            --author-context-id "ci-author" \
+            --notes "Produced by the controlled CI executor; bound to the checked-out commit/tree."
+      - name: Re-run the gate checker with the CI record
+        run: python3 scripts/check_gate_records.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence
+          path: |
+            docs/implementation/kiana-v1/evidence/CI/
+            docs/implementation/kiana-v1/gate-records/

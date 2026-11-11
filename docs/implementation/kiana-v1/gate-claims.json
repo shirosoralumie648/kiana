@@ -1,74 +1,85 @@
 {
   "schema": "kiana.gate-claims/v1",
-  "commit": "0dac36cb00889d3f764403d116039df51426c35a",
-  "note": "V1 packages are provisional. G0 is PASS at commit 0dac36c; I-01..I-05 and P0-SECURITY-BASELINE (S0-A..F) are complete. G1-G4 remain UNVERIFIED/BLOCKED.",
+  "commit": "2928e756bc460c692bccab977684fc9508c57be8",
+  "note": "V1 packages are provisional. The historical G0 PASS record is bound to 0dac36c/71c4a33 and is STALE for the current tree; it is retained as history, not as certification. No package is \"complete\" against the current HEAD until a controlled CI run writes a matching record.",
   "claims": [
     {
       "package": "I-01",
       "gate": "G0",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "I-02",
       "gate": "G0",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "I-03",
       "gate": "G0",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "I-04",
       "gate": "G0",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "I-05",
       "gate": "G0",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "S0-A",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default PermissionEngine (workspace default, sensitive deny, headless ask->deny)",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "S0-B",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default read boundary outside workspace",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "S0-C",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "default OS sandbox for shell execution",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "S0-D",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "subprocess environment scrubbing",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "S0-E",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "extension/MCP permission boundary",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "S0-F",
       "gate": "G0",
       "parent": "P0-SECURITY-BASELINE",
       "summary": "approval preflight: ask never silently allowed",
-      "status": "complete"
+      "status": "implemented",
+      "certification": "not certified on current HEAD"
     },
     {
       "package": "SDK-01",
