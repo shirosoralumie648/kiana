@@ -164,7 +164,7 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
                     other => other.to_string(),
                 })
                 .unwrap_or_default();
-            let excerpt: String = tool_text.chars().take(400).collect();
+            let excerpt: String = tool_text.chars().take(2000).collect();
             return text_sse(&format!("child tool result: {excerpt}"));
         }
         return text_sse("done");
@@ -508,10 +508,13 @@ You are a restricted test agent.
         let stderr_text = Arc::new(Mutex::new(String::new()));
         let stderr_slot = Arc::clone(&stderr_text);
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut buffer = String::new();
-            let _ = reader.read_to_string(&mut buffer);
-            *stderr_slot.lock().unwrap_or_else(|p| p.into_inner()) = buffer;
+            // 逐行追加，超时/panic 时能看到已产生的 stderr（RPC 诊断通常在运行中写出）。
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                let mut buffer = stderr_slot.lock().unwrap_or_else(|p| p.into_inner());
+                buffer.push_str(&line);
+                buffer.push('\n');
+            }
         });
         RpcProcess {
             child,
@@ -973,9 +976,14 @@ impl RpcProcess {
     }
 
     fn next_value(&mut self) -> serde_json::Value {
+        // 慢 CI/高负载下首个 UI 事件可能晚于 20s；可用环境变量收紧。
+        let timeout_secs = std::env::var("KIANA_E2E_RPC_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(60);
         let line = self
             .lines
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(timeout_secs))
             .unwrap_or_else(|_| {
                 panic!(
                     "rpc stdout timed out; stderr:\n{}",

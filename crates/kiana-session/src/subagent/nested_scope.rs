@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use kiana_agent_core::types::{
     AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback,
@@ -28,6 +30,8 @@ pub struct NestedToolScope {
     cwd: PathBuf,
     custom_tool_names: HashSet<String>,
     shell_prefix: Option<String>,
+    /// 发起本次 Run 是否仍然存活；Run 结束后所有捕获了本作用域的延迟调用 fail-closed。
+    run_active: Arc<AtomicBool>,
 }
 
 impl NestedToolScope {
@@ -38,6 +42,7 @@ impl NestedToolScope {
         cwd: PathBuf,
         custom_tool_names: HashSet<String>,
         shell_prefix: Option<String>,
+        run_active: Arc<AtomicBool>,
     ) -> Self {
         Self {
             tools: tools
@@ -48,6 +53,7 @@ impl NestedToolScope {
             cwd,
             custom_tool_names,
             shell_prefix,
+            run_active,
         }
     }
 
@@ -85,6 +91,14 @@ impl NestedToolDispatcher for NestedToolScope {
         >,
     > {
         Box::pin(async move {
+            // 捕获了本作用域的扩展上下文可能活过子代理 Run；Run 结束后不能再用
+            // 旧的权限快照执行工具（也不能退回父会话工具表）。
+            if !self.run_active.load(Ordering::SeqCst) {
+                return Err(Self::tool_unavailable(
+                    tool_name,
+                    "the subagent run that created this scope is no longer active",
+                ));
+            }
             let canonical = CanonicalToolId::parse(tool_name);
             if !self.permissions.allows_tool(&canonical, tool_name) {
                 return Err(Self::tool_unavailable(
@@ -215,6 +229,7 @@ mod tests {
             std::env::temp_dir(),
             HashSet::new(),
             None,
+            Arc::new(AtomicBool::new(true)),
         )
     }
 
@@ -232,6 +247,33 @@ mod tests {
             .await
             .expect_err("write is disallowed");
         assert!(error.message.contains("do not allow"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn an_inactive_run_rejects_captured_delayed_calls() {
+        let allowed = ToolPermissionSet::from_ids([CanonicalToolId::parse("read")]);
+        let permissions = SubagentPermissionContext::new(
+            None,
+            PermissionMode::Workspace,
+            None,
+            std::env::temp_dir(),
+            allowed,
+            Vec::new(),
+            SubagentApprovalMode::Headless,
+        );
+        let scope = NestedToolScope::new(
+            vec![tool("read", "read ok")],
+            permissions,
+            std::env::temp_dir(),
+            HashSet::new(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let error = scope
+            .execute("call-3", "read", serde_json::json!({}), None, None)
+            .await
+            .expect_err("an ended run must fail closed");
+        assert!(error.message.contains("no longer active"), "{error:?}");
     }
 
     #[tokio::test]

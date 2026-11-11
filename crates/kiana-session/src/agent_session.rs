@@ -1708,7 +1708,7 @@ impl NestedToolCallHost for SessionNestedHost {
                             None => Some(kiana_agent_core::types::BeforeToolCallResult {
                                 block: Some(true),
                                 reason: Some(
-                                    "permission context unavailable: session runtime is not running"
+                                    "permission context unavailable: session runtime dispatch failed or is not running"
                                         .to_string(),
                                 ),
                                 terminate: Some(false),
@@ -2081,12 +2081,16 @@ pub(crate) struct Core {
     nested_result_replacements: Mutex<HashMap<String, ToolResultMessage>>,
     self_ref: Mutex<Weak<Core>>,
     registry_id: AtomicU64,
-    /// SDK/嵌入方传入的原始流函数（尚未套本会话的 attestation / request-policy 包装）。
+    /// 子代理复用的“原始”流函数（尚未套本会话的 attestation / request-policy 包装）。
     ///
     /// 子代理必须复用它而不是裸 `streamSimple`：真实 provider 的鉴权（models.json
     /// apiKey / OAuth / headers）与虚拟模型路由都在 SDK 的流函数里，裸 `streamSimple`
     /// 绕过了 ModelRuntime，子代理请求会以 `No API key for provider` 失败。
-    subagent_original_stream_function: StreamFn,
+    /// 宿主可在构造后 `set_stream_function`；守卫会同步刷新这里，子代理与主 turn
+    /// 使用同一个鉴权入口。
+    subagent_original_stream_function: Arc<Mutex<StreamFn>>,
+    /// 上一个字段对应的函数是否仍是规范 `streamSimple`（决定 wrapper 是否补 policy）。
+    subagent_stream_is_builtin: Arc<std::sync::atomic::AtomicBool>,
     /// `agent.streamFunction` 的「标准」形态：`AgentSession` 构造时安装的流函数包装。
     /// `_getSummarizationRequestAuth` 用它识别 `agent.streamFunction` 是否仍是我们安装的
     /// 那个包装（被宿主替换过时改看新函数本身）。
@@ -2672,7 +2676,10 @@ impl Core {
         let original_stream = agent.stream_function();
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
         // 子代理的模型请求必须走同一个鉴权入口；保存包装前的原始流函数。
-        let subagent_original_stream_function = Arc::clone(&original_stream);
+        let subagent_original_stream_function = Arc::new(Mutex::new(Arc::clone(&original_stream)));
+        let subagent_stream_is_builtin = Arc::new(std::sync::atomic::AtomicBool::new(
+            builtin_stream_function,
+        ));
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
             Arc::new(Mutex::new(None));
         let pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>> =
@@ -2690,7 +2697,7 @@ impl Core {
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
         let standard_stream_function = wrap_stream_with_session_policy(
-            original_stream,
+            Arc::clone(&original_stream),
             !builtin_stream_function,
             Arc::clone(&pending_stream_error),
             Arc::clone(&pending_attestations),
@@ -2709,13 +2716,22 @@ impl Core {
             let guard_context_error = Arc::clone(&pending_context_error);
             let guard_last_error = Arc::clone(&last_context_error);
             let guard_class = Arc::clone(&stream_replacement_builtin);
+            let guard_subagent_stream = Arc::clone(&subagent_original_stream_function);
+            let guard_subagent_builtin = Arc::clone(&subagent_stream_is_builtin);
+            let guard_original_stream = Arc::clone(&original_stream);
             agent.set_stream_function_guard(Some(Arc::new(move |replacement: StreamFn| {
                 if Arc::ptr_eq(&replacement, &guard_standard) {
                     *lock(&guard_class) = None;
+                    // 恢复本会话的包装：子代理也回到构造时的原始流函数。
+                    *lock(&guard_subagent_stream) = Arc::clone(&guard_original_stream);
+                    guard_subagent_builtin.store(builtin_stream_function, Ordering::SeqCst);
                     return replacement;
                 }
                 let builtin = Arc::ptr_eq(&replacement, &stream_simple_stream_fn());
                 *lock(&guard_class) = Some(builtin);
+                // 子代理与主 turn 共用宿主最新安装的流函数（鉴权/路由/headers）。
+                *lock(&guard_subagent_stream) = Arc::clone(&replacement);
+                guard_subagent_builtin.store(builtin, Ordering::SeqCst);
                 wrap_stream_with_session_policy(
                     replacement,
                     !builtin,
@@ -2957,6 +2973,7 @@ impl Core {
             self_ref: Mutex::new(Weak::new()),
             registry_id: AtomicU64::new(0),
             subagent_original_stream_function,
+            subagent_stream_is_builtin,
             standard_stream_function,
             stream_replacement_builtin,
             builtin_stream_function,
@@ -3363,8 +3380,10 @@ impl Core {
         let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
         let attestations = Arc::clone(&self.pending_attestations);
         let last_scope_error = Arc::clone(&self.last_context_error);
-        let inner = Arc::clone(&self.subagent_original_stream_function);
-        let apply_policy = !self.builtin_stream_function;
+        let inner = lock(&self.subagent_original_stream_function).clone();
+        let apply_policy = !self
+            .subagent_stream_is_builtin
+            .load(Ordering::SeqCst);
         Arc::new(move |model, context, options| {
             let attestations = Arc::clone(&attestations);
             let last_scope_error = Arc::clone(&last_scope_error);
@@ -3739,7 +3758,7 @@ impl Core {
                         None => Some(kiana_agent_core::types::BeforeToolCallResult {
                             block: Some(true),
                             reason: Some(
-                                "permission context unavailable: session runtime is not running"
+                                "permission context unavailable: session runtime dispatch failed or is not running"
                                     .to_string(),
                             ),
                             terminate: Some(false),
@@ -11318,6 +11337,40 @@ where
     }
 }
 
+/// 与 [`dispatch_local`] 相同，但调用方丢弃返回的 future 时中止派发任务。
+///
+/// 工具执行不能因为 agent run 被取消而继续在 LocalSet 上产生副作用：旧的直接
+/// `await tool.execute` 会随调用方 drop 而停止，桥不能削弱这个语义。
+fn dispatch_local_abortable<F, T>(future: F) -> futures::future::BoxFuture<'static, Option<T>>
+where
+    F: std::future::Future<Output = T> + 'static,
+    T: Send + 'static,
+{
+    match bridge_local() {
+        Some(local) => {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let task = local.spawn_local(async move {
+                let _ = sender.send(future.await);
+            });
+            let abort = task.abort_handle();
+            Box::pin(async move {
+                struct AbortOnDrop(tokio::task::AbortHandle);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        self.0.abort();
+                    }
+                }
+                let _guard = AbortOnDrop(abort);
+                receiver.await.ok()
+            })
+        }
+        None => {
+            let value = run_local_blocking(future);
+            Box::pin(async move { value })
+        }
+    }
+}
+
 /// 把一段需要扩展运行时（`!Send`）的异步工作投到会话线程的常驻派发表上，从 `Send`
 /// 上下文安全等待结果。
 ///
@@ -14422,22 +14475,20 @@ impl kiana_agent_core::types::AgentToolExecute for SessionThreadToolExecute {
             let cwd = kiana_extensions::current_cwd_override();
             let nested_scope = kiana_extensions::current_nested_tool_scope();
             let dispatch = async move {
-                let execution = inner.execute(&tool_call_id, params, signal.as_ref(), on_update);
-                match cwd {
-                    Some(cwd) => {
-                        kiana_extensions::with_optional_nested_tool_scope(
-                            nested_scope,
-                            kiana_extensions::with_cwd_override(cwd, execution),
-                        )
+                // `execute()` 必须在作用域内**构造并轮询**：部分实现会在返回 future
+                // 之前同步读取 cwd/scope，先构造再包作用域会让它们看到 None。
+                let run = async move {
+                    inner
+                        .execute(&tool_call_id, params, signal.as_ref(), on_update)
                         .await
-                    }
-                    None => {
-                        kiana_extensions::with_optional_nested_tool_scope(nested_scope, execution)
-                            .await
-                    }
+                };
+                let run = kiana_extensions::with_optional_nested_tool_scope(nested_scope, run);
+                match cwd {
+                    Some(cwd) => kiana_extensions::with_cwd_override(cwd, run).await,
+                    None => run.await,
                 }
             };
-            match run_on_session_thread(dispatch).await {
+            match dispatch_local_abortable(dispatch).await {
                 Some(result) => result,
                 None => Err(kiana_agent_core::types::AgentToolError {
                     message: "the session LocalSet is not running; cannot execute the custom tool"

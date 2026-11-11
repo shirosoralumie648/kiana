@@ -366,6 +366,11 @@ pub struct SubagentRuntime {
     /// `resume` 接管了已有的隔离工作区：它不属于本次运行，Drop 不得清理。
     adopted_isolation: bool,
     prompt_cache_sharing: bool,
+    /// 本次 Run 是否仍可执行嵌套工具调用。
+    ///
+    /// `NestedToolScope` 会被扩展上下文捕获并在延迟回调里使用；Run 结束后必须
+    /// fail-closed，不能再用旧的子代理权限快照执行工具。
+    scope_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 低层运行时 API 同样拒绝声明式 stages：prepare+run/resume+run 没有 Work 身份，
@@ -616,6 +621,7 @@ impl SubagentRuntime {
             retain_isolation: std::sync::atomic::AtomicBool::new(false),
             adopted_isolation: false,
             prompt_cache_sharing,
+            scope_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 
@@ -939,7 +945,12 @@ impl SubagentRuntime {
         if state.usage == SubagentUsage::default() {
             state.usage = self.usage_snapshot();
         }
-        self.terminal.try_set_terminal(state)
+        let set = self.terminal.try_set_terminal(state);
+        if set {
+            self.scope_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        set
     }
 
     /// 当前终态。
@@ -1241,6 +1252,7 @@ impl SubagentRuntime {
                 self.parent.cwd.clone(),
                 self.parent.custom_tools.iter().cloned().collect(),
                 self.parent.shell_command_prefix.clone(),
+                std::sync::Arc::clone(&self.scope_active),
             ));
         let nested_scope = kiana_extensions::NestedToolScopeValue { dispatcher };
         let execution = execute.execute(tool_call_id, args, signal, on_update);
@@ -1323,6 +1335,8 @@ impl SubagentRuntime {
 /// [`SubagentRuntime::cleanup_isolation`] 即可，不受这里影响。
 impl Drop for SubagentRuntime {
     fn drop(&mut self) {
+        self.scope_active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if self
             .retain_isolation
             .load(std::sync::atomic::Ordering::SeqCst)
