@@ -91,4 +91,21 @@
   执行期间逃逸；父会话 `ctx.executeTool` 绕过权限；headless Ask 当 Allow；审批后
   参数不绑定；`!cmd`/RPC bash 绕过；子代理凭据串 provider；工具名规范化绕过
   `disallowedTools`。
-- 正确性审查：见下节（收敛后补录）。
+- 正确性审查结论（独立 Reviewer，`cadf098` 前的 diff）：未推翻授权结论，发现
+  1 个高优先级语义泄漏、1 个高优先级流函数快照问题、1 个中优先级取消语义问题，
+  均已修复或记录：
+  1. 高：被 JS 保留的 `ExtensionContext` / `create*Tool` 工具对象可能把已结束
+     Run 的作用域长期带在父会话上 —— **已修**：`NestedToolScope` 增加 Run active
+     标志，Run 终态后延迟调用 fail-closed。
+  2. 高：宿主构造后 `Agent::set_stream_function` 时子代理仍用构造时快照 ——
+     **已修**：守卫同步刷新 live 原始流函数与 builtin 分类。
+  3. 中：桥接工具任务在调用方 drop 后继续执行 —— **已修**：
+     `dispatch_local_abortable` 在 future drop 时 abort 派发任务。
+  4. 中低：`TOOL_REGISTRY` 无淘汰、长期持有作用域 —— **记录**（Run 已
+     fail-closed，仅有内存增长）。
+  5. 中低：`execute()` 在作用域外构造，同步读取 task-local 的实现会拿到 None ——
+     **已修**：execute 连同 await 放进作用域闭包。
+  6. 低：授权桥失败原因文案不区分 panic/驱动停止 —— **已改善**（统一说明
+     dispatch failed or not running；仍未区分 panic）。
+  7/8. 低：RPC E2E 超时/stderr 诊断与 mock 截断 —— **已改善**：stderr 逐行实时
+     追加、超时 60s 可配、回显窗口 2000 字符。

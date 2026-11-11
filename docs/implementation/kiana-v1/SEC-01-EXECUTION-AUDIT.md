@@ -56,7 +56,9 @@
    捕获 `NESTED_TOOL_SCOPE` 与 cwd 覆盖；`ctx.executeTool` / `ctx.tools[i].execute`
    在 task-local 消失时使用上下文内的 dispatcher。`create*Tool()` 创建的工具在
    线程本地 registry 中同样保存创建时的作用域。JS 定时器在工具 execute 返回后
-   再发起嵌套调用时仍受子代理工具池约束。
+   再发起嵌套调用时仍受子代理工具池约束。`NestedToolScope` 还带发起 Run 的
+   active 标志：Run 进入终态/Drop 后，所有被 JS 保留的上下文与工具对象一律
+   fail-closed（`Nested tool ... no longer active`），不会用旧权限快照执行。
 7. **授权桥 fail-closed（独立审查 Finding 5）**：`before_tool_call` 的
    `dispatch_local` 返回 `None`（会话 LocalSet/权限上下文不可用）时映射为
    `block=true`，不再复用“无 hook”的放行语义。
@@ -89,6 +91,10 @@
 8. **attestation 自签自验（Finding 7）**：`SubagentTurn` 在同一处 push 后立即
    verify，是诊断/防篡改链而非独立控制；与父会话共用 pending 槽可能造成可用性
    拒绝，不构成授权放行。
+9. **native tool 注册表滞留（正确性复审 Finding 4）**：`TOOL_REGISTRY` 无删除
+   路径，子代理内创建的工具条目会保留其 `NestedToolScope`（工具池/权限快照）。
+   Run 结束后该作用域已 fail-closed，不构成授权放行；长会话存在内存增长，
+   下轮应按引擎/会话分离或限制条目生命周期。
 
 ## 5. 复现命令
 
