@@ -1,0 +1,10 @@
+HEAD: e1b90d8277fc55dd78815ae97cbe80a5696ef3f2  tree: acdb6f2c40e1daf5378a209012dce73d2e45644f  dirty: false
+Gate  Status       Record
+------------------------------------------------------------------------
+G0    UNVERIFIED   docs/implementation/kiana-v1/gate-records/G0/2026-11-11T05-18-00Z-0dac36c.json  [STALE: record is bound to 0dac36cb0088/71c4a33e408f, HEAD is e1b90d8277fc/acdb6f2c40e1]
+G1    BLOCKED      (no record)
+G2    BLOCKED      (no record)
+G3    BLOCKED      (no record)
+G4    BLOCKED      (no record)
+
+OK: no contract violations. See per-gate notes for stale/local records.

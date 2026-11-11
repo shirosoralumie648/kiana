@@ -1,0 +1,23 @@
+stamp=20261111T212901Z
+commit=e1b90d8277fc55dd78815ae97cbe80a5696ef3f2
+tree=acdb6f2c40e1daf5378a209012dce73d2e45644f
+branch=integration-hardening
+status:
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T203931Z-build-kiana-env.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T203931Z-check-all-targets.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T203931Z-environment.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T203931Z-nextest-full.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T204852Z-build-kiana-env.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T204852Z-check-all-targets.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T204852Z-environment.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T204852Z-gate-check.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T204852Z-nextest-full.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T204852Z-product-e2e.log
+?? docs/implementation/kiana-v1/evidence/LOCAL/20261111T212901Z-environment.log
+rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13)
+cargo=cargo 1.99.1 (5f94df478 2026-08-27)
+nextest=cargo-nextest 0.9.151 (6b3f99457 2026-11-02)
+host=0cabfjdj-X8MNG3sewx
+user=ctyun
+uname=Linux 0cabfjdj-X8MNG3sewx 6.8.0-138-generic #138~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug  7 13:43:15 UTC  x86_64 x86_64 x86_64 GNU/Linux
+KIANA_ENV_DAEMON=/data/cargo-target/debug/kiana-env

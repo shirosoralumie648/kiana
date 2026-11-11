@@ -1,0 +1,13 @@
+    Finished `test` profile [unoptimized] target(s) in 6.61s
+     Running tests/product_e2e.rs (/data/cargo-target/debug/deps/product_e2e-69ab712b36fc742d)
+
+running 6 tests
+test e2e_a_create_zero_run_work_and_carry_its_header_into_the_request ... ok
+test e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect ... ok
+test e2e_b_work_scope_isolates_a_from_b_across_a_b_a ... ok
+test e2e_d_verify_never_accepts_without_evidence_and_records_user_override ... ok
+test e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope ... ok
+test e2e_default_permissions_allow_inside_and_deny_escape_paths ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.91s
+

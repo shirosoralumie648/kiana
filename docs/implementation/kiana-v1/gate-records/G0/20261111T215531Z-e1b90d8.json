@@ -1,0 +1,63 @@
+{
+  "schema": "kiana.gate-record/v1",
+  "gate": "G0",
+  "status": "PASS",
+  "commit": "e1b90d8277fc55dd78815ae97cbe80a5696ef3f2",
+  "tree": "acdb6f2c40e1daf5378a209012dce73d2e45644f",
+  "branch": "integration-hardening",
+  "toolchain": {
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "nextest": "cargo-nextest 0.9.151 (6b3f99457 2026-11-02)\nrelease: 0.9.151\ncommit-hash: 6b3f994577a98874a2e0ea5bef77fbbab3434044\ncommit-date: 2026-11-02\nhost: x86_64-unknown-linux-gnu"
+  },
+  "environment": {
+    "os": "linux",
+    "cpu": "16",
+    "cwd": "/home/ctyun/code/kiana"
+  },
+  "command": "KIANA_ENV_DAEMON=/data/cargo-target/debug/kiana-env CARGO_BUILD_JOBS=4 cargo build -p kiana-env && cargo check --workspace --all-targets && cargo nextest run --workspace --profile ci --test-threads 4 && cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2",
+  "exit_code": 0,
+  "counts": {
+    "passed": 13769,
+    "failed": 0,
+    "skipped": 394,
+    "flaky": 2
+  },
+  "duration_ms": 1343697,
+  "evidence": [
+    {
+      "path": "evidence/LOCAL/20261111T212901Z-environment.log",
+      "sha256": "2d8f94da2e8cee856dba0d88b3351e6bf03351402f252f0d8f6e35419108522e"
+    },
+    {
+      "path": "evidence/LOCAL/20261111T212901Z-build-kiana-env.log",
+      "sha256": "bcb74884a78099501f6bfc31de29d15aae4eb48dcd18d5c99bdde44d75b90089"
+    },
+    {
+      "path": "evidence/LOCAL/20261111T212901Z-check-all-targets.log",
+      "sha256": "076e5ce1c0f6029627827d48c840eaf9e30f08da5e6c22113d21aa1c0815a524"
+    },
+    {
+      "path": "evidence/LOCAL/20261111T212901Z-nextest-full.log",
+      "sha256": "71ac83ed074b62ded855d9aced78b9cd078053be108bebc879126914058aa22d"
+    },
+    {
+      "path": "evidence/LOCAL/20261111T212901Z-product-e2e.log",
+      "sha256": "3ca889c3c4e0cc7bd1182fcaf96bf00fe192886f662533ffc46e95f5ef2e05ae"
+    },
+    {
+      "path": "evidence/LOCAL/20261111T212901Z-gate-check.log",
+      "sha256": "e73a9c597f00a8c4253fdec7ac2a1d76a331dc2702bbd729dc5721e59747d711"
+    }
+  ],
+  "reviewer": {
+    "id": "independent-security-review",
+    "context_id": "agent-ab0ec4bd013e45d6b",
+    "independent": true,
+    "verdict": "PASS"
+  },
+  "certification": {
+    "kind": "local"
+  },
+  "author_context_id": "c5abcb8b-9c99-4a74-aa6b-50bd4cfd1447",
+  "notes": "Local full-workspace G0 on clean tree e1b90d8/acdb6f2. 13769 passed, 0 failed, 394 skipped, 2 flaky (kiana-extensions extensions_loader: api_js_exposes_the_full_kiana_surface, discovers_and_loads_direct_ts_files; re-ran 3x each, all passed). Product E2E 6/6. Second independent correctness review (agent-a9d07203d2d19a1b4) reported no authorization bypass; its findings were fixed or documented. NOT CI-certified: certification.kind=local, no workflow/run_id/repository."
+}

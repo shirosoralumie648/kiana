@@ -275,13 +275,31 @@ cargo test -p kiana-session --test approval_broker -- --test-threads=1
 4 passed
 ```
 
+### G0 全量（2026-11-12，SEC-01 后，干净 tree）
+
+```text
+KIANA_ENV_DAEMON=/data/cargo-target/debug/kiana-env CARGO_BUILD_JOBS=4   cargo build -p kiana-env
+  cargo check --workspace --all-targets
+  cargo nextest run --workspace --profile ci --test-threads 4
+  cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2
+Summary [1343.697s] 13769 tests run: 13769 passed (2 flaky), 394 skipped
+flaky: kiana-extensions::extensions_loader
+       api_js_exposes_the_full_kiana_surface,
+       discovers_and_loads_direct_ts_files（各复跑 3 次全过）
+product_e2e: 6 passed（A/B/C/D + E2E-NESTED + 默认权限）
+```
+
+证据：`docs/implementation/kiana-v1/evidence/LOCAL/20261111T212901Z-*`；Gate 记录
+`gate-records/G0/20261111T215531Z-e1b90d8.json`（绑定 `e1b90d8/acdb6f2`，
+`certification.kind=local`）。
+
 ## 4. Gate 状态
 
-- 当前 HEAD 的 Gate 认证：**UNVERIFIED**。理由是旧 G0 记录绑定 `0dac36c/71c4a33`，
-  与当前 tree 不匹配；本地改动未经过 CI 认证。
-- `python3 scripts/check_gate_records.py`：无契约违规，打印 G0
-  `UNVERIFIED [STALE]`。
-- 集成检查（CI）未执行，状态 `UNVERIFIED`。
+- **本地判定**：G0 PASS（13769/0/394，2 flaky 已复跑确认）。
+- **认证状态**：UNVERIFIED。记录是 `certification.kind=local`，checker 明确打印
+  `LOCAL: PASS was not produced by a controlled CI executor; gate is not certified`。
+- G1–G4：因 G0 未认证派生 `BLOCKED`。
+- CI `verify` job 未执行；未写入任何 `certification.kind=ci`。
 
 ## 5. 独立审查与反证结果
 

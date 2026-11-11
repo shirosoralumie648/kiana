@@ -2,22 +2,23 @@
 
 > 契约：`GATE-CONTRACT.md`（PASS/FAIL/BLOCKED/UNVERIFIED；依赖非 PASS 即 BLOCKED）。
 > 校验：`python3 scripts/check_gate_records.py`（退出码 0 才可更新本文件）。
-> 基线：代码检查点 `f902564`；证据/审计提交 `3772dae`；G0 记录提交 `0dac36c`
-> （tree `71c4a33`，工作树干净）。
+> 基线：SEC-01 代码检查点 `e1b90d8`（tree `acdb6f2`）；证据/记录随后续 docs commit
+> 提交。历史检查点 `f902564` / `0dac36c` 保留作对照。
 
-## 当前状态（2026-11-11 Integration Hardening 后）
+## 当前状态（2026-11-12 SEC-01 后）
 
 | Gate | 本地判定 | 派生状态 | 记录/证据 | 阻断项 |
 |---|---|---|---|---|
-| G0 | **UNVERIFIED** | **UNVERIFIED** | 历史记录 `2026-11-11T05-18-00Z-0dac36c.json` 绑定 `0dac36c/71c4a33`，对当前 HEAD 标 `STALE` | 当前 tree 没有 CI 认证记录；本地 PASS 不再算认证 |
-| G1 | **UNVERIFIED** | **BLOCKED** | 无当前记录 | 依赖 G0；SDK-01、fork_reference/import 未完成 |
+| G0 | **PASS（本地执行）**：13769 passed / 0 failed / 394 skipped / 2 flaky（已复跑 3 次全过） | **UNVERIFIED（认证）** | `gate-records/G0/20261111T215531Z-e1b90d8.json`，绑定 `e1b90d8/acdb6f2`；`certification.kind=local`；证据 `evidence/LOCAL/20261111T212901Z-*` | CI `verify` job 未执行；本地记录不能认证 |
+| G1 | **UNVERIFIED** | **BLOCKED** | 无当前记录 | 依赖 G0 认证；SDK-01、fork_reference/import 未完成 |
 | G2 | **UNVERIFIED** | **BLOCKED** | 无当前记录 | 依赖 G1；Memory Work scope 未完成 |
-| G3 | **UNVERIFIED** | **BLOCKED** | 无当前记录 | 依赖 G2；APR-01 默认生产者、APR-02 跨存储窗口、E2E-C/E 未完成 |
-| G4 | **UNVERIFIED** | **BLOCKED** | 产品 E2E A/B/D 已通过本地真实二进制测试；C/E 未执行 | 依赖 G3；基线评测未授权/未执行 |
+| G3 | **UNVERIFIED** | **BLOCKED** | E2E-C（主会话 RPC 审批 Allow/Reject）与 E2E-NESTED 已通过；Worker Interactive 生产者仍缺 | 依赖 G2；`task` 仍 Headless、APR-02 跨存储窗口、E2E-E（真实 SIGKILL）未执行 |
+| G4 | **UNVERIFIED** | **BLOCKED** | 真实二进制 E2E A/B/C/D + E2E-NESTED + 默认权限用例均通过 | 依赖 G3；E2E-E、真实模型基线评测未授权/未执行 |
 
-**结论：** 旧 G0 的本地 PASS 属于历史事实，不是当前 HEAD 的认证。当前所有 Gate
-均为 `UNVERIFIED`/`BLOCKED`。要恢复 G0 PASS，必须在干净 tree 上由 CI `verify`
-job 生成 `certification.kind=ci` 的记录；本地手写 JSON 不再被接受。
+**结论：** 本地 G0 全量回归已执行并通过（干净 tree，证据哈希写入记录），但
+`certification.kind=local`，Gate 认证状态仍是 `UNVERIFIED`。要认证 G0，必须在
+干净 tree 上由受控 CI `verify` job 生成 `certification.kind=ci` 的记录；本次
+没有伪造 CI 来源。
 
 ## 解除条件（按顺序）
 

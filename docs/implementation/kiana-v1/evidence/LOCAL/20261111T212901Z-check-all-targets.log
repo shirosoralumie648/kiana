@@ -1,0 +1,44 @@
+    Checking kiana-session v0.1.0 (/home/ctyun/code/kiana/crates/kiana-session)
+warning: unused variable: `temp`
+  --> crates/kiana-session-core/tests/session_writer_lease.rs:54:10
+   |
+54 |     let (temp, dir) = temp_path("kiana-lease-cross-");
+   |          ^^^^ help: if this is intentional, prefix it with an underscore: `_temp`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `temp`
+  --> crates/kiana-session-core/tests/session_writer_lease.rs:89:10
+   |
+89 |     let (temp, dir) = temp_path("kiana-lease-shared-");
+   |          ^^^^ help: if this is intentional, prefix it with an underscore: `_temp`
+
+warning: unused variable: `temp`
+   --> crates/kiana-session-core/tests/session_writer_lease.rs:123:10
+    |
+123 |     let (temp, dir) = temp_path("kiana-lease-missing-");
+    |          ^^^^ help: if this is intentional, prefix it with an underscore: `_temp`
+
+warning: `kiana-session-core` (test "session_writer_lease") generated 3 warnings (run `cargo fix --test "session_writer_lease" -p kiana-session-core` to apply 3 suggestions)
+warning: unused variable: `temp`
+  --> crates/kiana-session-core/tests/session_atomic_write.rs:40:10
+   |
+40 |     let (temp, dir) = temp_path("kiana-atomic-fail-");
+   |          ^^^^ help: if this is intentional, prefix it with an underscore: `_temp`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `temp`
+  --> crates/kiana-session-core/tests/session_atomic_write.rs:73:10
+   |
+73 |     let (temp, dir) = temp_path("kiana-atomic-ok-");
+   |          ^^^^ help: if this is intentional, prefix it with an underscore: `_temp`
+
+warning: unused variable: `temp`
+  --> crates/kiana-session-core/tests/session_atomic_write.rs:94:10
+   |
+94 |     let (temp, dir) = temp_path("kiana-atomic-stale-");
+   |          ^^^^ help: if this is intentional, prefix it with an underscore: `_temp`
+
+warning: `kiana-session-core` (test "session_atomic_write") generated 3 warnings (run `cargo fix --test "session_atomic_write" -p kiana-session-core` to apply 3 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 30.59s
