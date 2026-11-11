@@ -2923,6 +2923,9 @@ fn start_execute_tool(
             // `ctx.executeTool` 发起的嵌套工具调用必须在同一覆盖下执行，否则会按
             // 父会话 cwd 解析路径、走父会话的权限检查。
             let cwd_override = crate::runner::current_cwd_override();
+            // SEC-01-06：嵌套执行作用域同样不会跨 spawn_local；在派生点捕获，
+            // 子任务里恢复，父会话的嵌套 host 才能使用子代理的工具池与权限。
+            let nested_scope = crate::runner::current_nested_tool_scope();
             tokio::task::spawn_local(async move {
                 let run = async move {
                     let outcome = future.await;
@@ -2931,6 +2934,7 @@ fn start_execute_tool(
                         bridge.release(on_update_id);
                     }
                 };
+                let run = crate::runner::with_optional_nested_tool_scope(nested_scope, run);
                 match cwd_override {
                     Some(cwd) => crate::runner::with_cwd_override(cwd, run).await,
                     None => run.await,
@@ -2966,19 +2970,22 @@ fn start_tool_execute(
         return;
     };
     let name = field_str(&request.args, "toolName").unwrap_or_default();
-    let Some(tool) = context
+    // 子代理作用域内，工具可能只存在于子代理 tool pool；不能在父工具表里提前
+    // 判定“不可用”。作用域内的 dispatcher 会做最终的工具池与权限校验。
+    let nested_scope = crate::runner::current_nested_tool_scope();
+    let tool = context
         .host()
         .get_callable_tools()
         .into_iter()
-        .find(|tool| tool.name == name)
-    else {
+        .find(|tool| tool.name == name);
+    if tool.is_none() && nested_scope.is_none() {
         release_payload_callbacks(&bridge, &request.args);
         sender.reject_message(
             id,
             format!("Tool \"{name}\" is not available in this context"),
         );
         return;
-    };
+    }
     let tool_call_id = field_str(&request.args, "toolCallId").unwrap_or_default();
     let params = nested(&request.args, "args");
     let on_update_id = field_u64(&request.args, "onUpdate");
@@ -2991,15 +2998,49 @@ fn start_tool_execute(
         .get("signal")
         .and_then(JsonValue::as_u64)
         .and_then(resolve_signal_handle);
-    // `ctx.tools[i].execute(...)` 直接调用 `AgentTool::execute`，不经过
-    // `executeTool` 的嵌套调用管线；权限层必须在这里补上，否则 read-only / Deny 规则
-    // 会被扩展发起的直接执行绕过。
-    let permission = crate::runner::check_tool_permission(&name, &params);
-    // 任务局部 cwd 覆盖不会跨 `spawn_local` 传播（隔离子代理直接调用
+    // 任务局部 cwd/权限作用域不会跨 `spawn_local` 传播（隔离子代理直接调用
     // `ctx.tools[i].execute` 时会走到这里）：在派生点取一次，子任务里重新包起来。
     let cwd_override = crate::runner::current_cwd_override();
+    let scope_for_run = nested_scope.clone();
     tokio::task::spawn_local(async move {
         let run = async move {
+            // SEC-01-06：子代理发起的直接执行必须走子代理 dispatcher，不能调用父
+            // 会话注册表里的工具实现，也不能用父权限。
+            if let Some(scope) = scope_for_run {
+                let result = scope
+                    .dispatcher
+                    .execute(&tool_call_id, &name, params, signal.as_ref(), on_update)
+                    .await;
+                match result {
+                    Ok(result) => match serde_json::to_value(&result) {
+                        Ok(value) => {
+                            sender.resolve(id, HostValue::Json(value));
+                        }
+                        Err(error) => {
+                            sender.reject_message(
+                                id,
+                                format!("failed to serialize tool result: {error}"),
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        sender.reject(
+                            id,
+                            HostValue::Error {
+                                name: error.name.unwrap_or_else(|| "Error".to_owned()),
+                                message: error.message,
+                            },
+                        );
+                    }
+                }
+                if let Some(bridge) = &bridge {
+                    bridge.release(on_update_id);
+                }
+                return;
+            }
+            // 非子代理路径：直接调用宿主 AgentTool，权限层在这里补上。
+            let tool = tool.expect("tool availability was checked before spawning");
+            let permission = crate::runner::check_tool_permission(&name, &params);
             if let Some(check) = permission
                 && let Some(reason) = check.await
             {
@@ -3039,6 +3080,7 @@ fn start_tool_execute(
                 bridge.release(on_update_id);
             }
         };
+        let run = crate::runner::with_optional_nested_tool_scope(nested_scope, run);
         match cwd_override {
             Some(cwd) => crate::runner::with_cwd_override(cwd, run).await,
             None => run.await,

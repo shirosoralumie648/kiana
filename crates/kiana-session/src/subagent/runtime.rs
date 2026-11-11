@@ -1203,8 +1203,25 @@ impl SubagentRuntime {
         // 覆盖条件不能只看 `isolation`：`resume` 会把 parent.cwd 换成会话里记录的
         // 工作目录（可能是上次的隔离工作区），而它与扩展运行时的 cwd 不同。
         let recorded_args = args.clone();
+        // SEC-01-06：工具执行期间安装子代理执行作用域。扩展随后通过
+        // `ctx.executeTool` / `ctx.tools[i].execute` 发起的嵌套调用会捕获并恢复它，
+        // 从而使用子代理自己的工具池、tools/disallowedTools 与权限上下文，而不是
+        // 父会话的注册表。
+        let dispatcher: std::sync::Arc<dyn kiana_extensions::NestedToolDispatcher> =
+            std::sync::Arc::new(crate::subagent::NestedToolScope::new(
+                self.tool_pool.all(),
+                self.permissions.snapshot(),
+                self.parent.cwd.clone(),
+                self.parent.custom_tools.iter().cloned().collect(),
+                self.parent.shell_command_prefix.clone(),
+            ));
+        let nested_scope = kiana_extensions::NestedToolScopeValue { dispatcher };
         let execution = execute.execute(tool_call_id, args, signal, on_update);
-        let result = kiana_extensions::with_cwd_override(self.parent.cwd.clone(), execution).await;
+        let cwd = self.parent.cwd.clone();
+        let result = kiana_extensions::with_nested_tool_scope(nested_scope, async move {
+            kiana_extensions::with_cwd_override(cwd, execution).await
+        })
+        .await;
         if let Some((broker, approval_id)) = approved_execution {
             let status = if result.is_ok() { "succeeded" } else { "failed" };
             if let Err(error) = broker.record_execution(

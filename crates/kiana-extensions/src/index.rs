@@ -94,7 +94,12 @@ pub use crate::loader::{
 #[cfg(feature = "runtime")]
 pub use crate::runner::{
     ExtensionErrorListener, ExtensionRunner, current_cwd_override, emit_session_shutdown_event,
+    current_nested_tool_scope,
     with_cwd_override,
+    with_optional_nested_tool_scope,
+    with_nested_tool_scope,
+    NestedToolDispatcher,
+    NestedToolScopeValue,
 };
 
 // ===========================================================================

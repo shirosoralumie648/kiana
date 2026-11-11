@@ -1,0 +1,252 @@
+//! SEC-01-06：子代理嵌套工具调用的最终执行边界。
+//!
+//! `ctx.executeTool` / `ctx.tools[i].execute` 由扩展 JS 线程发起，可能跨
+//! `spawn_local` 回到父会话。父会话的工具表与权限引擎不是这次调用的授权来源：
+//! 发起调用的是子代理，必须使用子代理的工具池、`tools`/`disallowedTools` 与
+//! 权限上下文。子代理执行工具期间安装本作用域；扩展 runner 在派生点捕获并在
+//! 子任务里重新安装；父会话的嵌套执行路径优先使用本 dispatcher。
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use kiana_agent_core::types::{
+    AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback,
+};
+use kiana_ai::types::JsonValue;
+use kiana_extensions::NestedToolDispatcher;
+use kiana_permissions::PermissionRequest;
+use tokio_util::sync::CancellationToken;
+
+use super::canonical_tool::CanonicalToolId;
+use super::permissions::{SubagentPermissionContext, SubagentPermissionDecision};
+
+/// 一次子代理工具执行的授权与执行快照。
+pub struct NestedToolScope {
+    tools: HashMap<String, AgentTool>,
+    permissions: SubagentPermissionContext,
+    cwd: PathBuf,
+    custom_tool_names: HashSet<String>,
+    shell_prefix: Option<String>,
+}
+
+impl NestedToolScope {
+    /// 从子代理运行时快照构造。
+    pub fn new(
+        tools: Vec<AgentTool>,
+        permissions: SubagentPermissionContext,
+        cwd: PathBuf,
+        custom_tool_names: HashSet<String>,
+        shell_prefix: Option<String>,
+    ) -> Self {
+        Self {
+            tools: tools
+                .into_iter()
+                .map(|tool| (tool.name.clone(), tool))
+                .collect(),
+            permissions,
+            cwd,
+            custom_tool_names,
+            shell_prefix,
+        }
+    }
+
+    fn permission_denied(tool: &str, reason: impl Into<String>) -> AgentToolError {
+        AgentToolError {
+            message: format!("Permission denied for nested tool `{tool}`: {}", reason.into()),
+            name: Some("PermissionDenied".to_string()),
+            stack: None,
+        }
+    }
+
+    fn tool_unavailable(tool: &str, reason: impl Into<String>) -> AgentToolError {
+        AgentToolError {
+            message: format!("Nested tool `{tool}` is unavailable: {}", reason.into()),
+            name: Some("ToolUnavailable".to_string()),
+            stack: None,
+        }
+    }
+}
+
+impl NestedToolDispatcher for NestedToolScope {
+    fn execute<'a>(
+        &'a self,
+        tool_call_id: &'a str,
+        tool_name: &'a str,
+        args: JsonValue,
+        signal: Option<&'a CancellationToken>,
+        on_update: Option<AgentToolUpdateCallback>,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<AgentToolResult<JsonValue>, AgentToolError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let canonical = CanonicalToolId::parse(tool_name);
+            if !self.permissions.allows_tool(&canonical, tool_name) {
+                return Err(Self::tool_unavailable(
+                    tool_name,
+                    "the subagent's tools/disallowedTools do not allow it",
+                ));
+            }
+            let builtin = !self.custom_tool_names.contains(tool_name);
+            // `bash` 实际执行的是 prefix + "\n" + command；权限层必须看到同一份文本。
+            let permission_args = if builtin && tool_name == "bash" {
+                match self.shell_prefix.as_deref() {
+                    Some(prefix) if !prefix.is_empty() => {
+                        crate::agent_session::with_shell_command_prefix(&args, prefix)
+                    }
+                    _ => args.clone(),
+                }
+            } else {
+                args.clone()
+            };
+            let request = PermissionRequest::from_tool_call_with(
+                tool_name,
+                &permission_args,
+                &self.cwd,
+                builtin,
+            );
+            match self.permissions.evaluate(&request) {
+                SubagentPermissionDecision::Allow { .. } => {}
+                SubagentPermissionDecision::Deny { reason } => {
+                    return Err(Self::permission_denied(tool_name, reason));
+                }
+                SubagentPermissionDecision::NeedsApproval { prompt, reason } => {
+                    // 嵌套调用没有独立的审批绑定；默认 fail-closed。需要审批的嵌套
+                    // 工具必须由发起它的 Agent 显式启用/审批。
+                    return Err(Self::permission_denied(
+                        tool_name,
+                        format!("approval required ({reason}): {prompt}"),
+                    ));
+                }
+            }
+            let Some(tool) = self.tools.get(tool_name) else {
+                return Err(Self::tool_unavailable(
+                    tool_name,
+                    "not present in the subagent tool pool",
+                ));
+            };
+            let execution = tool.execute.execute(tool_call_id, args, signal, on_update);
+            kiana_extensions::with_cwd_override(self.cwd.clone(), execution).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use kiana_agent_core::types::{
+        AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, BoxFuture,
+    };
+    use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
+    use kiana_permissions::PermissionMode;
+
+    use super::*;
+    use crate::subagent::canonical_tool::{CanonicalToolId, ToolPermissionSet, ToolPattern};
+    use crate::subagent::permissions::{SubagentApprovalMode, SubagentPermissionContext};
+
+    struct EchoTool {
+        text: String,
+    }
+
+    impl AgentToolExecute for EchoTool {
+        fn execute<'a>(
+            &'a self,
+            _tool_call_id: &'a str,
+            _params: JsonValue,
+            _signal: Option<&'a tokio_util::sync::CancellationToken>,
+            _on_update: Option<AgentToolUpdateCallback>,
+        ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+            let text = self.text.clone();
+            Box::pin(async move {
+                Ok(AgentToolResult {
+                    content: vec![UserContentBlock::Text(TextContent {
+                        kind_text: TextKind::Text,
+                        text,
+                        text_signature: None,
+                    })],
+                    details: JsonValue::Null,
+                    structured_content: None,
+                    usage: None,
+                    is_error: None,
+                    terminate: None,
+                })
+            })
+        }
+    }
+
+    fn tool(name: &str, text: &str) -> AgentTool {
+        AgentTool {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: name.to_string(),
+            parameters: serde_json::json!({"type": "object"}),
+            constrained_sampling: None,
+            output_schema: None,
+            prepare_arguments: None,
+            execution_mode: None,
+            replay: None,
+            execute: Arc::new(EchoTool {
+                text: text.to_string(),
+            }),
+        }
+    }
+
+    fn scope() -> NestedToolScope {
+        let allowed = ToolPermissionSet::from_ids([CanonicalToolId::parse("read")]);
+        let permissions = SubagentPermissionContext::new(
+            None,
+            PermissionMode::Workspace,
+            None,
+            std::env::temp_dir(),
+            allowed,
+            vec![ToolPattern::new("write")],
+            SubagentApprovalMode::Headless,
+        );
+        NestedToolScope::new(
+            vec![tool("read", "read ok"), tool("write", "write ok")],
+            permissions,
+            std::env::temp_dir(),
+            HashSet::new(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn disallowed_tools_never_reach_their_executor() {
+        let scope = scope();
+        let error = scope
+            .execute(
+                "call-1",
+                "write",
+                serde_json::json!({"path": "x"}),
+                None,
+                None,
+            )
+            .await
+            .expect_err("write is disallowed");
+        assert!(error.message.contains("do not allow"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn allowed_tools_run_in_the_scope_cwd() {
+        let scope = scope();
+        let result = scope
+            .execute(
+                "call-2",
+                "read",
+                serde_json::json!({"path": "x"}),
+                None,
+                None,
+            )
+            .await
+            .expect("read is allowed");
+        assert_eq!(result.is_error, None);
+    }
+}

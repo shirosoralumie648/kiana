@@ -16,6 +16,7 @@
 //! `AgentSession::prepare_subagent()` / `AgentSession::resume_subagent()`。
 
 pub mod canonical_tool;
+pub mod nested_scope;
 pub mod isolation;
 pub mod permissions;
 pub mod result;
@@ -63,6 +64,7 @@ pub use transcript::{
     SUBAGENT_LINK_CUSTOM_TYPE, SUBAGENT_SPAWNED_CUSTOM_TYPE, SubagentLink, SubagentTranscript,
     TranscriptError, record_spawn_in_parent,
 };
+pub use nested_scope::NestedToolScope;
 pub use verify::{
     EvidenceVerdict, EvidenceVerification, WorkAcceptanceDecision, WorkVerdict, WorkVerification,
     verify_work,

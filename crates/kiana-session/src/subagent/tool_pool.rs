@@ -94,6 +94,11 @@ impl ToolPool {
         Self { tools: map }
     }
 
+    /// 全部工具（克隆）。用于把执行边界交给子代理作用域。
+    pub fn all(&self) -> Vec<AgentTool> {
+        self.tools.values().cloned().collect()
+    }
+
     /// 工具数量。
     pub fn len(&self) -> usize {
         self.tools.len()

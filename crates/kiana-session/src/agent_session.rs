@@ -1637,6 +1637,43 @@ impl NestedToolCallHost for SessionNestedHost {
         let parent = parent_tool_call_id.to_string();
         let signal = signal.map(|signal| signal.token());
         Box::pin(async move {
+            // SEC-01-06：子代理工具执行期间安装的作用域优先。嵌套调用必须使用发起它
+            // 的 Agent 的工具池与权限上下文，而不是父会话的注册表/策略。
+            if let Some(scope) = kiana_extensions::runner::current_nested_tool_scope() {
+                let outcome = scope
+                    .dispatcher
+                    .execute(
+                        &tool_call.id,
+                        &tool_call.name,
+                        serde_json::to_value(&tool_call.arguments).unwrap_or(serde_json::Value::Null),
+                        signal.as_ref(),
+                        None,
+                    )
+                    .await;
+                let (result, is_error) = match outcome {
+                    Ok(result) => {
+                        let is_error = result.is_error.unwrap_or(false);
+                        (result, is_error)
+                    }
+                    Err(error) => (
+                        kiana_agent_core::AgentToolResult {
+                            content: vec![text_content(&error.message)],
+                            details: serde_json::Value::Null,
+                            structured_content: None,
+                            usage: None,
+                            is_error: Some(true),
+                            terminate: None,
+                        },
+                        true,
+                    ),
+                };
+                return AgentToolCallOutcome {
+                    tool_call,
+                    result,
+                    is_error,
+                    duration_ms: None,
+                };
+            }
             let Some(core) = core else {
                 return nested_no_assistant_outcome(tool_call);
             };
@@ -9016,6 +9053,54 @@ impl Core {
         args: serde_json::Value,
         options: ExecuteToolOptions,
     ) -> AgentToolCallOutcome {
+        // SEC-01-06：子代理作用域存在时，嵌套调用直接交给发起者的 dispatcher。
+        // 不能先构造父会话的 nested host（它依赖父 Core 的 self-ref 与 assistant
+        // 消息，子代理运行时可能没有这些），否则会以“No assistant message”失败，
+        // 或者落回父工具表。
+        if let Some(scope) = kiana_extensions::runner::current_nested_tool_scope() {
+            let signal = options.signal.as_ref();
+            let outcome = scope
+                .dispatcher
+                .execute(
+                    &parent_tool_call_id,
+                    &name,
+                    args.clone(),
+                    signal,
+                    options.on_update,
+                )
+                .await;
+            let (result, is_error) = match outcome {
+                Ok(result) => {
+                    let is_error = result.is_error.unwrap_or(false);
+                    (result, is_error)
+                }
+                Err(error) => (
+                    kiana_agent_core::AgentToolResult {
+                        content: vec![text_content(&error.message)],
+                        details: serde_json::Value::Null,
+                        structured_content: None,
+                        usage: None,
+                        is_error: Some(true),
+                        terminate: None,
+                    },
+                    true,
+                ),
+            };
+            return AgentToolCallOutcome {
+                tool_call: kiana_ai::types::ToolCall {
+                    kind_tool_call: kiana_ai::types::ToolCallKind::ToolCall,
+                    id: parent_tool_call_id,
+                    name,
+                    arguments: serde_json::from_value(args).unwrap_or_default(),
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                },
+                result,
+                is_error,
+                duration_ms: None,
+            };
+        }
         let runner = {
             let mut slot = lock(&self.nested_tool_calls);
             match slot.as_ref() {
@@ -14807,36 +14892,42 @@ impl AgentSession {
         let execute_id = session_id;
         let execute_tool: Option<ExecuteToolAction> =
             Some(Arc::new(move |caller_id, name, args, options| {
+                // SEC-01-06：dispatch_local 会 spawn_local，任务局部作用域不会自动
+                // 传播；在派生点捕获并在子任务里恢复，嵌套执行仍使用发起者作用域。
+                let nested_scope = kiana_extensions::runner::current_nested_tool_scope();
                 Box::pin(async move {
-                    dispatch_local(async move {
-                        match lookup_core(execute_id) {
-                            Some(core) => {
-                                core.execute_nested_tool_call(caller_id, name, args, options)
-                                    .await
+                    dispatch_local(kiana_extensions::with_optional_nested_tool_scope(
+                        nested_scope,
+                        async move {
+                            match lookup_core(execute_id) {
+                                Some(core) => {
+                                    core.execute_nested_tool_call(caller_id, name, args, options)
+                                        .await
+                                }
+                                None => AgentToolCallOutcome {
+                                    tool_call: AgentToolCall {
+                                        kind_tool_call: kiana_ai::types::ToolCallKind::ToolCall,
+                                        id: caller_id,
+                                        name,
+                                        arguments: Default::default(),
+                                        thought_signature: None,
+                                        namespace: None,
+                                        arguments_error: None,
+                                    },
+                                    result: kiana_agent_core::AgentToolResult {
+                                        content: vec![text_content("Session is disposed")],
+                                        details: serde_json::Value::Null,
+                                        structured_content: None,
+                                        usage: None,
+                                        is_error: None,
+                                        terminate: None,
+                                    },
+                                    is_error: true,
+                                    duration_ms: None,
+                                },
                             }
-                            None => AgentToolCallOutcome {
-                                tool_call: AgentToolCall {
-                                    kind_tool_call: kiana_ai::types::ToolCallKind::ToolCall,
-                                    id: caller_id,
-                                    name,
-                                    arguments: Default::default(),
-                                    thought_signature: None,
-                                    namespace: None,
-                                    arguments_error: None,
-                                },
-                                result: kiana_agent_core::AgentToolResult {
-                                    content: vec![text_content("Session is disposed")],
-                                    details: serde_json::Value::Null,
-                                    structured_content: None,
-                                    usage: None,
-                                    is_error: None,
-                                    terminate: None,
-                                },
-                                is_error: true,
-                                duration_ms: None,
-                            },
-                        }
-                    })
+                        },
+                    ))
                     .await
                     .unwrap_or_else(|| AgentToolCallOutcome {
                         tool_call: AgentToolCall {

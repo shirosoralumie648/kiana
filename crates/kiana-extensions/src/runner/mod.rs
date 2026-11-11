@@ -135,6 +135,71 @@ pub fn current_cwd_override() -> Option<PathBuf> {
     scoped_cwd()
 }
 
+/// 子代理嵌套工具调用的最终执行边界。
+///
+/// `ctx.executeTool` / `ctx.tools[i].execute` 在扩展 JS 线程发起，最终可能回到父会话
+/// 的工具表。子代理执行工具期间安装本作用域；派生任务在 spawn 点捕获并重新安装，
+/// 父会话的嵌套执行路径必须优先使用这里的 dispatcher，而不是父会话的工具表与权限。
+pub trait NestedToolDispatcher: Send + Sync {
+    /// 执行一次工具调用。实现方必须使用发起它的 Agent/子代理的工具池与权限上下文。
+    fn execute<'a>(
+        &'a self,
+        tool_call_id: &'a str,
+        tool_name: &'a str,
+        args: serde_json::Value,
+        signal: Option<&'a tokio_util::sync::CancellationToken>,
+        on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        kiana_agent_core::types::AgentToolResult<serde_json::Value>,
+                        kiana_agent_core::types::AgentToolError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
+/// 任务局部的嵌套执行作用域值。
+#[derive(Clone)]
+pub struct NestedToolScopeValue {
+    /// 发起工具调用的 Agent/子代理的执行器。
+    pub dispatcher: Arc<dyn NestedToolDispatcher>,
+}
+
+tokio::task_local! {
+    static NESTED_TOOL_SCOPE: NestedToolScopeValue;
+}
+
+/// 在子代理工具作用域内执行 future。
+pub async fn with_nested_tool_scope<F>(scope: NestedToolScopeValue, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    NESTED_TOOL_SCOPE.scope(scope, future).await
+}
+
+/// 在可选作用域内执行 future（没有作用域时直接执行）。
+pub async fn with_optional_nested_tool_scope<F>(
+    scope: Option<NestedToolScopeValue>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    match scope {
+        Some(scope) => with_nested_tool_scope(scope, future).await,
+        None => future.await,
+    }
+}
+
+/// 当前任务里的嵌套执行作用域（派生点捕获用）。
+pub fn current_nested_tool_scope() -> Option<NestedToolScopeValue> {
+    NESTED_TOOL_SCOPE.try_with(Clone::clone).ok()
+}
+
 use indexmap::IndexMap;
 use kiana_agent_core::{AgentMessage, AgentTool, ThinkingLevel};
 use kiana_ai::models::provider::Provider;

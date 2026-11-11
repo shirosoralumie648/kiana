@@ -153,6 +153,26 @@ impl SubagentPermissionContext {
         self.mode
     }
 
+    /// 复制一份执行边界快照。
+    ///
+    /// `PermissionEngine` 不实现 `Clone`；用同一份 `PermissionPolicy` 重建即可。快照
+    /// 用于子代理发起的嵌套工具调用：调用可能在父会话的 spawn 中恢复，不能借用
+    /// 子代理运行时的生命周期。
+    pub fn snapshot(&self) -> Self {
+        Self {
+            engine: self
+                .engine
+                .as_ref()
+                .map(|engine| PermissionEngine::new(engine.policy().clone())),
+            tools: self.tools.clone(),
+            denied: self.denied.clone(),
+            mode: self.mode,
+            approval: self.approval,
+            workspace_root: self.workspace_root.clone(),
+            mcp_annotations: self.mcp_annotations.clone(),
+        }
+    }
+
     /// 有效工具集合。
     pub fn tools(&self) -> &ToolPermissionSet {
         &self.tools
