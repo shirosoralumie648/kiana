@@ -63,3 +63,35 @@
 3. 已知限制必须列出：压缩摘要跨 Work、faux token 非真实 tokenizer、脚本化完成率
    只证明上下文正确性。
 4. 每次报告绑定 commit/tree 与 harness 版本。
+
+## 7. 2×2 消融设计（第三轮纠偏要求）
+
+固定模型、任务集、工具集、预算与系统提示，只改变两个维度：
+
+| | 无压缩 | 有压缩 |
+|---|---|---|
+| **线性历史** | A1：全量历史、全局上下文 | A2：全量历史 + 现有 compaction |
+| **Work 隔离** | B1：active Work scope、无压缩 | B2：active Work scope + Work checkpoint |
+
+每格至少 N 次独立运行；报告不得只给「至少一次成功」。必须同时报告：
+
+| 指标 | 说明 |
+|---|---|
+| Task Success | 场景断言全部通过的比例 |
+| Context Contamination | 捕获请求中出现其它 Work canary 的运行比例 |
+| Necessary Information Recall | 当前 Work 必需 canary 出现在请求中的比例 |
+| Token / Cache Cost | input、output、cache read/write；分开报告 |
+| Latency | 首次有用响应与总时长 |
+| Per-run Success | 每次独立运行的二元结果 |
+| pass^k | 连续 k 次全部成功的比例（k=3 至少） |
+| Recovery Correctness | SIGKILL 后状态、证据、验收正确的比例 |
+
+### 执行纪律
+
+1. **确定性 mock**（Faux/mock provider）只证明机制行为（scope、压缩、恢复），
+   不宣称真实模型任务质量提升。
+2. **真实模型**必须先获得用户明确授权（provider、预算、隔离数据、模型版本）；
+   授权后每组先做 3 次探索性运行，再根据均值/方差决定正式规模。
+3. 每格报告绑定 commit/tree、harness 版本、模型参数与日期；未运行标 `UNVERIFIED`。
+4. 「至少一次成功」不得作为可靠性唯一指标；必须给出 pass^k 与多次运行方差。
+5. 本文件当前仍是**设计**：2×2 尚未执行，任何数字都不得写入交付结论。

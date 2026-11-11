@@ -1,0 +1,62 @@
+# Kiana Integration Hardening — 独立审查报告
+
+- 审查基线：`2928e75`
+- 审查方式：5 个只读核查组 + 5 个独立反证 Agent（Workflow
+  `kiana-hardening-verify`），随后对修复后的工作树做定向测试与产品 E2E。
+- 性质：代码与证据审查，不是签名认证；产品 Gate 仍以受控 CI 记录为准。
+
+## 1. 结论摘要
+
+| ID | 原结论 | 反证结果 | 修复后状态 |
+|---|---|---|---|
+| SEC-01 | Extension/MCP 授权可绕过 | 部分不成立：现有 canonical 命名空间、MCP annotations、子代理收窄与主会话门禁已覆盖；未找到产品入口绕过 | 未新增代码；产品 E2E 仍未覆盖扩展工具，保持部分未验证 |
+| SEC-02 | Shell 动态访问无边界 | 成立 | 已修复为 fail-closed Ask/Deny；默认沙箱仍未启用 |
+| CTX-01 | 零 Run Work 丢 Header | 成立，未推翻 | 已修复并有真实请求证据 |
+| CTX-02 | 恢复附件未按 Work 隔离 | 成立，未推翻（含 pending 单槽、plan、read_state） | 已修复主要路径；Memory 仍未隔离 |
+| CTX-03 | 低信任内容提升为 system | 成立（recovery/hook） | 已改为 user + source/trust |
+| WORK-01 | Fork runs 未重绑 | 部分成立（header 正确，runs 未重绑） | 已修复；fork_reference/import 未实现 |
+| VER-01 | 无证据直接 Accepted | 成立 | 已修复为统一 Gate + UserAcceptedUnverified |
+| VER-02 | `/work verify` 缺失 | 成立 | 已实现 CLI/SDK/RPC |
+| APR-01 | Worker Ask 未接产品入口 | 成立（默认 Headless、无生产者）；「RPC 无通道」被本轮修复推翻 | RPC 通道已接通；默认生产者仍缺 |
+| APR-02 | 执行前后/重启对账缺失 | 成立，未推翻 | dispatch/result/outcome_unknown + 人工对账已实现；跨存储崩溃窗口仍在 |
+| GATE | PASS 未绑定 tree、CI 不跑测试 | 成立 | checker/CI 已修复；本地认证降级 |
+| DEFAULT | 核心能力依赖隐藏开关 | 成立 | 未改默认；已文档化单一开关 |
+
+## 2. 关键反证记录
+
+- **CTX-03-tool-results 被推翻**：工具结果走原生 `ToolResultMessage`，
+  不是 user/system 文本；伪 system/XML 不会因此升格。
+- **APR-01-rpc-no-channel 被推翻**：当前工作树的 RPC 分发已实现
+  `work.approvals/approve/deny` 与 `work.verify/accept/reject`。
+- **WORK-01 修正为 partially**：header 层的 `workUid`/`workId` 正确，缺陷集中在
+  `runs` 内部字段。
+- **GATE-01 修正为 partially**：已有可复用的 `evaluate_acceptance` 与证据复核，
+  但缺少统一入口、workspace revision 和用户覆盖状态。
+
+## 3. 未被推翻的高风险项
+
+1. `pending_recovery_attachment` 原为无 Work 标签的单槽（已修，但需要强制压缩
+   产品 E2E 才能认证）。
+2. Memory 只有 project/user scope，A 的记忆可能进入 B（未修）。
+3. 审批跨存储写入顺序存在崩溃窗口（`begin_approval` 先 CAS 后写 request；
+   `decide_approval` 先置 Running 后写 decision）（未修）。
+4. `task` 工具固定 Headless，默认 Worker Ask 仍降级 Deny（未修）。
+5. 默认 continuity 关闭，Work/审批/验收需要显式 settings/env（未改）。
+
+## 4. 证据与复现
+
+- 全量定向测试：1384 passed / 7 skipped（`kiana-permissions`、
+  `kiana-compaction`、`kiana-session`，nextest ci profile）。
+- 产品 E2E：A/B/D 通过，记录请求与会话 sha256（见
+  `INTEGRATION-HARDENING.md` §3）。
+- Gate：`python3 scripts/check_gate_records.py` 在 clean tree 上无违规；
+  G0 因旧记录 STALE 为 `UNVERIFIED`。
+- 复现命令见 `INTEGRATION-HARDENING.md` §7。
+
+## 5. 审查限制
+
+- 没有真实 GitHub Actions 执行；CI 认证为 `UNVERIFIED`。
+- 没有真实模型测量；Benchmark 未执行。
+- E2E-C（审批执行）与 E2E-E（真实 SIGKILL）未执行。
+- 独立审查者与实现者共享同一机器与仓库；`reviewer.independent` 仍是声明，
+  不是密码学证明。
