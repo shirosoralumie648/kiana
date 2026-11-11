@@ -1035,6 +1035,7 @@ fn all_events() -> Vec<ExtensionEvent> {
             from_extension: false,
             reason: CompactionReason::Threshold,
             will_retry: false,
+            work_checkpoint_entry_id: None,
         },
     )));
     events.push(ExtensionEvent::Session(SessionEvent::CompactFailed(
@@ -1682,6 +1683,7 @@ fn session_event_union_round_trips_standalone() {
         from_extension: true,
         reason: CompactionReason::Manual,
         will_retry: false,
+        work_checkpoint_entry_id: None,
     });
     let text = serde_json::to_string(&value).unwrap();
     let decoded: SessionEvent = serde_json::from_str(&text).unwrap();

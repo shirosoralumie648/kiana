@@ -159,6 +159,34 @@ pub fn append_compaction_transactional(
     }
 }
 
+/// 在历史未被修改的前提下追加 Work-scoped checkpoint custom entry。
+///
+/// 与 [`append_compaction_transactional`] 相同的并发与回滚语义；活动 Work 下压缩走
+/// 这里而不是全局 `SessionEntry::Compaction`（I11）。返回新条目 id。
+pub fn append_work_checkpoint_transactional(
+    manager: &mut SessionManager,
+    snapshot: &HistorySnapshot,
+    custom_type: &str,
+    data: JsonValue,
+) -> Result<String, CompactionCommitError> {
+    if !snapshot.matches(manager) {
+        return Err(CompactionCommitError::ConcurrentModification);
+    }
+    let marker = manager.append_transaction_marker();
+    match manager.append_custom_entry(custom_type, Some(data)) {
+        Ok(id) => Ok(id),
+        Err(error) => {
+            let appended_id = if manager.entry_count() > marker.0 {
+                manager.appended_entry_id(marker.0)
+            } else {
+                None
+            };
+            manager.rollback_append_transaction(marker, appended_id.as_deref());
+            Err(CompactionCommitError::Manager(error))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

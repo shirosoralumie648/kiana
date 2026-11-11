@@ -182,6 +182,57 @@ async fn model_can_delegate_to_a_named_subagent_and_the_parent_records_it() {
 }
 
 #[tokio::test]
+async fn delegated_subagent_is_attested_under_a_non_faux_provider() {
+    run(async {
+        // 非 faux provider 下，主请求与子代理请求都必须携带 attestation；
+        // 子代理若仍用裸 streamSimple，会在 provider 前被拒绝。
+        let state = tempfile::tempdir().expect("state");
+        let harness = create_harness(HarnessOptions {
+            provider: Some("mock-provider".to_string()),
+            with_configured_auth: Some(true),
+            initial_active_tool_names: Some(vec!["task".to_string()]),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        std::fs::write(harness.temp_dir.path().join("acceptance.txt"), "ok")
+            .expect("acceptance fixture");
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "inspect fixture",
+                    "prompt": "Report the fixture state in one line.",
+                    "subagent_type": "general-purpose",
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
+                }),
+            ),
+            text_message("child attested"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let result = get_tool_result(&harness, "task");
+        assert!(!result.is_error, "{result:?}");
+        let text = tool_result_text(&harness, "task");
+        assert!(text.contains("child attested"), "task result: {text}");
+        assert!(
+            harness.session.last_context_error().is_none(),
+            "unexpected typed context error: {:?}",
+            harness.session.last_context_error()
+        );
+        // 父请求 + 子代理请求 + 父收尾请求。
+        assert_eq!(harness.faux.state().call_count(), 3);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn background_requests_without_continuity_return_an_explicit_error() {
     run(async {
         let harness = create_harness(HarnessOptions {

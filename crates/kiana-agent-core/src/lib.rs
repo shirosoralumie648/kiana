@@ -147,5 +147,5 @@ pub use types::{
     AfterToolCallContext, AfterToolCallResult, AgentContext, AgentEvent, AgentLoopConfig,
     AgentMessage, AgentState, AgentTool, AgentToolCallOutcome, AgentToolError, AgentToolExecute,
     AgentToolResult, AgentToolUpdateCallback, BeforeToolCallContext, BeforeToolCallResult,
-    QueueMode, StreamFn, ThinkingLevel, ToolArguments, ToolExecutionMode,
+    QueueMode, StreamFn, StreamFnGuard, ThinkingLevel, ToolArguments, ToolExecutionMode,
 };

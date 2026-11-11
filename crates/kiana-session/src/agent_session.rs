@@ -117,7 +117,8 @@ use kiana_compaction::branch_summarization::{
 };
 use kiana_compaction::compaction::{
     CompactionPreparation, CompactionResult, CompactionSettings, calculate_context_tokens,
-    estimate_context_tokens, estimate_projected_context_tokens, estimate_tokens, should_compact,
+    estimate_context_tokens, estimate_projected_context_tokens, estimate_tokens,
+    prepare_compaction_scoped, should_compact,
 };
 use kiana_compaction::fallback::{FallbackConfig, build_fallback_result};
 use kiana_compaction::gate::{AttemptOutcome, CompactionGate};
@@ -125,7 +126,7 @@ use kiana_compaction::pipeline::{
     CompactModelOptions, HistorySnapshot as CompactionHistorySnapshot,
     compact_with_structured_template, prepare_with_pruning,
 };
-use kiana_compaction::pruning::PruneConfig;
+use kiana_compaction::pruning::{PruneConfig, PruneOutcome};
 use kiana_compaction::recovery::{
     PlanRecovery, RecoveryBudget, RecoveryInput, build_recovery_attachment, collect_called_skills,
     collect_context_deltas,
@@ -203,6 +204,7 @@ use kiana_resources::system_prompt::{
 use kiana_sandbox::{ExecutionPolicy, SandboxDecision, SandboxManager, SandboxPolicy, ToolInput};
 use kiana_session_core::compaction_support::{
     CommitTransaction, HistorySnapshot, append_compaction_transactional,
+    append_work_checkpoint_transactional,
 };
 use kiana_session_core::messages::{BashExecutionMessage, CustomMessage, convert_to_llm};
 use kiana_session_core::nested_tool_calls::{
@@ -1088,6 +1090,47 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// checkpoint 的新 covered 集合 = 旧 covered ∪ 作用域视图里切点之前（不含切点）的条目。
+fn checkpoint_covered_ids(
+    included_entry_ids: &[String],
+    first_kept_entry_id: &str,
+    prior_covered: &[String],
+) -> Vec<String> {
+    let mut covered = prior_covered.to_vec();
+    for entry_id in included_entry_ids {
+        if entry_id == first_kept_entry_id {
+            break;
+        }
+        covered.push(entry_id.clone());
+    }
+    covered.sort();
+    covered.dedup();
+    covered
+}
+
+/// Work-scoped 压缩的扩展事件用快照条目（未持久化；持久化形态是 checkpoint custom entry）。
+fn checkpoint_event_entry(
+    entry_id: &str,
+    compaction: &CompactionResult,
+    from_extension: bool,
+) -> kiana_session_core::session_manager::CompactionEntry {
+    kiana_session_core::session_manager::CompactionEntry {
+        kind: kiana_session_core::session_manager::CompactionType::Marker,
+        id: entry_id.to_string(),
+        parent_id: None,
+        timestamp: kiana_ai::model_catalog::js_date_to_iso_string(now_ms()),
+        summary: compaction.summary.clone(),
+        first_kept_entry_id: compaction.first_kept_entry_id.clone(),
+        tokens_before: compaction.tokens_before as f64,
+        details: compaction.details.clone(),
+        usage: compaction.usage.clone(),
+        from_hook: Some(from_extension),
+        system_message: None,
+        first_kept_entry_index: None,
+        raw_entry: None,
+    }
 }
 
 /// 消息的稳定键（Rust 值语义下替代 TS 的对象身份）。
@@ -1990,6 +2033,10 @@ pub(crate) struct Core {
     /// `_getSummarizationRequestAuth` 用它识别 `agent.streamFunction` 是否仍是我们安装的
     /// 那个包装（被宿主替换过时改看新函数本身）。
     standard_stream_function: StreamFn,
+    /// 构造后宿主替换流函数时的分类：`None` = 仍是本会话安装的包装；
+    /// `Some(true)` = 替换为规范 `streamSimple`；`Some(false)` = 自定义函数。
+    /// 摘要鉴权用它判断是否走 ambient auth（与 TS `streamFunction === streamSimple` 对齐）。
+    stream_replacement_builtin: Arc<Mutex<Option<bool>>>,
     /// 构造时 `agent.streamFunction` 是否是 [`stream_simple_stream_fn`] 的规范实例
     /// （TS 的 `agent.streamFunction === streamSimple`）。
     builtin_stream_function: bool,
@@ -2369,6 +2416,83 @@ fn settings_language(settings_manager: &kiana_config::settings::SettingsManager)
     })
 }
 
+/// 校验一次即将分发的请求是否由会话编译器签发（faux 脚本化 provider 除外）。
+///
+/// 主请求、子代理与内部摘要共用这一实现：digest 覆盖 LLM 消息与回放出的工具名，
+/// 匹配即消费；缺失或漂移都写回 typed error，调用方零请求。
+fn verify_dispatch_attestation(
+    model: &Model,
+    context: &TranscriptContext,
+    attestations: &Mutex<Vec<crate::work_context::RequestAttestation>>,
+    last_scope_error: &Mutex<Option<crate::work_context::ContextScopeError>>,
+) -> Result<(), kiana_ai::AiError> {
+    if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
+        return Ok(());
+    }
+    let digest = crate::work_context::wire_digest(&context.as_context().messages);
+    let mut slot = lock(attestations);
+    match slot.iter().rposition(|item| item.digest == digest) {
+        Some(index) => {
+            slot.remove(index);
+            Ok(())
+        }
+        None => {
+            let error = if slot.is_empty() {
+                crate::work_context::ContextScopeError::ContextAttestationMissing
+            } else {
+                crate::work_context::ContextScopeError::ContextAttestationMismatch {
+                    expected: slot
+                        .last()
+                        .map(|item| item.digest.chars().take(16).collect())
+                        .unwrap_or_default(),
+                    actual: digest.chars().take(16).collect(),
+                }
+            };
+            drop(slot);
+            *lock(last_scope_error) = Some(error.clone());
+            Err(error.to_ai_error())
+        }
+    }
+}
+
+/// 用会话策略包装一个原始流函数：先处理 pending 错误/作用域错误，再校验 dispatch
+/// attestation，最后按 `apply_policy_in_wrapper` 应用 request policy。
+///
+/// 构造期包装与 P2-C 的 post-construction 重包装共用本实现，避免两套语义漂移。
+fn wrap_stream_with_session_policy(
+    original_stream: StreamFn,
+    apply_policy_in_wrapper: bool,
+    pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>>,
+    pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>>,
+    pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
+    last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
+) -> StreamFn {
+    Arc::new(move |model, context, options| {
+        let original = Arc::clone(&original_stream);
+        let pending = lock(&pending_stream_error).take();
+        let pending_scope = lock(&pending_context_error).take();
+        let attestations = Arc::clone(&pending_attestations);
+        let last_scope_error = Arc::clone(&last_context_error);
+        Box::pin(async move {
+            if let Some(error) = pending {
+                return Err(error);
+            }
+            if let Some(error) = pending_scope {
+                *lock(&last_scope_error) = Some(error.clone());
+                return Err(error.to_ai_error());
+            }
+            verify_dispatch_attestation(&model, &context, &attestations, &last_scope_error)?;
+            let mut options = options;
+            if apply_policy_in_wrapper {
+                let mut simple = options.take().unwrap_or_default();
+                apply_session_request_policy(&model, &context, &mut simple)?;
+                options = Some(simple);
+            }
+            original(model, context, options).await
+        })
+    })
+}
+
 impl Core {
     fn new(config: AgentSessionConfig, resource_loader_id: usize) -> Self {
         let AgentSessionConfig {
@@ -2476,70 +2600,52 @@ impl Core {
         let builtin_stream_function = Arc::ptr_eq(&original_stream, &stream_simple_stream_fn());
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
             Arc::new(Mutex::new(None));
-        let error_slot = Arc::clone(&pending_stream_error);
         let pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>> =
             Arc::new(Mutex::new(Vec::new()));
-        let attestation_slot = Arc::clone(&pending_attestations);
         let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
             Arc::new(Mutex::new(None));
-        let context_error_slot = Arc::clone(&pending_context_error);
         let last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
             Arc::new(Mutex::new(None));
-        let last_context_error_slot = Arc::clone(&last_context_error);
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
-        let apply_policy_in_wrapper = !builtin_stream_function;
-        let standard_stream_function: StreamFn = Arc::new(move |model, context, options| {
-            let original = Arc::clone(&original_stream);
-            let pending = lock(&error_slot).take();
-            let pending_scope = lock(&context_error_slot).take();
-            let attestations = Arc::clone(&attestation_slot);
-            let last_scope_error = Arc::clone(&last_context_error_slot);
-            Box::pin(async move {
-                if let Some(error) = pending {
-                    return Err(error);
-                }
-                if let Some(error) = pending_scope {
-                    *lock(&last_scope_error) = Some(error.clone());
-                    return Err(error.to_ai_error());
-                }
-                if model.provider != kiana_ai::providers::faux::DEFAULT_PROVIDER {
-                    let digest = crate::work_context::wire_digest(&context.as_context().messages);
-                    let mut slot = lock(&attestations);
-                    let matched = slot.iter().rposition(|item| item.digest == digest);
-                    match matched {
-                        Some(index) => {
-                            slot.remove(index);
-                        }
-                        None => {
-                            let error = if slot.is_empty() {
-                                crate::work_context::ContextScopeError::ContextAttestationMissing
-                            } else {
-                                crate::work_context::ContextScopeError::ContextAttestationMismatch {
-                                    expected: slot
-                                        .last()
-                                        .map(|item| item.digest.chars().take(16).collect())
-                                        .unwrap_or_default(),
-                                    actual: digest.chars().take(16).collect(),
-                                }
-                            };
-                            drop(slot);
-                            *lock(&last_scope_error) = Some(error.clone());
-                            return Err(error.to_ai_error());
-                        }
-                    }
-                }
-                let mut options = options;
-                if apply_policy_in_wrapper {
-                    let mut simple = options.take().unwrap_or_default();
-                    apply_session_request_policy(&model, &context, &mut simple)?;
-                    options = Some(simple);
-                }
-                original(model, context, options).await
-            })
-        });
+        let standard_stream_function = wrap_stream_with_session_policy(
+            original_stream,
+            !builtin_stream_function,
+            Arc::clone(&pending_stream_error),
+            Arc::clone(&pending_attestations),
+            Arc::clone(&pending_context_error),
+            Arc::clone(&last_context_error),
+        );
         agent.set_stream_function(Arc::clone(&standard_stream_function));
+        // P2-C：宿主在构造后直接调用 `Agent::set_stream_function` 时，Agent 级守卫会把
+        // 新函数重新包进同一套包装；否则替换流函数就绕过了 dispatch attestation。
+        // 恢复本会话安装的包装（宿主先保存再还原）不重复包装。
+        let stream_replacement_builtin: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        {
+            let guard_standard = Arc::clone(&standard_stream_function);
+            let guard_error = Arc::clone(&pending_stream_error);
+            let guard_attestations = Arc::clone(&pending_attestations);
+            let guard_context_error = Arc::clone(&pending_context_error);
+            let guard_last_error = Arc::clone(&last_context_error);
+            let guard_class = Arc::clone(&stream_replacement_builtin);
+            agent.set_stream_function_guard(Some(Arc::new(move |replacement: StreamFn| {
+                if Arc::ptr_eq(&replacement, &guard_standard) {
+                    *lock(&guard_class) = None;
+                    return replacement;
+                }
+                let builtin = Arc::ptr_eq(&replacement, &stream_simple_stream_fn());
+                *lock(&guard_class) = Some(builtin);
+                wrap_stream_with_session_policy(
+                    replacement,
+                    !builtin,
+                    Arc::clone(&guard_error),
+                    Arc::clone(&guard_attestations),
+                    Arc::clone(&guard_context_error),
+                    Arc::clone(&guard_last_error),
+                )
+            })));
+        }
 
         // settings 的 `permissions` 对象启用权限引擎；命令行 flags 由调用方在会话创建后
         // 通过 `set_permission_*` 追加。两者都没有配置时回退到环境变量，行为与引入权限层
@@ -2771,6 +2877,7 @@ impl Core {
             self_ref: Mutex::new(Weak::new()),
             registry_id: AtomicU64::new(0),
             standard_stream_function,
+            stream_replacement_builtin,
             builtin_stream_function,
             pending_stream_error,
             pending_attestations,
@@ -2959,6 +3066,62 @@ impl Core {
         crate::work_context::resolve_scope(projection, &branch, &input)
     }
 
+    /// Applied 作用域下的压缩输入： (previous_summary, prior_covered, include_ids)。
+    ///
+    /// - 最新匹配 checkpoint 的摘要作为 previous_summary，其 covered 集合累计；
+    /// - 没有 checkpoint 时，作用域内最新的旧全局压缩摘要作为 previous_summary；
+    /// - 旧全局压缩条目从摘要输入中移除（其内容已由 previous_summary 代表）。
+    fn work_compaction_input(
+        &self,
+        history: &[kiana_session_core::session_manager::SessionEntry],
+        scoped: &crate::work_context::ScopedProjection,
+    ) -> (
+        Option<String>,
+        Vec<String>,
+        std::collections::HashSet<String>,
+    ) {
+        let checkpoint = scoped.work_id.and_then(|work_id| {
+            crate::work_context::latest_work_checkpoint(
+                history,
+                work_id,
+                scoped.work_uid.as_deref(),
+            )
+        });
+        let (previous_summary, prior_covered, checkpoint_id) = match checkpoint {
+            Some((entry_id, checkpoint)) => (
+                Some(checkpoint.summary.clone()),
+                checkpoint.covered_entry_ids.clone(),
+                Some(entry_id),
+            ),
+            None => {
+                let mut summary = None;
+                for entry in history {
+                    if let kiana_session_core::session_manager::SessionEntry::Compaction(compaction) =
+                        entry
+                        && scoped.included_entry_ids.iter().any(|id| id == entry.id())
+                    {
+                        summary = Some(compaction.summary.clone());
+                    }
+                }
+                (summary, Vec::new(), None)
+            }
+        };
+        let mut include: std::collections::HashSet<String> =
+            scoped.included_entry_ids.iter().cloned().collect();
+        if let Some(entry_id) = checkpoint_id {
+            include.insert(entry_id);
+        }
+        for entry in history {
+            if matches!(
+                entry,
+                kiana_session_core::session_manager::SessionEntry::Compaction(_)
+            ) {
+                include.remove(entry.id());
+            }
+        }
+        (previous_summary, prior_covered, include)
+    }
+
     /// run 起始的 WorkFocusRequired/Degraded 门禁：失败时零 provider 请求。
     fn check_work_scope(&self) -> Result<(), crate::work_context::ContextScopeError> {
         self.resolve_scope_sync(&self.projection()).map(|_| ())
@@ -3087,6 +3250,35 @@ impl Core {
                 core.push_attestation_from_digest(purpose, digest);
             }
             inner(model, context, options)
+        })
+    }
+
+    /// 子代理 / reviewer 的分发 wrapper：按子上下文逐次签发 `SubagentTurn`，
+    /// 再用同一校验逻辑消费。内层固定 `streamSimple`（内部已应用 request policy），
+    /// 不复用父会话 wrapper，避免父会话的 pending 槽与 settings 头影响子请求。
+    fn attested_subagent_stream_fn(&self) -> StreamFn {
+        let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
+        let attestations = Arc::clone(&self.pending_attestations);
+        let last_scope_error = Arc::clone(&self.last_context_error);
+        let inner = stream_simple_stream_fn();
+        Arc::new(move |model, context, options| {
+            let attestations = Arc::clone(&attestations);
+            let last_scope_error = Arc::clone(&last_scope_error);
+            let inner = Arc::clone(&inner);
+            Box::pin(async move {
+                if model.provider != kiana_ai::providers::faux::DEFAULT_PROVIDER {
+                    if let Some(core) = lookup_core(core_id) {
+                        let digest =
+                            crate::work_context::wire_digest(&context.as_context().messages);
+                        core.push_attestation_from_digest(
+                            crate::work_context::RequestPurpose::SubagentTurn,
+                            digest,
+                        );
+                    }
+                }
+                verify_dispatch_attestation(&model, &context, &attestations, &last_scope_error)?;
+                inner(model, context, options).await
+            })
         })
     }
 
@@ -4184,8 +4376,33 @@ impl Core {
     ) -> Result<BoundaryContextPreview, AgentSessionError> {
         let manager = self.create_boundary_preview_manager(&drafts)?;
         let projection = manager.build_session_projection();
+        // P2-A：扩展看到的边界预览也必须是 scoped 视图，否则它生成的压缩摘要可能
+        // 包含其它 Work 的内容。
+        let scoped = self
+            .resolve_scope_sync(&projection)
+            .ok()
+            .filter(|scope| scope.status == crate::work_context::ScopeStatus::Applied);
+        let (context_entries, context_messages) = match &scoped {
+            Some(scope) => {
+                let included: std::collections::HashSet<&str> = scope
+                    .included_entry_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                (
+                    projection
+                        .entries
+                        .iter()
+                        .filter(|entry| included.contains(entry.source_entry.id()))
+                        .cloned()
+                        .collect(),
+                    scope.messages.clone(),
+                )
+            }
+            None => (projection.entries, projection.messages),
+        };
         let pending_messages = self.get_pending_boundary_messages();
-        let llm_messages = convert_to_llm(&projection.messages);
+        let llm_messages = convert_to_llm(&context_messages);
         let final_role = llm_messages.last().map(|message| message.role());
         let has_non_system_context = llm_messages
             .iter()
@@ -4193,8 +4410,8 @@ impl Core {
         let context_can_continue = has_non_system_context && final_role != Some("assistant");
         let pending_custom_context = !lock(&self.pending_custom_messages).is_empty();
         Ok(BoundaryContextPreview {
-            context_entries: projection.entries,
-            context_messages: projection.messages,
+            context_entries,
+            context_messages,
             llm_messages,
             pending_messages,
             can_continue: context_can_continue
@@ -4230,7 +4447,7 @@ impl Core {
         files.extend(branch.into_iter().map(FileEntry::Entry));
         let mut manager = SessionManager::in_memory(&self.cwd, None, Some(files))
             .map_err(|error| AgentSessionError::other(error.to_string()))?;
-        self.apply_boundary_drafts(&mut manager, drafts)?;
+        self.apply_boundary_drafts(&mut manager, drafts, None)?;
         Ok(manager)
     }
 
@@ -4238,6 +4455,7 @@ impl Core {
         &self,
         manager: &mut SessionManager,
         drafts: &[SessionBoundaryDraft],
+        applied_scope: Option<&crate::work_context::ScopedProjection>,
     ) -> Result<Vec<SessionEntry>, AgentSessionError> {
         let mut appended = Vec::new();
         for draft in drafts {
@@ -4261,16 +4479,62 @@ impl Core {
                     let branch = manager.get_branch(None);
                     let tokens_before =
                         estimate_projected_context_tokens(&projected, &branch).tokens;
-                    manager
-                        .append_compaction(
-                            &draft.summary,
-                            draft.first_kept_entry_id.as_deref(),
-                            tokens_before as f64,
-                            draft.details.clone(),
-                            Some(true),
-                            draft.usage.clone(),
-                        )
-                        .map_err(|error| AgentSessionError::other(error.to_string()))?
+                    if let Some(scope) = applied_scope {
+                        // P2-A：扩展边界压缩同样遵守 Work 隔离，写 checkpoint 而不是全局条目。
+                        let prior_covered = scope
+                            .work_id
+                            .and_then(|work_id| {
+                                crate::work_context::latest_work_checkpoint(
+                                    &branch,
+                                    work_id,
+                                    scope.work_uid.as_deref(),
+                                )
+                            })
+                            .map(|(_, checkpoint)| checkpoint.covered_entry_ids)
+                            .unwrap_or_default();
+                        let mut covered = prior_covered;
+                        match draft.first_kept_entry_id.as_deref() {
+                            Some(first_kept) => {
+                                for entry_id in &scope.included_entry_ids {
+                                    if entry_id == first_kept {
+                                        break;
+                                    }
+                                    covered.push(entry_id.clone());
+                                }
+                            }
+                            None => covered.extend(scope.included_entry_ids.iter().cloned()),
+                        }
+                        covered.sort();
+                        covered.dedup();
+                        let checkpoint = crate::work_context::WorkContextCheckpoint {
+                            work_uid: scope.work_uid.clone(),
+                            work_id: scope
+                                .work_id
+                                .map(|work_id| work_id.0.to_string())
+                                .unwrap_or_default(),
+                            summary: draft.summary.clone(),
+                            covered_entry_ids: covered,
+                            created_at_ms: now_ms().max(0) as u64,
+                            policy_version: crate::work_context::WORK_CONTEXT_POLICY_VERSION,
+                        };
+                        manager
+                            .append_custom_entry(
+                                crate::work_context::WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE,
+                                Some(crate::work_context::checkpoint_data(&checkpoint)),
+                            )
+                            .map_err(|error| AgentSessionError::other(error.to_string()))?
+                    } else {
+                        manager
+                            .append_compaction(
+                                &draft.summary,
+                                draft.first_kept_entry_id.as_deref(),
+                                tokens_before as f64,
+                                draft.details.clone(),
+                                Some(true),
+                                draft.usage.clone(),
+                            )
+                            .map_err(|error| AgentSessionError::other(error.to_string()))?
+                    }
                 }
             };
             if let Some(entry) = manager.get_entry(&entry_id) {
@@ -4280,15 +4544,21 @@ impl Core {
         Ok(appended)
     }
 
-    fn commit_boundary_drafts(&self, drafts: Vec<SessionBoundaryDraft>) {
+    async fn commit_boundary_drafts(&self, drafts: Vec<SessionBoundaryDraft>) {
         // 压缩会从 live history 里删掉 read 工具结果；读记录必须同步失效，否则模型可以
         // 用“已经不存在的 read”授权 write/edit（计划第 2 周「读后写」的一部分）。
         // 这里用最保守的整表清空：只影响体验（压缩后第一次写需要重新 read）。
         let compaction_committed = drafts
             .iter()
             .any(|draft| matches!(draft, SessionBoundaryDraft::Compaction(_)));
-        let appended =
-            self.with_session_mut(|manager| self.apply_boundary_drafts(manager, &drafts));
+        self.refresh_work_scope().await;
+        let applied_scope = self
+            .resolve_scope_sync(&self.projection())
+            .ok()
+            .filter(|scope| scope.status == crate::work_context::ScopeStatus::Applied);
+        let appended = self.with_session_mut(|manager| {
+            self.apply_boundary_drafts(manager, &drafts, applied_scope.as_ref())
+        });
         match appended {
             Ok(appended) => {
                 if compaction_committed {
@@ -4389,7 +4659,7 @@ impl Core {
             Ok(boundary) => boundary,
             Err(_) => return false,
         };
-        self.commit_boundary_drafts(boundary.entries.clone());
+        self.commit_boundary_drafts(boundary.entries.clone()).await;
         if boundary.r#continue
             && !self
                 .build_boundary_context(Vec::new(), "turn_end")
@@ -6258,11 +6528,14 @@ impl Core {
         }
         let settings = self.compaction_settings(Some(model));
         let branch = self.branch();
-        should_compact(
-            estimate_projected_context_tokens(projection, &branch).tokens,
-            context_window,
-            &settings,
-        )
+        // Applied 下按当前 Work 的视图估算：其它 Work 的片段不会推高阈值。
+        let tokens = match self.resolve_scope_sync(projection) {
+            Ok(scope) if scope.status == crate::work_context::ScopeStatus::Applied => {
+                estimate_context_tokens(&scope.messages).tokens
+            }
+            _ => estimate_projected_context_tokens(projection, &branch).tokens,
+        };
+        should_compact(tokens, context_window, &settings)
     }
 
     fn compaction_settings(&self, model: Option<&Model>) -> CompactionSettings {
@@ -6676,11 +6949,15 @@ impl Core {
         // TS：只有 agent 的 streamFunction 是内建 `streamSimple` 时才强制认证；自定义
         // 流函数自行处理认证，`getAuth` 缺失或失败（且未 abort）时用裸模型继续。
         let current_stream = self.agent.stream_function();
+        let replacement_builtin = *lock(&self.stream_replacement_builtin);
         let builtin_stream = if Arc::ptr_eq(&current_stream, &self.standard_stream_function) {
             // 宿主没有替换流函数：按构造时的原始函数判断。
             self.builtin_stream_function
+        } else if let Some(builtin) = replacement_builtin {
+            // 守卫记录了宿主替换进来的原始函数是否为规范 `streamSimple`。
+            builtin
         } else {
-            // 宿主在构造后换过流函数（SDK/嵌入场景）：TS 的 `streamFunction === streamSimple`
+            // 没有守卫记录（例如旧路径）：TS 的 `streamFunction === streamSimple`
             // 此时看的是新函数本身。
             Arc::ptr_eq(&current_stream, &stream_simple_stream_fn())
         };
@@ -6938,11 +7215,29 @@ impl Core {
         let early_branch = self.branch();
         let compaction_entry =
             kiana_session_core::session_manager::get_latest_compaction_entry(&early_branch);
-        let assistant_is_from_before_compaction = compaction_entry.as_ref().is_some_and(|entry| {
-            assistant_message.timestamp
-                <= kiana_ai::model_catalog::js_date_parse(&entry.timestamp).unwrap_or(f64::NAN)
-                    as i64
+        let mut boundary_timestamp: Option<i64> = compaction_entry.as_ref().map(|entry| {
+            kiana_ai::model_catalog::js_date_parse(&entry.timestamp).unwrap_or(f64::NAN) as i64
         });
+        if boundary_timestamp.is_none() {
+            // P2-A：Applied 作用域的压缩边界是 checkpoint（custom entry），不是 Compaction。
+            self.refresh_work_scope().await;
+            if let Ok(scope) = self.resolve_scope_sync(&self.projection())
+                && scope.status == crate::work_context::ScopeStatus::Applied
+            {
+                boundary_timestamp = scope
+                    .work_id
+                    .and_then(|work_id| {
+                        crate::work_context::latest_work_checkpoint(
+                            &early_branch,
+                            work_id,
+                            scope.work_uid.as_deref(),
+                        )
+                    })
+                    .map(|(_, checkpoint)| checkpoint.created_at_ms as i64);
+            }
+        }
+        let assistant_is_from_before_compaction =
+            boundary_timestamp.is_some_and(|boundary| assistant_message.timestamp <= boundary);
         if assistant_is_from_before_compaction {
             return Ok(false);
         }
@@ -7097,6 +7392,18 @@ impl Core {
                 return Ok(false);
             };
             let path_entries = self.branch();
+            // P2-A：先解析作用域。Applied 下摘要只覆盖当前 Work 的视图，写 checkpoint；
+            // 解析失败说明会话已不应继续压缩（fail-closed，不写全局条目）。
+            self.refresh_work_scope().await;
+            let applied_scope = match self.resolve_scope_sync(&self.projection()) {
+                Ok(scope)
+                    if scope.status == crate::work_context::ScopeStatus::Applied =>
+                {
+                    Some(scope)
+                }
+                Ok(_) => None,
+                Err(error) => return Err(AgentSessionError::ContextScope(error)),
+            };
             // 第 6 周门控：同一历史刚 no-op / 冷却中时不再付摘要成本。
             let history_snapshot = CompactionHistorySnapshot::capture(&path_entries)
                 .map_err(|error| AgentSessionError::other(error.to_string()))?;
@@ -7110,9 +7417,36 @@ impl Core {
                 return Ok(false);
             }
             // 第 6 周：压缩前先做 tool-result pruning（纯函数，未提交前不改变历史）。
+            // P2-A：Applied 作用域跳过全局 prune（context_edit 会影响其它 Work 的视图），
+            // 摘要输入只含 baseline + 当前 Work。
             let prune_config = self.plan_prune_config();
-            let (pruned, preparation) =
-                prepare_with_pruning(&path_entries, &settings, &prune_config);
+            let work_input = applied_scope
+                .as_ref()
+                .map(|scope| self.work_compaction_input(&path_entries, scope));
+            let (pruned, preparation) = match work_input.as_ref() {
+                Some((previous_summary, _, include)) => {
+                    let preparation = prepare_compaction_scoped(
+                        &path_entries,
+                        include,
+                        previous_summary.clone(),
+                        &settings,
+                    );
+                    (
+                        PruneOutcome {
+                            entries: path_entries.clone(),
+                            pruned: Vec::new(),
+                            tokens_saved: 0,
+                            applied: false,
+                        },
+                        preparation,
+                    )
+                }
+                None => prepare_with_pruning(&path_entries, &settings, &prune_config),
+            };
+            let prior_covered = work_input
+                .as_ref()
+                .map(|(_, covered, _)| covered.clone())
+                .unwrap_or_default();
             let Some(preparation) = preparation else {
                 self.compaction_gate
                     .lock()
@@ -7218,52 +7552,86 @@ impl Core {
             }
             // all-or-nothing：摘要成功后校验“摘要期间”历史未被并发修改，再把 prune 的
             // context_edit 与 compaction 条目作为一个事务提交；任一步失败回滚内存。
-            let commit_result = self.with_session_mut(|manager| -> Result<(), AgentSessionError> {
-                if !summary_start.matches(manager) {
-                    return Err(AgentSessionError::other(
-                        "session history changed while compaction was in progress; refusing to commit",
-                    ));
-                }
-                let mut transaction = CommitTransaction::begin(manager);
-                if pruned.applied {
-                    for record in &pruned.pruned {
-                        match manager.append_context_edit(
-                            &record.entry_id,
-                            Some(ContextEditReplacement {
-                                content: JsonValue::String(record.notice.clone()),
-                            }),
-                        ) {
-                            Ok(edit_id) => transaction.record(&edit_id),
-                            Err(error) => {
-                                transaction.rollback(manager);
-                                return Err(AgentSessionError::other(error.to_string()));
+            let commit_result =
+                self.with_session_mut(|manager| -> Result<Option<String>, AgentSessionError> {
+                    if !summary_start.matches(manager) {
+                        return Err(AgentSessionError::other(
+                            "session history changed while compaction was in progress; refusing to commit",
+                        ));
+                    }
+                    let mut transaction = CommitTransaction::begin(manager);
+                    if pruned.applied {
+                        for record in &pruned.pruned {
+                            match manager.append_context_edit(
+                                &record.entry_id,
+                                Some(ContextEditReplacement {
+                                    content: JsonValue::String(record.notice.clone()),
+                                }),
+                            ) {
+                                Ok(edit_id) => transaction.record(&edit_id),
+                                Err(error) => {
+                                    transaction.rollback(manager);
+                                    return Err(AgentSessionError::other(error.to_string()));
+                                }
                             }
                         }
                     }
-                }
-                // 快照必须在 context_edit 之后重新捕获，才能通过提交时的并发校验。
-                let after_edits = HistorySnapshot::capture(manager);
-                match append_compaction_transactional(
-                    manager,
-                    &after_edits,
-                    &compaction.summary,
-                    Some(&compaction.first_kept_entry_id),
-                    compaction.tokens_before as f64,
-                    compaction.details.clone(),
-                    Some(from_extension),
-                    compaction.usage.clone(),
-                ) {
-                    Ok(id) => {
-                        transaction.record(&id);
-                        Ok(())
+                    // 快照必须在 context_edit 之后重新捕获，才能通过提交时的并发校验。
+                    let after_edits = HistorySnapshot::capture(manager);
+                    if let Some(scope) = applied_scope.as_ref() {
+                        let checkpoint = crate::work_context::WorkContextCheckpoint {
+                            work_uid: scope.work_uid.clone(),
+                            work_id: scope
+                                .work_id
+                                .map(|work_id| work_id.0.to_string())
+                                .unwrap_or_default(),
+                            summary: compaction.summary.clone(),
+                            covered_entry_ids: checkpoint_covered_ids(
+                                &scope.included_entry_ids,
+                                &compaction.first_kept_entry_id,
+                                &prior_covered,
+                            ),
+                            created_at_ms: now_ms().max(0) as u64,
+                            policy_version: crate::work_context::WORK_CONTEXT_POLICY_VERSION,
+                        };
+                        match append_work_checkpoint_transactional(
+                            manager,
+                            &after_edits,
+                            crate::work_context::WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE,
+                            crate::work_context::checkpoint_data(&checkpoint),
+                        ) {
+                            Ok(id) => {
+                                transaction.record(&id);
+                                Ok(Some(id))
+                            }
+                            Err(error) => {
+                                transaction.rollback(manager);
+                                Err(AgentSessionError::other(error.to_string()))
+                            }
+                        }
+                    } else {
+                        match append_compaction_transactional(
+                            manager,
+                            &after_edits,
+                            &compaction.summary,
+                            Some(&compaction.first_kept_entry_id),
+                            compaction.tokens_before as f64,
+                            compaction.details.clone(),
+                            Some(from_extension),
+                            compaction.usage.clone(),
+                        ) {
+                            Ok(id) => {
+                                transaction.record(&id);
+                                Ok(None)
+                            }
+                            Err(error) => {
+                                transaction.rollback(manager);
+                                Err(AgentSessionError::other(error.to_string()))
+                            }
+                        }
                     }
-                    Err(error) => {
-                        transaction.rollback(manager);
-                        Err(AgentSessionError::other(error.to_string()))
-                    }
-                }
-            });
-            commit_result?;
+                });
+            let checkpoint_entry_id = commit_result?;
             self.refresh_finalized_context();
             self.refresh_memory_after_compaction();
             // 压缩把部分 read 结果移出 live history：先整表失效，再用压缩前快照恢复
@@ -7317,7 +7685,11 @@ impl Core {
                 })
                 .await;
             // TS 重新扫描全部条目，取第一条摘要相同的压缩条目（可能不是刚追加的这条）。
-            let saved = self.first_compaction_entry_by_summary(&compaction.summary);
+            // P2-A：Applied 作用域持久化的是 checkpoint；事件携带同 id 的快照条目。
+            let saved = match checkpoint_entry_id.as_deref() {
+                Some(id) => Some(checkpoint_event_entry(id, &compaction, from_extension)),
+                None => self.first_compaction_entry_by_summary(&compaction.summary),
+            };
             if let Some(entry) = saved
                 && let Some(runner) = self.runner() {
                     let _ = runner
@@ -7327,6 +7699,7 @@ impl Core {
                             from_extension,
                             reason,
                             will_retry,
+                            work_checkpoint_entry_id: checkpoint_entry_id.clone(),
                         })))
                         .await;
                 }
@@ -7664,7 +8037,7 @@ impl Core {
                 return false;
             }
         };
-        self.commit_boundary_drafts(result.entries.clone());
+        self.commit_boundary_drafts(result.entries.clone()).await;
         self.flush_pending_custom_messages();
         let final_context = self.build_boundary_context(Vec::new(), "agent_before_settle");
         self.is_before_settle.store(false, Ordering::SeqCst);
@@ -9558,16 +9931,65 @@ impl Core {
             };
             let settings = self.compaction_settings(Some(&model));
             let path_entries = self.branch();
+            // P2-A：与自动压缩相同的作用域判定；Applied 下只写 Work checkpoint。
+            self.refresh_work_scope().await;
+            let applied_scope = match self.resolve_scope_sync(&self.projection()) {
+                Ok(scope)
+                    if scope.status == crate::work_context::ScopeStatus::Applied =>
+                {
+                    Some(scope)
+                }
+                Ok(_) => None,
+                Err(error) => return Err(AgentSessionError::ContextScope(error)),
+            };
             let history_snapshot = CompactionHistorySnapshot::capture(&path_entries)
                 .map_err(|error| AgentSessionError::other(error.to_string()))?;
             let history_hash = history_snapshot.hash();
             // 手动压缩忽略 no-op 缓存（用户显式要求），但仍复用 prune/事务/fallback。
             let prune_config = self.plan_prune_config();
-            let (pruned, preparation) =
-                prepare_with_pruning(&path_entries, &settings, &prune_config);
+            let work_input = applied_scope
+                .as_ref()
+                .map(|scope| self.work_compaction_input(&path_entries, scope));
+            let (pruned, preparation) = match work_input.as_ref() {
+                Some((previous_summary, _, include)) => {
+                    let preparation = prepare_compaction_scoped(
+                        &path_entries,
+                        include,
+                        previous_summary.clone(),
+                        &settings,
+                    );
+                    (
+                        PruneOutcome {
+                            entries: path_entries.clone(),
+                            pruned: Vec::new(),
+                            tokens_saved: 0,
+                            applied: false,
+                        },
+                        preparation,
+                    )
+                }
+                None => prepare_with_pruning(&path_entries, &settings, &prune_config),
+            };
+            let prior_covered = work_input
+                .as_ref()
+                .map(|(_, covered, _)| covered.clone())
+                .unwrap_or_default();
             let Some(preparation) = preparation else {
                 let last = path_entries.last();
                 if last.is_some_and(|entry| entry.kind() == "compaction") {
+                    return Err(AgentSessionError::AlreadyCompacted);
+                }
+                if let Some(scope) = applied_scope.as_ref()
+                    && let Some(last_entry) = last
+                    && crate::work_context::work_checkpoint(last_entry).is_some_and(|checkpoint| {
+                        checkpoint.work_uid == scope.work_uid
+                            && checkpoint.work_id
+                                == scope
+                                    .work_id
+                                    .map(|work_id| work_id.0.to_string())
+                                    .unwrap_or_default()
+                    })
+                {
                     return Err(AgentSessionError::AlreadyCompacted);
                 }
                 return Err(AgentSessionError::NothingToCompact);
@@ -9646,51 +10068,86 @@ impl Core {
             if token.is_cancelled() {
                 return Err(AgentSessionError::CompactionCancelled);
             }
-            // 与自动压缩相同的 all-or-nothing 提交：prune context_edit + compaction。
-            self.with_session_mut(|manager| -> Result<(), AgentSessionError> {
-                if !summary_start.matches(manager) {
-                    return Err(AgentSessionError::other(
-                        "session history changed while compaction was in progress; refusing to commit",
-                    ));
-                }
-                let mut transaction = CommitTransaction::begin(manager);
-                if pruned.applied {
-                    for record in &pruned.pruned {
-                        match manager.append_context_edit(
-                            &record.entry_id,
-                            Some(ContextEditReplacement {
-                                content: JsonValue::String(record.notice.clone()),
-                            }),
-                        ) {
-                            Ok(edit_id) => transaction.record(&edit_id),
-                            Err(error) => {
-                                transaction.rollback(manager);
-                                return Err(AgentSessionError::other(error.to_string()));
+            // 与自动压缩相同的 all-or-nothing 提交：prune context_edit + compaction/checkpoint。
+            let checkpoint_entry_id = self.with_session_mut(
+                |manager| -> Result<Option<String>, AgentSessionError> {
+                    if !summary_start.matches(manager) {
+                        return Err(AgentSessionError::other(
+                            "session history changed while compaction was in progress; refusing to commit",
+                        ));
+                    }
+                    let mut transaction = CommitTransaction::begin(manager);
+                    if pruned.applied {
+                        for record in &pruned.pruned {
+                            match manager.append_context_edit(
+                                &record.entry_id,
+                                Some(ContextEditReplacement {
+                                    content: JsonValue::String(record.notice.clone()),
+                                }),
+                            ) {
+                                Ok(edit_id) => transaction.record(&edit_id),
+                                Err(error) => {
+                                    transaction.rollback(manager);
+                                    return Err(AgentSessionError::other(error.to_string()));
+                                }
                             }
                         }
                     }
-                }
-                let after_edits = HistorySnapshot::capture(manager);
-                match append_compaction_transactional(
-                    manager,
-                    &after_edits,
-                    &compaction.summary,
-                    Some(&compaction.first_kept_entry_id),
-                    compaction.tokens_before as f64,
-                    compaction.details.clone(),
-                    Some(from_extension),
-                    compaction.usage.clone(),
-                ) {
-                    Ok(id) => {
-                        transaction.record(&id);
-                        Ok(())
+                    let after_edits = HistorySnapshot::capture(manager);
+                    if let Some(scope) = applied_scope.as_ref() {
+                        let checkpoint = crate::work_context::WorkContextCheckpoint {
+                            work_uid: scope.work_uid.clone(),
+                            work_id: scope
+                                .work_id
+                                .map(|work_id| work_id.0.to_string())
+                                .unwrap_or_default(),
+                            summary: compaction.summary.clone(),
+                            covered_entry_ids: checkpoint_covered_ids(
+                                &scope.included_entry_ids,
+                                &compaction.first_kept_entry_id,
+                                &prior_covered,
+                            ),
+                            created_at_ms: now_ms().max(0) as u64,
+                            policy_version: crate::work_context::WORK_CONTEXT_POLICY_VERSION,
+                        };
+                        match append_work_checkpoint_transactional(
+                            manager,
+                            &after_edits,
+                            crate::work_context::WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE,
+                            crate::work_context::checkpoint_data(&checkpoint),
+                        ) {
+                            Ok(id) => {
+                                transaction.record(&id);
+                                Ok(Some(id))
+                            }
+                            Err(error) => {
+                                transaction.rollback(manager);
+                                Err(AgentSessionError::other(error.to_string()))
+                            }
+                        }
+                    } else {
+                        match append_compaction_transactional(
+                            manager,
+                            &after_edits,
+                            &compaction.summary,
+                            Some(&compaction.first_kept_entry_id),
+                            compaction.tokens_before as f64,
+                            compaction.details.clone(),
+                            Some(from_extension),
+                            compaction.usage.clone(),
+                        ) {
+                            Ok(id) => {
+                                transaction.record(&id);
+                                Ok(None)
+                            }
+                            Err(error) => {
+                                transaction.rollback(manager);
+                                Err(AgentSessionError::other(error.to_string()))
+                            }
+                        }
                     }
-                    Err(error) => {
-                        transaction.rollback(manager);
-                        Err(AgentSessionError::other(error.to_string()))
-                    }
-                }
-            })?;
+                },
+            )?;
             self.refresh_finalized_context();
             self.refresh_memory_after_compaction();
             // 压缩删除 read 结果后，旧的读记录不能再授权 write/edit；随后按压缩前
@@ -9737,7 +10194,12 @@ impl Core {
                 })
                 .await;
             // TS：`newEntries.find(...)` 取第一条摘要相同的压缩条目。
-            if let Some(entry) = self.first_compaction_entry_by_summary(&compaction.summary)
+            // P2-A：Applied 作用域持久化的是 checkpoint；事件携带同 id 的快照条目。
+            let saved = match checkpoint_entry_id.as_deref() {
+                Some(id) => Some(checkpoint_event_entry(id, &compaction, from_extension)),
+                None => self.first_compaction_entry_by_summary(&compaction.summary),
+            };
+            if let Some(entry) = saved
                 && let Some(runner) = self.runner() {
                     let _ = runner
                         .emit(ExtensionEvent::Session(SessionEvent::Compact(SessionCompactEvent {
@@ -9746,6 +10208,7 @@ impl Core {
                             from_extension,
                             reason: CompactionReason::Manual,
                             will_retry: false,
+                            work_checkpoint_entry_id: checkpoint_entry_id.clone(),
                         })))
                         .await;
                 }
@@ -11260,7 +11723,7 @@ impl AgentSession {
             runtime,
             crate::subagent::SubagentRunOptions {
                 model,
-                stream_fn: Some(stream_simple_stream_fn()),
+                stream_fn: Some(self.core.attested_subagent_stream_fn()),
                 prompt,
                 cancel,
                 session_id: None,

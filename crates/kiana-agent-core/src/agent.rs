@@ -137,7 +137,7 @@ use crate::types::{
     AfterToolCallFn, AgentContext, AgentEvent, AgentLoopConfig, AgentLoopTurnUpdate, AgentMessage,
     AgentState, AgentTool, BeforeToolCallFn, BoxFuture, FinishTurnFn, GetApiKeyFn, GetMessagesFn,
     JsonValue, PrepareNextTurnContext, PrepareNextTurnFn, PrepareRequestFn, StreamFn,
-    ThinkingLevel, ToolExecutionMode, TransformContextFn,
+    StreamFnGuard, ThinkingLevel, ToolExecutionMode, TransformContextFn,
 };
 
 // TS: `export type { QueueMode } from "./types.ts";`
@@ -687,6 +687,8 @@ struct AgentConfig {
     convert_to_llm: ConvertToLlmFn,
     transform_context: Option<TransformContextFn>,
     stream_function: StreamFn,
+    /// 安装期守卫：`set_stream_function` 在写入前统一套用（P2-C）。
+    stream_function_guard: Option<StreamFnGuard>,
     get_api_key: Option<GetApiKeyFn>,
     on_payload: Option<OnPayloadFn>,
     on_payload_async: Option<OnPayloadAsyncFn>,
@@ -787,6 +789,7 @@ impl Agent {
                     convert_to_llm,
                     transform_context: options.transform_context,
                     stream_function,
+                    stream_function_guard: None,
                     get_api_key: options.get_api_key,
                     on_payload: options.on_payload,
                     on_payload_async: options.on_payload_async,
@@ -1022,8 +1025,24 @@ impl Agent {
     }
 
     /// `streamFunction = f`。
+    ///
+    /// 安装了守卫时（`set_stream_function_guard`），新函数会先被守卫包装再写入；
+    /// 守卫在配置锁之外执行，避免守卫内部再次读取配置造成死锁。
     pub fn set_stream_function(&self, stream_function: StreamFn) {
+        let guard = lock(&self.inner.config).stream_function_guard.clone();
+        let stream_function = match guard {
+            Some(guard) => guard(stream_function),
+            None => stream_function,
+        };
         lock(&self.inner.config).stream_function = stream_function;
+    }
+
+    /// 安装/移除流函数守卫。
+    ///
+    /// 只影响之后的 `set_stream_function` 调用，不改写当前函数（会话在构造期先安装
+    /// 自己的包装，再安装守卫）。
+    pub fn set_stream_function_guard(&self, guard: Option<StreamFnGuard>) {
+        lock(&self.inner.config).stream_function_guard = guard;
     }
 
     /// `getApiKey`。

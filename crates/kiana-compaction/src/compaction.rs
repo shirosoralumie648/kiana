@@ -2392,8 +2392,74 @@ pub fn prepare_compaction(
         previous_summary = compaction_summary_text(&projected_entries[index].source_entry);
         boundary_start = index + 1;
     }
-    let boundary_end = projected_entries.len();
     let tokens_before = estimate_projected_context_tokens(&projection, path_entries).tokens;
+    prepare_from_projected(
+        projected_entries,
+        &source_entries,
+        prev_compaction_index,
+        previous_summary,
+        boundary_start,
+        tokens_before,
+        settings,
+    )
+}
+
+/// Work-scoped 压缩准备：只对 `include_entry_ids` 指定的条目做切点与摘要输入。
+///
+/// 活动 Work 下不写全局 compaction，因此没有“最近压缩边界”可继承；`previous_summary`
+/// 由调用方从该 Work 的最新 checkpoint（或作用域内旧压缩）提供。其余切点/消息/文件
+/// 逻辑与 [`prepare_compaction`] 共用 [`prepare_from_projected`]。
+pub fn prepare_compaction_scoped(
+    path_entries: &[SessionEntry],
+    include_entry_ids: &std::collections::HashSet<String>,
+    previous_summary: Option<String>,
+    settings: &CompactionSettings,
+) -> Option<CompactionPreparation> {
+    let projection = build_session_projection(path_entries, LeafId::Unspecified, None);
+    let scoped_projection = SessionProjection {
+        entries: projection
+            .entries
+            .iter()
+            .filter(|entry| include_entry_ids.contains(entry.source_entry.id()))
+            .cloned()
+            .collect(),
+        thinking_level: projection.thinking_level.clone(),
+        model: projection.model.clone(),
+        ..projection.clone()
+    };
+    let projected_entries = &scoped_projection.entries;
+    if projected_entries.is_empty() {
+        return None;
+    }
+    let source_entries: Vec<SessionEntry> = projected_entries
+        .iter()
+        .map(|entry| entry.source_entry.clone())
+        .collect();
+    let tokens_before =
+        estimate_projected_context_tokens(&scoped_projection, &source_entries).tokens;
+    prepare_from_projected(
+        projected_entries,
+        &source_entries,
+        None,
+        previous_summary,
+        0,
+        tokens_before,
+        settings,
+    )
+}
+
+/// 阶段 3–5：在给定的投影条目上选切点、切分消息并收集文件操作。
+#[allow(clippy::too_many_arguments)]
+fn prepare_from_projected(
+    projected_entries: &[ProjectedSessionEntry],
+    source_entries: &[SessionEntry],
+    prev_compaction_index: Option<usize>,
+    previous_summary: Option<String>,
+    boundary_start: usize,
+    tokens_before: u64,
+    settings: &CompactionSettings,
+) -> Option<CompactionPreparation> {
+    let boundary_end = projected_entries.len();
     // 阶段 3：只在压缩边界之后选切点，压缩条目本身与它之前的历史不参与。
     let cut_point = find_projected_cut_point(
         projected_entries,
@@ -2446,7 +2512,7 @@ pub fn prepare_compaction(
     // 阶段 5：文件操作 = 上一次压缩 details + 本次消息中的 toolCall（turn 前缀也计入）。
     let mut file_ops = extract_file_operations(
         &messages_to_summarize,
-        &source_entries,
+        source_entries,
         prev_compaction_index,
     );
     if cut_point.is_split_turn {

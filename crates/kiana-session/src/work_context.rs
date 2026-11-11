@@ -11,8 +11,8 @@
 //! - 若当前投影里找不到 focus 标记（被压缩裁剪掉，或旧会话），退化为完整投影并在
 //!   revision 里记录 `focusApplied=false`，绝不因为标记缺失而丢失上下文。
 //!
-//! 已知边界：压缩摘要属于公共基线，若摘要写在 B 的片段之后，可能包含 B 的信息；
-//! 按 Work 分别压缩不在 W-02 范围内（见 ADR-009/W-02 记录）。
+//! 压缩：活动 Work 下写 `kiana.work.context_checkpoint` custom entry（I11），
+//! 只覆盖该 Work 的请求视图；LegacyChat 仍写全局 compaction。
 
 use kiana_agent_core::types::{AgentContext, AgentMessage};
 use kiana_ai::types::JsonValue;
@@ -26,6 +26,12 @@ pub const ACTIVE_WORK_CUSTOM_TYPE: &str = "kiana.work.focus";
 
 /// 显式 LegacyChat 开关（用户确认跳过 WorkFocusRequired）。
 pub const LEGACY_SCOPE_CUSTOM_TYPE: &str = "kiana.work.legacy";
+
+/// Work-scoped 压缩 checkpoint 的 custom entry 类型。
+///
+/// 活动 Work 下压缩只写该条目，不写全局 `SessionEntry::Compaction`；replay 时只有
+/// 匹配当前 Work 的最新 checkpoint 作为基线，其它 Work 的条目仍按归属过滤。
+pub const WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE: &str = "kiana.work.context_checkpoint";
 
 /// 上下文策略版本；策略变化时必须递增，revision 里如实记录。
 pub const WORK_CONTEXT_POLICY_VERSION: u32 = 2;
@@ -94,6 +100,127 @@ pub fn legacy_mode_from_entries(entries: &[SessionEntry]) -> bool {
     false
 }
 
+/// Work-scoped 压缩 checkpoint 的持久化载荷。
+///
+/// `covered_entry_ids` 是“已被摘要替代”的条目 id（基线 + 该 Work 片段）；replay
+/// 按 id 跳过这些条目，原始 JSONL 不删改。其它 Work 的条目永远不该出现在这里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkContextCheckpoint {
+    /// Work 全局 uid（旧账本可能缺失）。
+    pub work_uid: Option<String>,
+    /// 会话内数字 Work id（十进制字符串，避免 JS 数字舍入）。
+    pub work_id: String,
+    /// 压缩摘要。
+    pub summary: String,
+    /// 已被该摘要覆盖的条目 id。
+    pub covered_entry_ids: Vec<String>,
+    /// 创建时间（Unix 毫秒）。
+    pub created_at_ms: u64,
+    /// 生成该 checkpoint 的策略版本。
+    pub policy_version: u32,
+}
+
+/// 构造 `append_custom_entry` 的 data（键名与规范一致）。
+pub fn checkpoint_data(checkpoint: &WorkContextCheckpoint) -> JsonValue {
+    serde_json::json!({
+        "workUid": checkpoint.work_uid,
+        "workId": checkpoint.work_id,
+        "summary": checkpoint.summary,
+        "coveredEntryIds": checkpoint.covered_entry_ids,
+        "createdAtMs": checkpoint.created_at_ms,
+        "policyVersion": checkpoint.policy_version,
+    })
+}
+
+/// 解析一条 custom entry；不是 checkpoint 或不可解析时返回 `None`。
+pub fn work_checkpoint(entry: &SessionEntry) -> Option<WorkContextCheckpoint> {
+    let SessionEntry::Custom(custom) = entry else {
+        return None;
+    };
+    if custom.custom_type != WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE {
+        return None;
+    }
+    let data = custom.data.as_ref()?;
+    let summary = data.get("summary")?.as_str()?.to_string();
+    let work_id = match data.get("workId")? {
+        JsonValue::String(text) => text.clone(),
+        JsonValue::Number(number) => number.as_i64()?.to_string(),
+        _ => return None,
+    };
+    let covered_entry_ids = data
+        .get("coveredEntryIds")
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(WorkContextCheckpoint {
+        work_uid: data
+            .get("workUid")
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string),
+        work_id,
+        summary,
+        covered_entry_ids,
+        created_at_ms: data
+            .get("createdAtMs")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        policy_version: data
+            .get("policyVersion")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1) as u32,
+    })
+}
+
+/// checkpoint 是否属于当前 Work。
+///
+/// 严格规则：双方都有 uid 时必须相等；只有一方有 uid 时不匹配（陈旧/跨 fork 数据），
+/// 双方都没有 uid 时才退回比较数字 id。
+fn checkpoint_matches(
+    checkpoint: &WorkContextCheckpoint,
+    active: WorkId,
+    work_uid: Option<&str>,
+) -> bool {
+    match (checkpoint.work_uid.as_deref(), work_uid) {
+        (Some(left), Some(right)) => left == right,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => checkpoint.work_id == active.0.to_string(),
+    }
+}
+
+/// 分支里属于当前 Work 的最新 checkpoint（entry id + 载荷）。
+pub fn latest_work_checkpoint(
+    history: &[SessionEntry],
+    active: WorkId,
+    work_uid: Option<&str>,
+) -> Option<(String, WorkContextCheckpoint)> {
+    let mut found = None;
+    for entry in history {
+        if let Some(checkpoint) = work_checkpoint(entry)
+            && checkpoint_matches(&checkpoint, active, work_uid)
+        {
+            found = Some((entry.id().to_string(), checkpoint));
+        }
+    }
+    found
+}
+
+/// checkpoint 对应的基线消息（compactionSummary 角色，不提升为 system）。
+pub fn checkpoint_message(checkpoint: &WorkContextCheckpoint) -> AgentMessage {
+    let timestamp = kiana_ai::model_catalog::js_date_to_iso_string(checkpoint.created_at_ms as i64);
+    kiana_session_core::messages::create_compaction_summary_message(
+        &checkpoint.summary,
+        0.0,
+        &timestamp,
+    )
+    .to_agent_message()
+}
+
 /// 会话是否出现过 Work 焦点历史（包括已清除/损坏的标记）。
 pub fn has_focus_history(entries: &[SessionEntry]) -> bool {
     entries.iter().any(|entry| focus_work_id(entry).is_some())
@@ -128,6 +255,8 @@ pub struct ScopedProjection {
 pub enum RequestPurpose {
     /// 主 assistant 请求（经过 prepare/transform）。
     MainTurn,
+    /// 子代理 / reviewer 的一次 LLM 分发。
+    SubagentTurn,
     /// 压缩摘要。
     Compaction,
     /// 分支摘要。
@@ -243,11 +372,34 @@ pub fn scope_projection(
     let Some(active) = active_work_id else {
         return unscoped_projection(projection);
     };
+    // 无 history 时只能按数字 id 匹配 checkpoint（uid 校验由 resolve_scope 路径负责）。
+    let mut checkpoint: Option<(String, WorkContextCheckpoint)> = None;
+    for projected in &projection.entries {
+        if let Some(candidate) = work_checkpoint(&projected.source_entry)
+            && candidate.work_id == active.0.to_string()
+        {
+            checkpoint = Some((projected.source_entry.id().to_string(), candidate));
+        }
+    }
+    let covered: std::collections::HashSet<&str> = checkpoint
+        .as_ref()
+        .map(|(_, checkpoint)| {
+            checkpoint
+                .covered_entry_ids
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut focus: Option<WorkId> = None;
     let mut saw_marker = false;
     let mut messages = Vec::new();
     let mut included_entry_ids = Vec::new();
     let mut excluded_entries = 0usize;
+    if let Some((checkpoint_id, checkpoint_value)) = &checkpoint {
+        messages.push(checkpoint_message(checkpoint_value));
+        included_entry_ids.push(checkpoint_id.clone());
+    }
     for projected in &projection.entries {
         if let Some(marker) = focus_work_id(&projected.source_entry) {
             saw_marker = true;
@@ -257,19 +409,28 @@ pub fn scope_projection(
         if projected.messages.is_empty() {
             continue;
         }
-        let always_keep = matches!(&projected.source_entry, SessionEntry::Compaction(_))
-            || projected
-                .messages
-                .iter()
-                .all(|message| message.role() == "system");
+        let entry_id = projected.source_entry.id().to_string();
+        if covered.contains(entry_id.as_str()) {
+            excluded_entries = excluded_entries.saturating_add(1);
+            continue;
+        }
+        // checkpoint 已吸收旧压缩摘要，避免与基线重复。
+        if checkpoint.is_some() && matches!(&projected.source_entry, SessionEntry::Compaction(_)) {
+            excluded_entries = excluded_entries.saturating_add(1);
+            continue;
+        }
+        let always_keep = projected
+            .messages
+            .iter()
+            .all(|message| message.role() == "system");
         if always_keep || focus.is_none() || focus == Some(active) {
             messages.extend(projected.messages.iter().cloned());
-            included_entry_ids.push(projected.source_entry.id().to_string());
+            included_entry_ids.push(entry_id);
         } else {
             excluded_entries = excluded_entries.saturating_add(1);
         }
     }
-    if !saw_marker {
+    if !saw_marker && checkpoint.is_none() {
         // 标记被压缩裁剪或来自旧会话：完整投影最安全；revision 记录退化事实。
         let mut unscoped = unscoped_projection(projection);
         unscoped.work_id = Some(active);
@@ -375,14 +536,8 @@ pub fn resolve_scope(
                     active.0
                 ));
             }
-            let mut scoped = scope_projection_with_history(projection, history, active);
-            if !scoped.marker_found {
-                return degraded(format!(
-                    "focus marker for work {} is missing from the branch history",
-                    active.0
-                ));
-            }
-            if input.ledger_present {
+            // 先校验账本 header，再投影：checkpoint 归属需要权威 uid。
+            let resolved_header = if input.ledger_present {
                 let Some(header) = header(active) else {
                     return degraded(format!(
                         "work {} is not present in this conversation's ledger",
@@ -398,6 +553,22 @@ pub fn resolve_scope(
                         active.0
                     ));
                 }
+                Some(header)
+            } else {
+                None
+            };
+            let work_uid = resolved_header
+                .as_ref()
+                .map(|header| header.work_uid.as_str());
+            let mut scoped =
+                scope_projection_with_history_for(projection, history, active, work_uid);
+            if !scoped.marker_found {
+                return degraded(format!(
+                    "focus marker for work {} is missing from the branch history",
+                    active.0
+                ));
+            }
+            if let Some(header) = resolved_header {
                 scoped.work_uid = Some(header.work_uid);
             }
             scoped.status = ScopeStatus::Applied;
@@ -435,6 +606,16 @@ pub fn scope_projection_with_history(
     history: &[SessionEntry],
     active: WorkId,
 ) -> ScopedProjection {
+    scope_projection_with_history_for(projection, history, active, None)
+}
+
+/// [`scope_projection_with_history`] 的完整形态：带 Work uid 时只应用匹配的 checkpoint。
+pub fn scope_projection_with_history_for(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    active: WorkId,
+    work_uid: Option<&str>,
+) -> ScopedProjection {
     let mut owners: std::collections::HashMap<String, Option<WorkId>> =
         std::collections::HashMap::new();
     let mut current: Option<WorkId> = None;
@@ -447,9 +628,24 @@ pub fn scope_projection_with_history(
         }
         owners.insert(entry.id().to_string(), current);
     }
+    let checkpoint = latest_work_checkpoint(history, active, work_uid);
+    let covered: std::collections::HashSet<&str> = checkpoint
+        .as_ref()
+        .map(|(_, checkpoint)| {
+            checkpoint
+                .covered_entry_ids
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut messages = Vec::new();
     let mut included_entry_ids = Vec::new();
     let mut excluded_entries = 0usize;
+    if let Some((checkpoint_id, checkpoint_value)) = &checkpoint {
+        messages.push(checkpoint_message(checkpoint_value));
+        included_entry_ids.push(checkpoint_id.clone());
+    }
     for projected in &projection.entries {
         if focus_work_id(&projected.source_entry).is_some() {
             marker_found = true;
@@ -458,15 +654,24 @@ pub fn scope_projection_with_history(
         if projected.messages.is_empty() {
             continue;
         }
-        let always_keep = matches!(&projected.source_entry, SessionEntry::Compaction(_))
-            || projected
-                .messages
-                .iter()
-                .all(|message| message.role() == "system");
-        let owner = owners.get(projected.source_entry.id()).copied().flatten();
+        let entry_id = projected.source_entry.id().to_string();
+        if covered.contains(entry_id.as_str()) {
+            excluded_entries = excluded_entries.saturating_add(1);
+            continue;
+        }
+        // checkpoint 已吸收旧压缩摘要，避免与基线重复。
+        if checkpoint.is_some() && matches!(&projected.source_entry, SessionEntry::Compaction(_)) {
+            excluded_entries = excluded_entries.saturating_add(1);
+            continue;
+        }
+        let always_keep = projected
+            .messages
+            .iter()
+            .all(|message| message.role() == "system");
+        let owner = owners.get(&entry_id).copied().flatten();
         if always_keep || owner.is_none() || owner == Some(active) {
             messages.extend(projected.messages.iter().cloned());
-            included_entry_ids.push(projected.source_entry.id().to_string());
+            included_entry_ids.push(entry_id);
         } else {
             excluded_entries = excluded_entries.saturating_add(1);
         }

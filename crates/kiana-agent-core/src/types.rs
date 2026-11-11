@@ -906,6 +906,13 @@ pub type StreamFn = std::sync::Arc<
         + Sync,
 >;
 
+/// `Agent::set_stream_function` 的安装期守卫。
+///
+/// 宿主在构造后替换流函数时由 `Agent` 统一套用会话包装（dispatch attestation /
+/// request policy），避免直接替换绕过会话编译器。守卫必须是纯函数：不得调用
+/// `Agent::stream_function()`，否则与配置锁相互递归。
+pub type StreamFnGuard = std::sync::Arc<dyn Fn(StreamFn) -> StreamFn + Send + Sync>;
+
 /// `AgentLoopConfig`：`SimpleStreamOptions` 的扩展 + 必需回调。
 ///
 /// 所有钩子都是 `Option<Arc<dyn Fn ...>>`；TS 的同步/异步混用（`T | Promise<T>`）

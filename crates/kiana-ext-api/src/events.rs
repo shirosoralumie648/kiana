@@ -971,6 +971,12 @@ pub struct SessionCompactEvent {
     pub reason: CompactionReason,
     /// 溢出恢复时被中止的 turn 是否会在压缩后重试。
     pub will_retry: bool,
+    /// Work-scoped 压缩的持久化条目 id（`kiana.work.context_checkpoint`）。
+    ///
+    /// `Some` 时 `compaction_entry` 是事件快照：真正的持久化形态是 custom entry，
+    /// 其 id 与该字段一致，扩展可据此从会话历史读取原文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_checkpoint_entry_id: Option<String>,
 }
 
 /// 上下文压缩失败/中止事件。TS: `types.ts#SessionCompactFailedEvent`。

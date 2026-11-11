@@ -392,14 +392,31 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             .await
             .expect("overflow prompt");
 
+        let checkpoint = harness
+            .session
+            .session_manager()
+            .get_entries()
+            .iter()
+            .filter_map(kiana_session::work_context::work_checkpoint)
+            .find(|checkpoint| checkpoint.work_id == "1")
+            .expect("the overflow path must have written a Work checkpoint");
         assert!(
-            harness
+            checkpoint.summary.contains("alpha-token-123"),
+            "checkpoint summary: {}",
+            checkpoint.summary
+        );
+        assert!(
+            !checkpoint.covered_entry_ids.is_empty(),
+            "checkpoint must cover the summarized entries"
+        );
+        assert!(
+            !harness
                 .session
                 .session_manager()
                 .get_entries()
                 .iter()
                 .any(|entry| matches!(entry, SessionEntry::Compaction(_))),
-            "the overflow path must have written a compaction entry"
+            "Work-scoped compaction must not write a global compaction entry"
         );
         let requests = captured
             .lock()
