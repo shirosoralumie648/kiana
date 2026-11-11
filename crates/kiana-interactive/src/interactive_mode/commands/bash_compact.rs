@@ -81,6 +81,13 @@ impl InteractiveMode {
         command: String,
         exclude_from_context: bool,
     ) {
+        // SEC-01-07：用户的 `!cmd` 也是 bash 执行入口；扩展 user_bash 可能自行
+        // 执行命令，必须在发出事件前过凭据地板与权限引擎。
+        let refusal = self.session().bash_permission_refusal(&command).await;
+        if let Some(reason) = refusal {
+            self.show_error(&reason);
+            return;
+        }
         let extension_runner = self.session().extension_runner();
         let event = UserBashEvent {
             event_type: UserBashEventType::UserBash,
