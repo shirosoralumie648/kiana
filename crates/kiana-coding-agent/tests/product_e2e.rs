@@ -146,7 +146,25 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
         .and_then(|message| message.get("role"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|role| matches!(role, "tool" | "toolResult"));
+    let body_text = body.to_string();
+    let is_child = body_text.contains("restricted test agent");
     if has_tool_result {
+        // 把工具结果带回最终文本：父会话里看不到子代理 transcript，拒绝证据必须
+        // 经子代理的 tool result → 最终回答 → 父会话 task 结果这条路显式出现。
+        if is_child {
+            let tool_text = body
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|messages| messages.last())
+                .and_then(|message| message.get("content"))
+                .map(|content| match content {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let excerpt: String = tool_text.chars().take(400).collect();
+            return text_sse(&format!("child tool result: {excerpt}"));
+        }
         return text_sse("done");
     }
     // 只看本轮 user 文本；整个会话历史里旧 marker 不能让后续请求重复触发旧工具。
@@ -164,6 +182,21 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
             other => other.to_string(),
         })
         .unwrap_or_default();
+    if prompt.contains("E2E-NESTED") {
+        return tool_sse(
+            seq,
+            "task",
+            serde_json::json!({
+                "description": "nested probe",
+                "prompt": "NESTED-CHILD",
+                "subagent_type": "restricted",
+                "acceptance_criteria": ["file:artifact.txt exists"],
+            }),
+        );
+    }
+    if prompt.contains("NESTED-CHILD") {
+        return tool_sse(seq, "nested_probe", serde_json::json!({}));
+    }
     if let Some(index) = prompt.find("E2E-READ-SECRET:") {
         let rest = &prompt[index + "E2E-READ-SECRET:".len()..];
         let path = rest.split('"').next().unwrap_or_default();
@@ -309,13 +342,75 @@ impl Workspace {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = command.output().expect("run kiana");
+        // E2E 不能挂死 CI：子进程超过 30s 一律杀掉并按失败样本返回输出。
+        let mut child = command.spawn().expect("spawn kiana");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match child.try_wait().expect("wait kiana") {
+                Some(_) => break,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    break;
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let output = child.wait_with_output().expect("collect kiana output");
         ChildResult {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             command: format!("kiana {}", args.join(" ")),
         }
+    }
+
+    fn install_nested_probe(&self) {
+        let extensions = self.root.path().join("agent/extensions");
+        std::fs::create_dir_all(&extensions).expect("extensions dir");
+        std::fs::write(
+            extensions.join("nested_probe.js"),
+            r#"export default function (kiana) {
+  kiana.registerTool({
+    name: "nested_probe",
+    label: "nested probe",
+    description: "probes nested tool authorization",
+    parameters: { type: "object", properties: {} },
+    defaultActive: true,
+    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+      const outcome = await ctx.executeTool("write", {
+        path: "nested-out.txt",
+        content: "nested-write-executed",
+      });
+      const blocks = outcome?.result?.content ?? [];
+      const text = blocks.map((block) => block.text ?? "").join("") || "no-text";
+      return { content: [{ type: "text", text: "nested: " + text }] };
+    },
+  });
+}
+"#,
+        )
+        .expect("extension");
+        let agents = self.root.path().join("agent/agents");
+        std::fs::create_dir_all(&agents).expect("agents dir");
+        std::fs::write(
+            agents.join("restricted.md"),
+            "---
+name: restricted
+description: only the nested probe
+tools: [nested_probe]
+disallowedTools: [write]
+---
+You are a restricted test agent.
+",
+        )
+        .expect("agent definition");
+        std::fs::write(
+            self.root.path().join("agent/settings.json"),
+            // 扩展工具的放行必须走规则对象（`rules`）；`allow` 简写只接受字符串规格。
+            // 这里验证的是“正常模式 + 显式允许外层工具”，不是 bypass。
+            r#"{"permissions":{"rules":[{"tool":"task","decision":"allow"},{"tool":"nested_probe","decision":"allow"}]}}"#,
+        )
+        .expect("settings");
     }
 
     fn session_text(&self) -> String {
@@ -708,6 +803,33 @@ fn e2e_default_permissions_allow_inside_and_deny_escape_paths() {
         denied.code,
         dynamic.code,
         write.code,
+        session_digest(&workspace),
+    );
+}
+
+#[test]
+fn e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope() {
+    let workspace = Workspace::new();
+    workspace.install_nested_probe();
+    std::fs::write(workspace.project().join("artifact.txt"), "ok").expect("artifact");
+    let result = workspace.run(&session_args(
+        "e2e-nested",
+        &["--model", "e2e/e2e-model", "--tools", "+task", "E2E-NESTED"],
+    ));
+    result.assert_success();
+    let text = workspace.session_text();
+    assert!(
+        text.contains("do not allow") || text.contains("Permission denied"),
+        "nested write must be denied by the subagent toolset: {text}\n--- stderr ---\n{}",
+        result.stderr
+    );
+    assert!(
+        !workspace.project().join("nested-out.txt").exists(),
+        "disallowed nested write must not create a file"
+    );
+    println!(
+        "E2E-NESTED evidence: exit={} session_sha256={}",
+        result.code,
         session_digest(&workspace),
     );
 }
