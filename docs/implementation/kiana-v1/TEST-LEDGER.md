@@ -172,6 +172,12 @@
 | 97 | P2 回归 | `cargo nextest run -p kiana-session` | 0 | 986/0/5 | P2 全 crate 回归；耗时 104.4s |
 | 98 | P2 产品入口 | `cargo nextest run -p kiana-coding-agent --test cli_smoke` | 0 | 15/0/0 | `/work` usage golden 含 `legacy on\|off`；print 模式零模型请求不变 |
 | 99 | 格式 | `cargo fmt --check -p kiana-session -p kiana-coding-agent` | 0 | — | 提交 `9c85181` 前手工按 rustfmt 建议修正 |
+| 100 | P2-A checkpoint | `cargo nextest run -p kiana-session --test work_checkpoint_isolation` | 0 | 2/0/0 | A 的摘要输入不含 B secret；A checkpoint 字段/covered 完整；无全局 compaction；B 看不到 A 摘要；回 A 以自己的 checkpoint 为基线；LegacyChat 仍写全局 compaction |
+| 101 | P2-A 溢出回归 | `cargo nextest run -p kiana-session --test work_context_projection` | 0 | 4/0/0 | overflow 写 checkpoint；无全局 Compaction；A 事实保留、B 不泄漏；revision digest 与实际 payload 一致 |
+| 102 | P2-B/C 定向 | `cargo nextest run -p kiana-session --test stream_fn_bypass --test task_tool` | 0 | 4+8/0/0 | 构造后替换被重包装；恢复会话 wrapper 不双重包装；直接 dispatch → Missing；非 faux 委派子代理 attestation 成功 |
+| 103 | P2 回归 | `cargo nextest run -p kiana-session` | 0 | 993/0/5 | P2-A/B/C 全 crate 回归；耗时 105.1s |
+| 104 | 压缩/核心 | `cargo nextest run -p kiana-compaction -p kiana-session-core` | 0 | 440/0/2 | prepare 重构、scoped prepare、checkpoint 事务与既有压缩语义无回归 |
+| 105 | 事件契约 | `cargo nextest run -p kiana-ext-api` | 0 | 81/0/0 | `SessionCompactEvent.workCheckpointEntryId` 可选字段向后兼容 |
 
 ## 环境事件
 

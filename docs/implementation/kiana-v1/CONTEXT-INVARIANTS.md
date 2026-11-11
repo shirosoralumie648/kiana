@@ -1,6 +1,6 @@
 # Kiana V1.1 — Context Compiler Invariants
 
-- 状态：设计裁决；实现见 P2
+- 状态：设计已裁决；P2 已实现（`9c85181`、`eaed322`），待独立 Gate 审查
 - 目标：所有最终 Provider Request 经过唯一强制路径，任何入口不能旁路
 - 证据：V1.1 审计 F-02（`agent_session.rs:6096`、`6193/6293`）
 
@@ -41,6 +41,21 @@ impl Core {
   但无焦点 → `WorkFocusRequired`）。
 - SDK 自定义 `stream_fn` 经现有 session policy wrapper；wrapper 必须要求 attestation。
 - RPC/print/interactive 不直接构造请求。
+
+### 1.1 已声明豁免与覆盖边界（2026-11-11，`eaed322`）
+
+以下路径不经过会话 dispatch attestation，是显式声明的辅助/受信通道；它们不承载
+Work 作用域的主请求，也不得把 Work 内容提升为 system：
+
+- **memory side query**（`ProviderMemoryModel::complete`）：辅助查询，与会话 turn 分离；
+- **cache warmer replay**（`kiana-config/src/cache/warmer.rs`）：重放一次已准入请求的快照；
+- **扩展 `modelRegistry` / `kiana-ai.provider-stream`**：受信扩展传输，扩展自行负责；
+- **`on_payload` / `before_provider_request`**：发生在 digest 计算之后。attestation 覆盖
+  “编译/分发输入”，不覆盖 provider adapter 的最终 wire body；需要 wire 完整性时应增加
+  adapter 级摘要，当前不在 V1.1 范围。
+
+上述路径若提升为强制路径，必须先补测试再改代码；在此之前不得宣称“所有请求均有
+attestation”。
 
 ## 2. 不变量
 
