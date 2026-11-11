@@ -234,11 +234,23 @@ async fn work_command_creates_runs_verifies_closes_and_forks() {
         assert!(runs.contains("run-1"), "{runs}");
         assert!(runs.contains("failed"), "{runs}");
 
-        let accepted = execute_headless(&harness.session, "/work accept 1")
+        // VER-01：失败 Run 不能被裸 accept 变成独立验证通过。
+        let refused = execute_headless(&harness.session, "/work accept 1")
             .await
             .expect("panel command")
-            .expect("accept");
-        assert_eq!(accepted, "Work 1: accepted");
+            .expect_err("a failed run must not be accepted without an override");
+        assert!(refused.contains("verification: rejected"), "{refused}");
+        let accepted = execute_headless(
+            &harness.session,
+            "/work accept 1 --force --reason manual review",
+        )
+        .await
+        .expect("panel command")
+        .expect("user override");
+        assert_eq!(
+            accepted,
+            "Work 1: user_accepted_unverified (user override; not independently verified)"
+        );
 
         let forked = execute_headless(&harness.session, "/work fork 1")
             .await

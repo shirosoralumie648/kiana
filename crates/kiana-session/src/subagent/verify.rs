@@ -83,6 +83,53 @@ impl WorkVerification {
     }
 }
 
+/// 统一 Verification Gate 的三态结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkVerdict {
+    /// 证据、冻结规则与 workspace revision 全部通过。
+    Accepted,
+    /// 确定性失败（失败 Run、证据被篡改、criterion 不成立）。
+    Rejected,
+    /// 证据不足或无法判定；不得写 Accepted。
+    Unverified,
+}
+
+impl WorkVerdict {
+    /// 稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// 一次独立验证的完整结论（用于 CLI/RPC/SDK 与审计条目）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkAcceptanceDecision {
+    /// Work 身份。
+    pub work_id: WorkId,
+    /// 被验证的 Run（最新终态 Run）。
+    pub run_id: Option<String>,
+    /// 三态结论。
+    pub verdict: WorkVerdict,
+    /// 创建/提交时冻结的 criteria。
+    pub criteria: Vec<String>,
+    /// criteria 的规范化 sha256。
+    pub criteria_hash: String,
+    /// 实际工作区的 revision（`git:<sha>`，dirty 时带 `+dirty`）；无法确定时 `None`。
+    pub workspace_revision: Option<String>,
+    /// 证据复核统计。
+    pub evidence_verified: usize,
+    /// 哈希不一致的条数。
+    pub evidence_mismatches: usize,
+    /// 无法复核的条数。
+    pub evidence_unverifiable: usize,
+    /// 人类可读的判定理由（稳定、有界）。
+    pub reasons: Vec<String>,
+}
+
 /// 复核一条持久化 WorkResult 的全部证据。
 ///
 /// 调用方应传入从 [`super::WorkStore::load`] 读回的 `WorkResult`；把运行中仍在

@@ -906,6 +906,10 @@ pub enum WorkLifecycle {
     Submitted,
     /// 验收通过。
     Accepted,
+    /// 用户显式覆盖了未通过的验收；不是独立验证成功。
+    UserAcceptedUnverified,
+    /// 审批已批准但执行结果无法确定；禁止自动重放，需要人工对账。
+    NeedsManualReconciliation,
     /// 验收确定性失败。
     Rejected,
     /// 用户关闭（可再归档）。
@@ -923,6 +927,8 @@ impl WorkLifecycle {
             Self::AwaitingApproval => "awaiting_approval",
             Self::Submitted => "submitted",
             Self::Accepted => "accepted",
+            Self::UserAcceptedUnverified => "user_accepted_unverified",
+            Self::NeedsManualReconciliation => "needs_manual_reconciliation",
             Self::Rejected => "rejected",
             Self::Closed => "closed",
             Self::Archived => "archived",
@@ -937,6 +943,12 @@ impl WorkLifecycle {
             "awaiting_approval" | "awaiting-approval" => Some(Self::AwaitingApproval),
             "submitted" => Some(Self::Submitted),
             "accepted" => Some(Self::Accepted),
+            "user_accepted_unverified" | "user-accepted-unverified" => {
+                Some(Self::UserAcceptedUnverified)
+            }
+            "needs_manual_reconciliation" | "needs-manual-reconciliation" => {
+                Some(Self::NeedsManualReconciliation)
+            }
             "rejected" => Some(Self::Rejected),
             "closed" => Some(Self::Closed),
             "archived" => Some(Self::Archived),
@@ -951,7 +963,14 @@ impl WorkLifecycle {
 
     /// 是否终态（不再自动演进）。
     pub fn is_final(self) -> bool {
-        matches!(self, Self::Accepted | Self::Closed | Self::Archived)
+        matches!(
+            self,
+            Self::Accepted
+                | Self::UserAcceptedUnverified
+                | Self::NeedsManualReconciliation
+                | Self::Closed
+                | Self::Archived
+        )
     }
 }
 
@@ -1115,6 +1134,8 @@ pub struct WorkRecoveryReport {
     pub skipped_live: Vec<WorkId>,
     /// 审批未决（`awaiting_approval`）而保留非终态的任务。
     pub awaiting_approval: Vec<WorkId>,
+    /// 审批已批准但执行结果无法确定、需要人工对账的任务。
+    pub needs_reconciliation: Vec<WorkId>,
 }
 
 /// 进程内活 Work 登记表（带引用计数）。
@@ -1495,6 +1516,19 @@ impl SessionChange for WorkChange {
                 forked.created_by = "fork".to_string();
                 forked.created_at_ms = *updated_at_ms;
                 forked.updated_at_ms = *updated_at_ms;
+                // WORK-01：复制出来的 Run 历史必须整体重绑到新 Work/新 owner。
+                // 否则新 Work 的 `runs` 会继续指向原 WorkId 与原会话，后续 resume /
+                // 验收 / 跨会话查询会把写操作落回原 Work，破坏唯一可写权威。
+                // `resumedFrom` 是恢复锚点，不是 provenance；复制时必须清除，避免
+                // 新 Run 被当成原 Work 的恢复后继。
+                for run in forked.runs.values_mut() {
+                    run.work_id = WorkId(new_id);
+                    run.parent_session_id = owner.clone();
+                    run.resumed_from = None;
+                    run.background_task_id = None;
+                    run.pid = None;
+                    run.updated_at_ms = *updated_at_ms;
+                }
                 works_mut(value)?.insert(new_id.to_string(), encode_header(&forked)?);
                 bump_next_work_id(value, new_id)?;
                 Ok(Box::new(forked))
@@ -3140,6 +3174,14 @@ mod tests {
         assert_ne!(forked.work_id, original.work_id);
         assert_eq!(forked.runs.len(), 1, "runs snapshot is copied");
         assert_eq!(forked.owner_conversation_id, "session-fork");
+        for run in forked.runs.values() {
+            assert_eq!(run.work_id, forked.work_id, "forked run must belong to the new Work");
+            assert_eq!(
+                run.parent_session_id, "session-fork",
+                "forked run must belong to the new owner conversation"
+            );
+            assert_eq!(run.resumed_from, None, "forked runs must not keep a resume anchor");
+        }
 
         // 运行中的 Work 不能 fork（否则会出现第二个 running 权威）。
         assert!(matches!(

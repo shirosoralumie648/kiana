@@ -19,6 +19,7 @@ use kiana_ai::types::JsonValue;
 use kiana_session_core::session_manager::{SessionEntry, SessionProjection};
 use serde::{Deserialize, Serialize};
 
+use crate::subagent::work_store::WorkHeader;
 use crate::subagent::{WorkId, WorkRecord, WorkState, WorkTerminal};
 
 /// active Work 标记的 custom entry 类型。
@@ -810,26 +811,89 @@ impl ContextRevision {
 ///
 /// Work 来自用户/委派输入，是**参考数据**，不能提升为 system 指令。
 pub fn work_context_attachment(record: &WorkRecord) -> String {
+    work_context_attachment_with_header(record, None)
+}
+
+/// 请求级 Work 上下文附件：header（权威业务定义）+ 当前 Run 的执行状态。
+///
+/// `header` 提供 objective / constraints / acceptance criteria，即使该 Work 还没有
+/// 任何 Run 也必须注入（CTX-01）；`record` 提供当前 Run 的终态与证据摘要。两者都
+/// 以 `source="user_data"` 的普通 user 消息进入请求，**不是** system 指令。
+pub fn work_context_attachment_with_header(
+    record: &WorkRecord,
+    header: Option<&WorkHeader>,
+) -> String {
     let status = match &record.state {
         WorkState::Running { .. } => "running",
         WorkState::Terminal { result, .. } => result.terminal.status(),
     };
+    let mut text = work_header_attachment_inner(
+        header,
+        record.work_id,
+        status,
+        &record.request.profile,
+    );
+    append_run_state(&mut text, record);
+    text.push_str("</work-context>");
+    text
+}
+
+/// 零 Run Work 的请求级附件。
+///
+/// 用户创建 Work 并 `set_active_work` 后，可能还没有任何 Run；此时账本里只有
+/// `WorkHeader`。CTX-01 要求下一次 provider 请求仍然携带 objective、constraints
+/// 与 acceptance criteria，否则模型的推理视图与 Work 的权威定义脱节。
+pub fn work_header_attachment(header: &WorkHeader) -> String {
+    let mut text = work_header_attachment_inner(
+        Some(header),
+        header.work_id,
+        header.state.as_str(),
+        &header.default_profile,
+    );
+    text.push_str("</work-context>");
+    text
+}
+
+fn work_header_attachment_inner(
+    header: Option<&WorkHeader>,
+    work_id: WorkId,
+    status: &str,
+    profile: &str,
+) -> String {
     let mut text = format!(
         "<work-context workId=\"{}\" status=\"{}\" profile=\"{}\" source=\"user_data\">\n",
-        record.work_id.0,
+        work_id.0,
         escape_xml(status),
-        escape_xml(&record.request.profile)
+        escape_xml(profile)
     );
-    text.push_str(&format!(
-        "objective: {}\n",
-        escape_xml(&bound(&record.request.prompt, 2000))
-    ));
-    if !record.request.acceptance_criteria.is_empty() {
-        text.push_str("acceptance:\n");
-        for criterion in record.request.acceptance_criteria.iter().take(10) {
-            text.push_str(&format!("- {}\n", escape_xml(&bound(criterion, 500))));
+    if let Some(header) = header {
+        text.push_str(&format!("workUid: {}\n", escape_xml(&header.work_uid)));
+        text.push_str(&format!(
+            "objective: {}\n",
+            escape_xml(&bound(&header.objective, 2000))
+        ));
+        if !header.constraints.is_empty() {
+            text.push_str("constraints:\n");
+            for constraint in header.constraints.iter().take(20) {
+                text.push_str(&format!("- {}\n", escape_xml(&bound(constraint, 500))));
+            }
+        }
+        if !header.acceptance_criteria.is_empty() {
+            text.push_str("acceptance:\n");
+            for criterion in header.acceptance_criteria.iter().take(20) {
+                text.push_str(&format!("- {}\n", escape_xml(&bound(criterion, 500))));
+            }
+        }
+        if let Some(source) = &header.forked_from {
+            text.push_str(&format!("forkedFrom: {}\n", escape_xml(source)));
         }
     }
+    text
+}
+
+/// 在 `work_header_attachment_inner` 之后追加当前 Run 的终态与证据摘要。
+/// 调用方只在有 `WorkRecord` 时使用；header 存在时同时包含业务定义。
+fn append_run_state(text: &mut String, record: &WorkRecord) {
     if let WorkState::Terminal { result, .. } = &record.state {
         if let Some(acceptance) = result.acceptance.as_ref() {
             text.push_str(&format!(
@@ -857,8 +921,6 @@ pub fn work_context_attachment(record: &WorkRecord) -> String {
         }
         text.push_str(&format!("evidenceCount: {}\n", result.evidence.len()));
     }
-    text.push_str("</work-context>");
-    text
 }
 
 fn bound(text: &str, max_chars: usize) -> String {

@@ -63,7 +63,10 @@ pub use transcript::{
     SUBAGENT_LINK_CUSTOM_TYPE, SUBAGENT_SPAWNED_CUSTOM_TYPE, SubagentLink, SubagentTranscript,
     TranscriptError, record_spawn_in_parent,
 };
-pub use verify::{EvidenceVerdict, EvidenceVerification, WorkVerification, verify_work};
+pub use verify::{
+    EvidenceVerdict, EvidenceVerification, WorkAcceptanceDecision, WorkVerdict, WorkVerification,
+    verify_work,
+};
 pub use work::{
     BackgroundWorkHandle, MemoryWorkStore, RunId, SystemWorkClock, WORK_PROTOCOL_VERSION,
     WorkAcceptance, WorkAcceptancePolicy, WorkApproval, WorkClock, WorkEvent, WorkEventKind,

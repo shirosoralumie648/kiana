@@ -1051,6 +1051,12 @@ impl SubagentRuntime {
             self.parent.cwd.clone(),
             builtin,
         );
+        // APR-02：批准后的执行阶段记录。dispatch 在工具调用前写，result 在返回后写；
+        // 进程在这两步之间崩溃时，恢复路径据此判定 outcome_unknown，不自动重放。
+        let mut approved_execution: Option<(
+            crate::approval_broker::ApprovalBrokerHandle,
+            String,
+        )> = None;
         match self.permissions.evaluate(&request) {
             SubagentPermissionDecision::Allow { .. } => {}
             SubagentPermissionDecision::Deny { reason } => {
@@ -1084,9 +1090,31 @@ impl SubagentRuntime {
                     permission_mode: self.permissions.mode().as_str().to_string(),
                 };
                 match broker.request(input, signal.cloned()).await {
-                    crate::approval_broker::ApprovalOutcome::Approved { args_digest } => {
-                        // 执行前重算绑定：批准的是什么参数，就只执行什么参数。
-                        if crate::approval_broker::args_digest(&args) != args_digest {
+                    crate::approval_broker::ApprovalOutcome::Approved {
+                        approval_id,
+                        args_digest,
+                        resource_scope,
+                        policy_version,
+                        profile_hash,
+                        permission_mode,
+                    } => {
+                        // 执行前逐项重算绑定。批准之后模型/策略/工作区都可能变化：
+                        // 只比较参数摘要不足以证明“批准的就是将要执行的”。
+                        let current_profile_hash = self
+                            .options
+                            .approval_binding
+                            .as_ref()
+                            .and_then(|binding| binding.profile_hash.clone());
+                        let scope_matches = kiana_json::stringify(
+                            &crate::approval_broker::resource_scope(&request),
+                        ) == kiana_json::stringify(&resource_scope);
+                        let binding_matches = crate::approval_broker::args_digest(&args)
+                            == args_digest
+                            && scope_matches
+                            && policy_version == crate::approval_broker::APPROVAL_POLICY_VERSION
+                            && profile_hash == current_profile_hash
+                            && permission_mode == self.permissions.mode().as_str();
+                        if !binding_matches {
                             let message = format!(
                                 "approval binding mismatch for `{tool_name}`; a new approval is required"
                             );
@@ -1096,6 +1124,40 @@ impl SubagentRuntime {
                                 reason: message,
                             });
                         }
+                        // 策略复评：等待期间规则可能被收紧；Ask 已经批准，但 Deny 必须胜出。
+                        if let SubagentPermissionDecision::Deny { reason } =
+                            self.permissions.evaluate(&request)
+                        {
+                            let message = format!(
+                                "approval re-evaluation denied `{tool_name}`: {reason}"
+                            );
+                            self.fail(message.clone());
+                            return Err(SubagentError::PermissionDenied {
+                                tool: tool_name.to_string(),
+                                reason: message,
+                            });
+                        }
+                        // 执行前写入 dispatch；写失败 fail-closed，不能在没有可恢复记录
+                        // 的情况下执行已批准的高风险操作。
+                        if let Err(error) = broker.record_execution(
+                            &approval_id,
+                            "dispatch",
+                            serde_json::json!({
+                                "tool": tool_name,
+                                "toolCallId": tool_call_id,
+                                "argsDigest": args_digest,
+                            }),
+                        ) {
+                            let message = format!(
+                                "failed to record approval dispatch for `{tool_name}`: {error}"
+                            );
+                            self.fail(message.clone());
+                            return Err(SubagentError::PermissionDenied {
+                                tool: tool_name.to_string(),
+                                reason: message,
+                            });
+                        }
+                        approved_execution = Some((broker.clone(), approval_id));
                     }
                     crate::approval_broker::ApprovalOutcome::Denied { reason } => {
                         let message = format!("approval denied for `{tool_name}`: {reason}");
@@ -1143,6 +1205,24 @@ impl SubagentRuntime {
         let recorded_args = args.clone();
         let execution = execute.execute(tool_call_id, args, signal, on_update);
         let result = kiana_extensions::with_cwd_override(self.parent.cwd.clone(), execution).await;
+        if let Some((broker, approval_id)) = approved_execution {
+            let status = if result.is_ok() { "succeeded" } else { "failed" };
+            if let Err(error) = broker.record_execution(
+                &approval_id,
+                "result",
+                serde_json::json!({
+                    "tool": tool_name,
+                    "toolCallId": tool_call_id,
+                    "status": status,
+                }),
+            ) {
+                // 结果已经产生，不能把它改成失败；留下诊断，重启对账会看到
+                // dispatch-without-result 并进入人工对账。
+                self.fail(format!(
+                    "failed to record approval execution result for `{tool_name}`: {error}"
+                ));
+            }
+        }
         match result {
             Ok(result) => {
                 let status = receipt_status(result.is_error == Some(true));

@@ -1,0 +1,336 @@
+//! VER-01 / VER-02：统一 Verification Gate 的负例与用户覆盖语义。
+//!
+//! 这些测试只证明机制行为（证据复核、冻结 criteria、workspace revision 绑定、
+//! 用户覆盖审计）；真实模型任务质量由 `docs/.../product-e2e` 另行验证。
+
+mod common;
+
+use std::path::Path;
+
+use common::*;
+use kiana_session::continuity::ContinuityOptions;
+use kiana_session::subagent::WorkStore as _;
+use kiana_session::subagent::result::sha256_json;
+use kiana_session::subagent::work_store::WorkLifecycle;
+use kiana_session::subagent::{
+    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkEvidence, WorkId,
+    WorkMode, WorkRecord, WorkRecovery, WorkRequest, WorkResult, WorkTerminal, WorkUsage,
+    WorkVerdict,
+};
+
+fn work_continuity(state_dir: &Path) -> ContinuityOptions {
+    ContinuityOptions {
+        execution: false,
+        checkpoints: false,
+        background: false,
+        ..ContinuityOptions::new(state_dir)
+    }
+}
+
+fn request(work_id: WorkId, workdir: &Path) -> WorkRequest {
+    WorkRequest {
+        protocol: WORK_PROTOCOL_VERSION,
+        work_id,
+        run_id: RunId::new("run-verify"),
+        plan_id: None,
+        profile: "general-purpose".to_string(),
+        prompt: "produce artifact".to_string(),
+        mode: WorkMode::Task,
+        approval: WorkApproval::Headless,
+        recovery: WorkRecovery::Fail,
+        acceptance_policy: WorkAcceptancePolicy::RequirePassed,
+        acceptance_criteria: vec!["file:artifact.txt exists".to_string()],
+        workdir: Some(workdir.display().to_string()),
+        isolation: None,
+        depth: 1,
+        max_turns: None,
+        token_budget: None,
+        timeout_seconds: None,
+        max_calls: None,
+        read_only: false,
+        resumable: false,
+        profile_hash: None,
+    }
+}
+
+fn success_result(request: &WorkRequest, evidence: Vec<WorkEvidence>) -> WorkResult {
+    WorkResult {
+        protocol: request.protocol,
+        work_id: request.work_id,
+        run_id: Some(request.run_id.clone()),
+        terminal: WorkTerminal::Success { output: None },
+        usage: WorkUsage::default(),
+        acceptance: None,
+        evidence,
+        session_file: None,
+        isolation: None,
+        review_gate: None,
+        started_at_ms: 1,
+        finished_at_ms: 2,
+    }
+}
+
+fn verified_evidence(path: &str) -> WorkEvidence {
+    let arguments = serde_json::json!({ "path": path });
+    let output = serde_json::json!("file contents");
+    WorkEvidence {
+        seq: 1,
+        tool: "read".to_string(),
+        tool_call_id: Some("call-1".to_string()),
+        args_sha256: sha256_json(&arguments),
+        output_sha256: sha256_json(&output),
+        arguments: Some(arguments),
+        output: Some(output),
+        status: "succeeded".to_string(),
+    }
+}
+
+fn init_git_repo(path: &Path, file: &str) {
+    std::fs::write(path.join(file), "artifact").expect("artifact");
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-q"]);
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "fixture"]);
+}
+
+async fn submitted_work(harness: &Harness, workdir: &Path, evidence: Vec<WorkEvidence>) -> WorkId {
+    let header = harness
+        .session
+        .create_work(
+            "produce artifact",
+            vec!["file:artifact.txt exists".to_string()],
+        )
+        .await
+        .expect("create work");
+    let store = harness.session.durable_work_store().expect("store");
+    let request = request(header.work_id, workdir);
+    store
+        .begin_run(WorkRecord::new(
+            request.clone(),
+            harness.session.session_id(),
+            None,
+            None,
+            1,
+        ))
+        .await
+        .expect("begin");
+    store
+        .finish(
+            &harness.session.session_id(),
+            &success_result(&request, evidence),
+        )
+        .await
+        .expect("finish");
+    header.work_id
+}
+
+#[tokio::test]
+async fn a_success_claim_without_recheckable_evidence_stays_unverified() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let workdir = tempfile::tempdir().expect("workdir");
+        init_git_repo(workdir.path(), "artifact.txt");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work_id = submitted_work(&harness, workdir.path(), Vec::new()).await;
+
+        let decision = harness.session.verify_work(work_id).await.expect("verify");
+        assert_eq!(decision.verdict, WorkVerdict::Unverified, "{decision:?}");
+        assert!(decision.evidence_verified == 0);
+        let header = harness
+            .session
+            .work_headers()
+            .await
+            .expect("headers")
+            .into_iter()
+            .find(|header| header.work_id == work_id)
+            .expect("header");
+        assert_eq!(header.state, WorkLifecycle::Submitted);
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rechecked_success_claim_is_accepted_and_bound_to_the_git_revision() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let workdir = tempfile::tempdir().expect("workdir");
+        init_git_repo(workdir.path(), "artifact.txt");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work_id = submitted_work(
+            &harness,
+            workdir.path(),
+            vec![verified_evidence("artifact.txt")],
+        )
+        .await;
+
+        let decision = harness.session.verify_work(work_id).await.expect("verify");
+        assert_eq!(decision.verdict, WorkVerdict::Accepted, "{decision:?}");
+        assert!(
+            decision
+                .workspace_revision
+                .as_deref()
+                .is_some_and(|rev| rev.starts_with("git:"))
+        );
+        assert_eq!(decision.evidence_verified, 1);
+        let header = harness
+            .session
+            .work_headers()
+            .await
+            .expect("headers")
+            .into_iter()
+            .find(|header| header.work_id == work_id)
+            .expect("header");
+        assert_eq!(header.state, WorkLifecycle::Accepted);
+        // 审计条目必须存在，且绑定 verdict 与 revision。
+        let audit = harness
+            .session
+            .session_manager()
+            .get_entries()
+            .into_iter()
+            .find(|entry| {
+                matches!(
+                    entry,
+                    kiana_session_core::session_manager::SessionEntry::Custom(custom)
+                        if custom.custom_type == "kiana.work.verification"
+                )
+            })
+            .expect("verification audit entry");
+        let json = serde_json::to_string(&audit).expect("audit json");
+        assert!(json.contains("\"verdict\":\"accepted\""), "{json}");
+        assert!(json.contains("\"workspaceRevision\":\"git:"), "{json}");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_run_cannot_be_accepted() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let workdir = tempfile::tempdir().expect("workdir");
+        init_git_repo(workdir.path(), "artifact.txt");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let header = harness
+            .session
+            .create_work(
+                "produce artifact",
+                vec!["file:artifact.txt exists".to_string()],
+            )
+            .await
+            .expect("create");
+        let request = request(header.work_id, workdir.path());
+        let store = harness.session.durable_work_store().expect("store");
+        store
+            .begin_run(WorkRecord::new(
+                request.clone(),
+                harness.session.session_id(),
+                None,
+                None,
+                1,
+            ))
+            .await
+            .expect("begin");
+        store
+            .finish(
+                &harness.session.session_id(),
+                &WorkResult::failure(&request, "tests failed", 1, 2),
+            )
+            .await
+            .expect("finish");
+
+        let decision = harness
+            .session
+            .verify_work(header.work_id)
+            .await
+            .expect("verify");
+        assert_eq!(decision.verdict, WorkVerdict::Rejected, "{decision:?}");
+        let header = harness
+            .session
+            .work_headers()
+            .await
+            .expect("headers")
+            .into_iter()
+            .find(|header| header.work_id == decision.work_id)
+            .expect("header");
+        assert_eq!(header.state, WorkLifecycle::Rejected);
+        // 裸 accept 不能把这个 Work 变成 Accepted。
+        assert!(
+            harness
+                .session
+                .finish_work_verification(decision.work_id, true)
+                .await
+                .is_err()
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_user_override_is_recorded_as_unverified_not_accepted() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let workdir = tempfile::tempdir().expect("workdir");
+        init_git_repo(workdir.path(), "artifact.txt");
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        })
+        .await;
+        let work_id = submitted_work(&harness, workdir.path(), Vec::new()).await;
+
+        let header = harness
+            .session
+            .force_accept_work(work_id, "user inspected the artifact manually")
+            .await
+            .expect("force accept");
+        assert_eq!(header.state, WorkLifecycle::UserAcceptedUnverified);
+        assert_ne!(header.state, WorkLifecycle::Accepted);
+        let audit = harness
+            .session
+            .session_manager()
+            .get_entries()
+            .into_iter()
+            .find(|entry| {
+                matches!(
+                    entry,
+                    kiana_session_core::session_manager::SessionEntry::Custom(custom)
+                        if custom.custom_type == "kiana.work.user_acceptance"
+                )
+            })
+            .expect("user acceptance audit entry");
+        let json = serde_json::to_string(&audit).expect("audit json");
+        assert!(json.contains("user_accepted_unverified"), "{json}");
+        assert!(
+            json.contains("user inspected the artifact manually"),
+            "{json}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}

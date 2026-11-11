@@ -94,7 +94,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         name: "work",
         description: "Create, inspect, run, verify, close or switch Work",
         argument_hint: Some(
-            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/accept/reject/close/fork <id> | approvals [--all] | approve/deny <approvalId>",
+            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/verify/accept/reject/close/fork <id> | approvals [--all] | approve/deny <approvalId>",
         ),
         tui: false,
     },
@@ -107,7 +107,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
 ];
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
-pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | accept <id> | reject <id> | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
+pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | accept <id> [--force --reason <text>] | reject <id> | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
 
 /// `/restore` 的用法错误文本。
 pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [confirm]";
@@ -247,10 +247,36 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
             let header = session.submit_work(work_id).await?;
             Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
         }
-        ["accept", raw] => {
+        ["verify", raw] => {
             let work_id = parse_work_id(raw)?;
-            let header = session.finish_work_verification(work_id, true).await?;
-            Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
+            let decision = session.verify_work(work_id).await?;
+            Ok(format_work_verification(&decision))
+        }
+        ["accept", raw, rest @ ..] => {
+            let work_id = parse_work_id(raw)?;
+            let (force, reason) = parse_accept_options(rest)?;
+            if force {
+                let reason = reason.ok_or_else(|| WORK_COMMAND_USAGE.to_string())?;
+                let header = session.force_accept_work(work_id, reason).await?;
+                Ok(format!(
+                    "Work {}: {} (user override; not independently verified)",
+                    work_id.0,
+                    header.state.as_str()
+                ))
+            } else {
+                let decision = session.verify_work(work_id).await?;
+                if decision.verdict == crate::subagent::WorkVerdict::Accepted {
+                    Ok(format_work_verification(&decision))
+                } else {
+                    Err(format!(
+                        "Work {} verification: {} ({}). Use /work accept {} --force --reason <text> to record a user override.",
+                        work_id.0,
+                        decision.verdict.as_str(),
+                        decision.reasons.join("; "),
+                        work_id.0
+                    ))
+                }
+            }
         }
         ["reject", raw] => {
             let work_id = parse_work_id(raw)?;
@@ -318,6 +344,59 @@ fn parse_deny_reason(rest: &[&str]) -> Option<String> {
     let text = words.join(" ");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+/// 解析 `accept <id> [--force --reason <text>]`。
+fn parse_accept_options(rest: &[&str]) -> Result<(bool, Option<String>), String> {
+    if rest.is_empty() {
+        return Ok((false, None));
+    }
+    let Some(after_force) = rest.strip_prefix(&["--force"]) else {
+        return Err(WORK_COMMAND_USAGE.to_string());
+    };
+    if after_force.is_empty() {
+        return Ok((true, None));
+    }
+    let Some(reason) = after_force.strip_prefix(&["--reason"]) else {
+        return Err(WORK_COMMAND_USAGE.to_string());
+    };
+    let reason = reason.join(" ");
+    let reason = reason.trim();
+    Ok((true, (!reason.is_empty()).then(|| reason.to_string())))
+}
+
+/// `/work verify` 与 `/work accept` 的稳定文本输出。
+fn format_work_verification(decision: &crate::subagent::WorkAcceptanceDecision) -> String {
+    let mut lines = vec![format!(
+        "Work {}: {}",
+        decision.work_id.0,
+        decision.verdict.as_str()
+    )];
+    if let Some(run_id) = &decision.run_id {
+        lines.push(format!("  run: {run_id}"));
+    }
+    lines.push(format!(
+        "  criteria: {} (sha256 {})",
+        decision.criteria.len(),
+        decision.criteria_hash
+    ));
+    lines.push(format!(
+        "  workspace: {}",
+        decision
+            .workspace_revision
+            .as_deref()
+            .unwrap_or("(unknown)")
+    ));
+    lines.push(format!(
+        "  evidence: {} verified, {} mismatch, {} unverifiable",
+        decision.evidence_verified,
+        decision.evidence_mismatches,
+        decision.evidence_unverifiable
+    ));
+    for reason in &decision.reasons {
+        lines.push(format!("  reason: {}", sanitize_status_text(reason)));
+    }
+    lines.join("\n")
 }
 
 async fn format_work_approvals(

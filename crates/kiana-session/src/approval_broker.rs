@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 pub const APPROVAL_REQUEST_CUSTOM_TYPE: &str = "kiana.approval.request";
 /// 审批决定 custom entry 类型。
 pub const APPROVAL_DECISION_CUSTOM_TYPE: &str = "kiana.approval.decision";
+/// 审批执行阶段 custom entry 类型（dispatch / result / outcome_unknown）。
+pub const APPROVAL_EXECUTION_CUSTOM_TYPE: &str = "kiana.approval.execution";
 /// 审批绑定/记录策略版本。
 pub const APPROVAL_POLICY_VERSION: u32 = 1;
 
@@ -280,6 +282,45 @@ pub fn resource_scope(request: &PermissionRequest) -> JsonValue {
     })
 }
 
+/// 一次审批的执行阶段事实（由 append-only custom entry 折叠）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutionFacts {
+    /// 是否已记录 `dispatch`（工具执行已开始）。
+    pub dispatched: bool,
+    /// 是否已记录 `result`（工具执行已返回）。
+    pub result_recorded: bool,
+    /// 是否已记录 `outcome_unknown`（重启后的对账结论）。
+    pub outcome_unknown: bool,
+}
+
+/// 折叠 `kiana.approval.execution` 条目。
+pub fn fold_executions(entries: &[SessionEntry]) -> HashMap<String, ExecutionFacts> {
+    let mut facts: HashMap<String, ExecutionFacts> = HashMap::new();
+    for entry in entries {
+        let SessionEntry::Custom(custom) = entry else {
+            continue;
+        };
+        if custom.custom_type != APPROVAL_EXECUTION_CUSTOM_TYPE {
+            continue;
+        }
+        let Some(data) = custom.data.as_ref() else {
+            continue;
+        };
+        let Some(approval_id) = data.get("approvalId").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let phase = data.get("phase").and_then(JsonValue::as_str).unwrap_or("");
+        let slot = facts.entry(approval_id.to_string()).or_default();
+        match phase {
+            "dispatch" => slot.dispatched = true,
+            "result" => slot.result_recorded = true,
+            "outcome_unknown" => slot.outcome_unknown = true,
+            _ => {}
+        }
+    }
+    facts
+}
+
 /// 子代理运行绑定（在 Work 生命周期内注入）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalBinding {
@@ -315,12 +356,22 @@ pub struct ApprovalRequestInput {
 }
 
 /// 等待结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ApprovalOutcome {
-    /// 批准；携带签发时的参数摘要，执行前必须重算比对。
+    /// 批准；携带签发时的完整绑定，执行前必须逐项重算比对。
     Approved {
+        /// 审批 id（执行前后记录使用）。
+        approval_id: String,
         /// 批准绑定的参数摘要。
         args_digest: String,
+        /// 批准时的资源范围。
+        resource_scope: JsonValue,
+        /// 产生 Ask 的策略版本。
+        policy_version: u32,
+        /// 子代理行为指纹。
+        profile_hash: Option<String>,
+        /// 产生 Ask 的权限模式。
+        permission_mode: String,
     },
     /// 拒绝。
     Denied {
@@ -381,6 +432,19 @@ impl ApprovalBrokerHandle {
         }
     }
 
+    /// 记录一次审批执行阶段（best-effort 由调用方决定是否 fail-closed）。
+    pub fn record_execution(
+        &self,
+        approval_id: &str,
+        phase: &str,
+        data: JsonValue,
+    ) -> Result<(), String> {
+        let Some(core) = crate::agent_session::lookup_core(self.registry_id) else {
+            return Err("session is not available for approval execution record".to_string());
+        };
+        core.record_approval_execution(approval_id, phase, data)
+    }
+
     /// 发起一次审批并等待决定/过期/取消。
     ///
     /// 必须在会话 LocalSet 上调用（子代理工具执行路径满足）；`lookup_core` 失败或
@@ -415,6 +479,10 @@ impl ApprovalBrokerHandle {
         };
         let approval_id = record.approval_id.clone();
         let expected_digest = record.args_digest.clone();
+        let expected_scope = record.resource_scope.clone();
+        let expected_policy_version = record.policy_version;
+        let expected_profile_hash = record.profile_hash.clone();
+        let expected_permission_mode = record.permission_mode.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.waiters
             .lock()
@@ -434,7 +502,12 @@ impl ApprovalBrokerHandle {
             tokio::select! {
                 decision = receiver => match decision {
                     Ok(ApprovalDecisionKind::Approved) => ApprovalOutcome::Approved {
+                        approval_id: approval_id.clone(),
                         args_digest: expected_digest,
+                        resource_scope: expected_scope,
+                        policy_version: expected_policy_version,
+                        profile_hash: expected_profile_hash,
+                        permission_mode: expected_permission_mode,
                     },
                     Ok(ApprovalDecisionKind::Denied) => ApprovalOutcome::Denied {
                         reason: "approval denied by user".to_string(),
@@ -452,7 +525,12 @@ impl ApprovalBrokerHandle {
                         Ok(view) => match view.status {
                             ApprovalStatus::Expired => ApprovalOutcome::Expired,
                             ApprovalStatus::ApprovedPendingExecution => ApprovalOutcome::Approved {
+                                approval_id: view.record.approval_id.clone(),
                                 args_digest: view.record.args_digest.clone(),
+                                resource_scope: view.record.resource_scope.clone(),
+                                policy_version: view.record.policy_version,
+                                profile_hash: view.record.profile_hash.clone(),
+                                permission_mode: view.record.permission_mode.clone(),
                             },
                             ApprovalStatus::Denied => ApprovalOutcome::Denied {
                                 reason: view

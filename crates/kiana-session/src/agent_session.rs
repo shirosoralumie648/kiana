@@ -232,6 +232,7 @@ use kiana_tools::index::{
     WriteToolOptions, create_all_tool_definitions_for_model, should_expose_apply_patch,
     wrap_agent_tool_with_output_budget,
 };
+use kiana_core::file_read_cache::FileReadSnapshot;
 use kiana_tools::read::ReadStateRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -2007,7 +2008,7 @@ pub(crate) struct Core {
     /// 压缩门控：同一历史 no-op 缓存 + 5 分钟冷却（跨调用保存）。
     compaction_gate: Mutex<CompactionGate>,
     /// 压缩后待注入下一次 provider 请求的 hidden context（非 tool result）。
-    pending_recovery_attachment: Mutex<Option<String>>,
+    pending_recovery_attachment: Mutex<Option<PendingRecoveryAttachment>>,
     /// hook 的 `additionalContext`（`PreToolUse` / `SessionStart` / `PostCompact`），
     /// 待注入下一次 provider 请求；每个元素已 XML 转义并包好 `<hook-context>`。
     pending_hook_contexts: Mutex<Vec<String>>,
@@ -2274,6 +2275,17 @@ fn sandbox_manager_for(policy: &ExecutionPolicy, cwd: &str) -> Option<Arc<Sandbo
         .policy()
         .requires_sandbox()
         .then(|| Arc::new(SandboxManager::new(policy.policy().clone(), cwd)))
+}
+
+/// 待注入的压缩恢复附件及其 Work 归属（CTX-02）。
+///
+/// 附件槽是 Core 级的单槽；没有归属标签时，在 Work A 手动压缩后切到 Work B，
+/// B 的下一次请求仍会注入 A 的恢复附件。写入时记录当时的焦点 Work，注入时只有
+/// 归属匹配才消费。
+struct PendingRecoveryAttachment {
+    text: String,
+    work_id: Option<crate::subagent::WorkId>,
+    work_uid: Option<String>,
 }
 
 /// 会话层 hook 审计 sink。
@@ -3173,20 +3185,39 @@ impl Core {
             return;
         };
         let session_id = self.session_id();
-        let record = match store.load(&session_id, work_id).await {
-            Ok(Some(record)) => record,
-            Ok(None) => return,
+        // CTX-01：header 是 Work 的权威业务定义，零 Run 时仍然必须注入。先读 header，
+        // 再尝试当前 Run；任一路径失败都只写诊断，不把请求变成无作用域。
+        let header = match store.load_work(&session_id, work_id).await {
+            Ok(header) => header,
             Err(error) => {
                 if let Some(continuity) = &self.continuity {
                     continuity.push_diagnostic(format!(
-                        "active work {} context is unavailable: {error}",
+                        "active work {} header is unavailable: {error}",
                         work_id.0
                     ));
                 }
-                return;
+                None
             }
         };
-        let text = crate::work_context::work_context_attachment(&record);
+        let record = match store.load(&session_id, work_id).await {
+            Ok(record) => record,
+            Err(error) => {
+                if let Some(continuity) = &self.continuity {
+                    continuity.push_diagnostic(format!(
+                        "active work {} run context is unavailable: {error}",
+                        work_id.0
+                    ));
+                }
+                None
+            }
+        };
+        let text = match (record.as_ref(), header.as_ref()) {
+            (Some(record), header) => {
+                crate::work_context::work_context_attachment_with_header(record, header)
+            }
+            (None, Some(header)) => crate::work_context::work_header_attachment(header),
+            (None, None) => return,
+        };
         // P2/D4：Work 内容是 user_data，不提升为 system。
         context
             .messages
@@ -3318,6 +3349,32 @@ impl Core {
     ///
     /// 只记录 `Ask` 的最终形态；不重新裁决。持久化失败返回 Err，Broker 会让调用方
     /// fail-closed。
+    /// 记录审批执行阶段（dispatch / result / outcome_unknown）。
+    ///
+    /// append-only custom entry；写入失败必须让调用方 fail-closed（执行前）或至少
+    /// 留下诊断（执行后）。不新建第二套存储。
+    pub(crate) fn record_approval_execution(
+        &self,
+        approval_id: &str,
+        phase: &str,
+        data: serde_json::Value,
+    ) -> Result<(), String> {
+        let payload = serde_json::json!({
+            "approvalId": approval_id,
+            "phase": phase,
+            "atMs": crate::approval_broker::now_ms(),
+            "data": data,
+        });
+        self.with_session_mut(|manager| {
+            manager.append_custom_entry(
+                crate::approval_broker::APPROVAL_EXECUTION_CUSTOM_TYPE,
+                Some(payload),
+            )
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+
     pub(crate) async fn begin_approval(
         &self,
         mut record: crate::approval_broker::ApprovalRecord,
@@ -5272,8 +5329,9 @@ impl Core {
     /// 暂存 hook 的 `additionalContext`，等下一次 provider 请求时注入。
     fn queue_hook_context(&self, outcome: &HookOutcome) {
         if let Some(context) = outcome.additional_context_xml() {
-            lock(&self.pending_hook_contexts)
-                .push(format!("<hook-context>{context}</hook-context>"));
+            lock(&self.pending_hook_contexts).push(format!(
+                "<hook-context source=\"extension\" trust=\"untrusted\">{context}</hook-context>"
+            ));
         }
     }
 
@@ -6800,10 +6858,33 @@ impl Core {
     ///
     /// 只对请求副本生效（不持久化、不是 tool result）；如果加上附件后估算超过模型窗口，
     /// 直接丢弃附件——恢复信息是增强，不应把本来能发的请求推成 overflow。
-    fn attach_recovery_context(&self, context: &mut AgentContext, model: Option<&Model>) {
+    fn attach_recovery_context(
+        &self,
+        context: &mut AgentContext,
+        model: Option<&Model>,
+        current_work: Option<crate::subagent::WorkId>,
+        current_work_uid: Option<&str>,
+    ) {
         let Some(attachment) = lock(&self.pending_recovery_attachment).take() else {
             return;
         };
+        // CTX-02：恢复附件只属于生成它的 Work。`work_uid` 双方都存在时必须相等；
+        // 任一方缺失时退回数字 id；无 Work 归属的附件只进入无 Work 的请求。
+        let matches = match (attachment.work_id, current_work) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left == right
+                    && match (attachment.work_uid.as_deref(), current_work_uid) {
+                        (Some(left), Some(right)) => left == right,
+                        (Some(_), None) | (None, Some(_)) => false,
+                        (None, None) => true,
+                    }
+            }
+            _ => false,
+        };
+        if !matches {
+            return;
+        }
         // 脚本化测试 provider 的窗口只驱动阈值判定，不执行 provider 侧预算；注入附件
         // 会改变脚本轨迹的 usage/overflow 判定。真实 provider 才注入。
         if model.is_some_and(|model| model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER)
@@ -6811,14 +6892,13 @@ impl Core {
             return;
         }
         let mut candidate = context.clone();
+        // CTX-03：恢复附件包含文件正文、工具输出与技能正文，是低信任参考数据。
+        // 它只能以 user 消息进入请求，不能提升为 system 指令。
         candidate
             .messages
-            .push(AgentMessage::Standard(Message::System(SystemMessage {
-                role: SystemRole::System,
-                content: SystemContent::Text(attachment),
-                sections: None,
-                tools_added: None,
-                tools_removed: None,
+            .push(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text(attachment.text),
                 timestamp: now_ms(),
             })));
         if let Some(model) = model {
@@ -6836,14 +6916,13 @@ impl Core {
     /// [`Core::queue_hook_context`] 包好 `<hook-context>` 标签并做过 XML 转义。
     fn attach_hook_contexts(&self, context: &mut AgentContext) {
         for text in self.take_hook_contexts() {
+            // CTX-03：hook additionalContext 来自扩展/外部资料，是参考数据，不是
+            // 系统指令。标签本身由 queue_hook_context 加上 source/trust 属性。
             context
                 .messages
-                .push(AgentMessage::Standard(Message::System(SystemMessage {
-                    role: SystemRole::System,
-                    content: SystemContent::Text(text),
-                    sections: None,
-                    tools_added: None,
-                    tools_removed: None,
+                .push(AgentMessage::Standard(Message::User(UserMessage {
+                    role: UserRole::User,
+                    content: UserContent::Text(text),
                     timestamp: now_ms(),
                 })));
         }
@@ -6984,7 +7063,12 @@ impl Core {
         // 虚拟模型要等路由到物理模型后再按实际窗口判断。
         if model.as_ref().is_none_or(|model| !is_virtual_model(model)) {
             self.attach_hook_contexts(&mut context);
-            self.attach_recovery_context(&mut context, model.as_ref());
+            self.attach_recovery_context(
+                &mut context,
+                model.as_ref(),
+                scoped.work_id,
+                scoped.work_uid.as_deref(),
+            );
         }
         // 召回消息不在 canonical projection 里；每次重建请求都要重新附加。
         self.attach_pending_memory_overlays(&mut context);
@@ -7003,7 +7087,12 @@ impl Core {
                 *lock(&self.pending_stream_error) = Some(error);
             }
             self.attach_hook_contexts(&mut context);
-            self.attach_recovery_context(&mut context, Some(&model));
+            self.attach_recovery_context(
+                &mut context,
+                Some(&model),
+                scoped.work_id,
+                scoped.work_uid.as_deref(),
+            );
             self.attach_pending_memory_overlays(&mut context);
             self.attach_active_work_context(&mut context, scoped.work_id)
                 .await;
@@ -7106,7 +7195,12 @@ impl Core {
             *lock(&self.pending_stream_error) = Some(error);
         }
         self.attach_hook_contexts(&mut context);
-        self.attach_recovery_context(&mut context, Some(&route.model));
+        self.attach_recovery_context(
+            &mut context,
+            Some(&route.model),
+            scoped.work_id,
+            scoped.work_uid.as_deref(),
+        );
         self.attach_pending_memory_overlays(&mut context);
         self.attach_active_work_context(&mut context, scoped.work_id)
             .await;
@@ -7695,9 +7789,30 @@ impl Core {
             };
             // 压缩前快照文件读取状态；成功后用同一份快照恢复 read gate。
             let read_state = Arc::clone(&self.read_state);
-            let read_snapshots = tokio::task::spawn_blocking(move || read_state.snapshots(5))
+            let raw_snapshots = tokio::task::spawn_blocking(move || read_state.snapshots(5))
                 .await
                 .unwrap_or_default();
+            // CTX-02：Work 作用域压缩只能恢复本作用域工具调用触碰过的文件。
+            let include_ids = work_input.as_ref().map(|(_, _, include)| include);
+            let read_snapshots = match include_ids {
+                Some(include) => filter_snapshots_to_entries(
+                    raw_snapshots,
+                    &path_entries,
+                    include,
+                    &self.cwd,
+                ),
+                None => raw_snapshots,
+            };
+            let recovery_entries = scoped_recovery_entries(&path_entries, include_ids);
+            // plan 是会话级状态，无法证明属于当前 Work；Work 作用域下只保留元数据，
+            // 不把正文跨 Work 注入。
+            let recovery_plan = if work_input.is_some() {
+                let mut plan = self.plan_recovery();
+                plan.content = None;
+                plan
+            } else {
+                self.plan_recovery()
+            };
             let summary_start = self.with_session(HistorySnapshot::capture);
             // PreCompact：自动压缩被 deny 时跳过本次（不报错、不改变历史）。
             let mut hook_instructions: Option<String> = None;
@@ -7885,14 +8000,20 @@ impl Core {
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
                     files: read_snapshots.clone(),
-                    skills: collect_called_skills(&path_entries, 20),
-                    plan: self.plan_recovery(),
-                    deltas: collect_context_deltas(&path_entries),
+                    skills: collect_called_skills(&recovery_entries, 20),
+                    plan: recovery_plan,
+                    deltas: collect_context_deltas(&recovery_entries),
                 },
                 &RecoveryBudget::default(),
             );
             *lock(&self.pending_recovery_attachment) =
-                (!attachment.text.trim().is_empty()).then_some(attachment.text);
+                (!attachment.text.trim().is_empty()).then_some(PendingRecoveryAttachment {
+                    text: attachment.text,
+                    work_id: applied_scope.as_ref().and_then(|scope| scope.work_id),
+                    work_uid: applied_scope
+                        .as_ref()
+                        .and_then(|scope| scope.work_uid.clone()),
+                });
             self.compaction_gate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -10230,9 +10351,30 @@ impl Core {
                 return Err(AgentSessionError::NothingToCompact);
             };
             let read_state = Arc::clone(&self.read_state);
-            let read_snapshots = tokio::task::spawn_blocking(move || read_state.snapshots(5))
+            let raw_snapshots = tokio::task::spawn_blocking(move || read_state.snapshots(5))
                 .await
                 .unwrap_or_default();
+            // CTX-02：Work 作用域压缩只能恢复本作用域工具调用触碰过的文件。
+            let include_ids = work_input.as_ref().map(|(_, _, include)| include);
+            let read_snapshots = match include_ids {
+                Some(include) => filter_snapshots_to_entries(
+                    raw_snapshots,
+                    &path_entries,
+                    include,
+                    &self.cwd,
+                ),
+                None => raw_snapshots,
+            };
+            let recovery_entries = scoped_recovery_entries(&path_entries, include_ids);
+            // plan 是会话级状态，无法证明属于当前 Work；Work 作用域下只保留元数据，
+            // 不把正文跨 Work 注入。
+            let recovery_plan = if work_input.is_some() {
+                let mut plan = self.plan_recovery();
+                plan.content = None;
+                plan
+            } else {
+                self.plan_recovery()
+            };
             let summary_start = self.with_session(HistorySnapshot::capture);
             // PreCompact：在扩展压缩决定与真正压缩之前运行；deny 取消手动压缩，
             // additionalContext 追加到自定义指令（已转义，不再二次转义）。
@@ -10399,14 +10541,20 @@ impl Core {
             let attachment = build_recovery_attachment(
                 &RecoveryInput {
                     files: read_snapshots.clone(),
-                    skills: collect_called_skills(&path_entries, 20),
-                    plan: self.plan_recovery(),
-                    deltas: collect_context_deltas(&path_entries),
+                    skills: collect_called_skills(&recovery_entries, 20),
+                    plan: recovery_plan,
+                    deltas: collect_context_deltas(&recovery_entries),
                 },
                 &RecoveryBudget::default(),
             );
             *lock(&self.pending_recovery_attachment) =
-                (!attachment.text.trim().is_empty()).then_some(attachment.text);
+                (!attachment.text.trim().is_empty()).then_some(PendingRecoveryAttachment {
+                    text: attachment.text,
+                    work_id: applied_scope.as_ref().and_then(|scope| scope.work_id),
+                    work_uid: applied_scope
+                        .as_ref()
+                        .and_then(|scope| scope.work_uid.clone()),
+                });
             self.compaction_gate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -13864,6 +14012,124 @@ impl WorkLaunch {
     }
 }
 
+/// 只保留属于当前 Work 作用域的读取快照（CTX-02）。
+///
+/// `ReadStateRegistry` 是会话级/进程级共享表；压缩时直接取最近 N 个快照会把其它
+/// Work（甚至其它会话）读过的文件正文带进当前 Work 的恢复附件。这里按 scoped
+/// entries 中实际出现过的工具路径过滤，路径先按 cwd 解析并尽量 realpath，和
+/// snapshot 的 `real_path` 对齐。无法解析的路径不会获得快照（fail-closed）。
+fn filter_snapshots_to_entries(
+    snapshots: Vec<FileReadSnapshot>,
+    entries: &[kiana_session_core::session_manager::SessionEntry],
+    include: &std::collections::HashSet<String>,
+    cwd: &str,
+) -> Vec<FileReadSnapshot> {
+    let mut allowed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for entry in entries {
+        if !include.contains(entry.id()) {
+            continue;
+        }
+        let kiana_session_core::session_manager::SessionEntry::Message(message_entry) = entry else {
+            continue;
+        };
+        let AgentMessage::Standard(Message::Assistant(assistant)) = &message_entry.message else {
+            continue;
+        };
+        for block in &assistant.content {
+            let AssistantContentBlock::ToolCall(call) = block else {
+                continue;
+            };
+            for key in ["path", "file_path", "filePath"] {
+                let Some(raw) = call.arguments.get(key).and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let candidate = if Path::new(raw).is_absolute() {
+                    PathBuf::from(raw)
+                } else {
+                    Path::new(cwd).join(raw)
+                };
+                let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                allowed.insert(resolved);
+            }
+        }
+    }
+    snapshots
+        .into_iter()
+        .filter(|snapshot| allowed.contains(&snapshot.path))
+        .collect()
+}
+
+/// 压缩恢复输入只能来自当前 Work 的 scoped entries；无 Work 作用域时保持完整历史。
+fn scoped_recovery_entries(
+    entries: &[kiana_session_core::session_manager::SessionEntry],
+    include: Option<&std::collections::HashSet<String>>,
+) -> Vec<kiana_session_core::session_manager::SessionEntry> {
+    match include {
+        Some(include) => entries
+            .iter()
+            .filter(|entry| include.contains(entry.id()))
+            .cloned()
+            .collect(),
+        None => entries.to_vec(),
+    }
+}
+
+/// 实际工作区的 revision：`git:<sha>`，有未提交改动时追加 `+dirty`。
+/// 无法读取 git（非仓库、git 不可用）时返回 `None`；调用方据此拒绝 Accepted。
+fn git_workspace_revision(workdir: &Path) -> Option<String> {
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !head.status.success() {
+        return None;
+    }
+    let commit = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if commit.is_empty() {
+        return None;
+    }
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()?;
+    let dirty = status.status.success() && !status.stdout.is_empty();
+    Some(if dirty {
+        format!("git:{commit}+dirty")
+    } else {
+        format!("git:{commit}")
+    })
+}
+
+/// 把已复核的持久化证据转成验收执行记录。
+///
+/// 只使用原始参数与原始输出都在、且 digest 已复核的条目；缺失的条目不会被“估算”。
+fn evidence_as_execution(
+    evidence: &crate::subagent::WorkEvidence,
+) -> Option<crate::acceptance::ExecutionRecord> {
+    let arguments = evidence.arguments.clone()?;
+    let output = evidence.output.as_ref()?;
+    let output_text = match output {
+        kiana_ai::types::JsonValue::String(text) => text.clone(),
+        other => kiana_json::stringify(other),
+    };
+    let status = if evidence.status == "succeeded" {
+        crate::subagent::result::ReceiptStatus::Succeeded
+    } else {
+        crate::subagent::result::ReceiptStatus::Failed
+    };
+    Some(crate::acceptance::ExecutionRecord::record(
+        &evidence.tool,
+        arguments,
+        output_text,
+        status,
+        evidence.seq,
+    ))
+}
+
 fn work_store_subagent_error(
     error: crate::subagent::WorkStoreError,
 ) -> crate::subagent::SubagentError {
@@ -15531,6 +15797,323 @@ impl AgentSession {
         Ok(header)
     }
 
+    /// 统一 Verification Gate（VER-01 / VER-02）。
+    ///
+    /// 与 `finish_work_verification` 的裸状态转换不同，本方法必须：
+    /// 1. 只验证 `Submitted` 的 Work；
+    /// 2. 使用创建时冻结的 `acceptance_criteria`；
+    /// 3. 重算持久化证据的 digest（`verify_work`），至少一条 Verified 且无 Mismatch；
+    /// 4. 用实际工作区的 `git` revision 绑定结论；
+    /// 5. 把结论写入 `kiana.work.verification` 审计条目后才改变状态。
+    ///
+    /// 任一条件无法满足时返回 `Unverified` 并保持 `Submitted`：没有证据就不能
+    /// 产生 Verified Acceptance。
+    pub async fn verify_work(
+        &self,
+        work_id: crate::subagent::WorkId,
+    ) -> Result<crate::subagent::WorkAcceptanceDecision, String> {
+        use crate::acceptance::{AcceptanceContext, AcceptanceStatus, evaluate_acceptance};
+        use crate::subagent::work_store::WorkLifecycle;
+        use crate::subagent::{
+            EvidenceVerdict, WorkAcceptanceDecision, WorkState, WorkTerminal, WorkVerdict,
+        };
+
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        let session_id = self.session_id();
+        let Some(header) = store
+            .load_work(&session_id, work_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Err(format!("Work {} was not found in this session.", work_id.0));
+        };
+        if header.state != WorkLifecycle::Submitted {
+            return Err(format!(
+                "Work {} is {}; verification requires submitted",
+                work_id.0,
+                header.state.as_str()
+            ));
+        }
+        let criteria = header.acceptance_criteria.clone();
+        let criteria_hash = crate::subagent::result::sha256_json(&serde_json::json!(criteria));
+        let mut reasons: Vec<String> = Vec::new();
+
+        let Some(record) = header.runs.values().max_by_key(|run| run.updated_at_ms) else {
+            reasons.push("work has no runs; a claim without execution cannot be verified".into());
+            return Ok(WorkAcceptanceDecision {
+                work_id,
+                run_id: None,
+                verdict: WorkVerdict::Unverified,
+                criteria,
+                criteria_hash,
+                workspace_revision: None,
+                evidence_verified: 0,
+                evidence_mismatches: 0,
+                evidence_unverifiable: 0,
+                reasons,
+            });
+        };
+        let WorkState::Terminal { result, .. } = &record.state else {
+            reasons.push("the latest run is not terminal".into());
+            return Ok(WorkAcceptanceDecision {
+                work_id,
+                run_id: Some(record.run_id.0.clone()),
+                verdict: WorkVerdict::Unverified,
+                criteria,
+                criteria_hash,
+                workspace_revision: None,
+                evidence_verified: 0,
+                evidence_mismatches: 0,
+                evidence_unverifiable: 0,
+                reasons,
+            });
+        };
+
+        let evidence = crate::subagent::verify_work(result);
+        let evidence_verified = evidence
+            .evidence
+            .iter()
+            .filter(|item| item.verdict == EvidenceVerdict::Verified)
+            .count();
+        let workspace_revision = git_workspace_revision(
+            &record
+                .request
+                .workdir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(&self.core.cwd)),
+        );
+
+        let base = WorkAcceptanceDecision {
+            work_id,
+            run_id: Some(record.run_id.0.clone()),
+            verdict: WorkVerdict::Unverified,
+            criteria: criteria.clone(),
+            criteria_hash: criteria_hash.clone(),
+            workspace_revision: workspace_revision.clone(),
+            evidence_verified,
+            evidence_mismatches: evidence.mismatches,
+            evidence_unverifiable: evidence.unverifiable,
+            reasons: Vec::new(),
+        };
+
+        if criteria.is_empty() {
+            reasons.push("work has no frozen acceptance criteria".into());
+            return Ok(WorkAcceptanceDecision { reasons, ..base });
+        }
+        if !matches!(result.terminal, WorkTerminal::Success { .. }) {
+            reasons.push(format!(
+                "the latest run did not succeed ({})",
+                result.terminal.status()
+            ));
+            let decision = WorkAcceptanceDecision {
+                verdict: WorkVerdict::Rejected,
+                reasons,
+                ..base
+            };
+            self.record_work_verification_audit(&header, &decision)?;
+            store
+                .set_work_state(
+                    &session_id,
+                    work_id,
+                    &[WorkLifecycle::Submitted],
+                    WorkLifecycle::Rejected,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            self.core.invalidate_work_scope();
+            return Ok(decision);
+        }
+        if evidence.mismatches > 0 {
+            reasons.push(format!(
+                "{} persisted evidence receipt(s) failed digest re-checking",
+                evidence.mismatches
+            ));
+            let decision = WorkAcceptanceDecision {
+                verdict: WorkVerdict::Rejected,
+                reasons,
+                ..base
+            };
+            self.record_work_verification_audit(&header, &decision)?;
+            store
+                .set_work_state(
+                    &session_id,
+                    work_id,
+                    &[WorkLifecycle::Submitted],
+                    WorkLifecycle::Rejected,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            self.core.invalidate_work_scope();
+            return Ok(decision);
+        }
+        if evidence_verified == 0 || !evidence.verified {
+            reasons.push(
+                "no complete, re-checkable tool evidence; a digest alone is not verification"
+                    .to_string(),
+            );
+            return Ok(WorkAcceptanceDecision { reasons, ..base });
+        }
+        let Some(revision) = workspace_revision else {
+            reasons.push("the workspace revision is unknown; the result cannot be bound".into());
+            return Ok(WorkAcceptanceDecision { reasons, ..base });
+        };
+        let executions: Vec<crate::acceptance::ExecutionRecord> = result
+            .evidence
+            .iter()
+            .filter(|item| {
+                evidence
+                    .evidence
+                    .iter()
+                    .any(|checked| checked.seq == item.seq && checked.verdict == EvidenceVerdict::Verified)
+            })
+            .filter_map(evidence_as_execution)
+            .collect();
+        let workdir = record
+            .request
+            .workdir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&self.core.cwd));
+        let report = evaluate_acceptance(&criteria, &AcceptanceContext::new(&workdir, &executions));
+        let verdict = match report.status {
+            AcceptanceStatus::Passed => WorkVerdict::Accepted,
+            AcceptanceStatus::Failed => WorkVerdict::Rejected,
+            AcceptanceStatus::Unverified => WorkVerdict::Unverified,
+        };
+        if verdict == WorkVerdict::Unverified {
+            reasons.push("acceptance criteria could not be decided from independent evidence".into());
+        }
+        let decision = WorkAcceptanceDecision {
+            verdict,
+            workspace_revision: Some(revision),
+            reasons,
+            ..base
+        };
+        self.record_work_verification_audit(&header, &decision)?;
+        if verdict != WorkVerdict::Unverified {
+            let next = if verdict == WorkVerdict::Accepted {
+                WorkLifecycle::Accepted
+            } else {
+                WorkLifecycle::Rejected
+            };
+            store
+                .set_work_state(&session_id, work_id, &[WorkLifecycle::Submitted], next)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.core.invalidate_work_scope();
+        }
+        Ok(decision)
+    }
+
+    /// 用户显式覆盖未通过的验收。
+    ///
+    /// 这不是验证成功：状态是 `UserAcceptedUnverified`，审计记录操作者、时间、
+    /// 关联 Work/Run、冻结 criteria 哈希、workspace revision 与用户给出的理由。
+    pub async fn force_accept_work(
+        &self,
+        work_id: crate::subagent::WorkId,
+        reason: impl Into<String>,
+    ) -> Result<crate::subagent::work_store::WorkHeader, String> {
+        use crate::subagent::work_store::WorkLifecycle;
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err("a user override must record a reason".to_string());
+        }
+        let Some(store) = self.durable_work_store() else {
+            return Err("Work ledger is not enabled for this session.".to_string());
+        };
+        let session_id = self.session_id();
+        let Some(header) = store
+            .load_work(&session_id, work_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Err(format!("Work {} was not found in this session.", work_id.0));
+        };
+        // 用户覆盖可以作用于「等待验证」或「独立验证已拒绝」的 Work；不能覆盖
+        // 正在运行/已接受/已关闭的状态。
+        if !matches!(
+            header.state,
+            WorkLifecycle::Submitted | WorkLifecycle::Rejected
+        ) {
+            return Err(format!(
+                "Work {} is {}; user acceptance requires submitted or rejected",
+                work_id.0,
+                header.state.as_str()
+            ));
+        }
+        let run = header.runs.values().max_by_key(|run| run.updated_at_ms);
+        let data = serde_json::json!({
+            "workId": work_id.0.to_string(),
+            "workUid": header.work_uid,
+            "runId": run.map(|run| run.run_id.0.clone()),
+            "decision": "user_accepted_unverified",
+            "criteria": header.acceptance_criteria,
+            "criteriaHash": crate::subagent::result::sha256_json(
+                &serde_json::json!(header.acceptance_criteria)
+            ),
+            "workspaceRevision": run.and_then(|run| {
+                let workdir = run.request.workdir.clone().map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&self.core.cwd));
+                git_workspace_revision(&workdir)
+            }),
+            "reason": reason,
+            "operator": std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_else(|_| "local-user".to_string()),
+            "decidedBy": "user",
+            "decidedAtMs": now_ms().max(0) as u64,
+            "source": "kiana.work.user_acceptance",
+        });
+        self.core.with_session_mut(|manager| {
+            manager.append_custom_entry("kiana.work.user_acceptance", Some(data))
+        })
+        .map_err(|error| format!("failed to write user-acceptance audit entry: {error}"))?;
+        let header = store
+            .set_work_state(
+                &session_id,
+                work_id,
+                &[WorkLifecycle::Submitted, WorkLifecycle::Rejected],
+                WorkLifecycle::UserAcceptedUnverified,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        self.core.invalidate_work_scope();
+        Ok(header)
+    }
+
+    /// 验证审计条目。状态变更前写入；写入失败则整个验证失败（fail-closed）。
+    fn record_work_verification_audit(
+        &self,
+        header: &crate::subagent::work_store::WorkHeader,
+        decision: &crate::subagent::WorkAcceptanceDecision,
+    ) -> Result<(), String> {
+        let data = serde_json::json!({
+            "workId": decision.work_id.0.to_string(),
+            "workUid": header.work_uid,
+            "runId": decision.run_id,
+            "verdict": decision.verdict.as_str(),
+            "criteria": decision.criteria,
+            "criteriaHash": decision.criteria_hash,
+            "workspaceRevision": decision.workspace_revision,
+            "evidenceVerified": decision.evidence_verified,
+            "evidenceMismatches": decision.evidence_mismatches,
+            "evidenceUnverifiable": decision.evidence_unverifiable,
+            "reasons": decision.reasons,
+            "decidedBy": "verifier",
+            "decidedAtMs": now_ms().max(0) as u64,
+            "source": "kiana.work.verification",
+        });
+        self.core.with_session_mut(|manager| {
+            manager.append_custom_entry("kiana.work.verification", Some(data))
+        })
+        .map_err(|error| format!("failed to write verification audit entry: {error}"))?;
+        Ok(())
+    }
+
     /// 用户关闭一个 Work；`archive=true` 再归档。
     pub async fn close_work(
         &self,
@@ -15555,6 +16138,8 @@ impl AgentSession {
                     WorkLifecycle::Open,
                     WorkLifecycle::Submitted,
                     WorkLifecycle::Accepted,
+                    WorkLifecycle::UserAcceptedUnverified,
+                    WorkLifecycle::NeedsManualReconciliation,
                     WorkLifecycle::Rejected,
                     WorkLifecycle::Closed,
                 ],
@@ -15848,6 +16433,51 @@ impl AgentSession {
                 match view.status {
                     crate::approval_broker::ApprovalStatus::Pending
                     | crate::approval_broker::ApprovalStatus::ApprovedPendingExecution => {
+                        if view.status
+                            == crate::approval_broker::ApprovalStatus::ApprovedPendingExecution
+                        {
+                            let executions = crate::approval_broker::fold_executions(
+                                &self.core.branch(),
+                            );
+                            if let Some(facts) =
+                                executions.get(&view.record.approval_id)
+                            {
+                                let unresolved = (facts.dispatched && !facts.result_recorded)
+                                    || facts.result_recorded;
+                                if unresolved && !facts.outcome_unknown {
+                                    // APR-02：已批准且执行阶段事实不完整。禁止自动重放：
+                                    // 写 outcome_unknown，把 Work 置为需要人工对账。
+                                    let recorded = self.core.record_approval_execution(
+                                        &view.record.approval_id,
+                                        "outcome_unknown",
+                                        serde_json::json!({
+                                            "reason": "process lost around approval execution",
+                                            "toolCallId": view.record.tool_call_id,
+                                            "dispatched": facts.dispatched,
+                                            "resultRecorded": facts.result_recorded,
+                                        }),
+                                    );
+                                    if recorded.is_ok()
+                                        && store
+                                            .set_work_state(
+                                                &parent_session_id,
+                                                record.work_id,
+                                                &[
+                                                    crate::subagent::work_store::WorkLifecycle::AwaitingApproval,
+                                                    crate::subagent::work_store::WorkLifecycle::Running,
+                                                ],
+                                                crate::subagent::work_store::WorkLifecycle::NeedsManualReconciliation,
+                                            )
+                                            .await
+                                            .is_ok()
+                                    {
+                                        self.core.invalidate_work_scope();
+                                        report.needs_reconciliation.push(record.work_id);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         report.awaiting_approval.push(record.work_id);
                         continue;
                     }
