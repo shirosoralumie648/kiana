@@ -1,6 +1,6 @@
 # Kiana V1.1 — Approval Broker 与独立验证
 
-- 状态：设计裁决；实现见 P3/P4
+- 状态：设计裁决；P3 核心已实现（`867fdff`），P4 待实施
 - 证据：审计 F-03（headless Ask→Deny，无持久审批）、F-04（默认 ReportOnly）
 
 ## 1. 原则
@@ -96,6 +96,35 @@
 print 模式：无交互 UI 时 `/work approve` 本身是显式用户动作；后台 RPC 使用
 `extension_ui_response` 或 `work.approve` 方法。测试必须覆盖批准、拒绝、过期、
 重启后仍 pending 四种路径。
+
+## 2.7 实施状态（2026-11-11，`867fdff`）
+
+已实现：
+
+- `kiana.approval.request` / `kiana.approval.decision` append-only custom entry；
+  按 `approvalId` first-request/first-decision wins。
+- 绑定字段：`approvalId`、`workUid`（账本可用时）/`workId`/`runId`、`toolCallId`、
+  `argsDigest`（kiana-json 数字规则 + sha256）、`resourceScope`、`policyVersion`、
+  `profileHash`、`permissionMode`。执行前重算 `argsDigest`，不匹配即拒绝并要求新审批。
+- 子代理 `WorkApproval::Interactive` 的 Ask：持久化请求 → Work `awaiting_approval` →
+  事件通知 → 等待决定；批准后同一 Run 继续、绑定的 tool call 只执行一次；拒绝/过期
+  同一 Run `failed`（`approval_denied`/`approval_expired`），工具不执行，无 continuation Run。
+- TTL 过期（默认 10 分钟，`set_approval_ttl_ms` 可调）；过期写 `expired` 决定。
+- 恢复：`recover_work` 先折叠审批；未决保留 `awaiting_approval`，派生的过期补写决定，
+  已拒绝/过期幂等落定 Run 终态；不自动批准、不自动重放。
+- 产品入口：`/work approvals [--all]`、`/work approve <id>`、`/work deny <id> [--reason ...]`；
+  SDK：`pending_approvals`、`approve_work`、`deny_work`。
+- 默认委派保持 `WorkApproval::Headless`（Ask→Deny）；`Interactive` 必须显式选择且
+  Broker 缺失时 fail-closed。无全局 bypass。
+
+未实现 / 保持 UNVERIFIED：
+
+- typed RPC 方法 `work.approve` / `work.deny`（当前 RPC 传输没有审批通道；需扩展
+  wire 契约或共享 pending map）。
+- 重启后“已批准未执行”的同一 Run 自动继续（当前保持可见，需人工对账；属 P5）。
+- TUI 审批卡（当前用 `/work approvals` 文本视图）；`WorkEvent` 专用事件（当前用
+  `AgentSessionEvent::PermissionRequested/Decided` 的 `approvalId`）。
+- 主会话（非 Work）的 Ask 继续走现有即时 UI/headless deny 路径，不进入 Broker。
 
 ## 3. 独立验证
 

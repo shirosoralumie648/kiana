@@ -179,6 +179,10 @@
 | 104 | 压缩/核心 | `cargo nextest run -p kiana-compaction -p kiana-session-core` | 0 | 440/0/2 | prepare 重构、scoped prepare、checkpoint 事务与既有压缩语义无回归 |
 | 105 | 事件契约 | `cargo nextest run -p kiana-ext-api` | 0 | 81/0/0 | `SessionCompactEvent.workCheckpointEntryId` 可选字段向后兼容 |
 | 106 | P2 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13734/0/394（0 flaky） | commit `7ed9c2c`，工作树干净；耗时 1269.6s；日志 `evidence/G2/full-workspace-p2-7ed9c2c.log`（sha256 `9cad3912…`） |
+| 107 | P3 Broker 集成 | `cargo nextest run -p kiana-session --test approval_broker` | 0 | 4/0/0 | 批准→同一 Run 执行一次；拒绝→同一 Run Failed 且无副作用；过期→expired 决定 + Failed；pending 从持久条目可见并可被 recover_work 保留 |
+| 108 | P3 Broker 单测 | `cargo nextest run -p kiana-session --lib approval_broker` | 0 | 2/0/0 | first-request/first-decision wins；派生过期；args digest 稳定且对参数敏感（JS 数字规则） |
+| 109 | P3 回归 | `cargo nextest run -p kiana-session` | 0 | 999/0/5 | 全 crate 回归；耗时 107.2s |
+| 110 | P3 下游 | `cargo nextest run -p kiana-interactive -p kiana-rpc-print -p kiana-coding-agent` | 0 | 1585/0/29 | /work 用法 golden、TUI/RPC 既有契约无回归 |
 
 ## 环境事件
 

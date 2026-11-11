@@ -82,7 +82,8 @@ FAIL，不得写成 PASS。
   `eaed322`；待独立 Gate 审查）
 - P3：Worker Ask 持久化→通知→批准→同一 Run 恢复（Running→AwaitingApproval→
   Running|Failed，不创建 continuation Run）；拒绝/超时/重启可见；
-  无全局 bypass；正向授权成功。
+  无全局 bypass；正向授权成功。（核心已实现：`867fdff`；typed RPC 传输与跨进程
+  重放仍属后续）
 - P4：Worker 只能 Submitted；规则/独立测试/产物/receipt/reviewer 决定 Accepted；
   伪造证据负例失败。
 - P5：SIGKILL 后状态准确、无重复副作用；Queued 的 never_started 收口可观察；
@@ -133,11 +134,12 @@ FAIL，不得写成 PASS。
 | `4834cce` | P1 Work v2：header+runs、稳定 WorkId、create/多 Run/fork、迁移、/work 命令 | #89–#93；`kiana-session` 971/971 |
 | `9c85181` | P2 WorkFocusRequired + dispatch attestation：单一 `resolve_scope`、typed `ContextScopeError`、最终转换链 digest、按 purpose mint、legacy 显式化 | #95–#99；`kiana-session` 986/986 |
 | `eaed322` | P2 完成：Work-scoped checkpoint（I11）、子代理/reviewer attestation、post-construction stream 重包装 | #100–#105；`kiana-session` 993/993 |
+| `867fdff` | P3 Approval Broker：append-only 审批、同 Run 恢复、拒绝/过期、恢复保留、/work 命令 | #107–#110；`kiana-session` 999/999 |
 
-**仍未实施**：P2 剩余的辅助 LLM 直连豁免（memory side query、cache warmer、
-扩展 provider 视图）尚待文档化/接线；P1 的 fork_reference/import 与同一 Work 并行 Run；
-P3 Approval Broker、P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、P6 产品
-E2E/评测。G0 PASS；G1/G2 仍 `UNVERIFIED`/`BLOCKED`，G3–G4 `BLOCKED`，不因上述修复提升。
+**仍未实施**：P3 的 typed RPC `work.approve` 传输与跨进程同 Run 重放（已批准未执行
+在重启后保持可见但不自动重放，属 P5）；P1 的 fork_reference/import 与同一 Work 并行
+Run；P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、P6 产品 E2E/评测。
+G0 PASS；G1/G2 仍 `UNVERIFIED`/`BLOCKED`，G3–G4 `BLOCKED`，不因上述修复提升。
 
 ## 9. 下一步执行顺序
 
