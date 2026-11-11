@@ -76,3 +76,9 @@ Radius 网关可通过 `KIANA_RADIUS_GATEWAY` 覆盖；未登录 Radius 时不�
 ```bash
 cargo test --workspace
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the upstream Pi/oh-my-pi
+attributions. `reference_project/` contains third-party reference checkouts that are
+not part of the shipped product and remain under their own licenses.

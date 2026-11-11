@@ -66,8 +66,22 @@
 - 每个 E2E 结果写入 `gate-records/G4/<ts>-<commit>.json`，commit/tree 必须匹配。
 - 不以 in-process harness 代替产品 E2E；两者都保留（单元/集成 vs 产品）。
 
-## 6. 当前状态
+## 6. 当前状态（2026-11-11）
 
-- 已存在：`/work list|status|bogus` 的 print smoke（不创建/委派）。
-- 未实现：本地 mock provider harness、raw RPC 审批 client、Work 创建/委派/恢复
-  产品用例。全部标 `UNVERIFIED`，不得宣称 G4 通过。
+已实现并执行：`crates/kiana-coding-agent/tests/product_e2e.rs`
+
+- 本地确定性 OpenAI-compatible mock provider（stdlib TCP + SSE，保存请求体）；
+- 真实 `CARGO_BIN_EXE_kiana`，预创建 v3 会话 header 以复用会话/Work 账本；
+- E2E-A（零 Run Work Header 进入真实请求）、E2E-B（A→B→A 隔离）、
+  E2E-D（verify 三态 + 用户覆盖审计）均通过；
+- 证据：测试输出记录退出码、请求数、会话文件数；用例内断言请求正文。
+
+仍未执行：
+
+- E2E-C（审批请求 → 用户批准 → 实际执行）：需要 mock tool_call + RPC 审批往返 +
+  Interactive Worker 产品生产者；当前 `task` 仍 Headless。
+- E2E-E（SIGKILL → 重启 → 对账）：`approval_recovery.rs` 只模拟持久状态，不是真实
+  kill。
+- E2E-01..03 的完整矩阵与真实模型评测。
+
+这些项保持 `UNVERIFIED`，不得用于 G4 PASS。

@@ -21,9 +21,12 @@ Kiana 是一个**编程代理**（coding agent）：你在终端里用自然语�
 | `kiana-ai` | 交互式 OAuth 配置工具 | `crates/kiana-ai/src/bin/kiana-ai.rs` |
 | `kiana-evals` | Docker 化评测运行器 | `crates/kiana-evals/src/main.rs` |
 
-Kiana 的产品目标是**与 TypeScript 参照实现行为一致**：相同的错误文案、事件顺序、
-JSON 键序、落盘格式、默认值和超时。因此你在源码里会大量看到
-`TS 源：packages/...` 这样的溯源注释——它们是保真约束，不是冗余信息。
+Kiana 的长期架构目标是 **Work-Centric Heterogeneous Agent Platform**（Work / Agent /
+Run / Context / Event 五抽象），不是与 TypeScript 参照实现逐行为一致。Pi/TS 实现是
+历史 bootstrap 与回归参考；`ADR-015`（
+`docs/implementation/kiana-v1/ADR-015-KIANA-NATIVE-PI-EXIT.md`）已取消 Pi 长期兼容
+约束。源码里的 `TS 源：packages/...` 注释是**历史溯源与迁移参考**，不是当前行为的
+裁决依据；已持久化数据仍必须迁移、版本化、可回滚。
 
 ---
 

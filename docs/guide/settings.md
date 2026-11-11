@@ -363,6 +363,31 @@ $EDITOR ~/.kiana/agent/settings.json
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }` | hooks 配置；事件名开放 |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭 |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, acceptance }` | continuity 增强；默认关闭 |
+
+### 启用 Work / 审批 / 验收（Preview）
+
+Work 账本、后台任务、审批 Broker 与验收记录依赖 continuity。默认关闭；单一启用方式
+是在 `settings.json` 写入：
+
+```json
+{
+  "continuity": { "enabled": true }
+}
+```
+
+或使用部署侧覆盖 `KIANA_CONTINUITY=1`（目录可用 `KIANA_CONTINUITY_DIR` 指定）。
+启用后：
+
+- `/work list|status|runs|create|use|submit|verify|accept|reject|approvals|approve|deny` 可用；
+- `/work verify` 走统一 Verification Gate；无证据只能得到 `unverified`；
+- `/work accept --force --reason <text>` 记录为 `user_accepted_unverified`，不会伪装成
+  独立验证通过；
+- RPC 客户端可使用 `work.verify`、`work.accept`、`work.reject`、
+  `work.approvals`、`work.approve`、`work.deny`。
+
+安全边界不随 continuity 改变：PermissionEngine、凭据安全地板与（显式配置的）沙箱
+仍然生效。Worker 审批默认仍是 Headless（Ask→Deny）；需要人工审批时必须显式选择
+Interactive，并确保存在审批 UI/RPC 客户端。
 | `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | 循环保护；缺省使用保守默认 guard |
 | `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | 回合/token/墙钟/费用预算；未配置任何 cap 时不启用 |
 | `tools.applyPatch.models` / `tools.apply_patch.models` | string[] | 对指定模型暴露 `apply_patch` 而不是 `edit` |

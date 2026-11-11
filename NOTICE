@@ -1,0 +1,20 @@
+Kiana
+Copyright (c) 2026 Kiana contributors
+
+This product includes software derived from:
+
+- Pi agent harness (https://github.com/badlogic/pi-mono)
+  Copyright (c) Mario Zechner
+  Licensed under the MIT License.
+
+- oh-my-pi (https://github.com/can1357/oh-my-pi)
+  Copyright (c) 2025 Mario Zechner
+  Copyright (c) 2025-2026 Can Bölük
+  Copyright (c) 2026 Stencil Labs, Inc.
+  Licensed under the MIT License.
+
+The historical TypeScript implementation is kept only as a porting reference and is
+not a long-term compatibility target (see
+docs/implementation/kiana-v1/ADR-015-KIANA-NATIVE-PI-EXIT.md). Third-party projects
+under reference_project/ are not vendored into the shipped binaries; their licenses
+remain with their respective copyright holders.
