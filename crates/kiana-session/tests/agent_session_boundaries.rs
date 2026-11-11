@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use kiana_permissions::PermissionMode;
 use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
 use kiana_ai::types::{StopReason, UserContent};
 use kiana_ext_api::events::{
@@ -1165,6 +1166,7 @@ async fn nested_tool_calls_and_usage_are_persisted_on_the_parent_result() {
             ..Default::default()
         })
         .await;
+        harness.session.set_permission_mode(PermissionMode::BypassPermissions);
         harness.session.bind_extensions(Default::default()).await;
         harness.set_responses(vec![
             kiana_ai::providers::faux::FauxResponseStep::Message(faux_assistant_message(

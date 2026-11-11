@@ -21,6 +21,7 @@ use kiana_session::agent_session_runtime::{
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use serde_json::json;
 
+use kiana_permissions::PermissionMode;
 use session_support::{
     RuntimeHost, RuntimeHostOptions, install_engine, message_text, run, runtime_host,
 };
@@ -1081,6 +1082,9 @@ async fn settles_the_active_response_before_session_replacement() {
             ..Default::default()
         })
         .await;
+        host.runtime
+            .session()
+            .set_permission_mode(PermissionMode::BypassPermissions);
         host.bind_extensions().await;
         host.set_responses(vec![kiana_ai::providers::faux::FauxResponseStep::Message(
             kiana_ai::providers::faux::faux_assistant_message("hello reply", Default::default()),
@@ -1092,6 +1096,10 @@ async fn settles_the_active_response_before_session_replacement() {
             .expect("first prompt");
         let first_session_file = host.runtime.session().session_file().expect("file");
         assert!(!host.runtime.new_session(None).await.expect("new").cancelled);
+        // 新会话会重建权限引擎；测试夹具的扩展工具需要显式放行。
+        host.runtime
+            .session()
+            .set_permission_mode(PermissionMode::BypassPermissions);
         host.bind_extensions().await;
 
         host.set_responses(vec![common::faux_tool_response(
