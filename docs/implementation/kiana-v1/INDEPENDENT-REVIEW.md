@@ -60,3 +60,35 @@
 - E2E-C（审批执行）与 E2E-E（真实 SIGKILL）未执行。
 - 独立审查者与实现者共享同一机器与仓库；`reviewer.independent` 仍是声明，
   不是密码学证明。
+
+## 6. 2026-11-12 SEC-01 复审（独立上下文）
+
+- 审查范围：`bcaaee6..a69991f`（SEC-01-05/06/07、子代理认证/作用域传播、
+  `create*Tool` 边界、真实二进制 E2E-C/E2E-NESTED、测试契约对齐）。
+- 审查方式：两个独立只读 Reviewer（安全边界、正确性/回归），另加实现侧定向测试。
+- 安全审查结论：**声明未被推翻（有条件）**。条件：扩展脚本按受信宿主代码处理；
+  同一线程只有一个活跃会话；执行桥存活；扩展不主动把嵌套调用延迟到任意后续任务。
+  第 4 条条件已在本轮修复（上下文/注册表保留子代理 dispatcher）；第 2 条记录为
+  SDK 嵌入约束。核心授权路径（模型工具、三种扩展嵌套入口、bash 两入口、
+  override/MCP 分类）均有源码检查与测试支撑。
+- 安全审查 findings 与处置：
+  1. 延迟回调丢失 `NESTED_TOOL_SCOPE` —— **已修**：`ExtensionContext` 捕获
+     scope/cwd，原生工具注册项同样捕获；新增回归测试。
+  2. 权限钩子是线程局部单例，多会话同线程会覆盖 —— **记录**：产品二进制单会话；
+     SDK 多会话嵌入需按 runner 绑定检查器（未在本轮改动）。
+  3. 审批绑定中的 profileHash/policyVersion/mode 为快照自比较 —— **记录**；
+     argsDigest/resourceScope 比较仍有效。
+  4. 子代理不跑 PreToolUse/扩展 `tool_call` 钩子 —— **记录**：hook 视为深防御，
+     子代理仍受权限引擎约束。
+  5. `dispatch_local` 返回 None 时授权链 fail-open —— **已修**：before_tool_call
+     映射为 block。
+  6. 交互/RPC 预检查未使用 shellCommandPrefix —— **已修**：预检查与
+     `execute_bash` 使用同一实际执行文本。
+  7. 子代理 attestation 自签自验 —— **记录**：诊断/防篡改，不作为独立控制。
+  8. 子代理内 `ctx.executeTool` 的 Ask 一律拒绝 —— 方向安全（fail-closed）。
+  9–10. 工具名不可被 JS 伪造、override/MCP builtin 分类三层一致 —— 已核查。
+- 已核查但不成立的攻击路径：子代理模型工具绕过 dispatch；三种扩展嵌套入口在同步
+  执行期间逃逸；父会话 `ctx.executeTool` 绕过权限；headless Ask 当 Allow；审批后
+  参数不绑定；`!cmd`/RPC bash 绕过；子代理凭据串 provider；工具名规范化绕过
+  `disallowedTools`。
+- 正确性审查：见下节（收敛后补录）。

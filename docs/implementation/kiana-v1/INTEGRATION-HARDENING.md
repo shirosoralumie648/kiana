@@ -31,7 +31,7 @@
 
 | ID | 评审结论 | 源码核实 | 实现 | 产品验证 | 独立审查 |
 |---|---|---|---|---|---|
-| SEC-01 | Extension/MCP 授权可绕过 | 部分成立：dispatch 链路全部经过引擎（反证 refuted），但默认 Workspace 策略对非 MCP 扩展工具与网络工具直接 Allow（confirmed） | **FIXED**：扩展工具默认 Ask；`web_fetch`/`web_search` 归为 Network；Allow 规则不能覆盖网络/危险/解释器脚本；RPC user_bash 已补检查 | 权限 217 passed；会话 1005 passed；RPC 66 passed | 反证确认策略缺口 |
+| SEC-01 | Extension/MCP 授权可绕过 | 成立：默认策略 Allow、子代理嵌套调用回父表、`base_tools_override` 伪装内建、`create*Tool` 绕过工具池 | **FIXED（SEC-01-05/06/07）**：扩展工具默认 Ask；网络工具归 Network；Allow 不能覆盖危险/动态 shell；override 非内建；子代理 `ctx.executeTool`/`ctx.tools[i].execute`/`create*Tool` 全部落到发起者 dispatcher；交互/RPC user_bash 前置检查 | **VERIFIED（E2E-C、E2E-NESTED）**；定向 23 passed；全量见 §3.1 / G0 | 本轮独立 Review（见 `INDEPENDENT-REVIEW.md` §6） |
 | SEC-02 | Shell 动态资源访问无边界 | 成立：`$VAR` 不进入 `analysis_incomplete`，Allow/「总是允许」可放行；默认无沙箱 | **FIXED**：动态展开 → incomplete；Allow/Approved 失效；测试 3 条 | 未做隔离/审批 E2E | 待复核 |
 | CTX-01 | 零 Run Work 丢失 Header | 成立 | **FIXED**：header 读取 + `source=user_data` 附件 | **VERIFIED（E2E-A）** | 反证未推翻 |
 | CTX-02 | 恢复附件未按 Work Scope 隔离 | 成立（read_state 会话级、skills/deltas 全 branch、plan 会话级、pending 单槽） | **FIXED**：按 scoped entries 过滤 + pending 归属；Memory 仍未隔离 | 未做强制压缩产品 E2E | 反证未推翻 |
@@ -67,12 +67,26 @@ VER-01、VER-02）；SEC-01 复核后部分不成立；APR-01/02 与 DEFAULT 仍
     网络、危险命令、内联解释器脚本与不可信 shell 分析。
 - 测试：`crates/kiana-permissions/tests/extension_authz.rs`（4 条）与
   `dynamic_shell_access.rs`（5 条）。
-- 扩展 `user_bash` 返回 `Result` 时曾经跳过权限；RPC `bash` 现在在发出事件前调用
-  `bash_permission_refusal`（`rpc_mode.rs`），被拒绝时不执行扩展结果。
-- **未修**：子代理嵌套工具调用（`ctx.executeTool` / `ctx.tools[i].execute`）仍回到
-  父会话工具表，子代理定义里的 tools/disallowedTools 对它不生效（SEC-01-06）；
-  `base_tools_override` 可把宿主工具伪装成内建（SEC-01-05 第 1 条）；
-  交互式 `!cmd` 的 `user_bash` 事件前检查仍未加（RPC 已加）。
+- 扩展 `user_bash` 返回 `Result` 时曾经跳过权限；RPC `bash` 与交互式 `!cmd`
+  都在发出事件前调用 `bash_permission_refusal`，`execute_bash` 在执行前对
+  `shellCommandPrefix + command` 再检查一次（`rpc_mode.rs` /
+  `bash_compact.rs` / `agent_session.rs`）。
+- **SEC-01-05（已完成）**：`base_tools_override` 的工具名进入
+  `custom_tool_names`，`tool_is_builtin` 不再按名字授予内建特权；
+  `base_tools_override_authz` 覆盖 override `read` 被拒绝、内建 `read` 正常。
+- **SEC-01-06（已完成）**：子代理执行工具期间安装 `NESTED_TOOL_SCOPE`；
+  `ctx.executeTool`、`ctx.tools[i].execute`、`create*Tool().execute` 都在最终
+  执行边界优先使用发起者的 `NestedToolDispatcher`（子代理工具池 +
+  `tools`/`disallowedTools` + 子代理权限上下文）。task-local 在
+  `spawn_local` 派生点捕获并恢复（`SessionThreadToolExecute`、
+  `JsCallback::call_async_send`、`start_execute_tool`、
+  `virtual_modules::start_tool_execute`）。
+- **SEC-01-07（已完成）**：交互式 `!cmd` 与 RPC `bash` 的 user_bash 前检查。
+- 子代理认证：子 Agent 继承父 `getApiKey` 解析器，并复用会话构造时的原始流函数
+  （ModelRuntime 鉴权），修复真实 provider 下 `No API key for provider` 与
+  鉴权旁路。
+- 产品证据：`E2E-C`（RPC 审批 Allow/Reject）与 `E2E-NESTED`（子代理内
+  `ctx.executeTool` + `createBashTool` 双路拒绝）见 §3。
 
 ### SEC-02：动态 Shell 访问
 
@@ -222,8 +236,13 @@ E2E-D ... verify_exit=0 accept_exit=1 override_exit=0
 - **E2E-B**：A→B→A；B 请求不含 A canary，A 的第三次请求不含 B secret。
 - **E2E-D**：零 Run → submit → verify=`unverified`；裸 accept 失败；
   `--force --reason` 产生 `user_accepted_unverified` 且会话 JSONL 有审计条目。
-- **E2E-C（审批执行）**：未执行。需要 mock 返回 tool call、RPC 审批往返与
-  Interactive Worker 生产者；当前 `task` 仍 Headless。
+- **E2E-C（审批执行）**：已执行（2026-11-12）。`kiana-rpc` + mock provider，
+  default 模式下 bash 触发权限 select；`Allow once` 后执行、`Reject` + 原因输入
+  后零副作用。证据：`allow_file=true deny_file=false requests=4`。
+  注意：这是主会话 Ask→RPC 审批；`task` Worker 仍固定 Headless。
+- **E2E-NESTED（子代理嵌套工具）**：已执行（2026-11-12）。restricted 子代理的
+  JS 工具分别尝试 `ctx.executeTool("write")` 与 `createBashTool(cwd).execute`，
+  两者都被 `disallowedTools` 拒绝且不产生文件；拒绝信息回显到父会话。
 - **E2E-E（SIGKILL 对账）**：未执行。已有 `approval_recovery.rs` 的持久状态模拟，
   但不是真实进程 kill。
 

@@ -74,12 +74,20 @@
 - 真实 `CARGO_BIN_EXE_kiana`，预创建 v3 会话 header 以复用会话/Work 账本；
 - E2E-A（零 Run Work Header 进入真实请求）、E2E-B（A→B→A 隔离）、
   E2E-D（verify 三态 + 用户覆盖审计）均通过；
+- 新增 E2E-C（2026-11-12）：`kiana-rpc` 真实进程 + mock provider；default 模式下
+  bash 触发 `extension_ui_request` 的 select，`Allow once` 后执行、
+  `Reject` + 原因输入后零副作用；同一进程内正反例均通过；
+- 新增 E2E-NESTED：`task` 委派的 restricted 子代理内，JS 工具依次尝试
+  `ctx.executeTool("write")` 与 `createBashTool(cwd).execute(...)`，两次都被子代理
+  `tools`/`disallowedTools` 拒绝，且不产生文件；拒绝证据经子代理 final answer
+  回显到父会话持久化文件；
 - 证据：测试输出记录退出码、请求数、会话文件数；用例内断言请求正文。
 
 仍未执行：
 
-- E2E-C（审批请求 → 用户批准 → 实际执行）：需要 mock tool_call + RPC 审批往返 +
-  Interactive Worker 产品生产者；当前 `task` 仍 Headless。
+- Worker 级 Interactive 审批：`task` 工具仍固定 `WorkApproval::Headless`，E2E-C
+  覆盖的是**主会话** Ask→RPC 审批；RPC `work.approve/deny` 的 Worker 路径只有
+  in-process 测试。
 - E2E-E（SIGKILL → 重启 → 对账）：`approval_recovery.rs` 只模拟持久状态，不是真实
   kill。
 - E2E-01..03 的完整矩阵与真实模型评测。
