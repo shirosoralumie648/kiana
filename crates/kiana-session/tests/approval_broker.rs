@@ -320,6 +320,21 @@ async fn pending_approval_is_visible_from_persisted_entries() {
         assert_eq!(view.status, ApprovalStatus::Pending);
         assert!(view.decision.is_none());
 
+        // 审批未决时 resume 必须被拒绝，不能新建 continuation Run。
+        let resume_error = harness
+            .session
+            .resume_work(
+                kiana_session::subagent::WorkId(record.work_id),
+                "continue".to_string(),
+                None,
+            )
+            .await
+            .expect_err("resume must be rejected while awaiting approval");
+        assert!(
+            resume_error.to_string().contains("awaiting approval"),
+            "{resume_error}"
+        );
+
         // 重启恢复：未决审批保留非终态，不被 RecoveryPlan/Fail 落定为中断。
         let report = harness
             .session

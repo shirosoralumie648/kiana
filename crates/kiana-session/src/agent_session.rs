@@ -13572,6 +13572,29 @@ impl AgentSession {
             .ok_or_else(|| crate::subagent::SubagentError::Agent {
                 message: format!("work {} does not exist", work_id.0),
             })?;
+        // P3：审批未决的 Run 不能通过 resume 绕过决定（否则会终结原 Run 并新建
+        // continuation Run，违反“同一 Run”不变量）。
+        let now_approval = crate::approval_broker::now_ms();
+        if let Some(view) =
+            crate::approval_broker::fold_approvals(&self.core.branch(), now_approval)
+                .into_iter()
+                .find(|view| {
+                    view.record.work_id == work_id.0
+                        && view.record.run_id == original.run_id.0
+                        && matches!(
+                            view.status,
+                            crate::approval_broker::ApprovalStatus::Pending
+                                | crate::approval_broker::ApprovalStatus::ApprovedPendingExecution
+                        )
+                })
+        {
+            return Err(crate::subagent::SubagentError::Agent {
+                message: format!(
+                    "work {} run {} is awaiting approval ({}); approve or deny it before resuming",
+                    work_id.0, original.run_id.0, view.record.approval_id
+                ),
+            });
+        }
         if !original.request.resumable {
             return Err(crate::subagent::SubagentError::Agent {
                 message: format!("work {} is not resumable", work_id.0),
