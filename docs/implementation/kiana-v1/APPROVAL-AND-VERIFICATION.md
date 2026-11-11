@@ -113,7 +113,9 @@ print 模式：无交互 UI 时 `/work approve` 本身是显式用户动作；�
 - 恢复：`recover_work` 先折叠审批；未决保留 `awaiting_approval`，派生的过期补写决定，
   已拒绝/过期幂等落定 Run 终态；不自动批准、不自动重放。
 - 产品入口：`/work approvals [--all]`、`/work approve <id>`、`/work deny <id> [--reason ...]`；
-  SDK：`pending_approvals`、`approve_work`、`deny_work`。
+  SDK：`pending_approvals`、`approve_work`、`deny_work`、`set_approval_ttl_ms`。
+- 审批未决时 `resume_work` 被拒绝（`3ce3520`），不能通过 resume 终结原 Run 并新建
+  continuation Run。
 - 默认委派保持 `WorkApproval::Headless`（Ask→Deny）；`Interactive` 必须显式选择且
   Broker 缺失时 fail-closed。无全局 bypass。
 
