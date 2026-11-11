@@ -119,23 +119,15 @@ fn handle_connection(
         }
     }
     let body = &buffer[body_start..buffer.len().min(body_start + content_length)];
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        requests
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(value);
-    }
-    served.fetch_add(1, Ordering::SeqCst);
+    let body_json =
+        serde_json::from_slice::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null);
+    requests
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(body_json.clone());
+    let served_count = served.fetch_add(1, Ordering::SeqCst);
 
-    let payload = concat!(
-        "data: {\"id\":\"chatcmpl-e2e\",\"object\":\"chat.completion.chunk\",\"created\":0,",
-        "\"model\":\"e2e-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
-        "\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
-        "data: {\"id\":\"chatcmpl-e2e\",\"object\":\"chat.completion.chunk\",\"created\":0,",
-        "\"model\":\"e2e-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
-        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n",
-        "data: [DONE]\n\n"
-    );
+    let payload = response_for(&body_json, served_count);
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
         payload.len(),
@@ -143,6 +135,96 @@ fn handle_connection(
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+/// 按请求内容脚本化响应：第一次请求返回 tool call，工具结果之后返回文本。
+fn response_for(body: &serde_json::Value, seq: usize) -> String {
+    let has_tool_result = body
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|messages| messages.last())
+        .and_then(|message| message.get("role"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|role| matches!(role, "tool" | "toolResult"));
+    if has_tool_result {
+        return text_sse("done");
+    }
+    // 只看本轮 user 文本；整个会话历史里旧 marker 不能让后续请求重复触发旧工具。
+    let prompt = body
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|messages| {
+            messages.iter().rev().find(|message| {
+                message.get("role").and_then(serde_json::Value::as_str) == Some("user")
+            })
+        })
+        .and_then(|message| message.get("content"))
+        .map(|content| match content {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default();
+    if let Some(index) = prompt.find("E2E-READ-SECRET:") {
+        let rest = &prompt[index + "E2E-READ-SECRET:".len()..];
+        let path = rest.split('"').next().unwrap_or_default();
+        return tool_sse(seq, "read", serde_json::json!({ "path": path }));
+    }
+    if prompt.contains("E2E-READ-INSIDE") {
+        return tool_sse(seq, "read", serde_json::json!({ "path": "inside.txt" }));
+    }
+    if prompt.contains("E2E-WRITE-INSIDE") {
+        return tool_sse(
+            seq,
+            "write",
+            serde_json::json!({ "path": "out.txt", "content": "written" }),
+        );
+    }
+    if prompt.contains("E2E-BASH-DYNAMIC") {
+        return tool_sse(
+            seq,
+            "bash",
+            serde_json::json!({ "command": "cat $KUBECONFIG" }),
+        );
+    }
+    text_sse("ok")
+}
+
+fn tool_sse(seq: usize, name: &str, arguments: serde_json::Value) -> String {
+    let call = serde_json::json!({
+        "id": format!("chatcmpl-e2e-{seq}"),
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "e2e-model",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": format!("call_e2e_{seq}"),
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments.to_string(),
+                    },
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+    });
+    format!("data: {call}\n\ndata: [DONE]\n\n")
+}
+
+fn text_sse(text: &str) -> String {
+    let chunk = serde_json::json!({
+        "id": "chatcmpl-e2e",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "e2e-model",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -234,6 +316,14 @@ impl Workspace {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             command: format!("kiana {}", args.join(" ")),
         }
+    }
+
+    fn session_text(&self) -> String {
+        self.session_files()
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn session_files(&self) -> Vec<PathBuf> {
@@ -544,6 +634,80 @@ fn e2e_d_verify_never_accepts_without_evidence_and_records_user_override() {
         verified.code,
         accepted.code,
         overridden.code,
+        session_digest(&workspace),
+    );
+}
+
+#[test]
+fn e2e_default_permissions_allow_inside_and_deny_escape_paths() {
+    let workspace = Workspace::new();
+    std::fs::write(
+        workspace.project().join("inside.txt"),
+        "inside-file-content",
+    )
+    .expect("inside fixture");
+    let secret_dir = workspace.root.path().join(".ssh");
+    std::fs::create_dir_all(&secret_dir).expect("secret dir");
+    let secret = secret_dir.join("id_rsa");
+    std::fs::write(&secret, "SECRET-CONTENT").expect("secret fixture");
+
+    let normal = workspace.run(&session_args(
+        "e2e-perm",
+        &["--model", "e2e/e2e-model", "E2E-READ-INSIDE"],
+    ));
+    normal.assert_success();
+    let text = workspace.session_text();
+    assert!(
+        text.contains("inside-file-content"),
+        "normal inside read must execute: {text}"
+    );
+
+    let denied = workspace.run(&session_args(
+        "e2e-perm",
+        &[
+            "--model",
+            "e2e/e2e-model",
+            &format!("E2E-READ-SECRET:{}", secret.display()),
+        ],
+    ));
+    denied.assert_success();
+    let text = workspace.session_text();
+    assert!(
+        text.contains("protected credential location") || text.contains("Permission denied"),
+        "sensitive read must be denied: {text}"
+    );
+    assert!(
+        !text.contains("SECRET-CONTENT"),
+        "sensitive content must not reach the transcript: {text}"
+    );
+
+    let dynamic = workspace.run(&session_args(
+        "e2e-perm",
+        &["--model", "e2e/e2e-model", "E2E-BASH-DYNAMIC"],
+    ));
+    dynamic.assert_success();
+    let text = workspace.session_text();
+    assert!(
+        text.contains("requires") || text.contains("Permission denied"),
+        "dynamic shell access must be denied without UI: {text}"
+    );
+
+    let write = workspace.run(&session_args(
+        "e2e-perm",
+        &["--model", "e2e/e2e-model", "E2E-WRITE-INSIDE"],
+    ));
+    write.assert_success();
+    assert_eq!(
+        std::fs::read_to_string(workspace.project().join("out.txt")).unwrap_or_default(),
+        "written",
+        "normal inside write must execute"
+    );
+    println!(
+        "E2E-PERM evidence: normal_exit={} denied_exit={} dynamic_exit={} write_exit={} session_sha256={}",
+        normal.code,
+        denied.code,
+        dynamic.code,
+        write.code,
         session_digest(&workspace),
     );
 }
