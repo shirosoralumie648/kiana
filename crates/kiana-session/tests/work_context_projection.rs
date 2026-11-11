@@ -139,16 +139,11 @@ async fn active_work_scopes_history_without_touching_the_timeline() {
         assert!(!revision.source_entry_ids.is_empty());
         assert_eq!(revision.final_request_digest.len(), 64);
         // revision 必须对应真正进入 provider 的请求副本（transform 为恒等时）。
-        let tool_names: Vec<String> = harness
-            .agent
-            .tools()
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect();
+        let llm = (harness.agent.convert_to_llm())(last_messages.clone());
         assert_eq!(
             revision.final_request_digest,
-            kiana_session::work_context::request_digest(&last_messages, &tool_names),
-            "ContextRevision digest must match the outgoing request copy"
+            kiana_session::work_context::wire_digest(&llm),
+            "ContextRevision digest must match the outgoing wire payload"
         );
 
         harness.cleanup();
@@ -425,19 +420,11 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             .last_context_revision()
             .expect("revision after overflow");
         assert!(revision.focus_applied, "{revision:?}");
-        let tool_names: Vec<String> = harness
-            .agent
-            .tools()
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect();
+        let llm = (harness.agent.convert_to_llm())(requests.last().expect("request").clone());
         assert_eq!(
             revision.final_request_digest,
-            kiana_session::work_context::request_digest(
-                requests.last().expect("request"),
-                &tool_names
-            ),
-            "revision must describe the actual post-compaction request"
+            kiana_session::work_context::wire_digest(&llm),
+            "revision must describe the actual post-compaction wire payload"
         );
 
         harness.cleanup();

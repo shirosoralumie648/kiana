@@ -983,6 +983,8 @@ pub enum AgentSessionError {
     SessionHeaderMissing,
     /// recovery omission 无法找到来源条目。
     RecoveryOmissionUnresolved,
+    /// 上下文作用域/attestation 失败（typed；零 provider 请求）。
+    ContextScope(crate::work_context::ContextScopeError),
     /// 其它错误：消息原样透传（Display 直接输出，调用方按文本判断）。
     Other(String),
 }
@@ -1035,6 +1037,7 @@ impl std::fmt::Display for AgentSessionError {
             AgentSessionError::RecoveryOmissionUnresolved => formatter.write_str(
                 "Cannot persist recovery omission because a projected message has no source entry",
             ),
+            AgentSessionError::ContextScope(error) => write!(formatter, "{error}"),
             AgentSessionError::Other(message) => formatter.write_str(message),
         }
     }
@@ -1693,6 +1696,17 @@ impl NestedToolCallHost for SessionNestedHost {
 /// 字段按功能分组（运行状态原子量 / 队列与待写消息 / 取消令牌 / 消息身份与替换 /
 /// 工具表），每组前的注释说明该组的共同约束；单个字段的语义见字段文档。锁的约定：
 /// 所有 `Mutex` 临界区都是短同步段，绝不在 `.await` 期间持有（见文件级文档）。
+/// 一次 run 使用的 Work 作用域快照。
+#[derive(Debug, Clone, Default)]
+struct WorkScopeSnapshot {
+    loaded: bool,
+    store_present: bool,
+    ledger_error: Option<String>,
+    headers: Vec<crate::work_context::WorkScopeHeader>,
+    focus_history: bool,
+    legacy_enabled: bool,
+}
+
 pub(crate) struct Core {
     agent: Agent,
     session_manager: Mutex<SessionManager>,
@@ -1981,6 +1995,16 @@ pub(crate) struct Core {
     builtin_stream_function: bool,
     /// 虚拟模型路由失败时由 `prepareRequest` 写入、由流函数包装取出并让请求失败。
     pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>>,
+    /// 编译器签发的 dispatch attestation；流包装按 digest 匹配并消费。
+    pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>>,
+    /// 本次请求的 typed 作用域错误；流包装在 provider 调用前取出并零请求失败。
+    pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
+    /// 最近一次作用域/attestation 失败（运行中可观察）。
+    last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
+    /// 每次 run 起始刷新的 Work 作用域快照（账本 header + 读错误）。
+    work_scope: Mutex<WorkScopeSnapshot>,
+    /// 调用方显式允许 Degraded 回退（用户确认后设置）。
+    allow_degraded_scope: std::sync::atomic::AtomicBool,
     /// 运行期会话持久化失败（TS 的 `SessionManager.append*` 直接抛出的 fs 异常）。
     ///
     /// TS 的 agent 监听器是 await 的，监听器抛错会 reject `prompt()`；Rust 的
@@ -2453,6 +2477,15 @@ impl Core {
         let pending_stream_error: Arc<Mutex<Option<kiana_ai::AiError>>> =
             Arc::new(Mutex::new(None));
         let error_slot = Arc::clone(&pending_stream_error);
+        let pending_attestations: Arc<Mutex<Vec<crate::work_context::RequestAttestation>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let attestation_slot = Arc::clone(&pending_attestations);
+        let pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
+            Arc::new(Mutex::new(None));
+        let context_error_slot = Arc::clone(&pending_context_error);
+        let last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
+            Arc::new(Mutex::new(None));
+        let last_context_error_slot = Arc::clone(&last_context_error);
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
@@ -2460,9 +2493,42 @@ impl Core {
         let standard_stream_function: StreamFn = Arc::new(move |model, context, options| {
             let original = Arc::clone(&original_stream);
             let pending = lock(&error_slot).take();
+            let pending_scope = lock(&context_error_slot).take();
+            let attestations = Arc::clone(&attestation_slot);
+            let last_scope_error = Arc::clone(&last_context_error_slot);
             Box::pin(async move {
                 if let Some(error) = pending {
                     return Err(error);
+                }
+                if let Some(error) = pending_scope {
+                    *lock(&last_scope_error) = Some(error.clone());
+                    return Err(error.to_ai_error());
+                }
+                if model.provider != kiana_ai::providers::faux::DEFAULT_PROVIDER {
+                    let digest = crate::work_context::wire_digest(&context.as_context().messages);
+                    let mut slot = lock(&attestations);
+                    let matched = slot.iter().rposition(|item| item.digest == digest);
+                    match matched {
+                        Some(index) => {
+                            slot.remove(index);
+                        }
+                        None => {
+                            let error = if slot.is_empty() {
+                                crate::work_context::ContextScopeError::ContextAttestationMissing
+                            } else {
+                                crate::work_context::ContextScopeError::ContextAttestationMismatch {
+                                    expected: slot
+                                        .last()
+                                        .map(|item| item.digest.chars().take(16).collect())
+                                        .unwrap_or_default(),
+                                    actual: digest.chars().take(16).collect(),
+                                }
+                            };
+                            drop(slot);
+                            *lock(&last_scope_error) = Some(error.clone());
+                            return Err(error.to_ai_error());
+                        }
+                    }
                 }
                 let mut options = options;
                 if apply_policy_in_wrapper {
@@ -2707,6 +2773,11 @@ impl Core {
             standard_stream_function,
             builtin_stream_function,
             pending_stream_error,
+            pending_attestations,
+            pending_context_error,
+            last_context_error,
+            work_scope: Mutex::new(WorkScopeSnapshot::default()),
+            allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
         }
     }
@@ -2790,8 +2861,112 @@ impl Core {
         &self,
     ) -> (SessionProjection, crate::work_context::ScopedProjection) {
         let projection = self.projection();
-        let scoped = crate::work_context::scope_projection(&projection, self.active_work_id());
+        // 优先使用与门禁同一套 resolve_scope（含 work_uid/status/Degraded 元数据）；
+        // 只有快照尚未刷新等异常情况下才退回纯历史过滤。
+        let scoped = match self.resolve_scope_sync(&projection) {
+            Ok(scoped) => scoped,
+            Err(_) => {
+                let branch = self.branch();
+                let active = crate::work_context::active_work_from_entries(&branch);
+                match active {
+                    Some(active) => crate::work_context::scope_projection_with_history(
+                        &projection,
+                        &branch,
+                        active,
+                    ),
+                    None => crate::work_context::unscoped_projection(&projection),
+                }
+            }
+        };
         (projection, scoped)
+    }
+
+    /// 刷新本次 run 的 Work 作用域快照（账本 header + 焦点/legacy 历史）。
+    ///
+    /// 每个 run 开始刷新一次；`create_work` / `set_active_work` / fork 等会话内变更会
+    /// 主动失效。账本读取失败保留为 `ledger_error`，由 `resolve_scope` 判 Degraded。
+    async fn refresh_work_scope(&self) {
+        if lock(&self.work_scope).loaded {
+            return;
+        }
+        let branch = self.branch();
+        let mut snapshot = WorkScopeSnapshot {
+            loaded: true,
+            focus_history: crate::work_context::has_focus_history(&branch),
+            legacy_enabled: crate::work_context::legacy_mode_from_entries(&branch),
+            ..Default::default()
+        };
+        let store = self
+            .continuity
+            .as_ref()
+            .and_then(|continuity| continuity.work_store())
+            .cloned();
+        if let Some(store) = store {
+            snapshot.store_present = true;
+            match store.list_work_headers(&self.session_id()).await {
+                Ok(headers) => {
+                    snapshot.headers = headers
+                        .into_iter()
+                        .map(|header| crate::work_context::WorkScopeHeader {
+                            work_id: header.work_id,
+                            work_uid: header.work_uid,
+                            owner_conversation_id: header.owner_conversation_id,
+                            detached: header.detached,
+                            created_by: header.created_by,
+                        })
+                        .collect();
+                }
+                Err(error) => snapshot.ledger_error = Some(error.to_string()),
+            }
+        }
+        *lock(&self.work_scope) = snapshot;
+    }
+
+    /// 会话内 Work 变更后失效快照（下一次 run 重新读取账本）。
+    fn invalidate_work_scope(&self) {
+        *lock(&self.work_scope) = WorkScopeSnapshot::default();
+    }
+
+    /// 用当前快照解析作用域（同步；调用前必须 `refresh_work_scope`）。
+    fn resolve_scope_sync(
+        &self,
+        projection: &SessionProjection,
+    ) -> Result<crate::work_context::ScopedProjection, crate::work_context::ContextScopeError> {
+        let snapshot = lock(&self.work_scope).clone();
+        let branch = self.branch();
+        let active = crate::work_context::active_work_from_entries(&branch);
+        let focus_history = crate::work_context::has_focus_history(&branch);
+        let legacy_enabled = crate::work_context::legacy_mode_from_entries(&branch);
+        let work_enabled = focus_history
+            || snapshot
+                .headers
+                .iter()
+                .any(|header| header.created_by != "delegate" && !header.detached);
+        let session_id = self.session_id();
+        let input = crate::work_context::WorkScopeInput {
+            active_work: active,
+            legacy_enabled,
+            allow_degraded: self
+                .allow_degraded_scope
+                .load(std::sync::atomic::Ordering::SeqCst),
+            ledger_present: snapshot.store_present,
+            ledger_error: snapshot.ledger_error.clone(),
+            headers: &snapshot.headers,
+            conversation_id: &session_id,
+            focus_history,
+            work_enabled,
+        };
+        crate::work_context::resolve_scope(projection, &branch, &input)
+    }
+
+    /// run 起始的 WorkFocusRequired/Degraded 门禁：失败时零 provider 请求。
+    fn check_work_scope(&self) -> Result<(), crate::work_context::ContextScopeError> {
+        self.resolve_scope_sync(&self.projection()).map(|_| ())
+    }
+
+    fn set_context_error(&self, error: crate::work_context::ContextScopeError) {
+        *lock(&self.pending_context_error) = Some(error.clone());
+        *lock(&self.last_context_error) = Some(error);
     }
 
     /// 当前分支上最后一次显式选择的 Work（W-02）。
@@ -2837,14 +3012,12 @@ impl Core {
             }
         };
         let text = crate::work_context::work_context_attachment(&record);
+        // P2/D4：Work 内容是 user_data，不提升为 system。
         context
             .messages
-            .push(AgentMessage::Standard(Message::System(SystemMessage {
-                role: SystemRole::System,
-                content: SystemContent::Text(text),
-                sections: None,
-                tools_added: None,
-                tools_removed: None,
+            .push(AgentMessage::Standard(Message::User(UserMessage {
+                role: UserRole::User,
+                content: UserContent::Text(text),
                 timestamp: now_ms(),
             })));
     }
@@ -2855,15 +3028,71 @@ impl Core {
         scoped: &crate::work_context::ScopedProjection,
         context: &AgentContext,
     ) {
+        let llm = (self.agent.convert_to_llm())(context.messages.clone());
+        let digest = crate::work_context::wire_digest(&llm);
         let token_estimate = estimate_messages_tokens(&context.messages);
         let revision = crate::work_context::build_context_revision(
             &self.session_id(),
             scoped,
-            context,
+            digest.clone(),
             token_estimate,
             now_ms().max(0) as u64,
         );
         *lock(&self.last_context_revision) = Some(revision);
+        // 测试/宿主替换 transform 链时，prepare 的摘要就是实际分发内容（恒等 transform）；
+        // 产品路径随后会被 transform 的 mint 覆盖成 post-transform 摘要。
+        self.push_attestation_from_digest(crate::work_context::RequestPurpose::MainTurn, digest);
+    }
+
+    /// 压入一条 attestation（最多保留 8 条，避免长时间运行无限增长）。
+    fn push_attestation_from_digest(
+        &self,
+        purpose: crate::work_context::RequestPurpose,
+        digest: String,
+    ) {
+        let mut slot = lock(&self.pending_attestations);
+        if slot.len() >= 8 {
+            slot.remove(0);
+        }
+        slot.push(crate::work_context::RequestAttestation {
+            purpose,
+            digest,
+            created_at_ms: now_ms().max(0) as u64,
+        });
+    }
+
+    /// 用最终 transform 的 payload 替换 MainTurn attestation 并刷新 revision digest。
+    fn mint_main_attestation(&self, messages: &[kiana_ai::types::Message]) {
+        let digest = crate::work_context::wire_digest(messages);
+        {
+            let mut slot = lock(&self.pending_attestations);
+            slot.retain(|item| item.purpose != crate::work_context::RequestPurpose::MainTurn);
+        }
+        self.push_attestation_from_digest(
+            crate::work_context::RequestPurpose::MainTurn,
+            digest.clone(),
+        );
+        if let Some(revision) = lock(&self.last_context_revision).as_mut() {
+            revision.set_final_digest(digest);
+        }
+    }
+
+    /// 为内部摘要调用签发 attestation（在每个 stream 调用前按实际 context 生成）。
+    fn attested_stream_fn(&self, purpose: crate::work_context::RequestPurpose) -> StreamFn {
+        let inner = self.agent.stream_function();
+        let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
+        Arc::new(move |model, context, options| {
+            if let Some(core) = lookup_core(core_id) {
+                let digest = crate::work_context::wire_digest(&context.as_context().messages);
+                core.push_attestation_from_digest(purpose, digest);
+            }
+            inner(model, context, options)
+        })
+    }
+
+    /// 最近一次作用域/attestation 失败（typed）。
+    pub(crate) fn last_context_error(&self) -> Option<crate::work_context::ContextScopeError> {
+        lock(&self.last_context_error).clone()
     }
 
     /// `newEntries.find((e) => e.type === "compaction" && e.summary === summary)`。
@@ -6153,7 +6382,13 @@ impl Core {
         self.run_auto_compaction(CompactionReason::Overflow, false)
             .await;
         let projection = self.projection();
-        let refreshed = crate::work_context::scope_projection(&projection, self.active_work_id());
+        let refreshed = match self.resolve_scope_sync(&projection) {
+            Ok(scoped) => scoped,
+            Err(error) => {
+                *lock(&self.last_context_error) = Some(error.clone());
+                return (Some(error.to_ai_error()), None);
+            }
+        };
         context.messages = refreshed.messages.clone();
         self.attach_pending_memory_overlays(context);
         let transcript = transcript_for_context(context);
@@ -6176,6 +6411,12 @@ impl Core {
         signal: Option<CancellationToken>,
         previous_prepare: Option<kiana_agent_core::types::PrepareRequestFn>,
     ) -> Option<kiana_agent_core::types::AgentRequestUpdate> {
+        // P2：本请求必须先通过作用域门禁；失败时零 provider 请求。
+        self.refresh_work_scope().await;
+        if let Err(error) = self.check_work_scope() {
+            self.set_context_error(error);
+            return None;
+        }
         // 第 6 周：请求前把过旧的聚合 tool result 清成 artifact 占位符（保留 tool pair）。
         self.enforce_aggregate_tool_result_budget();
         let failed = lock(&self.failed_response).take();
@@ -6622,7 +6863,9 @@ impl Core {
             custom_instructions,
             signal: Some(abort_scope_from_token(&signal)),
             thinking_level: Some(request.thinking_level),
-            stream_fn: Some(self.agent.stream_function()),
+            stream_fn: Some(
+                self.attested_stream_fn(crate::work_context::RequestPurpose::Compaction),
+            ),
             env: request.env.clone(),
             retry: Some(self.retry_policy()),
             callbacks: Some(self.summarization_retry_callbacks(callback_source, Some(reason))),
@@ -8766,6 +9009,12 @@ impl Core {
                 preflight(PromptDisposition::Queued);
             }
             return Ok(());
+        }
+        // P2：Work-enabled 但无焦点必须在任何持久化/压缩/provider 请求之前失败。
+        self.refresh_work_scope().await;
+        if let Err(error) = self.check_work_scope() {
+            *lock(&self.last_context_error) = Some(error.clone());
+            return Err(AgentSessionError::ContextScope(error));
         }
         let Some(model) = self.current_model() else {
             return Err(AgentSessionError::NoModelSelected);
@@ -14440,10 +14689,17 @@ impl AgentSession {
             detached: false,
             runs: std::collections::BTreeMap::new(),
         };
-        store
+        let legacy_was_on = crate::work_context::legacy_mode_from_entries(&self.core.branch());
+        let header = store
             .create_work(header)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.core.invalidate_work_scope();
+        if legacy_was_on {
+            // 新建 Work 后确定性关闭 LegacyChat（D4：legacy 仅显式且不遮蔽新 Work）。
+            self.set_work_legacy(false);
+        }
+        Ok(header)
     }
 
     /// 本会话创建/拥有的 Work header 列表。
@@ -14484,7 +14740,7 @@ impl AgentSession {
         let Some(store) = self.durable_work_store() else {
             return Err("Work ledger is not enabled for this session.".to_string());
         };
-        store
+        let header = store
             .set_work_state(
                 &self.session_id(),
                 work_id,
@@ -14492,7 +14748,9 @@ impl AgentSession {
                 WorkLifecycle::Submitted,
             )
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.core.invalidate_work_scope();
+        Ok(header)
     }
 
     /// 独立验证结论：通过 → `accepted`，失败 → `rejected`。
@@ -14510,7 +14768,7 @@ impl AgentSession {
         } else {
             WorkLifecycle::Rejected
         };
-        store
+        let header = store
             .set_work_state(
                 &self.session_id(),
                 work_id,
@@ -14518,7 +14776,9 @@ impl AgentSession {
                 next,
             )
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.core.invalidate_work_scope();
+        Ok(header)
     }
 
     /// 用户关闭一个 Work；`archive=true` 再归档。
@@ -14537,7 +14797,7 @@ impl AgentSession {
         } else {
             WorkLifecycle::Closed
         };
-        store
+        let header = store
             .set_work_state(
                 &session_id,
                 work_id,
@@ -14551,7 +14811,9 @@ impl AgentSession {
                 next,
             )
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.core.invalidate_work_scope();
+        Ok(header)
     }
 
     /// fork_copy：复制一个已结束的 Work 到本会话（新 workUid）。
@@ -14562,10 +14824,12 @@ impl AgentSession {
         let Some(store) = self.durable_work_store() else {
             return Err("Work ledger is not enabled for this session.".to_string());
         };
-        store
+        let header = store
             .fork_work(&self.session_id(), work_id, None)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.core.invalidate_work_scope();
+        Ok(header)
     }
 
     /// 当前会话 Work 图的快照。
@@ -15816,6 +16080,7 @@ impl AgentSession {
     /// 追加一条 `kiana.work.focus` custom entry；不进入 LLM 上下文，也不修改历史
     /// 消息。写入失败走 `record_persistence_error`，在 run 结束点暴露。
     pub fn set_active_work(&self, work_id: Option<crate::subagent::WorkId>) {
+        self.core.invalidate_work_scope();
         let data = crate::work_context::focus_marker_data(work_id);
         match self.core.with_session_mut(|manager| {
             manager.append_custom_entry(crate::work_context::ACTIVE_WORK_CUSTOM_TYPE, Some(data))
@@ -15835,6 +16100,39 @@ impl AgentSession {
     /// 当前分支上最后一次显式选择的 Work。
     pub fn active_work(&self) -> Option<crate::subagent::WorkId> {
         self.core.active_work_id()
+    }
+
+    /// 显式允许 Degraded 作用域退回完整投影（用户确认；默认 fail-closed）。
+    pub fn set_allow_degraded_scope(&self, allow: bool) {
+        self.core
+            .allow_degraded_scope
+            .store(allow, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 显式开启/关闭 LegacyChat（`/work legacy on|off`）。
+    ///
+    /// 关闭时只追加一条 `enabled:false` 标记；新建 Work 会自动关闭。
+    pub fn set_work_legacy(&self, enabled: bool) {
+        let data = crate::work_context::legacy_marker_data(enabled);
+        match self.core.with_session_mut(|manager| {
+            manager.append_custom_entry(crate::work_context::LEGACY_SCOPE_CUSTOM_TYPE, Some(data))
+        }) {
+            Ok(entry_id) => {
+                if let Some(entry) = self
+                    .core
+                    .with_session(|manager| manager.get_entry(&entry_id).cloned())
+                {
+                    self.core.emit(AgentSessionEvent::EntryAppended { entry });
+                }
+            }
+            Err(error) => self.core.record_persistence_error(&error),
+        }
+        self.core.invalidate_work_scope();
+    }
+
+    /// 最近一次作用域/attestation 失败（typed；运行中可观察）。
+    pub fn last_context_error(&self) -> Option<crate::work_context::ContextScopeError> {
+        self.core.last_context_error()
     }
 
     /// 最近一次请求的上下文版本（W-02）；尚未发出请求时为 `None`。
@@ -15993,7 +16291,9 @@ impl AgentSession {
                         custom_instructions: custom_instructions.clone(),
                         replace_instructions,
                         reserve_tokens: Some(branch_settings.reserve_tokens as u64),
-                        stream_fn: Some(self.core.agent.stream_function()),
+                        stream_fn: Some(self.core.attested_stream_fn(
+                            crate::work_context::RequestPurpose::BranchSummary,
+                        )),
                         retry: Some(self.core.retry_policy()),
                         callbacks: Some(self.core.summarization_retry_callbacks(
                             SummarizationRetrySource::BranchSummary,
@@ -16250,7 +16550,9 @@ impl AgentSession {
             .core
             .summarization_request_auth(model, Some(signal.clone()))
             .await?;
-        let stream_fn = self.core.agent.stream_function();
+        let stream_fn = self
+            .core
+            .attested_stream_fn(crate::work_context::RequestPurpose::BugReport);
         kiana_resources::bug_report::generate_bug_report_summary(
             kiana_resources::bug_report::GenerateBugReportSummaryOptions {
                 messages: &self.core.agent.messages(),
@@ -17050,6 +17352,8 @@ impl Core {
             .as_ref()
             .and_then(|options| options.force_system_prompt.clone());
         let Some(forced) = forced else {
+            let llm = (self.agent.convert_to_llm())(transformed.clone());
+            self.mint_main_attestation(&llm);
             return transformed;
         };
         let llm: Vec<Message> = convert_to_llm(&transformed);
@@ -17073,6 +17377,8 @@ impl Core {
                 .into_iter()
                 .filter(|message| message.role() != "system"),
         );
+        let llm = (self.agent.convert_to_llm())(result.clone());
+        self.mint_main_attestation(&llm);
         result
     }
 

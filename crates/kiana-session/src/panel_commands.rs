@@ -107,7 +107,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
 ];
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
-pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | accept <id> | reject <id> | close <id> | archive <id> | fork <id> | clear]";
+pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | accept <id> | reject <id> | close <id> | archive <id> | fork <id> | legacy on|off | clear]";
 
 /// `/restore` 的用法错误文本。
 pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [confirm]";
@@ -281,6 +281,14 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
         ["clear"] => {
             session.set_active_work(None);
             Ok("Active work: (none)".to_string())
+        }
+        ["legacy", "on"] => {
+            session.set_work_legacy(true);
+            Ok("Work scope: legacy chat enabled".to_string())
+        }
+        ["legacy", "off"] => {
+            session.set_work_legacy(false);
+            Ok("Work scope: legacy chat disabled".to_string())
         }
         _ => Err(WORK_COMMAND_USAGE.to_string()),
     }

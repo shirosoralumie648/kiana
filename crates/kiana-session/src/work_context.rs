@@ -24,8 +24,11 @@ use crate::subagent::{WorkId, WorkRecord, WorkState, WorkTerminal};
 /// active Work 标记的 custom entry 类型。
 pub const ACTIVE_WORK_CUSTOM_TYPE: &str = "kiana.work.focus";
 
+/// 显式 LegacyChat 开关（用户确认跳过 WorkFocusRequired）。
+pub const LEGACY_SCOPE_CUSTOM_TYPE: &str = "kiana.work.legacy";
+
 /// 上下文策略版本；策略变化时必须递增，revision 里如实记录。
-pub const WORK_CONTEXT_POLICY_VERSION: u32 = 1;
+pub const WORK_CONTEXT_POLICY_VERSION: u32 = 2;
 
 /// `append_custom_entry` 的 data：workId 写成十进制字符串（与 durable 账本一致，
 /// 避免 > 2^53 的 WorkId 在 JS 数字语义下舍入）；`null` 表示清除选择。
@@ -67,6 +70,35 @@ pub fn active_work_from_entries(entries: &[SessionEntry]) -> Option<WorkId> {
     entries.iter().filter_map(focus_work_id).last().flatten()
 }
 
+/// `/work legacy on|off` 的 custom entry data。
+pub fn legacy_marker_data(enabled: bool) -> JsonValue {
+    serde_json::json!({"enabled": enabled})
+}
+
+/// 从分支读取最后一次显式 LegacyChat 开关。
+pub fn legacy_mode_from_entries(entries: &[SessionEntry]) -> bool {
+    for entry in entries.iter().rev() {
+        let SessionEntry::Custom(custom) = entry else {
+            continue;
+        };
+        if custom.custom_type != LEGACY_SCOPE_CUSTOM_TYPE {
+            continue;
+        }
+        return custom
+            .data
+            .as_ref()
+            .and_then(|data| data.get("enabled"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+    }
+    false
+}
+
+/// 会话是否出现过 Work 焦点历史（包括已清除/损坏的标记）。
+pub fn has_focus_history(entries: &[SessionEntry]) -> bool {
+    entries.iter().any(|entry| focus_work_id(entry).is_some())
+}
+
 /// 作用域投影结果；`source_entry_ids` 供 `ContextRevision` 审计。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopedProjection {
@@ -80,6 +112,100 @@ pub struct ScopedProjection {
     pub focus_applied: bool,
     /// 当前选中的 Work。
     pub work_id: Option<WorkId>,
+    /// 作用域判定结果。
+    pub status: ScopeStatus,
+    /// 解析后的规范 Work uid（Applied 时）。
+    pub work_uid: Option<String>,
+    /// Degraded 的原因（已脱敏/有界）。
+    pub degraded_reason: Option<String>,
+    /// 分支历史里是否出现过 focus 标记（用于区分“从未 Work”与“标记被裁剪”）。
+    pub marker_found: bool,
+}
+
+/// 请求目的（attestation 作用域）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPurpose {
+    /// 主 assistant 请求（经过 prepare/transform）。
+    MainTurn,
+    /// 压缩摘要。
+    Compaction,
+    /// 分支摘要。
+    BranchSummary,
+    /// bug report 摘要。
+    BugReport,
+}
+
+/// 编译器为一次即将分发的请求签发的 attestation。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestAttestation {
+    /// 请求目的。
+    pub purpose: RequestPurpose,
+    /// wire digest（LLM 消息 + 回放工具名）。
+    pub digest: String,
+    /// 签发时间（毫秒）。
+    pub created_at_ms: u64,
+}
+
+/// 一次请求的作用域判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeStatus {
+    /// 从未启用 Work，或用户显式开启 LegacyChat。
+    LegacyChat,
+    /// 按 active Work 正常过滤。
+    Applied,
+    /// 标记/账本不可用，调用方显式允许后才退回完整投影。
+    Degraded,
+}
+
+/// typed 上下文作用域/attestation 失败。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ContextScopeError {
+    /// 会话已有 Work 但没有焦点。
+    #[error(
+        "WorkFocusRequired: this conversation has Work history but no active focus; run `/work use <id>` or `/work legacy on`. works: {work_ids:?}"
+    )]
+    WorkFocusRequired {
+        /// 账本里的 Work id（用于错误文案；已排序）。
+        work_ids: Vec<String>,
+    },
+    /// 标记/账本不可用且调用方未允许降级。
+    #[error("ContextScopeUnavailable: {reason}")]
+    ContextScopeUnavailable {
+        /// 原因。
+        reason: String,
+    },
+    /// 请求没有经过本会话编译器的 attestation。
+    #[error(
+        "ContextAttestationMissing: the request was not compiled by the session context compiler"
+    )]
+    ContextAttestationMissing,
+    /// 即将发送的 context 与编译器产出的摘要不一致。
+    #[error("ContextAttestationMismatch: expected {expected}, got {actual}")]
+    ContextAttestationMismatch {
+        /// 编译器摘要前缀（16 hex）。
+        expected: String,
+        /// 实际摘要前缀。
+        actual: String,
+    },
+}
+
+impl ContextScopeError {
+    /// 稳定错误名（事件/诊断/测试使用）。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::WorkFocusRequired { .. } => "WorkFocusRequired",
+            Self::ContextScopeUnavailable { .. } => "ContextScopeUnavailable",
+            Self::ContextAttestationMissing => "ContextAttestationMissing",
+            Self::ContextAttestationMismatch { .. } => "ContextAttestationMismatch",
+        }
+    }
+
+    /// 转成流函数入口使用的 `AiError`（非可重试）。
+    pub fn to_ai_error(&self) -> kiana_ai::AiError {
+        kiana_ai::AiError::new(kiana_ai::AiErrorKind::Other, self.to_string())
+    }
 }
 
 /// 无 active Work / 无法归属时的完整投影。
@@ -96,6 +222,10 @@ pub fn unscoped_projection(projection: &SessionProjection) -> ScopedProjection {
         excluded_entries: 0,
         focus_applied: false,
         work_id: None,
+        status: ScopeStatus::LegacyChat,
+        work_uid: None,
+        degraded_reason: None,
+        marker_found: false,
     }
 }
 
@@ -143,6 +273,7 @@ pub fn scope_projection(
         // 标记被压缩裁剪或来自旧会话：完整投影最安全；revision 记录退化事实。
         let mut unscoped = unscoped_projection(projection);
         unscoped.work_id = Some(active);
+        unscoped.marker_found = false;
         return unscoped;
     }
     ScopedProjection {
@@ -151,7 +282,226 @@ pub fn scope_projection(
         excluded_entries,
         focus_applied: true,
         work_id: Some(active),
+        status: ScopeStatus::Applied,
+        work_uid: None,
+        degraded_reason: None,
+        marker_found: true,
     }
+}
+
+/// 账本 header 的作用域视图（由会话从 `WorkHeader` 投影，避免 work_context 依赖
+/// durable 存储层）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkScopeHeader {
+    /// 会话内数字身份。
+    pub work_id: WorkId,
+    /// 全局稳定 uid。
+    pub work_uid: String,
+    /// 唯一可写权威会话。
+    pub owner_conversation_id: String,
+    /// 引用无法解析。
+    pub detached: bool,
+    /// 创建来源（user/delegate/migration/fork）。
+    pub created_by: String,
+}
+
+/// `resolve_scope` 的输入。
+#[derive(Debug, Clone)]
+pub struct WorkScopeInput<'a> {
+    /// 当前焦点。
+    pub active_work: Option<WorkId>,
+    /// 用户显式开启 LegacyChat。
+    pub legacy_enabled: bool,
+    /// 调用方显式允许降级。
+    pub allow_degraded: bool,
+    /// 本会话是否有 durable Work 账本。
+    pub ledger_present: bool,
+    /// 账本读取错误（有值即 Degraded）。
+    pub ledger_error: Option<String>,
+    /// 账本 header（只含本会话可见的 Work）。
+    pub headers: &'a [WorkScopeHeader],
+    /// 当前会话 id（校验 owner）。
+    pub conversation_id: &'a str,
+    /// 分支里是否出现过 focus 历史。
+    pub focus_history: bool,
+    /// 会话是否已经启用 Work（焦点历史或用户创建的 Work）。
+    pub work_enabled: bool,
+}
+
+/// 解析一次请求的作用域（唯一判定入口；`scope_projection` 只负责过滤）。
+///
+/// - `Applied`：有焦点，且（有账本时）header 存在、owner 匹配、未 detached；
+/// - `LegacyChat`：从未出现过 Work/焦点，或用户显式 `legacy on`；
+/// - `Degraded`：标记被裁剪/账本不可读/owner 不匹配；只有 `allow_degraded` 才退回
+///   完整投影（`focus_applied=false` + `degraded_reason`），否则 typed error；
+/// - `WorkFocusRequired`：账本里有用户创建的 Work 但当前无焦点。
+pub fn resolve_scope(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    input: &WorkScopeInput<'_>,
+) -> Result<ScopedProjection, ContextScopeError> {
+    let degraded = |reason: String| -> Result<ScopedProjection, ContextScopeError> {
+        if !input.allow_degraded {
+            return Err(ContextScopeError::ContextScopeUnavailable { reason });
+        }
+        let mut unscoped = unscoped_projection(projection);
+        unscoped.work_id = input.active_work;
+        unscoped.status = ScopeStatus::Degraded;
+        unscoped.degraded_reason = Some(reason);
+        unscoped.marker_found = input.focus_history;
+        Ok(unscoped)
+    };
+
+    if input.legacy_enabled {
+        let mut unscoped = unscoped_projection(projection);
+        unscoped.marker_found = input.focus_history;
+        return Ok(unscoped);
+    }
+    if let Some(error) = &input.ledger_error {
+        return degraded(format!("work ledger is unreadable: {error}"));
+    }
+    let header = |work_id: WorkId| {
+        input
+            .headers
+            .iter()
+            .find(|header| header.work_id == work_id)
+            .cloned()
+    };
+    match input.active_work {
+        Some(active) => {
+            if !input.focus_history {
+                return degraded(format!(
+                    "focus marker for work {} is missing from the branch history",
+                    active.0
+                ));
+            }
+            let mut scoped = scope_projection_with_history(projection, history, active);
+            if !scoped.marker_found {
+                return degraded(format!(
+                    "focus marker for work {} is missing from the branch history",
+                    active.0
+                ));
+            }
+            if input.ledger_present {
+                let Some(header) = header(active) else {
+                    return degraded(format!(
+                        "work {} is not present in this conversation's ledger",
+                        active.0
+                    ));
+                };
+                if header.detached {
+                    return degraded(format!("work {} is detached", active.0));
+                }
+                if header.owner_conversation_id != input.conversation_id {
+                    return degraded(format!(
+                        "work {} is owned by another conversation",
+                        active.0
+                    ));
+                }
+                scoped.work_uid = Some(header.work_uid);
+            }
+            scoped.status = ScopeStatus::Applied;
+            Ok(scoped)
+        }
+        None => {
+            let has_user_work = input
+                .headers
+                .iter()
+                .any(|header| header.created_by != "delegate" && !header.detached);
+            if (input.work_enabled || has_user_work) {
+                let mut work_ids: Vec<String> = input
+                    .headers
+                    .iter()
+                    .filter(|header| header.created_by != "delegate")
+                    .map(|header| header.work_id.0.to_string())
+                    .collect();
+                work_ids.sort();
+                work_ids.dedup();
+                return Err(ContextScopeError::WorkFocusRequired { work_ids });
+            }
+            let mut unscoped = unscoped_projection(projection);
+            unscoped.marker_found = input.focus_history;
+            Ok(unscoped)
+        }
+    }
+}
+
+/// 按 `branch` 历史给投影条目归属，过滤掉其它 Work 的片段。
+///
+/// 与 [`scope_projection`] 的区别：即使 focus 标记被压缩裁剪出**投影**，只要它还在
+/// 分支历史里，就能按条目 id 恢复归属，不会退回全量。
+pub fn scope_projection_with_history(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    active: WorkId,
+) -> ScopedProjection {
+    let mut owners: std::collections::HashMap<String, Option<WorkId>> =
+        std::collections::HashMap::new();
+    let mut current: Option<WorkId> = None;
+    let mut marker_found = false;
+    for entry in history {
+        if let Some(marker) = focus_work_id(entry) {
+            marker_found = true;
+            current = marker;
+            continue;
+        }
+        owners.insert(entry.id().to_string(), current);
+    }
+    let mut messages = Vec::new();
+    let mut included_entry_ids = Vec::new();
+    let mut excluded_entries = 0usize;
+    for projected in &projection.entries {
+        if focus_work_id(&projected.source_entry).is_some() {
+            marker_found = true;
+            continue;
+        }
+        if projected.messages.is_empty() {
+            continue;
+        }
+        let always_keep = matches!(&projected.source_entry, SessionEntry::Compaction(_))
+            || projected
+                .messages
+                .iter()
+                .all(|message| message.role() == "system");
+        let owner = owners.get(projected.source_entry.id()).copied().flatten();
+        if always_keep || owner.is_none() || owner == Some(active) {
+            messages.extend(projected.messages.iter().cloned());
+            included_entry_ids.push(projected.source_entry.id().to_string());
+        } else {
+            excluded_entries = excluded_entries.saturating_add(1);
+        }
+    }
+    ScopedProjection {
+        messages,
+        included_entry_ids,
+        excluded_entries,
+        focus_applied: true,
+        work_id: Some(active),
+        status: ScopeStatus::Applied,
+        work_uid: None,
+        degraded_reason: None,
+        marker_found,
+    }
+}
+
+/// 一次分发的 canonical 摘要：LLM 消息 + 工具名（kiana-json 规则）。
+pub fn dispatch_digest(messages: &[kiana_ai::types::Message], tool_names: &[String]) -> String {
+    let payload = serde_json::json!({
+        "messages": messages,
+        "tools": tool_names,
+    });
+    let text = kiana_json::stringify(&kiana_json::normalize_numbers(payload));
+    crate::subagent::result::sha256_hex(text.as_bytes())
+}
+
+/// 实际分发摘要：工具名从消息里的 `toolsAdded`/`toolsRemoved` 回放，保证与 provider
+/// 看到的声明一致。
+pub fn wire_digest(messages: &[kiana_ai::types::Message]) -> String {
+    let tools: Vec<String> = kiana_ai::utils::transcript::get_current_tools(messages)
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    dispatch_digest(messages, &tools)
 }
 
 /// 一次实际请求的上下文版本记录（只读、可序列化；不含请求正文）。
@@ -174,9 +524,17 @@ pub struct ContextRevision {
     pub excluded_entries: usize,
     /// 是否真的应用了 Work 作用域过滤。
     pub focus_applied: bool,
+    /// 作用域判定结果。
+    pub status: ScopeStatus,
+    /// 规范 Work uid（Applied 时）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_uid: Option<String>,
+    /// Degraded 的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
     /// 估算 token。
     pub token_estimate: u64,
-    /// 请求消息 + 工具名的 sha256（不保存正文）。
+    /// 实际分发内容的 wire digest（LLM 消息 + 回放工具名；不保存正文）。
     pub final_request_digest: String,
     /// 创建时间（毫秒）。
     pub created_at_ms: u64,
@@ -197,16 +555,10 @@ pub fn request_digest(messages: &[AgentMessage], tool_names: &[String]) -> Strin
 pub fn build_context_revision(
     conversation_id: &str,
     scoped: &ScopedProjection,
-    final_context: &AgentContext,
+    final_request_digest: String,
     token_estimate: u64,
     created_at_ms: u64,
 ) -> ContextRevision {
-    let tool_names: Vec<String> = final_context
-        .tools
-        .as_ref()
-        .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
-        .unwrap_or_default();
-    let final_request_digest = request_digest(&final_context.messages, &tool_names);
     let revision_id = crate::subagent::result::sha256_hex(
         format!(
             "{conversation_id}:{final_request_digest}:{created_at_ms}:{WORK_CONTEXT_POLICY_VERSION}"
@@ -225,20 +577,39 @@ pub fn build_context_revision(
         source_entry_ids: scoped.included_entry_ids.clone(),
         excluded_entries: scoped.excluded_entries,
         focus_applied: scoped.focus_applied,
+        status: scoped.status,
+        work_uid: scoped.work_uid.clone(),
+        degraded_reason: scoped.degraded_reason.clone(),
         token_estimate,
         final_request_digest,
         created_at_ms,
     }
 }
 
-/// 构造注入请求副本的 `<work-context>` 系统消息（有界、XML 转义）。
+impl ContextRevision {
+    /// 用最终 wire digest 覆盖摘要并重算 revision id（transform 之后调用）。
+    pub fn set_final_digest(&mut self, digest: String) {
+        self.revision_id = crate::subagent::result::sha256_hex(
+            format!(
+                "{}:{}:{}:{}",
+                self.conversation_id, digest, self.created_at_ms, self.policy_version
+            )
+            .as_bytes(),
+        );
+        self.final_request_digest = digest;
+    }
+}
+
+/// 构造注入请求副本的 `<work-context source="user_data">` 消息（有界、XML 转义）。
+///
+/// Work 来自用户/委派输入，是**参考数据**，不能提升为 system 指令。
 pub fn work_context_attachment(record: &WorkRecord) -> String {
     let status = match &record.state {
         WorkState::Running { .. } => "running",
         WorkState::Terminal { result, .. } => result.terminal.status(),
     };
     let mut text = format!(
-        "<work-context workId=\"{}\" status=\"{}\" profile=\"{}\">\n",
+        "<work-context workId=\"{}\" status=\"{}\" profile=\"{}\" source=\"user_data\">\n",
         record.work_id.0,
         escape_xml(status),
         escape_xml(&record.request.profile)
@@ -376,6 +747,228 @@ mod tests {
             active_work_from_entries(&manager.get_entries()).is_none(),
             "corrupt focus data must fail closed, not keep a stale Work"
         );
+    }
+
+    fn user_message(text: &str, timestamp: i64) -> AgentMessage {
+        use kiana_ai::types::{Message, UserContent, UserMessage, UserRole};
+        AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text(text.to_string()),
+            timestamp,
+        }))
+    }
+
+    fn manager_with(entries: &[(Option<WorkId>, &str)]) -> (SessionManager, SessionProjection) {
+        let mut manager =
+            SessionManager::create("/tmp", None, None).expect("create in-memory session");
+        for (index, (focus, text)) in entries.iter().enumerate() {
+            if let Some(focus) = focus {
+                manager
+                    .append_custom_entry(
+                        ACTIVE_WORK_CUSTOM_TYPE,
+                        Some(focus_marker_data(Some(*focus))),
+                    )
+                    .expect("focus");
+            }
+            manager
+                .append_message(user_message(text, index as i64 + 1))
+                .expect("message");
+        }
+        let projection = manager.build_session_projection();
+        (manager, projection)
+    }
+
+    fn header(work_id: i64, owner: &str, created_by: &str) -> WorkScopeHeader {
+        WorkScopeHeader {
+            work_id: WorkId(work_id),
+            work_uid: format!("uid-{work_id}"),
+            owner_conversation_id: owner.to_string(),
+            detached: false,
+            created_by: created_by.to_string(),
+        }
+    }
+
+    #[test]
+    fn resolve_scope_applies_focus_and_excludes_other_work() {
+        let (manager, projection) = manager_with(&[
+            (None, "baseline"),
+            (Some(WorkId(1)), "alpha"),
+            (Some(WorkId(2)), "bravo"),
+            (Some(WorkId(1)), "alpha again"),
+        ]);
+        let headers = vec![header(1, "session", "user"), header(2, "session", "user")];
+        let input = WorkScopeInput {
+            active_work: Some(WorkId(1)),
+            legacy_enabled: false,
+            allow_degraded: false,
+            ledger_present: true,
+            ledger_error: None,
+            headers: &headers,
+            conversation_id: "session",
+            focus_history: true,
+            work_enabled: true,
+        };
+        let scoped = resolve_scope(&projection, &manager.get_entries(), &input).expect("scope");
+        let text = serde_json::to_string(&scoped.messages).expect("json");
+        assert!(text.contains("baseline"));
+        assert!(text.contains("alpha"));
+        assert!(text.contains("alpha again"));
+        assert!(!text.contains("bravo"));
+        assert_eq!(scoped.status, ScopeStatus::Applied);
+        assert_eq!(scoped.work_uid.as_deref(), Some("uid-1"));
+        assert!(scoped.focus_applied);
+    }
+
+    #[test]
+    fn resolve_scope_survives_a_marker_that_is_pruned_from_the_projection() {
+        let (manager, mut projection) = manager_with(&[
+            (None, "baseline"),
+            (Some(WorkId(1)), "alpha"),
+            (Some(WorkId(2)), "bravo"),
+        ]);
+        // 模拟压缩：标记条目不在投影里，但仍在分支历史中。
+        projection
+            .entries
+            .retain(|entry| focus_work_id(&entry.source_entry).is_none());
+        let headers = vec![header(1, "session", "user"), header(2, "session", "user")];
+        let input = WorkScopeInput {
+            active_work: Some(WorkId(1)),
+            legacy_enabled: false,
+            allow_degraded: false,
+            ledger_present: true,
+            ledger_error: None,
+            headers: &headers,
+            conversation_id: "session",
+            focus_history: true,
+            work_enabled: true,
+        };
+        let scoped = resolve_scope(&projection, &manager.get_entries(), &input)
+            .expect("history keeps the ownership");
+        let text = serde_json::to_string(&scoped.messages).expect("json");
+        assert!(text.contains("alpha"));
+        assert!(!text.contains("bravo"));
+        assert_eq!(scoped.status, ScopeStatus::Applied);
+    }
+
+    #[test]
+    fn work_focus_required_when_a_user_work_exists_without_focus() {
+        let (manager, projection) = manager_with(&[(None, "chat")]);
+        let headers = vec![header(5, "session", "user")];
+        let input = WorkScopeInput {
+            active_work: None,
+            legacy_enabled: false,
+            allow_degraded: false,
+            ledger_present: true,
+            ledger_error: None,
+            headers: &headers,
+            conversation_id: "session",
+            focus_history: false,
+            work_enabled: true,
+        };
+        let error = resolve_scope(&projection, &manager.get_entries(), &input)
+            .expect_err("WorkFocusRequired");
+        assert_eq!(error.name(), "WorkFocusRequired");
+        assert!(error.to_string().contains("[\"5\"]"), "{error}");
+    }
+
+    #[test]
+    fn delegate_created_works_do_not_require_focus() {
+        let (manager, projection) = manager_with(&[(None, "chat")]);
+        let headers = vec![header(5, "session", "delegate")];
+        let input = WorkScopeInput {
+            active_work: None,
+            legacy_enabled: false,
+            allow_degraded: false,
+            ledger_present: true,
+            ledger_error: None,
+            headers: &headers,
+            conversation_id: "session",
+            focus_history: false,
+            work_enabled: false,
+        };
+        let scoped = resolve_scope(&projection, &manager.get_entries(), &input).expect("legacy");
+        assert_eq!(scoped.status, ScopeStatus::LegacyChat);
+    }
+
+    #[test]
+    fn legacy_opt_in_bypasses_focus_required() {
+        let (manager, projection) = manager_with(&[(None, "chat")]);
+        let headers = vec![header(5, "session", "user")];
+        let input = WorkScopeInput {
+            active_work: None,
+            legacy_enabled: true,
+            allow_degraded: false,
+            ledger_present: true,
+            ledger_error: None,
+            headers: &headers,
+            conversation_id: "session",
+            focus_history: false,
+            work_enabled: true,
+        };
+        let scoped = resolve_scope(&projection, &manager.get_entries(), &input).expect("legacy");
+        assert_eq!(scoped.status, ScopeStatus::LegacyChat);
+        assert!(!scoped.focus_applied);
+    }
+
+    #[test]
+    fn unavailable_scope_fails_closed_unless_explicitly_degraded() {
+        let (manager, projection) = manager_with(&[(Some(WorkId(9)), "chat")]);
+        let input = WorkScopeInput {
+            active_work: Some(WorkId(9)),
+            legacy_enabled: false,
+            allow_degraded: false,
+            ledger_present: true,
+            ledger_error: None,
+            headers: &[],
+            conversation_id: "session",
+            focus_history: true,
+            work_enabled: true,
+        };
+        let error = resolve_scope(&projection, &manager.get_entries(), &input)
+            .expect_err("missing header must fail closed");
+        assert_eq!(error.name(), "ContextScopeUnavailable");
+
+        let mut allowed = input.clone();
+        allowed.allow_degraded = true;
+        let scoped =
+            resolve_scope(&projection, &manager.get_entries(), &allowed).expect("degraded");
+        assert_eq!(scoped.status, ScopeStatus::Degraded);
+        assert!(!scoped.focus_applied);
+        assert!(scoped.degraded_reason.is_some());
+    }
+
+    #[test]
+    fn wire_digest_matches_the_dispatch_shape_and_is_sensitive() {
+        use kiana_ai::types::{Message, Tool};
+        let user = Message::User(kiana_ai::types::UserMessage {
+            role: kiana_ai::types::UserRole::User,
+            content: kiana_ai::types::UserContent::Text("hello".to_string()),
+            timestamp: 1,
+        });
+        let system = Message::System(kiana_ai::types::SystemMessage {
+            role: kiana_ai::types::SystemRole::System,
+            content: kiana_ai::types::SystemContent::Text("sys".to_string()),
+            sections: None,
+            tools_added: Some(vec![Tool {
+                name: "read".to_string(),
+                description: String::new(),
+                parameters: serde_json::json!({"type": "object"}),
+                constrained_sampling: None,
+            }]),
+            tools_removed: None,
+            timestamp: 0,
+        });
+        let messages = vec![system.clone(), user.clone()];
+        let first = wire_digest(&messages);
+        assert_eq!(first, wire_digest(&messages));
+        assert_ne!(first, wire_digest(&[user]));
+        let mut changed = messages.clone();
+        changed.push(Message::User(kiana_ai::types::UserMessage {
+            role: kiana_ai::types::UserRole::User,
+            content: kiana_ai::types::UserContent::Text("world".to_string()),
+            timestamp: 2,
+        }));
+        assert_ne!(first, wire_digest(&changed));
     }
 
     #[test]
