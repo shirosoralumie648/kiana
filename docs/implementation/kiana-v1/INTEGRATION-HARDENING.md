@@ -31,7 +31,7 @@
 
 | ID | 评审结论 | 源码核实 | 实现 | 产品验证 | 独立审查 |
 |---|---|---|---|---|---|
-| SEC-01 | Extension/MCP 授权可绕过 | 部分成立：dispatch 链路全部经过引擎（反证 refuted），但默认 Workspace 策略对非 MCP 扩展工具与网络工具直接 Allow（confirmed） | **FIXED**：扩展工具默认 Ask；`web_fetch`/`web_search` 归为 Network；Allow 规则不能覆盖网络/危险/解释器脚本 | 权限测试 9 条；会话全量回归待跑 | 反证确认策略缺口 |
+| SEC-01 | Extension/MCP 授权可绕过 | 部分成立：dispatch 链路全部经过引擎（反证 refuted），但默认 Workspace 策略对非 MCP 扩展工具与网络工具直接 Allow（confirmed） | **FIXED**：扩展工具默认 Ask；`web_fetch`/`web_search` 归为 Network；Allow 规则不能覆盖网络/危险/解释器脚本；RPC user_bash 已补检查 | 权限 217 passed；会话 1005 passed；RPC 66 passed | 反证确认策略缺口 |
 | SEC-02 | Shell 动态资源访问无边界 | 成立：`$VAR` 不进入 `analysis_incomplete`，Allow/「总是允许」可放行；默认无沙箱 | **FIXED**：动态展开 → incomplete；Allow/Approved 失效；测试 3 条 | 未做隔离/审批 E2E | 待复核 |
 | CTX-01 | 零 Run Work 丢失 Header | 成立 | **FIXED**：header 读取 + `source=user_data` 附件 | **VERIFIED（E2E-A）** | 反证未推翻 |
 | CTX-02 | 恢复附件未按 Work Scope 隔离 | 成立（read_state 会话级、skills/deltas 全 branch、plan 会话级、pending 单槽） | **FIXED**：按 scoped entries 过滤 + pending 归属；Memory 仍未隔离 | 未做强制压缩产品 E2E | 反证未推翻 |
@@ -230,10 +230,20 @@ E2E-D ... verify_exit=0 accept_exit=1 override_exit=0
 ## 3.1 回归运行记录（2026-11-11）
 
 ```text
+# SEC-01 加固前：三 crate 全量
 CARGO_BUILD_JOBS=4 cargo nextest run -p kiana-permissions -p kiana-compaction \
   -p kiana-session --profile ci --test-threads=4
 Summary [232.666s] 1384 tests run: 1384 passed, 7 skipped
-exit code 0
+
+# SEC-01 加固后：会话全量（扩展工具默认 Ask）
+CARGO_BUILD_JOBS=4 cargo nextest run -p kiana-session --profile ci --test-threads=4
+Summary [219.866s] 1005 tests run: 1005 passed, 5 skipped
+
+cargo test -p kiana-permissions
+217 passed, 1 ignored
+
+cargo test -p kiana-rpc-print --test rpc_dispatch_parity
+66 passed
 ```
 
 ```text
