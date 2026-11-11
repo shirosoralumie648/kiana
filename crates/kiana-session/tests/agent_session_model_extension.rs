@@ -22,6 +22,7 @@ use kiana_ext_api::events::{
     ToolResultEventResult,
 };
 use kiana_ext_api::types::{CustomMessagePayload, RegisterCommandOptions};
+use kiana_permissions::{PermissionRule, RuleDecision};
 use kiana_session::agent_session::{ModelMutationOptions, PromptOptions, ScopedModel};
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::json;
@@ -865,6 +866,11 @@ async fn allows_extension_tool_result_handlers_to_modify_tool_results() {
             ..Default::default()
         })
         .await;
+        // SEC-01-05：`base_tools_override` 的 `echo` 是非内建工具，默认模式需要
+        // 显式放行；本测试只验证 tool_result 钩子的改写链路。
+        harness
+            .session
+            .set_permission_rules(vec![PermissionRule::tool("echo", RuleDecision::Allow)]);
         harness.set_responses(vec![
             FauxResponseStep::Message(faux_assistant_message(
                 faux_tool_call("echo", indexmap::IndexMap::new()),

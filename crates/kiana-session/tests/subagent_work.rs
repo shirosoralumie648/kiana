@@ -16,6 +16,7 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
 use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
+use kiana_permissions::{PermissionRule, RuleDecision};
 use kiana_session::acceptance::AcceptanceStatus;
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::subagent::{
@@ -24,17 +25,33 @@ use kiana_session::subagent::{
 };
 use serde_json::json;
 
+/// 模拟 shell 工具的自定义实现。
+///
+/// SEC-01-05 之后，`base_tools_override` 里的 `bash` 不再算内建 shell 执行证据
+/// （`tests_passed` 会拒绝它，这是有意的安全契约）。本测试用 `command` 里的绝对
+/// 路径写一个 artifact，改用文件型 acceptance 继续覆盖 Work 成功路径。
 struct PassingShellExecute;
 
 impl AgentToolExecute for PassingShellExecute {
     fn execute<'a>(
         &'a self,
         _tool_call_id: &'a str,
-        _params: JsonValue,
+        params: JsonValue,
         _signal: Option<&'a tokio_util::sync::CancellationToken>,
         _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
     ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
         Box::pin(async move {
+            if let Some(path) = params
+                .get("command")
+                .and_then(JsonValue::as_str)
+                .and_then(|command| command.strip_prefix("write-artifact:"))
+            {
+                std::fs::write(path.trim(), "artifact").map_err(|error| AgentToolError {
+                    message: error.to_string(),
+                    name: None,
+                    stack: None,
+                })?;
+            }
             Ok(AgentToolResult {
                 content: vec![UserContentBlock::Text(TextContent {
                     kind_text: TextKind::Text,
@@ -111,8 +128,17 @@ async fn spawn_subagent_with_work_end_to_end() {
             ..Default::default()
         })
         .await;
+        // override `bash` 不是内建能力：显式允许本次调用，避免把测试目标
+        // （Work/acceptance 接线）和权限默认值混在一起。
+        harness
+            .session
+            .set_permission_rules(vec![PermissionRule::tool("bash", RuleDecision::Allow)]);
+        let artifact = harness.temp_dir.path().join("artifact.txt");
         harness.set_responses(vec![
-            tool_call_message("bash", json!({"command": "cargo test"})),
+            tool_call_message(
+                "bash",
+                json!({"command": format!("write-artifact:{}", artifact.display())}),
+            ),
             text_message("done"),
         ]);
 
@@ -133,7 +159,7 @@ async fn spawn_subagent_with_work_end_to_end() {
             ..Default::default()
         };
         let runtime_options = SubagentRuntimeOptions {
-            acceptance_criteria: vec!["tests_passed:cargo test".to_string()],
+            acceptance_criteria: vec!["file:artifact.txt exists".to_string()],
             ..Default::default()
         };
 
