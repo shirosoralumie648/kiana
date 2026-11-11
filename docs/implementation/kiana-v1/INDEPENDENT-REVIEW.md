@@ -9,7 +9,7 @@
 
 | ID | 原结论 | 反证结果 | 修复后状态 |
 |---|---|---|---|
-| SEC-01 | Extension/MCP 授权可绕过 | 部分不成立：现有 canonical 命名空间、MCP annotations、子代理收窄与主会话门禁已覆盖；未找到产品入口绕过 | 未新增代码；产品 E2E 仍未覆盖扩展工具，保持部分未验证 |
+| SEC-01 | Extension/MCP 授权可绕过 | dispatch 链路不成立（全部经过引擎）；默认策略成立（扩展/网络工具被 `Other` 直接 Allow） | 已修复为扩展工具与网络工具 Ask；RPC user_bash 已补检查；嵌套子代理与 base_tools_override 残余未修 |
 | SEC-02 | Shell 动态访问无边界 | 成立 | 已修复为 fail-closed Ask/Deny；默认沙箱仍未启用 |
 | CTX-01 | 零 Run Work 丢 Header | 成立，未推翻 | 已修复并有真实请求证据 |
 | CTX-02 | 恢复附件未按 Work 隔离 | 成立，未推翻（含 pending 单槽、plan、read_state） | 已修复主要路径；Memory 仍未隔离 |

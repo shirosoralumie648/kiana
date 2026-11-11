@@ -403,6 +403,10 @@ impl AgentSessionFacade for MockFacade {
         panic!("MockFacade overrides every method used by the RPC server")
     }
 
+    async fn bash_permission_refusal(&self, _command: &str) -> Option<String> {
+        None
+    }
+
     fn model(&self) -> Option<Model> {
         self.state().model.clone()
     }

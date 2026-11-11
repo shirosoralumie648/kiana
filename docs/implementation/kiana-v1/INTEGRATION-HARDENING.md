@@ -31,7 +31,7 @@
 
 | ID | 评审结论 | 源码核实 | 实现 | 产品验证 | 独立审查 |
 |---|---|---|---|---|---|
-| SEC-01 | Extension/MCP 授权可绕过 | 部分不成立：现有 canonical 工具命名空间、MCP annotations、子代理只收窄、主会话 `tool_permission_refusal` 已覆盖；未找到产品入口绕过 | 未新增改动（补核实记录） | 未覆盖扩展工具的产品 E2E | 反证组待合并 |
+| SEC-01 | Extension/MCP 授权可绕过 | 部分成立：dispatch 链路全部经过引擎（反证 refuted），但默认 Workspace 策略对非 MCP 扩展工具与网络工具直接 Allow（confirmed） | **FIXED**：扩展工具默认 Ask；`web_fetch`/`web_search` 归为 Network；Allow 规则不能覆盖网络/危险/解释器脚本 | 权限测试 9 条；会话全量回归待跑 | 反证确认策略缺口 |
 | SEC-02 | Shell 动态资源访问无边界 | 成立：`$VAR` 不进入 `analysis_incomplete`，Allow/「总是允许」可放行；默认无沙箱 | **FIXED**：动态展开 → incomplete；Allow/Approved 失效；测试 3 条 | 未做隔离/审批 E2E | 待复核 |
 | CTX-01 | 零 Run Work 丢失 Header | 成立 | **FIXED**：header 读取 + `source=user_data` 附件 | **VERIFIED（E2E-A）** | 反证未推翻 |
 | CTX-02 | 恢复附件未按 Work Scope 隔离 | 成立（read_state 会话级、skills/deltas 全 branch、plan 会话级、pending 单槽） | **FIXED**：按 scoped entries 过滤 + pending 归属；Memory 仍未隔离 | 未做强制压缩产品 E2E | 反证未推翻 |
@@ -51,6 +51,29 @@ VER-01、VER-02）；SEC-01 复核后部分不成立；APR-01/02 与 DEFAULT 仍
 
 ## 2. 修复详情
 
+### SEC-01：Extension / MCP 授权
+
+- dispatch 链路核实：主循环、`ctx.tools[i].execute`、`create*Tool().execute`、
+  `ctx.executeTool`、`execute_bash`/RPC、subagent worker 都经过
+  `PermissionEngine`；不存在“模型工具调用完全绕过引擎”的产品入口。
+- 真实缺口在**默认策略**：`Workspace` 模式把 `ActionKind::Other` 直接 Allow，
+  而非 MCP 扩展工具与 `web_fetch`/`web_search` 都落在这个分类。修复：
+  - `crates/kiana-permissions/src/request.rs`：`web_fetch`/`web_search` 映射为
+    `ActionKind::Network`（同名伪装只会更严）；
+  - `crates/kiana-permissions/src/policy.rs`：`ActionKind::Other` 只放行
+    `request.builtin`；扩展/SDK 工具默认 Ask；
+  - `allow_rule_blocked`：Allow 型 `Tool`/`CommandPrefix`/`PathPrefix`/
+    `ExactCommand`/`Wildcard`/`Approved` 规则不能覆盖 `analysis_incomplete`、
+    网络、危险命令、内联解释器脚本与不可信 shell 分析。
+- 测试：`crates/kiana-permissions/tests/extension_authz.rs`（4 条）与
+  `dynamic_shell_access.rs`（5 条）。
+- 扩展 `user_bash` 返回 `Result` 时曾经跳过权限；RPC `bash` 现在在发出事件前调用
+  `bash_permission_refusal`（`rpc_mode.rs`），被拒绝时不执行扩展结果。
+- **未修**：子代理嵌套工具调用（`ctx.executeTool` / `ctx.tools[i].execute`）仍回到
+  父会话工具表，子代理定义里的 tools/disallowedTools 对它不生效（SEC-01-06）；
+  `base_tools_override` 可把宿主工具伪装成内建（SEC-01-05 第 1 条）；
+  交互式 `!cmd` 的 `user_bash` 事件前检查仍未加（RPC 已加）。
+
 ### SEC-02：动态 Shell 访问
 
 - `crates/kiana-permissions/src/shell.rs`：新增 `has_dynamic_expansion`：未转义的
@@ -60,9 +83,10 @@ VER-01、VER-02）；SEC-01 复核后部分不成立；APR-01/02 与 DEFAULT 仍
 - `crates/kiana-permissions/src/policy.rs`：Allow 型 `Tool` 规则与 `Approved`
   （「总是允许」）规则在 `analysis_incomplete` 时不再匹配；默认模式回落到 Ask，
   headless 子代理层把 Ask 转 Deny。
-- 测试：`crates/kiana-permissions/tests/dynamic_shell_access.rs`（3 条）：
-  `cat $KUBECONFIG`、`${...}`、`$(...)`、反引号、`xargs`、`eval` 均 Ask；
-  静态命令仍可用 Allow；单引号内 `$` 不误报。
+- 测试：`crates/kiana-permissions/tests/dynamic_shell_access.rs`（5 条）：
+  `cat $KUBECONFIG`、`${...}`、`$(...)`、反引号、`xargs`、`eval`、`bash -c`、
+  `python script.py`、`python -c`、`perl -e`、`find -exec`、`node -e` 均 Ask；
+  静态命令仍可用 Allow；单引号内 `$` 不误报；Allow 规则不能覆盖网络/危险命令。
 - **残余风险**：`KIANA_SANDBOX_POLICY` 未设置时 bash 仍无进程级沙箱；动态访问现在
   每次都要求审批，但这不等于文件系统隔离。默认启用沙箱需要同时解决 bwrap 在 CI/
   容器中的可用性与 read 隔离（bwrap 只读绑定 `/` 仍能读 `~/.ssh`），本轮未做。

@@ -377,6 +377,13 @@ pub trait AgentSessionFacade: Send + Sync {
         self.agent_session().clear_queue()
     }
 
+    /// `session.bashPermissionRefusal(command)`：用户 bash 也要经过同一权限判定。
+    async fn bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.agent_session()
+            .bash_permission_refusal(command)
+            .await
+    }
+
     /// `session.executeBash(command, undefined, options)`。
     async fn execute_bash(
         &self,
@@ -1994,6 +2001,11 @@ impl RpcServer {
             None | Some(Value::Null) => None,
             Some(value) => Some(is_truthy(Some(value))),
         };
+        // SEC-01-07：扩展 user_bash 可能自行执行命令；在发出事件前先过安全地板与
+        // 权限引擎。扩展返回 Result 不能成为绕过审批的通道。
+        if let Some(reason) = session.bash_permission_refusal(&command_text).await {
+            return Err(reason);
+        }
         let event = UserBashEvent {
             event_type: UserBashEventType::UserBash,
             command: command_text.clone(),

@@ -17388,6 +17388,14 @@ impl AgentSession {
     ///
     /// 与模型发起的 `bash` 工具一样经过权限引擎与 `KIANA_SANDBOX_POLICY` 沙箱：
     /// `read-only` 等模式会拒绝，`Ask` 在交互式会话里弹确认、无 UI 时 fail-closed。
+    /// RPC/交互式 `user_bash` 的权限检查入口。
+    ///
+    /// 扩展 `user_bash` 返回 `Result` 时命令由扩展自行执行，但用户输入不能绕过
+    /// 凭据安全地板与权限引擎。返回拒绝原因时调用方必须不执行命令。
+    pub async fn bash_permission_refusal(&self, command: &str) -> Option<String> {
+        self.core.bash_refusal(command).await
+    }
+
     pub async fn execute_bash(
         &self,
         command: String,
