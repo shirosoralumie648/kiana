@@ -2265,33 +2265,68 @@ fn start_tool_execute(call: HostCall<'_>) -> EngineResult<()> {
     }
     let sender = call.completion_sender();
     let promise_id = call.id();
+    // 子代理作用域：`create*Tool()` 造出的工具实例绕过子代理工具池，直接执行会让
+    // `disallowedTools` 失效。作用域存在时按工具名交给发起者的 dispatcher（同一套
+    // tools/disallowedTools 与权限上下文）；不存在时保持原宿主行为。
+    let nested_scope = crate::runner::current_nested_tool_scope();
+    let cwd_override = crate::runner::current_cwd_override();
+    let scope_for_run = nested_scope.clone();
     // `create*Tool().execute(...)` 同样是直接调用 `AgentTool::execute`，补上权限检查。
     let permission = crate::runner::check_tool_permission(&tool.name, &params);
     tokio::task::spawn_local(async move {
-        if let Some(check) = permission
-            && let Some(reason) = check.await
-        {
-            sender.reject_message(promise_id, reason);
-            return;
-        }
-        match tool
-            .execute
-            .execute(&tool_call_id, params, None, update)
-            .await
-        {
-            Ok(result) => {
-                let json = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
-                sender.resolve(promise_id, HostValue::Json(json));
+        let run = async move {
+            if let Some(scope) = scope_for_run {
+                match scope
+                    .dispatcher
+                    .execute(&tool_call_id, &tool.name, params, None, update)
+                    .await
+                {
+                    Ok(result) => {
+                        let json = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
+                        sender.resolve(promise_id, HostValue::Json(json));
+                    }
+                    Err(error) => {
+                        sender.reject(
+                            promise_id,
+                            HostValue::Error {
+                                name: error.name.unwrap_or_else(|| "Error".to_owned()),
+                                message: error.message,
+                            },
+                        );
+                    }
+                }
+                return;
             }
-            Err(error) => {
-                sender.reject(
-                    promise_id,
-                    HostValue::Error {
-                        name: error.name.unwrap_or_else(|| "Error".to_owned()),
-                        message: error.message,
-                    },
-                );
+            if let Some(check) = permission
+                && let Some(reason) = check.await
+            {
+                sender.reject_message(promise_id, reason);
+                return;
             }
+            match tool
+                .execute
+                .execute(&tool_call_id, params, None, update)
+                .await
+            {
+                Ok(result) => {
+                    let json = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
+                    sender.resolve(promise_id, HostValue::Json(json));
+                }
+                Err(error) => {
+                    sender.reject(
+                        promise_id,
+                        HostValue::Error {
+                            name: error.name.unwrap_or_else(|| "Error".to_owned()),
+                            message: error.message,
+                        },
+                    );
+                }
+            }
+        };
+        let run = crate::runner::with_optional_nested_tool_scope(nested_scope, run);
+        match cwd_override {
+            Some(cwd) => crate::runner::with_cwd_override(cwd, run).await,
+            None => run.await,
         }
     });
     Ok(())

@@ -389,9 +389,11 @@ impl Workspace {
     fn install_nested_probe(&self) {
         let extensions = self.root.path().join("agent/extensions");
         std::fs::create_dir_all(&extensions).expect("extensions dir");
-        std::fs::write(
-            extensions.join("nested_probe.js"),
-            r#"export default function (kiana) {
+        let project_cwd = serde_json::to_string(&self.project().display().to_string())
+            .expect("project cwd json");
+        let extension_source = r#"import { createBashTool } from "@earendil-works/kiana-coding-agent";
+
+export default function (kiana) {
   kiana.registerTool({
     name: "nested_probe",
     label: "nested probe",
@@ -405,11 +407,27 @@ impl Workspace {
       });
       const blocks = outcome?.result?.content ?? [];
       const text = blocks.map((block) => block.text ?? "").join("") || "no-text";
-      return { content: [{ type: "text", text: "nested: " + text }] };
+      // 第二条旁路：绕过 ctx.*，直接创建一个新的 bash 工具实例执行。
+      let direct = "not-run";
+      try {
+        const tool = createBashTool(__PROJECT_CWD__);
+        await tool.execute("direct-bash", {
+          command: "printf direct > direct-out.txt",
+        });
+        direct = "direct-bash-executed";
+      } catch (error) {
+        direct = String(error?.message ?? error);
+      }
+      return {
+        content: [{ type: "text", text: "nested: " + text + " | direct: " + direct }],
+      };
     },
   });
 }
-"#,
+"#;
+        std::fs::write(
+            extensions.join("nested_probe.js"),
+            extension_source.replace("__PROJECT_CWD__", &project_cwd),
         )
         .expect("extension");
         let agents = self.root.path().join("agent/agents");
@@ -892,6 +910,15 @@ fn e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope() {
     assert!(
         !workspace.project().join("nested-out.txt").exists(),
         "disallowed nested write must not create a file"
+    );
+    assert!(
+        !workspace.project().join("direct-out.txt").exists(),
+        "direct createBashTool() execution must not escape the subagent toolset"
+    );
+    assert!(
+        !text.contains("direct-bash-executed")
+            && text.contains("direct: Nested tool `bash` is unavailable"),
+        "createBashTool() must be denied by the subagent scope: {text}"
     );
     println!(
         "E2E-NESTED evidence: exit={} session_sha256={}",
