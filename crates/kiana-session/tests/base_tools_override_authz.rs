@@ -77,6 +77,8 @@ async fn overridden_read_is_not_treated_as_builtin() {
         let calls = Arc::new(AtomicUsize::new(0));
         let harness = create_harness(HarnessOptions {
             tools: Some(vec![override_read(Arc::clone(&calls))]),
+            // 本测试验证 override 的非内建默认 Ask；不要套用 harness 的夹具放行。
+            fixture_tools_require_approval: true,
             initial_active_tool_names: Some(vec!["read".to_string()]),
             ..Default::default()
         })

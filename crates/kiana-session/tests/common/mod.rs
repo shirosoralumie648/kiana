@@ -263,6 +263,12 @@ pub struct HarnessOptions {
     /// 直接注入 `SettingsManager`（例如文件后端 + 损坏的项目设置）。优先于 `settings`。
     pub settings_manager: Option<SettingsManager>,
     pub tools: Option<Vec<AgentTool>>,
+    /// `tools` 注入的夹具工具是否保持“非内建 → 默认 Ask”的安全语义。
+    ///
+    /// 默认 `false`：测试夹具通常用于替代内建工具，harness 会为它们追加 Allow
+    /// 规则（正常模式的显式放行）。`base_tools_override_authz` 这类验证 override
+    /// 不得继承内建特权的测试必须设 `true`。
+    pub fixture_tools_require_approval: bool,
     pub initial_active_tool_names: Option<Vec<String>>,
     pub allowed_tool_names: Option<Vec<String>>,
     pub excluded_tool_names: Option<Vec<String>>,
@@ -512,6 +518,11 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         Some(manager) => manager,
         None => SettingsManager::in_memory(options.settings.unwrap_or_default()),
     };
+    let fixture_tool_names: Vec<String> = options
+        .tools
+        .as_ref()
+        .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
+        .unwrap_or_default();
     let tool_map: Option<indexmap::IndexMap<String, AgentTool>> = options.tools.map(|tools| {
         tools
             .into_iter()
@@ -644,6 +655,14 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         continuity_disabled: options.continuity_disabled,
         telemetry: options.telemetry.clone(),
     });
+
+    if !options.fixture_tools_require_approval && !fixture_tool_names.is_empty() {
+        // 夹具工具替代内建工具时，正常测试需要显式 Allow 才能执行；这不改变
+        // 生产策略（override 仍是非内建），只是把测试夹具配置成“用户已允许”。
+        session.add_permission_rules(fixture_tool_names.iter().map(|name| {
+            kiana_permissions::PermissionRule::tool(name, kiana_permissions::RuleDecision::Allow)
+        }));
+    }
 
     let events: Arc<Mutex<Vec<AgentSessionEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);

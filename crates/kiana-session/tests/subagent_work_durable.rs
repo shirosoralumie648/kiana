@@ -35,12 +35,25 @@ impl AgentToolExecute for CountingShellExecute {
     fn execute<'a>(
         &'a self,
         _tool_call_id: &'a str,
-        _params: JsonValue,
+        params: JsonValue,
         _signal: Option<&'a tokio_util::sync::CancellationToken>,
         _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
     ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            // SEC-01-05：override bash 不产生 shell 证据；用文件型 criterion 的测试
+            // 让 fake 工具写 artifact（路径由 command 参数给出）。
+            if let Some(path) = params
+                .get("command")
+                .and_then(JsonValue::as_str)
+                .and_then(|command| command.strip_prefix("write-artifact:"))
+            {
+                std::fs::write(path.trim(), "artifact").map_err(|error| AgentToolError {
+                    message: error.to_string(),
+                    name: None,
+                    stack: None,
+                })?;
+            }
             Ok(AgentToolResult {
                 content: vec![UserContentBlock::Text(TextContent {
                     kind_text: TextKind::Text,
@@ -115,8 +128,12 @@ async fn durable_work_records_terminal_and_survives_reopen() {
             ..Default::default()
         })
         .await;
+        let artifact = harness.temp_dir.path().join("artifact.txt");
         harness.set_responses(vec![
-            tool_call_message("bash", json!({"command": "cargo test"})),
+            tool_call_message(
+                "bash",
+                json!({"command": format!("write-artifact:{}", artifact.display())}),
+            ),
             text_message("done"),
         ]);
 
@@ -130,7 +147,7 @@ async fn durable_work_records_terminal_and_survives_reopen() {
         };
         let runtime_options = SubagentRuntimeOptions {
             session_dir: Some(state.path().join("subagent-sessions")),
-            acceptance_criteria: vec!["tests_passed:cargo test".to_string()],
+            acceptance_criteria: vec!["file:artifact.txt exists".to_string()],
             ..Default::default()
         };
 

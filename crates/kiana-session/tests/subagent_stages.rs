@@ -997,7 +997,9 @@ async fn execution_sequences_stay_monotonic_across_stages() {
                 definition,
                 SubagentRuntimeOptions {
                     session_dir: Some(state.path().join("subagent-sessions")),
-                    acceptance_criteria: vec!["tests_passed:cargo test".to_string()],
+                    // override 的 fake bash 不再算内建 shell 证据；用确定失败的文件
+                    // criterion 保留“验收 Failed”的终态断言，执行序号仍来自 receipts。
+                    acceptance_criteria: vec!["file:never-written.txt exists".to_string()],
                     ..Default::default()
                 },
                 "ship and test",
@@ -1013,8 +1015,8 @@ async fn execution_sequences_stay_monotonic_across_stages() {
             .expect("staged work");
 
         assert_eq!(work.result.terminal.status(), "success");
-        // 如果不跨 stage 重新编号，verify 的 seq 会回落到 1，Work 级验收会选中
-        // implement 的最后一次（通过）执行而误判为 Passed。
+        // 如果不跨 stage 重新编号，verify 的 seq 会回落到 1；下面的 receipts 断言
+        // 锁定 [1,2,3] 的跨 stage 单调性。验收本身用确定失败的文件 criterion。
         let acceptance = work.result.acceptance.as_ref().expect("acceptance");
         assert_eq!(
             acceptance.report.status,
