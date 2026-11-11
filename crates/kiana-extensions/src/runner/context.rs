@@ -325,6 +325,14 @@ pub struct ExtensionContext {
     replaced: Option<Arc<dyn ReplacedSessionActions>>,
     // 构造期固定的 runner 字段（见模块文档的已知差异）。
     cwd: PathBuf,
+    /// 构造时的子代理执行作用域（如果有）。
+    ///
+    /// JS 定时器/回调可能在工具 execute 返回之后才发起 `ctx.executeTool`；task-local
+    /// 已经不在了。上下文持有创建时的 dispatcher，执行入口用它兜底，避免延迟调用
+    /// 退回父会话工具表（SEC-01 子代理能力隔离）。
+    nested_scope: Option<crate::runner::NestedToolScopeValue>,
+    /// 构造时的 cwd 覆盖（隔离子代理工作区）；延迟调用同样需要它。
+    cwd_override: Option<PathBuf>,
     session_manager: Arc<dyn ReadonlySessionManager>,
     model_registry: Arc<ModelRegistry>,
     ui: Arc<dyn ExtensionUiContext>,
@@ -403,6 +411,8 @@ impl ExtensionContext {
         let session_manager = host.session_manager();
         let model_registry = host.model_registry();
         let ui = host.ui();
+        let nested_scope = crate::runner::current_nested_tool_scope();
+        let cwd_override = crate::runner::current_cwd_override();
         let context = Arc::new(Self {
             host,
             kind,
@@ -410,6 +420,8 @@ impl ExtensionContext {
             signal,
             replaced,
             cwd,
+            nested_scope,
+            cwd_override,
             session_manager,
             model_registry,
             ui,
@@ -456,6 +468,16 @@ impl ExtensionContext {
     /// 宿主。
     pub fn host(&self) -> &Arc<dyn ContextHost> {
         &self.host
+    }
+
+    /// 创建上下文时捕获的子代理执行作用域（延迟回调兜底用）。
+    pub(crate) fn nested_scope(&self) -> Option<crate::runner::NestedToolScopeValue> {
+        self.nested_scope.clone()
+    }
+
+    /// 创建上下文时捕获的 cwd 覆盖（延迟回调兜底用）。
+    pub(crate) fn cwd_override(&self) -> Option<PathBuf> {
+        self.cwd_override.clone()
     }
 
     /// 种类。
@@ -596,11 +618,22 @@ impl ExtensionToolContextApi for ExtensionContext {
         self.ensure_active();
         let tool_call_id = self.tool_call_id.clone().unwrap_or_default();
         let options = merge_execute_tool_options(options, self.signal.clone());
+        // 延迟回调（定时器/异步宿主回调）里 task-local 可能已经消失；上下文在创建时
+        // 捕获了子代理 dispatcher 与 cwd，缺失时用它们兜底。
+        let nested_scope =
+            crate::runner::current_nested_tool_scope().or_else(|| self.nested_scope());
+        let cwd_override = crate::runner::current_cwd_override().or_else(|| self.cwd_override());
         match self
             .host
             .execute_tool(&tool_call_id, name, args.clone(), options)
         {
-            Some(future) => future,
+            Some(future) => {
+                let future = crate::runner::with_optional_nested_tool_scope(nested_scope, future);
+                match cwd_override {
+                    Some(cwd) => Box::pin(crate::runner::with_cwd_override(cwd, future)),
+                    None => Box::pin(future),
+                }
+            }
             None => Box::pin(async move { nested_call_fallback(&tool_call_id, name, args) }),
         }
     }
@@ -2921,11 +2954,14 @@ fn start_execute_tool(
         Some(future) => {
             // 任务局部 cwd 覆盖不会跨 spawn_local 传播：隔离子代理通过
             // `ctx.executeTool` 发起的嵌套工具调用必须在同一覆盖下执行，否则会按
-            // 父会话 cwd 解析路径、走父会话的权限检查。
-            let cwd_override = crate::runner::current_cwd_override();
+            // 父会话 cwd 解析路径、走父会话的权限检查。上下文在创建时捕获过一份，
+            // 延迟回调里 task-local 已消失时用它兜底。
+            let cwd_override =
+                crate::runner::current_cwd_override().or_else(|| context.cwd_override());
             // SEC-01-06：嵌套执行作用域同样不会跨 spawn_local；在派生点捕获，
             // 子任务里恢复，父会话的嵌套 host 才能使用子代理的工具池与权限。
-            let nested_scope = crate::runner::current_nested_tool_scope();
+            let nested_scope =
+                crate::runner::current_nested_tool_scope().or_else(|| context.nested_scope());
             tokio::task::spawn_local(async move {
                 let run = async move {
                     let outcome = future.await;
@@ -2972,7 +3008,9 @@ fn start_tool_execute(
     let name = field_str(&request.args, "toolName").unwrap_or_default();
     // 子代理作用域内，工具可能只存在于子代理 tool pool；不能在父工具表里提前
     // 判定“不可用”。作用域内的 dispatcher 会做最终的工具池与权限校验。
-    let nested_scope = crate::runner::current_nested_tool_scope();
+    // 延迟回调里 task-local 可能已消失，用上下文创建时捕获的作用域兜底。
+    let nested_scope =
+        crate::runner::current_nested_tool_scope().or_else(|| context.nested_scope());
     let tool = context
         .host()
         .get_callable_tools()
@@ -3000,7 +3038,7 @@ fn start_tool_execute(
         .and_then(resolve_signal_handle);
     // 任务局部 cwd/权限作用域不会跨 `spawn_local` 传播（隔离子代理直接调用
     // `ctx.tools[i].execute` 时会走到这里）：在派生点取一次，子任务里重新包起来。
-    let cwd_override = crate::runner::current_cwd_override();
+    let cwd_override = crate::runner::current_cwd_override().or_else(|| context.cwd_override());
     let scope_for_run = nested_scope.clone();
     tokio::task::spawn_local(async move {
         let run = async move {

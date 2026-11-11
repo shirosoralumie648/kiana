@@ -1218,7 +1218,18 @@ fn typebox_fallback_source(module: &str) -> Option<&'static str> {
 /// 创建工具时分配的 id（execute 通过宿主 promise 协议回调到这里）。
 static TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `id -> AgentTool`；工具对象在 JS 侧持有 id，Rust 侧持有实现。
-static TOOL_REGISTRY: LazyLock<Mutex<HashMap<u64, Arc<AgentTool>>>> =
+/// 原生工具注册项：工具本体 + 创建时的子代理执行作用域/cwd 覆盖。
+///
+/// JS 可以保存工具对象并在定时器里延迟执行；执行时 task-local 已经消失，
+/// 创建点捕获的值用来保持子代理的能力隔离。
+#[derive(Clone)]
+struct RegisteredNativeTool {
+    tool: Arc<AgentTool>,
+    nested_scope: Option<crate::runner::NestedToolScopeValue>,
+    cwd_override: Option<std::path::PathBuf>,
+}
+
+static TOOL_REGISTRY: LazyLock<Mutex<HashMap<u64, RegisteredNativeTool>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// `compatModels` 的等价物（`builtinModels()` 只构造一次）。
@@ -2080,7 +2091,14 @@ fn agent_tool_to_js<'js>(
     TOOL_REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(id, Arc::clone(&tool));
+        .insert(
+            id,
+            RegisteredNativeTool {
+                tool: Arc::clone(&tool),
+                nested_scope: crate::runner::current_nested_tool_scope(),
+                cwd_override: crate::runner::current_cwd_override(),
+            },
+        );
 
     let object = Object::new(ctx.clone())?;
     object.set("name", tool.name.clone())?;
@@ -2230,7 +2248,7 @@ fn start_tool_execute(call: HostCall<'_>) -> EngineResult<()> {
         .ok()
         .flatten();
     let callback = on_update.map(|function| call.completion_sender().capture(function));
-    let Some(tool) = TOOL_REGISTRY
+    let Some(entry) = TOOL_REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&tool_id)
@@ -2242,6 +2260,9 @@ fn start_tool_execute(call: HostCall<'_>) -> EngineResult<()> {
         );
         return Ok(());
     };
+    let tool = entry.tool;
+    let nested_scope = crate::runner::current_nested_tool_scope().or_else(|| entry.nested_scope);
+    let cwd_override = crate::runner::current_cwd_override().or_else(|| entry.cwd_override);
     // `HostCallback` 是 `!Send`，而 `AgentToolUpdateCallback` 要求 `Send + Sync`：更新通过
     // tokio 通道交给同一线程上的转发任务（两者都在 LocalSet 上协作调度）。
     let (update_sender, mut update_receiver) = if callback.is_some() {
@@ -2268,8 +2289,6 @@ fn start_tool_execute(call: HostCall<'_>) -> EngineResult<()> {
     // 子代理作用域：`create*Tool()` 造出的工具实例绕过子代理工具池，直接执行会让
     // `disallowedTools` 失效。作用域存在时按工具名交给发起者的 dispatcher（同一套
     // tools/disallowedTools 与权限上下文）；不存在时保持原宿主行为。
-    let nested_scope = crate::runner::current_nested_tool_scope();
-    let cwd_override = crate::runner::current_cwd_override();
     let scope_for_run = nested_scope.clone();
     // `create*Tool().execute(...)` 同样是直接调用 `AgentTool::execute`，补上权限检查。
     let permission = crate::runner::check_tool_permission(&tool.name, &params);

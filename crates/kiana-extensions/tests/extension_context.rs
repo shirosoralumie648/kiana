@@ -34,6 +34,9 @@ use kiana_extensions::runner::context::{
     self, ContextError, ContextHost, ExtensionContext, ReplacedSessionActions, nested_call_fallback,
 };
 use kiana_extensions::runner::noop_ui::no_op_ui_context;
+use kiana_extensions::runner::{
+    NestedToolDispatcher, NestedToolScopeValue, with_nested_tool_scope,
+};
 use kiana_session_core::session_manager::{
     ReadonlySessionManager, SessionEntry, SessionHeader, SessionProjection, SessionTreeNode,
 };
@@ -68,6 +71,7 @@ struct FakeState {
     session_manager: Arc<dyn ReadonlySessionManager>,
     model_registry: Arc<ModelRegistry>,
     execute_tool: bool,
+    execute_scope_seen: Option<bool>,
     execute_signal_cancelled: Option<bool>,
     compact_error: bool,
     replacement: Option<(
@@ -105,6 +109,7 @@ impl FakeHost {
                 session_manager: Arc::new(FakeSessionManager),
                 model_registry,
                 execute_tool: false,
+                execute_scope_seen: None,
                 execute_signal_cancelled: None,
                 compact_error: false,
                 replacement: None,
@@ -403,8 +408,11 @@ impl ContextHost for FakeHost {
         let name = name.to_owned();
         let tool_call_id = tool_call_id.to_owned();
         let on_update = options.on_update;
+        let state = Arc::clone(&self.state);
         let future: BoxFuture<'static, kiana_agent_core::AgentToolCallOutcome> =
             Box::pin(async move {
+                state.lock().expect("fake host").execute_scope_seen =
+                    Some(kiana_extensions::runner::current_nested_tool_scope().is_some());
                 if let Some(on_update) = on_update {
                     on_update(kiana_agent_core::AgentToolResult {
                         content: vec![kiana_ai::types::UserContentBlock::Text(
@@ -1381,6 +1389,74 @@ async fn tool_context_forwards_execute_tool_to_the_bound_handler_with_the_parent
         );
     })
     .await;
+}
+
+/// 延迟执行入口仍使用上下文创建时捕获的子代理作用域。
+///
+/// JS 定时器可能在工具 execute 返回后才调用 `ctx.executeTool`；此时 task-local 已经
+/// 不在，上下文里的 dispatcher 必须兜底，不能退回父会话工具表。
+#[tokio::test(flavor = "current_thread")]
+async fn tool_context_keeps_the_nested_scope_after_the_task_scope_ends() {
+    struct MarkDispatcher;
+
+    impl NestedToolDispatcher for MarkDispatcher {
+        fn execute<'a>(
+            &'a self,
+            _tool_call_id: &'a str,
+            _tool_name: &'a str,
+            _args: JsonValue,
+            _signal: Option<&'a CancellationToken>,
+            _on_update: Option<AgentToolUpdateCallback>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            AgentToolResult<JsonValue>,
+                            kiana_agent_core::AgentToolError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(kiana_agent_core::AgentToolError {
+                    message: "scope marker".to_owned(),
+                    name: None,
+                    stack: None,
+                })
+            })
+        }
+    }
+
+    let registry = new_model_registry().await;
+    let host = FakeHost::new(registry);
+    host.update(|state| state.execute_tool = true);
+    let scope = NestedToolScopeValue {
+        dispatcher: Arc::new(MarkDispatcher),
+    };
+
+    let context_host = host.clone();
+    let context = run_local(async move {
+        with_nested_tool_scope(scope, async {
+            ExtensionContext::tool(context_host, "call-delayed", None)
+        })
+        .await
+    })
+    .await;
+
+    // 创建作用域已经结束；延迟调用只能依赖上下文捕获的值。
+    run_local(async {
+        let outcome = context
+            .execute_tool("bash", serde_json::json!({ "command": "ls" }), None)
+            .await;
+        assert_eq!(outcome.tool_call.id, "call-delayed/0");
+    })
+    .await;
+    assert_eq!(
+        host.state.lock().expect("fake host").execute_scope_seen,
+        Some(true),
+        "delayed ctx.executeTool must retain the subagent dispatcher"
+    );
 }
 
 // ===========================================================================

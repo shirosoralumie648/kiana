@@ -1696,14 +1696,24 @@ impl NestedToolCallHost for SessionNestedHost {
                     let core = before_core.clone();
                     let parent = before_parent.clone();
                     Box::pin(async move {
-                        dispatch_local(async move {
+                        match dispatch_local(async move {
                             match core.upgrade() {
                                 Some(core) => core.before_tool_call(context, Some(parent)).await,
                                 None => None,
                             }
                         })
                         .await
-                        .flatten()
+                        {
+                            Some(result) => result,
+                            None => Some(kiana_agent_core::types::BeforeToolCallResult {
+                                block: Some(true),
+                                reason: Some(
+                                    "permission context unavailable: session runtime is not running"
+                                        .to_string(),
+                                ),
+                                terminate: Some(false),
+                            }),
+                        }
                     })
                 }));
             let after_core = self.core.clone();
@@ -3715,14 +3725,26 @@ impl Core {
         self.agent
             .set_before_tool_call(Some(Arc::new(move |context, _signal| {
                 Box::pin(async move {
-                    dispatch_local(async move {
+                    match dispatch_local(async move {
                         match lookup_core(before_id) {
                             Some(core) => core.before_tool_call(context, None).await,
                             None => None,
                         }
                     })
                     .await
-                    .flatten()
+                    {
+                        // 授权链路的桥不可用时必须 fail-closed；`None` 在 agent loop 里
+                        // 表示“没有 block”，不能用来表达执行环境失败。
+                        Some(result) => result,
+                        None => Some(kiana_agent_core::types::BeforeToolCallResult {
+                            block: Some(true),
+                            reason: Some(
+                                "permission context unavailable: session runtime is not running"
+                                    .to_string(),
+                            ),
+                            terminate: Some(false),
+                        }),
+                    }
                 })
             })));
         let after_id = session_id;
@@ -17589,7 +17611,14 @@ impl AgentSession {
     /// 扩展 `user_bash` 返回 `Result` 时命令由扩展自行执行，但用户输入不能绕过
     /// 凭据安全地板与权限引擎。返回拒绝原因时调用方必须不执行命令。
     pub async fn bash_permission_refusal(&self, command: &str) -> Option<String> {
-        self.core.bash_refusal(command).await
+        // 检查与 `execute_bash` 相同的实际执行文本：`shellCommandPrefix` 里的命令
+        // 同样会被运行，扩展自行执行 `user_bash` 的分支也不能绕过它。
+        let prefix = self.core.settings_manager.get_shell_command_prefix();
+        let resolved = match prefix {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}\n{command}"),
+            _ => command.to_string(),
+        };
+        self.core.bash_refusal(&resolved).await
     }
 
     pub async fn execute_bash(
