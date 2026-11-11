@@ -16,7 +16,7 @@ use kiana_session::continuity::ContinuityOptions;
 use kiana_session::subagent::work_store::WorkLifecycle;
 use kiana_session::subagent::{
     RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkId, WorkMode, WorkRecord,
-    WorkRecovery, WorkRequest, WorkStore,
+    WorkRecovery, WorkRequest,
 };
 
 fn work_continuity(state_dir: &Path) -> ContinuityOptions {
