@@ -18,6 +18,7 @@
 | SEC-01 默认安全边界 | Stage 1+2 已实现：凭据地板、敏感 env 剥离、`apply_patch`=Write、MCP hint 只收紧、拒绝审计；Stage 2：无配置默认 `PermissionMode::Workspace`（区内读写/可分析执行 Allow、区外 Ask、headless Deny）、`ReadOnly` 区外读 Deny、默认 `workspace-write` 沙箱、`execute_bash` env 清洗、`ctx.tools[i].execute` 权限钩子、修复 `kiana_permission_paths` 路径替换绕过 | `security_floor.rs`、`read_boundary.rs`、`env_scrub.rs`、`security_baseline.rs`（perms 12）、`security_baseline.rs`（session 8）、`cli_smoke` 默认模式、`execution_policy_gate.rs` | 3/3 + 3/3 + 3/3 + 12/12 + 8/8 + 1/1 + 43/43 + 22/22（`TEST-LEDGER.md` #76–#86） | `D` | G0 |
 | CTX-01 请求级 memory | 已实现 typed pending overlay：`prepare_request`/压缩后重建均重附着，持久化仍跳过；自定义 stream_fn 也经 session policy wrapper | `memory_wiring_integration.rs`、`request_policy_wiring.rs` | 3/3 单轮 + 跨 tool turn 恰好 1 份；3/3 policy | `D` | G2 |
 | CTX-02 Work 作用域/A→B→A | 已实现显式 `kiana.work.focus` 标记、按段请求投影（时间线不删改）、`<work-context>` 注入、`ContextRevision`（来源 id/排除数/请求摘要）；SDK 入口 `set_active_work`/`active_work`/`last_context_revision` | `work_context_projection.rs`（3：A→B→A canary、无 active Work 不变、状态注入+digest）、`work_context` 单测（3） | 6/6 + 全 crate 941/941（`TEST-LEDGER.md` #53–#56） | `D` | G2 |
+| CTX-03 Work 焦点强制与 dispatch attestation | 已实现单一 `resolve_scope`（`LegacyChat`/`Applied`/`Degraded`）：有 Work 历史且无 active focus → `WorkFocusRequired`，在 prompt/prepare/压缩前零请求阻断；legacy 仅显式 `/work legacy on`，用户新建 Work 自动关闭；最终 transform 链 mint 请求 attestation（agent convert + `get_current_tools` + `kiana-json` + sha256），stream wrapper 对非 faux provider 校验并逐次匹配，缺失/不匹配返回 typed error；摘要调用按 purpose 逐次 mint；注入保持 user_data | `context_invariants.rs`（7）、`work_context_projection.rs`（3）、`work_context.rs` 单测 | 7/7 + 3/3 + 全 crate 986/986（`TEST-LEDGER.md` #95–#97） | `D` | G2 |
 | SDK-01 新 Agent Profile | loader 支持 8 源；产品只用默认根（`agent_definition/mod.rs:469-489`）；`--agents` 未接线 | 计划 `sdk_surface.rs` 扩展 | 无 | `U` | G1 |
 | ORCH-01 真实委派 | 已实现 opt-in `task` 工具：session-level builtin、`default_active=false`、LocalSet 桥、Work 账本（profileHash/parentTurnId）、父会话 spawn 条目、子代理排除 task、background 明确拒绝 | `task_tool.rs`、`subagent_work_durable.rs` | 3/3 + 71/71 + 321/321 + 61/61 | `D` | G3 |
 | WORK-01 后台 3 Worker | 已实现进程级 Semaphore（默认 8，可配）、`Queued/Running/terminal`、队列许可后自推进、通知携带 workId/runId、`task` 工具 `run_in_background` 走 durable Work；Queued 崩溃记录 sweep 一次 `Interrupted` | `background_concurrency.rs`（2）、`task_tool.rs`（后台用例）、既有 `background.rs`/`background_durable.rs` | 2/2 + 26/26 + 全 crate 946/946（`TEST-LEDGER.md` #62–#65） | `D` | G3 |
@@ -31,7 +32,7 @@
 |---|---|---|---|
 | G0 | I-01/I-02/I-03 Stage1+2（P0-SECURITY S0-A..F）/I-04/I-05 | 定向测试与全量 13,705/0/394 通过；S0-A..F 独立复审 PASS；记录绑定 `0dac36c` | `PASS` |
 | G1 | SDK-01、W-01（ORCH-01 即 task 委派）、P1-WORK-DOMAIN | W-01 定向通过；SDK-01 与 P1 未完成 | `UNVERIFIED` |
-| G2 | CTX-01/CTX-02、W-02/W-06、P2-CONTEXT | 定向通过；F-02 已修复；单一编译器 attestation 与无焦点策略未完成 | `BLOCKED` |
+| G2 | CTX-01/CTX-02/CTX-03、W-02/W-06、P2-CONTEXT | 定向通过；F-02 已修复；WorkFocusRequired 与 dispatch attestation 已实现（`9c85181`）；Work-scoped checkpoint（I11）、子代理/reviewer attestation、post-construction stream_fn 重包装未完成 | `BLOCKED` |
 | G3 | WORK-01、VER-01、REC-01、P3-APPROVAL、P4-VERIFY、P5-BACKGROUND | 定向通过；F-04/F-05 部分修复（59cc644/5934341）；F-03 未修复 | `BLOCKED` |
 | G4 | COMP-01 + E2E | 全量回归通过；产品 E2E/评测未运行 | `BLOCKED` |
 

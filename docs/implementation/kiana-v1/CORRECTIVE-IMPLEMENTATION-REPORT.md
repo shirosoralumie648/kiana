@@ -78,7 +78,8 @@ FAIL，不得写成 PASS。
   迁移通过；旧 API adapter 编译/行为等价。（核心已实现：`4834cce`；
   fork_reference/import 与同一 Work 并行 Run 仍属后续）
 - P2：强制压缩/超窗口/多分支下无全量回退；revision digest 与捕获请求一致；注入
-  不提升为 system；custom stream_fn 无 attestation 被拒绝。
+  不提升为 system；custom stream_fn 无 attestation 被拒绝。（核心已实现：`9c85181`；
+  Work-scoped checkpoint、子代理 attestation、post-construction 重包装仍属后续）
 - P3：Worker Ask 持久化→通知→批准→同一 Run 恢复（Running→AwaitingApproval→
   Running|Failed，不创建 continuation Run）；拒绝/超时/重启可见；
   无全局 bypass；正向授权成功。
@@ -130,10 +131,13 @@ FAIL，不得写成 PASS。
 | `51a5632`/`0dac36c` | 独立复审 B1–B3 修复与子代理模式加固 | #85–#87 |
 | `0dac36c` | G0 全量回归 13,705/0/394 | #88；`gate-records/G0/2026-11-11T05-18-00Z-0dac36c.json` |
 | `4834cce` | P1 Work v2：header+runs、稳定 WorkId、create/多 Run/fork、迁移、/work 命令 | #89–#93；`kiana-session` 971/971 |
+| `9c85181` | P2 WorkFocusRequired + dispatch attestation：单一 `resolve_scope`、typed `ContextScopeError`、最终转换链 digest、按 purpose mint、legacy 显式化 | #95–#99；`kiana-session` 986/986 |
 
-**仍未实施**：P1 Work 域 v2（稳定 WorkId/多 Run/用户创建/迁移）、P3 Approval Broker、
-P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、P6 产品 E2E/评测。G0–G4
-仍按 `GATE-STATUS.md` 为 FAIL/BLOCKED，未因上述修复提升。
+**仍未实施**：P2 的 Work-scoped checkpoint（I11）、子代理/reviewer 独立 attestation、
+post-construction `set_stream_function` 重包装；P1 的 fork_reference/import 与同一 Work
+并行 Run；P3 Approval Broker、P4 Submitted/Accepted 独立 Verifier、P5 后台跨进程恢复、
+P6 产品 E2E/评测。G0 PASS；G1/G2 仍 `UNVERIFIED`/`BLOCKED`，G3–G4 `BLOCKED`，不因
+上述修复提升。
 
 ## 9. 下一步执行顺序
 

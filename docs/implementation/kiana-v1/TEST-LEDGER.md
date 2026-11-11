@@ -167,6 +167,11 @@
 | 93 | 回归 | `cargo nextest run -p kiana-session` | 0 | 971/0/5 | P1 全量回归；耗时 94.1s |
 | 94 | P1 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13713/0/394（0 flaky） | commit `5929ad1`，tree `b958e01`，工作树干净；耗时 1209.4s；日志 `evidence/G0/full-workspace-p1-5929ad1.log` |
 | 88 | G0 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13705/0/394（5 flaky，均重试通过） | commit `0dac36c`，tree `71c4a33`，工作树干净；耗时 1249.8s；日志 `evidence/G0/full-workspace-0dac36c.log` |
+| 95 | P2 作用域不变量 | `cargo nextest run -p kiana-session --test context_invariants` | 0 | 7/0/0 | WorkFocusRequired 零请求；显式 focus Applied；legacy on/off 与新建 Work 自动关闭；delegate Work 不触发；直接 dispatch 无 attestation → Missing；transform 篡改 → Mismatch 且零请求；显式降级 Degraded |
+| 96 | P2 投影回归 | `cargo nextest run -p kiana-session --test work_context_projection` | 0 | 3/0/0 | digest 断言改用最终转换链 `convert_to_llm` + `wire_digest`；A→B→A 隔离与无 active Work 不变仍通过 |
+| 97 | P2 回归 | `cargo nextest run -p kiana-session` | 0 | 986/0/5 | P2 全 crate 回归；耗时 104.4s |
+| 98 | P2 产品入口 | `cargo nextest run -p kiana-coding-agent --test cli_smoke` | 0 | 15/0/0 | `/work` usage golden 含 `legacy on\|off`；print 模式零模型请求不变 |
+| 99 | 格式 | `cargo fmt --check -p kiana-session -p kiana-coding-agent` | 0 | — | 提交 `9c85181` 前手工按 rustfmt 建议修正 |
 
 ## 环境事件
 
