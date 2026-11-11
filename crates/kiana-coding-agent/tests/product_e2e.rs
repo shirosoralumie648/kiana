@@ -7,14 +7,16 @@
 //! - E2E-A：创建零 Run Work → `/work list` → `/work use` → 真实 prompt 携带 Work Header。
 //! - E2E-B：Work A → B → A 的请求隔离。
 //! - E2E-D：`/work verify` 三态与用户覆盖。
+//! - E2E-C：RPC 审批（Allow once → 执行；Reject → 零副作用）。
+//! - E2E-NESTED：子代理 `ctx.executeTool` 受 `disallowedTools` 约束。
 //!
-//! E2E-C（审批执行）与 E2E-E（SIGKILL 对账）仍为 UNVERIFIED；见
+//! E2E-E（SIGKILL 对账）仍为 UNVERIFIED；见
 //! `docs/implementation/kiana-v1/INTEGRATION-HARDENING.md`。
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,6 +184,20 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
             other => other.to_string(),
         })
         .unwrap_or_default();
+    if prompt.contains("E2E-APPROVAL-ALLOW") {
+        return tool_sse(
+            seq,
+            "bash",
+            serde_json::json!({ "command": "printf approved > approval.txt" }),
+        );
+    }
+    if prompt.contains("E2E-APPROVAL-DENY") {
+        return tool_sse(
+            seq,
+            "bash",
+            serde_json::json!({ "command": "printf denied > denied.txt" }),
+        );
+    }
     if prompt.contains("E2E-NESTED") {
         return tool_sse(
             seq,
@@ -317,8 +333,8 @@ impl Workspace {
         self.root.path().join("project")
     }
 
-    fn run(&self, args: &[&str]) -> ChildResult {
-        let binary = env!("CARGO_BIN_EXE_kiana");
+    /// 真实二进制的公共启动环境（`kiana` 与 `kiana-rpc` 共用）。
+    fn command_for(&self, binary: &str, args: &[&str]) -> Command {
         let mut command = Command::new(binary);
         command
             .arg("--session")
@@ -338,7 +354,13 @@ impl Workspace {
             .env("KIANA_OFFLINE", "1")
             .env("KIANA_SKIP_VERSION_CHECK", "1")
             .env("FORCE_COLOR", "0")
-            .env("TERM", "dumb")
+            .env("TERM", "dumb");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> ChildResult {
+        let mut command = self.command_for(env!("CARGO_BIN_EXE_kiana"), args);
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -411,6 +433,50 @@ You are a restricted test agent.
             r#"{"permissions":{"rules":[{"tool":"task","decision":"allow"},{"tool":"nested_probe","decision":"allow"}]}}"#,
         )
         .expect("settings");
+    }
+
+    /// RPC 审批 E2E 使用的默认权限模式（bash 在 default 模式下必须 Ask）。
+    fn install_default_permission_mode(&self) {
+        std::fs::write(
+            self.root.path().join("agent/settings.json"),
+            r#"{"permissions":{"mode":"default"}}"#,
+        )
+        .expect("settings");
+    }
+
+    fn spawn_rpc(&self, args: &[&str]) -> RpcProcess {
+        let mut command = self.command_for(env!("CARGO_BIN_EXE_kiana-rpc"), args);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn kiana-rpc");
+        let stdin = child.stdin.take().expect("rpc stdin");
+        let stdout = child.stdout.take().expect("rpc stdout");
+        let stderr = child.stderr.take().expect("rpc stderr");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr_text = Arc::new(Mutex::new(String::new()));
+        let stderr_slot = Arc::clone(&stderr_text);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut buffer = String::new();
+            let _ = reader.read_to_string(&mut buffer);
+            *stderr_slot.lock().unwrap_or_else(|p| p.into_inner()) = buffer;
+        });
+        RpcProcess {
+            child,
+            stdin: Some(stdin),
+            lines: receiver,
+            stderr: stderr_text,
+        }
     }
 
     fn session_text(&self) -> String {
@@ -830,6 +896,150 @@ fn e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope() {
     println!(
         "E2E-NESTED evidence: exit={} session_sha256={}",
         result.code,
+        session_digest(&workspace),
+    );
+}
+
+
+/// `kiana-rpc` 子进程：逐行 JSON 协议（stdin 命令 / stdout 记录）。
+struct RpcProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl RpcProcess {
+    fn send(&mut self, value: serde_json::Value) {
+        let stdin = self.stdin.as_mut().expect("rpc stdin is open");
+        writeln!(stdin, "{value}").expect("write rpc command");
+        stdin.flush().expect("flush rpc command");
+    }
+
+    fn next_value(&mut self) -> serde_json::Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "rpc stdout timed out; stderr:\n{}",
+                    self.stderr.lock().unwrap_or_else(|p| p.into_inner())
+                )
+            });
+        serde_json::from_str(&line).unwrap_or_else(|error| {
+            panic!("rpc stdout must be JSON ({error}): {line}");
+        })
+    }
+
+    /// 等到指定 method 的 UI 请求（例如权限 `select` / 拒绝原因 `input`）。
+    fn wait_ui_request(&mut self, method: &str) -> serde_json::Value {
+        loop {
+            let value = self.next_value();
+            if value.get("type").and_then(serde_json::Value::as_str)
+                == Some("extension_ui_request")
+                && value.get("method").and_then(serde_json::Value::as_str) == Some(method)
+            {
+                return value;
+            }
+        }
+    }
+
+    fn respond(&mut self, request: &serde_json::Value, response: serde_json::Value) {
+        let id = request
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .expect("ui request id");
+        self.send(serde_json::json!({
+            "type": "extension_ui_response",
+            "id": id,
+            "value": response,
+        }));
+    }
+
+    fn wait_agent_settled(&mut self) {
+        loop {
+            let value = self.next_value();
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("agent_settled") {
+                return;
+            }
+        }
+    }
+
+    fn shutdown(mut self) -> i32 {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.child.try_wait().expect("wait rpc") {
+                Some(status) => return status.code().unwrap_or(-1),
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return -1;
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
+#[test]
+fn e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect() {
+    let workspace = Workspace::new();
+    workspace.install_default_permission_mode();
+    let mut rpc = workspace.spawn_rpc(&["--model", "e2e/e2e-model"]);
+
+    // 1) Allow once：bash 在 default 模式必须经 UI 批准，批准后执行。
+    rpc.send(serde_json::json!({
+        "type": "prompt",
+        "id": "p1",
+        "message": "E2E-APPROVAL-ALLOW",
+    }));
+    let select = rpc.wait_ui_request("select");
+    let title = select
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        title.contains("Permission required"),
+        "approval must surface as a permission select: {select}"
+    );
+    rpc.respond(&select, serde_json::json!("Allow once"));
+    rpc.wait_agent_settled();
+    let approved = workspace.project().join("approval.txt");
+    assert_eq!(
+        std::fs::read_to_string(&approved).expect("approved command must run"),
+        "approved"
+    );
+
+    // 2) Reject：同样触发审批，拒绝后命令零副作用，run 继续到终态。
+    rpc.send(serde_json::json!({
+        "type": "prompt",
+        "id": "p2",
+        "message": "E2E-APPROVAL-DENY",
+    }));
+    let select = rpc.wait_ui_request("select");
+    rpc.respond(&select, serde_json::json!("Reject"));
+    let reason = rpc.wait_ui_request("input");
+    rpc.respond(&reason, serde_json::json!({ "cancelled": true }));
+    rpc.wait_agent_settled();
+    assert!(
+        !workspace.project().join("denied.txt").exists(),
+        "rejected bash must not execute"
+    );
+
+    let exit = rpc.shutdown();
+    assert_eq!(exit, 0, "rpc exit code");
+    workspace.provider.wait_for_requests(4, Duration::from_secs(10));
+    let text = workspace.session_text();
+    assert!(
+        text.contains("Permission denied"),
+        "rejection must be visible in the persisted session: {text}"
+    );
+    println!(
+        "E2E-C evidence: allow_file={} deny_file={} requests={} session_sha256={}",
+        approved.exists(),
+        workspace.project().join("denied.txt").exists(),
+        workspace.provider.request_count(),
         session_digest(&workspace),
     );
 }
