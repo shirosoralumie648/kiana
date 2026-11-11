@@ -183,6 +183,7 @@
 | 108 | P3 Broker 单测 | `cargo nextest run -p kiana-session --lib approval_broker` | 0 | 2/0/0 | first-request/first-decision wins；派生过期；args digest 稳定且对参数敏感（JS 数字规则） |
 | 109 | P3 回归 | `cargo nextest run -p kiana-session` | 0 | 999/0/5 | 全 crate 回归；耗时 107.2s |
 | 110 | P3 下游 | `cargo nextest run -p kiana-interactive -p kiana-rpc-print -p kiana-coding-agent` | 0 | 1585/0/29 | /work 用法 golden、TUI/RPC 既有契约无回归 |
+| 111 | P3 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13740/0/394（0 flaky） | commit `8327be6`，工作树干净；耗时 1297.0s；日志 `evidence/G3/full-workspace-p3-8327be6.log`（sha256 `7f4b3dff…`） |
 
 ## 环境事件
 
