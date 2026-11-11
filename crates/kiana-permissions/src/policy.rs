@@ -314,7 +314,17 @@ impl PermissionRule {
     /// Allow 型命令规则只对单一简单命令生效；Ask/Deny 会扫描复合命令的每一段。
     pub fn matches(&self, request: &PermissionRequest) -> bool {
         match self {
-            Self::Tool { pattern, .. } => tool_matches(pattern, &request.tool_name),
+            Self::Tool {
+                pattern, decision, ..
+            } => {
+                // SEC-02：Allow 型工具规则不能覆盖无法静态判定范围的动态命令；
+                // Ask/Deny 型规则仍然匹配（拒绝只会收窄权限）。
+                if *decision == RuleDecision::Allow && request.analysis_incomplete {
+                    false
+                } else {
+                    tool_matches(pattern, &request.tool_name)
+                }
+            }
             Self::CommandPrefix {
                 tokens, decision, ..
             } => {
@@ -423,7 +433,10 @@ impl PermissionRule {
             // 审批规则只在生成它的工具来源上生效：同名自定义工具不能借用内建工具的批准
             // （反之亦然）。来源不一致时规则完全不匹配，Deny/Ask 也不会被错误收窄。
             Self::Approved { rule, builtin } => {
-                request.builtin == *builtin && rule.matches(request)
+                // SEC-02：「总是允许」是对一条可判定命令的批准，不是对不可静态
+                // 判定范围的一类命令的授权。`cat $KUBECONFIG` 的变量值在批准后
+                // 被替换成任意路径，必须重新 Ask。
+                request.builtin == *builtin && !request.analysis_incomplete && rule.matches(request)
             }
         }
     }

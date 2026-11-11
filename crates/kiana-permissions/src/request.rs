@@ -134,6 +134,10 @@ impl PermissionRequest {
                     ShellKind::PowerShell => crate::shell::powershell_words(text),
                 };
                 let analysis = ShellAnalysis::analyze_with_kind(text, shell_kind);
+                // SEC-02：变量展开 / 间接执行无法静态确定访问范围。把它们标记为
+                // incomplete，让任何 Allow 规则（含「总是允许」的 Approved 记忆）
+                // 都不能放行，只能走 Ask/Deny。真正的隔离仍由 kiana-sandbox 负责。
+                analysis_incomplete |= crate::shell::has_dynamic_expansion(text);
                 network = command::looks_like_network(text)
                     || analysis
                         .virtual_operations(&cwd)

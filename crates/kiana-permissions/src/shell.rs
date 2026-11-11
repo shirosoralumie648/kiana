@@ -758,6 +758,54 @@ fn skip_backtick(characters: &[char], start: usize) -> bool {
     false
 }
 
+/// 命令是否包含无法静态确定资源范围的动态展开（SEC-02）。
+///
+/// `$VAR` / `${VAR}` / `$1` / `$@` / `$'...'` 的值在权限判定时不可知；`xargs`、`eval`、
+/// `exec` 可以构造新的命令。静态分析可以证明「这条命令**可能**触达任意路径」但不能
+/// 证明具体路径，因此调用方必须把它当作 `analysis_incomplete`：Allow 规则（包括用户
+/// 的「总是允许」）不能放行，只能走 Ask/Deny。
+///
+/// 这是启发式而不是完整 shell 解析：单引号内的 `$` 不展开，反斜杠转义跳过。真正的
+/// 隔离仍由 `kiana-sandbox` 负责。
+pub fn has_dynamic_expansion(command: &str) -> bool {
+    let mut characters = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while let Some(character) = characters.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if !in_single => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '$' if !in_single => {
+                let dynamic = characters.peek().is_some_and(|next| {
+                    next.is_ascii_alphanumeric()
+                        || matches!(
+                            next,
+                            '_' | '{' | '(' | '\'' | '"' | '@' | '*' | '#' | '?' | '!' | '-' | '$'
+                        )
+                });
+                if dynamic {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    command.split_whitespace().any(|word| {
+        matches!(
+            word.trim_matches(|character: char| {
+                !character.is_ascii_alphanumeric() && character != '-' && character != '_'
+            }),
+            "xargs" | "eval" | "exec"
+        )
+    })
+}
+
 /// 跳过 `$(` / `<(` / `>(` 的配对括号；返回是否闭合。
 fn skip_balanced_parens(characters: &[char], start: usize) -> bool {
     let mut depth = 1usize;
