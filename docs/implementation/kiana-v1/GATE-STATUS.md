@@ -20,6 +20,12 @@
 干净 tree 上由受控 CI `verify` job 生成 `certification.kind=ci` 的记录；本次
 没有伪造 CI 来源。
 
+> 记录绑定的是**测试执行时的代码树** `e1b90d8/acdb6f2`。随后提交的
+> docs/evidence/gate-record 只增加文档与证据、不改变代码；checker 会把记录标为
+> `STALE`（绑定 commit 与当前 HEAD 不同），这是预期的审计事实，不是测试失效。
+> CI 认证应在最终 commit 上重新执行 `verify` job，并生成绑定该 commit/tree 的
+> 新记录。
+
 ## 解除条件（按顺序）
 
 1. **G0**：在干净 tree 上运行 CI `verify` job（编译 + 定向测试 + 产品 smoke E2E），
