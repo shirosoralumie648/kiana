@@ -5732,9 +5732,19 @@ impl Core {
         }
     }
 
+    /// 工具是否可按“内建”分类。宿主通过 `base_tools_override` 接管的工具名不算内建：
+    /// 授权决策不能只看名字，未经信任的覆盖实现不得继承内建工具特权。
+    fn tool_is_builtin(&self, tool_name: &str) -> bool {
+        !lock(&self.custom_tool_names).contains(tool_name)
+            && !self
+                .base_tools_override
+                .as_ref()
+                .is_some_and(|overrides| overrides.contains_key(tool_name))
+    }
+
     /// 记录一次工具调用会触达的路径（供 `paths` 技能下一轮可见性使用）。
     fn record_touched_for_tool_call(&self, tool_name: &str, args: JsonValue) {
-        let builtin = !lock(&self.custom_tool_names).contains(tool_name);
+        let builtin = self.tool_is_builtin(tool_name);
         let args = self.permission_args(tool_name, builtin, args);
         let request =
             PermissionRequest::from_tool_call_with(tool_name, &args, self.cwd.as_str(), builtin);
@@ -5747,7 +5757,7 @@ impl Core {
         context: &BeforeToolCallContext,
         hook_allowed: bool,
     ) -> Option<BeforeToolCallResult> {
-        let builtin = !lock(&self.custom_tool_names).contains(&context.tool_call.name);
+        let builtin = self.tool_is_builtin(&context.tool_call.name);
         let args = self.permission_args(&context.tool_call.name, builtin, context.args.get());
         let request = PermissionRequest::from_tool_call_with(
             &context.tool_call.name,
@@ -5768,7 +5778,7 @@ impl Core {
     /// 扩展**直接**执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）时的权限
     /// 检查。这两条路径不经过 `before_tool_call`，必须由扩展宿主回调到这里。
     async fn tool_permission_refusal(&self, tool_name: String, args: JsonValue) -> Option<String> {
-        let builtin = !lock(&self.custom_tool_names).contains(&tool_name);
+        let builtin = self.tool_is_builtin(&tool_name);
         let args = self.permission_args(&tool_name, builtin, args);
         let request =
             PermissionRequest::from_tool_call_with(&tool_name, &args, self.cwd.as_str(), builtin);
@@ -18689,10 +18699,16 @@ impl Core {
                 *tool = wrapped;
             }
         }
-        *lock(&self.custom_tool_names) = wrapped_extension_tools
+        let mut custom_names: HashSet<String> = wrapped_extension_tools
             .iter()
             .map(|tool| tool.name.clone())
             .collect();
+        // SEC-01-05：宿主 override 的工具实现不是内建能力，必须同样按非内建分类；
+        // 否则模型可以借同名 `read`/`bash` 继承内建特权。
+        if let Some(overrides) = &self.base_tools_override {
+            custom_names.extend(overrides.keys().cloned());
+        }
+        *lock(&self.custom_tool_names) = custom_names;
         let mut registry: IndexMap<String, AgentTool> = wrapped_builtin_tools
             .into_iter()
             .map(|tool| (tool.name.clone(), tool))
