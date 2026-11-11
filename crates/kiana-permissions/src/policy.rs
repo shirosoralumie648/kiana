@@ -112,6 +112,19 @@ pub enum PermissionRule {
     },
 }
 
+/// Allow 型规则不能覆盖的安全事实：无法证明范围的命令、网络访问、危险命令与
+/// 内联解释器脚本。Ask/Deny 规则不受影响（拒绝只会收窄权限）。
+fn allow_rule_blocked(request: &PermissionRequest) -> bool {
+    request.analysis_incomplete
+        || request.network
+        || request.is_dangerous()
+        || request
+            .shell
+            .as_ref()
+            .is_some_and(|shell| !shell.is_trustworthy())
+        || crate::command::has_inline_interpreter_script(&request.command_tokens)
+}
+
 impl PermissionRule {
     /// 工具名规则。
     pub fn tool(pattern: impl Into<String>, decision: RuleDecision) -> Self {
@@ -317,9 +330,9 @@ impl PermissionRule {
             Self::Tool {
                 pattern, decision, ..
             } => {
-                // SEC-02：Allow 型工具规则不能覆盖无法静态判定范围的动态命令；
-                // Ask/Deny 型规则仍然匹配（拒绝只会收窄权限）。
-                if *decision == RuleDecision::Allow && request.analysis_incomplete {
+                // SEC-02：Allow 型工具规则不能覆盖无法静态判定范围、网络访问或
+                // 解释器脚本；Ask/Deny 型规则仍然匹配（拒绝只会收窄权限）。
+                if *decision == RuleDecision::Allow && allow_rule_blocked(request) {
                     false
                 } else {
                     tool_matches(pattern, &request.tool_name)
@@ -336,7 +349,7 @@ impl PermissionRule {
                     // `npm test` 的 Allow 不应连带放行 `sudo npm test`（提权变体）。
                     // 分析不完整（嵌套超限）时路径/命令集合不可信，Allow 一律失效。
                     RuleDecision::Allow => {
-                        !request.analysis_incomplete
+                        !allow_rule_blocked(request)
                             && request.simple_command
                             && single_simple_command_words(request).is_some_and(|words| {
                                 command::command_starts_with_raw(words, tokens)
@@ -378,7 +391,7 @@ impl PermissionRule {
                     // 里只要有一个路径在外部，就不能整条命令放行。读取路径不参与
                     // （工作区写策略通常允许读区外文件）。
                     RuleDecision::Allow => {
-                        !request.analysis_incomplete
+                        !allow_rule_blocked(request)
                             && !request.paths.is_empty()
                             && request.paths.iter().all(inside)
                     }
@@ -395,6 +408,7 @@ impl PermissionRule {
             }
             Self::ExactCommand { command, .. } => {
                 request.action == ActionKind::Execute
+                    && !allow_rule_blocked(request)
                     && request
                         .command
                         .as_deref()
@@ -410,7 +424,7 @@ impl PermissionRule {
                 match decision {
                     // Allow：只对单一简单命令生效；复合命令里的任一段不能借用通配规则。
                     RuleDecision::Allow => {
-                        !request.analysis_incomplete
+                        !allow_rule_blocked(request)
                             && request.simple_command
                             && request
                                 .shell
@@ -436,7 +450,7 @@ impl PermissionRule {
                 // SEC-02：「总是允许」是对一条可判定命令的批准，不是对不可静态
                 // 判定范围的一类命令的授权。`cat $KUBECONFIG` 的变量值在批准后
                 // 被替换成任意路径，必须重新 Ask。
-                request.builtin == *builtin && !request.analysis_incomplete && rule.matches(request)
+                request.builtin == *builtin && !allow_rule_blocked(request) && rule.matches(request)
             }
         }
     }
@@ -1428,11 +1442,18 @@ fn base_decision(
                     }
                 }
             }
-            // 内建非文件工具（task/skill/memory 等）与扩展工具沿用既有放行语义：
-            // 它们不是路径/命令执行，具体风险由工具自身的 allowlist 与显式规则约束。
-            // MCP 工具仍必须确认（S0-E），网络动作同样先询问。
-            ActionKind::Other => PermissionDecision::Allow {
-                reason: "workspace mode allows non-filesystem tools".to_string(),
+            // SEC-01-02：内建非文件工具（task/skill 等）可以沿用放行语义；由扩展/
+            // SDK 注册的工具不是内建能力，默认必须 Ask。它们可以执行宿主侧副作用
+            // （部署、远程 API、网络访问），不能仅凭 workspace 模式免审。
+            ActionKind::Other if request.builtin => PermissionDecision::Allow {
+                reason: "workspace mode allows built-in non-filesystem tools".to_string(),
+            },
+            ActionKind::Other => PermissionDecision::Ask {
+                prompt: request.approval_message(),
+                reason: format!(
+                    "extension tool '{}' requires explicit approval in workspace mode",
+                    request.tool_name
+                ),
             },
             action => PermissionDecision::Ask {
                 prompt: request.approval_message(),

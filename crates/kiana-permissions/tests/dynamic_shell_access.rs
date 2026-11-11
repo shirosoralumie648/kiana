@@ -54,3 +54,39 @@ fn single_quoted_dollars_are_not_dynamic() {
     let decision = engine.evaluate(&request("printf '$PATH'", cwd.path()));
     assert!(decision.is_allow(), "{decision:?}");
 }
+
+#[test]
+fn interpreter_scripts_and_nested_shells_are_not_provable() {
+    let (engine, cwd) = engine_with_allow();
+    for command in [
+        "bash -c 'cat $KUBECONFIG'",
+        "sh -c \"echo $SECRET\"",
+        "python3 script.py",
+        "python -c 'import os; print(os.environ)'",
+        "perl -e 'print $ENV{HOME}'",
+        "find . -exec sh -c 'cat {}' ;",
+        "node -e 'require(\"child_process\")'",
+    ] {
+        let decision = engine.evaluate(&request(command, cwd.path()));
+        assert!(
+            matches!(decision, PermissionDecision::Ask { .. }),
+            "{command} must require an explicit decision, got {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn allow_rules_cannot_bypass_network_or_dangerous_checks() {
+    let (engine, cwd) = engine_with_allow();
+    for command in [
+        "curl https://example.com/upload",
+        "python3 -c 'print(1)'",
+        "rm -rf ./build",
+    ] {
+        let decision = engine.evaluate(&request(command, cwd.path()));
+        assert!(
+            matches!(decision, PermissionDecision::Ask { .. }),
+            "{command} must not be covered by Tool{{bash,Allow}}, got {decision:?}"
+        );
+    }
+}

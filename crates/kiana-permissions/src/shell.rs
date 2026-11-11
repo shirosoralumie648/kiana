@@ -796,14 +796,50 @@ pub fn has_dynamic_expansion(command: &str) -> bool {
             _ => {}
         }
     }
-    command.split_whitespace().any(|word| {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if words.iter().any(|word| {
         matches!(
             word.trim_matches(|character: char| {
                 !character.is_ascii_alphanumeric() && character != '-' && character != '_'
             }),
             "xargs" | "eval" | "exec"
         )
-    })
+    }) {
+        return true;
+    }
+    // SEC-02-02：`bash -c '...'`、`python -c/-e`、`perl -e`、解释器 + 脚本文件
+    // 以及 `find -exec` 的资源范围由脚本内容决定，权限判定时不可知。按不可信处理，
+    // 复用现有的 analysis_incomplete → Ask/Deny 路径。
+    const INTERPRETERS: &[&str] = &[
+        "bash", "sh", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby",
+        "node", "awk",
+    ];
+    for (index, word) in words.iter().enumerate() {
+        let program = word.rsplit('/').next().unwrap_or(word);
+        let rest = &words[index + 1..];
+        if INTERPRETERS.contains(&program) {
+            let inline = rest.iter().any(|argument| {
+                matches!(
+                    *argument,
+                    "-c" | "-e" | "-E" | "--eval" | "-Command" | "-EncodedCommand"
+                )
+            });
+            let script_file = rest
+                .iter()
+                .any(|argument| !argument.starts_with('-') && !argument.starts_with('$'));
+            if inline || script_file {
+                return true;
+            }
+        }
+        if program == "find"
+            && rest
+                .iter()
+                .any(|argument| matches!(*argument, "-exec" | "-execdir" | "-ok" | "-okdir"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 跳过 `$(` / `<(` / `>(` 的配对括号；返回是否闭合。

@@ -384,6 +384,11 @@ pub fn classify_with(tool_name: &str, builtin: bool) -> ActionKind {
     if tool_name.starts_with("mcp__") {
         return ActionKind::Mcp;
     }
+    // SEC-01-03：网络工具必须走网络的 Ask/Deny 策略，不能因为由扩展注册就落入
+    // `Other` 被 workspace 模式直接放行。同名伪装只会更严（仍按 Network）。
+    if matches!(tool_name, "web_fetch" | "web_search") {
+        return ActionKind::Network;
+    }
     if builtin {
         return match tool_name {
             "read" | "ls" | "grep" | "find" => ActionKind::Read,
