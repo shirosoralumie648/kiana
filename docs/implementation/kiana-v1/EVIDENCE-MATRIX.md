@@ -1,8 +1,9 @@
 # Kiana v1 — Evidence Matrix
 
 > **V1.1 状态（2026-11-11）**：G0 已 PASS（`gate-records/G0/2026-11-11T05-18-00Z-0dac36c.json`，
-> 全量 13,705/0/394，独立复审签署）；G1=UNVERIFIED、G2–G4=BLOCKED。本矩阵中的
-> `D` 仍只表示“定向测试通过”，不单独构成 Gate PASS。
+> 全量 13,705/0/394，独立复审签署）；G1=UNVERIFIED、G2–G4=BLOCKED。P2 在
+> `7ed9c2c` 的全量为 13,734/0/394（0 flaky），但 G2 尚未独立审查，仍为 BLOCKED。
+> 本矩阵中的 `D` 仍只表示“定向测试通过”，不单独构成 Gate PASS。
 
 > 规则：`PASS` 只认从真实产品入口/真实调用链执行并记录的测试；接口、Mock、文档、测试数量
 > 不是完成证据。未运行项一律 `UNVERIFIED`。

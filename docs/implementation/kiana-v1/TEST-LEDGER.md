@@ -178,6 +178,7 @@
 | 103 | P2 回归 | `cargo nextest run -p kiana-session` | 0 | 993/0/5 | P2-A/B/C 全 crate 回归；耗时 105.1s |
 | 104 | 压缩/核心 | `cargo nextest run -p kiana-compaction -p kiana-session-core` | 0 | 440/0/2 | prepare 重构、scoped prepare、checkpoint 事务与既有压缩语义无回归 |
 | 105 | 事件契约 | `cargo nextest run -p kiana-ext-api` | 0 | 81/0/0 | `SessionCompactEvent.workCheckpointEntryId` 可选字段向后兼容 |
+| 106 | P2 全量 | `CARGO_BUILD_JOBS=4 cargo nextest run --workspace --profile ci --test-threads 4` | 0 | 13734/0/394（0 flaky） | commit `7ed9c2c`，工作树干净；耗时 1269.6s；日志 `evidence/G2/full-workspace-p2-7ed9c2c.log`（sha256 `9cad3912…`） |
 
 ## 环境事件
 
