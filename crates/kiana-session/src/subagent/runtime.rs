@@ -169,6 +169,10 @@ pub struct SubagentRuntimeOptions {
     pub yield_contract: Option<YieldContract>,
     /// 子代理终态时要判定的 acceptance criteria（空列表仍生成 `Unverified` 报告）。
     pub acceptance_criteria: Vec<String>,
+    /// P3：审批 Broker 句柄；`None` 时 `Ask` 仍 fail-closed（Deny）。
+    pub approval_broker: Option<crate::approval_broker::ApprovalBrokerHandle>,
+    /// P3：审批绑定的 Work/Run 身份。
+    pub approval_binding: Option<crate::approval_broker::ApprovalBinding>,
 }
 
 impl Default for SubagentRuntimeOptions {
@@ -186,6 +190,8 @@ impl Default for SubagentRuntimeOptions {
             isolation_options: IsolationOptions::default(),
             yield_contract: None,
             acceptance_criteria: Vec::new(),
+            approval_broker: None,
+            approval_binding: None,
         }
     }
 }
@@ -1054,11 +1060,67 @@ impl SubagentRuntime {
                 });
             }
             SubagentPermissionDecision::NeedsApproval { prompt, reason } => {
-                return Err(SubagentError::NeedsApproval {
+                // P3：Broker 只消费 Ask；没有 Broker/绑定时仍 fail-closed。
+                let Some(broker) = self.options.approval_broker.clone() else {
+                    return Err(SubagentError::PermissionDenied {
+                        tool: tool_name.to_string(),
+                        reason: format!("approval broker is not available: {reason}"),
+                    });
+                };
+                let Some(binding) = self.options.approval_binding.clone() else {
+                    return Err(SubagentError::PermissionDenied {
+                        tool: tool_name.to_string(),
+                        reason: format!("approval binding is not available: {reason}"),
+                    });
+                };
+                let input = crate::approval_broker::ApprovalRequestInput {
+                    binding,
+                    tool_call_id: tool_call_id.to_string(),
                     tool: tool_name.to_string(),
-                    prompt,
-                    reason,
-                });
+                    prompt: prompt.clone(),
+                    reason: reason.clone(),
+                    args: args.clone(),
+                    resource_scope: crate::approval_broker::resource_scope(&request),
+                    permission_mode: self.permissions.mode().as_str().to_string(),
+                };
+                match broker.request(input, signal.cloned()).await {
+                    crate::approval_broker::ApprovalOutcome::Approved { args_digest } => {
+                        // 执行前重算绑定：批准的是什么参数，就只执行什么参数。
+                        if crate::approval_broker::args_digest(&args) != args_digest {
+                            let message = format!(
+                                "approval binding mismatch for `{tool_name}`; a new approval is required"
+                            );
+                            self.fail(message.clone());
+                            return Err(SubagentError::PermissionDenied {
+                                tool: tool_name.to_string(),
+                                reason: message,
+                            });
+                        }
+                    }
+                    crate::approval_broker::ApprovalOutcome::Denied { reason } => {
+                        let message = format!("approval denied for `{tool_name}`: {reason}");
+                        self.fail(message.clone());
+                        return Err(SubagentError::PermissionDenied {
+                            tool: tool_name.to_string(),
+                            reason: message,
+                        });
+                    }
+                    crate::approval_broker::ApprovalOutcome::Expired => {
+                        let message = format!("approval expired for `{tool_name}`");
+                        self.fail(message.clone());
+                        return Err(SubagentError::PermissionDenied {
+                            tool: tool_name.to_string(),
+                            reason: message,
+                        });
+                    }
+                    crate::approval_broker::ApprovalOutcome::Unavailable { reason } => {
+                        self.fail(format!("approval unavailable for `{tool_name}`: {reason}"));
+                        return Err(SubagentError::PermissionDenied {
+                            tool: tool_name.to_string(),
+                            reason: format!("approval unavailable: {reason}"),
+                        });
+                    }
+                }
             }
         }
 

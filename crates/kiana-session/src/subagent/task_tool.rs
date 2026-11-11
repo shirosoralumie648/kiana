@@ -250,6 +250,10 @@ pub async fn run_delegation(
     let mut runtime_options = crate::subagent::SubagentRuntimeOptions::default();
     runtime_options.acceptance_criteria = request.acceptance_criteria.clone();
     let mut work_options = WorkOptions::default();
+    // P3：默认委派保持 Headless（Ask→Deny）；宿主需要审批时通过 WorkOptions
+    // 显式选择 `WorkApproval::Interactive`，Broker 才有权挂起并等待决定。
+    // 在 RPC/TUI 的审批传输接线前，不把“无路可批”的阻塞变成默认行为。
+    work_options.approval = crate::subagent::WorkApproval::Headless;
     // P1：有显式 active Work 时，委派追加为该 Work 的 Run（WorkId 稳定）；
     // 没有焦点时保持旧行为（每次委派创建新 Work）。
     work_options.work_id = session.active_work();

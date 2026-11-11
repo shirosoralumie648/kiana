@@ -1113,6 +1113,8 @@ pub struct WorkRecoveryReport {
     pub resumable: Vec<WorkId>,
     /// 进程仍存活而跳过的任务。
     pub skipped_live: Vec<WorkId>,
+    /// 审批未决（`awaiting_approval`）而保留非终态的任务。
+    pub awaiting_approval: Vec<WorkId>,
 }
 
 /// 进程内活 Work 登记表（带引用计数）。

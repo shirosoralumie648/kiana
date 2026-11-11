@@ -94,7 +94,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         name: "work",
         description: "Create, inspect, run, verify, close or switch Work",
         argument_hint: Some(
-            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/accept/reject/close/fork <id>",
+            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/accept/reject/close/fork <id> | approvals [--all] | approve/deny <approvalId>",
         ),
         tui: false,
     },
@@ -107,7 +107,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
 ];
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
-pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | accept <id> | reject <id> | close <id> | archive <id> | fork <id> | legacy on|off | clear]";
+pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | accept <id> | reject <id> | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
 
 /// `/restore` 的用法错误文本。
 pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [confirm]";
@@ -278,6 +278,25 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
                 header.work_uid
             ))
         }
+        ["approvals"] => format_work_approvals(session, false).await,
+        ["approvals", "--all"] => format_work_approvals(session, true).await,
+        ["approve", raw] => {
+            let view = session.approve_work(raw).await?;
+            Ok(format!(
+                "Approval {}: {}",
+                view.record.approval_id,
+                view.status.as_str()
+            ))
+        }
+        ["deny", raw, rest @ ..] => {
+            let reason = parse_deny_reason(rest);
+            let view = session.deny_work(raw, reason).await?;
+            Ok(format!(
+                "Approval {}: {}",
+                view.record.approval_id,
+                view.status.as_str()
+            ))
+        }
         ["clear"] => {
             session.set_active_work(None);
             Ok("Active work: (none)".to_string())
@@ -292,6 +311,57 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
         }
         _ => Err(WORK_COMMAND_USAGE.to_string()),
     }
+}
+
+fn parse_deny_reason(rest: &[&str]) -> Option<String> {
+    let words = rest.strip_prefix(&["--reason"]).unwrap_or(rest);
+    let text = words.join(" ");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+async fn format_work_approvals(
+    session: &AgentSession,
+    include_decided: bool,
+) -> Result<String, String> {
+    let views = session.pending_approvals(include_decided).await;
+    if views.is_empty() {
+        return Ok(if include_decided {
+            "No approvals.".to_string()
+        } else {
+            "No pending approvals.".to_string()
+        });
+    }
+    let mut lines = vec![format!(
+        "{} ({}):",
+        if include_decided {
+            "Approvals"
+        } else {
+            "Pending approvals"
+        },
+        views.len()
+    )];
+    for view in &views {
+        lines.push(format!(
+            "  {}  {}  tool={}  work={}  run={}  expiresAtMs={}",
+            view.record.approval_id,
+            view.status.as_str(),
+            view.record.tool,
+            view.record.work_id,
+            view.record.run_id,
+            view.record.expires_at_ms
+        ));
+        lines.push(format!("    {}", sanitize_status_text(&view.record.prompt)));
+        if let Some(decision) = &view.decision {
+            lines.push(format!(
+                "    decided by {} at {}ms ({})",
+                decision.decided_by,
+                decision.decided_at_ms,
+                decision.decision.as_str()
+            ));
+        }
+    }
+    Ok(lines.join("\n"))
 }
 
 fn parse_work_id(raw: &str) -> Result<crate::subagent::WorkId, String> {

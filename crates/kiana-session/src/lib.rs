@@ -60,6 +60,7 @@ pub mod agent_definition;
 pub mod agent_session;
 pub mod agent_session_runtime;
 pub mod agent_session_services;
+pub mod approval_broker;
 pub mod background;
 pub mod checkpoint;
 pub mod context_shadow;

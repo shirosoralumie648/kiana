@@ -80,7 +80,7 @@ impl InteractiveMode {
         match kiana_session::panel_commands::execute_headless(&session, text).await {
             Some(Ok(output)) => self.show_panel_text(&output),
             Some(Err(message)) => self.show_warning(&message),
-            None => self.show_warning("Usage: /work [list | use <id> | clear]"),
+            None => self.show_warning(kiana_session::panel_commands::WORK_COMMAND_USAGE),
         }
     }
 }

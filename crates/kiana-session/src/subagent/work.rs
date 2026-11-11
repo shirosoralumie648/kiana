@@ -215,8 +215,6 @@ impl WorkRequest {
             Some("profile cannot be empty".to_string())
         } else if self.prompt.trim().is_empty() {
             Some("prompt cannot be empty".to_string())
-        } else if self.approval == WorkApproval::Interactive {
-            Some("interactive approval is not supported in work protocol v1".to_string())
         } else if matches!(
             self.acceptance_policy,
             WorkAcceptancePolicy::RequirePassed | WorkAcceptancePolicy::AllowUnverified
@@ -1422,10 +1420,11 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_interactive_and_empty_require_passed() {
+    fn validation_accepts_interactive_and_rejects_empty_require_passed() {
+        // P3：Interactive 由 Broker 承接；校验不再按协议版本拒绝。
         let mut value = request();
         value.approval = WorkApproval::Interactive;
-        assert!(value.validate().is_err());
+        assert!(value.validate().is_ok());
 
         let mut value = request();
         value.acceptance_policy = WorkAcceptancePolicy::RequirePassed;

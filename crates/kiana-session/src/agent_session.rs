@@ -551,6 +551,9 @@ pub enum AgentSessionEvent {
         target: String,
         /// 为什么要询问（模式/规则/安全策略）。
         reason: String,
+        /// P3：审批 Broker 的 approvalId（主会话即时 UI 为 None）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<String>,
     },
     /// `permission_decided`：用户对一次 `Ask` 做出了选择。
     #[serde(rename = "permission_decided")]
@@ -567,6 +570,9 @@ pub enum AgentSessionEvent {
         reason: Option<String>,
         /// 目标摘要。
         target: String,
+        /// P3：审批 Broker 的 approvalId（主会话即时 UI 为 None）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<String>,
     },
     /// `permission_denied`：一次调用最终被拒绝（策略或用户）。
     #[serde(rename = "permission_denied")]
@@ -1746,8 +1752,6 @@ struct WorkScopeSnapshot {
     store_present: bool,
     ledger_error: Option<String>,
     headers: Vec<crate::work_context::WorkScopeHeader>,
-    focus_history: bool,
-    legacy_enabled: bool,
 }
 
 pub(crate) struct Core {
@@ -2048,6 +2052,10 @@ pub(crate) struct Core {
     pending_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
     /// 最近一次作用域/attestation 失败（运行中可观察）。
     last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>>,
+    /// P3：审批等待者（approvalId → oneshot）；决定持久化后由 `decide_approval` 唤醒。
+    approval_waiters: crate::approval_broker::ApprovalWaiters,
+    /// 审批默认 TTL（毫秒；测试可调）。
+    approval_ttl_ms: AtomicU64,
     /// 每次 run 起始刷新的 Work 作用域快照（账本 header + 读错误）。
     work_scope: Mutex<WorkScopeSnapshot>,
     /// 调用方显式允许 Degraded 回退（用户确认后设置）。
@@ -2606,6 +2614,11 @@ impl Core {
             Arc::new(Mutex::new(None));
         let last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
             Arc::new(Mutex::new(None));
+        // P3：审批等待者与默认 TTL；Broker 请求在 Core 上登记等待者，决定由
+        // `decide_approval` 持久化后唤醒。
+        let approval_waiters: crate::approval_broker::ApprovalWaiters =
+            Arc::new(Mutex::new(HashMap::new()));
+        let approval_ttl_ms = AtomicU64::new(crate::approval_broker::DEFAULT_APPROVAL_TTL_MS);
         // I-04：构造时的原始流函数如果是内建 `streamSimple`，它内部已经应用 request
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
@@ -2883,6 +2896,8 @@ impl Core {
             pending_attestations,
             pending_context_error,
             last_context_error,
+            approval_waiters,
+            approval_ttl_ms,
             work_scope: Mutex::new(WorkScopeSnapshot::default()),
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
@@ -2996,11 +3011,8 @@ impl Core {
         if lock(&self.work_scope).loaded {
             return;
         }
-        let branch = self.branch();
         let mut snapshot = WorkScopeSnapshot {
             loaded: true,
-            focus_history: crate::work_context::has_focus_history(&branch),
-            legacy_enabled: crate::work_context::legacy_mode_from_entries(&branch),
             ..Default::default()
         };
         let store = self
@@ -3285,6 +3297,227 @@ impl Core {
     /// 最近一次作用域/attestation 失败（typed）。
     pub(crate) fn last_context_error(&self) -> Option<crate::work_context::ContextScopeError> {
         lock(&self.last_context_error).clone()
+    }
+
+    /// 本会话的审批 Broker 句柄（进程内；未注册时请求会 fail-closed）。
+    fn approval_broker_handle(&self) -> crate::approval_broker::ApprovalBrokerHandle {
+        crate::approval_broker::ApprovalBrokerHandle::new(
+            self.registry_id.load(Ordering::SeqCst) as usize,
+            Arc::clone(&self.approval_waiters),
+            self.approval_ttl_ms.load(Ordering::SeqCst),
+        )
+    }
+
+    fn approval_store(&self) -> Option<Arc<crate::subagent::DurableWorkStore>> {
+        self.continuity
+            .as_ref()
+            .and_then(|continuity| continuity.work_store().cloned())
+    }
+
+    /// 持久化一条审批请求，把 Work 置为 `awaiting_approval` 并通知监听者。
+    ///
+    /// 只记录 `Ask` 的最终形态；不重新裁决。持久化失败返回 Err，Broker 会让调用方
+    /// fail-closed。
+    pub(crate) async fn begin_approval(
+        &self,
+        mut record: crate::approval_broker::ApprovalRecord,
+    ) -> Result<(), AgentSessionError> {
+        use crate::subagent::work_store::WorkLifecycle;
+        if record.work_uid.is_none()
+            && let Some(store) = self.approval_store()
+            && let Ok(Some(header)) = store
+                .load_work(&self.session_id(), crate::subagent::WorkId(record.work_id))
+                .await
+        {
+            record.work_uid = Some(header.work_uid);
+        }
+        // 先置 Work 子状态再写请求：决定方只会在看到请求后行动，此时 CAS 已生效。
+        let mut state_set = false;
+        if let Some(store) = self.approval_store()
+            && store
+                .set_work_state(
+                    &self.session_id(),
+                    crate::subagent::WorkId(record.work_id),
+                    &[WorkLifecycle::Running, WorkLifecycle::AwaitingApproval],
+                    WorkLifecycle::AwaitingApproval,
+                )
+                .await
+                .is_ok()
+        {
+            state_set = true;
+            self.invalidate_work_scope();
+        }
+        let data = crate::approval_broker::request_data(&record);
+        let appended = self.with_session_mut(|manager| {
+            manager
+                .append_custom_entry(
+                    crate::approval_broker::APPROVAL_REQUEST_CUSTOM_TYPE,
+                    Some(data),
+                )
+                .map(|_| ())
+                .map_err(|error| AgentSessionError::other(error.to_string()))
+        });
+        if let Err(error) = appended {
+            if state_set && let Some(store) = self.approval_store() {
+                let _ = store
+                    .set_work_state(
+                        &self.session_id(),
+                        crate::subagent::WorkId(record.work_id),
+                        &[WorkLifecycle::AwaitingApproval],
+                        WorkLifecycle::Running,
+                    )
+                    .await;
+                self.invalidate_work_scope();
+            }
+            return Err(error);
+        }
+        self.emit(AgentSessionEvent::PermissionRequested {
+            tool_name: record.tool.clone(),
+            action: "approval".to_string(),
+            summary: record.prompt.clone(),
+            target: record.tool.clone(),
+            reason: record.reason.clone(),
+            approval_id: Some(record.approval_id.clone()),
+        });
+        Ok(())
+    }
+
+    /// 记录一次审批决定（first-wins）并唤醒等待者。
+    ///
+    /// 批准：Work `awaiting_approval → running`，同一 Run 继续执行绑定的 tool call。
+    /// 拒绝/过期：同一 Run 落定 `failed`（`approval_denied`/`approval_expired`），
+    /// 工具不执行。
+    pub(crate) async fn decide_approval(
+        &self,
+        approval_id: &str,
+        requested: crate::approval_broker::ApprovalDecisionKind,
+        decided_by: &str,
+        reason: Option<String>,
+    ) -> Result<crate::approval_broker::ApprovalView, AgentSessionError> {
+        use crate::approval_broker::{
+            APPROVAL_DECISION_CUSTOM_TYPE, ApprovalDecisionKind, ApprovalDecisionRecord,
+            ApprovalStatus, ApprovalView,
+        };
+        use crate::subagent::WorkStore as _;
+        use crate::subagent::work_store::WorkLifecycle;
+        let now = crate::approval_broker::now_ms();
+        let branch = self.branch();
+        let Some(view) = crate::approval_broker::fold_approvals(&branch, now)
+            .into_iter()
+            .find(|view| view.record.approval_id == approval_id)
+        else {
+            return Err(AgentSessionError::other(format!(
+                "unknown approval {approval_id}"
+            )));
+        };
+        if let Some(existing) = view.decision.clone() {
+            self.approval_broker_handle()
+                .resolve_local(approval_id, existing.decision);
+            return Ok(ApprovalView {
+                status: match existing.decision {
+                    ApprovalDecisionKind::Approved => ApprovalStatus::ApprovedPendingExecution,
+                    ApprovalDecisionKind::Denied => ApprovalStatus::Denied,
+                    ApprovalDecisionKind::Expired => ApprovalStatus::Expired,
+                },
+                ..view
+            });
+        }
+        let decision = if now >= view.record.expires_at_ms {
+            ApprovalDecisionKind::Expired
+        } else {
+            requested
+        };
+        if decision == ApprovalDecisionKind::Approved
+            && let Some(store) = self.approval_store()
+        {
+            store
+                .set_work_state(
+                    &self.session_id(),
+                    crate::subagent::WorkId(view.record.work_id),
+                    &[WorkLifecycle::AwaitingApproval],
+                    WorkLifecycle::Running,
+                )
+                .await
+                .map_err(|error| AgentSessionError::other(error.to_string()))?;
+            self.invalidate_work_scope();
+        }
+        let decision_record = ApprovalDecisionRecord {
+            approval_id: approval_id.to_string(),
+            decision,
+            decided_by: decided_by.to_string(),
+            decided_at_ms: now,
+            reason: reason.clone(),
+        };
+        let data = crate::approval_broker::decision_data(&decision_record);
+        self.with_session_mut(|manager| {
+            manager
+                .append_custom_entry(APPROVAL_DECISION_CUSTOM_TYPE, Some(data))
+                .map(|_| ())
+                .map_err(|error| AgentSessionError::other(error.to_string()))
+        })?;
+        if matches!(
+            decision,
+            ApprovalDecisionKind::Denied | ApprovalDecisionKind::Expired
+        ) && let Some(store) = self.approval_store()
+        {
+            let stop_reason = if decision == ApprovalDecisionKind::Expired {
+                "approval_expired"
+            } else {
+                "approval_denied"
+            };
+            let error = format!(
+                "work {} run {} failed: {stop_reason}",
+                view.record.work_id, view.record.run_id
+            );
+            let result = crate::subagent::WorkResult {
+                protocol: crate::subagent::WORK_PROTOCOL_VERSION,
+                work_id: crate::subagent::WorkId(view.record.work_id),
+                run_id: Some(crate::subagent::RunId::new(view.record.run_id.clone())),
+                terminal: crate::subagent::WorkTerminal::Failed {
+                    error,
+                    stop_reason: Some(stop_reason.to_string()),
+                },
+                usage: crate::subagent::WorkUsage::default(),
+                acceptance: None,
+                evidence: Vec::new(),
+                session_file: None,
+                isolation: None,
+                review_gate: None,
+                started_at_ms: view.record.created_at_ms,
+                finished_at_ms: now,
+            };
+            let _ = store.finish(&self.session_id(), &result).await;
+        }
+        self.approval_broker_handle()
+            .resolve_local(approval_id, decision);
+        self.emit(AgentSessionEvent::PermissionDecided {
+            tool_name: view.record.tool.clone(),
+            decision: decision.as_str().to_string(),
+            scope: None,
+            reason,
+            target: view.record.tool.clone(),
+            approval_id: Some(approval_id.to_string()),
+        });
+        let branch = self.branch();
+        let now = crate::approval_broker::now_ms();
+        crate::approval_broker::fold_approvals(&branch, now)
+            .into_iter()
+            .find(|view| view.record.approval_id == approval_id)
+            .ok_or_else(|| AgentSessionError::other("approval disappeared after decision"))
+    }
+
+    /// 启动/查询时清理过期审批：写 `expired` 决定并落定同一 Run。
+    pub(crate) async fn expire_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<crate::approval_broker::ApprovalView, AgentSessionError> {
+        self.decide_approval(
+            approval_id,
+            crate::approval_broker::ApprovalDecisionKind::Expired,
+            "policy",
+            Some("approval expired".to_string()),
+        )
+        .await
     }
 
     /// `newEntries.find((e) => e.type === "compaction" && e.summary === summary)`。
@@ -6031,6 +6264,7 @@ impl Core {
                     summary: request.redacted_args_summary(),
                     target: target.clone(),
                     reason: reason.clone(),
+                    approval_id: None,
                 });
                 let ui_context = lock(&self.extension_ui_context).clone();
                 let Some(ui_context) = ui_context else {
@@ -6087,6 +6321,7 @@ impl Core {
                     scope: decision.scope().map(|scope| scope.as_str().to_string()),
                     reason: decision.reject_reason().map(str::to_string),
                     target: target.clone(),
+                    approval_id: None,
                 });
                 match decision {
                     ApprovalDecision::AllowOnce => None,
@@ -10641,7 +10876,7 @@ fn unregister_core(id: usize) {
 }
 
 /// 按注册 id 升级出 `Arc<Core>`；会话已 `dispose`（弱引用悬空）时返回 `None`。
-fn lookup_core(id: usize) -> Option<Arc<Core>> {
+pub(crate) fn lookup_core(id: usize) -> Option<Arc<Core>> {
     CORE_REGISTRY.with(|registry| registry.borrow().get(&id).and_then(Weak::upgrade))
 }
 
@@ -11987,7 +12222,7 @@ impl AgentSession {
     async fn prepare_work(
         &self,
         definition: crate::agent_definition::AgentDefinition,
-        runtime_options: crate::subagent::SubagentRuntimeOptions,
+        mut runtime_options: crate::subagent::SubagentRuntimeOptions,
         prompt: impl Into<String>,
         work_options: crate::subagent::WorkOptions,
     ) -> Result<PreparedWork, crate::subagent::SubagentError> {
@@ -12042,6 +12277,24 @@ impl AgentSession {
             .map_err(|error| crate::subagent::SubagentError::Agent {
                 message: error.to_string(),
             })?;
+        // P3：Work 声明 Interactive 时才注入 Broker；Headless 保持 Ask→Deny。
+        match request.approval {
+            crate::subagent::WorkApproval::Interactive => {
+                runtime_options.approval = crate::subagent::SubagentApprovalMode::Interactive;
+                runtime_options.approval_broker = Some(self.core.approval_broker_handle());
+                runtime_options.approval_binding = Some(crate::approval_broker::ApprovalBinding {
+                    work_uid: None,
+                    work_id: request.work_id.0,
+                    run_id: request.run_id.0.clone(),
+                    profile_hash: request.profile_hash.clone(),
+                });
+            }
+            crate::subagent::WorkApproval::Headless => {
+                runtime_options.approval = crate::subagent::SubagentApprovalMode::Headless;
+                runtime_options.approval_broker = None;
+                runtime_options.approval_binding = None;
+            }
+        }
         if request.resumable && runtime_options.session_dir.is_none() {
             return Err(crate::subagent::SubagentError::Agent {
                 message: "resumable work requires a persistent subagent session directory"
@@ -13448,7 +13701,7 @@ impl AgentSession {
         record.attempts = original.attempts.saturating_add(1);
 
         let session_path = std::path::PathBuf::from(&session_file);
-        let runtime_options = crate::subagent::SubagentRuntimeOptions {
+        let mut runtime_options = crate::subagent::SubagentRuntimeOptions {
             // resume 只按 `session_path` 打开 transcript；`session_dir` 保持与记录一致，
             // 供运行时的会话文件链接使用。
             session_dir: session_path
@@ -13461,6 +13714,17 @@ impl AgentSession {
             acceptance_criteria: request.acceptance_criteria.clone(),
             ..Default::default()
         };
+        // P3：恢复的 Work 仍按原审批模式；Interactive 继续走 Broker。
+        if request.approval == crate::subagent::WorkApproval::Interactive {
+            runtime_options.approval = crate::subagent::SubagentApprovalMode::Interactive;
+            runtime_options.approval_broker = Some(self.core.approval_broker_handle());
+            runtime_options.approval_binding = Some(crate::approval_broker::ApprovalBinding {
+                work_uid: None,
+                work_id: request.work_id.0,
+                run_id: request.run_id.0.clone(),
+                profile_hash: request.profile_hash.clone(),
+            });
+        }
         // `attach_session` 在 `prepare` 之后立刻把路径写进账本，但子会话文件要等首条
         // 消息落盘才真正创建。崩溃在这个窗口里时记录指向一个不存在的文件：没有历史
         // 可复用，按新建运行时继续（`resume` 打开空文件会因缺少 link 条目失败）。
@@ -15541,6 +15805,9 @@ impl AgentSession {
         let parent_session_id = self.session_id();
         let records = store.list_recoverable(&parent_session_id).await?;
         let now = SystemWorkClock.now_ms();
+        // P3：审批事实先于 RecoveryPlan 的终态化。未决审批保留非终态；已拒绝/过期
+        // 让同一个 Run 落定；已批准未执行的保持 `awaiting_approval` 可见，不自动重放。
+        let approvals = crate::approval_broker::fold_approvals(&self.core.branch(), now);
         let mut report = crate::subagent::WorkRecoveryReport::default();
         for record in records {
             // 能读到账本就证明本进程持有该会话的目录租约，另一个存活进程没有在写；
@@ -15551,6 +15818,62 @@ impl AgentSession {
             if alive {
                 report.skipped_live.push(record.work_id);
                 continue;
+            }
+            if let Some(view) = approvals.iter().find(|view| {
+                view.record.work_id == record.work_id.0 && view.record.run_id == record.run_id.0
+            }) {
+                match view.status {
+                    crate::approval_broker::ApprovalStatus::Pending
+                    | crate::approval_broker::ApprovalStatus::ApprovedPendingExecution => {
+                        report.awaiting_approval.push(record.work_id);
+                        continue;
+                    }
+                    crate::approval_broker::ApprovalStatus::Denied
+                    | crate::approval_broker::ApprovalStatus::Expired => {
+                        // 纯派生的过期（尚无 decision 事实）先补写 expired 决定；
+                        // 已有决定（拒绝或另一进程的过期）直接对账 Run 终态。
+                        if view.decision.is_none()
+                            && self
+                                .core
+                                .expire_approval(&view.record.approval_id)
+                                .await
+                                .is_ok()
+                        {
+                            report.terminalized.push(record.work_id);
+                            continue;
+                        }
+                        let stop_reason =
+                            if view.status == crate::approval_broker::ApprovalStatus::Expired {
+                                "approval_expired"
+                            } else {
+                                "approval_denied"
+                            };
+                        let result = crate::subagent::WorkResult {
+                            protocol: crate::subagent::WORK_PROTOCOL_VERSION,
+                            work_id: record.work_id,
+                            run_id: Some(record.run_id.clone()),
+                            terminal: crate::subagent::WorkTerminal::Failed {
+                                error: format!(
+                                    "work {} run {} failed: {stop_reason}",
+                                    record.work_id.0, record.run_id.0
+                                ),
+                                stop_reason: Some(stop_reason.to_string()),
+                            },
+                            usage: crate::subagent::WorkUsage::default(),
+                            acceptance: None,
+                            evidence: Vec::new(),
+                            session_file: record.session_file().map(str::to_string),
+                            isolation: None,
+                            review_gate: None,
+                            started_at_ms: record.created_at_ms,
+                            finished_at_ms: now,
+                        };
+                        if store.finish(&parent_session_id, &result).await.is_ok() {
+                            report.terminalized.push(record.work_id);
+                        }
+                        continue;
+                    }
+                }
             }
             match record.request.recovery {
                 crate::subagent::WorkRecovery::Fail => {
@@ -16596,6 +16919,69 @@ impl AgentSession {
     /// 最近一次作用域/attestation 失败（typed；运行中可观察）。
     pub fn last_context_error(&self) -> Option<crate::work_context::ContextScopeError> {
         self.core.last_context_error()
+    }
+
+    /// 本会话的审批 Broker 句柄（供 Work 运行注入）。
+    pub fn approval_broker(&self) -> crate::approval_broker::ApprovalBrokerHandle {
+        self.core.approval_broker_handle()
+    }
+
+    /// 会话是否连接了交互 UI（TUI/RPC）；print/headless 为 false。
+    pub fn has_interactive_ui(&self) -> bool {
+        lock(&self.core.extension_ui_context).is_some()
+    }
+
+    /// 覆盖审批默认 TTL（毫秒）；测试与宿主可调。
+    pub fn set_approval_ttl_ms(&self, ttl_ms: u64) {
+        self.core
+            .approval_ttl_ms
+            .store(ttl_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 当前审批列表；`include_decided=false` 只返回仍待处理的。
+    pub async fn pending_approvals(
+        &self,
+        include_decided: bool,
+    ) -> Vec<crate::approval_broker::ApprovalView> {
+        let now = crate::approval_broker::now_ms();
+        let mut views = crate::approval_broker::fold_approvals(&self.core.branch(), now);
+        if !include_decided {
+            views.retain(|view| view.status.is_pending());
+        }
+        views
+    }
+
+    /// 批准一条审批：同一 Run 回到 running 并继续执行绑定的 tool call。
+    pub async fn approve_work(
+        &self,
+        approval_id: &str,
+    ) -> Result<crate::approval_broker::ApprovalView, String> {
+        self.core
+            .decide_approval(
+                approval_id,
+                crate::approval_broker::ApprovalDecisionKind::Approved,
+                "user",
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 拒绝一条审批：同一 Run 失败，工具不执行。
+    pub async fn deny_work(
+        &self,
+        approval_id: &str,
+        reason: Option<String>,
+    ) -> Result<crate::approval_broker::ApprovalView, String> {
+        self.core
+            .decide_approval(
+                approval_id,
+                crate::approval_broker::ApprovalDecisionKind::Denied,
+                "user",
+                reason,
+            )
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// 最近一次请求的上下文版本（W-02）；尚未发出请求时为 `None`。

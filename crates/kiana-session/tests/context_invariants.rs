@@ -16,7 +16,6 @@ use kiana_session::subagent::{
     WorkRecovery, WorkRequest, WorkStore,
 };
 use kiana_session::work_context::ScopeStatus;
-use serde_json::json;
 
 fn work_continuity(state_dir: &std::path::Path) -> ContinuityOptions {
     ContinuityOptions {

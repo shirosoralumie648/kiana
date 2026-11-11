@@ -14,7 +14,7 @@
 //! 压缩：活动 Work 下写 `kiana.work.context_checkpoint` custom entry（I11），
 //! 只覆盖该 Work 的请求视图；LegacyChat 仍写全局 compaction。
 
-use kiana_agent_core::types::{AgentContext, AgentMessage};
+use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::JsonValue;
 use kiana_session_core::session_manager::{SessionEntry, SessionProjection};
 use serde::{Deserialize, Serialize};
@@ -580,7 +580,7 @@ pub fn resolve_scope(
                 .headers
                 .iter()
                 .any(|header| header.created_by != "delegate" && !header.detached);
-            if (input.work_enabled || has_user_work) {
+            if input.work_enabled || has_user_work {
                 let mut work_ids: Vec<String> = input
                     .headers
                     .iter()

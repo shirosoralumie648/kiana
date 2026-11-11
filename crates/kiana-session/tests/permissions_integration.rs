@@ -651,6 +651,7 @@ async fn allow_always_local_persists_a_rule_to_local_settings() {
                 scope: Some("local".to_string()),
                 reason: None,
                 target: "echo local-once".to_string(),
+                approval_id: None,
             }
         );
         harness.cleanup();
