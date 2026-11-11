@@ -274,3 +274,16 @@ cargo test -p kiana-session --test approval_broker -- --test-threads=1
 cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=1 --nocapture
 python3 scripts/check_gate_records.py
 ```
+
+## 8. 按 Commit 的交付总结
+
+| Commit | 交付 | 已验证方式 |
+|---|---|---|
+| `7f9efa4` | 动态 Shell 访问 fail-closed（Allow/「总是允许」失效） | `cargo test -p kiana-permissions`（211 passed）与 `dynamic_shell_access`（3 passed） |
+| `a71289b` | Gate 绑定当前 tree；本地 PASS 降级；CI 真实编译/定向测试/产品 E2E | `python3 scripts/check_gate_records.py`（当前 G0 `UNVERIFIED [STALE]`，无违规） |
+| `cc930c2` | 零 Run Header、恢复隔离、信任边界、Fork 重绑、Verification Gate、审批执行对账 | `cargo nextest run -p kiana-permissions -p kiana-compaction -p kiana-session --profile ci`：1384 passed / 7 skipped；定向 6 suites passed |
+| `c84b337` | RPC 审批/验证命令、SDK 导出、真实二进制 E2E A/B/D | `cargo test -p kiana-coding-agent --test product_e2e`：3 passed；请求/会话哈希见 §3 |
+| `f5c7670` | 执行账本、启用文档、LICENSE/NOTICE、ADR-015 文档修正 | 文档检查；`cargo test -p kiana-coding-agent --test cli_smoke`：15 passed |
+
+以上提交均为本地提交，未 push、未部署。Gate 认证仍为 `UNVERIFIED`：需要受控 CI
+在干净 tree 上生成 `certification.kind=ci` 的记录。
