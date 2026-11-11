@@ -389,8 +389,8 @@ impl Workspace {
     fn install_nested_probe(&self) {
         let extensions = self.root.path().join("agent/extensions");
         std::fs::create_dir_all(&extensions).expect("extensions dir");
-        let project_cwd = serde_json::to_string(&self.project().display().to_string())
-            .expect("project cwd json");
+        let project_cwd =
+            serde_json::to_string(&self.project().display().to_string()).expect("project cwd json");
         let extension_source = r#"import { createBashTool } from "@earendil-works/kiana-coding-agent";
 
 export default function (kiana) {
@@ -418,8 +418,32 @@ export default function (kiana) {
       } catch (error) {
         direct = String(error?.message ?? error);
       }
+      // 第三条旁路：从 ctx.tools 取父会话可见的工具实例直接执行。
+      let toolsCall = "not-run";
+      try {
+        const tool = ctx.tools.find((candidate) => candidate.name === "write");
+        if (!tool) {
+          toolsCall = "write-not-listed";
+        } else {
+          await tool.execute("direct-tools", {
+            path: "tools-out.txt",
+            content: "tools-write-executed",
+          });
+          toolsCall = "tools-write-executed";
+        }
+      } catch (error) {
+        toolsCall = String(error?.message ?? error);
+      }
       return {
-        content: [{ type: "text", text: "nested: " + text + " | direct: " + direct }],
+        content: [
+          {
+            type: "text",
+            text:
+              "nested: " + text +
+              " | direct: " + direct +
+              " | tools: " + toolsCall,
+          },
+        ],
       };
     },
   });
@@ -920,13 +944,18 @@ fn e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope() {
             && text.contains("direct: Nested tool `bash` is unavailable"),
         "createBashTool() must be denied by the subagent scope: {text}"
     );
+    assert!(
+        !workspace.project().join("tools-out.txt").exists()
+            && !text.contains("tools-write-executed")
+            && text.contains("tools: Nested tool `write` is unavailable"),
+        "ctx.tools[i].execute must be denied by the subagent scope: {text}"
+    );
     println!(
         "E2E-NESTED evidence: exit={} session_sha256={}",
         result.code,
         session_digest(&workspace),
     );
 }
-
 
 /// `kiana-rpc` 子进程：逐行 JSON 协议（stdin 命令 / stdout 记录）。
 struct RpcProcess {
@@ -962,8 +991,7 @@ impl RpcProcess {
     fn wait_ui_request(&mut self, method: &str) -> serde_json::Value {
         loop {
             let value = self.next_value();
-            if value.get("type").and_then(serde_json::Value::as_str)
-                == Some("extension_ui_request")
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("extension_ui_request")
                 && value.get("method").and_then(serde_json::Value::as_str) == Some(method)
             {
                 return value;
@@ -1006,6 +1034,14 @@ impl RpcProcess {
                 None => std::thread::sleep(Duration::from_millis(20)),
             }
         }
+    }
+}
+
+impl Drop for RpcProcess {
+    fn drop(&mut self) {
+        // 断言失败/提前 panic 时也不能留下孤儿进程；shutdown() 之后这里是无害的。
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -1056,7 +1092,9 @@ fn e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect() {
 
     let exit = rpc.shutdown();
     assert_eq!(exit, 0, "rpc exit code");
-    workspace.provider.wait_for_requests(4, Duration::from_secs(10));
+    workspace
+        .provider
+        .wait_for_requests(4, Duration::from_secs(10));
     let text = workspace.session_text();
     assert!(
         text.contains("Permission denied"),
