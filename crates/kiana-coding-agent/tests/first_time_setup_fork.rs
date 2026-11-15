@@ -18,7 +18,7 @@ fn returns_false_for_a_forked_package() {
         package_name: "@example/kiana-coding-agent".to_string(),
         app_name: OFFICIAL_APP_NAME.to_string(),
         config_dir_name: OFFICIAL_CONFIG_DIR_NAME.to_string(),
-        experimental_features: true,
+        first_run_enabled: true,
         custom_agent_dir: false,
         settings_path: settings_path.clone(),
     };

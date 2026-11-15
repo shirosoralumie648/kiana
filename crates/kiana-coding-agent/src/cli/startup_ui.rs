@@ -61,6 +61,7 @@
 //! 的借用。
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -68,6 +69,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kiana_ai::auth::types::{AuthOperationOptions, CredentialStore};
+use kiana_config::auth::storage::ReadOnlyAuthStorage;
+use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, PACKAGE_NAME, get_agent_dir};
 use kiana_interactive::components::extension_input::{
@@ -77,8 +81,10 @@ use kiana_interactive::components::extension_selector::{
     ExtensionSelectorComponent, ExtensionSelectorOptions,
 };
 use kiana_interactive::components::first_time_setup::{
-    FirstTimeSetupComponent, FirstTimeSetupOptions, FirstTimeSetupResult,
+    FirstTimeSetupComponent, FirstTimeSetupModelAuthData, FirstTimeSetupModelOption,
+    FirstTimeSetupOptions, FirstTimeSetupProvider, FirstTimeSetupResult,
 };
+use kiana_interactive::model_search::get_distinct_model_name;
 use kiana_resources::package::{
     DefaultPackageManager, MissingSourceAction, PackageManager, PackageManagerOptions,
     ResolvedResource, missing_source_callback,
@@ -89,6 +95,7 @@ use kiana_theme::{
     mark_terminal_colors_pending, resolve_theme_setting, set_registered_themes,
     set_terminal_colors, set_theme,
 };
+use kiana_tui::autocomplete::locale_compare;
 use kiana_tui::components::loader::RequestRenderCallback;
 use kiana_tui::main_screen::TuiMainScreen;
 use kiana_tui::terminal::ProcessTerminal;
@@ -98,6 +105,7 @@ use kiana_tui::terminal_colors::{
 use kiana_tui::tui::{FocusTarget, RenderDecision, Tui, TuiStopOptions};
 use std::time::Instant;
 
+use crate::cli::auth_check::create_auth_check_model_runtime;
 use crate::cli::setup::FatalStartupError;
 
 thread_local! {
@@ -729,8 +737,8 @@ pub struct FirstTimeSetupOptionsInput {
     pub app_name: String,
     /// `CONFIG_DIR_NAME`。
     pub config_dir_name: String,
-    /// `areExperimentalFeaturesEnabled()`（`KIANA_EXPERIMENTAL === "1"`）。
-    pub experimental_features: bool,
+    /// 首次启动向导是否启用（`KIANA_FIRST_RUN != "off"`）。
+    pub first_run_enabled: bool,
     /// `process.env[ENV_AGENT_DIR]` 是否存在且非空。
     pub custom_agent_dir: bool,
     /// `settings.json` 路径。
@@ -742,8 +750,8 @@ impl FirstTimeSetupOptionsInput {
     ///
     /// - 三个名字来自 `kiana_core::config` 的 `PACKAGE_NAME` / `APP_NAME` /
     ///   `CONFIG_DIR_NAME`；
-    /// - `experimental_features` 每次调用都读 `KIANA_EXPERIMENTAL`（只认 `"1"`，见
-    ///   `are_experimental_features_enabled`）；
+    /// - `first_run_enabled` 每次调用都读 `KIANA_FIRST_RUN`，只有精确的 `"off"` 关闭
+    ///   （见 [`first_run_enabled`]）；
     /// - `custom_agent_dir` 判断 `KIANA_CODING_AGENT_DIR` 是否存在且非空，空串视为未设置
     ///   （与 `get_agent_dir` 的判定一致）。
     pub fn from_environment(settings_path: &Path) -> Self {
@@ -751,12 +759,26 @@ impl FirstTimeSetupOptionsInput {
             package_name: PACKAGE_NAME.to_string(),
             app_name: APP_NAME.to_string(),
             config_dir_name: CONFIG_DIR_NAME.to_string(),
-            experimental_features: kiana_config::defaults::are_experimental_features_enabled(),
+            first_run_enabled: first_run_enabled(),
             custom_agent_dir: std::env::var_os(ENV_AGENT_DIR)
                 .is_some_and(|value| !value.is_empty()),
             settings_path: settings_path.to_path_buf(),
         }
     }
+}
+
+/// 关闭首次启动向导的环境变量：`KIANA_FIRST_RUN=off`。
+///
+/// 只认精确的小写 `"off"`（`"0"` / `"false"` / `"OFF"` 都不关闭）；变量缺失或不是合法
+/// UTF-8 时保持开启。
+pub const ENV_FIRST_RUN: &str = "KIANA_FIRST_RUN";
+
+/// 首次启动向导是否启用（`KIANA_FIRST_RUN != "off"`）。
+///
+/// 每次调用都读进程环境，不缓存；官方发行版 + 默认 agent 目录 + 尚无 `settings.json`
+/// 是另外三个独立条件，见 [`should_run_first_time_setup_with`]。
+pub fn first_run_enabled() -> bool {
+    !std::env::var(ENV_FIRST_RUN).is_ok_and(|value| value == "off")
 }
 
 /// `shouldRunFirstTimeSetup()`（TS 的默认参数 `getSettingsPath()`）。
@@ -766,8 +788,8 @@ pub fn should_run_first_time_setup_default() -> bool {
     should_run_first_time_setup(&kiana_core::config::get_settings_path())
 }
 
-/// `shouldRunFirstTimeSetup(settingsPath)`：官方发行版 + 实验特性 + 默认 agent 目录 +
-/// `settings.json` 不存在。
+/// `shouldRunFirstTimeSetup(settingsPath)`：官方发行版 + 首次启动未被关闭 + 默认 agent
+/// 目录 + `settings.json` 不存在。
 ///
 /// 每次调用重新读取进程环境；启动流程在 `app.rs` 的交互模式分支里调用一次。
 pub fn should_run_first_time_setup(settings_path: &Path) -> bool {
@@ -776,9 +798,10 @@ pub fn should_run_first_time_setup(settings_path: &Path) -> bool {
 
 /// [`should_run_first_time_setup`] 的可注入版本。
 ///
-/// 判定按**短路顺序**执行：① 三个名字全匹配官方发行版 → ② 实验特性开启 →
-/// ③ `custom_agent_dir == false` → ④ `settings_path` 不存在。任何一个条件不满足即返回
-/// `false`；fork 或关闭实验特性时不会执行文件系统查询。
+/// 判定按**短路顺序**执行：① 三个名字全匹配官方发行版 → ② 首次启动未被
+/// `KIANA_FIRST_RUN=off` 关闭 → ③ `custom_agent_dir == false` → ④ `settings_path` 不存在。
+/// 任何一个条件不满足即返回 `false`；fork、显式关闭或自定义 agent 目录时不会执行文件系统
+/// 查询。
 pub fn should_run_first_time_setup_with(options: &FirstTimeSetupOptionsInput) -> bool {
     if !is_official_distribution(&DistributionMetadata {
         package_name: options.package_name.clone(),
@@ -787,7 +810,7 @@ pub fn should_run_first_time_setup_with(options: &FirstTimeSetupOptionsInput) ->
     }) {
         return false;
     }
-    if !options.experimental_features {
+    if !options.first_run_enabled {
         return false;
     }
     if options.custom_agent_dir {
@@ -893,16 +916,125 @@ where
     result
 }
 
+/// 探测首次启动向导要展示的 provider 认证状态与可选模型。
+///
+/// 复用 `auth check --no-refresh` 的同一条本地路径：`ReadOnlyAuthStorage`（绝不创建
+/// `auth.json`，也不执行 `!command`）+ [`create_auth_check_model_runtime`]
+/// （`allow_model_network:false`、`refresh_on_create:false`）+ `ModelRuntime::get_available`
+/// （只读 `auth.json`、环境变量与已缓存的模型目录，不发网络请求）。
+///
+/// 探测失败（运行时创建失败、刷新报错）时返回空数据：向导退化为“只有认证指引 + 稍后
+/// 配置”，不会因为探测错误阻塞启动。`ModelAuth` 是 Kiana native 的步骤，TS 原版没有
+/// 对应实现。
+pub async fn discover_first_time_setup_model_auth() -> FirstTimeSetupModelAuthData {
+    let credentials: Arc<dyn CredentialStore> = Arc::new(ReadOnlyAuthStorage::with_default_path());
+    let Ok(runtime) = create_auth_check_model_runtime(credentials).await else {
+        return FirstTimeSetupModelAuthData::default();
+    };
+    // 触发一次可用性刷新，填充 provider 认证状态与 available 快照；错误已由运行时记录，
+    // 这里仍用快照里的既有内容渲染。
+    let _ = runtime
+        .get_available(None, AuthOperationOptions::default())
+        .await;
+    model_auth_data_from_runtime(&runtime)
+}
+
+/// 把 `ModelRuntime` 的认证状态与可用模型投影成组件数据。
+///
+/// - provider 全量来自 `get_providers()`；`authenticated` 取
+///   `get_provider_auth_status(id).configured`（运行时 API key / 持久凭据 / 环境变量的统一
+///   判定），环境变量名来自 `kiana_ai::env_api_keys::get_api_key_env_vars`，
+///   `supports_login` 表示该 provider 声明了 OAuth 或可交互的 API key 登录；
+/// - 模型只取 `get_available_snapshot()`（已按凭据过滤），标签为
+///   `"{provider 展示名} · {去重后的模型名}"`（`get_distinct_model_name`：名字没有额外信息
+///   时回退到模型 id）。
+///
+/// provider 按 `locale_compare`（运行时 locale 的 `localeCompare`）排序；模型保持运行时
+/// 快照顺序，保证同一环境下每次渲染一致。
+pub fn model_auth_data_from_runtime(runtime: &ModelRuntime) -> FirstTimeSetupModelAuthData {
+    let providers = runtime.get_providers();
+    let provider_names: HashMap<String, String> = providers
+        .iter()
+        .map(|provider| (provider.id().to_string(), provider.name().to_string()))
+        .collect();
+    let mut entries: Vec<FirstTimeSetupProvider> = providers
+        .iter()
+        .map(|provider| {
+            let id = provider.id();
+            let auth = provider.auth();
+            FirstTimeSetupProvider {
+                name: provider.name().to_string(),
+                authenticated: runtime.get_provider_auth_status(id).configured,
+                env_vars: kiana_ai::env_api_keys::get_api_key_env_vars(id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                supports_login: auth.oauth.is_some()
+                    || auth
+                        .api_key
+                        .as_ref()
+                        .is_some_and(|api_key| api_key.has_login()),
+            }
+        })
+        .collect();
+    entries.sort_by(|left, right| locale_compare(&left.name, &right.name));
+    let models = runtime
+        .get_available_snapshot()
+        .into_iter()
+        .map(|model| {
+            let provider_name = provider_names
+                .get(&model.provider)
+                .cloned()
+                .unwrap_or_else(|| model.provider.clone());
+            let display_name = get_distinct_model_name(&model.id, Some(&model.name))
+                .unwrap_or_else(|| model.id.clone());
+            FirstTimeSetupModelOption {
+                provider: model.provider,
+                label: format!("{provider_name} · {display_name}"),
+                model_id: model.id,
+            }
+        })
+        .collect();
+    FirstTimeSetupModelAuthData {
+        providers: entries,
+        models,
+    }
+}
+
+/// 把向导提交的结果写回 `SettingsManager`。
+///
+/// theme / analytics 的写入与旧版向导相同；模型步骤选中了模型时，用
+/// `set_default_model_and_provider` 一次写 `defaultProvider` + `defaultModel`。跳过模型步骤
+/// （`default_provider` / `default_model` 为 `None`）时保留现有默认值，不覆盖。
+///
+/// 所有 setter 都是“更新内存 + 入队写任务”，调用方随后 `flush().await` 等待落盘。
+pub fn apply_first_time_setup_result(
+    settings_manager: &SettingsManager,
+    result: &FirstTimeSetupResult,
+) {
+    settings_manager.set_theme(result.theme.clone());
+    settings_manager.set_enable_analytics(result.share_analytics);
+    if let (Some(provider), Some(model)) = (&result.default_provider, &result.default_model) {
+        settings_manager.set_default_model_and_provider(provider.clone(), model.clone());
+    }
+}
+
 /// `showFirstTimeSetup(settingsManager)`：显示首次设置对话框并持久化结果。
 ///
-/// 对话框分两步（主题 → 匿名用量）。移动主题高亮时 `on_theme_preview` 立即 `set_theme`，
-/// 并通过 TUI 的共享重绘句柄请求一帧，用户看到的是真实预览。
+/// 对话框分三步（主题 → 模型与认证 → 匿名用量）。移动主题高亮时 `on_theme_preview` 立即
+/// `set_theme`，并通过 TUI 的共享重绘句柄请求一帧，用户看到的是真实预览。
 ///
-/// 只有提交才持久化：`set_theme` + `set_enable_analytics` 更新内存并入队写盘，
+/// 模型步骤的数据由 [`discover_first_time_setup_model_auth`] 在对话框创建前探测，组件只做
+/// 渲染与选择；探测失败时降级为认证指引。每步都可以用 Esc 取消整个向导（走既有回退，不写
+/// 任何设置）。
+///
+/// 只有提交才持久化：[`apply_first_time_setup_result`] 更新内存并入队写盘，
 /// `flush().await` 等待队列排空（`set_enable_analytics(true)` 在缺少 tracking id 时会生成
 /// 一个，见 `kiana-config` 的实现与 `tests/first_time_setup.rs`）。取消或 stdin EOF 不写
 /// 任何设置。主题加载失败会 panic（同 [`create_startup_tui`]），必须在 `LocalSet` 上调用。
 pub async fn show_first_time_setup(settings_manager: &SettingsManager) {
+    let model_auth = discover_first_time_setup_model_auth().await;
     let ui = Rc::new(RefCell::new(create_startup_tui(settings_manager).await));
     // 与选择器相同的一次性通道；这里载荷是 `Option<FirstTimeSetupResult>`。
     let (sender, mut receiver) = tokio::sync::oneshot::channel::<Option<FirstTimeSetupResult>>();
@@ -946,6 +1078,7 @@ pub async fn show_first_time_setup(settings_manager: &SettingsManager) {
         }
     };
     let component = FirstTimeSetupComponent::new(FirstTimeSetupOptions {
+        model_auth,
         on_theme_preview: Box::new(on_theme_preview),
         on_submit: Box::new(on_submit),
         on_cancel: Box::new(on_cancel),
@@ -972,10 +1105,9 @@ pub async fn show_first_time_setup(settings_manager: &SettingsManager) {
         DriveOutcome::StdinEof => return,
     };
     if let Some(result) = result {
-        // 提交才落盘：两个 setter 都是“更新内存 + 入队写任务”，`flush` 是队列屏障，
+        // 提交才落盘：setter 都是“更新内存 + 入队写任务”，`flush` 是队列屏障，
         // 返回时此前的写任务已经执行完。
-        settings_manager.set_theme(result.theme);
-        settings_manager.set_enable_analytics(result.share_analytics);
+        apply_first_time_setup_result(settings_manager, &result);
         settings_manager.flush().await;
     }
     // 取消（`None`）跳过持久化，但仍然要擦除对话框并恢复终端。
@@ -1135,7 +1267,7 @@ mod tests {
             package_name: OFFICIAL_PACKAGE_NAME.to_string(),
             app_name: OFFICIAL_APP_NAME.to_string(),
             config_dir_name: OFFICIAL_CONFIG_DIR_NAME.to_string(),
-            experimental_features: true,
+            first_run_enabled: true,
             custom_agent_dir: false,
             settings_path: settings_path.to_path_buf(),
         }
@@ -1170,11 +1302,11 @@ mod tests {
     }
 
     #[test]
-    fn first_time_setup_returns_false_when_experimental_disabled() {
+    fn first_time_setup_returns_false_when_first_run_disabled() {
         let temp = tempfile::tempdir().expect("tempdir");
         let settings_path = temp.path().join("settings.json");
         let mut options = official_input(&settings_path);
-        options.experimental_features = false;
+        options.first_run_enabled = false;
         assert!(!should_run_first_time_setup_with(&options));
     }
 
@@ -1207,11 +1339,11 @@ mod tests {
     }
 
     #[test]
-    fn default_environment_reads_experimental_flag_and_agent_dir() {
+    fn default_environment_reads_first_run_flag_and_agent_dir() {
         let _lock = env_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let settings_path = temp.path().join("settings.json");
-        let _experimental = EnvGuard::set("KIANA_EXPERIMENTAL", Some("1"));
+        let _first_run = EnvGuard::set(ENV_FIRST_RUN, None);
         let _agent_dir = EnvGuard::set(ENV_AGENT_DIR, None);
         assert!(should_run_first_time_setup(&settings_path));
 
@@ -1219,8 +1351,51 @@ mod tests {
         assert!(!should_run_first_time_setup(&settings_path));
 
         let _agent_dir = EnvGuard::set(ENV_AGENT_DIR, None);
-        let _experimental = EnvGuard::set("KIANA_EXPERIMENTAL", None);
+        // 只有精确的 "off" 关闭；其它值（含 "0"）保持默认开启。
+        let _first_run = EnvGuard::set(ENV_FIRST_RUN, Some("0"));
+        assert!(should_run_first_time_setup(&settings_path));
+
+        let _first_run = EnvGuard::set(ENV_FIRST_RUN, Some("off"));
         assert!(!should_run_first_time_setup(&settings_path));
+    }
+
+    #[test]
+    fn apply_result_writes_theme_analytics_and_default_model() {
+        let manager = SettingsManager::in_memory(kiana_config::settings::Settings::default());
+        apply_first_time_setup_result(
+            &manager,
+            &FirstTimeSetupResult {
+                theme: "dark".to_string(),
+                share_analytics: true,
+                default_provider: Some("anthropic".to_string()),
+                default_model: Some("claude-sonnet-4-5".to_string()),
+            },
+        );
+        assert_eq!(manager.get_theme().as_deref(), Some("dark"));
+        assert!(manager.get_enable_analytics());
+        assert_eq!(manager.get_default_provider().as_deref(), Some("anthropic"));
+        assert_eq!(
+            manager.get_default_model().as_deref(),
+            Some("claude-sonnet-4-5")
+        );
+    }
+
+    #[test]
+    fn apply_result_without_a_model_keeps_existing_defaults() {
+        let manager = SettingsManager::in_memory(kiana_config::settings::Settings::default());
+        manager.set_default_model_and_provider("openai".to_string(), "gpt-4o".to_string());
+        apply_first_time_setup_result(
+            &manager,
+            &FirstTimeSetupResult {
+                theme: "dark".to_string(),
+                share_analytics: false,
+                default_provider: None,
+                default_model: None,
+            },
+        );
+        assert_eq!(manager.get_default_provider().as_deref(), Some("openai"));
+        assert_eq!(manager.get_default_model().as_deref(), Some("gpt-4o"));
+        assert!(!manager.get_enable_analytics());
     }
 
     /// 手动 TTY 测试：真实打开启动选择器（cargo test 默认跳过）。

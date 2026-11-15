@@ -1,6 +1,7 @@
-//! `test/first-time-setup.test.ts` 的 Rust 版本。
+//! `test/first-time-setup.test.ts` 的 Rust 版本（Kiana native 语义）。
 //!
-//! - `shouldRunFirstTimeSetup` 的 4 个环境组合；
+//! - `shouldRunFirstTimeSetup` 的判定：默认开启，`KIANA_FIRST_RUN=off` 关闭；自定义
+//!   agent 目录或已有 `settings.json` 时仍不运行；
 //! - `analytics settings`（`SettingsManager` 的默认值/生成/保留 tracking id）。
 //!
 //! `first-time-setup-fork.test.ts`（`vi.mock` 改写 `PACKAGE_NAME`）在
@@ -54,30 +55,41 @@ impl Drop for EnvGuard {
 }
 
 #[test]
-fn returns_true_when_experimental_default_agent_dir_and_no_settings_json() {
+fn returns_true_when_first_run_is_enabled_and_no_settings_json() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_EXPERIMENTAL", Some("1"));
+    guard.set("KIANA_FIRST_RUN", None);
     guard.set(ENV_AGENT_DIR, None);
     let settings_path = temp.path().join("settings.json");
     assert!(should_run_first_time_setup(&settings_path));
 }
 
 #[test]
-fn returns_false_when_experimental_features_are_disabled() {
+fn returns_false_when_first_run_is_turned_off() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_EXPERIMENTAL", None);
+    guard.set("KIANA_FIRST_RUN", Some("off"));
     guard.set(ENV_AGENT_DIR, None);
     let settings_path = temp.path().join("settings.json");
     assert!(!should_run_first_time_setup(&settings_path));
 }
 
 #[test]
+fn other_first_run_values_do_not_disable_the_wizard() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut guard = EnvGuard::new();
+    // 只有精确的小写 "off" 生效。
+    guard.set("KIANA_FIRST_RUN", Some("0"));
+    guard.set(ENV_AGENT_DIR, None);
+    let settings_path = temp.path().join("settings.json");
+    assert!(should_run_first_time_setup(&settings_path));
+}
+
+#[test]
 fn returns_false_when_a_custom_agent_dir_is_set() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_EXPERIMENTAL", Some("1"));
+    guard.set("KIANA_FIRST_RUN", None);
     guard.set(
         ENV_AGENT_DIR,
         Some(temp.path().to_str().expect("utf-8 temp path")),
@@ -90,7 +102,7 @@ fn returns_false_when_a_custom_agent_dir_is_set() {
 fn returns_false_when_settings_json_already_exists() {
     let temp = tempfile::tempdir().expect("tempdir");
     let mut guard = EnvGuard::new();
-    guard.set("KIANA_EXPERIMENTAL", Some("1"));
+    guard.set("KIANA_FIRST_RUN", None);
     guard.set(ENV_AGENT_DIR, None);
     let settings_path = temp.path().join("settings.json");
     std::fs::write(&settings_path, "{}").expect("write settings");

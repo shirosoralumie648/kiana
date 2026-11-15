@@ -11,7 +11,8 @@ use kiana_ai::auth::types::{AuthCheck, AuthType};
 use kiana_config::trust::manager::ProjectTrustStoreEntry;
 use kiana_core::ansi::strip_ansi;
 use kiana_interactive::components::first_time_setup::{
-    FirstTimeSetupComponent, FirstTimeSetupOptions, FirstTimeSetupResult,
+    FirstTimeSetupComponent, FirstTimeSetupModelAuthData, FirstTimeSetupModelOption,
+    FirstTimeSetupOptions, FirstTimeSetupProvider, FirstTimeSetupResult,
 };
 use kiana_interactive::components::oauth_selector::{
     AuthSelectorMode, AuthSelectorProvider, OAuthSelectorComponent,
@@ -950,6 +951,7 @@ fn first_time_setup_renders_like_the_ts_component_in_dark_mode_at_80_columns() {
         on_theme_preview: Box::new(move |name| preview_log.borrow_mut().push(name.to_string())),
         on_submit: Box::new(move |result| submit_log.borrow_mut().push(result)),
         on_cancel: Box::new(move || *cancel_log.borrow_mut() += 1),
+        model_auth: FirstTimeSetupModelAuthData::default(),
     });
 
     assert_eq!(
@@ -969,6 +971,23 @@ fn first_time_setup_renders_like_the_ts_component_in_dark_mode_at_80_columns() {
     );
 
     component.handle_input("\r");
+    // Kiana native 的「模型与认证」步骤插在主题与 analytics 之间；这里注入空数据，
+    // 走“没有可用模型 → 认证指引 + Configure later”的分支。
+    assert_eq!(component.step_name(), "model");
+    let model_step = stripped_lines(&mut component);
+    assert!(
+        model_step
+            .iter()
+            .any(|line| line.contains("Set up a model provider."))
+    );
+    assert!(
+        model_step
+            .iter()
+            .any(|line| line.contains("Configure later"))
+    );
+
+    component.handle_input("\r");
+    assert_eq!(component.step_name(), "analytics");
     assert_eq!(
         stripped_lines(&mut component),
         golden_lines(&golden, "analyticsInitial")
@@ -986,6 +1005,8 @@ fn first_time_setup_renders_like_the_ts_component_in_dark_mode_at_80_columns() {
         vec![FirstTimeSetupResult {
             theme: "dark".to_string(),
             share_analytics: false,
+            default_provider: None,
+            default_model: None,
         }]
     );
     assert_eq!(*cancels.borrow(), 0);
@@ -1003,6 +1024,7 @@ fn first_time_setup_cancel_skips_setup_and_invalidate_rebuilds() {
         on_theme_preview: Box::new(|_| {}),
         on_submit: Box::new(move |_| *submit_log.borrow_mut() += 1),
         on_cancel: Box::new(move || *cancel_log.borrow_mut() += 1),
+        model_auth: FirstTimeSetupModelAuthData::default(),
     });
 
     let before = stripped_lines(&mut component);
@@ -1016,6 +1038,197 @@ fn first_time_setup_cancel_skips_setup_and_invalidate_rebuilds() {
     component.handle_input("\x1b");
     assert_eq!(*cancels.borrow(), 1);
     assert_eq!(*submits.borrow(), 0);
+}
+
+#[test]
+fn first_time_setup_with_models_selects_a_default_provider_and_model() {
+    theme();
+    install_keybindings();
+    let submits: Rc<RefCell<Vec<FirstTimeSetupResult>>> = Rc::new(RefCell::new(Vec::new()));
+    let submit_log = Rc::clone(&submits);
+    let mut component = FirstTimeSetupComponent::new(FirstTimeSetupOptions {
+        on_theme_preview: Box::new(|_| {}),
+        on_submit: Box::new(move |result| submit_log.borrow_mut().push(result)),
+        on_cancel: Box::new(|| {}),
+        model_auth: FirstTimeSetupModelAuthData {
+            providers: vec![FirstTimeSetupProvider {
+                name: "Anthropic".to_string(),
+                authenticated: true,
+                env_vars: vec!["ANTHROPIC_API_KEY".to_string()],
+                supports_login: true,
+            }],
+            models: vec![
+                FirstTimeSetupModelOption {
+                    provider: "anthropic".to_string(),
+                    label: "Anthropic · Opus".to_string(),
+                    model_id: "claude-opus".to_string(),
+                },
+                FirstTimeSetupModelOption {
+                    provider: "anthropic".to_string(),
+                    label: "Anthropic · Sonnet".to_string(),
+                    model_id: "claude-sonnet".to_string(),
+                },
+            ],
+        },
+    });
+
+    assert_eq!(component.step_name(), "theme");
+    component.handle_input("\r");
+    assert_eq!(component.step_name(), "model");
+    let model_step = stripped_lines(&mut component).join("\n");
+    assert!(model_step.contains("Choose a default model."));
+    assert!(model_step.contains("Authenticated providers: Anthropic"));
+    assert!(model_step.contains("Anthropic · Opus"));
+
+    component.handle_input("j");
+    assert_eq!(component.model_index(), 1);
+    // 末项继续向下：clamp 不环绕。
+    component.handle_input("j");
+    assert_eq!(component.model_index(), 1);
+
+    component.handle_input("\r");
+    assert_eq!(component.step_name(), "analytics");
+    component.handle_input("j");
+    component.handle_input("\r");
+    assert_eq!(
+        submits.borrow().clone(),
+        vec![FirstTimeSetupResult {
+            theme: "system".to_string(),
+            share_analytics: false,
+            default_provider: Some("anthropic".to_string()),
+            default_model: Some("claude-sonnet".to_string()),
+        }]
+    );
+}
+
+#[test]
+fn first_time_setup_without_models_shows_auth_guidance_and_configures_later() {
+    theme();
+    install_keybindings();
+    let submits: Rc<RefCell<Vec<FirstTimeSetupResult>>> = Rc::new(RefCell::new(Vec::new()));
+    let submit_log = Rc::clone(&submits);
+    let mut component = FirstTimeSetupComponent::new(FirstTimeSetupOptions {
+        on_theme_preview: Box::new(|_| {}),
+        on_submit: Box::new(move |result| submit_log.borrow_mut().push(result)),
+        on_cancel: Box::new(|| {}),
+        model_auth: FirstTimeSetupModelAuthData {
+            providers: vec![
+                FirstTimeSetupProvider {
+                    name: "Anthropic".to_string(),
+                    authenticated: false,
+                    env_vars: vec!["ANTHROPIC_API_KEY".to_string()],
+                    supports_login: true,
+                },
+                FirstTimeSetupProvider {
+                    name: "OpenAI".to_string(),
+                    authenticated: false,
+                    env_vars: vec!["OPENAI_API_KEY".to_string()],
+                    supports_login: false,
+                },
+                FirstTimeSetupProvider {
+                    name: "Google".to_string(),
+                    authenticated: true,
+                    env_vars: vec!["GEMINI_API_KEY".to_string()],
+                    supports_login: true,
+                },
+            ],
+            models: Vec::new(),
+        },
+    });
+
+    component.handle_input("\r");
+    assert_eq!(component.step_name(), "model");
+    let model_step = stripped_lines(&mut component).join("\n");
+    // 有已认证的 provider 但没有可用模型：提示与“完全未认证”不同。
+    assert!(model_step.contains("No models are available yet."));
+    assert!(!model_step.contains("No authenticated provider was detected."));
+    assert!(model_step.contains("Authenticated providers: Google"));
+    assert!(model_step.contains("Anthropic: set ANTHROPIC_API_KEY (or /login)"));
+    assert!(model_step.contains("OpenAI: set OPENAI_API_KEY"));
+    assert!(!model_step.contains("Google: set"), "{model_step}");
+    assert!(model_step.contains("Configure later"));
+
+    // "Configure later" 跳过模型选择：结果不带 provider/model，也不覆盖已有默认值。
+    component.handle_input("\r");
+    assert_eq!(component.step_name(), "analytics");
+    component.handle_input("\r");
+    assert_eq!(
+        submits.borrow().clone(),
+        vec![FirstTimeSetupResult {
+            theme: "system".to_string(),
+            share_analytics: true,
+            default_provider: None,
+            default_model: None,
+        }]
+    );
+}
+
+#[test]
+fn first_time_setup_escape_cancels_from_any_step() {
+    theme();
+    install_keybindings();
+    for (confirmations, expected_step) in ["theme", "model", "analytics"].iter().enumerate() {
+        let cancels = Rc::new(RefCell::new(0usize));
+        let submits = Rc::new(RefCell::new(0usize));
+        let cancel_log = Rc::clone(&cancels);
+        let submit_log = Rc::clone(&submits);
+        let mut component = FirstTimeSetupComponent::new(FirstTimeSetupOptions {
+            on_theme_preview: Box::new(|_| {}),
+            on_submit: Box::new(move |_| *submit_log.borrow_mut() += 1),
+            on_cancel: Box::new(move || *cancel_log.borrow_mut() += 1),
+            model_auth: FirstTimeSetupModelAuthData::default(),
+        });
+        for _ in 0..confirmations {
+            component.handle_input("\r");
+        }
+        assert_eq!(component.step_name(), *expected_step);
+        component.handle_input("\x1b");
+        assert_eq!(*cancels.borrow(), 1, "cancel from {expected_step}");
+        assert_eq!(*submits.borrow(), 0, "cancel from {expected_step}");
+    }
+}
+
+#[test]
+fn first_time_setup_scrolls_long_auth_guidance() {
+    theme();
+    install_keybindings();
+    let providers = (0..10)
+        .map(|index| FirstTimeSetupProvider {
+            name: format!("Provider {index}"),
+            authenticated: false,
+            env_vars: vec![format!("PROVIDER_{index}_API_KEY")],
+            supports_login: false,
+        })
+        .collect();
+    let mut component = FirstTimeSetupComponent::new(FirstTimeSetupOptions {
+        on_theme_preview: Box::new(|_| {}),
+        on_submit: Box::new(|_| {}),
+        on_cancel: Box::new(|| {}),
+        model_auth: FirstTimeSetupModelAuthData {
+            providers,
+            models: Vec::new(),
+        },
+    });
+
+    component.handle_input("\r");
+    let first_window = stripped_lines(&mut component).join("\n");
+    assert!(first_window.contains("Showing 1-8 of 10 providers"));
+    assert!(first_window.contains("Provider 0: set PROVIDER_0_API_KEY"));
+    assert!(!first_window.contains("Provider 9: set PROVIDER_9_API_KEY"));
+
+    component.handle_input("j");
+    assert_eq!(component.guidance_scroll(), 1);
+    let second_window = stripped_lines(&mut component).join("\n");
+    assert!(second_window.contains("Showing 2-9 of 10 providers"));
+    assert!(!second_window.contains("Provider 0: set PROVIDER_0_API_KEY"));
+
+    // 滚到末尾后继续向下：clamp 不越界。
+    component.handle_input("j");
+    component.handle_input("j");
+    assert_eq!(component.guidance_scroll(), 2);
+    let last_window = stripped_lines(&mut component).join("\n");
+    assert!(last_window.contains("Showing 3-10 of 10 providers"));
+    assert!(last_window.contains("Provider 9: set PROVIDER_9_API_KEY"));
 }
 
 // ---------------------------------------------------------------------------
