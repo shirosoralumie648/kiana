@@ -1,0 +1,197 @@
+name: release
+
+# Builds the standalone kiana / kiana-rpc binaries for every supported platform
+# and publishes them as GitHub Release assets. The operator runbook (how to cut
+# a release, what is intentionally not wired yet) lives in
+# docs/release/release-process.md.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish (for example v0.1.0-alpha)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Never publish the same tag twice at once. Keying on the tag (not github.ref)
+# makes a tag push and a workflow_dispatch for that same tag share one group;
+# a partially uploaded release would force a manual cleanup, so do not cancel
+# an in-flight run.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Tags are needed to validate a manually dispatched tag.
+          fetch-depth: 0
+      - name: Resolve and validate the release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "::error::release tag must start with 'v', got '$TAG'"
+              exit 1
+              ;;
+          esac
+          # workflow_dispatch may be started from any branch; only publish
+          # commits that already carry a tag.
+          if ! SHA=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+            echo "::error::tag '$TAG' does not exist; push the tag before dispatching this workflow"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - runner: macos-latest
+            platform: macos-aarch64
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          # macos-latest is arm64; Intel hosts use the macos-15-intel label.
+          # Update the label here if GitHub retires the Intel runner image.
+          - runner: macos-15-intel
+            platform: macos-x86_64
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - runner: windows-latest
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      # Build the commit that prepare validated, not the branch HEAD of a
+      # manually dispatched run.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      # Same toolchain setup as gate-check.yml. The workspace MSRV is 1.97
+      # (rust-version in Cargo.toml); rust-toolchain.toml pins the stable channel.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: kiana-release-${{ matrix.target }}
+      - name: Build release binaries
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: >-
+          cargo build --release --locked -p kiana-coding-agent
+          --bin kiana --bin kiana-rpc --target ${{ matrix.target }}
+      - name: Package the release (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${TARGET}/release"
+          STAGE="dist/kiana-${TAG}-${PLATFORM}"
+          mkdir -p "$STAGE"
+          cp "$BIN_DIR/kiana" "$BIN_DIR/kiana-rpc" "$STAGE/"
+          chmod +x "$STAGE/kiana" "$STAGE/kiana-rpc"
+          # profile.release already sets strip = true; strip explicitly as well so
+          # the published artifacts stay stripped if that profile ever changes.
+          if command -v strip >/dev/null 2>&1; then
+            strip "$STAGE/kiana" "$STAGE/kiana-rpc"
+          fi
+          tar -C dist -czf "dist/kiana-${TAG}-${PLATFORM}.tar.gz" "kiana-${TAG}-${PLATFORM}"
+      - name: Package the release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $stage = "kiana-${env:TAG}-${env:PLATFORM}"
+          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          Copy-Item "target/${env:TARGET}/release/kiana.exe" "dist/$stage/kiana.exe"
+          Copy-Item "target/${env:TARGET}/release/kiana-rpc.exe" "dist/$stage/kiana-rpc.exe"
+          # profile.release sets strip = true; MSVC runners have no GNU strip, so
+          # there is no extra strip step here.
+          Push-Location dist
+          try {
+            Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+          } finally {
+            Pop-Location
+          }
+      - name: Upload platform archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiana-${{ matrix.platform }}
+          path: dist/kiana-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      # softprops/action-gh-release creates/updates the release with GITHUB_TOKEN.
+      contents: write
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kiana-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          # One checksum line per archive. Verify a single download with
+          # `sha256sum -c SHA256SUMS --ignore-missing` (GNU) or by comparing the
+          # output of `shasum -a 256` / `Get-FileHash` with the matching line.
+          sha256sum kiana-*.tar.gz kiana-*.zip > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Kiana ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          # Tags like v0.1.0-alpha are prereleases; v1.2.3 publishes normally.
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/kiana-*.tar.gz
+            dist/kiana-*.zip
+            dist/SHA256SUMS
