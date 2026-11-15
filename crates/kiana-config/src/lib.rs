@@ -141,6 +141,7 @@ pub mod client_identity;
 pub mod defaults;
 pub mod index;
 pub mod keybindings;
+pub mod logging;
 pub mod models;
 pub mod resolve_config_value;
 pub mod settings;

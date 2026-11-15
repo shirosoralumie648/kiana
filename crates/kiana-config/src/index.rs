@@ -25,9 +25,9 @@
 //! # 维护规则
 //! - 新增子模块：先在 `lib.rs` 声明 `pub mod`；若还要扁平符号，再在本文件加一行
 //!   `pub use crate::<模块>::*;`，并确认导出的名字与已有扁平符号不重名。
-//! - 已以命名空间暴露的模块（`auth`、`cache`、`keybindings`、`models`、`settings`、
-//!   `trust`）目前没有扁平再导出，因此这些符号只经模块路径访问。要新增时先确认名字
-//!   不与已有扁平符号重名。
+//! - 已以命名空间暴露的模块（`auth`、`cache`、`keybindings`、`logging`、`models`、
+//!   `settings`、`trust`）目前没有扁平再导出，因此这些符号只经模块路径访问。要新增时
+//!   先确认名字不与已有扁平符号重名。
 //! - 本文件只做再导出、不含实现；改导出列表就是改 crate 的公开面。
 
 pub use crate::auth;
@@ -36,6 +36,7 @@ pub use crate::cache;
 pub use crate::client_identity;
 pub use crate::defaults;
 pub use crate::keybindings;
+pub use crate::logging;
 pub use crate::models;
 pub use crate::settings;
 pub use crate::trust;
