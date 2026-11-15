@@ -160,14 +160,26 @@ fn render_project_context(context_files: &[ContextFile]) -> String {
     parts.join("\n\n")
 }
 
+/// 把操作说明拼成英文枚举：`a`、`a and b`、`a, b and c`。
+fn join_english(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// TS: `system-prompt.ts#buildRules`。
 ///
 /// 规则按固定顺序收集：
-/// 1. shell 提示：选中 `bash` 和/或 `powershell`，且都没有选中 `grep`/`find`/`ls` 时，
-///    提示用 shell 做文件查找；
-/// 2. 每个已声明工具自己的指南（按 `selected_tools` 顺序取 `tool_guidelines`）；
-/// 3. `prompt_guidelines`；
-/// 4. 两条固定默认规则（简洁、显示文件路径）。
+/// 1. shell 提示：选中 `bash` 和/或 `powershell` 时，只为**没有**对应专用工具的
+///    文件操作提示用 shell（`ls`/`grep`/`find` 分别对应列目录、搜内容、找文件）；
+/// 2. 专用搜索工具偏好：`grep`/`find`/`ls` 各自激活时，提示优先用它们而不是
+///    `rg`/`fd`/shell；
+/// 3. 每个已声明工具自己的指南（按 `selected_tools` 顺序取 `tool_guidelines`）；
+/// 4. `prompt_guidelines`；
+/// 5. 两条固定默认规则（简洁、显示文件路径）。
 ///
 /// 每条先做 JS 语义的 `trim`，空串与“trim 后完全相同”的重复项跳过（首次出现的保留）。
 /// 输出为每行 `- <rule>`，用换行连接。
@@ -193,26 +205,54 @@ fn build_rules(
     let has_find = selected_tools.iter().any(|name| name == "find");
     let has_ls = selected_tools.iter().any(|name| name == "ls");
 
-    if (has_bash || has_power_shell) && !has_grep && !has_find && !has_ls {
-        if has_bash && has_power_shell {
+    let shell_name = match (has_bash, has_power_shell) {
+        (true, true) => Some("bash or PowerShell"),
+        (true, false) => Some("bash"),
+        (false, true) => Some("PowerShell"),
+        (false, false) => None,
+    };
+    if let Some(shell_name) = shell_name {
+        let mut operations: Vec<&str> = Vec::new();
+        if !has_ls {
+            operations.push("listing files");
+        }
+        if !has_grep {
+            operations.push("searching file contents");
+        }
+        if !has_find {
+            operations.push("finding files");
+        }
+        if !operations.is_empty() {
             add_rule(
-                "Use bash or PowerShell for file operations like listing, searching, and finding files",
-                &mut rules,
-                &mut seen,
-            );
-        } else if has_power_shell {
-            add_rule(
-                "Use PowerShell for file operations like listing, searching, and finding files",
-                &mut rules,
-                &mut seen,
-            );
-        } else {
-            add_rule(
-                "Use bash for file operations like ls, rg, find",
+                &format!(
+                    "Use {shell_name} for file operations like {}",
+                    join_english(&operations)
+                ),
                 &mut rules,
                 &mut seen,
             );
         }
+    }
+    if has_grep {
+        add_rule(
+            "Prefer the grep tool over rg for searching file contents",
+            &mut rules,
+            &mut seen,
+        );
+    }
+    if has_find {
+        add_rule(
+            "Prefer the find tool over fd or find for locating files",
+            &mut rules,
+            &mut seen,
+        );
+    }
+    if has_ls {
+        add_rule(
+            "Prefer the ls tool over shell ls for listing directories",
+            &mut rules,
+            &mut seen,
+        );
     }
 
     for name in selected_tools {

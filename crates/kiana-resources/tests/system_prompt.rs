@@ -180,6 +180,58 @@ fn uses_shell_specific_guidance() {
 }
 
 #[test]
+fn prefers_dedicated_search_tools_over_shell_commands() {
+    let prompt = build_system_prompt(&BuildSystemPromptOptions {
+        selected_tools: Some(strings(&["read", "bash", "grep", "find", "ls"])),
+        context_files: Some(Vec::new()),
+        skills: Some(Vec::new()),
+        ..options()
+    })
+    .expect("prompt");
+    assert!(!prompt.contains("Use bash for file operations"));
+    assert!(prompt.contains("- Prefer the grep tool over rg for searching file contents"));
+    assert!(prompt.contains("- Prefer the find tool over fd or find for locating files"));
+    assert!(prompt.contains("- Prefer the ls tool over shell ls for listing directories"));
+}
+
+#[test]
+fn only_suggests_shell_for_operations_without_dedicated_tools() {
+    let prompt = build_system_prompt(&BuildSystemPromptOptions {
+        selected_tools: Some(strings(&["read", "bash", "grep"])),
+        context_files: Some(Vec::new()),
+        skills: Some(Vec::new()),
+        ..options()
+    })
+    .expect("prompt");
+    // grep 已激活，shell 提示只覆盖列目录与找文件。
+    assert!(prompt.contains("- Use bash for file operations like listing files and finding files"));
+    assert!(
+        !prompt
+            .contains("Use bash for file operations like listing files, searching file contents")
+    );
+    assert!(prompt.contains("- Prefer the grep tool over rg for searching file contents"));
+    assert!(!prompt.contains("Prefer the find tool"));
+    assert!(!prompt.contains("Prefer the ls tool"));
+}
+
+#[test]
+fn suggests_shell_for_every_operation_without_dedicated_tools() {
+    let prompt = build_system_prompt(&BuildSystemPromptOptions {
+        selected_tools: Some(strings(&["read", "bash"])),
+        context_files: Some(Vec::new()),
+        skills: Some(Vec::new()),
+        ..options()
+    })
+    .expect("prompt");
+    assert!(prompt.contains(
+        "- Use bash for file operations like listing files, searching file contents and finding files"
+    ));
+    assert!(!prompt.contains("Prefer the grep tool"));
+    assert!(!prompt.contains("Prefer the find tool"));
+    assert!(!prompt.contains("Prefer the ls tool"));
+}
+
+#[test]
 fn instructs_models_to_resolve_kiana_docs_and_examples_under_absolute_base_paths() {
     let prompt = build_system_prompt(&BuildSystemPromptOptions {
         context_files: Some(Vec::new()),

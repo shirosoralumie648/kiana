@@ -64,6 +64,115 @@ async fn task_is_registered_but_inactive_by_default() {
 }
 
 #[tokio::test]
+async fn task_tool_advertises_builtin_subagent_types_and_keeps_custom_names() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let definition = harness
+            .session
+            .get_tool_definition("task")
+            .expect("task definition");
+
+        let subagent_type = &definition.parameters["properties"]["subagent_type"];
+        assert_eq!(subagent_type["type"], "string");
+        // 自定义 agent 定义（.kiana/agents/*.md 等）是受支持的运行时来源，因此
+        // subagent_type 不能收窄成 enum，否则合法自定义名字会被 schema 拒绝。
+        assert!(
+            subagent_type.get("enum").is_none(),
+            "subagent_type must stay a free string for custom agent profiles: {subagent_type}"
+        );
+        let description = subagent_type["description"]
+            .as_str()
+            .expect("subagent_type description");
+        for (name, purpose) in [
+            ("general-purpose", "inherited tool set"),
+            ("explore", "codebase search"),
+            ("plan", "implementation planning"),
+            ("reviewer", "severity-tagged findings"),
+        ] {
+            assert!(
+                description.contains(name),
+                "missing built-in `{name}` in: {description}"
+            );
+            assert!(
+                description.contains(purpose),
+                "missing purpose of `{name}` in: {description}"
+            );
+        }
+
+        // prompt_snippet 保持一行，但必须让模型知道存在多种子代理类型。
+        let snippet = definition.prompt_snippet.expect("prompt snippet");
+        for name in ["general-purpose", "explore", "plan", "reviewer"] {
+            assert!(
+                snippet.contains(name),
+                "prompt snippet does not advertise `{name}`: {snippet}"
+            );
+        }
+
+        // 指南说明按任务性质选类型。
+        let guidelines = definition.prompt_guidelines.expect("prompt guidelines");
+        assert!(
+            guidelines.iter().any(|guideline| {
+                guideline.contains("explore")
+                    && guideline.contains("plan")
+                    && guideline.contains("reviewer")
+            }),
+            "guidelines must explain how to pick subagent_type: {guidelines:?}"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn custom_agent_definition_is_a_legal_subagent_type() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            initial_active_tool_names: Some(vec!["task".to_string(), "read".to_string()]),
+            ..Default::default()
+        })
+        .await;
+        // 项目级自定义 agent 定义是公开用法；task 的 subagent_type 必须能选到它。
+        let agents_dir = harness.temp_dir.path().join(".kiana").join("agents");
+        std::fs::create_dir_all(&agents_dir).expect("agents dir");
+        std::fs::write(
+            agents_dir.join("helper.md"),
+            "---\nname: helper\ndescription: Custom helper agent\ntools: [read]\n---\n\
+             You are a custom helper. Report findings without modifying files.\n",
+        )
+        .expect("custom agent");
+
+        std::fs::write(harness.temp_dir.path().join("acceptance.txt"), "ok")
+            .expect("acceptance fixture");
+        harness.set_responses(vec![
+            tool_call_message(
+                "task",
+                json!({
+                    "description": "custom agent",
+                    "prompt": "Report the fixture state in one line.",
+                    "subagent_type": "helper",
+                    "acceptance_criteria": ["file:acceptance.txt exists"],
+                }),
+            ),
+            text_message("custom child result"),
+            text_message("parent done"),
+        ]);
+        harness
+            .session
+            .prompt("delegate".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let result = get_tool_result(&harness, "task");
+        assert!(!result.is_error, "{result:?}");
+        let details = result.details.expect("task details");
+        assert_eq!(details["agent"], "helper");
+        assert_eq!(details["status"], "success");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn model_can_delegate_to_a_named_subagent_and_the_parent_records_it() {
     run(async {
         let state = tempfile::tempdir().expect("state");

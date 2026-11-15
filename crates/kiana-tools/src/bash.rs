@@ -122,7 +122,7 @@ pub struct BashToolSystemPromptContribution {
 /// [`create_shell_tool_definition`]）；关闭会话环境后系统提示里不应再出现 KIANA_* 提示。
 pub fn bash_tool_system_prompt_contribution() -> BashToolSystemPromptContribution {
     BashToolSystemPromptContribution {
-        snippet: "Execute bash commands (ls, grep, find, etc.)",
+        snippet: "Execute bash commands (builds, tests, git, etc.)",
         guidelines: &[
             "You can inspect KIANA_* environment variables for current model and session details.",
         ],

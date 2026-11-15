@@ -59,7 +59,18 @@ async fn filters_builtin_and_extension_tools_from_available_and_active_tools() {
         assert!(all.contains(&"dynamic_tool".to_string()));
         let mut active = harness.session.get_active_tool_names();
         active.sort();
-        assert_eq!(active, vec!["bash", "dynamic_tool", "edit", "write"]);
+        assert_eq!(
+            active,
+            vec![
+                "bash",
+                "dynamic_tool",
+                "edit",
+                "find",
+                "grep",
+                "ls",
+                "write"
+            ]
+        );
         assert!(!harness.session.system_prompt().contains("- read:"));
         assert!(!harness.session.system_prompt().contains("ask_question"));
         assert!(

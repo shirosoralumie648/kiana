@@ -23,7 +23,10 @@ fn names(entries: &[&str]) -> Vec<String> {
 
 #[test]
 fn default_tool_names_match_typescript() {
-    assert_eq!(DEFAULT_TOOL_NAMES, ["read", "bash", "edit", "write"]);
+    assert_eq!(
+        DEFAULT_TOOL_NAMES,
+        ["read", "bash", "edit", "write", "grep", "find", "ls"]
+    );
 }
 
 #[test]
@@ -141,7 +144,7 @@ fn resolves_default_tools_selection() {
     // 全是修饰符 → 从内置默认起步。
     assert_eq!(
         resolve_default_tools(&names(&["+codemode", "-write"])),
-        names(&["read", "bash", "edit", "codemode"])
+        names(&["read", "bash", "edit", "grep", "find", "ls", "codemode"])
     );
     // 重复 `+name` 不重复添加。
     assert_eq!(

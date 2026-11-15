@@ -213,7 +213,15 @@ async fn activates_an_inactive_extension_tool_with_plus_name() {
         .await;
         assert_eq!(
             active_names(&session),
-            vec!["bash", "edit", "inactive_tool", "read"]
+            vec![
+                "bash",
+                "edit",
+                "find",
+                "grep",
+                "inactive_tool",
+                "ls",
+                "read"
+            ]
         );
         session.dispose();
     })
@@ -339,8 +347,10 @@ async fn applies_plus_and_minus_tool_options_to_the_default_selection() {
                 "active_tool",
                 "bash",
                 "edit",
+                "find",
                 "grep",
                 "inactive_tool",
+                "ls",
                 "read"
             ]
         );
@@ -698,7 +708,16 @@ async fn resume_uses_default_tools_when_the_transcript_records_no_loadout() {
         .await;
         assert_eq!(
             active_names(&session),
-            vec!["active_tool", "bash", "edit", "read", "write"]
+            vec![
+                "active_tool",
+                "bash",
+                "edit",
+                "find",
+                "grep",
+                "ls",
+                "read",
+                "write"
+            ]
         );
         session.dispose();
     })
@@ -780,7 +799,7 @@ async fn reload_activates_only_tools_newly_added_to_default_tools() {
         let session = fixture.create_session(ToolOptions::default()).await;
         assert_eq!(
             session.get_active_tool_names(),
-            vec!["read", "bash", "edit", "write"]
+            vec!["read", "bash", "edit", "write", "grep", "find", "ls"]
         );
         session.set_active_tools_by_name(vec![
             "read".to_string(),
@@ -790,10 +809,10 @@ async fn reload_activates_only_tools_newly_added_to_default_tools() {
 
         fixture.write_settings(json!({"defaultTools": ["+inactive_tool", "+grep"]}));
         session.reload(None).await.expect("reload");
-        // bash 在会话期间被关闭且不是新增项，保持关闭。
+        // bash 在会话期间被关闭且不是新增项，保持关闭；grep 已在默认列表中，也不算新增。
         assert_eq!(
             active_names(&session),
-            vec!["edit", "grep", "inactive_tool", "read", "write"]
+            vec!["edit", "inactive_tool", "read", "write"]
         );
 
         // 从设置中移除工具不会禁用它们。
@@ -801,7 +820,7 @@ async fn reload_activates_only_tools_newly_added_to_default_tools() {
         session.reload(None).await.expect("reload");
         assert_eq!(
             active_names(&session),
-            vec!["edit", "grep", "inactive_tool", "read", "write"]
+            vec!["edit", "inactive_tool", "read", "write"]
         );
         session.dispose();
     })
@@ -872,7 +891,15 @@ async fn reload_keeps_explicit_tool_options() {
         excluded.reload(None).await.expect("reload");
         assert_eq!(
             active_names(&excluded),
-            vec!["bash", "edit", "inactive_tool", "read", "write"]
+            vec![
+                "bash",
+                "edit",
+                "find",
+                "inactive_tool",
+                "ls",
+                "read",
+                "write"
+            ]
         );
         excluded.dispose();
     })

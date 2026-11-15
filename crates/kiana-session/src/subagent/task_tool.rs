@@ -159,7 +159,9 @@ pub fn create_task_tool_definition(delegator: Arc<dyn TaskDelegator>) -> ToolDef
         label: TASK_TOOL_NAME.to_string(),
         description: TASK_TOOL_DESCRIPTION.to_string(),
         prompt_snippet: Some(
-            "Delegate a self-contained task to a named subagent Worker (opt-in)".to_string(),
+            "Delegate a self-contained task to a named subagent Worker; choose general-purpose, \
+             explore, plan, or reviewer by task nature (opt-in)"
+                .to_string(),
         ),
         prompt_guidelines: Some(
             TASK_TOOL_GUIDELINES
@@ -201,7 +203,7 @@ pub fn task_parameters_schema() -> Value {
             },
             "subagent_type": {
                 "type": "string",
-                "description": "Agent profile name to run. Defaults to general-purpose."
+                "description": "Agent profile name to run. Defaults to general-purpose. Built-in profiles: general-purpose (full inherited tool set for research or implementation), explore (read-only codebase search), plan (read-only implementation planning), reviewer (read-only review with severity-tagged findings). Custom profiles loaded from agent definition files are also accepted."
             },
             "run_in_background": {
                 "type": "boolean",
@@ -226,6 +228,8 @@ const TASK_TOOL_GUIDELINES: &[&str] = &[
     "Write the prompt as a complete brief: the subagent has not seen the parent conversation",
     "Give the subagent concrete success criteria and say what to report back",
     "Always pass deterministic acceptance_criteria; without them the delegation is rejected",
+    "Pick subagent_type by task nature: explore for read-only retrieval, plan for implementation \
+     planning, reviewer for review, general-purpose when the task needs write or execution tools",
     "Do not delegate understanding of your own task; delegate a well-scoped piece of work",
 ];
 

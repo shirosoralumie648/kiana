@@ -1136,6 +1136,9 @@ fn applies_name_and_name_to_the_default_selection() {
             "read".to_string(),
             "bash".to_string(),
             "edit".to_string(),
+            "grep".to_string(),
+            "find".to_string(),
+            "ls".to_string(),
             "codemode".to_string(),
         ])
     );
@@ -1201,6 +1204,9 @@ fn applies_project_modifiers_to_the_built_in_defaults_without_a_global_setting()
             "bash".to_string(),
             "edit".to_string(),
             "write".to_string(),
+            "grep".to_string(),
+            "find".to_string(),
+            "ls".to_string(),
             "codemode".to_string(),
         ])
     );

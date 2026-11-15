@@ -207,7 +207,7 @@
   },
   "prepareArguments": "<undefined>",
   "executionMode": "<undefined>",
-  "promptSnippet": "Execute bash commands (ls, grep, find, etc.)",
+  "promptSnippet": "Execute bash commands (builds, tests, git, etc.)",
   "promptGuidelines": [
    "You can inspect KIANA_* environment variables for current model and session details."
   ],

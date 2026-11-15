@@ -29,7 +29,7 @@ use serde_json::Value;
 /// Tools enabled at startup when `defaultTools` does not change them.
 ///
 /// TS: `DEFAULT_TOOL_NAMES`。
-pub const DEFAULT_TOOL_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
+pub const DEFAULT_TOOL_NAMES: [&str; 7] = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 
 /// Whether a tool selection entry is a `+name` or `-name` modifier.
 ///
