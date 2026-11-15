@@ -26,6 +26,17 @@
 //!   （测试与宿主需要通过 `getSessionList()` 设置回调），`SessionSelectorHeader` 保持
 //!   模块私有。
 //!
+//! ## transcript 预览（Rust 侧新增，TS 无对应实现）
+//!
+//! 在列表态按 `→`（`tui.editor.cursorRight`）展开/收起当前选中会话的最近消息摘要；
+//! 展开时上下移动选中项会重新读取对应会话。预览**只读**：只为选中项读取会话文件尾部
+//! （默认 64 KiB，尾部没有完整消息时逐级放大到 1 MiB），不会为整个列表加载 transcript。
+//! 内容提取与截断是纯函数（`extract_transcript_preview`）：畸形行、非 `message` 条目与
+//! 无文本消息一律跳过；文件不可读或没有可展示消息时退回
+//! `SessionInfo.all_messages_text`。宽度小于 `PREVIEW_MIN_PANEL_WIDTH` 时预览改为只渲染
+//! 预览内容的全屏形式（列表暂时隐藏，再按 `→` 退回）。预览不修改任何会话状态，删除/
+//! 重命名流程保持原样。
+//!
 //! ## 职责边界
 //!
 //! 本文件只负责会话选择界面的呈现与交互：会话文件列举交给注入的 [`SessionsLoader`]，
@@ -93,7 +104,7 @@ use kiana_tui::keybindings::get_keybindings;
 use kiana_tui::text::{is_js_whitespace, truncate_to_width, visible_width};
 use kiana_tui::tui::{Component, Focusable};
 use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::{key_hint, key_text};
+use kiana_ui_kit::keybinding_hints::{key_hint, key_text, raw_key_hint};
 
 use super::session_selector_search::{
     NameFilter, SortMode, filter_and_sort_session_refs, has_session_name,
@@ -753,6 +764,7 @@ impl SessionSelectorHeader {
                 key_hint("app.session.toggleNamedFilter", "named"),
                 key_hint("app.session.delete", "delete"),
                 key_hint("app.session.togglePath", &format!("path {path_state}")),
+                raw_key_hint("→", "preview"),
             ];
             if self.show_rename_hint {
                 hint2_parts.push(key_hint("app.session.rename", "rename"));
@@ -1338,6 +1350,313 @@ pub fn delete_session_file(session_path: &str) -> DeleteSessionResult {
 }
 
 // ---------------------------------------------------------------------------
+// transcript 预览
+// ---------------------------------------------------------------------------
+
+/// 预览读取的会话文件尾部字节数。
+///
+/// 只解析最后这么多字节里的 JSONL 行；尾部没有完整消息时按 4 倍逐级放大，上限
+/// [`PREVIEW_TAIL_MAX_BYTES`]。这样超大文件也不会为了一次预览被整体读入。
+const PREVIEW_TAIL_BYTES: u64 = 64 * 1024;
+/// 尾部窗口的上限（`PREVIEW_TAIL_BYTES * 16`）。
+const PREVIEW_TAIL_MAX_BYTES: u64 = PREVIEW_TAIL_BYTES * 16;
+/// 预览展示的最近消息条数。
+const PREVIEW_MAX_MESSAGES: usize = 5;
+/// 每条预览消息的摘要上限（Unicode 标量值个数；渲染时还会按列宽截断）。
+const PREVIEW_MESSAGE_MAX_CHARS: usize = 120;
+/// 工具调用参数值的摘要上限。
+const PREVIEW_TOOL_ARG_MAX_CHARS: usize = 40;
+/// 宽度低于该值时，展开的预览改为只渲染预览内容的全屏形式（列表隐藏）。
+const PREVIEW_MIN_PANEL_WIDTH: usize = 60;
+
+/// 预览条目的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewRole {
+    User,
+    Assistant,
+    Tool,
+    /// 文件不可读/无可解析消息时由 `all_messages_text` 生成的兜底条目。
+    Session,
+}
+
+impl PreviewRole {
+    fn label(self) -> &'static str {
+        match self {
+            PreviewRole::User => "You",
+            PreviewRole::Assistant => "Assistant",
+            PreviewRole::Tool => "Tool",
+            PreviewRole::Session => "Session",
+        }
+    }
+}
+
+/// 一条预览消息（已截断的纯展示摘要）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewMessage {
+    role: PreviewRole,
+    text: String,
+}
+
+/// 当前展开的预览：来源路径 + 已提取的消息。
+///
+/// `path` 用于判断选中项是否变化：相同路径不重复读文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewState {
+    path: String,
+    messages: Vec<PreviewMessage>,
+}
+
+/// 会话消息角色 → 预览角色；system/未知角色返回 `None`。
+fn preview_role_for(role: &str) -> Option<PreviewRole> {
+    match role {
+        "user" => Some(PreviewRole::User),
+        "assistant" => Some(PreviewRole::Assistant),
+        "toolResult" => Some(PreviewRole::Tool),
+        _ => None,
+    }
+}
+
+/// 按 Unicode 标量值截断，超长时追加 `…`。
+///
+/// 只用于预览摘要的纯文本；终端列宽截断仍由 `truncate_to_width` 在渲染期完成。
+fn truncate_preview_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for _ in 0..max_chars {
+        let Some(ch) = chars.next() else {
+            return out;
+        };
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// 取文本末尾 `max_chars` 个标量值，截断时在前面加 `…`（用于兜底展示最近内容）。
+fn tail_preview_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(text.chars().skip(total - max_chars));
+    out
+}
+
+/// 摘要一个 `toolCall` 块：`name(arg1=value1, arg2=value2)`，最多两个参数。
+///
+/// `arguments` 不是对象时按字符串整体展示（缺省时只显示工具名）。参数值里的换行/控制
+/// 字符先归一化为空格，再按 [`PREVIEW_TOOL_ARG_MAX_CHARS`] 截断。
+fn summarize_tool_call(block: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let name = block
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("tool");
+    let mut fields: Vec<String> = Vec::new();
+    match block.get("arguments") {
+        Some(serde_json::Value::Object(arguments)) => {
+            for (key, value) in arguments {
+                if fields.len() >= 2 {
+                    break;
+                }
+                let rendered = match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    serde_json::Value::Null => continue,
+                    other => kiana_json::stringify(other),
+                };
+                let rendered = normalize_control_chars(&rendered);
+                if rendered.is_empty() {
+                    continue;
+                }
+                fields.push(format!(
+                    "{key}={}",
+                    truncate_preview_text(&rendered, PREVIEW_TOOL_ARG_MAX_CHARS)
+                ));
+            }
+        }
+        Some(serde_json::Value::String(text)) => {
+            let rendered = normalize_control_chars(text);
+            if !rendered.is_empty() {
+                fields.push(truncate_preview_text(&rendered, PREVIEW_TOOL_ARG_MAX_CHARS));
+            }
+        }
+        _ => {}
+    }
+    if fields.is_empty() {
+        Some(name.to_string())
+    } else {
+        Some(format!("{name}({})", fields.join(", ")))
+    }
+}
+
+/// 摘要一条消息的 `content`（字符串或 content block 数组）。
+///
+/// 只保留 `text` 块与 `toolCall` 块；thinking/image 等其它块忽略。多段内容用 ` · `
+/// 连接，控制字符归一化为空格后按 `max_chars` 截断。没有可展示内容时返回 `None`。
+fn summarize_message_content(
+    role: PreviewRole,
+    content: &serde_json::Value,
+    max_chars: usize,
+) -> Option<PreviewMessage> {
+    let mut parts: Vec<String> = Vec::new();
+    match content {
+        serde_json::Value::String(text) => parts.push(text.clone()),
+        serde_json::Value::Array(blocks) => {
+            for block in blocks {
+                let Some(object) = block.as_object() else {
+                    continue;
+                };
+                match object.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = object.get("text").and_then(serde_json::Value::as_str) {
+                            parts.push(text.to_string());
+                        }
+                    }
+                    // toolCall 只会出现在 assistant 消息里；toolResult 消息也可能带
+                    // toolCall 块（历史数据），一并展示成工具摘要。
+                    Some("toolCall") => {
+                        if let Some(call) = summarize_tool_call(object) {
+                            parts.push(call);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => return None,
+    }
+    let joined = normalize_control_chars(&parts.join(" · "));
+    if joined.is_empty() {
+        return None;
+    }
+    Some(PreviewMessage {
+        role,
+        text: truncate_preview_text(&joined, max_chars),
+    })
+}
+
+/// `extractTranscriptPreview(content, maxMessages, maxChars)`：从 JSONL 文本提取最近消息。
+///
+/// 只认 `{type:"message", message:{role, content}}`；畸形行、非对象行、非 `message` 条目、
+/// 未知角色与无文本消息都跳过（不占用消息名额）。返回顺序与文件一致（旧 → 新），只保留
+/// 末尾 `max_messages` 条。
+fn extract_transcript_preview(
+    content: &str,
+    max_messages: usize,
+    max_chars: usize,
+) -> Vec<PreviewMessage> {
+    if max_messages == 0 {
+        return Vec::new();
+    }
+    let mut messages: Vec<PreviewMessage> = Vec::new();
+    for line in content.split('\n') {
+        let line = js_trim(line);
+        if line.is_empty() {
+            continue;
+        }
+        // 畸形行（含孤立代理项、超出 f64 的溢出数字等 V8 能接受而 serde_json 不收的
+        // 输入）一律跳过：预览是尽力而为的展示，不因一行损坏而失败。
+        let Ok(value) = kiana_json::parse(line) else {
+            continue;
+        };
+        let Some(entry) = value.as_object() else {
+            continue;
+        };
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(message) = entry.get("message").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let Some(role) = message
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .and_then(preview_role_for)
+        else {
+            continue;
+        };
+        let Some(content) = message.get("content") else {
+            continue;
+        };
+        if let Some(summary) = summarize_message_content(role, content, max_chars) {
+            messages.push(summary);
+        }
+    }
+    if messages.len() > max_messages {
+        messages.drain(..messages.len() - max_messages);
+    }
+    messages
+}
+
+/// 读取会话文件尾部最多 `max_bytes` 字节。
+///
+/// 起点不在文件开头时，被截断的首行（可能只有半个 JSON 对象，或半个多字节字符）直接
+/// 丢弃——它无法解析，保留只会产生噪声。文件小于窗口时返回全文。
+fn read_session_tail(path: &str, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut buffer = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buffer)?;
+    let text = String::from_utf8_lossy(&buffer).into_owned();
+    if start == 0 {
+        return Ok(text);
+    }
+    match text.find('\n') {
+        Some(newline) => Ok(text[newline + 1..].to_string()),
+        // 窗口里没有换行：整段都是某一行（超大消息）的尾部，无法解析。
+        None => Ok(String::new()),
+    }
+}
+
+/// 为选中会话构造预览：优先读文件尾部，读不到/没有可展示消息时退回
+/// [`SessionInfo::all_messages_text`]。
+///
+/// 只读通道、只读选中项；调用发生在按键/渲染的同步路径上（与删除/重命名一样会阻塞调用
+/// 线程），但窗口是有上限的，读放大最多 [`PREVIEW_TAIL_MAX_BYTES`]。
+fn load_session_preview(session: &SessionInfo) -> Vec<PreviewMessage> {
+    let mut max_bytes = PREVIEW_TAIL_BYTES;
+    loop {
+        let Ok(content) = read_session_tail(&session.path, max_bytes) else {
+            // 文件不存在/不可读：不必再试更大的窗口，直接走兜底。
+            break;
+        };
+        let messages =
+            extract_transcript_preview(&content, PREVIEW_MAX_MESSAGES, PREVIEW_MESSAGE_MAX_CHARS);
+        if !messages.is_empty() {
+            return messages;
+        }
+        if max_bytes >= PREVIEW_TAIL_MAX_BYTES {
+            break;
+        }
+        max_bytes = (max_bytes * 4).min(PREVIEW_TAIL_MAX_BYTES);
+    }
+    let fallback = normalize_control_chars(&session.all_messages_text);
+    if fallback.is_empty() {
+        Vec::new()
+    } else {
+        vec![PreviewMessage {
+            role: PreviewRole::Session,
+            text: tail_preview_text(&fallback, PREVIEW_MESSAGE_MAX_CHARS),
+        }]
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SessionList
 // ---------------------------------------------------------------------------
 
@@ -1364,6 +1683,10 @@ pub struct SessionList {
     current_session_canonical_path: Option<String>,
     max_visible: usize,
     focused: bool,
+    /// 是否展开选中项的 transcript 预览（`→` 切换）。
+    preview_expanded: bool,
+    /// 已加载的预览内容；只在展开时存在，路径变化或收起时更新/清空。
+    preview: Option<PreviewState>,
     core: Rc<RefCell<SelectorCore>>,
     /// 是否允许重命名（宿主提供 `renameSession` 时为 true）。
     pub can_rename: bool,
@@ -1419,6 +1742,8 @@ impl SessionList {
             ),
             max_visible: 10,
             focused: false,
+            preview_expanded: false,
+            preview: None,
             core,
             can_rename: false,
             on_select: None,
@@ -1493,6 +1818,8 @@ impl SessionList {
         {
             self.selected_index = index as isize;
         }
+        // 选中项可能在恢复路径后变化，展开中的预览需要跟随。
+        self.refresh_preview();
     }
 
     /// 按名称过滤 + 搜索词重建 `filtered_sessions`，最后钳制 `selected_index`。
@@ -1541,6 +1868,53 @@ impl SessionList {
         self.selected_index = self
             .selected_index
             .min((self.filtered_sessions.len() as isize - 1).max(0));
+        // 过滤可能改变选中项（例如搜索词收窄），展开中的预览要跟着换会话。
+        self.refresh_preview();
+    }
+
+    /// `→`（`tui.editor.cursorRight`）：展开/收起选中项的 transcript 预览。
+    ///
+    /// 搜索词为空时方向键本来就没有移动光标的需求，因此拦截；预览展开后即使搜索框有内容，
+    /// `→` 也优先用于收起（按键语义保持“再按一次收起”）。收起时丢弃缓存，下次展开重新
+    /// 读取，避免展示过期快照。
+    fn toggle_preview(&mut self) {
+        if self.preview_expanded {
+            self.preview_expanded = false;
+            self.preview = None;
+        } else {
+            self.preview_expanded = true;
+            self.refresh_preview();
+        }
+    }
+
+    /// 预览是否处于展开态（供宿主/测试查询，不触发读取）。
+    pub fn is_preview_expanded(&self) -> bool {
+        self.preview_expanded
+    }
+
+    /// 展开状态下为当前选中项刷新预览；路径相同则复用缓存，不重复读文件。
+    ///
+    /// 只读取选中项自己的会话文件（尾部窗口，见 [`load_session_preview`]），不会为整个列表
+    /// 加载 transcript。没有选中项（空列表/过滤为空）时清空预览。
+    fn refresh_preview(&mut self) {
+        if !self.preview_expanded {
+            return;
+        }
+        let Some(session_index) = self.selected_node().map(|node| node.session_index) else {
+            self.preview = None;
+            return;
+        };
+        let session = &self.all_sessions[session_index];
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.path == session.path)
+        {
+            return;
+        }
+        let path = session.path.clone();
+        let messages = load_session_preview(session);
+        self.preview = Some(PreviewState { path, messages });
     }
 
     /// 进入/退出删除确认态，并把新状态交给宿主（内置回调会同步到头部）。
@@ -1599,14 +1973,77 @@ impl SessionList {
         }
     }
 
+    /// 渲染预览面板：标题 + 每条消息一行（角色标签 + 摘要）。
+    ///
+    /// 角色标签固定 9 列（`Assistant` 的宽度），消息文本按剩余宽度截断；没有可展示消息时
+    /// 输出 `No preview available`。预览是纯展示，不写回任何会话状态。
+    fn render_preview_panel(&self, width: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let title = match &self.preview {
+            Some(preview) if preview.messages.len() == 1 => "  Preview · 1 message".to_string(),
+            Some(preview) => format!("  Preview · {} messages", preview.messages.len()),
+            None => "  Preview".to_string(),
+        };
+        lines.push(fg(
+            ThemeColor::Muted,
+            &truncate_to_width(&title, width, "…", false),
+        ));
+        match &self.preview {
+            Some(preview) if !preview.messages.is_empty() => {
+                for message in &preview.messages {
+                    let label = format!("{:<9} ", message.role.label());
+                    let available = width as isize - 2 - visible_width(&label) as isize;
+                    let text =
+                        truncate_to_width(&message.text, available.max(10) as usize, "…", false);
+                    let color = match message.role {
+                        PreviewRole::User => ThemeColor::UserMessageText,
+                        PreviewRole::Assistant => ThemeColor::Text,
+                        PreviewRole::Tool => ThemeColor::ToolTitle,
+                        PreviewRole::Session => ThemeColor::Muted,
+                    };
+                    lines.push(format!(
+                        "  {}{}",
+                        fg(ThemeColor::Dim, &label),
+                        fg(color, &text)
+                    ));
+                }
+            }
+            _ => lines.push(fg(
+                ThemeColor::Muted,
+                &truncate_to_width("  No preview available", width, "…", false),
+            )),
+        }
+        lines
+    }
+
+    /// 窄终端下的全屏预览：只有预览内容，退出的键位提示放在末尾。
+    ///
+    /// 宽度小于 [`PREVIEW_MIN_PANEL_WIDTH`] 时列表与预览挤在一起无法阅读，直接隐藏列表。
+    fn render_preview_overlay(&self, width: usize) -> Vec<String> {
+        let mut lines = self.render_preview_panel(width);
+        lines.push(String::new());
+        lines.push(truncate_to_width(
+            &raw_key_hint("→", "back to list"),
+            width,
+            "",
+            false,
+        ));
+        lines
+    }
+
     /// `render(width)`：先渲染搜索框与空态，再按 `max_visible` 开窗渲染列表行，最后按需
-    /// 追加滚动指示。
+    /// 追加滚动指示与展开中的 transcript 预览。
     ///
     /// 行布局：光标（2 列）+ 树前缀 + 消息文本 + 填充空格 + 右侧元信息。消息文本先按可用
     /// 宽度截断（下限 10 列，`…`），整行再按 `width` 截断。颜色优先级：删除确认（error）>
     /// 当前会话（accent）> 有名称（warning）；选中行额外加粗并铺 `SelectedBg` 背景。
     /// `now` 每帧只取一次，所有行共用同一时间基准。
     pub fn render(&mut self, width: usize) -> Vec<String> {
+        // 窄终端：预览展开时只显示预览，避免列表与预览互相挤压。
+        if self.preview_expanded && width < PREVIEW_MIN_PANEL_WIDTH {
+            return self.render_preview_overlay(width);
+        }
+
         let mut lines: Vec<String> = Vec::new();
         lines.extend(self.search_input.render(width));
         lines.push(String::new());
@@ -1632,6 +2069,9 @@ impl SessionList {
                 ThemeColor::Muted,
                 &truncate_to_width(&empty_message, width, "…", false),
             ));
+            if self.preview_expanded {
+                lines.extend(self.render_preview_panel(width));
+            }
             return lines;
         }
 
@@ -1736,6 +2176,12 @@ impl SessionList {
             ));
         }
 
+        // 展开中的预览紧跟在列表下方；内容来自 `refresh_preview` 的缓存，渲染不做 IO。
+        if self.preview_expanded {
+            lines.push(String::new());
+            lines.extend(self.render_preview_panel(width));
+        }
+
         lines
     }
 
@@ -1744,9 +2190,9 @@ impl SessionList {
     /// 1. 删除确认态拦截所有键：confirm 执行删除，cancel 取消，其余忽略。
     /// 2. 快捷键分支（每个都提前返回）：Tab 切作用域、toggleSort、toggleNamedFilter
     ///    （使用构造时注入的 keybindings，其余键用全局 `get_keybindings()`）、togglePath、
-    ///    delete/deleteNoninvasive、rename。
-    /// 3. 其余按键先标记 `selection_touched`，再依次处理上下/翻页/确认/取消/提交；都匹配
-    ///    不上时交给搜索框并重新过滤。
+    ///    delete/deleteNoninvasive、rename、`→` 展开/收起预览。
+    /// 3. 其余按键先标记 `selection_touched`，再依次处理上下/翻页/确认/取消/提交；上下/翻页
+    ///    改变选中项后立即刷新预览；都匹配不上时交给搜索框并重新过滤（过滤同样会刷新预览）。
     ///
     /// 入口先 `sync_from_core`，让后台加载结果先反映到列表；会改动列表的回调分支结束后
     /// 也会再同步一次。
@@ -1841,19 +2287,32 @@ impl SessionList {
             return;
         }
 
+        // `→` 展开/收起预览。搜索框有内容时方向键仍用于移动光标，只有搜索词为空（或
+        // 预览已展开、此时按键用于收起）才拦截，避免抢走搜索输入的光标移动。
+        if kb.matches(key_data, "tui.editor.cursorRight")
+            && (self.search_input.get_value().is_empty() || self.preview_expanded)
+        {
+            self.toggle_preview();
+            return;
+        }
+
         // 从这里开始都属于“用户操作列表内容”：即使最终是文本输入，也视为移动过选择，
         // 重新加载后按路径保留选中项而不是回到第一行。
         self.selection_touched = true;
         if kb.matches(key_data, "tui.select.up") {
             self.selected_index = (self.selected_index - 1).max(0);
+            self.refresh_preview();
         } else if kb.matches(key_data, "tui.select.down") {
             self.selected_index =
                 (self.selected_index + 1).min(self.filtered_sessions.len() as isize - 1);
+            self.refresh_preview();
         } else if kb.matches(key_data, "tui.select.pageUp") {
             self.selected_index = (self.selected_index - self.max_visible as isize).max(0);
+            self.refresh_preview();
         } else if kb.matches(key_data, "tui.select.pageDown") {
             self.selected_index = (self.selected_index + self.max_visible as isize)
                 .min(self.filtered_sessions.len() as isize - 1);
+            self.refresh_preview();
         } else if kb.matches(key_data, "tui.select.confirm") {
             if let Some(selected) = self.selected_node() {
                 let path = self.all_sessions[selected.session_index].path.clone();
@@ -2430,5 +2889,185 @@ mod tests {
             node_unlink_error_message(&error, "/z"),
             "EISDIR: illegal operation on a directory, unlink '/z'"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // transcript 预览
+    // -----------------------------------------------------------------------
+
+    fn preview_message(role: PreviewRole, text: &str) -> PreviewMessage {
+        PreviewMessage {
+            role,
+            text: text.to_string(),
+        }
+    }
+
+    fn preview_session(path: &str, all_messages_text: &str) -> SessionInfo {
+        SessionInfo {
+            path: path.to_string(),
+            id: "preview".to_string(),
+            cwd: String::new(),
+            name: None,
+            parent_session_path: None,
+            created: 0.0,
+            modified: 0.0,
+            message_count: 0,
+            first_message: String::new(),
+            all_messages_text: all_messages_text.to_string(),
+        }
+    }
+
+    fn message_line(role: &str, content: &str) -> String {
+        format!(
+            "{{\"type\":\"message\",\"message\":{{\"role\":\"{role}\",\"content\":{content}}}}}\n"
+        )
+    }
+
+    #[test]
+    fn extracts_only_user_assistant_and_tool_result_messages() {
+        let content = concat!(
+            "{\"type\":\"session\",\"id\":\"s1\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"system\",\"content\":\"ignored\"}}\n",
+            "not json at all\n",
+            "{\"type\":\"message\"}\n",
+            "[1,2,3]\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"unknown\",\"content\":\"ignored\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"reply\"}]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"output\"}]}}\n",
+        );
+        assert_eq!(
+            extract_transcript_preview(content, 5, 120),
+            vec![
+                preview_message(PreviewRole::User, "first"),
+                preview_message(PreviewRole::Assistant, "reply"),
+                preview_message(PreviewRole::Tool, "output"),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_only_the_last_messages_in_file_order() {
+        let mut content = String::new();
+        for index in 0..7 {
+            content.push_str(&message_line("user", &format!("\"m{index}\"")));
+        }
+        assert_eq!(
+            extract_transcript_preview(&content, 3, 120),
+            vec![
+                preview_message(PreviewRole::User, "m4"),
+                preview_message(PreviewRole::User, "m5"),
+                preview_message(PreviewRole::User, "m6"),
+            ]
+        );
+        assert!(extract_transcript_preview("", 5, 120).is_empty());
+        assert!(extract_transcript_preview(&content, 0, 120).is_empty());
+    }
+
+    #[test]
+    fn joins_text_blocks_and_summarizes_tool_calls() {
+        let content = concat!(
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"let me check\"},{\"type\":\"toolCall\",\"name\":\"bash\",\"arguments\":{\"command\":\"ls -la\",\"timeout\":5}}]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"}]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{\"path\":\"a\\nb\"}}]}}\n",
+        );
+        assert_eq!(
+            extract_transcript_preview(content, 5, 120),
+            vec![
+                preview_message(
+                    PreviewRole::Assistant,
+                    "let me check · bash(command=ls -la, timeout=5)"
+                ),
+                preview_message(PreviewRole::Assistant, "read(path=a b)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_control_characters_and_truncates_with_ellipsis() {
+        let messages =
+            extract_transcript_preview(&message_line("user", "\"line1\\nline2\\ttail\""), 5, 8);
+        assert_eq!(
+            messages,
+            vec![preview_message(PreviewRole::User, "line1 li…")]
+        );
+
+        assert_eq!(truncate_preview_text("hello", 5), "hello");
+        assert_eq!(truncate_preview_text("hello!", 5), "hello…");
+        assert_eq!(truncate_preview_text("你好世界", 2), "你好…");
+        assert_eq!(truncate_preview_text("anything", 0), "");
+        assert_eq!(tail_preview_text("short", 10), "short");
+        assert_eq!(tail_preview_text("0123456789", 4), "…6789");
+        assert_eq!(tail_preview_text("0123", 4), "0123");
+    }
+
+    #[test]
+    fn reads_tail_and_drops_partial_first_line() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\n").expect("write");
+        let path = path.to_str().expect("utf-8 path");
+
+        assert_eq!(
+            read_session_tail(path, PREVIEW_TAIL_BYTES).expect("read"),
+            "aaaa\nbbbb\ncccc\n"
+        );
+        // 窗口从行中间开始：残缺的首行直接丢弃。
+        assert_eq!(read_session_tail(path, 10).expect("read"), "cccc\n");
+        // 窗口里没有完整行：返回空串，由调用方放大窗口。
+        assert_eq!(read_session_tail(path, 3).expect("read"), "");
+        assert!(read_session_tail("/definitely/missing.jsonl", 10).is_err());
+    }
+
+    #[test]
+    fn loads_preview_from_file_with_fallback_to_all_messages_text() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.jsonl");
+        let content = message_line("user", "\"from file\"");
+        std::fs::write(
+            &path,
+            format!("{content}{}", message_line("assistant", "\"answer\"")),
+        )
+        .expect("write");
+        let path_str = path.to_str().expect("utf-8 path");
+
+        let from_file = load_session_preview(&preview_session(path_str, "ignored fallback"));
+        assert_eq!(
+            from_file,
+            vec![
+                preview_message(PreviewRole::User, "from file"),
+                preview_message(PreviewRole::Assistant, "answer"),
+            ]
+        );
+
+        // 文件缺失时退回 all_messages_text 的尾部。
+        let fallback =
+            load_session_preview(&preview_session("/definitely/missing.jsonl", "alpha beta"));
+        assert_eq!(
+            fallback,
+            vec![preview_message(PreviewRole::Session, "alpha beta")]
+        );
+        assert!(load_session_preview(&preview_session("/definitely/missing.jsonl", "")).is_empty());
+    }
+
+    #[test]
+    fn grows_tail_window_for_large_single_message_file() {
+        // 一行 70 KiB 的消息：64 KiB 窗口落在消息中间且没有换行，放大到 256 KiB 后才能解析。
+        let long_text = "x".repeat(70 * 1024);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("big.jsonl");
+        let content = message_line("user", &format!("\"{long_text}\""));
+        std::fs::write(&path, content).expect("write");
+        let messages =
+            load_session_preview(&preview_session(path.to_str().expect("utf-8 path"), ""));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, PreviewRole::User);
+        assert_eq!(
+            messages[0].text.chars().count(),
+            PREVIEW_MESSAGE_MAX_CHARS + 1,
+            "摘要应是 max_chars 个字符加一个省略号"
+        );
+        assert!(messages[0].text.ends_with('…'));
     }
 }

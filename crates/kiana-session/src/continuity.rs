@@ -2,8 +2,22 @@
 //!
 //! 库层能力分别在 [`crate::execution`]、[`crate::checkpoint`]、[`crate::acceptance`]；
 //! 本模块只负责在 `AgentSession` 的生命周期里持有它们，并提供面向上层的最小 API。
-//! 默认关闭：只有显式设置 `KIANA_CONTINUITY=1`（或通过
-//! [`ContinuityOptions`] 注入）时才创建状态目录、执行 claim 与 checkpoint。
+//! 默认关闭：没有显式开启任何分项时不会创建状态目录、执行 claim 与 checkpoint。
+//! 总开关 `KIANA_CONTINUITY=1`（或通过 [`ContinuityOptions`] 注入）会开启全部能力，
+//! 五个分项也可以单独显式开启，不必先打开总开关（见下文“分项独立开启”）。
+//!
+//! # 分项独立开启
+//!
+//! 总开关只决定**未显式设置的分项**的默认值：总开关启用时五个分项默认全开，否则默认
+//! 全关。`KIANA_CONTINUITY_<FEATURE>` 或 settings 对象里的分项显式真值可以单独打开
+//! 对应能力；显式假值优先于总开关带来的隐式开启。因此
+//! `KIANA_CONTINUITY_CHECKPOINTS=1`（总开关未设置或为 0）只会开启 checkpoint。
+//!
+//! 分项之间没有隐式联动：`execution`、`checkpoints`、`acceptance` 完全独立；
+//! `background` 的普通 bash 后台任务独立于 `work`，`work` 的前台账本也独立于
+//! `background`。唯一组合能力是“后台子代理 Work”，它同时需要 `background` 与
+//! `work`，缺一时 `spawn_subagent_with_work_in_background` 返回明确错误，不会静默
+//! 降级为半可用状态。
 //!
 //! # 为什么默认关闭
 //!
@@ -23,6 +37,8 @@
 //! - `checkpoints/`：私有 git dir 与 ledger（[`CheckpointManager`]）；
 //! - `background/`：后台任务输出文件（[`BackgroundTaskManager`]）；
 //! - `work/`：Work 账本（[`crate::subagent::work_store::DurableWorkStore`]）。
+//!
+//! 分项独立开启时只创建对应子目录（目录仍是懒创建）。
 //!
 //! 后台任务的 journal/notifier 使用 `kiana-durable` 上的
 //! [`DurableTaskJournal`]（见 `background::durable`）：每个会话一个 durable JSONL
@@ -81,32 +97,68 @@ impl ContinuityOptions {
         }
     }
 
-    /// 从环境变量读取：`KIANA_CONTINUITY` 为真值时才启用。
+    /// 从环境变量读取。
     ///
-    /// `KIANA_CONTINUITY_DIR` 覆盖状态目录；`KIANA_CONTINUITY_EXECUTION`/
-    /// `KIANA_CONTINUITY_CHECKPOINTS`/`KIANA_CONTINUITY_BACKGROUND`/
-    /// `KIANA_CONTINUITY_WORK`/`KIANA_CONTINUITY_ACCEPTANCE` 可单独关闭
-    /// （设 `0`/`false`/`off`）。
+    /// 总开关 `KIANA_CONTINUITY` 只提供默认值：真值时五个分项默认全开，否则默认全关。
+    /// `KIANA_CONTINUITY_EXECUTION`/`_CHECKPOINTS`/`_BACKGROUND`/`_WORK`/`_ACCEPTANCE`
+    /// 是显式分项开关（真值语义见 [`env_truthy`]）：显式值优先于总开关默认值，因此
+    /// 总开关未设置或为假时，一个显式真值的分项也能单独启用，其余分项保持关闭。
+    /// 五个分项最终都关闭时返回 `None`。
+    ///
+    /// `KIANA_CONTINUITY_DIR` 覆盖状态目录（仅在返回 `Some` 时有意义）。
     pub fn from_env() -> Option<Self> {
-        let enabled = std::env::var("KIANA_CONTINUITY")
-            .ok()
-            .is_some_and(|value| env_truthy(&value));
-        if !enabled {
-            return None;
-        }
         let state_dir = std::env::var("KIANA_CONTINUITY_DIR")
             .ok()
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| kiana_core::config::get_agent_dir().join("continuity"));
-        Some(Self::new(state_dir).with_env_overrides())
+        Self::from_lookup(|name| std::env::var(name).ok(), state_dir)
+    }
+
+    /// [`Self::from_env`] 的纯函数核心：`get` 是环境变量快照。
+    ///
+    /// 抽出 `get` 是为了在单测里覆盖“总开关 × 分项”的完整组合矩阵，不修改进程级
+    /// 环境变量。
+    fn from_lookup(
+        mut get: impl FnMut(&str) -> Option<String>,
+        state_dir: PathBuf,
+    ) -> Option<Self> {
+        let master = get("KIANA_CONTINUITY").map(|value| env_truthy(&value));
+        let toggles = FeatureToggles {
+            execution: get("KIANA_CONTINUITY_EXECUTION").map(|value| env_truthy(&value)),
+            checkpoints: get("KIANA_CONTINUITY_CHECKPOINTS").map(|value| env_truthy(&value)),
+            background: get("KIANA_CONTINUITY_BACKGROUND").map(|value| env_truthy(&value)),
+            work: get("KIANA_CONTINUITY_WORK").map(|value| env_truthy(&value)),
+            acceptance: get("KIANA_CONTINUITY_ACCEPTANCE").map(|value| env_truthy(&value)),
+        };
+        let features = toggles.resolve(master);
+        if !features.any_enabled() {
+            return None;
+        }
+        Some(Self::from_features(state_dir, features))
+    }
+
+    /// 用已解析的分项状态构造配置。
+    fn from_features(state_dir: PathBuf, features: FeatureSet) -> Self {
+        Self {
+            state_dir,
+            execution: features.execution,
+            checkpoints: features.checkpoints,
+            background: features.background,
+            work: features.work,
+            acceptance: features.acceptance,
+            max_execution_attempts: crate::execution::DEFAULT_MAX_EXECUTION_ATTEMPTS,
+        }
     }
 
     /// 应用部署侧环境变量覆盖（单个能力的 kill-switch）。
     ///
     /// settings 提供 `continuity` 时仍要尊重 `KIANA_CONTINUITY_EXECUTION` 等开关：
-    /// 这些是运维开关，不能因为 settings 里写了 `continuity` 就完全失效。目录与
-    /// `enabled` 仍由 settings 决定（`KIANA_CONTINUITY_DIR` 只在纯环境变量启用时生效）。
+    /// 这些是运维开关，不能因为 settings 里写了 `continuity` 就完全失效。这里的
+    /// 环境变量只能把 settings 已启用的分项关掉，不能重新打开 settings 未启用或显式
+    /// 关闭的分项（显式 false 优先于隐式开启）；分项的独立开启走 [`Self::from_env`]
+    /// 的纯环境变量路径。目录与 `enabled` 仍由 settings 决定
+    /// （`KIANA_CONTINUITY_DIR` 只在纯环境变量启用时生效）。
     pub(crate) fn with_env_overrides(mut self) -> Self {
         self.execution = env_kill_switch("KIANA_CONTINUITY_EXECUTION", self.execution);
         self.checkpoints = env_kill_switch("KIANA_CONTINUITY_CHECKPOINTS", self.checkpoints);
@@ -116,21 +168,12 @@ impl ContinuityOptions {
         self
     }
 
-    /// 从合并后的 settings `continuity` 键读取。
+    /// settings 是否**显式**关闭 continuity。
     ///
-    /// 支持两种形状（与 `KIANA_CONTINUITY` 等价，不需要环境变量）：
-    ///
-    /// ```json
-    /// { "continuity": true }
-    /// { "continuity": { "enabled": true, "dir": "/custom/state",
-    ///                   "execution": true, "checkpoints": false,
-    ///                   "background": true, "work": true, "acceptance": true } }
-    /// ```
-    ///
-    /// 对象缺省 `enabled` 视为启用；`enabled: false` 返回 `None`。`dir` 缺省时与
-    /// 环境变量路径一致。键不存在或类型不符时返回 `None`（由 settings 的严格诊断
-    /// 负责报告类型错误）。
-    /// settings 是否**显式**关闭 continuity（`false` 或对象 `enabled:false`）。
+    /// 只有“无法从 settings 打开任何分项”时才算关闭：`false`、不带显式分项 `true` 的
+    /// 对象 `{ "enabled": false }`、五个分项都被显式关闭的对象，以及 `enabled` 类型
+    /// 不符。`{ "enabled": false, "checkpoints": true }` 会独立开启 checkpoint，因此
+    /// 这里返回 `false`，让 [`Self::from_settings`] 的结果生效。
     ///
     /// `from_settings` 对“键不存在/类型不符”和“显式关闭”都返回 `None`；生产接线必须
     /// 区分两者，否则显式关闭会被 `KIANA_CONTINUITY=1` 的环境回退重新打开。
@@ -138,12 +181,39 @@ impl ContinuityOptions {
         match value {
             Some(JsonValue::Bool(false)) => true,
             Some(JsonValue::Object(object)) => {
-                matches!(object.get("enabled"), Some(enabled) if enabled.as_bool() != Some(true))
+                let default_on = match object.get("enabled") {
+                    None => true,
+                    Some(enabled) => match enabled.as_bool() {
+                        Some(enabled) => enabled,
+                        // 类型不符：`from_settings` 拒绝整个对象，分项显式 `true` 也不生效。
+                        None => return true,
+                    },
+                };
+                // 所有分项最终都关闭时同样是整体关闭：否则环境回退会把它们重新打开。
+                !FeatureToggles::from_settings(object)
+                    .resolve(Some(default_on))
+                    .any_enabled()
             }
             _ => false,
         }
     }
 
+    /// 从合并后的 settings `continuity` 键读取。
+    ///
+    /// 支持三种形状（与 `KIANA_CONTINUITY` 等价，不需要环境变量）：
+    ///
+    /// ```json
+    /// { "continuity": true }
+    /// { "continuity": { "enabled": true, "dir": "/custom/state",
+    ///                   "execution": true, "checkpoints": false,
+    ///                   "background": true, "work": true, "acceptance": true } }
+    /// { "continuity": { "enabled": false, "checkpoints": true } }
+    /// ```
+    ///
+    /// `enabled` 只提供默认值：缺省或 `true` 时五个分项默认全开（向后兼容），
+    /// `false` 时默认全关但显式分项 `true` 仍可单独生效。对象缺省 `enabled` 与
+    /// `continuity: true` 行为完全一致。`dir` 缺省时与环境变量路径一致。键不存在、
+    /// 类型不符或所有分项最终都关闭时返回 `None`。
     pub fn from_settings(value: Option<&JsonValue>) -> Option<Self> {
         let value = value?;
         if let Some(enabled) = value.as_bool() {
@@ -151,11 +221,13 @@ impl ContinuityOptions {
                 .then(|| Self::new(kiana_core::config::get_agent_dir().join("continuity")));
         }
         let object = value.as_object()?;
-        if !object
-            .get("enabled")
-            .map(|enabled| enabled.as_bool().unwrap_or(false))
-            .unwrap_or(true)
-        {
+        // 缺省 `enabled` 视为整体启用（历史行为）；类型不符时整体拒绝。
+        let default_on = match object.get("enabled") {
+            None => true,
+            Some(enabled) => enabled.as_bool()?,
+        };
+        let features = FeatureToggles::from_settings(object).resolve(Some(default_on));
+        if !features.any_enabled() {
             return None;
         }
         let state_dir = object
@@ -164,19 +236,7 @@ impl ContinuityOptions {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| kiana_core::config::get_agent_dir().join("continuity"));
-        let mut options = Self::new(state_dir);
-        let toggle = |name: &str, default: bool| {
-            object
-                .get(name)
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(default)
-        };
-        options.execution = toggle("execution", options.execution);
-        options.checkpoints = toggle("checkpoints", options.checkpoints);
-        options.background = toggle("background", options.background);
-        options.work = toggle("work", options.work);
-        options.acceptance = toggle("acceptance", options.acceptance);
-        Some(options)
+        Some(Self::from_features(state_dir, features))
     }
 
     fn execution_dir(&self) -> PathBuf {
@@ -193,6 +253,60 @@ impl ContinuityOptions {
 
     fn work_dir(&self) -> PathBuf {
         self.state_dir.join("work")
+    }
+}
+
+/// 五个分项的显式开关；`None` 表示未设置，沿用总开关提供的默认值。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FeatureToggles {
+    execution: Option<bool>,
+    checkpoints: Option<bool>,
+    background: Option<bool>,
+    work: Option<bool>,
+    acceptance: Option<bool>,
+}
+
+impl FeatureToggles {
+    /// 从 settings 对象的同名分项读取；非 bool 值按未设置处理（与旧行为一致，
+    /// 类型诊断由 settings 层负责）。
+    fn from_settings(object: &serde_json::Map<String, JsonValue>) -> Self {
+        let toggle = |name: &str| object.get(name).and_then(JsonValue::as_bool);
+        Self {
+            execution: toggle("execution"),
+            checkpoints: toggle("checkpoints"),
+            background: toggle("background"),
+            work: toggle("work"),
+            acceptance: toggle("acceptance"),
+        }
+    }
+
+    /// 总开关只提供默认值：真值默认全开，未设置/假值默认全关；显式分项值始终优先，
+    /// 因此显式 `false` 能压过总开关的隐式开启，显式 `true` 也能脱离总开关单独生效。
+    fn resolve(self, master: Option<bool>) -> FeatureSet {
+        let default_on = master.unwrap_or(false);
+        FeatureSet {
+            execution: self.execution.unwrap_or(default_on),
+            checkpoints: self.checkpoints.unwrap_or(default_on),
+            background: self.background.unwrap_or(default_on),
+            work: self.work.unwrap_or(default_on),
+            acceptance: self.acceptance.unwrap_or(default_on),
+        }
+    }
+}
+
+/// 五个分项解析后的最终状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FeatureSet {
+    execution: bool,
+    checkpoints: bool,
+    background: bool,
+    work: bool,
+    acceptance: bool,
+}
+
+impl FeatureSet {
+    fn any_enabled(self) -> bool {
+        self.execution || self.checkpoints || self.background || self.work || self.acceptance
     }
 }
 
@@ -946,6 +1060,181 @@ mod tests {
         assert!(!ContinuityOptions::settings_disable_continuity(None));
     }
 
+    /// settings 的总开关同样只是默认值：`enabled:false` 加分项 `true` 可单独开启，
+    /// 不会被 `settings_disable_continuity` 当成整体关闭而丢弃。
+    #[test]
+    fn settings_allow_one_feature_without_the_master_switch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let value = serde_json::json!({
+            "enabled": false,
+            "dir": temp.path(),
+            "checkpoints": true,
+        });
+        assert!(
+            !ContinuityOptions::settings_disable_continuity(Some(&value)),
+            "per-feature settings must not be treated as a full disable"
+        );
+        let options = ContinuityOptions::from_settings(Some(&value)).expect("checkpoint alone");
+        assert!(options.checkpoints);
+        assert!(!options.execution && !options.background && !options.work && !options.acceptance);
+        assert_eq!(options.state_dir, temp.path());
+    }
+
+    /// 向后兼容：对象缺省 `enabled` 仍视为整体启用，只覆盖显式写出的分项。
+    #[test]
+    fn settings_without_enabled_still_default_to_all_features_on() {
+        let checkpoints_on =
+            ContinuityOptions::from_settings(Some(&serde_json::json!({"checkpoints": true})))
+                .expect("backward compatible");
+        assert!(checkpoints_on.execution && checkpoints_on.checkpoints);
+        assert!(checkpoints_on.background && checkpoints_on.work && checkpoints_on.acceptance);
+
+        let checkpoint_off =
+            ContinuityOptions::from_settings(Some(&serde_json::json!({"checkpoints": false})))
+                .expect("backward compatible");
+        assert!(!checkpoint_off.checkpoints);
+        assert!(checkpoint_off.execution && checkpoint_off.background);
+        assert!(checkpoint_off.work && checkpoint_off.acceptance);
+    }
+
+    /// `settings_disable_continuity` 与 `from_settings` 对每种形状保持一致：只要
+    /// settings 还能打开任何分项，就不能被当作“显式关闭”压掉环境回退。
+    #[test]
+    fn settings_disable_signal_matches_from_settings_for_all_shapes() {
+        let shapes = [
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!({}),
+            serde_json::json!({"enabled": true}),
+            serde_json::json!({"enabled": false}),
+            serde_json::json!({"enabled": false, "checkpoints": true}),
+            serde_json::json!({"enabled": false, "checkpoints": "yes"}),
+            serde_json::json!({"enabled": "yes"}),
+            serde_json::json!({"enabled": true, "work": false}),
+            serde_json::json!({"checkpoints": false}),
+            serde_json::json!({
+                "execution": false,
+                "checkpoints": false,
+                "background": false,
+                "work": false,
+                "acceptance": false,
+            }),
+            serde_json::json!({
+                "enabled": true,
+                "execution": false,
+                "checkpoints": false,
+                "background": false,
+                "work": false,
+                "acceptance": false,
+            }),
+        ];
+        for value in shapes {
+            assert_eq!(
+                ContinuityOptions::from_settings(Some(&value)).is_none(),
+                ContinuityOptions::settings_disable_continuity(Some(&value)),
+                "{value}"
+            );
+        }
+        // 五个分项全部显式关闭：环境回退不得把它重新打开。
+        let all_off = serde_json::json!({
+            "enabled": true,
+            "execution": false,
+            "checkpoints": false,
+            "background": false,
+            "work": false,
+            "acceptance": false,
+        });
+        assert!(ContinuityOptions::settings_disable_continuity(Some(
+            &all_off
+        )));
+    }
+
+    fn features(
+        execution: bool,
+        checkpoints: bool,
+        background: bool,
+        work: bool,
+        acceptance: bool,
+    ) -> FeatureSet {
+        FeatureSet {
+            execution,
+            checkpoints,
+            background,
+            work,
+            acceptance,
+        }
+    }
+
+    /// 分项解析矩阵：总开关（未设置/开/关）× 分项（未设置/开/关）。总开关只提供
+    /// 默认值，显式分项值（包括显式 `false`）始终优先。
+    #[test]
+    fn feature_resolution_matrix_treats_the_master_switch_as_a_default() {
+        for master in [None, Some(false), Some(true)] {
+            for explicit in [None, Some(false), Some(true)] {
+                let resolved = FeatureToggles {
+                    execution: explicit,
+                    checkpoints: explicit,
+                    background: explicit,
+                    work: explicit,
+                    acceptance: explicit,
+                }
+                .resolve(master);
+                let expected = explicit.unwrap_or(master.unwrap_or(false));
+                assert_eq!(
+                    resolved,
+                    features(expected, expected, expected, expected, expected),
+                    "master={master:?} explicit={explicit:?}"
+                );
+                assert_eq!(resolved.any_enabled(), expected);
+            }
+        }
+    }
+
+    /// 总开关未设置时，每个分项都能独立开启且不影响其它分项。
+    #[test]
+    fn every_feature_can_be_enabled_alone() {
+        let cases = [
+            (
+                FeatureToggles {
+                    execution: Some(true),
+                    ..Default::default()
+                },
+                features(true, false, false, false, false),
+            ),
+            (
+                FeatureToggles {
+                    checkpoints: Some(true),
+                    ..Default::default()
+                },
+                features(false, true, false, false, false),
+            ),
+            (
+                FeatureToggles {
+                    background: Some(true),
+                    ..Default::default()
+                },
+                features(false, false, true, false, false),
+            ),
+            (
+                FeatureToggles {
+                    work: Some(true),
+                    ..Default::default()
+                },
+                features(false, false, false, true, false),
+            ),
+            (
+                FeatureToggles {
+                    acceptance: Some(true),
+                    ..Default::default()
+                },
+                features(false, false, false, false, true),
+            ),
+        ];
+        for (toggles, expected) in cases {
+            assert_eq!(toggles.resolve(None), expected, "{toggles:?}");
+        }
+    }
+
     #[test]
     fn continuity_settings_enable_the_runtime_without_environment_variables() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -985,6 +1274,14 @@ mod tests {
             unsafe { std::env::set_var(name, value) };
             Self { name, previous }
         }
+
+        /// 删除变量；drop 时恢复进入用例前的值。
+        fn remove(name: &'static str) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: 同上。
+            unsafe { std::env::remove_var(name) };
+            Self { name, previous }
+        }
     }
 
     impl Drop for EnvVarGuard {
@@ -997,10 +1294,21 @@ mod tests {
         }
     }
 
+    /// 串行化会修改进程级环境变量的用例（`cargo test` 的线程模型下尤其重要；
+    /// nextest 默认每个用例独立进程）。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// 回归（第六轮评审 finding #8）：settings 提供 `continuity` 时，
     /// `KIANA_CONTINUITY_WORK=0` 仍必须能单独关闭 Work。
     #[test]
     fn settings_options_still_honor_environment_kill_switches() {
+        let _serial = env_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let options = ContinuityOptions::from_settings(Some(&serde_json::json!({
             "enabled": true,
@@ -1038,6 +1346,147 @@ mod tests {
             "the environment must not re-enable a settings-disabled capability"
         );
         drop(guard);
+    }
+
+    /// `from_env` 的纯核心：总开关未设置时，一个显式分项真值即可启用该分项。
+    #[test]
+    fn env_lookup_allows_a_single_feature_without_the_master_switch() {
+        let options = ContinuityOptions::from_lookup(
+            |name| (name == "KIANA_CONTINUITY_CHECKPOINTS").then(|| "1".to_string()),
+            PathBuf::from("/state"),
+        )
+        .expect("a single feature enables continuity");
+        assert!(options.checkpoints);
+        assert!(!options.execution && !options.background && !options.work && !options.acceptance);
+        assert_eq!(options.state_dir, PathBuf::from("/state"));
+    }
+
+    /// 环境变量矩阵：总开关给默认值，显式分项优先（真值可脱离总开关，假值可压过
+    /// 总开关的隐式开启）。
+    #[test]
+    fn env_lookup_matrix_matches_the_feature_resolution_rules() {
+        let lookup = |master: Option<&str>, checkpoints: Option<&str>| {
+            ContinuityOptions::from_lookup(
+                move |name| match name {
+                    "KIANA_CONTINUITY" => master.map(str::to_string),
+                    "KIANA_CONTINUITY_CHECKPOINTS" => checkpoints.map(str::to_string),
+                    _ => None,
+                },
+                PathBuf::from("/state"),
+            )
+        };
+
+        let all_on = lookup(Some("1"), None).expect("master on");
+        assert!(all_on.execution && all_on.checkpoints && all_on.background);
+        assert!(all_on.work && all_on.acceptance);
+
+        let checkpoint_off = lookup(Some("1"), Some("0")).expect("master on");
+        assert!(!checkpoint_off.checkpoints);
+        assert!(checkpoint_off.execution && checkpoint_off.background);
+        assert!(checkpoint_off.work && checkpoint_off.acceptance);
+
+        // 总开关为假时默认全关，但显式分项真值仍能单独开启。
+        let only_checkpoints = lookup(Some("0"), Some("on")).expect("explicit feature wins");
+        assert!(only_checkpoints.checkpoints);
+        assert!(!only_checkpoints.execution && !only_checkpoints.background);
+        assert!(!only_checkpoints.work && !only_checkpoints.acceptance);
+
+        // 没有任何显式开启时整体关闭。
+        assert!(lookup(None, None).is_none());
+        assert!(lookup(Some("0"), None).is_none());
+        assert!(lookup(Some("off"), Some("false")).is_none());
+    }
+
+    /// 生产路径：总开关未设置时，`KIANA_CONTINUITY_CHECKPOINTS=1` 也能单独生效。
+    #[test]
+    fn from_env_enables_one_feature_without_the_master_switch() {
+        let _serial = env_lock();
+        let _master = EnvVarGuard::remove("KIANA_CONTINUITY");
+        let _execution = EnvVarGuard::remove("KIANA_CONTINUITY_EXECUTION");
+        let _background = EnvVarGuard::remove("KIANA_CONTINUITY_BACKGROUND");
+        let _work = EnvVarGuard::remove("KIANA_CONTINUITY_WORK");
+        let _acceptance = EnvVarGuard::remove("KIANA_CONTINUITY_ACCEPTANCE");
+        let checkpoints = EnvVarGuard::set("KIANA_CONTINUITY_CHECKPOINTS", "1");
+
+        let options = ContinuityOptions::from_env().expect("checkpoint alone");
+        assert!(options.checkpoints);
+        assert!(!options.execution && !options.background && !options.work && !options.acceptance);
+        drop(checkpoints);
+
+        // 显式分项优先于总开关的默认值：总开关 0 时只有 checkpoint 开启。
+        let _master_off = EnvVarGuard::set("KIANA_CONTINUITY", "0");
+        let _checkpoints = EnvVarGuard::set("KIANA_CONTINUITY_CHECKPOINTS", "on");
+        let options = ContinuityOptions::from_env().expect("explicit feature wins");
+        assert!(options.checkpoints);
+        assert!(!options.execution && !options.background && !options.work && !options.acceptance);
+    }
+
+    /// 分项之间没有隐藏耦合：只开一个分项时只创建对应的运行时组件；
+    /// “后台子代理 Work”的组合能力需要 `background` + `work` 同时开启。
+    #[test]
+    fn enabling_one_feature_does_not_create_other_components() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime_for = |toggles: FeatureToggles| {
+            ContinuityRuntime::new(ContinuityOptions::from_features(
+                temp.path().to_path_buf(),
+                toggles.resolve(None),
+            ))
+        };
+
+        let only_checkpoints = runtime_for(FeatureToggles {
+            checkpoints: Some(true),
+            ..Default::default()
+        });
+        assert!(only_checkpoints.checkpoint_manager().is_some());
+        assert!(only_checkpoints.background_manager().is_none());
+        assert!(only_checkpoints.work_store().is_none());
+        assert!(!only_checkpoints.execution_enabled());
+
+        let only_background = runtime_for(FeatureToggles {
+            background: Some(true),
+            ..Default::default()
+        });
+        assert!(only_background.background_manager().is_some());
+        assert!(only_background.work_store().is_none());
+        assert!(only_background.checkpoint_manager().is_none());
+
+        let only_work = runtime_for(FeatureToggles {
+            work: Some(true),
+            ..Default::default()
+        });
+        assert!(only_work.work_store().is_some());
+        assert!(only_work.background_manager().is_none());
+
+        let both = runtime_for(FeatureToggles {
+            background: Some(true),
+            work: Some(true),
+            ..Default::default()
+        });
+        assert!(both.background_manager().is_some());
+        assert!(both.work_store().is_some());
+
+        let only_acceptance = runtime_for(FeatureToggles {
+            acceptance: Some(true),
+            ..Default::default()
+        });
+        assert!(only_acceptance.checkpoint_manager().is_none());
+        assert!(
+            only_acceptance
+                .record_execution(
+                    "bash",
+                    serde_json::json!({}),
+                    "ok".to_string(),
+                    ReceiptStatus::Succeeded,
+                )
+                .is_some()
+        );
+
+        let only_execution = runtime_for(FeatureToggles {
+            execution: Some(true),
+            ..Default::default()
+        });
+        assert!(only_execution.execution_enabled());
+        assert!(only_execution.checkpoint_manager().is_none());
     }
 
     #[test]

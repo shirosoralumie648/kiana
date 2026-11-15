@@ -51,15 +51,17 @@
 //!
 //! 详情页展示 `BackgroundTaskRecord` 的全部可见字段：状态、类别、tool、描述、created /
 //! updated（绝对时间 + 相对时间）、输出文件与大小/截断标记、usage、terminal（退出码、
-//! reason、结束时间、acceptance）、pid。P0 不读取输出文件内容，只显示路径与大小。
+//! reason、结束时间、acceptance）、pid。详情页按 `Enter` / `o` 打开只读的输出尾部视图：
+//! 只读取输出文件末尾 [`TASK_OUTPUT_MAX_BYTES`] 字节、最多 [`TASK_OUTPUT_MAX_LINES`] 行，
+//! 清洗控制字符后按 [`TASK_OUTPUT_VIEWPORT_LINES`] 行一屏滚动展示。
 //!
 //! # 键盘与状态机
 //!
 //! ```text
-//! TaskList ──Enter──> TaskDetail
-//!    │  ↑↓/PageUp/PageDown      │
+//! TaskList ──Enter──> TaskDetail ──Enter/o──> TaskOutput
+//!    │  ↑↓/PageUp/PageDown      │  ↑↓/PageUp/PageDown  │
 //!    │  / 过滤（Esc 清空、Enter 提交）
-//!    │  c 取消（仅 Running）     │ c 取消 / r 刷新
+//!    │  c 取消（仅 Running）     │ c 取消 / r 刷新       │ r 重读 / Esc 返回
 //!    └──Esc（关闭面板）          └──Esc（返回列表）
 //! ```
 //!
@@ -69,6 +71,8 @@
 //! - `c` 只在记录状态为 [`BackgroundTaskStatus::Running`] 时调用宿主回调：
 //!   `Ok(true)` → `Cancelled <task_id>` 并请求刷新；`Ok(false)` → `Task is already finished.`；
 //!   `Err(message)` → 红色错误提示并保留当前视图。
+//! - 输出视图是只读的：除读取文件外不产生任何副作用，也不会修改/删除输出文件。
+//!   文件不存在显示“暂无输出”，读取失败只设置红色 notice 并留在详情页。
 //!
 //! # 失败模式与边界
 //!
@@ -89,9 +93,13 @@
 //! 命名空间垫片。
 
 use std::any::Any;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, TimeZone};
+use kiana_core::ansi::strip_ansi;
 use kiana_session::background::{BackgroundTaskRecord, BackgroundTaskStatus, TaskUsage};
 use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::keybindings::get_keybindings;
@@ -101,6 +109,18 @@ use kiana_tui::tui::{Component, Focusable};
 
 /// PageUp/PageDown 一次移动的行数（与 `/permissions` 面板一致）。
 const PAGE_SIZE: usize = 8;
+
+/// 输出尾部视图一次读取的最大字节数（32 KiB）。只 seek 到尾部读这一段，不整文件读入。
+pub const TASK_OUTPUT_MAX_BYTES: u64 = 32 * 1024;
+
+/// 输出尾部视图最多保留的行数（最后 200 行）。
+pub const TASK_OUTPUT_MAX_LINES: usize = 200;
+
+/// 输出单行在显示前的最大可见宽度。超长行先截断，避免每帧对长字符串重复计算宽度。
+pub const TASK_OUTPUT_LINE_MAX_WIDTH: usize = 240;
+
+/// 输出视图一屏渲染的行数（`render_at` 没有高度参数，使用固定视口）。
+pub const TASK_OUTPUT_VIEWPORT_LINES: usize = 16;
 
 /// 状态列最大宽度；超长失败原因在列表里截断，完整原因在详情页。
 const STATUS_COLUMN_MAX: usize = 24;
@@ -454,6 +474,63 @@ impl TasksNotice {
     }
 }
 
+/// 输出文件尾部的一次读取结果（已清洗、已按行/字节预算截断）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutputTail {
+    /// 显示行；最多 [`TASK_OUTPUT_MAX_LINES`] 行，超长行已截断到
+    /// [`TASK_OUTPUT_LINE_MAX_WIDTH`] 列。
+    pub lines: Vec<String>,
+    /// 是否丢弃了开头内容（文件超过字节预算，或行数超过行预算）。
+    pub truncated: bool,
+    /// 读取时文件末尾的字节偏移（即文件大小）。
+    pub file_bytes: u64,
+}
+
+/// 输出读取回调的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskOutputSource {
+    /// 输出文件不存在：任务可能刚启动、尚未创建输出文件，或文件已被清理。
+    Missing,
+    /// 读取成功的尾部内容；空文件是 `lines` 为空且 `truncated = false`。
+    Loaded(TaskOutputTail),
+}
+
+/// 输出尾部视图的滚动状态。
+///
+/// 只由 [`TasksDialog`] 在打开/重读输出时构造；`scroll` 是第一个可见行的下标，
+/// 恒被夹在 `0..=lines.len().saturating_sub(TASK_OUTPUT_VIEWPORT_LINES)` 内。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutputPane {
+    /// 正在查看的任务 id。
+    pub task_id: String,
+    /// 读取的输出文件路径（原样保存，渲染时再清洗）。
+    pub path: String,
+    /// 清洗后的显示行。
+    pub lines: Vec<String>,
+    /// 开头内容被丢弃。
+    pub truncated: bool,
+    /// 输出文件不存在。
+    pub missing: bool,
+    /// 读取时任务仍在运行（输出可能继续增长）。
+    pub running: bool,
+    /// 读取时的文件字节数。
+    pub file_bytes: u64,
+    /// 第一个可见行的下标。
+    pub scroll: usize,
+}
+
+impl TaskOutputPane {
+    /// 一屏最多展示的行数。
+    pub fn viewport(&self) -> usize {
+        TASK_OUTPUT_VIEWPORT_LINES
+    }
+
+    /// 最大滚动起点。
+    pub fn max_scroll(&self) -> usize {
+        self.lines.len().saturating_sub(TASK_OUTPUT_VIEWPORT_LINES)
+    }
+}
+
 /// 面板当前视图。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TasksDialogView {
@@ -461,6 +538,11 @@ pub enum TasksDialogView {
     TaskList,
     /// 单个任务的详情；按 task id 定位，刷新后仍能回到同一任务。
     TaskDetail {
+        /// 正在查看的任务 id。
+        task_id: String,
+    },
+    /// 输出文件尾部（只读滚动视图）；具体内容见 [`TasksDialog::output_pane`]。
+    TaskOutput {
         /// 正在查看的任务 id。
         task_id: String,
     },
@@ -475,6 +557,17 @@ pub enum TasksDialogView {
 /// - `Err(message)`：journal/IO 失败，面板显示红色错误。
 pub type TasksCancelCallback = Box<dyn FnMut(&BackgroundTaskRecord) -> Result<bool, String>>;
 
+/// 输出读取回调。
+///
+/// 参数是完整记录（宿主通常只需要 `record.output_path`）。返回
+/// [`TaskOutputSource::Missing`] 表示文件不存在（面板显示“暂无输出”）；
+/// `Err(message)` 表示读取失败（面板显示红色 notice 并留在详情页）。
+///
+/// 默认实现调用 [`read_output_tail`] 同步读取本地文件；文件读取上限固定为
+/// [`TASK_OUTPUT_MAX_BYTES`]，不会把整个文件读入内存。
+pub type TasksOutputCallback =
+    Box<dyn FnMut(&BackgroundTaskRecord) -> Result<TaskOutputSource, String>>;
+
 /// 宿主提供的回调面。
 ///
 /// 组件不持有 `AgentSession`、不直接 await 异步取消：所有副作用都经这里回到命令层。
@@ -487,6 +580,8 @@ pub struct TasksDialogCallbacks {
     pub on_refresh: Box<dyn FnMut()>,
     /// 列表页 `Esc` 的关闭入口。
     pub on_close: Box<dyn FnMut()>,
+    /// 详情页 `Enter` / `o` 的输出读取入口（只读操作）。
+    pub on_load_output: TasksOutputCallback,
 }
 
 impl Default for TasksDialogCallbacks {
@@ -495,6 +590,9 @@ impl Default for TasksDialogCallbacks {
             on_cancel: Box::new(|_| Ok(true)),
             on_refresh: Box::new(|| {}),
             on_close: Box::new(|| {}),
+            on_load_output: Box::new(|record| {
+                read_output_tail(&record.output_path).map_err(|error| error.to_string())
+            }),
         }
     }
 }
@@ -515,6 +613,8 @@ pub struct TasksDialogOptions {
 pub struct TasksDialog {
     snapshot: TasksDialogSnapshot,
     view: TasksDialogView,
+    /// 输出尾部视图的内容；仅当 `view` 是 [`TasksDialogView::TaskOutput`] 时存在。
+    output: Option<TaskOutputPane>,
     /// 当前过滤结果里的选中下标。
     selected: usize,
     /// 过滤查询串。
@@ -534,6 +634,7 @@ impl TasksDialog {
         let mut dialog = Self {
             snapshot,
             view: TasksDialogView::TaskList,
+            output: None,
             selected: 0,
             query: String::new(),
             filter_active: false,
@@ -555,6 +656,11 @@ impl TasksDialog {
     /// 当前视图。
     pub fn view(&self) -> &TasksDialogView {
         &self.view
+    }
+
+    /// 输出尾部视图的内容；不在输出视图时为 `None`。
+    pub fn output_pane(&self) -> Option<&TaskOutputPane> {
+        self.output.as_ref()
     }
 
     /// 过滤结果里的选中下标。
@@ -603,14 +709,17 @@ impl TasksDialog {
     /// 刷新可能改变排序或让任务消失：
     /// - 之前选中的 task id 仍存在 → 选中它（即使排序位置变了）；
     /// - 不存在 → 把下标夹回有效范围；
-    /// - 详情页正在看的任务消失 → 退回列表页。
+    /// - 详情页 / 输出页正在看的任务消失 → 退回列表页（并清空输出内容）。
     ///
-    /// notice 不清空：宿主可以在刷新失败后继续展示上一条错误。
+    /// 输出页保留已读取的内容（不重新读文件），只按新状态更新“是否仍在运行”的标注；
+    /// 用户按 `r` 才会重读输出文件。notice 不清空：宿主可以在刷新失败后继续展示上一条错误。
     pub fn set_snapshot(&mut self, snapshot: TasksDialogSnapshot) {
         let previous_task_id = self.selected_task_id().map(str::to_string);
         let viewing_task_id = match &self.view {
             TasksDialogView::TaskList => None,
-            TasksDialogView::TaskDetail { task_id } => Some(task_id.clone()),
+            TasksDialogView::TaskDetail { task_id } | TasksDialogView::TaskOutput { task_id } => {
+                Some(task_id.clone())
+            }
         };
 
         self.snapshot = snapshot;
@@ -626,14 +735,25 @@ impl TasksDialog {
         }
         self.clamp_selection();
 
-        if let Some(task_id) = viewing_task_id
-            && !self
-                .snapshot
-                .rows
-                .iter()
-                .any(|row| row.record.task_id == task_id)
-        {
-            self.view = TasksDialogView::TaskList;
+        let Some(viewing_task_id) = viewing_task_id else {
+            return;
+        };
+        let status = self
+            .snapshot
+            .rows
+            .iter()
+            .find(|row| row.record.task_id == viewing_task_id)
+            .map(|row| row.record.status);
+        match status {
+            None => {
+                self.view = TasksDialogView::TaskList;
+                self.output = None;
+            }
+            Some(status) => {
+                if let Some(pane) = self.output.as_mut() {
+                    pane.running = status == BackgroundTaskStatus::Running;
+                }
+            }
         }
     }
 
@@ -689,15 +809,16 @@ impl TasksDialog {
         self.selected = next as usize;
     }
 
-    /// 当前活动行：列表页取选中行，详情页按 task id 查找。
+    /// 当前活动行：列表页取选中行，详情页 / 输出页按 task id 查找。
     fn active_row(&self) -> Option<&TasksDialogRow> {
         match &self.view {
             TasksDialogView::TaskList => self.selected_row(),
-            TasksDialogView::TaskDetail { task_id } => self
-                .snapshot
-                .rows
-                .iter()
-                .find(|row| row.record.task_id == *task_id),
+            TasksDialogView::TaskDetail { task_id } | TasksDialogView::TaskOutput { task_id } => {
+                self.snapshot
+                    .rows
+                    .iter()
+                    .find(|row| row.record.task_id == *task_id)
+            }
         }
     }
 
@@ -826,10 +947,122 @@ impl TasksDialog {
             self.view = TasksDialogView::TaskList;
             return;
         }
+        if Self::is_confirm(key) || key == "o" {
+            self.open_output();
+            return;
+        }
         match key {
             "c" => self.cancel_active(),
             "r" => self.refresh(),
             _ => {}
+        }
+    }
+
+    /// 输出视图：只读滚动，`r` 重读文件并顺便刷新快照，Esc 返回详情。
+    fn handle_output_input(&mut self, key: &str) {
+        if Self::is_cancel(key) {
+            self.notice = None;
+            self.output = None;
+            self.view = match self.view.clone() {
+                TasksDialogView::TaskOutput { task_id } => TasksDialogView::TaskDetail { task_id },
+                other => other,
+            };
+            return;
+        }
+        if Self::is_up(key) {
+            self.scroll_output(-1, 1);
+            return;
+        }
+        if Self::is_down(key) {
+            self.scroll_output(1, 1);
+            return;
+        }
+        if Self::is_page_up(key) {
+            self.scroll_output(-1, PAGE_SIZE);
+            return;
+        }
+        if Self::is_page_down(key) {
+            self.scroll_output(1, PAGE_SIZE);
+            return;
+        }
+        if key == "r" {
+            self.reload_output();
+            self.refresh();
+        }
+    }
+
+    /// 按 `direction` 移动输出视图的滚动起点，步长为 `step` 行。
+    fn scroll_output(&mut self, direction: isize, step: usize) {
+        let Some(pane) = self.output.as_mut() else {
+            return;
+        };
+        let max_scroll = pane.max_scroll();
+        let current = pane.scroll.min(max_scroll) as isize;
+        pane.scroll =
+            (current + direction.signum() * step as isize).clamp(0, max_scroll as isize) as usize;
+    }
+
+    /// 打开当前活动行的输出尾部视图；读取失败只设置 notice，视图不变。
+    fn open_output(&mut self) {
+        let Some(task_id) = self.active_row().map(|row| row.record.task_id.clone()) else {
+            return;
+        };
+        self.load_output(&task_id, false);
+    }
+
+    /// 重读输出页正在看的任务；保持滚动位置（夹到新内容的有效范围）。
+    fn reload_output(&mut self) {
+        let task_id = match &self.view {
+            TasksDialogView::TaskOutput { task_id } => task_id.clone(),
+            _ => return,
+        };
+        self.load_output(&task_id, true);
+    }
+
+    fn load_output(&mut self, task_id: &str, keep_scroll: bool) {
+        let Some(record) = self
+            .snapshot
+            .rows
+            .iter()
+            .find(|row| row.record.task_id == task_id)
+            .map(|row| row.record.clone())
+        else {
+            return;
+        };
+        match (self.callbacks.on_load_output)(&record) {
+            Ok(source) => {
+                let (lines, truncated, missing, file_bytes) = match source {
+                    TaskOutputSource::Missing => (Vec::new(), false, true, 0),
+                    TaskOutputSource::Loaded(tail) => {
+                        (tail.lines, tail.truncated, false, tail.file_bytes)
+                    }
+                };
+                let previous_scroll = if keep_scroll {
+                    self.output.as_ref().map(|pane| pane.scroll)
+                } else {
+                    None
+                };
+                let max_scroll = lines.len().saturating_sub(TASK_OUTPUT_VIEWPORT_LINES);
+                // 初次打开时停在尾部（这是 tail 视图，最新内容在最后）；重读时保留位置。
+                let scroll = previous_scroll.unwrap_or(max_scroll).min(max_scroll);
+                self.notice = None;
+                self.output = Some(TaskOutputPane {
+                    task_id: record.task_id.clone(),
+                    path: record.output_path.clone(),
+                    lines,
+                    truncated,
+                    missing,
+                    running: record.status == BackgroundTaskStatus::Running,
+                    file_bytes,
+                    scroll,
+                });
+                self.view = TasksDialogView::TaskOutput {
+                    task_id: record.task_id,
+                };
+            }
+            Err(message) => {
+                self.notice = Some(TasksNotice::error(message));
+            }
         }
     }
 
@@ -879,6 +1112,7 @@ impl TasksDialog {
         let body = match &self.view {
             TasksDialogView::TaskList => self.render_list(width, now_ms),
             TasksDialogView::TaskDetail { task_id } => self.render_detail(task_id, now_ms),
+            TasksDialogView::TaskOutput { task_id } => self.render_output(task_id),
         };
         let mut lines = vec![fg(ThemeColor::BorderMuted, &"─".repeat(width))];
         for line in body {
@@ -1128,7 +1362,80 @@ impl TasksDialog {
             lines.push(label_value("pid", &pid.to_string()));
         }
         lines.push(String::new());
-        lines.push(fg(ThemeColor::Dim, "r refresh · c cancel · Esc back"));
+        lines.push(fg(
+            ThemeColor::Dim,
+            "Enter/o view output · r refresh · c cancel · Esc back",
+        ));
+        if let Some(notice) = &self.notice {
+            lines.push(render_notice(notice));
+        }
+        lines
+    }
+
+    /// 只读输出尾部视图。`lines` 在读取时已清洗并截断，渲染只做视口切片与整行宽度兜底。
+    fn render_output(&self, task_id: &str) -> Vec<String> {
+        let Some(pane) = self.output.as_ref().filter(|pane| pane.task_id == task_id) else {
+            return vec![fg(
+                ThemeColor::Error,
+                "This task's output is no longer available.",
+            )];
+        };
+        let mut lines = vec![bold(&format!(
+            "Task {} output",
+            sanitize_task_text(task_id)
+        ))];
+        let size = if pane.missing {
+            String::new()
+        } else {
+            format!(" ({})", format_bytes(pane.file_bytes))
+        };
+        lines.push(label_value(
+            "output",
+            &format!("{}{size}", sanitize_task_text(&pane.path)),
+        ));
+
+        if pane.missing {
+            lines.push(fg(
+                ThemeColor::Dim,
+                "No output file (it may not have been created yet).",
+            ));
+        } else if pane.lines.is_empty() {
+            lines.push(fg(
+                ThemeColor::Dim,
+                if pane.running {
+                    "No output yet; the task is still running."
+                } else {
+                    "No output."
+                },
+            ));
+        } else {
+            let mut source = format!("showing last {} lines", pane.lines.len());
+            if pane.truncated {
+                source.push_str(" (older output omitted)");
+            }
+            if pane.running {
+                source.push_str(" · task is still running; output may grow");
+            }
+            lines.push(fg(ThemeColor::Dim, &source));
+
+            let start = pane.scroll.min(pane.max_scroll());
+            let end = (start + TASK_OUTPUT_VIEWPORT_LINES).min(pane.lines.len());
+            lines.extend(
+                pane.lines[start..end]
+                    .iter()
+                    .map(|line| format!("  {line}")),
+            );
+            lines.push(fg(
+                ThemeColor::Dim,
+                &format!("lines {}-{} of {}", start + 1, end, pane.lines.len()),
+            ));
+        }
+
+        lines.push(String::new());
+        lines.push(fg(
+            ThemeColor::Dim,
+            "↑↓ scroll · PageUp/PageDown page · r reload · Esc back",
+        ));
         if let Some(notice) = &self.notice {
             lines.push(render_notice(notice));
         }
@@ -1145,6 +1452,7 @@ impl Component for TasksDialog {
         match self.view.clone() {
             TasksDialogView::TaskList => self.handle_list_input(key_data),
             TasksDialogView::TaskDetail { .. } => self.handle_detail_input(key_data),
+            TasksDialogView::TaskOutput { .. } => self.handle_output_input(key_data),
         }
     }
 
@@ -1271,6 +1579,124 @@ pub fn format_tasks_dump_for_mode(snapshot: &TasksDialogSnapshot, mode: TasksDum
         ));
     }
     lines.join("\n")
+}
+
+// =============================================================================
+// 输出文件尾部读取与清洗
+// =============================================================================
+
+/// 读取输出文件的尾部并转换成可直接渲染的行。
+///
+/// 实现要点：
+/// - 只 `seek` 到末尾 `max_bytes` 处再读取，**不**把整个文件读入内存（输出文件最大可达
+///   manager 的 8 MiB 上限，且任务可能仍在追加）；
+/// - 文件不存在返回 [`TaskOutputSource::Missing`]，其它 IO 错误原样返回；
+/// - 按“字节预算 → 行预算”的顺序截断：超过 [`TASK_OUTPUT_MAX_BYTES`] 或丢弃了开头行时
+///   `truncated = true`；
+/// - 非法 UTF-8 字节由 `from_utf8_lossy` 转成 U+FFFD（二进制输出的可视降级）。
+pub fn read_output_tail(path: impl AsRef<Path>) -> io::Result<TaskOutputSource> {
+    let mut file = match open_output_file(path.as_ref()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(TaskOutputSource::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+
+    let (bytes, file_bytes) = read_tail_bytes(&mut file, TASK_OUTPUT_MAX_BYTES)?;
+    let mut truncated = file_bytes > TASK_OUTPUT_MAX_BYTES;
+
+    let text = String::from_utf8_lossy(&bytes);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalized.strip_suffix('\n').unwrap_or(normalized.as_str());
+    let mut raw_lines: Vec<&str> = if normalized.is_empty() {
+        Vec::new()
+    } else {
+        normalized.split('\n').collect()
+    };
+    if raw_lines.len() > TASK_OUTPUT_MAX_LINES {
+        raw_lines.drain(..raw_lines.len() - TASK_OUTPUT_MAX_LINES);
+        truncated = true;
+    }
+
+    let lines = raw_lines
+        .iter()
+        .map(|line| truncate_output_line(&sanitize_output_line(line), TASK_OUTPUT_LINE_MAX_WIDTH))
+        .collect();
+    Ok(TaskOutputSource::Loaded(TaskOutputTail {
+        lines,
+        truncated,
+        file_bytes,
+    }))
+}
+
+/// 从可 seek 的 reader 读取最后 `max_bytes` 字节。
+///
+/// 返回 `(bytes, end_offset)`：`end_offset` 是 seek 到的文件末尾（即读取时的大小）。
+/// 调用方用 `end_offset > max_bytes` 判断是否发生了头部截断。公开此函数是为了让
+/// 测试用一个计数字节数的 reader 断言“确实只读了尾部，而不是整文件”。
+pub fn read_tail_bytes<R: Read + Seek>(
+    reader: &mut R,
+    max_bytes: u64,
+) -> io::Result<(Vec<u8>, u64)> {
+    let end = reader.seek(SeekFrom::End(0))?;
+    let start = end.saturating_sub(max_bytes);
+    reader.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    reader.by_ref().take(max_bytes).read_to_end(&mut bytes)?;
+    Ok((bytes, end))
+}
+
+/// 以只读方式打开输出文件；Unix 上不跟随符号链接（与写入路径的 `O_NOFOLLOW` 一致）。
+fn open_output_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// 清洗一行输出，供终端安全渲染。
+///
+/// - 先剥掉完整的 ANSI CSI/OSC 序列（[`strip_ansi`]）；截断留下的不完整 ESC 会落到
+///   控制字符分支；
+/// - 制表符展开成 4 个空格（避免 `visible_width` 与终端实际制表位不一致）；
+/// - 其余 C0/C1 控制字符与残留 ESC 转义成 `\xNN` 文本，既可见又不会改写终端状态；
+/// - 保留可打印 Unicode。调用方负责按行切分，因此这里不处理换行（`\r` 直接丢弃）。
+pub fn sanitize_output_line(line: &str) -> String {
+    let without_ansi = strip_ansi(line);
+    let mut output = String::with_capacity(without_ansi.len());
+    for character in without_ansi.chars() {
+        match character {
+            '\t' => output.push_str("    "),
+            '\r' => {}
+            other if other.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(output, "\\x{:02x}", other as u32);
+            }
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+/// 把清洗后的输出行截断到 `max_width` 可见列；超宽时以 `…` 结尾。
+///
+/// 行宽在读取时固定，避免每帧对超长行重复做 Unicode 宽度计算（渲染层仍会按终端宽度
+/// 再截一次作为兜底）。`max_width = 0` 返回空串。
+pub fn truncate_output_line(line: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if visible_width(line) <= max_width {
+        return line.to_string();
+    }
+    // 本仓库的 `truncate_to_width` 会在省略号前后插入 SGR reset（JS 实现的历史行为）；
+    // 输入行已由 [`sanitize_output_line`] 清洗成纯文本，这里再剥一次，保证结果只含可见字符。
+    strip_ansi(&truncate_to_width(line, max_width, "…", false))
 }
 
 // =============================================================================

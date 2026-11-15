@@ -949,6 +949,8 @@ pub(crate) struct InteractiveModeInner {
     pub(crate) unsubscribe: Option<AgentSessionUnsubscribe>,
     /// 当前事件 drain 任务；重绑会话时先 abort，丢弃旧会话已排队但尚未处理的事件。
     pub(crate) event_task: Option<tokio::task::JoinHandle<()>>,
+    /// `/diff` 的只读后台收集；重复触发或退出时取消旧操作。
+    pub(crate) diff_task_cancel: Option<tokio_util::sync::CancellationToken>,
     pub(crate) signal_cleanup_handlers: Vec<Box<dyn FnMut()>>,
 
     // --- bash ---
@@ -1318,6 +1320,10 @@ impl Terminal for SharedTerminal {
 
     fn set_program_status(&mut self, status: &TerminalProgramStatus) {
         self.0.borrow_mut().set_program_status(status);
+    }
+
+    fn notify(&mut self, title: &str, body: &str) {
+        self.0.borrow_mut().notify(title, body);
     }
 }
 
@@ -1773,6 +1779,7 @@ impl InteractiveMode {
             skill_commands: IndexMap::new(),
             unsubscribe: None,
             event_task: None,
+            diff_task_cancel: None,
             signal_cleanup_handlers: Vec::new(),
             is_bash_mode: false,
             bash_component: None,
@@ -3782,6 +3789,9 @@ impl InteractiveMode {
         self.inner.borrow().footer_data_provider.dispose();
         if let Some(task) = self.inner.borrow_mut().event_task.take() {
             task.abort();
+        }
+        if let Some(cancel) = self.inner.borrow_mut().diff_task_cancel.take() {
+            cancel.cancel();
         }
         let unsubscribe = self.inner.borrow_mut().unsubscribe.take();
         if let Some(unsubscribe) = unsubscribe {

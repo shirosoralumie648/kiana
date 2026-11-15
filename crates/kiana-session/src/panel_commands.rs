@@ -8,8 +8,9 @@
 //!   [`execute_headless`]，输出稳定文本而不触发模型请求。
 //!
 //! 注册表**不包含** `/mcp`：它由内建扩展注册（`kiana-builtin-extensions/src/mcp`），
-//! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。24 个内置命令同样不在表内
-//! （`kiana-core::slash_commands::BUILTIN_SLASH_COMMANDS` 是冻结的 TS 契约）。
+//! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。25 个内置命令同样不在表内
+//! （`kiana-core::slash_commands::BUILTIN_SLASH_COMMANDS` 是稳定契约，其中 `diff` 为
+//! Kiana 原生新增项）。
 //!
 //! # 输出格式（新增稳定面）
 //!
@@ -764,6 +765,7 @@ fn display_rule_text(rule: &PermissionRule) -> String {
         PermissionRule::PathPrefix { prefix, .. } => format!("path:{}", prefix.display()),
         PermissionRule::ExactCommand { command, .. } => format!("exact:{command}"),
         PermissionRule::CommandWildcard { pattern, .. } => format!("wildcard:{pattern}"),
+        PermissionRule::ExactArgv { argv, .. } => format!("argv:{}", argv.join(" ")),
         PermissionRule::Approved { rule, .. } => {
             format!("approved:{}", display_rule_text(rule))
         }

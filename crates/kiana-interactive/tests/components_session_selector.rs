@@ -683,7 +683,7 @@ async fn renders_ts_golden_session_selector_layout() {
 
 Resume Session (Current Fold ◉ Current Folder | ○ All  Name: All  Sort: Threaded
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off)
+ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · → preview
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -711,7 +711,7 @@ ctrl+s sort · ctrl+n named · ctrl+d del…
 
 Resume Session (Current Fold ◉ Current Folder | ○ All  Name: Named  Sort: Recent
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on)
+ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on) · → preview
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -724,7 +724,7 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on)
 
 Resume Session (All)           ○ Current Folder | ◉ All  Name: All  Sort: Recent
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on)
+ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on) · → preview
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -737,7 +737,7 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on)
 
 Resume Session (Current Fold ◉ Current Folder | ○ All  Name: All  Sort: Threaded
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off)
+ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · → preview
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -1126,4 +1126,170 @@ async fn toggle_callbacks_are_noop_when_absent() {
     selector.get_session_list().handle_input("\x13"); // ctrl+s
     let output = strip_ansi(&selector.render(120).join("\n"));
     assert!(output.contains("Sort: Threaded"), "{output}");
+}
+
+// ---------------------------------------------------------------------------
+// transcript 预览（→ 展开/收起）
+// ---------------------------------------------------------------------------
+
+const RIGHT_ARROW: &str = "\x1b[C";
+const DOWN_ARROW: &str = "\x1b[B";
+
+fn write_session_file(dir: &tempfile::TempDir, name: &str, lines: &[&str]) -> String {
+    let path = dir.path().join(name);
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("write session file");
+    path.to_string_lossy().into_owned()
+}
+
+fn preview_session_info(id: &str, path: String, all_messages_text: &str) -> SessionInfo {
+    SessionInfo {
+        path,
+        id: id.to_string(),
+        cwd: String::new(),
+        name: None,
+        parent_session_path: None,
+        created: 0.0,
+        modified: 0.0,
+        message_count: 2,
+        first_message: id.to_string(),
+        all_messages_text: all_messages_text.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn right_arrow_toggles_preview_and_follows_selection() {
+    setup();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first_path = write_session_file(
+        &dir,
+        "first.jsonl",
+        &[
+            "{\"type\":\"session\",\"id\":\"first\"}",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"alpha question\"}}",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"alpha answer\"}]}}",
+        ],
+    );
+    let second_path = write_session_file(
+        &dir,
+        "second.jsonl",
+        &[
+            "{\"type\":\"session\",\"id\":\"second\"}",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"beta question\"}}",
+        ],
+    );
+    let sessions = vec![
+        preview_session_info("first", first_path.clone(), "fallback first"),
+        preview_session_info("second", second_path.clone(), "fallback second"),
+    ];
+    let mut selector = new_selector(
+        immediate_loader(sessions),
+        immediate_loader(Vec::new()),
+        options(),
+        None,
+    );
+    flush().await;
+
+    assert!(!selector.get_session_list().is_preview_expanded());
+
+    let selected = selector
+        .get_session_list()
+        .get_selected_session_path()
+        .expect("selected session")
+        .to_string();
+    let (first_text, other_text) = if selected == first_path {
+        ("alpha question", "beta question")
+    } else {
+        ("beta question", "alpha question")
+    };
+
+    // → 展开：只为选中项读取文件尾部，展示其最近消息。
+    selector.get_session_list().handle_input(RIGHT_ARROW);
+    assert!(selector.get_session_list().is_preview_expanded());
+    let output = strip_ansi(&selector.render(120).join("\n"));
+    assert!(output.contains("Preview"), "{output}");
+    assert!(output.contains(first_text), "{output}");
+    assert!(!output.contains(other_text), "{output}");
+
+    // ↓ 移动选中项：预览立即换成另一个会话。
+    selector.get_session_list().handle_input(DOWN_ARROW);
+    let output = strip_ansi(&selector.render(120).join("\n"));
+    assert!(output.contains(other_text), "{output}");
+    assert!(!output.contains(first_text), "{output}");
+
+    // 再按 → 收起，列表不再展示预览。
+    selector.get_session_list().handle_input(RIGHT_ARROW);
+    assert!(!selector.get_session_list().is_preview_expanded());
+    let output = strip_ansi(&selector.render(120).join("\n"));
+    assert!(!output.contains("Preview"), "{output}");
+}
+
+#[tokio::test]
+async fn narrow_terminal_renders_expanded_preview_as_full_screen() {
+    setup();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = write_session_file(
+        &dir,
+        "only.jsonl",
+        &[
+            "{\"type\":\"session\",\"id\":\"only\"}",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"narrow question\"}}",
+        ],
+    );
+    let mut selector = new_selector(
+        immediate_loader(vec![preview_session_info("only", path, "fallback")]),
+        immediate_loader(Vec::new()),
+        options(),
+        None,
+    );
+    flush().await;
+
+    selector.get_session_list().handle_input(RIGHT_ARROW);
+    let output = strip_ansi(&selector.render(40).join("\n"));
+    assert!(output.contains("narrow question"), "{output}");
+    assert!(output.contains("back to list"), "{output}");
+    // 全屏形式只显示预览内容：列表行（含选中光标与首条消息）暂时隐藏。
+    assert!(!output.contains("› only"), "{output}");
+    assert!(output.contains("Preview"), "{output}");
+
+    selector.get_session_list().handle_input(RIGHT_ARROW);
+    let output = strip_ansi(&selector.render(40).join("\n"));
+    assert!(output.contains("› only"), "{output}");
+    assert!(!output.contains("narrow question"), "{output}");
+    assert!(!output.contains("back to list"), "{output}");
+}
+
+#[tokio::test]
+async fn right_arrow_keeps_search_cursor_when_query_is_non_empty() {
+    setup();
+    let sessions = vec![make_session(SessionSpec::new("a"))];
+    let mut selector = new_selector(
+        immediate_loader(sessions),
+        immediate_loader(Vec::new()),
+        options(),
+        None,
+    );
+    flush().await;
+
+    selector.get_session_list().handle_input("a");
+    selector.get_session_list().handle_input(RIGHT_ARROW);
+    assert!(!selector.get_session_list().is_preview_expanded());
+}
+
+#[tokio::test]
+async fn preview_falls_back_to_all_messages_text_when_file_is_missing() {
+    setup();
+    let mut session = make_session(SessionSpec::new("missing"));
+    session.path = "/definitely/missing/session.jsonl".to_string();
+    session.all_messages_text = "fallback body".to_string();
+    let mut selector = new_selector(
+        immediate_loader(vec![session]),
+        immediate_loader(Vec::new()),
+        options(),
+        None,
+    );
+    flush().await;
+
+    selector.get_session_list().handle_input(RIGHT_ARROW);
+    let output = strip_ansi(&selector.render(120).join("\n"));
+    assert!(output.contains("Session   fallback body"), "{output}");
 }

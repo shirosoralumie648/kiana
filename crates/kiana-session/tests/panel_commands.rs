@@ -1,6 +1,6 @@
 //! `panel_commands` 注册表、headless 文本与 `list_for_session` 的回归测试。
 //!
-//! 这些是 `tui-panels-design.md` §6.3/§9.1 新增的稳定面：面板命令不能进入冻结的 24 个
+//! 这些是 `tui-panels-design.md` §6.3/§9.1 新增的稳定面：面板命令不能进入 25 个
 //! 内置命令表，headless 文本的排序/清洗/空态必须与面板一致。
 
 use kiana_core::slash_commands::BUILTIN_SLASH_COMMANDS;

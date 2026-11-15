@@ -41,13 +41,14 @@
 //!   两个槽位表示；`show_selector`/`done()` 的先后顺序见函数注释，改动会影响选择器能否
 //!   正确关闭。
 //! - 本模块按命令域拆成子模块；`mod.rs` 只放共享辅助、分派表和键盘接线，具体命令实现
-//!   在 `auth`/`bash_compact`/`export_import_share`/`mcp`/`misc`/`model`/`panels`/
+//!   在 `auth`/`bash_compact`/`diff`/`export_import_share`/`mcp`/`misc`/`model`/`panels`/
 //!   `permissions`/`session`/`settings`/`tasks`/`thinking` 里。
 //! - `test_*` 方法为 `tests/` 集成测试而声明为 `pub` 并加 `#[doc(hidden)]`，只做转发或
 //!   状态读取，不参与生产路径。
 
 pub mod auth;
 pub mod bash_compact;
+pub mod diff;
 pub mod export_import_share;
 pub mod mcp;
 pub mod misc;
@@ -993,6 +994,22 @@ impl InteractiveMode {
             self.clear_editor();
             return;
         }
+        // `/diff` 是 Kiana 原生新增命令（位于内建表 `session` 之后）。
+        // 参数是可选路径过滤；按 UTF-16 code unit 切片，与其余命令的参数语义一致。
+        if text == "/diff" || text.starts_with("/diff ") {
+            let path_filter = if text.starts_with("/diff ") {
+                let argument = js_trim(&slice_chars(text, 5)).to_string();
+                (!argument.is_empty()).then_some(argument)
+            } else {
+                None
+            };
+            let mut mode = self.clone();
+            tokio::task::spawn_local(async move {
+                mode.handle_diff_command(path_filter).await;
+            });
+            self.clear_editor();
+            return;
+        }
         if text == "/changelog" {
             self.handle_changelog_command();
             self.clear_editor();
@@ -1125,7 +1142,7 @@ impl InteractiveMode {
             return;
         }
 
-        // 阶段 1.5：面板命令（`/permissions`、`/mcp`、`/tasks`）。名字与 24 个内置命令、
+        // 阶段 1.5：面板命令（`/permissions`、`/mcp`、`/tasks`）。名字与 25 个内置命令、
         // 扩展命令（`mcp`/`llama`）无交集；放在内置链之后、bash 之前，保持冻结表的
         // 匹配顺序不变（设计文档 §9.1）。
         if self.try_dispatch_panel_command(text) {

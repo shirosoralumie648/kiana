@@ -1,4 +1,4 @@
-//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（24 项，顺序即 UI 顺序）与
+//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（25 项，顺序即 UI 顺序）与
 //! `SlashCommandInfo` / `SlashCommandSource` / `BuiltinSlashCommand`。
 //!
 //! `SlashCommandInfo.sourceInfo` 是 [`crate::source_info::SourceInfo`]，`quit` 的描述含
@@ -9,7 +9,9 @@
 //!
 //! ## 逐字性
 //!
-//! 表里 24 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序），改动需同步 fixture 与测试。
+//! 表里 25 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序），改动需同步 fixture 与测试。
+//! 其中 24 项来自 TS 表；`diff` 是 Kiana 原生新增（ADR-015 之后允许扩展该表），
+//! 位置固定在 `session` 之后，避免影响其余条目的相对顺序。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
 //!
@@ -27,7 +29,7 @@
 //! - [`SlashCommandInfo`] 是扩展 API `getCommands()` 的返回元素；`kiana-rpc-print` 把它
 //!   再导出为 `RpcSlashCommand`，camelCase 字段名是跨进程契约。`description` 为 `None`
 //!   时整个键被省略（`skip_serializing_if`）。
-//! - 改 24 项表中任何 `name` / `description` / `argument_hint` 都会让
+//! - 改 25 项表中任何 `name` / `description` / `argument_hint` 都会让
 //!   `crates/kiana-core/tests/slash_commands.rs` 与 fixture 的逐字对比失败。
 
 use std::sync::LazyLock;
@@ -98,7 +100,11 @@ fn command_with_hint(name: &str, description: &str, hint: &str) -> BuiltinSlashC
     }
 }
 
-/// 内置斜杠命令（24 项，顺序即 UI 顺序）。TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
+/// 内置斜杠命令（25 项，顺序即 UI 顺序）。TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
+///
+/// `diff` 是 Kiana 原生新增项（TS 表只有 24 项）：`/diff` 展示自会话起点以来的工作区
+/// 改动，实现在 `kiana-interactive` 的 `commands/diff.rs`。它放在 `session` 之后，
+/// 其余条目保持 TS 顺序。
 ///
 /// `LazyLock`：`quit` 的描述由 `format!` 在运行期分配 `String`（[`crate::config::APP_NAME`]
 /// 是编译期常量，但拼接结果无法放进 const/static 初始化器）。
@@ -134,6 +140,11 @@ pub static BUILTIN_SLASH_COMMANDS: LazyLock<Vec<BuiltinSlashCommand>> = LazyLock
         command("copy", "Copy last agent message to clipboard"),
         command("name", "Set session display name"),
         command("session", "Show session info and stats"),
+        command_with_hint(
+            "diff",
+            "Show all workspace changes since the session baseline",
+            "[path]",
+        ),
         command("changelog", "Show changelog entries"),
         command("hotkeys", "Show all keyboard shortcuts"),
         command("fork", "Create a new fork from a previous user message"),
@@ -151,7 +162,7 @@ pub static BUILTIN_SLASH_COMMANDS: LazyLock<Vec<BuiltinSlashCommand>> = LazyLock
             "reload",
             "Reload keybindings, extensions, skills, prompts, themes, and context files",
         ),
-        // 唯一在运行期拼描述的一项：`Quit ${APP_NAME}`（其余 23 项是固定文案）。
+        // 唯一在运行期拼描述的一项：`Quit ${APP_NAME}`（其余 24 项是固定文案）。
         command("quit", &format!("Quit {}", crate::config::APP_NAME)),
     ]
 });
@@ -169,7 +180,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_has_the_24_ts_entries_in_order() {
+    fn table_has_the_25_builtin_entries_in_order() {
         let names: Vec<&str> = builtin_slash_commands()
             .iter()
             .map(|c| c.name.as_str())
@@ -189,6 +200,7 @@ mod tests {
                 "copy",
                 "name",
                 "session",
+                "diff",
                 "changelog",
                 "hotkeys",
                 "fork",
@@ -206,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn argument_hints_match_the_ts_table() {
+    fn argument_hints_match_the_builtin_table() {
         let hints: Vec<(&str, Option<&str>)> = builtin_slash_commands()
             .iter()
             .filter(|c| c.argument_hint.is_some())
@@ -218,6 +230,7 @@ mod tests {
                 ("model", Some("<provider/model>")),
                 ("thinking", Some("<level>")),
                 ("bug", Some("<description>")),
+                ("diff", Some("[path]")),
                 ("login", Some("<provider>")),
             ]
         );

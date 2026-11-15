@@ -19,6 +19,7 @@
 pub mod tasks_dialog;
 
 use std::cell::RefCell;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
@@ -29,9 +30,11 @@ use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::text::visible_width;
 use kiana_tui::tui::{Component, Focusable};
 use tasks_dialog::{
-    TaskKind, TasksDialog, TasksDialogCallbacks, TasksDialogOptions, TasksDialogRow,
-    TasksDialogSnapshot, TasksDialogView, TasksDumpMode, TasksNoticeKind, format_task_duration,
-    format_tasks_dump, format_tasks_dump_for_mode, load_tasks_snapshot, status_visual,
+    TASK_OUTPUT_MAX_BYTES, TASK_OUTPUT_MAX_LINES, TASK_OUTPUT_VIEWPORT_LINES, TaskKind,
+    TaskOutputSource, TaskOutputTail, TasksDialog, TasksDialogCallbacks, TasksDialogOptions,
+    TasksDialogRow, TasksDialogSnapshot, TasksDialogView, TasksDumpMode, TasksNoticeKind,
+    format_task_duration, format_tasks_dump, format_tasks_dump_for_mode, load_tasks_snapshot,
+    read_output_tail, read_tail_bytes, sanitize_output_line, status_visual, truncate_output_line,
 };
 
 const NOW: u64 = 1_700_000_000_000;
@@ -212,6 +215,8 @@ struct Recorder {
     refreshed: usize,
     cancelled: Vec<String>,
     cancel_result: Result<bool, String>,
+    output_loads: usize,
+    output_result: Result<TaskOutputSource, String>,
 }
 
 impl Default for Recorder {
@@ -221,6 +226,8 @@ impl Default for Recorder {
             refreshed: 0,
             cancelled: Vec::new(),
             cancel_result: Ok(true),
+            output_loads: 0,
+            output_result: Ok(TaskOutputSource::Missing),
         }
     }
 }
@@ -241,6 +248,14 @@ fn recording_callbacks(recorder: Rc<RefCell<Recorder>>) -> TasksDialogCallbacks 
         on_close: Box::new({
             let recorder = Rc::clone(&recorder);
             move || recorder.borrow_mut().closed += 1
+        }),
+        on_load_output: Box::new({
+            let recorder = Rc::clone(&recorder);
+            move |_record| {
+                let mut recorder = recorder.borrow_mut();
+                recorder.output_loads += 1;
+                recorder.output_result.clone()
+            }
         }),
     }
 }
@@ -1049,4 +1064,372 @@ fn focusable_and_component_flags_match_other_panels() {
     // Component::render 走真实时钟路径，只要求不 panic 且有边框/正文。
     let lines = dialog.render(80);
     assert!(lines.len() >= 3);
+}
+
+// ---------------------------------------------------------------------------
+// 输出尾部读取（纯函数）
+// ---------------------------------------------------------------------------
+
+/// 计数字节数的 reader：断言尾部读取没有把整个文件读进内存。
+struct CountingReader {
+    inner: std::io::Cursor<Vec<u8>>,
+    bytes_read: u64,
+}
+
+impl CountingReader {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: std::io::Cursor::new(bytes),
+            bytes_read: 0,
+        }
+    }
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.bytes_read += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for CountingReader {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+#[test]
+fn read_tail_bytes_seeks_to_the_tail_instead_of_reading_everything() {
+    let payload: Vec<u8> = (0..1024u32).flat_map(|value| value.to_le_bytes()).collect();
+    let mut reader = CountingReader::new(payload.clone());
+
+    let (bytes, end) = read_tail_bytes(&mut reader, 512).expect("tail read");
+
+    assert_eq!(end, payload.len() as u64);
+    assert_eq!(bytes, payload[payload.len() - 512..].to_vec());
+    assert_eq!(reader.bytes_read, 512, "只应读取尾部预算内的字节");
+}
+
+#[test]
+fn read_output_tail_truncates_a_large_file_to_the_byte_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("task.output");
+    let mut content = Vec::new();
+    while content.len() < (TASK_OUTPUT_MAX_BYTES as usize) * 2 {
+        content.extend_from_slice(b"padding line\n");
+    }
+    content.extend_from_slice(b"final marker\n");
+    std::fs::write(&path, &content).expect("write output");
+
+    let source = read_output_tail(&path).expect("tail");
+    let TaskOutputSource::Loaded(tail) = source else {
+        panic!("已有文件应返回 Loaded");
+    };
+    assert!(tail.truncated, "超过字节预算必须标记截断");
+    assert_eq!(tail.file_bytes, content.len() as u64);
+    assert_eq!(
+        tail.lines.last().map(String::as_str),
+        Some("final marker"),
+        "保留的应是文件末尾内容"
+    );
+    assert!(tail.lines.len() <= TASK_OUTPUT_MAX_LINES);
+}
+
+#[test]
+fn read_output_tail_keeps_only_the_last_lines() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("task.output");
+    let mut text = String::new();
+    for index in 1..=300 {
+        text.push_str(&format!("line {index}\n"));
+    }
+    std::fs::write(&path, &text).expect("write output");
+
+    let source = read_output_tail(&path).expect("tail");
+    let TaskOutputSource::Loaded(tail) = source else {
+        panic!("已有文件应返回 Loaded");
+    };
+    assert!(tail.truncated);
+    assert_eq!(tail.lines.len(), TASK_OUTPUT_MAX_LINES);
+    assert_eq!(tail.lines.first().map(String::as_str), Some("line 101"));
+    assert_eq!(tail.lines.last().map(String::as_str), Some("line 300"));
+    assert_eq!(tail.file_bytes, text.len() as u64);
+}
+
+#[test]
+fn read_output_tail_reports_a_missing_file_as_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("never-created.output");
+    assert_eq!(
+        read_output_tail(&path).expect("文件不存在不是错误"),
+        TaskOutputSource::Missing
+    );
+}
+
+#[test]
+fn read_output_tail_replaces_invalid_utf8() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("binary.output");
+    std::fs::write(&path, [b'o', b'k', b' ', 0xff, 0xfe, b'\n']).expect("write output");
+
+    let source = read_output_tail(&path).expect("tail");
+    let TaskOutputSource::Loaded(tail) = source else {
+        panic!("已有文件应返回 Loaded");
+    };
+    assert_eq!(tail.lines.len(), 1);
+    assert!(
+        tail.lines[0].contains('\u{FFFD}'),
+        "非法 UTF-8 应降级为替换字符"
+    );
+}
+
+#[test]
+fn sanitize_output_line_strips_ansi_and_escapes_control_characters() {
+    let line = sanitize_output_line("\x1b[31mred\x1b[0m\tbell\x07\x00cr\r");
+    assert_eq!(line, "red    bell\\x07\\x00cr");
+    assert!(!line.contains('\x1b'));
+    assert!(!line.contains('\x07'));
+    assert!(!line.contains('\r'));
+    assert_eq!(sanitize_output_line("a\nb"), "a\\x0ab");
+}
+
+#[test]
+fn truncate_output_line_caps_the_visible_width() {
+    let line = "x".repeat(500);
+    let truncated = truncate_output_line(&line, 40);
+    assert!(visible_width(&truncated) <= 40);
+    assert!(truncated.ends_with('…'));
+
+    let wide = "界".repeat(300);
+    let truncated = truncate_output_line(&wide, 20);
+    assert!(visible_width(&truncated) <= 20);
+    assert!(truncated.ends_with('…'));
+
+    assert_eq!(truncate_output_line("short", 20), "short");
+    assert_eq!(truncate_output_line("anything", 0), "");
+}
+
+// ---------------------------------------------------------------------------
+// 输出视图（对话框行为）
+// ---------------------------------------------------------------------------
+
+/// 从列表页进入详情页，再按 Enter 打开输出视图。
+fn open_output_view(dialog: &mut TasksDialog) {
+    enter(dialog);
+    enter(dialog);
+}
+
+#[test]
+fn detail_enter_opens_the_output_tail_and_escape_returns() {
+    let _guard = setup();
+    let recorder = Rc::new(RefCell::new(Recorder::default()));
+    let lines: Vec<String> = (1..=25).map(|index| format!("out line {index}")).collect();
+    recorder.borrow_mut().output_result = Ok(TaskOutputSource::Loaded(TaskOutputTail {
+        lines: lines.clone(),
+        truncated: false,
+        file_bytes: 999,
+    }));
+    let mut dialog = dialog(
+        snapshot(vec![running_shell(NOW - 12_000)]),
+        recording_callbacks(Rc::clone(&recorder)),
+    );
+
+    enter(&mut dialog);
+    assert_eq!(
+        dialog.view(),
+        &TasksDialogView::TaskDetail {
+            task_id: "task_aaaaaaaa".to_string()
+        }
+    );
+
+    enter(&mut dialog);
+    assert_eq!(
+        dialog.view(),
+        &TasksDialogView::TaskOutput {
+            task_id: "task_aaaaaaaa".to_string()
+        }
+    );
+    assert_eq!(recorder.borrow().output_loads, 1);
+    let pane = dialog.output_pane().expect("输出视图应有内容");
+    assert_eq!(pane.lines, lines);
+    assert_eq!(
+        pane.scroll,
+        25 - TASK_OUTPUT_VIEWPORT_LINES,
+        "初次打开应停在尾部"
+    );
+
+    let text = joined(&mut dialog, 80, NOW);
+    assert!(text.contains("Task task_aaaaaaaa output"));
+    assert!(text.contains("out line 25"));
+    assert!(text.contains("lines 10-25 of 25"));
+
+    // PageUp 每次移动 PAGE_SIZE(=8) 行，并在 0 处夹住。
+    page_up(&mut dialog);
+    assert_eq!(dialog.output_pane().unwrap().scroll, 1);
+    page_up(&mut dialog);
+    assert_eq!(dialog.output_pane().unwrap().scroll, 0);
+
+    escape(&mut dialog);
+    assert_eq!(
+        dialog.view(),
+        &TasksDialogView::TaskDetail {
+            task_id: "task_aaaaaaaa".to_string()
+        }
+    );
+    assert!(dialog.output_pane().is_none());
+
+    // `o` 与 Enter 等价。
+    dialog.handle_input("o");
+    assert!(matches!(dialog.view(), TasksDialogView::TaskOutput { .. }));
+    assert_eq!(recorder.borrow().output_loads, 2);
+
+    escape(&mut dialog);
+    escape(&mut dialog);
+    assert_eq!(dialog.view(), &TasksDialogView::TaskList);
+}
+
+#[test]
+fn output_view_reports_missing_and_empty_files() {
+    let _guard = setup();
+    let recorder = Rc::new(RefCell::new(Recorder::default()));
+    recorder.borrow_mut().output_result = Ok(TaskOutputSource::Missing);
+    let mut dialog = dialog(
+        snapshot(vec![running_shell(NOW - 12_000)]),
+        recording_callbacks(Rc::clone(&recorder)),
+    );
+    open_output_view(&mut dialog);
+
+    let pane = dialog.output_pane().expect("输出视图应有内容");
+    assert!(pane.missing);
+    assert!(pane.lines.is_empty());
+    let text = joined(&mut dialog, 80, NOW);
+    assert!(text.contains("No output file (it may not have been created yet)."));
+
+    // 空文件但任务仍在运行。
+    recorder.borrow_mut().output_result = Ok(TaskOutputSource::Loaded(TaskOutputTail {
+        lines: Vec::new(),
+        truncated: false,
+        file_bytes: 0,
+    }));
+    dialog.handle_input("r");
+    assert!(!dialog.output_pane().unwrap().missing);
+    let text = joined(&mut dialog, 80, NOW);
+    assert!(text.contains("No output yet; the task is still running."));
+}
+
+#[test]
+fn output_view_marks_truncated_and_running_output() {
+    let _guard = setup();
+    let recorder = Rc::new(RefCell::new(Recorder::default()));
+    recorder.borrow_mut().output_result = Ok(TaskOutputSource::Loaded(TaskOutputTail {
+        lines: vec!["one".to_string(), "two".to_string()],
+        truncated: true,
+        file_bytes: 33 * 1024,
+    }));
+    let mut dialog = dialog(
+        snapshot(vec![running_shell(NOW - 12_000)]),
+        recording_callbacks(Rc::clone(&recorder)),
+    );
+    open_output_view(&mut dialog);
+
+    let text = joined(&mut dialog, 120, NOW);
+    assert!(text.contains("showing last 2 lines (older output omitted)"));
+    assert!(text.contains("task is still running; output may grow"));
+    assert!(text.contains("(33.0 KB)"));
+    assert!(text.contains("output: /tmp/kiana-tasks/task_aaaaaaaa.output"));
+
+    let completed = finish(
+        running_shell(NOW - 12_000),
+        BackgroundTaskStatus::Completed,
+        Some(0),
+        None,
+        NOW,
+    );
+    dialog.set_snapshot(snapshot(vec![completed]));
+    assert!(!dialog.output_pane().unwrap().running);
+    let text = joined(&mut dialog, 120, NOW);
+    assert!(!text.contains("still running"));
+    assert!(text.contains("showing last 2 lines (older output omitted)"));
+}
+
+#[test]
+fn output_load_error_keeps_the_detail_view_and_shows_a_notice() {
+    let _guard = setup();
+    let recorder = Rc::new(RefCell::new(Recorder::default()));
+    recorder.borrow_mut().output_result = Err("permission denied".to_string());
+    let mut dialog = dialog(
+        snapshot(vec![completed_shell(NOW - 20_000, NOW)]),
+        recording_callbacks(Rc::clone(&recorder)),
+    );
+
+    enter(&mut dialog);
+    enter(&mut dialog);
+
+    assert_eq!(
+        dialog.view(),
+        &TasksDialogView::TaskDetail {
+            task_id: "task_bbbbbbbb".to_string()
+        }
+    );
+    assert!(dialog.output_pane().is_none());
+    let notice = dialog.notice().expect("读取失败应设置 notice");
+    assert_eq!(notice.kind, TasksNoticeKind::Error);
+    assert!(notice.message.contains("permission denied"));
+    assert!(joined(&mut dialog, 100, NOW).contains("permission denied"));
+}
+
+#[test]
+fn output_reload_reads_again_keeps_scroll_and_refreshes() {
+    let _guard = setup();
+    let recorder = Rc::new(RefCell::new(Recorder::default()));
+    recorder.borrow_mut().output_result = Ok(TaskOutputSource::Loaded(TaskOutputTail {
+        lines: (1..=40).map(|index| format!("line {index}")).collect(),
+        truncated: false,
+        file_bytes: 400,
+    }));
+    let mut dialog = dialog(
+        snapshot(vec![completed_shell(NOW - 20_000, NOW)]),
+        recording_callbacks(Rc::clone(&recorder)),
+    );
+    open_output_view(&mut dialog);
+    assert_eq!(
+        dialog.output_pane().unwrap().scroll,
+        40 - TASK_OUTPUT_VIEWPORT_LINES
+    );
+
+    page_up(&mut dialog);
+    let scroll = dialog.output_pane().unwrap().scroll;
+    assert_eq!(scroll, 40 - TASK_OUTPUT_VIEWPORT_LINES - 8);
+
+    dialog.handle_input("r");
+    assert_eq!(recorder.borrow().output_loads, 2);
+    assert_eq!(recorder.borrow().refreshed, 1);
+    assert_eq!(
+        dialog.output_pane().unwrap().scroll,
+        scroll,
+        "重读应保留滚动位置"
+    );
+}
+
+#[test]
+fn snapshot_without_the_viewed_task_returns_to_the_list_and_clears_output() {
+    let _guard = setup();
+    let recorder = Rc::new(RefCell::new(Recorder::default()));
+    recorder.borrow_mut().output_result = Ok(TaskOutputSource::Loaded(TaskOutputTail {
+        lines: vec!["body".to_string()],
+        truncated: false,
+        file_bytes: 5,
+    }));
+    let mut dialog = dialog(
+        snapshot(vec![running_shell(NOW - 12_000)]),
+        recording_callbacks(Rc::clone(&recorder)),
+    );
+    open_output_view(&mut dialog);
+    assert!(matches!(dialog.view(), TasksDialogView::TaskOutput { .. }));
+
+    dialog.set_snapshot(snapshot(vec![completed_shell(NOW - 20_000, NOW)]));
+
+    assert_eq!(dialog.view(), &TasksDialogView::TaskList);
+    assert!(dialog.output_pane().is_none());
 }

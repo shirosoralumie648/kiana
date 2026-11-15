@@ -381,8 +381,13 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             )
             .await
             .expect("B prompt");
+        assert_eq!(
+            harness.get_pending_response_count(),
+            6,
+            "A、B 两个小 prompt 必须真正派发到 faux provider，不能在 precheck 阶段被重复工具声明挡掉"
+        );
         harness.session.set_active_work(Some(WorkId(1)));
-        // 超过 800 token 窗口，触发 ensure_request_fits_context 的 overflow 压缩。
+        // 超过 4000 token 窗口，触发 ensure_request_fits_context 的 overflow 压缩。
         harness
             .session
             .prompt(
@@ -437,6 +442,10 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             .last_context_revision()
             .expect("revision after overflow");
         assert!(revision.focus_applied, "{revision:?}");
+        assert!(
+            harness.get_pending_response_count() < 6,
+            "overflow 后的压缩摘要必须真正派发到 faux provider；最终的大请求仍受 4000-token 窗口限制"
+        );
         let llm = (harness.agent.convert_to_llm())(requests.last().expect("request").clone());
         assert_eq!(
             revision.final_request_digest,

@@ -19,7 +19,7 @@ use kiana_session::AgentSession;
 
 use crate::components::tasks_dialog::{
     TasksDialog, TasksDialogCallbacks, TasksDialogOptions, TasksDialogSnapshot, TasksNotice,
-    load_tasks_snapshot,
+    load_tasks_snapshot, read_output_tail,
 };
 
 use super::super::InteractiveMode;
@@ -103,6 +103,11 @@ impl InteractiveMode {
                     })
                 },
                 on_close: Box::new(move || done.finish()),
+                // 输出查看是同步的只读读取（32 KiB 尾部）；文件较大也只 seek 尾部，
+                // 不阻塞本地任务循环，因此不需要 spawn_local。
+                on_load_output: Box::new(|record| {
+                    read_output_tail(&record.output_path).map_err(|error| error.to_string())
+                }),
             };
 
             let dialog = Rc::new(RefCell::new(TasksDialog::new(TasksDialogOptions {

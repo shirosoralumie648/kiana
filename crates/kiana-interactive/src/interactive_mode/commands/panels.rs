@@ -1,6 +1,6 @@
 //! 面板命令路由（`/permissions`、`/mcp`、`/tasks`）。
 //!
-//! 设计文档 §9.1 把面板命令放在冻结的内置命令表之外：`dispatch_submit` 在 24 个内置
+//! 设计文档 §9.1 把面板命令放在内置命令表之外：`dispatch_submit` 在 25 个内置
 //! 命令（最后一个是 `/quit`）之后、`!`/`!!` bash 分支之前调用
 //! [`InteractiveMode::try_dispatch_panel_command`]，命中即清空编辑器并返回。
 //!
@@ -13,7 +13,7 @@
 //!   `/mcp` 不在 `kiana-session::panel_commands` 的 headless 注册表里，print 模式也不会
 //!   被本路由抢走。
 //!
-//! 面板名与 24 个内置命令、扩展命令都无交集；autocomplete/冲突诊断由
+//! 面板名与 25 个内置命令、扩展命令都无交集；autocomplete/冲突诊断由
 //! `interactive_mode.rs` 的 `create_base_autocomplete_provider` 与
 //! `get_built_in_command_conflict_diagnostics` 消费同一份注册表。
 //!

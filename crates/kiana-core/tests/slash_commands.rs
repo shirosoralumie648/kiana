@@ -1,8 +1,9 @@
 //! `core/slash-commands.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
-//! 24 项表来自 `tests/fixtures/builtin_slash_commands.json`：该文件由 TS 参考实现
+//! 25 项表来自 `tests/fixtures/builtin_slash_commands.json`：该文件的 24 项由 TS 参考实现
 //! （`/home/ctyun/kiana-work/upstream-reference`）的 `BUILTIN_SLASH_COMMANDS` 直接 `JSON.stringify` 生成，
-//! 保证名称、描述、参数提示在 fixture 与实现之间一致（改动内置表需同步更新 fixture）。
+//! 保证名称、描述、参数提示在 fixture 与实现之间一致（改动内置表需同步更新 fixture）；
+//! 另有 `diff` 是 Kiana 原生新增项（ADR-015），插在 `session` 与 `changelog` 之间。
 //!
 //! TS: `packages/coding-agent/src/core/slash-commands.ts`。
 
@@ -19,7 +20,7 @@ const FIXTURE: &str = include_str!("fixtures/builtin_slash_commands.json");
 fn builtin_table_matches_the_ts_golden_fixture() {
     let expected: Vec<BuiltinSlashCommand> =
         serde_json::from_str(FIXTURE).expect("fixture is a BuiltinSlashCommand array");
-    assert_eq!(expected.len(), 24);
+    assert_eq!(expected.len(), 25);
     assert_eq!(&*BUILTIN_SLASH_COMMANDS, &expected);
     assert_eq!(builtin_slash_commands(), expected.as_slice());
 }

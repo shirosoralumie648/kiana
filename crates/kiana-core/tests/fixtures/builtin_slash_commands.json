@@ -51,6 +51,11 @@
   "description": "Show session info and stats"
  },
  {
+  "name": "diff",
+  "description": "Show all workspace changes since the session baseline",
+  "argumentHint": "[path]"
+ },
+ {
   "name": "changelog",
   "description": "Show changelog entries"
  },
