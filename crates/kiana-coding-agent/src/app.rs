@@ -200,10 +200,17 @@ pub struct MainOptions {
 /// 同样的冲刷纪律（见 `kiana_core::output_guard` 的模块文档：raw stdout 队列不冲刷
 /// 就可能丢失未写出的字节）。
 pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
-    match run_main(args, options).await {
+    let code = match run_main(args, options).await {
         Ok(code) => code,
         Err(exit) => exit.code,
-    }
+    };
+    // 退出码是排障最常用的一条元数据；doctor 在日志初始化前返回，这里对它是空操作。
+    kiana_config::logging::log(
+        kiana_config::logging::LogLevel::Info,
+        "kiana::app",
+        &format!("exit code={code}"),
+    );
+    code
 }
 
 async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<i32> {
@@ -219,6 +226,13 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // 1. `resetTimings()` / `setThemeJsonValidator(validateThemeJson)`。
     reset_timings(TimingLabel::Main);
     set_theme_json_validator(Box::new(validate_theme_json));
+
+    // 1.5 `doctor` 子命令：纯只读诊断，必须早于迁移、设置加载与日志初始化返回，否则这次
+    // “体检”会改写用户文件或创建日志目录。后续步骤（扩展工厂、auth 短路、包/配置命令）
+    // 对 doctor 都没有意义，因此在这里直接返回。
+    if crate::doctor::is_doctor_command(&args) {
+        return crate::doctor::run_doctor_command(&args, &output).await;
+    }
 
     // 2. `extensionFactories = [...builtInExtensions, ...options?.extensionFactories]`。
     let mut extension_factories = kiana_builtin_extensions::builtin_extensions();
@@ -239,6 +253,29 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
             std::env::set_var("KIANA_SKIP_VERSION_CHECK", "1");
         }
     }
+
+    // 3.5 通用滚动日志（`<agentDir>/logs/kiana.log`，级别由 `KIANA_LOG` 控制）。
+    //
+    // 日志初始化放在这里：doctor 已在 1.5 返回，不受影响；而 auth/package/config/mcp
+    // 等子命令也能记录启动信息。日志**只写元数据**（版本、平台、模式、退出码、诊断
+    // 计数），绝不写对话内容、文件内容或凭据。TUI/打印模式下 logger 也只写文件，不碰
+    // stdout。初始化失败时 `enabled == false`，`logging::log` 是空操作，不影响启动。
+    let log_init = kiana_config::logging::init_from_env(get_agent_dir());
+    kiana_config::logging::log(
+        kiana_config::logging::LogLevel::Info,
+        "kiana::app",
+        &format!(
+            "start version={} os={} arch={} pid={} arg_count={} offline={} level={} log={}",
+            VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::process::id(),
+            args.len(),
+            offline_mode,
+            log_init.level.as_str(),
+            log_init.path.display(),
+        ),
+    );
 
     // 4. auth 子命令短路。
     if let Some(code) = run_auth_command(&args, &output).await? {
@@ -393,6 +430,14 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     if should_take_over_stdout {
         output_guard::take_over_stdout();
     }
+    kiana_config::logging::log(
+        kiana_config::logging::LogLevel::Info,
+        "kiana::app",
+        &format!(
+            "mode={} take_over_stdout={should_take_over_stdout}",
+            app_mode_label(app_mode)
+        ),
+    );
 
     // 15. RPC 模式拒绝 `@file`。
     if parsed.mode == Some(Mode::Rpc) && !parsed.file_args.is_empty() {
@@ -421,6 +466,18 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     let startup_settings_manager = SettingsManager::create(&cwd, &agent_dir);
     let startup_settings_diagnostics =
         settings_diagnostics_to_runtime(collect_settings_diagnostics(&startup_settings_manager));
+    kiana_config::logging::log(
+        if startup_settings_diagnostics.is_empty() {
+            kiana_config::logging::LogLevel::Info
+        } else {
+            kiana_config::logging::LogLevel::Warn
+        },
+        "kiana::app",
+        &format!(
+            "settings_diagnostics={}",
+            startup_settings_diagnostics.len()
+        ),
+    );
 
     // 19. 首次设置。
     if app_mode == AppMode::Interactive
@@ -899,6 +956,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                     messages: parsed.messages.clone(),
                     initial_message: initial.initial_message,
                     initial_images: initial.initial_images,
+                    auto_approve_ask: parsed.yes,
                 },
                 global_raw_stdout(),
             )
@@ -1052,6 +1110,16 @@ fn resolve_app_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> A
         return AppMode::Print;
     }
     AppMode::Interactive
+}
+
+/// 日志里的模式名（`AppMode` 在 `kiana-config` 里没有 `as_str`，避免为日志扩大公开面）。
+fn app_mode_label(mode: AppMode) -> &'static str {
+    match mode {
+        AppMode::Interactive => "interactive",
+        AppMode::Print => "print",
+        AppMode::Json => "json",
+        AppMode::Rpc => "rpc",
+    }
 }
 
 /// `toPrintOutputMode(appMode)`。
