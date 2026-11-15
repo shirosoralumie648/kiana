@@ -2,11 +2,15 @@
 
 本页讲什么：按“现象 → 原因 → 处理”整理 Kiana 启动、权限、沙箱、MCP、daemon、IDE 与磁盘/日志相关问题，并给出可直接运行的诊断命令。
 
-先说明一个常见误解：`--verbose` 不是日志级别开关，它只影响交互式启动页是否展开。真正的诊断入口见下面的命令表。
+先说明一个常见误解：`--verbose` 不是日志级别开关，它只影响交互式启动页是否展开；日志级别由 `KIANA_LOG` 控制（见[磁盘与日志位置](#磁盘与日志位置)）。真正的诊断入口见下面的命令表。
 
 ## 快速诊断
 
 ```bash
+# 只读环境体检：版本/平台/终端、配置可解析性、凭据是否配置（不显示值）、
+# 会话目录与磁盘、沙箱后端、崩溃记录、滚动日志。全部 OK/WARN 退出 0，任一 FAIL 退出 1。
+kiana doctor
+
 # 版本与帮助
 kiana --version
 kiana --help
@@ -446,6 +450,7 @@ cat ~/.kiana/ide/<port>.lock
 | 模型配置/缓存 | `<agentDir>/models.json`、`<agentDir>/models-store.json` | 后者是动态目录缓存 |
 | MCP 配置 | `<agentDir>/mcp.json`；`<cwd>/.kiana/mcp.json` | 项目文件仅在受信任时读取 |
 | 会话 | `<agentDir>/sessions/--<cwd>--/<timestamp>_<session-id>.jsonl` | 追加式 JSONL；目录名由 cwd 派生 |
+| 滚动日志 | `<agentDir>/logs/kiana.log` | 默认开启，只写元数据；单文件 8 MiB，最多保留 5 个文件（含当前）；`KIANA_LOG` 控制级别 |
 | 调试日志 | `<agentDir>/kiana-debug.log` | 仅 `/debug` 写入；每次覆盖 |
 | 崩溃日志 | `<agentDir>/crashes.json` | 交互模式未捕获异常/致命错误时写入；最多保留 5 条，下次启动会提示运行 `/bug` |
 | IDE lockfile | `~/.kiana/ide/<port>.lock` | 含 `authToken`，不要公开 |
@@ -460,17 +465,74 @@ cat ~/.kiana/ide/<port>.lock
 - 不需要保存会话时用 `--no-session`。
 - 把会话移到大磁盘：`kiana --session-dir /path/to/sessions`，或设置 `KIANA_CODING_AGENT_SESSION_DIR`。
 - 磁盘满时通常会看到 Node 风格的 `ENOSPC: no space left on device, ...`。清理会话/缓存或更换 agent 目录后重试。
-- Kiana 没有通用的滚动日志文件；daemon 日志写 stderr，`/debug` 写 `kiana-debug.log`，崩溃摘要写 `crashes.json`。需要收集问题现场时优先保存 stderr 与这些文件。
+- 通用滚动日志写在 `<agentDir>/logs/kiana.log`，默认级别 `info`。用 `KIANA_LOG=error|warn|info|debug|trace|off` 调整（大小写不敏感；无法识别的值回退 `info`；`off` 完全关闭文件日志，也不会创建目录）。
+- 轮转规则：当前文件写满 8 MiB 后改名为 `kiana.log.1`，旧的 `.1` 依次后移，最多保留 `kiana.log` 加 4 个轮转文件；超过保留数的最旧文件会被删除。到达轮转点时先轮转再写入，因此单次写入极大时当前文件可能短暂略超上限。
+- 日志只记录元数据：启动时的版本/平台/pid/参数个数/离线状态、运行模式、设置诊断计数、退出码与日志自身的路径/级别。**不记录对话内容、文件内容、prompt、工具参数或任何凭据**；TUI/打印模式下也只写文件，不污染 stdout。
+- 除此之外，daemon 日志写 stderr，`/debug` 写 `kiana-debug.log`，崩溃摘要写 `crashes.json`；需要收集问题现场时优先保存这些文件与 `logs/`。
 
-隐私提醒：`kiana-debug.log` 包含渲染行与会话消息全文，`crashes.json` 包含错误消息/堆栈，二者可能含代码与密钥；`auth.json`、`mcp.json`（含 env/header）、IDE lockfile 也可能含凭据。对外提交前先脱敏。
+隐私提醒：`kiana-debug.log` 包含渲染行与会话消息全文，`crashes.json` 包含错误消息/堆栈，二者可能含代码与密钥；`auth.json`、`mcp.json`（含 env/header）、IDE lockfile 也可能含凭据。`logs/kiana.log` 与 `kiana doctor` 的输出只含元数据/计数，不打印凭据值：`auth.json` 只报告“已配置/未配置”，`settings.json`/`models.json` 的解析错误只保留错误类别、字段路径与行列位置，不回显文件片段。即便如此，仍建议在对外提交前整体检查一遍并脱敏。
+
+## 会话文件损坏
+
+症状与判定：
+
+- 打开会话时报 `Session file is not a valid kiana session: <path>`：文件非空，但首个能解析的行不是
+  合法 header（`type` 为 `"session"` 且 `id` 是字符串）。前导空行/畸形行会被跳过，但第一行能解析的
+  内容必须是 header。
+- 文件能打开但少了若干条消息：加载器会跳过 JSON 解析失败的行，且不提示；要用体检 API 才能看到
+  具体行数。
+- 迁移（v1/v2 → v3）覆盖原文件前会自动备份为同目录 `<会话文件名>.bak-<UTC 时间戳>`，失败则中止
+  迁移；每个会话只保留最近 5 个备份。细节见 [会话管理](sessions.md#会话存放在哪里)。
+
+体检与修复入口（当前为库 API，CLI 子命令尚未接线）：
+
+```rust
+use kiana_session_core::session_manager::{
+    diagnose_session_dir, diagnose_session_file, repair_session_file,
+};
+
+// 单文件体检：Loadable { entry_count, malformed_lines } /
+// InvalidSessionFile { malformed_lines } / Empty
+let diagnosis = diagnose_session_file("/path/to/session.jsonl")?;
+println!("{:?}", diagnosis.health);
+
+// 整个会话目录体检：逐文件列出结论，并给出 loadable/invalid/empty/malformed 计数
+let report = diagnose_session_dir("/path/to/sessions")?;
+println!("{report:?}");
+
+// 修复：成功时返回策略、备份路径、丢弃行数、保留条目数
+let outcome = repair_session_file("/path/to/session.jsonl")?;
+println!("{:?} dropped={} kept={}", outcome.strategy, outcome.dropped_lines, outcome.kept_entries);
+```
+
+修复策略（`SessionRepairStrategy`）：
+
+| 策略 | 触发条件 | 动作 |
+| --- | --- | --- |
+| `NotNeeded` | 可加载且没有畸形行 | 不写盘、不备份 |
+| `EmptyFileHeader` | 0 字节或只有空白行 | 写入新 header（没有数据可丢，不备份） |
+| `RemovedMalformedLines` | header 合法但有畸形/假值行 | 先备份，再丢弃这些行 |
+| `PrependedHeader` | 没有合法 header，但有可解析记录 | 先备份，再补写 header（尽量沿用原 header 的 `id`/`cwd`/`timestamp`） |
+| `TruncatedToHeader` | 存在合法 header，但其前面有损坏内容 | 先备份，再截掉 header 之前的内容 |
+
+安全保证：
+
+- 除空文件外，修复前一定先备份；备份失败则不改原文件。
+- 无法修复（例如整文件都是垃圾、没有一条可解析记录）返回 `SessionRepairFailed`，错误文本里带
+  `backup kept at <路径>`，原文件与备份都保留。
+- 修复是幂等的：再次运行得到 `NotNeeded`，不会重复备份或改写。
+- 修复使用与会话 writer 相同的 lease，活跃写者持锁时会等待或拒绝，避免覆盖新追加的消息。
+- 修复与备份保留原会话文件的权限，不会因原子替换把 `0600` 放宽成 umask 默认权限。
 
 ## 诊断命令参考
 
 | 命令 | 作用 | 关键输出 / 退出码 |
 | --- | --- | --- |
+| `kiana doctor` | 只读环境自检：版本/平台/终端能力、settings 与 models 可解析性、凭据是否配置（不显示值）、会话目录、磁盘余量、沙箱后端、崩溃记录、滚动日志 | 每项 `OK`/`WARN`/`FAIL` 加一行建议；全部 `OK`/`WARN` 退出 0，任一 `FAIL` 退出 1 |
+| `kiana doctor --help` | doctor 自身的帮助 | 退出 0；不创建日志/会话目录 |
 | `kiana --help` | 列出公开 flag、子命令与 provider 环境变量 | 退出 0 |
-| `kiana <command> --help` | 子命令帮助（`auth`、`mcp`、`install`、`update` 等） | 退出 0 |
-| `kiana --version` | 版本号 | 输出 `1.4.0`（见版本说明） |
+| `kiana <command> --help` | 子命令帮助（`auth`、`mcp`、`doctor`、`install`、`update` 等） | 退出 0 |
+| `kiana --version` | 版本号 | 输出 workspace 包版本（当前 `0.1.0`） |
 | `kiana --list-models [search]` | 列出可用模型，可用搜索串过滤 | 无模型时打印 `No models available...`，仍退出 0 |
 | `kiana auth check --provider <p> --json` | 检查 provider 凭据 | `ready`/`not_ready`/`invalid`；退出 0/1/2 |
 | `kiana auth check --model <provider/model> --json` | 通过模型反推 provider 后检查 | 同上；建议用 `provider/model` 精确写法 |
@@ -486,9 +548,9 @@ cat ~/.kiana/ide/<port>.lock
 ## 限制与排查边界
 
 - 当前验证平台是 Linux x86_64；macOS 的 seatbelt 与 Windows 沙箱后端尚未实现，需要沙箱时会 fail-closed。
-- `/debug` 是内部调试命令，不在 24 项内建斜杠命令表与自动补全中，后续可能调整。
-- `--verbose` 只影响启动页展示；要记录日志请用 `/debug` 或 `KIANA_TUI_DEBUG=1`（内部开关）。
-- 没有 `kiana doctor` 之类的总诊断命令；按本页的命令组合逐层排查。
+- `/debug` 是内部调试命令，不在 25 项内建斜杠命令表与自动补全中，后续可能调整。
+- `--verbose` 只影响启动页展示；要记录日志请用 `KIANA_LOG=debug`（通用滚动日志）、`/debug` 或 `KIANA_TUI_DEBUG=1`（内部开关）。
+- `kiana doctor` 只做本地只读检查，不发起网络请求，也不验证模型/provider 的连通性；后者仍用 `kiana auth check` 与 `kiana --list-models`，MCP 用 `kiana mcp list`。
 - daemon token 只打印到 stderr，不持久化、不轮换；生产部署需要额外的认证与 TLS 代理。
 - `.kiana/settings.local.json` 作为 local 配置层参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键（`theme`、`defaultModel` 等）不从该文件读取，且仅在项目受信任时加载。
 

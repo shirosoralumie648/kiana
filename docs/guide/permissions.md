@@ -2,7 +2,7 @@
 
 本页讲 kiana 如何决定一次工具调用是放行、询问还是拒绝，以及你如何用模式、规则、审批和项目信任来控制它。权限层回答「这次调用允不允许」，[沙箱与执行隔离](sandbox.md) 回答「允许之后在什么环境里执行」；两者相互独立，可以只开其中一个，推荐同时开启。
 
-> 版本说明：本文对应 workspace 版本 `0.1.0`。运行 `kiana --version` 会输出 `1.4.0`，该值来自 TypeScript 兼容常量，是有意保留的差异，不是构建错误。
+> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自 `CARGO_PKG_VERSION`。
 
 ## 快速开始
 
@@ -82,7 +82,7 @@ kiana --permission-mode default \
 
 表中的「允许/询问/拒绝」是模式给出的默认结论，不是最终结论：
 
-- 显式 `allow` 规则优先于模式，但**不能**覆盖不可静态判定的命令、网络访问、危险命令与解释器脚本：这些情况即使有 `Tool{bash,Allow}` 或「总是允许」记忆也会重新询问。例如 `--permission-mode read-only --allow "command:git status"` 仍会放行 `git status`，其它命令继续按只读拒绝。
+- 显式 `allow` 规则优先于模式，但**不能**覆盖网络访问、危险命令与不可信 shell 分析：这些情况即使有 `Tool{bash,Allow}` 或宽松的「总是允许」记忆也会重新询问。变量展开（例如 `$SCRIPT`）等动态内容也始终询问；只有精确 argv 规则（`argv`，见后文）可以覆盖明确的内联解释器脚本（例如 `python3 -c ...`）。例如 `--permission-mode read-only --allow "command:git status"` 仍会放行 `git status`，其它命令继续按只读拒绝。
 - 显式 `deny` 规则永远优先，包括在 `bypass` 模式下：`--permission-mode bypass --deny bash` 仍然拒绝 `bash`。
 - 灾难性命令检查先于一切规则；只有 `bypass` 会跳过它。
 - 写入 `.git` / `.kiana` 是安全确认：在 `default` / `accept-edits` 下即使有 `allow` 规则也会每次询问；`read-only` 默认拒绝（显式 `allow` 规则仍可覆盖）；`bypass` 跳过确认。
@@ -147,12 +147,17 @@ kiana --permission-mode default \
 | `write` / `edit` | 每个写入路径一条路径前缀规则，且只对当初批准的动作生效 |
 | MCP / 未知工具 | 按工具名放行 |
 
+上表是当前审批卡生成的宽松规则。需要把记忆收窄到一条命令时，可以写 `argv` 规则
+（见「精确 argv 规则」）；权限层提供 `PermissionRule::exact_argv_for`，从待审批请求
+生成该规则，供 RPC/SDK 使用。TUI 目前仍只提供按上表生成规则的「总是允许」，
+单独的「总是允许这条精确命令」选项是后续项。
+
 以下情况不提供「总是允许」，只能逐次批准：
 
 - 写入 `.git` / `.kiana`（安全确认每次重新询问）。
 - 声明 `destructiveHint: true` 或 `openWorldHint: true` 的 MCP 工具。
 
-没有交互式 UI（`--print`、`--mode json`、`--mode rpc` 且无审批通道）时，「询问」按拒绝处理，不会静默放行。当前实现没有专门的 `--yes` 自动批准开关。
+没有交互式 UI（`--print`、`--mode json`；RPC 通过 `extension_ui_request` 有审批通道）时，「询问」默认按拒绝处理，不会静默放行。print/json 路径可以用 `--yes` / `-y` 把这种无 UI 的 `Ask` 当作 Allow once（等效于有人点击「本次允许」，并留下 `permission_decided` 事件）；它不是 bypass，`Deny` 规则、灾难性命令检查与权限模式仍然优先。详见[无头模式](headless.md#自动批准--yes)。
 
 ## 规则参考
 
@@ -189,6 +194,7 @@ kiana --permission-mode default \
       { "tool": "read", "decision": "allow" },
       { "command": ["git", "status"], "decision": "allow" },
       { "command": "echo a; rm -rf ./build", "exact": true, "decision": "ask" },
+      { "argv": ["python3", "script.py"], "decision": "allow", "reason": "reviewed script" },
       { "path": "/workspace", "decision": "allow", "actions": ["read"] },
       { "pattern": "mcp__docs__*", "decision": "allow", "reason": "docs server is read-only" }
     ]
@@ -204,6 +210,7 @@ kiana --permission-mode default \
 | `command` | string 或 string[] | 默认是命令前缀；数组逐项作为前缀词 |
 | `exact` | bool | 配合 `command`，按完整命令精确匹配 |
 | `wildcard` | bool | 配合 `command`，把 `*` 当作通配符 |
+| `argv` | string[] | 完整 argv（可执行文件 + 全部参数）精确匹配；见「精确 argv 规则」 |
 | `path` | string | 路径前缀；支持 `~`、`$HOME`、相对路径 |
 | `actions` | string[] | 只让路径规则作用于指定动作：`read`、`write`、`execute`、`network`、`mcp`、`other` |
 | `decision` | `allow` / `ask` / `deny` | 必填；其它值会让整条规则被忽略 |
@@ -223,6 +230,40 @@ kiana --permission-mode default \
 ```
 
 `permissions.addDirs`、`permissions.workspaceRoots`、`permissions.additionalDirectories` 都表示额外可写工作区根；`--add-dir` 是它们的命令行等价物。相对路径按会话 cwd 解析。
+
+### 精确 argv 规则
+
+`argv` 规则把授权收窄到**一条命令的完整 argv**：第一个元素是可执行文件，其余是参数。
+它对应「总是允许这条精确命令」，既不按前缀匹配，也不支持通配：
+
+```json
+{ "argv": ["python3", "script.py"], "decision": "allow", "reason": "reviewed script" }
+```
+
+匹配规则：
+
+- 只对单一简单命令生效。复合命令（`&&`、`;`、`|`）、重定向、命令替换（`$(...)`）与
+  未闭合引号没有可比较的 argv，一律不匹配。
+- argv 按 shell 词法归一化后**逐项完全相等**才算命中：`python3 'script.py'` 与
+  `python3 script.py` 相同；`python3 other.py`、`python3 script.py --verbose` 与
+  `./python3 script.py` 都不命中。
+- `decision` 可以是 `allow`、`ask` 或 `deny`；`ask` / `deny` 同样按精确 argv 收窄，
+  不会影响其它参数。数组为空、含非字符串项或空字符串的规则会被整条忽略
+  （fail-closed），不会退化成前缀规则。
+
+覆盖边界（重要）：
+
+- `allow` 型 `argv` 规则**只能**覆盖明确的内联解释器脚本（例如
+  `python3 -c 'print(1)'`）：用户批准的是这段字面代码。变量展开（例如
+  `python3 $SCRIPT`）仍须询问，不能把词法相同误当作运行时行为相同。
+- `allow` 型 `argv` 规则**不能**覆盖网络访问（`curl ...`）、危险命令（`rm -rf /`、
+  `git push --force` 等）与不可信 shell 分析（解析失败、超限、未闭合引号）。这些情况
+  仍然按询问或拒绝处理，写这样的规则没有效果。
+
+兼容与回滚：`argv` 规则只写 `argv`/`decision`/`reason` 三个键。旧版本解析器不认识
+`argv`，会把整条规则丢弃（fail-closed），不会误读成前缀规则；因此回滚到旧版本后，
+这些命令会重新询问，而不是被放宽。旧格式规则（`tool`/`command`/`path` 等）的解析与
+写回不受影响。
 
 ### 匹配顺序
 
@@ -245,6 +286,7 @@ kiana --permission-mode default \
 规则匹配的几个安全边界：
 
 - `allow` 型命令规则只对单一简单命令生效。含 `;`、`|`、`&`、`>`、`<`、反引号、`$(`、换行或未闭合引号的命令不会被前缀放行。
+- `allow` 型 `argv` 规则是唯一能覆盖「内联解释器脚本」拦截的 Allow 规则；变量展开、网络访问、危险命令与不可信 shell 分析仍然不可覆盖（见「精确 argv 规则」）。
 - `ask` / `deny` 型命令规则会扫描复合命令的每一段，包括 `bash -c` 内层与命令替换，因此 `echo hi; rm -rf ~` 也会命中 `command:rm`。
 - `allow` 型路径规则要求命令的所有写入路径都在前缀内，且分析完整；`ask` / `deny` 型路径规则会同时检查读取路径。
 - `allow` 型命令规则不会因为相对路径或不可信目录里的同名程序而命中，例如 `./git status`、`sub/git status`、`/tmp/evil/git status` 都不匹配 `git status` 规则。
@@ -333,6 +375,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 | 接受工作区内编辑，并额外允许 `../shared` | `{"permissions": {"mode": "accept-edits", "addDirs": ["../shared"]}}` |
 | 只允许一个 MCP server 免询问 | `{"permissions": {"mode": "default", "allow": ["tool:mcp__docs__*"]}}` |
 | 放行一条固定的复合命令 | `{"permissions": {"mode": "default", "rules": [{"command": "echo a; rm -rf ./build", "exact": true, "decision": "allow"}]}}` |
+| 只放行一条审查过的命令，其它同程序调用仍询问 | `{"permissions": {"mode": "default", "rules": [{"argv": ["python3", "script.py"], "decision": "allow"}]}}` |
 | 禁止 MCP 工具，但保留内建工具 | `--deny "tool:mcp__*"` |
 
 ## 限制与排查
@@ -340,8 +383,11 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **默认启用**：没有 `permissions`、权限 flag 或环境变量时使用 `workspace` 模式，并安装 `workspace-write` 沙箱；工作区外与不可分析的调用会询问（无 UI 时拒绝）。只有显式 `mode: "off"` / `KIANA_PERMISSIONS=off` 才关闭权限层。
 - **`read-only` 不是不可覆盖的硬拒绝**：显式 `allow` 规则（包括之前「总是允许」写下的 `approved` 规则）仍可放行匹配的调用。要强制阻止某类操作，请写 `deny` 规则。
 - **`bypass` 不是无条件放行**：显式 `deny` 规则仍然生效；`disableBypassPermissionsMode` 为真时会被降级为 `default`。
-- **非交互模式没有自动批准**：`--print`、`--mode json`、`--mode rpc` 没有审批通道时，「询问」一律转为拒绝。当前没有专门的 `--yes`。
+- **非交互模式默认不自动批准**：`--print`、`--mode json` 没有审批通道时，「询问」一律转为拒绝。可以显式加 `--yes` / `-y` 把这种 `Ask` 当作 Allow once（每次都有 `permission_decided` 审计事件），或用 `--allow` / `--permission-mode` 预先放行。`--yes` 不是 bypass，`Deny` 仍然优先；RPC 有自己的审批通道，不受影响。
 - **「总是允许」有边界**：`.git` / `.kiana` 写入、`destructiveHint` / `openWorldHint` 的 MCP 工具只能逐次批准；`Project` / `Local` 作用域要求项目受信任。
+- **动态展开按不可静态判定处理**：`$VAR` / `${VAR}` / `$(...)` / 反引号、`xargs` / `eval` / `exec`，以及命令位置上的解释器脚本（`python3 script.py`、`bash run.sh`、`node -e '…'`、`find -exec`）会让 `analysis_incomplete` 为真：Allow 规则（含「总是允许」）不能放行，只能询问或拒绝。这是保守判定，真正的隔离仍由沙箱负责。
+- **解释器只在命令位置识别**：分析先按 `;` / `|` / `&&` 与换行切段，再剥掉 `sudo` / `env` / `xargs` 等包装器，因此参数位置的同名词（`git commit -m "fix python script"`、`grep -rn node src/`）与引号内的词不会触发；`python3 -m pytest` 的 `-m` 会加载可执行模块，仍按不可分析处理。`python3 script.py`、`bash run.sh`、`cat f | python3 -` 这类在命令位置执行脚本的命令仍按不可分析处理。
+- **精确 argv 规则当前没有 TUI 入口**：审批卡仍按上表生成宽松规则；`argv` 规则需要手写 settings，或由 RPC/SDK 通过 `PermissionRule::exact_argv_for` 生成。「总是允许这条精确命令」的界面选项是后续项。
 - **选择 `Always allow (this project)` / `Always allow (this machine)` 会清空之前的本会话批准记录**，之前记住的操作可能重新询问；方向偏严，不会放宽权限。
 - **规则粒度可能偏粗**：MCP 与未知工具按工具名放行；`git -C /path status` 这类命令会退化为完整精确命令，而不是宽泛前缀。
 - **手工编辑不会热加载**：`settings.local.json` 的修改需要新会话或重启；运行期通过审批写入的规则会立即加入当前引擎。

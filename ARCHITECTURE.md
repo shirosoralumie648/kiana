@@ -1991,13 +1991,13 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
     `kiana-core::paths` 是 coding-agent 的 `utils/paths.ts`，不是 `node:path`，不参与。
     同时 `kiana-durable` 已加 `encoding_rs`（`env/decode.rs` 的 `StreamDecoder`），`kiana-env-client`
     直接复用 `kiana_durable::env::decode`，不自己再加一份解码器。
-24. **G5.1 版本常量**（已决 / decided — 字面量 = TS `package.json` 的当前值 `1.4.0`）：
-    `kiana_ai::KIANA_AI_VERSION = "1.4.0"`（`packages/ai/package.json`）、`kiana_core::config::VERSION =
-    "1.4.0"`（`packages/coding-agent/package.json`）、`PACKAGE_NAME = "@earendil-works/kiana-coding-agent"`、
-    `APP_NAME = "kiana"`、`APP_TITLE = "π"`、`CONFIG_DIR_NAME = ".kiana"`。**不读 `CARGO_PKG_VERSION`**
-    （workspace 是 `0.1.0`），也**不新增**构建期注入变量（避免 CI 忘记设置时静默发错版本）；
-    CI 校验这两个常量分别等于对应 `package.json` 的 `version`。`kiana-env` 的 `KIANA_ENV_VERSION` 保持
-    第 7 条的构建期注入（daemon 是独立二进制、需要与 npm 包对齐，且已有实现）。
+24. **G5.1 版本常量**（已修订 / ADR-015 后产品版本与 TS/AI/daemon 版本分离）：
+    `kiana_core::config::VERSION = env!("CARGO_PKG_VERSION")`，是 `kiana --version`、版本检查与安装遥测
+    使用的产品版本；当前 workspace 为 `0.1.0`，升级只改 `[workspace.package] version`，不新增注入变量。
+    `kiana_ai::KIANA_AI_VERSION = "1.4.0"` 仍是独立 AI 客户端常量，供 detailed User-Agent 与虚拟模块使用，
+    由 CI 对齐 `packages/ai/package.json`，不要求等于产品版本。`PACKAGE_NAME`、
+    `APP_NAME = "kiana"`、`APP_TITLE = "Kiana"`、`CONFIG_DIR_NAME = ".kiana"` 保持既有定义。
+    `kiana-env` 的 `KIANA_ENV_VERSION` 保持第 7 条构建期注入（daemon 独立二进制、需要与 npm 包对齐）。
 25. **G5.2 npm 分发**（已决 / decided — M1 不做）：Rust 版只发二进制（5 个 `[[bin]]`），
     **不**继续发 npm 包（不引入 napi/postinstall 下载器）。因此 `spec/ca-cli.md` 的
     `package-distribution.test.ts` 属于“不移植”，替代为 `cargo build --release` 的产物布局断言

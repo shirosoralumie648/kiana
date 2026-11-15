@@ -150,6 +150,7 @@ $EDITOR ~/.kiana/agent/settings.json
 | Autocomplete max items | `autocompleteMaxVisible` | `3` / `5` / `7` / `10` / `15` / `20` |
 | Clear on shrink | `terminal.clearOnShrink` | `true` / `false` |
 | Terminal progress | `terminal.showTerminalProgress` | `true` / `false` |
+| Desktop notifications | `notifications.enabled` | `true` / `false` |
 
 ### 启动与行为
 
@@ -168,7 +169,7 @@ $EDITOR ~/.kiana/agent/settings.json
 
 ## 顶层键参考
 
-`schema` 声明了 58 个类型化顶层键。下表“已知默认”只列出 `SETTINGS_DEFAULTS` 中明确存在的值；`—` 表示没有可确认的全局默认，由 getter 或调用方决定，不要把它当作“空值”。`permissions`、`hooks`、`cron` 等不在 58 个类型化键中，见后文“schema 之外、运行期会读取的键”。
+`schema` 声明了 59 个类型化顶层键。下表“已知默认”只列出 `SETTINGS_DEFAULTS` 中明确存在的值；`—` 表示没有可确认的全局默认，由 getter 或调用方决定，不要把它当作“空值”。`permissions`、`hooks`、`cron` 等不在 59 个类型化键中，见后文“schema 之外、运行期会读取的键”。
 
 ### 模型与思考
 
@@ -215,6 +216,7 @@ $EDITOR ~/.kiana/agent/settings.json
 | `terminal` | object | 见下表 | 终端显示能力与图片设置 |
 | `images` | object | 见下表 | 图片发送行为 |
 | `ui` | object | 见下表 | 界面语言 |
+| `notifications` | object | 见下表 | 桌面通知开关 |
 | `markdown` | object | 见下表 | Markdown 渲染 |
 | `warnings` | object | 见下表 | 单项警告开关 |
 | `editorPaddingX` | number | `0` | 编辑器水平内边距（面板可选 0–3） |
@@ -249,7 +251,7 @@ $EDITOR ~/.kiana/agent/settings.json
 | `prompts` | string[] | — | 额外 prompt template 文件或目录 |
 | `themes` | string[] | — | 额外主题文件或目录 |
 | `enableSkillCommands` | bool | `true` | 把 skills 注册为 `/skill:<name>` 命令 |
-| `defaultTools` | string[] | — | 默认工具选择。纯工具名列表替换内置默认（`read`、`bash`、`edit`、`write`）；纯 `+name` / `-name` 列表在继承列表上增删 |
+| `defaultTools` | string[] | — | 默认工具选择。纯工具名列表替换内置默认（`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`）；纯 `+name` / `-name` 列表在继承列表上增删 |
 | `codemode` | object | 见下表 | codemode 工具描述与内联预算 |
 
 ### 其他
@@ -319,6 +321,12 @@ $EDITOR ~/.kiana/agent/settings.json
 
 模型回答语言与 UI 语言是两套设置：UI 使用 `ui.locale`。模型回答语言按“显式配置 > `KIANA_OUTPUT_LANGUAGE` > 设置文件”决定；设置文件中先读顶层 `output_language`，再读 `ui.outputLanguage` / `ui.output_language`。当前 `ui.locale` 可读；`/settings` 的 `Language` 项会写入 `ui.locale` 并立即重新加载翻译器，但内置语言包只有 en/zh，覆盖范围有限，详见 [国际化（i18n）](i18n.md)。
 
+### `notifications`
+
+| 嵌套键 | 类型 | 已知默认 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | 回合结束或后台任务完成时向终端发送 OSC 9 桌面通知；用户主动打断的回合不发送。仅支持 OSC 9 的终端（iTerm2、kitty、WezTerm、Windows Terminal 等）会真正弹出通知，其它终端忽略该序列。通知只是本地转义序列，不经过网络，与 `KIANA_OFFLINE` 无关 |
+
 ### `thinkingBudgets`
 
 | 嵌套键 | 类型 | 已知默认 | 说明 |
@@ -355,7 +363,7 @@ $EDITOR ~/.kiana/agent/settings.json
 
 ## schema 之外、运行期会读取的键
 
-以下键不在 58 个类型化顶层键中，但会通过原始 JSON 读取。它们没有类型化 schema 校验，写错时不会在加载阶段报错。
+以下键不在 59 个类型化顶层键中，但会通过原始 JSON 读取。它们没有类型化 schema 校验，写错时不会在加载阶段报错。
 
 | 键 | 形状 | 说明 |
 | --- | --- | --- |
@@ -409,7 +417,9 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 | `allowManagedPermissionRulesOnly` | bool | 只保留管理员层的 allow/ask 规则；deny 仍合并 |
 | `allowManagedHooksOnly` | bool | 只保留管理员层 hooks |
 
-`permissions` 不是 `Settings` schema 的 58 个类型化键之一；它通过原始 JSON 读取。项目设置与项目本地设置合并时，规则数组取并集，`mode` 以项目本地为准。完整行为见 [权限与审批](permissions.md)。
+没有 `permissions` 配置（也没有环境变量或命令行覆盖）时，产品会直接安装 `workspace` 模式的工作区审批引擎，而不是枚举里的 `Default`；只有显式 `mode: "off"`（或 `off` 的同义值）才会关闭权限引擎。
+
+`permissions` 不是 `Settings` schema 的 59 个类型化键之一；它通过原始 JSON 读取。项目设置与项目本地设置合并时，规则数组取并集，`mode` 以项目本地为准。完整行为见 [权限与审批](permissions.md)。
 
 ## 未知键保留
 

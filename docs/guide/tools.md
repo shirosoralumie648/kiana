@@ -2,12 +2,12 @@
 
 本页讲什么：Kiana 内置工具（`read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls`）分别能做什么、默认哪些开启、如何用命令行与 `settings` 选择工具，以及工具审批与沙箱之间的关系。
 
-> 版本说明：本页按 workspace 包版本 `0.1.0`（本地产物目录 `dist/v0.1.0-alpha/`）核对。`kiana --version` 输出 `1.4.0`，来自代码中有意保留的 TS 兼容常量，不是构建错误，也不代表另一个发布版本。
+> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），在编译期取自 `CARGO_PKG_VERSION`。本地产物目录 `dist/v0.1.0-alpha/` 只是目录名。
 
 ## 快速开始
 
 ```bash
-# 默认启动：read、bash、edit、write 四个内建工具处于激活状态
+# 默认启动：read、bash、edit、write、grep、find、ls 七个内建工具处于激活状态
 kiana
 
 # 只启用一组只读工具
@@ -39,11 +39,11 @@ kiana --no-builtin-tools
 | `powershell` | 执行 PowerShell 命令（仅 Windows 可用） | 否 |
 | `edit` | 用精确文本替换编辑单个文件 | 是 |
 | `write` | 新建文件或整文件覆盖 | 是 |
-| `grep` | 按正则或字面量搜索文件内容 | 否 |
-| `find` | 按 glob 模式查找文件 | 否 |
-| `ls` | 列出目录内容 | 否 |
+| `grep` | 按正则或字面量搜索文件内容 | 是 |
+| `find` | 按 glob 模式查找文件 | 是 |
+| `ls` | 列出目录内容 | 是 |
 
-没有 `defaultTools` 设置时，启动工具集固定为 `read`、`bash`、`edit`、`write`。`grep`、`find`、`ls` 仍会注册，但需要 `--tools` 或 `defaultTools` 才会声明给模型。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
+没有 `defaultTools` 设置时，启动工具集固定为 `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls` 七个内建工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
 
 `web_fetch` 与 `web_search` 不是内建工具，而是由 `web-tools` 内联扩展注册的扩展工具，默认激活规则见[Web 工具](#web-工具)。
 
@@ -106,7 +106,7 @@ kiana --tools +find,-bash
 
 规则：
 
-- 普通名单（`["read","bash"]`）整体替换内建默认集合，不继承 `read,bash,edit,write`。
+- 普通名单（`["read","bash"]`）整体替换内建默认集合，不继承 `read,bash,edit,write,grep,find,ls`。
 - 空数组 `[]` 得到空的内建选择。
 - 只有 `+name` / `-name` 的列表从内建默认集合起步做增删。
 - 配置分层合并时，项目层的普通名单替换全局名单；项目层只有修饰符时追加到继承来的名单之后。
@@ -119,7 +119,7 @@ kiana --tools +find,-bash
 
 | 输入 | 结果 |
 | --- | --- |
-| 未设置 | `read`、`bash`、`edit`、`write` |
+| 未设置 | `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls` |
 | `defaultTools` 普通名单 | 该名单 |
 | `--tools` 普通名单 | 该名单（覆盖 `defaultTools` 的选择） |
 | `--tools +name/-name` | 在 `defaultTools` 或内建默认集合上增删 |
@@ -385,7 +385,7 @@ kiana --exclude-tools web_fetch
 
 | 现象 | 可能原因与处理 |
 | --- | --- |
-| 只看到 `read`、`bash`、`edit`、`write` | `grep`/`find`/`ls` 默认不激活；用 `--tools read,grep,find,ls` 或 `defaultTools` 启用 |
+| 只看到 `read`、`bash`、`edit`、`write` | 显式设置了只含这四个工具的 `defaultTools`/`--tools`（普通名单整体替换默认集合），或用了旧版配置；去掉该设置或把 `grep`/`find`/`ls` 加回名单 |
 | `--tools` 报 `tool names cannot be mixed with +name or -name entries` | 普通名单与 `+/-` 不能混用，拆成一种写法 |
 | `--tools +foo*` 报 `+name and -name entries take exact tool names, not patterns` | 修饰符只接受精确名字；模式请用普通名单或 `--exclude-tools` |
 | 工具明明写了却不可用 | 检查是否被 `--exclude-tools` 删除；检查 `--no-tools`、`--no-builtin-tools` 的默认起点；检查普通 allowlist 是否漏掉该工具 |

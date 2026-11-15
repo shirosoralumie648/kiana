@@ -1,71 +1,136 @@
 # 快速开始
 
-本页讲什么：从本仓库的 `dist/v0.1.0-alpha` 产物启动 `kiana`，把它放进 `PATH`，完成第一次认证，
-然后进行第一次交互式会话、一次性 `-p` 运行，并选择常用的权限模式。
+本页讲什么：从 GitHub Releases 下载 `kiana` 对应平台的发布包，校验 SHA256，把它放进 `PATH`，
+完成第一次认证，然后进行第一次交互式会话、一次性 `-p` 运行，并选择常用的权限模式。
 
 ## 版本说明
 
-> 本仓库 workspace 包版本是 `0.1.0`，但 `kiana --version` 输出 `1.4.0`。后者来自
-> `kiana-core` 的 TS 兼容常量（`crates/kiana-core/src/config.rs` 中的 `VERSION`），是有意保留的
-> 差异，不是构建错误；`v0.1.0-alpha` 只是本地产物目录名，不是 git tag。
+> `kiana --version` 输出 `0.1.0`，与 workspace 包版本（根 `Cargo.toml` 的
+> `[workspace.package] version`）一致。该值由 `crates/kiana-core/src/config.rs` 的 `VERSION`
+> 常量在编译期取自 `CARGO_PKG_VERSION`，不存在单独的 TS 兼容版本号。
+> `v0.1.0-alpha` 只是本地产物目录名，不是 git tag。
 
-当前验证范围是 Linux x86_64。仓库里没有 macOS/Windows 产物，相关行为未实测。
+当前本机验证范围是 Linux x86_64。发布 workflow（`.github/workflows/release.yml`）会为
+macOS（arm64 / x86_64）与 Windows x86_64 构建产物，但这些平台尚未本机实测，且沙箱不可用
+（见下）。
 
-## 1. 运行二进制
+## 1. 安装
 
-### 直接运行
+发布产物由 `.github/workflows/release.yml` 在推送 `v*` tag 时构建，并上传到
+[GitHub Releases](https://github.com/earendil-works/kiana/releases)。每个平台一个压缩包，
+release 页面另附一个 `SHA256SUMS`。
 
-在仓库根目录执行：
+截至本页编写时，仓库还没有通过这个工作流发布过任何版本。第一个 release 出现之前，请使用
+[1.4 从源码构建](#14-从源码构建备选)。
+
+| 平台 | 产物 | 沙箱 |
+| --- | --- | --- |
+| Linux x86_64 | `kiana-<tag>-linux-x86_64.tar.gz` | bubblewrap / Landlock（依赖宿主环境） |
+| macOS arm64 | `kiana-<tag>-macos-aarch64.tar.gz` | 不可用（fail-closed） |
+| macOS x86_64 | `kiana-<tag>-macos-x86_64.tar.gz` | 不可用（fail-closed） |
+| Windows x86_64 | `kiana-<tag>-windows-x86_64.zip` | 不可用（fail-closed） |
+
+> **非 Linux 平台沙箱不可用。** `kiana-sandbox` 只有 Linux 后端；在 macOS/Windows 上请求
+> 沙箱会返回 `Unsupported` 并按 fail-closed 失败，不会退化成无隔离执行。发布包可以运行，
+> 但没有沙箱隔离；这些平台也尚未本机实测。
+
+每个压缩包内是 `kiana`（主程序）和 `kiana-rpc`（强制以 `--mode rpc` 启动的入口，供编辑器插件
+和脚本集成使用；用法见 [CLI 参考](cli.md#输出模式)）。Windows 包内是 `kiana.exe` 与
+`kiana-rpc.exe`。
+
+### 1.1 下载
+
+下文以 Linux x86_64、tag `v0.1.0-alpha` 为例（实际可用的 tag 以 Releases 页面为准）；其他
+平台替换 `PLATFORM` 即可。
 
 ```bash
-cd /home/ctyun/code/kiana
-./dist/v0.1.0-alpha/kiana --version
-# 1.4.0
+TAG=v0.1.0-alpha
+PLATFORM=linux-x86_64
+BASE="https://github.com/earendil-works/kiana/releases/download/${TAG}"
+curl -LO "${BASE}/kiana-${TAG}-${PLATFORM}.tar.gz"
+curl -LO "${BASE}/SHA256SUMS"
 ```
 
-`kiana --help` 会打印完整选项；子命令帮助用 `kiana <command> --help`。
+Windows PowerShell：
 
-产物目录里还有 `kiana-rpc`。它是强制以 `--mode rpc` 启动的入口，供编辑器插件和脚本集成使用；
-用法见 [CLI 参考](cli.md#输出模式)。
-
-### 校验产物（可选）
-
-```bash
-cd /home/ctyun/code/kiana/dist/v0.1.0-alpha
-sha256sum -c SHA256SUMS
-# kiana: 成功
-# kiana-rpc: 成功
+```powershell
+$Tag = "v0.1.0-alpha"
+$Platform = "windows-x86_64"
+$Base = "https://github.com/earendil-works/kiana/releases/download/$Tag"
+Invoke-WebRequest -Uri "$Base/kiana-$Tag-$Platform.zip" -OutFile "kiana-$Tag-$Platform.zip"
+Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile "SHA256SUMS"
 ```
 
-### 放到 PATH
+### 1.2 校验 SHA256
 
-临时把产物目录加入当前 shell：
+`SHA256SUMS` 为每个平台的压缩包各列一行。
+
+Linux（GNU coreutils；`--ignore-missing` 允许只下载了其中一个平台包）：
 
 ```bash
-export PATH="/home/ctyun/code/kiana/dist/v0.1.0-alpha:$PATH"
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+macOS 没有 `sha256sum` 时，用 `shasum` 计算后与 `SHA256SUMS` 中对应行比对：
+
+```bash
+shasum -a 256 "kiana-${TAG}-${PLATFORM}.tar.gz"
+grep -F "kiana-${TAG}-${PLATFORM}.tar.gz" SHA256SUMS
+```
+
+Windows：
+
+```powershell
+(Get-FileHash "kiana-$Tag-$Platform.zip" -Algorithm SHA256).Hash.ToLower()
+Get-Content SHA256SUMS | Select-String "windows-x86_64"
+```
+
+两行哈希必须一致；不一致时不要运行。
+
+### 1.3 解压并加入 PATH
+
+Linux / macOS：
+
+```bash
+tar -xzf "kiana-${TAG}-${PLATFORM}.tar.gz"
+mkdir -p ~/.local/bin
+install -m 755 "kiana-${TAG}-${PLATFORM}/kiana" ~/.local/bin/kiana
+install -m 755 "kiana-${TAG}-${PLATFORM}/kiana-rpc" ~/.local/bin/kiana-rpc
+export PATH="$HOME/.local/bin:$PATH"
 hash -r
 kiana --version
-# 1.4.0
+# 0.1.0
 ```
 
-长期使用可以把同一行写进 `~/.bashrc` / `~/.zshrc`，或者做符号链接：
+长期使用把 `export PATH="$HOME/.local/bin:$PATH"` 写进 `~/.bashrc` / `~/.zshrc`，或者把两个
+二进制放到已在 `PATH` 里的目录。之后直接运行 `kiana`。
 
-```bash
-mkdir -p ~/.local/bin
-ln -sf /home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana ~/.local/bin/kiana
+macOS 的产物没有签名和公证。通过浏览器下载时 Gatekeeper 可能拦截；确认来源和哈希无误后，
+可以用 `xattr -d com.apple.quarantine ~/.local/bin/kiana` 移除 quarantine 属性，是否这样做由你决定。
+
+Windows PowerShell（解压后把目录加入当前会话的 `PATH`；长期使用请在“系统属性 → 环境变量”
+里把该目录加入用户 `Path`，然后重开终端）：
+
+```powershell
+Expand-Archive -Path "kiana-$Tag-$Platform.zip" -DestinationPath .
+$dir = (Resolve-Path "kiana-$Tag-$Platform").Path
+$env:Path = "$dir;$env:Path"
+kiana.exe --version
 ```
 
-确保 `~/.local/bin` 在 `PATH` 里。之后直接运行 `kiana`。
+### 1.4 从源码构建（备选）
 
-### 从源码构建（可选）
+没有对应平台的发布包，或需要自己审计构建时：
 
 ```bash
-cd /home/ctyun/code/kiana
+git clone https://github.com/earendil-works/kiana.git
+cd kiana
 cargo build --release -p kiana-coding-agent
 ./target/release/kiana --version
 ```
 
-构建耗时较长，日常使用本地产物即可。
+需要 Rust stable；`rust-toolchain.toml` 固定 stable 通道，workspace 的 MSRV 是 1.97。
+构建耗时较长。产物在 `target/release/kiana` 与 `target/release/kiana-rpc`。
 
 ## 2. 首次认证
 
@@ -189,6 +254,33 @@ kiana --list-models
 cd ~/code/my-project
 kiana
 ```
+
+### 3.1 首次启动向导
+
+官方发行版、使用默认 agent 目录（未设置 `KIANA_CODING_AGENT_DIR`）、且还没有
+`<agentDir>/settings.json` 时，第一次以交互模式启动会先显示首次启动向导。它按三步收集配置：
+
+| 步骤 | 内容 |
+| --- | --- |
+| 1. 主题 | 选择 `system` / `dark` / `light`；移动高亮即实时预览 |
+| 2. 模型与认证 | 已探测到可用模型时选择默认模型，提交后写入 `defaultProvider` / `defaultModel`；没有可用模型时列出各 provider 的环境变量或 `/login` 指引，可以选“稍后配置”跳过 |
+| 3. 匿名用量 | 选择是否分享匿名使用数据 |
+
+每一步都可以按 Esc 跳过整个向导：跳过时走既有的自动模型选择与默认设置，不阻塞启动，也不写
+任何设置。模型与认证步骤只读取本地 `auth.json`、环境变量和已缓存的模型目录，不发起网络请求。
+非交互模式（`-p`、`--mode json`、`--serve`，以及 stdin/stdout 不是终端时的自动降级）不会显示
+向导。
+
+想完全关闭向导，启动时设置：
+
+```bash
+KIANA_FIRST_RUN=off kiana
+```
+
+只有精确的 `off` 生效（`0`、`false`、`OFF` 都不关闭）。向导提交后写入
+`<agentDir>/settings.json`；需要重新体验时，先备份再删除该文件。
+
+### 3.2 交互界面
 
 进入交互界面后：
 
@@ -340,11 +432,14 @@ KIANA_PERMISSIONS=read-only kiana
 
 ### 5.3 非交互模式的限制
 
-print/json 模式没有审批 UI：任何 `Ask` 都按拒绝处理，没有 `--yes` 自动批准。
+print/json 模式没有审批 UI：`Ask` 默认按拒绝处理。加 `--yes` / `-y` 可以把这种无 UI 的 `Ask`
+当作 Allow once（每次都会留下 `permission_decided` 审计事件）；它不是 bypass，`Deny` 规则、
+灾难性命令检查与权限模式仍然优先。
 
 - 只读任务：`--permission-mode read-only`。
 - 需要工作区内写文件：`--permission-mode accept-edits`。
-- 需要执行命令或访问网络：显式写 `--allow` 规则，或在可信环境使用 `--permission-mode bypass`。
+- 需要执行命令或访问网络：显式写 `--allow` 规则、加 `--yes`，或在可信环境使用
+  `--permission-mode bypass`。
 
 完整规则、持久化和审批作用域见 [权限与审批](permissions.md)。
 
@@ -370,14 +465,13 @@ print/json 模式没有审批 UI：任何 `Ask` 都按拒绝处理，没有 `--y
 | 现象 | 原因 / 处理 |
 | --- | --- |
 | `kiana: command not found` | 当前 shell 没有执行过 `export PATH=...`，或 `hash -r` 没重跑；重新打开终端或重新导出 |
-| `kiana --version` 是 `1.4.0`，但 `Cargo.toml` 是 `0.1.0` | 有意保留的 TS 兼容版本常量，见本页开头的版本说明 |
 | 非交互运行提示没有模型并退出 `1` | 先 `kiana --list-models` 确认模型可用，再用 `--model` 指定；`--serve` 在非交互启动时同样要求有可用模型 |
 | `auth check` 一直 `not_ready` | 环境变量没有导出到当前进程，或 provider 名称不对；用 `--json` 看 `reason` |
 | `-p` 里写文件/执行命令被拒绝 | print 模式没有审批 UI；改用 `accept-edits`、`--allow`，或在可信环境用 `bypass` |
 | 启动期网络请求很慢或不可用 | `KIANA_OFFLINE=1 kiana ...` 或 `--offline` 关闭启动期网络操作 |
 | `/share` 查看器、远端模型目录等功能不可用 | 没有配置 `KIANA_API_BASE_URL`；`/share` 仍可创建 gist，但没有查看器链接 |
 | 项目本地设置不生效 | 项目未受信；用 `--approve` 单次信任，或 `/trust` 持久化 |
-| 没有 macOS/Windows 产物 | 当前只构建并验证 Linux x86_64 |
+| macOS/Windows 上沙箱不可用 | `kiana-sandbox` 只有 Linux 后端，非 Linux 请求按 fail-closed 返回 `Unsupported`；发布包可运行但无沙箱隔离，且这些平台尚未本机实测 |
 
 ## 相关页面
 

@@ -4,14 +4,14 @@
 
 > **文档快照**：本套文档对应 2026-11-08 的 TUI 面板轮次；面板集成后的全量测试快照为 `sha256:9f545f83f58a39010859a2e04cc7e0828ee7411b943a9981a0a3f3f43785804e`（13328 passed / 0 failed / 401 ignored）。计算范围是 `crates/**/*.rs`、`crates/**/Cargo.toml`、根 `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`，使用本地脚本 `/tmp/kiana-src-hash.sh` 计算；测试结束后并发会话又修改了少量源码，最终以当前工作树与 `kiana --help` 为准。文档页面本身不在哈希范围内。
 >
-> **当前状态：alpha**。workspace 包版本是 `0.1.0`，但 `kiana --version` 输出 `1.4.0`，后者来自 `kiana-core` 的 TypeScript 兼容常量，是有意保留的差异，不是构建错误。当前只在 Linux x86_64 上验证，macOS/Windows 行为未实测。
+> **当前状态：alpha**。`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自 `CARGO_PKG_VERSION`。当前只在 Linux x86_64 上验证，macOS/Windows 行为未实测。
 >
 > **国际化**：`ui.locale` 已接入 `/settings`（English / 简体中文），审批卡、模态与待发消息的固定文案会随界面语言切换；完整范围见 [国际化（i18n）](i18n.md)。
 
 首次阅读前，可以先确认本机二进制和可用选项：
 
 ```bash
-# 应输出 1.4.0（TS 兼容常量，见上方说明）
+# 应输出 workspace 包版本（当前 0.1.0，见上方说明）
 kiana --version
 
 # 查看全部 flag、子命令与内建工具说明
@@ -65,7 +65,7 @@ kiana --help
 | [内置工具](tools.md) | `read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls` 的行为与默认激活状态，工具选择和过滤规则，Web 工具，以及工具审批与沙箱的关系。 |
 | [MCP 服务器](mcp.md) | 用 `kiana mcp` 管理 MCP 服务器、`mcp.json` 的字段与作用域、stdio 与 Streamable HTTP 两种传输、OAuth 登录，以及 MCP 子进程的沙箱与环境变量规则。 |
 | [Skills 与扩展](skills-and-extensions.md) | Markdown 技能、prompt 模板、主题，以及扩展与包的安装、启用、禁用和排查；`kiana install` 如何把包写进 settings。 |
-| [子代理](subagents.md) | 子代理运行时与定义加载协议、权限收窄、工作区隔离和后台任务边界。**当前实现未暴露为 CLI/TUI 工具，只面向嵌入式宿主 API。** |
+| [子代理](subagents.md) | 子代理运行时与定义加载协议、权限收窄、工作区隔离和后台任务边界。**内建 `task` 工具默认不激活，需 `--tools +task` 或 `defaultTools` 显式启用。** |
 | [持久记忆](memory.md) | 记忆的作用域与目录、启用方式、`memory` 工具协议、写入/召回/审计流程、遗忘清理与隐私边界。**默认关闭，需 `KIANA_MEMORY=1`。** |
 | [IDE 集成](ide.md) | 通过 `~/.kiana/ide/*.lock` 发现编辑器、建立 MCP Streamable HTTP 连接、发送 `ide/contextUpdate` 与处理 diff 通知。**当前仅包含 kiana 侧客户端，需外部 IDE 插件配合。** |
 
@@ -101,7 +101,7 @@ alpha 阶段各能力的接线程度不同，读具体页面前可以先看这�
 | MCP、Hooks、Skills/扩展/主题 | 已实现 | [MCP](mcp.md)、[Hooks](hooks.md)、[Skills 与扩展](skills-and-extensions.md) |
 | Daemon 事件服务 | 已实现；默认只监听 `127.0.0.1:0`，可用 `--serve-addr` 覆盖 | [Daemon](daemon.md) |
 | 持久记忆 | 已实现并接入会话，但**默认关闭**；无 `/memory` 命令、无 `kiana memory` 子命令、无 settings 开关，用 `KIANA_MEMORY=1` 启用 | [持久记忆](memory.md) |
-| 子代理 | 运行时与定义加载器已实现，但**未暴露**为 CLI/TUI 工具或子命令 | [子代理](subagents.md) |
+| 子代理 | 运行时与定义加载器已实现；内建 `task` 工具默认不激活，需显式启用 | [子代理](subagents.md) |
 | IDE 集成 | 仅 kiana 侧客户端接线，需要外部 IDE 插件写 lockfile 并提供 MCP 端点 | [IDE 集成](ide.md) |
 | 国际化 | 仅约 20 个固定文案 key，`zh` 不会让整个界面变成中文 | [国际化](i18n.md) |
 

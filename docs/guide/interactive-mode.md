@@ -42,7 +42,19 @@ kiana --use-theme dark
 
 - `--mode text` 是默认值；只要有 TTY、没有 `--print`，仍然进入交互模式。
 - `--mode <mode>` 缺值时直接报错，不会消费下一个参数。
-- `kiana --version` 输出 `1.4.0`，而 workspace 包版本是 `0.1.0`。前者是刻意保留的 TS 兼容常量，不是构建错误。
+- `kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自 `CARGO_PKG_VERSION`。
+
+### 崩溃恢复提示
+
+交互模式启动时会读取 `<agentDir>/crashes.json`（`agentDir` 默认 `~/.kiana/agent`，可用 `KIANA_CODING_AGENT_DIR` 覆盖）。如果上一次运行以未捕获异常或致命错误退出，启动横幅会显示一条警告，附带崩溃时间与退出原因摘要，并提示三条出路：
+
+- `kiana --continue`：恢复最近的会话，崩溃前的对话上下文都还在；
+- `/resume`：打开会话选择器，从历史会话中挑选要恢复的一个；
+- `/bug`：上报问题；崩溃摘要会自动附在诊断信息里。
+
+这条警告只出现一次：读取后崩溃记录会被标记为 `notified`。崩溃记录最多保留 5 条、有效期 7 天；没有记录（上次正常退出）、记录已提示过或已过期时都不会显示警告，因此正常退出不会被误报成崩溃。
+
+提示不改变会话选择逻辑：默认仍然新建会话，只有显式使用 `--continue` / `--resume` / `--session` 才会恢复旧会话。`--print`、`--mode json`、`--mode rpc` 等非交互模式不输出启动横幅，也不会显示这条提示。
 
 ## 界面组成
 
@@ -70,7 +82,7 @@ kiana --use-theme dark
 
 ## 斜杠命令
 
-在编辑器中输入 `/` 会打开命令补全。内建斜杠命令共 24 个：
+在编辑器中输入 `/` 会打开命令补全。内建斜杠命令共 25 个：
 
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
@@ -86,6 +98,7 @@ kiana --use-theme dark
 | `/copy` | — | 复制最后一条 agent 消息到剪贴板 | — |
 | `/name` | `[name]` | 设置会话显示名 | 省略名称时显示当前名称；没有名称时提示 `Usage: /name <name>` |
 | `/session` | — | 显示会话信息与统计 | — |
+| `/diff` | `[path]` | 显示会话累计的工作区改动 | Kiana 原生新增命令。只读；先列文件清单与增删行数，再逐文件展示 unified diff。基线为 `HEAD`（尚无提交时对比空树），因此包含已暂存、未暂存与 untracked 改动；会话期间产生的 commit 已包含在 `HEAD` 中，不单独展示。带 `path` 时只显示该路径（相对当前工作目录）。非 git 工作区提示仅支持 git 工作区 |
 | `/changelog` | — | 显示 changelog 条目 | — |
 | `/hotkeys` | — | 显示当前键位下的快捷键表 | 表格按生效键位渲染，并追加扩展注册的快捷键 |
 | `/fork` | — | 从之前的用户消息创建 fork | 打开用户消息选择器 |
@@ -101,12 +114,12 @@ kiana --use-theme dark
 
 ### 面板命令
 
-以下命令由 TUI 面板注册表提供，不属于上面的 24 项内建命令表：
+以下命令由 TUI 面板注册表提供，不属于上面的 25 项内建命令表：
 
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
 | `/permissions` | — | 打开权限面板 | Allow / Ask / Deny / Workspace 四页；查看、新增、删除规则，切换权限模式，管理工作区目录。工作区目录删除当前版本尚未接线，会提示不支持 |
-| `/tasks` | — | 打开后台任务面板 | 列出 agent / shell / monitor 任务，查看详情、刷新、取消；任务功能未启用时显示提示 |
+| `/tasks` | — | 打开后台任务面板 | 列出 agent / shell / monitor 任务，查看详情、刷新、取消；详情页按 `Enter` / `o` 打开只读的输出尾部视图（`↑`/`↓` 滚动、`PageUp`/`PageDown` 翻页、`r` 重读、`Esc` 返回详情），只读取最后 32 KiB / 200 行并标记截断；文件缺失显示提示，任务仍在运行时标注“输出可能继续增长”；任务功能未启用时显示提示 |
 | `/mcp` | — | 打开 MCP 管理面板 | 仅精确 `/mcp` 打开面板；`/mcp login`、`/mcp logout`、`/mcp reconnect` 等带子命令的形式仍由内建 MCP 扩展处理 |
 
 除内建命令外，扩展还可以注册命令：
@@ -117,13 +130,38 @@ kiana --use-theme dark
 | `/llama` | 内建 `llama.cpp` 扩展 | 仅交互模式可用；`--no-extensions` 会连同其它内建扩展一起关闭 |
 | `/skill:<name> [args]` | skills | 仅当 `enableSkillCommands` 为真时注册；`/skill:deactivate <name>` 或 `/skill:off <name>` 显式停用 |
 | `/<template-name> [args]` | prompt templates | 名称精确匹配、大小写敏感；未命中时按普通输入处理 |
-| `/debug` | 内部调试命令 | 不在 24 项内建命令表中，也不进入自动补全；把当前渲染行与会话消息写入 `<agentDir>/kiana-debug.log` |
+| `/debug` | 内部调试命令 | 不在 25 项内建命令表中，也不进入自动补全；把当前渲染行与会话消息写入 `<agentDir>/kiana-debug.log` |
 
 注意：
 
 - 本仓库**没有** `/help` 斜杠命令。查看帮助请运行 `kiana --help` 或 `kiana <command> --help`。
-- `/settings`、`/tree`、`/session`、`/hotkeys`、`/fork`、`/trust`、`/logout`、`/new`、`/resume`、`/quit` 等命令只匹配精确文本，带参数时不会按该命令处理（`/model`、`/thinking`、`/export`、`/import`、`/bug`、`/name`、`/login`、`/compact` 支持参数）。
+- `/settings`、`/tree`、`/session`、`/hotkeys`、`/fork`、`/trust`、`/logout`、`/new`、`/resume`、`/quit` 等命令只匹配精确文本，带参数时不会按该命令处理（`/model`、`/thinking`、`/export`、`/import`、`/bug`、`/name`、`/login`、`/compact`、`/diff` 支持参数）。
 - 压缩或流式回复期间，普通命令的排队规则见下一节。
+
+### 会话选择器（`/resume`）
+
+`/resume` 打开会话选择器，默认加载当前目录（Current Folder）的会话，可切换到全部会话。
+
+| 键 | 作用 |
+| --- | --- |
+| `Up` / `Down`、`PageUp` / `PageDown` | 移动选中项；预览展开时会跟随刷新 |
+| `Enter` | 恢复选中会话 |
+| `Esc` / `Ctrl+C` | 取消 |
+| `Tab` | 在 Current Folder 与 All 之间切换作用域 |
+| `Ctrl+S` | 切换排序（Threaded / Recent / Relevance） |
+| `Ctrl+N` | 只显示有名称的会话 |
+| `Ctrl+P` | 显示/隐藏会话文件路径 |
+| `Ctrl+R` | 重命名选中会话 |
+| `Ctrl+D` / `Ctrl+Backspace` | 删除选中会话（需要确认；当前活动会话禁止删除） |
+| `→` | 展开/收起选中会话的最近消息预览 |
+
+预览行为：
+
+- 展开后展示选中会话最近 5 条消息的摘要（用户消息、assistant 回复与工具调用，每条截断到约 120 个字符）。
+- 只为选中项读取该会话文件的尾部（默认 64 KiB，尾部没有完整消息时逐级放大，上限 1 MiB），不会为整个列表加载 transcript；上下移动选中项时重新读取对应会话。文件不可读或没有可展示消息时，退回会话列表已有的 message 文本摘要。
+- 预览是只读展示，不修改任何会话；删除、重命名流程保持不变。
+- 终端宽度不足（小于 60 列）时，预览展开后改为只显示预览内容的全屏形式，列表暂时隐藏，再按 `→` 返回列表。
+- 搜索框有内容时 `→` 仍用于移动搜索光标；只有搜索词为空（或预览已展开、此时按键用于收起）时才切换预览。
 
 ## 排队消息（Steering / Follow-up / 待发消息）
 
@@ -227,7 +265,7 @@ kiana --no-themes
 | `fullscreenCopyOnSelect` | `true`（默认）/ `false` | 选中文本后自动复制；关闭后可用 `Ctrl+X` 复制选区 |
 | `fullscreenWheelScrollLines` | `auto`（默认）/ 数字 | 鼠标滚轮每格滚动行数；`auto` 会在快速滚轮时加速 |
 
-恢复提示 `To resume this session:` 与 `fullscreenExitOutput` 无关：只要 stdout 是 TTY、会话已持久化且会话文件存在，任何正常退出（包括 `transcript` 与 `resume-hint` 两种模式）都会打印；信号退出路径不打印。
+恢复提示 `To resume this session:` 与 `fullscreenExitOutput` 无关：只要 stdout 是 TTY、会话已持久化且会话文件存在，任何正常退出（包括 `transcript` 与 `resume-hint` 两种模式）都会打印；信号退出路径不打印。崩溃退出（未捕获异常或致命错误）走另一条路径：它不打印这条恢复提示，而是在下次启动时显示崩溃恢复警告（见“崩溃恢复提示”）。
 
 全屏模式快捷键（默认值）：
 
@@ -311,7 +349,8 @@ kiana --no-themes
 - **TUI 模式切换受 overlay 限制**：先关闭选择器、审批卡等活动 overlay。
 - **`/share` 需要外部服务与凭据**：gist 与 Radius 的真实网络路径当前未做冒烟验证（未验证）。
 - **平台范围**：当前只在 Linux x86_64 上构建与验证；macOS/Windows 的键位与终端行为未实测。
-- **新帧写端不是默认路径**：第 12 周的 `FrameWriter` / `TranscriptLedger` 实验渲染核心没有替换默认 TUI 输出路径；乐观待发消息队列默认开启，但这不等于“整条新渲染核心默认启用”。
+- **没有“新帧写端”开关**：第 12 周的 `FrameWriter` / `TranscriptLedger` 是独立实验实现，没有生产调用点；默认 TUI 写端只有 `Regular` / `Fullscreen` 两种，没有任何环境变量能把输出切换到帧写端。`KIANA_NEXT_RENDER_CORE` 只控制乐观待发消息队列（默认开启；`0` / `false` / `no` / `off` 关闭），不等于“整条新渲染核心已启用”。
+- **完成通知依赖终端支持**：回合结束与后台任务完成会发送 OSC 9 桌面通知（`notifications.enabled`，默认开启，可在 `/settings` 的 `Desktop notifications` 关闭）。iTerm2、kitty、WezTerm、Windows Terminal 等支持该序列，其它终端会忽略；用户主动打断的回合不发送。后台任务的完成记录要等到**下一次运行开始时**才注入会话，因此对应通知也在那时到达，而不是任务结算的瞬间。
 
 ## 相关页面
 

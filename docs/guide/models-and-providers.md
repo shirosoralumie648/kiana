@@ -4,8 +4,8 @@
 怎样选模型，交互模式里的 `/model`、`/scoped-models`、`/thinking` 怎样切换模型与思考等级，以及
 `kiana auth` 三个子命令和 `/login`、`/logout` 的当前行为。
 
-> 版本与平台口径见 [快速开始](getting-started.md#版本说明)：workspace 包版本 `0.1.0`，
-> `kiana --version` 输出 `1.4.0`（TS 兼容常量）；当前只在 Linux x86_64 上验证。
+> 版本与平台口径见 [快速开始](getting-started.md#版本说明)：`kiana --version` 输出 workspace
+> 包版本（当前 `0.1.0`）；当前只在 Linux x86_64 上验证。
 
 ## 快速开始
 
@@ -573,7 +573,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 - **`oauth: "radius"` 依赖 `baseUrl`**：缺了会在合成 provider 阶段报错。
 - **没有 `kiana login` / `kiana logout` CLI**：登录登出只在交互模式。
 - **平台**：只验证 Linux x86_64；跨平台行为未实测。
-- **版本**：`kiana --version` 是 `1.4.0`，workspace 包是 `0.1.0`，这是有意的 TS 兼容常量。
+- **版本**：`kiana --version` 与 workspace 包版本一致，当前为 `0.1.0`。
 
 ### 常见错误
 

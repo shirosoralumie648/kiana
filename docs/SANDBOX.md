@@ -25,10 +25,11 @@
 3. Landlock：内核支持且策略要求的网络限制可被满足。
 4. 都没有：**fail-closed**，`spawn` 返回 `SandboxError::Unavailable`。
 
-Landlock 没有减法规则：自动选择时，只要策略里列出了需要保持只读的子路径
-（`workspace-write` 默认总会列出 `.git` / `.kiana`，与它们当前是否已创建无关），
-就不会退回 Landlock，而是 fail-closed；需要在这类宿主上接受较弱的隔离时，必须显式
-设置 `KIANA_SANDBOX=landlock`。
+Landlock 没有减法规则：自动选择在 bubblewrap 不可用、Landlock 可用时会降级到
+Landlock，此时 `workspace-write` 可写根内的 `.git` / `.kiana` 不再只读。降级会向
+stderr 打印一次进程级警告（稳定事件名 `sandbox.degraded`），并通过
+`SandboxManager::degradation()` 暴露结构化信息；显式 `KIANA_SANDBOX=bwrap` /
+`landlock` 不会在失败时改用另一个后端。两种后端都不可用时才 fail-closed。
 
 `KIANA_SANDBOX=none` 是显式放行；策略仍需沙箱但后端不可用时不会自动放行。
 `KIANA_SANDBOX_POLICY` 的无法识别值同样 fail-closed（第一条命令报错），不会被当成

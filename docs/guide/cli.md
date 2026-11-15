@@ -50,7 +50,7 @@ kiana [options] [--] [@files...] [messages...]
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
 | `--help`, `-h` | 无 | 打印帮助并退出 `0`；子命令用 `kiana <command> --help` |
-| `--version`, `-v` | 无 | 打印 `1.4.0` 并退出 `0`（版本差异见 [快速开始](getting-started.md#版本说明)） |
+| `--version`, `-v` | 无 | 打印 workspace 包版本（当前 `0.1.0`）并退出 `0`（见 [快速开始](getting-started.md#版本说明)） |
 | `--tui-mode <mode>` | `fullscreen`（默认）/ `regular` | 本次运行的 TUI 模式；未给时读 settings `tuiMode` |
 | `--` | 无 | 结束选项解析，其后 token 全部按消息 / `@file` 处理 |
 
@@ -181,6 +181,7 @@ kiana --no-mcp
 | `--permission-mode <mode>` | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` | 覆盖本次运行的权限模式 |
 | `--allow <rule>` | 规则文本 | 追加允许规则；可重复 |
 | `--deny <rule>` | 规则文本 | 追加拒绝规则；可重复；deny 永远优先 |
+| `--yes`, `-y` | 无 | print/json 无头模式把无 UI 的 `Ask` 当作 Allow once；不是 bypass，`Deny` 仍优先 |
 | `--add-dir <dir>` | 目录 | 追加可写工作区根；可重复 |
 | `--approve`, `-a` | 无 | 本次运行信任项目本地文件 |
 | `--no-approve`, `-na` | 无 | 本次运行忽略项目本地文件 |
@@ -230,7 +231,9 @@ kiana --add-dir ../shared-lib
 - 只给 `--allow` / `--deny` 而未给 `--permission-mode` 时，会以 `default` 模式创建权限引擎；
   未匹配的操作仍会询问（非交互下按拒绝处理）。
 - CLI 的 `--allow` / `--deny` 只影响当前进程，不写回 `settings.json`。
-- print/json 模式没有审批 UI，任何 `Ask` 都按拒绝处理；没有 `--yes` 自动批准。
+- print/json 模式没有审批 UI，`Ask` 默认按拒绝处理。`--yes` / `-y` 把这种“没有 UI 可问”的
+  `Ask` 当作 Allow once（会写 `permission_decided` 审计事件）；它不是 bypass：`Deny` 规则、
+  灾难性命令检查与权限模式仍然生效。详见[无头模式](headless.md#自动批准--yes)。
 - settings 的 `permissions.disableBypassPermissionsMode` 可以禁止 `bypass`；managed 策略还可以
   限制可用的 allow 规则和 MCP 服务器列表。
 
@@ -751,7 +754,7 @@ kiana --permission-mode read-only -p "Review src/"
 | `--name --foo` 把 `--foo` 当成名字 | `--name` 会消费下一个 token，即使它以 `-` 开头；名字为空时另行报错 |
 | 以 `-` 开头的 prompt 被当成选项 | 用 `kiana -p -- "- ..."` |
 | `--list-models -foo` 没有按搜索串处理 | 搜索串不能以 `-` 或 `@` 开头，否则退化为无搜索 |
-| print 模式里写文件/执行命令被拒绝 | 非交互模式没有审批 UI，`Ask` 按拒绝处理；改用 `--allow`、`accept-edits` 或在可信环境用 `bypass` |
+| print 模式里写文件/执行命令被拒绝 | 非交互模式没有审批 UI，`Ask` 按拒绝处理；加 `--yes` 自动按 Allow once 批准，或改用 `--allow`、`accept-edits`、`bypass` |
 | 没有配置权限却期望审批 | 默认 `workspace`：工作区内自动放行，区外/不可分析调用才询问；需要逐次询问请显式 `--permission-mode default` |
 | `--fork` / `--session-id` 报冲突 | 按“会话”一节的互斥规则去掉冲突项 |
 | `--serve` 启动失败 | 先确认有可用模型；再检查 `--serve-addr` 是否是合法的 `host:port` |

@@ -485,33 +485,21 @@ owner 全文再扫一遍；同样地 `spec/ca-tools-compaction-export.md` §8.1 
 
 ## G5 版本常量与包装配（需决策）
 
-### G5.1 `VERSION` / `KIANA_AI_VERSION` = `"1.4.0"` vs workspace `0.1.0`
+### G5.1 产品 `VERSION` 与独立 `KIANA_AI_VERSION` / `KIANA_ENV_VERSION`
 
-- `spec/ca-cli.md` §2.6 定义 `pub const VERSION: &str; // "1.4.0"`；`spec/ca-interactive-mode.md` §2 也说
-  `VERSION = pkg.version || "0.0.0"`（当前 1.4.0）。
-- `spec/ai-api-other.md` 定义 `KIANA_AI_VERSION = "1.4.0"`（`utils/version.ts`）。
-- 根 `Cargo.toml` 的 `[workspace.package] version = "0.1.0"`。
+- 历史 TS 规范把 `VERSION` 与 `KIANA_AI_VERSION` 都定义为 `"1.4.0"`；ADR-015 后不再要求产品版本对齐 TS。
+- 根 `Cargo.toml` 的 `[workspace.package] version = "0.1.0"` 是 Kiana 产品版本的唯一来源。
+- `spec/ai-api-other.md` 的 `KIANA_AI_VERSION = "1.4.0"`（`utils/version.ts`）仍是独立 AI 客户端契约。
 
-规范没有说明 Rust 侧 `VERSION`/`KIANA_AI_VERSION` 是硬编码 `"1.4.0"`、读 `CARGO_PKG_VERSION`、还是由 CI 注入
-（类似 `KIANA_ENV_VERSION`）。`ARCHITECTURE.md` §4.5 只定义了 `KIANA_ENV_VERSION`。
+影响：`kiana --version`、changelog 产品版本标题与安装遥测使用 `VERSION`；AI detailed User-Agent
+使用 `KIANA_AI_VERSION`；daemon/hello 的版本对齐使用 `KIANA_ENV_VERSION`。三者不能全局替换或强行相等。
 
-影响：`kiana --version`、User-Agent (`kiana/1.4.0 (...)`)、changelog 版本标题、`env_version_matches_npm_package`
-测试都会依赖它；若 Rust 版发 `0.1.0`，与 TS 的黄金测试会不一致。
-
-建议：架构者决定（建议与 `KIANA_ENV_VERSION` 同模式：`build.rs` 注入 `KIANA_CODING_AGENT_VERSION`/`KIANA_AI_VERSION`，
-CI 取 `packages/{coding-agent,ai}/package.json`），并写进 ARCH §4.5 + §8。
-
-**结论（已决 / decided，ARCH §8 第 24 条）**：**字面量**，`"1.4.0"`（= 两个 `package.json` 的
-当前 `version`）。已落地：`kiana_ai::KIANA_AI_VERSION`（`crates/kiana-ai/src/utils/version.rs`，`lib.rs`
-再导出）与 `kiana_core::config::{VERSION, PACKAGE_NAME, APP_NAME, APP_TITLE, CONFIG_DIR_NAME}`
-（`crates/kiana-core/src/config.rs`）。**不读 `CARGO_PKG_VERSION`**（workspace 是 0.1.0）、
-**不新增**构建期注入变量；CI 校验这两个常量分别等于对应 `package.json` 的 `version`。
-`kiana-env` 的 `KIANA_ENV_VERSION` 保持既有构建期注入（daemon 独立二进制，已有 build.rs）。注入点未设置时
-回退 **`packages/env/package.json#version` 的字面量 `1.4.0`**（`crates/kiana-env/build.rs` 的 `NPM_VERSION`），
-不回退 `CARGO_PKG_VERSION`：参照 daemon 的 `build.rs` 读 `../package.json`，上报值永远是 npm 包版本，
-crate 版本 `0.1.0` 会偏离它（`tests/version.rs::env_version_matches_npm_package` 对比 `--version` 输出
-与 `hello.version`）。此决定同步到 `ARCHITECTURE.md` §4.5/§8 第 7 条与
-`spec/env-evals-durable-testing.md` §2.2.1。
+**结论（已修订，ARCH §8 第 24 条）**：`kiana_core::config::VERSION = env!("CARGO_PKG_VERSION")`，
+编译期读取 workspace 产品版本，不新增构建期注入变量，也不再对齐 `packages/coding-agent/package.json`。
+`kiana_ai::KIANA_AI_VERSION`（`crates/kiana-ai/src/utils/version.rs`）保持独立字面量 `1.4.0`，由 CI 对齐
+`packages/ai/package.json`。`kiana-env` 的 `KIANA_ENV_VERSION` 保持既有构建期注入（daemon 独立二进制，
+已有 build.rs）；注入点未设置时回退 `packages/env/package.json#version` 的字面量 `1.4.0`，不回退
+`CARGO_PKG_VERSION`，并继续由 `tests/version.rs::env_version_matches_npm_package` 校验。
 
 ### G5.2 npm 包是否继续发布
 

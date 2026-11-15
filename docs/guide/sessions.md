@@ -4,9 +4,8 @@
 `/clone`、`/compact`、`/export`、`/import`、`/share` 各自做什么，以及 compaction、自动重试、
 continuity（执行所有权、checkpoint、后台任务）的当前实现和限制。
 
-> 版本说明：本仓库 workspace 包版本是 `0.1.0`，但 `kiana --version` 输出 `1.4.0`。后者来自
-> `kiana-core` 的 TS 兼容常量，是有意保留的差异，不是构建错误。当前只在 Linux x86_64 上
-> 验证；macOS/Windows 行为未实测。
+> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自
+> `CARGO_PKG_VERSION`。当前只在 Linux x86_64 上验证；macOS/Windows 行为未实测。
 
 ## 快速开始
 
@@ -77,8 +76,13 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 - 条目用 `id` 与 `parentId` 组成树；`message`、`model_change`、`thinking_level_change`、`compaction`、
   `branch_summary`、`custom`、`custom_message`、`label`、`session_info`、`usage`、`context_edit` 等类型
   都可能出现。`session_info` 的最新一条决定会话显示名。
-- 打开 v1/v2 旧会话时会在加载阶段自动迁移到 v3，并**直接重写原文件**；没有备份文件。需要保留旧文件时
-  先自行复制。
+- 打开 v1/v2 旧会话时会在加载阶段自动迁移到 v3，并重写原文件。重写**之前**会把原文件复制为
+  同目录的 `<会话文件名>.bak-<UTC 时间戳>`（时间戳里的 `:`/`.` 换成 `-`，例如
+  `2026-11-08T10-00-00-000Z_0194f0e2-....jsonl.bak-2026-11-13T08-30-00-123Z`）；同名备份已存在
+  时追加 `-1`、`-2` 序号。每个会话只保留最近 5 个由本机制生成的 `.bak-*` 备份，更旧的会自动
+  删除（不会碰其它文件）。备份失败会**中止迁移并报错**，原文件保持未迁移状态。
+- 会话文件损坏时不要手工编辑；先用体检/修复 API 确认问题与修复方案，见
+  [troubleshooting](troubleshooting.md#会话文件损坏)。
 - 会话列表通过扫描目录下的 `.jsonl` 并读取 header 得到；没有合法 header 的文件不会被当成会话。
 
 ## 用 CLI 选择会话
@@ -290,7 +294,7 @@ continuity 默认**关闭**。它是一组会话级可靠性能力，不是会�
 - 后台任务：`bash` 工具可以 `background=true`。
 - 验收记录（acceptance）：记录工具执行回执，供验收 criteria 使用。
 
-启用方式（二选一）：
+启用方式（任选一种）：
 
 ```json
 { "continuity": true }
@@ -304,17 +308,53 @@ continuity 默认**关闭**。它是一组会话级可靠性能力，不是会�
     "execution": true,
     "checkpoints": true,
     "background": true,
+    "work": true,
     "acceptance": true
   }
 }
 ```
 
-环境变量方式：`KIANA_CONTINUITY=1` 启用；`KIANA_CONTINUITY_DIR` 覆盖状态目录；
-`KIANA_CONTINUITY_EXECUTION`、`KIANA_CONTINUITY_CHECKPOINTS`、`KIANA_CONTINUITY_BACKGROUND`、
-`KIANA_CONTINUITY_ACCEPTANCE` 可分别设为 `0`/`false`/`off` 关闭子功能。**没有 `--continuity`
-CLI flag**；`continuity` 也不是 settings schema 的 58 个类型化键之一，而是运行时读取的原始键。
+```json
+{ "continuity": { "enabled": false, "checkpoints": true } }
+```
 
-状态目录默认 `<agentDir>/continuity`，子目录为 `executions/`、`checkpoints/`、`background/`。
+总开关只决定**未显式设置的分项**的默认值：总开关开启时五个分项默认全开（`continuity: true`
+与上面的完整对象等价）；总开关关闭或未设置时默认全关。对象里显式写出的分项值优先于默认值，
+所以 `{ "enabled": false, "checkpoints": true }` 只开启 checkpoint，其余分项保持关闭。
+向后兼容：对象缺省 `enabled` 仍视为整体启用，`{ "continuity": { "checkpoints": false } }`
+只关闭 checkpoint，其它分项保持开启。
+
+环境变量同理：`KIANA_CONTINUITY` 只提供默认值（`1`/`0`）；`KIANA_CONTINUITY_EXECUTION`、
+`KIANA_CONTINUITY_CHECKPOINTS`、`KIANA_CONTINUITY_BACKGROUND`、`KIANA_CONTINUITY_WORK`、
+`KIANA_CONTINUITY_ACCEPTANCE` 是显式分项开关，真值语义与其它开关一致
+（`1`/`true`/`yes`/`on` 为真，其余为假）。显式分项值始终优先：
+
+- `KIANA_CONTINUITY=1` 加 `KIANA_CONTINUITY_CHECKPOINTS=0`：只关闭 checkpoint；
+- 总开关未设置或为 `0`，`KIANA_CONTINUITY_CHECKPOINTS=1`：单独开启 checkpoint，其余分项仍关；
+- 总开关未启用且没有任何显式 `true` 分项时整体关闭。
+
+`KIANA_CONTINUITY_DIR` 覆盖状态目录。**没有 `--continuity` CLI flag**；`continuity` 也不是
+settings schema 的 59 个类型化键之一，而是运行时读取的原始键。
+
+settings 里出现 `continuity` 键时，环境变量只作为部署侧 kill-switch（只能关闭，不能重新打开
+settings 未启用的分项）；settings 显式 `continuity: false` 是整体硬关闭，环境变量不能回退打开。
+对象把五个分项全部显式关闭时同样视为整体关闭（例如
+`{ "continuity": { "enabled": true, "execution": false, "checkpoints": false, "background": false, "work": false, "acceptance": false } }`）。
+
+状态目录默认 `<agentDir>/continuity`，子目录为 `executions/`、`checkpoints/`、`background/`、
+`work/`，只创建已启用分项对应的子目录。
+
+### 分项依赖关系
+
+- `execution`、`checkpoints`、`acceptance` 相互独立，可任意单独开启；acceptance 的回执采集不依赖
+  checkpoint，checkpoint 也不需要执行所有权。
+- `background` 的普通 bash 后台任务（`background=true`）独立于 `work`；`work` 的前台 Work 账本
+  也独立于 `background`。
+- **后台子代理 Work 是唯一组合能力**：`spawn_subagent_with_work_in_background` 同时需要
+  `background` 与 `work`。只开启其中之一时调用会返回明确错误
+  （`background work requires continuity.background` 或
+  `background work requires a durable work store`），不会静默降级。平台不会自动替用户打开
+  另一个分项，需要两者都显式启用。
 
 ### 执行所有权
 
@@ -333,8 +373,10 @@ CLI flag**；`continuity` 也不是 settings schema 的 58 个类型化键之一
 - 跳过 root/home（及 home 祖先）、`node_modules`、`target`、`.git`、`.kiana`；超过 20,000 个文件或
   256 MiB 时跳过该次快照。
 - 恢复只还原“当前内容仍等于 agent 最后一次写入”的文件；用户手改、符号链接、嵌套 repo 等会被跳过。
-- **当前实现限制**：没有 `/checkpoint`、`/restore` 斜杠命令，也没有对应 CLI flag；恢复入口只在
-  Rust SDK 的 `AgentSession::restore_checkpoint`，TUI 尚未接。
+- **恢复入口需要 continuity**：启用 continuity 后，TUI 与 `-p` 文本模式的 `/restore` 会预览最新
+  checkpoint，只有 `/restore confirm` 才真正写回工作区；未启用时输出
+  `Checkpoints are not enabled for this session.`。没有对应 CLI flag；Rust SDK 也可用
+  `AgentSession::restore_checkpoint`。
 
 ### 后台任务
 
@@ -359,8 +401,9 @@ The task continues after this turn; its terminal status is delivered to this ses
 - 进程崩溃后**没有进程收养/重跑**：生产构造没有配置 resumer，下次 sweep 会把仍在 Running
   的记录终止为 `interrupted/process_lost`。恢复尝试计数上限默认 3，仅在配置了 resumer 时
   才会真正重跑。
-- 当前没有列出、查看或取消后台任务的斜杠命令/CLI；取消入口只在 Rust API
-  `AgentSession::cancel_background_task`。
+- 启用 continuity 后，TUI 的 `/tasks` 面板可列出后台任务并取消 Running 任务；`-p` 文本模式的
+  `/tasks` 只输出列表。未启用时输出 `Background tasks are not enabled for this session.`；
+  取消也可用 Rust API `AgentSession::cancel_background_task`。
 - continuity 未启用或 background 子功能关闭时，`background: true` 会报
   `background execution requires continuity (set the continuity setting or KIANA_CONTINUITY=1)`；
   不会静默改成前台执行。
@@ -369,8 +412,10 @@ The task continues after this turn; its terminal status is delivered to this ses
 
 continuity 开启且 `acceptance` 启用时，会为工具执行保存回执（参数/输出的 SHA-256、状态、序号），
 并可对 `file:<path> exists|non-empty|json-valid|csv-columns:...`、`file_written:<path>`、
-`tests_passed:<command>` 等 criteria 做判定。当前**没有用户命令查看验收报告**，它主要供 SDK/子代理
-运行时使用；没有匹配执行的 criteria 结果为 Unverified，不会静默通过。
+`tests_passed:<command>` 等 criteria 做判定。启用 continuity 后，用户可在 TUI 或 `-p` 文本模式用
+`/work verify` 复核、`/work accept` 接受；`/work accept --force --reason <text>` 记录为
+`user_accepted_unverified`，不会伪装成独立验证通过。RPC 客户端对应 `work.verify`、`work.accept`、
+`work.reject`。没有匹配执行的 criteria 结果为 Unverified，不会静默通过。
 
 ## 导出、导入与分享
 
@@ -418,7 +463,20 @@ JSONL 导出会写一个新的 header（`version: 3`，不带 `parentSession`）
 
 ### `/share`
 
-`/share` 把当前会话导出并上传，成功后状态栏显示链接：
+`/share` 把当前会话导出并上传，成功后状态栏显示链接。
+
+交互 TUI 在上传前会弹出 `Share session` 确认框，展示：
+
+- **目的地**：按 `sessionShareDestination` 解析。`radius` 显示 Radius
+  （`https://radius.kiana.dev`）；`gist` 显示私有 GitHub gist；`auto` 显示 Radius 并注明
+  “未认证时回退私有 GitHub gist”。
+- **规模**：即将上传的 JSONL 记录数与字节数（在内存中汇总，不写盘、不联网）。
+- **内容说明**：上传包含 system prompt、工具定义、全部消息与工具输出，可能含代码与密钥，
+  不做脱敏。
+
+选项为 `Cancel` / `Share`，默认焦点在 `Cancel`；按 Esc 也取消（显示 `Share cancelled`）。
+只有选择 `Share` 才会执行导出与上传。`--print`、`--json`、RPC 等无头路径没有交互 UI，
+不弹确认框，行为与之前一致。
 
 | `sessionShareDestination` | 行为 |
 | --- | --- |
@@ -462,7 +520,7 @@ JSONL 导出会写一个新的 header（`version: 3`，不带 `parentSession`）
 | `retry.provider.*` | object | 见上表 | provider 请求超时与内部重试 |
 | `doubleEscapeAction` | `tree`/`fork`/`none` | `tree` | 空编辑器双击 Esc 的动作 |
 | `treeFilterMode` | 见上文 | `default` | `/tree` 初始过滤模式 |
-| `continuity` | bool 或对象 | 关闭 | continuity 总开关与子功能（原始键，不在 58 个类型化键内） |
+| `continuity` | bool 或对象 | 关闭 | continuity 总开关与分项开关；总开关只提供默认值，分项可独立开启（原始键，不在 59 个类型化键内） |
 
 settings 的层级、项目信任与写入方式见 [设置（settings）](settings.md)。
 
@@ -472,11 +530,13 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 
 - **平台**：只验证 Linux x86_64；会话路径编码、checkpoint 的 `flock`/`O_NOFOLLOW` 等行为在其他平台未实测。
 - **continuity 默认关闭**；没有 `--continuity` flag，必须用 settings `continuity` 或 `KIANA_CONTINUITY=1`。
-- **checkpoint 没有用户入口**：只有写工具执行前自动快照；TUI/CLI 不能列出或恢复 checkpoint，恢复仅在
-  Rust `AgentSession::restore_checkpoint`。
-- **后台任务没有用户入口**：只能通过模型调用 `bash` 的 `background: true` 触发；没有列表/取消命令。
+- **checkpoint 恢复需要 continuity**：只有写工具执行前自动快照；启用 continuity 后 TUI 与 `-p`
+  文本模式可用 `/restore confirm` 恢复，未启用时没有 checkpoint。Rust `AgentSession::restore_checkpoint`
+  仍可用。
+- **后台任务入口需要 continuity**：启用后 TUI 的 `/tasks` 可列出并取消 Running 任务，`-p` 文本模式
+  只列出；未启用时只能通过模型调用 `bash` 的 `background: true`（会报 continuity 必需）。
   终态通知可以在下次启动时重放，但运行中的任务崩溃后不会被收养或重跑。
-- **会话文件迁移会重写原文件**：v1/v2 → v3 自动迁移没有备份。
+- **会话文件迁移会重写原文件**：v1/v2 → v3 自动迁移前保留最多 5 个 `.bak-*` 备份，更旧的备份会删除；重要历史仍应另行归档。
 - **分支位置不持久**：只切换 leaf 而不追加条目时，重开会话 leaf 回到文件最后一条条目。
 - **内存会话不能导出**：`--no-session` 下 `/export` 会失败。
 - **`/import` 需要交互确认**；在 print/RPC 模式没有这个斜杠命令。
@@ -496,7 +556,7 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 | `Nothing to compact (session too small)` | 没有足够历史可压缩 | 继续对话后再试 |
 | `Already compacted` | 分支末尾已是压缩条目 | 无需重复压缩 |
 | `Wait for the current compaction...` | 压缩/树导航进行中再次导航 | 等待当前操作结束 |
-| `background execution requires continuity...` | 未开启 continuity/background | 设置 `continuity` 或 `KIANA_CONTINUITY=1` |
+| `background execution requires continuity...` | 未开启 background 分项 | 设置 `continuity.background: true` 或 `KIANA_CONTINUITY_BACKGROUND=1` |
 | `session is already being executed by ...` | 另一个存活进程持有该会话 claim | 关闭另一个进程，或等待其释放 |
 | `Failed to export session: Cannot export in-memory session to HTML` | 对 `--no-session` 会话执行 `/export` | 去掉 `--no-session`，或先保存会话 |
 | `GitHub CLI is not logged in...` | `/share` 走到 gist 分支但 `gh` 未登录 | `gh auth login`，或配置 Radius |

@@ -2,7 +2,7 @@
 
 本页讲什么：怎样在脚本、CI 和编辑器插件里非交互地运行 kiana。内容包括 `-p` / `--print` 的文本输出、`--mode json` 的 JSONL 事件流、`--mode rpc` 的 JSONL 命令协议，以及 stdin、`@file`、退出码和管道注意事项。flag 的完整清单见 [CLI 参考](cli.md)。
 
-> 版本说明：workspace 包版本是 `0.1.0`，但 `kiana --version` 输出 `1.4.0`。后者来自 `kiana-core` 的 TS 兼容常量（`crates/kiana-core/src/config.rs` 的 `VERSION`），是有意保留的差异，不是构建错误。`v0.1.0-alpha` 只是本地产物目录名，不是 git tag。
+> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。`v0.1.0-alpha` 只是本地产物目录名，不是 git tag。
 
 ## 快速开始
 
@@ -102,6 +102,54 @@ Print / JSON 模式的信号处理：
 | --- | --- | --- |
 | `SIGTERM` | `143` | 只处理 Unix；信号路径不等待输出队列冲刷 |
 | `SIGHUP` | `129` | 只处理 Unix |
+
+## 自动批准（`--yes`）
+
+print/json 模式不绑定交互式 UI。默认情况下，权限层返回 `Ask` 的工具调用会被 fail-closed 拒绝，
+工具结果里的提示是 `No interactive UI is available to approve this action.`。
+
+`--yes`（别名 `-y`）只改变这一种情况：把**没有 UI 可问的 `Ask`** 当作本次允许（Allow once），
+等效于有人在场时点了一次 Allow once。它只在 `-p` / `--mode json` 路径生效；交互模式和 RPC 有
+自己的审批通道，`--yes` 在那里不起作用。
+
+```bash
+kiana --no-session -p --yes "运行 cargo check 并修复明显的编译错误"
+kiana --mode json -y "改完代码后运行 cargo test" \
+  | jq -c 'select(.type=="permission_decided" and .decision=="allow-once")'
+```
+
+边界（很重要）：
+
+- **`--yes` 不是 `bypass`**。`Deny` 决策永远优先：显式 `--deny` / settings 里的 deny 规则、
+  灾难性命令检查（递归强删文件系统根、fork bomb、格式化磁盘等）、`read-only` 模式的拒绝都照常
+  生效。`--yes` 只接管 `Ask` 的“没有 UI”回退，不改变权限引擎的任何判定。
+- **`--yes` 只接管 `Ask`，不改变各权限模式的自身判定**。`read-only` 对写/执行直接返回
+  `Deny`（不是 `Ask`），`--yes` 帮不上忙；反过来，凡是引擎判为 `Ask` 的操作都会被自动批准
+  一次——包括工作区外写入与 `.git` / `.kiana` 写入（`KIANA_SANDBOX_POLICY` 等沙箱策略另有
+  限制时仍可能失败）。需要更窄的授权请显式传 `--permission-mode` 并用规则收窄。
+- **网络工具仍受规则约束**。`web_fetch` 没有独立的“网络开关”；用 `--allow 'tool:web_fetch'`、
+  `--deny 'tool:web_fetch'` 或 `--permission-mode` 控制。同一工具的 Deny/Ask 规则还会通过
+  virtual operations 约束 shell 里的 `curl` / `wget`（Allow 规则不参与 shell 等价操作）。
+- **每次自动批准都有审计事件**。事件流里先出现 `permission_requested`，随后是
+  `permission_decided`，`decision` 为 `"allow-once"`，`reason` 为
+  `Auto-approved by --yes (no interactive UI).`；被拒绝的调用仍然是 `permission_denied`。
+
+与 `--permission-mode bypass` 的区别：
+
+| 项 | `--yes` | `--permission-mode bypass` |
+| --- | --- | --- |
+| 作用范围 | 只把无 UI 的 `Ask` 当作 Allow once | 跳过权限模式判定，不再询问 |
+| `Deny` 规则（`--deny` / settings） | 仍然拒绝 | 仍然拒绝（显式规则优先） |
+| 灾难性命令检查 | 仍然拒绝 | 不执行该检查 |
+| `.git` / `.kiana` 写保护确认 | 作为普通 `Ask` 自动批准一次 | 不执行该确认 |
+| 审计 | 每次都有 `permission_decided`（`allow-once`） | 没有对应审批事件 |
+
+需要更窄的授权时优先用规则或模式，而不是 `--yes`：
+
+```bash
+kiana --no-session -p --permission-mode accept-edits \
+  --allow 'command:cargo test' --allow 'command:cargo check' "修复失败测试"
+```
 
 ## JSON 事件流（`--mode json`）
 
@@ -277,12 +325,7 @@ print("exit", proc.wait())
 
 ## 限制与排查
 
-- **无头模式没有交互审批**。print/json 模式不绑定 UI 上下文；需要审批的工具调用会被拒绝，工具结果中的提示是 `No interactive UI is available to approve this action.`，不存在 `--yes` 这类自动批准开关。请在启动时用 `--allow` 规则或 `--permission-mode` 预先放行，例如：
-  ```bash
-  kiana --no-session -p --permission-mode accept-edits \
-    --allow 'command:cargo test' --allow 'command:cargo check' "修复失败测试"
-  ```
-  规则语法与风险说明见 [权限与审批](permissions.md)。
+- **无头模式没有交互审批**。print/json 模式不绑定 UI 上下文；需要审批的工具调用默认会被拒绝，工具结果中的提示是 `No interactive UI is available to approve this action.`。可以加 `--yes` 把这种 `Ask` 当作 Allow once（见[自动批准（`--yes`）](#自动批准--yes)），或在启动时用 `--allow` 规则 / `--permission-mode` 预先放行。规则语法与风险说明见 [权限与审批](permissions.md)。
 - **非交互模式需要可用模型**。解析不到模型时会在执行 prompt 前以 `1` 退出。
 - **`--mode text` 不等于 `--print`**。脚本里请显式使用 `-p`，或保证 stdin/stdout 不是 TTY。
 - **`--help` / `--list-models` 与 `--print` 或 `--mode` 同用时**，stdout 已被协议占用，帮助文本会写到 stderr，stdout 为空。需要干净帮助请单独运行 `kiana --help`。

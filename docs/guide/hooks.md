@@ -2,7 +2,7 @@
 
 本页讲什么：如何用 settings 里的 `hooks` 对象，在工具调用前后、权限拒绝、prompt 提交、会话开始/结束、回合结束和上下文压缩前后执行本地命令或 HTTP 请求；以及事件、matcher、退出码、JSON 输出契约、超时与排查方法。
 
-版本说明：workspace 包版本是 `0.1.0`，但 `kiana --version` 输出 `1.4.0`（有意保留的 TS 兼容常量，见 `crates/kiana-core/src/config.rs`），两者不一致不是构建错误。
+版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
 
 ## 快速开始
 

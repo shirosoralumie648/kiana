@@ -4,13 +4,13 @@
 
 子代理（subagent）是由父会话派生出的独立代理实例：它有自己的 system prompt、工具集合、transcript、turn/token 预算和终态，运行结束后把结构化结果交回调用方。本页说明 Kiana 当前版本中子代理的定义方式、创建与恢复协议、权限收窄、结果格式、工作区隔离和后台任务边界。
 
-> **当前状态（先读这一节）**：`kiana-session` 已实现子代理运行时（`crates/kiana-session/src/subagent/`）和定义加载器（`crates/kiana-session/src/agent_definition/`），但**没有把子代理暴露成交互式工具或 CLI 子命令**。`kiana --help` 的内建工具说明里没有 `task`、`agent` 或 `subagent` 工具，代码中也没有注册同名内建工具；`--tools` 涉及的 8 个内建工具是 `read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls`（`apply_patch` 仅在模型命中配置时替代 `edit`）。因此普通 CLI/TUI 用户当前不能直接派生子代理；本页的“快速开始”面向嵌入 Kiana 的 Rust 宿主或 SDK 调用方。
+> **当前状态（先读这一节）**：`kiana-session` 已实现子代理运行时（`crates/kiana-session/src/subagent/`）、定义加载器和 opt-in 的 `task` 工具。普通文件操作工具默认激活，但 `task` 默认不激活；在 CLI/TUI 中通过 `--tools +task` 或 settings 的 `defaultTools` 加上 `task` 后，模型可按任务委派子代理。没有独立的子代理 CLI 子命令。下面的“快速开始”先介绍通用宿主 API；只使用 CLI/TUI 时，启用 `task` 即可使用内置或自定义定义。
 
-版本说明：workspace 版本为 `0.1.0`；`kiana --version` 实际输出 `1.4.0`，来自 TS 兼容常量（`crates/kiana-core/src/config.rs` 的 `VERSION`），是有意保留的差异，不是构建错误。
+版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。
 
 ## 快速开始（宿主 API）
 
-当前没有 shell 命令可以创建子代理。下面的流程运行在嵌入 `kiana-session` 的 Rust 程序里。
+`task` 工具由宿主注册但默认不激活。CLI/TUI 用户可用 `kiana --tools +task` 启用，或在 settings 的 `defaultTools` 中加入 `task`；下面的流程则面向嵌入 `kiana-session` 的 Rust 宿主。
 
 ### 1. 写一个定义文件
 
@@ -73,7 +73,7 @@ let outcome = session
     .await?;
 ```
 
-`spawn_named_subagent` 从默认目录（用户、项目、策略，加上内置定义）按名字查找；名字不存在时错误信息会列出可用名字。内置定义始终包含 `general-purpose`、`explore`、`plan`。
+`spawn_named_subagent` 从默认目录（用户、项目、策略，加上内置定义）按名字查找；名字不存在时错误信息会列出可用名字。内置定义始终包含 `general-purpose`、`explore`、`plan`、`reviewer`。
 
 ## 定义子代理
 
@@ -83,7 +83,7 @@ let outcome = session
 
 | 来源 | 位置 | 默认是否加载 | 说明 |
 | --- | --- | --- | --- |
-| `builtin` | 代码内置 | 总是 | `general-purpose`、`explore`、`plan` |
+| `builtin` | 代码内置 | 总是 | `general-purpose`、`explore`、`plan`、`reviewer` |
 | `plugin` | 宿主调用 `AgentDefinitionLoader::add_plugin_dir` | 否 | 插件目录 |
 | `user` | `<agentDir>/agents`（默认 `~/.kiana/agent/agents`） | 是 | 用户级定义 |
 | `project` | `<cwd>/.kiana/agents` | 是 | 项目级定义 |
@@ -366,11 +366,11 @@ Work 是宿主 opt-in 的结构化委派协议（`docs/adr/work-orchestration.md
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 在 TUI/CLI 里找不到创建子代理的工具或命令 | 当前版本没有把子代理暴露成工具/子命令 | 使用宿主 API；不要依赖 `--tools` 里的 `task`/`agent` |
+| 在 TUI/CLI 里模型没有 `task` 工具 | `task` 是 opt-in，默认工具集不包含它 | 启动时加 `--tools +task`，或在 `defaultTools` 中加入 `task`；没有独立的子代理 CLI 子命令 |
 | `kiana --agents ...` 没有加载子代理 | Kiana 核心不解析 `--agents`；只有 `AgentDefinitionLoader::add_flag_json` 这个库入口 | 改用 Markdown 定义文件，或由宿主调用库 API；不要依赖 `--agents` |
 | 定义文件没有被加载 | 加载器只在宿主调用 `load()`/`spawn_named_subagent` 时读取；项目目录也不受信任检查影响 | 确认路径是 `<agentDir>/agents` 或 `<cwd>/.kiana/agents`；检查 `AgentDefinitionLoadReport::errors` |
 | 定义文件报 unknown frontmatter field | 解析器只接受上表字段，且大小写敏感 | 删除或改正字段名；多行 `|`/`>` 也要改成单行/行内写法 |
-| `spawn_named_subagent` 报 unknown subagent | 名字不存在或来源目录没有加载 | 错误信息会列出可用名字；内置 `general-purpose`/`explore`/`plan` 始终可用 |
+| `spawn_named_subagent` 报 unknown subagent | 名字不存在或来源目录没有加载 | 错误信息会列出可用名字；内置 `general-purpose`/`explore`/`plan`/`reviewer` 始终可用 |
 | 子代理没有工具或工具比预期少 | 有效工具 = 父工具表 ∩ `tools` − `disallowedTools`；`tools: []` 是空集 | 检查父会话的 `--tools`/`--exclude-tools`、exposure 和子代理定义 |
 | 子代理工具调用被拒绝 | 父/子权限模式取更严者；headless 下 `Ask` → `Deny` | 提高父模式或调整规则；不要把 `bypass` 给不可信子代理 |
 | 交互式审批没有弹卡 | `run_subagent` 把 `NeedsApproval` 变成 failed tool result | 当前限制；需要审批的场景改用宿主自己的工具循环 |
