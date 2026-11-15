@@ -333,6 +333,30 @@ pub fn node_set_timeout_ms(ms: f64) -> u64 {
 // 输出
 // ---------------------------------------------------------------------------
 
+/// OSC 9 桌面通知序列：`ESC ] 9 ; <text> BEL`。
+///
+/// iTerm2、kitty、WezTerm 与 Windows Terminal 解析该序列并弹系统通知；不支持的终端
+/// 按未知 OSC 丢弃，不会把文本打到屏幕上。OSC 9 没有独立的标题字段，所以正文写成
+/// `"{title}: {body}"`（标题是固定程序名，不随会话变化）。
+///
+/// 两个参数中的控制字符（`ESC`、`BEL`、换行等）会先被去掉：正文里的 `BEL` 会提前
+/// 终止 OSC 序列，把剩余文本当成普通输出打印到屏幕上。调用方负责保证 `body` 简短且
+/// 不含会话内容——这里不做截断，以免悄悄吞掉调用方的语义。
+pub fn format_terminal_notification(title: &str, body: &str) -> String {
+    format!(
+        "\x1b]9;{}: {}\x07",
+        strip_terminal_control(title),
+        strip_terminal_control(body)
+    )
+}
+
+/// 去掉 C0/C1 控制字符（含 `ESC` 与 `BEL`），保留其余字符。
+fn strip_terminal_control(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
 /// stdout 写入钩子：接管时写 stderr，未接管时写真实 stdout。
 ///
 /// 接管是运行时替换输出目标：接管期间**所有**经此钩子的写入（包括 `ProcessTerminal` 的
@@ -1669,6 +1693,11 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
         }
     }
 
+    fn notify(&mut self, title: &str, body: &str) {
+        // OSC 9 - desktop notification (iTerm2/kitty/WezTerm/Windows Terminal).
+        self.write_raw(&format_terminal_notification(title, body));
+    }
+
     fn set_program_status(&mut self, status: &ProgramStatus) {
         // `Clear` 把缓存置空（不保留旧状态）；其它状态缓存下来，等握手确认支持时由
         // `write_program_status` 补发。非 Clear 的缓存会跨 `stop()` 保留（见字段注释）。
@@ -2065,6 +2094,24 @@ mod tests {
     fn env_dimension_matches_js_truthiness() {
         // 与 `Number(x) || fallback` 一致：0/NaN/负数分别按 0 处理或不采用。
         assert_eq!(kiana_json::parse_js_number("123"), 123.0);
+    }
+
+    #[test]
+    fn terminal_notification_uses_osc9_with_title_and_body() {
+        assert_eq!(
+            format_terminal_notification("kiana", "turn complete"),
+            "\x1b]9;kiana: turn complete\x07"
+        );
+    }
+
+    #[test]
+    fn terminal_notification_strips_control_characters() {
+        // 正文里的 `BEL` 会提前终止 OSC 序列，`ESC` 能注入新的控制序列，换行则破坏
+        // 单行通知的假设：三者都必须被去掉，其余字符原样保留。
+        assert_eq!(
+            format_terminal_notification("ki\x1bana", "a\x07b\nc\rd"),
+            "\x1b]9;kiana: abcd\x07"
+        );
     }
 }
 

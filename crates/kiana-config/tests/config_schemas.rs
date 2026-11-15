@@ -260,6 +260,8 @@ fn settings_defaults_match_the_typescript_source() {
     assert!(!defaults.terminal.clear_on_shrink);
     assert!(!defaults.terminal.show_terminal_progress);
 
+    assert!(defaults.notifications.enabled);
+
     assert!(defaults.images.auto_resize);
     assert!(!defaults.images.block_images);
 
@@ -306,7 +308,7 @@ fn settings_defaults_expand_to_a_settings_value() {
 
     let value = serde_json::to_value(&settings).expect("defaults serialize");
     let object = value.as_object().expect("defaults are an object");
-    // §2.7 的全部 31 个顶层键都存在，且没有多余键。
+    // §2.7 的全部 32 个顶层键都存在，且没有多余键。
     let expected_keys = [
         "transport",
         "sessionShareDestination",
@@ -324,6 +326,7 @@ fn settings_defaults_expand_to_a_settings_value() {
         "enableAnalytics",
         "enableSkillCommands",
         "terminal",
+        "notifications",
         "images",
         "doubleEscapeAction",
         "treeFilterMode",
@@ -704,7 +707,7 @@ fn settings_accept_every_literal_and_union_branch() {
 }
 
 #[test]
-fn settings_input_mirrors_the_60_top_level_properties() {
+fn settings_input_mirrors_the_61_top_level_properties() {
     // 顺序即 `SettingsSchema.properties` 的键序（TS 侧 `Object.keys(SettingsSchema.properties)`）。
     let expected = [
         "$schema",
@@ -743,6 +746,7 @@ fn settings_input_mirrors_the_60_top_level_properties() {
         "terminal",
         "images",
         "ui",
+        "notifications",
         "enabledModels",
         "defaultTools",
         "doubleEscapeAction",
@@ -769,7 +773,7 @@ fn settings_input_mirrors_the_60_top_level_properties() {
         "websockets",
     ];
     assert_eq!(SettingsInput::known_keys(), expected);
-    assert_eq!(SettingsInput::known_keys().len(), 60);
+    assert_eq!(SettingsInput::known_keys().len(), 61);
 
     // 运行期视图去掉两个旧字段，其余顺序不变。
     let expected_runtime: Vec<&str> = expected
@@ -778,7 +782,7 @@ fn settings_input_mirrors_the_60_top_level_properties() {
         .filter(|key| *key != "queueMode" && *key != "websockets")
         .collect();
     assert_eq!(Settings::known_keys(), expected_runtime);
-    assert_eq!(Settings::known_keys().len(), 58);
+    assert_eq!(Settings::known_keys().len(), 59);
 
     // `SettingsInput` 接受 input-only 的字段形状。
     let input: SettingsInput = serde_json::from_value(json!({

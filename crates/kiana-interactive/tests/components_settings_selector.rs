@@ -108,6 +108,7 @@ fn probe_config() -> SettingsConfig {
         default_project_trust: DefaultProjectTrust::Ask,
         clear_on_shrink: false,
         show_terminal_progress: false,
+        notifications_enabled: true,
         tui_mode: kiana_config::settings::TuiMode::Fullscreen,
         fullscreen_exit_output: FullscreenExitOutput::Transcript,
         fullscreen_scrollbar: FullscreenScrollbar::Auto,
@@ -756,7 +757,7 @@ const GOLDEN_SETTINGS_MAIN_120: &[&str] = &[
     "  Autocomplete max items            \x1b[38;2;157;165;169m5\x1b[39m",
     "  Clear on shrink                   \x1b[38;2;157;165;169mfalse\x1b[39m",
     "  Terminal progress                 \x1b[38;2;157;165;169mfalse\x1b[39m",
-    "\x1b[38;2;126;136;142m  (1/34)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (1/35)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Automatically compact context when it gets too large\x1b[39m",
     "",
@@ -966,7 +967,7 @@ const GOLDEN_SETTINGS_AT_0_120: &[&str] = &[
     "  Autocomplete max items            \x1b[38;2;157;165;169m5\x1b[39m",
     "  Clear on shrink                   \x1b[38;2;157;165;169mfalse\x1b[39m",
     "  Terminal progress                 \x1b[38;2;157;165;169mfalse\x1b[39m",
-    "\x1b[38;2;126;136;142m  (1/34)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (1/35)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Automatically compact context when it gets too large\x1b[39m",
     "",
@@ -986,7 +987,7 @@ const GOLDEN_SETTINGS_AT_10_120: &[&str] = &[
     "  Transport                         \x1b[38;2;157;165;169msse\x1b[39m",
     "  Session share destination         \x1b[38;2;157;165;169mauto\x1b[39m",
     "  HTTP idle timeout                 \x1b[38;2;157;165;169m30 sec\x1b[39m",
-    "\x1b[38;2;126;136;142m  (11/34)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (11/35)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all\x1b[39m",
     "\x1b[38;2;126;136;142m  at once.\x1b[39m",
@@ -1007,7 +1008,7 @@ const GOLDEN_SETTINGS_AT_20_120: &[&str] = &[
     "  Default project trust             \x1b[38;2;157;165;169mAsk\x1b[39m",
     "  Double-escape action              \x1b[38;2;157;165;169mtree\x1b[39m",
     "  Tree filter mode                  \x1b[38;2;157;165;169mdefault\x1b[39m",
-    "\x1b[38;2;126;136;142m  (21/34)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (21/35)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Disable verbose printing at startup (header: keep only the startup header)\x1b[39m",
     "",
@@ -1017,7 +1018,6 @@ const GOLDEN_SETTINGS_AT_20_120: &[&str] = &[
 const GOLDEN_SETTINGS_AT_30_120: &[&str] = &[
     "> \x1b_kiana:fc\x07 \x1b_kiana:/fc\x07                                                                                                                     ",
     "",
-    "  Tree filter mode                  \x1b[38;2;157;165;169mdefault\x1b[39m",
     "  Warnings                          \x1b[38;2;157;165;169mconfigure\x1b[39m",
     "  Default thinking level per model  \x1b[38;2;157;165;169m1 configured\x1b[39m",
     "  TUI mode                          \x1b[38;2;157;165;169mfullscreen\x1b[39m",
@@ -1027,7 +1027,8 @@ const GOLDEN_SETTINGS_AT_30_120: &[&str] = &[
     "  Fullscreen wheel scrolling        \x1b[38;2;157;165;169m7\x1b[39m",
     "  Theme                             \x1b[38;2;157;165;169mdark\x1b[39m",
     "  Language                          \x1b[38;2;157;165;169mEnglish\x1b[39m",
-    "\x1b[38;2;126;136;142m  (31/34)\x1b[39m",
+    "  Desktop notifications             \x1b[38;2;157;165;169mtrue\x1b[39m",
+    "\x1b[38;2;126;136;142m  (31/35)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X\x1b[39m",
     "",
@@ -1069,6 +1070,7 @@ const GOLDEN_SETTINGS_IDS: &[&str] = &[
     "fullscreen-wheel-scroll-lines",
     "theme",
     "ui-locale",
+    "notifications",
 ];
 
 const GOLDEN_SETTINGS_ITEM_LINES: &[(&str, &str)] = &[
@@ -1172,6 +1174,7 @@ const GOLDEN_SETTINGS_ITEM_LINES: &[(&str, &str)] = &[
     ),
     ("theme", "→ Theme                             dark"),
     ("ui-locale", "→ Language                          English"),
+    ("notifications", "→ Desktop notifications             true"),
 ];
 
 const GOLDEN_SETTINGS_ITEM_DESCRIPTIONS: &[(&str, &[&str])] = &[
@@ -1321,6 +1324,10 @@ const GOLDEN_SETTINGS_ITEM_DESCRIPTIONS: &[(&str, &[&str])] = &[
         "ui-locale",
         &["  Language for the interface (UI only; model answers keep their own language)"],
     ),
+    (
+        "notifications",
+        &["  Send an OSC 9 notification when a turn or background task finishes"],
+    ),
 ];
 const GOLDEN_SETTINGS_NARROW_40: &[&str] = &[
     "> \x1b_kiana:fc\x07 \x1b_kiana:/fc\x07                                     ",
@@ -1335,7 +1342,7 @@ const GOLDEN_SETTINGS_NARROW_40: &[&str] = &[
     "  Autocomplete max items            \x1b[38;2;157;165;169m5\x1b[39m",
     "  Clear on shrink                   \x1b[38;2;157;165;169mfa\x1b[0m\x1b[39m",
     "  Terminal progress                 \x1b[38;2;157;165;169mfa\x1b[0m\x1b[39m",
-    "\x1b[38;2;126;136;142m  (1/34)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (1/35)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Automatically compact context when\x1b[39m",
     "\x1b[38;2;126;136;142m  it gets too large\x1b[39m",

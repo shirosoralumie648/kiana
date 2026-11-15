@@ -136,10 +136,10 @@ pub use crate::settings::schema::{
     BranchSummarySettings, CacheWarmingMode, CodemodeMode, CodemodeSettings,
     CompactionModelOverride, CompactionSettings, DefaultProjectTrust, DoubleEscapeAction,
     FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines, ImageSettings,
-    MarkdownSettings, MermaidRenderingMode, ModelThinkingLevel, PackageSource,
-    ProviderRetrySettings, QuietStartup, RetrySettings, SessionShareDestination, Settings,
-    SteeringMode, TerminalImagesSetting, TerminalSettings, ThinkingBudgetsSettings, TimeoutSetting,
-    TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
+    MarkdownSettings, MermaidRenderingMode, ModelThinkingLevel, NotificationsSettings,
+    PackageSource, ProviderRetrySettings, QuietStartup, RetrySettings, SessionShareDestination,
+    Settings, SteeringMode, TerminalImagesSetting, TerminalSettings, ThinkingBudgetsSettings,
+    TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
 };
 use crate::settings::tools::resolve_default_tools;
 use kiana_core::config::CONFIG_DIR_NAME;
@@ -571,6 +571,10 @@ impl_settings_merge!(UiSettings {
     locale: "locale": (scalar),
 });
 
+impl_settings_merge!(NotificationsSettings {
+    enabled: "enabled": (scalar),
+});
+
 impl_settings_merge!(ThinkingBudgetsSettings {
     minimal: "minimal": (scalar),
     low: "low": (scalar),
@@ -629,6 +633,7 @@ impl_settings_merge!(Settings {
     terminal: "terminal": (object TerminalSettings),
     images: "images": (object ImageSettings),
     ui: "ui": (object UiSettings),
+    notifications: "notifications": (object NotificationsSettings),
     enabled_models: "enabledModels": (scalar),
     default_tools: "defaultTools": (scalar),
     double_escape_action: "doubleEscapeAction": (scalar),
@@ -2835,6 +2840,40 @@ impl SettingsManager {
                 .show_terminal_progress = Some(enabled);
             state.global_settings.extra.shift_remove("terminal");
             mark_modified(state, "terminal", Some("showTerminalProgress"));
+        })
+    }
+
+    /// `getNotificationsEnabled()`：是否向终端发送桌面通知（默认开启）。
+    pub fn get_notifications_enabled(&self) -> bool {
+        self.with_settings(|settings| {
+            nested_boolean_setting(
+                settings,
+                &["notifications"],
+                "enabled",
+                settings
+                    .notifications
+                    .as_ref()
+                    .and_then(|notifications| notifications.enabled),
+                SETTINGS_DEFAULTS.notifications.enabled,
+            )
+        })
+    }
+
+    /// `setNotificationsEnabled(enabled)`。
+    ///
+    /// # Errors
+    ///
+    /// `notifications` 是 truthy 的原始值时返回 `Cannot create property 'enabled' on …`
+    /// （TS 严格模式的 `TypeError`），内存与磁盘不变。
+    pub fn set_notifications_enabled(&self, enabled: bool) -> Result<(), SettingsValueError> {
+        self.mutate_global_nested_and_save("notifications", "enabled", false, |state| {
+            state
+                .global_settings
+                .notifications
+                .get_or_insert_with(NotificationsSettings::default)
+                .enabled = Some(enabled);
+            state.global_settings.extra.shift_remove("notifications");
+            mark_modified(state, "notifications", Some("enabled"));
         })
     }
 

@@ -403,6 +403,7 @@ impl InteractiveMode {
             default_project_trust: settings_manager.get_default_project_trust(),
             clear_on_shrink: settings_manager.get_clear_on_shrink(),
             show_terminal_progress: settings_manager.get_show_terminal_progress(),
+            notifications_enabled: settings_manager.get_notifications_enabled(),
             tui_mode: settings_tui_mode(ui_mode),
             fullscreen_exit_output: settings_manager.get_fullscreen_exit_output(),
             fullscreen_scrollbar: fullscreen_scrollbar_from_tui(
@@ -817,6 +818,14 @@ impl InteractiveMode {
                         .set_show_terminal_progress(enabled);
                 }
             });
+            let weak_notifications = weak.clone();
+            let on_notifications_enabled_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
+                if let Some(inner) = weak_notifications.upgrade() {
+                    let _ = InteractiveMode { inner }
+                        .settings_manager()
+                        .set_notifications_enabled(enabled);
+                }
+            });
             let weak_tui_mode = weak.clone();
             let slot = Rc::clone(&selector_slot);
             let on_tui_mode_change: Rc<dyn Fn(SettingsTuiMode)> = Rc::new(move |mode_value| {
@@ -944,6 +953,7 @@ impl InteractiveMode {
                 on_default_project_trust_change,
                 on_clear_on_shrink_change,
                 on_show_terminal_progress_change,
+                on_notifications_enabled_change,
                 on_tui_mode_change,
                 on_fullscreen_exit_output_change,
                 on_fullscreen_scrollbar_change,

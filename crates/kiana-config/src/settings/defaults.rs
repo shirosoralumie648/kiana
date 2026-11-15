@@ -31,8 +31,9 @@ use crate::settings::schema::{
     BranchSummarySettings, CacheWarmingMode, CodemodeMode, CodemodeSettings, CompactionSettings,
     DefaultProjectTrust, DoubleEscapeAction, FullscreenExitOutput, FullscreenScrollbar,
     FullscreenWheelScrollLines, ImageSettings, MarkdownSettings, MermaidRenderingMode,
-    ProviderRetrySettings, QuietStartup, RetrySettings, SessionShareDestination, Settings,
-    SteeringMode, TerminalSettings, TransportSetting, TreeFilterMode, TuiMode, WarningSettings,
+    NotificationsSettings, ProviderRetrySettings, QuietStartup, RetrySettings,
+    SessionShareDestination, Settings, SteeringMode, TerminalSettings, TransportSetting,
+    TreeFilterMode, TuiMode, WarningSettings,
 };
 
 /// `SETTINGS_DEFAULTS.compaction`。
@@ -89,6 +90,13 @@ pub struct TerminalDefaults {
     pub clear_on_shrink: bool,
     /// `terminal.showTerminalProgress`。
     pub show_terminal_progress: bool,
+}
+
+/// `SETTINGS_DEFAULTS.notifications`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotificationsDefaults {
+    /// `notifications.enabled`：桌面通知默认开启。
+    pub enabled: bool,
 }
 
 /// `SETTINGS_DEFAULTS.images`。
@@ -150,6 +158,7 @@ pub struct SettingsDefaults {
     pub enable_analytics: bool,
     pub enable_skill_commands: bool,
     pub terminal: TerminalDefaults,
+    pub notifications: NotificationsDefaults,
     pub images: ImageDefaults,
     pub double_escape_action: DoubleEscapeAction,
     pub tree_filter_mode: TreeFilterMode,
@@ -205,6 +214,7 @@ pub const SETTINGS_DEFAULTS: SettingsDefaults = SettingsDefaults {
         clear_on_shrink: false,
         show_terminal_progress: false,
     },
+    notifications: NotificationsDefaults { enabled: true },
     images: ImageDefaults {
         auto_resize: true,
         block_images: false,
@@ -249,7 +259,7 @@ impl SettingsDefaults {
     /// `..Settings::default()` 保持 `None`（例如 `terminal.hyperlinks`、`retry.provider`
     /// 的 `timeoutMs` / `maxRetries`）。
     ///
-    /// 仓库内目前由 `tests/config_schemas.rs` 用来验证 31 个默认顶层键都存在。
+    /// 仓库内目前由 `tests/config_schemas.rs` 用来验证 32 个默认顶层键都存在。
     pub fn to_settings(&self) -> Settings {
         Settings {
             transport: Some(self.transport),
@@ -297,6 +307,10 @@ impl SettingsDefaults {
             images: Some(ImageSettings {
                 auto_resize: Some(self.images.auto_resize),
                 block_images: Some(self.images.block_images),
+                extra: IndexMap::new(),
+            }),
+            notifications: Some(NotificationsSettings {
+                enabled: Some(self.notifications.enabled),
                 extra: IndexMap::new(),
             }),
             double_escape_action: Some(self.double_escape_action),

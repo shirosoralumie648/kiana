@@ -347,6 +347,8 @@ pub struct SettingsConfig {
     pub clear_on_shrink: bool,
     /// `showTerminalProgress`。
     pub show_terminal_progress: bool,
+    /// `notifications.enabled`：回合结束 / 后台任务完成时是否向终端发送 OSC 9 通知。
+    pub notifications_enabled: bool,
     /// `tuiMode`。
     pub tui_mode: TuiMode,
     /// `fullscreenExitOutput`。
@@ -413,6 +415,7 @@ impl Default for SettingsConfig {
             default_project_trust: SETTINGS_DEFAULTS.default_project_trust,
             clear_on_shrink: SETTINGS_DEFAULTS.terminal.clear_on_shrink,
             show_terminal_progress: SETTINGS_DEFAULTS.terminal.show_terminal_progress,
+            notifications_enabled: SETTINGS_DEFAULTS.notifications.enabled,
             tui_mode: SETTINGS_DEFAULTS.tui_mode,
             fullscreen_exit_output: SETTINGS_DEFAULTS.fullscreen_exit_output,
             fullscreen_scrollbar: SETTINGS_DEFAULTS.fullscreen_scrollbar,
@@ -508,6 +511,8 @@ pub struct SettingsCallbacks {
     pub on_clear_on_shrink_change: Rc<dyn Fn(bool)>,
     /// `onShowTerminalProgressChange`。
     pub on_show_terminal_progress_change: Rc<dyn Fn(bool)>,
+    /// `onNotificationsEnabledChange`。
+    pub on_notifications_enabled_change: Rc<dyn Fn(bool)>,
     /// `onTuiModeChange`。
     pub on_tui_mode_change: Rc<dyn Fn(TuiMode)>,
     /// `onFullscreenExitOutputChange`。
@@ -564,6 +569,7 @@ impl Default for SettingsCallbacks {
             on_default_project_trust_change: Rc::new(|_| {}),
             on_clear_on_shrink_change: Rc::new(|_| {}),
             on_show_terminal_progress_change: Rc::new(|_| {}),
+            on_notifications_enabled_change: Rc::new(|_| {}),
             on_tui_mode_change: Rc::new(|_| {}),
             on_fullscreen_exit_output_change: Rc::new(|_| {}),
             on_fullscreen_scrollbar_change: Rc::new(|_| {}),
@@ -2159,6 +2165,26 @@ impl SettingsSelectorComponent {
                 submenu: None,
             },
         );
+        Self::insert_after(
+            &mut items,
+            "ui-locale",
+            SettingItem {
+                id: "notifications".to_string(),
+                label: "Desktop notifications".to_string(),
+                description: Some(
+                    "Send an OSC 9 notification when a turn or background task finishes"
+                        .to_string(),
+                ),
+                current_value: if config.notifications_enabled {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+                values: Some(vec!["true".to_string(), "false".to_string()]),
+                submenu: None,
+            },
+        );
 
         // id → 宿主回调的映射。三个 submenu（warnings / model-thinking / theme）不在
         // 这里：它们各自持有 callbacks 并在自己的流程里调用。未知 id 走 `_ => {}` 静默
@@ -2288,6 +2314,9 @@ impl SettingsSelectorComponent {
                 }
                 "terminal-progress" => {
                     (callbacks.on_show_terminal_progress_change)(new_value == "true");
+                }
+                "notifications" => {
+                    (callbacks.on_notifications_enabled_change)(new_value == "true");
                 }
                 "tui-mode" => {
                     (callbacks.on_tui_mode_change)(if new_value == "regular" {

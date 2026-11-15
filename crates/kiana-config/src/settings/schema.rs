@@ -196,8 +196,8 @@ macro_rules! settings_object {
             /// 全部 schema 已知键（JSON 名称，声明顺序）。
             ///
             /// 顺序即结构体声明顺序（= `settings-schema.ts` 的属性顺序）：
-            /// `tests/config_schemas.rs` 逐个锁定 `SettingsInput` 的 60 项与 `Settings`
-            /// 的 58 项，调整声明顺序会让该测试失败。
+            /// `tests/config_schemas.rs` 逐个锁定 `SettingsInput` 的 61 项与 `Settings`
+            /// 的 59 项，调整声明顺序会让该测试失败。
             pub fn known_keys() -> &'static [&'static str] {
                 &[$($key),*]
             }
@@ -728,6 +728,16 @@ settings_object! {
 }
 
 settings_object! {
+    /// `NotificationsSettingsSchema`：桌面通知（终端 OSC 9）开关。
+    ///
+    /// 目前只有 `enabled`：关闭后回合结束与后台任务完成都不再向终端写通知序列。
+    /// 通知只是本地终端转义序列，不经过网络，因此与 `KIANA_OFFLINE` 无关。
+    pub struct NotificationsSettings {
+        enabled: bool = "enabled",
+    }
+}
+
+settings_object! {
     /// `ThinkingBudgetsSettingsSchema`：四个思考级别各自的 token 预算。
     pub struct ThinkingBudgetsSettings {
         minimal: f64 = "minimal",
@@ -816,7 +826,7 @@ pub enum SkillsInput {
 }
 
 // ---------------------------------------------------------------------------
-// SettingsInput / Settings（§2.8.3，60 个顶层字段的声明顺序）
+// SettingsInput / Settings（§2.8.3，61 个顶层字段的声明顺序）
 // ---------------------------------------------------------------------------
 
 settings_object! {
@@ -863,6 +873,7 @@ settings_object! {
         terminal: TerminalSettings = "terminal",
         images: ImageSettings = "images",
         ui: UiSettings = "ui",
+        notifications: NotificationsSettings = "notifications",
         enabled_models: Vec<String> = "enabledModels",
         default_tools: Vec<String> = "defaultTools",
         double_escape_action: DoubleEscapeAction = "doubleEscapeAction",
@@ -936,6 +947,7 @@ settings_object! {
         terminal: TerminalSettings = "terminal",
         images: ImageSettings = "images",
         ui: UiSettings = "ui",
+        notifications: NotificationsSettings = "notifications",
         enabled_models: Vec<String> = "enabledModels",
         default_tools: Vec<String> = "defaultTools",
         double_escape_action: DoubleEscapeAction = "doubleEscapeAction",
@@ -1098,6 +1110,7 @@ pub fn validate_settings_schema(value: &Value) -> Result<(), SettingsSchemaError
             "terminal" => validate_terminal(field, &path)?,
             "images" => validate_images(field, &path)?,
             "ui" => validate_ui(field, &path)?,
+            "notifications" => validate_notifications(field, &path)?,
             "doubleEscapeAction" => expect_one_of(field, &path, &["fork", "tree", "none"])?,
             "treeFilterMode" => expect_one_of(
                 field,
@@ -1425,6 +1438,15 @@ fn validate_ui(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
     let object = expect_object(value, path)?;
     if let Some(field) = object.get("locale") {
         expect_string(field, &format!("{path}.locale"))?;
+    }
+    Ok(())
+}
+
+// 目前只有布尔开关 `enabled`；其它键按未知键放行。
+fn validate_notifications(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
+    let object = expect_object(value, path)?;
+    if let Some(field) = object.get("enabled") {
+        expect_bool(field, &format!("{path}.enabled"))?;
     }
     Ok(())
 }

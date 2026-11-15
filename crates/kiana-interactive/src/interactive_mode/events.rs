@@ -38,11 +38,13 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::{AssistantContentBlock, JsonValue, StopReason, UserContentBlock};
+use kiana_core::config::APP_NAME;
 use kiana_ext_api::ui::WorkingIndicatorOptions;
 use kiana_session::agent_session::{AgentSessionEvent, AgentSessionEventListener};
 use kiana_session_core::messages::create_compaction_summary_message;
-use kiana_session_core::session_manager::SessionEntry;
+use kiana_session_core::session_manager::{CustomMessageEntry, SessionEntry};
 use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::StyleFn;
@@ -97,6 +99,54 @@ fn show_terminal_progress(mode: &InteractiveMode) -> bool {
     mode.settings_manager().get_show_terminal_progress()
 }
 
+/// 桌面通知开关（`getNotificationsEnabled()`）。
+fn notifications_enabled(mode: &InteractiveMode) -> bool {
+    mode.settings_manager().get_notifications_enabled()
+}
+
+/// 通知标题固定为程序名：不随会话、模型或工作目录变化。
+const NOTIFICATION_TITLE: &str = APP_NAME;
+
+/// 回合结束通知的正文。保持简短，不含会话内容或代码。
+const TURN_END_NOTIFICATION_BODY: &str = "回合完成";
+
+/// 后台任务完成记录的 `customType`。由
+/// `AgentSession::take_background_notification_messages` 在注入完成记录时写入。
+const BACKGROUND_TASK_CUSTOM_TYPE: &str = "kiana.background-task";
+
+/// 是否发送「回合结束」通知。
+///
+/// 三个条件必须同时成立：
+/// - 设置 `notifications.enabled` 为真；
+/// - 不是自动重试的中间收尾（`will_retry` 为真时后面还有一次带 `false` 的
+///   `AgentEnd`，现在通知会重复）；
+/// - 最后一次助手回复不是被用户中止。中止是用户自己的动作，界面就在眼前，
+///   再弹通知只会制造噪音。
+fn should_notify_turn_end(enabled: bool, will_retry: bool, messages: &[AgentMessage]) -> bool {
+    enabled && !will_retry && !last_assistant_was_aborted(messages)
+}
+
+/// 最后一次助手回复是否以 [`StopReason::Aborted`] 结束；没有助手回复时为 `false`。
+fn last_assistant_was_aborted(messages: &[AgentMessage]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find_map(AgentMessage::as_assistant)
+        .is_some_and(|message| message.stop_reason == StopReason::Aborted)
+}
+
+/// 从后台任务完成记录的 `details` 里取 `taskId`。
+///
+/// 记录结构见 `AgentSession::take_background_notification_messages`。缺失、不是字符串
+/// 或为空时返回 `None`——此时不发通知，避免弹出没有 id 的「后台任务 完成」。
+fn background_task_id(details: Option<&JsonValue>) -> Option<&str> {
+    details?
+        .as_object()?
+        .get("taskId")
+        .and_then(JsonValue::as_str)
+        .filter(|task_id| !task_id.is_empty())
+}
+
 impl InteractiveMode {
     /// `subscribeToAgent()`：事件经 mpsc 转发到 UI LocalSet。
     ///
@@ -128,6 +178,37 @@ impl InteractiveMode {
         if let Some(previous) = self.inner.borrow_mut().event_task.replace(task) {
             previous.abort();
         }
+    }
+
+    /// 回合结束通知：是否发送由 [`should_notify_turn_end`] 决定，这里只把 OSC 9 序列
+    /// 交给终端实现（不支持通知的终端是空操作）。
+    fn notify_turn_end(&self, messages: &[AgentMessage], will_retry: bool) {
+        if !should_notify_turn_end(notifications_enabled(self), will_retry, messages) {
+            return;
+        }
+        let terminal = self.inner.borrow().ui.terminal();
+        terminal
+            .borrow_mut()
+            .notify(NOTIFICATION_TITLE, TURN_END_NOTIFICATION_BODY);
+    }
+
+    /// 后台任务完成通知。
+    ///
+    /// 完成记录以 `kiana.background-task` 自定义消息的形式在**下一次运行开始时**注入
+    /// 会话（`AgentSession::take_background_notification_messages`），UI 只能在该条目的
+    /// `EntryAppended` 上看到它，所以通知跟随这条记录到达，而不是任务结算的瞬间。
+    /// UI 无法判断用户是否正在注视终端（没有焦点/可见性信号），按任务要求退化为
+    /// 「后台任务完成即通知」。
+    fn notify_background_task_completed(&self, custom: &CustomMessageEntry) {
+        if custom.custom_type != BACKGROUND_TASK_CUSTOM_TYPE || !notifications_enabled(self) {
+            return;
+        }
+        let Some(task_id) = background_task_id(custom.details.as_ref()) else {
+            return;
+        };
+        let body = format!("后台任务 {task_id} 完成");
+        let terminal = self.inner.borrow().ui.terminal();
+        terminal.borrow_mut().notify(NOTIFICATION_TITLE, &body);
     }
 
     /// `handleEvent(event)`（§2.50.5 的逐事件表）。
@@ -227,6 +308,7 @@ impl InteractiveMode {
                         )
                         .to_agent_message();
                         self.add_message_to_chat(&message, AddMessageOptions::default());
+                        self.notify_background_task_completed(custom);
                         self.request_render();
                     }
                     SessionEntry::Compaction(compaction) => {
@@ -578,7 +660,10 @@ impl InteractiveMode {
                     self.request_render();
                 }
             }
-            AgentSessionEvent::AgentEnd { .. } => {
+            AgentSessionEvent::AgentEnd {
+                messages,
+                will_retry,
+            } => {
                 // 一轮 agent 运行结束：进度开关、Working 指示器、流式组件与工具行
                 // 全部收尾。这里不移除聊天区里的助手消息——只有流式组件这个
                 // “共享子项”需要从容器摘下（它的内容已随 MessageEnd 定格）。
@@ -598,6 +683,9 @@ impl InteractiveMode {
                     inner.streaming_message = None;
                 }
                 self.inner.borrow_mut().pending_tools.clear();
+                // 通知放在收尾之后：此时进度条/Working 指示器已经撤掉，终端上只剩
+                // 一条 OSC 9 序列。
+                self.notify_turn_end(messages, *will_retry);
                 self.request_render();
             }
             AgentSessionEvent::AgentSettled { .. } => {
@@ -1066,5 +1154,85 @@ impl InteractiveMode {
             kind,
             message: message.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_ai::types::{AssistantMessage, Message, UserContent, UserMessage, UserRole};
+
+    fn assistant(stop_reason: StopReason) -> AgentMessage {
+        AgentMessage::Standard(Message::Assistant(AssistantMessage {
+            stop_reason,
+            ..AssistantMessage::default()
+        }))
+    }
+
+    fn user() -> AgentMessage {
+        AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::default(),
+            timestamp: 0,
+        }))
+    }
+
+    #[test]
+    fn turn_end_notification_requires_enabled_setting() {
+        let messages = vec![assistant(StopReason::Stop)];
+        assert!(!should_notify_turn_end(false, false, &messages));
+        assert!(should_notify_turn_end(true, false, &messages));
+    }
+
+    #[test]
+    fn turn_end_notification_skips_retry_ends() {
+        let messages = vec![assistant(StopReason::Stop)];
+        assert!(!should_notify_turn_end(true, true, &messages));
+    }
+
+    #[test]
+    fn turn_end_notification_skips_user_abortion() {
+        let messages = vec![assistant(StopReason::Aborted)];
+        assert!(!should_notify_turn_end(true, false, &messages));
+    }
+
+    #[test]
+    fn turn_end_notification_uses_last_assistant_message() {
+        // 早先的一次中止不是用户打断本轮；最后一次助手回复正常结束，仍应通知。
+        let messages = vec![
+            assistant(StopReason::Aborted),
+            user(),
+            assistant(StopReason::Stop),
+        ];
+        assert!(should_notify_turn_end(true, false, &messages));
+    }
+
+    #[test]
+    fn turn_end_notification_without_assistant_message() {
+        assert!(should_notify_turn_end(true, false, &[]));
+        assert!(should_notify_turn_end(true, false, &[user()]));
+    }
+
+    #[test]
+    fn background_task_id_reads_task_id_from_details() {
+        let details = serde_json::json!({"taskId": "task-1", "status": "done"});
+        assert_eq!(background_task_id(Some(&details)), Some("task-1"));
+    }
+
+    #[test]
+    fn background_task_id_requires_non_empty_string() {
+        assert_eq!(background_task_id(None), None);
+        assert_eq!(
+            background_task_id(Some(&serde_json::json!({ "status": "done" }))),
+            None
+        );
+        assert_eq!(
+            background_task_id(Some(&serde_json::json!({ "taskId": 42 }))),
+            None
+        );
+        assert_eq!(
+            background_task_id(Some(&serde_json::json!({ "taskId": "" }))),
+            None
+        );
     }
 }

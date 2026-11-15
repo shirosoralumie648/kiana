@@ -372,6 +372,13 @@ pub trait Terminal {
     /// 上报程序状态（OSC 7501；编码见 `crate::program_status`）。
     fn set_program_status(&mut self, status: &ProgramStatus);
 
+    /// 发送一条桌面通知（`ProcessTerminal` 用 OSC 9 写出）。
+    ///
+    /// 序列生成（含控制字符转义）由 `crate::terminal::format_terminal_notification`
+    /// 负责；不支持通知的实现保持默认空操作（测试替身、`NullTerminal` 等）。
+    /// `title` 是固定程序名，`body` 是简短文案——调用方不得把会话内容或代码放进来。
+    fn notify(&mut self, _title: &str, _body: &str) {}
+
     /// 把读取线程已收到的 stdin 字节喂给解码/分发路径（宿主循环每轮调用）。
     ///
     /// TS 没有这个方法：Node 在 `stdin.on("data")` 时直接回调 `onInput`。Rust 的读取
