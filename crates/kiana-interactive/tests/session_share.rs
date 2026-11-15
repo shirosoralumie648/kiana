@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use kiana_interactive::session_share::{SessionShareContext, share_session};
+use kiana_config::settings::schema::SessionShareDestination;
+use kiana_interactive::session_share::{
+    SessionShareContext, export_session_for_share, share_session, summarize_session_for_share,
+};
 use kiana_theme::init_theme;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::tui::Tui;
@@ -579,6 +582,46 @@ async fn reports_node_style_spawn_errors_for_the_gist_upload() {
             vec!["Failed to create gist: spawn gh ENOENT".to_string()]
         );
         assert!(harness.statuses.borrow().is_empty());
+    })
+    .await;
+}
+
+/// 确认框里的条目数/字节数必须与随后真正写出的分享 JSONL 一致（同一份 trailing
+/// 元数据、同一套线性化逻辑），否则用户看到的规模会与实际上传内容不符。
+#[tokio::test(flavor = "current_thread")]
+async fn confirmation_summary_matches_the_share_export() {
+    theme();
+
+    run_local(async {
+        let fixture = faux_session(FauxSessionOptions {
+            settings: settings("radius"),
+            persist_session: true,
+            ..Default::default()
+        })
+        .await;
+        fixture
+            .session
+            .with_session_manager_mut(|manager| {
+                manager.append_message(user_msg("a message that will be shared"))
+            })
+            .expect("append message");
+
+        let summary =
+            summarize_session_for_share(&fixture.session, SessionShareDestination::Radius);
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let exported_path = temp_dir.path().join("session.jsonl");
+        export_session_for_share(&exported_path, &fixture.session).expect("export session");
+        let exported = std::fs::read_to_string(&exported_path).expect("read export");
+
+        assert_eq!(summary.entry_count, exported.lines().count());
+        assert_eq!(summary.byte_count, exported.len());
+        assert_eq!(summary.destination, SessionShareDestination::Radius);
+        // 至少包含 header、追加的用户消息与 kiana.share trailing 元数据。
+        assert!(
+            summary.entry_count >= 3,
+            "entry count: {}",
+            summary.entry_count
+        );
     })
     .await;
 }

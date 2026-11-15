@@ -27,6 +27,13 @@
 //! 3. gist 分支先执行 `gh auth status`，再导出 HTML 并调用 `gh gist create`。
 //! 4. 无论走哪条分支，加载器都会被恢复、临时目录随 `TempDir` 的 Drop 递归删除。
 //!
+//! # 上传前确认
+//!
+//! [`share_session`] 本身不弹确认框：无头（print/json/RPC）路径没有交互 UI，不能卡住。
+//! 交互 TUI 的 `handle_share_command` 在调用本函数前先用
+//! [`summarize_session_for_share`] 汇总目的地/条目数/字节数，展示
+//! [`ShareUploadSummary::confirmation_message`]，用户明确选择 `Share` 后才继续。
+//!
 //! # 重要约束
 //!
 //! - 用户可见的错误文案要逐字复刻 Node/TypeScript 的 `error.message`，所以本文件
@@ -46,9 +53,12 @@ use kiana_ai::providers::radius_config::DEFAULT_RADIUS_GATEWAY;
 use kiana_ai::types::ProviderHeaders;
 use kiana_config::defaults::RADIUS_PROVIDER_ID;
 use kiana_config::models::runtime::ModelRuntimeAuthOverrides;
+use kiana_config::settings::schema::SessionShareDestination;
 use kiana_core::config::get_share_viewer_url;
 use kiana_session::agent_session::{AgentSession, ExportThemeOptions};
-use kiana_session_core::session_export::{TrailingEntries, export_session_to_jsonl};
+use kiana_session_core::session_export::{
+    TrailingEntries, export_session_to_jsonl, serialize_session_branch,
+};
 use kiana_session_core::session_manager::SessionManagerError;
 use kiana_tui::terminal_image::hyperlink;
 use kiana_tui::text::is_js_whitespace;
@@ -195,20 +205,117 @@ pub fn export_session_for_share(
     session: &AgentSession,
 ) -> Result<(), SessionManagerError> {
     let state = session.state();
-    let system_prompt = state.system_prompt;
-    let tools = state.tools;
-    let trailing: TrailingEntries = std::sync::Arc::new(move |parent_id, timestamp| {
+    let trailing = share_trailing_entries(state.system_prompt, state.tools);
+    let path = file_path.to_string_lossy().into_owned();
+    session.with_session_manager_mut(|manager| {
+        export_session_to_jsonl(manager, Some(&path), Some(&trailing)).map(|_| ())
+    })
+}
+
+/// 用会话快照构造 `kiana.share` trailing 条目生产者。
+///
+/// 分享导出与上传前摘要必须写入同一份系统提示与工具 schema，否则摘要里的字节数会和
+/// 实际上传内容不一致；两处共用本函数。
+fn share_trailing_entries(system_prompt: String, tools: Vec<AgentTool>) -> TrailingEntries {
+    std::sync::Arc::new(move |parent_id, timestamp| {
         vec![share_trailing_entry(
             &system_prompt,
             &tools,
             parent_id,
             timestamp,
         )]
-    });
-    let path = file_path.to_string_lossy().into_owned();
-    session.with_session_manager_mut(|manager| {
-        export_session_to_jsonl(manager, Some(&path), Some(&trailing)).map(|_| ())
     })
+}
+
+/// `/share` 上传前确认框展示的摘要。
+///
+/// 由 [`summarize_session_for_share`] 从会话快照生成，只做内存序列化：不写盘、不联网。
+/// 交互 TUI 在弹确认框时用它展示目的地、条目数与字节数；无头路径不构造它。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareUploadSummary {
+    /// `sessionShareDestination` 的解析结果。`Auto` 表示先试 Radius、未认证时回退 gist。
+    pub destination: SessionShareDestination,
+    /// 将上传的 JSONL 记录数（header + 当前分支条目 + `kiana.share` 元数据）。
+    pub entry_count: usize,
+    /// 将上传的 JSONL 字节数（UTF-8）。
+    pub byte_count: usize,
+}
+
+impl ShareUploadSummary {
+    /// 确认框正文：目的地、规模与内容/风险提示。
+    ///
+    /// 用户可见文案是稳定契约；修改时同步本文件的单元测试与 `docs/guide/sessions.md`。
+    pub fn confirmation_message(&self) -> String {
+        format!(
+            "Destination: {}\n\
+             Contents: {} entries, {} bytes (JSONL session export)\n\n\
+             This upload includes the system prompt, tool definitions, all messages, and all \
+             tool outputs. It may contain code and secrets. No redaction is performed.\n\n\
+             Upload this session?",
+            share_destination_description(self.destination),
+            self.entry_count,
+            self.byte_count
+        )
+    }
+}
+
+/// 确认框里的目的地说明，按 settings 的 `sessionShareDestination` 解析。
+///
+/// `auto` 必须明确写出回退行为：此时最终目的地取决于 Radius 认证是否可用，不能只写
+/// “Radius”。`radius` 不回退 gist，因此也不提回退。
+pub fn share_destination_description(destination: SessionShareDestination) -> String {
+    match destination {
+        SessionShareDestination::Gist => "private GitHub gist".to_string(),
+        SessionShareDestination::Radius => format!("Radius ({DEFAULT_RADIUS_GATEWAY})"),
+        SessionShareDestination::Auto => format!(
+            "Radius ({DEFAULT_RADIUS_GATEWAY}); falls back to a private GitHub gist if Radius \
+             authentication is unavailable"
+        ),
+    }
+}
+
+/// 从即将上传的 JSONL 文本汇总条目数与字节数（纯函数）。
+///
+/// `entry_count` 按行计数（导出每行一条记录、文件末尾有换行，`str::lines` 不会多算空行）；
+/// `byte_count` 是 UTF-8 字节数，与实际写入文件的长度一致。
+pub fn share_upload_summary_from_jsonl(
+    destination: SessionShareDestination,
+    jsonl: &str,
+) -> ShareUploadSummary {
+    ShareUploadSummary {
+        destination,
+        entry_count: jsonl.lines().count(),
+        byte_count: jsonl.len(),
+    }
+}
+
+/// 汇总当前会话分享导出的记录数与字节数，不写盘、不联网。
+///
+/// 序列化时带上与 [`export_session_for_share`] 相同的 `kiana.share` trailing 条目，
+/// 因此摘要字节数与最终上传的 JSONL 一致（时间戳与随机 id 长度固定，不改变字节数）。
+pub fn summarize_session_for_share(
+    session: &AgentSession,
+    destination: SessionShareDestination,
+) -> ShareUploadSummary {
+    let state = session.state();
+    let trailing = share_trailing_entries(state.system_prompt, state.tools);
+    let jsonl = session
+        .with_session_manager_mut(|manager| serialize_session_branch(manager, Some(&trailing)));
+    share_upload_summary_from_jsonl(destination, &jsonl)
+}
+
+/// 交互确认框的取消选项；位于首位，因此选择器初始高亮它。
+pub const SHARE_CONFIRMATION_CANCEL: &str = "Cancel";
+
+/// 交互确认框的确认选项；只有明确选中它才会上传。
+pub const SHARE_CONFIRMATION_CONFIRM: &str = "Share";
+
+/// 交互确认框的选项列表。顺序即默认焦点：`Cancel` 在前，避免按回车误上传。
+pub fn share_confirmation_options() -> Vec<String> {
+    vec![
+        SHARE_CONFIRMATION_CANCEL.to_string(),
+        SHARE_CONFIRMATION_CONFIRM.to_string(),
+    ]
 }
 
 /// `getAuthCredential(auth)`：优先 `apiKey`，否则取 `Authorization: Bearer <token>`。
@@ -1085,5 +1192,87 @@ mod tests {
             node_write_file_error(&std::io::Error::from_raw_os_error(13), path),
             "EACCES: permission denied, open '/tmp/kiana-share/session.jsonl'"
         );
+    }
+
+    /// 确认框必须按 settings 解析目的地；`auto` 还要说明回退 gist。
+    #[test]
+    fn describes_each_share_destination_from_settings() {
+        let radius = share_destination_description(SessionShareDestination::Radius);
+        assert!(radius.contains("Radius"), "{radius:?}");
+        assert!(radius.contains(DEFAULT_RADIUS_GATEWAY), "{radius:?}");
+        assert!(!radius.contains("gist"), "radius 不回退 gist：{radius:?}");
+
+        let gist = share_destination_description(SessionShareDestination::Gist);
+        assert!(gist.contains("GitHub gist"), "{gist:?}");
+        assert!(!gist.contains("Radius"), "{gist:?}");
+
+        let auto = share_destination_description(SessionShareDestination::Auto);
+        assert!(auto.contains("Radius"), "{auto:?}");
+        assert!(auto.contains("falls back"), "{auto:?}");
+        assert!(auto.contains("GitHub gist"), "{auto:?}");
+    }
+
+    /// 条目数按 JSONL 行数统计，字节数按 UTF-8 字节统计（与实际写盘长度一致）。
+    #[test]
+    fn summarizes_uploaded_jsonl_by_record_count_and_byte_length() {
+        let empty = share_upload_summary_from_jsonl(SessionShareDestination::Auto, "");
+        assert_eq!(
+            empty,
+            ShareUploadSummary {
+                destination: SessionShareDestination::Auto,
+                entry_count: 0,
+                byte_count: 0,
+            }
+        );
+
+        let jsonl = "{\"type\":\"session\"}\n{\"text\":\"é\"}\n";
+        let summary = share_upload_summary_from_jsonl(SessionShareDestination::Gist, jsonl);
+        assert_eq!(summary.entry_count, 2);
+        // 多字节字符按 UTF-8 字节计数，不是字符数。
+        assert_eq!(summary.byte_count, jsonl.len());
+        assert!(summary.byte_count > jsonl.chars().count());
+        assert_eq!(summary.destination, SessionShareDestination::Gist);
+    }
+
+    /// 确认文案必须同时给出目的地、规模、上传内容与“可能含代码/密钥、不脱敏”的警告。
+    #[test]
+    fn confirmation_message_lists_destination_size_and_sensitive_contents() {
+        let summary = ShareUploadSummary {
+            destination: SessionShareDestination::Radius,
+            entry_count: 7,
+            byte_count: 1234,
+        };
+        let message = summary.confirmation_message();
+        for expected in [
+            "Destination: Radius (https://radius.kiana.dev)",
+            "7 entries, 1234 bytes (JSONL session export)",
+            "system prompt",
+            "tool definitions",
+            "all messages",
+            "tool outputs",
+            "may contain code and secrets",
+            "No redaction is performed",
+            "Upload this session?",
+        ] {
+            assert!(
+                message.contains(expected),
+                "missing {expected:?} in {message:?}"
+            );
+        }
+    }
+
+    /// 选择器初始高亮第一项；`Cancel` 必须排在 `Share` 前面，避免回车误上传。
+    #[test]
+    fn cancellation_is_the_default_share_confirmation_choice() {
+        let options = share_confirmation_options();
+        assert_eq!(
+            options,
+            vec![
+                SHARE_CONFIRMATION_CANCEL.to_string(),
+                SHARE_CONFIRMATION_CONFIRM.to_string()
+            ]
+        );
+        assert_eq!(options[0], "Cancel");
+        assert_eq!(options[1], "Share");
     }
 }

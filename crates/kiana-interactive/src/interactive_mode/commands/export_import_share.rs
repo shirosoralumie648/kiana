@@ -20,6 +20,8 @@
 //!   进程）。
 //! - `/share`、`/bug` 的 `Err`：走 `uncaught_crash`。这不是遗漏——TS 里这些
 //!   `await` 的拒绝无人捕获，会被 `uncaughtException` 处理器转成崩溃；这里复刻同一条路径。
+//! - `/share` 仅在交互 TUI 路径上传前弹确认框（目的地、条目数/字节数、内容与风险提示），
+//!   默认焦点在取消；print/json/RPC 无头路径没有确认步骤，行为不变。
 //!
 //! # 注意事项
 //!
@@ -36,7 +38,10 @@ use kiana_ui_kit::themed_text::ThemedText;
 
 use crate::bug_report::{BugReportContext, report_bug};
 use crate::interactive_mode::extension_ui::widgets::TuiArcAdapter;
-use crate::session_share::{SessionShareContext, share_session};
+use crate::session_share::{
+    SHARE_CONFIRMATION_CONFIRM, SessionShareContext, share_confirmation_options, share_session,
+    summarize_session_for_share,
+};
 use crate::tui_renderer::InteractiveTuiReference;
 
 use super::super::InteractiveMode;
@@ -159,9 +164,19 @@ impl InteractiveMode {
 
     /// `handleShareCommand()`。
     ///
-    /// 组装 `SessionShareContext`（会话、UI 句柄、编辑器槽位、状态/错误回调）后交给
-    /// `session_share::share_session`。两个回调都只持有 `Weak`，分享期间模式被释放时
-    /// 静默丢弃提示。
+    /// 交互路径先弹确认框，再组装 `SessionShareContext`（会话、UI 句柄、编辑器槽位、
+    /// 状态/错误回调）后交给 `session_share::share_session`：
+    ///
+    /// 1. 按当前 settings 解析目的地，并用 `summarize_session_for_share` 在内存里汇总
+    ///    要上传的 JSONL 记录数与字节数（不写盘、不联网）；
+    /// 2. 用选择器展示目的地、规模与“包含 system prompt/工具定义/全部消息与工具输出，
+    ///    可能含代码与密钥、不做脱敏”的提示；选项顺序 `Cancel`/`Share`，默认焦点在
+    ///    `Cancel`，Esc 同样取消；
+    /// 3. 只有选择 `Share` 才执行导出与上传；取消只显示 `Share cancelled`。
+    ///
+    /// 无头（print/json/RPC）路径不调用本函数，因此不会出现确认框。
+    ///
+    /// 两个回调都只持有 `Weak`，分享期间模式被释放时静默丢弃提示。
     ///
     /// 失败走 `uncaught_crash`（见模块文档：TS 侧是未捕获的 Promise 拒绝）。正常情况
     /// 下该路径会直接退出进程，`uncaught_crash` 之后的代码不会执行；只有在测试接管了
@@ -169,6 +184,19 @@ impl InteractiveMode {
     /// 把编辑器放回槽位。
     pub(crate) async fn handle_share_command(&mut self) {
         let session = self.session();
+        let destination = session.settings_manager().get_session_share_destination();
+        let summary = summarize_session_for_share(&session, destination);
+        // 与 `show_extension_confirm` 相同：消息作为标题的后续行渲染。扩展选择器不支持
+        // 独立的非加粗说明区，这里沿用现有确认框的展示方式。
+        let title = format!("Share session\n{}", summary.confirmation_message());
+        let selected = self
+            .show_extension_selector(&title, &share_confirmation_options(), None)
+            .await;
+        if selected.as_deref() != Some(SHARE_CONFIRMATION_CONFIRM) {
+            self.show_status("Share cancelled");
+            return;
+        }
+
         let ui = self.tui_handle();
         let editor_container = Rc::clone(&self.inner.borrow().editor_container);
         let editor = self.current_editor_shared();
