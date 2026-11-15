@@ -510,7 +510,10 @@ fn members_without_an_implementation_still_throw_a_clear_error_on_use() {
             return [ca.CONFIG_DIR_NAME, ca.VERSION, String(ca.DEFAULT_MAX_BYTES), String(ca.DEFAULT_MAX_LINES)];
         })()"#,
     );
-    assert_eq!(constants, vec![".kiana", "1.4.0", "51200", "2000"]);
+    assert_eq!(
+        constants,
+        vec![".kiana", kiana_core::config::VERSION, "51200", "2000"]
+    );
 }
 
 #[test]
@@ -856,7 +859,10 @@ fn coding_agent_constants_are_readable_without_any_bridge() {
             globalThis.__ca_constants.DEFAULT_MAX_LINES,
         ]"#,
     );
-    assert_eq!(constants, json!([".kiana", "1.4.0", 51200, 2000]));
+    assert_eq!(
+        constants,
+        json!([".kiana", kiana_core::config::VERSION, 51200, 2000])
+    );
     // 与 Rust 侧的唯一来源一致。
     assert_eq!(
         constants[0].as_str().unwrap(),

@@ -285,12 +285,12 @@ fn package_target(name: &str, install_spec: Option<&str>) -> SelfUpdatePackageTa
 // =============================================================================
 
 #[test]
-fn constants_are_the_frozen_literals() {
+fn constants_are_the_expected_values() {
     assert_eq!(PACKAGE_NAME, "@earendil-works/kiana-coding-agent");
     assert_eq!(APP_NAME, "kiana");
     assert_eq!(APP_TITLE, "Kiana");
     assert_eq!(CONFIG_DIR_NAME, ".kiana");
-    assert_eq!(VERSION, "1.4.0");
+    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(ENV_AGENT_DIR, "KIANA_CODING_AGENT_DIR");
     assert_eq!(ENV_SESSION_DIR, "KIANA_CODING_AGENT_SESSION_DIR");
 }
@@ -1247,11 +1247,11 @@ fn detect_install_change_accepts_truthy_non_string_versions() {
 
     // JS 的 `installed.version !== VERSION` 是严格不等：非字符串永远算“变更”，即使
     // `String(value)` 恰好等于 VERSION。
-    fs::write(&path, r#"{"version":["1.4.0"]}"#).unwrap();
+    fs::write(&path, r#"{"version":["0.1.0"]}"#).unwrap();
     assert_eq!(
         detect_install_change(Some(&path)),
         Some(InstallChange::Updated {
-            version: "1.4.0".to_string()
+            version: "0.1.0".to_string()
         }),
         "an array version must still count as a change"
     );

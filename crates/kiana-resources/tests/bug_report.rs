@@ -269,11 +269,12 @@ fn collect_environment_matches_the_ts_shape() {
         object.get("version").and_then(|value| value.as_str()),
         Some(kiana_core::config::VERSION)
     );
+    let expected_user_agent_prefix = format!("kiana/{}", kiana_core::config::VERSION);
     assert!(
         object
             .get("userAgent")
             .and_then(|value| value.as_str())
-            .is_some_and(|agent| agent.starts_with("kiana/1.4.0"))
+            .is_some_and(|agent| agent.starts_with(&expected_user_agent_prefix))
     );
     assert!(
         object

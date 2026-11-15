@@ -6,9 +6,11 @@
 //! ## 常量取值（决策：`ARCHITECTURE.md` §8 第 24 条 / GAPS G5.1）
 //!
 //! TS 在模块加载时读一次 `package.json`（`getPackageJsonPath()`），用 `pkg.version`、
-//! `pkg.name`、`pkg.kianaConfig.{name,configDir}` 得到下面前五个常量。Rust 版把
-//! `packages/coding-agent/package.json` 的**当前值**直接写成字面量，不读文件、不读
-//! `CARGO_PKG_VERSION`（workspace 版本 `0.1.0` 与 npm 包版本无关）：
+//! `pkg.name`、`pkg.kianaConfig.{name,configDir}` 得到下面这些常量。Rust 版把
+//! `package.json` 的 `name`/`kianaConfig` 值直接写成字面量，不读文件；`VERSION` 是
+//! **产品版本**，编译期取自 workspace 的 `CARGO_PKG_VERSION`（`0.1.0`），`--version`、
+//! 版本检查与安装遥测使用同一个值。ADR-015 取消 Pi 长期兼容后，不再沿用上游 npm 包的
+//! 产品版本 `1.4.0`；AI 客户端 detailed User-Agent 仍由独立的 `KIANA_AI_VERSION` 决定：
 //!
 //! | TS | 值 | 来源 |
 //! |---|---|---|
@@ -16,12 +18,13 @@
 //! | `APP_NAME` | `"kiana"` | `kianaConfig.name` 缺省时的回退 |
 //! | `APP_TITLE` | `"Kiana"` | `kianaConfig.name` 缺省时的回退 |
 //! | `CONFIG_DIR_NAME` | `".kiana"` | `package.json#kianaConfig.configDir` |
-//! | `VERSION` | `"1.4.0"` | `package.json#version`（`pkg.version || "0.0.0"` 的实际值） |
+//! | `VERSION` | workspace `0.1.0` | 编译期 `CARGO_PKG_VERSION` |
 //!
-//! 改版本时同步改 `VERSION` 与 `kiana_ai::KIANA_AI_VERSION`；CI 校验两者分别等于对应
-//! `package.json` 的 `version`（G5.1）。`ENV_AGENT_DIR`/`ENV_SESSION_DIR` 由 `APP_NAME`
-//! 派生（`"KIANA_CODING_AGENT_DIR"`/`"KIANA_CODING_AGENT_SESSION_DIR"`），由 `tests/config.rs`
-//! 断言与 `APP_NAME` 一致。
+//! 升级 workspace 版本即自动改变 `VERSION`，无需再手工同步 `package.json`。
+//! `kiana_ai::KIANA_AI_VERSION` 是另一份独立的 TS 移植常量（AI 客户端对外标识，见该常量
+//! 文档），与产品版本用途不同，两者不要求相等。`ENV_AGENT_DIR`/`ENV_SESSION_DIR` 由
+//! `APP_NAME` 派生（`"KIANA_CODING_AGENT_DIR"`/`"KIANA_CODING_AGENT_SESSION_DIR"`），由
+//! `tests/config.rs` 断言与 `APP_NAME` 一致。
 //!
 //! ## 运行期检测常量
 //!
@@ -72,7 +75,7 @@
 //!    不同的另一个目录，Rust 会按该目录判定而 TS 仍按模块位置判定——这超出该变量的语义。
 //! 5. `detectInstallChange` 的 `installed.version !== VERSION` 已按 JS 严格不等实现（非字符串
 //!    永远算变更）。冻结的 `InstallChange::Updated.version` 是 `String`，因此非字符串值按
-//!    JS `String(value)` 转换（`42` -> `"42"`、`["1.4.0"]` -> `"1.4.0"`、`9007199254740993`
+//!    JS `String(value)` 转换（`42` -> `"42"`、`["0.1.0"]` -> `"0.1.0"`、`9007199254740993`
 //!    -> `"9007199254740992"`），TS 运行期保留原始类型。JSON 文档为 `null` 时 TS 抛
 //!    `TypeError`，Rust 签名不能抛 → `None`。`1e400` 这类溢出字面量 serde_json 无法表示
 //!    （解析失败 → `None`），而 TS 的 `JSON.parse` 得到 truthy 的 `Infinity` → `Updated`；
@@ -158,8 +161,11 @@ pub const APP_NAME: &str = "kiana";
 pub const APP_TITLE: &str = "Kiana";
 /// `kianaConfig.configDir`：`~/.kiana`。
 pub const CONFIG_DIR_NAME: &str = ".kiana";
-/// `package.json#version`（`kiana --version` 的输出）。
-pub const VERSION: &str = "1.4.0";
+/// 产品版本：workspace 的 `CARGO_PKG_VERSION`（`kiana --version` 的输出）。
+///
+/// 编译期由 `env!` 取自 workspace 的 `[workspace.package] version`，不做运行期文件读取；
+/// 升级 workspace 版本即同步，不存在单独维护的副本。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// TS 的 `isBunBinary`：原生二进制恒 `false`。
 pub const IS_BUN_BINARY: bool = false;
@@ -1504,7 +1510,7 @@ pub fn startup_package_json_path() -> Option<&'static Path> {
 ///
 /// 除模块文档“已知偏差 5”列出的非有限数字面量（如 `1e400`）外，非字符串的 truthy
 /// `version` 一律算变更，即使 `String(value)` 与 `VERSION` 相同
-/// （`["1.4.0"]` → `Updated { version: "1.4.0" }`）：这是 JS `!==` 严格不等语义。
+/// （`["0.1.0"]` → `Updated { version: "0.1.0" }`）：这是 JS `!==` 严格不等语义。
 /// 显式传入 `packageJsonPath` 时不走启动缓存。解析走 `kiana_json::js_parse`（先剥 BOM），
 /// 以复刻 `JSON.parse` 的宽松语义，细节见模块文档“已知偏差 5”。
 pub fn detect_install_change(package_json_path: Option<&Path>) -> Option<InstallChange> {
@@ -1538,8 +1544,8 @@ pub fn detect_install_change(package_json_path: Option<&Path>) -> Option<Install
         return None;
     }
     // `installed.version !== VERSION` 是 **JS 严格不等**：只有字符串恰好等于 VERSION 时
-    // 才算“没有变化”。`["1.4.0"]`（数组）、`1.4`（数字）等即使 `String(value)` 与 VERSION
-    // 相同也报告 updated；返回值是 `${change.version}` 插值（`String(value)`）。
+    // 才算“没有变化”。`["0.1.0"]`（数组）等即使 `String(value)` 与 VERSION 相同也报告
+    // updated（非字符串一律算变更）；返回值是 `${change.version}` 插值（`String(value)`）。
     if let serde_json::Value::String(text) = version
         && text.as_str() == VERSION
     {
@@ -1699,6 +1705,14 @@ pub fn get_debug_log_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_is_the_workspace_package_version() {
+        // 产品版本只有一个来源：编译期 workspace 版本。防止 `--version`、版本检查与
+        // 安装遥测再次漂移到手工维护的字面量；AI User-Agent 使用独立的 KIANA_AI_VERSION。
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!VERSION.is_empty());
+    }
 
     #[test]
     #[allow(clippy::assertions_on_constants)]

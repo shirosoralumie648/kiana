@@ -128,7 +128,10 @@ fn version_prints_the_release_and_exits_zero() {
         "version",
     );
     assert_eq!(result.code, 0);
-    assert_eq!(result.stdout_text(), "1.4.0\n");
+    assert_eq!(
+        result.stdout_text(),
+        concat!(env!("CARGO_PKG_VERSION"), "\n")
+    );
     assert_eq!(result.stderr_text(), "");
 }
 
@@ -280,7 +283,10 @@ fn rpc_binary_prints_the_same_version() {
         "rpc-version",
     );
     assert_eq!(result.code, 0);
-    assert_eq!(result.stdout_text(), "1.4.0\n");
+    assert_eq!(
+        result.stdout_text(),
+        concat!(env!("CARGO_PKG_VERSION"), "\n")
+    );
     assert_eq!(result.stderr_text(), "");
 }
 

@@ -2,7 +2,7 @@
 //!
 //! TS 断言 npm 包的 `bin`/`main`/`exports` 布局；Rust 版是纯二进制，不发布 npm 包，因此
 //! 改为断言：
-//! - 两个二进制 `kiana`/`kiana-rpc` 都存在且 `--version` 输出 `1.4.0\n`、退出码 0；
+//! - 两个二进制 `kiana`/`kiana-rpc` 都存在且 `--version` 输出 workspace 版本（`0.1.0`）、退出码 0；
 //! - `get_package_dir()` 优先使用 `KIANA_PACKAGE_DIR`，README/docs/CHANGELOG 都位于其下；
 //! - 未设置 `KIANA_PACKAGE_DIR` 时回退到可执行文件所在目录（`target/debug/kiana` 上方没有
 //!   `package.json`，因此与 §G5.2 记录的发布要求一致）。
@@ -46,11 +46,11 @@ fn ships_both_binaries_that_report_the_release_version() {
 
     let (kiana_code, kiana_stdout) = run_version(&kiana.to_string_lossy());
     assert_eq!(kiana_code, 0);
-    assert_eq!(kiana_stdout, "1.4.0\n");
+    assert_eq!(kiana_stdout, concat!(env!("CARGO_PKG_VERSION"), "\n"));
 
     let (rpc_code, rpc_stdout) = run_version(&kiana_rpc.to_string_lossy());
     assert_eq!(rpc_code, 0);
-    assert_eq!(rpc_stdout, "1.4.0\n");
+    assert_eq!(rpc_stdout, concat!(env!("CARGO_PKG_VERSION"), "\n"));
 }
 
 /// 环境变量在测试进程内是全局状态；本文件的用例串行执行。

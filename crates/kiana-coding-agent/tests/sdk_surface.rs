@@ -158,7 +158,7 @@ use kiana_coding_agent::{
 
 #[test]
 fn sdk_reexports_the_release_version_and_public_types() {
-    assert_eq!(VERSION, "1.4.0");
+    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(CONFIG_DIR_NAME, ".kiana");
     assert_eq!(CURRENT_SESSION_VERSION, 3.0);
 

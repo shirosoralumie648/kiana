@@ -65,7 +65,8 @@
 //! - `std::env::args_os().skip(1)` 跳过程序名；非 UTF-8 参数经 `to_string_lossy` 有损转换。
 //! - 未用 `--mode` 覆盖时，`kiana-rpc @x` 会命中 `app.rs` 的 RPC 校验，以 1 退出并打印
 //!   `Error: @file arguments are not supported in RPC mode`。
-//! - `tests/package_distribution.rs` 锁定 `kiana-rpc --version` 输出 `1.4.0\n`、退出码 0；
+//! - `tests/package_distribution.rs` 锁定 `kiana-rpc --version` 输出 workspace 版本
+//!   （`0.1.0`）、退出码 0；
 //!   `tests/cli_smoke.rs` 锁定同一命令 stderr 为空，以及迁移错误在 `kiana-rpc` 上输出
 //!   `Error: ...` + 1。
 //!
