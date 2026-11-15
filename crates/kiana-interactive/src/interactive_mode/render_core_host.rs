@@ -3,8 +3,8 @@
 //! [`crate::render_core::pending_user::PendingUserQueue`] 在 week 12 只作为独立模型存在。
 //! 本模块把它接到交互模式：
 //!
-//! * 构造 `InteractiveMode` 时**读一次** [`crate::render_core::experimental_enabled`]
-//!   （`KIANA_NEXT_RENDER_CORE`），运行期不再读环境变量，避免半新半旧；
+//! * 构造 `InteractiveMode` 时**读一次** [`crate::render_core::pending_user_enabled`]
+//!   （`KIANA_NEXT_RENDER_CORE`，默认开启），运行期不再读环境变量，避免半新半旧；
 //! * 用户提交时 `note_submission` 入队（显示文本 = 用户输入，匹配键 = 实际发送内容）；
 //! * `MessageStart` 的 user 回显调用 `note_echo`：按 trimmed 内容与服务端时间戳围栏
 //!   消费，避免同一条消息回显两次；
@@ -13,6 +13,10 @@
 //!   排队消息容器里（与 steering/follow-up 同一区域）。
 //!
 //! 开关关闭时所有方法都是 no-op，默认渲染路径完全不变。
+//!
+//! `KIANA_NEXT_RENDER_CORE` 只控制这个乐观待发消息队列，**不能**启用
+//! `FrameWriter` / `TranscriptLedger` 等实验渲染实现；帧写端没有生产调用点，
+//! 也没有开关（见 [`crate::render_core`] 模块文档）。
 
 use std::path::PathBuf;
 
@@ -75,7 +79,7 @@ impl RenderCoreHost {
         self.translator.locale()
     }
 
-    /// 读取一次开关并构造（默认开启；`KIANA_NEXT_RENDER_CORE=0` 关闭）。
+    /// 读取一次待发消息队列开关并构造（默认开启；`KIANA_NEXT_RENDER_CORE=0` 关闭）。
     pub(crate) fn from_env() -> Self {
         Self::new(crate::render_core::pending_user_enabled())
     }

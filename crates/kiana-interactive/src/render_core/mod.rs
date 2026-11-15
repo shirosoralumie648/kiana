@@ -1,4 +1,4 @@
-//! 第 12 周前半的「下一代理渲染核心」（实验开关控制，不替换现有 48 个组件）。
+//! 第 12 周前半的「下一代理渲染核心」（独立实验实现，未接入生产渲染路径）。
 //!
 //! # 这个模块解决什么问题
 //!
@@ -24,10 +24,12 @@
 //!   不执行用户 JS；用户目录 > 内置 > fallback；strict locale 的 key parity 与
 //!   `MUST_TRANSLATE_KEYS` 校验。
 //!
-//! # 实验开关
+//! # 接线状态
 //!
-//! [`experimental_enabled`] 读取 `KIANA_NEXT_RENDER_CORE`。默认关闭时现有渲染路径完全
-//! 不变；打开后由接线层（见 `docs/history/porting/handoffs/phase-12a.md`）选择这些模型与写端。
+//! 帧写端（[`frame::FrameWriter`] / [`history::TranscriptLedger`]）是独立实验实现，
+//! **没有生产调用点**：`tui_renderer` 只有 `Regular` / `Fullscreen` 两种写端，也没有
+//! 任何环境变量能把默认输出切换到帧写端。生产接线只有乐观用户消息队列（见
+//! `interactive_mode/render_core_host.rs`），由 [`pending_user_enabled`] 控制。
 //! 本模块自身没有副作用：不读终端、不启动任务、不触碰全局主题，因此可以独立测试。
 //!
 //! # 设计来源
@@ -43,25 +45,13 @@ pub mod modal;
 pub mod pending_user;
 pub mod transcript;
 
-/// 是否启用下一代理渲染核心（`KIANA_NEXT_RENDER_CORE=1`）。
-///
-/// 只认 `1` / `true` / `yes`（大小写不敏感），其余值都按关闭处理；未设置时关闭。
-/// 接线层应在构造渲染器前读一次并保存，避免渲染过程中环境变量变化造成半新半旧。
-pub fn experimental_enabled() -> bool {
-    match std::env::var("KIANA_NEXT_RENDER_CORE") {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => false,
-    }
-}
-
 /// 乐观用户消息队列是否启用（生产默认开启）。
 ///
 /// 只有显式的 `KIANA_NEXT_RENDER_CORE=0/false/no/off` 关闭；未设置时开启。
-/// 帧写端（`FrameWriter`/`TranscriptLedger`）仍是独立实现，由
-/// [`experimental_enabled`] 决定是否启用。
+///
+/// 这是 `KIANA_NEXT_RENDER_CORE` 唯一的生产读取点：它只控制乐观待发消息队列，
+/// **不能**启用帧写端（`FrameWriter` / `TranscriptLedger` 没有生产调用点，也没有开关）。
+/// 变量名沿用历史上的实验命名；不要把该变量理解为“整条新渲染核心”的开关。
 pub fn pending_user_enabled() -> bool {
     match std::env::var("KIANA_NEXT_RENDER_CORE") {
         Ok(value) => !matches!(
