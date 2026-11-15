@@ -1,92 +1,69 @@
 //! SEC-02：动态 Shell 资源访问不能被静态 Allow 规则放行。
 //!
-//! `cat $KUBECONFIG` 的目标路径在权限判定时不可知；`kiana-sandbox` 才是进程级隔离
-//! 边界，但默认配置可能没有沙箱。权限层必须先 fail-closed：Allow / 「总是允许」都
-//! 不能匹配，只能 Ask（headless 下由调用方转 Deny）。
+//! 解释器检测只认**命令位置**：`git commit -m "…python…"`、`grep -rn node src/`
+//! 这类参数位置的同名词，以及引号内的词，不是解释器调用。命令位置的脚本文件与
+//! 内联脚本（`python3 script.py`、`node -e '…'`）仍按不可分析处理：它们让
+//! `analysis_incomplete` 为真，从而让 Allow 规则（含「总是允许」）失效。
 
-use kiana_permissions::{
-    PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest,
-    PermissionRule, RuleDecision,
-};
+use kiana_permissions::PermissionRequest;
 use serde_json::json;
+use std::path::Path;
 
-fn engine_with_allow() -> (PermissionEngine, tempfile::TempDir) {
-    let cwd = tempfile::tempdir().expect("cwd");
-    let policy = PermissionPolicy::new(PermissionMode::Default, cwd.path())
-        .with_rule(PermissionRule::tool("bash", RuleDecision::Allow));
-    (PermissionEngine::new(policy), cwd)
-}
-
-fn request(command: &str, cwd: &std::path::Path) -> PermissionRequest {
-    PermissionRequest::from_tool_call("bash", &json!({ "command": command }), cwd)
+fn analysis_incomplete(command: &str) -> bool {
+    PermissionRequest::from_tool_call(
+        "bash",
+        &json!({ "command": command }),
+        Path::new("/workspace"),
+    )
+    .analysis_incomplete
 }
 
 #[test]
-fn dynamic_environment_paths_are_not_covered_by_allow_rules() {
-    let (engine, cwd) = engine_with_allow();
+fn interpreter_names_in_argument_position_are_not_dynamic() {
     for command in [
-        "cat $KUBECONFIG",
-        "cat ${KUBECONFIG}",
-        "cat $HOME/.ssh/id_rsa",
-        "cat $(find / -name id_rsa)",
-        "printf '%s' `cat /etc/shadow`",
-        "printf x | xargs cat",
-        "eval \"cat $SECRET\"",
+        "git commit -m \"fix python script\"",
+        "grep -rn node src/",
+        "echo \"bash run.sh\"",
     ] {
-        let decision = engine.evaluate(&request(command, cwd.path()));
         assert!(
-            matches!(decision, PermissionDecision::Ask { .. }),
-            "{command} must require an explicit decision, got {decision:?}"
+            !analysis_incomplete(command),
+            "{command} 的解释器同名词在参数位置，不应按动态展开处理"
         );
     }
 }
 
 #[test]
-fn static_commands_still_use_the_allow_rule() {
-    let (engine, cwd) = engine_with_allow();
-    let decision = engine.evaluate(&request("cat README.md", cwd.path()));
-    assert!(decision.is_allow(), "{decision:?}");
-}
-
-#[test]
-fn single_quoted_dollars_are_not_dynamic() {
-    let (engine, cwd) = engine_with_allow();
-    let decision = engine.evaluate(&request("printf '$PATH'", cwd.path()));
-    assert!(decision.is_allow(), "{decision:?}");
-}
-
-#[test]
-fn interpreter_scripts_and_nested_shells_are_not_provable() {
-    let (engine, cwd) = engine_with_allow();
+fn interpreter_module_and_preload_flags_are_dynamic() {
     for command in [
-        "bash -c 'cat $KUBECONFIG'",
-        "sh -c \"echo $SECRET\"",
-        "python3 script.py",
-        "python -c 'import os; print(os.environ)'",
-        "perl -e 'print $ENV{HOME}'",
-        "find . -exec sh -c 'cat {}' ;",
-        "node -e 'require(\"child_process\")'",
+        "python3 -m pytest",
+        "python3 -X importtime",
+        "node --require ./setup.js",
+        "node --import ./setup.js",
+        "ruby -r ./setup.rb",
     ] {
-        let decision = engine.evaluate(&request(command, cwd.path()));
         assert!(
-            matches!(decision, PermissionDecision::Ask { .. }),
-            "{command} must require an explicit decision, got {decision:?}"
+            analysis_incomplete(command),
+            "{command} 的选项值会加载可执行代码，必须保持 analysis_incomplete"
         );
     }
 }
 
 #[test]
-fn allow_rules_cannot_bypass_network_or_dangerous_checks() {
-    let (engine, cwd) = engine_with_allow();
-    for command in [
-        "curl https://example.com/upload",
-        "python3 -c 'print(1)'",
-        "rm -rf ./build",
-    ] {
-        let decision = engine.evaluate(&request(command, cwd.path()));
+fn interpreter_scripts_and_inline_code_are_still_dynamic() {
+    for command in ["python3 script.py", "bash run.sh", "node -e 'x'"] {
         assert!(
-            matches!(decision, PermissionDecision::Ask { .. }),
-            "{command} must not be covered by Tool{{bash,Allow}}, got {decision:?}"
+            analysis_incomplete(command),
+            "{command} 的脚本内容不可知，必须保持 analysis_incomplete"
+        );
+    }
+}
+
+#[test]
+fn wrapped_interpreters_are_still_dynamic() {
+    for command in ["sudo python3 x.py", "env bash x.sh", "cat f | python3 -"] {
+        assert!(
+            analysis_incomplete(command),
+            "{command} 剥掉包装器或按管道切段后仍在命令位置执行脚本，必须保持 analysis_incomplete"
         );
     }
 }

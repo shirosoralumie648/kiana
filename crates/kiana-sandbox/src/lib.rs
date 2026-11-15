@@ -14,8 +14,11 @@
 //!   namespace）时仍然能挡住最危险的写操作；需要完整网络隔离时应使用 bubblewrap。
 //!   策略禁止网络而内核 ABI < 4 时，Landlock 后端会拒绝启用（fail-closed），不会
 //!   静默放行网络。Landlock 也没有减法规则，无法在「可写整个根」之后再让
-//!   `.git` / `.kiana` 只读，因此**自动选择**时这种策略会 fail-closed；只有显式
-//!   `KIANA_SANDBOX=landlock` 才会接受这层削弱（见 [`SandboxManager::new`]）。
+//!   `.git` / `.kiana` 只读。**自动选择**在 `bwrap` 不可用时会降级到 Landlock：
+//!   stderr 打印一次显眼警告，并通过 [`SandboxManager::degradation`] 暴露结构化
+//!   降级信息；显式 `KIANA_SANDBOX=bwrap` / `landlock` 不会静默换后端。两种后端
+//!   都不可用时 fail-closed，错误文本给出安装 bubblewrap 与逃生舱指引
+//!   （见 [`SandboxManager::new`]）。
 //!
 //! macOS 的 seatbelt 后端尚未实现；在 macOS 上需要沙箱时本 crate 会 fail-closed
 //! （返回 [`SandboxError::Unavailable`]），而不是静默放行。
@@ -66,6 +69,8 @@ pub use spawn::{SpawnOptions, StdioMode};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Once;
 
 /// 实际使用的沙箱后端。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +99,60 @@ impl SandboxType {
     /// 是否真正施加了隔离。
     pub fn is_sandboxed(self) -> bool {
         !matches!(self, SandboxType::None)
+    }
+}
+
+/// 自动降级到 Landlock 时的结构化描述。
+///
+/// 只有**自动选择**（`KIANA_SANDBOX` 未设置、为 `auto` 或其它无法识别的值）在
+/// bubblewrap 不可用、而 Landlock 可用时才会产生：这是唯一一条允许换后端的路径。
+/// 显式 `KIANA_SANDBOX=bwrap` / `landlock` 不会降级，也不会产生本结构。
+///
+/// 构造 manager 时本 crate 会向 stderr 打印一次人类可读警告；不希望解析文本的
+/// 上层（会话事件、遥测）应读取 [`SandboxManager::degradation`]。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxDegradation {
+    /// 策略名称（`read-only` / `workspace-write`）。
+    pub policy: &'static str,
+    /// 本来应使用的后端。
+    pub expected: SandboxType,
+    /// 实际使用的后端。
+    pub actual: SandboxType,
+    /// 在 Landlock 下不再受只读保护的子路径（通常是 `.git` / `.kiana`）。
+    ///
+    /// 对没有可写根的策略（`read-only`）为空。
+    pub unprotected_subpaths: Vec<PathBuf>,
+}
+
+impl SandboxDegradation {
+    /// 稳定事件名，供上层写入日志/会话事件时匹配。
+    pub const EVENT_NAME: &'static str = "sandbox.degraded";
+
+    /// 人类可读摘要（stderr 一次性警告的正文）。
+    pub fn message(&self) -> String {
+        let protection = if self.unprotected_subpaths.is_empty() {
+            "Landlock only restricts write-like filesystem access and TCP; UDP, ICMP and \
+             Unix-socket traffic is not isolated"
+                .to_string()
+        } else {
+            format!(
+                "these protected subpaths are no longer read-only inside writable roots: {}",
+                self.unprotected_subpaths
+                    .iter()
+                    .map(|path| format!("`{}`", path.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        format!(
+            "sandbox degraded: `{}` is unavailable, using the weaker `{}` backend for policy \
+             `{}`; {protection}; {BUBBLEWRAP_INSTALL_HINT} for full protection, or set \
+             KIANA_SANDBOX=none to run unsandboxed (that removes all filesystem and network \
+             isolation, so only do it for commands you trust)",
+            self.expected.as_str(),
+            self.actual.as_str(),
+            self.policy,
+        )
     }
 }
 
@@ -127,6 +186,8 @@ struct ManagerInner {
     policy: SandboxPolicy,
     cwd: PathBuf,
     backend: Backend,
+    /// 自动降级到 Landlock 时的结构化描述；只有 [`SandboxManager::new`] 会自动降级。
+    degradation: Option<SandboxDegradation>,
 }
 
 #[derive(Clone)]
@@ -159,72 +220,83 @@ impl SandboxManager {
     /// 选择顺序：`KIANA_SANDBOX` 显式指定 → bubblewrap（探针通过）→ Landlock →
     /// 无后端（fail-closed）。`DangerFullAccess` 直接返回 `None` 后端。
     ///
-    /// Landlock 只有加法规则，无法在「可写整个根」之后再让 `.git` / `.kiana` 保持
-    /// 只读。因此**自动选择**时，只要策略里存在需要保护的子路径，就不会退回到
-    /// Landlock，而是 fail-closed；`KIANA_SANDBOX=landlock` 属于显式选择，视为
-    /// 调用方已知情接受这层削弱。
+    /// **自动选择**（`KIANA_SANDBOX` 未设置、`auto` 或无法识别的值）在 bubblewrap
+    /// 不可用时会降级到 Landlock，即使策略要求保护 `.git` / `.kiana`：
+    /// - 向 stderr 打印一次进程级警告（不会每条命令刷屏）；
+    /// - 通过 [`SandboxManager::degradation`] 暴露结构化降级描述，供上层事件/日志使用。
     ///
-    /// 第一次构造会执行 bubblewrap 探针（最多阻塞 500ms）。成功结果在进程内永久缓存，
-    /// 失败结果 30 秒后重试；在异步上下文里应尽量在启动阶段构造 manager，避免在
-    /// worker 上做这次探测。
+    /// 显式 `KIANA_SANDBOX=bwrap` / `landlock` **不会**静默降级到另一个后端：指定的
+    /// 后端不可用时保持 fail-closed，第一条命令报错。两种后端都不可用时同样
+    /// fail-closed，错误文本包含安装 bubblewrap、显式 `KIANA_SANDBOX=landlock` 与
+    /// `KIANA_SANDBOX=none`（含风险提示）的可操作指引。
+    ///
+    /// 第一次构造会执行 bubblewrap 探针（最多阻塞 500ms）与 Landlock ABI 探测。
+    /// 成功结果在进程内永久缓存，失败结果 30 秒后重试；在异步上下文里应尽量在启动
+    /// 阶段构造 manager，避免在 worker 上做这次探测。
     pub fn new(policy: SandboxPolicy, cwd: impl Into<PathBuf>) -> Self {
         let cwd = cwd.into();
         if !policy.requires_sandbox() {
             return Self::disabled(policy, cwd, true);
         }
 
-        let preference = std::env::var("KIANA_SANDBOX")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase());
+        let preference = parse_backend_preference(std::env::var("KIANA_SANDBOX").ok().as_deref());
+        let probe = probe_backends(preference, &policy);
+        Self::from_probe(policy, cwd, preference, probe)
+    }
 
-        match preference.as_deref() {
-            Some("none" | "off" | "disabled" | "false") => Self::disabled(policy, cwd, true),
-            Some("bwrap" | "bubblewrap") => {
+    /// 用已解析的偏好与探测结果构造 manager（纯决策入口，便于单测组合矩阵）。
+    fn from_probe(
+        policy: SandboxPolicy,
+        cwd: PathBuf,
+        preference: BackendPreference,
+        probe: BackendProbe,
+    ) -> Self {
+        match select_backend(preference, &probe) {
+            BackendSelection::None => Self::disabled(policy, cwd, true),
+            BackendSelection::FailClosed => match preference {
+                // 显式选择的后端不可用时保持现状：不换后端，第一条命令直接报错。
+                BackendPreference::Bubblewrap | BackendPreference::Landlock => {
+                    Self::disabled(policy, cwd, false)
+                }
+                // 自动选择且两种后端都不可用：fail-closed，错误文本给出可操作指引。
+                BackendPreference::Auto | BackendPreference::None => {
+                    Self::fail_closed(policy, cwd, no_backend_guidance())
+                }
+            },
+            BackendSelection::Bubblewrap => {
                 #[cfg(target_os = "linux")]
                 {
-                    if let Some(path) = bwrap::working_bwrap() {
+                    if let Some(path) = probe.bwrap {
                         return Self::bubblewrap(policy, cwd, path);
                     }
                 }
-                Self::disabled(policy, cwd, false)
+                // 非 Linux，或探针与构造之间缓存结果失效：fail-closed。
+                Self::fail_closed(policy, cwd, no_backend_guidance())
             }
-            Some("landlock") => {
-                #[cfg(target_os = "linux")]
-                {
-                    // 构造一次 ruleset 只为确认内核支持；真正的 ruleset 在每次 spawn 时新建。
-                    if let Ok(Some(_)) = landlock::LandlockRuleset::new(&policy) {
-                        return Self::landlock(policy, cwd);
-                    }
-                }
-                Self::disabled(policy, cwd, false)
-            }
-            _ => {
-                #[cfg(target_os = "linux")]
-                {
-                    if let Some(path) = bwrap::working_bwrap() {
-                        return Self::bubblewrap(policy, cwd, path);
-                    }
-                    // 没有 bubblewrap 时，只要策略里列了需要保护的子路径（`workspace_write`
-                    // 默认就有 `.git` / `.kiana`，与它们当前是否已创建无关），Landlock
-                    // 就无法兑现。这里按策略判定而不是按「此刻是否存在」判定，避免会话
-                    // 中途 `git init` 之后突然永久 fail-closed。
-                    if !policy.read_only_subpaths().is_empty() {
-                        return Self::fail_closed(
-                            policy,
-                            cwd,
-                            "the Landlock fallback cannot keep protected subpaths (.git/.kiana) \
-                             read-only inside writable roots; install bubblewrap, or set \
-                             KIANA_SANDBOX=landlock to accept the weaker isolation"
-                                .to_string(),
-                        );
-                    }
-                    if let Ok(Some(_)) = landlock::LandlockRuleset::new(&policy) {
-                        return Self::landlock(policy, cwd);
-                    }
-                }
-                Self::disabled(policy, cwd, false)
+            BackendSelection::Landlock { degraded } => {
+                Self::selected_landlock(policy, cwd, degraded)
             }
         }
+    }
+
+    /// Landlock 可用时的构造；`degraded` 为真表示这是自动降级，需要警告与结构化事件。
+    #[cfg(target_os = "linux")]
+    fn selected_landlock(policy: SandboxPolicy, cwd: PathBuf, degraded: bool) -> Self {
+        let degradation = degraded.then(|| SandboxDegradation {
+            policy: policy.label(),
+            expected: SandboxType::LinuxBubblewrap,
+            actual: SandboxType::LinuxLandlock,
+            unprotected_subpaths: policy.read_only_subpaths().to_vec(),
+        });
+        if let Some(degradation) = &degradation {
+            warn_degradation_once(degradation);
+        }
+        Self::landlock(policy, cwd, degradation)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn selected_landlock(policy: SandboxPolicy, cwd: PathBuf, _degraded: bool) -> Self {
+        Self::fail_closed(policy, cwd, no_backend_guidance())
     }
 
     /// 从 `KIANA_SANDBOX_POLICY` 构造；未设置或为 `danger-full-access` 时返回 `None`。
@@ -322,7 +394,7 @@ impl SandboxManager {
                             reason: "the running kernel does not support Landlock".to_string(),
                         }
                     })?;
-                    Ok(Self::landlock(policy, cwd))
+                    Ok(Self::landlock(policy, cwd, None))
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -340,6 +412,7 @@ impl SandboxManager {
                 policy,
                 cwd,
                 backend: Backend::None { explicit },
+                degradation: None,
             }),
         }
     }
@@ -352,6 +425,7 @@ impl SandboxManager {
                 policy,
                 cwd,
                 backend: Backend::Unavailable { reason },
+                degradation: None,
             }),
         }
     }
@@ -363,17 +437,23 @@ impl SandboxManager {
                 policy,
                 cwd,
                 backend: Backend::Bubblewrap { path },
+                degradation: None,
             }),
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn landlock(policy: SandboxPolicy, cwd: PathBuf) -> Self {
+    fn landlock(
+        policy: SandboxPolicy,
+        cwd: PathBuf,
+        degradation: Option<SandboxDegradation>,
+    ) -> Self {
         Self {
             inner: Arc::new(ManagerInner {
                 policy,
                 cwd,
                 backend: Backend::Landlock,
+                degradation,
             }),
         }
     }
@@ -407,6 +487,16 @@ impl SandboxManager {
             #[cfg(target_os = "linux")]
             Backend::Landlock => SandboxType::LinuxLandlock,
         }
+    }
+
+    /// 自动降级到 Landlock 时的结构化描述；没有降级时为 `None`。
+    ///
+    /// 显式选择的后端不会降级，因此显式 `KIANA_SANDBOX=landlock` 返回 `None`——
+    /// 调用方当时已知情接受 Landlock 的弱隔离。降级发生时本 crate 已在构造时向
+    /// stderr 打印过一次警告；上层如需把降级写入会话事件/遥测，应读取这个结构而
+    /// 不是解析 stderr。
+    pub fn degradation(&self) -> Option<&SandboxDegradation> {
+        self.inner.degradation.as_ref()
     }
 
     /// 策略要求沙箱时，后端是否真的可用。
@@ -688,6 +778,150 @@ impl SandboxManager {
     }
 }
 
+/// bubblewrap 的安装指引。包名在各发行版里都叫 `bubblewrap`，区别只在包管理器。
+const BUBBLEWRAP_INSTALL_HINT: &str = "install bubblewrap with your package manager (Debian/Ubuntu: apt install bubblewrap; \
+     Fedora: dnf install bubblewrap; Arch: pacman -S bubblewrap)";
+
+/// 自动选择且两种后端都不可用时的错误原因：面向用户的可操作指引。
+///
+/// 这里刻意不只说「后端不可用」：普通用户看到的第一反应应该是装 bubblewrap，
+/// 或者明确选择较弱的后端/显式关闭沙箱。`KIANA_SANDBOX=none` 的风险必须写清楚，
+/// 避免把逃生舱变成静默 fail-open。
+fn no_backend_guidance() -> String {
+    format!(
+        "bubblewrap is not installed or cannot create user namespaces, and Landlock is not \
+         available on this kernel. Fix one of: {BUBBLEWRAP_INSTALL_HINT} and retry; set \
+         KIANA_SANDBOX=landlock to request the weaker write-only backend explicitly (only works \
+         if the kernel supports it); or set KIANA_SANDBOX=none to run unsandboxed (this removes \
+         all filesystem and network isolation, so only do it if you accept the risk)"
+    )
+}
+
+/// 进程级一次性 stderr 警告。
+///
+/// manager 可能在每个会话/每条命令路径上构造；降级是进程级事实，只提示一次，
+/// 避免把日志刷满。结构化数据仍通过 [`SandboxManager::degradation`] 对每次构造可见。
+#[cfg(target_os = "linux")]
+fn warn_degradation_once(degradation: &SandboxDegradation) {
+    static WARNING: Once = Once::new();
+    WARNING.call_once(|| {
+        eprintln!("warning: {}", degradation.message());
+    });
+}
+
+/// `KIANA_SANDBOX` 的解析结果（后端偏好）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendPreference {
+    /// 未设置 / `auto` / 无法识别：自动探测，允许降级。
+    Auto,
+    /// 显式要求 bubblewrap；不可用时绝不降级到 Landlock。
+    Bubblewrap,
+    /// 显式要求 Landlock；是否可用由探测决定，不接受其它后端。
+    Landlock,
+    /// 显式关闭沙箱。
+    None,
+}
+
+/// 解析 `KIANA_SANDBOX`；去空白、大小写不敏感，无法识别的值按自动处理（与现状一致）。
+fn parse_backend_preference(value: Option<&str>) -> BackendPreference {
+    match value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("none" | "off" | "disabled" | "false") => BackendPreference::None,
+        Some("bwrap" | "bubblewrap") => BackendPreference::Bubblewrap,
+        Some("landlock") => BackendPreference::Landlock,
+        _ => BackendPreference::Auto,
+    }
+}
+
+/// 一次后端探测的结果。
+///
+/// 拆成纯数据是为了让「bwrap 有/无 × Landlock 有/无 × 显式/自动」的组合矩阵可以
+/// 在没有对应内核或 bwrap 的机器上单测。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BackendProbe {
+    /// 可用的 `bwrap` 绝对路径；`None` 表示没有可用的 bubblewrap。
+    bwrap: Option<PathBuf>,
+    /// Landlock 是否可用（内核支持且能兑现策略）。
+    landlock: bool,
+}
+
+/// 纯选择结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendSelection {
+    /// 使用 bubblewrap。
+    Bubblewrap,
+    /// 使用 Landlock。`degraded` 为真表示这是自动降级（期望 bubblewrap 而不得）。
+    Landlock { degraded: bool },
+    /// 显式关闭。
+    None,
+    /// 需要沙箱但没有可用后端。
+    FailClosed,
+}
+
+/// 后端选择的纯函数。
+///
+/// 规则：
+/// - 显式 `bubblewrap`：只在 bwrap 可用时使用，否则 fail-closed（**不**看 Landlock）；
+/// - 显式 `landlock`：只在 Landlock 可用时使用，否则 fail-closed（**不**看 bwrap）；
+/// - 自动：bwrap → Landlock（标记降级）→ fail-closed。
+fn select_backend(preference: BackendPreference, probe: &BackendProbe) -> BackendSelection {
+    match preference {
+        BackendPreference::None => BackendSelection::None,
+        BackendPreference::Bubblewrap => {
+            if probe.bwrap.is_some() {
+                BackendSelection::Bubblewrap
+            } else {
+                BackendSelection::FailClosed
+            }
+        }
+        BackendPreference::Landlock => {
+            if probe.landlock {
+                BackendSelection::Landlock { degraded: false }
+            } else {
+                BackendSelection::FailClosed
+            }
+        }
+        BackendPreference::Auto => {
+            if probe.bwrap.is_some() {
+                BackendSelection::Bubblewrap
+            } else if probe.landlock {
+                BackendSelection::Landlock { degraded: true }
+            } else {
+                BackendSelection::FailClosed
+            }
+        }
+    }
+}
+
+/// 探测选择逻辑真正会用到的后端：显式指定一个后端时不为另一个付探测代价。
+fn probe_backends(preference: BackendPreference, policy: &SandboxPolicy) -> BackendProbe {
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap = match preference {
+            BackendPreference::Auto | BackendPreference::Bubblewrap => bwrap::working_bwrap(),
+            BackendPreference::Landlock | BackendPreference::None => None,
+        };
+        let landlock = bwrap.is_none()
+            && matches!(
+                preference,
+                BackendPreference::Auto | BackendPreference::Landlock
+            )
+            // 构造一次 ruleset 只为确认内核支持；真正的 ruleset 在每次 spawn 时新建。
+            && matches!(landlock::LandlockRuleset::new(policy), Ok(Some(_)));
+        BackendProbe { bwrap, landlock }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (preference, policy);
+        BackendProbe {
+            bwrap: None,
+            landlock: false,
+        }
+    }
+}
+
 /// `KIANA_SANDBOX` 是否被显式设成「关闭沙箱」。
 ///
 /// `from_env` 的未知策略分支用它兑现错误信息里的 `KIANA_SANDBOX=none` 逃生舱。
@@ -777,5 +1011,232 @@ mod tests {
         if let Ok(manager) = SandboxManager::with_type(SandboxType::LinuxLandlock, policy, "/tmp") {
             assert!(!manager.enforces_read_only_subpaths());
         }
+    }
+
+    #[test]
+    fn backend_preference_parsing_is_case_insensitive_and_trimmed() {
+        assert_eq!(parse_backend_preference(None), BackendPreference::Auto);
+        assert_eq!(parse_backend_preference(Some("")), BackendPreference::Auto);
+        assert_eq!(
+            parse_backend_preference(Some("auto")),
+            BackendPreference::Auto
+        );
+        assert_eq!(
+            parse_backend_preference(Some("not-a-backend")),
+            BackendPreference::Auto
+        );
+        for value in ["none", " off ", "DISABLED", "False"] {
+            assert_eq!(
+                parse_backend_preference(Some(value)),
+                BackendPreference::None,
+                "{value:?}"
+            );
+        }
+        for value in ["bwrap", " BUBBLEWRAP "] {
+            assert_eq!(
+                parse_backend_preference(Some(value)),
+                BackendPreference::Bubblewrap,
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            parse_backend_preference(Some("Landlock")),
+            BackendPreference::Landlock
+        );
+    }
+
+    fn probe(bwrap: bool, landlock: bool) -> BackendProbe {
+        BackendProbe {
+            bwrap: bwrap.then(|| PathBuf::from("/usr/bin/bwrap")),
+            landlock,
+        }
+    }
+
+    #[test]
+    fn auto_selection_prefers_bubblewrap_and_degrades_to_landlock() {
+        // bwrap 有/无 × Landlock 有/无，自动选择（4 种组合）。
+        assert_eq!(
+            select_backend(BackendPreference::Auto, &probe(true, true)),
+            BackendSelection::Bubblewrap
+        );
+        assert_eq!(
+            select_backend(BackendPreference::Auto, &probe(true, false)),
+            BackendSelection::Bubblewrap
+        );
+        assert_eq!(
+            select_backend(BackendPreference::Auto, &probe(false, true)),
+            BackendSelection::Landlock { degraded: true },
+            "自动选择在只有 Landlock 时必须降级并标记"
+        );
+        assert_eq!(
+            select_backend(BackendPreference::Auto, &probe(false, false)),
+            BackendSelection::FailClosed
+        );
+    }
+
+    #[test]
+    fn explicit_backends_never_switch_silently() {
+        // 显式选择 × bwrap 有/无 × Landlock 有/无：显式后端从不改用另一个后端。
+        for bwrap in [true, false] {
+            for landlock in [true, false] {
+                let probe = probe(bwrap, landlock);
+                assert_eq!(
+                    select_backend(BackendPreference::Bubblewrap, &probe),
+                    if bwrap {
+                        BackendSelection::Bubblewrap
+                    } else {
+                        BackendSelection::FailClosed
+                    },
+                    "显式 KIANA_SANDBOX=bwrap 不得降级（bwrap={bwrap}, landlock={landlock}）"
+                );
+                assert_eq!(
+                    select_backend(BackendPreference::Landlock, &probe),
+                    if landlock {
+                        BackendSelection::Landlock { degraded: false }
+                    } else {
+                        BackendSelection::FailClosed
+                    },
+                    "显式 KIANA_SANDBOX=landlock 不得改用 bubblewrap（bwrap={bwrap}, landlock={landlock}）"
+                );
+                assert_eq!(
+                    select_backend(BackendPreference::None, &probe),
+                    BackendSelection::None,
+                    "显式关闭时探测结果不参与决策（bwrap={bwrap}, landlock={landlock}）"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn degradation_message_explains_the_protection_gap() {
+        let degradation = SandboxDegradation {
+            policy: "workspace-write",
+            expected: SandboxType::LinuxBubblewrap,
+            actual: SandboxType::LinuxLandlock,
+            unprotected_subpaths: vec![
+                PathBuf::from("/workspace/.git"),
+                PathBuf::from("/workspace/.kiana"),
+            ],
+        };
+        let message = degradation.message();
+        assert!(message.contains("sandbox degraded"), "{message}");
+        assert!(
+            message.contains("linux-bubblewrap") && message.contains("linux-landlock"),
+            "{message}"
+        );
+        assert!(
+            message.contains("/workspace/.git") && message.contains("/workspace/.kiana"),
+            "{message}"
+        );
+        assert!(message.contains("no longer read-only"), "{message}");
+        assert!(message.contains("KIANA_SANDBOX=none"), "{message}");
+        assert_eq!(SandboxDegradation::EVENT_NAME, "sandbox.degraded");
+    }
+
+    #[test]
+    fn degradation_message_without_subpaths_describes_weaker_isolation() {
+        let degradation = SandboxDegradation {
+            policy: "read-only",
+            expected: SandboxType::LinuxBubblewrap,
+            actual: SandboxType::LinuxLandlock,
+            unprotected_subpaths: Vec::new(),
+        };
+        let message = degradation.message();
+        assert!(message.contains("sandbox degraded"), "{message}");
+        assert!(message.contains("not isolated"), "{message}");
+    }
+
+    #[test]
+    fn no_backend_guidance_is_actionable() {
+        let guidance = no_backend_guidance();
+        for needle in [
+            "apt install bubblewrap",
+            "dnf install bubblewrap",
+            "pacman -S bubblewrap",
+            "KIANA_SANDBOX=landlock",
+            "KIANA_SANDBOX=none",
+            "isolation",
+        ] {
+            assert!(
+                guidance.contains(needle),
+                "missing {needle:?} in {guidance}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_selection_degrades_with_structured_event() {
+        let manager = SandboxManager::from_probe(
+            SandboxPolicy::workspace_write("/workspace"),
+            PathBuf::from("/workspace"),
+            BackendPreference::Auto,
+            probe(false, true),
+        );
+        assert_eq!(manager.sandbox_type(), SandboxType::LinuxLandlock);
+        assert!(
+            manager.is_available(),
+            "degraded backend must still execute"
+        );
+        assert!(!manager.enforces_read_only_subpaths());
+        let degradation = manager
+            .degradation()
+            .expect("auto degradation must be reported");
+        assert_eq!(degradation.policy, "workspace-write");
+        assert_eq!(degradation.expected, SandboxType::LinuxBubblewrap);
+        assert_eq!(degradation.actual, SandboxType::LinuxLandlock);
+        assert!(
+            degradation
+                .unprotected_subpaths
+                .contains(&PathBuf::from("/workspace/.git"))
+        );
+        assert!(
+            degradation
+                .unprotected_subpaths
+                .contains(&PathBuf::from("/workspace/.kiana"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_selection_without_any_backend_fails_closed_with_guidance() {
+        let manager = SandboxManager::from_probe(
+            SandboxPolicy::workspace_write("/workspace"),
+            PathBuf::from("/workspace"),
+            BackendPreference::Auto,
+            probe(false, false),
+        );
+        assert!(!manager.is_available());
+        assert!(manager.degradation().is_none());
+        let error = manager
+            .wrap_command("/bin/echo", &[])
+            .expect_err("fail-closed must reject");
+        let text = error.to_string();
+        assert!(text.contains("apt install bubblewrap"), "{text}");
+        assert!(
+            text.contains("KIANA_SANDBOX=none") && text.contains("isolation"),
+            "{text}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_bubblewrap_failure_does_not_degrade() {
+        let manager = SandboxManager::from_probe(
+            SandboxPolicy::workspace_write("/workspace"),
+            PathBuf::from("/workspace"),
+            BackendPreference::Bubblewrap,
+            probe(false, true),
+        );
+        assert_eq!(manager.sandbox_type(), SandboxType::None);
+        assert!(
+            !manager.is_available(),
+            "explicit backend failure must fail closed"
+        );
+        assert!(manager.degradation().is_none());
+        let error = manager
+            .wrap_command("/bin/echo", &[])
+            .expect_err("fail-closed must reject");
+        assert!(matches!(error, SandboxError::Unavailable { .. }));
     }
 }

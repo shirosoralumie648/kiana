@@ -182,6 +182,8 @@ struct MockSessionState {
     navigate_results: VecDeque<Result<TreeNavigationResult, String>>,
     reload_calls: usize,
     reload_error: Option<String>,
+    /// `session.setAutoApproveAsk` 的每次调用（不进入 `order`：TS 侧没有该步骤）。
+    auto_approve_asks: Vec<bool>,
     /// `session.agent`（`Some` 时 JSON 模式会建立 stdout 背压订阅）。
     agent: Option<kiana_agent_core::Agent>,
 }
@@ -269,6 +271,10 @@ impl PrintSession for MockSession {
 
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         self.state().agent.clone()
+    }
+
+    fn set_auto_approve_ask(&self, enabled: bool) {
+        self.state().auto_approve_asks.push(enabled);
     }
 
     async fn bind_extensions(&self, bindings: ExtensionBindings) {
@@ -621,6 +627,47 @@ fn emits_session_shutdown_in_text_mode() {
         assert!(errors.lines().is_empty());
         assert_eq!(io.flush_calls(), 1);
         assert_eq!(io.take_overs(), 0, "print mode never takes over stdout");
+    });
+}
+
+/// `--yes`：`auto_approve_ask` 必须传到当前会话，并在 rebind 后传到新会话。
+#[test]
+fn auto_approve_ask_is_propagated_to_every_bound_session() {
+    run(async {
+        let first = MockSession::new(
+            None,
+            vec![assistant_message(Some("done"), StopReason::Stop, None)],
+        );
+        let host = MockHost::new(first.clone());
+        let io = Arc::new(CaptureStdout::default());
+        let errors = Arc::new(CaptureErrors::default());
+
+        let options = PrintModeOptions {
+            mode: PrintOutputMode::Text,
+            messages: vec!["hello".to_string()],
+            auto_approve_ask: true,
+            ..Default::default()
+        };
+        let exit_code = run_print_mode_with_host_and_error_sink(
+            Arc::new(host.clone()),
+            options,
+            io,
+            errors.clone(),
+        )
+        .await;
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(first.state().auto_approve_asks, vec![true]);
+
+        // 扩展切换会话后重新绑定：新会话也必须拿到同一个开关。
+        let second = MockSession::new(
+            None,
+            vec![assistant_message(Some("done"), StopReason::Stop, None)],
+        );
+        host.push_session(second.clone());
+        host.trigger_rebind().await;
+        assert_eq!(second.state().auto_approve_asks, vec![true]);
+        assert!(errors.lines().is_empty());
     });
 }
 
@@ -1146,6 +1193,7 @@ fn empty_initial_message_is_skipped() {
             messages: vec!["only".to_string()],
             initial_message: Some(String::new()),
             initial_images: Some(vec![image()]),
+            auto_approve_ask: false,
         };
         let exit_code =
             run_print_mode_with_host_and_error_sink(Arc::new(host), options, io, errors.clone())

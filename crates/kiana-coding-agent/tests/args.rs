@@ -1018,6 +1018,31 @@ fn parses_permission_mode_and_rules() {
     assert_eq!(parsed.add_dirs, vec!["/tmp/extra".to_string()]);
 }
 
+/// `--yes` / `-y`：无头模式把 Ask 当作 Allow once；默认关闭。
+#[test]
+fn parses_yes_flag_and_shorthand() {
+    let parsed = parse(&["--yes"]);
+    assert!(parsed.diagnostics.is_empty());
+    assert!(parsed.yes);
+
+    let parsed = parse(&["-y"]);
+    assert!(parsed.diagnostics.is_empty());
+    assert!(parsed.yes);
+
+    // 默认行为不变：不带 --yes 时仍按 Ask→Deny（fail-closed）。
+    assert!(!parse(&[]).yes);
+    assert!(!parse(&["-p"]).yes);
+}
+
+/// `--yes` 不吞掉后面的提示词，也不影响其它 flag 的解析。
+#[test]
+fn yes_flag_does_not_consume_the_prompt() {
+    let parsed = parse(&["-p", "-y", "运行测试"]);
+    assert!(parsed.print);
+    assert!(parsed.yes);
+    assert_eq!(parsed.messages, vec!["运行测试".to_string()]);
+}
+
 // ---------------------------------------------------------------------------
 // daemon flags（第 12 周后半）
 // ---------------------------------------------------------------------------

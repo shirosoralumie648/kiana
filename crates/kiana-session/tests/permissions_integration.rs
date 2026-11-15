@@ -794,3 +794,434 @@ async fn bash_tool_call_uses_the_same_approval_flow() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// `--yes`：无头模式把 `Ask` 当作 Allow once
+// ---------------------------------------------------------------------------
+
+/// 模型发起一次指定工具调用的 faux 响应步骤。
+fn tool_call_step(name: &str, args: IndexMap<String, serde_json::Value>) -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message(
+        faux_tool_call(name, args),
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        },
+    ))
+}
+
+/// 模型视角看到的工具结果文本。
+fn tool_result_text(harness: &Harness, name: &str) -> String {
+    get_message_text(&AgentMessage::Standard(Message::ToolResult(
+        get_tool_result(harness, name),
+    )))
+}
+
+/// `--yes` 下无 UI 的 `Ask` 按 Allow once 处理：静态 bash 真的执行，并留下审计事件。
+///
+/// 审计通道复用人工审批：`permission_requested` + `permission_decided`
+/// （`decision = "allow-once"`、reason 明确写着 `--yes`）。
+#[tokio::test]
+async fn yes_auto_approval_allows_static_bash_and_audits_the_decision() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+
+        let result = harness
+            .session
+            .execute_bash(
+                "echo auto-approved".to_string(),
+                None,
+                Some(ExecuteBashOptions::default()),
+            )
+            .await
+            .expect("--yes must turn the no-UI Ask into Allow once");
+        assert!(result.output.contains("auto-approved"), "{}", result.output);
+
+        assert_eq!(
+            harness.events_of_type("permission_requested").len(),
+            1,
+            "the ask must still be recorded before the automatic approval"
+        );
+        let decided = harness.events_of_type("permission_decided");
+        assert_eq!(decided.len(), 1, "{decided:?}");
+        let AgentSessionEvent::PermissionDecided {
+            tool_name,
+            decision,
+            scope,
+            reason,
+            target,
+            ..
+        } = &decided[0]
+        else {
+            panic!("unexpected event: {:?}", decided[0]);
+        };
+        assert_eq!(tool_name.as_str(), "bash");
+        assert_eq!(decision.as_str(), "allow-once");
+        assert!(
+            scope.is_none(),
+            "an automatic Allow once must not claim a persistent scope"
+        );
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("--yes")),
+            "the audit reason must name --yes: {reason:?}"
+        );
+        assert!(target.contains("echo auto-approved"), "{target}");
+        assert!(
+            harness.events_of_type("permission_denied").is_empty(),
+            "auto-approval must not emit permission_denied"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `--yes` 下工作区内的 `write` 工具调用可执行（模型发起，走完整 `before_tool_call`）。
+#[tokio::test]
+async fn yes_auto_approval_allows_workspace_write() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+
+        let path = harness.temp_dir.path().join("auto-approved-write.txt");
+        let mut args = IndexMap::new();
+        args.insert(
+            "path".to_string(),
+            json!(path.to_string_lossy().to_string()),
+        );
+        args.insert("content".to_string(), json!("written with --yes"));
+        harness.set_responses(vec![
+            tool_call_step("write", args),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("write the file".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("write must create the file"),
+            "written with --yes"
+        );
+        let decided = harness.events_of_type("permission_decided");
+        assert_eq!(decided.len(), 1, "{decided:?}");
+        assert!(
+            matches!(
+                &decided[0],
+                AgentSessionEvent::PermissionDecided { tool_name, decision, .. }
+                    if tool_name == "write" && decision.as_str() == "allow-once"
+            ),
+            "unexpected event: {:?}",
+            decided[0]
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `--yes` 下先读后写的 `edit` 工具调用可执行；`read` 本身是 Allow，不产生审批事件。
+#[tokio::test]
+async fn yes_auto_approval_allows_workspace_edit_after_read() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+
+        let path = harness.temp_dir.path().join("auto-approved-edit.txt");
+        std::fs::write(&path, "alpha\n").expect("seed file");
+
+        let mut read_args = IndexMap::new();
+        read_args.insert(
+            "path".to_string(),
+            json!(path.to_string_lossy().to_string()),
+        );
+        let mut edit_args = IndexMap::new();
+        edit_args.insert(
+            "path".to_string(),
+            json!(path.to_string_lossy().to_string()),
+        );
+        edit_args.insert(
+            "edits".to_string(),
+            json!([{"oldText": "alpha", "newText": "beta"}]),
+        );
+        harness.set_responses(vec![
+            tool_call_step("read", read_args),
+            tool_call_step("edit", edit_args),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("edit the file".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("edit must rewrite the file"),
+            "beta\n"
+        );
+        assert_eq!(
+            harness.events_of_type("permission_requested").len(),
+            1,
+            "only the edit (Write) asks; read is Allow in default mode"
+        );
+        let decided = harness.events_of_type("permission_decided");
+        assert_eq!(decided.len(), 1, "{decided:?}");
+        assert!(
+            matches!(
+                &decided[0],
+                AgentSessionEvent::PermissionDecided { tool_name, decision, .. }
+                    if tool_name == "edit" && decision.as_str() == "allow-once"
+            ),
+            "unexpected event: {:?}",
+            decided[0]
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 没开 `--yes` 时行为不变：无 UI 的 `Ask` 仍然 fail-closed，也不会有自动批准事件。
+#[tokio::test]
+async fn headless_ask_stays_fail_closed_without_auto_approval() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
+            ..Default::default()
+        })
+        .await;
+        // 显式关闭（也是默认值）：确认会话不会继承/残留自动批准状态。
+        harness.session.set_auto_approve_ask(false);
+
+        let error = harness
+            .session
+            .execute_bash("echo should-not-run".to_string(), None, None)
+            .await
+            .expect_err("without --yes the no-UI Ask must stay fail-closed");
+        assert!(
+            error.to_string().contains("No interactive UI"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            harness.events_of_type("permission_decided").is_empty(),
+            "fail-closed must not emit an approval decision"
+        );
+        assert_eq!(harness.events_of_type("permission_denied").len(), 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `--yes` 不放宽配置的 Deny 规则：`Deny` 在 Ask 回退之前就已经返回。
+#[tokio::test]
+async fn yes_auto_approval_does_not_release_a_configured_deny_rule() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({
+                "mode": "default",
+                "rules": [{"tool": "bash", "decision": "deny", "reason": "managed deny"}]
+            }))),
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+
+        let error = harness
+            .session
+            .execute_bash("echo blocked".to_string(), None, None)
+            .await
+            .expect_err("--yes must not release a deny rule");
+        assert!(
+            error.to_string().contains("managed deny"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            harness.events_of_type("permission_decided").is_empty(),
+            "a Deny decision must never be converted into Allow once"
+        );
+        assert_eq!(harness.events_of_type("permission_denied").len(), 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `--yes` 不放宽灾难性命令检查。用 PowerShell 等价写法（`C:\`）而不是
+/// `rm -rf /`：即使将来这条断言回归、命令真的被执行，Linux 上也只是
+/// `remove-item: command not found`，不会删除文件系统。
+#[tokio::test]
+async fn yes_auto_approval_does_not_release_catastrophic_command_denies() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+
+        let error = harness
+            .session
+            .execute_bash("remove-item -Recurse -Force C:\\".to_string(), None, None)
+            .await
+            .expect_err("--yes must not release the catastrophic command check");
+        assert!(
+            error.to_string().contains("recursive force-delete"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            harness.events_of_type("permission_decided").is_empty(),
+            "a catastrophic Deny must never be converted into Allow once"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 网络工具同样受规则约束：`--yes` 不会让 `tool:web_fetch` 的 Deny 失效。
+///
+/// 权限层没有独立的 `Network` 动作类别（`web_fetch` 按工具名规则匹配），因此
+/// “网络规则”在 CLI/settings 里就是 `tool:web_fetch` 这类工具规则；同一条规则
+/// 也通过 virtual operations 约束 shell 里的 `curl`/`wget`。
+#[tokio::test]
+async fn yes_auto_approval_does_not_release_a_network_tool_deny_rule() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({
+                "mode": "default",
+                "rules": [{
+                    "tool": "web_fetch",
+                    "decision": "deny",
+                    "reason": "network denied by policy"
+                }]
+            }))),
+            custom_tools: vec![simple_tool_definition(
+                "web_fetch",
+                "fixture network tool",
+                None,
+            )],
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+
+        harness.set_responses(vec![
+            tool_call_step("web_fetch", IndexMap::new()),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("fetch the page".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let text = tool_result_text(&harness, "web_fetch");
+        assert!(text.contains("network denied by policy"), "{text}");
+        assert!(
+            harness.events_of_type("permission_decided").is_empty(),
+            "--yes must not approve a tool the policy denies"
+        );
+        assert_eq!(harness.events_of_type("permission_denied").len(), 1);
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// 用户显式允许网络工具时（`tool:web_fetch` Allow 规则），即使没有 `--yes` 也放行；
+/// 这说明 `--yes` 不是网络访问的开关——真正的开关是规则与权限模式。
+#[tokio::test]
+async fn network_tool_runs_when_the_user_explicitly_allows_it() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({
+                "mode": "default",
+                "rules": [{"tool": "web_fetch", "decision": "allow"}]
+            }))),
+            custom_tools: vec![simple_tool_definition(
+                "web_fetch",
+                "fixture network tool",
+                None,
+            )],
+            ..Default::default()
+        })
+        .await;
+
+        harness.set_responses(vec![
+            tool_call_step("web_fetch", IndexMap::new()),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("fetch the page".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        assert_eq!(tool_result_text(&harness, "web_fetch"), "ok");
+        assert!(
+            harness.events_of_type("permission_requested").is_empty(),
+            "an Allow rule must not ask"
+        );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// `--yes` 只在“没有 UI 可问”时接管 Ask：绑定 UI 后必须仍然询问用户，
+/// 用户拒绝就是拒绝（证明它不是全局 bypass）。
+#[tokio::test]
+async fn auto_approval_flag_never_bypasses_a_bound_ui() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+        let ui = ScriptedUi::new(
+            vec![Some("Reject".to_string())],
+            vec![Some("ui said no".to_string())],
+        );
+        harness
+            .session
+            .bind_extensions(ExtensionBindings {
+                ui_context: Some(ui.clone()),
+                ..Default::default()
+            })
+            .await;
+
+        let error = harness
+            .session
+            .execute_bash("echo ui-decides".to_string(), None, None)
+            .await
+            .expect_err("a bound UI must still be asked, and its rejection honored");
+        assert!(
+            error.to_string().contains("ui said no"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(ui.select_count(), 1, "the UI must be asked exactly once");
+        let decided = harness.events_of_type("permission_decided");
+        assert_eq!(decided.len(), 1, "{decided:?}");
+        assert!(
+            matches!(
+                &decided[0],
+                AgentSessionEvent::PermissionDecided { decision, .. }
+                    if decision.as_str() == "reject"
+            ),
+            "unexpected event: {:?}",
+            decided[0]
+        );
+        harness.cleanup();
+    })
+    .await;
+}

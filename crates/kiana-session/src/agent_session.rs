@@ -110,7 +110,7 @@ use kiana_ai::utils::text::{
     content_text_assistant, content_text_system, content_text_user, content_text_user_content,
 };
 use kiana_ai::utils::transcript::{
-    get_current_system_message, get_current_tools, normalize_context,
+    get_current_system_message, get_current_tools, get_tool_state_changes, normalize_context,
 };
 use kiana_compaction::branch_summarization::{
     GenerateBranchSummaryOptions, collect_entries_for_branch_summary, generate_branch_summary,
@@ -1871,6 +1871,10 @@ pub(crate) struct Core {
     pending_memory_contexts: Mutex<Vec<PendingMemoryContext>>,
     /// settings/env 是否显式关闭了权限检查（`permissions.off`）。
     permissions_disabled: bool,
+    /// CLI `--yes`：无交互式 UI 时把 `Ask` 当作 `Allow once`。
+    ///
+    /// 只影响 `Ask` 的“没有 UI”回退分支；`Deny` 决策、规则与权限模式完全不受影响。
+    auto_approve_ask: AtomicBool,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
     /// Hook 执行器；配置解析失败时为 `None`（hook 初始化失败不阻断会话启动）。
@@ -2880,6 +2884,7 @@ impl Core {
             extension_ui_context: Mutex::new(None),
             permissions: Mutex::new(permissions),
             permissions_disabled,
+            auto_approve_ask: AtomicBool::new(false),
             additional_writable_roots: Mutex::new(Vec::new()),
             memory,
             output_language,
@@ -5235,6 +5240,8 @@ const APPROVAL_REJECT: &str = "Reject";
 const APPROVAL_SCOPE_SESSION: &str = "This session";
 const APPROVAL_SCOPE_PROJECT: &str = "This project";
 const APPROVAL_SCOPE_LOCAL: &str = "This machine (local)";
+/// CLI `--yes` 自动批准的审计原因（`permission_decided.reason`）。
+pub const AUTO_APPROVE_REASON: &str = "Auto-approved by --yes (no interactive UI).";
 
 /// 结构化审批：三次以内的选择（主选择 → 作用域 / 拒绝原因）。
 ///
@@ -6434,6 +6441,22 @@ impl Core {
                 });
                 let ui_context = lock(&self.extension_ui_context).clone();
                 let Some(ui_context) = ui_context else {
+                    // `--yes`：无头模式把 `Ask` 当作“本次允许”，等效于有 UI 时点击
+                    // Allow once。它只接管“没有 UI 可问”这一种情况；`Deny` 分支在
+                    // 上面已经返回，规则、模式与灾难性命令检查都不受影响。
+                    if self.auto_approve_ask.load(Ordering::SeqCst) {
+                        // 复用审批事件留痕：JSON 事件流会写出 permission_requested +
+                        // permission_decided，reason 标明是自动批准。
+                        self.emit(AgentSessionEvent::PermissionDecided {
+                            tool_name: request.tool_name.clone(),
+                            decision: ApprovalDecision::AllowOnce.as_str().to_string(),
+                            scope: None,
+                            reason: Some(AUTO_APPROVE_REASON.to_string()),
+                            target,
+                            approval_id: None,
+                        });
+                        return None;
+                    }
                     let message = format!(
                         "{prompt}\n\nNo interactive UI is available to approve this action."
                     );
@@ -11945,22 +11968,31 @@ fn read_plan_content(cwd: &str, path: &str) -> Option<String> {
 }
 
 fn transcript_for_context(context: &AgentContext) -> TranscriptContext {
-    // 工具声明在 provider 请求里同样占用输入 token；只估算 messages 会低估实际请求，
-    // 让超窗请求仍然发出。这里把 `context.tools` 也折叠进初始 system 消息。
-    let tools = context.tools.as_ref().map(|tools| {
-        tools
-            .iter()
-            .map(|tool| kiana_ai::types::Tool {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                parameters: tool.parameters.clone(),
-                constrained_sampling: tool.constrained_sampling.clone(),
-            })
-            .collect()
-    });
+    // 工具声明在 provider 请求里同样占用输入 token；只估算 messages 会低估实际请求。
+    // 会话历史可能已通过 system 消息声明过这些工具，不能把完整工具表再算一次：
+    // 与 agent loop 一样先回放工具状态，只把尚未声明或声明已变化的差量折叠进初始消息。
+    let messages = convert_to_llm(&context.messages);
+    let previous = get_current_tools(&messages);
+    let current = context
+        .tools
+        .as_ref()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| kiana_ai::types::Tool {
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    parameters: tool.parameters.clone(),
+                    constrained_sampling: tool.constrained_sampling.clone(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let changes = get_tool_state_changes(&previous, &current);
+    let tools = (!changes.tools_added.is_empty()).then_some(changes.tools_added);
     normalize_context(&Context {
         system_prompt: None,
-        messages: convert_to_llm(&context.messages),
+        messages,
         tools,
     })
 }
@@ -17545,6 +17577,15 @@ impl AgentSession {
         self.core.permissions_disabled
     }
 
+    /// 设置是否把“没有交互式 UI 时的 `Ask`”按 `Allow once` 处理（CLI `--yes` / `-y`）。
+    ///
+    /// 只影响 `Ask` 的无 UI 回退路径：`Deny` 决策（规则、灾难性命令、只读模式）永远
+    /// 优先，`--yes` 不放宽它们。自动批准会照常发出 `permission_requested` 与
+    /// `permission_decided`（`decision: "allow-once"`），audit 通道与人工批准一致。
+    pub fn set_auto_approve_ask(&self, enabled: bool) {
+        self.core.auto_approve_ask.store(enabled, Ordering::SeqCst);
+    }
+
     /// 运行期切换权限模式。
     ///
     /// 模式在下一个工具调用立即生效；切换会清空本会话的「总是允许」记录。引擎尚未启用
@@ -19213,6 +19254,84 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn precheck_tool(name: &str) -> kiana_agent_core::types::AgentTool {
+        struct UnusedExecute;
+        impl kiana_agent_core::types::AgentToolExecute for UnusedExecute {
+            fn execute<'a>(
+                &'a self,
+                _tool_call_id: &'a str,
+                _params: JsonValue,
+                _signal: Option<&'a tokio_util::sync::CancellationToken>,
+                _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+            ) -> kiana_agent_core::types::BoxFuture<
+                'a,
+                Result<
+                    kiana_agent_core::types::AgentToolResult<JsonValue>,
+                    kiana_agent_core::types::AgentToolError,
+                >,
+            > {
+                unreachable!("precheck 只读取工具声明，不执行工具")
+            }
+        }
+        kiana_agent_core::types::AgentTool {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: name.to_string(),
+            parameters: serde_json::json!({"type": "object"}),
+            constrained_sampling: None,
+            output_schema: None,
+            prepare_arguments: None,
+            execution_mode: None,
+            replay: None,
+            execute: std::sync::Arc::new(UnusedExecute),
+        }
+    }
+
+    #[test]
+    fn precheck_counts_only_undeclared_tool_deltas() {
+        let context = AgentContext {
+            messages: vec![AgentMessage::Standard(Message::System(SystemMessage {
+                role: SystemRole::System,
+                content: SystemContent::Text("system".to_string()),
+                sections: None,
+                tools_added: Some(vec![kiana_ai::types::Tool {
+                    name: "read".to_string(),
+                    description: "read".to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    constrained_sampling: None,
+                }]),
+                tools_removed: None,
+                timestamp: 0,
+            }))],
+            tools: Some(vec![precheck_tool("read")]),
+            ..Default::default()
+        };
+        let transcript = transcript_for_context(&context);
+        // 已在 system 消息里声明的工具只计一次，不能再插入一整份 toolsAdded。
+        assert_eq!(
+            transcript
+                .as_context()
+                .messages
+                .iter()
+                .filter(|message| matches!(message, Message::System(_)))
+                .count(),
+            1
+        );
+        let transcript = transcript_for_context(&AgentContext {
+            tools: Some(vec![precheck_tool("read"), precheck_tool("write")]),
+            ..context
+        });
+        let added = transcript.as_context().messages.iter().find_map(|message| {
+            let Message::System(system) = message else {
+                return None;
+            };
+            system.tools_added.as_ref().filter(|tools| {
+                tools.len() == 1 && tools.first().is_some_and(|tool| tool.name == "write")
+            })
+        });
+        assert!(added.is_some(), "只把未声明的 write 计入 precheck");
+    }
 
     #[test]
     fn timeout_does_not_override_parent_cancellation() {

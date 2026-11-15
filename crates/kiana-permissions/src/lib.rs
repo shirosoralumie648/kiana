@@ -43,14 +43,20 @@
 //!
 //! # 命令规则的安全边界
 //!
-//! 规则有三种命令形态：`ExactCommand`（完整命令）、`CommandPrefix`（前缀）与
-//! `CommandWildcard`（显式 `*` 通配）。**Allow 型命令规则只对单一简单命令生效**：
+//! 规则有四种命令形态：`ExactCommand`（完整命令文本）、`CommandPrefix`（前缀）、
+//! `CommandWildcard`（显式 `*` 通配）与 `ExactArgv`（完整 argv 精确匹配）。
+//! **Allow 型命令规则只对单一简单命令生效**：
 //! 包含 `;`、`|`、`&`、`>`、`<`、反引号、`$(`、换行或未闭合引号的命令不会被前缀
 //! allow 规则放行，否则 `git status; rm -rf /` 会被 `["git","status"]` 规则放过去。
 //! Ask/Deny 型规则会扫描复合命令的每一段（包括 `bash -c` 内层与命令替换），因为
 //! 拒绝只会收窄权限。分析失败/超过 50 个子命令时，[`ShellAnalysis`] 返回
 //! `Unknown`/`Incomplete`，引擎在应用任何 Allow 规则之前先按 Ask 处理（bypass 与
 //! read-only 除外：前者显式关闭检查，后者直接 Deny）。
+//!
+//! `ExactArgv`（「总是允许这条精确命令」）只匹配 shell 词法归一化后完全相同的
+//! argv，不支持前缀或通配。它是唯一可以覆盖上述「内联解释器脚本」拦截的
+//! Allow 规则（用户批准的就是这条字面命令）；网络访问、危险命令与不可信 shell 分析
+//! 仍然不可覆盖。
 //!
 //! [`ShellAnalysis::virtual_operations`] 还会把 `cat`/`ls`/`curl`/`wget`/重定向映射成
 //! `read_file`/`list_directory`/`web_fetch`/`write_file`，让路径规则也能约束 shell 的

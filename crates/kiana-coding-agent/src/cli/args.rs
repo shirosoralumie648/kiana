@@ -192,6 +192,11 @@ pub struct Args {
     pub permission_allow: Vec<String>,
     /// `--deny`（可多次）：拒绝规则。
     pub permission_deny: Vec<String>,
+    /// `--yes` / `-y`：print/json 无头模式下把 `Ask` 当作 `Allow once` 自动批准。
+    ///
+    /// 只在 `-p` / `--mode json` 的 print/json 路径生效；不是 `bypass`——`Deny` 规则、
+    /// 灾难性命令检查与权限模式仍然生效。
+    pub yes: bool,
     /// `--add-dir`（可多次）：追加可写工作区根。
     pub add_dirs: Vec<String>,
     /// `--extension` / `-e`。
@@ -563,6 +568,8 @@ pub fn parse_args(args: &[String]) -> Args {
                 result.messages.push(next.clone());
                 i += 1;
             }
+        } else if arg == "--yes" || arg == "-y" {
+            result.yes = true;
         } else if arg == "--export" && i + 1 < args.len() {
             i += 1;
             result.export = Some(args[i].clone());
@@ -738,9 +745,10 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   {app} update [source|self|kiana]   Update kiana, extensions, or model catalogs
   {app} list                      List installed extensions from settings
   {app} config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
+  {app} doctor                    Run read-only environment diagnostics
   {app} auth <command>            Print credentials or check provider readiness
   {app} mcp <command>             Manage MCP servers
-  {app} <command> --help          Show help for install/remove/uninstall/update/list/config/auth/mcp
+  {app} <command> --help          Show help for install/remove/uninstall/update/list/config/doctor/auth/mcp
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)
@@ -770,6 +778,7 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
   --allow <rule>                 Allow a tool/command/path rule (can be used multiple times)
   --deny <rule>                  Deny a tool/command/path rule (can be used multiple times)
+  --yes, -y                      Auto-approve Ask in -p/--mode json as Allow once (Deny and rules still apply; not bypass)
   --add-dir <dir>                Add a writable workspace root (can be used multiple times)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)

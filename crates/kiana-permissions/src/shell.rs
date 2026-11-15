@@ -760,13 +760,20 @@ fn skip_backtick(characters: &[char], start: usize) -> bool {
 
 /// 命令是否包含无法静态确定资源范围的动态展开（SEC-02）。
 ///
-/// `$VAR` / `${VAR}` / `$1` / `$@` / `$'...'` 的值在权限判定时不可知；`xargs`、`eval`、
-/// `exec` 可以构造新的命令。静态分析可以证明「这条命令**可能**触达任意路径」但不能
-/// 证明具体路径，因此调用方必须把它当作 `analysis_incomplete`：Allow 规则（包括用户
-/// 的「总是允许」）不能放行，只能走 Ask/Deny。
+/// `$VAR` / `${VAR}` / `$1` / `$'...'` 在权限判定时不可知；`xargs`、`eval`、`exec`
+/// 会构造新命令。静态分析只能证明「可能触达任意路径」，因此调用方把它计入
+/// `analysis_incomplete`：Allow 规则（包括用户点下的「总是允许」）不能放行，只能
+/// Ask/Deny。
 ///
-/// 这是启发式而不是完整 shell 解析：单引号内的 `$` 不展开，反斜杠转义跳过。真正的
-/// 隔离仍由 `kiana-sandbox` 负责。
+/// 解释器只在**命令位置**生效：`ShellAnalysis` 已按 `;`/`|`/`&&`/换行切段，每段的词
+/// 再经 `analyze_words` 剥掉环境赋值与 `sudo`/`env`/`xargs` 等包装器，所以
+/// `git commit -m "fix python script"`、`grep -rn node src/` 这类参数位置的同名词
+/// 不会命中；引号内的词属于参数，也不参与解释器名匹配。命令位置的解释器执行脚本
+/// 文件或内联脚本（`python3 script.py`、`bash run.sh`、`node -e '…'`）仍然按不可信
+/// 处理。
+///
+/// 这是保守启发式而不是完整 shell 解析：单引号内的 `$` 不展开，反斜杠转义跳过；
+/// 真正的隔离边界仍由 `kiana-sandbox` 负责。
 pub fn has_dynamic_expansion(command: &str) -> bool {
     let mut characters = command.chars().peekable();
     let mut in_single = false;
@@ -809,37 +816,75 @@ pub fn has_dynamic_expansion(command: &str) -> bool {
     }
     // SEC-02-02：`bash -c '...'`、`python -c/-e`、`perl -e`、解释器 + 脚本文件
     // 以及 `find -exec` 的资源范围由脚本内容决定，权限判定时不可知。按不可信处理，
-    // 复用现有的 analysis_incomplete → Ask/Deny 路径。
+    // 复用现有的 analysis_incomplete → Ask/Deny 路径。与 `split_whitespace` 不同，
+    // 这里按 shell 词法位置判断：只有每段命令头（剥掉包装器后）的解释器才生效。
     const INTERPRETERS: &[&str] = &[
-        "bash", "sh", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby",
-        "node", "awk",
+        "bash", "sh", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node",
+        "awk",
     ];
-    for (index, word) in words.iter().enumerate() {
-        let program = word.rsplit('/').next().unwrap_or(word);
-        let rest = &words[index + 1..];
-        if INTERPRETERS.contains(&program) {
-            let inline = rest.iter().any(|argument| {
-                matches!(
-                    *argument,
-                    "-c" | "-e" | "-E" | "--eval" | "-Command" | "-EncodedCommand"
-                )
-            });
-            let script_file = rest
-                .iter()
-                .any(|argument| !argument.starts_with('-') && !argument.starts_with('$'));
-            if inline || script_file {
-                return true;
-            }
+    for subcommand in &ShellAnalysis::analyze(command).subcommands {
+        let words = command::analyze_words(&subcommand.words);
+        let Some(program) = words.first().map(|word| basename(word)) else {
+            continue;
+        };
+        let arguments = &words[1..];
+        if INTERPRETERS.contains(&program.as_str())
+            && interpreter_arguments_are_dynamic(&program, arguments)
+        {
+            return true;
         }
         if program == "find"
-            && rest
-                .iter()
-                .any(|argument| matches!(*argument, "-exec" | "-execdir" | "-ok" | "-okdir"))
+            && arguments.iter().any(|argument| {
+                matches!(argument.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+            })
         {
             return true;
         }
     }
     false
+}
+
+/// 解释器的参数是否让它执行权限层看不到的内容（脚本文件、内联代码或 stdin 脚本）。
+fn interpreter_arguments_are_dynamic(program: &str, arguments: &[String]) -> bool {
+    if arguments.iter().any(|argument| {
+        matches!(
+            argument.as_str(),
+            "-c" | "-e" | "-E" | "--eval" | "-Command" | "-EncodedCommand"
+        )
+    }) {
+        return true;
+    }
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index].as_str();
+        // `python3 -` / `bash -`：脚本从 stdin 读入，内容同样不可知。
+        if argument == "-" {
+            return true;
+        }
+        if !argument.starts_with('-') {
+            // 位置参数里出现非选项词：按脚本文件处理。
+            return true;
+        }
+        if interpreter_option_takes_value(program, argument) {
+            // `-m` / `--require` 等选项的值本身就是可执行模块或文件，不是
+            // 可静态忽略的选项参数；与位置脚本一样按不可分析处理。
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// 解释器的选项是否加载可执行模块或文件。被吃掉的词不是可静态忽略的选项值：
+/// 例如 `python3 -m pytest` 与 `node --require ./setup.js` 都直接执行模块代码。
+fn interpreter_option_takes_value(program: &str, option: &str) -> bool {
+    match program {
+        "python" | "python3" => matches!(option, "-m" | "-W" | "-X"),
+        "node" => matches!(option, "-r" | "--require" | "--loader" | "--import"),
+        "perl" => matches!(option, "-I" | "-M"),
+        "ruby" => matches!(option, "-I" | "-r"),
+        _ => false,
+    }
 }
 
 /// 跳过 `$(` / `<(` / `>(` 的配对括号；返回是否闭合。

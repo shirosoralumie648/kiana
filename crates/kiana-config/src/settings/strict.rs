@@ -327,6 +327,8 @@ fn permission_rule_schema() -> FieldSchema {
         ("tool", FieldSchema::string()),
         ("command", FieldSchema::string_or_array()),
         ("path", FieldSchema::string()),
+        // 「总是允许这条精确命令」：完整 argv（可执行文件 + 全部参数）。
+        ("argv", FieldSchema::array(FieldSchema::string())),
         // 与 `rule_from_settings_value` 保持一致：路径规则可以限定动作。
         ("actions", FieldSchema::array(FieldSchema::string())),
         ("pattern", FieldSchema::string()),

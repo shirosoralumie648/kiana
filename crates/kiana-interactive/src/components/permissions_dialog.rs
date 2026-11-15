@@ -541,6 +541,7 @@ pub fn display_rule_text(rule: &PermissionRule) -> String {
         PermissionRule::PathPrefix { prefix, .. } => format!("path:{}", prefix.display()),
         PermissionRule::ExactCommand { command, .. } => format!("exact:{command}"),
         PermissionRule::CommandWildcard { pattern, .. } => format!("wildcard:{pattern}"),
+        PermissionRule::ExactArgv { argv, .. } => format!("argv:{}", argv.join(" ")),
         PermissionRule::Approved { rule, .. } => {
             format!("approved:{}", display_rule_text(rule))
         }
@@ -554,7 +555,8 @@ pub fn rule_reason(rule: &PermissionRule) -> Option<&str> {
         | PermissionRule::CommandPrefix { reason, .. }
         | PermissionRule::PathPrefix { reason, .. }
         | PermissionRule::ExactCommand { reason, .. }
-        | PermissionRule::CommandWildcard { reason, .. } => reason.as_deref(),
+        | PermissionRule::CommandWildcard { reason, .. }
+        | PermissionRule::ExactArgv { reason, .. } => reason.as_deref(),
         PermissionRule::Approved { rule, .. } => rule_reason(rule),
     }
 }

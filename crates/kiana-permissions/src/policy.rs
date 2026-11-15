@@ -94,6 +94,27 @@ pub enum PermissionRule {
         /// 原因。
         reason: Option<String>,
     },
+    /// 按完整 argv（可执行文件 + 全部参数）精确匹配。
+    ///
+    /// 「总是允许这条精确命令」写回 settings 的形态：
+    /// `{"argv": ["python3", "script.py"], "decision": "allow"}`。匹配要求 shell 词法
+    /// 归一化后的 argv 与规则**完全相等**——不是前缀，也不支持通配，并且只对单一简单
+    /// 命令生效（复合命令、重定向、命令替换没有单一 argv）。
+    ///
+    /// 与 [`Self::ExactCommand`] 的区别：后者比较原始命令文本，`python3 'script.py'`
+    /// 与 `python3 script.py` 不相等；本规则按词法归一化后比较，引号/空白差异不影响。
+    ///
+    /// Allow 型规则可以覆盖「内联解释器脚本」这一类分析不完整：用户批准的就是这段
+    /// 字面代码。变量展开等其它分析不完整、网络访问、危险命令与不可信 shell 分析仍
+    /// 不可覆盖，见 [`precise_allow_rule_blocked`]。
+    ExactArgv {
+        /// 完整 argv；第一个元素是可执行文件，其余是参数。
+        argv: Vec<String>,
+        /// 决策。
+        decision: RuleDecision,
+        /// 原因。
+        reason: Option<String>,
+    },
     /// 用户通过「总是允许」显式批准生成的规则。
     ///
     /// 包装的规则保持原有匹配语义（[`Self::Tool`]/[`Self::CommandPrefix`]/...），但：
@@ -123,6 +144,23 @@ fn allow_rule_blocked(request: &PermissionRequest) -> bool {
             .as_ref()
             .is_some_and(|shell| !shell.is_trustworthy())
         || crate::command::has_inline_interpreter_script(&request.command_tokens)
+}
+
+/// [`PermissionRule::ExactArgv`] 的 Allow 规则不能覆盖的安全事实。
+///
+/// 比 [`allow_rule_blocked`] 少了内联解释器脚本：用户批准的就是这段字面代码。只有明确来自
+/// 内联脚本的 `analysis_incomplete` 才可覆盖；变量展开、动态命令构造仍须询问。
+/// 是**字面 argv**。变量展开等动态内容仍须询问，不能因词法相同就放行不同的运行时代码。
+/// 因此扩大权限。其余三类（网络访问、危险命令、不可信 shell）仍然不可覆盖。
+fn precise_allow_rule_blocked(request: &PermissionRequest) -> bool {
+    request.network
+        || request.is_dangerous()
+        || request
+            .shell
+            .as_ref()
+            .is_some_and(|shell| !shell.is_trustworthy())
+        || (request.analysis_incomplete
+            && !crate::command::has_inline_interpreter_script(&request.command_tokens))
 }
 
 impl PermissionRule {
@@ -172,6 +210,38 @@ impl PermissionRule {
         }
     }
 
+    /// 精确 argv 规则（「总是允许这条精确命令」）。
+    pub fn exact_argv(argv: Vec<String>, decision: RuleDecision) -> Self {
+        Self::ExactArgv {
+            argv,
+            decision,
+            reason: None,
+        }
+    }
+
+    /// 从一次请求生成精确 argv 规则；无法精确表达时返回 `None`。
+    ///
+    /// 只有单一简单命令能用一条 argv 规则表达：复合命令、重定向、命令替换、未闭合
+    /// 引号（shell 分析不可信）都返回 `None`，调用方必须继续原有的审批交互，**不能**
+    /// 退化到前缀规则——那会扩大权限。
+    ///
+    /// Allow 型规则还会跳过网络访问、危险命令与不可信 shell：这类规则在匹配时永远
+    /// 不会生效，写回配置只会造成「批准了却仍然询问」的假象。
+    pub fn exact_argv_for(request: &PermissionRequest, decision: RuleDecision) -> Option<Self> {
+        let argv = single_simple_command_words(request)?;
+        if argv.is_empty() || argv.iter().any(String::is_empty) {
+            return None;
+        }
+        if decision == RuleDecision::Allow && precise_allow_rule_blocked(request) {
+            return None;
+        }
+        Some(Self::ExactArgv {
+            argv: argv.to_vec(),
+            decision,
+            reason: None,
+        })
+    }
+
     /// 补充原因。
     pub fn with_reason(self, reason: impl Into<String>) -> Self {
         let reason = reason.into();
@@ -186,7 +256,8 @@ impl PermissionRule {
                     | Self::CommandPrefix { reason: slot, .. }
                     | Self::PathPrefix { reason: slot, .. }
                     | Self::ExactCommand { reason: slot, .. }
-                    | Self::CommandWildcard { reason: slot, .. } => *slot = Some(reason),
+                    | Self::CommandWildcard { reason: slot, .. }
+                    | Self::ExactArgv { reason: slot, .. } => *slot = Some(reason),
                     Self::Approved { .. } => unreachable!("handled above"),
                 }
                 rule
@@ -201,7 +272,8 @@ impl PermissionRule {
             | Self::CommandPrefix { decision, .. }
             | Self::PathPrefix { decision, .. }
             | Self::ExactCommand { decision, .. }
-            | Self::CommandWildcard { decision, .. } => *decision,
+            | Self::CommandWildcard { decision, .. }
+            | Self::ExactArgv { decision, .. } => *decision,
             Self::Approved { rule, .. } => rule.decision(),
         }
     }
@@ -212,7 +284,7 @@ impl PermissionRule {
     }
 
     /// 规则的 JSON 形态（写回 settings 用）。    ///
-    /// 键序固定为 `tool`/`command`/`path`、`decision`、`reason`、`exact`，与
+    /// 键序固定为 `tool`/`command`/`path`/`argv`、`decision`、`reason`、`exact`，与
     /// [`rule_from_settings_value`] 互逆。
     pub fn to_settings_value(&self) -> serde_json::Value {
         let reason = self.reason().map(str::to_string);
@@ -278,6 +350,18 @@ impl PermissionRule {
                 let mut value = serde_json::json!({
                     "command": pattern,
                     "wildcard": true,
+                    "decision": decision.as_str(),
+                });
+                if let Some(reason) = reason {
+                    value["reason"] = serde_json::Value::String(reason);
+                }
+                value
+            }
+            Self::ExactArgv { argv, decision, .. } => {
+                // 只写 `argv`：旧版本解析器不认这个键，会丢弃整条规则（fail-closed），
+                // 而不是把窄规则误读成前缀规则。
+                let mut value = serde_json::json!({
+                    "argv": argv,
                     "decision": decision.as_str(),
                 });
                 if let Some(reason) = reason {
@@ -444,13 +528,46 @@ impl PermissionRule {
                     }
                 }
             }
+            Self::ExactArgv { argv, decision, .. } => {
+                if request.action != ActionKind::Execute {
+                    return false;
+                }
+                // 只匹配「可执行文件 + 参数序列完全相等」的单一简单命令：不是前缀、
+                // 不支持通配；复合命令/重定向/命令替换没有单一 argv，一律不匹配。
+                let Some(words) = single_simple_command_words(request) else {
+                    return false;
+                };
+                if words.is_empty() || words != argv.as_slice() {
+                    return false;
+                }
+                match decision {
+                    // Allow：可以覆盖内联解释器脚本（用户批准的就是这段字面代码），
+                    // 但变量展开、网络、危险命令与不可信 shell 不可覆盖。
+                    RuleDecision::Allow => !precise_allow_rule_blocked(request),
+                    // Ask/Deny 只会收窄权限，不受安全事实影响。
+                    RuleDecision::Ask | RuleDecision::Deny => true,
+                }
+            }
             // 审批规则只在生成它的工具来源上生效：同名自定义工具不能借用内建工具的批准
             // （反之亦然）。来源不一致时规则完全不匹配，Deny/Ask 也不会被错误收窄。
             Self::Approved { rule, builtin } => {
+                if request.builtin != *builtin {
+                    return false;
+                }
                 // SEC-02：「总是允许」是对一条可判定命令的批准，不是对不可静态
                 // 判定范围的一类命令的授权。`cat $KUBECONFIG` 的变量值在批准后
                 // 被替换成任意路径，必须重新 Ask。
-                request.builtin == *builtin && !allow_rule_blocked(request) && rule.matches(request)
+                //
+                // 精确 argv 规则只对内联脚本例外：变量展开不是可批准的字面代码，
+                // 网络/危险命令/不可信 shell 同样不可覆盖（见 precise_allow_rule_blocked）。
+                let blocked = match rule.as_ref() {
+                    Self::ExactArgv {
+                        decision: RuleDecision::Allow,
+                        ..
+                    } => precise_allow_rule_blocked(request),
+                    _ => allow_rule_blocked(request),
+                };
+                !blocked && rule.matches(request)
             }
         }
     }
@@ -461,7 +578,8 @@ impl PermissionRule {
             | Self::CommandPrefix { reason, .. }
             | Self::PathPrefix { reason, .. }
             | Self::ExactCommand { reason, .. }
-            | Self::CommandWildcard { reason, .. } => reason.as_deref(),
+            | Self::CommandWildcard { reason, .. }
+            | Self::ExactArgv { reason, .. } => reason.as_deref(),
             Self::Approved { rule, .. } => rule.reason(),
         }
     }
@@ -1683,7 +1801,24 @@ fn rule_from_settings_value(value: &serde_json::Value) -> Option<PermissionRule>
         .get("reason")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
-    let rule = if let Some(tool) = object.get("tool").and_then(serde_json::Value::as_str) {
+    let rule = if let Some(argv) = object.get("argv") {
+        // 精确 argv 规则：必须是全字符串的非空数组。形状不符时丢弃整条规则
+        // （fail-closed），不能退化成按 `command` 的前缀规则。放在最前面：同一条目
+        // 同时带 `argv` 与 `command` 时按更窄的 argv 语义解析。
+        let items = argv.as_array()?;
+        let argv = items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?;
+        if argv.is_empty() || argv.iter().any(String::is_empty) {
+            return None;
+        }
+        PermissionRule::ExactArgv {
+            argv,
+            decision,
+            reason,
+        }
+    } else if let Some(tool) = object.get("tool").and_then(serde_json::Value::as_str) {
         PermissionRule::Tool {
             pattern: tool.to_string(),
             decision,

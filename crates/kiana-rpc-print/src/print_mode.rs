@@ -127,6 +127,8 @@ pub struct PrintModeOptions {
     pub initial_message: Option<String>,
     /// 只附加到 initial message 的图片。
     pub initial_images: Option<Vec<ImageContent>>,
+    /// `--yes`：把无 UI 的 `Ask` 当作 `Allow once`（只影响 Ask 回退，不是 bypass）。
+    pub auto_approve_ask: bool,
 }
 
 /// print/json 模式绑定的会话面。
@@ -184,6 +186,11 @@ pub trait PrintSession: Send + Sync {
     async fn bind_extensions(&self, bindings: ExtensionBindings) {
         self.agent_session().bind_extensions(bindings).await;
     }
+
+    /// 让本会话把“没有交互式 UI 时的 `Ask`”按 `Allow once` 处理（CLI `--yes`）。
+    ///
+    /// 默认空实现：测试替身不实现 `agent_session()`，不能让它被迫解引用。
+    fn set_auto_approve_ask(&self, _enabled: bool) {}
 
     /// `session.prompt(text, options?)`。
     async fn prompt(&self, text: String, options: PromptOptions) -> Result<(), AgentSessionError> {
@@ -387,6 +394,10 @@ impl PrintSession for AgentSessionPrintSession {
 
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         Some(self.0.agent())
+    }
+
+    fn set_auto_approve_ask(&self, enabled: bool) {
+        self.0.set_auto_approve_ask(enabled);
     }
 }
 
@@ -631,6 +642,7 @@ async fn run_print_mode_impl(
         messages,
         initial_message,
         initial_images,
+        auto_approve_ask,
     } = options;
 
     let shared = Arc::new(SharedState::default());
@@ -656,6 +668,7 @@ async fn run_print_mode_impl(
         Arc::clone(&io),
         Arc::clone(&errors),
         mode,
+        auto_approve_ask,
     ));
 
     // (5)-(7) try / catch。
@@ -666,6 +679,7 @@ async fn run_print_mode_impl(
         &io,
         &errors,
         mode,
+        auto_approve_ask,
         &messages,
         initial_message.as_deref().filter(|text| !text.is_empty()),
         initial_images,
@@ -729,6 +743,7 @@ async fn try_body(
     io: &Arc<dyn RawStdout>,
     errors: &Arc<dyn PrintErrorSink>,
     mode: PrintOutputMode,
+    auto_approve_ask: bool,
     messages: &[String],
     initial_message: Option<&str>,
     initial_images: Option<Vec<ImageContent>>,
@@ -748,7 +763,16 @@ async fn try_body(
         }
     }
 
-    rebind_session(host, session_slot, shared, io, errors, mode).await;
+    rebind_session(
+        host,
+        session_slot,
+        shared,
+        io,
+        errors,
+        mode,
+        auto_approve_ask,
+    )
+    .await;
 
     // (5) initialMessage 为空字符串时跳过（TS 的 `if (initialMessage)`）。
     if let Some(initial_message) = initial_message {
@@ -939,6 +963,7 @@ fn make_rebind_callback(
     io: Arc<dyn RawStdout>,
     errors: Arc<dyn PrintErrorSink>,
     mode: PrintOutputMode,
+    auto_approve_ask: bool,
 ) -> Arc<dyn Fn() -> LocalBoxFuture<'static, ()> + Send + Sync> {
     Arc::new(move || {
         let host = Arc::clone(&host);
@@ -947,7 +972,16 @@ fn make_rebind_callback(
         let io = Arc::clone(&io);
         let errors = Arc::clone(&errors);
         Box::pin(async move {
-            rebind_session(&host, &session_slot, &shared, &io, &errors, mode).await;
+            rebind_session(
+                &host,
+                &session_slot,
+                &shared,
+                &io,
+                &errors,
+                mode,
+                auto_approve_ask,
+            )
+            .await;
         })
     })
 }
@@ -963,10 +997,13 @@ async fn rebind_session(
     io: &Arc<dyn RawStdout>,
     errors: &Arc<dyn PrintErrorSink>,
     mode: PrintOutputMode,
+    auto_approve_ask: bool,
 ) {
     // TS: `session = runtimeHost.session;`
     let session = host.session();
     *lock(session_slot) = Arc::clone(&session);
+    // `--yes` 是会话级开关：每次重绑后的新会话也要重新设置（扩展切换会话时同样生效）。
+    session.set_auto_approve_ask(auto_approve_ask);
     // 新订阅从干净状态开始（TS 的新 listener 也没有旧的失败状态）。
     shared.clear_projection_failed();
 

@@ -10,9 +10,10 @@ Commands:
   kiana update [source|self|kiana]   Update kiana, extensions, or model catalogs
   kiana list                      List installed extensions from settings
   kiana config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
+  kiana doctor                    Run read-only environment diagnostics
   kiana auth <command>            Print credentials or check provider readiness
   kiana mcp <command>             Manage MCP servers
-  kiana <command> --help          Show help for install/remove/uninstall/update/list/config/auth/mcp
+  kiana <command> --help          Show help for install/remove/uninstall/update/list/config/doctor/auth/mcp
 
 Options:
   --provider <name>              Provider to search for --model (requires --model)
@@ -42,6 +43,7 @@ Options:
   --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
   --allow <rule>                 Allow a tool/command/path rule (can be used multiple times)
   --deny <rule>                  Deny a tool/command/path rule (can be used multiple times)
+  --yes, -y                      Auto-approve Ask in -p/--mode json as Allow once (Deny and rules still apply; not bypass)
   --add-dir <dir>                Add a writable workspace root (can be used multiple times)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
