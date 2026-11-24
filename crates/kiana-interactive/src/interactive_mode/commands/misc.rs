@@ -121,11 +121,8 @@ impl InteractiveMode {
 
     /// `handleHotkeysCommand()`。
     ///
-    /// 按当前生效键位配置把各动作渲染成 Markdown 表格（Navigation / Editing / Other
-    /// 三张表），再追加一张 Extensions 表——仅当 `get_shortcuts` 返回非空时。模板字符串
-    /// 首尾各有一个换行，渲染前用 `js_trim` 去掉，与 TS 的 `hotkeys.trim()` 一致。
-    /// 表格逐字对齐 §2.50.16 的模板（测试 `hotkeys_command_lists_the_bash_shortcuts`
-    /// 断言了其中几张表的关键行），改动文案需同步更新测试。
+    /// 按当前生效键位配置渲染编辑器、全屏和会话选择器的 Markdown 快捷键表，再按需追加
+    /// Extensions 表。渲染前用 `js_trim` 去掉模板首尾的换行。
     ///
     /// `(Ctrl+Enter on Windows Terminal)` 后缀只在 `cfg!(windows)` 时出现，对应 TS 的
     /// `win32` 判断。Extensions 表里没有描述时退化为该快捷键所属扩展的路径
@@ -225,6 +222,49 @@ impl InteractiveMode {
                 ""
             }
         );
+
+        for (heading, rows) in [
+            (
+                "Fullscreen transcript",
+                &[
+                    ("tui.altScreen.search", "Find text in transcript"),
+                    (
+                        "tui.altScreen.searchNext",
+                        "Next match while search is focused",
+                    ),
+                    (
+                        "tui.altScreen.searchPrevious",
+                        "Previous match while search is focused",
+                    ),
+                    (
+                        "tui.altScreen.searchClose",
+                        "Close focused transcript search",
+                    ),
+                    (
+                        "tui.altScreen.previousPrompt",
+                        "Jump to previous user prompt",
+                    ),
+                    ("tui.altScreen.nextPrompt", "Jump to next user prompt"),
+                ][..],
+            ),
+            (
+                "Session picker (`/resume` or `kiana --resume`)",
+                &[("app.session.preview", "Toggle selected session preview")][..],
+            ),
+        ] {
+            hotkeys.push_str(&format!(
+                "\n**{heading}**\n| Key | Action |\n|-----|--------|\n"
+            ));
+            for (action, description) in rows {
+                let keys = key_display_text(action);
+                let binding = if keys.is_empty() {
+                    "Unbound".to_owned()
+                } else {
+                    format!("`{keys}`")
+                };
+                hotkeys.push_str(&format!("| {binding} | {description} |\n"));
+            }
+        }
 
         // 扩展注册的快捷键。
         let extension_runner = self.session().extension_runner();

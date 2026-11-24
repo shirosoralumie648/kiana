@@ -75,3 +75,20 @@ env -u NO_COLOR COLORTERM=truecolor TERM=xterm-256color cargo nextest run --lock
 - **目录权限**　在临时项目中分别删除 User、Project 和 Local 独立授权的目录，重新启动 CLI 核对结果和同文件的其他设置。为同一路径再传入 `--add-dir` 时，面板标为只读并保留原授权。另让本地模拟模型在同一个只读会话两次调用实际 `read` 工具，第一次读到临时文件，撤销目录后第二次收到拒绝。独立复核还覆盖了旧配置的 `null` 语义以及两个写入者同时首次创建设置文件时的合并。[面板回归](../../crates/kiana-interactive/tests/interactive_mode_commands.rs) · [设置写入回归](../../crates/kiana-config/tests/settings_permissions.rs)
 - **搜索后的预览**　两份临时 JSONL 使用相同搜索词和不同的尾部标记。115 列的 `kiana --resume` 和 42 列聊天内的 `/resume` 均能打开第二项、收起并再次打开。将预览重绑为 F4 后也能读取同一项。[选择器回归](../../crates/kiana-interactive/tests/components_session_selector.rs)
 - **命令卡**　使用无效的临时 `shellPath` 提交 `!pwd`，在该命令卡边框内看到了唯一一条 Shell 启动错误。使用有效 Shell 分别验证成功、退出码 7 和 Esc 取消。[命令卡实现与测试](../../crates/kiana-interactive/src/components/bash_execution.rs)
+
+## 第四轮计划
+
+第三轮给会话预览增加独立按键后，Astra 又沿用户寻找快捷键的路径检查了 `/hotkeys`。现有帮助手写列出部分操作，已经可用的全屏对话搜索、切换匹配、提示词跳转和会话选择器预览均缺少说明。
+
+Sol 在这份帮助中按界面标明操作，读取本机实际键位。验收覆盖默认键、重绑、解绑和两个上下文，原有的扩展快捷键应继续可见。Codex 的帮助用同一份生效配置生成搜索操作的提示。[快捷键提示来源](https://github.com/openai/codex/blob/44308610ef5cbc03d149707735878b0c8743b2df/codex-rs/tui/src/bottom_pane/chat_composer.rs#L838) · [搜索帮助](https://github.com/openai/codex/blob/44308610ef5cbc03d149707735878b0c8743b2df/codex-rs/tui/src/bottom_pane/shortcut_overlay.rs#L182)
+
+### 第四轮验收
+
+常规和全屏 CLI 都验证了默认和自定义键位。将预览改绑为 F4、全屏搜索改绑为 F8，再解除“下一条提示词”的绑定后，帮助分别显示 F4、F8 和 `Unbound`。同一配置下，F4 能在筛选后的会话列表打开预览。[命令帮助](../../crates/kiana-interactive/src/interactive_mode/commands/misc.rs) · [输出回归](../../crates/kiana-interactive/tests/interactive_mode_commands.rs)
+
+11 月 25 日按锁定依赖离线构建了 CLI。第三、四轮合并验收覆盖四个受影响的 crate，共 2,972 项通过、5 项跳过。
+
+```sh
+env -u NO_COLOR COLORTERM=truecolor TERM=xterm-256color cargo nextest run --locked --offline \
+  --profile ci --test-threads 6 -p kiana-config -p kiana-permissions -p kiana-session -p kiana-interactive
+```

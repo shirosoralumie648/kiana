@@ -315,6 +315,102 @@ async fn hotkeys_command_lists_the_bash_shortcuts() {
     .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn hotkeys_command_groups_fullscreen_and_session_picker_defaults() {
+    let _theme = theme();
+    common::run_local(async {
+        for (platform, search, previous_prompt, next_prompt) in [
+            (
+                "linux",
+                "Ctrl+Shift+F",
+                "Ctrl+Shift+Up/Ctrl+Up",
+                "Ctrl+Shift+Down/Ctrl+Down",
+            ),
+            ("win32", "Ctrl+F", "Ctrl+Up", "Ctrl+Down"),
+        ] {
+            let mut fixture = fixture().await;
+            let definitions = kiana_config::keybindings::keybindings_for(
+                Some(platform),
+                Some(&Default::default()),
+            );
+            kiana_tui::set_keybindings(kiana_tui::keybindings::KeybindingsManager::new(
+                definitions,
+                Default::default(),
+            ));
+            fixture.mode.test_handle_hotkeys_command();
+            let rendered = fixture.mode.chat_render_text();
+            let (editor, contextual) = rendered
+                .split_once("Fullscreen transcript")
+                .expect("fullscreen heading");
+            let (fullscreen, picker) = contextual
+                .split_once("Session picker (/resume or kiana --resume)")
+                .expect("session picker heading");
+            assert!(!editor.contains("Find text in transcript"), "{editor}");
+            assert!(
+                !fullscreen.contains("Toggle selected session preview"),
+                "{fullscreen}"
+            );
+            assert_hotkeys_row(fullscreen, search, "Find text in transcript");
+            assert_hotkeys_row(
+                fullscreen,
+                "Enter/Ctrl+G",
+                "Next match while search is focused",
+            );
+            assert_hotkeys_row(
+                fullscreen,
+                "Shift+Enter/Ctrl+Shift+G",
+                "Previous match while search is focused",
+            );
+            assert_hotkeys_row(fullscreen, "Escape", "Close focused transcript search");
+            assert_hotkeys_row(fullscreen, previous_prompt, "Jump to previous user prompt");
+            assert_hotkeys_row(fullscreen, next_prompt, "Jump to next user prompt");
+            assert_hotkeys_row(picker, "F3", "Toggle selected session preview");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hotkeys_command_displays_rebound_and_unbound_contextual_keys() {
+    let _theme = theme();
+    common::run_local(async {
+        use kiana_tui::keybindings::{KeyIdList, KeybindingsConfig, KeybindingsManager};
+
+        for (preview, expected) in [
+            (KeyIdList::One("f4".into()), "F4"),
+            (KeyIdList::Many(Vec::new()), "Unbound"),
+        ] {
+            let mut fixture = fixture().await;
+            let bindings = KeybindingsConfig::from_iter([
+                ("tui.altScreen.search".into(), KeyIdList::One("f5".into())),
+                (
+                    "tui.altScreen.searchNext".into(),
+                    KeyIdList::Many(Vec::new()),
+                ),
+                ("app.session.preview".into(), preview),
+            ]);
+            kiana_tui::set_keybindings(KeybindingsManager::new(
+                kiana_config::keybindings::keybindings().clone(),
+                bindings,
+            ));
+            fixture.mode.test_handle_hotkeys_command();
+            let rendered = fixture.mode.chat_render_text();
+            assert_hotkeys_row(&rendered, "F5", "Find text in transcript");
+            assert_hotkeys_row(&rendered, "Unbound", "Next match while search is focused");
+            assert_hotkeys_row(&rendered, expected, "Toggle selected session preview");
+        }
+    })
+    .await;
+}
+
+fn assert_hotkeys_row(rendered: &str, key: &str, action: &str) {
+    let line = rendered
+        .lines()
+        .find(|line| line.contains(action))
+        .unwrap_or_else(|| panic!("missing action {action}: {rendered}"));
+    assert!(line.contains(key), "missing key {key}: {line}");
+}
+
 // ---------------------------------------------------------------------------
 // `/tree` / `/fork` 的空会话提示
 // ---------------------------------------------------------------------------
