@@ -20,3 +20,4 @@ __pycache__/
 # 本地 harness 配置与审计证据（不入库）
 /.claude/
 /reports/architecture-audit/
+/reports/evaluations/frontierharness-v1.1/
