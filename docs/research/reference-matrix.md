@@ -4,6 +4,8 @@
 > 范围：`reference_project/`（67 个浅克隆仓库）与 `reference_paper/`（15 篇论文的 arXiv 源码包与 PDF）。
 > 用途：为 Kiana 的架构问题研究提供**证据索引**，不是架构决策本身。任何架构变更仍需按问题立项，经过独立研究、Critical Review 与 ADR。
 
+2026-11-24 按更新后的仓库版本核对了 Codex 及其他项目的终端交互、动效和源码入口。见[参考项目的终端界面与动效](tui-reference-survey.md)。
+
 ## 目录
 
 - [0. 方法与图例](#sec-0)
