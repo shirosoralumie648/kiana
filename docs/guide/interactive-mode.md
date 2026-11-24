@@ -97,7 +97,7 @@ kiana --use-theme dark
 | `/import` | `<path.jsonl>` | 从 JSONL 导入并恢复会话 | 会先确认是否替换当前会话 |
 | `/share` | — | 分享当前会话 | 目的地由 `sessionShareDestination` 决定（`auto` / `gist` / `radius`） |
 | `/bug` | `[description]` | 向 Kiana developers 报告 bug | — |
-| `/copy` | — | 复制最后一条 agent 消息到剪贴板 | Linux 本地剪贴板命令失败时回退到 OSC 52，需终端支持 |
+| `/copy` | `[code]` | 复制最后一条助手回复，或选择代码块 | `/copy code` 按回复和块序号列出围栏代码。用方向键选择，Enter 复制，Esc 取消。两种方式使用同一剪贴板，Linux 本地命令失败时可回退到 OSC 52 |
 | `/name` | `[name]` | 设置会话显示名 | 省略名称时显示当前名称；没有名称时提示 `Usage: /name <name>` |
 | `/session` | — | 显示会话信息与统计 | — |
 | `/diff` | `[path]` | 显示相对当前 HEAD 的工作区改动 | Kiana 原生新增命令。只读；先列文件清单与增删行数，再逐文件展示 unified diff。基线为 `HEAD`（尚无提交时对比空树），因此包含已暂存、未暂存与 untracked 改动；会话期间产生的 commit 已包含在 `HEAD` 中，不单独展示。带 `path` 时只显示该路径（相对当前工作目录）。非 git 工作区提示仅支持 git 工作区 |
@@ -116,19 +116,20 @@ kiana --use-theme dark
 
 ### 面板命令
 
-以下命令由 TUI 面板注册表提供，不属于上面的 25 项内建命令表：
+在交互模式中，可以直接输入以下命令打开面板。
 
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
 | `/permissions` | — | 打开权限面板 | Allow / Ask / Deny / Workspace 四页；查看、新增、删除规则，切换权限模式，管理工作区目录。工作区目录删除当前版本尚未接线，会提示不支持 |
+| `/queue` | — | 编辑或删除单条待发消息 | 先选消息，再选编辑或删除。 |
 | `/tasks` | — | 打开后台任务面板 | 按状态分组查看 agent、shell 和 monitor，支持筛选、刷新、取消和查看输出。[操作说明](#后台任务面板) |
-| `/mcp` | — | 打开 MCP 管理面板 | 仅精确 `/mcp` 打开面板；`/mcp login`、`/mcp logout`、`/mcp reconnect` 等带子命令的形式仍由内建 MCP 扩展处理 |
+| `/mcp` | — | 打开 MCP 管理面板 | 扩展已加载时显示当前会话的连接状态和发现的工具。未加载时可查看配置，更改的启用状态在以后加载扩展时生效。 |
 
 除内建命令外，扩展还可以注册命令：
 
 | 命令 | 来源 | 说明 |
 | --- | --- | --- |
-| `/mcp` | 内建 MCP 扩展 | 带子命令时管理 MCP 登录、重连、启停与 exposure；无参数时由上面的 TUI 面板接管 |
+| `/mcp` | 内建 MCP 扩展 | 无参打开实时管理器，也可用子命令登录、登出、重连或调整工具暴露范围 |
 | `/llama` | 内建 `llama.cpp` 扩展 | 仅交互模式可用；`--no-extensions` 会连同其它内建扩展一起关闭 |
 | `/skill:<name> [args]` | skills | 仅当 `enableSkillCommands` 为真时注册；`/skill:deactivate <name>` 或 `/skill:off <name>` 显式停用 |
 | `/<template-name> [args]` | prompt templates | 名称精确匹配、大小写敏感；未命中时按普通输入处理 |
@@ -137,7 +138,7 @@ kiana --use-theme dark
 注意：
 
 - 本仓库**没有** `/help` 斜杠命令。查看帮助请运行 `kiana --help` 或 `kiana <command> --help`。
-- `/settings`、`/tree`、`/session`、`/hotkeys`、`/fork`、`/trust`、`/logout`、`/new`、`/resume`、`/quit` 等命令只匹配精确文本，带参数时不会按该命令处理（`/model`、`/thinking`、`/export`、`/import`、`/bug`、`/name`、`/login`、`/compact`、`/diff` 支持参数）。
+- `/settings`、`/tree`、`/session`、`/hotkeys`、`/fork`、`/trust`、`/logout`、`/new`、`/resume`、`/quit` 等命令只匹配精确文本，带参数时不会按该命令处理（`/model`、`/thinking`、`/export`、`/import`、`/bug`、`/name`、`/login`、`/compact`、`/diff`、`/copy` 支持参数）。
 - 压缩或流式回复期间，普通命令的排队规则见下一节。
 
 ### 会话选择器（`/resume`）
@@ -157,6 +158,8 @@ kiana --use-theme dark
 | `Ctrl+D` / `Ctrl+Backspace` | 删除选中会话（需要确认；当前活动会话禁止删除） |
 | `→` | 展开/收起选中会话的最近消息预览 |
 
+预览展开后，方向键移动与文件读取独立进行。加载中的预览显示等待提示，快速移动只会继续读取最新选项。关闭后再打开同一会话，会重新请求预览。
+
 预览行为：
 
 - 展开后展示选中会话最近 5 条消息的摘要（用户消息、assistant 回复与工具调用，每条截断到约 120 个字符）。
@@ -164,6 +167,10 @@ kiana --use-theme dark
 - 预览是只读展示，不修改任何会话；删除、重命名流程保持不变。
 - 终端宽度不足（小于 60 列）时，预览展开后改为只显示预览内容的全屏形式，列表暂时隐藏，再按 `→` 返回列表。
 - 搜索框有内容时 `→` 仍用于移动搜索光标；只有搜索词为空（或预览已展开、此时按键用于收起）时才切换预览。
+
+### 复制代码块
+
+`/copy code` 从当前会话的助手回复中查找 Markdown 围栏代码块。列表按回复从新到旧排列，每项有来源序号和首行预览。复制的是代码内容，终端折行不会改变缩进和换行。单次查找范围是最近 160 条上下文消息中的 20 条有文本的助手回复，总解析预算为 1 MiB，最多列出 100 块。
 
 ## 后台任务面板
 
@@ -186,7 +193,8 @@ kiana --use-theme dark
 其他行为：
 
 - 空闲时按 `Alt+Enter` 与按 `Enter` 相同，立即提交。
-- 取回排队消息：`Alt+Up`（Windows/WSL 键位为 `Alt+Q`）。它清空 Steering 与 Follow-up 队列，把内容用空行连接后写回编辑器，排队区底部提示 `↳ <快捷键> to edit all queued messages`。
+- `/queue` 可以单独编辑或删除一条引导或跟进消息，包括等待压缩结束的本地消息。编辑会保留该条的位置和类型。操作期间条目若已交给模型或离开本地队列，界面会提示它已不在待发队列。
+- 批量取回排队消息：`Alt+Up`（Windows/WSL 键位为 `Alt+Q`）。它清空 Steering 与 Follow-up 队列，把内容用空行连接后写回编辑器，排队区底部同时提示 `/queue` 和当前批量取回快捷键。
 - 压缩进行中提交的消息进入本地压缩队列（按提交方式分为 Steer / Follow-up），压缩结束后重放；状态行提示 `Queued message for after compaction`。
 - `steeringMode` 与 `followUpMode` 的取值均为 `one-at-a-time`（默认，一次一条）或 `all`（一次全部）。
 
@@ -229,6 +237,12 @@ kiana --use-theme dark
 - 关闭界面或取消审批按 fail-closed 处理，结果一律是拒绝。
 - destructive / open-world 的 MCP 工具以及必须每次重新确认的场景，卡片只提供 `Allow once` 与 `Reject`，不提供“总是允许”。
 - 风险解释目前只有 UI 状态机与单元测试（加载态、3 秒超时），**没有任何生产调用点，也没有接入真实的模型旁路查询**；生产路径构造的审批卡固定处于隐藏态，不会显示“分析中”加载态、真实分析或超时行为，也不阻塞审批。
+
+### 用读屏软件审批
+
+用 `KIANA_SCREEN_READER=1 kiana` 启动。默认进入常规滚屏模式，显式传入 `--tui-mode` 仍按命令行选择。空会话显示文字提示，常规模式把页脚放在输入区之前。模型工作时显示稳定的文字，省去波形和逐秒报时。
+
+审批卡依次列出请求、原因、可选操作、按键说明和当前选项。较长的内容会折行。用方向键移动时，最后一行读出选中项的序号和名称。按 `Esc` 拒绝，普通请求可用 `Enter` 确认，危险动作仍需 `Ctrl+Enter` 显式批准。审批队列处理完后焦点回到输入框。
 
 ## 主题与 TUI 模式
 

@@ -1046,21 +1046,37 @@ impl ContextHost for RunnerHost {
     }
 }
 
-/// `emit_ui_prompt_event` 的调度宿主（TS 的 `queueMicrotask(() => void this.emit(event))`）。
-///
-/// [`ExtensionRunner::set_ui_context`] 用 [`ui_prompt::UiPromptContext`] 包装真实 UI 时把
-/// 本宿主交给包装层；对话框深度 `0 -> 1` / `1 -> 0` 时包装层经调度器回调到这里。事件不
-/// 直接派发，而是交给 `spawn_dispatch_event` 异步执行；该函数要求调用点处于本线程的
-/// `LocalSet` 上下文（`spawn_local` 的前提）。调度器已经延后过一次，这里再 `spawn` 一次
-/// 仍是“不同步发出”，符合 `ui_prompt` 模块文档的约定。
+/// Routes deferred UI prompt events back to the runner's extension thread.
 struct RunnerUiPromptHost {
-    table: ExtensionTable,
-    core: Arc<RunnerCore>,
+    events: tokio::sync::mpsc::UnboundedSender<kiana_ext_api::events::ExtensionEvent>,
+}
+
+impl RunnerUiPromptHost {
+    fn new(table: ExtensionTable, core: Weak<RunnerCore>) -> Self {
+        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        // Runner construction installs the extension thread's executor when the host
+        // provides a LocalSet. Binding UI also works for hosts without that executor.
+        let local = EXTENSION_LOCAL.with(|slot| slot.borrow().clone());
+        if let Some(local) = local {
+            local.spawn_local(async move {
+                while let Some(event) = receiver.recv().await {
+                    let Some(core) = core.upgrade().filter(|_| table.is_registered()) else {
+                        break;
+                    };
+                    let runner = ExtensionRunner::from_parts(table, core);
+                    if let Err(error) = runner.emit(event).await {
+                        tracing::warn!("extension UI prompt event dispatch failed: {error}");
+                    }
+                }
+            });
+        }
+        Self { events }
+    }
 }
 
 impl ui_prompt::UiPromptHost for RunnerUiPromptHost {
     fn emit_ui_prompt(&self, event: kiana_ext_api::events::ExtensionEvent) {
-        spawn_dispatch_event(self.table, Arc::clone(&self.core), event);
+        let _ = self.events.send(event);
     }
 }
 
@@ -1554,10 +1570,10 @@ impl ExtensionRunner {
     pub fn set_ui_context(&self, ui: Option<Arc<dyn ExtensionUiContext>>, mode: ExtensionMode) {
         let context = match ui {
             Some(ui) => {
-                let host: Arc<dyn ui_prompt::UiPromptHost> = Arc::new(RunnerUiPromptHost {
-                    table: self.table,
-                    core: Arc::clone(&self.core),
-                });
+                let host = Arc::new(RunnerUiPromptHost::new(
+                    self.table,
+                    Arc::downgrade(&self.core),
+                ));
                 let wrapped = ui_prompt::UiPromptContext::wrap(ui, host);
                 *lock(&self.core.ui_prompt) = Some(wrapped.clone());
                 wrapped

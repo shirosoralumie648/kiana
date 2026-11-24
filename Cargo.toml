@@ -114,6 +114,7 @@ rand = "=0.9.2"
 # patterns / globbing -------------------------------------------------------
 regex = "=1.13.1"
 fancy-regex = "=0.16.2"
+pulldown-cmark = { version = "=0.13.5", default-features = false }
 # TypeBox compiles `pattern`/`patternProperties` with `new RegExp(p, "u")` (ECMAScript syntax:
 # `\w`/`\d` ASCII-only in u-mode, `.` excludes line terminators, lookaround/backrefs, and invalid
 # patterns throw). `regress` implements EcmaScript regex syntax; pinned for schema.rs.

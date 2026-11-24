@@ -1021,11 +1021,19 @@ impl InteractiveMode {
         message: &str,
         options: Option<WorkingIndicatorOptions>,
     ) -> WorkingStatusIndicator {
+        use crate::components::status_indicator::WorkingMotion;
+        let motion = if super::screen_reader() {
+            WorkingMotion::TextOnly
+        } else if super::reduced_motion() {
+            WorkingMotion::Reduced
+        } else {
+            WorkingMotion::Animated
+        };
         WorkingStatusIndicator::for_session(
             self.request_render_callback(),
             message,
             options.as_ref(),
-            super::reduced_motion(),
+            motion,
         )
     }
 }

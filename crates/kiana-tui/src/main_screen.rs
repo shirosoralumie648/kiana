@@ -1609,6 +1609,10 @@ impl Tui for TuiMainScreen {
         TuiMainScreen::request_render(self, force);
     }
 
+    fn render_requested_handle(&self) -> Option<Rc<std::cell::Cell<bool>>> {
+        Some(self.base.render_requested_handle())
+    }
+
     fn add_input_listener(&mut self, listener: TuiInputListener) -> InputListenerId {
         self.base.add_input_listener(listener)
     }

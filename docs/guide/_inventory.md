@@ -192,7 +192,7 @@
 ### 3.1 内建斜杠命令（25 项，顺序即 UI 顺序）
 
 事实来源：`crates/kiana-core/src/slash_commands.rs:114-168`；分派：`crates/kiana-interactive/src/interactive_mode/commands/mod.rs:887-1140`。
-这些命令是自动补全与扩展命令重名冲突诊断的基表（`crates/kiana-interactive/src/interactive_mode.rs:2316,2364`）；TUI 面板命令（`/permissions`、`/tasks`、`/mcp`）由独立 `PANEL_COMMANDS` 注册表追加到自动补全与诊断，不改变这 25 项表。其中 24 项源自 TS 表，`/diff` 是 Kiana 原生新增项（ADR-015），固定插在 `/session` 之后。
+其中 24 项源自 TS 表，Kiana 新增的 `/diff` 排在 `/session` 之后（ADR-015）。自动补全与重名诊断还会读取 `PANEL_COMMANDS` 中的 `/permissions`、`/tasks`、`/work`、`/restore`，以及交互界面注册的 `/queue`。内建 MCP 扩展自行注册 `/mcp` 并提供参数补全。[面板注册表](../../crates/kiana-session/src/panel_commands.rs) · [TUI 命令补全与诊断](../../crates/kiana-interactive/src/interactive_mode.rs)
 
 | # | 命令 | 描述（逐字） | 参数提示 | 分派位置 |
 | --- | --- | --- | --- | --- |
@@ -205,7 +205,7 @@
 | 7 | `/import` | Import and resume a session from a JSONL file | — | `commands/mod.rs:938-949` |
 | 8 | `/share` | Share session via a Radius artifact or a GitHub gist | — | `commands/mod.rs:950-960` |
 | 9 | `/bug` | Report a bug to the Kiana developers | `<description>` | `commands/mod.rs:961-975` |
-| 10 | `/copy` | Copy last agent message to clipboard | — | `commands/mod.rs:976-986` |
+| 10 | `/copy` | Copy last agent message to clipboard | `[code]`（TUI） | `commands/mod.rs`、`commands/copy_code.rs` |
 | 11 | `/name` | Set session display name | — | `commands/mod.rs:987-991` |
 | 12 | `/session` | Show session info and stats | — | `commands/mod.rs:992-998` |
 | 13 | `/diff` | Show all workspace changes since the session baseline | `[path]` | `commands/mod.rs:999-1009`；实现 `commands/diff.rs` |
@@ -229,9 +229,10 @@
 | 命令 | 状态 | 说明 | 来源 |
 | --- | --- | --- | --- |
 | `/permissions` | `[VERIFIED]` | TUI 权限面板：Allow/Ask/Deny/Workspace，规则增删、模式切换、工作区目录管理；`--print` 文本模式输出权限文本 | `crates/kiana-interactive/src/interactive_mode/commands/panels.rs`；`crates/kiana-session/src/panel_commands.rs` |
+| `/queue` | `[VERIFIED]` | TUI 中按条目编辑或删除引导和跟进消息，可操作等待压缩结束的本地条目 | `crates/kiana-interactive/src/interactive_mode/commands/queue.rs` |
 | `/tasks` | `[VERIFIED]` | 后台任务按状态分组，宽屏联动详情，窄屏可用 Tab 切换。支持筛选、刷新、取消和查看输出。`--print` 输出任务清单 | 同上 |
 | `/debug` | `[INTERNAL]` | 调试命令；在分派表中，但**不在** 25 项内建表，也不进自动补全 | `commands/mod.rs:1111-1115`；`commands/misc.rs:328` |
-| `/mcp` | `[VERIFIED]` | 无参数时由 TUI 面板接管；带 login/logout/reconnect 等子命令时由内建 MCP 扩展处理 | `crates/kiana-builtin-extensions/src/mcp/index.rs:4227`；`commands/panels.rs` |
+| `/mcp` | `[VERIFIED]` | 扩展已加载时打开实时管理器，并处理 login/logout/reconnect 子命令。未加载时无参命令展示服务器配置 | `crates/kiana-builtin-extensions/src/mcp/index.rs:4227`；`commands/panels.rs` |
 | `/llama` | `[VERIFIED]` | 由内建 `llama.cpp` 扩展注册；仅交互模式可用（非 TUI 模式会提示） | `crates/kiana-builtin-extensions/src/llama/index.rs:652`；`crates/kiana-builtin-extensions/src/index.rs:73-79` |
 | `/skill:<name> [args]` | `[VERIFIED]` | 技能命令；校验 `user-invocable` 后激活，`allowed-tools` 生效 | `crates/kiana-session/src/agent_session.rs:7929-7934,10782`；注册见 `crates/kiana-interactive/src/interactive_mode.rs:2498-2510` |
 | `/skill:deactivate <name>` / `/skill:off <name>` | `[VERIFIED]` | 显式停用技能 | `crates/kiana-session/src/agent_session.rs:7933-7934` |
@@ -358,6 +359,7 @@
 | `KIANA_HYPERLINKS` | `"1"`/`"0"` 强制终端超链接能力 | `[VERIFIED]` | `crates/kiana-tui/src/terminal_image.rs:1177-1191` |
 | `KIANA_IMAGE_PROTOCOL` | `kitty`/`iterm2` 强制图片协议；`none`/`0` 关闭图片 | `[VERIFIED]` | `crates/kiana-tui/src/terminal_image.rs:1178,1193-1198` |
 | `KIANA_TRUE_COLOR` | `"1"`/`"0"` 强制真彩 | `[VERIFIED]` | `crates/kiana-tui/src/terminal_image.rs:1179,1201` |
+| `KIANA_SCREEN_READER` | `1` 启用线性审批、静态工作文字，以及常规模式的阅读顺序。显式 `--tui-mode` 优先 | `[VERIFIED]` | [交互界面](interactive-mode.md) |
 | `KIANA_REDUCE_MOTION` | `1` 跳过启动短线和任务面板边框动效，让模型工作指示器保持静态。耗时仍按秒更新 | `[VERIFIED]` | [交互界面](interactive-mode.md) |
 | `KIANA_PROGRAM_STATUS` | `"1"` 视为支持程序状态并跳过查询；`"0"` 视为不支持并跳过查询；其它/未设置会发查询等待回复 | `[INTERNAL]` | `crates/kiana-tui/src/terminal.rs:941-958` |
 | `KIANA_NEXT_RENDER_CORE` | 实验渲染核心开关：`1`/`true`/`yes`/`on` 开启（默认关）；但乐观用户消息队列默认开启，只有 `0`/`false`/`no`/`off` 关闭 | `[PARTIAL]` | `crates/kiana-interactive/src/render_core/mod.rs:44-73`；详见 §8.1 |

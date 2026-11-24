@@ -585,6 +585,30 @@ pub enum AgentError {
 // PendingMessageQueue
 // ---------------------------------------------------------------------------
 
+/// Identifies a pending message independently of its contents or position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PendingMessageId(u64);
+
+impl PendingMessageId {
+    pub fn next() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Determines when a pending message is delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingMessageKind {
+    Steering,
+    FollowUp,
+}
+
+#[derive(Debug, Clone)]
+struct PendingMessage {
+    id: Option<PendingMessageId>,
+    message: AgentMessage,
+}
+
 /// `PendingMessageQueue`：steering / follow-up 队列。
 ///
 /// 先进先出，不做去重或合并。`mode` 只在 `peek` / `drain` 时生效：`"all"` 一次取走全部，
@@ -592,66 +616,78 @@ pub enum AgentError {
 /// `drain` 的批量大小（已入队的消息不受影响）。
 #[derive(Debug, Clone)]
 struct PendingMessageQueue {
-    messages: Vec<AgentMessage>,
+    messages: Vec<PendingMessage>,
     mode: QueueMode,
 }
 
 impl PendingMessageQueue {
     fn new(mode: QueueMode) -> Self {
-        PendingMessageQueue {
+        Self {
             messages: Vec::new(),
             mode,
         }
     }
 
-    /// `enqueue(message)`。
-    fn enqueue(&mut self, message: AgentMessage) {
-        self.messages.push(message);
+    fn enqueue(&mut self, message: AgentMessage, id: Option<PendingMessageId>) {
+        self.messages.push(PendingMessage { id, message });
     }
 
-    /// `hasItems()`。
     fn has_items(&self) -> bool {
         !self.messages.is_empty()
     }
 
-    /// `peek()`：`"all"` 返回全部；`"one-at-a-time"` 只返回第一条。
-    fn peek(&self) -> Vec<AgentMessage> {
+    fn batch_len(&self) -> usize {
         match self.mode {
-            QueueMode::All => self.messages.clone(),
-            QueueMode::OneAtATime => self.messages.first().cloned().into_iter().collect(),
+            QueueMode::All => self.messages.len(),
+            QueueMode::OneAtATime => self.messages.len().min(1),
         }
     }
 
-    /// `drain()`：取走 `peek()` 选中的消息，其余保留。
-    fn drain(&mut self) -> Vec<AgentMessage> {
-        let drained = self.peek();
-        self.messages.drain(..drained.len());
-        drained
+    fn peek(&self) -> Vec<AgentMessage> {
+        self.messages[..self.batch_len()]
+            .iter()
+            .map(|entry| entry.message.clone())
+            .collect()
     }
 
-    /// `clear()`。
+    fn drain(&mut self) -> Vec<AgentMessage> {
+        self.messages
+            .drain(..self.batch_len())
+            .map(|entry| entry.message)
+            .collect()
+    }
+
     fn clear(&mut self) {
         self.messages.clear();
     }
+
+    fn tracked<T>(&self, project: &impl Fn(PendingMessageId, &AgentMessage) -> T) -> Vec<T> {
+        self.messages
+            .iter()
+            .filter_map(|entry| entry.id.map(|id| project(id, &entry.message)))
+            .collect()
+    }
 }
 
-/// [`Agent::run_prompt_messages_with`] 的消息来源。
-///
-/// `Fixed` 是 `prompt()` 的显式输入；`Steering`/`FollowUp` 在 executor 启动（即
-/// `claim_run` 成功）之后才从队列 `drain()`。`continue_` 若提前出队再 claim 失败，这批
-/// 用户消息会随 executor 一起被丢弃，且调用方只看到 `ContinueWhileProcessing`。
+/// Pending inputs are chosen only after the executor claims the run slot.
 enum PromptMessages {
     Fixed(Vec<AgentMessage>),
-    Steering(Arc<AgentInner>),
-    FollowUp(Arc<AgentInner>),
+    Pending(Arc<AgentInner>),
 }
 
 impl PromptMessages {
-    fn take(self) -> Vec<AgentMessage> {
+    fn take(self, skip_initial_steering: &AtomicBool) -> Option<Vec<AgentMessage>> {
         match self {
-            PromptMessages::Fixed(messages) => messages,
-            PromptMessages::Steering(inner) => lock(&inner.steering_queue).drain(),
-            PromptMessages::FollowUp(inner) => lock(&inner.follow_up_queue).drain(),
+            Self::Fixed(messages) => Some(messages),
+            Self::Pending(inner) => {
+                let mut steering = lock(&inner.steering_queue);
+                if steering.has_items() {
+                    skip_initial_steering.store(true, Ordering::Relaxed);
+                    return Some(steering.drain());
+                }
+                let messages = lock(&inner.follow_up_queue).drain();
+                (!messages.is_empty()).then_some(messages)
+            }
         }
     }
 }
@@ -1239,12 +1275,86 @@ impl Agent {
 
     /// `steer(message)`：在当前 assistant turn 结束后注入。
     pub fn steer(&self, message: AgentMessage) {
-        lock(&self.inner.steering_queue).enqueue(message);
+        lock(&self.inner.steering_queue).enqueue(message, None);
     }
 
     /// `followUp(message)`：只在 agent 本应停止后运行。
     pub fn follow_up(&self, message: AgentMessage) {
-        lock(&self.inner.follow_up_queue).enqueue(message);
+        lock(&self.inner.follow_up_queue).enqueue(message, None);
+    }
+
+    fn pending_queue(&self, kind: PendingMessageKind) -> &Mutex<PendingMessageQueue> {
+        match kind {
+            PendingMessageKind::Steering => &self.inner.steering_queue,
+            PendingMessageKind::FollowUp => &self.inner.follow_up_queue,
+        }
+    }
+
+    /// Queues a user-facing message that can be managed by its ID while pending.
+    pub fn enqueue_tracked_message(&self, kind: PendingMessageKind, message: AgentMessage) {
+        lock(self.pending_queue(kind)).enqueue(message, Some(PendingMessageId::next()));
+    }
+
+    pub fn tracked_message_count(&self) -> usize {
+        let steering = lock(&self.inner.steering_queue);
+        let follow_up = lock(&self.inner.follow_up_queue);
+        steering
+            .messages
+            .iter()
+            .chain(&follow_up.messages)
+            .filter(|entry| entry.id.is_some())
+            .count()
+    }
+
+    /// Projects the tracked entries of both queues without copying message payloads.
+    /// The projection runs under the queue locks and must not access this agent.
+    pub fn tracked_messages<T>(
+        &self,
+        project: impl Fn(PendingMessageId, &AgentMessage) -> T,
+    ) -> (Vec<T>, Vec<T>) {
+        let steering = lock(&self.inner.steering_queue);
+        let follow_up = lock(&self.inner.follow_up_queue);
+        (steering.tracked(&project), follow_up.tracked(&project))
+    }
+
+    /// Updates a tracked entry in place if it has not been drained.
+    /// The update runs under the queue lock and must not access this agent.
+    pub fn edit_tracked_message(
+        &self,
+        kind: PendingMessageKind,
+        id: PendingMessageId,
+        edit: impl FnOnce(&mut AgentMessage),
+    ) -> bool {
+        let mut queue = lock(self.pending_queue(kind));
+        let Some(entry) = queue.messages.iter_mut().find(|entry| entry.id == Some(id)) else {
+            return false;
+        };
+        edit(&mut entry.message);
+        true
+    }
+
+    /// Removes a tracked entry if it has not been drained.
+    pub fn remove_tracked_message(&self, kind: PendingMessageKind, id: PendingMessageId) -> bool {
+        let mut queue = lock(self.pending_queue(kind));
+        let Some(index) = queue.messages.iter().position(|entry| entry.id == Some(id)) else {
+            return false;
+        };
+        queue.messages.remove(index);
+        true
+    }
+
+    /// Clears both queues and returns a projection of the tracked entries.
+    /// The projection runs under the queue locks and must not access this agent.
+    pub fn clear_and_collect_tracked_messages<T>(
+        &self,
+        project: impl Fn(PendingMessageId, &AgentMessage) -> T,
+    ) -> (Vec<T>, Vec<T>) {
+        let mut steering = lock(&self.inner.steering_queue);
+        let mut follow_up = lock(&self.inner.follow_up_queue);
+        let messages = (steering.tracked(&project), follow_up.tracked(&project));
+        steering.clear();
+        follow_up.clear();
+        messages
     }
 
     /// `clearSteeringQueue()`。
@@ -1379,7 +1489,10 @@ impl Agent {
         if lock(&self.inner.active_run).is_some() {
             return ready_error(AgentError::PromptWhileProcessing);
         }
-        self.run_prompt_messages(vec![message], false, AgentError::PromptWhileProcessing)
+        self.run_prompt_messages_with(
+            PromptMessages::Fixed(vec![message]),
+            AgentError::PromptWhileProcessing,
+        )
     }
 
     /// `prompt(messages[])`：整批消息原样开始新一轮（不复制、不加时间戳）。
@@ -1393,7 +1506,10 @@ impl Agent {
         if lock(&self.inner.active_run).is_some() {
             return ready_error(AgentError::PromptWhileProcessing);
         }
-        self.run_prompt_messages(messages, false, AgentError::PromptWhileProcessing)
+        self.run_prompt_messages_with(
+            PromptMessages::Fixed(messages),
+            AgentError::PromptWhileProcessing,
+        )
     }
 
     /// `prompt(input: string, images?)`：构造 `[{role:"user", content:[text, ...images],
@@ -1418,7 +1534,10 @@ impl Agent {
             return ready_error(AgentError::PromptWhileProcessing);
         }
         let message = normalize_prompt_input(text.into(), images);
-        self.run_prompt_messages(vec![message], false, AgentError::PromptWhileProcessing)
+        self.run_prompt_messages_with(
+            PromptMessages::Fixed(vec![message]),
+            AgentError::PromptWhileProcessing,
+        )
     }
 
     /// `continue()`：从当前 transcript 继续；最后一条必须是 user / tool-result。
@@ -1460,20 +1579,9 @@ impl Agent {
         }
 
         if last_role == "assistant" {
-            // 只在占住 run 槽位之后才真的出队（见 `PromptMessages`）。这里只探测是否有消息：
-            // 先 `drain()` 再 `begin_run` 的话，并发 claim 失败时这批用户消息会被永久丢弃。
-            if lock(&self.inner.steering_queue).has_items() {
+            if self.has_queued_messages() {
                 return self.run_prompt_messages_with(
-                    PromptMessages::Steering(Arc::clone(&self.inner)),
-                    true,
-                    AgentError::ContinueWhileProcessing,
-                );
-            }
-
-            if lock(&self.inner.follow_up_queue).has_items() {
-                return self.run_prompt_messages_with(
-                    PromptMessages::FollowUp(Arc::clone(&self.inner)),
-                    false,
+                    PromptMessages::Pending(Arc::clone(&self.inner)),
                     AgentError::ContinueWhileProcessing,
                 );
             }
@@ -1486,40 +1594,24 @@ impl Agent {
 
     // -- 内部实现 -----------------------------------------------------------
 
-    /// `runPromptMessages(messages, { skipInitialSteeringPoll })`。
-    ///
-    /// `conflict` 是 `begin_run` 竞争失败时返回的错误（各入口返回各自对应的错误文本）。
-    fn run_prompt_messages(
-        &self,
-        messages: Vec<AgentMessage>,
-        skip_initial_steering_poll: bool,
-        conflict: AgentError,
-    ) -> BoxFuture<'static, Result<(), AgentError>> {
-        self.run_prompt_messages_with(
-            PromptMessages::Fixed(messages),
-            skip_initial_steering_poll,
-            conflict,
-        )
-    }
-
-    /// 同 [`Agent::run_prompt_messages`]，但输入可以延迟到 executor 启动时再取。
-    ///
-    /// executor 在 `claim_run` 成功之后才被调用；把出队放在 executor 里，`continue_`
-    /// 因并发 run 而 claim 失败时就不会丢掉队列里的消息。
+    /// A contested run leaves pending inputs in their original queues.
     fn run_prompt_messages_with(
         &self,
         messages: PromptMessages,
-        skip_initial_steering_poll: bool,
         conflict: AgentError,
     ) -> BoxFuture<'static, Result<(), AgentError>> {
         let context = self.create_context_snapshot();
-        let config = self.create_loop_config(skip_initial_steering_poll);
+        let skip_initial_steering = Arc::new(AtomicBool::new(false));
+        let config = self.create_loop_config(Arc::clone(&skip_initial_steering));
         let stream_function = self.stream_function();
         let error_slot: Arc<Mutex<Option<AgentError>>> = Arc::new(Mutex::new(None));
         let sink = self.event_sink(error_slot.clone());
         let executor: RunExecutor = Box::new(move |signal| {
             Box::pin(async move {
-                let messages = messages.take();
+                let Some(messages) = messages.take(&skip_initial_steering) else {
+                    // The last queued input was removed before the executor could drain it.
+                    return Ok(());
+                };
                 let outcome = run_agent_loop(
                     messages,
                     context,
@@ -1540,7 +1632,7 @@ impl Agent {
     /// `runContinuation()`。
     fn run_continuation(&self) -> BoxFuture<'static, Result<(), AgentError>> {
         let context = self.create_context_snapshot();
-        let config = self.create_loop_config(false);
+        let config = self.create_loop_config(Arc::new(AtomicBool::new(false)));
         let stream_function = self.stream_function();
         let error_slot: Arc<Mutex<Option<AgentError>>> = Arc::new(Mutex::new(None));
         let sink = self.event_sink(error_slot.clone());
@@ -1620,7 +1712,7 @@ impl Agent {
     /// （`prepareNextTurn*` 的实现另行重读配置）。`getSteeringMessages` /
     /// `getFollowUpMessages` 闭包持有 `AgentInner`，每次被循环调用时都读取**当前**队列，
     /// 所以 run 中 `steer` / `follow_up` 入队的消息仍会被后续轮次取到。
-    fn create_loop_config(&self, skip_initial_steering_poll: bool) -> AgentLoopConfig {
+    fn create_loop_config(&self, skip: Arc<AtomicBool>) -> AgentLoopConfig {
         let config = lock(&self.inner.config).clone();
         let state = lock(&self.inner.state);
         let reasoning = to_ai_thinking_level(state.thinking_level);
@@ -1649,7 +1741,6 @@ impl Agent {
         };
 
         // `getSteeringMessages`：首个轮询在 `skipInitialSteeringPoll` 时返回空。
-        let skip = Arc::new(AtomicBool::new(skip_initial_steering_poll));
         let steering_inner = Arc::clone(&self.inner);
         let get_steering_messages: GetMessagesFn = Arc::new(move || {
             let inner = Arc::clone(&steering_inner);
@@ -2232,14 +2323,14 @@ impl WeakAgent {
     /// 见 [`Agent::steer`]。
     pub fn steer(&self, message: AgentMessage) {
         if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.steering_queue).enqueue(message);
+            lock(&inner.steering_queue).enqueue(message, None);
         }
     }
 
     /// 见 [`Agent::follow_up`]。
     pub fn follow_up(&self, message: AgentMessage) {
         if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.follow_up_queue).enqueue(message);
+            lock(&inner.follow_up_queue).enqueue(message, None);
         }
     }
 

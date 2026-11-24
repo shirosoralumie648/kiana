@@ -4888,6 +4888,10 @@ impl Tui for TuiAltScreen {
         self.base.request_render(force);
     }
 
+    fn render_requested_handle(&self) -> Option<Rc<Cell<bool>>> {
+        Some(TuiAltScreen::render_requested_handle(self))
+    }
+
     /// 注册输入监听器（在 `TuiBase` 的输入管线里、聚焦组件之前按插入顺序运行；返回的
     /// consume 会终止本次分发）。
     fn add_input_listener(&mut self, listener: TuiInputListener) -> crate::tui::InputListenerId {

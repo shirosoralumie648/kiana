@@ -1355,6 +1355,10 @@ impl Tui for InteractiveTuiReference {
         self.renderer.borrow_mut().request_render(force);
     }
 
+    fn render_requested_handle(&self) -> Option<Rc<Cell<bool>>> {
+        Some(InteractiveTuiReference::render_requested_handle(self))
+    }
+
     /// 转发到当前渲染器的 `addInputListener`。
     fn add_input_listener(&mut self, listener: TuiInputListener) -> InputListenerId {
         self.renderer.borrow_mut().add_input_listener(listener)

@@ -75,6 +75,7 @@ pub mod assets;
 pub mod bug_report;
 pub mod chat_viewport;
 pub mod components;
+mod display_text;
 pub mod external_editor;
 pub mod index;
 pub mod interactive_mode;

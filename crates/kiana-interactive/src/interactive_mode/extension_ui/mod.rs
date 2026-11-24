@@ -540,7 +540,7 @@ impl ApprovalQueueComponent {
 
 impl Component for ApprovalQueueComponent {
     fn render(&mut self, width: usize) -> Vec<String> {
-        self.arbiter.render(width)
+        self.arbiter.render_for(width, super::screen_reader())
     }
 
     fn handle_input(&mut self, data: &str) {
@@ -1717,6 +1717,19 @@ impl InteractiveMode {
                 message: title.to_string(),
             },
         );
+        rx.await.unwrap_or(None)
+    }
+
+    /// Opens an editor dialog on the UI thread with the supplied text.
+    pub(crate) async fn show_prefilled_editor(
+        &mut self,
+        title: &str,
+        text: &str,
+    ) -> Option<String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let token = next_token();
+        store_responder(token, Responder::Text(tx));
+        self.begin_extension_editor(token, title, Some(text));
         rx.await.unwrap_or(None)
     }
 

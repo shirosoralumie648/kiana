@@ -48,6 +48,7 @@
 
 pub mod auth;
 pub mod bash_compact;
+mod copy_code;
 pub mod diff;
 pub mod export_import_share;
 pub mod mcp;
@@ -55,6 +56,7 @@ pub mod misc;
 pub mod model;
 pub mod panels;
 pub mod permissions;
+mod queue;
 pub mod session;
 pub mod settings;
 pub mod tasks;
@@ -973,6 +975,13 @@ impl InteractiveMode {
             });
             return;
         }
+        if text.strip_prefix("/copy").is_some_and(|argument| {
+            argument.starts_with(is_js_whitespace) && js_trim(argument) == "code"
+        }) {
+            self.clear_editor();
+            self.show_copy_code_selector();
+            return;
+        }
         if text == "/copy" {
             let weak = self.downgrade();
             tokio::task::spawn_local(async move {
@@ -1142,9 +1151,10 @@ impl InteractiveMode {
             return;
         }
 
-        // 阶段 1.5：面板命令（`/permissions`、`/mcp`、`/tasks`）。名字与 25 个内置命令、
-        // 扩展命令（`mcp`/`llama`）无交集；放在内置链之后、bash 之前，保持冻结表的
-        // 匹配顺序不变（设计文档 §9.1）。
+        // 面板命令优先于 bash 和消息分派。已注册的 /mcp 交给扩展命令路径。
+        if self.handle_unavailable_mcp_command(text) {
+            return;
+        }
         if self.try_dispatch_panel_command(text) {
             self.clear_editor();
             return;

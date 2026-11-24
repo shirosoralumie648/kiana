@@ -2,9 +2,8 @@
 //!
 //! 交互骨架参考 qwen-code `packages/cli/src/ui/components/mcp/MCPManagementDialog.tsx`
 //! （导航栈 `server-list/detail/tool-list`，只有列表页的 Esc 关闭面板），数据模型按 Kiana
-//! 现有的 MCP 配置与诊断 API 重写。Kiana 的 `/mcp` 已由内建扩展实现
-//! （`kiana-builtin-extensions/src/mcp/{index,ui}.rs`），本组件是产品增量里的**独立面板**，
-//! 由命令层挂到编辑器槽位；它不替代扩展命令，也不注册新的斜杠命令。
+//! 现有的 MCP 配置与诊断 API。已注册的 `/mcp` 使用扩展的实时管理器。扩展未注册时，
+//! 命令层在编辑器槽位挂载本组件的配置视图。
 //!
 //! # 这个模块解决什么问题
 //!
@@ -556,6 +555,7 @@ pub struct McpDialog {
     selected: usize,
     notice: Option<McpNotice>,
     callbacks: McpDialogCallbacks,
+    configuration_only: bool,
     focused: bool,
 }
 
@@ -568,9 +568,16 @@ impl McpDialog {
             selected: 0,
             notice: None,
             callbacks: options.callbacks,
+            configuration_only: false,
             focused: false,
         };
         dialog.clamp_selection();
+        dialog
+    }
+
+    pub(crate) fn configuration_only(options: McpDialogOptions) -> Self {
+        let mut dialog = Self::new(options);
+        dialog.configuration_only = true;
         dialog
     }
 
@@ -928,10 +935,10 @@ impl McpDialog {
         }
         match key {
             "e" => self.toggle_active(),
-            "l" => self.sign_in_active(),
-            "o" => self.sign_out_active(),
+            "l" if !self.configuration_only => self.sign_in_active(),
+            "o" if !self.configuration_only => self.sign_out_active(),
             "r" => self.refresh(),
-            "t" => self.open_tools_active(),
+            "t" if !self.configuration_only => self.open_tools_active(),
             _ => {}
         }
     }
@@ -970,10 +977,10 @@ impl McpDialog {
         }
         match key {
             "e" => self.toggle_active(),
-            "l" => self.sign_in_active(),
-            "o" => self.sign_out_active(),
+            "l" if !self.configuration_only => self.sign_in_active(),
+            "o" if !self.configuration_only => self.sign_out_active(),
             "r" => self.refresh(),
-            "t" => self.open_tools_active(),
+            "t" if !self.configuration_only => self.open_tools_active(),
             _ => {}
         }
     }
@@ -1069,7 +1076,12 @@ impl McpDialog {
         } else {
             let name_width = self.name_column_width();
             for (index, row) in self.snapshot.servers.iter().enumerate() {
-                lines.push(render_row(row, index == self.selected, name_width));
+                lines.push(render_row(
+                    row,
+                    index == self.selected,
+                    name_width,
+                    self.configuration_only,
+                ));
                 // 最近错误对每一行都可见（不只选中行）：列表常被用来判断“哪台坏了”。
                 // 完整多行错误在详情页展示，这里只取首行。
                 if let Some(error) = row.last_error() {
@@ -1082,8 +1094,15 @@ impl McpDialog {
         }
         lines.push(fg(
             ThemeColor::Dim,
-            "↑↓ choose · Enter details · e toggle · l sign in · o sign out · r refresh · Esc close",
+            if self.configuration_only && self.snapshot.servers.is_empty() {
+                "r refresh · Esc close"
+            } else if self.configuration_only {
+                "↑↓ choose · Enter details · e toggle · r refresh · Esc close"
+            } else {
+                "↑↓ choose · Enter details · e toggle · l sign in · o sign out · r refresh · Esc close"
+            },
         ));
+        self.render_configuration_note(&mut lines);
         if let Some(notice) = &self.notice {
             lines.push(render_notice(notice));
         }
@@ -1108,7 +1127,9 @@ impl McpDialog {
         }
         lines.push(label_value("state", state_text(row)));
         lines.push(label_value("exposure", row.exposure.as_str()));
-        lines.push(label_value("tools", &row.tool_count().to_string()));
+        if !self.configuration_only {
+            lines.push(label_value("tools", &row.tool_count().to_string()));
+        }
         if row.status.is_some() {
             lines.push(label_value("prompts", &row.prompt_count().to_string()));
             lines.push(label_value(
@@ -1137,12 +1158,30 @@ impl McpDialog {
         }
         lines.push(fg(
             ThemeColor::Dim,
-            "↑↓ choose · Enter select · e toggle · l sign in · o sign out · r refresh · Esc back",
+            if self.configuration_only {
+                "↑↓ choose · Enter select · e toggle · r refresh · Esc back"
+            } else {
+                "↑↓ choose · Enter select · e toggle · l sign in · o sign out · r refresh · Esc back"
+            },
         ));
+        self.render_configuration_note(&mut lines);
         if let Some(notice) = &self.notice {
             lines.push(render_notice(notice));
         }
         lines
+    }
+
+    fn render_configuration_note(&self, lines: &mut Vec<String>) {
+        if self.configuration_only {
+            lines.push(fg(
+                ThemeColor::Dim,
+                "Live status and tools require the MCP extension.",
+            ));
+            lines.push(fg(
+                ThemeColor::Dim,
+                "Changes apply when a session with the MCP extension loads this configuration.",
+            ));
+        }
     }
 
     fn render_tools(&self, name: &str, selected: usize) -> Vec<String> {
@@ -1288,7 +1327,12 @@ fn label_value(label: &str, value: &str) -> String {
 }
 
 /// 渲染一行服务器列表。
-fn render_row(row: &McpServerRow, selected: bool, name_width: usize) -> String {
+fn render_row(
+    row: &McpServerRow,
+    selected: bool,
+    name_width: usize,
+    configuration_only: bool,
+) -> String {
     let (marker, color) = state_marker(row);
     let prefix = if selected { "→ " } else { "  " };
     let padded = pad_name(&row.name, name_width);
@@ -1297,12 +1341,16 @@ fn render_row(row: &McpServerRow, selected: bool, name_width: usize) -> String {
     } else {
         fg(ThemeColor::Dim, &padded)
     };
-    let description = format!(
-        "{} · {} · {}",
-        state_text(row),
-        tools_text(row.tool_count()),
-        scope_text(row)
-    );
+    let description = if configuration_only {
+        format!("{} · {}", state_text(row), scope_text(row))
+    } else {
+        format!(
+            "{} · {} · {}",
+            state_text(row),
+            tools_text(row.tool_count()),
+            scope_text(row)
+        )
+    };
     format!(
         "{prefix}{} {name}  {}",
         fg(color, marker),

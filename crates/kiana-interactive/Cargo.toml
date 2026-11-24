@@ -18,6 +18,7 @@ futures = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 regex = { workspace = true }
+pulldown-cmark = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 tempfile = { workspace = true }

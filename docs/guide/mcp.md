@@ -312,7 +312,8 @@ kiana mcp logout <server>
 ### `kiana mcp login` 与 `/mcp`
 
 - `kiana mcp login <server>` 适合在会话外完成授权；运行中的会话在下一轮会检测处于 `needs-auth` 服务器的凭据变化并重连。
-- 会话内可用 `/mcp`、`/mcp login [server]`、`/mcp logout [server]`、`/mcp reconnect [server]` 管理连接（该命令由内置 MCP 扩展注册；`--no-mcp` 或 `--no-extensions` 时不存在）。
+- 在交互会话输入 `/mcp` 可打开内置扩展的实时管理器，查看当前连接及其发现的工具。也可以直接输入 `/mcp login [server]`、`/mcp logout [server]` 或 `/mcp reconnect [server]`。
+- 未加载 MCP 扩展时，交互界面的 `/mcp` 回退到配置查看面板。面板中的启禁用修改保存至配置，在之后启用扩展的会话中加载。
 - `kiana mcp logout <server>` 只删除该服务器的 OAuth 凭据；没有凭据也返回 0。
 - `auth.provider` 类型的服务器不走 `kiana mcp login`；需要先在会话中执行 `/login <provider>` 配置 provider 凭证。
 

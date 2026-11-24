@@ -1107,3 +1107,179 @@ async fn rerendering_session_entries_drops_the_fullscreen_selection() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn queue_command_manages_individual_pending_messages() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        fixture.mode.test_apply_ui_locale("en");
+        fixture
+            .mode
+            .test_queue_compaction_message("same text", false);
+        fixture
+            .mode
+            .test_queue_compaction_message("same text", false);
+        fixture
+            .mode
+            .test_queue_compaction_message("follow later", true);
+        fixture.mode.test_set_editor_text("/queue");
+        fixture.mode.test_send_to_active_editor("\r");
+        common::wait_until(|| fixture.mode.test_dialog_count() == 1).await;
+        assert!(
+            fixture
+                .mode
+                .test_dialog_render(0)
+                .contains("Choose a queued message")
+        );
+
+        fixture.mode.test_send_to_top_dialog("\x1b[B");
+        fixture.mode.test_send_to_top_dialog("\r");
+        common::wait_until(|| {
+            fixture.mode.test_dialog_count() == 1
+                && fixture
+                    .mode
+                    .test_dialog_render(0)
+                    .contains("Delete message")
+        })
+        .await;
+        fixture.mode.test_send_to_top_dialog("\r");
+        common::wait_until(|| {
+            fixture.mode.test_dialog_count() == 1
+                && fixture
+                    .mode
+                    .test_dialog_render(0)
+                    .contains("Edit queued message")
+        })
+        .await;
+        fixture.mode.test_send_to_top_dialog("!");
+        fixture.mode.test_send_to_top_dialog("\r");
+        common::wait_until(|| fixture.mode.test_dialog_count() == 0).await;
+        common::wait_until(|| {
+            fixture.mode.test_compaction_queue_texts()
+                == ["same text", "same text!", "follow later"]
+        })
+        .await;
+
+        let session = fixture.mode.session();
+        session
+            .follow_up("session follow-up".into(), None, None)
+            .await
+            .unwrap();
+        fixture.mode.test_set_editor_text("/queue");
+        fixture.mode.test_send_to_active_editor("\r");
+        common::wait_until(|| fixture.mode.test_dialog_count() == 1).await;
+        for _ in 0..2 {
+            fixture.mode.test_send_to_top_dialog("\x1b[B");
+        }
+        fixture.mode.test_send_to_top_dialog("\r");
+        common::wait_until(|| {
+            fixture.mode.test_dialog_count() == 1
+                && fixture
+                    .mode
+                    .test_dialog_render(0)
+                    .contains("Delete message")
+        })
+        .await;
+        fixture.mode.test_send_to_top_dialog("\x1b[B");
+        fixture.mode.test_send_to_top_dialog("\r");
+        common::wait_until(|| session.get_follow_up_messages().is_empty()).await;
+        assert_eq!(
+            fixture.mode.test_compaction_queue_texts(),
+            ["same text", "same text!", "follow later"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn compaction_replay_retains_unsent_messages_when_preflight_fails() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        fixture.mode.test_apply_ui_locale("en");
+        let session = fixture.mode.session();
+        let model = session.model().unwrap();
+        let mut unconfigured_model = model.clone();
+        unconfigured_model.provider = "compaction-replay-unconfigured-provider".to_string();
+        session.agent().set_model(unconfigured_model);
+        fixture
+            .mode
+            .test_queue_compaction_message("first steer", false);
+        fixture
+            .mode
+            .test_queue_compaction_message("later follow-up", true);
+
+        fixture.mode.test_flush_compaction_queue(false).await;
+        let chat = chat_text(&fixture.mode);
+        assert!(
+            chat.contains("No API key found")
+                && chat.contains("compaction-replay-unconfigured-provider"),
+            "{chat}"
+        );
+        assert_eq!(session.pending_message_count(), 0);
+        assert_eq!(
+            fixture.mode.test_compaction_queue_texts(),
+            ["first steer", "later follow-up"]
+        );
+        fixture.mode.test_dispatch_submit("/queue");
+        common::wait_until(|| fixture.mode.test_dialog_count() == 1).await;
+        let queued = fixture.mode.test_dialog_render(0);
+        assert!(queued.contains("1. Steering · first steer"), "{queued}");
+        assert!(
+            queued.contains("2. Follow-up · later follow-up"),
+            "{queued}"
+        );
+        fixture.mode.test_send_to_top_dialog("\x1b");
+        common::wait_until(|| fixture.mode.test_dialog_count() == 0).await;
+
+        session.agent().set_model(model);
+        fixture._faux.set_responses(vec![
+            FauxResponseStep::Message(kiana_ai::providers::faux::faux_assistant_message(
+                "normal reply",
+                Default::default(),
+            )),
+            FauxResponseStep::Message(kiana_ai::providers::faux::faux_assistant_message(
+                "first reply",
+                Default::default(),
+            )),
+            FauxResponseStep::Message(kiana_ai::providers::faux::faux_assistant_message(
+                "later reply",
+                Default::default(),
+            )),
+        ]);
+        session
+            .prompt("normal input".into(), Default::default())
+            .await
+            .unwrap();
+        let user_texts = || {
+            session
+                .messages()
+                .iter()
+                .filter_map(|message| match message {
+                    AgentMessage::Standard(Message::User(user)) => Some(
+                        kiana_ai::utils::text::content_text_user_content(&user.content, ""),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(user_texts(), ["normal input"]);
+        assert_eq!(
+            fixture.mode.test_compaction_queue_texts(),
+            ["first steer", "later follow-up"]
+        );
+
+        fixture.mode.test_flush_compaction_queue(false).await;
+        common::wait_until(|| session.is_idle()).await;
+        assert_eq!(
+            user_texts(),
+            ["normal input", "first steer", "later follow-up"]
+        );
+        assert_eq!(session.pending_message_count(), 0);
+        assert!(fixture.mode.test_compaction_queue_texts().is_empty());
+    })
+    .await;
+}

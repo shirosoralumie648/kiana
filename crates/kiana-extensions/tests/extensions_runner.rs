@@ -613,6 +613,16 @@ async fn bind_core_wires_context_actions_and_defaults() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn set_ui_context_without_the_extension_executor_does_not_spawn_locally() {
+    let (_engine, runner) = run_local(make_runner(Vec::new())).await;
+    // The temporary LocalSet and its extension executor have already been dropped.
+    runner.set_ui_context(Some(no_op_ui_context()), ExtensionMode::Rpc);
+    assert!(runner.has_ui());
+    runner.set_ui_context(None, ExtensionMode::Print);
+    assert!(!runner.has_ui());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn set_ui_context_uses_the_no_op_singleton_for_has_ui() {
     run_local(async {
         let (_, runner) = make_runner(Vec::new()).await;

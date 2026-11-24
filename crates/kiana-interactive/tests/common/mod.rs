@@ -71,6 +71,7 @@ pub struct TestTerminal {
     rows: usize,
     /// 累计写入的字节流。
     pub output: Rc<RefCell<String>>,
+    pending_input: Rc<RefCell<Vec<String>>>,
     input_handler: Option<InputHandler>,
     resize_handler: Option<ResizeHandler>,
     started: bool,
@@ -92,6 +93,7 @@ impl TestTerminal {
             columns,
             rows,
             output: Rc::new(RefCell::new(String::new())),
+            pending_input: Rc::new(RefCell::new(Vec::new())),
             input_handler: None,
             resize_handler: None,
             started: false,
@@ -120,6 +122,11 @@ impl TestTerminal {
     /// 共享输出缓冲。
     pub fn output_handle(&self) -> Rc<RefCell<String>> {
         Rc::clone(&self.output)
+    }
+
+    /// Queue input for delivery by the host's next terminal poll.
+    pub fn queued_input_handle(&self) -> Rc<RefCell<Vec<String>>> {
+        Rc::clone(&self.pending_input)
     }
 
     /// 共享的 OSC 7501 上报记录。
@@ -197,6 +204,15 @@ impl Terminal for TestTerminal {
         _idle_ms: u64,
     ) -> Pin<Box<dyn Future<Output = ()> + '_>> {
         Box::pin(async {})
+    }
+
+    fn poll_input(&mut self) -> bool {
+        let pending = std::mem::take(&mut *self.pending_input.borrow_mut());
+        let received = !pending.is_empty();
+        for data in pending {
+            self.send_input(&data);
+        }
+        received
     }
 
     fn write(&mut self, data: &str) {

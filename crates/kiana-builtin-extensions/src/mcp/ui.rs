@@ -918,24 +918,12 @@ impl Focusable for McpManagerView {
     }
 }
 
-/// `tui.requestRender()`：`Arc<dyn Tui>` 的成员是 `&mut self`，而工厂只给 `Arc<dyn Tui>`。
-/// 运行时是单线程 UI 线程，这里短暂取一次可变引用；`Weak` 避免组件与 TUI 形成 `Arc` 环。
-///
-/// `Weak::upgrade` 成功后在本次调用期间持有强引用，因此解引用时对象仍然存活。强转指针并
-/// 解引用依赖两条运行时约定：回调只在 UI 线程调用，且调用期间没有其它 `&mut dyn Tui`
-/// 存在（类型系统不保证）。`request_render(false)` 在本仓库的 `Tui` 实现里只更新重绘标志
-/// （见 `TuiBase` / `TuiMainScreen` / `TuiAltScreen` 的 override），不会同步渲染或重入组件。
-fn render_requester_for_tui(tui: Arc<dyn Tui>) -> RequestRenderCallback {
-    let weak = Arc::downgrade(&tui);
+/// Keeps the renderer's signal alive after the custom component factory returns.
+fn render_requester_for_tui(tui: &dyn Tui) -> RequestRenderCallback {
+    let requested = tui.render_requested_handle();
     Rc::new(move || {
-        let Some(tui) = weak.upgrade() else {
-            return;
-        };
-        let pointer = Arc::as_ptr(&tui) as *mut dyn Tui;
-        // SAFETY: 仅在单线程 UI 线程上调用；升级得到的 `tui` 强引用让指针在本次调用期间
-        // 有效；`request_render(false)` 只更新重绘标志，不重入本组件。
-        unsafe {
-            (*pointer).request_render(false);
+        if let Some(requested) = &requested {
+            requested.set(true);
         }
     })
 }
@@ -974,7 +962,7 @@ where
             .unwrap_or_else(|error| error.into_inner())
             .take();
         let ctx = Arc::clone(&ctx);
-        let request_render = render_requester_for_tui(tui);
+        let request_render = render_requester_for_tui(tui.as_ref());
         // 返回的 future 是 `'static`，不能借用 `&Theme`：在同步工厂体内捕获快照，
         // 这样管理器视图使用的是宿主传入的主题（TS: `new McpManagerView(tui, theme, …)`）。
         let theme = ThemeSnapshot::capture(theme);

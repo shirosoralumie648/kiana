@@ -342,6 +342,7 @@ impl ActiveEditor {
 /// 某个模式在压缩期间排队的消息（TS `CompactionQueuedMessage`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompactionQueuedMessage {
+    pub id: kiana_session::agent_session::PendingMessageId,
     /// 文本。
     pub text: String,
     /// `"steer" | "followUp"`。
@@ -719,8 +720,12 @@ impl Component for ExpandableText {
     }
 }
 
+pub(crate) fn screen_reader() -> bool {
+    std::env::var("KIANA_SCREEN_READER").as_deref() == Ok("1")
+}
+
 pub(crate) fn reduced_motion() -> bool {
-    std::env::var("KIANA_REDUCE_MOTION").as_deref() == Ok("1")
+    screen_reader() || std::env::var("KIANA_REDUCE_MOTION").as_deref() == Ok("1")
 }
 
 // Cell lengths of the opening underline. The final frames ease into the resting width.
@@ -795,7 +800,7 @@ impl Component for BuiltInHeader {
             lines[0].push_str(&right);
         }
 
-        if !self.expanded && width >= 48 {
+        if !self.expanded && width >= 48 && !screen_reader() {
             let accent_width = HEADER_ACCENT_WIDTHS[self.animation_frame];
             lines.push(format!(
                 "{}{}",
@@ -1607,9 +1612,13 @@ impl InteractiveMode {
 
         // (2) tuiMode 归一
         let mut options = options;
-        let tui_mode_setting = options
-            .tui_mode
-            .unwrap_or_else(|| settings_manager.get_tui_mode());
+        let tui_mode_setting = options.tui_mode.unwrap_or_else(|| {
+            if screen_reader() {
+                kiana_config::settings::TuiMode::Regular
+            } else {
+                settings_manager.get_tui_mode()
+            }
+        });
         let tui_mode = renderer_tui_mode(tui_mode_setting);
         options.tui_mode = Some(tui_mode_setting);
         let auto_trust_on_reload_cwd = options.auto_trust_on_reload_cwd.clone();
@@ -2359,6 +2368,7 @@ impl InteractiveMode {
                     .iter()
                     .map(|command| command.name.to_string()),
             )
+            .chain(std::iter::once("queue".to_owned()))
             .collect();
         extension_runner
             .get_registered_commands()
@@ -2435,6 +2445,11 @@ impl InteractiveMode {
             },
         ));
 
+        slash_commands.push(SlashCommand::new("queue").with_description(description(
+            "queue",
+            "Edit or delete individual queued messages",
+        )));
+
         // `/model <prefix>`
         if let Some(model_command) = slash_commands.iter_mut().find(|c| c.name == "model") {
             let completion_session = session.clone();
@@ -2462,6 +2477,21 @@ impl InteractiveMode {
                     },
                 );
                 Box::pin(std::future::ready(completions))
+            }));
+        }
+
+        if let Some(copy_command) = slash_commands.iter_mut().find(|c| c.name == "copy") {
+            copy_command.argument_hint = Some("[code]".to_string());
+            let code_description = translator.t("copyCode.title", &[]);
+            copy_command.get_argument_completions = Some(Box::new(move |prefix| {
+                let items = "code".starts_with(prefix).then(|| {
+                    vec![AutocompleteItem {
+                        value: "code".to_string(),
+                        label: "code".to_string(),
+                        description: Some(code_description.clone()),
+                    }]
+                });
+                Box::pin(std::future::ready(items))
             }));
         }
 
@@ -2533,8 +2563,8 @@ impl InteractiveMode {
             .iter()
             .map(|command| command.name.clone())
             .collect();
-        let extension_commands: Vec<SlashCommand> = session
-            .extension_runner()
+        let extension_runner = session.extension_runner();
+        let extension_commands: Vec<SlashCommand> = extension_runner
             .get_registered_commands()
             .into_iter()
             .filter(|command| !builtin_command_names.contains(&command.name))
@@ -2555,6 +2585,13 @@ impl InteractiveMode {
                 slash
             })
             .collect();
+
+        if extension_runner.get_command("mcp").is_none() {
+            slash_commands.push(
+                SlashCommand::new("mcp")
+                    .with_description(description("mcp", "View MCP server configuration")),
+            );
+        }
 
         // 技能命令
         self.inner.borrow_mut().skill_commands.clear();
@@ -2737,15 +2774,22 @@ impl InteractiveMode {
         let renderer = Rc::clone(&self.inner.borrow().renderer);
         let components: Vec<SharedComponent> = {
             let inner = self.inner.borrow();
-            vec![
-                shared(&inner.document_container),
+            let mut children = vec![shared(&inner.document_container)];
+            let linear = screen_reader();
+            if linear {
+                children.push(shared(&inner.footer_container));
+            }
+            children.extend([
                 shared(&inner.pending_messages_container),
                 shared(&inner.status_container),
                 shared(&inner.widget_container_above),
                 shared(&inner.composer_container),
                 shared(&inner.widget_container_below),
-                shared(&inner.footer_container),
-            ]
+            ]);
+            if !linear {
+                children.push(shared(&inner.footer_container));
+            }
+            children
         };
         let root = self.inner.borrow().fullscreen_layout_root.clone();
         let mut tui = renderer.borrow_mut();
@@ -3472,7 +3516,9 @@ impl InteractiveMode {
             let user_input = self.get_user_input().await;
             // 第 12 周渲染核心（实验开关）：提交后先显示乐观气泡；回显由 MessageStart
             // 的 user 分支消费，150s 无回显由 10ms 循环 tick 转为可重试错误。
-            self.note_pending_user_submission(&user_input);
+            if !self.is_extension_command(&user_input) {
+                self.note_pending_user_submission(&user_input);
+            }
             self.update_pending_messages_display();
             let session = self.session();
             let result = session.prompt(user_input, PromptOptions::default()).await;

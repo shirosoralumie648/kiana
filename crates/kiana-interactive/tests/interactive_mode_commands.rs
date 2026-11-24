@@ -238,6 +238,50 @@ async fn copy_without_messages_reports_the_exact_error() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn copy_code_lists_recent_assistant_blocks_and_escape_restores_editor() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        common::yield_tasks(10).await;
+        fixture.mode.test_apply_ui_locale("en");
+        fixture.mode.session().agent().set_messages(vec![
+            common::assistant_msg("~~~rust\nlet historical = 1;\n~~~"),
+            common::user_msg("```\nnot an assistant reply\n```"),
+            common::assistant_msg(
+                "```py\u{202e}\nprint('newest')\x1b\u{009b}אב\u{200d}\u{2069}\n```\n\n```\nsecond block\n```",
+            ),
+        ]);
+        fixture.mode.test_set_editor_text("/copy code");
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(20).await;
+        assert!(fixture.mode.test_has_active_selector());
+        let rendered = fixture.mode.test_selector_render_text();
+        for expected in [
+            "Reply 1 · block 1",
+            "py\\u{202e}",
+            "print('newest')",
+            "\\x1b\\x9bאב\u{200d}\\u{2069}",
+            "Reply 1 · block 2",
+            "second block",
+            "Reply 2 · block 1",
+            "let historical = 1;",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected}: {rendered}"
+            );
+        }
+        assert!(!rendered.contains("not an assistant reply"));
+        fixture.mode.test_ui_handle_input("\x1b");
+        common::yield_tasks(20).await;
+        assert!(!fixture.mode.test_has_active_selector());
+        assert!(fixture.mode.test_editor_slot_is_focused());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn session_command_renders_the_template() {
     let _theme = theme();
     common::run_local(async {

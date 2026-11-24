@@ -398,7 +398,7 @@ impl InteractiveMode {
             .get_expanded_text()
             .trim()
             .to_string();
-        if text.is_empty() {
+        if text.is_empty() || self.handle_unavailable_mcp_command(&text) {
             return;
         }
         let is_compacting = self.session().is_compacting();

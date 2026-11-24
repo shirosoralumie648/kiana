@@ -728,6 +728,10 @@ impl ModalArbiter {
 
     /// 渲染当前活动 modal；没有活动项时返回空。
     pub fn render(&self, width: usize) -> Vec<String> {
+        self.render_for(width, false)
+    }
+
+    pub(crate) fn render_for(&self, width: usize, screen_reader: bool) -> Vec<String> {
         let Some(active) = self.active.as_ref() else {
             return Vec::new();
         };
@@ -742,7 +746,7 @@ impl ModalArbiter {
                     None => format!("Approval {index}/{total}"),
                 };
                 let mut lines = vec![header];
-                lines.extend(card.render_lines(width));
+                lines.extend(card.render_for(width, screen_reader));
                 lines
             }
             ActiveContent::AskUser(dialog) => {

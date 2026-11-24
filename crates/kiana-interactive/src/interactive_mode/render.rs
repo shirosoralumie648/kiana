@@ -49,12 +49,11 @@
 //!    等 `commands` 的提交通路把文本送来（见 `commands/mod.rs` 的阶段 5）。
 //! 2. 压缩进行中提交的消息经 `queue_compaction_message` 进入 `compaction_queued_messages`
 //!    （按 Steer / FollowUp 标记），由 `update_pending_messages_display` 展示。
-//! 3. 压缩结束后 `flush_compaction_queue` 把整批消息提交给会话；任何一条失败都经
-//!    `restore_compaction_queue` 清空会话侧队列后整批放回压缩队列（不剔除已提交
-//!    成功的条目），并显示错误。
+//! 3. 压缩结束后 `flush_compaction_queue` 把消息提交给会话；失败时恢复尚未交出的条目并显示错误。
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::{
@@ -63,7 +62,7 @@ use kiana_ai::types::{
 };
 use kiana_core::changelog::LatestKianaRelease;
 use kiana_core::tools_manager::{ToolStatus, ToolStatusKind};
-use kiana_session::agent_session::parse_skill_block;
+use kiana_session::agent_session::{PromptOptions, parse_skill_block};
 use kiana_session_core::cache_stats::{
     CACHE_TTL_MS, CacheMiss, ModelPriceInfo, ModelPriceSource, collect_cache_misses,
     detect_cache_miss,
@@ -181,6 +180,9 @@ impl Component for EmptySessionState {
 
         let translator = self.translator.borrow();
         let message = translator.t("shell.empty_prompt", &[]);
+        if super::screen_reader() {
+            return vec![truncate_to_width(&message, width, "…", false)];
+        }
         let title = kiana_theme::THEME
             .bold(&message)
             .unwrap_or_else(|_| message.clone());
@@ -1687,8 +1689,9 @@ impl InteractiveMode {
     /// `mode` 归入两类。顺序即未来的提交顺序（会话侧在前，压缩队列在后）。
     pub(crate) fn get_all_queued_messages(&self) -> (Vec<String>, Vec<String>) {
         let session = self.session();
-        let mut steering = session.get_steering_messages();
-        let mut follow_up = session.get_follow_up_messages();
+        let (steering, follow_up) = session.queued_user_messages();
+        let mut steering: Vec<_> = steering.into_iter().map(|message| message.text).collect();
+        let mut follow_up: Vec<_> = follow_up.into_iter().map(|message| message.text).collect();
         let inner = self.inner.borrow();
         for message in &inner.compaction_queued_messages {
             match message.mode {
@@ -1738,24 +1741,27 @@ impl InteractiveMode {
             return;
         }
         container.add_child(Box::new(Spacer::new()));
+        let translator = self.inner.borrow().render_core_host.translator();
+        let steering_label = translator.t("queue.steering", &[]);
+        let follow_up_label = translator.t("queue.follow_up", &[]);
         for message in &steering {
-            let text = fg(ThemeColor::Dim, &format!("Steering: {message}"));
+            let text = fg(ThemeColor::Dim, &format!("{steering_label}: {message}"));
             container.add_child(Box::new(TruncatedText::with_padding(text, 1, 0)));
         }
         for message in &follow_up {
-            let text = fg(ThemeColor::Dim, &format!("Follow-up: {message}"));
+            let text = fg(ThemeColor::Dim, &format!("{follow_up_label}: {message}"));
             container.add_child(Box::new(TruncatedText::with_padding(text, 1, 0)));
         }
         for message in &pending_users {
             let text = fg(ThemeColor::Dim, message);
             container.add_child(Box::new(TruncatedText::with_padding(text, 1, 0)));
         }
-        let dequeue_hint = key_display_text("app.message.dequeue");
-        let hint = fg(
-            ThemeColor::Dim,
-            &format!("↳ {dequeue_hint} to edit all queued messages"),
-        );
-        container.add_child(Box::new(TruncatedText::with_padding(hint, 1, 0)));
+        if !steering.is_empty() || !follow_up.is_empty() {
+            let dequeue = key_display_text("app.message.dequeue");
+            let hint = translator.t("queue.hint", &[("dequeue", &dequeue)]);
+            let hint = fg(ThemeColor::Dim, &hint);
+            container.add_child(Box::new(TruncatedText::with_padding(hint, 1, 0)));
+        }
     }
 
     /// `restoreQueuedMessagesToEditor(options?)`。
@@ -1808,6 +1814,7 @@ impl InteractiveMode {
             .borrow_mut()
             .compaction_queued_messages
             .push(super::CompactionQueuedMessage {
+                id: kiana_session::agent_session::PendingMessageId::next(),
                 text: text.to_string(),
                 mode,
             });
@@ -1844,16 +1851,13 @@ impl InteractiveMode {
     ///
     /// * `will_retry == true`（压缩将自动重试）：逐条提交并**等待每次调用完成**
     ///   （扩展命令走 `prompt`，普通消息按 `mode` 走 `steer` / `follow_up`），
-    ///   失败即整批放回。
-    /// * `will_retry == false`：先逐条 `prompt` 提交排在队头的扩展命令；找到第一条
-    ///   普通消息后，以对应 `StreamingBehavior` **后台启动**它（`spawn_local` 不等待，
-    ///   失败经弱引用恢复队列），随后 `yield_now` 一次让该 run 进入活动状态；其余
-    ///   普通消息再按 steer/followUp 逐条提交并等待——run 已活动，这些调用会排进
-    ///   当前 run 的 steer/follow-up 队列。队列里全是扩展命令时全部逐条 `prompt`。
+    ///   失败时放回该条及尚未交出的条目。
+    /// * `will_retry == false`： each entry is replayed through the normal prompt
+    ///   path. An acknowledgement that the entry was handled, queued or started
+    ///   advances the batch without waiting for the model response.
     ///
-    /// 任何一条提交失败都调用 `restore_compaction_queue` 整批放回并显示错误。
-    /// 无论走哪条路径，函数入口都已 `take` 走整个本地队列；失败放回的是**原始
-    /// 整批**（含此前已成功提交的条目）。
+    /// If a prompt fails before acknowledgement, the current entry and the
+    /// remaining tail return to the local queue.
     pub(crate) async fn flush_compaction_queue(&mut self, will_retry: bool) {
         let queued = {
             let mut inner = self.inner.borrow_mut();
@@ -1863,18 +1867,16 @@ impl InteractiveMode {
             std::mem::take(&mut inner.compaction_queued_messages)
         };
         self.update_pending_messages_display();
-
-        let restore_queue = |mode: &mut InteractiveMode,
-                             queued: &[super::CompactionQueuedMessage],
-                             error: String| {
-            restore_compaction_queue(mode, queued, error);
-        };
+        let session = self.session();
+        let session_id = session.session_id();
 
         if will_retry {
             // 重试路径：不启动“后台首条 + 排队余下”的机制，逐条同步等待；压缩重试
             // 结束后 run 仍是空闲的，逐条提交语义最简单、失败定位也最直接。
-            for message in &queued {
-                let session = self.session();
+            for (index, message) in queued.iter().enumerate() {
+                if self.session().session_id() != session_id {
+                    return;
+                }
                 let result = if self.is_extension_command(&message.text) {
                     session
                         .prompt(message.text.clone(), Default::default())
@@ -1891,7 +1893,12 @@ impl InteractiveMode {
                         .map(|_| ())
                 };
                 if let Err(error) = result {
-                    restore_queue(self, &queued, error.to_string());
+                    restore_compaction_queue(
+                        self,
+                        &session_id,
+                        &queued[index..],
+                        error.to_string(),
+                    );
                     return;
                 }
             }
@@ -1899,96 +1906,56 @@ impl InteractiveMode {
             return;
         }
 
-        let first_prompt_index = queued
-            .iter()
-            .position(|message| !self.is_extension_command(&message.text));
-        let Some(first_prompt_index) = first_prompt_index else {
-            // 队列里全是扩展命令：没有可后台启动的普通消息，全部逐条 prompt。
-            for message in &queued {
-                let session = self.session();
-                if let Err(error) = session
-                    .prompt(message.text.clone(), Default::default())
-                    .await
-                {
-                    restore_queue(self, &queued, error.to_string());
-                    return;
-                }
-            }
-            return;
-        };
-
-        for message in &queued[..first_prompt_index] {
-            // 第一条普通消息之前的扩展命令先逐条同步执行完，保持与队列一致的顺序。
-            let session = self.session();
-            if let Err(error) = session
-                .prompt(message.text.clone(), Default::default())
-                .await
-            {
-                restore_queue(self, &queued, error.to_string());
+        for (index, message) in queued.iter().enumerate() {
+            if self.session().session_id() != session_id {
                 return;
             }
-        }
-
-        let first = &queued[first_prompt_index];
-        let rest = queued[first_prompt_index + 1..].to_vec();
-        let streaming_behavior = match first.mode {
-            super::CompactionQueueMode::Steer => kiana_ext_api::events::StreamingBehavior::Steer,
-            super::CompactionQueueMode::FollowUp => {
-                kiana_ext_api::events::StreamingBehavior::FollowUp
-            }
-        };
-        // TS: `const promptPromise = this.session.prompt(...).catch(restoreQueue)`，**不等待**
-        // 首个 prompt 完成，随后立即把剩余消息排进仍在运行的 run。Rust 的
-        // `AgentSession::prompt` 只在整个 run 结束后返回，因此放到 LocalSet 任务里启动
-        // （失败时通过弱引用回到 UI 线程恢复队列）。
-        {
-            let session = self.session();
-            let first_text = first.text.clone();
-            let queued_for_restore = queued.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let acknowledgement = Arc::new(Mutex::new(Some(tx)));
+            let acknowledge_on_accept = Arc::clone(&acknowledgement);
+            let streaming_behavior = match message.mode {
+                super::CompactionQueueMode::Steer => {
+                    kiana_ext_api::events::StreamingBehavior::Steer
+                }
+                super::CompactionQueueMode::FollowUp => {
+                    kiana_ext_api::events::StreamingBehavior::FollowUp
+                }
+            };
+            let options = PromptOptions {
+                streaming_behavior: Some(streaming_behavior),
+                preflight_result: Some(Arc::new(move |disposition| {
+                    if let Some(tx) = acknowledge_on_accept.lock().unwrap().take() {
+                        let _ = tx.send(Ok(disposition));
+                    }
+                })),
+                ..Default::default()
+            };
+            let session = session.clone();
+            let replay_session_id = session_id.clone();
+            let text = message.text.clone();
             let weak = self.downgrade();
             tokio::task::spawn_local(async move {
                 let result = session
-                    .prompt(
-                        first_text,
-                        kiana_session::agent_session::PromptOptions {
-                            streaming_behavior: Some(streaming_behavior),
-                            ..Default::default()
-                        },
-                    )
+                    .replay_compaction_prompt(replay_session_id.clone(), text, options)
                     .await;
-                if let Err(error) = result
-                    && let Some(inner) = weak.upgrade()
-                {
-                    let mut mode = InteractiveMode { inner };
-                    restore_compaction_queue(&mut mode, &queued_for_restore, error.to_string());
+                if let Err(error) = result {
+                    let tx = acknowledgement.lock().unwrap().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Err(error.to_string()));
+                    } else if let Some(inner) = weak.upgrade() {
+                        let mut mode = InteractiveMode { inner };
+                        if mode.session().session_id() == replay_session_id {
+                            mode.show_error(&error.to_string());
+                        }
+                    }
                 }
             });
-        }
-        // TS 的 prompt() 在返回 Promise 前已同步启动 run；spawn_local 需要一次让出才能开始
-        // 执行，这里让首轮先进入 active 状态，剩余消息才会按 steer/followUp 排队。
-        tokio::task::yield_now().await;
 
-        for message in &rest {
-            // run 已在后台启动（见 yield_now 注释），这里的 steer/followUp 会被
-            // 会话侧排进当前 run 的队列，而不是再开新 run。
-            let session = self.session();
-            let result = if self.is_extension_command(&message.text) {
-                session
-                    .prompt(message.text.clone(), Default::default())
-                    .await
-            } else if message.mode == super::CompactionQueueMode::FollowUp {
-                session
-                    .follow_up(message.text.clone(), None, None)
-                    .await
-                    .map(|_| ())
-            } else {
-                session
-                    .steer(message.text.clone(), None, None)
-                    .await
-                    .map(|_| ())
-            };
+            let result = rx.await.unwrap_or_else(|_| {
+                Err("The session did not accept the queued message.".to_string())
+            });
             if let Err(error) = result {
-                restore_queue(self, &queued, error.to_string());
+                restore_compaction_queue(self, &session_id, &queued[index..], error);
                 return;
             }
         }
@@ -2036,18 +2003,23 @@ fn session_manager_entries(
     session.session_manager().get_entries()
 }
 
-/// `flushCompactionQueue` 的 `restoreQueue(error)`（失败时把整批消息放回队列并报错）。
-///
-/// 失败恢复的完整动作：清空会话侧队列（防止半提交状态残留）、把原始整批写回本地
-/// 压缩队列、刷新展示容器、显示错误（复数处理）。不区分批次里哪条成功过——调用
-/// 方（`flush_compaction_queue`）持有的是提交前的原始切片。
+/// Restores undelivered entries alongside messages queued while the flush ran.
 fn restore_compaction_queue(
     mode: &mut InteractiveMode,
+    session_id: &str,
     queued: &[super::CompactionQueuedMessage],
     error: String,
 ) {
-    mode.session().clear_queue();
-    mode.inner.borrow_mut().compaction_queued_messages = queued.to_vec();
+    if mode.session().session_id() != session_id {
+        return;
+    }
+    {
+        let mut inner = mode.inner.borrow_mut();
+        inner.compaction_queued_messages.extend_from_slice(queued);
+        inner
+            .compaction_queued_messages
+            .sort_by_key(|message| message.id);
+    }
     mode.update_pending_messages_display();
     let plural = if queued.len() > 1 { "s" } else { "" };
     mode.show_error(&format!("Failed to send queued message{plural}: {error}"));

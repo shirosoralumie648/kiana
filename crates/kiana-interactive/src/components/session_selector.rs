@@ -91,6 +91,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::oneshot;
+
 use kiana_ai::utils::abort::AbortScope;
 use kiana_config::keybindings::KeybindingsManager;
 use kiana_core::child_process::{SpawnSyncOptions, spawn_process_sync_bytes};
@@ -1397,13 +1399,16 @@ struct PreviewMessage {
     text: String,
 }
 
-/// 当前展开的预览：来源路径 + 已提取的消息。
-///
-/// `path` 用于判断选中项是否变化：相同路径不重复读文件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 当前选中的预览请求，messages 为 None 时正在等待后台读取。
 struct PreviewState {
     path: String,
-    messages: Vec<PreviewMessage>,
+    generation: u64,
+    messages: Option<Vec<PreviewMessage>>,
+}
+
+struct PreviewRead {
+    generation: u64,
+    result: oneshot::Receiver<Vec<PreviewMessage>>,
 }
 
 /// 会话消息角色 → 预览角色；system/未知角色返回 `None`。
@@ -1626,8 +1631,7 @@ fn read_session_tail(path: &str, max_bytes: u64) -> std::io::Result<String> {
 /// 为选中会话构造预览：优先读文件尾部，读不到/没有可展示消息时退回
 /// [`SessionInfo::all_messages_text`]。
 ///
-/// 只读通道、只读选中项；调用发生在按键/渲染的同步路径上（与删除/重命名一样会阻塞调用
-/// 线程），但窗口是有上限的，读放大最多 [`PREVIEW_TAIL_MAX_BYTES`]。
+/// 在后台读取选中会话，最大读取窗口为 [`PREVIEW_TAIL_MAX_BYTES`]。
 fn load_session_preview(session: &SessionInfo) -> Vec<PreviewMessage> {
     let mut max_bytes = PREVIEW_TAIL_BYTES;
     loop {
@@ -1668,7 +1672,8 @@ fn load_session_preview(session: &SessionInfo) -> Vec<PreviewMessage> {
 /// * `sort_mode` / `name_filter` / `show_path` 是展示镜像；内置交互以 `core` 为准，
 ///   按键路径会在回调后重新从 core 读取排序/过滤值。
 pub struct SessionList {
-    all_sessions: Vec<SessionInfo>,
+    /// 与预览读取共享当前列表快照，避免移动选择时复制搜索文本。
+    all_sessions: Arc<Vec<SessionInfo>>,
     filtered_sessions: Vec<FlatSessionNode>,
     selected_index: isize,
     /// 用户是否移动过选择。为 false 时重新加载后回到第一项；为 true 时尽量保留原路径。
@@ -1685,8 +1690,10 @@ pub struct SessionList {
     focused: bool,
     /// 是否展开选中项的 transcript 预览（`→` 切换）。
     preview_expanded: bool,
-    /// 已加载的预览内容；只在展开时存在，路径变化或收起时更新/清空。
     preview: Option<PreviewState>,
+    preview_generation: u64,
+    /// 每个选择器最多同时读取一个预览，随后只处理最新的选中项。
+    preview_read: Option<PreviewRead>,
     core: Rc<RefCell<SelectorCore>>,
     /// 是否允许重命名（宿主提供 `renameSession` 时为 true）。
     pub can_rename: bool,
@@ -1726,7 +1733,7 @@ impl SessionList {
         core: Rc<RefCell<SelectorCore>>,
     ) -> Self {
         let mut list = SessionList {
-            all_sessions: sessions,
+            all_sessions: Arc::new(sessions),
             filtered_sessions: Vec::new(),
             selected_index: 0,
             selection_touched: false,
@@ -1744,6 +1751,8 @@ impl SessionList {
             focused: false,
             preview_expanded: false,
             preview: None,
+            preview_generation: 0,
+            preview_read: None,
             core,
             can_rename: false,
             on_select: None,
@@ -1783,6 +1792,7 @@ impl SessionList {
         self.sort_mode = sort_mode;
         let query = self.search_input.get_value().to_string();
         self.filter_sessions(&query);
+        self.refresh_preview();
     }
 
     /// `setNameFilter(nameFilter)`：更新本地镜像并按当前搜索词重新过滤；不请求重绘。
@@ -1790,6 +1800,7 @@ impl SessionList {
         self.name_filter = name_filter;
         let query = self.search_input.get_value().to_string();
         self.filter_sessions(&query);
+        self.refresh_preview();
     }
 
     /// `setSessions(sessions, showCwd)`：用新列表替换全部数据并重新过滤。
@@ -1803,7 +1814,7 @@ impl SessionList {
         } else {
             None
         };
-        self.all_sessions = sessions;
+        self.all_sessions = Arc::new(sessions);
         self.show_cwd = show_cwd;
         let query = self.search_input.get_value().to_string();
         self.filter_sessions(&query);
@@ -1868,8 +1879,6 @@ impl SessionList {
         self.selected_index = self
             .selected_index
             .min((self.filtered_sessions.len() as isize - 1).max(0));
-        // 过滤可能改变选中项（例如搜索词收窄），展开中的预览要跟着换会话。
-        self.refresh_preview();
     }
 
     /// `→`（`tui.editor.cursorRight`）：展开/收起选中项的 transcript 预览。
@@ -1879,8 +1888,7 @@ impl SessionList {
     /// 读取，避免展示过期快照。
     fn toggle_preview(&mut self) {
         if self.preview_expanded {
-            self.preview_expanded = false;
-            self.preview = None;
+            self.close_preview();
         } else {
             self.preview_expanded = true;
             self.refresh_preview();
@@ -1892,29 +1900,86 @@ impl SessionList {
         self.preview_expanded
     }
 
-    /// 展开状态下为当前选中项刷新预览；路径相同则复用缓存，不重复读文件。
-    ///
-    /// 只读取选中项自己的会话文件（尾部窗口，见 [`load_session_preview`]），不会为整个列表
-    /// 加载 transcript。没有选中项（空列表/过滤为空）时清空预览。
+    fn close_preview(&mut self) {
+        self.preview_expanded = false;
+        self.preview = None;
+    }
+
+    /// 更新目标路径。同一路径复用预览，切换路径则立即丢弃旧内容。
     fn refresh_preview(&mut self) {
         if !self.preview_expanded {
             return;
         }
-        let Some(session_index) = self.selected_node().map(|node| node.session_index) else {
+        let Some(path) = self.get_selected_session_path() else {
             self.preview = None;
             return;
         };
-        let session = &self.all_sessions[session_index];
         if self
             .preview
             .as_ref()
-            .is_some_and(|preview| preview.path == session.path)
+            .is_none_or(|preview| preview.path != path)
         {
+            let path = path.to_string();
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+            self.preview = Some(PreviewState {
+                path,
+                generation: self.preview_generation,
+                messages: None,
+            });
+        }
+        self.sync_preview();
+    }
+
+    fn sync_preview(&mut self) {
+        if let Some(read) = &mut self.preview_read {
+            let messages = match read.result.try_recv() {
+                Ok(messages) => messages,
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                Err(oneshot::error::TryRecvError::Closed) => Vec::new(),
+            };
+            if let Some(preview) = &mut self.preview
+                && preview.generation == read.generation
+            {
+                preview.messages = Some(messages);
+            }
+            self.preview_read = None;
+        }
+
+        let Some(index) = self.selected_node().map(|node| node.session_index) else {
+            return;
+        };
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if preview.messages.is_some() {
             return;
         }
-        let path = session.path.clone();
-        let messages = load_session_preview(session);
-        self.preview = Some(PreviewState { path, messages });
+
+        let sessions = Arc::clone(&self.all_sessions);
+        let request_render = Arc::downgrade(&self.core.borrow().request_render);
+        let (sender, result) = oneshot::channel();
+        let work = move || {
+            if sender.is_closed() {
+                return;
+            }
+            let messages = load_session_preview(&sessions[index]);
+            if sender.send(messages).is_ok()
+                && let Some(request_render) = request_render.upgrade()
+            {
+                request_render();
+            }
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else if std::thread::Builder::new().spawn(work).is_err() {
+            preview.messages = Some(Vec::new());
+            return;
+        }
+        self.preview_read = Some(PreviewRead {
+            generation: preview.generation,
+            result,
+        });
     }
 
     /// 进入/退出删除确认态，并把新状态交给宿主（内置回调会同步到头部）。
@@ -1975,22 +2040,26 @@ impl SessionList {
 
     /// 渲染预览面板：标题 + 每条消息一行（角色标签 + 摘要）。
     ///
-    /// 角色标签固定 9 列（`Assistant` 的宽度），消息文本按剩余宽度截断；没有可展示消息时
-    /// 输出 `No preview available`。预览是纯展示，不写回任何会话状态。
+    /// 角色标签固定 9 列（`Assistant` 的宽度），消息文本按剩余宽度截断。
+    /// 等待期间显示加载提示，读取完成后显示结果或空状态。
     fn render_preview_panel(&self, width: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
-        let title = match &self.preview {
-            Some(preview) if preview.messages.len() == 1 => "  Preview · 1 message".to_string(),
-            Some(preview) => format!("  Preview · {} messages", preview.messages.len()),
+        let messages = self
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.messages.as_deref());
+        let title = match messages {
+            Some([_]) => "  Preview · 1 message".to_string(),
+            Some(messages) => format!("  Preview · {} messages", messages.len()),
             None => "  Preview".to_string(),
         };
         lines.push(fg(
             ThemeColor::Muted,
             &truncate_to_width(&title, width, "…", false),
         ));
-        match &self.preview {
-            Some(preview) if !preview.messages.is_empty() => {
-                for message in &preview.messages {
+        match messages {
+            Some(messages) if !messages.is_empty() => {
+                for message in messages {
                     let label = format!("{:<9} ", message.role.label());
                     let available = width as isize - 2 - visible_width(&label) as isize;
                     let text =
@@ -2008,10 +2077,17 @@ impl SessionList {
                     ));
                 }
             }
-            _ => lines.push(fg(
-                ThemeColor::Muted,
-                &truncate_to_width("  No preview available", width, "…", false),
-            )),
+            _ => {
+                let status = if self.preview.is_some() && messages.is_none() {
+                    "  Loading preview…"
+                } else {
+                    "  No preview available"
+                };
+                lines.push(fg(
+                    ThemeColor::Muted,
+                    &truncate_to_width(status, width, "…", false),
+                ));
+            }
         }
         lines
     }
@@ -2039,6 +2115,7 @@ impl SessionList {
     /// 当前会话（accent）> 有名称（warning）；选中行额外加粗并铺 `SelectedBg` 背景。
     /// `now` 每帧只取一次，所有行共用同一时间基准。
     pub fn render(&mut self, width: usize) -> Vec<String> {
+        self.sync_preview();
         // 窄终端：预览展开时只显示预览，避免列表与预览互相挤压。
         if self.preview_expanded && width < PREVIEW_MIN_PANEL_WIDTH {
             return self.render_preview_overlay(width);
@@ -2281,6 +2358,7 @@ impl SessionList {
                 self.search_input.handle_input(key_data);
                 let query = self.search_input.get_value().to_string();
                 self.filter_sessions(&query);
+                self.refresh_preview();
                 return;
             }
             self.start_delete_confirmation_for_selected_session();
@@ -2316,11 +2394,13 @@ impl SessionList {
         } else if kb.matches(key_data, "tui.select.confirm") {
             if let Some(selected) = self.selected_node() {
                 let path = self.all_sessions[selected.session_index].path.clone();
+                self.close_preview();
                 if let Some(callback) = &mut self.on_select {
                     callback(&path);
                 }
             }
         } else if kb.matches(key_data, "tui.select.cancel") {
+            self.close_preview();
             if let Some(callback) = &mut self.on_cancel {
                 callback();
             }
@@ -2329,6 +2409,7 @@ impl SessionList {
             // 字面 "\n"（Kitty 协议的 shift+enter）都当作提交；这里复刻同样的条件。
             if let Some(selected) = self.selected_node() {
                 let path = self.all_sessions[selected.session_index].path.clone();
+                self.close_preview();
                 if let Some(callback) = &mut self.on_select {
                     callback(&path);
                 }
@@ -2338,6 +2419,7 @@ impl SessionList {
             self.search_input.handle_input(key_data);
             let query = self.search_input.get_value().to_string();
             self.filter_sessions(&query);
+            self.refresh_preview();
         }
     }
 
@@ -3018,6 +3100,96 @@ mod tests {
         // 窗口里没有完整行：返回空串，由调用方放大窗口。
         assert_eq!(read_session_tail(path, 3).expect("read"), "");
         assert!(read_session_tail("/definitely/missing.jsonl", 10).is_err());
+    }
+
+    #[test]
+    fn slow_preview_coalesces_selection_and_discards_closed_generation_without_runtime() {
+        let empty: SessionsLoader = Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) }));
+        let (render_tx, render_rx) = std::sync::mpsc::channel();
+        let mut selector = SessionSelectorComponent::new(
+            Arc::clone(&empty),
+            empty,
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Arc::new(move || {
+                let _ = render_tx.send(());
+            }),
+            SessionSelectorOptions::default(),
+            None,
+        );
+        // Drain the initial list load and its applied-state redraw before observing preview wakes.
+        render_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        render_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list = selector.get_session_list();
+        render_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        list.set_sort_mode(SortMode::Recent);
+        let dir = tempfile::tempdir().unwrap();
+        let latest_path = dir.path().join("latest.jsonl");
+        std::fs::write(&latest_path, message_line("user", "\"latest\"")).unwrap();
+        let latest_path = latest_path.to_str().unwrap();
+        list.set_sessions(
+            vec![
+                preview_session("/missing/first.jsonl", "first"),
+                preview_session("/missing/skipped.jsonl", "skipped"),
+                preview_session(latest_path, "fallback"),
+            ],
+            false,
+        );
+
+        let (old_result, old_receiver) = oneshot::channel();
+        list.preview_read = Some(PreviewRead {
+            generation: 1,
+            result: old_receiver,
+        });
+        list.toggle_preview();
+        assert_eq!(list.preview.as_ref().unwrap().generation, 1);
+
+        list.handle_input("\x1b[B");
+        list.handle_input("\x1b[B");
+        assert_eq!(list.get_selected_session_path(), Some(latest_path));
+        assert_eq!(list.preview_read.as_ref().unwrap().generation, 1);
+        assert!(list.preview.as_ref().unwrap().messages.is_none());
+
+        old_result
+            .send(vec![preview_message(PreviewRole::Session, "first")])
+            .unwrap();
+        list.sync_preview();
+        assert_eq!(list.preview_read.as_ref().unwrap().generation, 3);
+        assert!(list.preview.as_ref().unwrap().messages.is_none());
+        render_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        list.sync_preview();
+        assert_eq!(
+            list.preview.as_ref().unwrap().messages.as_deref(),
+            Some([preview_message(PreviewRole::User, "latest")].as_slice())
+        );
+
+        // Closing and reopening the same path must also invalidate the earlier read.
+        list.toggle_preview();
+        let (closed_result, closed_receiver) = oneshot::channel();
+        list.preview_read = Some(PreviewRead {
+            generation: 4,
+            result: closed_receiver,
+        });
+        list.toggle_preview();
+        list.toggle_preview();
+        assert!(list.preview.is_none());
+        list.toggle_preview();
+        closed_result
+            .send(vec![preview_message(
+                PreviewRole::Session,
+                "closed snapshot",
+            )])
+            .unwrap();
+        list.sync_preview();
+        assert_eq!(list.preview_read.as_ref().unwrap().generation, 5);
+        assert!(list.preview.as_ref().unwrap().messages.is_none());
+        render_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        list.sync_preview();
+        assert_eq!(
+            list.preview.as_ref().unwrap().messages.as_deref(),
+            Some([preview_message(PreviewRole::User, "latest")].as_slice())
+        );
     }
 
     #[test]

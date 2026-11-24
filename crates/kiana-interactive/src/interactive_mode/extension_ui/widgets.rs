@@ -516,6 +516,9 @@ impl Tui for TuiArcAdapter {
     fn request_render(&mut self, force: bool) {
         self.reference.request_render(force)
     }
+    fn render_requested_handle(&self) -> Option<Rc<std::cell::Cell<bool>>> {
+        Some(self.reference.render_requested_handle())
+    }
     fn add_input_listener(
         &mut self,
         listener: kiana_tui::tui::TuiInputListener,

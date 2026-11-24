@@ -302,8 +302,15 @@ impl Component for BaseStatusIndicator {
 /// `class WorkingStatusIndicator extends StatusIndicator`。
 pub struct WorkingStatusIndicator {
     base: BaseStatusIndicator,
-    reduced_motion: bool,
+    motion: WorkingMotion,
     elapsed: Option<WorkingElapsed>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkingMotion {
+    Animated,
+    Reduced,
+    TextOnly,
 }
 
 struct WorkingElapsed {
@@ -337,7 +344,7 @@ impl WorkingStatusIndicator {
         let spinner = color_fn.clone().unwrap_or_else(accent_style);
         let text = color_fn.unwrap_or_else(muted_style);
         WorkingStatusIndicator {
-            reduced_motion: false,
+            motion: WorkingMotion::Animated,
             elapsed: None,
             base: BaseStatusIndicator::new(
                 StatusIndicatorKind::Working,
@@ -355,7 +362,7 @@ impl WorkingStatusIndicator {
         request_render: RequestRenderCallback,
         message: &str,
         indicator: Option<&WorkingIndicatorOptions>,
-        reduced_motion: bool,
+        motion: WorkingMotion,
     ) -> Self {
         const WAVE: &[&str] = &["▁▄█", "▂▆▇", "▄█▅", "▆▇▃", "█▅▁", "▇▃▂", "▅▁▄", "▃▂▆"];
         let mut loader = Loader::with_default_frames(
@@ -363,10 +370,24 @@ impl WorkingStatusIndicator {
             accent_style(),
             muted_style(),
             message,
-            Self::motion_options(loader_indicator_options(indicator), reduced_motion),
-            if reduced_motion { &WAVE[..1] } else { WAVE },
+            Self::motion_options(loader_indicator_options(indicator), motion),
+            if motion == WorkingMotion::Animated {
+                WAVE
+            } else {
+                &WAVE[..1]
+            },
         );
-        if !reduced_motion {
+        if motion == WorkingMotion::TextOnly {
+            return Self {
+                base: BaseStatusIndicator {
+                    kind: StatusIndicatorKind::Working,
+                    loader,
+                },
+                motion,
+                elapsed: None,
+            };
+        }
+        if motion == WorkingMotion::Animated {
             loader.set_timer(Box::new(crate::components::easter_egg_3d::LocalTimer::new(
                 Rc::new(Cell::new(true)),
             )));
@@ -393,7 +414,7 @@ impl WorkingStatusIndicator {
                 kind: StatusIndicatorKind::Working,
                 loader,
             },
-            reduced_motion,
+            motion,
             elapsed: Some(WorkingElapsed {
                 started_at,
                 shown_seconds: None,
@@ -427,9 +448,17 @@ impl WorkingStatusIndicator {
 
     fn motion_options(
         mut options: Option<LoaderIndicatorOptions>,
-        reduced_motion: bool,
+        motion: WorkingMotion,
     ) -> Option<LoaderIndicatorOptions> {
-        if reduced_motion && let Some(frames) = options.as_mut().and_then(|o| o.frames.as_mut()) {
+        if motion == WorkingMotion::TextOnly {
+            return Some(LoaderIndicatorOptions {
+                frames: Some(Vec::new()),
+                ..Default::default()
+            });
+        }
+        if motion == WorkingMotion::Reduced
+            && let Some(frames) = options.as_mut().and_then(|o| o.frames.as_mut())
+        {
             frames.truncate(1);
         }
         options
@@ -475,7 +504,7 @@ impl StatusIndicator for WorkingStatusIndicator {
 
     fn set_indicator(&mut self, indicator: Option<LoaderIndicatorOptions>) {
         self.base
-            .set_indicator(Self::motion_options(indicator, self.reduced_motion));
+            .set_indicator(Self::motion_options(indicator, self.motion));
     }
 
     fn set_timer(&mut self, timer: Box<dyn Timer>) {
@@ -968,7 +997,7 @@ mod tests {
                     Rc::new(move || observed.set(observed.get() + 1)),
                     "Working",
                     None,
-                    false,
+                    WorkingMotion::Animated,
                 );
                 let initial = renders.get();
                 let frame = working.render_spinner_in_border(8);
@@ -1003,8 +1032,12 @@ mod tests {
             frames: Some(vec!["A".into(), "B".into()]),
             interval_ms: Some(10.0),
         };
-        let mut working =
-            WorkingStatusIndicator::for_session(Rc::new(|| {}), "Working", Some(&options), true);
+        let mut working = WorkingStatusIndicator::for_session(
+            Rc::new(|| {}),
+            "Working",
+            Some(&options),
+            WorkingMotion::Reduced,
+        );
         assert_eq!(working.render_spinner_in_border(8), "A");
         assert!(
             !working
@@ -1044,7 +1077,7 @@ mod tests {
                     Rc::new(move || observed.set(observed.get() + 1)),
                     "Working",
                     None,
-                    true,
+                    WorkingMotion::Reduced,
                 );
                 let spinner = working.render_spinner_in_border(2);
                 let initial = renders.get();
@@ -1071,6 +1104,31 @@ mod tests {
                 let stopped = renders.get();
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 assert_eq!(renders.get(), stopped);
+            })
+            .await;
+    }
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn screen_reader_keeps_working_text_stable_without_timed_redraws() {
+        kiana_theme::init_theme(Some("dark"), false);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let renders = Rc::new(Cell::new(0));
+                let observed = Rc::clone(&renders);
+                let mut working = WorkingStatusIndicator::for_session(
+                    Rc::new(move || observed.set(observed.get() + 1)),
+                    "Working",
+                    None,
+                    WorkingMotion::TextOnly,
+                );
+                let baseline = renders.get();
+                let before = strip_terminal_sequences(&working.render_in_border(40));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(renders.get(), baseline);
+                assert_eq!(before.trim(), "Working");
+                assert_eq!(
+                    strip_terminal_sequences(&working.render_in_border(40)),
+                    before
+                );
             })
             .await;
     }

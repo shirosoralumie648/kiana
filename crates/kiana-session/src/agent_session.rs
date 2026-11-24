@@ -77,7 +77,8 @@ use crate::memory_wiring::{
     MemoryModelBridge, MemoryWiringOptions, ProviderMemoryModel, SessionMemory,
 };
 use indexmap::{IndexMap, IndexSet};
-use kiana_agent_core::agent::{Agent, AgentListener, Subscription};
+use kiana_agent_core::agent::{Agent, AgentError, AgentListener, Subscription};
+pub use kiana_agent_core::agent::{PendingMessageId, PendingMessageKind};
 use kiana_agent_core::agent_loop::{RunToolCallOptions, run_tool_call};
 use kiana_agent_core::context_report::{
     CondensationConfig, CondensationEvent, CondensationPhase, ContextReport, ContextReportOptions,
@@ -704,6 +705,13 @@ pub struct ExtensionBindings {
     pub on_error: Option<ExtensionErrorListener>,
 }
 
+/// The user-facing text and stable identity of an entry in the agent queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedUserMessage {
+    pub id: PendingMessageId,
+    pub text: String,
+}
+
 /// `QueuedInputDisposition`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueuedInputDisposition {
@@ -1145,15 +1153,6 @@ fn message_key(message: &AgentMessage) -> String {
     serde_json::to_string(message).unwrap_or_default()
 }
 
-/// `Array.prototype.indexOf`。
-fn index_of(haystack: &[String], needle: &str) -> Option<usize> {
-    haystack.iter().position(|value| value == needle)
-}
-
-fn remove_at(values: &mut Vec<String>, index: usize) -> String {
-    values.remove(index)
-}
-
 /// 文本消息内容块。
 fn text_content(text: impl Into<String>) -> UserContentBlock {
     UserContentBlock::Text(TextContent {
@@ -1408,6 +1407,7 @@ enum DeferredSettledAction {
     Prompt {
         text: String,
         options: PromptOptions,
+        replay_session_id: Option<String>,
     },
     CustomMessage {
         message: CustomMessage,
@@ -1946,12 +1946,8 @@ pub(crate) struct Core {
     // -- 队列与待写消息 ----------------------------------------------------
     /// idle 等待者；会话重新空闲时全部唤醒（对应 TS 的同一个 `_idleWaitPromise`）。
     idle_wait: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
-    /// 排队中的 steering / follow-up **文本**。真正的消息队列在 `Agent` 内部；这两份
-    /// 只用于 `queue_update` 事件、`clearQueue` 的返回值与 `pendingMessageCount`；
-    /// 扩展上下文的 `has_pending_messages`（`hasPendingMessages()`）也读它们判断是否有
-    /// 排队消息。
-    steering_messages: Mutex<Vec<String>>,
-    follow_up_messages: Mutex<Vec<String>>,
+    /// The most recently published queue projection, used for change notifications only.
+    last_queue_update: Mutex<(Vec<String>, Vec<String>)>,
     /// `sendCustomMessage(..., deliverAs: nextTurn)` 排入的下一条消息，`prepare_run`
     /// 时并入本轮输入。
     pending_next_turn_messages: Mutex<Vec<CustomMessage>>,
@@ -2925,8 +2921,7 @@ impl Core {
             retry_attempt: AtomicU64::new(0),
             turn_index: AtomicU64::new(0),
             idle_wait: Mutex::new(Vec::new()),
-            steering_messages: Mutex::new(Vec::new()),
-            follow_up_messages: Mutex::new(Vec::new()),
+            last_queue_update: Mutex::new((Vec::new(), Vec::new())),
             pending_next_turn_messages: Mutex::new(Vec::new()),
             pending_custom_messages: Mutex::new(Vec::new()),
             pending_bash_messages: Mutex::new(Vec::new()),
@@ -3720,8 +3715,17 @@ impl Core {
     }
 
     fn emit_queue_update(&self) {
-        let steering = lock(&self.steering_messages).clone();
-        let follow_up = lock(&self.follow_up_messages).clone();
+        let (steering, follow_up) = {
+            let mut last_update = lock(&self.last_queue_update);
+            let snapshot = self
+                .agent
+                .tracked_messages(|_, message| agent_message_text(message));
+            if *last_update == snapshot {
+                return;
+            }
+            *last_update = snapshot.clone();
+            snapshot
+        };
         self.emit(AgentSessionEvent::QueueUpdate {
             steering,
             follow_up,
@@ -4215,42 +4219,15 @@ impl Core {
             };
         }
 
-        // 用户消息开始：先从队列里移除，再发事件（UI 看到更新后的队列）。
+        // A delivered message has already been drained from the agent's queue.
         if let AgentEvent::MessageStart { message } = &event
             && message.role() == "user"
         {
             self.overflow_recovery_attempted
                 .store(false, Ordering::SeqCst);
-            let message_text = agent_message_text(message);
-            if !message_text.is_empty() {
-                let removed = {
-                    let mut steering = lock(&self.steering_messages);
-                    match index_of(&steering, &message_text) {
-                        Some(index) => {
-                            remove_at(&mut steering, index);
-                            true
-                        }
-                        None => false,
-                    }
-                };
-                if removed {
-                    self.emit_queue_update();
-                } else {
-                    let removed = {
-                        let mut follow_up = lock(&self.follow_up_messages);
-                        match index_of(&follow_up, &message_text) {
-                            Some(index) => {
-                                remove_at(&mut follow_up, index);
-                                true
-                            }
-                            None => false,
-                        }
-                    };
-                    if removed {
-                        self.emit_queue_update();
-                    }
-                }
-            }
+            self.emit_queue_update();
+        } else if matches!(event, AgentEvent::AgentEnd { .. }) {
+            self.emit_queue_update();
         }
 
         // 先发给扩展，再通知公开监听者。
@@ -8466,10 +8443,13 @@ impl Core {
                     message.push_str(&context);
                     message.push_str("</hook-context>");
                 }
-                self.queue_steer(message, None).await;
+                self.queue_message(PendingMessageKind::Steering, message, None);
             } else if let Some(context) = outcome.additional_context_xml() {
-                self.queue_steer(format!("<hook-context>{context}</hook-context>"), None)
-                    .await;
+                self.queue_message(
+                    PendingMessageKind::Steering,
+                    format!("<hook-context>{context}</hook-context>"),
+                    None,
+                );
             }
         }
 
@@ -9765,36 +9745,26 @@ impl Core {
         (normalized, hints)
     }
 
-    /// `_queueSteer`。
-    async fn queue_steer(&self, text: String, images: Option<Vec<ImageContent>>) {
-        lock(&self.steering_messages).push(text.clone());
-        self.emit_queue_update();
+    /// Enqueues a user message and publishes the new pending queue.
+    fn queue_message(
+        &self,
+        kind: PendingMessageKind,
+        text: String,
+        images: Option<Vec<ImageContent>>,
+    ) {
         let mut content = vec![text_content(text)];
         if let Some(images) = images {
             content.extend(images.into_iter().map(UserContentBlock::Image));
         }
-        self.agent
-            .steer(AgentMessage::Standard(Message::User(UserMessage {
+        self.agent.enqueue_tracked_message(
+            kind,
+            AgentMessage::Standard(Message::User(UserMessage {
                 role: UserRole::User,
                 content: UserContent::Blocks(content),
                 timestamp: now_ms(),
-            })));
-    }
-
-    /// `_queueFollowUp`。
-    async fn queue_follow_up(&self, text: String, images: Option<Vec<ImageContent>>) {
-        lock(&self.follow_up_messages).push(text.clone());
+            })),
+        );
         self.emit_queue_update();
-        let mut content = vec![text_content(text)];
-        if let Some(images) = images {
-            content.extend(images.into_iter().map(UserContentBlock::Image));
-        }
-        self.agent
-            .follow_up(AgentMessage::Standard(Message::User(UserMessage {
-                role: UserRole::User,
-                content: UserContent::Blocks(content),
-                timestamp: now_ms(),
-            })));
     }
 
     fn throw_if_extension_command(&self, text: &str) -> Result<(), AgentSessionError> {
@@ -9845,8 +9815,12 @@ impl Core {
             &self.prompt_templates_snapshot(),
         );
         match behavior {
-            DeliverMode::Steer => self.queue_steer(expanded, images).await,
-            DeliverMode::FollowUp => self.queue_follow_up(expanded, images).await,
+            DeliverMode::Steer => {
+                self.queue_message(PendingMessageKind::Steering, expanded, images)
+            }
+            DeliverMode::FollowUp => {
+                self.queue_message(PendingMessageKind::FollowUp, expanded, images)
+            }
         }
         Ok(QueuedInputDisposition::Queued)
     }
@@ -9858,9 +9832,33 @@ impl Core {
     /// （Started）。`preflight_result` 只在非错误的返回分支（Handled/Queued/Started）
     /// 回调；延后与出错的分支不回调。
     async fn prompt(&self, text: String, options: PromptOptions) -> Result<(), AgentSessionError> {
+        self.prompt_with_replay_session(text, options, None).await
+    }
+
+    async fn prompt_with_replay_session(
+        &self,
+        text: String,
+        options: PromptOptions,
+        replay_session_id: Option<String>,
+    ) -> Result<(), AgentSessionError> {
+        let ensure_replay_session = || {
+            if replay_session_id
+                .as_ref()
+                .is_some_and(|id| *id != self.session_id() || lock(&self.subscription).is_none())
+            {
+                return Err(AgentSessionError::other(
+                    "The session changed before the queued message could be sent.",
+                ));
+            }
+            Ok(())
+        };
+        ensure_replay_session()?;
         if self.is_emitting_agent_settled.load(Ordering::SeqCst) {
-            lock(&self.deferred_settled_actions)
-                .push(DeferredSettledAction::Prompt { text, options });
+            lock(&self.deferred_settled_actions).push(DeferredSettledAction::Prompt {
+                text,
+                options,
+                replay_session_id,
+            });
             return Ok(());
         }
         let expand = options.expand_prompt_templates.unwrap_or(true);
@@ -9893,6 +9891,7 @@ impl Core {
             }
             return Ok(());
         };
+        ensure_replay_session()?;
         let mut expanded = current_text;
         if expand {
             expanded = self.expand_skill_command(&expanded);
@@ -9924,21 +9923,18 @@ impl Core {
                 expanded.push_str("</hook-context>");
             }
         }
-        if streaming {
-            let Some(behavior) = options.streaming_behavior else {
-                return Err(AgentSessionError::StreamingBehaviorRequired);
-            };
-            match behavior {
-                StreamingBehavior::FollowUp => self.queue_follow_up(expanded, current_images).await,
-                StreamingBehavior::Steer => self.queue_steer(expanded, current_images).await,
-            }
-            if let Some(preflight) = &preflight {
-                preflight(PromptDisposition::Queued);
-            }
-            return Ok(());
+        ensure_replay_session()?;
+        let deliver_while_streaming = if replay_session_id.is_some() {
+            self.is_streaming_active()
+        } else {
+            streaming
+        };
+        if deliver_while_streaming {
+            return self.queue_streaming_prompt(expanded, current_images, &options);
         }
         // P2：Work-enabled 但无焦点必须在任何持久化/压缩/provider 请求之前失败。
         self.refresh_work_scope().await;
+        ensure_replay_session()?;
         if let Err(error) = self.check_work_scope() {
             *lock(&self.last_context_error) = Some(error.clone());
             return Err(AgentSessionError::ContextScope(error));
@@ -9970,6 +9966,10 @@ impl Core {
                 provider: model.provider,
             });
         }
+        ensure_replay_session()?;
+        if replay_session_id.is_some() && self.is_streaming_active() {
+            return self.queue_streaming_prompt(expanded, current_images, &options);
+        }
         let on_started: Option<Arc<dyn Fn() + Send + Sync>> = preflight.map(|preflight| {
             Arc::new(move || preflight(PromptDisposition::Started)) as Arc<dyn Fn() + Send + Sync>
         });
@@ -9981,6 +9981,24 @@ impl Core {
             on_started,
         )
         .await
+    }
+
+    fn queue_streaming_prompt(
+        &self,
+        text: String,
+        images: Option<Vec<ImageContent>>,
+        options: &PromptOptions,
+    ) -> Result<(), AgentSessionError> {
+        let kind = match options.streaming_behavior {
+            Some(StreamingBehavior::Steer) => PendingMessageKind::Steering,
+            Some(StreamingBehavior::FollowUp) => PendingMessageKind::FollowUp,
+            None => return Err(AgentSessionError::StreamingBehaviorRequired),
+        };
+        self.queue_message(kind, text, images);
+        if let Some(preflight) = &options.preflight_result {
+            preflight(PromptDisposition::Queued);
+        }
+        Ok(())
     }
 
     /// `sendCustomMessage`。投递方式按优先级：`deliverAs: nextTurn` 入 `pending_next_turn`
@@ -10243,7 +10261,7 @@ impl Core {
 
     /// `_startRun`：一次完整 run 的驱动器。阶段划分：
     /// 1. 复位运行标志与错误槽，`prepare_run` 组装本轮输入消息（压缩检查 + before_agent_start）；
-    /// 2. 冲刷 bash/custom 待写消息，调用 `on_started`（preflight），记录模型选择；
+    /// 2. 冲刷 bash/custom 待写消息，记录模型选择，再调用 `on_started`（preflight）；
     /// 3. 循环：`prompt_messages` / `continue_` 推进 agent，`handle_post_agent_run` 决定
     ///    重试/压缩/继续，`run_before_settle_boundary` 决定是否再续一轮；
     /// 4. 收尾：清 failed_response、冲刷待写消息，派发 `agent_settled`（其错误优先于
@@ -10288,15 +10306,15 @@ impl Core {
             self.resolve_idle_wait_if_idle();
             return Err(AgentSessionError::other(message));
         }
-        if let Some(on_started) = &on_started {
-            on_started();
-        }
         lock(&self.failed_response).take();
         if let Err(error) = self.record_selection() {
             // TS 在这里抛错会中断 run（并且漏掉复位，见 deviations；这里复位避免卡死）。
             self.is_agent_run_active.store(false, Ordering::SeqCst);
             self.resolve_idle_wait_if_idle();
             return Err(error);
+        }
+        if let Some(on_started) = &on_started {
+            on_started();
         }
         lock(&self.pending_tool_names).clear();
 
@@ -10317,11 +10335,9 @@ impl Core {
                     if self.agent_run_abort_requested.load(Ordering::SeqCst) {
                         break;
                     }
-                    self.agent
-                        .continue_()
-                        .await
-                        .map_err(|error| AgentSessionError::other(error.to_string()))?;
-                    continue;
+                    if self.continue_agent_if_ready().await? {
+                        continue;
+                    }
                 }
                 if self.agent_run_abort_requested.load(Ordering::SeqCst)
                     || !self.run_before_settle_boundary().await
@@ -10331,10 +10347,9 @@ impl Core {
                 if self.agent_run_abort_requested.load(Ordering::SeqCst) {
                     break;
                 }
-                self.agent
-                    .continue_()
-                    .await
-                    .map_err(|error| AgentSessionError::other(error.to_string()))?;
+                if !self.continue_agent_if_ready().await? {
+                    break;
+                }
             }
             Ok::<(), AgentSessionError>(())
         }
@@ -10356,6 +10371,15 @@ impl Core {
                 Some(message) => Err(AgentSessionError::other(message)),
                 None => run,
             },
+        }
+    }
+
+    async fn continue_agent_if_ready(&self) -> Result<bool, AgentSessionError> {
+        match self.agent.continue_().await {
+            Ok(()) => Ok(true),
+            // A queued continuation can disappear while the UI edits the queue.
+            Err(AgentError::CannotContinueFromAssistant) => Ok(false),
+            Err(error) => Err(AgentSessionError::other(error.to_string())),
         }
     }
 
@@ -10390,8 +10414,13 @@ impl Core {
         let result = async {
             for action in deferred {
                 match action {
-                    DeferredSettledAction::Prompt { text, options } => {
-                        Box::pin(self.prompt(text, options)).await?;
+                    DeferredSettledAction::Prompt {
+                        text,
+                        options,
+                        replay_session_id,
+                    } => {
+                        Box::pin(self.prompt_with_replay_session(text, options, replay_session_id))
+                            .await?;
                     }
                     DeferredSettledAction::CustomMessage {
                         message,
@@ -10415,11 +10444,11 @@ impl Core {
     }
 
     fn clear_queue(&self) -> (Vec<String>, Vec<String>) {
-        let steering = std::mem::take(&mut *lock(&self.steering_messages));
-        let follow_up = std::mem::take(&mut *lock(&self.follow_up_messages));
-        self.agent.clear_all_queues();
+        let cleared = self
+            .agent
+            .clear_and_collect_tracked_messages(|_, message| agent_message_text(message));
         self.emit_queue_update();
-        (steering, follow_up)
+        cleared
     }
 
     fn request_abort(&self) {
@@ -15047,9 +15076,7 @@ impl AgentSession {
         let pending_id = session_id;
         let has_pending_messages: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
             lookup_core(pending_id)
-                .map(|core| {
-                    lock(&core.steering_messages).len() + lock(&core.follow_up_messages).len() > 0
-                })
+                .map(|core| core.agent.tracked_message_count() > 0)
                 .unwrap_or(false)
         });
         let shutdown_id = session_id;
@@ -15719,17 +15746,77 @@ impl AgentSession {
 
     /// `get pendingMessageCount()`。
     pub fn pending_message_count(&self) -> usize {
-        lock(&self.core.steering_messages).len() + lock(&self.core.follow_up_messages).len()
+        self.core.agent.tracked_message_count()
     }
 
     /// `getSteeringMessages()`。
     pub fn get_steering_messages(&self) -> Vec<String> {
-        lock(&self.core.steering_messages).clone()
+        self.core
+            .agent
+            .tracked_messages(|_, message| agent_message_text(message))
+            .0
     }
 
     /// `getFollowUpMessages()`。
     pub fn get_follow_up_messages(&self) -> Vec<String> {
-        lock(&self.core.follow_up_messages).clone()
+        self.core
+            .agent
+            .tracked_messages(|_, message| agent_message_text(message))
+            .1
+    }
+
+    /// Returns stable IDs and the text of pending steering and follow-up user messages.
+    pub fn queued_user_messages(&self) -> (Vec<QueuedUserMessage>, Vec<QueuedUserMessage>) {
+        self.core
+            .agent
+            .tracked_messages(|id, message| QueuedUserMessage {
+                id,
+                text: agent_message_text(message),
+            })
+    }
+
+    /// Replaces the text in place while retaining the delivery mode and attachments.
+    /// Returns false if the queue has already handed the selected message to the agent.
+    pub fn edit_queued_user_message(
+        &self,
+        kind: PendingMessageKind,
+        id: PendingMessageId,
+        text: String,
+    ) -> Result<bool, AgentSessionError> {
+        if text.trim().is_empty() {
+            return Err(AgentSessionError::other(
+                "A queued message cannot be empty.",
+            ));
+        }
+        if text.starts_with('/') {
+            self.core.throw_if_extension_command(&text)?;
+        }
+        let edited = self.core.agent.edit_tracked_message(kind, id, |message| {
+            let AgentMessage::Standard(Message::User(user)) = message else {
+                unreachable!("only session user messages are tracked");
+            };
+            match &mut user.content {
+                UserContent::Blocks(blocks) => blocks[0] = text_content(text),
+                UserContent::Text(content) => *content = text,
+            }
+        });
+        if edited {
+            self.core.emit_queue_update();
+        }
+        Ok(edited)
+    }
+
+    /// Deletes a specific pending user message without affecting other entries.
+    pub fn remove_queued_user_message(
+        &self,
+        kind: PendingMessageKind,
+        id: PendingMessageId,
+    ) -> bool {
+        let removed = self.core.agent.remove_tracked_message(kind, id);
+        if removed {
+            self.core.emit_queue_update();
+        }
+        removed
     }
 
     /// `prompt(text, options?)`。
@@ -15739,6 +15826,21 @@ impl AgentSession {
         options: PromptOptions,
     ) -> Result<(), AgentSessionError> {
         self.core.prompt(text, options).await
+    }
+
+    /// Replays a pending compaction message only in the session that queued it.
+    ///
+    /// If extensions or preflight checks yield, re-evaluate whether the session
+    /// can receive a streaming message before handing it to the agent queue.
+    pub async fn replay_compaction_prompt(
+        &self,
+        session_id: String,
+        text: String,
+        options: PromptOptions,
+    ) -> Result<(), AgentSessionError> {
+        self.core
+            .prompt_with_replay_session(text, options, Some(session_id))
+            .await
     }
 
     // -- 第 11 周后半：恢复 / 连续性 ----------------------------------------

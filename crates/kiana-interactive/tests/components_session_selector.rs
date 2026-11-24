@@ -1156,6 +1156,24 @@ fn preview_session_info(id: &str, path: String, all_messages_text: &str) -> Sess
     }
 }
 
+async fn wait_for_preview(
+    selector: &mut SessionSelectorComponent,
+    width: usize,
+    expected_text: &str,
+) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let output = strip_ansi(&selector.render(width).join("\n"));
+            if output.contains(expected_text) {
+                return output;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("preview did not show {expected_text}"))
+}
+
 #[tokio::test]
 async fn right_arrow_toggles_preview_and_follows_selection() {
     setup();
@@ -1205,15 +1223,15 @@ async fn right_arrow_toggles_preview_and_follows_selection() {
     // → 展开：只为选中项读取文件尾部，展示其最近消息。
     selector.get_session_list().handle_input(RIGHT_ARROW);
     assert!(selector.get_session_list().is_preview_expanded());
-    let output = strip_ansi(&selector.render(120).join("\n"));
+    let output = wait_for_preview(&mut selector, 120, first_text).await;
     assert!(output.contains("Preview"), "{output}");
-    assert!(output.contains(first_text), "{output}");
     assert!(!output.contains(other_text), "{output}");
 
-    // ↓ 移动选中项：预览立即换成另一个会话。
+    // ↓ 移动选中项：旧内容立即消失，完成后显示新内容。
     selector.get_session_list().handle_input(DOWN_ARROW);
     let output = strip_ansi(&selector.render(120).join("\n"));
-    assert!(output.contains(other_text), "{output}");
+    assert!(!output.contains(first_text), "{output}");
+    let output = wait_for_preview(&mut selector, 120, other_text).await;
     assert!(!output.contains(first_text), "{output}");
 
     // 再按 → 收起，列表不再展示预览。
@@ -1244,8 +1262,7 @@ async fn narrow_terminal_renders_expanded_preview_as_full_screen() {
     flush().await;
 
     selector.get_session_list().handle_input(RIGHT_ARROW);
-    let output = strip_ansi(&selector.render(40).join("\n"));
-    assert!(output.contains("narrow question"), "{output}");
+    let output = wait_for_preview(&mut selector, 40, "narrow question").await;
     assert!(output.contains("back to list"), "{output}");
     // 全屏形式只显示预览内容：列表行（含选中光标与首条消息）暂时隐藏。
     assert!(!output.contains("› only"), "{output}");
@@ -1290,6 +1307,5 @@ async fn preview_falls_back_to_all_messages_text_when_file_is_missing() {
     flush().await;
 
     selector.get_session_list().handle_input(RIGHT_ARROW);
-    let output = strip_ansi(&selector.render(120).join("\n"));
-    assert!(output.contains("Session   fallback body"), "{output}");
+    wait_for_preview(&mut selector, 120, "Session   fallback body").await;
 }

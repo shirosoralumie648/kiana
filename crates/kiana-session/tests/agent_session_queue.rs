@@ -858,3 +858,67 @@ async fn throws_when_queueing_an_extension_command_with_follow_up() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn edits_and_deletes_pending_entries_by_identity() {
+    use kiana_session::agent_session::PendingMessageKind;
+
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        let session = &harness.session;
+        for text in ["repeat", "repeat", "last steer"] {
+            session.steer(text.to_owned(), None, None).await.unwrap();
+        }
+        for text in ["repeat", "remove me"] {
+            session
+                .follow_up(text.to_owned(), None, None)
+                .await
+                .unwrap();
+        }
+        let (steering, follow_up) = session.queued_user_messages();
+        assert_ne!(steering[0].id, steering[1].id);
+        assert_ne!(steering[0].id, follow_up[0].id);
+        assert!(
+            session
+                .edit_queued_user_message(
+                    PendingMessageKind::Steering,
+                    steering[1].id,
+                    "edited second".into(),
+                )
+                .unwrap()
+        );
+        assert!(session.remove_queued_user_message(PendingMessageKind::FollowUp, follow_up[1].id));
+        assert!(!session.remove_queued_user_message(PendingMessageKind::FollowUp, follow_up[1].id));
+
+        harness.set_responses(vec![
+            faux_text_response("first steer"),
+            faux_text_response("second steer"),
+            faux_text_response("third steer"),
+            faux_text_response("follow-up"),
+        ]);
+        // The new prompt matches a queued entry. It must not remove that entry.
+        session
+            .prompt("repeat".into(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            get_user_texts(&harness),
+            vec!["repeat", "repeat", "edited second", "last steer", "repeat"]
+        );
+        assert_eq!(session.pending_message_count(), 0);
+
+        session.steer("repeat".into(), None, None).await.unwrap();
+        assert!(
+            !session
+                .edit_queued_user_message(
+                    PendingMessageKind::Steering,
+                    steering[0].id,
+                    "stale edit".into(),
+                )
+                .unwrap()
+        );
+        assert_eq!(session.get_steering_messages(), vec!["repeat"]);
+        harness.cleanup();
+    })
+    .await;
+}

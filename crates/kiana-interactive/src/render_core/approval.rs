@@ -32,9 +32,10 @@
 
 use std::path::Path;
 
-use kiana_tui::text::truncate_to_width;
+use kiana_tui::text::{truncate_to_width, wrap_text_with_ansi};
 use kiana_tui::tui::Component;
 
+use crate::display_text::escape_display_text;
 use crate::render_core::i18n::Translator;
 
 /// 审批作用域（与第 1 周的 `ApprovalScope` 对齐）。
@@ -509,6 +510,10 @@ impl ApprovalCard {
     /// 设置了 `translator`（[`Self::build_localized`]）时，标题/原因/风险/建议等固定文案
     /// 走语言包；`translator` 为 `None` 时输出与历史英文版本逐字一致。
     pub fn render_lines(&self, width: usize) -> Vec<String> {
+        self.render_for(width, false)
+    }
+
+    pub(crate) fn render_for(&self, width: usize, screen_reader: bool) -> Vec<String> {
         let translator = self.translator.as_ref();
         let mut lines = Vec::new();
         let title_label = translator
@@ -559,8 +564,12 @@ impl ApprovalCard {
                 .unwrap_or_else(|| "Suggestions".to_string()),
         );
         for (index, suggestion) in self.suggestions.iter().enumerate() {
-            let marker = if index == self.focused { ">" } else { " " };
-            lines.push(format!("{marker} {}. {}", index + 1, suggestion.label));
+            if screen_reader {
+                lines.push(format!("{}. {}", index + 1, suggestion.label));
+            } else {
+                let marker = if index == self.focused { ">" } else { " " };
+                lines.push(format!("{marker} {}. {}", index + 1, suggestion.label));
+            }
         }
         if self.dangerous {
             lines.push(
@@ -572,9 +581,39 @@ impl ApprovalCard {
                     }),
             );
         }
+        if screen_reader {
+            // Keep options stationary. Moving focus then changes only the final spoken line.
+            let hint = if self.dangerous {
+                "approval.reader_danger_keys"
+            } else {
+                "approval.reader_keys"
+            };
+            let hint = match translator {
+                Some(t) => t.t(hint, &[]),
+                None if self.dangerous => {
+                    "Up or Down chooses an action. Ctrl+Enter approves. Esc rejects.".into()
+                }
+                None => "Up or Down chooses an action. Enter confirms. Esc rejects.".into(),
+            };
+            lines.push(hint);
+            if let Some(selected) = self.focused_suggestion() {
+                let position = (self.focused + 1).to_string();
+                lines.push(match translator {
+                    Some(t) => t.t(
+                        "approval.reader_selected",
+                        &[("number", &position), ("label", &selected.label)],
+                    ),
+                    None => format!("Selected {position}. {}", selected.label),
+                });
+            }
+            return lines
+                .into_iter()
+                .flat_map(|line| wrap_text_with_ansi(&escape_display_text(&line), width.max(1)))
+                .collect();
+        }
         lines
             .into_iter()
-            .map(|line| truncate_to_width(&line, width, "...", false))
+            .map(|line| truncate_to_width(&escape_display_text(&line), width, "...", false))
             .collect()
     }
 }
@@ -1009,4 +1048,63 @@ fn summarize_args(args: &serde_json::Value) -> String {
         text = text.chars().take(497).collect::<String>() + "...";
     }
     text
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[test]
+    fn approval_escapes_display_controls_and_keeps_request_and_line_structure() {
+        let command = "echo \x1b[2J\u{009b}אב\u{200d}\u{202e}\u{2069}\n\techo next\x07";
+        let mut request = ApprovalRequest::new("Bash", serde_json::json!({"command": command}));
+        request.decision_reason = "policy\u{061c}\rSelected fake".to_string();
+        let card = ApprovalCard::build(&request);
+        for screen_reader in [false, true] {
+            let lines = card.render_for(120, screen_reader);
+            let first_command_line = lines.iter().position(|line| {
+                line.contains(r"| echo \x1b[2J\x9bאב")
+                    && line.contains("\u{200d}\\u{202e}\\u{2069}")
+            });
+            assert!(first_command_line.is_some(), "{lines:?}");
+            assert!(lines[first_command_line.unwrap() + 1].contains(r"| \x09echo next\x07"));
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(r"policy\u{61c}\x0dSelected fake"))
+            );
+        }
+        assert_eq!(request.args["command"].as_str(), Some(command));
+        assert_eq!(card.decision_reason, request.decision_reason);
+    }
+
+    #[test]
+    fn linear_approval_wraps_the_request_and_only_changes_the_final_selection_line() {
+        let mut req = ApprovalRequest::new(
+            "Bash",
+            serde_json::json!({"command": "printf reader-check-end"}),
+        );
+        req.dangerous = true;
+        let mut card = ApprovalCard::build(&req);
+        let original = card.render_for(30, true);
+        assert!(original.join(" ").contains("reader-check-end"));
+        assert!(original.last().unwrap().contains("Reject"));
+        assert!(
+            original
+                .iter()
+                .all(|s| kiana_tui::text::visible_width(s) <= 30)
+        );
+        assert_eq!(card.handle_key(ApprovalKey::Up), ApprovalOutcome::Moved);
+        let moved = card.render_for(30, true);
+        assert_eq!(original[0], moved[0]);
+        let options_end = original
+            .iter()
+            .position(|s| s.starts_with("Selected "))
+            .unwrap();
+        assert_eq!(original[..options_end], moved[..options_end]);
+        assert_eq!(
+            card.handle_key(ApprovalKey::Enter),
+            ApprovalOutcome::Ignored
+        );
+    }
 }

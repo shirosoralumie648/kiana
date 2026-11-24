@@ -1007,6 +1007,10 @@ pub trait Tui: Component {
     fn render_now(&mut self, force: bool);
     /// 请求渲染（TS `requestRender(force)`）；`force` 走"重置状态 + 立即"路径。
     fn request_render(&mut self, force: bool);
+    /// Shared flag for requesting a render from a mounted component or async UI task.
+    fn render_requested_handle(&self) -> Option<Rc<std::cell::Cell<bool>>> {
+        None
+    }
     /// 注册键盘输入监听器并返回注销用的 id；按注册顺序调用。
     fn add_input_listener(&mut self, listener: TuiInputListener) -> InputListenerId;
     /// 注销输入监听器（TS `removeInputListener`）；未知 id 为 no-op。
