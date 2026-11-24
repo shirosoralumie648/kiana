@@ -73,9 +73,14 @@ Radius 网关可通过 `KIANA_RADIUS_GATEWAY` 覆盖；未登录 Radius 时不�
 
 ## 测试
 
+TUI 的颜色快照使用 24 位真彩色。在 CI 或无终端环境中运行时，显式设置 `COLORTERM=truecolor`。全量测试还需要先构建供集成测试启动的环境守护进程。
+
 ```bash
-cargo test --workspace
+cargo build -p kiana-env
+COLORTERM=truecolor cargo test --workspace
 ```
+
+若通过 Cargo 配置将构建产物放在自定义目录，可把 `KIANA_ENV_DAEMON` 设为该目录下 `debug/kiana-env` 的绝对路径。
 
 ## License
 

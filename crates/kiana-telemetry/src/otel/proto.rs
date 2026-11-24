@@ -81,7 +81,7 @@ fn write_packed_varints(out: &mut Vec<u8>, field: u32, values: &[u64]) {
 }
 
 fn parse_hex(text: &str) -> Vec<u8> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Vec::new();
     }
     (0..text.len() / 2)

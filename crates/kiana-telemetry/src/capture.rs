@@ -52,7 +52,7 @@ impl ContentCapture {
     }
 
     /// 开启时返回内容本身，关闭时返回 `None`。
-    pub fn maybe<'a>(self, value: &'a str) -> Option<&'a str> {
+    pub fn maybe(self, value: &str) -> Option<&str> {
         if self.enabled { Some(value) } else { None }
     }
 
