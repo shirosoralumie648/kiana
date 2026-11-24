@@ -63,6 +63,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use kiana_ext_api::ui::WorkingIndicatorOptions;
 use kiana_theme::theme_tokens::ThemeColor;
@@ -302,6 +303,22 @@ impl Component for BaseStatusIndicator {
 pub struct WorkingStatusIndicator {
     base: BaseStatusIndicator,
     reduced_motion: bool,
+    elapsed: Option<WorkingElapsed>,
+}
+
+struct WorkingElapsed {
+    started_at: tokio::time::Instant,
+    shown_seconds: Option<u64>,
+    message: String,
+    repaint: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WorkingElapsed {
+    fn drop(&mut self) {
+        if let Some(repaint) = self.repaint.take() {
+            repaint.abort();
+        }
+    }
 }
 
 impl WorkingStatusIndicator {
@@ -321,6 +338,7 @@ impl WorkingStatusIndicator {
         let text = color_fn.unwrap_or_else(muted_style);
         WorkingStatusIndicator {
             reduced_motion: false,
+            elapsed: None,
             base: BaseStatusIndicator::new(
                 StatusIndicatorKind::Working,
                 request_render,
@@ -341,7 +359,7 @@ impl WorkingStatusIndicator {
     ) -> Self {
         const WAVE: &[&str] = &["▁▄█", "▂▆▇", "▄█▅", "▆▇▃", "█▅▁", "▇▃▂", "▅▁▄", "▃▂▆"];
         let mut loader = Loader::with_default_frames(
-            Some(request_render),
+            Some(Rc::clone(&request_render)),
             accent_style(),
             muted_style(),
             message,
@@ -353,12 +371,57 @@ impl WorkingStatusIndicator {
                 Rc::new(Cell::new(true)),
             )));
         }
+        let started_at = tokio::time::Instant::now();
+        let repaint = tokio::runtime::Handle::try_current().ok().and_then(|_| {
+            crate::components::markdown_transform::catch_unwind_guarded(
+                std::panic::AssertUnwindSafe(|| {
+                    tokio::task::spawn_local(async move {
+                        let second = Duration::from_secs(1);
+                        let mut ticks = tokio::time::interval_at(started_at + second, second);
+                        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            ticks.tick().await;
+                            request_render();
+                        }
+                    })
+                }),
+            )
+            .ok()
+        });
         Self {
             base: BaseStatusIndicator {
                 kind: StatusIndicatorKind::Working,
                 loader,
             },
             reduced_motion,
+            elapsed: Some(WorkingElapsed {
+                started_at,
+                shown_seconds: None,
+                message: message.to_owned(),
+                repaint,
+            }),
+        }
+    }
+
+    fn sync_elapsed_message(&mut self) {
+        let Some(elapsed) = &mut self.elapsed else {
+            return;
+        };
+        let seconds = elapsed.started_at.elapsed().as_secs();
+        if elapsed.shown_seconds != Some(seconds) {
+            elapsed.shown_seconds = Some(seconds);
+            let minutes = seconds / 60;
+            let clock = if minutes == 0 {
+                format!("{seconds}s")
+            } else {
+                format!("{minutes}m{:02}s", seconds % 60)
+            };
+            let message = if elapsed.message.is_empty() {
+                clock
+            } else {
+                format!("{clock} · {}", elapsed.message)
+            };
+            self.base.loader.set_message_for_render(message);
         }
     }
 
@@ -389,10 +452,15 @@ impl StatusIndicator for WorkingStatusIndicator {
     }
 
     fn set_message(&mut self, message: &str) {
+        if let Some(elapsed) = &mut self.elapsed {
+            elapsed.message = message.to_owned();
+            elapsed.shown_seconds = None;
+        }
         self.base.set_message(message);
     }
 
     fn render_in_border(&mut self, width: usize) -> String {
+        self.sync_elapsed_message();
         self.base.render_in_border(width)
     }
 
@@ -401,6 +469,7 @@ impl StatusIndicator for WorkingStatusIndicator {
     }
 
     fn dispose(&mut self) {
+        self.elapsed.take();
         StatusIndicator::dispose(&mut self.base);
     }
 
@@ -420,6 +489,7 @@ impl StatusIndicator for WorkingStatusIndicator {
 
 impl Component for WorkingStatusIndicator {
     fn render(&mut self, width: usize) -> Vec<String> {
+        self.sync_elapsed_message();
         self.base.render(width)
     }
 
@@ -886,7 +956,6 @@ pub fn idle_status() -> IdleStatus {
 mod tests {
     use super::*;
     use kiana_tui::text::{strip_terminal_sequences, visible_width};
-    use std::time::Duration;
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn session_indicator_repaints_during_silent_work_and_stops_when_hidden() {
@@ -949,7 +1018,7 @@ mod tests {
         }));
         assert_eq!(
             strip_terminal_sequences(&working.render_in_border(16)),
-            "Working"
+            "0s · Working"
         );
         working.set_indicator(None);
         assert_eq!(
@@ -962,5 +1031,47 @@ mod tests {
                 .loader
                 .tick(std::time::Instant::now() + Duration::from_millis(100))
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reduced_motion_updates_elapsed_time_and_cancels_repaints() {
+        kiana_theme::init_theme(Some("dark"), false);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let renders = Rc::new(Cell::new(0));
+                let observed = Rc::clone(&renders);
+                let mut working = WorkingStatusIndicator::for_session(
+                    Rc::new(move || observed.set(observed.get() + 1)),
+                    "Working",
+                    None,
+                    true,
+                );
+                let spinner = working.render_spinner_in_border(2);
+                let initial = renders.get();
+                assert!(
+                    strip_terminal_sequences(&working.render_in_border(40))
+                        .contains("0s · Working")
+                );
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                assert_eq!(renders.get(), initial + 1);
+                assert_eq!(working.render_spinner_in_border(2), spinner);
+                assert!(strip_terminal_sequences(&working.render_in_border(6)).contains("1s"));
+                tokio::time::advance(Duration::from_secs(60)).await;
+                assert!(
+                    strip_terminal_sequences(&working.render_in_border(40))
+                        .contains("1m01s · Working")
+                );
+
+                working.set_message("Reading");
+                assert!(
+                    strip_terminal_sequences(&working.render_in_border(40))
+                        .contains("1m01s · Reading")
+                );
+                StatusIndicator::dispose(&mut working);
+                let stopped = renders.get();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(renders.get(), stopped);
+            })
+            .await;
     }
 }

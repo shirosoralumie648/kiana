@@ -326,6 +326,11 @@ impl Loader {
         self.update_display();
     }
 
+    /// Set content computed by the parent during rendering without queuing another frame.
+    pub fn set_message_for_render(&mut self, message: String) {
+        self.message = message;
+    }
+
     /// `setPaddingX(paddingX)`（TS `Loader extends Text`，因此留白影响渲染输出）。
     ///
     /// 只修改 [`Text`] 的留白并失效其缓存，不请求重绘；效果在下一次渲染时可见。

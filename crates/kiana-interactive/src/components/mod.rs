@@ -46,6 +46,7 @@ pub mod mcp_dialog;
 pub mod mermaid;
 pub mod model_selector;
 pub mod oauth_selector;
+pub(crate) mod panel_opening;
 pub mod permissions_dialog;
 pub mod radius_login_selector;
 pub mod scoped_models_selector;

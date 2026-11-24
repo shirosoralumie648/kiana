@@ -174,6 +174,41 @@ impl CustomEditor {
         self.keybindings = keybindings;
     }
 
+    pub(crate) fn composer_keys(&self) -> (Vec<String>, Vec<String>) {
+        let follow_up = "app.message.followUp";
+        let bindings = kiana_tui::get_keybindings();
+        // App actions take precedence over native submit in handle_input.
+        let reserved = [
+            "app.clipboard.pasteImage",
+            "app.interrupt",
+            "tui.editor.historyPrevious",
+            "tui.editor.historyNext",
+        ]
+        .into_iter()
+        .flat_map(|action| self.keybindings.get_keys(action))
+        .collect::<Vec<_>>();
+        let mut claimed = reserved;
+        let mut follow_up_keys = Vec::new();
+        for (action, _) in &self.action_handlers {
+            let keys = self.keybindings.get_keys(action);
+            if *action == follow_up {
+                follow_up_keys.extend(keys.iter().filter(|key| !claimed.contains(key)).cloned());
+            }
+            claimed.extend(keys);
+        }
+        claimed.extend(bindings.get_keys("tui.input.newLine"));
+        let mut submit = Vec::new();
+        if self.editor.on_submit.is_some() && !self.editor.disable_submit {
+            submit.extend(
+                bindings
+                    .get_keys("tui.input.submit")
+                    .into_iter()
+                    .filter(|key| !claimed.contains(key)),
+            );
+        }
+        (submit, follow_up_keys)
+    }
+
     /// `setWorkingStatusIndicator(indicator)`（不调用 invalidate，下一次 render 生效）。
     pub fn set_working_status_indicator(&mut self, indicator: Option<Box<dyn StatusIndicator>>) {
         self.working_status_indicator = indicator;
@@ -822,6 +857,44 @@ mod composer_tests {
         ));
         editor.set_focused(true);
         editor
+    }
+
+    #[test]
+    fn composer_uses_rebound_submission_and_follow_up_keys() {
+        let manager = KeybindingsManager::new(
+            [
+                ("tui.input.submit".to_string(), "f9".into()),
+                ("app.message.followUp".to_string(), "f10".into()),
+            ]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        kiana_tui::set_keybindings(kiana_tui::keybindings::KeybindingsManager::new(
+            kiana_config::keybindings::keybindings().clone(),
+            manager.get_resolved_bindings(),
+        ));
+        let mut editor = composer();
+        editor.set_keybindings(Arc::new(manager));
+        let submitted = Rc::new(std::cell::Cell::new(false));
+        let followed_up = Rc::new(std::cell::Cell::new(false));
+        let submit = Rc::clone(&submitted);
+        editor.set_on_submit(Some(Box::new(move |_| submit.set(true))));
+        let follow_up = Rc::clone(&followed_up);
+        editor.set_action_handler(
+            "app.message.followUp",
+            Box::new(move || follow_up.set(true)),
+        );
+        assert_eq!(
+            editor.composer_keys(),
+            (vec!["f9".to_string()], vec!["f10".to_string()])
+        );
+        editor.set_text("draft");
+        editor.handle_input("\x1b[20~");
+        editor.handle_input("\x1b[21~");
+        assert!(submitted.get());
+        assert!(followed_up.get());
+        kiana_tui::keybindings::reset_global_keybindings();
     }
 
     #[test]

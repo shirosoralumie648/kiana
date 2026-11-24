@@ -1514,6 +1514,18 @@ impl InteractiveMode {
             .join("\n")
     }
 
+    /// Render the mounted composer, including its recipient and key hints.
+    pub fn test_composer_text(&self, width: usize) -> String {
+        let container = Rc::clone(&self.inner.borrow().composer_container);
+        container
+            .borrow_mut()
+            .render(width)
+            .iter()
+            .map(|line| kiana_tui::text::strip_terminal_sequences(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// 状态栏当前渲染出的文本（去掉 ANSI）。
     ///
     /// 固定以宽度 120 渲染，多行用 `\n` 连接。

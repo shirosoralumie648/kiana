@@ -8,7 +8,7 @@
 //! - **acp / RPC**：同样调用 [`format_tasks_dump`]（或显式的
 //!   [`format_tasks_dump_for_mode`]），因为协议消费端没有对话框。
 //!
-//! 三个面共享同一个数据模型 [`TasksDialogSnapshot`]，因此列表、dump 的排序与文案不会漂移。
+//! 三个面共享 [`TasksDialogSnapshot`]。交互列表按状态分组，dump 保持时间顺序。
 //!
 //! # 数据源
 //!
@@ -19,8 +19,8 @@
 //! [`load_tasks_snapshot`] 交给组件。这样组件可以脱离活会话与 tokio runtime 单测，
 //! 也避免在 UI 渲染路径上做 IO。
 //!
-//! 记录按 `created_at_ms` 升序（相同时间按 task id 稳定排序），运行中的任务**不置顶**，
-//! 与 qwen 的 `startTime` 顺序一致；终态任务也会显示，因为它们仍在 journal 里。
+//! 快照按 `created_at_ms` 升序（相同时间按 task id 稳定排序）。交互列表依次显示需要查看、
+//! 进行中和已结束的任务，组内沿用快照顺序。
 //!
 //! # 任务类别
 //!
@@ -39,7 +39,7 @@
 //!
 //! # 列表与详情
 //!
-//! 列表每行：`状态图标 + 状态（含退出码/事件数） · 类别 · 描述 · task id 前缀 · 时长`。
+//! 宽屏在列表旁预览选中任务，Enter 可打开完整详情。列表每行：`状态图标 + 状态（含退出码/事件数） · 类别 · 描述 · task id 前缀 · 时长`。
 //! 状态视觉与 §6.2 一致：
 //!
 //! | 状态 | 图标 | 颜色 |
@@ -59,17 +59,19 @@
 //!
 //! ```text
 //! TaskList ──Enter──> TaskDetail ──Enter/o──> TaskOutput
+//!          <──Tab──>
 //!    │  ↑↓/PageUp/PageDown      │  ↑↓/PageUp/PageDown  │
 //!    │  / 过滤（Esc 清空、Enter 提交）
-//!    │  c 取消（仅 Running）     │ c 取消 / r 刷新       │ r 重读 / Esc 返回
+//!    │  c 请求取消非终态任务    │ c 取消 / r 刷新       │ r 重读 / Esc 返回
 //!    └──Esc（关闭面板）          └──Esc（返回列表）
 //! ```
 //!
 //! - 过滤模式与 `/permissions` 相同：可打印字符进入 query，`r` / `c` 不再触发命令。
 //! - `r` 只调用宿主回调；组件不自行拉取数据。宿主刷新成功后调用 [`TasksDialog::set_snapshot`]，
 //!   组件按 task id 保留选中行。
-//! - `c` 只在记录状态为 [`BackgroundTaskStatus::Running`] 时调用宿主回调：
-//!   `Ok(true)` → `Cancelled <task_id>` 并请求刷新；`Ok(false)` → `Task is already finished.`；
+//! - `c` 只在记录未进入终态时调用宿主回调：
+//!   交互宿主异步处理请求和刷新；同步回调成功后由组件请求刷新。
+//!   `Ok(false)` → `Task is already finished.`；
 //!   `Err(message)` → 红色错误提示并保留当前视图。
 //! - 输出视图是只读的：除读取文件外不产生任何副作用，也不会修改/删除输出文件。
 //!   文件不存在显示“暂无输出”，读取失败只设置红色 notice 并留在详情页。
@@ -85,13 +87,6 @@
 //! - 主题未初始化时颜色退化为纯文本（面板不是启动路径的一环），不会 panic；
 //! - 组件只处理键盘；鼠标不在 P0 范围。
 //!
-//! # 与共享文件的集成
-//!
-//! 本文件由 Integrate 环节统一在 `components/mod.rs` 声明（`pub mod tasks_dialog;`）。
-//! 在此之前，集成测试通过 `#[path = "../src/components/tasks_dialog.rs"]` 把源文件直接
-//! 编进测试 crate；文件内部不引用 `crate::components::…` 的其它组件，因此测试不需要
-//! 命名空间垫片。
-
 use std::any::Any;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -106,6 +101,10 @@ use kiana_tui::keybindings::get_keybindings;
 use kiana_tui::keys::decode_printable_key;
 use kiana_tui::text::{truncate_to_width, truncate_to_width_default, visible_width};
 use kiana_tui::tui::{Component, Focusable};
+
+use crate::render_core::i18n::{LocalePack, Translator, builtin_pack};
+
+use super::panel_opening::PanelOpening;
 
 /// PageUp/PageDown 一次移动的行数（与 `/permissions` 面板一致）。
 const PAGE_SIZE: usize = 8;
@@ -122,18 +121,42 @@ pub const TASK_OUTPUT_LINE_MAX_WIDTH: usize = 240;
 /// 输出视图一屏渲染的行数（`render_at` 没有高度参数，使用固定视口）。
 pub const TASK_OUTPUT_VIEWPORT_LINES: usize = 16;
 
-/// 状态列最大宽度；超长失败原因在列表里截断，完整原因在详情页。
-const STATUS_COLUMN_MAX: usize = 24;
-
-/// 类别列最小/最大宽度。
-const KIND_COLUMN_MIN: usize = 5;
-const KIND_COLUMN_MAX: usize = 12;
-
-/// 描述列的最小宽度（极窄终端下仍保留一点描述文本，最终由整行截断兜底）。
-const DESCRIPTION_COLUMN_MIN: usize = 8;
+const LIST_VIEWPORT_ROWS: usize = PAGE_SIZE;
+const SPLIT_MIN_WIDTH: usize = 116;
+const COMPACT_LIST_MAX_WIDTH: usize = 70;
+const PANE_DIVIDER: &str = " │ ";
+const PANE_DIVIDER_WIDTH: usize = 3;
 
 /// task id 超长时保留的前缀宽度；`task_8f…` 总宽 8。
 const TASK_ID_PREFIX_WIDTH: usize = 7;
+
+/// 组别按显示优先级排序，组内保留快照的时间顺序。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TaskGroup {
+    NeedsAttention,
+    Active,
+    Finished,
+}
+
+impl TaskGroup {
+    fn for_status(status: BackgroundTaskStatus) -> Self {
+        match status {
+            BackgroundTaskStatus::Failed
+            | BackgroundTaskStatus::Interrupted
+            | BackgroundTaskStatus::TimedOut => Self::NeedsAttention,
+            BackgroundTaskStatus::Queued | BackgroundTaskStatus::Running => Self::Active,
+            BackgroundTaskStatus::Completed | BackgroundTaskStatus::Cancelled => Self::Finished,
+        }
+    }
+
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::NeedsAttention => "tasks.group.needs_attention",
+            Self::Active => "tasks.group.active",
+            Self::Finished => "tasks.group.finished",
+        }
+    }
+}
 
 /// 后台任务类别。
 ///
@@ -617,18 +640,29 @@ pub struct TasksDialog {
     output: Option<TaskOutputPane>,
     /// 当前过滤结果里的选中下标。
     selected: usize,
+    /// 当前过滤结果中的快照下标，按 TaskGroup 分组。
+    visible_rows: Vec<usize>,
+    translator: Translator,
     /// 过滤查询串。
     query: String,
     /// 是否处于过滤输入模式。
     filter_active: bool,
     notice: Option<TasksNotice>,
     callbacks: TasksDialogCallbacks,
+    deferred_cancel: bool,
     focused: bool,
+    opening: Option<PanelOpening>,
 }
 
 impl TasksDialog {
     /// 构造面板。初始视图是任务列表，选中第一行。
     pub fn new(options: TasksDialogOptions) -> Self {
+        let pack = builtin_pack("en").unwrap_or_else(|| LocalePack::empty("en"));
+        Self::with_translator(options, Translator::new(pack.clone(), pack))
+    }
+
+    /// 使用宿主的 UI 语言渲染面板。
+    pub fn with_translator(options: TasksDialogOptions, translator: Translator) -> Self {
         let mut snapshot = options.snapshot;
         snapshot.sort_rows();
         let mut dialog = Self {
@@ -636,14 +670,28 @@ impl TasksDialog {
             view: TasksDialogView::TaskList,
             output: None,
             selected: 0,
+            visible_rows: Vec::new(),
+            translator,
             query: String::new(),
             filter_active: false,
             notice: None,
             callbacks: options.callbacks,
+            deferred_cancel: false,
             focused: false,
+            opening: None,
         };
-        dialog.clamp_selection();
+        dialog.rebuild_visible_rows();
         dialog
+    }
+
+    pub(crate) fn set_opening(&mut self, opening: Option<PanelOpening>) {
+        self.opening = opening;
+    }
+
+    /// 异步宿主负责在取消请求完成后回填结果和刷新。
+    pub(crate) fn with_deferred_cancel(mut self) -> Self {
+        self.deferred_cancel = true;
+        self
     }
 
     // -- 只读访问（宿主与测试） ---------------------------------------------
@@ -668,18 +716,19 @@ impl TasksDialog {
         self.selected
     }
 
-    /// 当前过滤结果（保持快照的排序）。
+    /// 当前过滤结果，按面板中的分组顺序排列。
     pub fn filtered_rows(&self) -> Vec<&TasksDialogRow> {
-        self.snapshot
-            .rows
+        self.visible_rows
             .iter()
-            .filter(|row| self.matches_query(row))
+            .map(|&index| &self.snapshot.rows[index])
             .collect()
     }
 
     /// 选中行；空列表或过滤无结果时为 `None`。
     pub fn selected_row(&self) -> Option<&TasksDialogRow> {
-        self.filtered_rows().get(self.selected).copied()
+        self.visible_rows
+            .get(self.selected)
+            .map(|&index| &self.snapshot.rows[index])
     }
 
     /// 选中行的 task id。
@@ -724,17 +773,16 @@ impl TasksDialog {
 
         self.snapshot = snapshot;
         self.snapshot.sort_rows();
+        self.rebuild_visible_rows();
 
         if let Some(task_id) = previous_task_id
             && let Some(index) = self
-                .filtered_rows()
+                .visible_rows
                 .iter()
-                .position(|row| row.record.task_id == task_id)
+                .position(|&index| self.snapshot.rows[index].record.task_id == task_id)
         {
             self.selected = index;
         }
-        self.clamp_selection();
-
         let Some(viewing_task_id) = viewing_task_id else {
             return;
         };
@@ -773,32 +821,30 @@ impl TasksDialog {
     ///
     /// 大小写不敏感的子串匹配，字段范围：task id、tool、类别、状态、单行描述。
     /// 不匹配输出路径，避免路径片段意外命中。
-    fn matches_query(&self, row: &TasksDialogRow) -> bool {
-        if self.query.is_empty() {
-            return true;
-        }
-        let needle = self.query.to_lowercase();
-        let task_id = row.record.task_id.to_lowercase();
-        let tool = row.record.tool.to_lowercase();
-        let kind = row.kind_label().to_lowercase();
-        let status = row.record.status.as_str().to_lowercase();
-        let description = row.description().to_lowercase();
-        [task_id, tool, kind, status, description]
-            .iter()
-            .any(|field| field.contains(&needle))
+    fn matches_query(row: &TasksDialogRow, needle: &str) -> bool {
+        needle.is_empty()
+            || row.record.task_id.to_lowercase().contains(needle)
+            || row.record.tool.to_lowercase().contains(needle)
+            || row.kind_label().to_lowercase().contains(needle)
+            || row.record.status.as_str().contains(needle)
+            || row.description().to_lowercase().contains(needle)
     }
 
-    fn clamp_selection(&mut self) {
-        let len = self.filtered_rows().len();
-        self.selected = if len == 0 {
-            0
-        } else {
-            self.selected.min(len - 1)
-        };
+    fn rebuild_visible_rows(&mut self) {
+        let needle = self.query.to_lowercase();
+        self.visible_rows.clear();
+        for (index, row) in self.snapshot.rows.iter().enumerate() {
+            if Self::matches_query(row, &needle) {
+                self.visible_rows.push(index);
+            }
+        }
+        self.visible_rows
+            .sort_by_key(|&index| TaskGroup::for_status(self.snapshot.rows[index].record.status));
+        self.selected = self.selected.min(self.visible_rows.len().saturating_sub(1));
     }
 
     fn move_selection(&mut self, direction: isize, page: bool) {
-        let len = self.filtered_rows().len();
+        let len = self.visible_rows.len();
         if len == 0 {
             self.selected = 0;
             return;
@@ -830,6 +876,10 @@ impl TasksDialog {
 
     fn is_cancel(key: &str) -> bool {
         get_keybindings().matches(key, "tui.select.cancel")
+    }
+
+    fn is_tab(key: &str) -> bool {
+        get_keybindings().matches(key, "tui.input.tab")
     }
 
     fn is_up(key: &str) -> bool {
@@ -877,7 +927,7 @@ impl TasksDialog {
         if Self::is_cancel(key) {
             self.filter_active = false;
             self.query.clear();
-            self.clamp_selection();
+            self.rebuild_visible_rows();
             return;
         }
         if Self::is_confirm(key) {
@@ -887,12 +937,12 @@ impl TasksDialog {
         }
         if Self::is_backspace(key) {
             self.query.pop();
-            self.clamp_selection();
+            self.rebuild_visible_rows();
             return;
         }
         if let Some(text) = Self::printable_input(key) {
             self.query.push_str(&text);
-            self.clamp_selection();
+            self.rebuild_visible_rows();
         }
     }
 
@@ -905,6 +955,7 @@ impl TasksDialog {
             self.filter_active = true;
             self.query.clear();
             self.selected = 0;
+            self.rebuild_visible_rows();
             return;
         }
         if Self::is_up(key) {
@@ -923,7 +974,7 @@ impl TasksDialog {
             self.move_selection(1, true);
             return;
         }
-        if Self::is_confirm(key) {
+        if Self::is_confirm(key) || Self::is_tab(key) {
             if let Some(task_id) = self.selected_task_id().map(str::to_string) {
                 self.notice = None;
                 self.view = TasksDialogView::TaskDetail { task_id };
@@ -942,7 +993,7 @@ impl TasksDialog {
     }
 
     fn handle_detail_input(&mut self, key: &str) {
-        if Self::is_cancel(key) {
+        if Self::is_cancel(key) || Self::is_tab(key) {
             self.notice = None;
             self.view = TasksDialogView::TaskList;
             return;
@@ -1076,16 +1127,22 @@ impl TasksDialog {
         (self.callbacks.on_refresh)();
     }
 
-    /// 取消当前活动行；只有 Running 状态会调用宿主回调。
+    /// 取消当前活动行；只有非终态任务会调用宿主回调。
     fn cancel_active(&mut self) {
         let Some(row) = self.active_row().cloned() else {
             return;
         };
-        if row.record.status != BackgroundTaskStatus::Running {
+        if row.record.status.is_terminal() {
             self.notice = Some(TasksNotice::info("Task is already finished."));
             return;
         }
         match (self.callbacks.on_cancel)(&row.record) {
+            Ok(true) if self.deferred_cancel => {
+                self.notice = Some(TasksNotice::info(
+                    self.translator
+                        .t("tasks.cancel_requested", &[("id", &row.record.task_id)]),
+                ));
+            }
             Ok(true) => {
                 self.notice = Some(TasksNotice::info(format!(
                     "Cancelled {}",
@@ -1114,7 +1171,7 @@ impl TasksDialog {
             TasksDialogView::TaskDetail { task_id } => self.render_detail(task_id, now_ms),
             TasksDialogView::TaskOutput { task_id } => self.render_output(task_id),
         };
-        let mut lines = vec![fg(ThemeColor::BorderMuted, &"─".repeat(width))];
+        let mut lines = vec![PanelOpening::top_rule(self.opening.as_ref(), width)];
         for line in body {
             lines.push(truncate_to_width_default(&line, width));
         }
@@ -1123,49 +1180,63 @@ impl TasksDialog {
     }
 
     fn render_list(&self, width: usize, now_ms: u64) -> Vec<String> {
-        let mut lines = vec![bold(&format!(
-            "Background tasks ({})",
-            self.snapshot.rows.len()
+        let mut lines = vec![bold(&self.translator.t(
+            "tasks.title",
+            &[("count", &self.snapshot.rows.len().to_string())],
         ))];
 
         if let Some(error) = &self.snapshot.load_error {
             lines.push(fg(
                 ThemeColor::Error,
-                &format!(
-                    "Failed to load background tasks: {}",
-                    sanitize_task_text(error)
-                ),
+                &self
+                    .translator
+                    .t("tasks.load_error", &[("error", &sanitize_task_text(error))]),
             ));
         }
 
         if !self.snapshot.manager_enabled {
             lines.push(fg(
                 ThemeColor::Dim,
-                "Background tasks are not enabled for this session.",
+                &self.translator.t("tasks.disabled", &[]),
             ));
         } else {
             if let Some(filter) = self.render_filter_line() {
                 lines.push(filter);
             }
-            let rows = self.filtered_rows();
-            if rows.is_empty() {
-                let message = if self.query.is_empty() {
-                    "No background tasks."
-                } else {
-                    "No background tasks match the filter."
-                };
-                lines.push(fg(ThemeColor::Dim, message));
-            } else {
-                lines.extend(self.render_rows(&rows, width, now_ms));
+            match self.selected_row() {
+                None => {
+                    let key = if self.query.is_empty() {
+                        "tasks.empty"
+                    } else {
+                        "tasks.no_matches"
+                    };
+                    lines.push(fg(ThemeColor::Dim, &self.translator.t(key, &[])));
+                }
+                Some(row) if width >= SPLIT_MIN_WIDTH => {
+                    let list_width = width / 2 + width / 20;
+                    let detail_width = width - list_width - PANE_DIVIDER_WIDTH;
+                    let list = self.render_rows(list_width, now_ms);
+                    let details = self.render_detail_fields(row, now_ms);
+                    let divider = fg(ThemeColor::BorderMuted, PANE_DIVIDER);
+                    for index in 0..list.len().max(details.len()) {
+                        let left = list.get(index).map(String::as_str).unwrap_or_default();
+                        let right = details.get(index).map(String::as_str).unwrap_or_default();
+                        let left =
+                            pad_visible(&truncate_to_width_default(left, list_width), list_width);
+                        let right = truncate_to_width_default(right, detail_width);
+                        lines.push(format!("{left}{divider}{right}"));
+                    }
+                }
+                Some(_) => lines.extend(self.render_rows(width, now_ms)),
             }
         }
 
         let hint = if !self.snapshot.manager_enabled {
-            "Esc close"
+            "tasks.hint.close"
         } else {
-            "↑↓ choose · Enter details · c cancel · r refresh · / filter · Esc close"
+            "tasks.hint.list"
         };
-        lines.push(fg(ThemeColor::Dim, hint));
+        lines.push(fg(ThemeColor::Dim, &self.translator.t(hint, &[])));
         if let Some(notice) = &self.notice {
             lines.push(render_notice(notice));
         }
@@ -1179,99 +1250,77 @@ impl TasksDialog {
         let cursor = if self.filter_active { "▏" } else { "" };
         Some(format!(
             " {} {}{cursor}",
-            fg(ThemeColor::Accent, "filter:"),
+            fg(ThemeColor::Accent, &self.translator.t("tasks.filter", &[])),
             fg(ThemeColor::Text, &self.query)
         ))
     }
 
-    /// 渲染任务行。
-    ///
-    /// 列宽按**全部**（不只过滤结果）的行计算，过滤时列不跳动。状态与类别先截断到
-    /// 各自上限，剩余宽度给描述；id 与时长是固定短字段。
-    fn render_rows(&self, rows: &[&TasksDialogRow], width: usize, now_ms: u64) -> Vec<String> {
-        let status_texts: Vec<String> = rows
-            .iter()
-            .map(|row| truncate_to_width_default(&row.status_label(), STATUS_COLUMN_MAX))
-            .collect();
-        let kind_texts: Vec<String> = rows
-            .iter()
-            .map(|row| {
-                truncate_to_width_default(&sanitize_task_text(row.kind_label()), KIND_COLUMN_MAX)
-            })
-            .collect();
-        let id_texts: Vec<String> = rows
-            .iter()
-            .map(|row| short_task_id(&row.record.task_id))
-            .collect();
-        let duration_texts: Vec<String> = rows
-            .iter()
-            .map(|row| format_task_duration(row_duration_ms(row, now_ms)))
-            .collect();
-
-        let status_width = self
-            .snapshot
-            .rows
-            .iter()
-            .map(|row| {
-                visible_width(&truncate_to_width_default(
-                    &row.status_label(),
-                    STATUS_COLUMN_MAX,
-                ))
-            })
-            .max()
-            .unwrap_or(0)
-            .max(6);
-        let kind_width = self
-            .snapshot
-            .rows
-            .iter()
-            .map(|row| {
-                visible_width(&truncate_to_width_default(
-                    &sanitize_task_text(row.kind_label()),
-                    KIND_COLUMN_MAX,
-                ))
-            })
-            .max()
-            .unwrap_or(0)
-            .max(KIND_COLUMN_MIN);
-        let id_width = self
-            .snapshot
-            .rows
-            .iter()
-            .map(|row| visible_width(&short_task_id(&row.record.task_id)))
-            .max()
-            .unwrap_or(0);
-        let duration_width = self
-            .snapshot
-            .rows
-            .iter()
-            .map(|row| visible_width(&format_task_duration(row_duration_ms(row, now_ms))))
-            .max()
-            .unwrap_or(0);
-
-        // 2（选中前缀）+ 1（图标）+ 1（图标后的空格）+ 各列 + 4 个两空格分隔。
-        let fixed = 4 + status_width + kind_width + id_width + duration_width + 8;
-        let description_width = width.saturating_sub(fixed).max(DESCRIPTION_COLUMN_MIN);
-
-        let mut lines = Vec::with_capacity(rows.len());
-        for (index, row) in rows.iter().enumerate() {
-            let (icon, color) = status_visual(row.record.status);
-            let prefix = if index == self.selected { "→ " } else { "  " };
-            let status = pad_visible(&status_texts[index], status_width);
-            let kind = pad_visible(&kind_texts[index], kind_width);
-            let description = pad_visible(
-                &truncate_to_width_default(&row.description(), description_width),
-                description_width,
-            );
-            let task_id = pad_visible(&id_texts[index], id_width);
-            let duration = pad_visible(&duration_texts[index], duration_width);
-            lines.push(format!(
-                "{prefix}{} {status}  {}  {description}  {}  {}",
-                fg(color, icon),
-                fg(ThemeColor::Dim, &kind),
-                fg(ThemeColor::Dim, &task_id),
-                fg(ThemeColor::Dim, &duration),
+    /// 按页渲染过滤结果。组标题不参与选择，跨页时重复当前组的标题。
+    fn render_rows(&self, width: usize, now_ms: u64) -> Vec<String> {
+        let start = self.selected / LIST_VIEWPORT_ROWS * LIST_VIEWPORT_ROWS;
+        let count = self.visible_rows.len();
+        let end = (start + LIST_VIEWPORT_ROWS).min(count);
+        let mut lines = Vec::new();
+        if count > LIST_VIEWPORT_ROWS {
+            lines.push(fg(
+                ThemeColor::Dim,
+                &format!("{}–{} / {count}", start + 1, end),
             ));
+        }
+
+        let mut previous_group = None;
+        for (offset, &index) in self.visible_rows[start..end].iter().enumerate() {
+            let row = &self.snapshot.rows[index];
+            let group = TaskGroup::for_status(row.record.status);
+            if previous_group != Some(group) {
+                lines.push(bold(&self.translator.t(group.title_key(), &[])));
+                previous_group = Some(group);
+            }
+            let (icon, color) = status_visual(row.record.status);
+            let prefix = if start + offset == self.selected {
+                "→ "
+            } else {
+                "  "
+            };
+            let icon = fg(color, icon);
+            let description = row.description();
+
+            let line = if width <= COMPACT_LIST_MAX_WIDTH {
+                let status = row.record.status.as_str();
+                let available = width.saturating_sub(6 + status.len());
+                if available >= 22 {
+                    let task_id = short_task_id(&row.record.task_id);
+                    let text_width = available - visible_width(&task_id) - 2;
+                    let description = truncate_to_width_default(&description, text_width);
+                    format!(
+                        "{prefix}{icon} {status}  {description}  {}",
+                        fg(ThemeColor::Dim, &task_id),
+                    )
+                } else {
+                    format!("{prefix}{icon} {status}  {description}")
+                }
+            } else {
+                let status = pad_visible(&truncate_to_width_default(&row.status_label(), 24), 24);
+                let kind = pad_visible(
+                    &truncate_to_width_default(&sanitize_task_text(row.kind_label()), 12),
+                    12,
+                );
+                let task_id = pad_visible(&short_task_id(&row.record.task_id), 8);
+                let duration = format_task_duration(row_duration_ms(row, now_ms));
+                // Prefix, icon, delimiters, status, kind and ID occupy 56 columns.
+                let description_width = width.saturating_sub(56 + visible_width(&duration));
+                let description = pad_visible(
+                    &truncate_to_width_default(&description, description_width),
+                    description_width,
+                );
+                format!(
+                    "{prefix}{icon} {status}  {}  {description}  {}  {}",
+                    fg(ThemeColor::Dim, &kind),
+                    fg(ThemeColor::Dim, &task_id),
+                    fg(ThemeColor::Dim, &duration),
+                )
+            };
+            lines.push(line);
         }
         lines
     }
@@ -1288,22 +1337,47 @@ impl TasksDialog {
                 "This task is no longer tracked by the background task manager.",
             )];
         };
+        let mut lines = self.render_detail_fields(row, now_ms);
+        lines.push(String::new());
+        lines.push(fg(
+            ThemeColor::Dim,
+            &self.translator.t("tasks.hint.detail", &[]),
+        ));
+        if let Some(notice) = &self.notice {
+            lines.push(render_notice(notice));
+        }
+        lines
+    }
+
+    fn render_detail_fields(&self, row: &TasksDialogRow, now_ms: u64) -> Vec<String> {
         let record = &row.record;
-        let mut lines = vec![bold(&format!(
-            "Task {}",
-            sanitize_task_text(&record.task_id)
+        let mut lines = vec![bold(&self.translator.t(
+            "tasks.detail.title",
+            &[("id", &sanitize_task_text(&record.task_id))],
         ))];
-        lines.push(label_value("status", &row.status_label()));
-        lines.push(label_value("kind", &sanitize_task_text(row.kind_label())));
-        lines.push(label_value("tool", &sanitize_task_text(&record.tool)));
+        lines.push(label_value(
+            &self.translator.t("tasks.field.status", &[]),
+            &row.status_label(),
+        ));
+        lines.push(label_value(
+            &self.translator.t("tasks.field.kind", &[]),
+            &sanitize_task_text(row.kind_label()),
+        ));
+        lines.push(label_value(
+            &self.translator.t("tasks.field.tool", &[]),
+            &sanitize_task_text(&record.tool),
+        ));
         if let Some(description) = record.description.as_deref() {
             let description = sanitize_task_text(description);
             if !description.is_empty() {
-                lines.push(label_value("description", &description));
+                lines.push(label_value(
+                    &self.translator.t("tasks.field.description", &[]),
+                    &description,
+                ));
             }
         }
         lines.push(label_value(
-            "created",
+            &self.translator.t("tasks.field.created", &[]),
             &format!(
                 "{} ({})",
                 format_timestamp_ms(record.created_at_ms),
@@ -1311,7 +1385,7 @@ impl TasksDialog {
             ),
         ));
         lines.push(label_value(
-            "updated",
+            &self.translator.t("tasks.field.updated", &[]),
             &format!(
                 "{} ({})",
                 format_timestamp_ms(record.updated_at_ms),
@@ -1319,7 +1393,7 @@ impl TasksDialog {
             ),
         ));
         lines.push(label_value(
-            "output",
+            &self.translator.t("tasks.field.output", &[]),
             &format!(
                 "{} ({}, truncated: {})",
                 sanitize_task_text(&record.output_path),
@@ -1329,7 +1403,7 @@ impl TasksDialog {
         ));
         if let Some(usage) = row.usage {
             lines.push(label_value(
-                "usage",
+                &self.translator.t("tasks.field.usage", &[]),
                 &format!(
                     "in {} · out {} · total {}",
                     format_compact_count(usage.input_tokens),
@@ -1356,18 +1430,16 @@ impl TasksDialog {
             if let Some(acceptance) = &terminal.acceptance {
                 parts.push(format!("acceptance: {}", acceptance.status.as_str()));
             }
-            lines.push(label_value("terminal", &parts.join(" · ")));
+            lines.push(label_value(
+                &self.translator.t("tasks.field.terminal", &[]),
+                &parts.join(" · "),
+            ));
         }
         if let Some(pid) = record.pid {
-            lines.push(label_value("pid", &pid.to_string()));
-        }
-        lines.push(String::new());
-        lines.push(fg(
-            ThemeColor::Dim,
-            "Enter/o view output · r refresh · c cancel · Esc back",
-        ));
-        if let Some(notice) = &self.notice {
-            lines.push(render_notice(notice));
+            lines.push(label_value(
+                &self.translator.t("tasks.field.pid", &[]),
+                &pid.to_string(),
+            ));
         }
         lines
     }

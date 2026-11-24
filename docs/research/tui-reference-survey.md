@@ -128,3 +128,12 @@
 | 看改了哪些文件 | Kiana 的 `/diff [path]` 以 HEAD 为基线，包含已暂存、未暂存和未跟踪改动，可按路径筛选。 | Codex 的 `/diff` 基线为暂存区。Cline 的检查点恢复允许只回退对话，或同时恢复文件。aider 的 `/undo` 作用于自己的 Git 提交。 |
 
 Kiana 的现有命令、键位和差异基线见[交互模式指南](../guide/interactive-mode.md)及[差异实现](../../crates/kiana-interactive/src/interactive_mode/commands/diff.rs)。
+
+### 本轮实施以外的四个机会
+
+| 用户遇到的情况 | Kiana 现状与可借鉴的交互 | 怎样判断做对了 |
+| --- | --- | --- |
+| 排了三条消息，只想改第二条 | Kiana 的取回操作会清空两类队列，再把文本合并进编辑器。OpenCode 给每条待发消息保留 ID，支持搜索、单独撤回、删除或转为当前回合的引导。Kiana 可以保留现有批量快捷键，另给单条消息提供操作。[Kiana 队列处理](../../crates/kiana-interactive/src/interactive_mode/input.rs) · [OpenCode 队列菜单](https://github.com/anomalyco/opencode/blob/18c9719c3c6d136765757d28850ec0a671b18042/packages/tui/src/routes/session/index.tsx#L796-L851) | 修改第二条后，其余两条顺序和类型保持正确。若消息同时被消费，界面能反馈它已送达。 |
+| 在 `/resume` 里连续按方向键预览长会话 | Kiana 已支持宽窄屏预览，也限制读取文件尾部的大小。切换选中项仍会在输入处理路径里同步读文件。Codex 在后台加载，预览结果带会话标识，本地旧格式文件交给阻塞线程池读取。[Kiana 预览](../../crates/kiana-interactive/src/components/session_selector.rs) · [Codex 预览请求](https://github.com/openai/codex/blob/f64f003d985ae59e82b4c63b37fe8c494d203ce9/codex-rs/tui/src/resume_picker.rs#L1015-L1033) · [Codex 文件读取](https://github.com/openai/codex/blob/f64f003d985ae59e82b4c63b37fe8c494d203ce9/codex-rs/tui/src/resume_picker_transcript_preview.rs) | 用一个慢文件和一个快文件连续切换。方向键能继续移动，最终预览对应最后选中的会话。 |
+| 想复制一段可直接粘贴的代码，终端恰好把它折成了三行 | Kiana 的 `/copy` 可复制最后一条助手回复，全屏选区按显示列取文本。Codex 还能按 Markdown 元素复制，把代码块和表格映射回原文。Kiana 可以先增加“复制当前代码块”。[Kiana 选区](../../crates/kiana-tui/src/alt_screen.rs) · [Codex 按块复制测试](https://github.com/openai/codex/blob/f64f003d985ae59e82b4c63b37fe8c494d203ce9/codex-rs/tui/src/transcript_view/markdown_element_copy_tests.rs) | 在 40 列和 120 列终端复制同一代码块，剪贴板文本逐字一致，包含原始缩进和换行。 |
+| 用读屏软件区分回复、审批和下一步输入 | Kiana 的全屏布局把对话、待发消息、状态和输入框分区。Gemini CLI 另有线性布局，按通知、页脚、正文、对话框或输入框依次呈现。可先为审批验证一条完整的朗读路径。[Kiana 对话布局](../../crates/kiana-interactive/src/chat_viewport.rs) · [Gemini 读屏布局](https://github.com/google-gemini/gemini-cli/blob/03862c4164844c6cf8063b4cc48546ec1609cf2e/packages/cli/src/ui/layouts/ScreenReaderAppLayout.tsx) | 用真实读屏软件从请求出现走到完成审批，确认请求、可选动作及焦点返回顺序都清楚，耗时更新不会打断朗读。 |

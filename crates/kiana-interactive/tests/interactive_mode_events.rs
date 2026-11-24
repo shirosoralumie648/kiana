@@ -900,6 +900,91 @@ async fn interactive_response_aborts_route_through_agent_session() {
     .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn composer_hints_match_live_session_queues() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        fixture.mode.test_apply_ui_locale("en");
+
+        let idle = fixture.mode.test_composer_text(80);
+        assert!(idle.contains("To: Main session"), "{idle}");
+        assert!(idle.contains("Enter Send"), "{idle}");
+        assert!(!idle.contains("Queue follow-up"), "{idle}");
+
+        fixture
+            ._faux
+            .set_responses(vec![FauxResponseStep::message_factory(|_| async {
+                std::future::pending::<AssistantMessage>().await
+            })]);
+        let session = fixture.mode.session();
+        let prompt = tokio::task::spawn_local({
+            let session = session.clone();
+            async move {
+                session
+                    .prompt("start".to_string(), Default::default())
+                    .await
+            }
+        });
+        common::wait_until(|| session.is_streaming()).await;
+
+        let busy = fixture.mode.test_composer_text(80);
+        assert!(busy.contains("To: Main session"), "{busy}");
+        assert!(busy.contains("Enter Steer"), "{busy}");
+        let (follow_up_input, follow_up_hint) = if busy.contains("Ctrl+Q Queue follow-up") {
+            ("\x11", "Ctrl+Q")
+        } else if cfg!(target_os = "macos") {
+            ("\x1b[27;3;13~", "Option+Enter")
+        } else {
+            ("\x1b[27;3;13~", "Alt+Enter")
+        };
+        assert!(
+            busy.contains(&format!("{follow_up_hint} Queue follow-up")),
+            "{busy}"
+        );
+
+        fixture.mode.test_apply_ui_locale("zh");
+        let narrow = fixture.mode.test_composer_text(24);
+        assert!(narrow.contains("发给主会话"), "{narrow}");
+        assert!(narrow.contains("Enter 引导"), "{narrow}");
+        assert!(
+            narrow.contains(&format!("{follow_up_hint} 排队跟进")),
+            "{narrow}"
+        );
+        assert!(
+            narrow
+                .lines()
+                .all(|line| kiana_tui::text::visible_width(line) <= 24)
+        );
+
+        fixture.mode.test_set_editor_text("change direction");
+        fixture.mode.test_send_to_active_editor("\r");
+        common::wait_until(|| {
+            session
+                .get_steering_messages()
+                .iter()
+                .any(|message| message == "change direction")
+        })
+        .await;
+        fixture.mode.test_set_editor_text("follow later");
+        fixture.mode.test_send_to_active_editor(follow_up_input);
+        common::wait_until(|| {
+            session
+                .get_follow_up_messages()
+                .iter()
+                .any(|message| message == "follow later")
+        })
+        .await;
+
+        session.request_abort();
+        let _ = prompt.await;
+        let idle = fixture.mode.test_composer_text(24);
+        assert!(idle.contains("Enter 发送"), "{idle}");
+    })
+    .await;
+}
+
 /// 未变化的 thinking drop 计数不重复提示；关闭 cache miss 提示时完全静默。
 #[tokio::test(flavor = "current_thread")]
 async fn unchanged_and_disabled_thinking_drop_notices_stay_silent() {

@@ -160,6 +160,7 @@ use kiana_ext_api::{LocalBoxFuture, MarkdownTransformer};
 // ---------------------------------------------------------------------------
 
 pub mod commands;
+mod composer;
 pub mod events;
 pub mod extension_ui;
 pub mod input;
@@ -939,6 +940,8 @@ pub(crate) struct InteractiveModeInner {
     pub(crate) widget_container_above: Rc<RefCell<Container>>,
     pub(crate) widget_container_below: Rc<RefCell<Container>>,
     pub(crate) editor_container: Rc<RefCell<Container>>,
+    composer_container: Rc<RefCell<Container>>,
+    composer_ready: Rc<Cell<bool>>,
     pub(crate) footer_container: Rc<RefCell<Container>>,
     pub(crate) header_container: Rc<RefCell<Container>>,
 
@@ -1469,6 +1472,10 @@ impl Component for EditorComponentProxy {
         self.0.borrow_mut().invalidate();
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn as_focusable(&mut self) -> Option<&mut dyn Focusable> {
         let focusable = self
             .0
@@ -1530,6 +1537,10 @@ impl Component for DefaultEditorProxy {
 
     fn invalidate(&mut self) {
         self.0.borrow_mut().invalidate();
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn as_focusable(&mut self) -> Option<&mut dyn Focusable> {
@@ -1780,6 +1791,20 @@ impl InteractiveMode {
         let render_core_host =
             render_core_host::RenderCoreHost::from_env().with_locale(&locale, user_dir);
         let translator = render_core_host.translator();
+        let transcript_translator = Rc::new(RefCell::new(translator.clone()));
+        let composer_ready = Rc::new(Cell::new(false));
+        let composer_container = new_container();
+        composer_container
+            .borrow_mut()
+            .add_child(boxed_shared(&shared(&editor_container)));
+        composer_container
+            .borrow_mut()
+            .add_child(Box::new(composer::ComposerHints::new(
+                Rc::clone(&editor_container),
+                Rc::clone(&runtime_host),
+                Rc::clone(&transcript_translator),
+                Rc::clone(&composer_ready),
+            )));
         let default_hidden_thinking_label = translator.t("shell.thinking", &[]);
         let inner = Rc::new(RefCell::new(InteractiveModeInner {
             runtime_host,
@@ -1796,6 +1821,8 @@ impl InteractiveMode {
             widget_container_above,
             widget_container_below,
             editor_container,
+            composer_container,
+            composer_ready,
             footer_container,
             header_container,
             default_editor,
@@ -1822,7 +1849,7 @@ impl InteractiveMode {
             default_working_message: "Working".to_string(),
             default_hidden_thinking_label: default_hidden_thinking_label.clone(),
             hidden_thinking_label: default_hidden_thinking_label,
-            transcript_translator: Rc::new(RefCell::new(translator.clone())),
+            transcript_translator,
             empty_state_visible: Rc::new(Cell::new(false)),
             last_sigint_time: 0.0,
             last_escape_time: 0.0,
@@ -2715,7 +2742,7 @@ impl InteractiveMode {
                 shared(&inner.pending_messages_container),
                 shared(&inner.status_container),
                 shared(&inner.widget_container_above),
-                shared(&inner.editor_container),
+                shared(&inner.composer_container),
                 shared(&inner.widget_container_below),
                 shared(&inner.footer_container),
             ]
@@ -3000,7 +3027,7 @@ impl InteractiveMode {
                 shared(&inner.pending_messages_container),
                 shared(&inner.status_container),
                 shared(&inner.widget_container_above),
-                shared(&inner.editor_container),
+                shared(&inner.composer_container),
                 shared(&inner.widget_container_below),
                 shared(&inner.footer_container),
             )
@@ -3150,6 +3177,7 @@ impl InteractiveMode {
         // 9. 托管工具安装完成后才启用真正的按键处理
         self.setup_key_handlers();
         self.setup_editor_submit_handler();
+        self.inner.borrow().composer_ready.set(true);
         self.inner.borrow_mut().ui.request_render(false);
 
         // 10. 先初始化扩展（loaded resources 显示在消息之前）

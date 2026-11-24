@@ -39,7 +39,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use kiana_agent_core::types::AgentMessage;
-use kiana_ai::types::{AssistantContentBlock, JsonValue, StopReason, UserContentBlock};
+use kiana_ai::types::{
+    AssistantContentBlock, AssistantMessageEvent, JsonValue, StopReason, UserContentBlock,
+};
 use kiana_core::config::APP_NAME;
 use kiana_ext_api::ui::WorkingIndicatorOptions;
 use kiana_session::agent_session::{AgentSessionEvent, AgentSessionEventListener};
@@ -147,6 +149,40 @@ fn background_task_id(details: Option<&JsonValue>) -> Option<&str> {
         .filter(|task_id| !task_id.is_empty())
 }
 
+// Each provider delta carries the accumulated assistant snapshot. Only consecutive deltas of the
+// same block can replace one another. All other events are ordering boundaries.
+fn assistant_delta_key(event: &AgentSessionEvent) -> Option<(&'static str, usize)> {
+    let AgentSessionEvent::MessageUpdate {
+        message,
+        assistant_message_event,
+    } = event
+    else {
+        return None;
+    };
+    if message.role() != "assistant" {
+        return None;
+    }
+    let index = match assistant_message_event {
+        AssistantMessageEvent::TextDelta { content_index, .. }
+        | AssistantMessageEvent::ThinkingDelta { content_index, .. }
+        | AssistantMessageEvent::ToolCallDelta { content_index, .. } => *content_index,
+        _ => return None,
+    };
+    Some((assistant_message_event.kind(), index))
+}
+
+fn next_visible_event(
+    events: &mut std::iter::Peekable<impl Iterator<Item = AgentSessionEvent>>,
+) -> Option<AgentSessionEvent> {
+    while let Some(event) = events.next() {
+        let key = assistant_delta_key(&event);
+        if key.is_none() || events.peek().and_then(assistant_delta_key) != key {
+            return Some(event);
+        }
+    }
+    None
+}
+
 impl InteractiveMode {
     /// `subscribeToAgent()`：事件经 mpsc 转发到 UI LocalSet。
     ///
@@ -165,12 +201,22 @@ impl InteractiveMode {
 
         let weak = self.downgrade();
         let task = tokio::task::spawn_local(async move {
-            while let Some(event) = receiver.recv().await {
+            const BATCH_LIMIT: usize = 64;
+            let mut batch = Vec::with_capacity(BATCH_LIMIT);
+            while receiver.recv_many(&mut batch, BATCH_LIMIT).await != 0 {
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
                 let mut mode = InteractiveMode { inner };
-                mode.handle_event(&event).await;
+                let full = batch.len() == BATCH_LIMIT;
+                let mut events = batch.drain(..).peekable();
+                while let Some(event) = next_visible_event(&mut events) {
+                    mode.handle_event(&event).await;
+                }
+                if full {
+                    // Let input and pending paints run if the provider is still filling the queue.
+                    tokio::task::yield_now().await;
+                }
             }
         });
         // 旧任务必须在重绑时 abort：仅取消订阅不会清空已经进入 channel 的事件，
@@ -1155,7 +1201,9 @@ impl InteractiveMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiana_ai::types::{AssistantMessage, Message, UserContent, UserMessage, UserRole};
+    use kiana_ai::types::{
+        AssistantMessage, Message, TextContent, UserContent, UserMessage, UserRole,
+    };
 
     fn assistant(stop_reason: StopReason) -> AgentMessage {
         AgentMessage::Standard(Message::Assistant(AssistantMessage {
@@ -1170,6 +1218,57 @@ mod tests {
             content: UserContent::default(),
             timestamp: 0,
         }))
+    }
+
+    #[test]
+    fn streaming_batch_keeps_latest_snapshots_and_flushes_before_message_end() {
+        let delta = |index, text| {
+            let partial = AssistantMessage {
+                content: vec![AssistantContentBlock::Text(TextContent {
+                    text,
+                    ..Default::default()
+                })],
+                ..Default::default()
+            };
+            AgentSessionEvent::MessageUpdate {
+                message: AgentMessage::Standard(Message::Assistant(partial.clone())),
+                assistant_message_event: AssistantMessageEvent::TextDelta {
+                    content_index: index,
+                    partial: Box::new(partial),
+                    delta: String::new(),
+                },
+            }
+        };
+        let mut events = (0..48)
+            .map(|index| delta(0, index.to_string()))
+            .chain([
+                delta(1, "new block".to_owned()),
+                AgentSessionEvent::MessageEnd {
+                    message: assistant(StopReason::Stop),
+                },
+                delta(1, "next turn".to_owned()),
+            ])
+            .peekable();
+        let mut visible = std::iter::from_fn(|| next_visible_event(&mut events));
+        let take_snapshot = |event| {
+            let Some(AgentSessionEvent::MessageUpdate { message, .. }) = event else {
+                panic!("expected a text snapshot, got {event:?}");
+            };
+            let [AssistantContentBlock::Text(content)] =
+                message.as_assistant().unwrap().content.as_slice()
+            else {
+                panic!("expected one text block");
+            };
+            content.text.clone()
+        };
+        assert_eq!(take_snapshot(visible.next()), "47");
+        assert_eq!(take_snapshot(visible.next()), "new block");
+        assert!(matches!(
+            visible.next(),
+            Some(AgentSessionEvent::MessageEnd { .. })
+        ));
+        assert_eq!(take_snapshot(visible.next()), "next turn");
+        assert!(visible.next().is_none());
     }
 
     #[test]

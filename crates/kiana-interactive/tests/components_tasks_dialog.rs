@@ -1,41 +1,35 @@
 //! `TasksDialog` 的渲染/按键/取消回调/过滤/headless dump 测试。
 //!
-//! 组件文件通过 `#[path]` 直接编进测试 crate：`components/mod.rs` 由 Integrate 环节
-//! 统一声明，本任务不修改共享文件。组件内部不引用 `crate::components::…` 的其它组件，
-//! 因此这里不需要 `components` 命名空间垫片（与 `tests/components_mcp_dialog.rs` 相同）。
-//!
 //! 锁定行为：
 //! - 空态 / manager 关闭 / 拉取错误的三种文案；
-//! - 列表的 `created_at_ms` 升序、状态图标与颜色、退出码/事件数、时长与 task id 短形式；
+//! - 列表按状态分组、组内按创建时间排序，保留图标、统计与任务 ID；
 //! - 列表 → 详情 → 返回的 Esc 语义（只有列表页 Esc 关闭面板）；
 //! - 详情页展示记录的全部可见字段（输出路径、大小、usage、terminal、pid）；
-//! - `c` 只对 Running 调回调，`Ok(true)` / `Ok(false)` / `Err` 三种结果；
+//! - `c` 只对未进入终态的任务调用回调，`Ok(true)` / `Ok(false)` / `Err` 三种结果；
 //! - `r` 在列表与详情都会调用刷新回调，`set_snapshot` 按 task id 保持选中；
 //! - `/` 过滤模式吞掉 `r`/`c`，Enter 提交、Esc 清空；
 //! - headless dump 的稳定文本、类别映射、控制字符清洗与三模式提示差异；
 //! - 极窄宽度不越界。
-
-#[path = "../src/components/tasks_dialog.rs"]
-pub mod tasks_dialog;
 
 use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
-use kiana_session::background::{
-    BackgroundTaskRecord, BackgroundTaskStatus, BackgroundTaskTerminal, TaskUsage,
-};
-use kiana_theme::{THEME, ThemeColor};
-use kiana_tui::text::visible_width;
-use kiana_tui::tui::{Component, Focusable};
-use tasks_dialog::{
+use kiana_interactive::components::tasks_dialog::{
     TASK_OUTPUT_MAX_BYTES, TASK_OUTPUT_MAX_LINES, TASK_OUTPUT_VIEWPORT_LINES, TaskKind,
     TaskOutputSource, TaskOutputTail, TasksDialog, TasksDialogCallbacks, TasksDialogOptions,
     TasksDialogRow, TasksDialogSnapshot, TasksDialogView, TasksDumpMode, TasksNoticeKind,
     format_task_duration, format_tasks_dump, format_tasks_dump_for_mode, load_tasks_snapshot,
     read_output_tail, read_tail_bytes, sanitize_output_line, status_visual, truncate_output_line,
 };
+use kiana_interactive::render_core::i18n::{Translator, builtin_pack};
+use kiana_session::background::{
+    BackgroundTaskRecord, BackgroundTaskStatus, BackgroundTaskTerminal, TaskUsage,
+};
+use kiana_theme::{THEME, ThemeColor};
+use kiana_tui::text::visible_width;
+use kiana_tui::tui::{Component, Focusable};
 
 const NOW: u64 = 1_700_000_000_000;
 
@@ -337,7 +331,7 @@ fn load_error_is_rendered_and_precedes_rows() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn list_sorts_by_created_at_and_renders_status_exit_code_duration() {
+fn list_prioritizes_attention_and_renders_status_exit_code_duration() {
     let _guard = setup();
     let rows = vec![
         TasksDialogRow::from_record(running_shell(NOW - 12_000)),
@@ -349,19 +343,14 @@ fn list_sorts_by_created_at_and_renders_status_exit_code_duration() {
         TasksDialogCallbacks::default(),
     );
     let text = joined(&mut dialog, 160, NOW);
-    let lines: Vec<&str> = text.lines().collect();
+    let failed = text.find("→ ✗ failed: exit status 1").unwrap();
+    let running = text.find("● running").unwrap();
+    let completed = text.find("✓ completed (exit 0)").unwrap();
+    assert!(failed < running && running < completed);
+    assert!(text.contains("Needs attention"));
+    assert!(text.contains("Active"));
+    assert!(text.contains("Finished"));
 
-    // created_at_ms 升序：completed(-63s) → failed(-41s) → running(-12s)，运行中不置顶。
-    let completed = text.find("completed (exit 0)").unwrap();
-    let failed = text.find("failed: exit status 1").unwrap();
-    let running = text.find("running").unwrap();
-    assert!(completed < failed && failed < running);
-
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("→ ✓ completed (exit 0)"))
-    );
     assert!(text.contains("✓ completed (exit 0)"));
     assert!(text.contains("✗ failed: exit status 1"));
     assert!(text.contains("● running"));
@@ -370,6 +359,95 @@ fn list_sorts_by_created_at_and_renders_status_exit_code_duration() {
     assert!(text.contains("00:12"));
     assert!(text.contains("shell"));
     assert!(text.contains("agent"));
+}
+
+#[test]
+fn wide_preview_tracks_selection_and_narrow_view_opens_the_same_task() {
+    let _guard = setup();
+    let recorder = Rc::new(RefCell::new(Recorder::default()));
+    let queued = base_record(
+        "task_queued",
+        "bash",
+        &format!("\x1b[31m{}\x1b[0m", "编译项目".repeat(100)),
+        BackgroundTaskStatus::Queued,
+        NOW,
+    );
+    let english = builtin_pack("en").unwrap();
+    let chinese = builtin_pack("zh").unwrap();
+    let mut dialog = TasksDialog::with_translator(
+        TasksDialogOptions {
+            snapshot: snapshot(vec![failed_agent(NOW - 10_000, NOW), queued]),
+            callbacks: recording_callbacks(Rc::clone(&recorder)),
+        },
+        Translator::new(chinese, english),
+    );
+
+    let wide = joined(&mut dialog, 120, NOW);
+    assert!(wide.contains("需要查看"));
+    assert!(wide.contains("进行中"));
+    assert!(wide.contains("│ 任务 task_cccccccc"));
+
+    down(&mut dialog);
+    let wide = render_plain(&mut dialog, 120, NOW);
+    assert!(wide.iter().all(|line| visible_width(line) <= 120));
+    assert!(wide.iter().any(|line| line.contains("│ 任务 task_queued")));
+    assert!(
+        wide.iter()
+            .any(|line| line.contains("→ ◷ queued  编译项目"))
+    );
+    assert!(
+        wide.iter()
+            .all(|line| !line.contains("│ 任务 task_cccccccc"))
+    );
+
+    let narrow = render_plain(&mut dialog, 34, NOW);
+    assert!(narrow.iter().all(|line| visible_width(line) <= 34));
+    assert!(narrow.iter().all(|line| !line.contains('│')));
+    assert_eq!(dialog.selected_task_id(), Some("task_queued"));
+    enter(&mut dialog);
+    assert!(joined(&mut dialog, 34, NOW).contains("任务 task_queued"));
+    dialog.handle_input("c");
+    assert_eq!(recorder.borrow().cancelled, vec!["task_queued"]);
+    dialog.handle_input("o");
+    assert!(
+        matches!(dialog.view(), TasksDialogView::TaskOutput { task_id } if task_id == "task_queued")
+    );
+    escape(&mut dialog);
+    escape(&mut dialog);
+    assert_eq!(dialog.view(), &TasksDialogView::TaskList);
+    assert_eq!(dialog.selected_task_id(), Some("task_queued"));
+}
+
+#[test]
+fn large_lists_keep_the_selected_task_in_a_bounded_viewport() {
+    let _guard = setup();
+    let records = (0..90)
+        .map(|index| {
+            base_record(
+                &format!("task_{index:04}"),
+                "bash",
+                &format!("build #{index:04}"),
+                BackgroundTaskStatus::Running,
+                NOW + index,
+            )
+        })
+        .collect();
+    let mut dialog = dialog(snapshot(records), TasksDialogCallbacks::default());
+    let start = render_plain(&mut dialog, 80, NOW);
+    assert!(start.len() <= 18);
+    assert!(start.iter().any(|line| line.contains("1–8 / 90")));
+    assert!(start.iter().all(|line| !line.contains("build #0008")));
+
+    page_down(&mut dialog);
+    page_down(&mut dialog);
+    let page = render_plain(&mut dialog, 80, NOW);
+    assert!(page.len() <= 18);
+    assert!(page.iter().any(|line| line.contains("17–24 / 90")));
+    assert!(
+        page.iter()
+            .any(|line| line.contains("→ ● running") && line.contains("build #0016"))
+    );
+    assert_eq!(dialog.selected_task_id(), Some("task_0016"));
 }
 
 #[test]
@@ -559,6 +637,40 @@ fn detail_renders_record_fields() {
 }
 
 #[test]
+fn tab_toggles_detail_for_the_selected_task_and_stays_in_filter_input() {
+    let _guard = setup();
+    let mut dialog = dialog(
+        snapshot(vec![
+            running_shell(NOW - 30_000),
+            completed_shell(NOW - 20_000, NOW),
+        ]),
+        TasksDialogCallbacks::default(),
+    );
+    down(&mut dialog);
+    assert!(joined(&mut dialog, 34, NOW).contains("Tab/Enter details"));
+    dialog.handle_input("\t");
+    assert!(
+        matches!(dialog.view(), TasksDialogView::TaskDetail { task_id } if task_id == "task_bbbbbbbb")
+    );
+    assert!(joined(&mut dialog, 34, NOW).contains("Tab list"));
+    dialog.handle_input("\t");
+    assert_eq!(dialog.view(), &TasksDialogView::TaskList);
+    assert_eq!(dialog.selected_task_id(), Some("task_bbbbbbbb"));
+
+    dialog.handle_input("/");
+    dialog.handle_input("make");
+    dialog.handle_input("\t");
+    assert!(dialog.is_filter_active());
+    assert_eq!(dialog.query(), "make");
+    assert_eq!(dialog.view(), &TasksDialogView::TaskList);
+    enter(&mut dialog);
+    dialog.handle_input("\t");
+    assert!(
+        matches!(dialog.view(), TasksDialogView::TaskDetail { task_id } if task_id == "task_bbbbbbbb")
+    );
+}
+
+#[test]
 fn running_detail_omits_terminal_and_usage_lines() {
     let _guard = setup();
     let mut dialog = dialog(
@@ -586,28 +698,36 @@ fn set_snapshot_keeps_the_selected_task_id() {
         TasksDialogCallbacks::default(),
     );
 
+    assert_eq!(dialog.selected_task_id(), Some("task_cccccccc"));
     down(&mut dialog);
-    assert_eq!(dialog.selected_task_id(), Some("task_bbbbbbbb"));
+    assert_eq!(dialog.selected_task_id(), Some("task_aaaaaaaa"));
     enter(&mut dialog);
 
-    // 刷新后顺序变化（created_at 不变，只是输入顺序不同），仍按 task id 选中。
-    let refreshed_rows = vec![
-        TasksDialogRow::from_record(failed_agent(NOW - 10_000, NOW)),
-        TasksDialogRow::from_record(completed_shell(NOW - 20_000, NOW)),
-        TasksDialogRow::from_record(running_shell(NOW - 30_000)),
-    ];
-    dialog.set_snapshot(TasksDialogSnapshot::with_rows(refreshed_rows));
-    assert_eq!(dialog.selected_task_id(), Some("task_bbbbbbbb"));
+    // Running → Failed moves the task into the first group.
+    let failed = finish(
+        running_shell(NOW - 30_000),
+        BackgroundTaskStatus::Failed,
+        Some(1),
+        Some("test failed"),
+        NOW,
+    );
+    dialog.set_snapshot(snapshot(vec![
+        failed_agent(NOW - 10_000, NOW),
+        completed_shell(NOW - 20_000, NOW),
+        failed,
+    ]));
+    assert_eq!(dialog.selected(), 0);
+    assert_eq!(dialog.selected_task_id(), Some("task_aaaaaaaa"));
     assert_eq!(
         dialog.view(),
         &TasksDialogView::TaskDetail {
-            task_id: "task_bbbbbbbb".to_string()
+            task_id: "task_aaaaaaaa".to_string()
         }
     );
 
     // 正在查看的任务消失：退回列表页。
     let without_selected = vec![
-        TasksDialogRow::from_record(running_shell(NOW - 30_000)),
+        TasksDialogRow::from_record(completed_shell(NOW - 20_000, NOW)),
         TasksDialogRow::from_record(failed_agent(NOW - 10_000, NOW)),
     ];
     dialog.set_snapshot(TasksDialogSnapshot::with_rows(without_selected));

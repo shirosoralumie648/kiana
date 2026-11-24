@@ -742,6 +742,38 @@ fn counted(counter: &Arc<AtomicUsize>) -> Box<dyn FnMut()> {
     })
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn composer_hints_follow_the_active_extension_editor() {
+    let _theme = theme();
+    common::run_local(async {
+        let fixture = fixture().await;
+        let mut mode = fixture.mode.borrow_mut();
+        mode.init().await;
+        mode.test_apply_ui_locale("en");
+        mode.test_set_editor_text("draft");
+        mode.test_set_custom_editor_component(Some(custom_editor_factory(|_| {})));
+        let custom = mode.test_composer_text(60);
+        assert!(custom.contains("draft"), "{custom}");
+        assert!(custom.contains("To: Main session"), "{custom}");
+        assert!(custom.contains("Enter Send"), "{custom}");
+
+        for command in ["/", "/tasks", " /settings", "!pwd", "!!pwd"] {
+            mode.test_set_editor_text(command);
+            let rendered = mode.test_composer_text(60);
+            assert!(rendered.contains(command.trim()), "{rendered}");
+            assert!(!rendered.contains("To: Main session"), "{rendered}");
+            assert!(!rendered.contains("Enter Send"), "{rendered}");
+        }
+        mode.test_set_editor_text("draft");
+        mode.test_set_custom_editor_component(None);
+        let default = mode.test_composer_text(60);
+        assert!(default.contains("draft"), "{default}");
+        assert!(default.contains("To: Main session"), "{default}");
+        assert!(default.contains("Enter Send"), "{default}");
+    })
+    .await;
+}
+
 /// `setCustomEditorComponent`：CustomEditor 必须继承默认编辑器的 Escape/Ctrl+D/粘贴图片/
 /// 扩展快捷键与全部应用动作处理器（否则这些键位在扩展编辑器里静默失效）。
 #[tokio::test(flavor = "current_thread")]

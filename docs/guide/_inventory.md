@@ -229,7 +229,7 @@
 | 命令 | 状态 | 说明 | 来源 |
 | --- | --- | --- | --- |
 | `/permissions` | `[VERIFIED]` | TUI 权限面板：Allow/Ask/Deny/Workspace，规则增删、模式切换、工作区目录管理；`--print` 文本模式输出权限文本 | `crates/kiana-interactive/src/interactive_mode/commands/panels.rs`；`crates/kiana-session/src/panel_commands.rs` |
-| `/tasks` | `[VERIFIED]` | TUI 任务面板：后台任务列表、详情、刷新、取消；`--print` 文本模式输出任务 dump | 同上 |
+| `/tasks` | `[VERIFIED]` | 后台任务按状态分组，宽屏联动详情，窄屏可用 Tab 切换。支持筛选、刷新、取消和查看输出。`--print` 输出任务清单 | 同上 |
 | `/debug` | `[INTERNAL]` | 调试命令；在分派表中，但**不在** 25 项内建表，也不进自动补全 | `commands/mod.rs:1111-1115`；`commands/misc.rs:328` |
 | `/mcp` | `[VERIFIED]` | 无参数时由 TUI 面板接管；带 login/logout/reconnect 等子命令时由内建 MCP 扩展处理 | `crates/kiana-builtin-extensions/src/mcp/index.rs:4227`；`commands/panels.rs` |
 | `/llama` | `[VERIFIED]` | 由内建 `llama.cpp` 扩展注册；仅交互模式可用（非 TUI 模式会提示） | `crates/kiana-builtin-extensions/src/llama/index.rs:652`；`crates/kiana-builtin-extensions/src/index.rs:73-79` |
@@ -358,7 +358,7 @@
 | `KIANA_HYPERLINKS` | `"1"`/`"0"` 强制终端超链接能力 | `[VERIFIED]` | `crates/kiana-tui/src/terminal_image.rs:1177-1191` |
 | `KIANA_IMAGE_PROTOCOL` | `kitty`/`iterm2` 强制图片协议；`none`/`0` 关闭图片 | `[VERIFIED]` | `crates/kiana-tui/src/terminal_image.rs:1178,1193-1198` |
 | `KIANA_TRUE_COLOR` | `"1"`/`"0"` 强制真彩 | `[VERIFIED]` | `crates/kiana-tui/src/terminal_image.rs:1179,1201` |
-| `KIANA_REDUCE_MOTION` | `1` 让 TUI 的启动短线和模型工作指示器使用静态画面 | `[VERIFIED]` | [交互界面](interactive-mode.md) |
+| `KIANA_REDUCE_MOTION` | `1` 跳过启动短线和任务面板边框动效，让模型工作指示器保持静态。耗时仍按秒更新 | `[VERIFIED]` | [交互界面](interactive-mode.md) |
 | `KIANA_PROGRAM_STATUS` | `"1"` 视为支持程序状态并跳过查询；`"0"` 视为不支持并跳过查询；其它/未设置会发查询等待回复 | `[INTERNAL]` | `crates/kiana-tui/src/terminal.rs:941-958` |
 | `KIANA_NEXT_RENDER_CORE` | 实验渲染核心开关：`1`/`true`/`yes`/`on` 开启（默认关）；但乐观用户消息队列默认开启，只有 `0`/`false`/`no`/`off` 关闭 | `[PARTIAL]` | `crates/kiana-interactive/src/render_core/mod.rs:44-73`；详见 §8.1 |
 | `KIANA_OAUTH_CALLBACK_HOST` | OAuth 回调监听 host；默认 `127.0.0.1` | `[VERIFIED]` | `crates/kiana-ai/src/auth/oauth/mod.rs:790-799` |
