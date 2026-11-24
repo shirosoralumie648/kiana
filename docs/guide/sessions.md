@@ -27,11 +27,12 @@ kiana --no-session -p "临时问一句"          # 不保存到磁盘
 | `/fork` | 从某条历史用户消息分叉 | 新建会话，并把该消息文本放回编辑器 |
 | `/clone` | 在当前叶子上克隆会话 | 新建会话，编辑器清空 |
 | `/resume` | 切换到另一个已保存会话 | 打开会话选择器 |
+| `/diff [path]` | 查看 Git 工作区改动 | 列出已暂存、未暂存和未忽略的未跟踪文件改动 |
 | `/new` | 开始新会话 | 显示 `✓ New session started` |
 | `/compact` | 手动压缩上下文 | 可附带自定义压缩指令 |
 | `/export` | 导出当前会话 | `.jsonl` 或 HTML |
 | `/import` | 导入 JSONL 并切换 | 会先确认替换当前会话 |
-| `/share` | 分享当前会话 | Radius 或私有 GitHub gist |
+| `/share` | 分享当前会话 | Radius 上传当前分支，非公开 GitHub gist 上传完整会话树 |
 | `/name` | 设置会话显示名 | 不带参数时显示当前名称 |
 | `/session` | 查看会话文件、ID 与统计 | 纯展示，不写会话 |
 
@@ -224,7 +225,19 @@ Summarize branch?
 | `/new` | — | 新建空会话；显示 `✓ New session started` |
 
 `/fork` 没有可选的用户消息时显示 `No messages to fork from`。`/resume` 的会话列表分“当前目录”和
-“全部会话”；选中会话记录的 cwd 已不存在时会提示选择新的 cwd，成功显示 `Resumed session in current cwd`。
+“全部会话”。如果选中的会话记录的目录已不存在，可以取消，或确认使用当前工作目录继续。
+后者成功时显示 `Resumed session in current cwd`。
+
+恢复时，Kiana 在切换前先申请目标会话文件的写锁。如果另一个进程持有写锁，运行时会拒绝切换。
+当前 TUI 将此错误视为致命错误，报告 `Session file is busy (locked by another writer)` 并退出。
+等占用会话的进程退出后，可以重新启动 Kiana 恢复该会话。
+
+### `/diff [path]`
+
+`/diff` 以当前 `HEAD` 为基线，列出整个 Git 工作区的文件改动、增删行数和逐文件差异。
+它也会列出会话开始前已有的未提交改动。会话期间已提交的内容已计入新的 `HEAD`。
+仓库尚无首次提交时，Kiana 使用仓库对象格式对应的空树，SHA-1 和 SHA-256 仓库均可查看
+首次提交前的改动。要只看某个路径，例如当前目录下的 `src/`，可输入 `/diff src/`。
 
 ## 上下文压缩（compaction）
 
@@ -455,9 +468,10 @@ JSONL 导出会写一个新的 header（`version: 3`，不带 `parentSession`）
 ### `/import <path.jsonl>`
 
 - 先弹出确认框 `Import session` / `Replace current session with <path>?`；拒绝则显示 `Import cancelled`。
-- 把源 JSONL **复制进当前会话目录**再打开（不是原地读取）。同名文件已存在时追加 `-1`、`-2` 后缀；
-  源文件本身就在会话目录时原地导入。
-- 复制保留源文件权限。会话记录的 cwd 不存在时会额外询问新的 cwd；拒绝则取消。
+- 导入外部 JSONL 时，Kiana 在临时目录打开副本并检查会话记录的工作目录。检查通过后，才会将副本
+  写入当前会话目录。遇到同名文件，副本使用 `-1`、`-2` 等后缀。源文件本身就在当前会话目录时原地打开。
+- 如果记录的工作目录已不存在，可确认使用当前工作目录重试，或取消导入。缺失目录的首次检查不会
+  在会话目录留下副本，也不会占用原文件名。复制导入时会保留文件权限。
 - 文件不存在只显示普通错误，不退出进程；其它导入失败按致命错误处理，会记录崩溃并退出。
 - 扩展的 `before_switch` 处理器可以取消导入；取消不算错误。
 
@@ -468,19 +482,18 @@ JSONL 导出会写一个新的 header（`version: 3`，不带 `parentSession`）
 交互 TUI 在上传前会弹出 `Share session` 确认框，展示：
 
 - **目的地**：按 `sessionShareDestination` 解析。`radius` 显示 Radius
-  （`https://radius.kiana.dev`）；`gist` 显示私有 GitHub gist；`auto` 显示 Radius 并注明
-  “未认证时回退私有 GitHub gist”。
-- **规模**：即将上传的 JSONL 记录数与字节数（在内存中汇总，不写盘、不联网）。
-- **内容说明**：上传包含 system prompt、工具定义、全部消息与工具输出，可能含代码与密钥，
-  不做脱敏。
+  （`https://radius.kiana.dev`），`gist` 显示非公开 GitHub gist。
+- **上传格式与范围**：Radius 上传当前分支 JSONL，并显示记录数与字节数；gist 上传完整会话树 HTML。
+  `auto` 会分别说明 Radius 上传内容和未认证时 gist 回退的内容。
+- **内容说明**：两种格式都会附带系统提示和工具定义，并包含对应范围内的消息与工具输出。
+  未经脱敏的内容可能含代码与密钥。选择 gist 或触发 gist 回退时，其他分支也会随 HTML 一起上传。
 
 选项为 `Cancel` / `Share`，默认焦点在 `Cancel`；按 Esc 也取消（显示 `Share cancelled`）。
-只有选择 `Share` 才会执行导出与上传。`--print`、`--json`、RPC 等无头路径没有交互 UI，
-不弹确认框，行为与之前一致。
+只有选择 `Share` 才会执行导出与上传。`/share` 是交互界面的内置命令。
 
 | `sessionShareDestination` | 行为 |
 | --- | --- |
-| `auto`（默认） | 先尝试 Radius；未配置认证时回退私有 GitHub gist |
+| `auto`（默认） | 未注册 Radius provider 或未取得凭据时使用非公开 GitHub gist。有凭据时上传到 Radius，上传失败会直接显示错误 |
 | `radius` | 只用 Radius；认证缺失时报 `Radius authentication is not configured. Run '/login radius' first.`，不回退 |
 | `gist` | 直接用 GitHub gist |
 

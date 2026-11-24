@@ -12,9 +12,9 @@
 //! 1. `git diff <baseline> -- :/`（含已暂存与未暂存改动；`<baseline>` 缺省为 `HEAD`）；
 //! 2. 再追加 `git ls-files --others --exclude-standard` 列出的 untracked 文件。
 //!
-//! 没有提交的仓库（unborn HEAD）用空树 `4b825dc642cb6eb9a060e54bf8d69288fbee4904`
-//! 作为基线，标题会注明这一点。会话期间产生的 commit 已经包含在 `HEAD` 里，不会单独
-//! 展示。基线参数在 API 上保留为 `Option<&str>`，将来会话记录基线后可直接复用。
+//! 没有提交的仓库（unborn HEAD）用当前 Git 对象格式对应的空树作为基线，标题会注明这一点。
+//! 会话期间产生的 commit 已经包含在 `HEAD` 里，不会单独展示。基线参数在 API 上保留为
+//! `Option<&str>`，将来会话记录基线后可直接复用。
 //!
 //! # 数据流
 //!
@@ -61,11 +61,6 @@ use kiana_ui_kit::dynamic_border::DynamicBorder;
 use kiana_ui_kit::themed_text::ThemedText;
 
 use super::super::InteractiveMode;
-
-/// Git 的空树对象哈希（`git hash-object -t tree /dev/null`）。
-///
-/// unborn HEAD（还没有任何 commit）时用它做基线，效果等价于“所有已跟踪内容都是新增”。
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// untracked 文件读取上限（512 KiB）。超过后只列出文件名，不加载内容。
 const MAX_UNTRACKED_BYTES: u64 = 512 * 1024;
@@ -682,10 +677,23 @@ fn resolve_baseline(
         }
         None => match rev_parse_commit("HEAD^{commit}", run)? {
             Some(commit) => Ok((commit, "HEAD".to_string())),
-            None => Ok((
-                EMPTY_TREE.to_string(),
-                "HEAD (no commits yet; comparing against the empty tree)".to_string(),
-            )),
+            None => {
+                let empty_tree = run_git_stdout(
+                    run,
+                    &["hash-object", "-t", "tree", "--stdin"],
+                    "git hash-object failed",
+                )?;
+                let empty_tree = String::from_utf8_lossy(&empty_tree).trim().to_string();
+                if empty_tree.is_empty() {
+                    return Err(DiffError::GitFailed(
+                        "git hash-object returned an empty object id".to_string(),
+                    ));
+                }
+                Ok((
+                    empty_tree,
+                    "HEAD (no commits yet; comparing against the empty tree)".to_string(),
+                ))
+            }
         },
     }
 }
@@ -1021,10 +1029,18 @@ mod tests {
 
     impl TestRepo {
         fn new() -> Self {
+            Self::new_with_object_format(None)
+        }
+
+        fn new_with_object_format(object_format: Option<&str>) -> Self {
             let repo = TestRepo {
                 dir: tempfile::tempdir().expect("temp dir"),
             };
-            repo.git(&["init", "-q"]);
+            let mut init_args = vec!["init", "-q"];
+            if let Some(object_format) = object_format {
+                init_args.extend(["--object-format", object_format]);
+            }
+            repo.git(&init_args);
             repo.git(&["config", "user.name", "Kiana Test"]);
             repo.git(&["config", "user.email", "kiana@example.com"]);
             repo
@@ -1118,6 +1134,23 @@ mod tests {
         assert_eq!(untracked.status, DiffFileStatus::Untracked);
         assert_eq!(untracked.added, 2);
         assert_eq!(untracked.patch, "+1 alpha\n+2 beta\n");
+    }
+
+    #[test]
+    fn collects_staged_files_in_an_unborn_sha256_repository() {
+        let repo = TestRepo::new_with_object_format(Some("sha256"));
+        repo.write("staged.txt", "new file\n");
+        repo.git(&["add", "staged.txt"]);
+
+        let diff = collect(&repo);
+
+        assert_eq!(
+            diff.baseline_label,
+            "HEAD (no commits yet; comparing against the empty tree)"
+        );
+        let staged = find(&diff, "staged.txt");
+        assert_eq!(staged.status, DiffFileStatus::Added);
+        assert_eq!(staged.added, 1);
     }
 
     #[test]

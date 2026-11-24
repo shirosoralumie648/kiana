@@ -4,8 +4,8 @@
 //!
 //! # 这个文件负责什么
 //!
-//! 交互模式 `/share` 命令的完整编排：把当前会话分支导出成 JSONL 或 HTML，上传到
-//! Radius（组织内 artifact），或退回私有 GitHub gist，最后把可点击的链接显示在状态栏。
+//! 交互模式 `/share` 将当前分支以 JSONL 上传到 Radius，或将完整会话树以 HTML 上传到
+//! 私有 GitHub gist。上传完成后，状态栏显示分享链接。
 //! 它不定义会话格式，也不自己实现导出：JSONL 序列化在
 //! `kiana_session_core::session_export`，HTML 导出在 `AgentSession::export_to_html`，
 //! 预览链接拼装在 `kiana_core::config::get_share_viewer_url`。
@@ -235,9 +235,9 @@ fn share_trailing_entries(system_prompt: String, tools: Vec<AgentTool>) -> Trail
 pub struct ShareUploadSummary {
     /// `sessionShareDestination` 的解析结果。`Auto` 表示先试 Radius、未认证时回退 gist。
     pub destination: SessionShareDestination,
-    /// 将上传的 JSONL 记录数（header + 当前分支条目 + `kiana.share` 元数据）。
+    /// Radius 上传 JSONL 时的记录数（header + 当前分支条目 + `kiana.share` 元数据）。
     pub entry_count: usize,
-    /// 将上传的 JSONL 字节数（UTF-8）。
+    /// Radius 上传 JSONL 时的 UTF-8 字节数。
     pub byte_count: usize,
 }
 
@@ -246,15 +246,25 @@ impl ShareUploadSummary {
     ///
     /// 用户可见文案是稳定契约；修改时同步本文件的单元测试与 `docs/guide/sessions.md`。
     pub fn confirmation_message(&self) -> String {
+        let contents = match self.destination {
+            SessionShareDestination::Gist => "full session tree as HTML".to_string(),
+            SessionShareDestination::Radius => format!(
+                "current-branch JSONL ({} entries, {} bytes)",
+                self.entry_count, self.byte_count
+            ),
+            SessionShareDestination::Auto => format!(
+                "current-branch JSONL via Radius ({} entries, {} bytes); if Radius \
+                 authentication is unavailable, full session tree as HTML via private GitHub gist",
+                self.entry_count, self.byte_count
+            ),
+        };
         format!(
-            "Destination: {}\n\
-             Contents: {} entries, {} bytes (JSONL session export)\n\n\
+            "Destination: {}\nContents: {}\n\n\
              This upload includes the system prompt, tool definitions, all messages, and all \
              tool outputs. It may contain code and secrets. No redaction is performed.\n\n\
              Upload this session?",
             share_destination_description(self.destination),
-            self.entry_count,
-            self.byte_count
+            contents
         )
     }
 }
@@ -289,10 +299,10 @@ pub fn share_upload_summary_from_jsonl(
     }
 }
 
-/// 汇总当前会话分享导出的记录数与字节数，不写盘、不联网。
+/// 汇总 Radius JSONL 分享的记录数与字节数，不写盘、不联网。
 ///
 /// 序列化时带上与 [`export_session_for_share`] 相同的 `kiana.share` trailing 条目，
-/// 因此摘要字节数与最终上传的 JSONL 一致（时间戳与随机 id 长度固定，不改变字节数）。
+/// 因此摘要字节数与 Radius 最终上传的 JSONL 一致（时间戳与随机 id 长度固定，不改变字节数）。
 pub fn summarize_session_for_share(
     session: &AgentSession,
     destination: SessionShareDestination,
@@ -1234,18 +1244,18 @@ mod tests {
         assert_eq!(summary.destination, SessionShareDestination::Gist);
     }
 
-    /// 确认文案必须同时给出目的地、规模、上传内容与“可能含代码/密钥、不脱敏”的警告。
+    /// 确认文案必须按目标说明真实上传格式与范围。
     #[test]
-    fn confirmation_message_lists_destination_size_and_sensitive_contents() {
-        let summary = ShareUploadSummary {
+    fn confirmation_message_describes_the_actual_destination_payload() {
+        let radius = ShareUploadSummary {
             destination: SessionShareDestination::Radius,
             entry_count: 7,
             byte_count: 1234,
-        };
-        let message = summary.confirmation_message();
+        }
+        .confirmation_message();
         for expected in [
             "Destination: Radius (https://radius.kiana.dev)",
-            "7 entries, 1234 bytes (JSONL session export)",
+            "current-branch JSONL (7 entries, 1234 bytes)",
             "system prompt",
             "tool definitions",
             "all messages",
@@ -1255,10 +1265,31 @@ mod tests {
             "Upload this session?",
         ] {
             assert!(
-                message.contains(expected),
-                "missing {expected:?} in {message:?}"
+                radius.contains(expected),
+                "missing {expected:?} in {radius:?}"
             );
         }
+
+        let gist = ShareUploadSummary {
+            destination: SessionShareDestination::Gist,
+            entry_count: 7,
+            byte_count: 1234,
+        }
+        .confirmation_message();
+        assert!(gist.contains("full session tree as HTML"), "{gist:?}");
+        assert!(!gist.contains("7 entries"), "{gist:?}");
+        assert!(!gist.contains("1234 bytes"), "{gist:?}");
+
+        let auto = ShareUploadSummary {
+            destination: SessionShareDestination::Auto,
+            entry_count: 7,
+            byte_count: 1234,
+        }
+        .confirmation_message();
+        assert!(
+            auto.contains("if Radius authentication is unavailable, full session tree as HTML"),
+            "{auto:?}"
+        );
     }
 
     /// 选择器初始高亮第一项；`Cancel` 必须排在 `Share` 前面，避免回车误上传。
