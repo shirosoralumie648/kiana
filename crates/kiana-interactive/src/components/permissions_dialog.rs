@@ -164,6 +164,10 @@ pub enum PermissionRuleScope {
     Project,
     /// `<cwd>/.kiana/settings.local.json`（项目受信时才可写）。
     Local,
+    /// 管理员配置。
+    Managed,
+    /// 命令行授权。
+    Cli,
     /// 文件里找不到来源：managed policy 或 `--allow/--deny`；不可在此删除。
     ManagedOrCli,
 }
@@ -175,13 +179,15 @@ impl PermissionRuleScope {
             Self::User => "user",
             Self::Project => "project",
             Self::Local => "local",
+            Self::Managed => "managed",
+            Self::Cli => "CLI",
             Self::ManagedOrCli => "managed/cli",
         }
     }
 
     /// 是否是可编辑的文件作用域。
     pub fn is_editable(self) -> bool {
-        !matches!(self, Self::ManagedOrCli)
+        matches!(self, Self::User | Self::Project | Self::Local)
     }
 }
 
@@ -391,11 +397,15 @@ impl PermissionSnapshot {
         }
 
         // 3. 工作区根归因。第一项固定是 cwd，不加来源（UI 显示 “always included”）。
-        let roots = if workspace_roots.is_empty() {
-            vec![cwd.clone()]
-        } else {
-            workspace_roots
-        };
+        let mut roots = Vec::new();
+        for root in workspace_roots {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        if roots.is_empty() {
+            roots.push(cwd.clone());
+        }
         let mut workspace_scopes: Vec<Vec<PermissionRuleScope>> = vec![Vec::new(); roots.len()];
         for (index, root) in roots.iter().enumerate().skip(1) {
             let resolved = resolve_workspace_path(&cwd, root);
@@ -418,7 +428,11 @@ impl PermissionSnapshot {
                         let Some(text) = item.as_str() else {
                             continue;
                         };
-                        if resolve_workspace_path(&cwd, Path::new(text)) == resolved
+                        if !text.is_empty()
+                            && workspace_path_matches(
+                                &resolve_workspace_path(&cwd, Path::new(text)),
+                                &resolved,
+                            )
                             && !scopes.contains(&layer.scope)
                         {
                             scopes.push(layer.scope);
@@ -795,19 +809,23 @@ pub type SetModeCallback =
 
 /// 新增工作区目录的写回调。
 pub type AddDirectoryCallback =
-    Box<dyn FnMut(&Path, PermissionRuleScopeChoice) -> Result<(), String>>;
+    Box<dyn FnMut(&Path, PermissionRuleScopeChoice) -> Result<WorkspaceWrite, String>>;
 
 /// 删除工作区目录的写回调。
-pub type RemoveDirectoryCallback = Box<dyn FnMut(&Path) -> Result<(), String>>;
+pub type RemoveDirectoryCallback = Box<dyn FnMut(&Path) -> Result<WorkspaceWrite, String>>;
+
+/// Whether a workspace write completed during the callback.
+pub enum WorkspaceWrite {
+    /// The operation finished.
+    Complete,
+    /// The host will report the durable result with `complete_workspace_write`.
+    Pending,
+}
 
 /// 宿主提供的回调面。
 ///
-/// 所有写操作都返回 `Result`：`Err(text)` 会显示在输入/确认视图里并保持视图，便于原地
-/// 重试；`Ok(())` 表示宿主已接受操作（组件随后回到列表并显示成功 notice）。
-///
-/// 写盘是同步入队（`SettingsManager::update_project_permissions` 等），`flush().await`
-/// 与 `drain_errors()` 由宿主在 `spawn_local` 里完成；其延迟错误通过
-/// [`PermissionsDialog::set_notice`] 回填，不阻塞输入。
+/// 写操作的错误保留在输入或确认视图里。工作区操作可以返回 [`WorkspaceWrite::Pending`]，
+/// 等宿主通过 [`PermissionsDialog::complete_workspace_write`] 回填落盘结果。
 pub struct PermissionsCallbacks {
     /// 新增规则。
     pub on_add_rule: AddRuleCallback,
@@ -831,8 +849,8 @@ impl Default for PermissionsCallbacks {
             on_add_rule: Box::new(|_, _| Ok(())),
             on_delete_rule: Box::new(|_| Ok(())),
             on_set_mode: Box::new(|_, _| Ok(())),
-            on_add_directory: Box::new(|_, _| Ok(())),
-            on_remove_directory: Box::new(|_| Ok(())),
+            on_add_directory: Box::new(|_, _| Ok(WorkspaceWrite::Complete)),
+            on_remove_directory: Box::new(|_| Ok(WorkspaceWrite::Complete)),
             on_refresh: Box::new(|| {}),
             on_close: Box::new(|| {}),
         }
@@ -883,6 +901,7 @@ pub struct PermissionsDialog {
     selected_dir: usize,
     notice: Option<PanelNotice>,
     callbacks: PermissionsCallbacks,
+    workspace_write_pending: bool,
     focused: bool,
 }
 
@@ -904,6 +923,7 @@ impl PermissionsDialog {
             selected_dir: 0,
             notice: None,
             callbacks: options.callbacks,
+            workspace_write_pending: false,
             focused: false,
         };
         dialog.clamp_selections();
@@ -1045,13 +1065,37 @@ impl PermissionsDialog {
         rows
     }
 
-    /// 工作区根是否可删除：cwd（0）永远不可删；不可归因/来自 managed/CLI 的根不可删。
-    fn workspace_root_removable(&self, index: usize) -> bool {
+    fn workspace_read_only_reason(&self, index: usize) -> Option<&'static str> {
         if index == 0 {
-            return false;
+            return Some("The working directory cannot be removed.");
         }
         let scopes = self.workspace_scopes(index);
-        !scopes.is_empty() && scopes.iter().all(|scope| scope.is_editable())
+        match (
+            scopes.contains(&PermissionRuleScope::Managed),
+            scopes.contains(&PermissionRuleScope::Cli),
+        ) {
+            (true, true) => return Some("Managed and CLI directory. It cannot be removed here."),
+            (true, false) => {
+                return Some("Managed policy grants this directory. It cannot be removed here.");
+            }
+            (false, true) => {
+                return Some("The CLI grants this directory. It cannot be removed here.");
+            }
+            _ => {}
+        }
+        if scopes.is_empty() || scopes.contains(&PermissionRuleScope::ManagedOrCli) {
+            return Some("Managed or CLI directory. It cannot be removed here.");
+        }
+        if scopes.len() > 1 {
+            return Some("Multiple settings sources. This directory cannot be removed here.");
+        }
+        if !self.project_trusted && scopes != [PermissionRuleScope::User] {
+            return Some("This project is not trusted. The directory is read-only.");
+        }
+        if self.snapshot.mode.is_none() {
+            return Some("Permission checks are disabled. Change the mode first.");
+        }
+        None
     }
 
     fn clamp_selections(&mut self) {
@@ -1387,7 +1431,8 @@ impl PermissionsDialog {
                 };
             }
             "r" => (self.callbacks.on_refresh)(),
-            "d" => {
+
+            key if key == "d" || (workspace && kiana_tui::keys::matches_key(key, "delete")) => {
                 if workspace {
                     self.open_remove_directory_confirm();
                 } else {
@@ -1725,7 +1770,11 @@ impl PermissionsDialog {
                     self.view = PermissionsView::AddDirectoryScope {
                         path,
                         text,
-                        selected: self.default_scope_index(),
+                        selected: if self.project_trusted {
+                            1
+                        } else {
+                            self.default_scope_index()
+                        },
                         error: None,
                     };
                 }
@@ -1756,7 +1805,7 @@ impl PermissionsDialog {
         let roots = self.workspace_roots();
         for root in &roots {
             let root = resolve_workspace_path(&self.cwd, root);
-            if root == candidate {
+            if workspace_path_matches(&root, &candidate) {
                 return Err("This directory is already in the workspace.".to_string());
             }
         }
@@ -1826,23 +1875,8 @@ impl PermissionsDialog {
             };
             return;
         }
-        match (self.callbacks.on_add_directory)(&path, choice) {
-            Ok(()) => {
-                self.view = PermissionsView::WorkspaceList;
-                self.notice = Some(PanelNotice::info(format!(
-                    "Added directory {}",
-                    path.display()
-                )));
-            }
-            Err(error) => {
-                self.view = PermissionsView::AddDirectoryScope {
-                    path,
-                    text,
-                    selected,
-                    error: Some(error),
-                };
-            }
-        }
+        let result = (self.callbacks.on_add_directory)(&path, choice);
+        self.handle_workspace_write_result(result);
     }
 
     fn handle_remove_directory_confirm(&mut self, key: &str) {
@@ -1877,34 +1911,50 @@ impl PermissionsDialog {
             }
             return;
         }
-        let removable = self
+        if let Some(reason) = self
             .workspace_roots()
             .iter()
             .position(|candidate| candidate == &root)
-            .map(|index| self.workspace_root_removable(index))
-            .unwrap_or(false);
-        if !removable {
+            .and_then(|index| self.workspace_read_only_reason(index))
+        {
             self.view = PermissionsView::WorkspaceList;
-            self.notice = Some(PanelNotice::error(
-                "This directory comes from managed policy or the CLI and cannot be removed here.",
-            ));
+            self.notice = Some(PanelNotice::error(reason));
             return;
         }
-        match (self.callbacks.on_remove_directory)(&root) {
+        let result = (self.callbacks.on_remove_directory)(&root);
+        self.handle_workspace_write_result(result);
+    }
+
+    fn handle_workspace_write_result(&mut self, result: Result<WorkspaceWrite, String>) {
+        match result {
+            Ok(WorkspaceWrite::Pending) => {
+                self.workspace_write_pending = true;
+                self.notice = Some(PanelNotice::info("Saving workspace settings…"));
+            }
+            Ok(WorkspaceWrite::Complete) => self.complete_workspace_write(Ok(())),
+            Err(error) => self.complete_workspace_write(Err(error)),
+        }
+    }
+
+    /// Report the durable result of an asynchronous workspace edit.
+    pub fn complete_workspace_write(&mut self, result: Result<(), String>) {
+        self.workspace_write_pending = false;
+        self.notice = None;
+        let (message, error) = match &mut self.view {
+            PermissionsView::AddDirectoryScope { path, error, .. } => {
+                (format!("Added directory {}", path.display()), error)
+            }
+            PermissionsView::RemoveDirectoryConfirm { root, error, .. } => {
+                (format!("Removed directory {}", root.display()), error)
+            }
+            _ => return,
+        };
+        match result {
             Ok(()) => {
                 self.view = PermissionsView::WorkspaceList;
-                self.notice = Some(PanelNotice::info(format!(
-                    "Removed directory {}",
-                    root.display()
-                )));
+                self.notice = Some(PanelNotice::info(message));
             }
-            Err(error) => {
-                self.view = PermissionsView::RemoveDirectoryConfirm {
-                    root,
-                    selected,
-                    error: Some(error),
-                };
-            }
+            Err(message) => *error = Some(message),
         }
     }
 
@@ -2053,12 +2103,24 @@ impl PermissionsDialog {
             let description = match row {
                 WorkspaceRow::Add => String::new(),
                 WorkspaceRow::Root(0) => "working directory (always included)".to_string(),
-                WorkspaceRow::Root(index) => self
-                    .workspace_scopes(*index)
-                    .iter()
-                    .map(|scope| scope.label())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                WorkspaceRow::Root(index) => {
+                    let scopes = self.workspace_scopes(*index);
+                    let mut label = scopes
+                        .iter()
+                        .map(|scope| scope.label())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if self.workspace_read_only_reason(*index).is_some() {
+                        label.push_str(
+                            if scopes.len() > 1 && scopes.iter().all(|scope| scope.is_editable()) {
+                                " (read-only: multiple sources)"
+                            } else {
+                                " (read-only)"
+                            },
+                        );
+                    }
+                    label
+                }
             };
             let styled_label = if selected {
                 fg(ThemeColor::Accent, label)
@@ -2225,7 +2287,7 @@ impl PermissionsDialog {
                     " {}",
                     fg(
                         ThemeColor::Muted,
-                        "Enter select · Tab switch · Esc close · / filter · m mode · r refresh · d remove"
+                        "Enter select · d/Delete remove · Tab switch · Esc close · / filter · m mode · r refresh"
                     )
                 ));
             }
@@ -2401,17 +2463,13 @@ impl PermissionsDialog {
                     "   {}",
                     fg(ThemeColor::Text, &root.display().to_string())
                 ));
-                if !self
+                if let Some(reason) = self
                     .workspace_roots()
                     .iter()
                     .position(|candidate| candidate == root)
-                    .map(|index| self.workspace_root_removable(index))
-                    .unwrap_or(false)
+                    .and_then(|index| self.workspace_read_only_reason(index))
                 {
-                    lines.push(fg(
-                        ThemeColor::Warning,
-                        " This directory comes from managed policy or the CLI and cannot be removed here.",
-                    ));
+                    lines.push(fg(ThemeColor::Warning, &format!(" {reason}")));
                 }
                 lines.push(self.render_confirm_choice(*selected));
                 if let Some(error) = error {
@@ -2441,6 +2499,9 @@ impl Component for PermissionsDialog {
     }
 
     fn handle_input(&mut self, key_data: &str) {
+        if self.workspace_write_pending {
+            return;
+        }
         let view = self.view.clone();
         match view {
             PermissionsView::RuleList { .. } => self.handle_list_input(key_data, false),
@@ -2532,6 +2593,12 @@ fn resolve_workspace_path(cwd: &Path, path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     kiana_permissions::resolve_permission_path(cwd, &path.to_string_lossy())
+}
+
+pub(crate) fn workspace_path_matches(left: &Path, right: &Path) -> bool {
+    left == right
+        || std::fs::canonicalize(left)
+            .is_ok_and(|left| std::fs::canonicalize(right).is_ok_and(|right| left == right))
 }
 
 #[cfg(test)]

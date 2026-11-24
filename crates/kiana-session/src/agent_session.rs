@@ -1877,6 +1877,9 @@ pub(crate) struct Core {
     auto_approve_ask: AtomicBool,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
+    /// Settings layers used to attribute workspace roots throughout the session.
+    workspace_config_layers: Mutex<ConfigLayers>,
+    workspace_edit_lock: Mutex<()>,
     /// Hook 执行器；配置解析失败时为 `None`（hook 初始化失败不阻断会话启动）。
     hook_runner: Mutex<Option<Arc<HookRunner>>>,
     /// 本回合共享的 hook 状态（deny 上限、`KIANA_HOOK_DEPTH` 继承）。
@@ -2224,6 +2227,18 @@ fn load_session_config_layers(
         }
     }
     (layers, errors)
+}
+
+const WORKSPACE_DIRECTORY_KEYS: [&str; 3] = ["addDirs", "workspaceRoots", "additionalDirectories"];
+
+fn workspace_paths(cwd: &Path, permissions: &JsonValue) -> impl Iterator<Item = PathBuf> {
+    WORKSPACE_DIRECTORY_KEYS
+        .iter()
+        .filter_map(|key| permissions.get(key).and_then(JsonValue::as_array))
+        .flatten()
+        .filter_map(JsonValue::as_str)
+        .filter(|path| !path.is_empty())
+        .map(|path| kiana_permissions::resolve_permission_path(cwd, path))
 }
 
 /// 去掉 `permissions` 顶层的 `null`。
@@ -2882,6 +2897,8 @@ impl Core {
             permissions_disabled,
             auto_approve_ask: AtomicBool::new(false),
             additional_writable_roots: Mutex::new(Vec::new()),
+            workspace_config_layers: Mutex::new(config_layers),
+            workspace_edit_lock: Mutex::new(()),
             memory,
             output_language,
             continuity,
@@ -6200,6 +6217,7 @@ impl Core {
         if normalized.is_empty() {
             return;
         }
+        let _workspace_edit = lock(&self.workspace_edit_lock);
         let mut changed = false;
         {
             let mut extra = lock(&self.additional_writable_roots);
@@ -17746,6 +17764,182 @@ impl AgentSession {
     /// 批量追加可写工作区根；只重建一次工具定义。
     pub fn add_permission_directories(&self, paths: impl IntoIterator<Item = PathBuf>) {
         self.core.add_permission_directories(paths);
+    }
+
+    /// Settings and CLI sources retained from the active session configuration.
+    pub fn workspace_directory_sources(&self) -> Vec<(ConfigLayerSource, PathBuf)> {
+        let cwd = Path::new(&self.core.cwd);
+        let mut sources = Vec::new();
+        {
+            let layers = lock(&self.core.workspace_config_layers);
+            for layer in layers.layers() {
+                if let Some(permissions) = layer.value.get("permissions") {
+                    sources
+                        .extend(workspace_paths(cwd, permissions).map(|path| (layer.source, path)));
+                }
+            }
+        }
+        sources.extend(
+            lock(&self.core.additional_writable_roots)
+                .iter()
+                .map(|path| {
+                    (
+                        ConfigLayerSource::CliFlag,
+                        kiana_permissions::resolve_permission_path(cwd, &path.to_string_lossy()),
+                    )
+                }),
+        );
+        sources
+    }
+
+    /// Validate that the proposed layer edit changes the effective settings grant for this root.
+    pub fn validate_workspace_directory_edit(
+        &self,
+        source: ConfigLayerSource,
+        root: &Path,
+        permissions: &JsonValue,
+        add: bool,
+    ) -> Result<(), String> {
+        if self.permission_mode().is_none() {
+            return Err("Permission checks are disabled. Change the mode first.".to_string());
+        }
+        if !matches!(
+            source,
+            ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
+        ) || (source != ConfigLayerSource::User
+            && !self.core.settings_manager.is_project_trusted())
+        {
+            return Err("This settings source is read-only.".to_string());
+        }
+        let cwd = Path::new(&self.core.cwd);
+        let engine_roots = self
+            .permission_policy()
+            .map(|policy| policy.workspace_roots)
+            .unwrap_or_default();
+        let canonical = std::fs::canonicalize(root).ok();
+        let same_root = |path: &Path| {
+            path == root
+                || canonical.as_ref().is_some_and(|target| {
+                    std::fs::canonicalize(path).is_ok_and(|path| &path == target)
+                })
+        };
+        if engine_roots.first().is_some_and(|cwd| same_root(cwd)) {
+            return Err("The working directory cannot be removed.".to_string());
+        }
+        let sources = self.workspace_directory_sources();
+        if sources
+            .iter()
+            .any(|(candidate, path)| *candidate != source && same_root(path))
+        {
+            return Err(
+                "This directory is granted by another settings source or the CLI.".to_string(),
+            );
+        }
+        let layers = lock(&self.core.workspace_config_layers);
+        let other_roots = |permissions: &JsonValue| -> std::collections::BTreeSet<PathBuf> {
+            workspace_paths(cwd, permissions)
+                .filter(|path| !same_root(path))
+                .collect()
+        };
+        let previous = layers
+            .layers()
+            .iter()
+            .find(|layer| layer.source == source)
+            .and_then(|layer| layer.value.get("permissions"))
+            .map(other_roots)
+            .unwrap_or_default();
+        if previous != other_roots(permissions) {
+            return Err(
+                "Workspace settings changed outside this session. Restart to load them."
+                    .to_string(),
+            );
+        }
+        let changed = Self::workspace_layers_with_edit(&layers, source, permissions);
+        let effective = changed.resolve();
+        let remains = effective
+            .value()
+            .get("permissions")
+            .is_some_and(|permissions| {
+                workspace_paths(cwd, permissions).any(|path| same_root(&path))
+            });
+        if remains != add {
+            return Err(
+                "A higher-priority settings layer prevents this workspace change.".to_string(),
+            );
+        }
+        if add && engine_roots.iter().any(|path| same_root(path)) {
+            return Err("This directory is already in the workspace.".to_string());
+        }
+        Ok(())
+    }
+
+    fn workspace_layers_with_edit(
+        layers: &ConfigLayers,
+        source: ConfigLayerSource,
+        permissions: &JsonValue,
+    ) -> ConfigLayers {
+        let mut edited = ConfigLayers::new();
+        for layer in layers
+            .layers()
+            .iter()
+            .filter(|layer| layer.source != source)
+        {
+            edited.push(layer.clone());
+        }
+        edited.push(ConfigLayer::new(
+            source,
+            sanitize_config_layer_value(serde_json::json!({"permissions": permissions})),
+        ));
+        edited
+    }
+
+    /// Apply a persisted workspace grant to the engine and rebuild sandboxed tools.
+    pub fn apply_workspace_directory_edit(
+        &self,
+        source: ConfigLayerSource,
+        root: &Path,
+        permissions: &JsonValue,
+        add: bool,
+    ) {
+        let _workspace_edit = lock(&self.core.workspace_edit_lock);
+        let cwd = Path::new(&self.core.cwd);
+        let previous_roots = {
+            let mut layers = lock(&self.core.workspace_config_layers);
+            let roots = layers
+                .layers()
+                .iter()
+                .find(|layer| layer.source == source)
+                .and_then(|layer| layer.value.get("permissions"))
+                .map(|permissions| workspace_paths(cwd, permissions).collect::<Vec<_>>())
+                .unwrap_or_default();
+            *layers = Self::workspace_layers_with_edit(&layers, source, permissions);
+            roots
+        };
+        let engine = lock(&self.core.permissions).clone();
+        if let Some(engine) = engine {
+            if add {
+                if !engine
+                    .policy()
+                    .workspace_roots
+                    .iter()
+                    .any(|existing| existing == root)
+                {
+                    engine.add_workspace_root(root);
+                }
+            } else {
+                // The source snapshot is updated only after persistence. Recheck every
+                // independent source here, including runtime roots added during the write.
+                let retained = self.workspace_directory_sources();
+                let revoked: Vec<_> = previous_roots
+                    .into_iter()
+                    .filter(|path| !retained.iter().any(|(_, active)| active == path))
+                    .collect();
+                if !revoked.is_empty() {
+                    engine.remove_workspace_roots(&revoked);
+                }
+            }
+            self.core.refresh_execution_policy_and_tools();
+        }
     }
 
     /// 当前权限模式；权限引擎未启用时返回 `None`。

@@ -347,6 +347,7 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         "Toggle session sort mode",
     );
     add("app.session.rename", one("ctrl+r"), "Rename session");
+    add("app.session.preview", one("f3"), "Toggle session preview");
     add("app.session.delete", one("ctrl+d"), "Delete session");
     add(
         "app.session.deleteNoninvasive",
@@ -923,7 +924,7 @@ impl KeybindingsManager {
     /// Rust 的 `IndexMap` 可能来自任意顺序，构造时统一归一（`getUserBindings()` 的返回值
     /// 在 TS 里同样经对象展开，键序不变）。
     ///
-    /// 默认表取调用时刻 [`keybindings`] 的克隆（90 项），构造器内部立即完成一次全量解析，
+    /// 默认表取调用时刻 [`keybindings`] 的克隆，构造器内部立即完成一次全量解析，
     /// 因此返回后 `get_resolved_bindings()` / `get_conflicts()` 已可用。`config_path` 仅
     /// 保存给 [`KeybindingsManager::reload`]，`None` 时重载是 no-op。
     pub fn new(user_bindings: KeybindingsConfig, config_path: Option<PathBuf>) -> Self {
@@ -1093,8 +1094,8 @@ mod tests {
 
     #[test]
     fn default_tables_have_expected_sizes() {
-        assert_eq!(app_keybindings().len(), 43);
-        assert_eq!(keybindings().len(), 90);
+        assert_eq!(app_keybindings().len(), 44);
+        assert_eq!(keybindings().len(), 91);
     }
 
     #[test]

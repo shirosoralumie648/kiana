@@ -168,10 +168,10 @@ fn whole_schema_matches_the_typescript_golden() {
 }
 
 #[test]
-fn schema_has_ninety_one_properties_in_keybindings_order() {
+fn schema_has_ninety_two_properties_in_keybindings_order() {
     let schema = read_fixture_json("keybindings_schema.json");
     let properties = schema["properties"].as_object().unwrap();
-    assert_eq!(properties.len(), 91);
+    assert_eq!(properties.len(), 92);
     let keys: Vec<&str> = properties.keys().map(String::as_str).collect();
     assert_eq!(keys[0], "$schema");
     let expected: Vec<&str> = keybindings().keys().map(String::as_str).collect();

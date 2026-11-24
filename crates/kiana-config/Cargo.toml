@@ -43,7 +43,8 @@ futures = { workspace = true }
 # 分层配置的 canonical JSON SHA256（layers.rs；与 codex `version_for_toml` 同一做法）。
 sha2 = { workspace = true }
 
-[dev-dependencies]
 tempfile = { workspace = true }
+
+[dev-dependencies]
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

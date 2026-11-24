@@ -112,6 +112,8 @@ use super::session_selector_search::{
     NameFilter, SortMode, filter_and_sort_session_refs, has_session_name,
 };
 
+const SESSION_PREVIEW_KEYBINDING: &str = "app.session.preview";
+
 /// 会话作用域（TS `SessionScope`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionScope {
@@ -654,7 +656,7 @@ impl SessionSelectorHeader {
         }
     }
 
-    fn render(&mut self, width: usize) -> Vec<String> {
+    fn render(&mut self, width: usize, preview_keys: &[String]) -> Vec<String> {
         self.sync_status();
 
         let title = if self.scope == SessionScope::Current {
@@ -761,13 +763,16 @@ impl SessionSelectorHeader {
                 sep,
                 fg(ThemeColor::Muted, "re:<pattern> regex · \"phrase\" exact")
             );
-            let mut hint2_parts = vec![
+            let mut hint2_parts = Vec::new();
+            if !preview_keys.is_empty() {
+                hint2_parts.push(raw_key_hint(&preview_keys.join("/"), "preview"));
+            }
+            hint2_parts.extend([
                 key_hint("app.session.toggleSort", "sort"),
                 key_hint("app.session.toggleNamedFilter", "named"),
                 key_hint("app.session.delete", "delete"),
                 key_hint("app.session.togglePath", &format!("path {path_state}")),
-                raw_key_hint("→", "preview"),
-            ];
+            ]);
             if self.show_rename_hint {
                 hint2_parts.push(key_hint("app.session.rename", "rename"));
             }
@@ -1881,15 +1886,11 @@ impl SessionList {
             .min((self.filtered_sessions.len() as isize - 1).max(0));
     }
 
-    /// `→`（`tui.editor.cursorRight`）：展开/收起选中项的 transcript 预览。
-    ///
-    /// 搜索词为空时方向键本来就没有移动光标的需求，因此拦截；预览展开后即使搜索框有内容，
-    /// `→` 也优先用于收起（按键语义保持“再按一次收起”）。收起时丢弃缓存，下次展开重新
-    /// 读取，避免展示过期快照。
+    /// 展开/收起选中项的 transcript 预览。每次重新展开时读取最新内容。
     fn toggle_preview(&mut self) {
         if self.preview_expanded {
             self.close_preview();
-        } else {
+        } else if self.selected_node().is_some() {
             self.preview_expanded = true;
             self.refresh_preview();
         }
@@ -2097,13 +2098,19 @@ impl SessionList {
     /// 宽度小于 [`PREVIEW_MIN_PANEL_WIDTH`] 时列表与预览挤在一起无法阅读，直接隐藏列表。
     fn render_preview_overlay(&self, width: usize) -> Vec<String> {
         let mut lines = self.render_preview_panel(width);
-        lines.push(String::new());
-        lines.push(truncate_to_width(
-            &raw_key_hint("→", "back to list"),
-            width,
-            "",
-            false,
-        ));
+        let mut keys = self.keybindings.get_keys(SESSION_PREVIEW_KEYBINDING);
+        if keys.is_empty() {
+            keys = get_keybindings().get_keys("tui.editor.cursorRight");
+        }
+        if !keys.is_empty() {
+            lines.push(String::new());
+            lines.push(truncate_to_width(
+                &raw_key_hint(&keys.join("/"), "back to list"),
+                width,
+                "…",
+                false,
+            ));
+        }
         lines
     }
 
@@ -2269,7 +2276,7 @@ impl SessionList {
     ///    （使用构造时注入的 keybindings，其余键用全局 `get_keybindings()`）、togglePath、
     ///    delete/deleteNoninvasive、rename、`→` 展开/收起预览。
     /// 3. 其余按键先标记 `selection_touched`，再依次处理上下/翻页/确认/取消/提交；上下/翻页
-    ///    改变选中项后立即刷新预览；都匹配不上时交给搜索框并重新过滤（过滤同样会刷新预览）。
+    ///    改变选中项后立即刷新预览；专用预览键独立于搜索内容。其余按键交给搜索框并重新过滤。
     ///
     /// 入口先 `sync_from_core`，让后台加载结果先反映到列表；会改动列表的回调分支结束后
     /// 也会再同步一次。
@@ -2414,6 +2421,11 @@ impl SessionList {
                     callback(&path);
                 }
             }
+        } else if self
+            .keybindings
+            .matches(key_data, SESSION_PREVIEW_KEYBINDING)
+        {
+            self.toggle_preview();
         } else {
             // 其余按键（可打印字符、退格、方向键等）交给搜索框；每次输入后重新过滤。
             self.search_input.handle_input(key_data);
@@ -2846,7 +2858,11 @@ impl Component for SessionSelectorComponent {
         if self.mode == SelectorMode::List {
             let header_lines = {
                 let mut core = self.core.borrow_mut();
-                core.header.render(width)
+                let preview_keys = self
+                    .session_list
+                    .keybindings
+                    .get_keys(SESSION_PREVIEW_KEYBINDING);
+                core.header.render(width, &preview_keys)
             };
             lines.extend(header_lines);
             lines.push(String::new());

@@ -174,6 +174,19 @@ fn bash_error_and_cancelled_status_lines() {
 }
 
 #[test]
+fn bash_historical_result_without_exit_code_still_completes() {
+    kiana_theme::init_theme(Some("dark"), false);
+    let mut component = bash(render_callback());
+    component.append_output("historical output");
+    component.set_complete(None, false, None, None);
+    let rendered = visible_lines(&mut component, 80).join("\n");
+    assert!(rendered.contains("historical output"), "{rendered}");
+    assert!(!rendered.contains("Running..."), "{rendered}");
+    assert!(!rendered.contains("Bash command failed:"), "{rendered}");
+    assert!(!rendered.contains("(exit "), "{rendered}");
+}
+
+#[test]
 fn bash_hidden_line_count_and_expand_hint() {
     kiana_theme::init_theme(Some("dark"), false);
     let lines = (1..=30)

@@ -22,8 +22,7 @@
 //!
 //! ## 在 crate 中的位置
 //!
-//! 键位集合、顺序与描述全部来自父模块的 [`keybindings`]（90 项：47 个 `tui.*` +
-//! 43 个 `app.*`）；本文件不定义任何键位，只把这张表渲染成 TypeBox 形态的 JSON。
+//! 键位集合、顺序与描述全部来自父模块的 [`keybindings`]，按定义表渲染成 TypeBox 形态的 JSON。
 //! 当前仓库中的调用方只有本文件的单元测试与 `tests/keybindings_schema.rs`，后者用
 //! `tests/fixtures/keybindings_schema.json`（TS 生成）做逐字节比对——所以属性顺序、
 //! 描述文本与嵌套结构都是冻结契约，不能排序、去重或改写。
@@ -58,11 +57,11 @@ use super::keybindings;
 
 /// `KeybindingsSchema` 的 JSON 值（TypeBox `Type.Object` 形态）。
 ///
-/// `properties` = `$schema` + [`keybindings`] 的 90 个 id；每个键位是
+/// `properties` = `$schema` + [`keybindings`] 的全部 id；每个键位是
 /// `{anyOf: [KeyIdSchema, {type: "array", items: KeyIdSchema}], description}`
 /// （`Type.Optional` 在 JSON 里没有标记）；`additionalProperties` 是同一个联合（完整副本）。
 ///
-/// 每次调用都重建整棵结构（91 个属性，另加 `additionalProperties` 的一份联合）；反复
+/// 每次调用都重建整棵结构，另加 `additionalProperties` 的一份联合；反复
 /// 使用请取 [`KEYBINDINGS_SCHEMA`]。返回值是 TypeBox 对象的原始形态：
 /// `$schema`/`$id`/`$comment` 外壳和 `$defs` 去重属于生成脚本阶段（见模块文档）。
 pub fn keybindings_schema() -> Value {
@@ -113,13 +112,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_has_ninety_one_properties_in_keybindings_order() {
+    fn schema_has_ninety_two_properties_in_keybindings_order() {
         let schema = keybindings_schema();
         let properties = schema
             .get("properties")
             .and_then(Value::as_object)
             .expect("properties");
-        assert_eq!(properties.len(), 91);
+        assert_eq!(properties.len(), 92);
         let keys: Vec<&str> = properties.keys().map(String::as_str).collect();
         assert_eq!(keys[0], "$schema");
         let expected: Vec<&str> = keybindings().keys().map(String::as_str).collect();

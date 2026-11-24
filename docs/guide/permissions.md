@@ -394,7 +394,7 @@ settings 的 `permissions.mode` 与 `permissions.defaultMode` 同时存在时，
 - **损坏的本地文件会被跳过**：`settings.local.json` 解析失败时该层不生效，其中的 `deny` 规则可能暂时失效；写回路径会报错且不会覆盖坏文件。
 - **并发审批不去重**：同时发起的两个相同调用会各自询问一次。
 - **CLI 规则不持久化**：`--allow` / `--deny` / `--add-dir` 只影响当前进程。
-- **`/permissions` 面板**：TUI 中输入 `/permissions` 打开权限面板，可查看/新增/删除规则、切换模式、管理工作区目录；`--print` 文本模式会直接输出权限文本。启动参数与 settings 仍然优先；工作区目录删除当前版本尚未接线，会提示不支持。可以用 `/trust` 管理项目信任。
+- **`/permissions` 面板**　在 TUI 中可查看和编辑规则、切换模式、管理工作区目录；`--print` 模式输出权限文本。在 Workspace 页选中仅由一份可编辑设置授予的目录，按 `d` 或 `Delete`，再按 `y` 确认。保存后，本次会话的权限检查与后续工具执行立即采用更新后的目录，重启也会读取新配置。工作目录、CLI 或托管策略授予的目录，以及由多份配置同时授予的目录会标为只读。项目和本地设置需要项目信任，可用 `/trust` 管理。
 - **`apply_patch` 的权限分类**：与 `edit`/`write` 同为「写」，`workspace` / `accept-edits` 对工作区内目标自动放行；目标路径来自补丁解析，客户端自报的路径会被忽略。
 - **MCP 服务器开关尚未接线**：`permissions.enabledMcpjsonServers`、`disabledMcpjsonServers`、`allowedMcpServers`、`deniedMcpServers` 目前只参与配置解析与合并，未发现运行期的 MCP 服务器过滤调用；不要依赖它们做访问控制。
 

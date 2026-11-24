@@ -221,3 +221,104 @@ fn local_permission_update_preserves_other_fields_and_skips_noop_writes() {
     assert!(!changed);
     assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
 }
+
+#[tokio::test]
+async fn committed_permissions_track_the_actual_file_write() {
+    let dir = tempfile::tempdir().expect("temp");
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let file = agent.join("settings.json");
+    let initial = json!({"permissions": {"addDirs": ["old"]}, "theme": "dark"});
+    std::fs::write(&file, initial.to_string()).unwrap();
+    let manager = SettingsManager::create(&dir.path().to_string_lossy(), &agent.to_string_lossy());
+    let expected = manager.get_global_settings().raw("permissions");
+    let next = json!({"addDirs": ["new"]});
+
+    let mut perms = std::fs::metadata(&file).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&file, perms).unwrap();
+    assert!(
+        manager
+            .commit_permissions(SettingsScope::Global, expected.clone(), next.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(manager.get_global_settings().raw("permissions"), expected);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap(),
+        initial
+    );
+
+    #[cfg(unix)]
+    let perms = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::Permissions::from_mode(0o600)
+    };
+    #[cfg(not(unix))]
+    let perms = {
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(false);
+        perms
+    };
+    std::fs::set_permissions(&file, perms).unwrap();
+    manager
+        .commit_permissions(SettingsScope::Global, expected, next.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get_global_settings().raw("permissions"),
+        Some(next.clone())
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(persisted, json!({"permissions": next, "theme": "dark"}));
+}
+
+#[test]
+fn first_settings_writer_merges_a_file_created_before_it_acquires_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let file = agent.join("settings.json");
+    let storage = FileSettingsStorage::new(&dir.path().to_string_lossy(), &agent.to_string_lossy());
+    let independent = json!({"permissions": {"addDirs": ["/outside"]}});
+    storage
+        .with_lock(SettingsScope::Global, &mut |current| {
+            let mut root = if let Some(current) = current {
+                serde_json::from_str::<serde_json::Value>(current).unwrap()
+            } else {
+                // Simulate another process completing its first write before this writer locks.
+                std::fs::write(&file, independent.to_string()).unwrap();
+                json!({})
+            };
+            root["theme"] = json!("dark");
+            Ok(Some(root.to_string()))
+        })
+        .unwrap();
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(persisted["theme"], "dark");
+    assert_eq!(persisted["permissions"], independent["permissions"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn committed_global_permissions_preserve_existing_settings_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    let target = dir.path().join("linked-settings.json");
+    std::fs::write(&target, r#"{"theme":"dark"}"#).unwrap();
+    let link = agent.join("settings.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let manager = SettingsManager::create(&dir.path().to_string_lossy(), &agent.to_string_lossy());
+    let next = json!({"addDirs": ["/outside"]});
+    manager
+        .commit_permissions(SettingsScope::Global, None, next.clone())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_link(link).unwrap(), target);
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(target).unwrap()).unwrap();
+    assert_eq!(persisted, json!({"theme": "dark", "permissions": next}));
+}

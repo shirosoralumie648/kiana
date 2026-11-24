@@ -27,8 +27,6 @@
 //!
 //! # 已知差距
 //!
-//! - 删除工作区目录需要 `AgentSession::set_permission_workspace_roots`（设计 §3.7），
-//!   当前后端未提供；回调返回明确错误，不静默改内存。
 //! - Local/User 的规则删除使用“解析后等值匹配”，与面板展示的去重规则一致；文件里
 //!   无法解析的条目会原样保留。
 //! - 写操作后的快照刷新会先 `SettingsManager::flush()` 再读取文件层，并把
@@ -38,17 +36,18 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
-use kiana_config::settings::SettingsManager;
+use kiana_config::settings::layers::ConfigLayerSource;
 use kiana_config::settings::permissions as permissions_settings;
+use kiana_config::settings::{SettingsManager, SettingsScope, SettingsValueError};
 use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_session::agent_session::AgentSession;
 use serde_json::{Map, Value};
 
 use crate::components::permissions_dialog::{
     ModePersistenceScope, PanelNotice, PermissionRuleScope, PermissionRuleScopeChoice,
-    PermissionSnapshot, PermissionSnapshotInput, PermissionsCallbacks, PermissionsDialog,
-    PermissionsDialogOptions, collect_settings_layers, parse_settings_rule_value,
-    parse_shorthand_rule_value,
+    PermissionSettingsLayer, PermissionSnapshot, PermissionSnapshotInput, PermissionsCallbacks,
+    PermissionsDialog, PermissionsDialogOptions, WorkspaceWrite, collect_settings_layers,
+    parse_settings_rule_value, parse_shorthand_rule_value, workspace_path_matches,
 };
 
 use super::super::{InteractiveMode, InteractiveModeInner};
@@ -129,17 +128,50 @@ impl InteractiveMode {
                     let weak = weak.clone();
                     let cwd = cwd.clone();
                     Box::new(move |path, choice| {
-                        add_directory_to_scope(&session, &settings, &cwd, path, choice)?;
-                        schedule_refresh(&slot, &session, &settings, &weak, true);
-                        Ok(())
+                        let source = match choice {
+                            PermissionRuleScopeChoice::User => ConfigLayerSource::User,
+                            PermissionRuleScopeChoice::Project => ConfigLayerSource::Project,
+                            PermissionRuleScopeChoice::Local => ConfigLayerSource::Local,
+                        };
+                        schedule_workspace_write(
+                            &slot,
+                            &session,
+                            &settings,
+                            &weak,
+                            WorkspaceEdit {
+                                cwd: cwd.clone(),
+                                root: path.to_path_buf(),
+                                source,
+                                add: true,
+                            },
+                        );
+                        Ok(WorkspaceWrite::Pending)
                     })
                 },
-                on_remove_directory: Box::new(|_path| {
-                    Err(
-                        "Removing workspace directories is not supported yet; edit the settings file directly."
-                            .to_string(),
-                    )
-                }),
+                on_remove_directory: {
+                    let session = session.clone();
+                    let settings = settings.clone();
+                    let slot = Rc::clone(&slot);
+                    let weak = weak.clone();
+                    let cwd = cwd.clone();
+                    Box::new(move |root| {
+                        let snapshot = build_snapshot(&session, &settings, &cwd);
+                        let source = workspace_removal_source(&snapshot, root)?;
+                        schedule_workspace_write(
+                            &slot,
+                            &session,
+                            &settings,
+                            &weak,
+                            WorkspaceEdit {
+                                cwd: cwd.clone(),
+                                root: root.to_path_buf(),
+                                source,
+                                add: false,
+                            },
+                        );
+                        Ok(WorkspaceWrite::Pending)
+                    })
+                },
                 on_refresh: {
                     let session = session.clone();
                     let settings = settings.clone();
@@ -180,7 +212,28 @@ fn build_snapshot(
     cwd: &Path,
 ) -> PermissionSnapshot {
     let policy = session.permission_policy();
-    let (layers, errors) = collect_settings_layers(settings, cwd);
+    let (mut layers, errors) = collect_settings_layers(settings, cwd);
+    let mut workspace_roots = policy
+        .as_ref()
+        .map(|policy| policy.workspace_roots.clone())
+        .unwrap_or_else(|| vec![cwd.to_path_buf()]);
+    for (source, root) in session.workspace_directory_sources() {
+        let scope = match source {
+            ConfigLayerSource::User => PermissionRuleScope::User,
+            ConfigLayerSource::Project => PermissionRuleScope::Project,
+            ConfigLayerSource::Local => PermissionRuleScope::Local,
+            ConfigLayerSource::CliFlag => PermissionRuleScope::Cli,
+            source if source.is_policy_source() => PermissionRuleScope::Managed,
+            _ => PermissionRuleScope::ManagedOrCli,
+        };
+        if source == ConfigLayerSource::CliFlag && !workspace_roots.contains(&root) {
+            workspace_roots.push(root.clone());
+        }
+        layers.push(PermissionSettingsLayer::new(
+            scope,
+            Some(serde_json::json!({"addDirs": [root.to_string_lossy()]})),
+        ));
+    }
     PermissionSnapshot::build(PermissionSnapshotInput {
         cwd: cwd.to_path_buf(),
         mode: policy
@@ -192,10 +245,7 @@ fn build_snapshot(
             .as_ref()
             .map(|policy| policy.rules.clone())
             .unwrap_or_default(),
-        workspace_roots: policy
-            .as_ref()
-            .map(|policy| policy.workspace_roots.clone())
-            .unwrap_or_else(|| vec![cwd.to_path_buf()]),
+        workspace_roots,
         session_allow_count: session.permission_session_allow_count(),
         layers,
         errors,
@@ -357,7 +407,9 @@ fn delete_rule_from_scopes(
                 })
                 .map_err(|error| error.to_string())?;
             }
-            PermissionRuleScope::ManagedOrCli => {
+            PermissionRuleScope::Managed
+            | PermissionRuleScope::Cli
+            | PermissionRuleScope::ManagedOrCli => {
                 return Err(
                     "This rule is enforced by managed policy or the CLI and cannot be removed here."
                         .to_string(),
@@ -486,71 +538,215 @@ fn set_mode_value_in_place(permissions: &mut Value, mode: &Value) {
     }
 }
 
-/// 新增工作区目录：写盘 + 同步运行期。
-fn add_directory_to_scope(
+const DIRECTORY_KEYS: [&str; 3] = ["addDirs", "workspaceRoots", "additionalDirectories"];
+
+struct WorkspaceEdit {
+    cwd: PathBuf,
+    root: PathBuf,
+    source: ConfigLayerSource,
+    add: bool,
+}
+
+fn schedule_workspace_write(
+    slot: &DialogSlot,
     session: &AgentSession,
     settings: &SettingsManager,
-    cwd: &Path,
-    path: &Path,
-    choice: PermissionRuleScopeChoice,
-) -> Result<(), String> {
-    let text = path.to_string_lossy().to_string();
-    match choice {
-        PermissionRuleScopeChoice::Project => {
-            preflight_permissions_object(settings.project_permissions().as_ref())?;
-            settings
-                .update_project_permissions(|current| append_directory_value(current, &text))
-                .map_err(|error| error.to_string())?;
+    weak: &Weak<RefCell<InteractiveModeInner>>,
+    edit: WorkspaceEdit,
+) {
+    let dialog = slot.borrow().as_ref().map(Rc::downgrade);
+    let session = session.clone();
+    let settings = settings.clone();
+    let weak = weak.clone();
+    tokio::task::spawn_local(async move {
+        let result = persist_workspace_edit(&session, &settings, &edit).await;
+        if let Some(dialog) = dialog.and_then(|dialog| dialog.upgrade()) {
+            let snapshot = build_snapshot(&session, &settings, &edit.cwd);
+            let mut dialog = dialog.borrow_mut();
+            dialog.set_snapshot(snapshot);
+            dialog.complete_workspace_write(result);
         }
-        PermissionRuleScopeChoice::Local => {
-            let settings_path = permissions_settings::local_settings_path(cwd);
-            permissions_settings::update_permissions_file(&settings_path, |permissions| {
-                Ok(append_directory_in_place(permissions, &text))
-            })
-            .map_err(|error| error.to_string())?;
+        if let Some(inner) = weak.upgrade() {
+            InteractiveMode { inner }.request_render();
         }
-        PermissionRuleScopeChoice::User => {
-            preflight_permissions_object(
-                settings.get_global_settings().raw("permissions").as_ref(),
-            )?;
-            settings
-                .update_global_permissions(|current| append_directory_value(current, &text))
-                .map_err(|error| error.to_string())?;
-        }
+    });
+}
+
+fn workspace_removal_source(
+    snapshot: &PermissionSnapshot,
+    root: &Path,
+) -> Result<ConfigLayerSource, String> {
+    let Some(index) = snapshot
+        .workspace_roots
+        .iter()
+        .position(|candidate| candidate == root)
+    else {
+        return Err("This directory is no longer in the workspace.".to_string());
+    };
+    match snapshot.workspace_scopes[index].as_slice() {
+        [PermissionRuleScope::User] => Ok(ConfigLayerSource::User),
+        [PermissionRuleScope::Project] => Ok(ConfigLayerSource::Project),
+        [PermissionRuleScope::Local] => Ok(ConfigLayerSource::Local),
+        _ => Err("This directory has no single writable settings source.".to_string()),
     }
-    session.add_permission_directory(path.to_path_buf());
+}
+
+async fn persist_workspace_edit(
+    session: &AgentSession,
+    settings: &SettingsManager,
+    edit: &WorkspaceEdit,
+) -> Result<(), String> {
+    let update = |permissions: &mut Value| {
+        let changed = edit_workspace_permissions(permissions, edit)?;
+        session.validate_workspace_directory_edit(
+            edit.source,
+            &edit.root,
+            permissions,
+            edit.add,
+        )?;
+        Ok::<_, String>(changed)
+    };
+    let permissions = match edit.source {
+        ConfigLayerSource::Local => {
+            let mut saved = Value::Null;
+            permissions_settings::update_permissions_file(
+                &permissions_settings::local_settings_path(&edit.cwd),
+                |permissions| {
+                    update(permissions).map_err(SettingsValueError::new)?;
+                    saved = permissions.clone();
+                    Ok(true)
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            saved
+        }
+        ConfigLayerSource::User | ConfigLayerSource::Project => {
+            let (scope, expected) = if edit.source == ConfigLayerSource::User {
+                (
+                    SettingsScope::Global,
+                    settings.get_global_settings().raw("permissions"),
+                )
+            } else {
+                (SettingsScope::Project, settings.project_permissions())
+            };
+            let mut permissions = expected.clone().unwrap_or(Value::Null);
+            update(&mut permissions)?;
+            settings
+                .commit_permissions(scope, expected, permissions.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            permissions
+        }
+        _ => return Err("This settings source is read-only.".to_string()),
+    };
+    session.apply_workspace_directory_edit(edit.source, &edit.root, &permissions, edit.add);
     Ok(())
 }
 
-fn append_directory_value(current: Option<&Value>, path: &str) -> Value {
-    let mut value = current
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    append_directory_in_place(&mut value, path);
-    value
-}
-
-/// 返回是否有改动（用于 `update_permissions_file` 的写盘判断）。
-fn append_directory_in_place(permissions: &mut Value, path: &str) -> bool {
-    let Some(object) = permissions.as_object_mut() else {
-        return false;
-    };
-    let entry = object
-        .entry("addDirs".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(items) = entry.as_array_mut() else {
-        return false;
-    };
-    if items.iter().any(|item| item.as_str() == Some(path)) {
-        return false;
+fn edit_workspace_permissions(permissions: &mut Value, edit: &WorkspaceEdit) -> Result<(), String> {
+    if permissions.is_null() {
+        *permissions = Value::Object(Map::new());
     }
-    items.push(Value::String(path.to_string()));
-    true
+    let object = permissions
+        .as_object_mut()
+        .ok_or_else(|| "permissions must be a JSON object".to_string())?;
+    let matches_root = |text: &str| {
+        !text.is_empty()
+            && workspace_path_matches(
+                &kiana_permissions::resolve_permission_path(&edit.cwd, text),
+                &edit.root,
+            )
+    };
+    for key in DIRECTORY_KEYS {
+        if object
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.is_array())
+        {
+            return Err(format!("permissions.{key} must be an array"));
+        }
+    }
+    if edit.add {
+        if DIRECTORY_KEYS
+            .iter()
+            .filter_map(|key| object.get(*key).and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(matches_root)
+        {
+            return Err("This directory is already configured in these settings.".to_string());
+        }
+        let items = object
+            .entry("addDirs".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if items.is_null() {
+            *items = Value::Array(Vec::new());
+        }
+        let items = items.as_array_mut().expect("addDirs validated above");
+        let text = edit
+            .root
+            .to_str()
+            .ok_or_else(|| "Directory path is not valid UTF-8.".to_string())?;
+        items.push(Value::String(text.to_string()));
+        return Ok(());
+    }
+    let mut changed = false;
+    for key in DIRECTORY_KEYS {
+        if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
+            let count = items.len();
+            items.retain(|item| !item.as_str().is_some_and(matches_root));
+            changed |= count != items.len();
+        }
+    }
+    if !changed {
+        return Err("The directory is no longer present in this settings source.".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_grants_reject_invalid_add_dirs_without_overwriting_settings() {
+        let cwd = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let edit = WorkspaceEdit {
+            cwd: cwd.path().to_path_buf(),
+            root: target.path().to_path_buf(),
+            source: ConfigLayerSource::Local,
+            add: true,
+        };
+        let initial = serde_json::json!({"mode": "workspace", "addDirs": "invalid"});
+        let mut permissions = initial.clone();
+        assert!(
+            edit_workspace_permissions(&mut permissions, &edit)
+                .unwrap_err()
+                .contains("permissions.addDirs must be an array")
+        );
+        assert_eq!(permissions, initial);
+    }
+
+    #[test]
+    fn directory_grants_treat_null_arrays_as_absent() {
+        let cwd = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let mut edit = WorkspaceEdit {
+            cwd: cwd.path().to_path_buf(),
+            root: target.path().to_path_buf(),
+            source: ConfigLayerSource::Local,
+            add: true,
+        };
+        let mut permissions = serde_json::json!({"addDirs": null, "workspaceRoots": null});
+        edit_workspace_permissions(&mut permissions, &edit).unwrap();
+        assert_eq!(permissions["addDirs"], serde_json::json!([target.path()]));
+        edit.add = false;
+        edit_workspace_permissions(&mut permissions, &edit).unwrap();
+        assert_eq!(
+            permissions,
+            serde_json::json!({"addDirs": [], "workspaceRoots": null})
+        );
+    }
 
     #[test]
     fn shorthand_path_rules_are_deleted_with_engine_normalization() {

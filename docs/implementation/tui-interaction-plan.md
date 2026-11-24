@@ -59,3 +59,19 @@ env -u NO_COLOR COLORTERM=truecolor TERM=xterm-256color cargo nextest run --lock
   --profile ci --test-threads 6 -p kiana-agent-core -p kiana-session -p kiana-tui \
   -p kiana-interactive -p kiana-extensions -p kiana-builtin-extensions
 ```
+
+## 第三轮计划
+
+2026-11-25，三名 GPT-6.2-Astra 分别检查权限面板、会话导航和命令反馈。主对话把以下三个可复现问题交给 GPT-6.2-Sol，验收使用临时工作区、会话文件和设置。
+
+| 操作与缺口 | 参考行为与实现范围 | 验收 |
+| --- | --- | --- |
+| 在 `/permissions` 的 Workspace 页选中设置提供的目录，按 `d`、`y` 总是报不支持。新增时，格式错误的 `addDirs` 也可能被当成成功。 | Codex 将命令行追加的可写根作为独立配置输入，Gemini 会将目录变更错误反馈给用户。Kiana 应按来源修改配置，保存成功后同步本次会话的权限引擎和工具，保留 cwd 和独立授权。[Codex 配置](https://github.com/openai/codex/blob/44308610ef5cbc03d149707735878b0c8743b2df/codex-rs/core/src/config/mod.rs) · [Gemini 目录操作](https://github.com/google-gemini/gemini-cli/blob/03862c4164844c6cf8063b4cc48546ec1609cf2e/packages/cli/src/ui/commands/directoryCommand.tsx) | 可编辑目录删除后重启仍有效。cwd 与 CLI 根受保护；同一路径出现在多个来源时保留独立授权。配置形状错误、写盘失败时留在原操作界面，当前权限不变。 |
+| 在 `/resume` 搜索两个同名会话后，右方向键用于移动搜索光标，用户无法打开选中会话的预览。 | 借鉴 Codex 为选中会话提供独立查看键的做法，为 Kiana 的两个会话选择器入口提供可重绑的预览键。[Codex 会话选择器](https://github.com/openai/codex/blob/44308610ef5cbc03d149707735878b0c8743b2df/codex-rs/tui/src/resume_picker.rs#L1683-L1703) | 在宽、窄屏筛选后选择第二项，打开其预览，再收起，搜索词和选中项均保留。搜索框内的方向键仍可编辑文本。 |
+| 设置的 Shell 不可用时，`!pwd` 对应命令卡按成功收尾，错误另起一行。 | 借鉴 Codex 对未完成执行卡显式设置失败终态，在原卡结束动效并展示原因。正常退出、非零退出、取消和启动错误分别处理。[Codex 执行卡](https://github.com/openai/codex/blob/44308610ef5cbc03d149707735878b0c8743b2df/codex-rs/tui/src/exec_cell/model.rs#L188) | 用隔离配置指定不存在的 Shell；在同张命令卡看到命令和一次具体错误。正常与取消路径各自保留真实结果。 |
+
+### 第三轮验收
+
+- **目录权限**　在临时项目中分别删除 User、Project 和 Local 独立授权的目录，重新启动 CLI 核对结果和同文件的其他设置。为同一路径再传入 `--add-dir` 时，面板标为只读并保留原授权。另让本地模拟模型在同一个只读会话两次调用实际 `read` 工具，第一次读到临时文件，撤销目录后第二次收到拒绝。独立复核还覆盖了旧配置的 `null` 语义以及两个写入者同时首次创建设置文件时的合并。[面板回归](../../crates/kiana-interactive/tests/interactive_mode_commands.rs) · [设置写入回归](../../crates/kiana-config/tests/settings_permissions.rs)
+- **搜索后的预览**　两份临时 JSONL 使用相同搜索词和不同的尾部标记。115 列的 `kiana --resume` 和 42 列聊天内的 `/resume` 均能打开第二项、收起并再次打开。将预览重绑为 F4 后也能读取同一项。[选择器回归](../../crates/kiana-interactive/tests/components_session_selector.rs)
+- **命令卡**　使用无效的临时 `shellPath` 提交 `!pwd`，在该命令卡边框内看到了唯一一条 Shell 启动错误。使用有效 Shell 分别验证成功、退出码 7 和 Esc 取消。[命令卡实现与测试](../../crates/kiana-interactive/src/components/bash_execution.rs)

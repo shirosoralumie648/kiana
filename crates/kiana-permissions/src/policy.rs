@@ -1168,6 +1168,20 @@ impl PermissionEngine {
         policy.workspace_roots.push(root);
     }
 
+    /// Remove revoked settings roots and clear approvals that used the previous workspace.
+    pub fn remove_workspace_roots(&self, roots: &[PathBuf]) {
+        let mut policy = self
+            .policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cwd = policy.workspace_roots.first().cloned();
+        policy
+            .workspace_roots
+            .retain(|path| Some(path) == cwd.as_ref() || !roots.contains(path));
+        drop(policy);
+        self.clear_session_allow();
+    }
+
     /// 评估一次请求。
     pub fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let policy = self

@@ -517,6 +517,110 @@ async fn bash_command_runs_and_clears_bash_mode() {
         let rendered = fixture.mode.chat_render_text();
         assert!(rendered.contains("$ echo hi"), "{rendered}");
         assert!(rendered.contains("hi"), "{rendered}");
+        assert!(!rendered.contains("Running..."), "{rendered}");
+        assert!(!rendered.contains("Bash command failed:"), "{rendered}");
+
+        fixture.mode.test_handle_bash_command("exit 7", false).await;
+        let rendered = fixture.mode.chat_render_text();
+        assert!(rendered.contains("(exit 7)"), "{rendered}");
+        assert!(!rendered.contains("Bash command failed:"), "{rendered}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bash_executor_error_appears_in_the_submitted_command_card() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        common::yield_tasks(20).await;
+        let missing_shell = fixture._temp.path().join("missing-test-shell");
+        fixture
+            .mode
+            .settings_manager()
+            .set_shell_path(Some(missing_shell.to_string_lossy().into_owned()));
+        let before = fixture.mode.chat_child_count();
+        let history_len = fixture.mode.session_manager().get_branch(None).len();
+
+        fixture.mode.test_set_editor_text("!echo should-not-run");
+        fixture.mode.test_ui_handle_input("\r");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !fixture
+                .mode
+                .chat_render_text()
+                .contains("Custom shell path not found:")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the invalid shell path produces an executor error");
+
+        let rendered = fixture.mode.chat_render_text();
+        let card = rendered
+            .split_once("$ echo should-not-run")
+            .expect("submitted command card")
+            .1;
+        assert!(card.contains("missing-test-shell"), "{card}");
+        assert_eq!(rendered.matches("Bash command failed:").count(), 1);
+        assert!(!card.contains("Running..."), "{card}");
+        assert!(!card.contains("(exit "), "{card}");
+        assert!(!card.contains("(cancelled)"), "{card}");
+        assert_eq!(fixture.mode.chat_child_count(), before + 1);
+        assert_eq!(
+            fixture.mode.session_manager().get_branch(None).len(),
+            history_len
+        );
+        assert!(!fixture.mode.session().is_bash_running());
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn bash_command_cancelled_from_the_editor_keeps_cancelled_status() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        common::yield_tasks(20).await;
+        // The sandbox relay reports an unconfirmed outcome after its command starts.
+        fixture
+            .mode
+            .session()
+            .set_permission_mode(kiana_permissions::PermissionMode::BypassPermissions);
+
+        fixture
+            .mode
+            .test_set_editor_text("!echo bash-started; sleep 30");
+        fixture.mode.test_ui_handle_input("\r");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !fixture
+                .mode
+                .chat_render_text()
+                .lines()
+                .any(|line| line.trim() == "bash-started")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the command starts before Esc");
+        assert!(fixture.mode.session().is_bash_running());
+        fixture.mode.test_ui_handle_input("\x1b");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while fixture.mode.session().is_bash_running() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Esc cancels the command");
+
+        let rendered = fixture.mode.chat_render_text();
+        assert!(rendered.contains("(cancelled)"), "{rendered}");
+        assert!(!rendered.contains("Running..."), "{rendered}");
+        assert!(!rendered.contains("Bash command failed:"), "{rendered}");
     })
     .await;
 }
@@ -1342,6 +1446,85 @@ async fn import_reports_a_missing_file_as_a_non_fatal_error() {
             "{rendered}"
         );
         assert_eq!(fixture.mode.test_last_status_message(), "");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permissions_workspace_revokes_only_the_single_source_and_updates_the_session() {
+    let _theme = theme();
+    common::run_local(async {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let removable = tempfile::tempdir().expect("removable root");
+        let shared = tempfile::tempdir().expect("root shared with CLI");
+        let local = kiana_config::settings::permissions::local_settings_path(cwd.path());
+        std::fs::create_dir_all(local.parent().expect("config directory")).unwrap();
+        let settings = serde_json::json!({
+            "theme": "dark",
+            "permissions": {
+                "mode": "workspace",
+                "addDirs": [removable.path(), shared.path()],
+                "workspaceRoots": [removable.path()],
+            },
+        });
+        std::fs::write(&local, settings.to_string()).unwrap();
+        let mut fixture = fixture_with(common::RuntimeHostOptions {
+            cwd: Some(cwd.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await;
+        fixture.mode.init().await;
+        let session = fixture.mode.session();
+        session.add_permission_directories([shared.path().to_path_buf()]);
+
+        fixture.mode.test_dispatch_submit("/permissions");
+        for key in ["\t", "\t", "\t", "\x1b[B", "\x1b[B", "\x1b[3~", "y"] {
+            fixture.mode.test_ui_handle_input(key);
+        }
+        common::wait_until(|| {
+            !session
+                .permission_policy()
+                .unwrap()
+                .workspace_roots
+                .contains(&removable.path().to_path_buf())
+        })
+        .await;
+        let roots = session.permission_policy().unwrap().workspace_roots;
+        assert!(roots.contains(&cwd.path().to_path_buf()));
+        assert!(roots.contains(&shared.path().to_path_buf()));
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&local).unwrap()).unwrap();
+        assert_eq!(
+            persisted["permissions"]["addDirs"],
+            serde_json::json!([shared.path()])
+        );
+        assert_eq!(
+            persisted["permissions"]["workspaceRoots"],
+            serde_json::json!([])
+        );
+        assert_eq!(persisted["theme"], "dark");
+
+        // Selecting the remaining overlap cannot remove its local declaration or its CLI grant.
+        for key in ["d", "y"] {
+            fixture.mode.test_ui_handle_input(key);
+        }
+        assert!(
+            fixture
+                .mode
+                .test_selector_render_text()
+                .contains("cannot be removed here")
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&local).unwrap()).unwrap(),
+            persisted
+        );
+        assert!(
+            session
+                .permission_policy()
+                .unwrap()
+                .workspace_roots
+                .contains(&shared.path().to_path_buf())
+        );
     })
     .await;
 }

@@ -37,7 +37,7 @@ use components::permissions_dialog::{
     ModePersistenceScope, PanelNotice, PermissionRuleEntry, PermissionRuleScope,
     PermissionRuleScopeChoice, PermissionSettingsLayer, PermissionSnapshot,
     PermissionSnapshotInput, PermissionsCallbacks, PermissionsDialog, PermissionsDialogOptions,
-    PermissionsView, RuleTab, collect_settings_layers, display_rule_text,
+    PermissionsView, RuleTab, WorkspaceWrite, collect_settings_layers, display_rule_text,
     parse_settings_rule_value,
 };
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
@@ -654,7 +654,7 @@ fn add_directory_flow_calls_callback() {
     let callbacks = PermissionsCallbacks {
         on_add_directory: Box::new(move |path, scope| {
             sink.borrow_mut().push((path.to_path_buf(), scope));
-            Ok(())
+            Ok(WorkspaceWrite::Complete)
         }),
         ..Default::default()
     };
@@ -678,14 +678,14 @@ fn add_directory_flow_calls_callback() {
     enter(&mut dialog);
     assert!(matches!(
         dialog.view(),
-        PermissionsView::AddDirectoryScope { selected: 0, .. }
+        PermissionsView::AddDirectoryScope { selected: 1, .. }
     ));
     enter(&mut dialog);
 
     let recorded = added.borrow();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].0, extra_path);
-    assert_eq!(recorded[0].1, PermissionRuleScopeChoice::Project);
+    assert_eq!(recorded[0].1, PermissionRuleScopeChoice::Local);
     assert!(matches!(dialog.view(), PermissionsView::WorkspaceList));
     assert!(
         dialog
@@ -813,7 +813,7 @@ fn remove_directory_confirm_calls_callback() {
     let callbacks = PermissionsCallbacks {
         on_remove_directory: Box::new(move |path| {
             sink.borrow_mut().push(path.to_path_buf());
-            Ok(())
+            Ok(WorkspaceWrite::Complete)
         }),
         ..Default::default()
     };
@@ -849,7 +849,7 @@ fn managed_directory_cannot_be_removed() {
     let callbacks = PermissionsCallbacks {
         on_remove_directory: Box::new(move |_| {
             *flag.borrow_mut() = true;
-            Ok(())
+            Ok(WorkspaceWrite::Complete)
         }),
         ..Default::default()
     };

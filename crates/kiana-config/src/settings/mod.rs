@@ -718,6 +718,8 @@ struct SettingsPaths {
 /// - 四个 modified 集合记录**本会话**改过的 JSON 属性名：顶层集合给出写盘时的字段顺序
 ///   （TS `Set` 的插入序），嵌套集合给出该字段下要逐键合并的子键。
 struct ManagerState {
+    global_permissions_commit_version: u64,
+    project_permissions_commit_version: u64,
     global_settings: Settings,
     project_settings: Settings,
     settings: Settings,
@@ -738,6 +740,7 @@ struct ManagerState {
 
 /// 一次待写的持久化任务（TS 的 `persistScopedSettings` 参数快照）。
 struct PendingPersist {
+    permissions_commit_version: u64,
     scope: SettingsScope,
     snapshot: Settings,
     modified_fields: IndexSet<String>,
@@ -757,6 +760,7 @@ fn snapshot_global_locked(state: &mut ManagerState) -> Option<PendingPersist> {
         return None;
     }
     Some(PendingPersist {
+        permissions_commit_version: state.global_permissions_commit_version,
         scope: SettingsScope::Global,
         snapshot: state.global_settings.clone(),
         modified_fields: state.modified_fields.clone(),
@@ -770,6 +774,7 @@ fn snapshot_project_locked(state: &ManagerState) -> Option<PendingPersist> {
         return None;
     }
     Some(PendingPersist {
+        permissions_commit_version: state.project_permissions_commit_version,
         scope: SettingsScope::Project,
         snapshot: state.project_settings.clone(),
         modified_fields: state.modified_project_fields.clone(),
@@ -777,9 +782,15 @@ fn snapshot_project_locked(state: &ManagerState) -> Option<PendingPersist> {
     })
 }
 
-/// 写队列上的两类消息：持久化任务，或 `flush()` 的完成屏障。
+/// 写队列上的持久化任务与 `flush()` 的完成屏障。
 enum WriteMessage {
     Persist(Box<PendingPersist>),
+    CommitPermissions {
+        scope: SettingsScope,
+        expected: Option<Value>,
+        next: Value,
+        result: tokio::sync::oneshot::Sender<Result<(), SettingsValueError>>,
+    },
     /// `flush()` 的屏障：在它之前入队的任务都执行完后回信。
     Barrier(tokio::sync::oneshot::Sender<()>),
 }
@@ -844,10 +855,80 @@ impl Shared {
     fn handle_message(&self, message: WriteMessage) {
         match message {
             WriteMessage::Persist(pending) => self.run_persist(*pending),
+            WriteMessage::CommitPermissions {
+                scope,
+                expected,
+                next,
+                result,
+            } => {
+                let _ = result.send(self.commit_permissions(scope, expected, next));
+            }
             WriteMessage::Barrier(sender) => {
                 let _ = sender.send(());
             }
         }
+    }
+
+    fn commit_permissions(
+        &self,
+        scope: SettingsScope,
+        expected: Option<Value>,
+        next: Value,
+    ) -> Result<(), SettingsValueError> {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if scope == SettingsScope::Project && !state.project_trusted {
+            return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
+        }
+        let (settings, load_error) = match scope {
+            SettingsScope::Global => (&state.global_settings, &state.global_settings_load_error),
+            SettingsScope::Project => (&state.project_settings, &state.project_settings_load_error),
+        };
+        if let Some(error) = load_error {
+            return Err(SettingsValueError::new(format!(
+                "Settings file failed to load: {error}"
+            )));
+        }
+        let conflict = || {
+            SettingsValueError::new("Permissions settings changed. Reload settings and try again.")
+        };
+        if settings.raw("permissions") != expected {
+            return Err(conflict());
+        }
+        self.storage
+            .with_lock_atomic(scope, &mut |current| {
+                let mut root = match current {
+                    Some(content) if !content.trim().is_empty() => {
+                        let mut value = kiana_json::js_parse::parse(&strip_bom(content))?;
+                        migrate_settings(&mut value)?;
+                        value
+                    }
+                    _ => Value::Object(serde_json::Map::new()),
+                };
+                let object = root.as_object_mut().ok_or_else(|| {
+                    SettingsValueError::new("Settings file must contain a JSON object")
+                })?;
+                if object.get("permissions") != expected.as_ref() {
+                    return Err(Box::new(conflict()));
+                }
+                object.insert("permissions".to_string(), next.clone());
+                Ok(Some(kiana_json::js_object::stringify_pretty(&root, 2)))
+            })
+            .map_err(|error| SettingsValueError::new(error.to_string()))?;
+
+        let settings = match scope {
+            SettingsScope::Global => &mut state.global_settings,
+            SettingsScope::Project => &mut state.project_settings,
+        };
+        settings.extra.insert("permissions".to_string(), next);
+        state.settings = deep_merge_settings(&state.global_settings, &state.project_settings);
+        match scope {
+            SettingsScope::Global => state.global_permissions_commit_version += 1,
+            SettingsScope::Project => state.project_permissions_commit_version += 1,
+        }
+        Ok(())
     }
 
     /// 执行一个持久化任务。
@@ -856,12 +937,26 @@ impl Shared {
     /// `project_trusted`。失败的任务本身不清除 modified 标记；但任何同作用域的成功写都会
     /// 清空该作用域的全部标记，因此若期间出现其它成功写，失败字段不保证被后续写重试
     /// （对应 TS `writeQueue.catch(recordError)`）。
-    fn run_persist(&self, pending: PendingPersist) {
+    fn run_persist(&self, mut pending: PendingPersist) {
         let scope = pending.scope;
         if scope == SettingsScope::Project && !self.is_project_trusted() {
             // TS: `enqueueWrite` 的 `.then` 里同步抛 → `.catch` 记录错误；modified 标记不清除。
             self.record_error(SettingsScope::Project, PROJECT_NOT_TRUSTED_WRITE_MESSAGE);
             return;
+        }
+        let version = {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match scope {
+                SettingsScope::Global => state.global_permissions_commit_version,
+                SettingsScope::Project => state.project_permissions_commit_version,
+            }
+        };
+        // A setter queued behind a committed permissions edit may carry an older snapshot.
+        if pending.permissions_commit_version != version {
+            pending.modified_fields.shift_remove("permissions");
         }
         match self.persist_scoped_settings(&pending) {
             Ok(()) => self.clear_modified_scope(scope),
@@ -1184,6 +1279,8 @@ impl SettingsManager {
                 project_settings,
                 settings,
                 project_trusted,
+                global_permissions_commit_version: 0,
+                project_permissions_commit_version: 0,
                 modified_fields: IndexSet::new(),
                 modified_nested_fields: IndexMap::new(),
                 modified_project_fields: IndexSet::new(),
@@ -1379,6 +1476,25 @@ impl SettingsManager {
             mark_modified(state, "permissions", None);
         });
         Ok(())
+    }
+
+    /// Commit a permissions edit on the settings queue, updating memory only after the write.
+    pub async fn commit_permissions(
+        &self,
+        scope: SettingsScope,
+        expected: Option<Value>,
+        next: Value,
+    ) -> Result<(), SettingsValueError> {
+        let (result, receiver) = tokio::sync::oneshot::channel();
+        self.enqueue_message(WriteMessage::CommitPermissions {
+            scope,
+            expected,
+            next,
+            result,
+        });
+        receiver
+            .await
+            .map_err(|_| SettingsValueError::new("Settings writer is unavailable"))?
     }
 
     /// `async flush()`：等待此前入队的写任务全部完成。

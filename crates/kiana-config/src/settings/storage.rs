@@ -55,7 +55,8 @@ use crate::settings::SettingsScope;
 pub type SettingsStorageError = Box<dyn std::error::Error + Send + Sync>;
 
 /// `withLock` 的回调：`current` 是文件的当前内容（文件不存在时为 `None`），
-/// 返回 `Some(next)` 表示写回。
+/// 返回 `Some(next)` 表示写回。若原文件不存在而另一个写入者先创建了文件，
+/// 回调会基于锁内的新内容重新计算，避免在回调里产生不可重复的副作用。
 pub type SettingsLockCallback<'a> =
     dyn FnMut(Option<&str>) -> Result<Option<String>, SettingsStorageError> + 'a;
 
@@ -70,11 +71,22 @@ pub type SettingsLockCallback<'a> =
 /// 里长期存活。
 pub trait SettingsStorage: Send + Sync + 'static {
     /// 在 `scope` 对应的存储上持锁执行 `f`。
+    ///
+    /// 文件原本不存在、又在尝试首次写入前被创建时，对新内容重新执行 `f`。
     fn with_lock(
         &self,
         scope: SettingsScope,
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError>;
+
+    /// Hold the settings lock while committing a replacement.
+    fn with_lock_atomic(
+        &self,
+        scope: SettingsScope,
+        f: &mut SettingsLockCallback<'_>,
+    ) -> Result<(), SettingsStorageError> {
+        self.with_lock(scope, f)
+    }
 }
 
 /// `FileSettingsStorage`：`<agent-dir>/settings.json` 与 `<cwd>/.kiana/settings.json`。
@@ -124,8 +136,6 @@ impl SettingsStorage for FileSettingsStorage {
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
         let path = PathBuf::from(self.path_for(scope));
-        // `exists()` 与随后的加锁/读取是彼此独立的系统调用，中间文件可能被创建或删除；
-        // 本实现按**检查时刻**的结果决定走「已有文件」还是「新建文件」分支。
         let file_exists = path.exists();
 
         // 只有文件存在时才加锁：读取一个不存在的文件不需要锁，也不创建 `.kiana` 目录。
@@ -147,7 +157,7 @@ impl SettingsStorage for FileSettingsStorage {
         // 回调在锁内执行（文件存在时已经持锁）；返回 `Some(next)` 才写回，返回 `None` 的
         // 只读调用不会创建目录、也不加锁。
         let next = f(current.as_deref())?;
-        if let Some(next) = next {
+        if let Some(mut next) = next {
             // 只有真正要写时才创建目录。
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -156,19 +166,63 @@ impl SettingsStorage for FileSettingsStorage {
                 fs::create_dir_all(parent)
                     .map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
             }
-            // 文件在检查时刻不存在，因此到这里才第一次加锁。若期间别的进程创建了该文件，
-            // 本次回调拿到的 `current` 仍是 `None`，写回的内容只基于这个 `None` 快照。
             if guard.is_none() {
-                guard = Some(
-                    acquire_lock_sync_with_retry(&path)
-                        .map_err(|error| -> SettingsStorageError { Box::new(error) })?,
-                );
+                guard = Some(acquire_lock_sync_with_retry(&path)?);
+                // An atomic settings edit may have created the file since the first read.
+                if path.exists() {
+                    let current = read_utf8_lossy(&path)?;
+                    let Some(updated) = f(Some(&current))? else {
+                        return Ok(());
+                    };
+                    next = updated;
+                }
             }
             write_utf8(&path, &next)?;
         }
 
         // `LockGuard` 的 `Drop` 会释放锁；显式 drop 让释放发生在返回之前。
         drop(guard);
+        Ok(())
+    }
+
+    fn with_lock_atomic(
+        &self,
+        scope: SettingsScope,
+        f: &mut SettingsLockCallback<'_>,
+    ) -> Result<(), SettingsStorageError> {
+        let path = Path::new(self.path_for(scope));
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
+        let _guard = acquire_lock_sync_with_retry(path)?;
+        // The user can manage global settings through a symlink. Replace its target
+        // while holding the same lock as the regular settings writer.
+        let target = if scope == SettingsScope::Global && path.is_symlink() {
+            Some(
+                fs::canonicalize(path)
+                    .map_err(|error| node_fs_error_with_path(&error, "stat", path))?,
+            )
+        } else {
+            None
+        };
+        let path = target.as_deref().unwrap_or(path);
+        let current = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Some(read_utf8_lossy(path)?),
+            Ok(_) => {
+                return Err(Box::new(FsStorageError {
+                    message: format!("{} must be a regular settings file", path.display()),
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(node_fs_error_with_path(&error, "stat", path)),
+        };
+        if let Some(next) = f(current.as_deref())? {
+            write_settings_atomic(path, next.as_bytes())
+                .map_err(|error| node_fs_error_with_path(&error, "write", path))?;
+        }
         Ok(())
     }
 }
@@ -269,6 +323,35 @@ fn write_utf8(path: &Path, contents: &str) -> Result<(), SettingsStorageError> {
         fs::File::create(path).map_err(|error| node_fs_error_with_path(&error, "open", path))?;
     file.write_all(contents.as_bytes())
         .map_err(|error| node_fs_error_without_path(&error, "write"))
+}
+
+/// Write settings without truncating the existing file on failure.
+pub(super) fn write_settings_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let permissions = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.permissions().readonly() => {
+            Some(metadata.permissions())
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "settings file is read-only or not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    if let Some(permissions) = permissions {
+        temp.as_file().set_permissions(permissions)?;
+    }
+    temp.write_all(contents)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 /// Node/libuv 风格的 `CODE: message, syscall 'path'`（`open` / `mkdir` 等带路径的调用）。

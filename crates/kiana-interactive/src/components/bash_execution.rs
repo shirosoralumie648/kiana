@@ -7,7 +7,7 @@
 //! ## Public API for InteractiveMode
 //!
 //! - [`BashExecutionComponent::new`]（command, `Option<RequestRenderCallback>`, excludeFromContext, outputPad）
-//! - `append_output` / `set_complete` / `set_expanded` / `set_output_pad`
+//! - `append_output` / `set_complete` / `set_executor_error` / `set_expanded` / `set_output_pad`
 //! - `get_output` / `get_command`
 //! - `set_timer`：安装 loader 的动画节拍器（TS 的 `Loader.setInterval`；没有宿主定时器时
 //!   只会在其它事件触发的渲染里更新帧）
@@ -18,20 +18,19 @@
 //! 上下文）命令时，用本组件在会话流里就地展示这次执行。组件只负责**渲染与状态展示**：
 //! 命令由 `kiana-session` / `kiana-tools` 执行，宿主在流式回调里调用
 //! [`BashExecutionComponent::append_output`] 推入 chunk，结束后调用
-//! [`BashExecutionComponent::set_complete`] 收尾。实时执行的调用方见
+//! [`BashExecutionComponent::set_complete`] 或 [`BashExecutionComponent::set_executor_error`] 收尾。实时执行的调用方见
 //! [`crate::interactive_mode::commands::bash_compact`]；历史消息重放的调用方见
 //! [`crate::interactive_mode::render`]。
 //!
 //! # 状态机
 //!
-//! 状态只有四种（私有枚举 `BashStatus`），只在构造与 `set_complete` 时变化：
-//!
 //! 1. 构造后为 `Running`：渲染命令头与 loader 动画，不渲染状态行；
 //! 2. `set_complete` 时 `cancelled == true` → `Cancelled`（优先于退出码）；
-//! 3. 否则退出码存在且非 0 → `Error`；
+//! 3. 否则退出码存在且非 0 → `ExitError`；
 //! 4. 其余情况（`Some(0)` 或 `None`）→ `Complete`。注意“没有退出码”也归为完成。
+//! 5. 执行器返回错误时用 `set_executor_error` 进入 `ExecutorError`。
 //!
-//! `set_complete` 会停止 loader 动画；之后组件不再发生状态迁移。命令运行期间重复调用
+//! 两个收尾方法都会停止 loader 动画。命令运行期间重复调用
 //! `append_output` 不会改变状态，只累积输出。
 //!
 //! # 一次渲染的流程
@@ -70,16 +69,19 @@ use kiana_tui::tui::{Component, Container, Timer};
 use kiana_ui_kit::visual_truncate::{Keep, truncate_to_visual_lines};
 use kiana_ui_kit::{DynamicBorder, key_hint, key_text};
 
+use crate::display_text::escape_display_text;
+
 /// 未展开时的预览行数（与工具执行行为一致）。
 const PREVIEW_LINES: usize = 20;
 
-/// 一次内联 bash 执行的内部状态；只由构造与 [`BashExecutionComponent::set_complete`] 赋值。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 一次内联 bash 执行的内部状态。
+#[derive(Debug, PartialEq, Eq)]
 enum BashStatus {
     Running,
     Complete,
     Cancelled,
-    Error,
+    ExitError(i32),
+    ExecutorError(String),
 }
 
 fn fg(color: ThemeColor, text: &str) -> String {
@@ -140,7 +142,7 @@ impl Component for CollapsedPreview {
 /// `class BashExecutionComponent extends Container`。
 ///
 /// 字段分三类：命令与原始输出（`command` / `output_lines`）、执行状态与截断信息
-/// （`status` / `exit_code` / `truncation_result` / `full_output_path`）、渲染树
+/// （`status` / `truncation_result` / `full_output_path`）、渲染树
 /// （`content_container` 与上下边框）。`output_lines` 保存完整输出，显示用的
 /// 上限截断在每次 `update_display` 时重新计算，因此改 `output_pad` 或渲染宽度
 /// 都不需要改动原始数据。
@@ -148,7 +150,6 @@ pub struct BashExecutionComponent {
     command: String,
     output_lines: Vec<String>,
     status: BashStatus,
-    exit_code: Option<i32>,
     loader: Loader,
     truncation_result: Option<TruncationResult>,
     full_output_path: Option<String>,
@@ -192,7 +193,6 @@ impl BashExecutionComponent {
             command,
             output_lines: Vec::new(),
             status: BashStatus::Running,
-            exit_code: None,
             loader,
             truncation_result: None,
             full_output_path: None,
@@ -246,7 +246,7 @@ impl BashExecutionComponent {
 
     /// `setComplete(exitCode, cancelled, truncationResult?, fullOutputPath?)`。
     ///
-    /// 状态优先级：`cancelled` 最高，其次非 0 退出码为 `Error`，其余（含 `exitCode == None`）
+    /// 状态优先级：`cancelled` 最高，其次非 0 退出码为 `ExitError`，其余（含 `exitCode == None`）
     /// 为 `Complete`。保存截断信息与完整输出路径后停止 loader，并重建显示。
     pub fn set_complete(
         &mut self,
@@ -255,17 +255,27 @@ impl BashExecutionComponent {
         truncation_result: Option<TruncationResult>,
         full_output_path: Option<String>,
     ) {
-        self.exit_code = exit_code;
         self.status = if cancelled {
             BashStatus::Cancelled
         } else {
             match exit_code {
-                Some(code) if code != 0 => BashStatus::Error,
+                Some(code) if code != 0 => BashStatus::ExitError(code),
                 _ => BashStatus::Complete,
             }
         };
         self.truncation_result = truncation_result;
         self.full_output_path = full_output_path;
+        self.loader.stop();
+        self.update_display();
+    }
+
+    pub(crate) fn set_executor_error(&mut self, error: &str) {
+        let reason = strip_ansi(error)
+            .lines()
+            .map(escape_display_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.status = BashStatus::ExecutorError(reason);
         self.loader.stop();
         self.update_display();
     }
@@ -364,13 +374,16 @@ impl BashExecutionComponent {
                 }
             }
 
-            if self.status == BashStatus::Cancelled {
-                status_parts.push(fg(ThemeColor::Warning, "(cancelled)"));
-            } else if self.status == BashStatus::Error {
-                status_parts.push(fg(
+            match &self.status {
+                BashStatus::Cancelled => status_parts.push(fg(ThemeColor::Warning, "(cancelled)")),
+                BashStatus::ExitError(code) => {
+                    status_parts.push(fg(ThemeColor::Error, &format!("(exit {code})")));
+                }
+                BashStatus::ExecutorError(reason) => status_parts.push(fg(
                     ThemeColor::Error,
-                    &format!("(exit {})", self.exit_code.unwrap_or_default()),
-                ));
+                    &format!("Bash command failed: {reason}"),
+                )),
+                BashStatus::Complete | BashStatus::Running => {}
             }
 
             // 两种截断任一发生就要提示：bash 工具侧的截断（truncation_result）或
@@ -480,4 +493,43 @@ impl Component for BashExecutionComponent {
 /// （实现见 `kiana_tui::text::visible_width`）。
 pub fn line_visible_width(line: &str) -> usize {
     visible_width(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executor_error_sanitizes_multiline_reason_and_wraps_at_render_width() {
+        kiana_theme::init_theme(Some("dark"), false);
+        let mut component = BashExecutionComponent::new("echo test", None, false, 1);
+        component.append_output("partial output");
+        component
+            .set_executor_error("spawn \x1b[31mfailed\x1b[0m\r\nanother\u{0085} \u{202e}line\x07");
+
+        let rendered = component.render(80);
+        assert!(
+            rendered
+                .iter()
+                .any(|line| { strip_ansi(line).contains("Bash command failed: spawn failed") })
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|line| { strip_ansi(line).contains(r"another\x85 \u{202e}line\x07") })
+        );
+        assert!(
+            rendered
+                .iter()
+                .all(|line| !line.contains(['\u{0085}', '\u{202e}', '\x07']))
+        );
+        assert!(!component.is_running());
+        assert_eq!(component.get_output(), "partial output");
+        assert!(
+            component
+                .render(12)
+                .iter()
+                .all(|line| visible_width(line) <= 12)
+        );
+    }
 }

@@ -352,6 +352,10 @@
     "defaultKeys": "ctrl+r",
     "description": "Rename session"
   },
+  "app.session.preview": {
+    "defaultKeys": "f3",
+    "description": "Toggle session preview"
+  },
   "app.session.delete": {
     "defaultKeys": "ctrl+d",
     "description": "Delete session"

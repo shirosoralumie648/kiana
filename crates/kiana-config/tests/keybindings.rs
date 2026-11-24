@@ -4,7 +4,7 @@
 //! 每个测试的 `TS:` 注释保留原测试标题逐字。
 //!
 //! 另外用 TS 参考实现生成的四份 golden fixture（`tests/fixtures/keybindings_defaults_*.json`）
-//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的完整 90 项默认表
+//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的完整 91 项默认表
 //! （`KEYBINDINGS` 是模块级常量，TS 测试只能覆盖当前平台；这里把全部分支都钉住）。
 
 use std::fs;
@@ -245,8 +245,8 @@ fn keybindings_is_tui_defaults_then_overrides_then_app_keybindings() {
     assert_eq!(&actual[..tui.len()], tui_ids.as_slice());
     assert_eq!(&actual[tui.len()..], app_ids.as_slice());
     assert_eq!(tui.len(), 47);
-    assert_eq!(app_ids.len(), 43);
-    assert_eq!(actual.len(), 90);
+    assert_eq!(app_ids.len(), 44);
+    assert_eq!(actual.len(), 91);
 }
 
 #[test]
@@ -267,9 +267,9 @@ fn overridden_tui_definitions_keep_their_descriptions() {
 }
 
 #[test]
-fn app_keybindings_are_the_last_forty_three_entries() {
+fn app_keybindings_are_the_last_forty_four_entries() {
     let app = app_keybindings();
-    assert_eq!(app.len(), 43);
+    assert_eq!(app.len(), 44);
     assert_eq!(app.keys().next().map(String::as_str), Some("app.interrupt"));
     assert_eq!(
         app.keys().last().map(String::as_str),

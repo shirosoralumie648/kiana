@@ -15,8 +15,8 @@
 //!    `pending_bash_components`（下一条用户消息提交时由 `flush_pending_bash_components`
 //!    移入 chat），否则直接进 chat。
 //! 3. `session.execute_bash` 执行命令，输出块通过 `on_chunk` 回调实时追加到组件。
-//! 4. 完成 → `set_complete(...)` 收尾；失败 → `set_complete(None, false, ...)` 并
-//!    `show_error`。两种结局最后都清掉 `bash_component` 并请求重绘。
+//! 4. 完成 → `set_complete(...)` 收尾；执行器失败 → `set_executor_error(...)`，由该卡片
+//!    显示原因。两种结局最后都清掉 `bash_component` 并请求重绘。
 //!
 //! # 流式回调为什么要过线程局部表
 //!
@@ -228,41 +228,41 @@ impl InteractiveMode {
             )
             .await;
         // 执行结束（无论成功失败）立刻注销流式目标，避免迟到的 chunk 写入已经收尾的组件。
-        LIVE_BASH.with(|slot| *slot.borrow_mut() = None);
-
-        // 收尾用的是 `inner.bash_component` 而不是上面的局部 `component`：二者指向同一个
-        // 组件（`mount_bash_component_deferred` 里放进槽位的就是它）。成功时写入退出码/
-        // 取消/截断信息；失败时把组件标成“无退出码、未取消、无截断”，与 TS 的
-        // `setComplete(undefined, false)` 对应，再额外显示错误行。
-        match result {
-            Ok(result) => {
-                let bash_component = self.inner.borrow().bash_component.clone();
-                if let Some(bash_component) = bash_component {
-                    let mut component = bash_component.borrow_mut();
-                    component.set_complete(
-                        result.exit_code,
-                        result.cancelled,
-                        result.truncated.then(|| TruncationResult {
-                            content: result.output.clone(),
-                            truncated: true,
-                            ..Default::default()
-                        }),
-                        result.full_output_path.clone(),
-                    );
-                }
+        LIVE_BASH.with(|slot| {
+            let mut target = slot.borrow_mut();
+            if target.as_ref().is_some_and(|target| target.id == bash_id) {
+                *target = None;
             }
+        });
+
+        match result {
+            Ok(result) => component.borrow_mut().set_complete(
+                result.exit_code,
+                result.cancelled,
+                result.truncated.then(|| TruncationResult {
+                    content: result.output.clone(),
+                    truncated: true,
+                    ..Default::default()
+                }),
+                result.full_output_path.clone(),
+            ),
             Err(error) => {
-                let bash_component = self.inner.borrow().bash_component.clone();
-                if let Some(bash_component) = bash_component {
-                    bash_component
-                        .borrow_mut()
-                        .set_complete(None, false, None, None);
-                }
-                self.show_error(&format!("Bash command failed: {error}"));
+                component
+                    .borrow_mut()
+                    .set_executor_error(&error.to_string());
             }
         }
 
-        self.inner.borrow_mut().bash_component = None;
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner
+                .bash_component
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(current, &component))
+            {
+                inner.bash_component = None;
+            }
+        }
         self.request_render();
     }
 
@@ -301,9 +301,8 @@ impl InteractiveMode {
     /// `$ echo hi` 并不经过 flush。
     ///
     /// 无论挂到哪里，都会把组件记到 `inner.bash_component` 并返回同一个 `Rc`：调用方
-    /// 用返回值（完整结果分支里直接写入）或降级成 `Weak` 登记到 `LIVE_BASH`。执行结束
-    /// 时代码从槽位重新取回组件收尾，再把槽位置回 `None`；槽位因此也是“当前正在执行的
-    /// bash 组件”的唯一记录点。
+    /// 用返回值更新组件；流式回调将它降级成 `Weak` 登记到 `LIVE_BASH`。执行结束后将
+    /// 槽位置回 `None`。
     fn mount_bash_component_deferred(
         &mut self,
         command: &str,

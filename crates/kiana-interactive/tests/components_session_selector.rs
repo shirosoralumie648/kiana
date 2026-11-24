@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use kiana_ai::utils::abort::AbortScope;
-use kiana_config::keybindings::{KeybindingsConfig, KeybindingsManager};
+use kiana_config::keybindings::{KeyIdList, KeybindingsConfig, KeybindingsManager};
 use kiana_interactive::components::session_selector::{
     DeleteMethod, SessionLoaderFuture, SessionSelectorComponent, SessionSelectorOptions,
     SessionsLoader, delete_session_file,
@@ -683,7 +683,7 @@ async fn renders_ts_golden_session_selector_layout() {
 
 Resume Session (Current Fold ◉ Current Folder | ○ All  Name: All  Sort: Threaded
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · → preview
+f3 preview · ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off)
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -697,7 +697,7 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · → preview
 
 ◉ Current Folder | ○ All  Name: All  Sor
 tab scope · re:<pattern> regex · "phras…
-ctrl+s sort · ctrl+n named · ctrl+d del…
+f3 preview · ctrl+s sort · ctrl+n named…
 
 > _kiana:fc _kiana:/fc                                     
 
@@ -711,7 +711,7 @@ ctrl+s sort · ctrl+n named · ctrl+d del…
 
 Resume Session (Current Fold ◉ Current Folder | ○ All  Name: Named  Sort: Recent
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on) · → preview
+f3 preview · ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on)
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -724,7 +724,7 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on) · → preview
 
 Resume Session (All)           ○ Current Folder | ◉ All  Name: All  Sort: Recent
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on) · → preview
+f3 preview · ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on)
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -737,7 +737,7 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (on) · → preview
 
 Resume Session (Current Fold ◉ Current Folder | ○ All  Name: All  Sort: Threaded
 tab scope · re:<pattern> regex · "phrase" exact
-ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · → preview
+f3 preview · ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off)
 
 > _kiana:fc _kiana:/fc                                                                             
 
@@ -1134,6 +1134,8 @@ async fn toggle_callbacks_are_noop_when_absent() {
 
 const RIGHT_ARROW: &str = "\x1b[C";
 const DOWN_ARROW: &str = "\x1b[B";
+const F3: &str = "\x1bOR";
+const F4: &str = "\x1bOS";
 
 fn write_session_file(dir: &tempfile::TempDir, name: &str, lines: &[&str]) -> String {
     let path = dir.path().join(name);
@@ -1290,6 +1292,125 @@ async fn right_arrow_keeps_search_cursor_when_query_is_non_empty() {
     selector.get_session_list().handle_input("a");
     selector.get_session_list().handle_input(RIGHT_ARROW);
     assert!(!selector.get_session_list().is_preview_expanded());
+}
+
+#[tokio::test]
+async fn preview_shortcut_toggles_filtered_selection_at_wide_and_narrow_widths() {
+    setup();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = write_session_file(
+        &dir,
+        "first.jsonl",
+        &[
+            r#"{"type":"session","id":"first"}"#,
+            r#"{"type":"message","message":{"role":"user","content":"alpha transcript"}}"#,
+        ],
+    );
+    let second = write_session_file(
+        &dir,
+        "second.jsonl",
+        &[
+            r#"{"type":"session","id":"second"}"#,
+            r#"{"type":"message","message":{"role":"user","content":"beta transcript"}}"#,
+        ],
+    );
+    let mut first_session = preview_session_info("match first", first, "shared search term");
+    first_session.modified = 2.0;
+    let sessions = vec![
+        first_session,
+        preview_session_info("match second", second.clone(), "shared search term"),
+    ];
+    for (width, binding, shortcut, hint) in [
+        (120, None, F3, "f3"),
+        (40, None, F3, "f3"),
+        (40, Some("f4"), F4, "f4"),
+    ] {
+        let mut config = KeybindingsConfig::new();
+        if let Some(binding) = binding {
+            config.insert(
+                "app.session.preview".to_owned(),
+                KeyIdList::One(binding.to_owned()),
+            );
+        }
+        let mut selector = new_selector(
+            immediate_loader(sessions.clone()),
+            immediate_loader(Vec::new()),
+            SessionSelectorOptions {
+                keybindings: Some(KeybindingsManager::new(config, None)),
+                ..Default::default()
+            },
+            None,
+        );
+        wait_for_preview(&mut selector, width, "match second").await;
+        selector.handle_input("match");
+        selector.handle_input(DOWN_ARROW);
+        assert_eq!(
+            selector.get_session_list().get_selected_session_path(),
+            Some(second.as_str())
+        );
+        let filtered_list = strip_ansi(&selector.render(width).join("\n"));
+        assert!(filtered_list.contains("> match"), "{filtered_list}");
+        assert!(filtered_list.contains(&format!("{hint} preview")));
+        if binding.is_some() {
+            selector.handle_input(F3);
+            assert!(!selector.get_session_list().is_preview_expanded());
+            assert!(!filtered_list.contains("f3 preview"));
+        }
+
+        selector.handle_input(shortcut);
+        let output = wait_for_preview(&mut selector, width, "beta transcript").await;
+        assert!(!output.contains("alpha transcript"), "{output}");
+        if width == 40 {
+            assert!(output.contains(&format!("{hint} back to list")), "{output}");
+            assert!(!output.contains("› match second"), "{output}");
+        } else {
+            assert!(output.contains("> match"), "{output}");
+            assert!(output.contains("› match second"), "{output}");
+        }
+        selector.handle_input(shortcut);
+        assert!(!selector.get_session_list().is_preview_expanded());
+        assert_eq!(
+            strip_ansi(&selector.render(width).join("\n")),
+            filtered_list
+        );
+        assert_eq!(
+            selector.get_session_list().get_selected_session_path(),
+            Some(second.as_str())
+        );
+
+        selector.handle_input(" no-results");
+        assert_eq!(
+            selector.get_session_list().get_selected_session_path(),
+            None
+        );
+        selector.handle_input(shortcut);
+        assert!(!selector.get_session_list().is_preview_expanded());
+    }
+}
+
+#[tokio::test]
+async fn disabled_preview_shortcut_is_hidden_and_ignored() {
+    setup();
+    let mut config = KeybindingsConfig::new();
+    config.insert(
+        "app.session.preview".to_owned(),
+        KeyIdList::Many(Vec::new()),
+    );
+    let mut selector = new_selector(
+        immediate_loader(vec![make_session(SessionSpec::new("only").name("only"))]),
+        immediate_loader(Vec::new()),
+        SessionSelectorOptions {
+            keybindings: Some(KeybindingsManager::new(config, None)),
+            ..Default::default()
+        },
+        None,
+    );
+    let output = wait_for_preview(&mut selector, 40, "› only").await;
+    assert!(!output.contains("preview"), "{output}");
+    selector.handle_input(F3);
+    assert!(!selector.get_session_list().is_preview_expanded());
+    selector.handle_input(RIGHT_ARROW);
+    assert!(selector.get_session_list().is_preview_expanded());
 }
 
 #[tokio::test]

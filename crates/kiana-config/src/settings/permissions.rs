@@ -75,22 +75,12 @@ pub fn read_permissions_file(path: &Path) -> Result<Option<Value>, SettingsValue
 /// 已存在完全相同的规则时是空操作。文件/字段不存在时创建；`permissions` 或 `rules`
 /// 类型不对时返回错误且不写盘。
 pub fn append_permission_rule(path: &Path, rule: &Value) -> Result<(), SettingsValueError> {
-    let mut root = read_root_or_empty(path)?;
-    let root_object = root.as_object_mut().ok_or_else(|| {
-        SettingsValueError::new(format!(
-            "{} must contain a JSON object at the top level",
-            path.display()
-        ))
+    update_permissions_file(path, |permissions| {
+        let previous = permissions.clone();
+        append_rule_to_permissions(permissions, rule)?;
+        Ok(*permissions != previous)
     })?;
-    let permissions = root_object
-        .entry("permissions".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    // `{"permissions": null}` 与「没有配置」等价（见 `read_permissions_file`）。
-    if permissions.is_null() {
-        *permissions = Value::Object(Map::new());
-    }
-    append_rule_to_permissions(permissions, rule)?;
-    write_root(path, &root)
+    Ok(())
 }
 
 /// 读改写某个 settings 文件里的 `permissions` 对象（`/permissions` 面板的 Local 作用域）。
@@ -102,6 +92,15 @@ pub fn update_permissions_file(
     path: &Path,
     update: impl FnOnce(&mut Value) -> Result<bool, SettingsValueError>,
 ) -> Result<bool, SettingsValueError> {
+    reject_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        reject_symlink(parent)?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            SettingsValueError::new(format!("Failed to create {}: {error}", parent.display()))
+        })?;
+    }
+    let _guard = crate::auth::lock::acquire_lock_sync_with_retry(path)
+        .map_err(|error| SettingsValueError::new(error.to_string()))?;
     let mut root = read_root_or_empty(path)?;
     let root_object = root.as_object_mut().ok_or_else(|| {
         SettingsValueError::new(format!(
@@ -117,7 +116,13 @@ pub fn update_permissions_file(
     }
     let changed = update(permissions)?;
     if changed {
-        write_root(path, &root)?;
+        if let Some(parent) = path.parent() {
+            reject_symlink(parent)?;
+        }
+        let text = kiana_json::js_object::stringify_pretty(&root, 2);
+        super::storage::write_settings_atomic(path, text.as_bytes()).map_err(|error| {
+            SettingsValueError::new(format!("Failed to write {}: {error}", path.display()))
+        })?;
     }
     Ok(changed)
 }
@@ -236,42 +241,6 @@ fn reject_symlink(path: &Path) -> Result<(), SettingsValueError> {
             path.display()
         ))),
         _ => Ok(()),
-    }
-}
-
-fn write_root(path: &Path, root: &Value) -> Result<(), SettingsValueError> {
-    reject_symlink(path)?;
-    if let Some(parent) = path.parent() {
-        reject_symlink(parent)?;
-        std::fs::create_dir_all(parent).map_err(|error| {
-            SettingsValueError::new(format!("Failed to create {}: {error}", parent.display()))
-        })?;
-    }
-    let text = kiana_json::js_object::stringify_pretty(root, 2);
-    // Unix 上再用 `O_NOFOLLOW` 关掉检查与写入之间的竞态；其它平台保留检查结果。
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| {
-                SettingsValueError::new(format!("Failed to write {}: {error}", path.display()))
-            })?;
-        file.write_all(text.as_bytes()).map_err(|error| {
-            SettingsValueError::new(format!("Failed to write {}: {error}", path.display()))
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, text).map_err(|error| {
-            SettingsValueError::new(format!("Failed to write {}: {error}", path.display()))
-        })
     }
 }
 
