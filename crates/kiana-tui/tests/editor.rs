@@ -4561,21 +4561,15 @@ fn render_scrolls_to_keep_cursor_visible() {
 // ===========================================================================
 
 #[test]
-fn word_wrap_single_wide_grapheme_wider_than_max_width_fails_like_ts() {
-    // TS 在这里对自身无限递归（`RangeError: Maximum call stack size exceeded`）。
-    // Rust 用同文案的 panic 复现（模块文档第 6 条）。
+fn word_wrap_single_wide_grapheme_wider_than_max_width_is_preserved() {
+    // 超宽字素保持原文，编辑器在窄终端中继续工作。
     for (line, width) in [("你", 1usize), ("😀", 1), ("\t", 2), ("a你b", 1)] {
-        let result = std::panic::catch_unwind(|| word_wrap_line(line, width, None));
-        let error = result.expect_err(&format!("line {line:?} width {width} should fail"));
-        let message = error
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| error.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(
-            message.contains("RangeError: Maximum call stack size exceeded"),
-            "line {line:?} width {width}: {message}"
-        );
+        let chunks = word_wrap_line(line, width, None);
+        let reconstructed: String = chunks
+            .iter()
+            .map(|chunk| utf16_slice(line, chunk.start_index, chunk.end_index))
+            .collect();
+        assert_eq!(reconstructed, line, "line {line:?} width {width}");
     }
 
     // 不触发单字素分支时仍然正常切分（`a你b` 宽 2：`a`/`你`/`b`）。
@@ -4589,15 +4583,14 @@ fn word_wrap_single_wide_grapheme_wider_than_max_width_fails_like_ts() {
 }
 
 #[test]
-fn render_wide_text_at_tiny_widths_fails_like_ts() {
+fn render_wide_text_at_tiny_widths_does_not_crash() {
     // TS 实测（`new Editor(createTestTUI(), theme).setText("日本\n😀")`）：
-    // 视口宽度 0/1/2 抛 `RangeError: Maximum call stack size exceeded`，3 起正常
-    // （行数 5/5/4）。
+    // These widths may clip wide graphemes, but rendering must stay available.
     for width in 0..=2 {
         let mut h = Harness::new();
         h.editor.set_text("日本\n😀");
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.render(width)));
-        assert!(result.is_err(), "width {width} should fail");
+        let lines = h.render(width);
+        assert!(!lines.is_empty(), "width {width}");
     }
     for (width, expected) in [(3usize, 5usize), (4, 5), (5, 4)] {
         let mut h = Harness::new();
@@ -5163,24 +5156,27 @@ fn new_request_cancels_pending_debounce_timer() {
 }
 
 // ---------------------------------------------------------------------------
-// 评审回归：单字素宽于 maxWidth 时与 TS 一样失败（RangeError: Maximum call stack size exceeded）
+// Narrow-terminal regression: indivisible wide graphemes stay intact.
 // ---------------------------------------------------------------------------
 
 /// TS 的 `wordWrapLine("中", 1)` 在"超宽原子段"分支里对自身无限递归，抛
-/// `RangeError: Maximum call stack size exceeded`；Rust 用同文案的 panic 复现。
+/// Width-one layout preserves the source grapheme and its UTF-16 offsets.
 #[test]
-#[should_panic(expected = "RangeError: Maximum call stack size exceeded")]
-fn word_wrap_line_single_grapheme_wider_than_max_width_fails_like_ts() {
-    let _ = word_wrap_line("中", 1, None);
+fn word_wrap_line_preserves_single_grapheme_wider_than_max_width() {
+    let chunks = word_wrap_line("中", 1, None);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].text, "中");
+    assert_eq!(chunks[0].start_index, 0);
+    assert_eq!(chunks[0].end_index, 1);
 }
 
-/// `Editor::render(2)`（内容宽度 1）里的宽字符同样失败。
+/// The editor remains renderable when its content area is one column wide.
 #[test]
-#[should_panic(expected = "RangeError: Maximum call stack size exceeded")]
-fn editor_render_at_content_width_one_with_wide_char_fails_like_ts() {
+fn editor_render_at_content_width_one_with_wide_char_does_not_crash() {
     let mut harness = Harness::with_size(2, 4);
     harness.editor.set_text("中");
-    let _ = harness.editor.render(2);
+    let lines = harness.editor.render(2);
+    assert!(lines.iter().any(|line| line.contains("中")));
 }
 
 // ---------------------------------------------------------------------------

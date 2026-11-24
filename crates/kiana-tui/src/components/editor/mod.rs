@@ -46,10 +46,7 @@
 //!    [`Editor::set_top_border_renderer`]/[`Editor::set_bottom_border_renderer`] 安装回调
 //!    表达（`CustomEditor` 的继承覆写点）。
 //! 6. **`wordWrapLine` 的单字素保护**：若一个**单个字素**（宽字符/emoji/tab）的可见宽度
-//!    大于 `maxWidth`，TS 会在"超宽原子段"分支里对自己无限递归直到抛出
-//!    `RangeError: Maximum call stack size exceeded`。Rust 没有可抛出的 JS 异常，用同文案
-//!    的 `panic!` 复现：`word_wrap_line("中", 1, _)` / 内容宽度 1 的 `Editor::render` 都会
-//!    失败，调用方（应用）与 TS 一样终止。
+//!    大于 `maxWidth`，该不可拆分字素保留在独立块中；渲染器会按终端视口裁切，编辑器不崩溃。
 //! 7. **paste registry 顺序**：`pastes` 用 `BTreeMap`（按 id 升序）。`getExpandedText` 的
 //!    替换顺序因此是 id 升序，而 TS 是 `Map` 的插入顺序——只有"某个粘贴内容里恰好含有
 //!    另一个有效 marker 的字面文本"时才有可观察差异；重编号路径要求升序，正好与此一致。
@@ -117,8 +114,7 @@
 //!
 //! ## 失败模式
 //!
-//! - 单个字素宽于 `max_width` 时 [`word_wrap_line`] 与渲染会 `panic!`（复刻 TS 的
-//!   `RangeError`，见上文第 6 条）；panic 会从 `render` 冒到调用方，与 TS 的异常一致。
+//! - 单个字素宽于 `max_width` 时会保留为超宽块，终端按视口裁切；编辑器仍可接受输入。
 //! - 没有 provider 时所有补全入口静默返回，不报错；provider 的 future 若一直 `Pending`，
 //!   需要宿主持续 tick，否则菜单不会出现。
 //! - 括号粘贴只收到开始序列 `ESC[200~`、没有结束序列 `ESC[201~` 时，`is_in_paste` 会保持
@@ -414,12 +410,8 @@ impl TextChunk {
 ///
 /// `pre_segmented` 必须是 `line` 的字素分段（`index` 为 UTF-16、升序）；本函数不校验，
 /// 分段与文本不一致时切出的块会和原文对不上。
-///
-/// # Panics
-///
-/// 当**单个字素**的可见宽度大于 `max_width` 时 panic，文案是
-/// `RangeError: Maximum call stack size exceeded`（复刻 TS 的无限递归，见模块文档第 6 条）。
-/// 例：`word_wrap_line("中", 1, None)`。`max_width == 0` 走空块分支，不会 panic。
+/// 如果单个字素宽于 `max_width`，该字素会作为一个超宽块保留。终端渲染层负责按视口宽度裁切。
+/// `max_width == 0` 返回一个空块。
 pub fn word_wrap_line(
     line: &str,
     max_width: usize,
@@ -492,16 +484,12 @@ pub fn word_wrap_line(
 
         if g_width > max_width {
             // 单个原子段比整行还宽（例如窄终端里的 paste marker）：递归按字素切分。
-            //
-            // 若该段本身只有一个字素（宽字符/emoji/tab 在极窄宽度下），再切分不可能：
-            // TS 会对 `wordWrapLine(grapheme, maxWidth)` 无限递归，最终抛出
-            // `RangeError: Maximum call stack size exceeded`（V8 栈深约 1 万帧）。
-            // Rust 没有可抛出的 JS 异常，用同文案的 panic 复现"该输入必然失败"：
-            // 与 TS 一样，异常会从 `render()` 一路冒到调用方、应用终止。
             let mut sub_segments = get_grapheme_segmenter().segment(grapheme);
             let is_single_grapheme = sub_segments.next().is_some() && sub_segments.next().is_none();
             if is_single_grapheme {
-                panic!("RangeError: Maximum call stack size exceeded");
+                // 宽字符和 emoji 无法拆成可显示的单列片段。保留原文，避免终端缩窄时崩溃。
+                current_width += g_width;
+                continue;
             }
             let sub_chunks = word_wrap_line(grapheme, max_width, None);
             for sub in &sub_chunks[..sub_chunks.len() - 1] {
@@ -1596,10 +1584,6 @@ impl Editor {
     /// 光标：仅 `focused == true` 时输出 [`CURSOR_MARKER`]。光标落在字素上时用
     /// `render_fake_cursor` 包住该字素（宽度不变）；落在行尾时包住一个空格（宽度 +1，
     /// 超出内容宽度就占用右侧 padding 的一列）。
-    ///
-    /// # Panics
-    ///
-    /// 内容宽度为 1 且文本含宽字符时，[`word_wrap_line`] 会 panic（模块文档第 6 条）。
     pub fn render_editor(&mut self, width: usize) -> Vec<String> {
         self.pump_autocomplete();
 

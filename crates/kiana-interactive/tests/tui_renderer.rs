@@ -212,3 +212,19 @@ fn restoring_with_a_bug_report_loader_requests_a_render() {
         "bug-report restoreEditor requests a render"
     );
 }
+
+#[test]
+fn try_stop_restores_the_terminal_when_the_renderer_is_borrowed() {
+    let terminal = TestTerminal::new();
+    let output = Rc::clone(&terminal.output);
+    let mut options = options(TuiMode::Regular);
+    options.terminal = Some(Box::new(terminal));
+    let renderer = create_interactive_tui(options);
+    let mut reference = create_interactive_tui_reference(Rc::clone(&renderer));
+    let _renderer = renderer.borrow_mut();
+
+    assert!(reference.try_stop(TuiStopOptions::default()));
+    let output = output.borrow();
+    assert!(output.contains("\x1b[?25h"), "{output:?}");
+    assert!(output.contains("\x1b[?1049l"), "{output:?}");
+}

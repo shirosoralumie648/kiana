@@ -1633,13 +1633,91 @@ impl SettingsManager {
     /// `setDefaultModelAndProvider(provider, modelId)`。
     pub fn set_default_model_and_provider(&self, provider: String, model_id: String) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.default_provider = Some(provider);
-            state.global_settings.extra.shift_remove("defaultProvider");
-            state.global_settings.default_model = Some(model_id);
-            state.global_settings.extra.shift_remove("defaultModel");
+            Self::assign_default_model_and_provider(&mut state.global_settings, provider, model_id);
             mark_modified(state, "defaultProvider", None);
             mark_modified(state, "defaultModel", None);
         });
+    }
+
+    /// Save the default model and its effort together. Use project settings when the project
+    /// already overrides the model or the selected model's effort.
+    pub fn set_default_model_with_thinking(
+        &self,
+        provider: String,
+        model_id: String,
+        level: ModelThinkingLevel,
+    ) -> Result<(), SettingsValueError> {
+        let key = format!("{provider}/{model_id}");
+        {
+            let mut state = self.write_state();
+            let project = &state.project_settings;
+            let project_overrides = state.project_trusted
+                && (project.raw("defaultProvider").is_some()
+                    || project.raw("defaultModel").is_some()
+                    || project.raw("modelThinkingLevels").is_some_and(|levels| {
+                        levels
+                            .as_object()
+                            .is_none_or(|levels| levels.contains_key(&key))
+                    }));
+            let (settings, load_error) = if project_overrides {
+                (&state.project_settings, &state.project_settings_load_error)
+            } else {
+                (&state.global_settings, &state.global_settings_load_error)
+            };
+            if let Some(error) = load_error {
+                return Err(SettingsValueError::new(format!(
+                    "Cannot save model defaults because the settings file failed to load: {error}"
+                )));
+            }
+            if let Some(error) =
+                nested_parent_assignment_error(settings, "modelThinkingLevels", &key, false)
+            {
+                return Err(error);
+            }
+            if matches!(
+                settings.extra.get("modelThinkingLevels"),
+                Some(Value::Array(_))
+            ) {
+                return Err(SettingsValueError::new(
+                    "modelThinkingLevels must be an object",
+                ));
+            }
+
+            let mut next = settings.clone();
+            Self::assign_model_thinking_level(&mut next, key.clone(), level);
+            Self::assign_default_model_and_provider(&mut next, provider, model_id);
+            let pending = if project_overrides {
+                state.project_settings = next;
+                mark_project_modified(&mut state, "defaultProvider", None);
+                mark_project_modified(&mut state, "defaultModel", None);
+                mark_project_modified(&mut state, "modelThinkingLevels", Some(&key));
+                state.settings =
+                    deep_merge_settings(&state.global_settings, &state.project_settings);
+                snapshot_project_locked(&state)
+            } else {
+                state.global_settings = next;
+                mark_modified(&mut state, "defaultProvider", None);
+                mark_modified(&mut state, "defaultModel", None);
+                mark_modified(&mut state, "modelThinkingLevels", Some(&key));
+                snapshot_global_locked(&mut state)
+            };
+            if let Some(pending) = pending {
+                let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
+            }
+        }
+        self.shared.ensure_worker();
+        Ok(())
+    }
+
+    fn assign_default_model_and_provider(
+        settings: &mut Settings,
+        provider: String,
+        model_id: String,
+    ) {
+        settings.default_provider = Some(provider);
+        settings.extra.shift_remove("defaultProvider");
+        settings.default_model = Some(model_id);
+        settings.extra.shift_remove("defaultModel");
     }
 
     // -- steering / follow-up ----------------------------------------------
@@ -1741,14 +1819,37 @@ impl SettingsManager {
     /// 下标键。
     pub fn set_ui_locale(&self, locale: &str) {
         self.mutate_global_and_save(|state| {
-            state
-                .global_settings
-                .ui
-                .get_or_insert_with(UiSettings::default)
-                .locale = Some(locale.to_string());
-            state.global_settings.extra.shift_remove("ui");
+            Self::assign_ui_locale(&mut state.global_settings, locale);
             mark_modified(state, "ui", None);
         });
+    }
+
+    /// 保存界面语言到已覆盖此设置的项目，或在没有项目覆盖时写入全局配置。
+    pub fn set_effective_ui_locale(&self, locale: &str) -> Result<(), SettingsValueError> {
+        let project_has_override = {
+            let state = self.read_state();
+            let settings = &state.project_settings;
+            settings.extra.contains_key("ui")
+                || settings
+                    .ui
+                    .as_ref()
+                    .is_some_and(|ui| ui.locale.is_some() || ui.extra.contains_key("locale"))
+        };
+        if project_has_override {
+            self.mutate_project_and_save("ui", |settings| {
+                Self::assign_ui_locale(settings, locale);
+            })
+        } else {
+            self.set_ui_locale(locale);
+            Ok(())
+        }
+    }
+
+    fn assign_ui_locale(settings: &mut Settings, locale: &str) {
+        let ui = settings.ui.get_or_insert_with(UiSettings::default);
+        ui.locale = Some(locale.to_string());
+        ui.extra.shift_remove("locale");
+        settings.extra.shift_remove("ui");
     }
 
     // -- thinking level ----------------------------------------------------
@@ -1833,46 +1934,36 @@ impl SettingsManager {
         level: ModelThinkingLevel,
     ) -> Result<(), SettingsValueError> {
         let key = format!("{provider}/{model_id}");
-        let property_key = key.clone();
-        self.mutate_global_nested_and_save("modelThinkingLevels", &property_key, false, |state| {
-            if state.global_settings.model_thinking_levels.is_none() {
-                match state
-                    .global_settings
-                    .extra
-                    .get("modelThinkingLevels")
-                    .cloned()
-                {
-                    // 记录无法整体解析：在原始对象上写入，避免丢掉其它（可能非法的）条目。
-                    Some(Value::Object(mut levels)) => {
-                        levels.insert(key, serde_json::to_value(level).unwrap_or(Value::Null));
-                        state
-                            .global_settings
-                            .extra
-                            .insert("modelThinkingLevels".to_string(), Value::Object(levels));
-                        mark_modified(state, "modelThinkingLevels", None);
-                        return;
-                    }
-                    // TS：数组也是 truthy 对象，赋值只给数组加一个属性（`JSON.stringify`
-                    // 忽略非索引属性），保存后文件仍是原数组；这里保留原数组并写盘。
-                    Some(Value::Array(_)) => {
-                        mark_modified(state, "modelThinkingLevels", None);
-                        return;
-                    }
-                    // 键缺失 / `null` / falsy 原始值：替换成新对象。
-                    _ => {}
-                }
-            }
-            state
-                .global_settings
-                .model_thinking_levels
-                .get_or_insert_with(IndexMap::new)
-                .insert(key, level);
-            state
-                .global_settings
-                .extra
-                .shift_remove("modelThinkingLevels");
+        self.mutate_global_nested_and_save("modelThinkingLevels", &key, false, |state| {
+            Self::assign_model_thinking_level(&mut state.global_settings, key.clone(), level);
             mark_modified(state, "modelThinkingLevels", None);
         })
+    }
+
+    fn assign_model_thinking_level(
+        settings: &mut Settings,
+        key: String,
+        level: ModelThinkingLevel,
+    ) {
+        if settings.model_thinking_levels.is_none() {
+            match settings.extra.get_mut("modelThinkingLevels") {
+                // 记录无法整体解析：在原始对象上写入，避免丢掉其它（可能非法的）条目。
+                Some(Value::Object(levels)) => {
+                    levels.insert(key, serde_json::to_value(level).unwrap_or(Value::Null));
+                    return;
+                }
+                // TS：数组也是 truthy 对象，赋值只给数组加一个属性（`JSON.stringify`
+                // 忽略非索引属性），保存后文件仍是原数组；这里保留原数组并写盘。
+                Some(Value::Array(_)) => return,
+                // 键缺失 / `null` / falsy 原始值：替换成新对象。
+                _ => {}
+            }
+        }
+        settings
+            .model_thinking_levels
+            .get_or_insert_with(IndexMap::new)
+            .insert(key, level);
+        settings.extra.shift_remove("modelThinkingLevels");
     }
 
     /// `removeModelThinkingLevel(provider, modelId)`：没有对象时直接返回（不写盘）。
@@ -2028,6 +2119,23 @@ impl SettingsManager {
                     .and_then(|summary| summary.skip_prompt),
                 SETTINGS_DEFAULTS.branch_summary.skip_prompt,
             )
+        })
+    }
+
+    /// `setBranchSummarySkipPrompt(skip)`。
+    ///
+    /// # Errors
+    ///
+    /// `branchSummary` 是 truthy 的原始值时返回属性写入错误，内存与磁盘不变。
+    pub fn set_branch_summary_skip_prompt(&self, skip: bool) -> Result<(), SettingsValueError> {
+        self.mutate_global_nested_and_save("branchSummary", "skipPrompt", false, |state| {
+            state
+                .global_settings
+                .branch_summary
+                .get_or_insert_with(BranchSummarySettings::default)
+                .skip_prompt = Some(skip);
+            state.global_settings.extra.shift_remove("branchSummary");
+            mark_modified(state, "branchSummary", Some("skipPrompt"));
         })
     }
 
@@ -2269,6 +2377,15 @@ impl SettingsManager {
         } else {
             "nano".to_string()
         }
+    }
+
+    /// `setExternalEditorCommand(command)`（空值时回退到环境变量或平台默认）。
+    pub fn set_external_editor_command(&self, command: Option<String>) {
+        self.mutate_global_and_save(|state| {
+            state.global_settings.external_editor = command;
+            state.global_settings.extra.shift_remove("externalEditor");
+            mark_modified(state, "externalEditor", None);
+        });
     }
 
     /// `getShellPath()`：非空值经 `normalizePath`（展开 `~`）。

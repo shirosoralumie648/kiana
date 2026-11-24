@@ -36,15 +36,12 @@
 //!
 //! ## 注意事项
 //!
-//! - 主题/analytics 的选项文案、logo、analytics 段落都是 TS 的**逐字**字符串，改字会破坏
-//!   golden 对拍；「模型与认证」步骤是 Kiana 原生新增，没有 TS 对拍约束。
 //! - 主题名取自 `theme_options()[theme_index]`（`system` / `dark` / `light`），不是界面上
 //!   的高亮标签文本；`system` 用 `SYSTEM_THEME_NAME` 常量。
 //! - `analytics_index = 0` 对应 `(true, "Share anonymous usage data")`，因此默认分享。
 
 use std::any::Any;
 
-use kiana_core::config::APP_NAME;
 use kiana_theme::{SYSTEM_THEME_NAME, ThemeColor};
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
@@ -196,11 +193,8 @@ fn theme_options() -> [(String, &'static str); 3] {
 const ANALYTICS_OPTIONS: [(bool, &str); 2] =
     [(true, "Share anonymous usage data"), (false, "Don't share")];
 
-/// `SETUP_LOGO_LINES`。
-const SETUP_LOGO_LINES: [&str; 4] = ["██████", "██  ██", "████  ██", "██    ██"];
-
-/// 四行段落（单个 `Text`，`\n` 分隔；**【逐字】**）。
-const ANALYTICS_PARAGRAPH: &str = "Opting in stores a tracking identifier in settings.json and enables anonymous\nusage analytics. This helps us to better debug, reproduce, and resolve issues\nand bugs within Kiana. You can observe what is shared using /privacy and make\nchanges anytime in settings.json.";
+/// 匿名用量偏好的存储和设置入口。
+const ANALYTICS_PARAGRAPH: &str = "Opting in saves your preference and a tracking ID in settings.json.\nYou can change this later in /settings under Anonymous usage analytics.";
 
 /// 模型列表的可见窗口行数：可用模型可能上百个，只渲染选中项附近的一段。
 const MODEL_LIST_ROWS: usize = 10;
@@ -304,7 +298,7 @@ impl FirstTimeSetupComponent {
         self.guidance_scroll
     }
 
-    /// 重建整个子树：外框 → logo → 欢迎语 → 当前步骤的内容 → 提示行 → 外框。
+    /// 重建标题、当前步骤和操作提示。
     ///
     /// 每次调用先 `clear()`，因此不会出现旧步骤的残留组件。选中项用 `→ ` 前缀和 Accent
     /// 颜色标记；未选中项用两个空格对齐。主题预览要求整棵树重新着色，所以这里选择整树
@@ -314,16 +308,7 @@ impl FirstTimeSetupComponent {
         self.container.add_child(Box::new(DynamicBorder::default()));
         self.container.add_child(Box::new(Spacer::new()));
         self.container.add_child(Box::new(Text::with_padding(
-            fg(ThemeColor::Accent, &SETUP_LOGO_LINES.join("\n")),
-            1,
-            0,
-        )));
-        self.container.add_child(Box::new(Spacer::new()));
-        self.container.add_child(Box::new(Text::with_padding(
-            fg(
-                ThemeColor::Accent,
-                &bold(&format!("Welcome to {APP_NAME}, the minimal coding agent.")),
-            ),
+            fg(ThemeColor::Accent, &bold("Kiana setup")),
             1,
             0,
         )));

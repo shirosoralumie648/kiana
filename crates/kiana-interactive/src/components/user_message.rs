@@ -44,6 +44,8 @@
 //! - `set_output_pad` 会重建子项，旧 `Markdown` 的渲染缓存随之丢弃；这是设置面板修改
 //!   内边距后能立即生效的原因。
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use kiana_ext_api::types::{MarkdownMessageType, MarkdownTransformer};
@@ -54,6 +56,7 @@ use kiana_tui::components::markdown::{
 use kiana_tui::tui::{Component, Container};
 
 use super::markdown_transform::create_markdown_transform;
+use crate::render_core::i18n::Translator;
 
 // OSC 133 区域标记：A 加到首行前，B、C 依次加到末行前。三者都是 OSC（操作系统命令）
 // 控制序列，以 BEL 结尾；不含可见字符，因此不参与宽度计算。常量是当前稳定契约，
@@ -91,6 +94,7 @@ pub struct UserMessageComponent {
     message_id: Option<String>,
     timestamp: Option<String>,
     container: Container,
+    translator: Option<Rc<RefCell<Translator>>>,
 }
 
 impl UserMessageComponent {
@@ -126,9 +130,19 @@ impl UserMessageComponent {
             message_id,
             timestamp,
             container: Container::new(),
+            translator: None,
         };
         component.rebuild();
         component
+    }
+
+    pub(crate) fn with_transcript_translator(
+        mut self,
+        translator: Rc<RefCell<Translator>>,
+    ) -> Self {
+        self.translator = Some(translator);
+        self.rebuild();
+        self
     }
 
     /// `setOutputPad(padding)`：存值并重建。
@@ -161,7 +175,10 @@ impl UserMessageComponent {
         // 不重算前缀），主题切换后需重建子项（如 `set_output_pad` 路径）才能同步。
         // 如果外面再包一层背景 Box，会与 Markdown 自身的逐行填充重复，产生相同的输出。
         let color: StyleFn = Arc::new(|content: &str| fg(ThemeColor::UserMessageText, content));
-        let bg_color: StyleFn = Arc::new(|content: &str| bg(ThemeBg::UserMessageBg, content));
+        let bg_color = self.translator.is_none().then(|| {
+            let style: StyleFn = Arc::new(|content: &str| bg(ThemeBg::UserMessageBg, content));
+            style
+        });
         // 用户消息始终非流式（is_streaming = false）；message_id/timestamp 会出现在每个
         // transformer 的上下文里，用于让扩展区分历史消息与 live 消息。
         let transform = create_markdown_transform(
@@ -179,7 +196,7 @@ impl UserMessageComponent {
         )
         .with_default_text_style(DefaultTextStyle {
             color: Some(color),
-            bg_color: Some(bg_color),
+            bg_color,
             ..DefaultTextStyle::default()
         })
         // 保留源列表 marker（`1)`/`*` 等）与反斜杠转义，避免用户原文在渲染时被归一化。
@@ -206,6 +223,15 @@ impl Component for UserMessageComponent {
         // 空内容不插入标记：没有行可挂，返回空 Vec 让上层把它当作零行组件。
         if lines.is_empty() {
             return lines;
+        }
+        if lines.len() >= 3
+            && let Some(translator) = &self.translator
+        {
+            let text = translator.borrow().t("shell.you", &[]);
+            let pad = self.output_pad.min(width.saturating_sub(1));
+            let label =
+                kiana_tui::text::truncate_to_width(&format!("› {text}"), width - pad, "…", false);
+            lines[0] = format!("{}{}", " ".repeat(pad), fg(ThemeColor::Muted, &label));
         }
         // 标记是零宽序列，直接拼接即可，不会改变行数或可见宽度（测试锁定高度不变）。
         // 首行加 A；末行同时加 B 和 C，且 B 在 C 之前。

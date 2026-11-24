@@ -42,11 +42,12 @@
 //! * [`SettingsConfig`] 只在打开面板时组装一次；面板打开期间的其它改动不会反映到列表上，
 //!   `warnings` 与 `model_thinking_levels` 由组件内部另存可变副本供子菜单显示。
 //! * 多数设置写入走“写全局配置 + 保存”；`set_show_images` / `set_image_width_cells` 等
-//!   返回 `Result`，本文件的回调有意用 `let _ =` 忽略错误，只继续传播值与 UI 更新。
+//!   返回 `Result`；可恢复的设置错误会显示给用户，并重建面板以恢复实际值。
 //! * `output_pad` 从 settings 的 `i64` 收窄成 `u8`，转换失败按 0；
 //!   `http_idle_timeout_ms` 读取失败时退回 `DEFAULT_HTTP_IDLE_TIMEOUT_MS`。
 
 use std::cell::RefCell;
+use std::fmt::Display;
 use std::rc::{Rc, Weak};
 
 use kiana_config::defaults::DEFAULT_THINKING_LEVEL;
@@ -65,7 +66,8 @@ use crate::components::custom_entry::CustomEntryComponent;
 use crate::components::custom_message::CustomMessageComponent;
 use crate::components::settings_selector::{
     ModelThinkingLevelChangeCallback, ModelThinkingRemoveCallback, SettingsCallbacks,
-    SettingsConfig, SettingsSelectorComponent, TextCallback,
+    SettingsConfig, SettingsSelectorComponent, TextCallback, setting_value_label,
+    ui_locale_display_name,
 };
 use crate::components::skill_invocation_message::SkillInvocationMessageComponent;
 use crate::components::tool_execution::ToolExecutionComponent;
@@ -156,6 +158,30 @@ fn tui_mode_str(mode: SettingsTuiMode) -> &'static str {
         SettingsTuiMode::Regular => "regular",
         SettingsTuiMode::Fullscreen => "fullscreen",
     }
+}
+
+fn report_settings_write_error(
+    mode: &mut InteractiveMode,
+    setting_id: &'static str,
+    error: impl Display,
+) {
+    let translator = mode.inner.borrow().render_core_host.translator();
+    let label_key = format!("settings.item.{setting_id}.label");
+    let setting = translator.t(&label_key, &[]);
+    let error = error.to_string();
+    let message = translator.t(
+        "settings.option.error",
+        &[("setting", &setting), ("error", &error)],
+    );
+    mode.show_error(&message);
+
+    let weak = mode.downgrade();
+    tokio::task::spawn_local(async move {
+        tokio::task::yield_now().await;
+        if let Some(inner) = weak.upgrade() {
+            InteractiveMode { inner }.show_settings_selector_at(Some(setting_id));
+        }
+    });
 }
 
 /// 在渲染器借用期间（输入分发/渲染）同步重入 TUI 会 panic；TS 的 `this` 没有
@@ -323,13 +349,14 @@ impl InteractiveMode {
     /// # 副作用与生命周期
     ///
     /// - `on_cancel` 只关闭选择器（`done.finish()`）并请求重绘，不写任何设置。
-    /// - 闭包里保存了一份 `Rc<RefCell<Option<Rc<RefCell<SettingsSelectorComponent>>>>>`
-    ///   槽位，供 `on_tui_mode_change` 在失败分支里回改列表显示值。`SettingsSelectorComponent`
-    ///   在构造时把整组回调放进 `Rc` 长期持有，而 `on_tui_mode_change` 又持有该槽位，因此
-    ///   两者形成 `Rc` 引用环（只记录，不在此处修改）。
+    /// - `on_tui_mode_change` 通过弱引用在失败分支里回改列表显示值。
     /// - 选择器创建后焦点由 `SelectorFocus::Address` 指向内部设置列表；地址在挂载前用
     ///   `component_address` 取得。
     pub(crate) fn show_settings_selector(&mut self) {
+        self.show_settings_selector_at(None);
+    }
+
+    fn show_settings_selector_at(&mut self, selected_item: Option<&str>) {
         let session = self.session();
         let settings_manager = self.settings_manager();
         let default_provider = settings_manager.get_default_provider();
@@ -378,6 +405,9 @@ impl InteractiveMode {
             transport: transport_from_setting(settings_manager.get_transport()),
             session_share_destination: settings_manager.get_session_share_destination(),
             http_idle_timeout_ms,
+            shell_path: settings_manager.get_shell_path(),
+            shell_command_prefix: settings_manager.get_shell_command_prefix(),
+            external_editor_command: settings_manager.get_external_editor_command(),
             cache_warming_mode: settings_manager.get_cache_warming_mode(),
             thinking_level: settings_manager
                 .get_default_thinking_level()
@@ -393,6 +423,9 @@ impl InteractiveMode {
             show_cache_miss_notices: settings_manager.get_show_cache_miss_notices(),
             collapse_changelog: settings_manager.get_collapse_changelog(),
             enable_install_telemetry: settings_manager.get_enable_install_telemetry(),
+            enable_analytics: settings_manager.get_enable_analytics(),
+            retry_enabled: settings_manager.get_retry_enabled(),
+            branch_summary_skip_prompt: settings_manager.get_branch_summary_skip_prompt(),
             double_escape_action: settings_manager.get_double_escape_action(),
             tree_filter_mode: settings_manager.get_tree_filter_mode(),
             show_hardware_cursor: settings_manager.get_show_hardware_cursor(),
@@ -415,9 +448,10 @@ impl InteractiveMode {
         };
 
         let weak = self.downgrade();
-        self.show_selector(move |_mode, done| {
-            let selector_slot: Rc<RefCell<Option<Rc<RefCell<SettingsSelectorComponent>>>>> =
-                Rc::new(RefCell::new(None));
+        self.show_selector(move |mode, done| {
+            let selector_slot = Rc::new(RefCell::new(
+                Weak::<RefCell<SettingsSelectorComponent>>::new(),
+            ));
 
             // 每个回调都通过弱引用取回当前模式；不在回调里建新任务（TS 全部同步）。
             //
@@ -452,10 +486,10 @@ impl InteractiveMode {
             let weak_show_images = weak.clone();
             let on_show_images_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
                 mode!(weak_show_images, |mode: &mut InteractiveMode| {
-                    // 写设置返回 `Result`，这里有意忽略：失败时（`terminal` 原始值非法）
-                    // 内存与磁盘都不变（见 `set_show_images` 的 `# Errors`），但已渲染的
-                    // 组件仍按用户本次选择更新。
-                    let _ = mode.settings_manager().set_show_images(enabled);
+                    if let Err(error) = mode.settings_manager().set_show_images(enabled) {
+                        report_settings_write_error(mode, "show-images", error);
+                        return;
+                    }
                     // 只更新聊天容器里已挂载的工具组件，不重建历史消息。
                     let chat = Rc::clone(&mode.inner.borrow().chat_container);
                     for_each_message_child(&chat, |any| set_show_images(any, enabled));
@@ -464,7 +498,10 @@ impl InteractiveMode {
             let weak_image_width = weak.clone();
             let on_image_width_cells_change: Rc<dyn Fn(f64)> = Rc::new(move |width| {
                 mode!(weak_image_width, |mode: &mut InteractiveMode| {
-                    let _ = mode.settings_manager().set_image_width_cells(width);
+                    if let Err(error) = mode.settings_manager().set_image_width_cells(width) {
+                        report_settings_write_error(mode, "image-width-cells", error);
+                        return;
+                    }
                     let chat = Rc::clone(&mode.inner.borrow().chat_container);
                     for_each_message_child(&chat, |any| set_image_width_cells(any, width));
                 });
@@ -472,17 +509,19 @@ impl InteractiveMode {
             let weak_auto_resize = weak.clone();
             let on_auto_resize_images_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
                 if let Some(inner) = weak_auto_resize.upgrade() {
-                    let _ = InteractiveMode { inner }
-                        .settings_manager()
-                        .set_image_auto_resize(enabled);
+                    let mut mode = InteractiveMode { inner };
+                    if let Err(error) = mode.settings_manager().set_image_auto_resize(enabled) {
+                        report_settings_write_error(&mut mode, "auto-resize-images", error);
+                    }
                 }
             });
             let weak_block_images = weak.clone();
             let on_block_images_change: Rc<dyn Fn(bool)> = Rc::new(move |blocked| {
                 if let Some(inner) = weak_block_images.upgrade() {
-                    let _ = InteractiveMode { inner }
-                        .settings_manager()
-                        .set_block_images(blocked);
+                    let mut mode = InteractiveMode { inner };
+                    if let Err(error) = mode.settings_manager().set_block_images(blocked) {
+                        report_settings_write_error(&mut mode, "block-images", error);
+                    }
                 }
             });
             let weak_skill = weak.clone();
@@ -539,36 +578,76 @@ impl InteractiveMode {
             let weak_http = weak.clone();
             let on_http_idle_timeout_ms_change: Rc<dyn Fn(f64)> = Rc::new(move |timeout_ms| {
                 mode!(weak_http, |mode: &mut InteractiveMode| {
-                    // 三处必须同步：设置文件、进程级 HTTP 调度器、状态行。调度器的错误被
-                    // 忽略（超时值非法或代理 URL 非法时返回 `Err`，旧 client 保持不变，
-                    // 见 `configure_http_dispatcher`）；状态行仍显示用户刚选的值。
-                    let _ = mode.settings_manager().set_http_idle_timeout_ms(timeout_ms);
-                    let _ =
-                        kiana_core::http_dispatcher::configure_http_dispatcher(timeout_ms as i64);
-                    mode.show_status(&format!(
-                        "HTTP idle timeout: {}",
-                        kiana_core::http_dispatcher::format_http_idle_timeout_ms(timeout_ms)
-                    ));
+                    if let Err(error) =
+                        kiana_core::http_dispatcher::configure_http_dispatcher(timeout_ms as i64)
+                    {
+                        report_settings_write_error(mode, "http-idle-timeout", error);
+                        return;
+                    }
+                    if let Err(error) = mode.settings_manager().set_http_idle_timeout_ms(timeout_ms)
+                    {
+                        report_settings_write_error(mode, "http-idle-timeout", error);
+                        return;
+                    }
+                    let translator = mode.inner.borrow().render_core_host.translator();
+                    let timeout =
+                        kiana_core::http_dispatcher::format_http_idle_timeout_ms(timeout_ms);
+                    let value = setting_value_label(&translator, &timeout);
+                    mode.show_status(
+                        &translator.t("settings.http_timeout.changed", &[("value", &value)]),
+                    );
                 });
+            });
+            let weak_shell_path = weak.clone();
+            let on_shell_path_change: TextCallback = Rc::new(move |path| {
+                if let Some(inner) = weak_shell_path.upgrade() {
+                    InteractiveMode { inner }
+                        .settings_manager()
+                        .set_shell_path((!path.is_empty()).then(|| path.to_string()));
+                }
+            });
+            let weak_shell_prefix = weak.clone();
+            let on_shell_command_prefix_change: TextCallback = Rc::new(move |prefix| {
+                if let Some(inner) = weak_shell_prefix.upgrade() {
+                    InteractiveMode { inner }
+                        .settings_manager()
+                        .set_shell_command_prefix((!prefix.is_empty()).then(|| prefix.to_string()));
+                }
+            });
+            let weak_external_editor = weak.clone();
+            let on_external_editor_command_change: TextCallback = Rc::new(move |command| {
+                if let Some(inner) = weak_external_editor.upgrade() {
+                    InteractiveMode { inner }
+                        .settings_manager()
+                        .set_external_editor_command(
+                            (!command.is_empty()).then(|| command.to_string()),
+                        );
+                }
             });
             let weak_cache_warming = weak.clone();
             let on_cache_warming_mode_change: Rc<dyn Fn(CacheWarmingMode)> =
                 Rc::new(move |mode_value| {
                     mode!(weak_cache_warming, |mode: &mut InteractiveMode| {
                         mode.session().set_cache_warming_mode(mode_value);
-                        mode.show_status(&format!(
-                            "Cache warming: {}",
-                            cache_warming_mode_str(mode_value)
-                        ));
+                        let translator = mode.inner.borrow().render_core_host.translator();
+                        let value =
+                            setting_value_label(&translator, cache_warming_mode_str(mode_value));
+                        mode.show_status(
+                            &translator.t("settings.cache_warming.changed", &[("value", &value)]),
+                        );
                     });
                 });
             let weak_model_thinking = weak.clone();
             let on_model_thinking_level_change: ModelThinkingLevelChangeCallback =
                 Rc::new(move |provider, model_id, level| {
                     mode!(weak_model_thinking, |mode: &mut InteractiveMode| {
-                        let _ = mode
+                        if let Err(error) = mode
                             .settings_manager()
-                            .set_model_thinking_level(provider, model_id, level);
+                            .set_model_thinking_level(provider, model_id, level)
+                        {
+                            report_settings_write_error(mode, "model-thinking", error);
+                            return;
+                        }
                         // 只有被改的模型正是当前模型时才动会话状态；否则只写入持久化覆盖，
                         // 由会话在切换模型时读取（`agent_session.rs` 里
                         // `get_model_thinking_level` 的调用点是切模型路径）。
@@ -622,19 +701,47 @@ impl InteractiveMode {
                 });
             }));
             let weak_ui_locale = weak.clone();
+            let pending_locale = Rc::new(RefCell::new(None));
             let on_ui_locale_change: TextCallback = Rc::new(move |code: &str| {
-                let code = code.to_string();
-                mode!(weak_ui_locale, |mode: &mut InteractiveMode| {
-                    // 写 `ui.locale`（只影响界面文案）后立即重建 translator 并刷新已存在
-                    // 的 pending 行与审批队列；模型回答语言不受影响。
-                    mode.settings_manager().set_ui_locale(&code);
-                    mode.apply_ui_locale(&code);
-                    let display = if code == "zh" {
-                        "简体中文"
-                    } else {
-                        "English"
+                // Several keypresses can cycle the row before the renderer releases its borrow.
+                // Rebuild the panel once, from the final selection.
+                if pending_locale.replace(Some(code.to_string())).is_some() {
+                    return;
+                }
+                let pending_locale = Rc::clone(&pending_locale);
+                let token = weak_ui_locale
+                    .upgrade()
+                    .and_then(|inner| inner.borrow().active_selector_token.clone());
+                run_mode_callback(&weak_ui_locale, move |mode| {
+                    let Some(code) = pending_locale.borrow_mut().take() else {
+                        return;
                     };
-                    mode.show_status(&format!("Language: {display}"));
+                    let message = match mode.settings_manager().set_effective_ui_locale(&code) {
+                        Ok(()) => {
+                            mode.apply_ui_locale(&code);
+                            mode.inner.borrow().render_core_host.translator().t(
+                                "settings.locale.changed",
+                                &[("language", ui_locale_display_name(&code))],
+                            )
+                        }
+                        Err(error) => mode
+                            .inner
+                            .borrow()
+                            .render_core_host
+                            .translator()
+                            .t("settings.locale.error", &[("error", &error.to_string())]),
+                    };
+                    let still_active = mode
+                        .inner
+                        .borrow()
+                        .active_selector_token
+                        .as_ref()
+                        .zip(token.as_ref())
+                        .is_some_and(|(active, token)| Rc::ptr_eq(active, token));
+                    if still_active {
+                        mode.show_settings_selector_at(Some("ui-locale"));
+                    }
+                    mode.show_status(&message);
                 });
             });
             let weak_hide_thinking = weak.clone();
@@ -650,9 +757,13 @@ impl InteractiveMode {
                 dyn Fn(kiana_config::settings::MermaidRenderingMode),
             > = Rc::new(move |mode_value| {
                 mode!(weak_mermaid, |mode: &mut InteractiveMode| {
-                    let _ = mode
+                    if let Err(error) = mode
                         .settings_manager()
-                        .set_mermaid_rendering_mode(mode_value);
+                        .set_mermaid_rendering_mode(mode_value)
+                    {
+                        report_settings_write_error(mode, "mermaid-rendering", error);
+                        return;
+                    }
                     let chat = Rc::clone(&mode.inner.borrow().chat_container);
                     chat.borrow_mut().invalidate();
                     mode.request_render();
@@ -660,10 +771,11 @@ impl InteractiveMode {
             });
             let weak_cache_miss = weak.clone();
             let on_show_cache_miss_notices_change: Rc<dyn Fn(bool)> = Rc::new(move |shown| {
-                mode!(weak_cache_miss, |mode: &mut InteractiveMode| {
+                run_mode_callback(&weak_cache_miss, move |mode| {
                     mode.settings_manager().set_show_cache_miss_notices(shown);
                     // 该设置决定历史条目里是否渲染 cache-miss 提示，只标脏不足以增删条目，
-                    // 必须清空聊天容器并按会话条目重建。
+                    // 必须清空聊天容器并按会话条目重建。重建延迟到输入分发结束后，避免
+                    // 在 SettingsList 持有 TUI 渲染器借用时销毁/替换聊天组件。
                     mode.rebuild_chat_from_messages();
                 });
             });
@@ -685,6 +797,34 @@ impl InteractiveMode {
                         .set_enable_install_telemetry(enabled);
                 }
             });
+            let weak_analytics = weak.clone();
+            let on_enable_analytics_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
+                if let Some(inner) = weak_analytics.upgrade() {
+                    InteractiveMode { inner }
+                        .settings_manager()
+                        .set_enable_analytics(enabled);
+                }
+            });
+            let weak_retry = weak.clone();
+            let on_retry_enabled_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
+                mode!(weak_retry, |mode: &mut InteractiveMode| {
+                    if let Err(error) = mode.settings_manager().set_retry_enabled(enabled) {
+                        report_settings_write_error(mode, "retry-enabled", error);
+                    }
+                });
+            });
+            let weak_branch_summary = weak.clone();
+            let on_branch_summary_skip_prompt_change: Rc<dyn Fn(bool)> =
+                Rc::new(move |skip_prompt| {
+                    mode!(weak_branch_summary, |mode: &mut InteractiveMode| {
+                        if let Err(error) = mode
+                            .settings_manager()
+                            .set_branch_summary_skip_prompt(skip_prompt)
+                        {
+                            report_settings_write_error(mode, "branch-summary-skip-prompt", error);
+                        }
+                    });
+                });
             let weak_quiet = weak.clone();
             let on_quiet_startup_change: Rc<dyn Fn(kiana_config::settings::QuietStartup)> =
                 Rc::new(move |quiet| {
@@ -799,7 +939,10 @@ impl InteractiveMode {
             let weak_clear_on_shrink = weak.clone();
             let on_clear_on_shrink_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
                 run_mode_callback(&weak_clear_on_shrink, move |mode| {
-                    let _ = mode.settings_manager().set_clear_on_shrink(enabled);
+                    if let Err(error) = mode.settings_manager().set_clear_on_shrink(enabled) {
+                        report_settings_write_error(mode, "clear-on-shrink", error);
+                        return;
+                    }
                     mode.inner.borrow_mut().ui.set_clear_on_shrink(enabled);
                     // 与 `applyRuntimeSettings`（`interactive_mode/session.rs`）保持一致：
                     // 关闭 clear-on-shrink 且当前没有活动状态指示器时清空状态区，避免残留
@@ -813,17 +956,20 @@ impl InteractiveMode {
             let weak_progress = weak.clone();
             let on_show_terminal_progress_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
                 if let Some(inner) = weak_progress.upgrade() {
-                    let _ = InteractiveMode { inner }
-                        .settings_manager()
-                        .set_show_terminal_progress(enabled);
+                    let mut mode = InteractiveMode { inner };
+                    if let Err(error) = mode.settings_manager().set_show_terminal_progress(enabled)
+                    {
+                        report_settings_write_error(&mut mode, "terminal-progress", error);
+                    }
                 }
             });
             let weak_notifications = weak.clone();
             let on_notifications_enabled_change: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
                 if let Some(inner) = weak_notifications.upgrade() {
-                    let _ = InteractiveMode { inner }
-                        .settings_manager()
-                        .set_notifications_enabled(enabled);
+                    let mut mode = InteractiveMode { inner };
+                    if let Err(error) = mode.settings_manager().set_notifications_enabled(enabled) {
+                        report_settings_write_error(&mut mode, "notifications", error);
+                    }
                 }
             });
             let weak_tui_mode = weak.clone();
@@ -840,7 +986,7 @@ impl InteractiveMode {
                     // 再用状态行提示。三步缺一不可，否则 UI 会显示一个未生效的值。
                     if !mode.switch_tui_mode(tui_mode, true, true) {
                         let current = mode.inner.borrow().ui.mode();
-                        let selector = slot.borrow().clone();
+                        let selector = slot.borrow().upgrade();
                         if let Some(selector) = selector
                             && let Ok(mut selector) = selector.try_borrow_mut()
                         {
@@ -848,7 +994,8 @@ impl InteractiveMode {
                                 .get_settings_list()
                                 .update_value("tui-mode", tui_mode_str(settings_tui_mode(current)));
                         }
-                        mode.show_status("Close active overlays before changing TUI mode");
+                        let translator = mode.inner.borrow().render_core_host.translator();
+                        mode.show_status(&translator.t("settings.tui.overlay", &[]));
                         return;
                     }
                     mode.settings_manager().set_tui_mode(mode_value);
@@ -857,7 +1004,11 @@ impl InteractiveMode {
                     if mode.inner.borrow().active_status_indicator.is_none() {
                         mode.inner.borrow().status_container.borrow_mut().clear();
                     }
-                    mode.show_status(&format!("TUI mode: {}", tui_mode_str(mode_value)));
+                    let translator = mode.inner.borrow().render_core_host.translator();
+                    let mode_label = setting_value_label(&translator, tui_mode_str(mode_value));
+                    mode.show_status(
+                        &translator.t("settings.tui.changed", &[("mode", &mode_label)]),
+                    );
                 });
             });
             let weak_exit_output = weak.clone();
@@ -932,6 +1083,9 @@ impl InteractiveMode {
                 on_transport_change,
                 on_session_share_destination_change,
                 on_http_idle_timeout_ms_change,
+                on_shell_path_change,
+                on_shell_command_prefix_change,
+                on_external_editor_command_change,
                 on_cache_warming_mode_change,
                 on_model_thinking_level_change,
                 on_model_thinking_level_remove,
@@ -943,6 +1097,9 @@ impl InteractiveMode {
                 on_show_cache_miss_notices_change,
                 on_collapse_changelog_change,
                 on_enable_install_telemetry_change,
+                on_enable_analytics_change,
+                on_retry_enabled_change,
+                on_branch_summary_skip_prompt_change,
                 on_double_escape_action_change,
                 on_tree_filter_mode_change,
                 on_show_hardware_cursor_change,
@@ -962,7 +1119,12 @@ impl InteractiveMode {
                 on_warnings_change,
                 on_cancel,
             };
-            let selector = SettingsSelectorComponent::new(config.clone(), callbacks);
+            let translator = mode.inner.borrow().render_core_host.translator();
+            let mut selector =
+                SettingsSelectorComponent::with_translator(config, callbacks, translator);
+            if let Some(id) = selected_item {
+                selector.get_settings_list().select_item(id);
+            }
             let shared = Rc::new(RefCell::new(selector));
             // 焦点地址取自组件内部的设置列表（`get_settings_list`），与 TS 的
             // `focus: selector.getSettingsList()` 一致；面板自身上下边框占两行，聚焦列表
@@ -970,7 +1132,7 @@ impl InteractiveMode {
             // 分支回改列表显示值。
             let focus_address = {
                 let mut selector = shared.borrow_mut();
-                *selector_slot.borrow_mut() = Some(Rc::clone(&shared));
+                *selector_slot.borrow_mut() = Rc::downgrade(&shared);
                 component_address(selector.get_settings_list() as &dyn Component)
             };
             SelectorCreation {

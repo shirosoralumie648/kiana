@@ -53,6 +53,7 @@
 //!    `restore_compaction_queue` 清空会话侧队列后整批放回压缩队列（不剔除已提交
 //!    成功的条目），并显示错误。
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use kiana_agent_core::types::AgentMessage;
@@ -95,6 +96,7 @@ use crate::components::tool_execution::{
     ToolExecutionComponent, ToolExecutionOptions, ToolExecutionResult,
 };
 use crate::components::user_message::UserMessageComponent;
+use crate::render_core::i18n::Translator;
 
 use super::InteractiveMode;
 
@@ -157,6 +159,51 @@ pub(crate) struct RenderOptions {
     pub update_footer: bool,
     /// 用户消息加入编辑器历史。
     pub populate_history: bool,
+}
+
+struct EmptySessionState {
+    visible: Rc<Cell<bool>>,
+    translator: Rc<RefCell<Translator>>,
+}
+
+impl Component for EmptySessionState {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn render(&mut self, width: usize) -> Vec<String> {
+        if !self.visible.get() {
+            return Vec::new();
+        }
+
+        let message = self.translator.borrow().t("shell.empty_prompt", &[]);
+        let text = kiana_theme::THEME
+            .bold(&message)
+            .unwrap_or_else(|_| message.clone());
+        let label = format!("{} {text}", fg(ThemeColor::Accent, "◆"));
+        let visible_width = kiana_tui::text::visible_width(&label);
+        let padding = width.saturating_sub(visible_width) / 2;
+        let line = kiana_tui::text::truncate_to_width(
+            &format!("{}{label}", " ".repeat(padding)),
+            width,
+            "…",
+            false,
+        );
+        let spacer_count = if width >= 72 {
+            5
+        } else if width >= 48 {
+            2
+        } else {
+            1
+        };
+        let mut lines = vec![String::new(); spacer_count];
+        lines.push(line);
+        lines
+    }
+
+    fn handles_input(&self) -> bool {
+        false
+    }
 }
 
 /// `RenderSessionItem`：一条条目展开后的可渲染项。
@@ -539,6 +586,7 @@ impl InteractiveMode {
         items: Vec<RenderSessionItem>,
         options: RenderOptions,
     ) {
+        let show_empty_state = items.is_empty();
         {
             let mut inner = self.inner.borrow_mut();
             inner.pending_tools.clear();
@@ -708,6 +756,32 @@ impl InteractiveMode {
                 inner.pending_tools.insert(tool_call_id, component);
             }
         }
+        if show_empty_state {
+            let (chat_container, visible, translator, is_initialized) = {
+                let inner = self.inner.borrow();
+                (
+                    Rc::clone(&inner.chat_container),
+                    Rc::clone(&inner.empty_state_visible),
+                    Rc::clone(&inner.transcript_translator),
+                    inner.is_initialized,
+                )
+            };
+            let mut chat = chat_container.borrow_mut();
+            if is_initialized {
+                visible.set(true);
+                let already_mounted = chat.children.iter().any(|child| {
+                    child
+                        .as_any()
+                        .is_some_and(|component| component.is::<EmptySessionState>())
+                });
+                if !already_mounted {
+                    chat.add_child(Box::new(EmptySessionState {
+                        visible,
+                        translator,
+                    }));
+                }
+            }
+        }
         self.request_render();
     }
 
@@ -772,6 +846,9 @@ impl InteractiveMode {
         message: &AgentMessage,
         options: AddMessageOptions,
     ) {
+        if !matches!(message.role(), "system" | "toolResult") {
+            self.inner.borrow().empty_state_visible.set(false);
+        }
         // 先克隆容器句柄再按角色分派；各分支只追加自己的组件，不触碰其他分支的
         // 状态（除了下面注明的 Spacer / 编辑器历史约定）。
         let chat = Rc::clone(&self.inner.borrow().chat_container);
@@ -883,6 +960,7 @@ impl InteractiveMode {
                 let output_pad = self.inner.borrow().output_pad;
                 let tool_expanded = self.inner.borrow().tool_output_expanded;
                 let transformers = self.get_markdown_transformers();
+                let transcript_translator = Rc::clone(&self.inner.borrow().transcript_translator);
                 let skill_block = parse_skill_block(&text);
                 if let Some(block) = skill_block {
                     // skill 调用渲染为独立组件；若该 skill 还携带用户提示文本
@@ -906,14 +984,16 @@ impl InteractiveMode {
                     chat.add_child(super::boxed_shared(&handle));
                     if let Some(user_message) = &block.user_message {
                         chat.add_child(Box::new(Spacer::new()));
-                        chat.add_child(Box::new(UserMessageComponent::new(
+                        let message = UserMessageComponent::new(
                             user_message.clone(),
                             theme,
                             output_pad,
                             transformers,
                             options.message_id.clone(),
                             options.timestamp.clone(),
-                        )));
+                        )
+                        .with_transcript_translator(transcript_translator);
+                        chat.add_child(Box::new(message));
                     }
                 } else {
                     let component = UserMessageComponent::new(
@@ -923,7 +1003,8 @@ impl InteractiveMode {
                         transformers,
                         options.message_id.clone(),
                         options.timestamp.clone(),
-                    );
+                    )
+                    .with_transcript_translator(transcript_translator);
                     let mut chat = chat.borrow_mut();
                     if !chat.children.is_empty() {
                         chat.add_child(Box::new(Spacer::new()));
@@ -951,7 +1032,7 @@ impl InteractiveMode {
                     )
                 };
                 let transformers = self.get_markdown_transformers();
-                let component = Rc::new(std::cell::RefCell::new(AssistantMessageComponent::new(
+                let component = AssistantMessageComponent::new(
                     Some(assistant.clone()),
                     hide,
                     theme,
@@ -960,7 +1041,8 @@ impl InteractiveMode {
                     transformers,
                     options.message_id,
                     options.timestamp,
-                )));
+                );
+                let component = Rc::new(std::cell::RefCell::new(component));
                 crate::interactive_mode::extension_ui::widgets::register_assistant_component(
                     &component,
                 );
@@ -1285,7 +1367,12 @@ impl InteractiveMode {
     /// 错误文本的横向 padding 用的是 `output_pad`（随整体输出缩进设置变化），
     /// 与其他提示行固定的 `1` 不同；无去重，每次调用各追加一对。
     pub(crate) fn show_error(&mut self, error_message: &str) {
-        let line = format!("Error: {error_message}");
+        let line = self
+            .inner
+            .borrow()
+            .render_core_host
+            .translator()
+            .t("shell.error", &[("message", error_message)]);
         let output_pad = self.inner.borrow().output_pad;
         let chat = Rc::clone(&self.inner.borrow().chat_container);
         {
@@ -1322,7 +1409,12 @@ impl InteractiveMode {
 
     /// `showWarning(warningMessage)`：`warning` 色、`paddingX = 1`。
     pub(crate) fn show_warning(&mut self, warning_message: &str) {
-        let line = format!("Warning: {warning_message}");
+        let line = self
+            .inner
+            .borrow()
+            .render_core_host
+            .translator()
+            .t("shell.warning", &[("message", warning_message)]);
         let chat = Rc::clone(&self.inner.borrow().chat_container);
         {
             let mut chat = chat.borrow_mut();

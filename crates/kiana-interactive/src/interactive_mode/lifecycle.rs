@@ -659,7 +659,9 @@ impl InteractiveMode {
         kiana_core::shell::kill_tracked_detached_children();
         {
             let mut inner = self.inner.borrow_mut();
-            inner.ui.stop(kiana_tui::tui::TuiStopOptions::default());
+            if !inner.ui.try_stop(kiana_tui::tui::TuiStopOptions::default()) {
+                eprintln!("Kiana could not restore the terminal during panic recovery");
+            }
         }
         eprintln!("{APP_NAME} exiting due to uncaughtException:");
         // TS `console.error(error)`：Error 的输出包含栈。

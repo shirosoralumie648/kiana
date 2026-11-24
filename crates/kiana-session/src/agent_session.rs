@@ -9221,6 +9221,7 @@ impl Core {
     async fn set_model_impl(
         &self,
         model: Model,
+        explicit_thinking: Option<ModelThinkingLevel>,
         options: ModelMutationOptions,
     ) -> Result<(), AgentSessionError> {
         // TS: `if (!(await checkAuth(provider))) throw ...`；checkAuth 的 rejection
@@ -9237,7 +9238,8 @@ impl Core {
             )));
         }
         let previous_model = self.current_model();
-        let thinking_level = self.thinking_level_for_model_switch(Some(&model), None);
+        let thinking_level = self.thinking_level_for_model_switch(Some(&model), explicit_thinking);
+        let persist = options.persist.unwrap_or(false);
         self.agent.set_model(model.clone());
         // `tools.applyPatch.models` 按模型路由编辑工具：切换模型后必须重建定义，
         // 否则新模型仍看到上一个模型的 edit/apply_patch 选择。
@@ -9245,15 +9247,32 @@ impl Core {
         // TS 的 `sessionManager.appendModelChange` 直接写文件，失败会 reject setModel。
         self.with_session_mut(|manager| manager.append_model_change(&model.provider, &model.id))
             .map_err(|error| AgentSessionError::other(error.to_string()))?;
-        if options.persist.unwrap_or(false) {
+        if persist && explicit_thinking.is_none() {
             self.settings_manager
                 .set_default_model_and_provider(model.provider.clone(), model.id.clone());
             self.add_persisted_default_to_non_empty_scope(&model);
         }
         self.set_thinking_level_impl(thinking_level, ModelMutationOptions::default())?;
+        let default_result = if persist && explicit_thinking.is_some() {
+            let result = self.settings_manager.set_default_model_with_thinking(
+                model.provider.clone(),
+                model.id.clone(),
+                self.agent.thinking_level(),
+            );
+            if result.is_ok() {
+                self.add_persisted_default_to_non_empty_scope(&model);
+            }
+            result.map_err(|error| {
+                AgentSessionError::other(format!(
+                    "Model switched for this session, but the default could not be saved: {error}"
+                ))
+            })
+        } else {
+            Ok(())
+        };
         self.emit_model_select(model, previous_model, ModelSelectSource::Set)
             .await;
-        Ok(())
+        default_result
     }
 
     fn add_persisted_default_to_non_empty_scope(&self, model: &Model) {
@@ -14938,7 +14957,7 @@ impl AgentSession {
                 if !core.model_runtime.has_configured_auth(&model.provider) {
                     return false;
                 }
-                core.set_model_impl(model, ModelMutationOptions::default())
+                core.set_model_impl(model, None, ModelMutationOptions::default())
                     .await
                     .is_ok()
             })
@@ -17081,7 +17100,20 @@ impl AgentSession {
         model: Model,
         options: ModelMutationOptions,
     ) -> Result<(), AgentSessionError> {
-        self.core.set_model_impl(model, options).await
+        self.core.set_model_impl(model, None, options).await
+    }
+
+    /// Switch the session's model and thinking effort together. With `persist`, save the model and
+    /// its effective effort as defaults in the same settings update.
+    pub async fn set_model_with_thinking(
+        &self,
+        model: Model,
+        thinking: ModelThinkingLevel,
+        options: ModelMutationOptions,
+    ) -> Result<(), AgentSessionError> {
+        self.core
+            .set_model_impl(model, Some(thinking), options)
+            .await
     }
 
     /// `cycleModel(direction?, options?)`：在 scoped 模型（`--models`，需过滤出当前可用

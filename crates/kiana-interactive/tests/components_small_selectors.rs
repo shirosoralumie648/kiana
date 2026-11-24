@@ -907,7 +907,7 @@ fn radius_login_selector_shimmers_the_selected_option() {
     assert_eq!(*renders.borrow(), 1, "dispose stops the animation");
 }
 
-// --- first-time-setup.ts golden renders -----------------------------------
+// --- First-time setup golden renders -------------------------------------
 
 fn golden() -> serde_json::Value {
     let raw = std::fs::read_to_string(concat!(
@@ -936,7 +936,7 @@ fn stripped_lines(component: &mut FirstTimeSetupComponent) -> Vec<String> {
 }
 
 #[test]
-fn first_time_setup_renders_like_the_ts_component_in_dark_mode_at_80_columns() {
+fn first_time_setup_renders_a_text_heading_in_dark_mode_at_80_columns() {
     theme();
     install_keybindings();
     let golden = golden();

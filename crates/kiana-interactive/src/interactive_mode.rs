@@ -124,15 +124,11 @@ use kiana_tui::terminal_colors::{
     ProgramStatus as TerminalProgramStatus, Terminal, TerminalColors,
 };
 use kiana_tui::tui::{
-    Component, Container, Focusable, TuiMode, TuiMouseEvent, TuiMouseEventResult,
-    TuiMouseEventType, TuiStopOptions,
+    Component, Container, Focusable, TuiMode, TuiMouseEvent, TuiMouseEventResult, TuiStopOptions,
 };
 use kiana_tui::{TerminalColorScheme, set_capability_overrides, set_keybindings};
 use kiana_ui_kit::dynamic_border::DynamicBorder;
-use kiana_ui_kit::keybinding_hints::{
-    KeyTextFormatOptions, format_key_text, key_hint, key_text, raw_key_hint,
-};
-use kiana_ui_kit::kiana_logo::{kiana_logo_lines, kiana_wordmark, supports_kiana_logo};
+use kiana_ui_kit::keybinding_hints::{KeyTextFormatOptions, format_key_text, key_display_text};
 use kiana_ui_kit::themed_text::ThemedText;
 
 use crate::chat_viewport::{ChatViewportOptions, create_chat_viewport};
@@ -150,6 +146,7 @@ use crate::model_search::get_model_search_text;
 use crate::program_status_reporter::{
     BlockedStatus, GetSessionName, GetTerminal, ProgramStatusReporter,
 };
+use crate::render_core::i18n::Translator;
 use crate::tui_renderer::{
     InteractiveRenderer, InteractiveTuiOptions, InteractiveTuiReference, SharedComponentProxy,
 };
@@ -721,74 +718,148 @@ impl Component for ExpandableText {
     }
 }
 
-/// 内置 header：点击 logo（前两行、留白一列之后）播放彩蛋。
-///
-/// TS `handleMouse` 的命中条件（逐字）：`type === "click"`、`y <= 1`、`1 <= x <= 4`、
-/// 已注册回调；**不检查 `button`**。回调参数是屏幕绝对坐标换算出的 logo 左上角：
-/// `column = screenX - x + 1`、`row = screenY - y`。
+/// The built-in session header, with optional keyboard help below the title.
 pub(crate) struct BuiltInHeader {
-    inner: ExpandableText,
-    /// `onLogoClick`。
-    pub(crate) on_logo_click: Option<Box<dyn FnMut(usize, usize)>>,
+    version: String,
+    expanded: bool,
+    translator: Translator,
+    animation_frame: usize,
 }
 
 impl BuiltInHeader {
-    /// `new BuiltInHeader(..., expanded, paddingX = 1, paddingY = 0)`。
-    pub(crate) fn new(
-        get_collapsed_text: Rc<dyn Fn() -> String>,
-        get_expanded_text: Rc<dyn Fn() -> String>,
-        expanded: bool,
-        padding_x: usize,
-        padding_y: usize,
-    ) -> Self {
-        BuiltInHeader {
-            inner: ExpandableText::new(
-                get_collapsed_text,
-                get_expanded_text,
-                expanded,
-                padding_x,
-                padding_y,
-            ),
-            on_logo_click: None,
+    fn new(version: String, expanded: bool, translator: Translator) -> Self {
+        Self {
+            version,
+            expanded,
+            translator,
+            animation_frame: 0,
         }
     }
 }
 
 impl Component for BuiltInHeader {
     fn render(&mut self, width: usize) -> Vec<String> {
-        self.inner.render(width)
+        use kiana_tui::text::{truncate_to_width, visible_width};
+
+        let name = bold("Kiana");
+        let version = fg(ThemeColor::Dim, &format!("v{}", self.version));
+        let title = format!(
+            "{} {}  {version}",
+            fg(ThemeColor::Accent, "◆"),
+            fg(ThemeColor::Accent, &name)
+        );
+        let hint = |key: &str, label: &str| {
+            format!(
+                "{} {}",
+                fg(ThemeColor::Text, key),
+                fg(ThemeColor::Muted, &self.translator.t(label, &[]))
+            )
+        };
+        let model_key = key_display_text("app.model.select");
+        let model_key = if model_key.is_empty() {
+            "/model"
+        } else {
+            &model_key
+        };
+        let mut shortcuts = vec![hint(model_key, "shell.models")];
+        let copy_key = key_display_text("app.message.copy");
+        if !copy_key.is_empty() {
+            shortcuts.push(hint(&copy_key, "shell.copy_message"));
+        }
+        shortcuts.push(hint("/", "shell.commands"));
+        let expand_key = key_display_text("app.tools.expand");
+        if !expand_key.is_empty() {
+            shortcuts.push(hint(&expand_key, "shell.shortcuts"));
+        }
+        let mut lines = vec![title];
+        let content_width = width.saturating_sub(2);
+        let title_width = visible_width(&lines[0]);
+        let mut right = String::new();
+        for shortcut in shortcuts {
+            let candidate = if right.is_empty() {
+                shortcut
+            } else {
+                format!("{right}   {shortcut}")
+            };
+            if title_width + visible_width(&candidate) + 3 <= content_width {
+                right = candidate;
+            }
+        }
+        let right_width = visible_width(&right);
+        if !right.is_empty() {
+            lines[0].push_str(&" ".repeat(content_width.saturating_sub(title_width + right_width)));
+            lines[0].push_str(&right);
+        }
+
+        if !self.expanded && width >= 48 {
+            let rule_width = content_width.saturating_sub(1);
+            let accent_width = rule_width.div_ceil(12).max(3).min(rule_width);
+            let start = rule_width
+                .saturating_sub(accent_width)
+                .saturating_mul(self.animation_frame.min(6))
+                / 6;
+            let rule = format!(
+                "{}{}{}",
+                fg(ThemeColor::Dim, &"─".repeat(start)),
+                fg(ThemeColor::Accent, &"─".repeat(accent_width)),
+                fg(
+                    ThemeColor::Dim,
+                    &"─".repeat(rule_width.saturating_sub(start + accent_width))
+                )
+            );
+            lines.push(format!(" {rule}"));
+        }
+
+        if self.expanded {
+            lines.push(String::new());
+            lines.push(fg(
+                ThemeColor::Accent,
+                &self.translator.t("shell.shortcuts", &[]),
+            ));
+            for (binding, label) in [
+                ("app.interrupt", "shell.interrupt"),
+                ("app.clear", "shell.clear"),
+                ("app.exit", "shell.exit"),
+                ("app.suspend", "shell.suspend"),
+                ("tui.editor.deleteToLineEnd", "shell.delete_to_end"),
+                ("app.thinking.cycle", "shell.cycle_thinking"),
+                ("app.thinking.toggle", "shell.show_thinking"),
+                ("app.model.select", "shell.models"),
+                ("app.model.cycleForward", "shell.next_model"),
+                ("app.model.cycleBackward", "shell.previous_model"),
+                ("app.editor.external", "shell.external_editor"),
+                ("app.message.copy", "shell.copy_message"),
+                ("app.message.followUp", "shell.follow_up"),
+                ("app.message.dequeue", "shell.edit_queue"),
+                ("app.clipboard.pasteImage", "shell.paste_image"),
+            ] {
+                let key = key_display_text(binding);
+                if !key.is_empty() {
+                    lines.push(hint(&key, label));
+                }
+            }
+            lines.push(hint("!", "shell.bash"));
+            lines.push(hint("!!", "shell.bash_detached"));
+        }
+        lines
+            .into_iter()
+            .map(|line| {
+                if width < 3 {
+                    return truncate_to_width(&line, width, "", false);
+                }
+                format!(" {}", truncate_to_width(&line, content_width, "…", false))
+            })
+            .collect()
     }
 
     fn handles_input(&self) -> bool {
         false
     }
-
-    fn invalidate(&mut self) {
-        self.inner.invalidate();
-    }
-
-    fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {
-        if event.event_type != TuiMouseEventType::Click || event.y > 1 || event.x < 1 || event.x > 4
-        {
-            return None;
-        }
-        let on_logo_click = self.on_logo_click.as_mut()?;
-        let column = event.screen_x - event.x + 1;
-        let row = event.screen_y - event.y;
-        on_logo_click(
-            usize::try_from(column).unwrap_or(0),
-            usize::try_from(row).unwrap_or(0),
-        );
-        Some(TuiMouseEventResult {
-            handled: Some(true),
-            ..Default::default()
-        })
-    }
 }
 
 impl Expandable for BuiltInHeader {
     fn set_expanded(&mut self, expanded: bool) {
-        self.inner.set_expanded(expanded);
+        self.expanded = expanded;
     }
 }
 
@@ -914,6 +985,8 @@ pub(crate) struct InteractiveModeInner {
     /// TS `private readonly defaultHiddenThinkingLabel = "Thinking..."`。
     pub(crate) default_hidden_thinking_label: String,
     pub(crate) hidden_thinking_label: String,
+    pub(crate) transcript_translator: Rc<RefCell<Translator>>,
+    pub(crate) empty_state_visible: Rc<Cell<bool>>,
     pub(crate) last_sigint_time: f64,
     pub(crate) last_escape_time: f64,
     pub(crate) changelog_markdown: Option<String>,
@@ -994,13 +1067,6 @@ pub(crate) struct InteractiveModeInner {
     /// `rebindTui` 期间会被 `take()` 成 `None`（避免跨 `await` 持有 `RefCell` 借用），
     /// 子模块不要假设它始终是 `Some`。
     pub(crate) theme_controller: Option<InteractiveThemeController>,
-
-    // --- logo 点击队列（见 `BuiltInHeader::handle_mouse`）---
-    /// logo 点击的延迟队列：`BuiltInHeader::handle_mouse` 在 TUI 事件分发（渲染器已被可变
-    /// 借用）期间不能重入渲染器，因此先入队，由 `spawn_local` 任务在事件返回后播放动画。
-    pub(crate) pending_logo_clicks: Rc<RefCell<Vec<(usize, usize)>>>,
-    /// 是否已有一个排队的 logo 播放任务。
-    pub(crate) logo_drain_scheduled: Rc<Cell<bool>>,
 
     /// Rust-only：git 分支监听器的退订句柄（TS 不保存句柄，监听器随 provider 释放）。
     pub(crate) branch_change_unsubscribe: Option<kiana_core::event_bus::Unsubscribe>,
@@ -1716,8 +1782,12 @@ impl InteractiveMode {
                 theme: Some(Arc::new(GlobalMermaidTheme)),
             });
 
-        // TS `private hiddenThinkingLabel = this.defaultHiddenThinkingLabel`。
-        let default_hidden_thinking_label = "Thinking...".to_string();
+        let locale = settings_manager.get_ui_locale();
+        let user_dir = kiana_core::config::get_agent_dir().join("locales");
+        let render_core_host =
+            render_core_host::RenderCoreHost::from_env().with_locale(&locale, user_dir);
+        let translator = render_core_host.translator();
+        let default_hidden_thinking_label = translator.t("shell.thinking", &[]);
         let inner = Rc::new(RefCell::new(InteractiveModeInner {
             runtime_host,
             renderer,
@@ -1759,6 +1829,8 @@ impl InteractiveMode {
             default_working_message: "Working".to_string(),
             default_hidden_thinking_label: default_hidden_thinking_label.clone(),
             hidden_thinking_label: default_hidden_thinking_label,
+            transcript_translator: Rc::new(RefCell::new(translator.clone())),
+            empty_state_visible: Rc::new(Cell::new(false)),
             last_sigint_time: 0.0,
             last_escape_time: 0.0,
             changelog_markdown: None,
@@ -1793,13 +1865,7 @@ impl InteractiveMode {
             bug_report_hint_shown: false,
             install_change_warning_shown: false,
             extension_dialogs: Vec::new(),
-            render_core_host: {
-                // UI locale 与模型回答语言分离：这里只影响界面文案；`ui.locale` 缺失时
-                // `get_ui_locale` 自带旧键 `language` → `"en"` 的回退链。
-                let locale = settings_manager.get_ui_locale();
-                let user_dir = kiana_core::config::get_agent_dir().join("locales");
-                render_core_host::RenderCoreHost::from_env().with_locale(&locale, user_dir)
-            },
+            render_core_host,
             extension_terminal_input_subscriptions: Vec::new(),
             extension_widgets_above: IndexMap::new(),
             extension_widgets_below: IndexMap::new(),
@@ -1810,13 +1876,12 @@ impl InteractiveMode {
             on_right_click_paste,
             auto_trust_on_reload_cwd,
             theme_controller: Some(theme_controller),
-            pending_logo_clicks: Rc::new(RefCell::new(Vec::new())),
-            logo_drain_scheduled: Rc::new(Cell::new(false)),
             branch_change_unsubscribe: None,
         }));
         *weak_slot.borrow_mut() = Some(Rc::downgrade(&inner));
 
-        let mode = InteractiveMode { inner };
+        let mut mode = InteractiveMode { inner };
+        mode.apply_shell_translator(&translator);
 
         // (3) runtimeHost 回调：beforeSessionInvalidate / rebindSession。
         {
@@ -1862,6 +1927,41 @@ impl InteractiveMode {
     /// `Weak` 句柄（回调/派生任务用）。
     pub(crate) fn downgrade(&self) -> Weak<RefCell<InteractiveModeInner>> {
         Rc::downgrade(&self.inner)
+    }
+
+    pub(crate) fn apply_shell_translator(&mut self, translator: &Translator) {
+        let mut inner = self.inner.borrow_mut();
+        inner
+            .default_editor
+            .borrow_mut()
+            .set_composer_translator(translator.clone());
+        inner.footer.borrow_mut().set_translator(translator.clone());
+        if let Some(HeaderComponent::BuiltIn(header)) = &inner.built_in_header {
+            header.borrow_mut().translator = translator.clone();
+        }
+        *inner.transcript_translator.borrow_mut() = translator.clone();
+        let working = translator.t("shell.working", &[]);
+        let refresh_working = inner.default_working_message != working
+            && inner.working_message.is_none()
+            && inner
+                .active_status_indicator
+                .as_ref()
+                .is_some_and(|indicator| {
+                    indicator.kind()
+                        == crate::components::status_indicator::StatusIndicatorKind::Working
+                });
+        inner.default_working_message = working;
+        let thinking = translator.t("shell.thinking", &[]);
+        let refresh_thinking = inner.hidden_thinking_label == inner.default_hidden_thinking_label
+            && inner.default_hidden_thinking_label != thinking;
+        inner.default_hidden_thinking_label = thinking;
+        drop(inner);
+        if refresh_working {
+            self.show_working_status_indicator();
+        }
+        if refresh_thinking {
+            self.set_hidden_thinking_label(None);
+        }
     }
 
     /// `get session()`。
@@ -1944,95 +2044,6 @@ impl InteractiveMode {
         }
         self.inner.borrow_mut().theme_controller = Some(controller);
     }
-}
-
-// ---------------------------------------------------------------------------
-// 启动 header 文案（TS init() 的 header 构造；逐字，见 spec §2.50.3）
-// ---------------------------------------------------------------------------
-
-/// 展开态指令（19 行）。
-fn expanded_instructions() -> String {
-    [
-        key_hint("app.interrupt", "to interrupt"),
-        key_hint("app.clear", "to clear"),
-        raw_key_hint(&format!("{} twice", key_text("app.clear")), "to exit"),
-        key_hint("app.exit", "to exit (empty)"),
-        key_hint("app.suspend", "to suspend"),
-        key_hint("tui.editor.deleteToLineEnd", "to delete to end"),
-        key_hint("app.thinking.cycle", "to cycle thinking level"),
-        raw_key_hint(
-            &format!(
-                "{}/{}",
-                key_text("app.model.cycleForward"),
-                key_text("app.model.cycleBackward")
-            ),
-            "to cycle models",
-        ),
-        key_hint("app.model.select", "to select model"),
-        key_hint("app.tools.expand", "to expand tools"),
-        key_hint("app.thinking.toggle", "to expand thinking"),
-        key_hint("app.editor.external", "for external editor"),
-        raw_key_hint("/", "for commands"),
-        raw_key_hint("!", "to run bash"),
-        raw_key_hint("!!", "to run bash (no context)"),
-        key_hint("app.message.followUp", "to queue follow-up"),
-        key_hint("app.message.dequeue", "to edit all queued messages"),
-        key_hint(
-            "app.clipboard.pasteImage",
-            "to paste files on macOS, images, or text",
-        ),
-        raw_key_hint("drop files", "to attach"),
-    ]
-    .join("\n")
-}
-
-/// 折叠态指令（5 条，以 `theme.fg("muted", " · ")` 连接）。
-fn compact_instructions() -> String {
-    [
-        key_hint("app.interrupt", "interrupt"),
-        raw_key_hint(
-            &format!("{}/{}", key_text("app.clear"), key_text("app.exit")),
-            "clear/exit",
-        ),
-        raw_key_hint("/", "commands"),
-        raw_key_hint("!", "bash"),
-        key_hint("app.tools.expand", "more"),
-    ]
-    .join(&fg(ThemeColor::Muted, " · "))
-}
-
-/// `compactOnboarding()`。
-fn compact_onboarding(show_details: bool) -> String {
-    let suffix = if show_details {
-        " and loaded resources"
-    } else {
-        ""
-    };
-    fg(
-        ThemeColor::Dim,
-        &format!(
-            "Press {} to show full startup help{suffix}.",
-            key_text("app.tools.expand")
-        ),
-    )
-}
-
-/// `onboarding()`。
-fn onboarding() -> String {
-    fg(
-        ThemeColor::Dim,
-        "Kiana can explain its own features and look up its docs. Ask it how to use or extend Kiana.",
-    )
-}
-
-/// `withLogo(hints)`：有 logo 时两行（第一行带版本），否则 `kianaWordmark() vX` + hints。
-fn header_with_logo(hints: &str, version: &str, show_logo: bool) -> String {
-    let version_text = fg(ThemeColor::Dim, &format!("v{version}"));
-    if !show_logo {
-        return format!("{} {version_text}\n{hints}", kiana_wordmark());
-    }
-    let [top, bottom] = kiana_logo_lines();
-    format!("{top} {version_text}\n{bottom} {hints}")
 }
 
 // ---------------------------------------------------------------------------
@@ -2366,13 +2377,23 @@ impl InteractiveMode {
     /// `fd_path` 与 cwd 在这一刻被快照进 `CombinedAutocompleteProvider`。
     fn create_base_autocomplete_provider(&mut self) -> Box<dyn AutocompleteProvider> {
         let session = self.session();
+        let translator = self.inner.borrow().render_core_host.translator();
+        let description = |name: &str, fallback: &str| {
+            let key = format!("command.{name}.description");
+            let text = translator.t(&key, &[]);
+            if text == key {
+                fallback.to_string()
+            } else {
+                text
+            }
+        };
 
         let mut slash_commands: Vec<SlashCommand> =
             kiana_core::slash_commands::BUILTIN_SLASH_COMMANDS
                 .iter()
                 .map(|command| {
                     let mut slash = SlashCommand::new(command.name.clone())
-                        .with_description(command.description.clone());
+                        .with_description(description(&command.name, &command.description));
                     if let Some(hint) = &command.argument_hint {
                         slash = slash.with_argument_hint(hint.clone());
                     }
@@ -2386,7 +2407,7 @@ impl InteractiveMode {
         slash_commands.extend(kiana_session::panel_commands::PANEL_COMMANDS.iter().map(
             |command| {
                 let mut slash = SlashCommand::new(command.name.to_string())
-                    .with_description(command.description.to_string());
+                    .with_description(description(command.name, command.description));
                 if let Some(hint) = command.argument_hint {
                     slash = slash.with_argument_hint(hint.to_string());
                 }
@@ -3067,58 +3088,18 @@ impl InteractiveMode {
 
         // 7. Header
         if self.should_show_startup_header() {
-            let show_details = self.should_show_startup_details();
-            let show_logo = supports_kiana_logo();
-            let version = self.inner.borrow().version.clone();
+            let (version, translator) = {
+                let inner = self.inner.borrow();
+                (inner.version.clone(), inner.render_core_host.translator())
+            };
             let expansion_state = self.get_startup_expansion_state();
-            let version_collapsed = version.clone();
-            let collapsed: Rc<dyn Fn() -> String> = Rc::new(move || {
-                format!(
-                    "{}\n{}\n\n{}",
-                    header_with_logo(&compact_instructions(), &version_collapsed, show_logo),
-                    compact_onboarding(show_details),
-                    onboarding()
-                )
-            });
-            let version_expanded = version.clone();
-            let expanded: Rc<dyn Fn() -> String> = Rc::new(move || {
-                format!(
-                    "{}\n\n{}",
-                    header_with_logo(&expanded_instructions(), &version_expanded, show_logo),
-                    onboarding()
-                )
-            });
-            let mut header = BuiltInHeader::new(collapsed, expanded, expansion_state, 1, 0);
-            if show_logo {
-                let queue = Rc::clone(&self.inner.borrow().pending_logo_clicks);
-                let scheduled = Rc::clone(&self.inner.borrow().logo_drain_scheduled);
-                let renderer = Rc::clone(&self.inner.borrow().renderer);
-                header.on_logo_click = Some(Box::new(move |column, row| {
-                    queue.borrow_mut().push((column, row));
-                    if scheduled.get() {
-                        return;
-                    }
-                    scheduled.set(true);
-                    let queue = Rc::clone(&queue);
-                    let scheduled = Rc::clone(&scheduled);
-                    let renderer = Rc::clone(&renderer);
-                    tokio::task::spawn_local(async move {
-                        // 让当前 TUI 事件分发（以及渲染器的可变借用）先返回。
-                        tokio::task::yield_now().await;
-                        scheduled.set(false);
-                        let clicks: Vec<(usize, usize)> = std::mem::take(&mut *queue.borrow_mut());
-                        for (column, row) in clicks {
-                            crate::components::easter_egg_3d::play_kiana_logo_3d(
-                                &mut renderer.borrow_mut(),
-                                column,
-                                row,
-                            );
-                        }
-                    });
-                }));
-            }
-            let header = Rc::new(RefCell::new(header));
+            let header = Rc::new(RefCell::new(BuiltInHeader::new(
+                version,
+                expansion_state,
+                translator,
+            )));
             let header_handle = shared(&header);
+            let weak_header = Rc::downgrade(&header);
             {
                 let container = Rc::clone(&self.inner.borrow().header_container);
                 let mut container = container.borrow_mut();
@@ -3127,6 +3108,20 @@ impl InteractiveMode {
                 container.add_child(Box::new(Spacer::new()));
             }
             self.inner.borrow_mut().built_in_header = Some(HeaderComponent::BuiltIn(header));
+            let weak_mode = self.downgrade();
+            tokio::task::spawn_local(async move {
+                for frame in 1..=6 {
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    let Some(header) = weak_header.upgrade() else {
+                        break;
+                    };
+                    header.borrow_mut().animation_frame = frame;
+                    let Some(inner) = weak_mode.upgrade() else {
+                        break;
+                    };
+                    inner.borrow_mut().ui.request_render(false);
+                }
+            });
         } else {
             let container = Rc::clone(&self.inner.borrow().header_container);
             container
@@ -3967,7 +3962,6 @@ mod tests {
     use kiana_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
     use kiana_ai::types::StopReason;
     use kiana_session::agent_session::AgentSessionEvent;
-    use kiana_tui::tui::TuiMouseButton;
 
     fn error_message(message: &str) -> AssistantMessage {
         faux_assistant_message(
@@ -4062,61 +4056,6 @@ mod tests {
             )
         );
         assert_eq!(format_crash_extension_hint(Some(&[])), None);
-    }
-
-    /// `BuiltInHeader.handleMouse` 的命中条件与屏幕坐标换算（spec §2.50.1 逐字）。
-    #[test]
-    fn built_in_header_hit_test_uses_screen_coordinates() {
-        let mut header = BuiltInHeader::new(
-            Rc::new(|| "collapsed".to_string()),
-            Rc::new(|| "expanded".to_string()),
-            false,
-            1,
-            0,
-        );
-        let clicks: Rc<RefCell<Vec<(usize, usize)>>> = Rc::new(RefCell::new(Vec::new()));
-        let clicks_for_callback = Rc::clone(&clicks);
-        header.on_logo_click = Some(Box::new(move |column, row| {
-            clicks_for_callback.borrow_mut().push((column, row));
-        }));
-
-        let event = |event_type: TuiMouseEventType, x: isize, y: isize| TuiMouseEvent {
-            event_type,
-            button: TuiMouseButton::Left,
-            x,
-            y,
-            screen_x: 10,
-            screen_y: 5,
-            width: 80,
-            height: 24,
-            shift: false,
-            alt: false,
-            ctrl: false,
-            wheel_delta: None,
-            click_count: Some(1),
-        };
-
-        let result = header.handle_mouse(&event(TuiMouseEventType::Click, 1, 0));
-        assert_eq!(result.and_then(|result| result.handled), Some(true));
-        assert_eq!(clicks.borrow().as_slice(), &[(10, 5)]);
-
-        // `x > 4` / `y > 1` / 非 click 都不命中。
-        assert!(
-            header
-                .handle_mouse(&event(TuiMouseEventType::Click, 5, 0))
-                .is_none()
-        );
-        assert!(
-            header
-                .handle_mouse(&event(TuiMouseEventType::Click, 1, 2))
-                .is_none()
-        );
-        assert!(
-            header
-                .handle_mouse(&event(TuiMouseEventType::Press, 1, 0))
-                .is_none()
-        );
-        assert_eq!(clicks.borrow().len(), 1);
     }
 
     /// 运行时单元用 `tokio::sync::mpsc::UnboundedSender<AgentSessionEvent>` 把
@@ -4439,6 +4378,64 @@ mod tests {
         ONCE.call_once(|| {
             kiana_theme::init_theme(Some("dark"), false);
         });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn changing_locale_updates_the_main_tui_in_place() {
+        init_test_theme();
+        common::run_local(async {
+            let mut test = create_test_mode().await;
+            test.mode.test_apply_ui_locale("en");
+            test.mode.init().await;
+            test.mode.test_set_editor_text("draft");
+            test.mode.test_apply_ui_locale("zh");
+
+            let inner = test.mode.inner.borrow();
+            let width = 38;
+            let header = match &inner.built_in_header {
+                Some(HeaderComponent::BuiltIn(header)) => header,
+                _ => panic!("expected a built-in header"),
+            };
+            let header = header.borrow_mut().render(width);
+            let editor = inner.default_editor.borrow_mut().render(width);
+            let footer = inner.footer.borrow_mut().render(width);
+            let header_text = header.join("\n");
+            assert!(header_text.contains("模型配置"));
+            assert!(header_text.contains("Kiana"));
+            assert!(!header_text.contains(['█', '▀']));
+            assert!(editor.join("\n").contains("›"));
+            assert!(editor.join("\n").contains("draft"));
+            assert!(footer.join("\n").contains("上下文"));
+            for line in header.iter().chain(&editor).chain(&footer) {
+                assert!(kiana_tui::text::visible_width(line) <= width, "{line}");
+            }
+            let mut input = inner.default_editor.borrow_mut();
+            let event = TuiMouseEvent {
+                event_type: kiana_tui::tui::TuiMouseEventType::Click,
+                button: kiana_tui::tui::TuiMouseButton::Left,
+                x: 4,
+                y: 1,
+                screen_x: 4,
+                screen_y: 1,
+                width,
+                height: editor.len(),
+                shift: false,
+                alt: false,
+                ctrl: false,
+                wheel_delta: None,
+                click_count: Some(1),
+            };
+            input.handle_mouse(&event);
+            assert_eq!(input.get_cursor(), (0, 1));
+            drop(input);
+            drop(inner);
+
+            test.mode.test_set_editor_text("");
+            let inner = test.mode.inner.borrow();
+            let editor = inner.default_editor.borrow_mut().render(width);
+            assert!(editor.join("\n").contains("查看命令"));
+        })
+        .await;
     }
 
     /// review #1：事件驱动的 OSC 7501 上报必须带上会话名。

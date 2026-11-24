@@ -130,6 +130,32 @@ fn project_ui_locale_overrides_global_and_keeps_other_ui_fields() {
     );
 }
 
+#[tokio::test]
+async fn set_effective_ui_locale_updates_an_existing_project_override() {
+    let dirs = TestDirs::new();
+    fs::write(dirs.global_settings_path(), r#"{"ui":{"locale":"en"}}"#).unwrap();
+    fs::write(
+        dirs.project_settings_path(),
+        r#"{"ui":{"locale":"en","futureUiOption":true}}"#,
+    )
+    .unwrap();
+
+    let manager = dirs.manager();
+    manager.set_effective_ui_locale("zh").unwrap();
+    assert_eq!(manager.get_ui_locale(), "zh");
+    manager.flush().await;
+
+    assert_eq!(
+        read_json(&dirs.global_settings_path())["ui"]["locale"],
+        "en"
+    );
+    assert_eq!(
+        read_json(&dirs.project_settings_path())["ui"],
+        json!({ "locale": "zh", "futureUiOption": true })
+    );
+    assert_eq!(dirs.manager().get_ui_locale(), "zh");
+}
+
 // ---------------------------------------------------------------------------
 // setter
 // ---------------------------------------------------------------------------

@@ -59,13 +59,14 @@
 
 use std::any::Any;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use kiana_ai::error::AiError;
 use kiana_ai::models::ModelsRefreshResult;
-use kiana_ai::types::Model;
+use kiana_ai::models::thinking::{clamp_thinking_level, get_supported_thinking_levels};
+use kiana_ai::types::{Model, ModelThinkingLevel};
 use kiana_config::models::runtime::ModelRuntime;
 use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::components::input::{Input, InputOptions};
@@ -74,6 +75,7 @@ use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::Text;
 use kiana_tui::fuzzy::fuzzy_filter;
 use kiana_tui::keybindings::get_keybindings;
+use kiana_tui::keys::matches_key;
 use kiana_tui::text::trim_js;
 use kiana_tui::tui::{
     Component, Container, Focusable, MouseFocusTarget, TuiMouseEvent, TuiMouseEventResult,
@@ -85,6 +87,39 @@ use tokio_util::sync::CancellationToken;
 
 use crate::model_catalog_refresh::{ModelCatalogRuntime, refresh_model_catalogs};
 use crate::model_search::{get_distinct_model_name, get_model_selector_search_text};
+use crate::render_core::i18n::{Translator, builtin_pack};
+
+pub(crate) struct ModelSelectorSettings {
+    pub translator: Translator,
+    pub thinking_for_model: Box<dyn Fn(&Model) -> ModelThinkingLevel>,
+    pub on_apply: Box<dyn FnMut(Model, ModelThinkingLevel, bool)>,
+    pub terminal_rows: Box<dyn Fn() -> usize>,
+}
+
+#[derive(Clone, Copy)]
+struct ThinkingDraft {
+    level: ModelThinkingLevel,
+    before_ultra: Option<ModelThinkingLevel>,
+}
+
+pub(crate) fn thinking_level_key(level: ModelThinkingLevel) -> &'static str {
+    match level {
+        ModelThinkingLevel::Off => "model.level.off",
+        ModelThinkingLevel::Minimal => "model.level.minimal",
+        ModelThinkingLevel::Low => "model.level.low",
+        ModelThinkingLevel::Medium => "model.level.medium",
+        ModelThinkingLevel::High => "model.level.high",
+        ModelThinkingLevel::Xhigh => "model.level.xhigh",
+        ModelThinkingLevel::Max => "model.level.max",
+    }
+}
+
+fn ultra_effort(levels: &[ModelThinkingLevel]) -> Option<ModelThinkingLevel> {
+    levels
+        .last()
+        .copied()
+        .filter(|level| matches!(level, ModelThinkingLevel::Max | ModelThinkingLevel::Xhigh))
+}
 
 /// 按全局主题着色（TS `theme.fg(token, str)`）。
 ///
@@ -236,6 +271,7 @@ enum PendingAction {
     None,
     Select(Model),
     SelectAsDefault(Model),
+    Apply(Model, ModelThinkingLevel, bool),
     Cancel,
 }
 
@@ -271,12 +307,17 @@ struct ModelSelectorInner {
     on_select: Option<Box<dyn FnMut(Model)>>,
     on_cancel: Option<Box<dyn FnMut()>>,
     on_select_as_default: Option<Box<dyn FnMut(Model)>>,
+    translator: Translator,
+    settings: Option<ModelSelectorSettings>,
+    thinking_drafts: HashMap<(String, String), ThinkingDraft>,
     // 可选子组件：构造时按输入决定是否创建，生命周期内不增删；鼠标布局缓存依赖这个固定顺序。
     scope_text: Option<Text>,
     scope_hint_text: Option<Text>,
     warning_text: Option<Text>,
     hint_text: Option<Text>,
+    title_text: Option<Text>,
     search_input: Input,
+    effort_container: Container,
     list_container: Container,
     top_border: DynamicBorder,
     bottom_border: DynamicBorder,
@@ -300,11 +341,12 @@ impl ModelSelectorInner {
         request_render: Option<RequestRenderCallback>,
         current_model: Option<Model>,
         scoped_models: Vec<ScopedModelItem>,
-        on_select: Box<dyn FnMut(Model)>,
+        on_select: Option<Box<dyn FnMut(Model)>>,
         on_cancel: Box<dyn FnMut()>,
         initial_search_input: Option<String>,
         on_select_as_default: Option<Box<dyn FnMut(Model)>>,
         default_model: Option<DefaultModelReference>,
+        settings: Option<ModelSelectorSettings>,
     ) -> Self {
         // 初始 scope：有 scoped 列表就从 scoped 页签开始，否则只能看全部。
         let scope = if scoped_models.is_empty() {
@@ -312,6 +354,27 @@ impl ModelSelectorInner {
         } else {
             ModelScope::Scoped
         };
+        let translator = settings.as_ref().map_or_else(
+            || {
+                let english = builtin_pack("en").expect("the built-in English pack must parse");
+                Translator::new(english.clone(), english)
+            },
+            |settings| settings.translator.clone(),
+        );
+        let search_input = if settings.is_some() {
+            Input::new(InputOptions {
+                prompt: Some(fg(ThemeColor::Accent, "  › ")),
+                placeholder: Some(translator.t("model.search", &[])),
+                placeholder_style: Some(Arc::new(|text| fg(ThemeColor::Dim, text))),
+            })
+        } else {
+            Input::new(InputOptions::default())
+        };
+        let title_text = settings.as_ref().map(|_| {
+            let title = translator.t("model.title", &[]);
+            let title = THEME.bold(&title).unwrap_or(title);
+            Text::with_padding(fg(ThemeColor::Text, &title), 2, 0)
+        });
         let mut inner = ModelSelectorInner {
             runtime,
             request_render,
@@ -325,19 +388,24 @@ impl ModelSelectorInner {
             filtered_models: Vec::new(),
             selected_index: 0,
             error_message: None,
-            refresh_status_message: "Refreshing model catalogs…".to_string(),
+            refresh_status_message: translator.t("model.refresh_running", &[]),
             refresh_status_success: false,
             closed: false,
             refresh_abort: CancellationToken::new(),
             submit_requested: Rc::new(Cell::new(false)),
-            on_select: Some(on_select),
+            on_select,
             on_cancel: Some(on_cancel),
             on_select_as_default,
+            translator,
+            settings,
+            thinking_drafts: HashMap::new(),
             scope_text: None,
             scope_hint_text: None,
             warning_text: None,
             hint_text: None,
-            search_input: Input::new(InputOptions::default()),
+            title_text,
+            search_input,
+            effort_container: Container::new(),
             list_container: Container::new(),
             top_border: DynamicBorder::default(),
             bottom_border: DynamicBorder::default(),
@@ -353,7 +421,7 @@ impl ModelSelectorInner {
             inner.warning_text = Some(Text::with_padding(
                 fg(
                     ThemeColor::Warning,
-                    "Only showing models from configured providers. Use /login to add providers.",
+                    &inner.translator.t("model.provider_hint", &[]),
                 ),
                 0,
                 0,
@@ -363,12 +431,18 @@ impl ModelSelectorInner {
             inner.scope_hint_text = Some(Text::with_padding(inner.get_scope_hint_text(), 0, 0));
         }
         // 只有宿主提供保存默认模型的回调时，才显示第三行操作提示。
-        if inner.on_select_as_default.is_some() {
-            let hint = format!(
-                "  {} to select · {} to set as default · {} to cancel",
-                key_display_text("tui.select.confirm"),
-                key_display_text("app.models.save"),
-                key_display_text("tui.select.cancel"),
+        if inner.on_select_as_default.is_some() || inner.settings.is_some() {
+            let hint = inner.translator.t(
+                if inner.settings.is_some() {
+                    "model.settings_hint"
+                } else {
+                    "model.select_hint"
+                },
+                &[
+                    ("apply", &key_display_text("tui.select.confirm")),
+                    ("save", &key_display_text("app.models.save")),
+                    ("cancel", &key_display_text("tui.select.cancel")),
+                ],
             );
             inner.hint_text = Some(Text::with_padding(fg(ThemeColor::Dim, &hint), 0, 0));
         }
@@ -473,28 +547,109 @@ impl ModelSelectorInner {
     /// 选中侧用 accent，另一侧用 muted。只在构造与 `set_scope` 时调用；结果缓存在
     /// `scope_text` 这个 `Text` 子组件里，渲染阶段不会重新计算。
     fn get_scope_text(&self) -> String {
-        let all_text = if self.scope == ModelScope::All {
-            fg(ThemeColor::Accent, "all")
-        } else {
-            fg(ThemeColor::Muted, "all")
-        };
-        let scoped_text = if self.scope == ModelScope::Scoped {
-            fg(ThemeColor::Accent, "scoped")
-        } else {
-            fg(ThemeColor::Muted, "scoped")
+        let scope_label = |scope, key| {
+            fg(
+                if self.scope == scope {
+                    ThemeColor::Accent
+                } else {
+                    ThemeColor::Muted
+                },
+                &self.translator.t(key, &[]),
+            )
         };
         format!(
             "{}{}{}{}",
-            fg(ThemeColor::Muted, "Scope: "),
-            all_text,
+            fg(ThemeColor::Muted, &self.translator.t("model.scope", &[])),
+            scope_label(ModelScope::All, "model.scope_all"),
             fg(ThemeColor::Muted, " | "),
-            scoped_text
+            scope_label(ModelScope::Scoped, "model.scope_scoped"),
         )
     }
 
     /// `getScopeHintText()`：Tab 键提示行（键名来自全局键位表）。
     fn get_scope_hint_text(&self) -> String {
-        key_hint("tui.input.tab", "scope") + &fg(ThemeColor::Muted, " (all/scoped)")
+        key_hint("tui.input.tab", &self.translator.t("model.scope_hint", &[]))
+    }
+
+    fn thinking_draft(&self, model: &Model) -> Option<ThinkingDraft> {
+        let settings = self.settings.as_ref()?;
+        let draft = self
+            .thinking_drafts
+            .get(&(model.provider.clone(), model.id.clone()));
+        Some(ThinkingDraft {
+            level: clamp_thinking_level(
+                model,
+                draft.map_or_else(|| (settings.thinking_for_model)(model), |draft| draft.level),
+            ),
+            before_ultra: draft.and_then(|draft| draft.before_ultra),
+        })
+    }
+
+    fn change_thinking(&mut self, toggle_ultra: bool) {
+        let Some(item) = self.filtered_models.get(self.selected_index) else {
+            return;
+        };
+        let Some(mut draft) = self.thinking_draft(&item.model) else {
+            return;
+        };
+        let levels = get_supported_thinking_levels(&item.model);
+        let ultra = ultra_effort(&levels);
+        if toggle_ultra {
+            let Some(ultra) = ultra else { return };
+            if draft.level == ultra {
+                draft.level = draft
+                    .before_ultra
+                    .filter(|level| *level != ultra && levels.contains(level))
+                    .or_else(|| levels.iter().rev().find(|level| **level != ultra).copied())
+                    .unwrap_or(ultra);
+                draft.before_ultra = None;
+            } else {
+                draft.before_ultra = Some(draft.level);
+                draft.level = ultra;
+            }
+        } else if let Some(index) = levels.iter().position(|level| *level == draft.level) {
+            draft.level = levels[(index + 1) % levels.len()];
+            draft.before_ultra = None;
+        }
+        self.thinking_drafts
+            .insert((item.provider.clone(), item.id.clone()), draft);
+        self.update_list();
+    }
+
+    fn thinking_summary(&self, model: &Model) -> Option<(String, String)> {
+        let draft = self.thinking_draft(model)?;
+        let levels = get_supported_thinking_levels(model);
+        let ultra = ultra_effort(&levels);
+        let label = self.translator.t(thinking_level_key(draft.level), &[]);
+        let effort = fg(ThemeColor::Accent, &label);
+        let summary = self.translator.t(
+            "model.thinking_summary",
+            &[
+                ("level", &effort),
+                (
+                    "ultra",
+                    &self.translator.t(
+                        match ultra {
+                            None => "model.ultra_unavailable",
+                            Some(level) if level == draft.level => "model.ultra_on",
+                            Some(_) => "model.ultra_off",
+                        },
+                        &[],
+                    ),
+                ),
+            ],
+        );
+        let mut hints = Vec::new();
+        if levels.len() > 1 {
+            hints.push(key_hint(
+                "app.thinking.cycle",
+                &self.translator.t("model.change_effort", &[]),
+            ));
+        }
+        if ultra.is_some() && levels.len() > 1 {
+            hints.push(self.translator.t("model.toggle_ultra", &[]));
+        }
+        Some((summary, hints.join("  ·  ")))
     }
 
     /// `isDefaultModel(model)`：与 [`DefaultModelReference`] 的 provider+id 相同即为默认模型。
@@ -616,9 +771,25 @@ impl ModelSelectorInner {
     /// 内容优先级：非空 `error_message`（按 `\n` 拆行）> 空列表提示 > 选中项名称行；
     /// 刷新状态行最后追加。
     fn update_list(&mut self) {
+        self.effort_container.clear();
         self.list_container.clear();
-        let max_visible = 10usize;
+        let max_visible = self.settings.as_ref().map_or(10, |settings| {
+            (settings.terminal_rows)().saturating_sub(12).clamp(1, 7)
+        });
         let len = self.filtered_models.len();
+        if let Some(selected) = self.filtered_models.get(self.selected_index)
+            && let Some((summary, hint)) = self.thinking_summary(&selected.model)
+        {
+            self.effort_container
+                .add_child(Box::new(Text::with_padding(summary, 2, 0)));
+            if !hint.is_empty() {
+                self.effort_container.add_child(Box::new(Text::with_padding(
+                    fg(ThemeColor::Dim, &hint),
+                    2,
+                    0,
+                )));
+            }
+        }
         // 以选中行为中心开窗，并把起点夹在 [0, len - max_visible]；len < 10 时上界为负，
         // 被 max(0) 压成 0，窗口自然缩短到 len。
         let start_index = {
@@ -636,16 +807,26 @@ impl ModelSelectorInner {
             let is_current = models_equal(self.current_model.as_ref(), &item.model);
             let is_default = self.is_default_model(&item.model);
             let default_badge = if is_default {
-                fg(ThemeColor::Muted, " · default")
+                fg(
+                    ThemeColor::Muted,
+                    &self.translator.t("model.default_badge", &[]),
+                )
             } else {
                 String::new()
             };
             let cursor = if is_selected {
-                fg(ThemeColor::Accent, "→ ")
+                let marker = if self.settings.is_some() {
+                    "› "
+                } else {
+                    "→ "
+                };
+                fg(ThemeColor::Accent, marker)
             } else {
                 "  ".to_string()
             };
-            let current_marker = if is_current {
+            let current_marker = if self.settings.is_some() {
+                String::new()
+            } else if is_current {
                 fg(ThemeColor::Accent, "✓ ")
             } else {
                 "  ".to_string()
@@ -661,9 +842,21 @@ impl ModelSelectorInner {
                 Some(name) => fg(ThemeColor::Muted, &format!(" ({name})")),
                 None => String::new(),
             };
-            let provider_badge = fg(ThemeColor::Muted, &format!("[{}]", item.provider));
+            let provider = if self.settings.is_some() {
+                fg(ThemeColor::Dim, &format!("  {}", item.provider))
+            } else {
+                fg(ThemeColor::Muted, &format!(" [{}]", item.provider))
+            };
+            let current = if self.settings.is_some() && is_current && !is_default {
+                fg(
+                    ThemeColor::Muted,
+                    &self.translator.t("model.current_badge", &[]),
+                )
+            } else {
+                String::new()
+            };
             rows.push(format!(
-                "{cursor}{current_marker}{model_text}{name_text} {provider_badge}{default_badge}"
+                "{cursor}{current_marker}{model_text}{name_text}{provider}{default_badge}{current}"
             ));
         }
         for row in rows {
@@ -699,22 +892,31 @@ impl ModelSelectorInner {
             }
         } else if len == 0 {
             self.list_container.add_child(Box::new(Text::with_padding(
-                fg(ThemeColor::Muted, "  No matching models"),
+                fg(
+                    ThemeColor::Muted,
+                    &self.translator.t("model.no_matches", &[]),
+                ),
                 0,
                 0,
             )));
-        } else {
-            // 无错误且列表非空：显示选中模型的完整名称（name 为空串时仍输出前缀）。
-            let selected = &self.filtered_models[self.selected_index];
+        }
+        if let Some(selected) = self.filtered_models.get(self.selected_index)
+            && self.settings.is_none()
+            && self.error_message.as_deref().is_none_or(str::is_empty)
+        {
             let detail = fg(
                 ThemeColor::Muted,
-                &format!("  Model Name: {}", selected.model.name),
+                &self
+                    .translator
+                    .t("model.name", &[("name", &selected.model.name)]),
             );
             self.list_container.add_child(Box::new(Spacer::new()));
             self.list_container
                 .add_child(Box::new(Text::with_padding(detail, 0, 0)));
         }
-        if !self.refresh_status_message.is_empty() {
+        if !self.refresh_status_message.is_empty()
+            && (self.settings.is_none() || !self.refresh_status_success)
+        {
             let color = if self.refresh_status_success {
                 ThemeColor::Success
             } else {
@@ -737,6 +939,19 @@ impl ModelSelectorInner {
     /// `scoped_model_items` 非空时切换 scope。
     fn handle_input(&mut self, key_data: &str) -> PendingAction {
         let kb = get_keybindings();
+        if self.settings.is_some() {
+            if self.closed {
+                return PendingAction::None;
+            }
+            if kb.matches(key_data, "app.thinking.cycle") {
+                self.change_thinking(false);
+                return PendingAction::None;
+            }
+            if matches_key(key_data, "alt+u") {
+                self.change_thinking(true);
+                return PendingAction::None;
+            }
+        }
         if kb.matches(key_data, "tui.input.tab") {
             // 没有 scoped 项时 Tab 什么也不做（界面上也不会有 scope 提示行）。
             if !self.scoped_model_items.is_empty() {
@@ -776,32 +991,23 @@ impl ModelSelectorInner {
             };
             self.update_list();
         } else if kb.matches(key_data, "tui.select.confirm") {
-            let selected = self.filtered_models.get(self.selected_index).cloned();
-            if let Some(item) = selected {
-                return self.handle_select(item.model.clone());
-            }
+            return self.handle_select(false);
         } else if kb.matches(key_data, "tui.select.cancel") {
             // 取消：先关闭（取消刷新），宿主回调由外层派发。
             self.dispose();
             return PendingAction::Cancel;
-        } else if kb.matches(key_data, "app.models.save") && self.on_select_as_default.is_some() {
+        } else if kb.matches(key_data, "app.models.save")
+            && (self.settings.is_some() || self.on_select_as_default.is_some())
+        {
             // 保存为默认：仅当宿主提供了回调才响应；与 confirm 一样先关闭。
-            let selected = self.filtered_models.get(self.selected_index).cloned();
-            if let Some(item) = selected {
-                self.dispose();
-                return PendingAction::SelectAsDefault(item.model);
-            }
+            return self.handle_select(true);
         } else {
             // 其余输入交给搜索框，随后显式过滤（TS 的 `onSubmit` 只选中当前项）。
             // `on_submit` 在 `Input::handle_input` 内部同步触发，只把共享标志置位；
             // 这里在输入框返回后检查它，相当于在借用结束后执行「提交即选中当前项」。
             self.search_input.handle_input(key_data);
-            if self.submit_requested.replace(false) {
-                let selected = self.filtered_models.get(self.selected_index).cloned();
-                if let Some(item) = selected {
-                    // 提交命中时直接返回，不再走下面的过滤（Enter 本身不改变查询文本）。
-                    return self.handle_select(item.model.clone());
-                }
+            if self.submit_requested.replace(false) && !self.filtered_models.is_empty() {
+                return self.handle_select(false);
             }
             let query = self.search_input.get_value().to_string();
             self.filter_models(&query);
@@ -810,9 +1016,17 @@ impl ModelSelectorInner {
     }
 
     /// `handleSelect(model)`：先关闭（取消后台刷新），再把选中结果交给外层派发回调。
-    fn handle_select(&mut self, model: Model) -> PendingAction {
+    fn handle_select(&mut self, persist: bool) -> PendingAction {
+        let Some(item) = self.filtered_models.get(self.selected_index) else {
+            return PendingAction::None;
+        };
+        let model = item.model.clone();
         self.dispose();
-        PendingAction::Select(model)
+        match self.thinking_draft(&model) {
+            Some(draft) => PendingAction::Apply(model, draft.level, persist),
+            None if persist => PendingAction::SelectAsDefault(model),
+            None => PendingAction::Select(model),
+        }
     }
 
     /// `dispose()`：幂等；取消后台刷新（TS 的定时器在 Rust 侧由 `start_background_refresh`
@@ -841,14 +1055,20 @@ impl ModelSelectorInner {
         result: Result<ModelsRefreshResult, AiError>,
         timed_out: bool,
     ) {
+        let previous = if self.settings.is_some() {
+            self.filtered_models
+                .get(self.selected_index)
+                .map(|item| item.model.clone())
+        } else {
+            None
+        };
         match result {
             Ok(result) => {
                 self.refresh_status_message.clear();
                 // 超时分支：只有底层刷新也报告 aborted 时才显示超时文案；否则继续看逐
                 // provider 错误（例如 signal 被取消但刷新已完成）。
                 if result.aborted && timed_out {
-                    self.error_message =
-                        Some("Model refresh timed out; showing cached models.".to_string());
+                    self.error_message = Some(self.translator.t("model.refresh_timeout", &[]));
                 } else if result.errors.len() == 1 {
                     // 单个 provider：IndexMap 的 keys() 按插入序（即各 provider 刷新任务的
                     // 完成顺序）。
@@ -858,16 +1078,19 @@ impl ModelSelectorInner {
                         .next()
                         .cloned()
                         .expect("one error entry");
-                    self.error_message = Some(format!(
-                        "Could not refresh {provider}; showing cached models."
-                    ));
+                    self.error_message = Some(
+                        self.translator
+                            .t("model.refresh_provider_failed", &[("provider", &provider)]),
+                    );
                 } else if result.errors.len() > 1 {
                     // 多个 provider：数量 + 逗号连接，顺序同样是插入序。
                     let providers: Vec<String> = result.errors.keys().cloned().collect();
-                    self.error_message = Some(format!(
-                        "Could not refresh {} model catalogs ({}); showing cached models.",
-                        result.errors.len(),
-                        providers.join(", ")
+                    self.error_message = Some(self.translator.t(
+                        "model.refresh_providers_failed",
+                        &[
+                            ("count", &result.errors.len().to_string()),
+                            ("providers", &providers.join(", ")),
+                        ],
                     ));
                 } else {
                     self.error_message = self.runtime.get_error();
@@ -876,7 +1099,7 @@ impl ModelSelectorInner {
                     // TS: `if (!this.errorMessage)` —— 空串按 falsy 处理（显示成功状态）。
                     if self.error_message.as_deref().is_none_or(str::is_empty) {
                         self.error_message = None;
-                        self.refresh_status_message = "Model catalogs refreshed.".to_string();
+                        self.refresh_status_message = self.translator.t("model.refresh_done", &[]);
                         self.refresh_status_success = true;
                     }
                 }
@@ -884,14 +1107,23 @@ impl ModelSelectorInner {
                 self.load_models_from_snapshot();
                 let query = self.search_input.get_value().to_string();
                 self.filter_models(&query);
+                if let Some(index) = self
+                    .filtered_models
+                    .iter()
+                    .position(|item| models_equal(previous.as_ref(), &item.model))
+                {
+                    self.selected_index = index;
+                    self.update_list();
+                }
             }
             Err(error) => {
                 // 与 TS 的 catch 一样不重载快照：缓存列表继续可用，错误行说明失败原因。
                 self.refresh_status_message.clear();
                 self.error_message = Some(if timed_out {
-                    "Model refresh timed out; showing cached models.".to_string()
+                    self.translator.t("model.refresh_timeout", &[])
                 } else {
-                    format!("Could not refresh model catalogs: {}", error.message)
+                    self.translator
+                        .t("model.refresh_error", &[("error", &error.message)])
                 });
                 self.update_list();
             }
@@ -907,26 +1139,61 @@ impl ModelSelectorInner {
     /// 且要保留具体类型（`Input` 的读写、`Text::set_text`），因此用「按固定顺序借出」模拟
     /// TS 的 `Container.children`。`mouse_layout` 缓存依赖这里的顺序与条目数保持不变。
     fn children_mut(&mut self) -> Vec<&mut dyn Component> {
-        let mut children: Vec<&mut dyn Component> =
-            vec![&mut self.top_border, &mut self.spacer_top];
+        let mut children: Vec<&mut dyn Component> = Vec::new();
+        if self.settings.is_none() {
+            children.push(&mut self.top_border);
+        }
+        children.push(&mut self.spacer_top);
+        if let Some(text) = self.title_text.as_mut() {
+            children.push(text);
+        }
         if let Some(text) = self.scope_text.as_mut() {
             children.push(text);
         }
-        if let Some(text) = self.scope_hint_text.as_mut() {
-            children.push(text);
+        let (scope_hint, warning) = (&mut self.scope_hint_text, &mut self.warning_text);
+        let context = scope_hint.as_mut().or_else(|| {
+            (self.settings.is_none() || self.active_models.is_empty())
+                .then_some(warning.as_mut())
+                .flatten()
+        });
+        let (context_above, context_below) = if self.settings.is_some() {
+            (None, context)
+        } else {
+            (context, None)
+        };
+        if self.settings.is_none() {
+            if let Some(text) = context_above {
+                children.push(text);
+            }
+            children.push(&mut self.spacer_before_search);
         }
-        if let Some(text) = self.warning_text.as_mut() {
-            children.push(text);
-        }
-        children.push(&mut self.spacer_before_search);
         children.push(&mut self.search_input);
-        children.push(&mut self.spacer_after_search);
+        let (hint_above, hint_below) = if self.settings.is_some() {
+            (self.hint_text.as_mut(), None)
+        } else {
+            (None, self.hint_text.as_mut())
+        };
+        if self.settings.is_some() {
+            children.push(&mut self.effort_container);
+            if let Some(text) = hint_above {
+                children.push(text);
+            }
+        } else {
+            children.push(&mut self.spacer_after_search);
+        }
         children.push(&mut self.list_container);
-        children.push(&mut self.spacer_after_list);
-        if let Some(text) = self.hint_text.as_mut() {
+        if self.settings.is_none() || context_below.is_some() {
+            children.push(&mut self.spacer_after_list);
+        }
+        if let Some(text) = context_below {
             children.push(text);
         }
-        children.push(&mut self.bottom_border);
+        if self.settings.is_none() {
+            if let Some(text) = hint_below {
+                children.push(text);
+            }
+            children.push(&mut self.bottom_border);
+        }
         children
     }
 
@@ -1127,12 +1394,42 @@ impl ModelSelectorComponent {
             request_render,
             current_model,
             scoped_models,
-            on_select,
+            Some(on_select),
             on_cancel,
             initial_search_input,
             on_select_as_default,
             default_model,
+            None,
         );
+        Self::mount(inner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_model_settings(
+        request_render: RequestRenderCallback,
+        current_model: Option<Model>,
+        runtime: ModelRuntime,
+        scoped_models: Vec<ScopedModelItem>,
+        on_cancel: Box<dyn FnMut()>,
+        initial_search_input: Option<String>,
+        default_model: Option<DefaultModelReference>,
+        settings: ModelSelectorSettings,
+    ) -> Self {
+        Self::mount(ModelSelectorInner::new(
+            Arc::new(runtime),
+            Some(request_render),
+            current_model,
+            scoped_models,
+            None,
+            on_cancel,
+            initial_search_input,
+            None,
+            default_model,
+            Some(settings),
+        ))
+    }
+
+    fn mount(inner: ModelSelectorInner) -> Self {
         let inner = Rc::new(RefCell::new(inner));
 
         // TS: `this.tui.requestRender(); void this.refreshModels();`
@@ -1195,6 +1492,13 @@ impl ModelSelectorComponent {
                     callback(model);
                 }
                 self.inner.borrow_mut().on_select_as_default = callback;
+            }
+            PendingAction::Apply(model, thinking, persist) => {
+                let settings = self.inner.borrow_mut().settings.take();
+                if let Some(mut settings) = settings {
+                    (settings.on_apply)(model, thinking, persist);
+                    self.inner.borrow_mut().settings = Some(settings);
+                }
             }
             PendingAction::Cancel => {
                 let mut callback = self.inner.borrow_mut().on_cancel.take();

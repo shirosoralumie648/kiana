@@ -1,13 +1,13 @@
 //! components/footer.ts。
 //!
-//! 底部三行信息：pwd/分支/会话名、用量统计 + 模型、扩展状态。
+//! 交互界面的页脚：模型和权限、工作目录和上下文用量、扩展状态。
 //!
 //! TS 源：`packages/coding-agent/src/modes/interactive/components/footer.ts`。
 //!
 //! ## 职责与边界
 //!
 //! 这是一个只读渲染组件：`handles_input` 恒为 `false`，不接收键盘事件，也不修改会话。
-//! 它把三类数据源拼成 2–3 行文本（pwd 行 + 统计行固定输出，扩展状态非空时追加第三行）：
+//! 它把三类数据源拼成 2–3 行文本，扩展状态非空时追加第三行：
 //! - 会话（`session`）：当前模型、上下文用量、整条会话的 usage 条目；
 //! - `ReadonlyFooterDataProvider`：git 分支、扩展状态、可用 provider 数；
 //! - 进程环境：`HOME` / `USERPROFILE`（用于 `~` 缩写）。
@@ -19,15 +19,14 @@
 //!
 //! `render` 每次调用都重新收集数据（本实现没有跨帧缓存）：
 //! 1. 全量扫描 `session_manager.get_entries()` 汇总 usage（见 `get_session_stats`）；
-//! 2. 组装第一行 pwd：`~` 缩写 → 追加 git 分支 → 追加会话名；
-//! 3. 组装第二行：左侧为 ↑/↓/R/W/CH/费用/上下文百分比/xp，右侧为模型名（含思考等级、
-//!    虚拟模型路由目标、provider 前缀），两侧各自截断后补空格对齐；
+//! 2. 第一行左侧为模型与思考强度，右侧为权限模式；
+//! 3. 第二行左侧为目录、Git 分支和会话名，右侧为上下文占用和其它用量；
 //! 4. 若扩展状态表非空，追加第三行（按键名排序、逐项清洗换行后以空格拼接）。
 //!
 //! ## 注意事项
 //!
-//! - 所有输出行的可见宽度都保证 `<= width`（测试 `keeps_all_lines_within_width_*` 等锁定）。
-//!   左侧统计放不下时用 `...` 截断；右侧模型名可能先丢掉 `(provider)` 前缀，再被截断。
+//! - 所有输出行的可见宽度都保证 `<= width`。窄屏优先显示权限模式与上下文占用，
+//!   并在左侧尽量保留模型名与当前工作目录。
 //! - 主题必须已初始化：`fg` / `bold` 在未初始化时 panic，对应 TS 在同样条件下抛异常。
 //! - 返回的是带 ANSI 的字符串；同一行由多个着色片段拼接，测试通常先用
 //!   `strip_ansi` 去色再断言。
@@ -39,6 +38,7 @@
 //! - [`format_tokens`] / [`format_cwd_for_footer`]
 //! - （`#[doc(hidden)]` 测试入口：`from_parts` + trait [`FooterSession`]）
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::Arc;
@@ -58,14 +58,121 @@ use kiana_tui::text::{truncate_to_width, visible_width};
 use kiana_tui::tui::Component;
 
 use crate::components::approval_mode_indicator::permission_mode_visual;
+use crate::render_core::i18n::Translator;
 
 /// 原生路径分隔符（`path.sep`）。
 const SEP: char = std::path::MAIN_SEPARATOR;
+const STATUS_SEPARATOR: &str = " · ";
+const STATUS_GUTTER: usize = 2;
+const STATUS_GAP: usize = 3;
 
 fn fg(color: ThemeColor, text: &str) -> String {
     kiana_theme::THEME
         .fg(color, text)
         .expect("theme must be initialized before rendering (TS throws here)")
+}
+
+fn status_width(width: usize) -> usize {
+    width.saturating_sub(STATUS_GUTTER * 2)
+}
+
+fn available_left_width(width: usize, right: &str) -> usize {
+    width.saturating_sub(if right.is_empty() {
+        0
+    } else {
+        visible_width(right) + STATUS_GAP
+    })
+}
+
+fn status_row(left: &str, right: &str, width: usize) -> String {
+    let content = status_width(width);
+    if content == 0 {
+        return truncate_to_width(
+            if right.is_empty() { left } else { right },
+            width,
+            "…",
+            false,
+        );
+    }
+    let left = truncate_to_width(left, available_left_width(content, right), "…", false);
+    let right = truncate_to_width(right, content, "…", false);
+    let gap = if right.is_empty() {
+        0
+    } else {
+        content.saturating_sub(visible_width(&left) + visible_width(&right))
+    };
+    format!(
+        "{}{left}{}{right}",
+        " ".repeat(STATUS_GUTTER),
+        " ".repeat(gap)
+    )
+}
+
+fn append_if_fits(line: &mut String, segment: &str, width: usize) {
+    if !segment.is_empty()
+        && visible_width(line) + visible_width(STATUS_SEPARATOR) + visible_width(segment) <= width
+    {
+        line.push_str(STATUS_SEPARATOR);
+        line.push_str(segment);
+    }
+}
+
+fn workspace_status(path: &str, branch: Option<&str>, name: Option<&str>, width: usize) -> String {
+    let basename = Path::new(path).file_name().and_then(|part| part.to_str());
+    let branch = branch.filter(|branch| !branch.is_empty());
+    let path_with_branch_width = visible_width(path)
+        + branch.map_or(0, |branch| {
+            visible_width(branch) + visible_width(STATUS_SEPARATOR)
+        });
+    let path = if path_with_branch_width > width
+        && let Some(basename) = basename.filter(|name| *name != path)
+    {
+        Cow::Owned(format!("…{SEP}{basename}"))
+    } else {
+        Cow::Borrowed(path)
+    };
+    let mut status = fg(ThemeColor::Muted, &path);
+    if let Some(branch) = branch {
+        append_if_fits(&mut status, &fg(ThemeColor::Dim, branch), width);
+    }
+    if let Some(name) = name {
+        append_if_fits(&mut status, &fg(ThemeColor::Dim, name), width);
+    }
+    status
+}
+
+fn model_status(
+    name: &str,
+    effort: Option<&str>,
+    route: Option<&str>,
+    provider: Option<&str>,
+    width: usize,
+) -> String {
+    let effort = effort.unwrap_or_default();
+    let suffix = if effort.is_empty() {
+        String::new()
+    } else {
+        format!("{STATUS_SEPARATOR}{}", fg(ThemeColor::Muted, effort))
+    };
+    let remaining = width.saturating_sub(visible_width(&suffix));
+    let mut status = if remaining >= 4 {
+        format!(
+            "{}{suffix}",
+            bold(&truncate_to_width(name, remaining, "…", false))
+        )
+    } else {
+        bold(&truncate_to_width(name, width, "…", false))
+    };
+    if let Some(route) = route
+        && visible_width(&status) + visible_width(route) + 3 <= width
+    {
+        status.push_str(" → ");
+        status.push_str(&fg(ThemeColor::Dim, route));
+    }
+    if let Some(provider) = provider {
+        append_if_fits(&mut status, &fg(ThemeColor::Dim, provider), width);
+    }
+    status
 }
 
 /// 生产环境的会话视图：`AgentSession` 的最小只读面。
@@ -366,6 +473,7 @@ pub struct FooterComponent {
     session: Box<dyn FooterSession>,
     footer_data: Arc<dyn ReadonlyFooterDataProvider>,
     permission_mode: Option<PermissionMode>,
+    translator: Option<Translator>,
 }
 
 impl FooterComponent {
@@ -382,6 +490,7 @@ impl FooterComponent {
             session: Box::new(session),
             footer_data,
             permission_mode,
+            translator: None,
         }
     }
 
@@ -400,6 +509,7 @@ impl FooterComponent {
             session,
             footer_data,
             permission_mode: None,
+            translator: None,
         }
     }
 
@@ -409,6 +519,16 @@ impl FooterComponent {
     pub fn set_session(&mut self, session: AgentSession) {
         self.permission_mode = session.permission_mode();
         self.session = Box::new(session);
+    }
+
+    pub(crate) fn set_translator(&mut self, translator: Translator) {
+        self.translator = Some(translator);
+    }
+
+    fn localized(&self, key: &str, fallback: &str) -> String {
+        self.translator
+            .as_ref()
+            .map_or_else(|| fallback.to_string(), |translator| translator.t(key, &[]))
     }
 
     /// 更新权限模式指示器（`None` 表示权限层关闭，footer 不追加任何字符）。
@@ -445,6 +565,17 @@ impl FooterComponent {
 struct SessionStats {
     usage_totals: UsageTotals,
     latest_cache_hit_rate: Option<f64>,
+}
+
+struct FooterStatus<'a> {
+    path: &'a str,
+    branch: Option<&'a str>,
+    session_name: Option<&'a str>,
+    model_name: &'a str,
+    effort: Option<&'a str>,
+    route: Option<&'a str>,
+    permission: &'a str,
+    provider: Option<&'a str>,
 }
 
 impl FooterComponent {
@@ -544,25 +675,17 @@ impl Component for FooterComponent {
             js_to_fixed(context_percent_value, 1)
         };
 
-        // 阶段 2：第一行 pwd。后缀只在值非空时追加，顺序固定为分支再会话名。
         let session_manager = self.session.session_manager();
-        let mut pwd =
-            format_cwd_for_footer(session_manager.get_cwd(), home_dir_from_env().as_deref());
-        if let Some(branch) = self.footer_data.get_git_branch()
-            && !branch.is_empty()
-        {
-            pwd = format!("{pwd} ({branch})");
-        }
-        if let Some(session_name) = session_manager.get_session_name()
-            && !session_name.is_empty()
-        {
-            pwd = format!("{pwd} • {session_name}");
-        }
+        let path = format_cwd_for_footer(session_manager.get_cwd(), home_dir_from_env().as_deref());
+        let branch = self
+            .footer_data
+            .get_git_branch()
+            .filter(|value| !value.is_empty());
+        let session_name = session_manager
+            .get_session_name()
+            .filter(|value| !value.is_empty());
 
-        // 阶段 3：第二行左半部分。token 类统计项（↑/↓/R/W/CH）只在非零时出现，顺序固定；
-        // 两个例外：费用项在订阅计费（using_subscription）时即使 cost 为 0 也会出现
-        // （显示 `$0.000 (sub)`）；实验特性开启时末尾还会追加 xp 项。
-        // 因此「空会话只剩上下文百分比一项」仅在非订阅、未开实验特性时成立。
+        // These counters are secondary to context usage and the current model.
         let mut stats_parts: Vec<String> = Vec::new();
         if usage_totals.input != 0 {
             stats_parts.push(format!("↑{}", format_tokens(usage_totals.input)));
@@ -595,142 +718,136 @@ impl Component for FooterComponent {
             let cost_str = format!(
                 "${}{}",
                 js_to_fixed(usage_totals.cost, 3),
-                if using_subscription { " (sub)" } else { "" }
+                if using_subscription {
+                    self.localized("shell.subscription", " (sub)")
+                } else {
+                    String::new()
+                }
             );
             stats_parts.push(cost_str);
         }
 
         let auto_indicator = if self.auto_compact_enabled {
-            " (auto)"
+            self.localized("shell.auto_compact", " (auto)")
         } else {
-            ""
+            String::new()
         };
-        let context_percent_display = if context_percent == "?" {
-            format!("?/{}{auto_indicator}", format_tokens(context_window))
+        let context_percent_label = if context_percent == "?" {
+            context_percent
         } else {
-            format!(
-                "{context_percent}%/{}{auto_indicator}",
-                format_tokens(context_window)
-            )
+            format!("{context_percent}%")
         };
-        // 阈值是严格大于：90% 恰好不告警、70% 恰好不变黄。
-        let context_percent_str = if context_percent_value > 90.0 {
-            fg(ThemeColor::Error, &context_percent_display)
+        let context_with_window =
+            format!("{context_percent_label}/{}", format_tokens(context_window));
+        let context_full = format!("{context_with_window}{auto_indicator}");
+        let context_color = if context_percent_value > 90.0 {
+            Some(ThemeColor::Error)
         } else if context_percent_value > 70.0 {
-            fg(ThemeColor::Warning, &context_percent_display)
+            Some(ThemeColor::Warning)
         } else {
-            context_percent_display
+            None
         };
-        stats_parts.push(context_percent_str);
-        if kiana_config::defaults::are_experimental_features_enabled() {
-            stats_parts.push(format!(
-                "{} {}",
-                fg(ThemeColor::Dim, "•"),
-                bold(&fg(ThemeColor::Warning, "xp"))
-            ));
-        }
-
-        // 左栏先按完整内容测量；超过整行宽度时先截断自己，避免把右栏挤没。
-        let mut stats_left = stats_parts.join(" ");
-        let mut stats_left_width = visible_width(&stats_left);
-        if stats_left_width > width {
-            stats_left = truncate_to_width(&stats_left, width, "...", false);
-            stats_left_width = visible_width(&stats_left);
-        }
-
-        // 阶段 4：第二行右半部分。模型名缺失或为空时显示 `no-model`。
-        const MIN_PADDING: usize = 2;
         let model_name = model
             .as_ref()
-            .map(|model| model.id.clone())
+            .map(|model| model.id.as_str())
             .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| "no-model".to_string());
-        let mut right_side_without_provider = model_name;
-        // 只有模型声明支持 reasoning 才展示思考等级；`off` 带 `thinking` 前缀以示区分。
-        if let Some(model) = &model
-            && model.reasoning
-        {
-            let level = self.session.thinking_level();
-            let level = thinking_level_name(level);
-            right_side_without_provider = if level == "off" {
-                format!("{right_side_without_provider} • thinking off")
-            } else {
-                format!("{right_side_without_provider} • {level}")
-            };
-        }
-        // 虚拟模型（例如 `auto`）被路由到物理模型时，追加 `→ 物理模型 [• 等级]`。
-        if let Some(routed) = self.session.routed_model() {
+            .map(str::to_string)
+            .unwrap_or_else(|| self.localized("shell.no_model", "no-model"));
+        let effort = model.as_ref().filter(|model| model.reasoning).map(|_| {
+            let name = thinking_level_name(self.session.thinking_level());
+            self.localized(
+                &format!("shell.effort.{name}"),
+                if name == "off" { "thinking off" } else { name },
+            )
+        });
+        let route = self.session.routed_model().map(|routed| {
             let level = routed
                 .thinking_level
-                .map(|level| format!(" • {}", thinking_level_name(level)))
+                .map(|level| {
+                    let name = thinking_level_name(level);
+                    let level = self.localized(&format!("shell.effort.{name}"), name);
+                    format!(
+                        "{}{level}",
+                        if self.translator.is_some() {
+                            STATUS_SEPARATOR
+                        } else {
+                            " • "
+                        }
+                    )
+                })
                 .unwrap_or_default();
-            right_side_without_provider =
-                format!("{right_side_without_provider} → {}{level}", routed.model_id);
-        }
-        // 权限模式段放在最右端：`None` 时不追加任何字符，既有 golden 逐字节不变。
-        // 颜色段最后应用；它之后没有其它内容，内层 reset 不会破坏布局。
-        if let Some(mode) = self.permission_mode {
+            format!("{}{level}", routed.model_id)
+        });
+        let permission = self.permission_mode.map(|mode| {
             let visual = permission_mode_visual(mode);
-            let mode_text = if visual.bold {
-                bold(visual.text)
-            } else {
-                visual.text.to_string()
-            };
-            right_side_without_provider = format!(
-                "{right_side_without_provider} • {}",
-                fg(visual.color, &mode_text)
+            let label = self.localized(&format!("shell.permission.{}", visual.text), visual.text);
+            fg(
+                visual.color,
+                &if visual.bold { bold(&label) } else { label },
+            )
+        });
+        let provider = model
+            .as_ref()
+            .filter(|_| self.footer_data.get_available_provider_count() > 1)
+            .map(|model| model.provider.as_str());
+        let status = FooterStatus {
+            path: &path,
+            branch: branch.as_deref(),
+            session_name: session_name.as_deref(),
+            model_name: &model_name,
+            effort: effort.as_deref(),
+            route: route.as_deref(),
+            permission: permission.as_deref().unwrap_or_default(),
+            provider,
+        };
+        let mut lines = if let Some(translator) = &self.translator {
+            let content_width = status_width(width);
+            let left = model_status(
+                status.model_name,
+                status.effort,
+                status.route,
+                status.provider,
+                available_left_width(content_width, status.permission),
             );
-        }
+            let primary = status_row(&left, status.permission, width);
 
-        // 有多个可用 provider 时才加 `(provider)` 前缀；若因此放不下，退回无前缀版本。
-        let mut right_side = right_side_without_provider.clone();
-        if self.footer_data.get_available_provider_count() > 1
-            && let Some(model) = &model
-        {
-            right_side = format!("({}) {right_side_without_provider}", model.provider);
-            if stats_left_width + MIN_PADDING + visible_width(&right_side) > width {
-                right_side = right_side_without_provider;
-            }
-        }
-
-        // 整行能容纳时用空格把右栏推到行尾；否则右栏截断，且优先让左栏完整可读。
-        let right_side_width = visible_width(&right_side);
-        let total_needed = stats_left_width + MIN_PADDING + right_side_width;
-        // `statsLine.slice(statsLeft.length)`：statsLine 总是以 statsLeft 原样开头，
-        // 因此 remainder 就是 padding + rightSide（或空串）。
-        let remainder = if total_needed <= width {
-            let padding = " ".repeat(width - stats_left_width - right_side_width);
-            format!("{padding}{right_side}")
-        } else {
-            let available_for_right = width.saturating_sub(stats_left_width + MIN_PADDING);
-            if available_for_right > 0 {
-                let truncated_right =
-                    truncate_to_width(&right_side, available_for_right, "", false);
-                let truncated_right_width = visible_width(&truncated_right);
-                let padding = " ".repeat(
-                    width
-                        .saturating_sub(stats_left_width)
-                        .saturating_sub(truncated_right_width),
-                );
-                format!("{padding}{truncated_right}")
+            // On a narrow screen keep the percentage before the window size and counters.
+            let context_budget = content_width * 2 / 3;
+            let context_label = translator.t("shell.context", &[]);
+            let context_value = if visible_width(&context_label) + 1 + visible_width(&context_full)
+                <= context_budget
+            {
+                &context_full
+            } else if visible_width(&context_label) + 1 + visible_width(&context_with_window)
+                <= context_budget
+            {
+                &context_with_window
             } else {
-                String::new()
+                &context_percent_label
+            };
+            let context_value = fg(context_color.unwrap_or(ThemeColor::Muted), context_value);
+            let mut context = if visible_width(&context_label) + 1 + visible_width(&context_value)
+                <= context_budget
+            {
+                format!("{} {context_value}", fg(ThemeColor::Dim, &context_label))
+            } else {
+                context_value
+            };
+            for segment in &stats_parts {
+                let segment = fg(ThemeColor::Dim, segment);
+                append_if_fits(&mut context, &segment, context_budget);
             }
+            let path = workspace_status(
+                &status.path.replace(['\r', '\n', '\t'], " "),
+                status.branch.map(sanitize_status_text).as_deref(),
+                status.session_name.map(sanitize_status_text).as_deref(),
+                available_left_width(content_width, &context),
+            );
+            vec![primary, status_row(&path, &context, width)]
+        } else {
+            render_legacy_rows(width, status, stats_parts, &context_full, context_color)
         };
 
-        // statsLeft 与 remainder 分别套 dim（上下文百分比段的 reset 会清掉外层 dim）。
-        let dim_stats_left = fg(ThemeColor::Dim, &stats_left);
-        let dim_remainder = fg(ThemeColor::Dim, &remainder);
-        let pwd_line = truncate_to_width(
-            &fg(ThemeColor::Dim, &pwd),
-            width,
-            &fg(ThemeColor::Dim, "..."),
-            false,
-        );
-        let mut lines = vec![pwd_line, format!("{dim_stats_left}{dim_remainder}")];
-
-        // 阶段 5：第三行（可选）。排序按 key 的 locale 规则，而不是 map 的插入顺序；
-        // 每个状态文本先折叠空白/换行再拼接，避免扩展输出破坏单行布局。
         let extension_statuses = self.footer_data.get_extension_statuses();
         if !extension_statuses.is_empty() {
             let mut entries: Vec<(&String, &String)> = extension_statuses.iter().collect();
@@ -740,12 +857,16 @@ impl Component for FooterComponent {
                 .map(|(_, text)| sanitize_status_text(text))
                 .collect::<Vec<String>>()
                 .join(" ");
-            lines.push(truncate_to_width(
-                &status_line,
-                width,
-                &fg(ThemeColor::Dim, "..."),
-                false,
-            ));
+            if self.translator.is_some() {
+                lines.push(status_row(&status_line, "", width));
+            } else {
+                lines.push(truncate_to_width(
+                    &status_line,
+                    width,
+                    &fg(ThemeColor::Dim, "..."),
+                    false,
+                ));
+            }
         }
 
         lines
@@ -757,6 +878,153 @@ impl Component for FooterComponent {
 
     fn invalidate(&mut self) {
         // no-op：git 分支缓存由 provider 负责。
+    }
+}
+
+// The original footer layout is available to callers constructing the component from parts.
+fn render_legacy_rows(
+    width: usize,
+    status: FooterStatus<'_>,
+    mut stats_parts: Vec<String>,
+    context_full: &str,
+    context_color: Option<ThemeColor>,
+) -> Vec<String> {
+    let mut pwd = status.path.to_string();
+    if let Some(branch) = status.branch {
+        pwd = format!("{pwd} ({branch})");
+    }
+    if let Some(session_name) = status.session_name {
+        pwd = format!("{pwd} • {session_name}");
+    }
+    stats_parts.push(
+        context_color.map_or_else(|| context_full.to_string(), |color| fg(color, context_full)),
+    );
+    if kiana_config::defaults::are_experimental_features_enabled() {
+        stats_parts.push(format!(
+            "{} {}",
+            fg(ThemeColor::Dim, "•"),
+            bold(&fg(ThemeColor::Warning, "xp"))
+        ));
+    }
+
+    // 左栏先按完整内容测量；超过整行宽度时先截断自己，避免把右栏挤没。
+    let mut stats_left = stats_parts.join(" ");
+    let mut stats_left_width = visible_width(&stats_left);
+    if stats_left_width > width {
+        stats_left = truncate_to_width(&stats_left, width, "...", false);
+        stats_left_width = visible_width(&stats_left);
+    }
+
+    // 阶段 4：第二行右半部分。模型名缺失或为空时显示 `no-model`。
+    const MIN_PADDING: usize = 2;
+    let mut right_side_without_provider = status.model_name.to_string();
+    if let Some(effort) = status.effort {
+        right_side_without_provider.push_str(&format!(" • {effort}"));
+    }
+    if let Some(route) = status.route {
+        right_side_without_provider.push_str(&format!(" → {route}"));
+    }
+    if !status.permission.is_empty() {
+        right_side_without_provider.push_str(&format!(" • {}", status.permission));
+    }
+
+    // 有多个可用 provider 时才加 `(provider)` 前缀；若因此放不下，退回无前缀版本。
+    let mut right_side = right_side_without_provider.clone();
+    if let Some(provider) = status.provider {
+        right_side = format!("({provider}) {right_side_without_provider}");
+        if stats_left_width + MIN_PADDING + visible_width(&right_side) > width {
+            right_side = right_side_without_provider;
+        }
+    }
+
+    // 整行能容纳时用空格把右栏推到行尾；否则右栏截断，且优先让左栏完整可读。
+    let right_side_width = visible_width(&right_side);
+    let total_needed = stats_left_width + MIN_PADDING + right_side_width;
+    // `statsLine.slice(statsLeft.length)`：statsLine 总是以 statsLeft 原样开头，
+    // 因此 remainder 就是 padding + rightSide（或空串）。
+    let remainder = if total_needed <= width {
+        let padding = " ".repeat(width - stats_left_width - right_side_width);
+        format!("{padding}{right_side}")
+    } else {
+        let available_for_right = width.saturating_sub(stats_left_width + MIN_PADDING);
+        if available_for_right > 0 {
+            let truncated_right = truncate_to_width(&right_side, available_for_right, "", false);
+            let truncated_right_width = visible_width(&truncated_right);
+            let padding = " ".repeat(
+                width
+                    .saturating_sub(stats_left_width)
+                    .saturating_sub(truncated_right_width),
+            );
+            format!("{padding}{truncated_right}")
+        } else {
+            String::new()
+        }
+    };
+
+    // statsLeft 与 remainder 分别套 dim（上下文百分比段的 reset 会清掉外层 dim）。
+    let dim_stats_left = fg(ThemeColor::Dim, &stats_left);
+    let dim_remainder = fg(ThemeColor::Dim, &remainder);
+    let pwd_line = truncate_to_width(
+        &fg(ThemeColor::Dim, &pwd),
+        width,
+        &fg(ThemeColor::Dim, "..."),
+        false,
+    );
+    vec![pwd_line, format!("{dim_stats_left}{dim_remainder}")]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_tui::text::strip_terminal_sequences;
+
+    #[test]
+    fn narrow_status_rows_keep_permission_and_fit_the_terminal() {
+        kiana_theme::init_theme(Some("dark"), false);
+        let model = "long-provider-model-v2026";
+        let permission = fg(ThemeColor::Error, "跳过权限确认");
+        for width in 0..64 {
+            let model = model_status(
+                model,
+                Some("高"),
+                Some("routed model"),
+                None,
+                available_left_width(status_width(width), &permission),
+            );
+            let line = status_row(&model, &permission, width);
+            assert!(visible_width(&line) <= width, "{width}: {line:?}");
+        }
+        let width = 40;
+        let model = model_status(
+            model,
+            Some("高"),
+            None,
+            None,
+            available_left_width(status_width(width), &permission),
+        );
+        let line = strip_terminal_sequences(&status_row(&model, &permission, width));
+        assert!(line.starts_with("  long-provider-"), "{line:?}");
+        assert!(line.contains(" · 高"), "{line:?}");
+        assert!(line.ends_with("跳过权限确认"), "{line:?}");
+    }
+
+    #[test]
+    fn narrow_workspace_row_keeps_current_directory_and_branch() {
+        kiana_theme::init_theme(Some("dark"), false);
+        let width = 42;
+        let context = "上下文 20%";
+        let path = workspace_status(
+            "/a/very/long/workspace/project",
+            Some("main"),
+            Some("a long session name"),
+            available_left_width(status_width(width), context),
+        );
+        let line = strip_terminal_sequences(&status_row(&path, context, width));
+        assert!(
+            line.starts_with(&format!("  …{SEP}project · main")),
+            "{line:?}"
+        );
+        assert!(line.ends_with(context), "{line:?}");
     }
 }
 

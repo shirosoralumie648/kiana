@@ -1493,6 +1493,7 @@ async fn persists_every_named_setter_and_reads_it_back() {
         .expect("valid retry parent");
     manager.set_hide_thinking_block(true);
     manager.set_show_cache_miss_notices(true);
+    manager.set_external_editor_command(Some("nvim --wait".to_string()));
     manager.set_shell_path(Some("/bin/zsh".to_string()));
     manager.set_quiet_startup(QuietStartup::Header);
     manager.set_default_project_trust(DefaultProjectTrust::Never);
@@ -1558,6 +1559,7 @@ async fn persists_every_named_setter_and_reads_it_back() {
     assert_eq!(saved["terminal"]["imageWidthCells"], json!(5));
     assert_eq!(saved["fullscreenWheelScrollLines"], json!(7));
     assert_eq!(saved["httpIdleTimeoutMs"], json!(45000));
+    assert_eq!(saved["externalEditor"], json!("nvim --wait"));
     assert_eq!(saved["defaultProvider"], json!("openai"));
     assert_eq!(saved["defaultModel"], json!("gpt-5"));
     assert_eq!(saved["enableInstallTelemetry"], json!(false));
@@ -1591,6 +1593,7 @@ async fn persists_every_named_setter_and_reads_it_back() {
     assert!(!reloaded.get_retry_enabled());
     assert!(reloaded.get_hide_thinking_block());
     assert!(reloaded.get_show_cache_miss_notices());
+    assert_eq!(reloaded.get_external_editor_command(), "nvim --wait");
     assert_eq!(reloaded.get_shell_path(), Some("/bin/zsh".to_string()));
     assert_eq!(reloaded.get_quiet_startup(), QuietStartup::Header);
     assert_eq!(
@@ -1936,6 +1939,42 @@ async fn mismatched_model_thinking_levels_keep_the_valid_entries() {
     assert_eq!(
         read_json(&dirs.global_settings_path()),
         json!({ "modelThinkingLevels": { "p/b": "bogus", "p/c": "low" } })
+    );
+}
+
+#[tokio::test]
+async fn saving_model_defaults_updates_an_existing_project_override() {
+    let dirs = TestDirs::new();
+    let global = json!({ "defaultProvider": "global", "defaultModel": "original" });
+    write_json(&dirs.global_settings_path(), &global);
+    write_json(
+        &dirs.project_settings_path(),
+        &json!({
+            "defaultModel": "existing",
+            "modelThinkingLevels": { "p/another": "high" }
+        }),
+    );
+    let manager = dirs.manager();
+    manager
+        .set_default_model_with_thinking("p".into(), "selected".into(), ModelThinkingLevel::Xhigh)
+        .unwrap();
+    manager.flush().await;
+
+    assert_eq!(read_json(&dirs.global_settings_path()), global);
+    assert_eq!(
+        read_json(&dirs.project_settings_path()),
+        json!({
+            "defaultProvider": "p",
+            "defaultModel": "selected",
+            "modelThinkingLevels": { "p/another": "high", "p/selected": "xhigh" }
+        })
+    );
+    let reloaded = dirs.manager();
+    assert_eq!(reloaded.get_default_provider().as_deref(), Some("p"));
+    assert_eq!(reloaded.get_default_model().as_deref(), Some("selected"));
+    assert_eq!(
+        reloaded.get_model_thinking_level("p", "selected"),
+        Some(ModelThinkingLevel::Xhigh)
     );
 }
 

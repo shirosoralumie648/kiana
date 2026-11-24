@@ -193,6 +193,27 @@ pub struct SettingsListOptions {
     pub enable_search: Option<bool>,
 }
 
+/// Text shown around the setting rows.
+pub struct SettingsListLabels {
+    pub empty: String,
+    pub no_matches: String,
+    pub hint: String,
+    pub search_hint: String,
+}
+
+impl Default for SettingsListLabels {
+    fn default() -> Self {
+        Self {
+            empty: "  No settings available".into(),
+            no_matches: "  No matching settings".into(),
+            hint: "  Enter/Space to change · Esc to cancel".into(),
+            search_hint: "  Type to search · Enter/Space to change · Esc to cancel".into(),
+        }
+    }
+}
+
+type SettingValueLabel = Box<dyn Fn(&SettingItem) -> String>;
+
 /// 列表的可变状态（与子菜单的 `done()` 回调共享）。
 ///
 /// `items` 是完整条目，`filtered_items` 是搜索开启时的显示子集；两者都是独立克隆，
@@ -236,6 +257,8 @@ pub struct SettingsList {
     search_input: Option<Input>,
     /// 上一次 press 命中的显示下标，click 优先用它（TS `mousePressedIndex`）。
     mouse_pressed_index: Option<isize>,
+    labels: SettingsListLabels,
+    value_label: Option<SettingValueLabel>,
 }
 
 impl SettingsList {
@@ -273,7 +296,20 @@ impl SettingsList {
                 None
             },
             mouse_pressed_index: None,
+            labels: SettingsListLabels::default(),
+            value_label: None,
         }
+    }
+
+    pub fn with_labels(mut self, labels: SettingsListLabels) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// Set the display label for a stored value without changing its callback value.
+    pub fn with_value_label(mut self, label: impl Fn(&SettingItem) -> String + 'static) -> Self {
+        self.value_label = Some(Box::new(label));
+        self
     }
 
     /// `updateValue(id, newValue)`：只修改值，不触发 `onChange`。
@@ -337,8 +373,15 @@ impl SettingsList {
         let used_width = prefix_width + max_label_width + visible_width(separator);
         let value_max_width = (width as isize - used_width as isize - 2).max(0) as usize;
 
+        let label;
+        let value = if let Some(value_label) = &self.value_label {
+            label = value_label(item);
+            &label
+        } else {
+            &item.current_value
+        };
         let value_text = (self.theme.value)(
-            &truncate_to_width(&item.current_value, value_max_width, "", false),
+            &truncate_to_width(value, value_max_width, "", false),
             is_selected,
         );
 
@@ -357,9 +400,9 @@ impl SettingsList {
         lines.push(String::new());
         lines.push(truncate_to_width(
             &(self.theme.hint)(if search_enabled {
-                "  Type to search · Enter/Space to change · Esc to cancel"
+                &self.labels.search_hint
             } else {
-                "  Enter/Space to change · Esc to cancel"
+                &self.labels.hint
             }),
             width,
             "...",
@@ -406,7 +449,7 @@ impl SettingsList {
 
         // 条目本身为空：只渲染空状态（TS 在未启用搜索时连提示行都不加）。
         if items_empty {
-            lines.push((self.theme.hint)("  No settings available"));
+            lines.push((self.theme.hint)(&self.labels.empty));
             if search_enabled {
                 self.add_hint_line(&mut lines, width, search_enabled);
             }
@@ -417,7 +460,7 @@ impl SettingsList {
         let display_len = display_items.len();
         if display_len == 0 {
             lines.push(truncate_to_width(
-                &(self.theme.hint)("  No matching settings"),
+                &(self.theme.hint)(&self.labels.no_matches),
                 width,
                 "...",
                 false,

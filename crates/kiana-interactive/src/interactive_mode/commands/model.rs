@@ -36,7 +36,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use kiana_ai::types::Model;
+use kiana_ai::types::{Model, ModelThinkingLevel};
 use kiana_config::models::resolver::{
     find_exact_model_reference_match, resolve_model_scope_from_models,
 };
@@ -44,7 +44,8 @@ use kiana_config::models::runtime::ModelRuntime;
 use tokio_util::sync::CancellationToken;
 
 use crate::components::model_selector::{
-    DefaultModelReference, ModelSelectorComponent, ScopedModelItem,
+    DefaultModelReference, ModelSelectorComponent, ModelSelectorSettings, ScopedModelItem,
+    thinking_level_key,
 };
 use crate::components::scoped_models_selector::{
     ModelsCallbackFuture, ModelsCallbacks, ModelsConfig, RefreshStatusKind,
@@ -101,7 +102,8 @@ impl InteractiveMode {
             Ok(()) => {
                 self.inner.borrow().footer.borrow_mut().invalidate();
                 self.update_editor_border_color();
-                self.show_status(&format!("Model: {}", model.id));
+                let translator = self.inner.borrow().render_core_host.translator();
+                self.show_status(&translator.t("model.status_current", &[("model", &model.id)]));
                 self.maybe_warn_about_anthropic_subscription_auth_for(Some(model))
                     .await;
             }
@@ -138,7 +140,8 @@ impl InteractiveMode {
             return cached_match;
         }
 
-        self.show_status("Refreshing model catalogs…");
+        let translator = self.inner.borrow().render_core_host.translator();
+        self.show_status(&translator.t("model.refresh_running", &[]));
         // 刷新的等待与 15 秒定时器竞速：超时侧先 cancel token 再 `refresh.await` 等
         // 底层收尾，然后构造 aborted 错误走「降级到缓存」分支。`refresh_model_catalogs`
         // 是进程级共享协调器（见 `crate::model_catalog_refresh`）：取消只结束本等待者，
@@ -160,20 +163,22 @@ impl InteractiveMode {
         match result {
             Ok(refresh_result) => {
                 if refresh_result.aborted && timed_out {
-                    self.show_warning("Model refresh timed out; searching cached models.");
+                    self.show_warning(&translator.t("model.refresh_search_timeout", &[]));
                 } else if !refresh_result.errors.is_empty() {
                     let keys: Vec<String> = refresh_result.errors.keys().cloned().collect();
-                    self.show_warning(&format!(
-                        "Could not refresh {}; searching cached models.",
-                        keys.join(", ")
+                    self.show_warning(&translator.t(
+                        "model.refresh_search_failed",
+                        &[("providers", &keys.join(", "))],
                     ));
                 }
             }
             Err(error) => {
                 if timed_out {
-                    self.show_warning("Model refresh timed out; searching cached models.");
+                    self.show_warning(&translator.t("model.refresh_search_timeout", &[]));
                 } else {
-                    self.show_warning(&format!("Could not refresh model catalogs: {error}"));
+                    self.show_warning(
+                        &translator.t("model.refresh_error", &[("error", &error.to_string())]),
+                    );
                 }
             }
         }
@@ -183,16 +188,7 @@ impl InteractiveMode {
         )
     }
 
-    /// `showModelSelector(initialSearchInput?)`。
-    ///
-    /// 把 [`ModelSelectorComponent`] 挂到编辑器槽位（经由 [`super::show_selector`]）。
-    /// 本函数只负责在闭包外读快照（当前模型、scoped 列表、settings 里的默认模型），把
-    /// 这些不可变初值 clone 进构造闭包；组件内的交互（搜索、启用列表刷新）由组件自己
-    /// 通过 `model_runtime` 句柄完成。
-    ///
-    /// 回调生命周期：`on_select` / `on_select_as_default` / `on_cancel` 都只捕获
-    /// `Weak`，模式释放后升级失败即静默跳过。`on_select_as_default` 与 `on_select`
-    /// 的唯一差别是 `persist`——后者决定 `set_model` 是否写入 settings 默认值。
+    /// 在编辑器槽位打开模型设置。确认前，思考档位的改动留在面板中。
     pub(crate) fn show_model_selector(&mut self, initial_search_input: Option<String>) {
         let session = self.session();
         let current_model = session.model();
@@ -214,30 +210,39 @@ impl InteractiveMode {
             }
             _ => None,
         };
-        let request_render = Some(self.request_render_callback());
+        let request_render = self.request_render_callback();
+        let translator = self.inner.borrow().render_core_host.translator();
+        let current_level = session.thinking_level();
+        let current_model_for_thinking = current_model.clone();
+        let thinking_for_model = Box::new(move |model: &Model| {
+            if current_model_for_thinking
+                .as_ref()
+                .is_some_and(|current| current.provider == model.provider && current.id == model.id)
+            {
+                return current_level;
+            }
+            settings_manager
+                .get_model_thinking_level(&model.provider, &model.id)
+                .or_else(|| settings_manager.get_default_thinking_level())
+                .unwrap_or(current_level)
+        });
         self.show_selector(move |mode, done| {
             let weak = mode.downgrade();
+            let terminal = mode.inner.borrow().renderer.borrow().terminal();
             let select_model = {
                 let weak = weak.clone();
                 let done = done.clone();
-                move |model: Model, persist: bool| {
+                move |model: Model, thinking: ModelThinkingLevel, persist: bool| {
                     let Some(inner) = weak.upgrade() else {
                         return;
                     };
                     let mut mode = InteractiveMode { inner };
                     let done = done.clone();
                     tokio::task::spawn_local(async move {
-                        mode.select_model_from_selector(model, persist, done).await;
+                        mode.select_model_from_selector(model, thinking, persist, done)
+                            .await;
                     });
                 }
-            };
-            let on_select = {
-                let select_model = select_model.clone();
-                Box::new(move |model: Model| select_model(model, false))
-            };
-            let on_select_as_default: Box<dyn FnMut(Model)> = {
-                let select_model = select_model;
-                Box::new(move |model: Model| select_model(model, true))
             };
             let weak_cancel = weak.clone();
             let done_cancel = done.clone();
@@ -247,16 +252,20 @@ impl InteractiveMode {
                     InteractiveMode { inner }.request_render();
                 }
             });
-            let selector = ModelSelectorComponent::new(
-                request_render.clone(),
-                current_model.clone(),
-                model_runtime.clone(),
-                scoped_models.clone(),
-                on_select,
+            let selector = ModelSelectorComponent::with_model_settings(
+                request_render,
+                current_model,
+                model_runtime,
+                scoped_models,
                 on_cancel,
-                initial_search_input.clone(),
-                Some(on_select_as_default),
-                default_model.clone(),
+                initial_search_input,
+                default_model,
+                ModelSelectorSettings {
+                    translator,
+                    thinking_for_model,
+                    on_apply: Box::new(select_model),
+                    terminal_rows: Box::new(move || terminal.borrow().rows()),
+                },
             );
             let handle = Rc::new(RefCell::new(selector));
             let dispose_handle = Rc::clone(&handle);
@@ -272,24 +281,19 @@ impl InteractiveMode {
         });
     }
 
-    /// `selectModel(model, persist)`（`showModelSelector` 的选中回调）。
-    ///
-    /// 成功路径的顺序是冻结契约：先 `done.finish()` 关闭选择器，再显示状态行、再请求
-    /// Anthropic 订阅警告检查（可能追加第二条状态）。失败路径同样要先 `finish()`——
-    /// 选择器不能因为切模型失败而留在屏幕上。
-    ///
-    /// `persist` 为真时 `set_model` 会把该模型写入 settings 的默认 provider/model
-    /// （见 `kiana-session` 的 `set_model_impl`），状态行因此显示 `Default model: …`。
+    /// 应用模型和思考档位，随后恢复编辑器并更新状态行。
     async fn select_model_from_selector(
         &mut self,
         model: Model,
+        thinking: ModelThinkingLevel,
         persist: bool,
         done: super::SelectorDone,
     ) {
         let result = self
             .session()
-            .set_model(
+            .set_model_with_thinking(
                 model.clone(),
+                thinking,
                 kiana_session::agent_session::ModelMutationOptions {
                     persist: Some(persist),
                 },
@@ -302,11 +306,21 @@ impl InteractiveMode {
                 self.update_editor_border_color();
                 // TS：`done()` 在 showStatus 之前关闭选择器（成功与失败分支都会调用）。
                 done.finish();
-                self.show_status(&if persist {
-                    format!("Default model: {}/{}", model.provider, model.id)
+                let translator = self.inner.borrow().render_core_host.translator();
+                let effort = translator.t(thinking_level_key(self.session().thinking_level()), &[]);
+                let model_label = if persist {
+                    model_key(&model)
                 } else {
-                    format!("Model: {}", model.id)
-                });
+                    model.id.clone()
+                };
+                self.show_status(&translator.t(
+                    if persist {
+                        "model.status_default"
+                    } else {
+                        "model.status_applied"
+                    },
+                    &[("model", &model_label), ("effort", &effort)],
+                ));
                 self.maybe_warn_about_anthropic_subscription_auth_for(Some(model))
                     .await;
             }

@@ -40,6 +40,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 内置英文语言包（JSON）。
 pub const BUILTIN_EN_JSON: &str = include_str!("../../assets/locales/en.json");
@@ -654,16 +655,19 @@ fn parse_quoted_string(text: &str) -> Option<String> {
 }
 
 /// 带 fallback 的翻译器。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Translator {
-    current: LocalePack,
-    fallback: LocalePack,
+    current: Arc<LocalePack>,
+    fallback: Arc<LocalePack>,
 }
 
 impl Translator {
     /// 构造翻译器。
     pub fn new(current: LocalePack, fallback: LocalePack) -> Self {
-        Self { current, fallback }
+        Self {
+            current: Arc::new(current),
+            fallback: Arc::new(fallback),
+        }
     }
 
     /// 当前 locale。

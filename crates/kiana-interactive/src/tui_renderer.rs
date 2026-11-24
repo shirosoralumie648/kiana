@@ -888,12 +888,14 @@ pub fn create_interactive_tui(options: InteractiveTuiOptions) -> Rc<RefCell<Inte
 #[derive(Clone)]
 pub struct InteractiveTuiReference {
     renderer: Rc<RefCell<InteractiveRenderer>>,
+    terminal: Rc<RefCell<Box<dyn Terminal>>>,
 }
 
 impl InteractiveTuiReference {
     /// 用共享渲染器构造。
     pub fn new(renderer: Rc<RefCell<InteractiveRenderer>>) -> Self {
-        InteractiveTuiReference { renderer }
+        let terminal = renderer.borrow().terminal();
+        InteractiveTuiReference { renderer, terminal }
     }
 
     /// 当前渲染器句柄。
@@ -996,6 +998,33 @@ impl InteractiveTuiReference {
         self.renderer.borrow_mut().stop(options);
     }
 
+    /// 尝试停止渲染器；崩溃处理器重入时用它避免二次 `RefCell` panic。
+    ///
+    /// 渲染器正忙时，通过独立持有的终端句柄尽力退出鼠标/备用屏并恢复 raw mode。
+    pub fn try_stop(&mut self, options: TuiStopOptions) -> bool {
+        if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                renderer.stop(options);
+            }))
+            .is_ok();
+            if stopped {
+                return true;
+            }
+        }
+
+        let Ok(mut terminal) = self.terminal.try_borrow_mut() else {
+            return false;
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            terminal.write(
+                "\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[0m",
+            );
+            terminal.show_cursor();
+            terminal.stop();
+        }))
+        .is_ok()
+    }
+
     /// `renderNow(force)`。
     pub fn render_now(&mut self, force: bool) {
         self.renderer.borrow_mut().render_now(force);
@@ -1032,7 +1061,7 @@ impl InteractiveTuiReference {
     ///
     /// 与 [`InteractiveRenderer::terminal`] 一样返回共享句柄；句柄在模式切换后仍然有效。
     pub fn terminal(&self) -> Rc<RefCell<Box<dyn Terminal>>> {
-        self.renderer.borrow().terminal()
+        Rc::clone(&self.terminal)
     }
 
     /// `getShowHardwareCursor()`。

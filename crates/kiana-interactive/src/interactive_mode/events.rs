@@ -424,17 +424,17 @@ impl InteractiveMode {
                         )
                     };
                     let transformers = self.get_markdown_transformers();
-                    let component =
-                        Rc::new(std::cell::RefCell::new(AssistantMessageComponent::new(
-                            None,
-                            hide,
-                            theme,
-                            label,
-                            output_pad,
-                            transformers,
-                            None,
-                            None,
-                        )));
+                    let component = AssistantMessageComponent::new(
+                        None,
+                        hide,
+                        theme,
+                        label,
+                        output_pad,
+                        transformers,
+                        None,
+                        None,
+                    );
+                    let component = Rc::new(std::cell::RefCell::new(component));
                     component
                         .borrow_mut()
                         .update_content_streaming(assistant, true);

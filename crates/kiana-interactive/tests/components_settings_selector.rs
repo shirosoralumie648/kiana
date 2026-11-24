@@ -75,6 +75,9 @@ fn probe_config() -> SettingsConfig {
         transport: kiana_ai::Transport::Sse,
         session_share_destination: SessionShareDestination::Auto,
         http_idle_timeout_ms: 30_000.0,
+        shell_path: None,
+        shell_command_prefix: None,
+        external_editor_command: String::new(),
         cache_warming_mode: kiana_config::settings::CacheWarmingMode::Streaming,
         thinking_level: ModelThinkingLevel::High,
         available_thinking_levels: vec![
@@ -98,6 +101,9 @@ fn probe_config() -> SettingsConfig {
         show_cache_miss_notices: false,
         collapse_changelog: false,
         enable_install_telemetry: true,
+        enable_analytics: false,
+        retry_enabled: true,
+        branch_summary_skip_prompt: false,
         double_escape_action: kiana_config::settings::DoubleEscapeAction::Tree,
         tree_filter_mode: kiana_config::settings::TreeFilterMode::Default,
         show_hardware_cursor: false,
@@ -757,7 +763,7 @@ const GOLDEN_SETTINGS_MAIN_120: &[&str] = &[
     "  Autocomplete max items            \x1b[38;2;157;165;169m5\x1b[39m",
     "  Clear on shrink                   \x1b[38;2;157;165;169mfalse\x1b[39m",
     "  Terminal progress                 \x1b[38;2;157;165;169mfalse\x1b[39m",
-    "\x1b[38;2;126;136;142m  (1/35)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (1/41)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Automatically compact context when it gets too large\x1b[39m",
     "",
@@ -967,7 +973,7 @@ const GOLDEN_SETTINGS_AT_0_120: &[&str] = &[
     "  Autocomplete max items            \x1b[38;2;157;165;169m5\x1b[39m",
     "  Clear on shrink                   \x1b[38;2;157;165;169mfalse\x1b[39m",
     "  Terminal progress                 \x1b[38;2;157;165;169mfalse\x1b[39m",
-    "\x1b[38;2;126;136;142m  (1/35)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (1/41)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Automatically compact context when it gets too large\x1b[39m",
     "",
@@ -987,7 +993,7 @@ const GOLDEN_SETTINGS_AT_10_120: &[&str] = &[
     "  Transport                         \x1b[38;2;157;165;169msse\x1b[39m",
     "  Session share destination         \x1b[38;2;157;165;169mauto\x1b[39m",
     "  HTTP idle timeout                 \x1b[38;2;157;165;169m30 sec\x1b[39m",
-    "\x1b[38;2;126;136;142m  (11/35)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (11/41)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all\x1b[39m",
     "\x1b[38;2;126;136;142m  at once.\x1b[39m",
@@ -999,18 +1005,18 @@ const GOLDEN_SETTINGS_AT_20_120: &[&str] = &[
     "> \x1b_kiana:fc\x07 \x1b_kiana:/fc\x07                                                                                                                     ",
     "",
     "  Cache warming                     \x1b[38;2;157;165;169mstreaming\x1b[39m",
+    "  Automatic retry                   \x1b[38;2;157;165;169mtrue\x1b[39m",
     "  Hide thinking                     \x1b[38;2;157;165;169mfalse\x1b[39m",
     "  Mermaid diagrams                  \x1b[38;2;157;165;169mstreaming\x1b[39m",
     "  Cache miss notices                \x1b[38;2;157;165;169mfalse\x1b[39m",
-    "  Collapse changelog                \x1b[38;2;157;165;169mfalse\x1b[39m",
-    "\x1b[38;2;167;152;215m→ \x1b[39m\x1b[38;2;167;152;215mQuiet startup                   \x1b[39m  \x1b[38;2;167;152;215mfalse\x1b[39m",
+    "\x1b[38;2;167;152;215m→ \x1b[39m\x1b[38;2;167;152;215mCollapse changelog              \x1b[39m  \x1b[38;2;167;152;215mfalse\x1b[39m",
+    "  Quiet startup                     \x1b[38;2;157;165;169mfalse\x1b[39m",
     "  Install telemetry                 \x1b[38;2;157;165;169mtrue\x1b[39m",
+    "  Anonymous usage analytics         \x1b[38;2;157;165;169mfalse\x1b[39m",
     "  Default project trust             \x1b[38;2;157;165;169mAsk\x1b[39m",
-    "  Double-escape action              \x1b[38;2;157;165;169mtree\x1b[39m",
-    "  Tree filter mode                  \x1b[38;2;157;165;169mdefault\x1b[39m",
-    "\x1b[38;2;126;136;142m  (21/35)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (21/41)\x1b[39m",
     "",
-    "\x1b[38;2;126;136;142m  Disable verbose printing at startup (header: keep only the startup header)\x1b[39m",
+    "\x1b[38;2;126;136;142m  Show condensed changelog after updates\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Type to search · Enter/Space to change · Esc to cancel\x1b[39m",
 ];
@@ -1018,19 +1024,19 @@ const GOLDEN_SETTINGS_AT_20_120: &[&str] = &[
 const GOLDEN_SETTINGS_AT_30_120: &[&str] = &[
     "> \x1b_kiana:fc\x07 \x1b_kiana:/fc\x07                                                                                                                     ",
     "",
+    "  Double-escape action              \x1b[38;2;157;165;169mtree\x1b[39m",
+    "  Skip branch summary prompt        \x1b[38;2;157;165;169mfalse\x1b[39m",
+    "  Tree filter mode                  \x1b[38;2;157;165;169mdefault\x1b[39m",
     "  Warnings                          \x1b[38;2;157;165;169mconfigure\x1b[39m",
     "  Default thinking level per model  \x1b[38;2;157;165;169m1 configured\x1b[39m",
-    "  TUI mode                          \x1b[38;2;157;165;169mfullscreen\x1b[39m",
+    "\x1b[38;2;167;152;215m→ \x1b[39m\x1b[38;2;167;152;215mTUI mode                        \x1b[39m  \x1b[38;2;167;152;215mfullscreen\x1b[39m",
     "  Fullscreen exit output            \x1b[38;2;157;165;169mtranscript\x1b[39m",
     "  Fullscreen scrollbar              \x1b[38;2;157;165;169mauto\x1b[39m",
-    "\x1b[38;2;167;152;215m→ \x1b[39m\x1b[38;2;167;152;215mFullscreen copy on select       \x1b[39m  \x1b[38;2;167;152;215mtrue\x1b[39m",
+    "  Fullscreen copy on select         \x1b[38;2;157;165;169mtrue\x1b[39m",
     "  Fullscreen wheel scrolling        \x1b[38;2;157;165;169m7\x1b[39m",
-    "  Theme                             \x1b[38;2;157;165;169mdark\x1b[39m",
-    "  Language                          \x1b[38;2;157;165;169mEnglish\x1b[39m",
-    "  Desktop notifications             \x1b[38;2;157;165;169mtrue\x1b[39m",
-    "\x1b[38;2;126;136;142m  (31/35)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (31/41)\x1b[39m",
     "",
-    "\x1b[38;2;126;136;142m  Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X\x1b[39m",
+    "\x1b[38;2;126;136;142m  Interface layout; regular mode uses the terminal's normal scrollback\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Type to search · Enter/Space to change · Esc to cancel\x1b[39m",
 ];
@@ -1052,14 +1058,17 @@ const GOLDEN_SETTINGS_IDS: &[&str] = &[
     "share-destination",
     "http-idle-timeout",
     "cache-warming-mode",
+    "retry-enabled",
     "hide-thinking",
     "mermaid-rendering",
     "cache-miss-notices",
     "collapse-changelog",
     "quiet-startup",
     "install-telemetry",
+    "analytics-consent",
     "default-project-trust",
     "double-escape-action",
+    "branch-summary-skip-prompt",
     "tree-filter-mode",
     "warnings",
     "model-thinking",
@@ -1071,6 +1080,9 @@ const GOLDEN_SETTINGS_IDS: &[&str] = &[
     "theme",
     "ui-locale",
     "notifications",
+    "shell-path",
+    "shell-command-prefix",
+    "external-editor",
 ];
 
 const GOLDEN_SETTINGS_ITEM_LINES: &[(&str, &str)] = &[
@@ -1120,6 +1132,7 @@ const GOLDEN_SETTINGS_ITEM_LINES: &[(&str, &str)] = &[
         "cache-warming-mode",
         "→ Cache warming                     streaming",
     ),
+    ("retry-enabled", "→ Automatic retry                   true"),
     ("hide-thinking", "→ Hide thinking                     false"),
     (
         "mermaid-rendering",
@@ -1139,12 +1152,20 @@ const GOLDEN_SETTINGS_ITEM_LINES: &[(&str, &str)] = &[
         "→ Install telemetry                 true",
     ),
     (
+        "analytics-consent",
+        "→ Anonymous usage analytics         false",
+    ),
+    (
         "default-project-trust",
         "→ Default project trust             Ask",
     ),
     (
         "double-escape-action",
         "→ Double-escape action              tree",
+    ),
+    (
+        "branch-summary-skip-prompt",
+        "→ Skip branch summary prompt        false",
     ),
     (
         "tree-filter-mode",
@@ -1175,6 +1196,15 @@ const GOLDEN_SETTINGS_ITEM_LINES: &[(&str, &str)] = &[
     ("theme", "→ Theme                             dark"),
     ("ui-locale", "→ Language                          English"),
     ("notifications", "→ Desktop notifications             true"),
+    ("shell-path", "→ Shell path                        default"),
+    (
+        "shell-command-prefix",
+        "→ Bash command prefix               none",
+    ),
+    (
+        "external-editor",
+        "→ External editor                   default",
+    ),
 ];
 
 const GOLDEN_SETTINGS_ITEM_DESCRIPTIONS: &[(&str, &[&str])] = &[
@@ -1256,6 +1286,10 @@ const GOLDEN_SETTINGS_ITEM_DESCRIPTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "retry-enabled",
+        &["  Retry transient model and provider failures automatically"],
+    ),
+    (
         "hide-thinking",
         &["  Hide thinking blocks in assistant responses"],
     ),
@@ -1280,12 +1314,20 @@ const GOLDEN_SETTINGS_ITEM_DESCRIPTIONS: &[(&str, &[&str])] = &[
         &["  Send an anonymous version/update ping after changelog-detected updates"],
     ),
     (
+        "analytics-consent",
+        &["  Save your choice for anonymous usage analytics"],
+    ),
+    (
         "default-project-trust",
         &["  Fallback behavior when no extension or saved trust decision decides project trust"],
     ),
     (
         "double-escape-action",
         &["  Action when pressing Escape twice with empty editor"],
+    ),
+    (
+        "branch-summary-skip-prompt",
+        &["  Skip the confirmation prompt before generating a branch summary"],
     ),
     ("tree-filter-mode", &["  Default filter when opening /tree"]),
     ("warnings", &["  Enable or disable individual warnings"]),
@@ -1328,6 +1370,22 @@ const GOLDEN_SETTINGS_ITEM_DESCRIPTIONS: &[(&str, &[&str])] = &[
         "notifications",
         &["  Send an OSC 9 notification when a turn or background task finishes"],
     ),
+    (
+        "shell-path",
+        &[
+            "  Executable path used by Bash tools in new sessions. Empty uses the system default shell.",
+        ],
+    ),
+    (
+        "shell-command-prefix",
+        &["  Prepended to Bash commands in new sessions. Empty removes the prefix."],
+    ),
+    (
+        "external-editor",
+        &[
+            "  Command used by Ctrl+G and extensions. Empty uses VISUAL, EDITOR, or the platform default.",
+        ],
+    ),
 ];
 const GOLDEN_SETTINGS_NARROW_40: &[&str] = &[
     "> \x1b_kiana:fc\x07 \x1b_kiana:/fc\x07                                     ",
@@ -1342,7 +1400,7 @@ const GOLDEN_SETTINGS_NARROW_40: &[&str] = &[
     "  Autocomplete max items            \x1b[38;2;157;165;169m5\x1b[39m",
     "  Clear on shrink                   \x1b[38;2;157;165;169mfa\x1b[0m\x1b[39m",
     "  Terminal progress                 \x1b[38;2;157;165;169mfa\x1b[0m\x1b[39m",
-    "\x1b[38;2;126;136;142m  (1/35)\x1b[39m",
+    "\x1b[38;2;126;136;142m  (1/41)\x1b[39m",
     "",
     "\x1b[38;2;126;136;142m  Automatically compact context when\x1b[39m",
     "\x1b[38;2;126;136;142m  it gets too large\x1b[39m",

@@ -696,6 +696,10 @@ async fn settings_language_change_persists_and_localizes_pending_lines() {
             "{}",
             fixture.mode.test_last_status_message()
         );
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("界面语言"), "{rendered}");
+        assert!(rendered.contains("简体中文"), "{rendered}");
+        assert!(rendered.contains("输入以搜索"), "{rendered}");
 
         // 切换后新增的 pending 行立即使用中文文案。
         fixture.mode.test_note_pending_user_submission("你好");
@@ -703,6 +707,259 @@ async fn settings_language_change_persists_and_localizes_pending_lines() {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("发送中……"), "{lines:?}");
         assert!(lines[0].contains("你好"), "{lines:?}");
+
+        // The rebuilt panel retains the selected row and keyboard focus.
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        assert_eq!(fixture.mode.settings_manager().get_ui_locale(), "en");
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("Language"), "{rendered}");
+        assert!(rendered.contains("English"), "{rendered}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_write_error_is_reported_and_reverts_the_displayed_value() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture_with(common::RuntimeHostOptions {
+            agent_settings: Some(serde_json::json!({
+                "images": 5,
+                "retry": 5,
+                "branchSummary": 5
+            })),
+            ..Default::default()
+        })
+        .await;
+        fixture.mode.init().await;
+        common::yield_tasks(10).await;
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "block images".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        common::yield_tasks(5).await;
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+
+        let chat = fixture.mode.chat_render_text();
+        assert!(chat.contains("Could not update Block images"), "{chat}");
+        assert!(
+            chat.contains("Cannot create property 'blockImages' on number '5'"),
+            "{chat}"
+        );
+        let selector = fixture.mode.test_selector_render_text();
+        assert!(
+            selector.contains("Block images") && selector.contains("false"),
+            "{selector}"
+        );
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "automatic retry".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        let chat = fixture.mode.chat_render_text();
+        assert!(chat.contains("Could not update Automatic retry"), "{chat}");
+        assert!(chat.contains("Cannot create property 'enabled'"), "{chat}");
+        let selector = fixture.mode.test_selector_render_text();
+        assert!(
+            selector.contains("Automatic retry") && selector.contains("true"),
+            "{selector}"
+        );
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "skip branch summary prompt".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        let chat = fixture.mode.chat_render_text();
+        assert!(
+            chat.contains("Could not update Skip branch summary prompt"),
+            "{chat}"
+        );
+        assert!(
+            chat.contains("Cannot create property 'skipPrompt'"),
+            "{chat}"
+        );
+        let selector = fixture.mode.test_selector_render_text();
+        assert!(
+            selector.contains("Skip branch summary prompt") && selector.contains("false"),
+            "{selector}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn changing_cache_miss_setting_defers_transcript_rebuild_until_input_returns() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        common::yield_tasks(10).await;
+        fixture
+            .mode
+            .session()
+            .with_session_manager_mut(|manager| {
+                manager.append_message(common::user_msg("cache setting history"))
+            })
+            .expect("append history message");
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "cache miss notices".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        common::yield_tasks(5).await;
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+
+        assert!(
+            fixture
+                .mode
+                .settings_manager()
+                .get_show_cache_miss_notices()
+        );
+        assert!(fixture.mode.test_has_active_selector());
+        assert!(
+            fixture
+                .mode
+                .chat_render_text()
+                .contains("cache setting history")
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_expose_retry_branch_summary_and_analytics_preferences() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        common::yield_tasks(10).await;
+
+        assert!(fixture.mode.session().auto_retry_enabled());
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "automatic retry".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        assert!(!fixture.mode.settings_manager().get_retry_enabled());
+        assert!(!fixture.mode.session().auto_retry_enabled());
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "skip branch summary prompt".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        assert!(
+            fixture
+                .mode
+                .settings_manager()
+                .get_branch_summary_skip_prompt()
+        );
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "anonymous usage analytics".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        assert!(fixture.mode.settings_manager().get_enable_analytics());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_text_submenus_persist_shell_options() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        common::yield_tasks(10).await;
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "shell path".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(5).await;
+        for character in "/bin/sh".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        assert_eq!(
+            fixture.mode.settings_manager().get_shell_path(),
+            Some("/bin/sh".to_string())
+        );
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "shell path".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(5).await;
+        fixture.mode.test_ui_handle_input("discarded-value");
+        fixture.mode.test_ui_handle_input("\x1b");
+        common::yield_tasks(10).await;
+        assert_eq!(
+            fixture.mode.settings_manager().get_shell_path(),
+            Some("/bin/sh".to_string())
+        );
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "bash command prefix".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(5).await;
+        for character in "env KIANATEST=1".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        assert_eq!(
+            fixture.mode.settings_manager().get_shell_command_prefix(),
+            Some("env KIANATEST=1".to_string())
+        );
+
+        fixture.mode.test_show_settings_selector();
+        common::yield_tasks(5).await;
+        for character in "external editor".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(5).await;
+        fixture.mode.test_ui_handle_input("\x0b");
+        for character in "nvim --wait".chars() {
+            fixture.mode.test_ui_handle_input(&character.to_string());
+        }
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(10).await;
+        assert_eq!(
+            fixture
+                .mode
+                .settings_manager()
+                .get_external_editor_command(),
+            "nvim --wait"
+        );
     })
     .await;
 }
@@ -730,6 +987,102 @@ async fn selecting_a_model_closes_the_selector() {
             "{}",
             fixture.mode.test_last_status_message()
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn model_settings_preserve_drafts_and_apply_supported_ultra_effort() {
+    use kiana_ai::types::ModelThinkingLevel::{High, Max, Xhigh};
+    use kiana_session::agent_session::ScopedModel;
+
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.init().await;
+        common::yield_tasks(10).await;
+        let session = fixture.mode.session();
+        let current = session.model().unwrap();
+        let mut model = current.clone();
+        model.id = "ultra-test-model".to_string();
+        model.thinking_level_map = Some(
+            [(Xhigh, Some("xhigh".into())), (Max, Some("max".into()))]
+                .into_iter()
+                .collect(),
+        );
+        fixture
+            .mode
+            .settings_manager()
+            .set_default_thinking_level(High);
+        session.set_scoped_models(vec![
+            ScopedModel {
+                model: model.clone(),
+                thinking_level: None,
+            },
+            ScopedModel {
+                model: current.clone(),
+                thinking_level: None,
+            },
+        ]);
+
+        fixture.mode.test_apply_ui_locale("zh");
+        fixture.mode.test_dispatch_submit("/model");
+        common::yield_tasks(20).await;
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("模型设置"), "{rendered}");
+        assert!(rendered.contains("不支持 Ultra"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1b[A");
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("Ultra 已关闭"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1bu");
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("Ultra 已开启"), "{rendered}");
+        assert_eq!(session.model().unwrap().id, current.id);
+        fixture.mode.test_ui_handle_input("\x1b[B");
+        fixture.mode.test_ui_handle_input("\x1b[A");
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("Ultra 已开启"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1bu");
+        let rendered = fixture.mode.test_selector_render_text();
+        assert!(rendered.contains("Ultra 已关闭"), "{rendered}");
+        let visible = kiana_tui::text::strip_terminal_sequences(&rendered);
+        assert!(visible.contains("思考强度  高"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1b[Z");
+        let rendered = fixture.mode.test_selector_render_text();
+        let visible = kiana_tui::text::strip_terminal_sequences(&rendered);
+        assert!(visible.contains("思考强度  极高"), "{rendered}");
+        fixture.mode.test_ui_handle_input("\x1bu");
+        fixture.mode.test_ui_handle_input("\r");
+        common::yield_tasks(40).await;
+        assert!(
+            !fixture.mode.test_has_active_selector(),
+            "{}",
+            fixture.mode.chat_render_text()
+        );
+        assert_eq!(session.model().unwrap().id, model.id);
+        assert_eq!(session.thinking_level(), Max);
+        let settings = fixture.mode.settings_manager();
+        assert_eq!(
+            settings.get_model_thinking_level(&model.provider, &model.id),
+            None
+        );
+
+        fixture.mode.test_dispatch_submit("/model");
+        common::yield_tasks(20).await;
+        fixture.mode.test_ui_handle_input("\x1bu");
+        fixture.mode.test_ui_handle_input("\x13");
+        common::yield_tasks(40).await;
+        assert!(!fixture.mode.test_has_active_selector());
+        assert_eq!(session.thinking_level(), Xhigh);
+        assert_eq!(
+            settings.get_default_model().as_deref(),
+            Some(model.id.as_str())
+        );
+        assert_eq!(
+            settings.get_model_thinking_level(&model.provider, &model.id),
+            Some(Xhigh)
+        );
+        assert_eq!(settings.get_default_thinking_level(), Some(High));
     })
     .await;
 }

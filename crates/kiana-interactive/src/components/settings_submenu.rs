@@ -66,6 +66,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::render_core::i18n::Translator;
 use indexmap::IndexMap;
 use kiana_theme::get_select_list_theme;
 use kiana_tui::{
@@ -159,6 +160,7 @@ pub struct SelectSubmenu {
     select_list: Rc<RefCell<SelectList>>,
     /// 底部固定提示（是否含 “Type to filter” 取决于 `searchable`）。
     hint: Text,
+    empty_message: Option<String>,
     /// 未过滤的完整选项集；`apply_filter` 每次都从这里重新过滤。
     all_options: Vec<SelectItem>,
     /// 构建每个 `SelectList` 时复用的列宽布局。
@@ -263,6 +265,7 @@ impl SelectSubmenu {
             search_input,
             select_list,
             hint: Text::with_padding(dim(hint), 0, 0),
+            empty_message: None,
             all_options,
             list_layout,
             on_select_cb: on_select,
@@ -276,14 +279,18 @@ impl SelectSubmenu {
     /// 过滤重建（`apply_filter`）与首次构造走的是同一个 [`build_select_list`] 函数，
     /// 区别只在参数来源：这里从 `&self` 读取 `list_layout` 与三个回调。
     fn build_select_list_for(&self, options: Vec<SelectItem>, preselect: &str) -> SelectList {
-        build_select_list(
+        let mut list = build_select_list(
             options,
             preselect,
             &self.list_layout,
             &self.on_select_cb,
             &self.on_cancel_cb,
             self.on_selection_change_cb.as_ref(),
-        )
+        );
+        if let Some(message) = &self.empty_message {
+            list.set_empty_message(message.clone());
+        }
+        list
     }
 
     /// `applyFilter(query)`：模糊过滤并**原地替换**列表（preselect 传空串 → 回到第一项）。
@@ -324,6 +331,21 @@ impl SelectSubmenu {
             .as_ref()
             .map(|input| input.get_value().to_string())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn with_translated_hint(mut self, translator: &Translator) -> Self {
+        let key = if self.search_input.is_some() {
+            "settings.submenu.search_hint"
+        } else {
+            "settings.submenu.hint"
+        };
+        self.hint = Text::with_padding(dim(&translator.t(key, &[])), 0, 0);
+        let message = translator.t("settings.submenu.no_matches", &[]);
+        self.select_list
+            .borrow_mut()
+            .set_empty_message(message.clone());
+        self.empty_message = Some(message);
+        self
     }
 }
 
@@ -630,6 +652,8 @@ pub struct SteppedSubmenuOptions {
     /// 为真时还会在回到第 0 步前清空上下文；为假时完成最后一步会**调用 `on_cancel`**
     /// （关闭面板的统一路径），见模块文档的状态机说明。
     pub looping: bool,
+    /// UI strings for the step counter and keyboard hints.
+    pub translator: Option<Translator>,
 }
 
 /// `SteppedSubmenu` 的全部可变状态，与当前步、下一步、完成/取消回调共享同一个 `Rc`。
@@ -721,7 +745,17 @@ fn build_step(
     };
     let total = state_ref.steps.len();
     let step_label = if total > 1 {
-        format!("Step {}/{} \u{b7} ", step_index + 1, total)
+        let index = (step_index + 1).to_string();
+        let total = total.to_string();
+        state_ref.opts.translator.as_ref().map_or_else(
+            || format!("Step {index}/{total} · "),
+            |translator| {
+                translator.t(
+                    "settings.submenu.step",
+                    &[("index", &index), ("total", &total)],
+                )
+            },
+        )
     } else {
         String::new()
     };
@@ -753,7 +787,7 @@ fn build_step(
     } else {
         SelectSubmenuOptions::default()
     };
-    Box::new(SelectSubmenu::with_callbacks(
+    let mut submenu = SelectSubmenu::with_callbacks(
         &title,
         &format!("{step_label}{description}"),
         items,
@@ -762,7 +796,11 @@ fn build_step(
         cancel,
         None,
         submenu_options,
-    ))
+    );
+    if let Some(translator) = &state_ref.opts.translator {
+        submenu = submenu.with_translated_hint(translator);
+    }
+    Box::new(submenu)
 }
 
 /// 步骤选中后的状态迁移（对应 TS `buildStep` 的 `onSelect`）。
@@ -921,6 +959,30 @@ mod tests {
         assert_eq!(submenu.search_value(), "be");
         submenu.handle_input("\r");
         assert_eq!(*selected.borrow(), vec!["beta".to_string()]);
+    }
+
+    #[test]
+    fn select_submenu_retains_translated_empty_message_after_filtering() {
+        init();
+        let translator = crate::render_core::i18n::LocaleLoader::new("", "").load_translator("zh");
+        let mut submenu = SelectSubmenu::with_callbacks(
+            "Pick",
+            "",
+            vec![item("alpha", "Alpha")],
+            "alpha",
+            Rc::new(|_| {}),
+            Rc::new(|| {}),
+            None,
+            SelectSubmenuOptions {
+                searchable: Some(true),
+                ..Default::default()
+            },
+        )
+        .with_translated_hint(&translator);
+
+        submenu.handle_input("z");
+        let rendered = submenu.render(80).join("\n");
+        assert!(rendered.contains("没有匹配的选项"), "{rendered}");
     }
 
     #[test]

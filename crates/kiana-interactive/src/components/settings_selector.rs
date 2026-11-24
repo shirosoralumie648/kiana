@@ -89,7 +89,8 @@ use kiana_theme::{
 };
 use kiana_tui::TerminalColorScheme;
 use kiana_tui::components::settings_list::{
-    SettingChangeCallback, SettingsDoneCallback, SettingsListOptions, SubmenuFactory,
+    SettingChangeCallback, SettingsDoneCallback, SettingsListLabels, SettingsListOptions,
+    SubmenuFactory,
 };
 use kiana_tui::{
     Component, SettingItem, SettingsList, Spacer, Text, TuiMouseEvent, TuiMouseEventResult,
@@ -97,10 +98,12 @@ use kiana_tui::{
 };
 use kiana_ui_kit::{DynamicBorder, key_display_text};
 
+use crate::components::extension_input::{ExtensionInputComponent, ExtensionInputOptions};
 use crate::components::settings_submenu::{
     SelectSubmenu, SelectSubmenuOptions, SelectValueCallback, StepCompleteCallback, StepText,
     SteppedSubmenu, SteppedSubmenuOptions, SteppedSubmenuStep, VoidCallback,
 };
+use crate::render_core::i18n::{LocalePack, Translator, builtin_pack};
 
 const MODEL_PICKER_LAYOUT_MIN: f64 = 12.0;
 const MODEL_PICKER_LAYOUT_MAX: f64 = 46.0;
@@ -112,19 +115,6 @@ fn model_picker_layout() -> kiana_tui::SelectListLayoutOptions {
         min_primary_column_width: Some(MODEL_PICKER_LAYOUT_MIN),
         max_primary_column_width: Some(MODEL_PICKER_LAYOUT_MAX),
         truncate_primary: None,
-    }
-}
-
-/// TS `THINKING_DESCRIPTIONS`。
-fn thinking_description(level: ModelThinkingLevel) -> &'static str {
-    match level {
-        ModelThinkingLevel::Off => "No reasoning",
-        ModelThinkingLevel::Minimal => "Very brief reasoning (~1k tokens)",
-        ModelThinkingLevel::Low => "Light reasoning (~2k tokens)",
-        ModelThinkingLevel::Medium => "Moderate reasoning (~8k tokens)",
-        ModelThinkingLevel::High => "Deep reasoning (~16k tokens)",
-        ModelThinkingLevel::Xhigh => "Extra-high reasoning (~32k tokens)",
-        ModelThinkingLevel::Max => "Maximum reasoning",
     }
 }
 
@@ -283,6 +273,12 @@ pub struct SettingsConfig {
     /// 单位毫秒；选项文案来自 `HTTP_IDLE_TIMEOUT_CHOICES` 的 label，选中后回报该选项的
     /// `timeout_ms`（其中 `disabled` 对应 0）。
     pub http_idle_timeout_ms: f64,
+    /// `shellPath`：空值表示系统默认 shell。
+    pub shell_path: Option<String>,
+    /// `shellCommandPrefix`：空值表示不添加前缀。
+    pub shell_command_prefix: Option<String>,
+    /// `externalEditor` 的有效命令（含环境变量或平台默认回退）。
+    pub external_editor_command: String,
     /// `cacheWarmingMode`。
     pub cache_warming_mode: CacheWarmingMode,
     /// `thinkingLevel`。
@@ -327,6 +323,12 @@ pub struct SettingsConfig {
     pub collapse_changelog: bool,
     /// `enableInstallTelemetry`。
     pub enable_install_telemetry: bool,
+    /// `enableAnalytics`。
+    pub enable_analytics: bool,
+    /// `retry.enabled`。
+    pub retry_enabled: bool,
+    /// `branchSummary.skipPrompt`。
+    pub branch_summary_skip_prompt: bool,
     /// `doubleEscapeAction`。
     pub double_escape_action: DoubleEscapeAction,
     /// `treeFilterMode`。
@@ -392,6 +394,9 @@ impl Default for SettingsConfig {
             transport: Transport::Auto,
             session_share_destination: SETTINGS_DEFAULTS.session_share_destination,
             http_idle_timeout_ms: kiana_core::http_dispatcher::DEFAULT_HTTP_IDLE_TIMEOUT_MS as f64,
+            shell_path: None,
+            shell_command_prefix: None,
+            external_editor_command: String::new(),
             cache_warming_mode: SETTINGS_DEFAULTS.cache_warming,
             thinking_level: ModelThinkingLevel::Medium,
             available_thinking_levels: Vec::new(),
@@ -405,6 +410,9 @@ impl Default for SettingsConfig {
             show_cache_miss_notices: SETTINGS_DEFAULTS.show_cache_miss_notices,
             collapse_changelog: SETTINGS_DEFAULTS.collapse_changelog,
             enable_install_telemetry: SETTINGS_DEFAULTS.enable_install_telemetry,
+            enable_analytics: SETTINGS_DEFAULTS.enable_analytics,
+            retry_enabled: SETTINGS_DEFAULTS.retry.enabled,
+            branch_summary_skip_prompt: SETTINGS_DEFAULTS.branch_summary.skip_prompt,
             double_escape_action: SETTINGS_DEFAULTS.double_escape_action,
             tree_filter_mode: SETTINGS_DEFAULTS.tree_filter_mode,
             show_hardware_cursor: false,
@@ -461,6 +469,12 @@ pub struct SettingsCallbacks {
     ///
     /// 收到的是所选选项对应的毫秒数（`disabled` 为 0），不是选项文案。
     pub on_http_idle_timeout_ms_change: Rc<dyn Fn(f64)>,
+    /// `onShellPathChange`：空字符串表示恢复系统默认值。
+    pub on_shell_path_change: TextCallback,
+    /// `onShellCommandPrefixChange`：空字符串表示移除命令前缀。
+    pub on_shell_command_prefix_change: TextCallback,
+    /// `onExternalEditorCommandChange`：空字符串表示恢复环境变量或平台默认值。
+    pub on_external_editor_command_change: TextCallback,
     /// `onCacheWarmingModeChange`。
     pub on_cache_warming_mode_change: Rc<dyn Fn(CacheWarmingMode)>,
     /// `onModelThinkingLevelChange`。
@@ -489,6 +503,12 @@ pub struct SettingsCallbacks {
     pub on_collapse_changelog_change: Rc<dyn Fn(bool)>,
     /// `onEnableInstallTelemetryChange`。
     pub on_enable_install_telemetry_change: Rc<dyn Fn(bool)>,
+    /// `onEnableAnalyticsChange`。
+    pub on_enable_analytics_change: Rc<dyn Fn(bool)>,
+    /// `onRetryEnabledChange`。
+    pub on_retry_enabled_change: Rc<dyn Fn(bool)>,
+    /// `onBranchSummarySkipPromptChange`。
+    pub on_branch_summary_skip_prompt_change: Rc<dyn Fn(bool)>,
     /// `onDoubleEscapeActionChange`。
     pub on_double_escape_action_change: Rc<dyn Fn(DoubleEscapeAction)>,
     /// `onTreeFilterModeChange`。
@@ -548,6 +568,9 @@ impl Default for SettingsCallbacks {
             on_transport_change: Rc::new(|_| {}),
             on_session_share_destination_change: Rc::new(|_| {}),
             on_http_idle_timeout_ms_change: Rc::new(|_| {}),
+            on_shell_path_change: Rc::new(|_| {}),
+            on_shell_command_prefix_change: Rc::new(|_| {}),
+            on_external_editor_command_change: Rc::new(|_| {}),
             on_cache_warming_mode_change: Rc::new(|_| {}),
             on_model_thinking_level_change: Rc::new(|_, _, _| {}),
             on_model_thinking_level_remove: Rc::new(|_, _| {}),
@@ -559,6 +582,9 @@ impl Default for SettingsCallbacks {
             on_show_cache_miss_notices_change: Rc::new(|_| {}),
             on_collapse_changelog_change: Rc::new(|_| {}),
             on_enable_install_telemetry_change: Rc::new(|_| {}),
+            on_enable_analytics_change: Rc::new(|_| {}),
+            on_retry_enabled_change: Rc::new(|_| {}),
+            on_branch_summary_skip_prompt_change: Rc::new(|_| {}),
             on_double_escape_action_change: Rc::new(|_| {}),
             on_tree_filter_mode_change: Rc::new(|_| {}),
             on_show_hardware_cursor_change: Rc::new(|_| {}),
@@ -599,11 +625,17 @@ fn model_display_label(model: &Model) -> String {
 ///
 /// 主列表 `model-thinking` 项的显示值：空表为 `none`，否则为按键数量统计的
 /// `N configured`。关闭思考等级子菜单时也会用它刷新该显示值。
-fn model_thinking_overrides_summary(levels: &IndexMap<String, ModelThinkingLevel>) -> String {
+fn model_thinking_overrides_summary(
+    translator: &Translator,
+    levels: &IndexMap<String, ModelThinkingLevel>,
+) -> String {
     if levels.is_empty() {
-        "none".to_string()
+        translator.t("settings.value.none", &[])
     } else {
-        format!("{} configured", levels.len())
+        translator.t(
+            "settings.model.configured",
+            &[("count", &levels.len().to_string())],
+        )
     }
 }
 
@@ -617,7 +649,11 @@ fn model_item_label(model: &Model) -> String {
 /// 每个值的 `value` 是主题名本身，`label` 用 `✓ `/两个空格标出当前主题。名为
 /// `SYSTEM_THEME_NAME` 的项额外带说明；它是否出现在这里取决于 `available_themes`，
 /// 排序调整只发生在 [`single_mode_theme_items`]。
-fn theme_items(available_themes: &[String], current_theme: &str) -> Vec<kiana_tui::SelectItem> {
+fn theme_items(
+    available_themes: &[String],
+    current_theme: &str,
+    translator: &Translator,
+) -> Vec<kiana_tui::SelectItem> {
     available_themes
         .iter()
         .map(|name| {
@@ -628,7 +664,8 @@ fn theme_items(available_themes: &[String], current_theme: &str) -> Vec<kiana_tu
             );
             let mut item = kiana_tui::SelectItem::with_label(name.clone(), label);
             if name == SYSTEM_THEME_NAME {
-                item = item.with_description("Theme created from your terminal's colors");
+                item =
+                    item.with_description(translator.t("settings.theme.system_description", &[]));
             }
             item
         })
@@ -646,8 +683,9 @@ const AUTOMATIC_THEME_VALUE: &str = "/";
 fn single_mode_theme_items(
     available_themes: &[String],
     current_theme: &str,
+    translator: &Translator,
 ) -> Vec<kiana_tui::SelectItem> {
-    let mut items = theme_items(available_themes, current_theme);
+    let mut items = theme_items(available_themes, current_theme, translator);
     let system = items
         .iter()
         .position(|item| item.value == SYSTEM_THEME_NAME)
@@ -658,8 +696,8 @@ fn single_mode_theme_items(
     }
     result.push(kiana_tui::SelectItem {
         value: AUTOMATIC_THEME_VALUE.to_string(),
-        label: "  automatic".to_string(),
-        description: Some("Use separate themes for light and dark terminal appearance".to_string()),
+        label: translator.t("settings.theme.automatic_label", &[]),
+        description: Some(translator.t("settings.theme.automatic_description", &[])),
     });
     result.extend(items);
     result
@@ -848,10 +886,83 @@ fn default_project_trust_by_label(label: &str) -> Option<DefaultProjectTrust> {
 ///
 /// 只有内置了语言包的 `zh`（含 `zh-CN` 等变体）显示 `简体中文`；其余（含未知代码）
 /// 都显示 `English`——加载器对未知 locale 会回退英文，显示名保持一致。
-fn ui_locale_display_name(code: &str) -> &'static str {
+pub(crate) fn ui_locale_display_name(code: &str) -> &'static str {
     match crate::render_core::i18n::resolve_supported_locale(code) {
         Some("zh") => "简体中文",
         _ => "English",
+    }
+}
+
+fn localized_settings_list(list: SettingsList, translator: &Translator) -> SettingsList {
+    let labels = SettingsListLabels {
+        empty: translator.t("settings.list.empty", &[]),
+        no_matches: translator.t("settings.list.no_matches", &[]),
+        hint: translator.t("settings.list.hint", &[]),
+        search_hint: translator.t("settings.list.search_hint", &[]),
+    };
+    let translator = translator.clone();
+    list.with_labels(labels).with_value_label(move |item| {
+        if matches!(
+            item.id.as_str(),
+            "shell-path" | "shell-command-prefix" | "external-editor"
+        ) && item.current_value.is_empty()
+        {
+            let value = match item.id.as_str() {
+                "shell-path" | "external-editor" => "settings.value.default",
+                _ => "settings.value.none",
+            };
+            return translator.t(value, &[]);
+        }
+        // Model summaries, language names and theme names are handled by their selectors.
+        if matches!(
+            item.id.as_str(),
+            "model-thinking" | "ui-locale" | "theme" | "light-theme" | "dark-theme"
+        ) {
+            return item.current_value.clone();
+        }
+        setting_value_label(&translator, &item.current_value)
+    })
+}
+
+fn text_setting_submenu(
+    title: String,
+    description: String,
+    current_value: &str,
+    done: SettingsDoneCallback,
+) -> Box<dyn Component> {
+    let done = Rc::new(RefCell::new(done));
+    let submit_done = Rc::clone(&done);
+    let cancel_done = Rc::clone(&done);
+    Box::new(ExtensionInputComponent::new(
+        &title,
+        None,
+        move |value| {
+            (submit_done.borrow_mut())(Some(value.to_string()), None);
+        },
+        move || {
+            (cancel_done.borrow_mut())(None, None);
+        },
+        ExtensionInputOptions {
+            initial_value: Some(current_value.to_string()),
+            description: Some(description),
+            ..ExtensionInputOptions::default()
+        },
+    ))
+}
+
+pub(crate) fn setting_value_label(translator: &Translator, value: &str) -> String {
+    if let Some(count) = value.strip_suffix(" sec") {
+        translator.t("settings.value.seconds", &[("count", count)])
+    } else if let Some(count) = value.strip_suffix(" min") {
+        translator.t("settings.value.minutes", &[("count", count)])
+    } else {
+        let key = format!("settings.value.{value}");
+        let label = translator.t(&key, &[]);
+        if label == key {
+            value.to_string()
+        } else {
+            label
+        }
     }
 }
 
@@ -883,6 +994,7 @@ impl WarningSettingsSubmenu {
         warnings: WarningSettings,
         on_change: Rc<dyn Fn(&WarningSettings)>,
         on_cancel: Rc<dyn Fn()>,
+        translator: &Translator,
     ) -> Self {
         let state = Rc::new(RefCell::new(warnings));
         let current_value = if state
@@ -896,10 +1008,8 @@ impl WarningSettingsSubmenu {
         };
         let items = vec![SettingItem {
             id: "anthropic-extra-usage".to_string(),
-            label: "Anthropic extra usage".to_string(),
-            description: Some(
-                "Warn when Anthropic subscription auth may use paid extra usage".to_string(),
-            ),
+            label: translator.t("settings.item.anthropic-extra-usage.label", &[]),
+            description: Some(translator.t("settings.item.anthropic-extra-usage.description", &[])),
             current_value: current_value.to_string(),
             values: Some(vec!["true".to_string(), "false".to_string()]),
             submenu: None,
@@ -921,7 +1031,9 @@ impl WarningSettingsSubmenu {
             Box::new(move || on_cancel()),
             SettingsListOptions::default(),
         );
-        WarningSettingsSubmenu { settings_list }
+        WarningSettingsSubmenu {
+            settings_list: localized_settings_list(settings_list, translator),
+        }
     }
 }
 
@@ -1107,6 +1219,7 @@ enum ThemeInput {
 /// 切换模式不会丢弃另一组值，方便来回切换。
 struct ThemeSubmenuState {
     callbacks: Rc<SettingsCallbacks>,
+    translator: Translator,
     available_themes: Vec<String>,
     terminal_theme: TerminalColorScheme,
     on_done: Rc<dyn Fn(Option<String>)>,
@@ -1173,6 +1286,7 @@ impl ThemeSubmenu {
         available_themes: Vec<String>,
         callbacks: Rc<SettingsCallbacks>,
         on_done: Rc<dyn Fn(Option<String>)>,
+        translator: Translator,
     ) -> Self {
         let auto_theme = parse_auto_theme_setting(Some(&current_theme_setting));
         let automatic_themes = default_automatic_themes(&current_theme_setting, &available_themes);
@@ -1206,6 +1320,7 @@ impl ThemeSubmenu {
         let placeholder = || Rc::new(RefCell::new(Box::new(Spacer::new()) as Box<dyn Component>));
         let state = Rc::new(RefCell::new(ThemeSubmenuState {
             callbacks,
+            translator,
             available_themes,
             terminal_theme,
             on_done,
@@ -1266,9 +1381,13 @@ fn theme_cancel(state: &Rc<RefCell<ThemeSubmenuState>>) {
 /// * 取消：`theme_cancel` 恢复原始主题预览并关闭。
 fn theme_show_single_menu(state: &Rc<RefCell<ThemeSubmenuState>>) {
     state.borrow_mut().mode = ThemeMode::Single;
-    let (available_themes, single_theme) = {
+    let (available_themes, single_theme, translator) = {
         let state = state.borrow();
-        (state.available_themes.clone(), state.single_theme.clone())
+        (
+            state.available_themes.clone(),
+            state.single_theme.clone(),
+            state.translator.clone(),
+        )
     };
 
     let select_state = Rc::clone(state);
@@ -1308,15 +1427,16 @@ fn theme_show_single_menu(state: &Rc<RefCell<ThemeSubmenuState>>) {
     });
 
     let menu = SelectSubmenu::with_callbacks(
-        "Theme",
-        "Select a theme, or choose automatic to follow terminal appearance.",
-        single_mode_theme_items(&available_themes, &single_theme),
+        &translator.t("settings.item.theme.label", &[]),
+        &translator.t("settings.theme.select_description", &[]),
+        single_mode_theme_items(&available_themes, &single_theme, &translator),
         &single_theme,
         on_select,
         on_cancel,
         Some(on_selection_change),
         SelectSubmenuOptions::default(),
-    );
+    )
+    .with_translated_hint(&translator);
     let menu: Rc<RefCell<Box<dyn Component>>> =
         Rc::new(RefCell::new(Box::new(menu) as Box<dyn Component>));
     let mut state = state.borrow_mut();
@@ -1341,8 +1461,8 @@ fn theme_create_select(
     current_value: &str,
     done: SettingsDoneCallback,
 ) -> Box<dyn Component> {
-    let available_themes = state.borrow().available_themes.clone();
-    let items = theme_items(&available_themes, current_value);
+    let translator = state.borrow().translator.clone();
+    let items = theme_items(&state.borrow().available_themes, current_value, &translator);
     let done = Rc::new(RefCell::new(done));
 
     let select_state = Rc::clone(state);
@@ -1382,16 +1502,19 @@ fn theme_create_select(
         }
     });
 
-    Box::new(SelectSubmenu::with_callbacks(
-        title,
-        description,
-        items,
-        current_value,
-        on_select,
-        on_cancel,
-        Some(on_selection_change),
-        SelectSubmenuOptions::default(),
-    ))
+    Box::new(
+        SelectSubmenu::with_callbacks(
+            &translator.t(title, &[]),
+            &translator.t(description, &[]),
+            items,
+            current_value,
+            on_select,
+            on_cancel,
+            Some(on_selection_change),
+            SelectSubmenuOptions::default(),
+        )
+        .with_translated_hint(&translator),
+    )
 }
 
 /// `showAutomaticMenu()`。
@@ -1407,9 +1530,13 @@ fn theme_create_select(
 /// 条目值变化，其 `on_change` 对这两个 id 无操作。
 fn theme_show_automatic_menu(state: &Rc<RefCell<ThemeSubmenuState>>) {
     state.borrow_mut().mode = ThemeMode::Automatic;
-    let (light_theme, dark_theme) = {
+    let (light_theme, dark_theme, translator) = {
         let state = state.borrow();
-        (state.light_theme.clone(), state.dark_theme.clone())
+        (
+            state.light_theme.clone(),
+            state.dark_theme.clone(),
+            state.translator.clone(),
+        )
     };
 
     let light_factory_state = Rc::clone(state);
@@ -1418,8 +1545,8 @@ fn theme_show_automatic_menu(state: &Rc<RefCell<ThemeSubmenuState>>) {
             theme_create_select(
                 &light_factory_state,
                 ThemeSelectKind::Light,
-                "Light Theme",
-                "Select the theme to use for light terminal appearance",
+                "settings.theme.light_title",
+                "settings.theme.select_light",
                 current_value,
                 done,
             )
@@ -1430,8 +1557,8 @@ fn theme_show_automatic_menu(state: &Rc<RefCell<ThemeSubmenuState>>) {
             theme_create_select(
                 &dark_factory_state,
                 ThemeSelectKind::Dark,
-                "Dark Theme",
-                "Select the theme to use for dark terminal appearance",
+                "settings.theme.dark_title",
+                "settings.theme.select_dark",
                 current_value,
                 done,
             )
@@ -1440,36 +1567,32 @@ fn theme_show_automatic_menu(state: &Rc<RefCell<ThemeSubmenuState>>) {
     let items = vec![
         SettingItem {
             id: "light-theme".to_string(),
-            label: "Light theme".to_string(),
-            description: Some(
-                "Theme to use in automatic mode when the terminal is light".to_string(),
-            ),
+            label: translator.t("settings.item.light-theme.label", &[]),
+            description: Some(translator.t("settings.item.light-theme.description", &[])),
             current_value: light_theme,
             values: None,
             submenu: Some(light_submenu),
         },
         SettingItem {
             id: "dark-theme".to_string(),
-            label: "Dark theme".to_string(),
-            description: Some(
-                "Theme to use in automatic mode when the terminal is dark".to_string(),
-            ),
+            label: translator.t("settings.item.dark-theme.label", &[]),
+            description: Some(translator.t("settings.item.dark-theme.description", &[])),
             current_value: dark_theme,
             values: None,
             submenu: Some(dark_submenu),
         },
         SettingItem {
             id: "apply".to_string(),
-            label: "Apply".to_string(),
-            description: Some("Save and go back".to_string()),
+            label: translator.t("settings.item.apply.label", &[]),
+            description: Some(translator.t("settings.item.apply.description", &[])),
             current_value: "save and go back".to_string(),
             values: Some(vec!["save and go back".to_string()]),
             submenu: None,
         },
         SettingItem {
             id: "single-mode".to_string(),
-            label: "Change mode".to_string(),
-            description: Some("Switch to one theme for light and dark".to_string()),
+            label: translator.t("settings.item.single-mode.label", &[]),
+            description: Some(translator.t("settings.item.single-mode.description", &[])),
             current_value: "switch to single theme".to_string(),
             values: Some(vec!["switch to single theme".to_string()]),
             submenu: None,
@@ -1505,16 +1628,19 @@ fn theme_show_automatic_menu(state: &Rc<RefCell<ThemeSubmenuState>>) {
         SettingsListOptions::default(),
     );
 
-    let settings_list = Rc::new(RefCell::new(settings_list));
+    let settings_list = Rc::new(RefCell::new(localized_settings_list(
+        settings_list,
+        &translator,
+    )));
     let menu = AutomaticMenu {
-        title: Text::with_padding(bold_accent("Automatic Theme"), 0, 0),
-        line1: Text::with_padding(
-            muted("Choose themes for terminal light and dark appearance."),
+        title: Text::with_padding(
+            bold_accent(&translator.t("settings.theme.automatic_title", &[])),
             0,
             0,
         ),
+        line1: Text::with_padding(muted(&translator.t("settings.theme.choose", &[])), 0, 0),
         line2: Text::with_padding(
-            muted("Light/dark detection requires terminal support."),
+            muted(&translator.t("settings.theme.requires_terminal", &[])),
             0,
             0,
         ),
@@ -1624,6 +1750,18 @@ impl SettingsSelectorComponent {
     /// 终端图片能力只决定 `show-images` / `image-width-cells` 是否插入，其余项依赖
     /// `insert_after` 的级联定位；不要为了“整理”改成一次性静态数组。
     pub fn new(config: SettingsConfig, callbacks: SettingsCallbacks) -> Self {
+        let english = builtin_pack("en").unwrap_or_else(|| LocalePack::empty("en"));
+        let current = crate::render_core::i18n::resolve_supported_locale(&config.ui_locale)
+            .and_then(builtin_pack)
+            .unwrap_or_else(|| english.clone());
+        Self::with_translator(config, callbacks, Translator::new(current, english))
+    }
+
+    pub(crate) fn with_translator(
+        config: SettingsConfig,
+        callbacks: SettingsCallbacks,
+        translator: Translator,
+    ) -> Self {
         let callbacks = Rc::new(callbacks);
         let config = Rc::new(config);
         // 终端能力决定图片相关项是否存在。能力来自 kiana-tui 的线程级配置
@@ -1656,33 +1794,58 @@ impl SettingsSelectorComponent {
         // 该列表中，比较永远不会命中，排序不受影响，第一步的预选也会因找不到同名 value
         // 而保持默认下标 0。
         let current_model_key = config.current_model.as_ref().map(model_setting_key);
+        let shell_path_translator = translator.clone();
+        let shell_path_submenu: SubmenuFactory = Rc::new(move |current_value, done| {
+            text_setting_submenu(
+                shell_path_translator.t("settings.item.shell-path.label", &[]),
+                shell_path_translator.t("settings.item.shell-path.description", &[]),
+                current_value,
+                done,
+            )
+        });
+        let shell_prefix_translator = translator.clone();
+        let shell_prefix_submenu: SubmenuFactory = Rc::new(move |current_value, done| {
+            text_setting_submenu(
+                shell_prefix_translator.t("settings.item.shell-command-prefix.label", &[]),
+                shell_prefix_translator.t("settings.item.shell-command-prefix.description", &[]),
+                current_value,
+                done,
+            )
+        });
+        let external_editor_translator = translator.clone();
+        let external_editor_submenu: SubmenuFactory = Rc::new(move |current_value, done| {
+            text_setting_submenu(
+                external_editor_translator.t("settings.item.external-editor.label", &[]),
+                external_editor_translator.t("settings.item.external-editor.description", &[]),
+                current_value,
+                done,
+            )
+        });
 
         // 基础数组（25 项，顺序是稳定契约，改动需同步黄金渲染测试）。
         let mut items: Vec<SettingItem> = vec![
             SettingItem {
                 id: "autocompact".to_string(),
-                label: "Auto-compact".to_string(),
-                description: Some("Automatically compact context when it gets too large".to_string()),
+                label: translator.t("settings.item.autocompact.label", &[]),
+                description: Some(translator.t("settings.item.autocompact.description", &[])),
                 current_value: if config.auto_compact { "true" } else { "false" }.to_string(),
                 values: Some(vec!["true".to_string(), "false".to_string()]),
                 submenu: None,
             },
             SettingItem {
                 id: "steering-mode".to_string(),
-                label: "Steering mode".to_string(),
-                description: Some(
-                    "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once."
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.steering-mode.label", &[]),
+                description: Some(translator.t("settings.item.steering-mode.description", &[])),
                 current_value: steering_mode_str(config.steering_mode).to_string(),
                 values: Some(vec!["one-at-a-time".to_string(), "all".to_string()]),
                 submenu: None,
             },
             SettingItem {
                 id: "follow-up-mode".to_string(),
-                label: "Follow-up mode".to_string(),
-                description: Some(format!(
-                    "{follow_up_key} queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once."
+                label: translator.t("settings.item.follow-up-mode.label", &[]),
+                description: Some(translator.t(
+                    "settings.item.follow-up-mode.description",
+                    &[("follow_up_key", &follow_up_key)],
                 )),
                 current_value: steering_mode_str(config.follow_up_mode).to_string(),
                 values: Some(vec!["one-at-a-time".to_string(), "all".to_string()]),
@@ -1690,11 +1853,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "transport".to_string(),
-                label: "Transport".to_string(),
-                description: Some(
-                    "Preferred transport for providers that support multiple transports"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.transport.label", &[]),
+                description: Some(translator.t("settings.item.transport.description", &[])),
                 current_value: transport_str(config.transport).to_string(),
                 values: Some(vec![
                     "sse".to_string(),
@@ -1706,11 +1866,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "share-destination".to_string(),
-                label: "Session share destination".to_string(),
-                description: Some(
-                    "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.share-destination.label", &[]),
+                description: Some(translator.t("settings.item.share-destination.description", &[])),
                 current_value: session_share_destination_str(config.session_share_destination)
                     .to_string(),
                 values: Some(vec![
@@ -1722,11 +1879,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "http-idle-timeout".to_string(),
-                label: "HTTP idle timeout".to_string(),
-                description: Some(
-                    "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes."
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.http-idle-timeout.label", &[]),
+                description: Some(translator.t("settings.item.http-idle-timeout.description", &[])),
                 current_value: format_http_idle_timeout_ms(config.http_idle_timeout_ms),
                 values: Some(
                     HTTP_IDLE_TIMEOUT_CHOICES
@@ -1738,10 +1892,9 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "cache-warming-mode".to_string(),
-                label: "Cache warming".to_string(),
+                label: translator.t("settings.item.cache-warming-mode.label", &[]),
                 description: Some(
-                    "off; streaming while the agent runs; idle also between runs while continuation stays profitable"
-                        .to_string(),
+                    translator.t("settings.item.cache-warming-mode.description", &[]),
                 ),
                 current_value: cache_warming_mode_str(config.cache_warming_mode).to_string(),
                 values: Some(
@@ -1754,8 +1907,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "hide-thinking".to_string(),
-                label: "Hide thinking".to_string(),
-                description: Some("Hide thinking blocks in assistant responses".to_string()),
+                label: translator.t("settings.item.hide-thinking.label", &[]),
+                description: Some(translator.t("settings.item.hide-thinking.description", &[])),
                 current_value: if config.hide_thinking_block {
                     "true"
                 } else {
@@ -1767,8 +1920,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "mermaid-rendering".to_string(),
-                label: "Mermaid diagrams".to_string(),
-                description: Some("Render Mermaid code blocks as Unicode diagrams".to_string()),
+                label: translator.t("settings.item.mermaid-rendering.label", &[]),
+                description: Some(translator.t("settings.item.mermaid-rendering.description", &[])),
                 current_value: mermaid_rendering_mode_str(config.mermaid_rendering_mode)
                     .to_string(),
                 values: Some(vec![
@@ -1780,10 +1933,9 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "cache-miss-notices".to_string(),
-                label: "Cache miss notices".to_string(),
+                label: translator.t("settings.item.cache-miss-notices.label", &[]),
                 description: Some(
-                    "Show transcript notices for cache costs and provider recovery diagnostics"
-                        .to_string(),
+                    translator.t("settings.item.cache-miss-notices.description", &[]),
                 ),
                 current_value: if config.show_cache_miss_notices {
                     "true"
@@ -1796,8 +1948,10 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "collapse-changelog".to_string(),
-                label: "Collapse changelog".to_string(),
-                description: Some("Show condensed changelog after updates".to_string()),
+                label: translator.t("settings.item.collapse-changelog.label", &[]),
+                description: Some(
+                    translator.t("settings.item.collapse-changelog.description", &[]),
+                ),
                 current_value: if config.collapse_changelog {
                     "true"
                 } else {
@@ -1809,11 +1963,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "quiet-startup".to_string(),
-                label: "Quiet startup".to_string(),
-                description: Some(
-                    "Disable verbose printing at startup (header: keep only the startup header)"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.quiet-startup.label", &[]),
+                description: Some(translator.t("settings.item.quiet-startup.description", &[])),
                 current_value: quiet_startup_str(config.quiet_startup).to_string(),
                 values: Some(vec![
                     "true".to_string(),
@@ -1824,11 +1975,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "install-telemetry".to_string(),
-                label: "Install telemetry".to_string(),
-                description: Some(
-                    "Send an anonymous version/update ping after changelog-detected updates"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.install-telemetry.label", &[]),
+                description: Some(translator.t("settings.item.install-telemetry.description", &[])),
                 current_value: if config.enable_install_telemetry {
                     "true"
                 } else {
@@ -1840,10 +1988,9 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "default-project-trust".to_string(),
-                label: "Default project trust".to_string(),
+                label: translator.t("settings.item.default-project-trust.label", &[]),
                 description: Some(
-                    "Fallback behavior when no extension or saved trust decision decides project trust"
-                        .to_string(),
+                    translator.t("settings.item.default-project-trust.description", &[]),
                 ),
                 current_value: default_project_trust_label(config.default_project_trust)
                     .to_string(),
@@ -1856,8 +2003,10 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "double-escape-action".to_string(),
-                label: "Double-escape action".to_string(),
-                description: Some("Action when pressing Escape twice with empty editor".to_string()),
+                label: translator.t("settings.item.double-escape-action.label", &[]),
+                description: Some(
+                    translator.t("settings.item.double-escape-action.description", &[]),
+                ),
                 current_value: double_escape_action_str(config.double_escape_action).to_string(),
                 values: Some(vec![
                     "tree".to_string(),
@@ -1868,8 +2017,8 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "tree-filter-mode".to_string(),
-                label: "Tree filter mode".to_string(),
-                description: Some("Default filter when opening /tree".to_string()),
+                label: translator.t("settings.item.tree-filter-mode.label", &[]),
+                description: Some(translator.t("settings.item.tree-filter-mode.description", &[])),
                 current_value: tree_filter_mode_str(config.tree_filter_mode).to_string(),
                 values: Some(vec![
                     "default".to_string(),
@@ -1880,10 +2029,7 @@ impl SettingsSelectorComponent {
                 ]),
                 submenu: None,
             },
-            Self::warnings_item(
-                current_warnings.clone(),
-                Rc::clone(&callbacks),
-            ),
+            Self::warnings_item(current_warnings.clone(), Rc::clone(&callbacks), &translator),
             Self::model_thinking_item(
                 Rc::clone(&config),
                 Rc::clone(&callbacks),
@@ -1892,39 +2038,32 @@ impl SettingsSelectorComponent {
                 current_model_key.clone(),
                 current_default_model_key.clone(),
                 &cycle_thinking_key,
+                &translator,
             ),
             SettingItem {
                 id: "tui-mode".to_string(),
-                label: "TUI mode".to_string(),
-                description: Some(
-                    "Interface layout; regular mode uses the terminal's normal scrollback"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.tui-mode.label", &[]),
+                description: Some(translator.t("settings.item.tui-mode.description", &[])),
                 current_value: tui_mode_str(config.tui_mode).to_string(),
                 values: Some(vec!["regular".to_string(), "fullscreen".to_string()]),
                 submenu: None,
             },
             SettingItem {
                 id: "fullscreen-exit-output".to_string(),
-                label: "Fullscreen exit output".to_string(),
+                label: translator.t("settings.item.fullscreen-exit-output.label", &[]),
                 description: Some(
-                    "Print the transcript or only a session resume hint when exiting fullscreen mode"
-                        .to_string(),
+                    translator.t("settings.item.fullscreen-exit-output.description", &[]),
                 ),
                 current_value: fullscreen_exit_output_str(config.fullscreen_exit_output)
                     .to_string(),
-                values: Some(vec![
-                    "transcript".to_string(),
-                    "resume-hint".to_string(),
-                ]),
+                values: Some(vec!["transcript".to_string(), "resume-hint".to_string()]),
                 submenu: None,
             },
             SettingItem {
                 id: "fullscreen-scrollbar".to_string(),
-                label: "Fullscreen scrollbar".to_string(),
+                label: translator.t("settings.item.fullscreen-scrollbar.label", &[]),
                 description: Some(
-                    "Scrollbar behavior in fullscreen mode; has no effect in regular mode"
-                        .to_string(),
+                    translator.t("settings.item.fullscreen-scrollbar.description", &[]),
                 ),
                 current_value: fullscreen_scrollbar_str(config.fullscreen_scrollbar).to_string(),
                 values: Some(vec![
@@ -1936,10 +2075,9 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "fullscreen-copy-on-select".to_string(),
-                label: "Fullscreen copy on select".to_string(),
+                label: translator.t("settings.item.fullscreen-copy-on-select.label", &[]),
                 description: Some(
-                    "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X"
-                        .to_string(),
+                    translator.t("settings.item.fullscreen-copy-on-select.description", &[]),
                 ),
                 current_value: if config.fullscreen_copy_on_select {
                     "true"
@@ -1952,23 +2090,22 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "fullscreen-wheel-scroll-lines".to_string(),
-                label: "Fullscreen wheel scrolling".to_string(),
-                description: Some(
-                    "Lines per mouse-wheel event in fullscreen mode; 'auto' speeds up fast wheel spins where the terminal does not"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.fullscreen-wheel-scroll-lines.label", &[]),
+                description: Some(translator.t(
+                    "settings.item.fullscreen-wheel-scroll-lines.description",
+                    &[],
+                )),
                 current_value: wheel_scroll_lines_str(config.fullscreen_wheel_scroll_lines),
-                values: Some(fullscreen_wheel_values(config.fullscreen_wheel_scroll_lines)),
+                values: Some(fullscreen_wheel_values(
+                    config.fullscreen_wheel_scroll_lines,
+                )),
                 submenu: None,
             },
-            Self::theme_item(Rc::clone(&config), Rc::clone(&callbacks)),
+            Self::theme_item(Rc::clone(&config), Rc::clone(&callbacks), &translator),
             SettingItem {
                 id: "ui-locale".to_string(),
-                label: "Language".to_string(),
-                description: Some(
-                    "Language for the interface (UI only; model answers keep their own language)"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.ui-locale.label", &[]),
+                description: Some(translator.t("settings.item.ui-locale.description", &[])),
                 current_value: ui_locale_display_name(&config.ui_locale).to_string(),
                 values: Some(vec!["English".to_string(), "简体中文".to_string()]),
                 submenu: None,
@@ -1984,8 +2121,8 @@ impl SettingsSelectorComponent {
                 1,
                 SettingItem {
                     id: "show-images".to_string(),
-                    label: "Show images".to_string(),
-                    description: Some("Render images inline in terminal".to_string()),
+                    label: translator.t("settings.item.show-images.label", &[]),
+                    description: Some(translator.t("settings.item.show-images.description", &[])),
                     current_value: if config.show_images { "true" } else { "false" }.to_string(),
                     values: Some(vec!["true".to_string(), "false".to_string()]),
                     submenu: None,
@@ -1995,8 +2132,10 @@ impl SettingsSelectorComponent {
                 2,
                 SettingItem {
                     id: "image-width-cells".to_string(),
-                    label: "Image width".to_string(),
-                    description: Some("Preferred inline image width in terminal cells".to_string()),
+                    label: translator.t("settings.item.image-width-cells.label", &[]),
+                    description: Some(
+                        translator.t("settings.item.image-width-cells.description", &[]),
+                    ),
                     current_value: js_number_string(config.image_width_cells),
                     values: Some(vec!["60".to_string(), "80".to_string(), "120".to_string()]),
                     submenu: None,
@@ -2014,10 +2153,9 @@ impl SettingsSelectorComponent {
             },
             SettingItem {
                 id: "auto-resize-images".to_string(),
-                label: "Auto-resize images".to_string(),
+                label: translator.t("settings.item.auto-resize-images.label", &[]),
                 description: Some(
-                    "Resize large images to 2000x2000 max for better model compatibility"
-                        .to_string(),
+                    translator.t("settings.item.auto-resize-images.description", &[]),
                 ),
                 current_value: if config.auto_resize_images {
                     "true"
@@ -2034,8 +2172,8 @@ impl SettingsSelectorComponent {
             "auto-resize-images",
             SettingItem {
                 id: "block-images".to_string(),
-                label: "Block images".to_string(),
-                description: Some("Prevent images from being sent to LLM providers".to_string()),
+                label: translator.t("settings.item.block-images.label", &[]),
+                description: Some(translator.t("settings.item.block-images.description", &[])),
                 current_value: if config.block_images { "true" } else { "false" }.to_string(),
                 values: Some(vec!["true".to_string(), "false".to_string()]),
                 submenu: None,
@@ -2046,8 +2184,8 @@ impl SettingsSelectorComponent {
             "block-images",
             SettingItem {
                 id: "skill-commands".to_string(),
-                label: "Skill commands".to_string(),
-                description: Some("Register skills as /skill:name commands".to_string()),
+                label: translator.t("settings.item.skill-commands.label", &[]),
+                description: Some(translator.t("settings.item.skill-commands.description", &[])),
                 current_value: if config.enable_skill_commands {
                     "true"
                 } else {
@@ -2063,9 +2201,9 @@ impl SettingsSelectorComponent {
             "skill-commands",
             SettingItem {
                 id: "show-hardware-cursor".to_string(),
-                label: "Show hardware cursor".to_string(),
+                label: translator.t("settings.item.show-hardware-cursor.label", &[]),
                 description: Some(
-                    "Use the terminal cursor instead of Kiana's drawn cursor".to_string(),
+                    translator.t("settings.item.show-hardware-cursor.description", &[]),
                 ),
                 current_value: if config.show_hardware_cursor {
                     "true"
@@ -2082,8 +2220,8 @@ impl SettingsSelectorComponent {
             "show-hardware-cursor",
             SettingItem {
                 id: "editor-padding".to_string(),
-                label: "Editor padding".to_string(),
-                description: Some("Horizontal padding for input editor (0-3)".to_string()),
+                label: translator.t("settings.item.editor-padding.label", &[]),
+                description: Some(translator.t("settings.item.editor-padding.description", &[])),
                 current_value: js_number_string(config.editor_padding_x),
                 values: Some(vec![
                     "0".to_string(),
@@ -2099,10 +2237,8 @@ impl SettingsSelectorComponent {
             "editor-padding",
             SettingItem {
                 id: "output-padding".to_string(),
-                label: "Output padding".to_string(),
-                description: Some(
-                    "Horizontal padding for messages, tool output, and command output".to_string(),
-                ),
+                label: translator.t("settings.item.output-padding.label", &[]),
+                description: Some(translator.t("settings.item.output-padding.description", &[])),
                 current_value: config.output_pad.to_string(),
                 values: Some(vec!["0".to_string(), "1".to_string()]),
                 submenu: None,
@@ -2113,8 +2249,10 @@ impl SettingsSelectorComponent {
             "output-padding",
             SettingItem {
                 id: "autocomplete-max-visible".to_string(),
-                label: "Autocomplete max items".to_string(),
-                description: Some("Max visible items in autocomplete dropdown (3-20)".to_string()),
+                label: translator.t("settings.item.autocomplete-max-visible.label", &[]),
+                description: Some(
+                    translator.t("settings.item.autocomplete-max-visible.description", &[]),
+                ),
                 current_value: js_number_string(config.autocomplete_max_visible),
                 values: Some(vec![
                     "3".to_string(),
@@ -2132,10 +2270,8 @@ impl SettingsSelectorComponent {
             "autocomplete-max-visible",
             SettingItem {
                 id: "clear-on-shrink".to_string(),
-                label: "Clear on shrink".to_string(),
-                description: Some(
-                    "Clear empty rows when content shrinks (may cause flicker)".to_string(),
-                ),
+                label: translator.t("settings.item.clear-on-shrink.label", &[]),
+                description: Some(translator.t("settings.item.clear-on-shrink.description", &[])),
                 current_value: if config.clear_on_shrink {
                     "true"
                 } else {
@@ -2151,10 +2287,8 @@ impl SettingsSelectorComponent {
             "clear-on-shrink",
             SettingItem {
                 id: "terminal-progress".to_string(),
-                label: "Terminal progress".to_string(),
-                description: Some(
-                    "Show OSC 9;4 progress indicators in the terminal tab bar".to_string(),
-                ),
+                label: translator.t("settings.item.terminal-progress.label", &[]),
+                description: Some(translator.t("settings.item.terminal-progress.description", &[])),
                 current_value: if config.show_terminal_progress {
                     "true"
                 } else {
@@ -2170,11 +2304,8 @@ impl SettingsSelectorComponent {
             "ui-locale",
             SettingItem {
                 id: "notifications".to_string(),
-                label: "Desktop notifications".to_string(),
-                description: Some(
-                    "Send an OSC 9 notification when a turn or background task finishes"
-                        .to_string(),
-                ),
+                label: translator.t("settings.item.notifications.label", &[]),
+                description: Some(translator.t("settings.item.notifications.description", &[])),
                 current_value: if config.notifications_enabled {
                     "true"
                 } else {
@@ -2183,6 +2314,97 @@ impl SettingsSelectorComponent {
                 .to_string(),
                 values: Some(vec!["true".to_string(), "false".to_string()]),
                 submenu: None,
+            },
+        );
+        Self::insert_after(
+            &mut items,
+            "cache-warming-mode",
+            SettingItem {
+                id: "retry-enabled".to_string(),
+                label: translator.t("settings.item.retry-enabled.label", &[]),
+                description: Some(translator.t("settings.item.retry-enabled.description", &[])),
+                current_value: if config.retry_enabled {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+                values: Some(vec!["true".to_string(), "false".to_string()]),
+                submenu: None,
+            },
+        );
+        Self::insert_after(
+            &mut items,
+            "double-escape-action",
+            SettingItem {
+                id: "branch-summary-skip-prompt".to_string(),
+                label: translator.t("settings.item.branch-summary-skip-prompt.label", &[]),
+                description: Some(
+                    translator.t("settings.item.branch-summary-skip-prompt.description", &[]),
+                ),
+                current_value: if config.branch_summary_skip_prompt {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+                values: Some(vec!["true".to_string(), "false".to_string()]),
+                submenu: None,
+            },
+        );
+        Self::insert_after(
+            &mut items,
+            "install-telemetry",
+            SettingItem {
+                id: "analytics-consent".to_string(),
+                label: translator.t("settings.item.analytics-consent.label", &[]),
+                description: Some(translator.t("settings.item.analytics-consent.description", &[])),
+                current_value: if config.enable_analytics {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+                values: Some(vec!["true".to_string(), "false".to_string()]),
+                submenu: None,
+            },
+        );
+        Self::insert_after(
+            &mut items,
+            "notifications",
+            SettingItem {
+                id: "shell-path".to_string(),
+                label: translator.t("settings.item.shell-path.label", &[]),
+                description: Some(translator.t("settings.item.shell-path.description", &[])),
+                current_value: config.shell_path.clone().unwrap_or_default(),
+                values: None,
+                submenu: Some(Rc::clone(&shell_path_submenu)),
+            },
+        );
+        Self::insert_after(
+            &mut items,
+            "shell-path",
+            SettingItem {
+                id: "shell-command-prefix".to_string(),
+                label: translator.t("settings.item.shell-command-prefix.label", &[]),
+                description: Some(
+                    translator.t("settings.item.shell-command-prefix.description", &[]),
+                ),
+                current_value: config.shell_command_prefix.clone().unwrap_or_default(),
+                values: None,
+                submenu: Some(Rc::clone(&shell_prefix_submenu)),
+            },
+        );
+        Self::insert_after(
+            &mut items,
+            "shell-command-prefix",
+            SettingItem {
+                id: "external-editor".to_string(),
+                label: translator.t("settings.item.external-editor.label", &[]),
+                description: Some(translator.t("settings.item.external-editor.description", &[])),
+                current_value: config.external_editor_command.clone(),
+                values: None,
+                submenu: Some(Rc::clone(&external_editor_submenu)),
             },
         );
 
@@ -2243,6 +2465,13 @@ impl SettingsSelectorComponent {
                         (callbacks.on_http_idle_timeout_ms_change)(choice.timeout_ms as f64);
                     }
                 }
+                "shell-path" => (callbacks.on_shell_path_change)(new_value),
+                "shell-command-prefix" => {
+                    (callbacks.on_shell_command_prefix_change)(new_value);
+                }
+                "external-editor" => {
+                    (callbacks.on_external_editor_command_change)(new_value);
+                }
                 "cache-warming-mode" => {
                     (callbacks.on_cache_warming_mode_change)(match new_value {
                         "off" => CacheWarmingMode::Off,
@@ -2275,6 +2504,15 @@ impl SettingsSelectorComponent {
                 }
                 "install-telemetry" => {
                     (callbacks.on_enable_install_telemetry_change)(new_value == "true");
+                }
+                "analytics-consent" => {
+                    (callbacks.on_enable_analytics_change)(new_value == "true");
+                }
+                "retry-enabled" => {
+                    (callbacks.on_retry_enabled_change)(new_value == "true");
+                }
+                "branch-summary-skip-prompt" => {
+                    (callbacks.on_branch_summary_skip_prompt_change)(new_value == "true");
                 }
                 "default-project-trust" => {
                     if let Some(trust) = default_project_trust_by_label(new_value) {
@@ -2367,7 +2605,9 @@ impl SettingsSelectorComponent {
                 enable_search: Some(true),
             },
         );
-        SettingsSelectorComponent { settings_list }
+        SettingsSelectorComponent {
+            settings_list: localized_settings_list(settings_list, &translator),
+        }
     }
 
     /// 主列表（TS `getSettingsList()`）。
@@ -2405,7 +2645,9 @@ impl SettingsSelectorComponent {
     fn warnings_item(
         current_warnings: Rc<RefCell<WarningSettings>>,
         callbacks: Rc<SettingsCallbacks>,
+        translator: &Translator,
     ) -> SettingItem {
+        let submenu_translator = translator.clone();
         let submenu: SubmenuFactory =
             Rc::new(move |_current_value: &str, done: SettingsDoneCallback| {
                 let warnings = current_warnings.borrow().clone();
@@ -2419,12 +2661,13 @@ impl SettingsSelectorComponent {
                         (change_callbacks.on_warnings_change)(warnings.clone());
                     }),
                     Rc::new(move || (done.borrow_mut())(None, None)),
+                    &submenu_translator,
                 ))
             });
         SettingItem {
             id: "warnings".to_string(),
-            label: "Warnings".to_string(),
-            description: Some("Enable or disable individual warnings".to_string()),
+            label: translator.t("settings.item.warnings.label", &[]),
+            description: Some(translator.t("settings.item.warnings.description", &[])),
             current_value: "configure".to_string(),
             values: None,
             submenu: Some(submenu),
@@ -2447,10 +2690,11 @@ impl SettingsSelectorComponent {
         current_model_key: Option<String>,
         current_default_model_key: Option<String>,
         cycle_thinking_key: &str,
+        translator: &Translator,
     ) -> SettingItem {
-        let cycle_thinking_key = cycle_thinking_key.to_string();
         let current_value =
-            model_thinking_overrides_summary(&current_model_thinking_levels.borrow());
+            model_thinking_overrides_summary(translator, &current_model_thinking_levels.borrow());
+        let submenu_translator = translator.clone();
         let submenu: SubmenuFactory =
             Rc::new(move |_current_value: &str, done: SettingsDoneCallback| {
                 let done = Rc::new(RefCell::new(done));
@@ -2460,6 +2704,7 @@ impl SettingsSelectorComponent {
                     let levels = Rc::clone(&current_model_thinking_levels);
                     let current_model_key = current_model_key.clone();
                     let current_default_model_key = current_default_model_key.clone();
+                    let translator = submenu_translator.clone();
                     // 第一步选项。排序优先级：当前模型 → 默认模型 → provider 名的
                     // localeCompare；`sort_by` 是稳定排序，同一 provider 内保持
                     // available_default_models 的原顺序。描述列显示已有 override。
@@ -2491,8 +2736,15 @@ impl SettingsSelectorComponent {
                                 kiana_tui::SelectItem {
                                     value: key,
                                     label: model_item_label(model),
-                                    description: override_level
-                                        .map(|level| thinking_level_str(level).to_string()),
+                                    description: override_level.map(|level| {
+                                        translator.t(
+                                            &format!(
+                                                "settings.model.level.{}",
+                                                thinking_level_str(level)
+                                            ),
+                                            &[],
+                                        )
+                                    }),
                                 }
                             })
                             .collect();
@@ -2501,11 +2753,8 @@ impl SettingsSelectorComponent {
                         if items.is_empty() {
                             items.push(kiana_tui::SelectItem {
                                 value: "__none__".to_string(),
-                                label: "No models available".to_string(),
-                                description: Some(
-                                    "Log in to a provider or configure an API key first"
-                                        .to_string(),
-                                ),
+                                label: translator.t("settings.model.none", &[]),
+                                description: Some(translator.t("settings.model.login", &[])),
                             });
                         }
                         items
@@ -2522,8 +2771,8 @@ impl SettingsSelectorComponent {
                 };
                 let step1 = SteppedSubmenuStep::new(
                     "model",
-                    "Per-Model Thinking Level",
-                    "Select a model to configure",
+                    submenu_translator.t("settings.model.title", &[]),
+                    submenu_translator.t("settings.model.select", &[]),
                     step_models,
                 )
                 .with_preselect(preselect_models)
@@ -2537,18 +2786,19 @@ impl SettingsSelectorComponent {
                 let step_models_map = Rc::clone(&default_model_by_value);
                 let step_config = Rc::clone(&config);
                 let title_models = Rc::clone(&default_model_by_value);
+                let title_translator = submenu_translator.clone();
+                let level_translator = submenu_translator.clone();
                 let step2 = SteppedSubmenuStep::new(
                     "level",
                     StepText::Dynamic(Rc::new(move |context: &IndexMap<String, String>| {
                         let key = context.get("model").map(String::as_str).unwrap_or("");
-                        match title_models.get(key) {
-                            Some(model) => {
-                                format!("Thinking Level for {}", model_display_label(model))
-                            }
-                            None => format!("Thinking Level for {key}"),
-                        }
+                        let model = title_models
+                            .get(key)
+                            .map(model_display_label)
+                            .unwrap_or_else(|| key.to_string());
+                        title_translator.t("settings.model.level_title", &[("model", &model)])
                     })),
-                    "Select default thinking level for this model",
+                    submenu_translator.t("settings.model.select_level", &[]),
                     Rc::new(move |context: &IndexMap<String, String>| {
                         let key = context.get("model").cloned().unwrap_or_default();
                         let Some(model) = step_models_map.get(&key) else {
@@ -2571,18 +2821,39 @@ impl SettingsSelectorComponent {
                                     } else {
                                         "  "
                                     },
-                                    thinking_level_str(*level)
+                                    level_translator.t(
+                                        &format!(
+                                            "settings.model.level.{}",
+                                            thinking_level_str(*level)
+                                        ),
+                                        &[]
+                                    ),
                                 ),
-                                description: Some(thinking_description(*level).to_string()),
+                                description: Some(level_translator.t(
+                                    &format!(
+                                        "settings.model.level_description.{}",
+                                        thinking_level_str(*level)
+                                    ),
+                                    &[],
+                                )),
                             })
                             .collect();
                         if step_levels.borrow().contains_key(&key) {
                             items.push(kiana_tui::SelectItem {
                                 value: CLEAR_OVERRIDE_VALUE.to_string(),
-                                label: "  (clear override)".to_string(),
-                                description: Some(format!(
-                                    "Revert to global default ({})",
-                                    thinking_level_str(step_config.thinking_level)
+                                label: level_translator.t("settings.model.clear_level", &[]),
+                                description: Some(level_translator.t(
+                                    "settings.model.revert_level",
+                                    &[(
+                                        "level",
+                                        &level_translator.t(
+                                            &format!(
+                                                "settings.model.level.{}",
+                                                thinking_level_str(step_config.thinking_level)
+                                            ),
+                                            &[],
+                                        ),
+                                    )],
                                 )),
                             });
                         }
@@ -2635,8 +2906,12 @@ impl SettingsSelectorComponent {
                 // 取消（Esc）不写任何设置，只用本地副本重算摘要并回传：SettingsList
                 // 会把它写成条目显示值，其 `on_change` 对 `model-thinking` 无分支。
                 let cancel_levels = Rc::clone(&current_model_thinking_levels);
+                let cancel_translator = submenu_translator.clone();
                 let on_cancel: VoidCallback = Rc::new(move || {
-                    let summary = model_thinking_overrides_summary(&cancel_levels.borrow());
+                    let summary = model_thinking_overrides_summary(
+                        &cancel_translator,
+                        &cancel_levels.borrow(),
+                    );
                     (done.borrow_mut())(Some(summary), None);
                 });
 
@@ -2650,15 +2925,17 @@ impl SettingsSelectorComponent {
                     on_cancel,
                     SteppedSubmenuOptions {
                         looping: true,
+                        translator: Some(submenu_translator.clone()),
                         ..Default::default()
                     },
                 ))
             });
         SettingItem {
             id: "model-thinking".to_string(),
-            label: "Default thinking level per model".to_string(),
-            description: Some(format!(
-                "Override the default thinking level for specific models. {cycle_thinking_key} cycles in-session."
+            label: translator.t("settings.item.model-thinking.label", &[]),
+            description: Some(translator.t(
+                "settings.item.model-thinking.description",
+                &[("cycle_thinking_key", &cycle_thinking_key)],
             )),
             current_value,
             values: None,
@@ -2672,9 +2949,14 @@ impl SettingsSelectorComponent {
     /// `on_done(Some(setting))` 经这里适配为 `SettingsDoneCallback`：SettingsList 会把
     /// setting 写回 `theme` 条目并据 id 触发宿主的 `on_theme_change`；`None` 只关闭。
     /// `terminal_theme` / `available_themes` 取自构造时的 config 快照。
-    fn theme_item(config: Rc<SettingsConfig>, callbacks: Rc<SettingsCallbacks>) -> SettingItem {
+    fn theme_item(
+        config: Rc<SettingsConfig>,
+        callbacks: Rc<SettingsCallbacks>,
+        translator: &Translator,
+    ) -> SettingItem {
         let current_value = config.current_theme.clone();
         let submenu_config = Rc::clone(&config);
+        let submenu_translator = translator.clone();
         let submenu: SubmenuFactory =
             Rc::new(move |current_value: &str, done: SettingsDoneCallback| {
                 let done = Rc::new(RefCell::new(done));
@@ -2687,12 +2969,13 @@ impl SettingsSelectorComponent {
                     submenu_config.available_themes.clone(),
                     Rc::clone(&callbacks),
                     on_done,
+                    submenu_translator.clone(),
                 ))
             });
         SettingItem {
             id: "theme".to_string(),
-            label: "Theme".to_string(),
-            description: Some("Color theme for the interface".to_string()),
+            label: translator.t("settings.item.theme.label", &[]),
+            description: Some(translator.t("settings.item.theme.description", &[])),
             current_value,
             values: None,
             submenu: Some(submenu),

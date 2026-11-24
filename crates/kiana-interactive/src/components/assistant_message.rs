@@ -414,7 +414,10 @@ impl Component for AssistantMessageComponent {
         // 工具调用消息不插标记：工具结果另有呈现方式，TS 也跳过（测试
         // does_not_add_osc_133_zone_markers_when_assistant_message_contains_tool_calls）。
         // 空内容同样返回原样——没有行可挂标记。
-        if self.has_tool_calls || lines.is_empty() {
+        if lines.is_empty() {
+            return lines;
+        }
+        if self.has_tool_calls {
             return lines;
         }
         lines[0] = format!("{OSC133_ZONE_START}{}", lines[0]);

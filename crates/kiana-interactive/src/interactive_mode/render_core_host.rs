@@ -234,14 +234,22 @@ impl crate::interactive_mode::InteractiveMode {
     /// 只影响界面文案，不改模型回答语言（`ui.locale` 与 output language 分离）。
     /// 用户语言包目录与构造时一致：`<agent_dir>/locales`。
     pub(crate) fn apply_ui_locale(&mut self, locale: &str) {
-        let translator = {
+        let (translator, locale_changed) = {
             let mut inner = self.inner.borrow_mut();
+            let previous = inner.render_core_host.translator();
             let user_dir = kiana_core::config::get_agent_dir().join("locales");
             inner.render_core_host.set_locale(locale, user_dir);
-            inner.render_core_host.translator()
+            let translator = inner.render_core_host.translator();
+            let changed = previous != translator;
+            (translator, changed)
         };
+        self.apply_shell_translator(&translator);
+        if locale_changed && self.inner.borrow().autocomplete_provider.is_some() {
+            self.setup_autocomplete_provider();
+        }
         self.update_pending_messages_display();
         super::extension_ui::set_approval_queue_translator(&translator);
+        self.request_render();
     }
 
     /// 测试接缝：构造时读到的实验开关。

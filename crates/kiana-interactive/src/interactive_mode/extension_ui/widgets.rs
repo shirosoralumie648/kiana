@@ -1633,7 +1633,7 @@ impl InteractiveMode {
     /// 内置 header 当前是否展开（`test_toolsExpanded` 覆盖 header 的用例）。
     pub fn test_built_in_header_expanded(&self) -> Option<bool> {
         match &self.inner.borrow().built_in_header {
-            Some(HeaderComponent::BuiltIn(handle)) => Some(handle.borrow().inner.expanded()),
+            Some(HeaderComponent::BuiltIn(handle)) => Some(handle.borrow().expanded),
             _ => None,
         }
     }

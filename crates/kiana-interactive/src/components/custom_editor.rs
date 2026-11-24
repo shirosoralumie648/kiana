@@ -85,10 +85,11 @@ use kiana_tui::components::editor::{Editor, EditorOptions, EditorTheme, EditorTu
 use kiana_tui::editor_component::{
     AutocompleteProviderObject, EditorBorderColor, EditorComponent, EditorTextCallback,
 };
-use kiana_tui::text::visible_width;
+use kiana_tui::text::{truncate_to_width, visible_width};
 use kiana_tui::tui::{Component, Focusable, TuiMouseEvent, TuiMouseEventResult};
 
 use super::status_indicator::StatusIndicator;
+use crate::render_core::i18n::Translator;
 
 /// TS `onExtensionShortcut?: (data: string) => boolean`。
 pub type ExtensionShortcutHandler = Box<dyn FnMut(&str) -> bool>;
@@ -117,6 +118,7 @@ pub struct CustomEditor {
     /// 扩展快捷键处理器：返回 true 表示已处理。
     on_extension_shortcut: Option<ExtensionShortcutHandler>,
     working_status_indicator: Option<Box<dyn StatusIndicator>>,
+    composer: Option<Translator>,
     /// 上一次 `renderTopBorder` 的 hiddenLineCount（由边框回调写入）。
     top_border_hidden: Arc<Mutex<Option<usize>>>,
 }
@@ -158,6 +160,7 @@ impl CustomEditor {
             on_paste_image: None,
             on_extension_shortcut: None,
             working_status_indicator: None,
+            composer: None,
             top_border_hidden,
         }
     }
@@ -173,6 +176,21 @@ impl CustomEditor {
     /// `setWorkingStatusIndicator(indicator)`（不调用 invalidate，下一次 render 生效）。
     pub fn set_working_status_indicator(&mut self, indicator: Option<Box<dyn StatusIndicator>>) {
         self.working_status_indicator = indicator;
+    }
+
+    pub(crate) fn set_composer_translator(&mut self, translator: Translator) {
+        if self.composer.is_none() {
+            self.editor.set_bottom_border_renderer(Some(Arc::new(
+                |_width, hidden_lines, _color, border| {
+                    if hidden_lines == 0 {
+                        String::new()
+                    } else {
+                        border.to_owned()
+                    }
+                },
+            )));
+        }
+        self.composer = Some(translator);
     }
 
     /// 当前状态指示器（测试/宿主查询用）。
@@ -469,10 +487,95 @@ impl CustomEditor {
             border_color(&"─".repeat(width.saturating_sub(prefix_width + status_width)))
         ))
     }
+
+    fn composer_gutter(&self, width: usize) -> usize {
+        if self.composer.is_some() && width >= 6 {
+            3
+        } else {
+            0
+        }
+    }
+
+    fn render_composer(
+        &mut self,
+        width: usize,
+        gutter: usize,
+        translator: &Translator,
+    ) -> Vec<String> {
+        let editor_width = width - gutter;
+        let mut lines = self.editor.render(editor_width);
+        let hidden_above = *self
+            .top_border_hidden
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let input_end = lines.len() - self.editor.rendered_autocomplete_height() - 1;
+        if hidden_above == Some(0) {
+            let accent_width = editor_width.min(3);
+            lines[0] = format!(
+                "{}{}",
+                kiana_theme::THEME
+                    .fg(kiana_theme::ThemeColor::Accent, &"─".repeat(accent_width))
+                    .unwrap_or_else(|_| "─".repeat(accent_width)),
+                kiana_theme::THEME
+                    .fg(
+                        kiana_theme::ThemeColor::Dim,
+                        &"─".repeat(editor_width.saturating_sub(accent_width)),
+                    )
+                    .unwrap_or_else(|_| "─".repeat(editor_width.saturating_sub(accent_width)))
+            );
+        }
+        if let Some(indicator) = self.working_status_indicator.as_mut() {
+            let status = indicator.render_in_border(editor_width);
+            if visible_width(&status) != 0 {
+                let scroll = hidden_above
+                    .filter(|hidden| *hidden > 0)
+                    .map(|hidden| format!("   ↑ {hidden}"))
+                    .unwrap_or_default();
+                lines[0] =
+                    truncate_to_width(&format!("{status}{scroll}"), editor_width, "…", false);
+            }
+        }
+
+        if input_end == 2
+            && self.editor.rendered_autocomplete_height() == 0
+            && self.editor.get_text().is_empty()
+        {
+            let line = lines[1].trim_end_matches(' ');
+            let remaining = editor_width.saturating_sub(visible_width(line));
+            if remaining > 2 {
+                let hint = translator.t("shell.prompt_hint", &[]);
+                let hint = truncate_to_width(&hint, remaining, "…", false);
+                let hint = kiana_theme::THEME
+                    .fg(kiana_theme::ThemeColor::Dim, &hint)
+                    .unwrap_or(hint);
+                lines[1] = format!("{line}{hint}");
+            }
+        }
+
+        if gutter > 0 {
+            let color = &self.editor.border_color;
+            let prompt = kiana_theme::THEME
+                .fg(kiana_theme::ThemeColor::Accent, "›")
+                .unwrap_or_else(|_| color("›"));
+            for (index, line) in lines.iter_mut().enumerate() {
+                let prefix = if index == 1 {
+                    format!(" {prompt} ")
+                } else {
+                    " ".repeat(gutter)
+                };
+                line.insert_str(0, &prefix);
+            }
+        }
+        lines
+    }
 }
 
 impl Component for CustomEditor {
     fn render(&mut self, width: usize) -> Vec<String> {
+        if let Some(translator) = self.composer.clone() {
+            return self.render_composer(width, self.composer_gutter(width), &translator);
+        }
+
         let mut lines = self.editor.render(width);
         if self.embed_working_status && width > 0 && !lines.is_empty() {
             let border_color = Arc::clone(&self.editor.border_color);
@@ -573,7 +676,14 @@ impl Component for CustomEditor {
     }
 
     fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseEventResult> {
-        self.editor.handle_mouse(event)
+        let gutter = self.composer_gutter(event.width);
+        if gutter == 0 {
+            return self.editor.handle_mouse(event);
+        }
+        let mut event = event.clone();
+        event.x -= gutter as isize;
+        event.width -= gutter;
+        self.editor.handle_mouse(&event)
     }
 
     fn invalidate(&mut self) {

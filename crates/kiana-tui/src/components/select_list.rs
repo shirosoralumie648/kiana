@@ -213,6 +213,7 @@ pub struct SelectList {
     max_visible: usize,
     theme: SelectListTheme,
     layout: SelectListLayoutOptions,
+    empty_message: String,
     /// 确认选中时调用（Enter 或鼠标 click），参数是条目克隆。
     pub on_select: Option<SelectItemCallback>,
     /// 取消时调用（默认键位 `escape` / `ctrl+c`）。
@@ -242,10 +243,16 @@ impl SelectList {
             max_visible,
             theme,
             layout,
+            empty_message: "  No matching commands".to_string(),
             on_select: None,
             on_cancel: None,
             on_selection_change: None,
         }
+    }
+
+    /// Sets the message rendered when the select list has no visible rows.
+    pub fn set_empty_message(&mut self, message: impl Into<String>) {
+        self.empty_message = message.into();
     }
 
     /// `setFilter(filter)`：按 value 的小写前缀过滤，并重置选择。
@@ -485,7 +492,7 @@ impl Component for SelectList {
 
         // 空列表只有一行提示（文案逐字同 TS），且不做宽度截断——超宽时由上层裁剪。
         if self.filtered_items.is_empty() {
-            lines.push((self.theme.no_match)("  No matching commands"));
+            lines.push((self.theme.no_match)(&self.empty_message));
             return lines;
         }
 

@@ -942,6 +942,8 @@ pub struct RuntimeHostOptions {
     pub cwd: Option<String>,
     /// 会话管理器（缺省临时目录下新建）。
     pub session_manager: Option<SessionManager>,
+    /// 临时 agent 目录下预置的 `settings.json` 内容。
+    pub agent_settings: Option<serde_json::Value>,
     /// 是否以 faux 模型启动（缺省 true）。
     pub bootstrap_model: bool,
 }
@@ -952,6 +954,7 @@ impl Default for RuntimeHostOptions {
             extension_factory: None,
             cwd: None,
             session_manager: None,
+            agent_settings: None,
             bootstrap_model: true,
         }
     }
@@ -1027,6 +1030,14 @@ pub async fn runtime_host(options: RuntimeHostOptions) -> RuntimeHost {
     std::fs::create_dir_all(&cwd).expect("cwd");
     let agent_dir = temp_dir.path().join("agent").to_string_lossy().into_owned();
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    if let Some(settings) = &options.agent_settings {
+        let path = std::path::Path::new(&agent_dir).join("settings.json");
+        std::fs::write(
+            path,
+            serde_json::to_vec(settings).expect("serialize agent settings"),
+        )
+        .expect("write agent settings");
+    }
 
     let faux = create_faux_core(RegisterFauxProviderOptions {
         models: Some(vec![
