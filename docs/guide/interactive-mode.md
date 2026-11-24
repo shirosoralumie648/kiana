@@ -62,13 +62,13 @@ kiana --use-theme dark
 
 | 区域 | 内容 |
 | --- | --- |
-| Header | 启动横幅、版本与入门提示 |
+| Header | Kiana 名称与版本，按终端宽度显示模型设置、复制回复等快捷键 |
 | Loaded resources | 本次加载的扩展、skills、prompts、themes 等资源摘要（启动和 `/reload` 时输出） |
 | Chat | 会话正文：用户消息、assistant 回复、工具执行、压缩摘要、分支摘要等 |
 | 待发消息区 | 尚未处理完的排队消息（Steering / Follow-up）与尚未回显的待发消息 |
 | 状态行 | 短提示，例如模型切换、HTTP idle timeout、TUI mode、reload 状态 |
-| 编辑器 | 输入框；边框颜色会随 thinking level 与 bash 模式变化 |
-| Footer | 工作目录、git 分支、会话名、用量统计、当前模型与思考等级、扩展状态 |
+| 编辑器 | 在输入框内写消息或输入 `/` 查找命令。空输入框显示提示，模型工作时上方显示状态 |
+| Footer | 第一行显示模型、思考档位和权限模式；第二行按宽度显示工作目录、Git 分支、会话名、上下文占用和用量。扩展状态另起一行 |
 | Widgets | 扩展在编辑器上方或下方挂载的自定义组件 |
 
 常用输入规则：
@@ -86,8 +86,8 @@ kiana --use-theme dark
 
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
-| `/settings` | — | 打开设置面板 | 写入用户设置，详见 [设置（settings）](settings.md) |
-| `/model` | `[provider/model]` | 打开模型选择器；参数精确命中时直接切换 | 选择器内按 `Ctrl+S` 可保存为默认模型 |
+| `/settings` | — | 打开设置面板 | 语言等设置的写入位置见 [设置（settings）](settings.md) |
+| `/model` | `[provider/model]` | 打开模型选择器；参数精确命中时直接切换 | `Enter` 应用到会话，`Ctrl+S` 保存默认模型及其思考档位 |
 | `/tree` | — | 浏览会话树、切换分支 | — |
 | `/thinking` | `[level]` | 打开思考等级选择器，或直接设置等级 | 完整级别为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，实际可用值取决于当前模型；未知值会报错并列出可用等级 |
 | `/scoped-models` | — | 启用/禁用 `Ctrl+P` 循环使用的模型 | 选择结果可持久化到 `enabledModels` |
@@ -95,10 +95,10 @@ kiana --use-theme dark
 | `/import` | `<path.jsonl>` | 从 JSONL 导入并恢复会话 | 会先确认是否替换当前会话 |
 | `/share` | — | 分享当前会话 | 目的地由 `sessionShareDestination` 决定（`auto` / `gist` / `radius`） |
 | `/bug` | `[description]` | 向 Kiana developers 报告 bug | — |
-| `/copy` | — | 复制最后一条 agent 消息到剪贴板 | — |
+| `/copy` | — | 复制最后一条 agent 消息到剪贴板 | Linux 本地剪贴板命令失败时回退到 OSC 52，需终端支持 |
 | `/name` | `[name]` | 设置会话显示名 | 省略名称时显示当前名称；没有名称时提示 `Usage: /name <name>` |
 | `/session` | — | 显示会话信息与统计 | — |
-| `/diff` | `[path]` | 显示会话累计的工作区改动 | Kiana 原生新增命令。只读；先列文件清单与增删行数，再逐文件展示 unified diff。基线为 `HEAD`（尚无提交时对比空树），因此包含已暂存、未暂存与 untracked 改动；会话期间产生的 commit 已包含在 `HEAD` 中，不单独展示。带 `path` 时只显示该路径（相对当前工作目录）。非 git 工作区提示仅支持 git 工作区 |
+| `/diff` | `[path]` | 显示相对当前 HEAD 的工作区改动 | Kiana 原生新增命令。只读；先列文件清单与增删行数，再逐文件展示 unified diff。基线为 `HEAD`（尚无提交时对比空树），因此包含已暂存、未暂存与 untracked 改动；会话期间产生的 commit 已包含在 `HEAD` 中，不单独展示。带 `path` 时只显示该路径（相对当前工作目录）。非 git 工作区提示仅支持 git 工作区 |
 | `/changelog` | — | 显示 changelog 条目 | — |
 | `/hotkeys` | — | 显示当前键位下的快捷键表 | 表格按生效键位渲染，并追加扩展注册的快捷键 |
 | `/fork` | — | 从之前的用户消息创建 fork | 打开用户消息选择器 |
@@ -298,7 +298,7 @@ kiana --no-themes
 | `Up` / `Down` / `Left` / `Right` | 移动光标或浏览历史 |
 | `Ctrl+P` | 切换到下一个模型 |
 | `Shift+Ctrl+P` | 切换到上一个模型（Windows/WSL 键位为 `Alt+P`） |
-| `Ctrl+L` | 打开模型选择器 |
+| `Ctrl+L` | 打开模型设置，与 `/model` 相同 |
 | `Shift+Tab` | 循环切换 thinking level |
 | `Ctrl+T` | 切换 thinking 块显示 |
 | `Ctrl+O` | 展开/收起工具输出 |
@@ -318,7 +318,9 @@ kiana --no-themes
 | `Esc` / `Ctrl+C` | 取消 |
 | `Space` | 切换设置项的取值（设置面板搜索框为空时） |
 
-`/model` 选择器内还有：`Ctrl+S` 保存为默认模型、`Ctrl+A` 启用全部模型、`Ctrl+X` 清空选择、`Ctrl+P` 切换整个 provider、`Alt+Up` / `Alt+Down` 调整顺序。`/thinking` 选择器内按 `Ctrl+S` 可把当前选中等级保存为默认等级。
+- **`/model`** 中用 `Shift+Tab` 循环选中模型支持的思考档位，支持 Ultra 时可用 `Alt+U` 切换。按 `Enter` 应用或 `Ctrl+S` 将模型和档位一起保存为默认。
+- **`/scoped-models`** 中用 `Ctrl+A` 启用全部模型、`Ctrl+X` 清空选择、`Ctrl+P` 切换整个 provider、`Alt+Up` / `Alt+Down` 调整顺序。`Ctrl+S` 保存圈选范围。
+- **`/thinking`** 中用 `Ctrl+S` 将选中的等级保存为默认思考等级。
 
 ### 审批卡
 

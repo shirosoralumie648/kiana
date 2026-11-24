@@ -21,7 +21,8 @@ $EDITOR ~/.kiana/agent/settings.json
 
 ```json
 {
-  "defaultModel": "provider/model-id",
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-4o-mini",
   "defaultThinkingLevel": "medium",
   "theme": "system",
   "tuiMode": "fullscreen",
@@ -79,7 +80,7 @@ $EDITOR ~/.kiana/agent/settings.json
 在交互界面输入 `/settings` 打开设置面板：
 
 - 面板只读取一次当前值；打开期间外部修改不会自动刷新。
-- 面板的修改写入**用户设置文件**（`~/.kiana/agent/settings.json`），不写项目设置。
+- 多数面板项写入用户设置文件（默认 `~/.kiana/agent/settings.json`）。切换界面语言时，若受信项目已覆盖 `ui.locale`，则更新该项目的 `.kiana/settings.json`。
 - 多数修改立即作用于当前会话；少数（如 `collapseChangelog`、`enableInstallTelemetry`、`quietStartup`）在下一次读取时生效。
 - 面板支持按标签模糊搜索（只过滤标签，不搜索描述），一次显示 10 行。
 
@@ -118,6 +119,8 @@ $EDITOR ~/.kiana/agent/settings.json
 | 面板项 | 设置键 | 可选值 |
 | --- | --- | --- |
 | Auto-compact | `compaction.enabled` | `true` / `false` |
+| Automatic retry | `retry.enabled` | `true` / `false` |
+| Skip branch summary prompt | `branchSummary.skipPrompt` | `true` / `false` |
 | Steering mode | `steeringMode` | `one-at-a-time` / `all` |
 | Follow-up mode | `followUpMode` | `one-at-a-time` / `all` |
 | Transport | `transport` | `sse` / `websocket` / `websocket-cached` / `auto` |
@@ -143,7 +146,7 @@ $EDITOR ~/.kiana/agent/settings.json
 | Fullscreen copy on select | `fullscreenCopyOnSelect` | `true` / `false` |
 | Fullscreen wheel scrolling | `fullscreenWheelScrollLines` | `auto` / `1` / `2` / `3` / `5` / `10`（当前值不在列表时会追加显示） |
 | Theme | `theme` | 已发现主题 + `automatic`（分别选择浅色/深色主题） |
-| Language | `ui.locale` | `English` / `简体中文` |
+| Language | `ui.locale` | `English` / `简体中文`，切换后即时刷新面板和主界面 |
 | Show hardware cursor | `showHardwareCursor` | `true` / `false` |
 | Editor padding | `editorPaddingX` | `0` / `1` / `2` / `3` |
 | Output padding | `outputPad` | `0` / `1` |
@@ -156,16 +159,20 @@ $EDITOR ~/.kiana/agent/settings.json
 
 | 面板项 | 设置键 | 可选值 |
 | --- | --- | --- |
+| Shell path | `shellPath` | 新会话中 Bash 工具的可执行文件路径，留空恢复默认 |
+| Bash command prefix | `shellCommandPrefix` | 新会话的 Bash 命令前缀，留空清除 |
+| External editor | `externalEditor` | `Ctrl+G` 调用的编辑器命令，留空恢复默认 |
 | Cache miss notices | `showCacheMissNotices` | `true` / `false` |
 | Collapse changelog | `collapseChangelog` | `true` / `false` |
 | Quiet startup | `quietStartup` | `true` / `header` / `false` |
+| Anonymous usage analytics | `enableAnalytics` | `true` / `false` |
 | Install telemetry | `enableInstallTelemetry` | `true` / `false` |
 | Default project trust | `defaultProjectTrust` | `Ask` / `Always trust` / `Never trust` |
 | Double-escape action | `doubleEscapeAction` | `tree` / `fork` / `none` |
 | Tree filter mode | `treeFilterMode` | `default` / `no-tools` / `user-only` / `labeled-only` / `all` |
 | Warnings | `warnings` | 子菜单：`Anthropic extra usage` 开关 |
 
-面板**不能**修改默认模型；默认模型请用 `/model` 选择器选中后按 `Ctrl+S`，或直接编辑 `defaultProvider` / `defaultModel`。
+要同时保存默认模型和该模型的思考强度，打开 `/model`（或在编辑器按 `Ctrl+L`），选好模型和档位后按 `Ctrl+S`。只需修改或清除某个模型的默认强度时，使用上表的 **Default thinking level per model**。
 
 ## 顶层键参考
 

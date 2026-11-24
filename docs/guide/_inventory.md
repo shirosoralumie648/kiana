@@ -333,7 +333,7 @@
 
 | 变量 | 作用与取值 | 状态 | 来源 |
 | --- | --- | --- | --- |
-| `KIANA_LANG` | UI locale 检测；优先级 `KIANA_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANG`；空值跳过 | `[VERIFIED]` | `crates/kiana-interactive/src/render_core/i18n.rs:860-869` |
+| `KIANA_LANG` | 环境检测辅助函数读取此变量。交互界面启动时读取 settings 的 `ui.locale` | `[VERIFIED]` | `crates/kiana-interactive/src/render_core/i18n.rs:860-869` |
 | `KIANA_OUTPUT_LANGUAGE` | 模型回答语言；显式配置 > 该环境变量 > settings；与 UI locale 分离 | `[VERIFIED]` | `crates/kiana-session/src/agent_session.rs:2328-2336` |
 | `KIANA_EXPERIMENTAL` | 实验特性开关；只认字符串 `"1"`（`"0"`/`""`/`"true"` 均为 false，大小写敏感） | `[INTERNAL]` | `crates/kiana-config/src/defaults.rs:75-80` |
 | `KIANA_MEMORY` | `1`/`true`/`yes`/`on` 启用持久记忆（trim、大小写不敏感）；默认关闭 | `[VERIFIED]` | `crates/kiana-session/src/memory_wiring.rs:77-82,99-107` |
@@ -713,12 +713,10 @@ settings 的 `hooks` 键（§5.4）。
    `phase-12b-completion.md` §2.2.2；`pass-5-phase-12.md` §三.3。
 3. `[PARTIAL]` **i18n 只覆盖部分 UI。**
    内置语言包只有 `en.json` / `zh.json`；`SUPPORTED_LANGUAGES` 声明了 en、zh、zh-TW、ja、de、fr、pt、ru、ca
-   九个代码，但没有对应内置包的语言会回退英文。生产接线只把“待发消息”文案改成 key；
-   审批卡/模态框的英文常量尚未全部换成 key。`ui.locale` 与模型输出语言（`KIANA_OUTPUT_LANGUAGE`
+   九个代码。缺少对应内置包时可加载用户语言包，其余 key 回退英文。
+   主界面、命令补全、设置与模型面板、待发消息及部分审批和模态文案已接入翻译器。`ui.locale` 与模型输出语言（`KIANA_OUTPUT_LANGUAGE`
    或 `ui.outputLanguage`）是两套独立设置。
-   来源：`crates/kiana-interactive/src/render_core/i18n.rs:45-47,84-125,249-330`；
-   `crates/kiana-interactive/src/interactive_mode/render_core_host.rs:50-56`；
-   `phase-12b-completion.md` §2.2.4；`docs/release/v0.1.0-alpha.md` §6.2.4。
+   来源：`crates/kiana-interactive/src/render_core/i18n.rs`、`crates/kiana-interactive/src/interactive_mode/render_core_host.rs` 和 `crates/kiana-interactive/assets/locales/`。
 4. `[NOT IMPLEMENTED]` **48 个旧组件未迁移到 render_core。**
    来源：`phase-12b-completion.md` §2.2.3；`integration-audit.md` §7.10。
 5. `[PARTIAL]` 乐观用户消息队列默认开启；`KIANA_NEXT_RENDER_CORE` 只控制实验开关与

@@ -77,7 +77,7 @@ kiana
 当前实现与限制：
 
 - 本仓库只有“保存开关 + 生成 `trackingId`”的实现；没有发现读取 `enableAnalytics` 并向服务端上传匿名用量数据的代码路径。因此当前版本不应期待该开关产生可见的上报行为。
-- 首次运行向导文案中提到的 `/privacy` 在当前版本没有对应斜杠命令，不能用来查看已上报的数据。与遥测相关的设置入口目前只有 `/settings` 中的 **Install telemetry** 开关。
+- 首次运行时可在向导中选择是否启用匿名用量分析。之后要更改偏好，在 `/settings` 中选择 **Anonymous usage analytics**。同一面板中的 **Install telemetry** 控制安装遥测。
 - `/bug` 生成的报告在收集元数据时会剔除 `trackingId` 与 `deviceId`；`deviceId` 用于部分 provider 的 OAuth 设备流程，不是分析标识。
 
 ## 外部服务端点

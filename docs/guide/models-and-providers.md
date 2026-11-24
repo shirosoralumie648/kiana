@@ -233,19 +233,18 @@ kiana --list-models "openai gpt-4.1"
 
 `/model`：
 
-- 不带参数：打开模型选择器。
+- 在编辑器输入 `/model`，或按 `Ctrl+L` 打开模型设置。输入模型名或服务商名称筛选，用上下键选中模型。有圈选模型时，可用 `Tab` 在已圈选模型与全部可用模型之间切换。
 - 参数精确命中当前可用模型（有 scoped models 时只在该范围内找）：直接切换，不写默认设置，
   状态行显示 `Model: <id>`。
 - 未命中：打开模型选择器，并把参数作为搜索框初值。
-- 选择器内 `Ctrl+S` 保存为默认模型，状态行显示 `Default model: <provider>/<id>`，写入
-  settings 的 `defaultProvider` / `defaultModel`。
+- 按 `Shift+Tab` 循环当前选中模型支持的思考档位。最高档为 `max` 或 `xhigh` 的模型支持 `Alt+U` 切换 Ultra。Ultra 使用该模型的最高档。
+- 按 `Enter` 将选中的模型和思考档位应用到当前会话，按 `Esc` 放弃草稿。要在后续会话沿用两项设置，按 `Ctrl+S`。它会同时保存 `defaultProvider`、`defaultModel` 和 `modelThinkingLevels["provider/id"]`。受信项目已覆盖默认服务商、默认模型或该模型的思考档位时，写入项目设置，其他情况写入用户设置。
 - 模型目录缓存未命中且没有 scoped models 时，会后台刷新目录（15 秒超时）；超时或失败只显示
   警告，仍用缓存模型。
 
 `/scoped-models`：
 
-- 多选启用哪些模型供 `Ctrl+P` / `Ctrl+Shift+P`（Windows/WSL 为 `Alt+P`）循环；`Ctrl+L`
-  直接打开模型选择器。
+- 多选启用哪些模型供 `Ctrl+P` / `Ctrl+Shift+P`（Windows/WSL 为 `Alt+P`）循环。
 - 选择变化立即写回当前会话；保存动作写入 settings 的 `enabledModels`，状态行显示
   `Model selection saved to settings`。全部选中时等价于清空该设置。
 - 选择器内默认键位：`Ctrl+S` 保存、`Ctrl+A` 全选、`Ctrl+X` 清空、`Ctrl+P` 切换选中项所属
@@ -544,7 +543,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 
 | 命令 | 说明 |
 | --- | --- |
-| `/model [provider/model]` | 精确命中直接切换，否则打开选择器；`Ctrl+S` 保存默认 |
+| `/model [provider/model]` | 精确命中直接切换，否则打开模型设置；`Enter` 应用，`Ctrl+S` 保存默认模型及其思考档位 |
 | `/scoped-models` | 选择 `Ctrl+P` 循环的模型，可保存到 `enabledModels` |
 | `/thinking [level]` | 打开选择器或直接设置；保存默认时写入 `defaultThinkingLevel` |
 | `/login [provider]` | OAuth / API key 登录 |

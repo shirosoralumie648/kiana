@@ -297,8 +297,8 @@ KIANA_FIRST_RUN=off kiana
 
 | 命令 | 作用 |
 | --- | --- |
-| `/model` | 选择模型 |
-| `/settings` | 打开设置菜单 |
+| `/model` | 打开模型设置，也可在编辑器中按 `Ctrl+L` |
+| `/settings` | 打开设置菜单，在 **Language** 一行按回车或空格可切换到简体中文 |
 | `/login <provider>` | 配置 provider 认证 |
 | `/trust` | 保存当前项目的信任决定 |
 | `/session` | 查看当前会话信息与统计 |
