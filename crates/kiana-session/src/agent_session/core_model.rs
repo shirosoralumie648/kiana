@@ -1,0 +1,433 @@
+//! 管理 Core 的模型选择、thinking 级别、嵌套工具调用和会话统计。
+//! 会话门面和内部运行流程通过这些方法读取或更新相关状态。
+
+use super::*;
+
+impl Core {
+    /// `_executeNestedToolCall`。
+    pub(super) async fn execute_nested_tool_call(
+        &self,
+        parent_tool_call_id: String,
+        name: String,
+        args: serde_json::Value,
+        options: ExecuteToolOptions,
+    ) -> AgentToolCallOutcome {
+        // SEC-01-06：子代理作用域存在时，嵌套调用直接交给发起者的 dispatcher。
+        // 不能先构造父会话的 nested host（它依赖父 Core 的 self-ref 与 assistant
+        // 消息，子代理运行时可能没有这些），否则会以“No assistant message”失败，
+        // 或者落回父工具表。
+        if let Some(scope) = kiana_extensions::runner::current_nested_tool_scope() {
+            let signal = options.signal.as_ref();
+            let outcome = scope
+                .dispatcher
+                .execute(
+                    &parent_tool_call_id,
+                    &name,
+                    args.clone(),
+                    signal,
+                    options.on_update,
+                )
+                .await;
+            let (result, is_error) = match outcome {
+                Ok(result) => {
+                    let is_error = result.is_error.unwrap_or(false);
+                    (result, is_error)
+                }
+                Err(error) => (
+                    kiana_agent_core::AgentToolResult {
+                        content: vec![text_content(&error.message)],
+                        details: serde_json::Value::Null,
+                        structured_content: None,
+                        usage: None,
+                        is_error: Some(true),
+                        terminate: None,
+                    },
+                    true,
+                ),
+            };
+            return AgentToolCallOutcome {
+                tool_call: kiana_ai::types::ToolCall {
+                    kind_tool_call: kiana_ai::types::ToolCallKind::ToolCall,
+                    id: parent_tool_call_id,
+                    name,
+                    arguments: serde_json::from_value(args).unwrap_or_default(),
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                },
+                result,
+                is_error,
+                duration_ms: None,
+            };
+        }
+        let runner = {
+            let mut slot = lock(&self.nested_tool_calls);
+            match slot.as_ref() {
+                Some(runner) => Arc::clone(runner),
+                None => {
+                    let initial = self.get_callable_tools();
+                    let signature = initial
+                        .iter()
+                        .map(|tool| (tool.name.clone(), tool.execution_mode))
+                        .collect();
+                    let host = SessionNestedHost {
+                        core: lock(&self.self_ref).clone(),
+                        tools: Mutex::new(NestedToolCache {
+                            signature,
+                            tools: Box::leak(initial.into_boxed_slice()),
+                        }),
+                    };
+                    let runner = Arc::new(NestedToolCallRunner::new(host));
+                    *slot = Some(Arc::clone(&runner));
+                    runner
+                }
+            }
+        };
+        let options = kiana_session_core::nested_tool_calls::NestedToolCallOptions {
+            signal: options.signal.as_ref().map(abort_scope_from_token),
+            on_update: options.on_update,
+        };
+        runner
+            .execute(&parent_tool_call_id, &name, args, options)
+            .await
+    }
+
+    /// `setModel(model, options)`。
+    pub(super) async fn set_model_impl(
+        &self,
+        model: Model,
+        explicit_thinking: Option<ModelThinkingLevel>,
+        options: ModelMutationOptions,
+    ) -> Result<(), AgentSessionError> {
+        // TS: `if (!(await checkAuth(provider))) throw ...`；checkAuth 的 rejection
+        // （OAuth 刷新/凭证读取失败）原样传播，而不是被当成“没有 API key”。
+        let check = self
+            .model_runtime
+            .check_auth(&model.provider, Default::default())
+            .await
+            .map_err(|error| AgentSessionError::other(error.message))?;
+        if check.is_none() {
+            return Err(AgentSessionError::other(format!(
+                "No API key for {}/{}",
+                model.provider, model.id
+            )));
+        }
+        let previous_model = self.current_model();
+        let thinking_level = self.thinking_level_for_model_switch(Some(&model), explicit_thinking);
+        let persist = options.persist.unwrap_or(false);
+        self.agent.set_model(model.clone());
+        // `tools.applyPatch.models` 按模型路由编辑工具：切换模型后必须重建定义，
+        // 否则新模型仍看到上一个模型的 edit/apply_patch 选择。
+        self.rebuild_builtin_tool_definitions();
+        // TS 的 `sessionManager.appendModelChange` 直接写文件，失败会 reject setModel。
+        self.with_session_mut(|manager| manager.append_model_change(&model.provider, &model.id))
+            .map_err(|error| AgentSessionError::other(error.to_string()))?;
+        if persist && explicit_thinking.is_none() {
+            self.settings_manager
+                .set_default_model_and_provider(model.provider.clone(), model.id.clone());
+            self.add_persisted_default_to_non_empty_scope(&model);
+        }
+        self.set_thinking_level_impl(thinking_level, ModelMutationOptions::default())?;
+        let default_result = if persist && explicit_thinking.is_some() {
+            let result = self.settings_manager.set_default_model_with_thinking(
+                model.provider.clone(),
+                model.id.clone(),
+                self.agent.thinking_level(),
+            );
+            if result.is_ok() {
+                self.add_persisted_default_to_non_empty_scope(&model);
+            }
+            result.map_err(|error| {
+                AgentSessionError::other(format!(
+                    "Model switched for this session, but the default could not be saved: {error}"
+                ))
+            })
+        } else {
+            Ok(())
+        };
+        self.emit_model_select(model, previous_model, ModelSelectSource::Set)
+            .await;
+        default_result
+    }
+
+    pub(super) fn add_persisted_default_to_non_empty_scope(&self, model: &Model) {
+        {
+            let mut scoped = lock(&self.scoped_models);
+            if scoped.is_empty() {
+                return;
+            }
+            if scoped
+                .iter()
+                .any(|entry| models_equal(Some(&entry.model), Some(model)))
+            {
+                return;
+            }
+            scoped.push(ScopedModel {
+                model: model.clone(),
+                thinking_level: None,
+            });
+        }
+        let Some(enabled_models) = self.settings_manager.get_enabled_models() else {
+            return;
+        };
+        if enabled_models.is_empty() {
+            return;
+        }
+        let reference = format!("{}/{}", model.provider, model.id);
+        if enabled_models
+            .iter()
+            .any(|pattern| pattern.to_lowercase() == reference.to_lowercase())
+        {
+            return;
+        }
+        let mut next = enabled_models;
+        next.push(reference);
+        self.settings_manager.set_enabled_models(Some(next));
+    }
+
+    pub(super) fn thinking_level_for_model_switch(
+        &self,
+        target: Option<&Model>,
+        explicit: Option<ModelThinkingLevel>,
+    ) -> ModelThinkingLevel {
+        if let Some(explicit) = explicit {
+            return explicit;
+        }
+        if let Some(target) = target
+            && let Some(level) = self
+                .settings_manager
+                .get_model_thinking_level(&target.provider, &target.id)
+        {
+            return level;
+        }
+        self.settings_manager
+            .get_default_thinking_level()
+            .unwrap_or_else(|| self.agent.thinking_level())
+    }
+
+    pub(super) fn available_thinking_levels(&self) -> Vec<ModelThinkingLevel> {
+        match self.current_model() {
+            None => THINKING_LEVEL_OPTIONS.to_vec(),
+            Some(model) => kiana_ai::models::thinking::get_supported_thinking_levels(&model),
+        }
+    }
+
+    pub(super) fn supports_thinking(&self) -> bool {
+        self.current_model()
+            .and_then(|model| model.reasoning)
+            .unwrap_or(false)
+    }
+
+    pub(super) fn set_thinking_level_impl(
+        &self,
+        level: ModelThinkingLevel,
+        options: ModelMutationOptions,
+    ) -> Result<(), AgentSessionError> {
+        let available = self.available_thinking_levels();
+        let effective = if available.contains(&level) {
+            level
+        } else if let Some(model) = self.current_model() {
+            kiana_ai::models::thinking::clamp_thinking_level(&model, level)
+        } else {
+            ModelThinkingLevel::Off
+        };
+        let previous = self.agent.thinking_level();
+        let is_changing = previous != effective;
+        self.agent.set_thinking_level(effective);
+        // TS 先写 settings，再 append（append 抛出时 settings 已经落盘）。
+        if options.persist.unwrap_or(false) {
+            self.settings_manager.set_default_thinking_level(level);
+        }
+        if is_changing {
+            // TS `appendThinkingLevelChange` 直接写文件，失败会同步抛出。
+            self.with_session_mut(|manager| {
+                manager.append_thinking_level_change(&thinking_level_text(effective))
+            })
+            .map_err(|error| AgentSessionError::other(error.to_string()))?;
+            self.emit(AgentSessionEvent::ThinkingLevelChanged { level: effective });
+            if let Some(runner) = self.runner() {
+                spawn_local_event(
+                    runner,
+                    ExtensionEvent::ThinkingLevelSelect(ThinkingLevelSelectEvent {
+                        event_type: ThinkingLevelSelectEventType::ThinkingLevelSelect,
+                        level: effective,
+                        previous_level: previous,
+                    }),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn emit_model_select(
+        &self,
+        next: Model,
+        previous: Option<Model>,
+        source: ModelSelectSource,
+    ) {
+        if models_equal(previous.as_ref(), Some(&next)) {
+            return;
+        }
+        if let Some(runner) = self.runner() {
+            let _ = runner
+                .emit(ExtensionEvent::ModelSelect(ModelSelectEvent {
+                    event_type: ModelSelectEventType::ModelSelect,
+                    model: next,
+                    previous_model: previous,
+                    source,
+                }))
+                .await;
+        }
+    }
+
+    pub(super) fn sync_queue_modes_from_settings(&self) {
+        self.agent.set_steering_mode(queue_mode_from_settings(
+            self.settings_manager.get_steering_mode(),
+        ));
+        self.agent.set_follow_up_mode(queue_mode_from_settings(
+            self.settings_manager.get_follow_up_mode(),
+        ));
+    }
+
+    /// `getContextUsage` 的实现。压缩边界之后没有任何带 usage 的 assistant 消息时，
+    /// 无法可靠估算（投影被压缩截断），返回 `tokens`/`percent` 为 `None` 的占位值
+    /// （只带 context_window）；其余情况用 `estimate_projected_context_tokens` 估算。
+    pub(super) fn get_context_usage_inner(&self) -> Option<kiana_ext_api::types::ContextUsage> {
+        let model = self.limits_model()?;
+        let context_window = model.context_window.unwrap_or(0);
+        if context_window == 0 {
+            return None;
+        }
+        let projection = self.projection();
+        let branch = self.branch();
+        let latest_compaction =
+            kiana_session_core::session_manager::get_latest_compaction_entry(&branch);
+        if let Some(latest_compaction) = latest_compaction {
+            let projected_assistants: HashSet<String> = projection
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.messages.iter().any(|message| {
+                        as_assistant(message).is_some_and(|assistant| {
+                            assistant.stop_reason != StopReason::Aborted
+                                && assistant.stop_reason != StopReason::Error
+                                && calculate_context_tokens(&assistant.usage) > 0
+                        })
+                    })
+                })
+                .map(|entry| entry.source_entry.id().to_string())
+                .collect();
+            let compaction_index = branch
+                .iter()
+                .position(|entry| entry.id() == latest_compaction.id);
+            let has_post_compaction_usage = match compaction_index {
+                Some(index) => branch[index + 1..]
+                    .iter()
+                    .any(|entry| projected_assistants.contains(entry.id())),
+                None => false,
+            };
+            if !has_post_compaction_usage {
+                return Some(kiana_ext_api::types::ContextUsage {
+                    tokens: None,
+                    context_window,
+                    percent: None,
+                });
+            }
+        }
+        let estimate = estimate_projected_context_tokens(&projection, &branch);
+        let percent = (estimate.tokens as f64 / context_window as f64) * 100.0;
+        Some(kiana_ext_api::types::ContextUsage {
+            tokens: Some(estimate.tokens),
+            context_window,
+            percent: Some(percent),
+        })
+    }
+
+    pub(super) fn get_session_stats_inner(&self) -> SessionStats {
+        let mut user_messages = 0u64;
+        let mut assistant_messages = 0u64;
+        let mut tool_results = 0u64;
+        let mut total_messages = 0u64;
+        let mut tool_calls = 0u64;
+        let mut usage_totals = create_usage_totals();
+        for entry in self.with_session(SessionManager::get_entries) {
+            match &entry {
+                SessionEntry::Usage(usage) => add_usage_to_totals(&mut usage_totals, &usage.usage),
+                SessionEntry::BranchSummary(summary) => {
+                    if let Some(usage) = &summary.usage {
+                        add_usage_to_totals(&mut usage_totals, usage);
+                    }
+                }
+                SessionEntry::Compaction(compaction) => {
+                    if let Some(usage) = &compaction.usage {
+                        add_usage_to_totals(&mut usage_totals, usage);
+                    }
+                }
+                _ => {}
+            }
+            let SessionEntry::Message(message_entry) = &entry else {
+                continue;
+            };
+            total_messages += 1;
+            match &message_entry.message {
+                AgentMessage::Standard(Message::User(_)) => user_messages += 1,
+                AgentMessage::Standard(Message::ToolResult(result)) => {
+                    tool_results += 1;
+                    if let Some(usage) = &result.usage {
+                        add_usage_to_totals(&mut usage_totals, usage);
+                    }
+                }
+                AgentMessage::Standard(Message::Assistant(assistant)) => {
+                    assistant_messages += 1;
+                    tool_calls += assistant
+                        .content
+                        .iter()
+                        .filter(|block| matches!(block, AssistantContentBlock::ToolCall(_)))
+                        .count() as u64;
+                    add_usage_to_totals(&mut usage_totals, &assistant.usage);
+                }
+                _ => {}
+            }
+        }
+        SessionStats {
+            session_file: self.session_file(),
+            session_id: self.session_id(),
+            user_messages,
+            assistant_messages,
+            tool_calls,
+            tool_results,
+            total_messages,
+            tokens: SessionStatsTokens {
+                input: usage_totals.input as f64,
+                output: usage_totals.output as f64,
+                cache_read: usage_totals.cache_read as f64,
+                cache_write: usage_totals.cache_write as f64,
+                total: (usage_totals.input
+                    + usage_totals.output
+                    + usage_totals.cache_read
+                    + usage_totals.cache_write) as f64,
+            },
+            cost: usage_totals.cost,
+            context_usage: self.get_context_usage_inner(),
+        }
+    }
+
+    pub(super) fn get_last_assistant_text_inner(&self) -> Option<String> {
+        let last = self.agent.messages().into_iter().rev().find(|message| {
+            as_assistant(message).is_some_and(|assistant| {
+                !(assistant.stop_reason == StopReason::Aborted && assistant.content.is_empty())
+            })
+        })?;
+        let assistant = as_assistant(&last)?;
+        let text: String = assistant
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect();
+        let trimmed = js_trim(&text);
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+}
