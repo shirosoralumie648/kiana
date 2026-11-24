@@ -1,0 +1,932 @@
+//! 处理工具调用前后的 hook、扩展回调、权限判定与审计。
+//! 会话工具执行流程和权限配置入口使用这里的方法。
+
+use super::*;
+
+impl Core {
+    // -- 工具钩子 -----------------------------------------------------------
+
+    /// 工具执行前的三层检查：PreToolUse hook → 扩展 `tool_call` 钩子 → 权限层。
+    ///
+    /// 顺序很重要：hook 与扩展都可以改写 `args`，权限层必须看到最终参数；任何一层的
+    /// deny 都优先，hook 的 `Allow` 不能跳过权限判断。
+    pub(super) async fn before_tool_call(
+        &self,
+        context: BeforeToolCallContext,
+        parent_tool_call_id: Option<String>,
+    ) -> Option<BeforeToolCallResult> {
+        let hook_allow = match self.pre_tool_use_hook(&context).await {
+            PreToolUseHookEffect::Block(result) => return Some(result),
+            PreToolUseHookEffect::Continue {
+                allow,
+                additional_context,
+            } => {
+                if let Some(context_text) = additional_context {
+                    lock(&self.pending_hook_contexts)
+                        .push(format!("<hook-context>{context_text}</hook-context>"));
+                }
+                allow
+            }
+        };
+
+        let extension_result = self
+            .extension_before_tool_call(&context, parent_tool_call_id)
+            .await;
+        if extension_result
+            .as_ref()
+            .is_some_and(|result| result.block == Some(true))
+        {
+            return extension_result;
+        }
+
+        // `paths` 技能可见性：记录 hook/扩展改写后的参数实际触达的路径。即使会话没有
+        // 启用权限引擎（`permission_before_tool_call` 直接返回），这里也要记录。
+        self.record_touched_for_tool_call(&context.tool_call.name, context.args.get());
+
+        if let Some(result) = self.permission_before_tool_call(&context, hook_allow).await {
+            return Some(result);
+        }
+
+        // 第 11 周后半：权限层放行后、真正执行前做私有 git checkpoint（每 turn/目录
+        // 最多一次）。只读工具与非 mutating 工具由 is_mutating_tool 过滤。
+        self.checkpoint_before_mutating_tool(&context);
+
+        extension_result
+    }
+
+    /// mutating tool 前的 checkpoint 入口（continuity 关闭时是 no-op）。
+    fn checkpoint_before_mutating_tool(&self, context: &BeforeToolCallContext) {
+        let Some(continuity) = &self.continuity else {
+            return;
+        };
+        let turn_id = format!(
+            "{}:{}",
+            self.run_sequence.load(Ordering::SeqCst),
+            self.turn_index.load(Ordering::SeqCst)
+        );
+        continuity.checkpoint_before_tool(Path::new(&self.cwd), &turn_id, &context.tool_call.name);
+    }
+
+    /// 工具完成后的账本与验收采集（continuity 关闭时是 no-op）。
+    fn record_tool_effects(&self, context: &AfterToolCallContext) {
+        let Some(continuity) = &self.continuity else {
+            return;
+        };
+        let output = tool_result_text(&context.result.content);
+        continuity.record_execution(
+            &context.tool_call.name,
+            context.args.clone(),
+            output,
+            receipt_status(context.is_error),
+        );
+        if context.is_error {
+            return;
+        }
+        // 只对能枚举路径的文件工具记 ledger；bash 的任意写入无法枚举。
+        let workdir = Path::new(&self.cwd);
+        for relative in written_paths_from_args(&context.tool_call.name, &context.args) {
+            let path = if Path::new(&relative).is_absolute() {
+                PathBuf::from(&relative)
+            } else {
+                workdir.join(&relative)
+            };
+            continuity.record_agent_write(workdir, &path);
+        }
+    }
+
+    /// 把待投递的后台任务 terminal 通知转成下一轮请求里的自定义消息。
+    ///
+    /// 通知来自 durable journal 的进程内投递队列（见 `background::durable`）；这里取走
+    /// 后由 agent 的 MessageEnd 持久化为 `kiana.background-task` 自定义条目，因此父会话
+    /// 之后的轮次仍能在 canonical 里看到它。
+    pub(super) fn take_background_notification_messages(&self) -> Vec<CustomMessage> {
+        let Some(continuity) = &self.continuity else {
+            return Vec::new();
+        };
+        continuity
+            .take_background_notifications(&self.session_id())
+            .into_iter()
+            .map(|notification| {
+                let summary = match (&notification.reason, notification.exit_code) {
+                    (Some(reason), _) => reason.clone(),
+                    (None, Some(code)) => format!("exit code {code}"),
+                    (None, None) => "no reason recorded".to_string(),
+                };
+                // `content` 必须是字符串：custom-role 投影把非 string/array 内容
+                // 转成空 user turn，模型只看到一条空消息。结构化字段放进 details，
+                // ack 也从 details 读取。
+                let status = notification.status.as_str();
+                let truncated = if notification.output_truncated {
+                    ", truncated"
+                } else {
+                    ""
+                };
+                let content = format!(
+                    "Background task {} finished: status={status}, summary={summary}, output={} ({} bytes{truncated}).",
+                    notification.task_id, notification.output_path, notification.output_bytes,
+                );
+                CustomMessage {
+                    role: kiana_session_core::messages::CustomRole::Custom,
+                    custom_type: "kiana.background-task".to_string(),
+                    content: serde_json::Value::String(content),
+                    display: true,
+                    details: Some(serde_json::json!({
+                        "taskId": notification.task_id,
+                        "terminalSeq": notification.terminal_seq,
+                        "status": status,
+                        "reason": notification.reason,
+                        "exitCode": notification.exit_code,
+                        "outputPath": notification.output_path,
+                        "outputBytes": notification.output_bytes,
+                        "outputTruncated": notification.output_truncated,
+                        "summary": summary,
+                        "parentSessionId": notification.parent_session_id,
+                        "parentTurnId": notification.parent_turn_id,
+                        "tool": notification.tool,
+                    })),
+                    timestamp: now_ms() as f64,
+                }
+            })
+            .collect()
+    }
+
+    /// `kiana.background-task` 自定义消息落盘后确认对应的 durable 投递。
+    pub(super) fn ack_background_notification_message(&self, custom: &CustomMessage) {
+        if custom.custom_type != "kiana.background-task" {
+            return;
+        }
+        let details = custom.details.as_ref();
+        let task_id = details
+            .and_then(|details| details.get("taskId"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                custom
+                    .content
+                    .get("taskId")
+                    .and_then(serde_json::Value::as_str)
+            });
+        let Some(task_id) = task_id else {
+            return;
+        };
+        let terminal_seq = details
+            .and_then(|details| details.get("terminalSeq"))
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                custom
+                    .content
+                    .get("terminalSeq")
+                    .and_then(serde_json::Value::as_u64)
+            });
+        let Some(terminal_seq) = terminal_seq else {
+            return;
+        };
+        // take 已按父会话过滤；这里再防御一次，避免持久化旧格式消息时误 ack 兄弟会话。
+        if details
+            .and_then(|details| details.get("parentSessionId"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|parent| parent != self.session_id())
+        {
+            return;
+        }
+        if let Some(continuity) = self.continuity.as_ref() {
+            continuity.ack_background_notification(task_id, terminal_seq);
+        }
+    }
+
+    /// 工具是否可按“内建”分类。宿主通过 `base_tools_override` 接管的工具名不算内建：
+    /// 授权决策不能只看名字，未经信任的覆盖实现不得继承内建工具特权。
+    fn tool_is_builtin(&self, tool_name: &str) -> bool {
+        !lock(&self.custom_tool_names).contains(tool_name)
+            && !self
+                .base_tools_override
+                .as_ref()
+                .is_some_and(|overrides| overrides.contains_key(tool_name))
+    }
+
+    /// 记录一次工具调用会触达的路径（供 `paths` 技能下一轮可见性使用）。
+    fn record_touched_for_tool_call(&self, tool_name: &str, args: JsonValue) {
+        let builtin = self.tool_is_builtin(tool_name);
+        let args = self.permission_args(tool_name, builtin, args);
+        let request =
+            PermissionRequest::from_tool_call_with(tool_name, &args, self.cwd.as_str(), builtin);
+        self.record_touched_paths(&request);
+    }
+
+    /// 权限层：`Allow` 放行，`Deny` 阻止，`Ask` 通过交互式 UI 确认（无 UI 时失败关闭）。
+    async fn permission_before_tool_call(
+        &self,
+        context: &BeforeToolCallContext,
+        hook_allowed: bool,
+    ) -> Option<BeforeToolCallResult> {
+        let builtin = self.tool_is_builtin(&context.tool_call.name);
+        let args = self.permission_args(&context.tool_call.name, builtin, context.args.get());
+        let request = PermissionRequest::from_tool_call_with(
+            &context.tool_call.name,
+            &args,
+            self.cwd.as_str(),
+            builtin,
+        );
+        // ADR-005 Stage 1：凭据路径地板先于权限引擎，也先于“没有引擎”的早退。
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            return Some(blocked_tool_result(reason));
+        }
+        let engine = lock(&self.permissions).clone()?;
+        self.refusal_for(&engine, &request, hook_allowed)
+            .await
+            .map(blocked_tool_result)
+    }
+
+    /// 扩展**直接**执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）时的权限
+    /// 检查。这两条路径不经过 `before_tool_call`，必须由扩展宿主回调到这里。
+    pub(super) async fn tool_permission_refusal(
+        &self,
+        tool_name: String,
+        args: JsonValue,
+    ) -> Option<String> {
+        let builtin = self.tool_is_builtin(&tool_name);
+        let args = self.permission_args(&tool_name, builtin, args);
+        let request =
+            PermissionRequest::from_tool_call_with(&tool_name, &args, self.cwd.as_str(), builtin);
+        self.record_touched_paths(&request);
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            return Some(reason);
+        }
+        let engine = lock(&self.permissions).clone()?;
+        // 扩展直接执行的工具没有 PreToolUse hook 的 allow 结论。
+        self.refusal_for(&engine, &request, false).await
+    }
+
+    /// 运行期切换权限模式。
+    ///
+    /// 引擎尚未启用时新建一个（默认使用会话 cwd 作为工作区根）；这样 CLI 的
+    /// `--permission-mode` 不依赖 settings 必须存在。
+    pub(super) fn set_permission_mode(&self, mode: PermissionMode) {
+        // 先取额外根再锁 permissions，避免与 `add_permission_directory` 的锁顺序相反。
+        let additional = lock(&self.additional_writable_roots).clone();
+        let created = {
+            let mut guard = lock(&self.permissions);
+            match guard.as_ref() {
+                Some(engine) => {
+                    engine.set_mode(mode);
+                    None
+                }
+                None => {
+                    let mut policy = PermissionPolicy::new(mode, self.cwd.as_str());
+                    policy.workspace_roots.extend(additional);
+                    let engine = Arc::new(PermissionEngine::new(policy));
+                    *guard = Some(Arc::clone(&engine));
+                    Some(engine)
+                }
+            }
+        };
+        // 记忆写入门禁在 Core::new 时可能因为权限层未启用而拿到 deny-all；CLI 的
+        // `--permission-mode` 到此时才创建引擎，必须同步接线。
+        if let Some(engine) = created
+            && let Some(memory) = self.memory.as_ref()
+        {
+            memory.enable_permission_gate(engine, &self.cwd);
+        }
+        // 执行策略必须跟着模式走（read-only/bypass 显式映射；其它模式回到环境变量 +
+        // addDirs），工具定义里的写入门禁与 bash 的 SandboxManager 共用这份策略。
+        self.refresh_execution_policy_and_tools();
+    }
+
+    /// 替换全部权限规则。
+    pub(super) fn set_permission_rules(&self, rules: Vec<PermissionRule>) {
+        // settings/env 明确关闭权限层时，只有 `set_permission_mode` 可以重新启用；
+        // 规则注入不能顺手把引擎带回来。
+        if self.permissions_disabled && lock(&self.permissions).is_none() {
+            return;
+        }
+        let additional = lock(&self.additional_writable_roots).clone();
+        let mut created: Option<Arc<PermissionEngine>> = None;
+        {
+            let mut guard = lock(&self.permissions);
+            match guard.as_ref() {
+                Some(engine) => engine.set_rules(rules),
+                None => {
+                    let mut policy =
+                        PermissionPolicy::new(PermissionMode::Default, self.cwd.as_str());
+                    policy.workspace_roots.extend(additional);
+                    policy.rules = rules;
+                    let engine = Arc::new(PermissionEngine::new(policy));
+                    created = Some(Arc::clone(&engine));
+                    *guard = Some(engine);
+                }
+            }
+        }
+        // 与 `set_permission_mode` 一致：权限层在 `Core::new` 之后才由规则创建时，
+        // 记忆写入门禁仍指向 deny-all，必须重新接线。
+        if let Some(engine) = created
+            && let Some(memory) = self.memory.as_ref()
+        {
+            memory.enable_permission_gate(engine, &self.cwd);
+        }
+    }
+
+    /// 追加权限规则（不覆盖 settings/env 已有的规则）。
+    pub(super) fn add_permission_rules(&self, rules: impl IntoIterator<Item = PermissionRule>) {
+        let rules: Vec<PermissionRule> = rules.into_iter().collect();
+        if rules.is_empty() {
+            return;
+        }
+        if self.permissions_disabled && lock(&self.permissions).is_none() {
+            return;
+        }
+        let additional = lock(&self.additional_writable_roots).clone();
+        let mut created: Option<Arc<PermissionEngine>> = None;
+        {
+            let mut guard = lock(&self.permissions);
+            match guard.as_ref() {
+                Some(engine) => engine.add_rules(rules),
+                None => {
+                    let mut policy =
+                        PermissionPolicy::new(PermissionMode::Default, self.cwd.as_str());
+                    policy.workspace_roots.extend(additional);
+                    policy.rules = rules;
+                    let engine = Arc::new(PermissionEngine::new(policy));
+                    created = Some(Arc::clone(&engine));
+                    *guard = Some(engine);
+                }
+            }
+        }
+        if let Some(engine) = created
+            && let Some(memory) = self.memory.as_ref()
+        {
+            memory.enable_permission_gate(engine, &self.cwd);
+        }
+    }
+
+    /// 追加一个可写工作区根（CLI `--add-dir`）。
+    pub(super) fn add_permission_directory(&self, path: impl Into<PathBuf>) {
+        self.add_permission_directories([path.into()]);
+    }
+
+    /// 批量追加可写工作区根；只触发一次工具重建。
+    pub(super) fn add_permission_directories(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        // 相对路径统一按会话 cwd 解析：权限引擎用会话 cwd，而沙箱的
+        // `canonical_or_lexical` 用进程 cwd；不归一化时两层会指向不同目录。
+        let cwd = Path::new(&self.cwd);
+        let mut normalized: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            let path = if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            };
+            if !normalized.contains(&path) {
+                normalized.push(path);
+            }
+        }
+        if normalized.is_empty() {
+            return;
+        }
+        let _workspace_edit = lock(&self.workspace_edit_lock);
+        let mut changed = false;
+        {
+            let mut extra = lock(&self.additional_writable_roots);
+            for path in &normalized {
+                if !extra.contains(path) {
+                    extra.push(path.clone());
+                    changed = true;
+                }
+            }
+        }
+        {
+            let guard = lock(&self.permissions);
+            if let Some(engine) = guard.as_ref() {
+                for path in &normalized {
+                    engine.add_workspace_root(path.clone());
+                }
+            }
+            // 权限层关闭时不创建引擎（那等于重新启用）；额外根由
+            // `refresh_execution_policy` 直接并入沙箱策略。
+        }
+        if !changed {
+            return;
+        }
+        // addDirs 只在 workspace-write 策略下改变可写根；README 的 `--add-dir` 语义
+        // 要求工具立即看到新的根，所以同样重建定义。
+        self.refresh_execution_policy_and_tools();
+    }
+
+    /// 权限检查用的参数：bash 工具实际执行的是 `prefix + "\n" + command`
+    /// （`ShellExecute`），权限层必须看到同一份文本，否则前缀里的危险命令不会被检查，
+    /// 审批 key 也与实际执行不一致。
+    fn permission_args(&self, tool_name: &str, builtin: bool, args: JsonValue) -> JsonValue {
+        // 权限层只信任自己派生的路径：任何来自模型/客户端的
+        // `kiana_permission_paths` 都先删除；apply_patch 分支会从补丁重新注入。
+        let mut args = args;
+        if let Some(object) = args.as_object_mut() {
+            object.remove(PERMISSION_PATHS_ARG);
+        }
+        if builtin
+            && tool_name == "bash"
+            && let Some(prefix) = self.settings_manager.get_shell_command_prefix()
+            && !prefix.is_empty()
+        {
+            return with_shell_command_prefix(&args, &prefix);
+        }
+        if builtin && tool_name == "apply_patch" {
+            return with_apply_patch_permission_paths(args);
+        }
+        args
+    }
+
+    /// 直接执行 bash（`execute_bash` / RPC `user_bash`）的权限检查。
+    ///
+    /// 返回拒绝/未确认时的提示文本。
+    pub(super) async fn bash_refusal(&self, command: &str) -> Option<String> {
+        let args = JsonValue::Object(
+            [(
+                "command".to_string(),
+                JsonValue::String(command.to_string()),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let request = PermissionRequest::from_tool_call("bash", &args, self.cwd.as_str());
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            return Some(reason);
+        }
+        let engine = lock(&self.permissions).clone()?;
+        self.refusal_for(&engine, &request, false).await
+    }
+
+    /// 权限引擎的共用决策（含 PermissionDenied hook 接线）。
+    ///
+    /// `Allow` 返回 `None`；`Deny` 返回拒绝原因并发出 `permission_denied`；`Ask` 通过
+    /// 结构化审批（[`ApprovalDecision`]）询问用户。没有交互式 UI 时 fail-closed。
+    ///
+    /// 拒绝原因产生后运行 `PermissionDenied` hook：`retry: true` 只追加“可以重试”的
+    /// 提示，feedback 追加为模型可见文本；**绝不**把 deny 改成 allow，也不会自动重放
+    /// 工具调用。
+    async fn refusal_for(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        hook_allowed: bool,
+    ) -> Option<String> {
+        let reason = self
+            .permission_refusal_inner(engine, request, hook_allowed)
+            .await?;
+        Some(self.permission_denied_message(request, reason).await)
+    }
+
+    /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
+    async fn permission_denied_message(
+        &self,
+        request: &PermissionRequest,
+        reason: String,
+    ) -> String {
+        let Some(outcome) = self
+            .permission_denied_hook(&request.tool_name, &request.args, &reason)
+            .await
+        else {
+            return reason;
+        };
+        let mut message = reason;
+        if outcome.retry == Some(true) {
+            message.push_str(
+                "\nA PermissionDenied hook indicates this action may be retried once with different arguments.",
+            );
+        }
+        for feedback in outcome.model_feedback {
+            message.push('\n');
+            message.push_str(&feedback);
+        }
+        message
+    }
+
+    /// ADR-005 Stage 1 安全地板：凭据路径先于权限引擎与会话批准拒绝。
+    ///
+    /// 显式 `bypass` 模式是用户关闭全部检查的授权；没有权限引擎的默认会话仍受地板
+    /// 保护。地板的拒绝同样运行 `PermissionDenied` hook 并写结构化审计。
+    async fn safety_floor_refusal(&self, request: &PermissionRequest) -> Option<String> {
+        let allow_bypass = lock(&self.permissions)
+            .as_ref()
+            .is_some_and(|engine| engine.mode().is_bypass());
+        let mut roots = vec![std::path::PathBuf::from(&self.cwd)];
+        roots.extend(lock(&self.additional_writable_roots).iter().cloned());
+        if let Some(engine) = lock(&self.permissions).as_ref() {
+            roots.extend(engine.policy().workspace_roots.iter().cloned());
+        }
+        roots.sort();
+        roots.dedup();
+        let reason = kiana_permissions::request_floor_denial(request, &roots, allow_bypass)?;
+        self.emit(AgentSessionEvent::PermissionDenied {
+            tool_name: request.tool_name.clone(),
+            reason: reason.clone(),
+            target: request.target_summary(),
+        });
+        self.record_permission_audit(request, "safety-floor", &reason);
+        Some(self.permission_denied_message(request, reason).await)
+    }
+
+    /// 追加一条结构化权限审计记录（best effort；失败只写诊断）。
+    fn record_permission_audit(&self, request: &PermissionRequest, source: &str, reason: &str) {
+        let Some(session_file) = lock(&self.session_manager)
+            .get_session_file()
+            .map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let record = serde_json::json!({
+            "timestampMs": now_ms(),
+            "sessionId": self.session_id(),
+            "toolName": request.tool_name,
+            "action": request.action.as_str(),
+            "decision": "deny",
+            "source": source,
+            "reason": reason,
+            "target": request.target_summary(),
+            "argsSummary": request.redacted_args_summary(),
+        });
+        if let Err(error) = crate::permission_audit::append(&session_file, &record) {
+            eprintln!("kiana: failed to append permission audit record: {error}");
+        }
+    }
+
+    async fn permission_refusal_inner(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        hook_allowed: bool,
+    ) -> Option<String> {
+        let target = request.target_summary();
+        // 顺序：引擎（deny 永远优先）→ 技能激活只把 `Ask` 放行 → MCP annotations
+        // 只对 MCP 工具做额外收紧/read-only 放宽。任何一层都不会把 deny 改成 allow。
+        let decision = match lock(&self.skill_tool).as_ref() {
+            Some(tool) => {
+                let now = now_utc();
+                tool.activations().prune_expired(now);
+                evaluate_with_activations(engine, tool.activations(), request, now)
+            }
+            None => engine.evaluate(request),
+        };
+        let decision = if request.action == kiana_permissions::ActionKind::Mcp {
+            let annotations = self.tool_annotations(&request.tool_name);
+            let explicit_deny = engine.policy().rules.iter().any(|rule| {
+                rule.decision() == kiana_permissions::RuleDecision::Deny && rule.matches(request)
+            });
+            apply_mcp_annotations(annotations.as_ref(), engine.mode(), decision, explicit_deny)
+        } else {
+            decision
+        };
+        // PreToolUse hook 的 `permissionDecision: allow` 只跳过“询问”，不能覆盖 deny：
+        // 引擎/规则/annotations 已经算出 Deny 时仍走下面的拒绝分支。
+        if hook_allowed && matches!(decision, PermissionDecision::Ask { .. }) {
+            return None;
+        }
+        match decision {
+            PermissionDecision::Allow { .. } => None,
+            PermissionDecision::Deny { reason } => {
+                self.emit(AgentSessionEvent::PermissionDenied {
+                    tool_name: request.tool_name.clone(),
+                    reason: reason.clone(),
+                    target,
+                });
+                self.record_permission_audit(request, "policy", &reason);
+                Some(reason)
+            }
+            PermissionDecision::Ask { prompt, reason } => {
+                self.emit(AgentSessionEvent::PermissionRequested {
+                    tool_name: request.tool_name.clone(),
+                    action: request.action.as_str().to_string(),
+                    summary: request.redacted_args_summary(),
+                    target: target.clone(),
+                    reason: reason.clone(),
+                    approval_id: None,
+                });
+                let ui_context = lock(&self.extension_ui_context).clone();
+                let Some(ui_context) = ui_context else {
+                    // `--yes`：无头模式把 `Ask` 当作“本次允许”，等效于有 UI 时点击
+                    // Allow once。它只接管“没有 UI 可问”这一种情况；`Deny` 分支在
+                    // 上面已经返回，规则、模式与灾难性命令检查都不受影响。
+                    if self.auto_approve_ask.load(Ordering::SeqCst) {
+                        // 复用审批事件留痕：JSON 事件流会写出 permission_requested +
+                        // permission_decided，reason 标明是自动批准。
+                        self.emit(AgentSessionEvent::PermissionDecided {
+                            tool_name: request.tool_name.clone(),
+                            decision: ApprovalDecision::AllowOnce.as_str().to_string(),
+                            scope: None,
+                            reason: Some(AUTO_APPROVE_REASON.to_string()),
+                            target,
+                            approval_id: None,
+                        });
+                        return None;
+                    }
+                    let message = format!(
+                        "{prompt}\n\nNo interactive UI is available to approve this action."
+                    );
+                    // 事件里只用决策原因（不含完整命令/参数），完整提示只回传给调用方。
+                    self.emit(AgentSessionEvent::PermissionDenied {
+                        tool_name: request.tool_name.clone(),
+                        reason: format!(
+                            "{reason} No interactive UI is available to approve this action."
+                        ),
+                        target,
+                    });
+                    self.record_permission_audit(
+                        request,
+                        "no-interactive-ui",
+                        &format!("{reason} No interactive UI is available to approve this action."),
+                    );
+                    return Some(message);
+                };
+                // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
+                // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
+                // 不进入 `PermissionRequested` 事件。
+                // destructive/open-world MCP 工具只能“本次批准”，与 `persist_approval` 的
+                // 规则一致；其余工具提供三个持久作用域。`.git`/`.kiana` 安全确认属于
+                // “必须每次重新询问”的类别（引擎会先于任何批准返回 Ask），因此不提供
+                // 「总是允许」——否则用户会以为规则已记住，但重启/下一次仍然询问。
+                let annotations = self.tool_annotations(&request.tool_name);
+                let always_scopes = if allows_persistent_approval(annotations.as_ref())
+                    && engine.approval_can_persist(request)
+                {
+                    vec![
+                        PermissionScopeKind::Session,
+                        PermissionScopeKind::Project,
+                        PermissionScopeKind::Local,
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let card_request =
+                    build_permission_card_request(request, reason.clone(), always_scopes);
+                let decision =
+                    dispatch_local(async move { ui_context.permission_card(card_request).await })
+                        .await
+                        .flatten()
+                        .map(permission_card_choice_to_decision)
+                        .unwrap_or_else(|| ApprovalDecision::Reject {
+                            reason: Some("Approval was cancelled.".to_string()),
+                        });
+                self.emit(AgentSessionEvent::PermissionDecided {
+                    tool_name: request.tool_name.clone(),
+                    decision: decision.as_str().to_string(),
+                    scope: decision.scope().map(|scope| scope.as_str().to_string()),
+                    reason: decision.reject_reason().map(str::to_string),
+                    target: target.clone(),
+                    approval_id: None,
+                });
+                match decision {
+                    ApprovalDecision::AllowOnce => None,
+                    ApprovalDecision::AllowAlways { scope } => {
+                        match self.persist_approval(engine, request, scope) {
+                            Ok(()) => None,
+                            Err(error) => {
+                                self.emit(AgentSessionEvent::PermissionDenied {
+                                    tool_name: request.tool_name.clone(),
+                                    reason: error.clone(),
+                                    target,
+                                });
+                                Some(error)
+                            }
+                        }
+                    }
+                    ApprovalDecision::Reject { reason } => {
+                        let message = match reason.as_deref().map(str::trim) {
+                            Some(reason) if !reason.is_empty() => {
+                                format!("Permission denied by the user: {reason}")
+                            }
+                            _ => "Permission denied by the user.".to_string(),
+                        };
+                        self.record_permission_audit(request, "user-reject", &message);
+                        self.emit(AgentSessionEvent::PermissionDenied {
+                            tool_name: request.tool_name.clone(),
+                            reason: message.clone(),
+                            target,
+                        });
+                        Some(message)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 扩展层的 `tool_call` 钩子。
+    async fn extension_before_tool_call(
+        &self,
+        context: &BeforeToolCallContext,
+        parent_tool_call_id: Option<String>,
+    ) -> Option<BeforeToolCallResult> {
+        let runner = self.runner()?;
+        if !runner.has_handlers("tool_call") {
+            return None;
+        }
+        let input = context.args.get();
+        let input = if input.is_object() {
+            input
+        } else {
+            serde_json::Value::Object(Default::default())
+        };
+        let mut value = serde_json::json!({
+            "type": "tool_call",
+            "toolName": &context.tool_call.name,
+            "toolCallId": &context.tool_call.id,
+            "input": input,
+        });
+        if let Some(parent) = &parent_tool_call_id
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "parentToolCallId".to_string(),
+                serde_json::Value::String(parent.clone()),
+            );
+        }
+        let mut event = tool_call_event_from_json(value)?;
+        match runner.emit_tool_call(&mut event).await {
+            Ok(result) => {
+                // handler 的就地修改写回共享参数（TS 的 event.input 就是同一个对象）。
+                if let Ok(serde_json::Value::Object(object)) = serde_json::to_value(&event)
+                    && let Some(input) = object.get("input")
+                {
+                    context.args.set(input.clone());
+                }
+                result.map(|result| BeforeToolCallResult {
+                    block: result.block,
+                    reason: result.reason,
+                    terminate: result.terminate,
+                })
+            }
+            // TS `_beforeToolCall`：Error 实例原样 rethrow（agent-loop 取 `err.message`），
+            // 只有非 Error 的抛出值才加 "Extension failed, blocking execution: " 前缀。
+            Err(error) => Some(BeforeToolCallResult {
+                block: Some(true),
+                reason: Some(match &error {
+                    kiana_extensions::runner::DispatchError::Js { message, .. }
+                        if js_thrown_value_is_error(&error) =>
+                    {
+                        message.clone()
+                    }
+                    other => format!("Extension failed, blocking execution: {}", other.message()),
+                }),
+                terminate: Some(false),
+            }),
+        }
+    }
+
+    pub(super) async fn after_tool_call(
+        &self,
+        context: AfterToolCallContext,
+        parent_tool_call_id: Option<String>,
+    ) -> Option<AfterToolCallResult> {
+        // 第 11 周后半：先按运行时看到的完整结果采集验收证据并记录 agent 写入，
+        // 再做 PostToolUse / 扩展钩子（钩子只影响反馈，不能撤销副作用）。
+        self.record_tool_effects(&context);
+        // PostToolUse / PostToolUseFailure：在扩展 `tool_result` 之前看到执行结果，
+        // 其结果只做反馈合并（不能撤销已执行的副作用）。
+        let post_hook = self.post_tool_use_hook(&context).await;
+        let runner = self.runner();
+        let hook_result = match &runner {
+            Some(runner) if runner.has_handlers("tool_result") => {
+                let mut value = serde_json::json!({
+                    "type": "tool_result",
+                    "toolName": context.tool_call.name,
+                    "toolCallId": context.tool_call.id,
+                    "input": context.args,
+                    "content": context.result.content,
+                    "isError": context.is_error,
+                });
+                if let Some(object) = value.as_object_mut() {
+                    if let Some(parent) = &parent_tool_call_id {
+                        object.insert(
+                            "parentToolCallId".to_string(),
+                            serde_json::Value::String(parent.clone()),
+                        );
+                    }
+                    if !context.result.details.is_null() {
+                        object.insert("details".to_string(), context.result.details.clone());
+                    }
+                    if let Some(structured) = &context.result.structured_content {
+                        object.insert("structuredContent".to_string(), structured.clone());
+                    }
+                    if let Some(usage) = &context.result.usage {
+                        object.insert(
+                            "usage".to_string(),
+                            serde_json::to_value(usage).unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                }
+                match tool_result_event_from_json(value) {
+                    Some(event) => runner.emit_tool_result(event).await.ok().flatten(),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+
+        let mut content = match &hook_result {
+            Some(result) => match &result.content {
+                kiana_ext_api::events::OptionalPatch::Value(content) => content.clone(),
+                _ => context.result.content.clone(),
+            },
+            None => context.result.content.clone(),
+        };
+        let mut post_hook_denied = false;
+        let mut post_hook_terminate = false;
+        let mut hook_added = false;
+        if let Some(outcome) = &post_hook {
+            post_hook_denied = outcome.is_denied();
+            let mut text = String::new();
+            if post_hook_denied && let Some(reason) = outcome.blocking_error() {
+                text.push_str(reason);
+            }
+            for feedback in &outcome.model_feedback {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(feedback);
+            }
+            if let Some(context) = outcome.additional_context_xml() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str("<hook-context>");
+                text.push_str(&context);
+                text.push_str("</hook-context>");
+            }
+            // PostToolUse 的 `continue: false`：结果已经落盘，不能撤销副作用；把
+            // stopReason 作为模型可见文本追加到结果，并让 agent loop 在批次结束后
+            // 停止（`terminate` 由 agent-loop 的批次判定消费）。
+            if !outcome.continue_execution {
+                let reason = outcome
+                    .stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "Execution was stopped by a PostToolUse hook".to_string());
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&reason);
+                post_hook_terminate = true;
+                self.agent_run_abort_requested.store(true, Ordering::SeqCst);
+            }
+            if !text.is_empty() {
+                hook_added = true;
+                content.push(text_content(text));
+            }
+        }
+        let resize_options = self
+            .limits_model()
+            .and_then(|model| model.input_limits)
+            .and_then(|limits| limits.images)
+            .and_then(|images| images.resize);
+        let normalized = kiana_core::image_process::normalize_tool_result_images(
+            &content,
+            Some(
+                kiana_core::image_process::NormalizeToolResultImagesOptions {
+                    auto_resize_images: Some(self.settings_manager.get_image_auto_resize()),
+                    resize_options,
+                },
+            ),
+        );
+        let changed = matches!(normalized, std::borrow::Cow::Owned(_));
+        if hook_result.is_none()
+            && !changed
+            && !hook_added
+            && !post_hook_denied
+            && !post_hook_terminate
+        {
+            return None;
+        }
+        let normalized = normalized.into_owned();
+        Some(AfterToolCallResult {
+            content: if hook_result.is_some() || changed || hook_added || post_hook_denied {
+                Some(normalized)
+            } else {
+                None
+            },
+            details: hook_result
+                .as_ref()
+                .and_then(|result| match &result.details {
+                    kiana_ext_api::events::OptionalPatch::Value(value) => Some(value.clone()),
+                    _ => None,
+                }),
+            structured_content: match &hook_result {
+                Some(result) => match &result.structured_content {
+                    kiana_ext_api::events::OptionalPatch::Value(value) => Some(value.clone()),
+                    _ => None,
+                },
+                None => context.result.structured_content.clone(),
+            },
+            is_error: Some(
+                hook_result
+                    .as_ref()
+                    .and_then(|result| match &result.is_error {
+                        kiana_ext_api::events::OptionalPatch::Value(value) => Some(*value),
+                        // TS `hookResult?.isError ?? isError`：null 与缺省都回退到执行结果。
+                        _ => None,
+                    })
+                    .unwrap_or(context.is_error)
+                    || post_hook_denied,
+            ),
+            usage: hook_result.as_ref().and_then(|result| match &result.usage {
+                kiana_ext_api::events::OptionalPatch::Value(value) => Some(value.clone()),
+                _ => None,
+            }),
+            terminate: post_hook_terminate.then_some(true),
+        })
+    }
+}

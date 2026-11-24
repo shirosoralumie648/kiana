@@ -1,0 +1,208 @@
+//! 维护执行策略、沙箱与会话内置工具定义，并提供配置诊断。
+//! 权限设置和工具表刷新流程使用这些方法更新执行环境。
+
+use super::*;
+
+impl Core {
+    /// 当前执行策略（会话级，已合并权限模式与 addDirs）。
+    fn execution_policy(&self) -> Arc<ExecutionPolicy> {
+        lock(&self.execution_policy).clone()
+    }
+
+    /// 与 [`Core::execution_policy`] 对应的沙箱 manager。
+    pub(super) fn sandbox_manager(&self) -> Option<Arc<SandboxManager>> {
+        lock(&self.sandbox).clone()
+    }
+
+    /// 按当前权限引擎重算执行策略与沙箱 manager。
+    fn refresh_execution_policy(&self) {
+        let engine = lock(&self.permissions).clone();
+        let additional = lock(&self.additional_writable_roots).clone();
+        let (policy, sandbox) = execution_context_for(engine.as_deref(), &self.cwd, &additional);
+        *lock(&self.execution_policy) = policy;
+        *lock(&self.sandbox) = sandbox;
+    }
+
+    /// 重算执行策略并重建内建工具定义。
+    ///
+    /// `write`/`edit` 在构造时捕获 `Arc<ExecutionPolicy>`，`bash` 捕获
+    /// `SandboxManager`，所以模式/addDirs 变化后必须重建定义，否则工具仍在用旧策略。
+    /// 正在跑 run 时只置 `pending_tool_refresh`，等安全读取点统一刷新，避免在扩展派发
+    /// 中途改动注册表。
+    pub(super) fn refresh_execution_policy_and_tools(&self) {
+        self.refresh_execution_policy();
+        self.rebuild_builtin_tool_definitions();
+    }
+
+    /// 内建工具的构造选项：read/write/edit 共用会话读记录表，write/edit/bash 共用
+    /// 同一份执行策略。
+    fn builtin_tool_options(&self) -> ToolsOptions {
+        let read_state = Arc::clone(&self.read_state);
+        let execution_policy = self.execution_policy();
+        let sandbox = self.sandbox_manager();
+        let shell_path = self.settings_manager.get_shell_path();
+        // `BashToolOptions::sandbox = None` 的含义是“由 KIANA_SANDBOX_POLICY 决定”，
+        // 不是“明确不隔离”。会话策略若已经是 DangerFullAccess（例如 bypass 模式），
+        // 必须显式给一个不带沙箱的执行器，否则工具会绕过会话策略重新读环境变量。
+        let bash_operations = if sandbox.is_none() {
+            Some(kiana_tools::bash::create_local_bash_operations(
+                shell_path.as_deref(),
+            ))
+        } else {
+            None
+        };
+        // PowerShell 与会话里的 bash 共用同一个沙箱 manager；策略明确
+        // DangerFullAccess（`sandbox = None`）时显式给无沙箱执行器，避免工具自行读
+        // `KIANA_SANDBOX_POLICY` 把会话的 bypass 结论覆盖掉。
+        let powershell_operations = sandbox
+            .is_none()
+            .then(kiana_tools::powershell::create_local_power_shell_operations);
+        // 当前 run 的 W3C trace context 注入 bash 子进程（`TRACEPARENT`/`TRACESTATE`）。
+        let telemetry_for_bash = Arc::clone(&self.telemetry);
+        let trace_context_provider: kiana_tools::bash::TraceContextProvider = Arc::new(move || {
+            telemetry_for_bash
+                .current_trace_context()
+                .map(|trace| (trace.traceparent.to_header(), trace.tracestate))
+        });
+        ToolsOptions {
+            read: Some(ReadToolOptions {
+                auto_resize_images: self.settings_manager.get_image_auto_resize(),
+                read_state: Some(Arc::clone(&read_state)),
+                ..Default::default()
+            }),
+            write: Some(WriteToolOptions {
+                read_state: Some(Arc::clone(&read_state)),
+                execution_policy: Some(Arc::clone(&execution_policy)),
+                ..Default::default()
+            }),
+            edit: Some(EditToolOptions {
+                read_state: Some(Arc::clone(&read_state)),
+                execution_policy: Some(Arc::clone(&execution_policy)),
+                ..Default::default()
+            }),
+            bash: Some(BashToolOptions {
+                operations: bash_operations,
+                command_prefix: self.settings_manager.get_shell_command_prefix(),
+                shell_path,
+                sandbox: sandbox.clone(),
+                trace_context: Some(trace_context_provider),
+                ..Default::default()
+            }),
+            powershell: Some(PowerShellToolOptions {
+                operations: powershell_operations,
+                sandbox: sandbox.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// `tools.apply_patch.models` 配置。
+    ///
+    /// week 7 handoff 建议在 `kiana-config` 的 settings schema 增加类型化字段；本波
+    /// Wire B 的共享文件所有权不包含 `kiana-config`，因此从合并后 `Settings` 的
+    /// `tools` 原始值读取（未知键保存在 `extra`，跨层合并按对象递归）。线格式与
+    /// `ApplyPatchSettings::from_config` 完全一致（`tools.applyPatch.models` /
+    /// `tools.apply_patch.models`）。
+    fn apply_patch_settings(&self) -> ApplyPatchSettings {
+        self.settings_manager
+            .get_settings()
+            .raw("tools")
+            .map(|tools| ApplyPatchSettings::from_config(&serde_json::json!({ "tools": tools })))
+            .unwrap_or_default()
+    }
+
+    /// 按当前模型构造内建工具定义。
+    ///
+    /// 键序仍是 8 个内建 `ToolName`；命中 `tools.apply_patch.models` 时 `edit` 槽的
+    /// `definition.name` 是 `apply_patch`，其余模型继续使用 `edit`（两者不会同时暴露）。
+    pub(super) fn builtin_tool_definitions(&self) -> ToolDefinitions {
+        let apply_patch_settings = self.apply_patch_settings();
+        let model_id = self.current_model().map(|model| model.id);
+        let expose_apply_patch =
+            should_expose_apply_patch(model_id.as_deref(), &apply_patch_settings);
+        let apply_patch_options = ApplyPatchToolOptions {
+            read_state: Some(Arc::clone(&self.read_state)),
+            execution_policy: Some(self.execution_policy()),
+            ..Default::default()
+        };
+        let definitions = create_all_tool_definitions_for_model(
+            self.cwd.clone(),
+            Some(self.builtin_tool_options()),
+            model_id.as_deref(),
+            &apply_patch_settings,
+            Some(apply_patch_options),
+        );
+        // 激活名单/允许列表按实际模型可见名字工作；缓存 `edit` 槽的名字用于双向映射。
+        *lock(&self.edit_tool_name) = if expose_apply_patch {
+            kiana_tools::index::APPLY_PATCH_TOOL_NAME.to_string()
+        } else {
+            "edit".to_string()
+        };
+        definitions
+    }
+
+    /// 当前会话的 `task` 工具定义；委派桥尚未安装时返回 `None`。
+    ///
+    /// 工具默认 `default_active = false`，是否可见由激活名单决定（ADR-007）。
+    pub(super) fn task_tool_definition(&self) -> Option<(String, ToolDefinition)> {
+        let delegator = lock(&self.task_delegator).clone()?;
+        Some((
+            crate::subagent::task_tool::TASK_TOOL_NAME.to_string(),
+            crate::subagent::task_tool::create_task_tool_definition(delegator),
+        ))
+    }
+
+    /// 用当前选项重建 `base_tool_definitions`。
+    ///
+    /// 调用方提供了 `base_tools_override` 时不重建（宿主完全接管工具集）。
+    pub(super) fn rebuild_builtin_tool_definitions(&self) {
+        if self.base_tools_override.is_some() {
+            *lock(&self.edit_tool_name) = "edit".to_string();
+            return;
+        }
+        let definitions = self.builtin_tool_definitions();
+        {
+            let mut base = lock(&self.base_tool_definitions);
+            base.clear();
+            for (name, definition) in definitions {
+                base.insert(name.as_str().to_string(), definition);
+            }
+            if let Some((name, definition)) = self.task_tool_definition() {
+                base.insert(name, definition);
+            }
+        }
+        if self.is_agent_run_active.load(Ordering::SeqCst) {
+            self.pending_tool_refresh.store(true, Ordering::SeqCst);
+        } else {
+            self.refresh_tool_registry(None, false);
+        }
+    }
+
+    /// 配置层整体指纹（`sha256:<hex>`）。
+    pub(super) fn config_fingerprint(&self) -> &str {
+        &self.config_fingerprint
+    }
+
+    /// 某个 key path 的配置来源。
+    pub(super) fn config_origin(&self, key_path: &str) -> Option<ConfigLayerSource> {
+        if let Some(source) = self.config_origins.get(key_path) {
+            return Some(*source);
+        }
+        let prefix = if key_path.is_empty() {
+            String::new()
+        } else {
+            format!("{key_path}.")
+        };
+        self.config_origins
+            .iter()
+            .filter(|(candidate, _)| candidate.starts_with(&prefix))
+            .map(|(_, source)| *source)
+            .max()
+    }
+
+    /// 配置层加载/严格诊断。
+    pub(super) fn config_diagnostics(&self) -> &[String] {
+        &self.config_diagnostics
+    }
+}
