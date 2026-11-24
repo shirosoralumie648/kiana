@@ -51,7 +51,7 @@ fn child_writer_attempt() {
 
 #[test]
 fn cross_process_writer_gets_busy_without_touching_the_file() {
-    let (temp, dir) = temp_path("kiana-lease-cross-");
+    let (_temp, dir) = temp_path("kiana-lease-cross-");
     let (path, _parent) = new_session_path(&dir);
     let before = std::fs::read(&path).unwrap();
 
@@ -86,16 +86,14 @@ fn cross_process_writer_gets_busy_without_touching_the_file() {
 
 #[test]
 fn same_process_managers_share_one_lease_and_adopt_foreign_entries() {
-    let (temp, dir) = temp_path("kiana-lease-shared-");
+    let (_temp, dir) = temp_path("kiana-lease-shared-");
     let (path, mut first) = new_session_path(&dir);
     let mut second = SessionManager::open(&path, Some(&dir), None).unwrap();
 
     let custom_id = second
         .append_custom_entry("foreign-entry", Some(serde_json::json!({"from": "second"})))
         .unwrap();
-    let message_id = first
-        .append_message(user_message("from first", 2))
-        .unwrap();
+    let message_id = first.append_message(user_message("from first", 2)).unwrap();
 
     let branch = first.get_branch(None);
     assert!(
@@ -120,7 +118,7 @@ fn same_process_managers_share_one_lease_and_adopt_foreign_entries() {
 
 #[test]
 fn deleted_session_file_is_not_resurrected() {
-    let (temp, dir) = temp_path("kiana-lease-missing-");
+    let (_temp, dir) = temp_path("kiana-lease-missing-");
     let (path, mut manager) = new_session_path(&dir);
     std::fs::remove_file(&path).unwrap();
 

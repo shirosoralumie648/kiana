@@ -289,6 +289,77 @@ async fn preserves_an_existing_session_when_importing_a_file_with_the_same_name(
 }
 
 #[tokio::test]
+async fn missing_import_cwd_leaves_no_copy_and_retry_uses_the_original_name() {
+    run(async {
+        let host = runtime_host(RuntimeHostOptions::default()).await;
+        host.runtime
+            .session()
+            .prompt("current session".to_string(), PromptOptions::default())
+            .await
+            .expect("current prompt");
+        let current_session_id = host.runtime.session().session_id();
+        let session_dir = host
+            .runtime
+            .session()
+            .session_manager()
+            .get_session_dir()
+            .to_string();
+        let source = host.temp_dir.path().join("missing-cwd.jsonl");
+        let missing_cwd = host.temp_dir.path().join("removed-project");
+        std::fs::write(
+            &source,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": "missing-cwd",
+                    "timestamp": "2026-01-01T00:00:00.000Z",
+                    "cwd": missing_cwd,
+                })
+            ),
+        )
+        .expect("source session");
+        let destination = std::path::Path::new(&session_dir).join("missing-cwd.jsonl");
+
+        let error = host
+            .runtime
+            .import_from_jsonl(source.to_str().unwrap(), None)
+            .await
+            .expect_err("missing cwd prompts the user before import");
+        assert!(matches!(
+            error,
+            AgentSessionRuntimeError::MissingSessionCwd(_)
+        ));
+        assert!(!destination.exists(), "cancel leaves no stored copy");
+        assert_eq!(host.runtime.session().session_id(), current_session_id);
+        host.runtime
+            .session()
+            .prompt("still usable".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt after cancelled import");
+
+        host.runtime
+            .import_from_jsonl(source.to_str().unwrap(), Some(&host.cwd))
+            .await
+            .expect("retry in current cwd");
+        assert_eq!(
+            host.runtime.session().session_file().as_deref(),
+            Some(destination.to_str().unwrap())
+        );
+        assert!(destination.exists());
+        assert!(
+            !std::path::Path::new(&session_dir)
+                .join("missing-cwd-1.jsonl")
+                .exists(),
+            "retry does not create an unused suffixed copy"
+        );
+        host.dispose().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn import_maps_copyfile_failures_to_node_error_text() {
     run(async {
         let temp = tempfile::tempdir().expect("temp");
@@ -840,19 +911,24 @@ async fn updates_the_runtime_session_cwd_on_cross_cwd_session_replacement() {
             ..Default::default()
         })
         .await;
-        let second = runtime_host(RuntimeHostOptions {
-            cwd: Some(second_dir.path().to_string_lossy().into_owned()),
-            ..Default::default()
-        })
-        .await;
-        second
-            .runtime
-            .session()
-            .prompt("other".to_string(), PromptOptions::default())
-            .await
-            .expect("prompt");
-        let other_session_file = second.runtime.session().session_file().expect("file");
-
+        let second_session_dir = second_dir.path().join("sessions");
+        let mut second_session = SessionManager::create(
+            second_dir.path().to_str().unwrap(),
+            Some(second_session_dir.to_str().unwrap()),
+            None,
+        )
+        .expect("second session");
+        second_session
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text("other".to_string()),
+                    timestamp: 0,
+                },
+            )))
+            .expect("persist second session");
+        let other_session_file = second_session.get_session_file().expect("file").to_string();
+        drop(second_session);
         first
             .runtime
             .switch_session(&other_session_file, None)
@@ -868,7 +944,123 @@ async fn updates_the_runtime_session_cwd_on_cross_cwd_session_replacement() {
             std::fs::canonicalize(second_dir.path()).expect("canonical")
         );
         first.dispose().await;
-        second.dispose().await;
+    })
+    .await;
+}
+
+const WRITER_LEASE_CHILD_PATH: &str = "KIANA_RESUME_LEASE_CHILD_PATH";
+const WRITER_LEASE_CHILD_READY: &str = "KIANA_RESUME_LEASE_CHILD_READY";
+const WRITER_LEASE_CHILD_RELEASE: &str = "KIANA_RESUME_LEASE_CHILD_RELEASE";
+
+struct WriterLeaseChild(std::process::Child);
+
+impl Drop for WriterLeaseChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn hold_session_writer_lease_child() {
+    let Ok(session_file) = std::env::var(WRITER_LEASE_CHILD_PATH) else {
+        return;
+    };
+    let ready_file = std::env::var(WRITER_LEASE_CHILD_READY).expect("ready file");
+    let release_file = std::env::var(WRITER_LEASE_CHILD_RELEASE).expect("release file");
+    let mut manager = SessionManager::open(&session_file, None, None).expect("child open");
+    manager
+        .acquire_existing_writer_lease()
+        .expect("child acquires writer lease");
+    std::fs::write(&ready_file, "ready").expect("write ready file");
+    while !std::path::Path::new(&release_file).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[tokio::test]
+async fn refusing_a_busy_resume_keeps_the_current_session_usable() {
+    run(async {
+        let current_dir = tempfile::tempdir().expect("current");
+        let target_dir = tempfile::tempdir().expect("target");
+        let current = runtime_host(RuntimeHostOptions {
+            cwd: Some(current_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await;
+        current
+            .runtime
+            .session()
+            .prompt("current session".to_string(), PromptOptions::default())
+            .await
+            .expect("current prompt");
+        let current_session_id = current.runtime.session().session_id();
+
+        let target_session_dir = target_dir.path().join("sessions");
+        let mut target_session = SessionManager::create(
+            target_dir.path().to_str().unwrap(),
+            Some(target_session_dir.to_str().unwrap()),
+            None,
+        )
+        .expect("target session");
+        target_session
+            .append_message(AgentMessage::Standard(Message::User(
+                kiana_ai::types::UserMessage {
+                    role: kiana_ai::types::UserRole::User,
+                    content: kiana_ai::types::UserContent::Text("target".to_string()),
+                    timestamp: 0,
+                },
+            )))
+            .expect("persist target session");
+        let target_session_file = target_session
+            .get_session_file()
+            .expect("target file")
+            .to_string();
+        drop(target_session);
+
+        let ready_file = target_dir.path().join("writer-ready");
+        let release_file = target_dir.path().join("writer-release");
+        let mut child = WriterLeaseChild(
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "hold_session_writer_lease_child", "--nocapture"])
+                .env(WRITER_LEASE_CHILD_PATH, &target_session_file)
+                .env(WRITER_LEASE_CHILD_READY, &ready_file)
+                .env(WRITER_LEASE_CHILD_RELEASE, &release_file)
+                .spawn()
+                .expect("spawn lease holder"),
+        );
+        let mut lease_acquired = false;
+        for _ in 0..500 {
+            if ready_file.exists() {
+                lease_acquired = true;
+                break;
+            }
+            if child.0.try_wait().expect("poll lease holder").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(lease_acquired, "child did not acquire the writer lease");
+
+        let result = current
+            .runtime
+            .switch_session(&target_session_file, None)
+            .await;
+        std::fs::write(&release_file, "release").expect("release child");
+        let child_status = child.0.wait().expect("wait for lease holder");
+        assert!(child_status.success(), "lease holder failed");
+
+        let error = result.expect_err("another process owns the target writer lease");
+        assert!(error.to_string().contains("Session file is busy"));
+        assert_eq!(current.runtime.session().session_id(), current_session_id);
+        current
+            .runtime
+            .session()
+            .prompt("still usable".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt after rejected resume");
+
+        current.dispose().await;
     })
     .await;
 }

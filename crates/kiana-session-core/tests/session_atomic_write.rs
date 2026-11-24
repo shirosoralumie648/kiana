@@ -37,7 +37,7 @@ fn temp_files(dir: &str) -> Vec<String> {
 
 #[test]
 fn failed_rewrite_leaves_the_old_file_byte_identical() {
-    let (temp, dir) = temp_path("kiana-atomic-fail-");
+    let (_temp, dir) = temp_path("kiana-atomic-fail-");
     let file = format!("{dir}/session.jsonl");
     let original = v1_session_content();
     std::fs::write(&file, original).unwrap();
@@ -59,18 +59,24 @@ fn failed_rewrite_leaves_the_old_file_byte_identical() {
     let result = SessionManager::open(&file, Some(&dir), None);
 
     std::fs::set_permissions(&dir, permissions).unwrap();
-    assert!(result.is_err(), "read-only directory must fail the migration rewrite");
+    assert!(
+        result.is_err(),
+        "read-only directory must fail the migration rewrite"
+    );
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         original,
         "failed rewrite must not truncate or partially replace the old file"
     );
-    assert!(temp_files(&dir).is_empty(), "failed rewrite must clean its temp file");
+    assert!(
+        temp_files(&dir).is_empty(),
+        "failed rewrite must clean its temp file"
+    );
 }
 
 #[test]
 fn successful_rewrite_is_line_complete_and_leaves_no_temp() {
-    let (temp, dir) = temp_path("kiana-atomic-ok-");
+    let (_temp, dir) = temp_path("kiana-atomic-ok-");
     let file = format!("{dir}/empty.jsonl");
     std::fs::write(&file, "").unwrap();
 
@@ -78,20 +84,24 @@ fn successful_rewrite_is_line_complete_and_leaves_no_temp() {
     assert!(manager.is_persisted());
 
     let bytes = std::fs::read(&file).unwrap();
-    assert!(bytes.ends_with(b"\n"), "rewritten session must end with a newline");
+    assert!(
+        bytes.ends_with(b"\n"),
+        "rewritten session must end with a newline"
+    );
     assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 1);
-    let first: serde_json::Value = serde_json::from_slice(
-        bytes.split(|byte| *byte == b'\n').next().unwrap(),
-    )
-    .unwrap();
+    let first: serde_json::Value =
+        serde_json::from_slice(bytes.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
     assert_eq!(first["type"], "session");
-    assert!(temp_files(&dir).is_empty(), "no temp files may survive a successful rewrite");
+    assert!(
+        temp_files(&dir).is_empty(),
+        "no temp files may survive a successful rewrite"
+    );
     drop(manager);
 }
 
 #[test]
 fn stale_temp_files_are_reclaimed_on_rewrite() {
-    let (temp, dir) = temp_path("kiana-atomic-stale-");
+    let (_temp, dir) = temp_path("kiana-atomic-stale-");
     let file = format!("{dir}/empty.jsonl");
     std::fs::write(&file, "").unwrap();
     let stale = format!("{dir}/.empty.jsonl.tmp.999.1");
@@ -99,6 +109,9 @@ fn stale_temp_files_are_reclaimed_on_rewrite() {
 
     let _manager = SessionManager::open(&file, Some(&dir), None).unwrap();
 
-    assert!(!Path::new(&stale).exists(), "stale temp from a crashed writer must be reclaimed");
+    assert!(
+        !Path::new(&stale).exists(),
+        "stale temp from a crashed writer must be reclaimed"
+    );
     assert!(temp_files(&dir).is_empty());
 }

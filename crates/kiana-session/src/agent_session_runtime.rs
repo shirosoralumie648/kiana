@@ -622,8 +622,12 @@ impl AgentSessionRuntime {
         }
 
         let previous_session_file = session.session_file();
-        let session_manager =
+        let mut session_manager =
             SessionManager::open(session_path, None, options.cwd_override.as_deref())?;
+        // Take ownership before tearing down the active session. AgentSession construction records
+        // a busy lease as a permanent execution refusal, so discovering it after teardown would
+        // replace a usable session with one that cannot run.
+        session_manager.acquire_existing_writer_lease()?;
         let cwd = self.cwd();
         assert_session_cwd(&session_manager, &cwd)
             .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
@@ -989,10 +993,10 @@ impl AgentSessionRuntime {
     /// 3. **决定目标文件名**：与源文件同名则原地导入（不复制）；否则撞名时从 1 起追加
     ///    `name-1.ext`、`name-2.ext` … 后缀。
     /// 4. **替换骨架**：`before_switch("resume", destinationPath)`（可取消）→
-    ///    `copy_file_exclusive`（`COPYFILE_EXCL` 语义）→ `SessionManager::open` +
-    ///    cwd 校验 → teardown → 工厂重建 → apply。与 `switch_session` 不同，本方法
-    ///    不向 `finish_session_replacement` 传 `with_session`（TS 伪代码同样调用
-    ///    无参的 `finishSessionReplacement()`）。
+    ///    暂存并打开副本校验 cwd → `copy_file_exclusive`（`COPYFILE_EXCL` 语义）→ 打开
+    ///    最终文件 → teardown → 工厂重建 → apply。与 `switch_session` 不同，本方法不向
+    ///    `finish_session_replacement` 传 `with_session`（TS 伪代码同样调用无参的
+    ///    `finishSessionReplacement()`）。
     ///
     /// 复制失败的错误文本、权限保留等行为由 `tests/agent_session_runtime.rs` 的
     /// `import_maps_copyfile_failures_to_node_error_text`、
@@ -1061,14 +1065,73 @@ impl AgentSessionRuntime {
 
         let previous_session_file = session.session_file();
         if !source_already_stored {
-            copy_file_exclusive(&resolved_path, &destination_path)?;
+            let staging_template = std::env::temp_dir()
+                .join("kiana-import-XXXXXX")
+                .to_string_lossy()
+                .into_owned();
+            let staging_dir = tempfile::Builder::new()
+                .prefix("kiana-import-")
+                .tempdir()
+                .map_err(|error| {
+                    AgentSessionRuntimeError::Other(node_fs_error(
+                        &error,
+                        "mkdtemp",
+                        &staging_template,
+                        None,
+                    ))
+                })?;
+            let staging_path = staging_dir.path().join(&basename);
+            let staging_path_string = staging_path.to_string_lossy().into_owned();
+            let source_metadata = std::fs::metadata(&resolved_path).map_err(|error| {
+                AgentSessionRuntimeError::Other(node_fs_error(
+                    &error,
+                    "copyfile",
+                    &resolved_path,
+                    Some(&destination_path),
+                ))
+            })?;
+            if source_metadata.is_dir() {
+                return Err(AgentSessionRuntimeError::Other(format!(
+                    "EISDIR: illegal operation on a directory, copyfile '{}' -> '{}'",
+                    resolved_path, destination_path
+                )));
+            }
+            std::fs::copy(&resolved_path, &staging_path).map_err(|error| {
+                AgentSessionRuntimeError::Other(node_fs_error(
+                    &error,
+                    "copyfile",
+                    &resolved_path,
+                    Some(&destination_path),
+                ))
+            })?;
+            std::fs::set_permissions(&staging_path, source_metadata.permissions()).map_err(
+                |error| {
+                    AgentSessionRuntimeError::Other(node_fs_error(
+                        &error,
+                        "copyfile",
+                        &resolved_path,
+                        Some(&destination_path),
+                    ))
+                },
+            )?;
+
+            let validation_manager =
+                SessionManager::open(&staging_path_string, Some(&session_dir), cwd_override)?;
+            let cwd = self.cwd();
+            assert_session_cwd(&validation_manager, &cwd)
+                .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
+            drop(validation_manager);
+
+            copy_file_exclusive(&staging_path_string, &destination_path, &resolved_path)?;
         }
 
         let session_manager =
             SessionManager::open(&destination_path, Some(&session_dir), cwd_override)?;
-        let cwd = self.cwd();
-        assert_session_cwd(&session_manager, &cwd)
-            .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
+        if source_already_stored {
+            let cwd = self.cwd();
+            assert_session_cwd(&session_manager, &cwd)
+                .map_err(AgentSessionRuntimeError::MissingSessionCwd)?;
+        }
         let services = self.services();
         self.teardown_current(
             &session,
@@ -1269,23 +1332,32 @@ fn extract_user_message_text(message: &AgentMessage) -> String {
 /// **保留源文件权限**（libuv 的 `uv_fs_copyfile` 在 `fchmod` 里写入源 `st_mode`）。
 /// 用 `create_new(true)` 保证 `COPYFILE_EXCL` 的原子性（不做先检查后打开的竞态窗口）；
 /// 复制中途失败时删除半成品目标文件，再返回 Node 风格错误文本（import_* 测试锁定）。
-fn copy_file_exclusive(source: &str, destination: &str) -> Result<(), AgentSessionRuntimeError> {
+fn copy_file_exclusive(
+    source: &str,
+    destination: &str,
+    error_source: &str,
+) -> Result<(), AgentSessionRuntimeError> {
     use std::io::{Read, Write};
     let source_metadata = std::fs::metadata(source).map_err(|error| {
         AgentSessionRuntimeError::Other(node_fs_error(
             &error,
             "copyfile",
-            source,
+            error_source,
             Some(destination),
         ))
     })?;
     if source_metadata.is_dir() {
         return Err(AgentSessionRuntimeError::Other(format!(
-            "EISDIR: illegal operation on a directory, copyfile '{source}' -> '{destination}'"
+            "EISDIR: illegal operation on a directory, copyfile '{error_source}' -> '{destination}'"
         )));
     }
     let copyfile_error = |error: &std::io::Error| {
-        AgentSessionRuntimeError::Other(node_fs_error(error, "copyfile", source, Some(destination)))
+        AgentSessionRuntimeError::Other(node_fs_error(
+            error,
+            "copyfile",
+            error_source,
+            Some(destination),
+        ))
     };
     let mut input = std::fs::File::open(source).map_err(|error| copyfile_error(&error))?;
     let mut output = std::fs::OpenOptions::new()
