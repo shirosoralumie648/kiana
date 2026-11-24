@@ -1,7 +1,7 @@
 //! `utils/changelog.ts` 的移植测试（`test/changelog.test.ts` 的全部用例 + 源码行为补充）。
 //!
-//! 链接改写的期望值来自 TS 参考实现（`node` 直接跑 `normalizeChangelogLinks`），
-//! `parseChangelog` 的 fixture 与输出也逐字取自参考实现。
+//! 链接路径改写遵循 TS 参考实现；仓库链接改为当前 Rust 仓库地址。`parseChangelog`
+//! 的 fixture 与输出逐字取自参考实现。
 
 use std::path::Path;
 
@@ -31,10 +31,10 @@ fn rewrites_package_relative_links_to_tag_pinned_source_links() {
     assert_eq!(
         normalize_changelog_links(&markdown, &entry()),
         [
-            "[Project Trust](https://github.com/earendil-works/kiana/blob/v0.79.0/packages/coding-agent/README.md#project-trust)",
-            "[Extensions](https://github.com/earendil-works/kiana/blob/v0.79.0/packages/coding-agent/docs/extensions.md#project_trust)",
-            "[Examples](https://github.com/earendil-works/kiana/tree/v0.79.0/packages/coding-agent/examples/extensions/)",
-            "[Root README](https://github.com/earendil-works/kiana/blob/v0.79.0/README.md#supply-chain-hardening)",
+            "[Project Trust](https://github.com/shirosoralumie648/kiana/blob/v0.79.0/packages/coding-agent/README.md#project-trust)",
+            "[Extensions](https://github.com/shirosoralumie648/kiana/blob/v0.79.0/packages/coding-agent/docs/extensions.md#project_trust)",
+            "[Examples](https://github.com/shirosoralumie648/kiana/tree/v0.79.0/packages/coding-agent/examples/extensions/)",
+            "[Root README](https://github.com/shirosoralumie648/kiana/blob/v0.79.0/README.md#supply-chain-hardening)",
         ]
         .join("\n")
     );
@@ -45,6 +45,7 @@ fn canonicalizes_old_repository_urls_without_changing_external_links() {
     let markdown = [
         "[#5167](https://github.com/earendil-works/kiana-mono/pull/5167)",
         "[#4163](https://github.com/badlogic/kiana-mono/issues/4163)",
+        "[Old Kiana](https://github.com/earendil-works/kiana/issues/4163)",
         "[Agent README](https://github.com/badlogic/kiana-mono/blob/main/packages/agent/README.md)",
         "[External](https://example.com/docs)",
         "[Local anchor](#settings)",
@@ -54,9 +55,10 @@ fn canonicalizes_old_repository_urls_without_changing_external_links() {
     assert_eq!(
         normalize_changelog_links(&markdown, "0.79.0"),
         [
-            "[#5167](https://github.com/earendil-works/kiana/pull/5167)",
-            "[#4163](https://github.com/earendil-works/kiana/issues/4163)",
-            "[Agent README](https://github.com/earendil-works/kiana/blob/v0.79.0/packages/agent/README.md)",
+            "[#5167](https://github.com/shirosoralumie648/kiana/pull/5167)",
+            "[#4163](https://github.com/shirosoralumie648/kiana/issues/4163)",
+            "[Old Kiana](https://github.com/shirosoralumie648/kiana/issues/4163)",
+            "[Agent README](https://github.com/shirosoralumie648/kiana/blob/v0.79.0/packages/agent/README.md)",
             "[External](https://example.com/docs)",
             "[Local anchor](#settings)",
         ]
@@ -64,48 +66,48 @@ fn canonicalizes_old_repository_urls_without_changing_external_links() {
     );
 }
 
-/// 期望值由 TS 参考实现逐条生成（`normalizeChangelogLinks(case, "1.2.3")`）。
+/// 路径归一化用例遵循 TS 参考实现，输出指向当前 Rust 仓库。
 #[test]
 fn matches_reference_link_rewriting_table() {
     let cases = [
         (
             "[a](docs/x.md?raw=1#frag)",
-            "[a](https://github.com/earendil-works/kiana/blob/v1.2.3/packages/coding-agent/docs/x.md?raw=1#frag)",
+            "[a](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/packages/coding-agent/docs/x.md?raw=1#frag)",
         ),
         (
             "[x](/packages/agent/README.md)",
-            "[x](https://github.com/earendil-works/kiana/blob/v1.2.3/packages/agent/README.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/packages/agent/README.md)",
         ),
         ("[x](../../../README.md)", "[x](../../../README.md)"),
         (
             "[x](docs/new%20file.md)",
-            "[x](https://github.com/earendil-works/kiana/blob/v1.2.3/packages/coding-agent/docs/new%2520file.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/packages/coding-agent/docs/new%2520file.md)",
         ),
         (
             "[x](foo)",
-            "[x](https://github.com/earendil-works/kiana/tree/v1.2.3/packages/coding-agent/foo)",
+            "[x](https://github.com/shirosoralumie648/kiana/tree/v1.2.3/packages/coding-agent/foo)",
         ),
         (
             "[x](./foo/)",
-            "[x](https://github.com/earendil-works/kiana/tree/v1.2.3/packages/coding-agent/foo/)",
+            "[x](https://github.com/shirosoralumie648/kiana/tree/v1.2.3/packages/coding-agent/foo/)",
         ),
         (
             "[x](a\\b\\c.md)",
-            "[x](https://github.com/earendil-works/kiana/blob/v1.2.3/packages/coding-agent/a/b/c.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/packages/coding-agent/a/b/c.md)",
         ),
         (
             "![img](pic.png)",
-            "![img](https://github.com/earendil-works/kiana/blob/v1.2.3/packages/coding-agent/pic.png)",
+            "![img](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/packages/coding-agent/pic.png)",
         ),
         (
             "[x](a.md \"title\")",
-            "[x](https://github.com/earendil-works/kiana/blob/v1.2.3/packages/coding-agent/a.md \"title\")",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/packages/coding-agent/a.md \"title\")",
         ),
         ("[x](#anchor)", "[x](#anchor)"),
         ("[x](//example.com/a)", "[x](//example.com/a)"),
         (
             "[x](https://github.com/badlogic/kiana-mono)",
-            "[x](https://github.com/earendil-works/kiana)",
+            "[x](https://github.com/shirosoralumie648/kiana)",
         ),
         (
             "[x](https://github.com/badlogic/kiana-mono-other/a)",
@@ -113,21 +115,21 @@ fn matches_reference_link_rewriting_table() {
         ),
         (
             "[x](https://github.com/earendil-works/kiana-mono/tree/main/packages/agent/)",
-            "[x](https://github.com/earendil-works/kiana/tree/v1.2.3/packages/agent/)",
+            "[x](https://github.com/shirosoralumie648/kiana/tree/v1.2.3/packages/agent/)",
         ),
         (
             "[x](docs/../README.md)",
-            "[x](https://github.com/earendil-works/kiana/blob/v1.2.3/packages/coding-agent/README.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/packages/coding-agent/README.md)",
         ),
         ("[x](?q=1)", "[x](?q=1)"),
         ("[x](#f?q)", "[x](#f?q)"),
         (
-            "[x](https://github.com/earendil-works/kiana/blob/master/a/b.md)",
-            "[x](https://github.com/earendil-works/kiana/blob/v1.2.3/a/b.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/master/a/b.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/v1.2.3/a/b.md)",
         ),
         (
-            "[x](https://github.com/earendil-works/kiana/blob/feature/a/b.md)",
-            "[x](https://github.com/earendil-works/kiana/blob/feature/a/b.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/feature/a/b.md)",
+            "[x](https://github.com/shirosoralumie648/kiana/blob/feature/a/b.md)",
         ),
     ];
 
@@ -145,7 +147,7 @@ fn keeps_text_outside_links_untouched_and_handles_multiple_links() {
     let markdown = "intro [a](a.md) middle [b](dir/) tail";
     assert_eq!(
         normalize_changelog_links(markdown, "1.0.0"),
-        "intro [a](https://github.com/earendil-works/kiana/blob/v1.0.0/packages/coding-agent/a.md) middle [b](https://github.com/earendil-works/kiana/tree/v1.0.0/packages/coding-agent/dir/) tail"
+        "intro [a](https://github.com/shirosoralumie648/kiana/blob/v1.0.0/packages/coding-agent/a.md) middle [b](https://github.com/shirosoralumie648/kiana/tree/v1.0.0/packages/coding-agent/dir/) tail"
     );
 }
 

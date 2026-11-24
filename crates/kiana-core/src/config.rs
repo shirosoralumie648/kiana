@@ -1130,7 +1130,7 @@ pub fn get_self_update_unavailable_instruction(
     let (_, install_spec) = normalize_self_update_package_target(&target);
     let method = detect_install_method();
     if method == InstallMethod::BunBinary {
-        return "Download from: https://github.com/earendil-works/kiana/releases/latest"
+        return "Download from: https://github.com/shirosoralumie648/kiana/releases/latest"
             .to_string();
     }
     let command = get_self_update_command_for_method(method, package_name, &target, npm_command);

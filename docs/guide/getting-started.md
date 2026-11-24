@@ -17,7 +17,7 @@ macOS（arm64 / x86_64）与 Windows x86_64 构建产物，但这些平台尚未
 ## 1. 安装
 
 发布产物由 `.github/workflows/release.yml` 在推送 `v*` tag 时构建，并上传到
-[GitHub Releases](https://github.com/earendil-works/kiana/releases)。每个平台一个压缩包，
+[GitHub Releases](https://github.com/shirosoralumie648/kiana/releases)。每个平台一个压缩包，
 release 页面另附一个 `SHA256SUMS`。
 
 截至本页编写时，仓库还没有通过这个工作流发布过任何版本。第一个 release 出现之前，请使用
@@ -46,7 +46,7 @@ release 页面另附一个 `SHA256SUMS`。
 ```bash
 TAG=v0.1.0-alpha
 PLATFORM=linux-x86_64
-BASE="https://github.com/earendil-works/kiana/releases/download/${TAG}"
+BASE="https://github.com/shirosoralumie648/kiana/releases/download/${TAG}"
 curl -LO "${BASE}/kiana-${TAG}-${PLATFORM}.tar.gz"
 curl -LO "${BASE}/SHA256SUMS"
 ```
@@ -56,7 +56,7 @@ Windows PowerShell：
 ```powershell
 $Tag = "v0.1.0-alpha"
 $Platform = "windows-x86_64"
-$Base = "https://github.com/earendil-works/kiana/releases/download/$Tag"
+$Base = "https://github.com/shirosoralumie648/kiana/releases/download/$Tag"
 Invoke-WebRequest -Uri "$Base/kiana-$Tag-$Platform.zip" -OutFile "kiana-$Tag-$Platform.zip"
 Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile "SHA256SUMS"
 ```
@@ -123,7 +123,7 @@ kiana.exe --version
 没有对应平台的发布包，或需要自己审计构建时：
 
 ```bash
-git clone https://github.com/earendil-works/kiana.git
+git clone https://github.com/shirosoralumie648/kiana.git
 cd kiana
 cargo build --release -p kiana-coding-agent
 ./target/release/kiana --version

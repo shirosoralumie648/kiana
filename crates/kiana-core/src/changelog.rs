@@ -72,8 +72,8 @@ use crate::management_http::{FetchError, FetchRetryOptions, fetch_with_retry};
 // changelog
 // ===========================================================================
 
-/// `GITHUB_REPO`（TS 逐字）。
-const GITHUB_REPO: &str = "earendil-works/kiana";
+/// Repository hosting this Kiana build.
+const GITHUB_REPO: &str = "shirosoralumie648/kiana";
 
 /// `CHANGELOG_LINK_BASE_PATH`（TS 逐字）。
 const CHANGELOG_LINK_BASE_PATH: &str = "packages/coding-agent";
@@ -84,11 +84,13 @@ const CHANGELOG_LINK_BASE_PATH: &str = "packages/coding-agent";
 /// 供行内链接正则与版本标题正则使用。
 const JS_WHITESPACE_CHARS: &str = r"\t\n\x{0B}\f\r \x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
 
-/// `LEGACY_REPO_RE = /^https:\/\/github\.com\/(?:badlogic|earendil-works)\/kiana-mono(?=\/|$)/`。
+/// Upstream repository URLs that should be rewritten to this Kiana repository.
 ///
 /// Rust regex 不支持 lookahead；把 `(?=\/|$)` 改写成捕获 `(\/|$)`，替换时把捕获原样保留。
 static LEGACY_REPO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^https://github\.com/(?:badlogic|earendil-works)/kiana-mono(/|$)")
+    Regex::new(
+        r"^https://github\.com/(?:(?:badlogic|earendil-works)/kiana-mono|earendil-works/kiana)(/|$)",
+    )
         .expect("legacy repo regex is valid")
 });
 
@@ -198,8 +200,8 @@ pub fn normalize_changelog_links<'a>(
 }
 
 fn normalize_changelog_link_target(target: &str, tag: &str) -> String {
-    // 阶段 1：把旧仓库 URL（`badlogic|earendil-works/kiana-mono`）的**前缀**替换成新仓库。
-    // `target.replace(LEGACY_REPO_RE, "https://github.com/earendil-works/kiana")`：只替换匹配到的
+    // 阶段 1：把上游仓库 URL 的**前缀**替换成本仓库。
+    // `target.replace(LEGACY_REPO_RE, "https://github.com/shirosoralumie648/kiana")`：只替换匹配到的
     // 前缀，其余路径原样保留（`(?=\/|$)` 的 lookahead 改写成捕获 `$1`）。
     let legacy_replacement = format!("https://github.com/{GITHUB_REPO}${{1}}");
     let mut canonical = LEGACY_REPO_RE
