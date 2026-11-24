@@ -581,19 +581,14 @@ async fn tries_xclip_and_xsel_after_wl_copy_fails() {
 }
 
 #[tokio::test]
-async fn local_linux_failure_does_not_report_an_unverified_osc52_write_as_success() {
-    // #9618 的回归测试。
+async fn local_linux_failure_falls_back_to_terminal_osc52() {
     let harness = make_io("linux", &[("DISPLAY", ":0")]).with_commands(|_| None);
 
-    let error = copy_to_clipboard_with("hello", &harness.io)
+    copy_to_clipboard_with("hello", &harness.io)
         .await
-        .expect_err("must fail");
-    assert_eq!(
-        error.message(),
-        "Clipboard unavailable: install `xclip` or `xsel`, or check X11 access"
-    );
+        .expect("copied via terminal OSC 52 fallback");
     assert_eq!(harness.commands.names(), ["xclip", "xsel"]);
-    assert!(harness.writes().is_empty());
+    assert_eq!(harness.writes(), vec![osc52("hello")]);
 }
 
 #[tokio::test]
@@ -737,21 +732,18 @@ async fn wsl_with_a_display_prefers_the_linux_clipboard_tools() {
 }
 
 #[tokio::test]
-async fn reports_the_wayland_clipboard_tool_instead_of_the_x11_fallback() {
+async fn failed_wayland_and_x11_clipboard_tools_fall_back_to_terminal_osc52() {
     let harness = make_io(
         "linux",
         &[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")],
     )
     .with_commands(|_| None);
 
-    let error = copy_to_clipboard_with("hello", &harness.io)
+    copy_to_clipboard_with("hello", &harness.io)
         .await
-        .expect_err("must fail");
-    assert_eq!(
-        error.message(),
-        "Clipboard unavailable: install `wl-clipboard` (`wl-copy`) or check Wayland access"
-    );
+        .expect("copied via terminal OSC 52 fallback");
     assert_eq!(harness.commands.names(), ["wl-copy", "xclip", "xsel"]);
+    assert_eq!(harness.writes(), vec![osc52("hello")]);
 }
 
 #[tokio::test]

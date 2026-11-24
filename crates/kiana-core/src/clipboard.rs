@@ -46,11 +46,8 @@
 //!    不再回退（#7248：空的 Wayland 内容不能回落到陈旧的 X11 剪贴板）。原生读取的拒绝被
 //!    吞掉，只有非空文本才返回 `Some`。
 //! 2. 写入 [`copy_to_clipboard`]：非 Linux 的原生 `set_text` → 平台命令链 → WSL 专项
-//!    （`WT_SESSION` 时先试 OSC 52，超限或失败再走 PowerShell）→ 远程会话或
-//!    「未成功且 headless」时的 OSC 52。远程会话在原生/命令写入成功后**仍**会发一次
-//!    OSC 52，因为结果要到达客户端终端（#10114、#10826、#10835）；没有远程标记的本地
-//!    会话不会为了兜底而发（Linux 的 headless 会话除外），因为 OSC 52 无法验证是否真的
-//!    到达终端（#9618）。
+//!    （`WT_SESSION` 时先试 OSC 52，超限或失败再走 PowerShell）→ Linux 命令链失败时的
+//!    OSC 52 回退；远程会话在原生/命令写入成功后也会发一次 OSC 52，以到达客户端终端。
 //! 3. 打开浏览器 [`open_browser`]：同步 spawn 平台启动器后立即返回，不等待、不报错。
 //!
 //! # 失败模式
@@ -529,8 +526,7 @@ pub fn emit_osc52_to(text: &str, out: &mut dyn std::io::Write) -> bool {
 ///
 /// 流程：写 `mode(0o600)` 临时文件 → `wslpath -w` 转 Windows 路径（超时 1000 ms）→
 /// `powershell.exe -NoProfile -Command "Set-Clipboard ..."`（超时 5000 ms）→ 无条件删除
-/// 临时文件。任一步失败返回 `false`；调用方仅在远程会话或未成功且 headless 时补发 OSC 52，
-/// 其余情况直接进入错误文案选择。文件名带随机 UUID，每次调用都会生成新路径。
+/// 临时文件。任一步失败返回 `false`；调用方会尝试 OSC 52 回退。文件名带随机 UUID，每次调用都会生成新路径。
 async fn copy_via_windows_clipboard(io: &ClipboardTestIo, text: &str) -> bool {
     let tmp_file = node_tmpdir().join(format!("kiana-wsl-clip-{}.txt", uuid::Uuid::new_v4()));
     let result = copy_via_windows_clipboard_inner(io, text, &tmp_file).await;
@@ -697,7 +693,7 @@ pub async fn read_clipboard_file_paths_with(
 /// 2. 未成功则命令链（darwin `pbcopy`、win32 `clip`、其它 `termux-clipboard-set` / `wl-copy` /
 ///    `xclip` / `xsel`，`input: text`，timeout 5000，首个成功即停）；
 /// 3. Linux+WSL 且仍未成功：`WT_SESSION` 时先 OSC 52，否则走 `copyViaWindowsClipboard`；
-/// 4. headless（Linux 且无 `DISPLAY`/`WAYLAND_DISPLAY`/`TERMUX_VERSION`）或远程会话 → OSC 52；
+/// 4. Linux 剪贴板命令失败或远程会话 → OSC 52；
 /// 5. 失败文案见 [`ClipboardUnavailableError`]。
 pub async fn copy_to_clipboard(text: &str) -> Result<(), ClipboardUnavailableError> {
     copy_to_clipboard_with(text, &ClipboardTestIo::from_process()).await
@@ -780,14 +776,10 @@ pub async fn copy_to_clipboard_with(
     }
 
     // 阶段 4：最后的 OSC 52 通路。`!osc52_emitted` 防止与阶段 3 重复写序列。
-    // OSC 52 无法验证，因此有 display 的桌面会话报告失败（#9618）。没有 display 时终端是唯一
-    // 的剪贴板通路（容器、没有 WSLg 的 WSL），远程会话则总是发 OSC 52 以到达客户端剪贴板。
-    let headless = platform == "linux"
-        && !env_truthy(env, "DISPLAY")
-        && !env_truthy(env, "WAYLAND_DISPLAY")
-        && !env_truthy(env, "TERMUX_VERSION");
+    // 桌面剪贴板工具不可用时也尝试终端回退，兼容通过远程开发环境提供剪贴板的终端。
     let mut oversized = false;
-    if !osc52_emitted && (is_remote_session(env) || (!copied && headless)) {
+    let linux_fallback = platform == "linux" && !copied;
+    if !osc52_emitted && (is_remote_session(env) || linux_fallback) {
         if emit_osc52_with(text, &*io.write_stdout) {
             copied = true;
         } else {
