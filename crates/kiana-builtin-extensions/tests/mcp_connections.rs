@@ -103,6 +103,7 @@ fn test_transport(inner: InMemoryTransport, hook: Option<SendHook>) -> Arc<dyn M
 struct FakeOptions {
     methods: Arc<Mutex<Vec<String>>>,
     no_tools: bool,
+    close_after_tool_call: bool,
     /// 作为 `capabilities.resources` 发送的原始值；`None` 表示不发送该键
     /// （TS 测试里是 `...(options.resources ? { resources: {} } : {})`）。
     resources: Option<Value>,
@@ -124,6 +125,13 @@ async fn fake_server(options: FakeOptions) -> (Arc<dyn McpTransport>, InMemoryTr
         }
         let method = message["method"].as_str().unwrap_or("").to_string();
         methods.lock().unwrap().push(method.clone());
+        if method == "tools/call" && options.close_after_tool_call {
+            let server = server.clone();
+            tokio::spawn(async move {
+                server.close().await.unwrap();
+            });
+            return Ok(());
+        }
         let id = message["id"].clone();
         let response = if method == "initialize" {
             let mut capabilities = serde_json::Map::new();
@@ -280,11 +288,15 @@ async fn starts_a_new_session_and_retries_once_when_the_session_expired() {
     first_pair.server.start().await.unwrap();
     // 第一个传输上的每次 tools/call 都模拟 HTTP 传输对未知会话的 404（TS 永久替换 `send`），
     // 两个并发调用都必须走会话过期重试。
+    let rejected_requests = Arc::new(tokio::sync::Semaphore::new(0));
+    let rejections = Arc::clone(&rejected_requests);
     let hook_transport = TestTransport {
         inner: first_pair.client.clone(),
-        hook: Some(Arc::new(|message: &Value| {
-            (message.get("method").and_then(Value::as_str) == Some("tools/call"))
-                .then(|| McpTransportError::session_expired("gone"))
+        hook: Some(Arc::new(move |message: &Value| {
+            (message.get("method").and_then(Value::as_str) == Some("tools/call")).then(|| {
+                rejections.add_permits(1);
+                McpTransportError::session_expired("gone")
+            })
         })),
     };
     let normal = fake_server(FakeOptions::default()).await;
@@ -297,10 +309,22 @@ async fn starts_a_new_session_and_retries_once_when_the_session_expired() {
         ConnectOptions::default(),
     );
     let request_options = McpRequestOptions::new();
-    let (first, second) = futures::join!(
-        connection.call_tool("echo", json!({}), &request_options),
-        connection.call_tool("echo", json!({}), &request_options)
-    );
+    connection.get_client().await.unwrap();
+    let calls = async {
+        futures::join!(
+            connection.call_tool("echo", json!({}), &request_options),
+            connection.call_tool("echo", json!({}), &request_options)
+        )
+    };
+    tokio::pin!(calls);
+    assert!(futures::poll!(&mut calls).is_pending());
+    // Both requests receive their own 404 before either caller can retire the transport.
+    let _rejections =
+        tokio::time::timeout(Duration::from_secs(5), rejected_requests.acquire_many(2))
+            .await
+            .expect("both calls should receive a session-expired response")
+            .unwrap();
+    let (first, second) = calls.await;
     assert_eq!(
         result_value(&first.unwrap()),
         json!({"content": [{"type": "text", "text": "ok"}]})
@@ -310,6 +334,38 @@ async fn starts_a_new_session_and_retries_once_when_the_session_expired() {
         json!({"content": [{"type": "text", "text": "ok"}]})
     );
     assert_eq!(opened.load(Ordering::SeqCst), 2);
+    assert!(
+        first_pair.client.start().await.is_err(),
+        "the expired HTTP session transport should be closed before retry"
+    );
+    connection.close().await;
+}
+
+#[tokio::test]
+async fn does_not_replay_a_tool_call_when_the_server_disconnects_before_replying() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let (first, _server) = fake_server(FakeOptions {
+        methods: Arc::clone(&received),
+        close_after_tool_call: true,
+        ..FakeOptions::default()
+    })
+    .await;
+    let (second, _replacement) = fake_server(FakeOptions::default()).await;
+    let (connection, opened) = connect(
+        entry("fake", json!({"command": "unused"})),
+        vec![simple_factory(first), simple_factory(second)],
+        ConnectOptions::default(),
+    );
+    let error = connection
+        .call_tool("echo", json!({}), &McpRequestOptions::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.name(), "McpConnectionClosedError");
+    assert_eq!(
+        *received.lock().unwrap(),
+        ["initialize", "tools/list", "tools/call"]
+    );
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
     connection.close().await;
 }
 

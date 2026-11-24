@@ -6175,24 +6175,25 @@ impl JsCallback {
 /// 驱动一个 JS `AssistantMessageEventStream`（async iterable），把事件推入 Rust 流。
 ///
 /// 按 async iterable 协议驱动：先取 `[Symbol.asyncIterator]()`，
-/// 再反复 `next()` 直到 `done`。失败处理：取迭代器失败或 `next()` 被拒绝时记录
-/// `tracing::error!` 并 `end_without_result()`；`done`、缺 `value`、Rust 流已关闭时
-/// 直接结束循环；无法反序列化的事件记录 `tracing::warn!` 后跳过（TS 里自定义事件是透传的，
-/// Rust 的枚举没有对应形态）。
+/// 再反复 `next()` 直到 `done`。JS 回调、迭代器创建或 `next()` 失败时会记录日志并发出
+/// 标准终态错误事件，让事件消费者和 `result()` 等待者都能结束。`done`、缺 `value`、Rust
+/// 流已关闭时直接结束循环；无法反序列化的事件记录 `tracing::warn!` 后跳过（TS 里自定义事件
+/// 是透传的，Rust 的枚举没有对应形态）。
 async fn pump_js_stream(
     stream: kiana_ai::event_stream::AssistantMessageEventStream,
     callback: JsCallback,
     args: Vec<JsArg>,
+    model: kiana_ai::types::Model,
 ) {
     let Some(engine) = current_engine() else {
-        stream.end_without_result();
+        end_js_stream_with_error(&stream, &model, engine_missing_error());
         return;
     };
     let value = match callback.call_persistent(args) {
         Ok(value) => value,
         Err(error) => {
             tracing::error!("extension streamSimple failed: {}", error.message);
-            stream.end_without_result();
+            end_js_stream_with_error(&stream, &model, error);
             return;
         }
     };
@@ -6216,7 +6217,7 @@ async fn pump_js_stream(
         Ok(iterator) => iterator,
         Err(error) => {
             tracing::error!("extension streamSimple failed: {}", error.message);
-            stream.end_without_result();
+            end_js_stream_with_error(&stream, &model, error);
             return;
         }
     };
@@ -6246,7 +6247,7 @@ async fn pump_js_stream(
             Ok(promise) => promise,
             Err(error) => {
                 tracing::error!("extension streamSimple failed: {}", error.message);
-                stream.end_without_result();
+                end_js_stream_with_error(&stream, &model, error);
                 return;
             }
         };
@@ -6254,7 +6255,7 @@ async fn pump_js_stream(
             Ok(item) => item,
             Err(error) => {
                 tracing::error!("extension streamSimple failed: {}", error.message);
-                stream.end_without_result();
+                end_js_stream_with_error(&stream, &model, error);
                 return;
             }
         };
@@ -6282,6 +6283,29 @@ async fn pump_js_stream(
     }
 }
 
+fn end_js_stream_with_error(
+    stream: &kiana_ai::event_stream::AssistantMessageEventStream,
+    model: &kiana_ai::types::Model,
+    error: JsCallbackError,
+) {
+    let message = kiana_ai::error::AiError::new(
+        kiana_ai::error::AiErrorKind::Other,
+        format!(
+            "Extension provider stream failed ({}): {}",
+            error.name, error.message
+        ),
+    );
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as i64);
+    let result = kiana_ai::api::lazy::create_setup_error_message(model, &message, timestamp);
+    let event = kiana_ai::types::AssistantMessageEvent::Error {
+        reason: kiana_ai::types::ErrorReason::Error,
+        error: Box::new(result),
+    };
+    let _ = stream.push(event);
+}
+
 /// JS `streamSimple(model, context, options)` → Rust 流（同步返回，后台驱动 JS 迭代器）。
 fn provider_stream_simple_from_js<'js>(
     ctx: &Ctx<'js>,
@@ -6299,8 +6323,9 @@ fn provider_stream_simple_from_js<'js>(
                 JsArg::Json(serde_json::to_value(context).unwrap_or(JsonValue::Null)),
                 simple_stream_options_arg(options),
             ];
+            let model = model.clone();
             tokio::task::spawn_local(async move {
-                pump_js_stream(output, callback, args).await;
+                pump_js_stream(output, callback, args, model).await;
             });
             stream
         },
@@ -6472,18 +6497,31 @@ struct JsNativeProvider {
     stream_simple: Option<JsCallback>,
 }
 
-fn native_js_stream(callback: Option<JsCallback>, args: Vec<JsArg>) -> AssistantMessageEventStream {
+fn native_js_stream(
+    callback: Option<JsCallback>,
+    args: Vec<JsArg>,
+    model: &kiana_ai::types::Model,
+    method: &'static str,
+) -> AssistantMessageEventStream {
     let stream = AssistantMessageEventStream::new();
     let output = stream.clone();
+    let model = model.clone();
     match callback {
         Some(callback) => {
             tokio::task::spawn_local(async move {
-                pump_js_stream(output, callback, args).await;
+                pump_js_stream(output, callback, args, model).await;
             });
         }
         None => {
             tokio::task::spawn_local(async move {
-                output.end_without_result();
+                end_js_stream_with_error(
+                    &output,
+                    &model,
+                    JsCallbackError {
+                        name: "Error".to_string(),
+                        message: format!("provider does not implement {method}"),
+                    },
+                );
             });
         }
     }
@@ -6526,7 +6564,7 @@ impl kiana_ai::models::Provider for JsNativeProvider {
             JsArg::Json(serde_json::to_value(context).unwrap_or(JsonValue::Null)),
             stream_options_arg(Some(&options)),
         ];
-        native_js_stream(self.stream, args)
+        native_js_stream(self.stream, args, model, "stream")
     }
 
     fn stream_simple(
@@ -6540,7 +6578,7 @@ impl kiana_ai::models::Provider for JsNativeProvider {
             JsArg::Json(serde_json::to_value(context).unwrap_or(JsonValue::Null)),
             simple_stream_options_arg(options),
         ];
-        native_js_stream(self.stream_simple, args)
+        native_js_stream(self.stream_simple, args, model, "streamSimple")
     }
 }
 
@@ -9230,6 +9268,64 @@ mod regression_tests {
         assert_eq!(args["modelId"], "m");
         assert_eq!(args["hasContext"], true);
         assert_eq!(args["optionsType"], "object");
+    }
+
+    #[test]
+    fn stream_simple_errors_emit_a_terminal_event_and_resolve_result() {
+        let engine = Rc::new(JsEngine::new().expect("engine"));
+        register_current_engine(&engine);
+        crate::engine::install(&engine).expect("install prelude");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let model = test_model();
+            for (source, expected_error) in [
+                (
+                    "(model, context, options) => { throw new Error('provider exploded'); }",
+                    "Extension provider stream failed (Error): provider exploded",
+                ),
+                (
+                    "(model, context, options) => ({ [Symbol.asyncIterator]() { return { next() { return Promise.reject(new Error('iterator exploded')); } }; } })",
+                    "Extension provider stream failed (Error): iterator exploded",
+                ),
+            ] {
+                let stream_fn = engine
+                    .with_js(
+                        |ctx| -> EngineResult<kiana_ai::compat::ApiStreamSimpleFunction> {
+                            let function: Function<'_> = ctx.eval(source)?;
+                            Ok(provider_stream_simple_from_js(&ctx, function))
+                        },
+                    )
+                    .expect("stream fn");
+                let stream = stream_fn(
+                    &model,
+                    &kiana_ai::types::TranscriptContext::default(),
+                    kiana_ai::types::SimpleStreamOptions::default(),
+                );
+                let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.recv())
+                    .await
+                    .expect("provider error event did not arrive")
+                    .expect("provider stream ended without an error event");
+                match event {
+                    kiana_ai::types::AssistantMessageEvent::Error { error, .. } => {
+                        assert_eq!(error.error_message.as_deref(), Some(expected_error));
+                    }
+                    other => panic!("expected a provider error event, got {other:?}"),
+                }
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    stream.result(),
+                )
+                .await
+                .expect("provider result did not settle")
+                .expect("provider stream ended without a result");
+                assert_eq!(result.error_message.as_deref(), Some(expected_error));
+                assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Error);
+            }
+        });
     }
 
     #[test]

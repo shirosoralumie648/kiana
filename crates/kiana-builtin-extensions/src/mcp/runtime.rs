@@ -48,8 +48,8 @@
 //!    通知），让传输工厂给出的传输完成 `initialize` 握手（服务器声明 `tools` capability
 //!    时再 `tools/list`）；成功后把客户端、工具、
 //!    resources capability 与 instructions 写入 [`ConnectionFields`]，状态置 `connected`。
-//! 4. `call_tool`/资源请求经 `with_client` 取客户端执行；只读请求在首次瞬时 HTTP 错误后重试
-//!    一次，会话过期（HTTP 404）对只读请求和工具调用都重连重跑一次，需要登录的 401/授权
+//! 4. `call_tool`/资源请求经 `with_client` 取客户端执行。只读请求遇到瞬时 HTTP 错误或旧连接
+//!    关闭时可重试一次。工具调用仅在该请求收到会话过期的 HTTP 404 时重试。需要登录的 401/授权
 //!    错误转成登录指引（没有 auth provider 的 401 原样返回）。
 //!
 //! # 状态机
@@ -1463,8 +1463,8 @@ impl McpServerConnection {
         let _ = client.close().await;
     }
 
-    /// 运行一个请求，必要时重连。只读请求在瞬时 HTTP 错误后重试一次；工具调用不重试
-    /// （它们可能已经执行）。
+    /// 运行一个请求，必要时重连。只读请求在瞬时 HTTP 错误或旧连接关闭后可重试一次。
+    /// 工具调用在断线时可能已经执行，因此返回断线错误。
     ///
     /// 两类例外对工具调用同样生效：会话过期（404，请求未执行）会重连重跑一次；需要登录的错误
     /// 会置 `needs-auth` 并返回登录指引。重试时 `run` 用下一轮 `get_client_arc` 取到的客户端执行。
@@ -1494,10 +1494,16 @@ impl McpServerConnection {
                     }
                     if error.is_session_expired() && attempt == 1 {
                         // 服务器不再认识这个会话（重启、部署），请求没有执行。换新会话重试一次。
-                        // 旧客户端只解除关联、不关闭：关闭会让其它在途调用失败，它们同样会重试。
-                        if self.is_current_client(&client) {
-                            self.set_current_client(None);
-                        }
+                        self.drop_client(&client).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    if read_only
+                        && attempt == 1
+                        && error.name() == "McpConnectionClosedError"
+                        && !self.is_current_client(&client)
+                    {
+                        // 其他在途请求可能已经执行；连接关闭时仅重试只读操作。
                         attempt += 1;
                         continue;
                     }
@@ -1655,26 +1661,50 @@ impl McpServerConnection {
         // 1) 启动传输并完成 initialize 握手；失败（传输、协议、超时）由调用方关闭 client。
         client.connect(Arc::clone(transport)).await?;
         // 2) 工具/prompt 列表变化通知：异步刷新，不阻塞通知分发。
-        let connection = self.clone();
-        let tools_client = Arc::clone(client);
+        let connection_inner = Arc::downgrade(&self.inner);
+        let connection_fields = Arc::downgrade(&self.fields);
+        let entry = self.entry.clone();
+        let tools_client = Arc::downgrade(client);
         client.on_notification(
             "notifications/tools/list_changed",
             Arc::new(move |_params: Option<&Value>| {
-                let connection = connection.clone();
-                let client = Arc::clone(&tools_client);
+                let (Some(inner), Some(fields), Some(client)) = (
+                    connection_inner.upgrade(),
+                    connection_fields.upgrade(),
+                    tools_client.upgrade(),
+                ) else {
+                    return Ok(());
+                };
+                let connection = McpServerConnection {
+                    entry: entry.clone(),
+                    inner,
+                    fields,
+                };
                 tokio::spawn(async move {
                     connection.refresh_tools(client).await;
                 });
                 Ok(())
             }),
         );
-        let connection = self.clone();
-        let prompts_client = Arc::clone(client);
+        let connection_inner = Arc::downgrade(&self.inner);
+        let connection_fields = Arc::downgrade(&self.fields);
+        let entry = self.entry.clone();
+        let prompts_client = Arc::downgrade(client);
         client.on_notification(
             "notifications/prompts/list_changed",
             Arc::new(move |_params: Option<&Value>| {
-                let connection = connection.clone();
-                let client = Arc::clone(&prompts_client);
+                let (Some(inner), Some(fields), Some(client)) = (
+                    connection_inner.upgrade(),
+                    connection_fields.upgrade(),
+                    prompts_client.upgrade(),
+                ) else {
+                    return Ok(());
+                };
+                let connection = McpServerConnection {
+                    entry: entry.clone(),
+                    inner,
+                    fields,
+                };
                 tokio::spawn(async move {
                     connection.refresh_prompts(client).await;
                 });
@@ -1682,11 +1712,24 @@ impl McpServerConnection {
             }),
         );
         // 3) 传输关闭：只处理“当前客户端且未关闭”的情况，见 handle_client_close。
-        let connection = self.clone();
-        let close_client = Arc::clone(client);
+        let connection_inner = Arc::downgrade(&self.inner);
+        let connection_fields = Arc::downgrade(&self.fields);
+        let entry = self.entry.clone();
+        let close_client = Arc::downgrade(client);
         let close_stdio = stdio.cloned();
         client.on_close(Arc::new(move || {
-            connection.handle_client_close(&close_client, close_stdio.clone());
+            if let (Some(inner), Some(fields), Some(client)) = (
+                connection_inner.upgrade(),
+                connection_fields.upgrade(),
+                close_client.upgrade(),
+            ) {
+                McpServerConnection {
+                    entry: entry.clone(),
+                    inner,
+                    fields,
+                }
+                .handle_client_close(&client, close_stdio.clone());
+            }
             Ok(())
         }));
         // 没有 tools capability 的服务器（只有 prompts 或 resources）不回答 tools/list。
