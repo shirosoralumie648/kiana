@@ -1,0 +1,308 @@
+//! 管理权限模式、权限规则、工作区目录、memory 和配置诊断。
+//! 会话前端通过这些方法查看或更新会话配置。
+
+use super::*;
+use setup::{sanitize_config_layer_value, workspace_paths};
+
+impl AgentSession {
+    // -- permissions --------------------------------------------------------
+
+    /// settings/env 是否显式关闭了权限检查。
+    ///
+    /// 为真时 CLI 的 `--allow`/`--deny`/`--add-dir` 不应创建权限引擎；
+    /// 只有 `--permission-mode` 能重新启用。
+    pub fn permissions_disabled(&self) -> bool {
+        self.core.permissions_disabled
+    }
+
+    /// 设置是否把“没有交互式 UI 时的 `Ask`”按 `Allow once` 处理（CLI `--yes` / `-y`）。
+    ///
+    /// 只影响 `Ask` 的无 UI 回退路径：`Deny` 决策（规则、灾难性命令、只读模式）永远
+    /// 优先，`--yes` 不放宽它们。自动批准会照常发出 `permission_requested` 与
+    /// `permission_decided`（`decision: "allow-once"`），audit 通道与人工批准一致。
+    pub fn set_auto_approve_ask(&self, enabled: bool) {
+        self.core.auto_approve_ask.store(enabled, Ordering::SeqCst);
+    }
+
+    /// 运行期切换权限模式。
+    ///
+    /// 模式在下一个工具调用立即生效；切换会清空本会话的「总是允许」记录。引擎尚未启用
+    /// 时（settings/env 都没有配置）会创建一个默认策略的引擎。
+    pub fn set_permission_mode(&self, mode: PermissionMode) {
+        self.core.set_permission_mode(mode);
+    }
+
+    /// 替换全部权限规则。
+    pub fn set_permission_rules(&self, rules: Vec<PermissionRule>) {
+        self.core.set_permission_rules(rules);
+    }
+
+    /// 追加权限规则（保留 settings/env 已有的规则）。
+    pub fn add_permission_rules(&self, rules: impl IntoIterator<Item = PermissionRule>) {
+        self.core.add_permission_rules(rules);
+    }
+
+    /// 追加一个可写工作区根（CLI `--add-dir`）。
+    pub fn add_permission_directory(&self, path: impl Into<PathBuf>) {
+        self.core.add_permission_directory(path);
+    }
+
+    /// 批量追加可写工作区根；只重建一次工具定义。
+    pub fn add_permission_directories(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.core.add_permission_directories(paths);
+    }
+
+    /// Settings and CLI sources retained from the active session configuration.
+    pub fn workspace_directory_sources(&self) -> Vec<(ConfigLayerSource, PathBuf)> {
+        let cwd = Path::new(&self.core.cwd);
+        let mut sources = Vec::new();
+        {
+            let layers = lock(&self.core.workspace_config_layers);
+            for layer in layers.layers() {
+                if let Some(permissions) = layer.value.get("permissions") {
+                    sources
+                        .extend(workspace_paths(cwd, permissions).map(|path| (layer.source, path)));
+                }
+            }
+        }
+        sources.extend(
+            lock(&self.core.additional_writable_roots)
+                .iter()
+                .map(|path| {
+                    (
+                        ConfigLayerSource::CliFlag,
+                        kiana_permissions::resolve_permission_path(cwd, &path.to_string_lossy()),
+                    )
+                }),
+        );
+        sources
+    }
+
+    /// Validate that the proposed layer edit changes the effective settings grant for this root.
+    pub fn validate_workspace_directory_edit(
+        &self,
+        source: ConfigLayerSource,
+        root: &Path,
+        permissions: &JsonValue,
+        add: bool,
+    ) -> Result<(), String> {
+        if self.permission_mode().is_none() {
+            return Err("Permission checks are disabled. Change the mode first.".to_string());
+        }
+        if !matches!(
+            source,
+            ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
+        ) || (source != ConfigLayerSource::User
+            && !self.core.settings_manager.is_project_trusted())
+        {
+            return Err("This settings source is read-only.".to_string());
+        }
+        let cwd = Path::new(&self.core.cwd);
+        let engine_roots = self
+            .permission_policy()
+            .map(|policy| policy.workspace_roots)
+            .unwrap_or_default();
+        let canonical = std::fs::canonicalize(root).ok();
+        let same_root = |path: &Path| {
+            path == root
+                || canonical.as_ref().is_some_and(|target| {
+                    std::fs::canonicalize(path).is_ok_and(|path| &path == target)
+                })
+        };
+        if engine_roots.first().is_some_and(|cwd| same_root(cwd)) {
+            return Err("The working directory cannot be removed.".to_string());
+        }
+        let sources = self.workspace_directory_sources();
+        if sources
+            .iter()
+            .any(|(candidate, path)| *candidate != source && same_root(path))
+        {
+            return Err(
+                "This directory is granted by another settings source or the CLI.".to_string(),
+            );
+        }
+        let layers = lock(&self.core.workspace_config_layers);
+        let other_roots = |permissions: &JsonValue| -> std::collections::BTreeSet<PathBuf> {
+            workspace_paths(cwd, permissions)
+                .filter(|path| !same_root(path))
+                .collect()
+        };
+        let previous = layers
+            .layers()
+            .iter()
+            .find(|layer| layer.source == source)
+            .and_then(|layer| layer.value.get("permissions"))
+            .map(other_roots)
+            .unwrap_or_default();
+        if previous != other_roots(permissions) {
+            return Err(
+                "Workspace settings changed outside this session. Restart to load them."
+                    .to_string(),
+            );
+        }
+        let changed = Self::workspace_layers_with_edit(&layers, source, permissions);
+        let effective = changed.resolve();
+        let remains = effective
+            .value()
+            .get("permissions")
+            .is_some_and(|permissions| {
+                workspace_paths(cwd, permissions).any(|path| same_root(&path))
+            });
+        if remains != add {
+            return Err(
+                "A higher-priority settings layer prevents this workspace change.".to_string(),
+            );
+        }
+        if add && engine_roots.iter().any(|path| same_root(path)) {
+            return Err("This directory is already in the workspace.".to_string());
+        }
+        Ok(())
+    }
+
+    fn workspace_layers_with_edit(
+        layers: &ConfigLayers,
+        source: ConfigLayerSource,
+        permissions: &JsonValue,
+    ) -> ConfigLayers {
+        let mut edited = ConfigLayers::new();
+        for layer in layers
+            .layers()
+            .iter()
+            .filter(|layer| layer.source != source)
+        {
+            edited.push(layer.clone());
+        }
+        edited.push(ConfigLayer::new(
+            source,
+            sanitize_config_layer_value(serde_json::json!({"permissions": permissions})),
+        ));
+        edited
+    }
+
+    /// Apply a persisted workspace grant to the engine and rebuild sandboxed tools.
+    pub fn apply_workspace_directory_edit(
+        &self,
+        source: ConfigLayerSource,
+        root: &Path,
+        permissions: &JsonValue,
+        add: bool,
+    ) {
+        let _workspace_edit = lock(&self.core.workspace_edit_lock);
+        let cwd = Path::new(&self.core.cwd);
+        let previous_roots = {
+            let mut layers = lock(&self.core.workspace_config_layers);
+            let roots = layers
+                .layers()
+                .iter()
+                .find(|layer| layer.source == source)
+                .and_then(|layer| layer.value.get("permissions"))
+                .map(|permissions| workspace_paths(cwd, permissions).collect::<Vec<_>>())
+                .unwrap_or_default();
+            *layers = Self::workspace_layers_with_edit(&layers, source, permissions);
+            roots
+        };
+        let engine = lock(&self.core.permissions).clone();
+        if let Some(engine) = engine {
+            if add {
+                if !engine
+                    .policy()
+                    .workspace_roots
+                    .iter()
+                    .any(|existing| existing == root)
+                {
+                    engine.add_workspace_root(root);
+                }
+            } else {
+                // The source snapshot is updated only after persistence. Recheck every
+                // independent source here, including runtime roots added during the write.
+                let retained = self.workspace_directory_sources();
+                let revoked: Vec<_> = previous_roots
+                    .into_iter()
+                    .filter(|path| !retained.iter().any(|(_, active)| active == path))
+                    .collect();
+                if !revoked.is_empty() {
+                    engine.remove_workspace_roots(&revoked);
+                }
+            }
+            self.core.refresh_execution_policy_and_tools();
+        }
+    }
+
+    /// 当前权限模式；权限引擎未启用时返回 `None`。
+    pub fn permission_mode(&self) -> Option<PermissionMode> {
+        lock(&self.core.permissions)
+            .as_ref()
+            .map(|engine| engine.mode())
+    }
+
+    /// 当前有效权限策略的克隆；权限引擎未启用时返回 `None`。
+    ///
+    /// 返回的是引擎合并后的结果（settings 分层、CLI flags、managed policy 都已应用），
+    /// 供 `/permissions` 面板与 headless 文本输出组装只读快照；不要在 UI 里自行读取
+    /// settings 文件重做合并。
+    pub fn permission_policy(&self) -> Option<PermissionPolicy> {
+        lock(&self.core.permissions)
+            .as_ref()
+            .map(|engine| engine.policy())
+    }
+
+    /// managed policy 是否禁用了 `bypass` 模式；权限引擎未启用时为 `false`。
+    pub fn bypass_permissions_disabled(&self) -> bool {
+        lock(&self.core.permissions)
+            .as_ref()
+            .is_some_and(|engine| engine.bypass_permissions_disabled())
+    }
+
+    /// 本会话「总是允许」记录数；权限引擎未启用时为 0。
+    pub fn permission_session_allow_count(&self) -> usize {
+        lock(&self.core.permissions)
+            .as_ref()
+            .map(|engine| engine.session_allow_count())
+            .unwrap_or(0)
+    }
+
+    /// 按会话列出后台任务记录（运行中与终态都包含，按 `created_at_ms` 升序）。
+    ///
+    /// manager 未启用（continuity 关闭）时返回空列表；调用方若需要区分“未启用”与
+    /// “没有任务”，先用 [`Self::background_task_manager`] 判断。
+    pub async fn list_background_tasks(
+        &self,
+    ) -> Result<Vec<crate::background::BackgroundTaskRecord>, crate::background::BackgroundTaskError>
+    {
+        match self.background_task_manager() {
+            Some(manager) => manager.list(self.session_id().as_str()).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    // -- memory -------------------------------------------------------------
+
+    /// 第 10 周：持久记忆是否启用。
+    pub fn memory_enabled(&self) -> bool {
+        self.core.memory.is_some()
+    }
+
+    /// 当前 load-time 记忆索引（诊断/测试；不含 topic 正文）。
+    pub fn memory_prompt_index(&self) -> Option<String> {
+        self.core
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.system_prompt_index())
+    }
+
+    /// 配置层合并后的整体指纹（`sha256:<hex>`）；可用于会话/缓存版本判断。
+    pub fn settings_config_fingerprint(&self) -> String {
+        self.core.config_fingerprint().to_string()
+    }
+
+    /// 某个 key path 的胜出来源（例如 `permissions.mode`）；容器 key 返回其后代里
+    /// 优先级最高的来源。
+    pub fn settings_config_origin(&self, key_path: &str) -> Option<ConfigLayerSource> {
+        self.core.config_origin(key_path)
+    }
+
+    /// 配置层加载/严格诊断（文件、行列、key path）。
+    pub fn settings_config_diagnostics(&self) -> Vec<String> {
+        self.core.config_diagnostics().to_vec()
+    }
+}

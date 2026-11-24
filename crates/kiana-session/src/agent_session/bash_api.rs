@@ -1,0 +1,154 @@
+//! 提供 Bash 执行、取消和执行结果记录。
+//! 会话前端与扩展通过这些方法执行命令并记录结果。
+
+use super::*;
+use kiana_tools::bash_executor::execute_bash_with_operations;
+use nested_host::BashChunkCallback;
+use tool_bridge::BashAbortRegistration;
+
+impl AgentSession {
+    // -- bash ---------------------------------------------------------------
+
+    /// `executeBash(command, onChunk?, options?)`。
+    ///
+    /// 与模型发起的 `bash` 工具一样经过权限引擎与 `KIANA_SANDBOX_POLICY` 沙箱：
+    /// `read-only` 等模式会拒绝，`Ask` 在交互式会话里弹确认、无 UI 时 fail-closed。
+    /// RPC/交互式 `user_bash` 的权限检查入口。
+    ///
+    /// 扩展 `user_bash` 返回 `Result` 时命令由扩展自行执行，但用户输入不能绕过
+    /// 凭据安全地板与权限引擎。返回拒绝原因时调用方必须不执行命令。
+    pub async fn bash_permission_refusal(&self, command: &str) -> Option<String> {
+        // 检查与 `execute_bash` 相同的实际执行文本：`shellCommandPrefix` 里的命令
+        // 同样会被运行，扩展自行执行 `user_bash` 的分支也不能绕过它。
+        let prefix = self.core.settings_manager.get_shell_command_prefix();
+        let resolved = match prefix {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}\n{command}"),
+            _ => command.to_string(),
+        };
+        self.core.bash_refusal(&resolved).await
+    }
+
+    pub async fn execute_bash(
+        &self,
+        command: String,
+        on_chunk: Option<BashChunkCallback>,
+        options: Option<ExecuteBashOptions>,
+    ) -> Result<BashResult, AgentSessionError> {
+        let token = CancellationToken::new();
+        let bash_id = self.core.next_bash_id.fetch_add(1, Ordering::SeqCst);
+        lock(&self.core.bash_abort).push((bash_id, token.clone()));
+        // 任何返回路径（包括 future 被丢弃）都由 Drop 注销。
+        let _registration = BashAbortRegistration {
+            core: Arc::clone(&self.core),
+            bash_id,
+        };
+        let prefix = self.core.settings_manager.get_shell_command_prefix();
+        let shell_path = self.core.settings_manager.get_shell_path();
+        let resolved_command = match prefix {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}\n{command}"),
+            _ => command.clone(),
+        };
+        // 权限层对这条「直接执行」的路径同样生效（read-only 等模式下必须拒绝），
+        // 与模型发起的 bash 工具调用共用同一套规则与会话批准。检查的是**实际执行**的
+        // 文本：`shellCommandPrefix` 里的内容同样会被运行。
+        if let Some(refusal) = self.core.bash_refusal(&resolved_command).await {
+            return Err(AgentSessionError::other(refusal));
+        }
+        let options = options.unwrap_or_default();
+        let operations = match options.operations.clone() {
+            Some(operations) => operations,
+            None => {
+                // 与工具表里的 bash 使用同一份沙箱策略：这条路径供交互式 `!cmd` 与 RPC
+                // 直接执行，不能因为不走工具调用就失去隔离。会话级策略已经合并了
+                // 权限模式（read-only/bypass）与 addDirs，不能在这里重新读
+                // `KIANA_SANDBOX_POLICY`，否则同一个会话会出现两套结论。
+                //
+                // `SandboxManager::new` 可能触发 bubblewrap 探针（同步、最多 500ms），
+                // 放到 blocking 线程，避免卡住 current-thread 运行时。
+                let sandbox = self.core.sandbox_manager();
+                let shell_path = shell_path.clone();
+                let operations = tokio::task::spawn_blocking(move || match sandbox {
+                    Some(sandbox) => kiana_tools::bash::create_local_shell_operations_with_sandbox(
+                        "bash",
+                        Arc::new(move || {
+                            kiana_core::shell::get_shell_config(shell_path.as_deref())
+                        }),
+                        Some(sandbox),
+                    ),
+                    None => kiana_tools::bash::create_local_bash_operations(shell_path.as_deref()),
+                })
+                .await;
+                match operations {
+                    Ok(operations) => operations,
+                    Err(error) => {
+                        // 条目由 `_registration` 的 Drop 注销。
+                        return Err(AgentSessionError::other(error.to_string()));
+                    }
+                }
+            }
+        };
+        let core = Arc::downgrade(&self.core);
+        let id = options.id.clone();
+        let on_chunk = on_chunk;
+        let executor_on_chunk: kiana_tools::bash_executor::BashChunkCallback =
+            Arc::new(move |delta: &str| {
+                if let Some(on_chunk) = &on_chunk {
+                    on_chunk(delta);
+                }
+                if let Some(core) = core.upgrade() {
+                    core.emit(AgentSessionEvent::BashExecutionUpdate {
+                        id: id.clone(),
+                        delta: delta.to_string(),
+                    });
+                }
+            });
+        let result = execute_bash_with_operations(
+            &resolved_command,
+            &self.core.session_cwd(),
+            &*operations,
+            Some(kiana_tools::bash_executor::BashExecutorOptions {
+                on_chunk: Some(executor_on_chunk),
+                signal: Some(token.clone()),
+            }),
+        )
+        .await;
+        match result {
+            Ok(result) => {
+                self.core
+                    .record_bash_result(command, &result, options.exclude_from_context)?;
+                Ok(result)
+            }
+            Err(error) => Err(AgentSessionError::other(error.to_string())),
+        }
+    }
+
+    /// `recordBashResult(command, result, options?)`。
+    pub fn record_bash_result(
+        &self,
+        command: String,
+        result: &BashResult,
+        exclude_from_context: Option<bool>,
+    ) {
+        // TS 的同步方法写文件失败会抛异常；这个公开签名返回 ()，错误不可见（见 deviations）。
+        let _ = self
+            .core
+            .record_bash_result(command, result, exclude_from_context);
+    }
+
+    /// `abortBash()`。
+    pub fn abort_bash(&self) {
+        for (_id, token) in lock(&self.core.bash_abort).iter() {
+            token.cancel();
+        }
+    }
+
+    /// `get isBashRunning()`。
+    pub fn is_bash_running(&self) -> bool {
+        !lock(&self.core.bash_abort).is_empty()
+    }
+
+    /// `get hasPendingBashMessages()`。
+    pub fn has_pending_bash_messages(&self) -> bool {
+        !lock(&self.core.pending_bash_messages).is_empty()
+    }
+}
