@@ -164,6 +164,7 @@ pub(crate) struct RenderOptions {
 struct EmptySessionState {
     visible: Rc<Cell<bool>>,
     translator: Rc<RefCell<Translator>>,
+    terminal: Rc<RefCell<Box<dyn kiana_tui::terminal_colors::Terminal>>>,
 }
 
 impl Component for EmptySessionState {
@@ -172,32 +173,56 @@ impl Component for EmptySessionState {
     }
 
     fn render(&mut self, width: usize) -> Vec<String> {
+        use kiana_tui::text::{truncate_to_width, visible_width};
+
         if !self.visible.get() {
             return Vec::new();
         }
 
-        let message = self.translator.borrow().t("shell.empty_prompt", &[]);
-        let text = kiana_theme::THEME
+        let translator = self.translator.borrow();
+        let message = translator.t("shell.empty_prompt", &[]);
+        let title = kiana_theme::THEME
             .bold(&message)
             .unwrap_or_else(|_| message.clone());
-        let label = format!("{} {text}", fg(ThemeColor::Accent, "◆"));
-        let visible_width = kiana_tui::text::visible_width(&label);
-        let padding = width.saturating_sub(visible_width) / 2;
-        let line = kiana_tui::text::truncate_to_width(
-            &format!("{}{label}", " ".repeat(padding)),
-            width,
-            "…",
-            false,
-        );
-        let spacer_count = if width >= 72 {
-            5
-        } else if width >= 48 {
-            2
-        } else {
-            1
+        let rows = self.terminal.try_borrow().map_or(0, |term| term.rows());
+        if width < 48 || rows < 18 {
+            let title = format!("{}  {title}", fg(ThemeColor::Accent, "◇"));
+            let indent = width.saturating_sub(visible_width(&title)) / 2;
+            return vec![format!(
+                "{}{}",
+                " ".repeat(indent),
+                truncate_to_width(&title, width, "…", false)
+            )];
+        }
+
+        let hint = |command: &str, label: &str| {
+            format!(
+                "{}  {}",
+                fg(ThemeColor::Accent, &format!("{command:<9}")),
+                fg(ThemeColor::Muted, &translator.t(label, &[]))
+            )
         };
-        let mut lines = vec![String::new(); spacer_count];
-        lines.push(line);
+        let resume = hint("/resume", "shell.empty_resume");
+        let settings = hint("/settings", "shell.empty_settings");
+        let labels = [title.as_str(), "", &resume, &settings];
+        let emblem = ["  ╱╲  ", " ╱  ╲ ", " ╲  ╱ ", "  ╲╱  "];
+        let emblem_width = visible_width(emblem[0]) + 3;
+        let text_width = labels
+            .iter()
+            .map(|line| visible_width(line))
+            .max()
+            .unwrap_or(0);
+        let indent = " ".repeat(width.saturating_sub(emblem_width + text_width) / 2);
+        let mut lines = vec![String::new(); (rows / 10).clamp(1, 3)];
+        for (index, (mark, label)) in emblem.into_iter().zip(labels).enumerate() {
+            let color = if index < 2 {
+                ThemeColor::Accent
+            } else {
+                ThemeColor::Dim
+            };
+            let line = format!("{indent}{}   {label}", fg(color, mark));
+            lines.push(truncate_to_width(&line, width, "…", false));
+        }
         lines
     }
 
@@ -352,14 +377,12 @@ impl InteractiveMode {
     /// `InteractiveMode` 更安全：组件通常又被 `inner` 持有，强引用会形成
     /// `Rc` 循环、导致关停后内存不释放。
     pub(crate) fn request_render_callback(&self) -> Rc<dyn Fn()> {
-        let weak = self.downgrade();
+        let renderer = Rc::downgrade(&self.inner.borrow().renderer);
         Rc::new(move || {
-            if let Some(inner) = weak.upgrade() {
-                InteractiveMode { inner }
-                    .inner
-                    .borrow_mut()
-                    .ui
-                    .request_render(false);
+            if let Some(renderer) = renderer.upgrade()
+                && let Ok(mut renderer) = renderer.try_borrow_mut()
+            {
+                renderer.request_render(false);
             }
         })
     }
@@ -757,12 +780,13 @@ impl InteractiveMode {
             }
         }
         if show_empty_state {
-            let (chat_container, visible, translator, is_initialized) = {
+            let (chat_container, visible, translator, terminal, is_initialized) = {
                 let inner = self.inner.borrow();
                 (
                     Rc::clone(&inner.chat_container),
                     Rc::clone(&inner.empty_state_visible),
                     Rc::clone(&inner.transcript_translator),
+                    inner.ui.terminal(),
                     inner.is_initialized,
                 )
             };
@@ -778,6 +802,7 @@ impl InteractiveMode {
                     chat.add_child(Box::new(EmptySessionState {
                         visible,
                         translator,
+                        terminal,
                     }));
                 }
             }

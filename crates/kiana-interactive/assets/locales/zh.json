@@ -67,6 +67,8 @@
     "shell.models": "模型配置",
     "shell.copy_message": "复制回复",
     "shell.empty_prompt": "今天我们要处理什么？",
+    "shell.empty_resume": "继续已有会话",
+    "shell.empty_settings": "打开设置",
     "shell.shortcuts": "快捷键",
     "shell.interrupt": "中断",
     "shell.clear": "清空输入",

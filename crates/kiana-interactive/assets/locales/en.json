@@ -67,6 +67,8 @@
     "shell.models": "Model settings",
     "shell.copy_message": "Copy response",
     "shell.empty_prompt": "What are we working on?",
+    "shell.empty_resume": "Resume a session",
+    "shell.empty_settings": "Open settings",
     "shell.shortcuts": "Shortcuts",
     "shell.interrupt": "Interrupt",
     "shell.clear": "Clear input",

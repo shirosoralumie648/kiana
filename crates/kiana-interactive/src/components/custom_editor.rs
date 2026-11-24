@@ -81,6 +81,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use kiana_config::keybindings::{AppKeybinding, KeybindingsManager};
+use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
 use kiana_tui::components::editor::{Editor, EditorOptions, EditorTheme, EditorTui};
 use kiana_tui::editor_component::{
     AutocompleteProviderObject, EditorBorderColor, EditorComponent, EditorTextCallback,
@@ -181,11 +182,16 @@ impl CustomEditor {
     pub(crate) fn set_composer_translator(&mut self, translator: Translator) {
         if self.composer.is_none() {
             self.editor.set_bottom_border_renderer(Some(Arc::new(
-                |_width, hidden_lines, _color, border| {
+                |width, hidden_lines, color, _border| {
                     if hidden_lines == 0 {
                         String::new()
                     } else {
-                        border.to_owned()
+                        color(&truncate_to_width(
+                            &format!("↓ {hidden_lines}"),
+                            width,
+                            "…",
+                            false,
+                        ))
                     }
                 },
             )));
@@ -489,10 +495,10 @@ impl CustomEditor {
     }
 
     fn composer_gutter(&self, width: usize) -> usize {
-        if self.composer.is_some() && width >= 6 {
-            3
-        } else {
-            0
+        match (self.composer.is_some(), width) {
+            (true, 40..) => 3,
+            (true, 6..) => 2,
+            _ => 0,
         }
     }
 
@@ -504,67 +510,85 @@ impl CustomEditor {
     ) -> Vec<String> {
         let editor_width = width - gutter;
         let mut lines = self.editor.render(editor_width);
-        let hidden_above = *self
+        let autocomplete_rows = self.editor.rendered_autocomplete_height();
+        let bottom = lines.len() - autocomplete_rows - 1;
+
+        // Top and bottom rows stay at the native editor positions, including when the menu is open.
+        let hidden = self
             .top_border_hidden
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let input_end = lines.len() - self.editor.rendered_autocomplete_height() - 1;
-        if hidden_above == Some(0) {
-            let accent_width = editor_width.min(3);
-            lines[0] = format!(
-                "{}{}",
-                kiana_theme::THEME
-                    .fg(kiana_theme::ThemeColor::Accent, &"─".repeat(accent_width))
-                    .unwrap_or_else(|_| "─".repeat(accent_width)),
-                kiana_theme::THEME
-                    .fg(
-                        kiana_theme::ThemeColor::Dim,
-                        &"─".repeat(editor_width.saturating_sub(accent_width)),
-                    )
-                    .unwrap_or_else(|_| "─".repeat(editor_width.saturating_sub(accent_width)))
-            );
-        }
-        if let Some(indicator) = self.working_status_indicator.as_mut() {
-            let status = indicator.render_in_border(editor_width);
-            if visible_width(&status) != 0 {
-                let scroll = hidden_above
-                    .filter(|hidden| *hidden > 0)
-                    .map(|hidden| format!("   ↑ {hidden}"))
-                    .unwrap_or_default();
-                lines[0] =
-                    truncate_to_width(&format!("{status}{scroll}"), editor_width, "…", false);
-            }
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(0);
+        let scroll = if hidden > 0 {
+            truncate_to_width(&format!("↑ {hidden}"), editor_width, "…", false)
+        } else {
+            String::new()
+        };
+        let status_width =
+            editor_width.saturating_sub(visible_width(&scroll) + usize::from(hidden > 0));
+        let status = self
+            .working_status_indicator
+            .as_mut()
+            .map(|indicator| indicator.render_in_border(status_width))
+            .unwrap_or_default();
+        lines[0] = truncate_to_width(&status, status_width, "…", false);
+        if hidden > 0 {
+            let gap =
+                editor_width.saturating_sub(visible_width(&lines[0]) + visible_width(&scroll));
+            lines[0].push_str(&" ".repeat(gap));
+            lines[0].push_str(&(self.editor.border_color)(&scroll));
         }
 
-        if input_end == 2
-            && self.editor.rendered_autocomplete_height() == 0
-            && self.editor.get_text().is_empty()
-        {
-            let line = lines[1].trim_end_matches(' ');
-            let remaining = editor_width.saturating_sub(visible_width(line));
+        let theme = kiana_theme::theme::current_theme();
+        if bottom == 2 && autocomplete_rows == 0 && self.editor.get_text().is_empty() {
+            // Keep the editor's hardware and software cursor markers at the actual insertion point.
+            let cursor = lines[1].trim_end_matches(' ');
+            let remaining = editor_width.saturating_sub(visible_width(cursor));
             if remaining > 2 {
-                let hint = translator.t("shell.prompt_hint", &[]);
-                let hint = truncate_to_width(&hint, remaining, "…", false);
-                let hint = kiana_theme::THEME
-                    .fg(kiana_theme::ThemeColor::Dim, &hint)
-                    .unwrap_or(hint);
-                lines[1] = format!("{line}{hint}");
+                let hint = truncate_to_width(
+                    &translator.t("shell.prompt_hint", &[]),
+                    remaining,
+                    "…",
+                    false,
+                );
+                let hint = theme
+                    .as_ref()
+                    .map_or_else(|| hint.clone(), |theme| theme.fg(ThemeColor::Muted, &hint));
+                lines[1] = format!("{cursor}{hint}");
             }
         }
 
-        if gutter > 0 {
-            let color = &self.editor.border_color;
-            let prompt = kiana_theme::THEME
-                .fg(kiana_theme::ThemeColor::Accent, "›")
-                .unwrap_or_else(|_| color("›"));
-            for (index, line) in lines.iter_mut().enumerate() {
-                let prefix = if index == 1 {
-                    format!(" {prompt} ")
-                } else {
-                    " ".repeat(gutter)
-                };
-                line.insert_str(0, &prefix);
+        let margin = " ".repeat(gutter);
+        let rail = if gutter > 0 {
+            format!(
+                "{}{}",
+                (self.editor.border_color)("▏"),
+                " ".repeat(gutter - 1)
+            )
+        } else {
+            String::new()
+        };
+        for (row, line) in lines.iter_mut().enumerate() {
+            if row > bottom {
+                // Completion rows retain their own selection background.
+                line.insert_str(0, &margin);
+                continue;
             }
+            let is_input = (1..bottom).contains(&row);
+            let content = truncate_to_width(line, editor_width, "…", true);
+            let content = if let Some(theme) = &theme
+                && is_input
+            {
+                theme.fg(ThemeColor::UserMessageText, &content)
+            } else {
+                content
+            };
+            let prefix = if is_input { &rail } else { &margin };
+            let panel = format!("{prefix}{content}");
+            *line = match &theme {
+                Some(theme) => theme.bg(ThemeBg::UserMessageBg, &panel),
+                None => panel,
+            };
         }
         lines
     }
@@ -770,5 +794,65 @@ impl EditorComponent for CustomEditor {
 
     fn border_color(&self, text: &str) -> String {
         (self.editor.border_color)(text)
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+    use crate::components::status_indicator::WorkingStatusIndicator;
+    use crate::render_core::i18n::builtin_pack;
+    use kiana_tui::terminal::ProcessTerminal;
+    use kiana_tui::tui::CURSOR_MARKER;
+
+    fn composer() -> CustomEditor {
+        let terminal = ProcessTerminal::with_output(Box::new(std::io::sink()));
+        let mut editor = CustomEditor::new(
+            EditorTui::from_terminal(Rc::new(std::cell::RefCell::new(Box::new(terminal)))),
+            EditorTheme::plain(),
+            Arc::new(KeybindingsManager::create_default()),
+            CustomEditorOptions {
+                embed_working_status: true,
+                ..Default::default()
+            },
+        );
+        editor.set_composer_translator(Translator::new(
+            builtin_pack("zh").unwrap(),
+            builtin_pack("en").unwrap(),
+        ));
+        editor.set_focused(true);
+        editor
+    }
+
+    #[test]
+    fn composer_keeps_drafts_and_cursor_when_resized() {
+        let mut editor = composer();
+        assert!(editor.render(60)[1].contains("查看命令"));
+        editor.handle_input("\x1b[200~你好\nreview\x1b[201~");
+        for width in [80, 38, 10, 6] {
+            let rows = editor.render(width);
+            assert!(rows.iter().all(|line| visible_width(line) == width));
+            assert_eq!(rows.join("").matches(CURSOR_MARKER).count(), 1);
+            assert_eq!(editor.get_expanded_text(), "你好\nreview");
+            assert_eq!(editor.get_cursor(), (1, 6));
+            assert!(!rows.join("").contains("查看命令"));
+        }
+    }
+
+    #[test]
+    fn composer_shows_status_and_scroll_position_above_a_long_draft() {
+        let mut editor = composer();
+        editor.set_text(&"草稿\n".repeat(120));
+        editor.set_working_status_indicator(Some(Box::new(WorkingStatusIndicator::new(
+            None,
+            "Working",
+            None,
+            Some(Arc::new(str::to_owned)),
+        ))));
+        let rows = editor.render(36);
+        assert!(rows[0].contains("Working"));
+        assert!(rows[0].contains('↑'));
+        assert!(rows.iter().all(|line| visible_width(line) == 36));
+        assert_eq!(rows.join("").matches(CURSOR_MARKER).count(), 1);
     }
 }

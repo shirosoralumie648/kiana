@@ -837,6 +837,22 @@ impl Component for FooterComponent {
                 let segment = fg(ThemeColor::Dim, segment);
                 append_if_fits(&mut context, &segment, context_budget);
             }
+            // Keep numeric usage and counters readable before spending cells on the meter.
+            const METER_CELLS: usize = 6;
+            if width >= 80
+                && visible_width(&context) + METER_CELLS + 1 <= context_budget
+                && let Some(percent) = context_usage.as_ref().and_then(|usage| usage.percent)
+                && percent.is_finite()
+            {
+                let filled =
+                    (percent.clamp(0.0, 100.0) * METER_CELLS as f64 / 100.0).round() as usize;
+                let used = fg(
+                    context_color.unwrap_or(ThemeColor::Accent),
+                    &"▰".repeat(filled),
+                );
+                let free = fg(ThemeColor::Dim, &"▱".repeat(METER_CELLS - filled));
+                context = format!("{used}{free} {context}");
+            }
             let path = workspace_status(
                 &status.path.replace(['\r', '\n', '\t'], " "),
                 status.branch.map(sanitize_status_text).as_deref(),

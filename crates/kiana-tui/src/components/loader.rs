@@ -187,6 +187,7 @@ fn timer_interval_ms(interval_ms: f64) -> u64 {
 /// 内部持有 `Rc`，因此不是 `Send`/`Sync`，只能在 TUI 所在线程使用。
 pub struct Loader {
     text: Text,
+    default_frames: &'static [&'static str],
     frames: Vec<String>,
     interval_ms: f64,
     current_frame: usize,
@@ -213,12 +214,30 @@ impl Loader {
         message: &str,
         indicator: Option<LoaderIndicatorOptions>,
     ) -> Self {
+        Self::with_default_frames(
+            request_render,
+            spinner_color_fn,
+            message_color_fn,
+            message,
+            indicator,
+            &DEFAULT_FRAMES,
+        )
+    }
+
+    /// Use a component-specific animation when no custom frames were supplied.
+    /// Clearing an extension's override restores this sequence.
+    pub fn with_default_frames(
+        request_render: Option<RequestRenderCallback>,
+        spinner_color_fn: StyleFn,
+        message_color_fn: StyleFn,
+        message: &str,
+        indicator: Option<LoaderIndicatorOptions>,
+        default_frames: &'static [&'static str],
+    ) -> Self {
         let mut loader = Loader {
             text: Text::with_padding("", 1, 0),
-            frames: DEFAULT_FRAMES
-                .iter()
-                .map(|frame| (*frame).to_string())
-                .collect(),
+            default_frames,
+            frames: Vec::new(),
             interval_ms: DEFAULT_INTERVAL_MS,
             current_frame: 0,
             started_at: None,
@@ -317,9 +336,9 @@ impl Loader {
     /// `setIndicator(indicator)`。
     ///
     /// 规则（当前稳定契约，改动需同步测试）：
-    /// - `None`：使用 [`DEFAULT_FRAMES`]，帧经 `spinner_color_fn` 着色；
+    /// - `None`：使用组件的默认帧，帧经 `spinner_color_fn` 着色；
     /// - `Some(...)`：`render_indicator_verbatim = true`，帧**原样**输出（不着色）；
-    ///   `frames` 缺省时仍用 [`DEFAULT_FRAMES`]，`Some(vec![])` 则隐藏指示器；
+    ///   `frames` 缺省时仍用组件的默认帧，`Some(vec![])` 则隐藏指示器；
     /// - `interval_ms` 只有在 `> 0` 时采用；0、负数与 `NaN` 回退到 [`DEFAULT_INTERVAL_MS`]。
     ///
     /// 结尾会重置帧相位并 `start()`；若已提供 `request_render`，`start()` 会经由
@@ -335,7 +354,8 @@ impl Loader {
             .and_then(|options| options.frames.clone());
         self.frames = match frames {
             Some(frames) => frames,
-            None => DEFAULT_FRAMES
+            None => self
+                .default_frames
                 .iter()
                 .map(|frame| (*frame).to_string())
                 .collect(),

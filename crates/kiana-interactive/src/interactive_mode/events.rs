@@ -969,27 +969,22 @@ impl InteractiveMode {
         }
     }
 
-    /// `showWorkingStatusIndicator()` 的 `colorFn`（编辑器内嵌状态时随边框色）。
+    /// Animate active work even while the provider is silent between events.
     pub(crate) fn working_indicator(
         &self,
         message: &str,
         options: Option<WorkingIndicatorOptions>,
     ) -> WorkingStatusIndicator {
-        let color_fn = if is_embedded_status(self) {
-            Some(compaction_color_style(self))
-        } else {
-            None
-        };
-        WorkingStatusIndicator::new(
-            Some(self.request_render_callback()),
+        WorkingStatusIndicator::for_session(
+            self.request_render_callback(),
             message,
-            options,
-            color_fn,
+            options.as_ref(),
+            super::reduced_motion(),
         )
     }
 }
 
-/// 压缩 / 工作状态指示器在“编辑器内嵌”时的着色函数。
+/// 压缩状态指示器在“编辑器内嵌”时的着色函数。
 ///
 /// TS: `(this.editor.borderColor ?? theme.getThinkingBorderColor(thinkingLevel))(text)`。
 /// 边框色在渲染期读取（`editor_border_color_style` 由 `updateEditorBorderColor` 更新），

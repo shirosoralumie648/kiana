@@ -718,6 +718,13 @@ impl Component for ExpandableText {
     }
 }
 
+pub(crate) fn reduced_motion() -> bool {
+    std::env::var("KIANA_REDUCE_MOTION").as_deref() == Ok("1")
+}
+
+// Cell lengths of the opening underline. The final frames ease into the resting width.
+const HEADER_ACCENT_WIDTHS: [usize; 7] = [1, 4, 7, 9, 11, 12, 13];
+
 /// The built-in session header, with optional keyboard help below the title.
 pub(crate) struct BuiltInHeader {
     version: String,
@@ -732,7 +739,7 @@ impl BuiltInHeader {
             version,
             expanded,
             translator,
-            animation_frame: 0,
+            animation_frame: HEADER_ACCENT_WIDTHS.len() - 1,
         }
     }
 }
@@ -745,8 +752,8 @@ impl Component for BuiltInHeader {
         let version = fg(ThemeColor::Dim, &format!("v{}", self.version));
         let title = format!(
             "{} {}  {version}",
-            fg(ThemeColor::Accent, "◆"),
-            fg(ThemeColor::Accent, &name)
+            fg(ThemeColor::Accent, "◇"),
+            fg(ThemeColor::Text, &name)
         );
         let hint = |key: &str, label: &str| {
             format!(
@@ -762,10 +769,6 @@ impl Component for BuiltInHeader {
             &model_key
         };
         let mut shortcuts = vec![hint(model_key, "shell.models")];
-        let copy_key = key_display_text("app.message.copy");
-        if !copy_key.is_empty() {
-            shortcuts.push(hint(&copy_key, "shell.copy_message"));
-        }
         shortcuts.push(hint("/", "shell.commands"));
         let expand_key = key_display_text("app.tools.expand");
         if !expand_key.is_empty() {
@@ -792,22 +795,12 @@ impl Component for BuiltInHeader {
         }
 
         if !self.expanded && width >= 48 {
-            let rule_width = content_width.saturating_sub(1);
-            let accent_width = rule_width.div_ceil(12).max(3).min(rule_width);
-            let start = rule_width
-                .saturating_sub(accent_width)
-                .saturating_mul(self.animation_frame.min(6))
-                / 6;
-            let rule = format!(
-                "{}{}{}",
-                fg(ThemeColor::Dim, &"─".repeat(start)),
-                fg(ThemeColor::Accent, &"─".repeat(accent_width)),
-                fg(
-                    ThemeColor::Dim,
-                    &"─".repeat(rule_width.saturating_sub(start + accent_width))
-                )
-            );
-            lines.push(format!(" {rule}"));
+            let accent_width = HEADER_ACCENT_WIDTHS[self.animation_frame];
+            lines.push(format!(
+                "{}{}",
+                fg(ThemeColor::Accent, &"━".repeat(accent_width)),
+                fg(ThemeColor::Dim, &"─".repeat(content_width - accent_width))
+            ));
         }
 
         if self.expanded {
@@ -3107,21 +3100,22 @@ impl InteractiveMode {
                 container.add_child(Box::new(SharedComponentProxy::new(header_handle)));
                 container.add_child(Box::new(Spacer::new()));
             }
+            let columns = self.inner.borrow().ui.terminal().borrow().columns();
+            if columns >= 48 && !expansion_state && !reduced_motion() {
+                header.borrow_mut().animation_frame = 0;
+                let request_render = self.request_render_callback();
+                tokio::task::spawn_local(async move {
+                    for frame in 1..HEADER_ACCENT_WIDTHS.len() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let Some(header) = weak_header.upgrade() else {
+                            break;
+                        };
+                        header.borrow_mut().animation_frame = frame;
+                        request_render();
+                    }
+                });
+            }
             self.inner.borrow_mut().built_in_header = Some(HeaderComponent::BuiltIn(header));
-            let weak_mode = self.downgrade();
-            tokio::task::spawn_local(async move {
-                for frame in 1..=6 {
-                    tokio::time::sleep(Duration::from_millis(75)).await;
-                    let Some(header) = weak_header.upgrade() else {
-                        break;
-                    };
-                    header.borrow_mut().animation_frame = frame;
-                    let Some(inner) = weak_mode.upgrade() else {
-                        break;
-                    };
-                    inner.borrow_mut().ui.request_render(false);
-                }
-            });
         } else {
             let container = Rc::clone(&self.inner.borrow().header_container);
             container
@@ -4403,7 +4397,7 @@ mod tests {
             assert!(header_text.contains("模型配置"));
             assert!(header_text.contains("Kiana"));
             assert!(!header_text.contains(['█', '▀']));
-            assert!(editor.join("\n").contains("›"));
+            assert!(editor.join("\n").contains("▏"));
             assert!(editor.join("\n").contains("draft"));
             assert!(footer.join("\n").contains("上下文"));
             for line in header.iter().chain(&editor).chain(&footer) {
@@ -4413,9 +4407,9 @@ mod tests {
             let event = TuiMouseEvent {
                 event_type: kiana_tui::tui::TuiMouseEventType::Click,
                 button: kiana_tui::tui::TuiMouseButton::Left,
-                x: 4,
+                x: 3,
                 y: 1,
-                screen_x: 4,
+                screen_x: 3,
                 screen_y: 1,
                 width,
                 height: editor.len(),

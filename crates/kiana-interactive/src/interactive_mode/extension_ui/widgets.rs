@@ -149,20 +149,21 @@ thread_local! {
     /// `active_status_indicator` 的类型是冻结的 `Box<dyn StatusIndicator>`，无法从中取回
     /// 共享句柄；换编辑器时（`setCustomEditorComponent`）需要把**同一个**指示器重新挂到
     /// 新编辑器或状态栏，因此在这里保存单元格。（只在 UI 线程读写。）
-    static ACTIVE_INDICATOR_CELL: RefCell<Option<IndicatorCell>> = const { RefCell::new(None) };
+    static ACTIVE_INDICATOR_CELL: RefCell<Weak<RefCell<Box<dyn StatusIndicator>>>> = const { RefCell::new(Weak::new()) };
 }
 
 /// 设置（或清除）当前活动指示器的共享单元。
 ///
 /// 只在 `show_status_indicator`（安装新指示器）与 `clear_status_indicator`
 ///（确实清掉了指示器时）调用；传 `None` 表示当前没有活动指示器。
-fn store_active_indicator_cell(cell: Option<IndicatorCell>) {
-    ACTIVE_INDICATOR_CELL.with(|slot| *slot.borrow_mut() = cell);
+fn store_active_indicator_cell(cell: Option<&IndicatorCell>) {
+    ACTIVE_INDICATOR_CELL
+        .with(|slot| *slot.borrow_mut() = cell.map(Rc::downgrade).unwrap_or_default());
 }
 
 /// 读取当前活动指示器的共享单元；没有活动指示器（或不在 UI 线程）时为 `None`。
 fn active_indicator_cell() -> Option<IndicatorCell> {
-    ACTIVE_INDICATOR_CELL.with(|slot| slot.borrow().clone())
+    ACTIVE_INDICATOR_CELL.with(|slot| slot.borrow().upgrade())
 }
 
 /// 让 `active_status_indicator` 与渲染树共享同一个指示器实例。
@@ -691,7 +692,7 @@ impl InteractiveMode {
             StatusIndicator::dispose(&mut *previous);
         }
         let cell: IndicatorCell = Rc::new(RefCell::new(indicator));
-        store_active_indicator_cell(Some(Rc::clone(&cell)));
+        store_active_indicator_cell(Some(&cell));
         {
             let mut inner = self.inner.borrow_mut();
             inner.active_status_indicator = Some(Box::new(IndicatorHandle(Rc::clone(&cell))));

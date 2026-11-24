@@ -301,6 +301,7 @@ impl Component for BaseStatusIndicator {
 /// `class WorkingStatusIndicator extends StatusIndicator`。
 pub struct WorkingStatusIndicator {
     base: BaseStatusIndicator,
+    reduced_motion: bool,
 }
 
 impl WorkingStatusIndicator {
@@ -319,6 +320,7 @@ impl WorkingStatusIndicator {
         let spinner = color_fn.clone().unwrap_or_else(accent_style);
         let text = color_fn.unwrap_or_else(muted_style);
         WorkingStatusIndicator {
+            reduced_motion: false,
             base: BaseStatusIndicator::new(
                 StatusIndicatorKind::Working,
                 request_render,
@@ -328,6 +330,46 @@ impl WorkingStatusIndicator {
                 loader_indicator_options(indicator.as_ref()),
             ),
         }
+    }
+
+    /// A fixed-width wave keeps the label still while work is in progress.
+    pub(crate) fn for_session(
+        request_render: RequestRenderCallback,
+        message: &str,
+        indicator: Option<&WorkingIndicatorOptions>,
+        reduced_motion: bool,
+    ) -> Self {
+        const WAVE: &[&str] = &["▁▄█", "▂▆▇", "▄█▅", "▆▇▃", "█▅▁", "▇▃▂", "▅▁▄", "▃▂▆"];
+        let mut loader = Loader::with_default_frames(
+            Some(request_render),
+            accent_style(),
+            muted_style(),
+            message,
+            Self::motion_options(loader_indicator_options(indicator), reduced_motion),
+            if reduced_motion { &WAVE[..1] } else { WAVE },
+        );
+        if !reduced_motion {
+            loader.set_timer(Box::new(crate::components::easter_egg_3d::LocalTimer::new(
+                Rc::new(Cell::new(true)),
+            )));
+        }
+        Self {
+            base: BaseStatusIndicator {
+                kind: StatusIndicatorKind::Working,
+                loader,
+            },
+            reduced_motion,
+        }
+    }
+
+    fn motion_options(
+        mut options: Option<LoaderIndicatorOptions>,
+        reduced_motion: bool,
+    ) -> Option<LoaderIndicatorOptions> {
+        if reduced_motion && let Some(frames) = options.as_mut().and_then(|o| o.frames.as_mut()) {
+            frames.truncate(1);
+        }
+        options
     }
 
     /// 底层指示器。
@@ -363,7 +405,8 @@ impl StatusIndicator for WorkingStatusIndicator {
     }
 
     fn set_indicator(&mut self, indicator: Option<LoaderIndicatorOptions>) {
-        self.base.set_indicator(indicator);
+        self.base
+            .set_indicator(Self::motion_options(indicator, self.reduced_motion));
     }
 
     fn set_timer(&mut self, timer: Box<dyn Timer>) {
@@ -837,4 +880,87 @@ pub fn branch_summary_status_indicator(
 /// `IdleStatus` 的便捷构造。
 pub fn idle_status() -> IdleStatus {
     IdleStatus::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_tui::text::{strip_terminal_sequences, visible_width};
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn session_indicator_repaints_during_silent_work_and_stops_when_hidden() {
+        kiana_theme::init_theme(Some("dark"), false);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let renders = Rc::new(Cell::new(0));
+                let observed = Rc::clone(&renders);
+                let mut working = WorkingStatusIndicator::for_session(
+                    Rc::new(move || observed.set(observed.get() + 1)),
+                    "Working",
+                    None,
+                    false,
+                );
+                let initial = renders.get();
+                let frame = working.render_spinner_in_border(8);
+                assert_eq!(visible_width(&frame), 3);
+                assert_eq!(visible_width(&working.render_spinner_in_border(1)), 1);
+                tokio::time::sleep(Duration::from_millis(170)).await;
+                assert!(renders.get() > initial);
+
+                working.set_indicator(Some(LoaderIndicatorOptions {
+                    frames: Some(vec!["·".into()]),
+                    interval_ms: None,
+                }));
+                let static_renders = renders.get();
+                tokio::time::sleep(Duration::from_millis(170)).await;
+                assert_eq!(working.render_spinner_in_border(8), "·");
+                assert_eq!(renders.get(), static_renders);
+
+                working.set_indicator(None);
+                assert_eq!(visible_width(&working.render_spinner_in_border(8)), 3);
+                StatusIndicator::dispose(&mut working);
+                let stopped = renders.get();
+                tokio::time::sleep(Duration::from_millis(170)).await;
+                assert_eq!(renders.get(), stopped);
+            })
+            .await;
+    }
+
+    #[test]
+    fn reduced_motion_keeps_the_first_custom_frame_and_respects_empty_frames() {
+        kiana_theme::init_theme(Some("dark"), false);
+        let options = WorkingIndicatorOptions {
+            frames: Some(vec!["A".into(), "B".into()]),
+            interval_ms: Some(10.0),
+        };
+        let mut working =
+            WorkingStatusIndicator::for_session(Rc::new(|| {}), "Working", Some(&options), true);
+        assert_eq!(working.render_spinner_in_border(8), "A");
+        assert!(
+            !working
+                .base
+                .loader
+                .tick(std::time::Instant::now() + Duration::from_millis(15))
+        );
+        working.set_indicator(Some(LoaderIndicatorOptions {
+            frames: Some(vec![]),
+            interval_ms: None,
+        }));
+        assert_eq!(
+            strip_terminal_sequences(&working.render_in_border(16)),
+            "Working"
+        );
+        working.set_indicator(None);
+        assert_eq!(
+            strip_terminal_sequences(&working.render_spinner_in_border(8)),
+            "▁▄█"
+        );
+        assert!(
+            !working
+                .base
+                .loader
+                .tick(std::time::Instant::now() + Duration::from_millis(100))
+        );
+    }
 }
