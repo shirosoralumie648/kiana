@@ -50,13 +50,13 @@
 |---:|---|---|
 | 1 | 会话整文件重写使用截断式 `File::create` | `crates/kiana-session-core/src/session_manager.rs:5000,5007` |
 | 2 | 会话 append 直接 `OpenOptions::append(true)`，无跨进程锁 | `crates/kiana-session-core/src/session_manager.rs:5088,5110` |
-| 3 | 恢复修复先于 execution claim：`plan_manager_recovery` → `apply` → `begin_session` | `crates/kiana-session/src/agent_session.rs:2354-2356,2379` |
-| 4 | `prepare_request` 忽略传入 `request.context`，用 `self.projection()` 重建 | `crates/kiana-session/src/agent_session.rs:5823-5837` |
-| 5 | `<memory-context>` 在每轮注入并跳过持久化 | `crates/kiana-session/src/agent_session.rs:3326,8586` |
+| 3 | 恢复修复先于 execution claim：`plan_manager_recovery` → `apply` → `begin_session` | `crates/kiana-session/src/agent_session/core_init.rs` 的 `Core::new` |
+| 4 | `prepare_request` 忽略传入 `request.context`，用 `self.projection()` 重建 | `crates/kiana-session/src/agent_session/request.rs:257-283` |
+| 5 | `<memory-context>` 在每轮注入并跳过持久化 | `crates/kiana-session/src/agent_session/agent_events.rs:550,crates/kiana-session/src/agent_session/run.rs:355` |
 | 6 | 内建工具定义为 8 个 | `crates/kiana-tools/src/index.rs:160` |
 | 7 | 产品 crate 对 `spawn_subagent*`/`AgentDefinitionLoader`/`SubagentRuntime` 零调用（排除 tests/examples） | 全仓 grep count=0 |
-| 8 | `restore_checkpoint` 仅有定义 + 一个测试调用 | `crates/kiana-session/src/agent_session.rs:13722`；`crates/kiana-session/tests/continuity_wiring.rs:320` |
-| 9 | `apply_session_request_policy` 仅由 `stream_simple_stream_fn` 调用 | `crates/kiana-session/src/agent_session.rs:9273`（定义 9295） |
+| 8 | `restore_checkpoint` 仅有定义 + 一个测试调用 | `crates/kiana-session/src/agent_session/recovery_api.rs:123`；`crates/kiana-session/tests/continuity_wiring.rs:320` |
+| 9 | `apply_session_request_policy` 仅由 `stream_simple_stream_fn` 调用 | `crates/kiana-session/src/agent_session/helpers.rs:54`（定义 76） |
 | 10 | `RequirePassed` 只约束“可判定失败”，`Unverified` 以 success 结束（测试还锁定该行为） | `crates/kiana-session/src/subagent/work.rs:459-462,1428-1430` |
 | 11 | daemon 事件类型取 JSON 对象第一个键名（恒为 `"type"`） | `crates/kiana-coding-agent/src/app.rs:2689-2701` |
 

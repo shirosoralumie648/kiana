@@ -1362,7 +1362,49 @@ wrapper.rs                  core/extensions/wrapper.ts。
 #### `kiana-session`（阶段 6，TS 映射 6 文件；Kiana 扩展模块另列）
 
 ```
-agent_session.rs           core/agent-session.ts（4458 行）：门面、钩子、队列、重试、压缩、bash、模型切换、工具注册表。
+agent_session/             core/agent-session.ts（4458 行）对应的会话目录模块。
+  mod.rs                   定义 AgentSession 门面、Core 和模块组成。
+  accessors.rs             提供 AgentSession 的公开访问器和会话管理器覆盖入口。
+  agent_events.rs          为 Core 安装 Agent 钩子，处理 Agent 事件、上下文刷新与恢复重放。
+  approval.rs              实现 Core 的审批记录和权限持久化，提供审批对话与权限检查所用的辅助项。
+  bash_api.rs              提供 Bash 执行、取消和执行结果记录。
+  boundary.rs              实现 Core 的边界消息处理、挂起消息冲刷和空闲等待。
+  builtin_tools.rs         维护执行策略、沙箱与会话内置工具定义，并提供配置诊断。
+  commands.rs              处理技能展开、扩展命令、输入处理和消息排队。
+  compaction.rs            处理上下文压缩、摘要请求认证与自动重试。
+  core_init.rs             实现 Core 的构造、会话访问与工作上下文管理。
+  core_model.rs            管理 Core 的模型选择、thinking 级别、嵌套工具调用和会话统计。
+  extension_api.rs         提供扩展绑定、资源扩展、重载和自动重试设置。
+  helpers.rs               提供会话请求、消息与事件转换的自由函数，以及 Bash 执行选项。
+  hooks.rs                 管理会话的 hook 运行器、事件输入、附加上下文与审计记录。
+  navigation.rs            提供会话树导航、统计、上下文、导出和替换会话上下文。
+  nested_host.rs           会话内部状态辅助类型和嵌套工具调用宿主。
+  permissions_api.rs       管理权限模式、权限规则、工作区目录、memory 和配置诊断。
+  plan_artifacts.rs        刷新命令和技能定义，处理计划、artifact 与工具结果预算。
+  post_run.rs              协调会话运行后的重试、压缩、队列检查与 settle 边界。
+  provider_config.rs       定义导出主题选项，并转换扩展提供商配置与资源路径。
+  recovery_api.rs          提供会话恢复分类、连续性、验收、checkpoint 和后台任务接口。
+  replaced_context.rs      实现会话替换后交给扩展的命令上下文。
+  request.rs               提供模型选择、上下文容量检查和 prepareRequest 请求投影。
+  run.rs                   处理 prompt、Agent 运行循环、取消、手动压缩与 Bash 结果记录。
+  session_admin.rs         提供活动 Work、审批与会话名称等管理接口。
+  session_controls.rs      提供会话生命周期、模型、thinking、队列模式和压缩控制。
+  session_init.rs          构造 AgentSession，并装配运行时、扩展核心和工具状态。
+  session_queue.rs         提供 steer、follow-up、排队消息和 prompt 入口。
+  session_thread.rs        管理资源加载器与会话核心的线程本地注册表，以及会话线程的派发桥。
+  setup.rs                 组装会话配置层、执行策略、沙箱与钩子。
+  snapshot.rs              为扩展运行器提供会话管理器的实时只读视图。
+  startup_recovery.rs      在启动时回收子代理工作区、恢复 Work 并对账后台 Work。
+  subagent.rs              提供子代理上下文、准备、派生和恢复的会话入口。
+  tests.rs                 AgentSession 的模块内测试。
+  tool_bridge.rs           管理 Bash 取消登记，并把自定义工具与 Task 委派桥接到会话线程。
+  tool_loadout.rs          维护会话工具表、ToolLoadout、记忆工具及 system prompt。
+  tool_policy.rs           处理工具调用前后的 hook、扩展回调、权限判定与审计。
+  tool_registry.rs         实现 Core 的工具注册、暴露状态、提示词转换与相关更新。
+  types.rs                 会话的公开数据类型和技能块解析。
+  work_api.rs              提供 Work 的创建、提交、验证、验收、关闭、fork 和图查询。
+  work_lifecycle.rs        准备 Work 记录、处理后台结果并驱动 Work 生命周期。
+  work_stages.rs           执行声明式 Work 阶段，管理阶段预算并收尾。
 agent_session_runtime.rs   core/agent-session-runtime.ts：new/switch/fork/import/dispose。
 agent_session_services.rs  core/agent-session-services.ts。
 index.rs                   core/index.ts 的会话层再导出面。
@@ -1599,7 +1641,7 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 
 | TS 文件 | 行 | Rust 落点 |
 |---|---|---|
-| `coding-agent/src/core/agent-session.ts` | 4,458 | `kiana-session/src/agent_session.rs`（单文件；内部按 spec `ca-session.md` §8.1 的分组组织 `impl` 块，必要时在阶段 6 拆成子模块） |
+| `coding-agent/src/core/agent-session.ts` | 4,458 | `kiana-session/src/agent_session/`（已拆为目录模块，由 `mod.rs` 定义会话门面和核心状态，子模块按职责组织实现） |
 | `coding-agent/src/core/package-manager.ts` | 2,791 | `kiana-resources/src/package/**`（12 个文件） |
 | `coding-agent/src/core/session-manager.ts` | 2,018 | `kiana-session-core/src/session_manager.rs` |
 | `coding-agent/src/core/settings-manager.ts` | 1,443 | `kiana-config/src/settings/{mod,schema,storage,migrations,tools,compaction,diagnostics,defaults}.rs` |

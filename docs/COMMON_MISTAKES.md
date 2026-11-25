@@ -92,7 +92,7 @@ TS 的 assistant 消息、`newMessages` 与 `currentContext.messages` 引用同�
   并持有 `Agent`。
 
 需要“跑一轮对话”时用 `AgentSession::prompt`；需要直接驱动循环或做 SDK 集成时用
-`Agent`。证据：`kiana-session/src/agent_session.rs`、`kiana-agent-core/src/agent.rs`。
+`Agent`。证据：`kiana-session/src/agent_session/`、`kiana-agent-core/src/agent.rs`。
 
 ---
 
@@ -149,7 +149,7 @@ TS 的 assistant 消息、`newMessages` 与 `currentContext.messages` 引用同�
 单线程指的是**任务不跨线程**，不等于没有重入/借用冲突。仓库里使用 `Mutex` 的地方
 各有原因（共享句柄、跨回调访问、需要忽略中毒后继续使用），不能一概替换。
 看到 `std::sync::Mutex` 时先确认：谁持有它、是否跨 `.await`、是否存在重入路径；
-确认后再决定能否改成 `RefCell`。证据：`kiana-session/src/agent_session.rs` 的辅助
+确认后再决定能否改成 `RefCell`。证据：`kiana-session/src/agent_session/mod.rs` 的辅助
 `lock()`、扩展 runner 中的锁使用；`docs/COMMENT_STYLE.md` §4.4 对并发注释的要求。
 
 ---

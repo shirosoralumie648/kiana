@@ -26,7 +26,7 @@
 |---|---|---|
 | **Agent** | 有状态的代理对象：持有消息历史、当前模型、工具集合与订阅者，负责发起一轮轮模型调用 | `crates/kiana-agent-core/src/agent.rs` |
 | **agent loop（代理循环）** | 驱动“请求模型 → 消费流式事件 → 执行工具 → 再请求”的状态机 | `crates/kiana-agent-core/src/agent_loop.rs` |
-| **AgentSession** | 面向应用层的会话门面：把 Agent、配置、工具、扩展、持久化、UI 事件组装在一起 | `crates/kiana-session/src/agent_session.rs` |
+| **AgentSession** | 面向应用层的会话门面：把 Agent、配置、工具、扩展、持久化、UI 事件组装在一起 | `crates/kiana-session/src/agent_session/mod.rs` |
 | **AgentMessage** | 代理内部的消息类型，比 LLM 消息更宽：可包含 UI 专用或自定义消息 | `crates/kiana-agent-core/src/types.rs` |
 | **Message** | 只发给模型的三种消息：`user`、`assistant`、`toolResult`；由 `convert_to_llm` 从 `AgentMessage` 转换而来 | `crates/kiana-ai/src/types.rs` |
 | **turn（轮）** | 一次“用户输入 → 模型输出（可能含多次工具调用）→ 结束”的过程 | `kiana-agent-core` |

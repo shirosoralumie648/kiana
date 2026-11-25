@@ -148,7 +148,7 @@ kiana/
 
 1. `crates/kiana-coding-agent/src/main.rs`（进程入口，约 40 行）
 2. `crates/kiana-coding-agent/src/app.rs` 的 `main`（启动编排）
-3. `crates/kiana-session/src/agent_session.rs`（会话门面）
+3. `crates/kiana-session/src/agent_session/`（会话门面）
 4. `crates/kiana-agent-core/src/agent_loop.rs`（循环与事件流）
 5. `crates/kiana-ai/src/api/`（选一个 provider 看请求/流解析）
 6. `crates/kiana-tools/src/`（工具如何被执行）

@@ -1050,7 +1050,7 @@
 - UNIX_ERRNO_PARTS 的“Node 26 实测”文案来自原有注释；仓库内没有可复现该测量的测试（kiana-evals 有一份更全的同类表，同样标注实测）。
 - Output::write_stdout 在直写部分字节后才失败时会整段回退重排，可能造成重复前缀；该失败路径由源码推得，未见测试覆盖，本次仅在注释中提示“不补偿已写字节”。
 - node_error_parts 在非 Linux 平台的 ErrorKind 回退只按 cfg 与代码判断，未实测。
-- 仓库内存在多份 Node fs 错误文案实现（kiana-evals/src/harness.rs、kiana-resources/src/loader/source_info_map.rs、kiana-session/src/agent_session.rs 各有一份本地副本），未来可能漂移；本次未核对全部副本的等价性，也未改动它们。
+- 仓库内存在多份 Node fs 错误文案实现（kiana-evals/src/harness.rs、kiana-resources/src/loader/source_info_map.rs、kiana-session/src/agent_session/types.rs 各有一份本地副本），未来可能漂移；本次未核对全部副本的等价性，也未改动它们。
 
 ### u117-kiana-coding-agent-root
 
@@ -1071,7 +1071,7 @@
 - 「摘要长度由模型输出上限决定」转述自既有 GenerateSummaryOptions 文档里的 TS #9512 注释，未在本仓库独立验证 provider 行为。
 - find_projected_cut_point 的 recovery-omission-suffix 规则（四个条件与前移一位）解释依据本文件代码及其 golden 测试 projected_cut_point_scenarios_match_ts_reference_golden，未逐行对照 TS 源码。
 - complete_summarization 文档把 cache_retention = None 解释为「不写 prompt cache」，依据既有注释与字段语义，未验证 provider 侧实际缓存行为。
-- 「kiana-session 会把它拼进 Compaction failed: {error}」依据 agent_session.rs 的 AgentSessionError::CompactionFailed Display 与手动压缩 error_message 拼接；未逐一核对自动压缩的所有错误事件分支是否都走该格式。
+- 「kiana-session 会把它拼进 Compaction failed: {error}」依据 agent_session/types.rs、agent_session/run.rs 的 AgentSessionError::CompactionFailed Display 与手动压缩 error_message 拼接；未逐一核对自动压缩的所有错误事件分支是否都走该格式。
 
 ### u120-kiana-compaction-group
 
@@ -1179,7 +1179,7 @@
 ### u132-kiana-config-large
 
 - 未运行 cargo doc/check/fmt/clippy（任务禁止），新增 intra-doc 链接均人工核对为本模块公开项，但未经过 rustdoc 实测。
-- 『kiana-session / kiana-interactive / kiana-coding-agent 等 crate 持有 SettingsManager』来自 grep 到的字段/参数用法（agent_session.rs、interactive_mode.rs、package_manager_cli.rs 等），未验证运行期所有权与生命周期。
+- 『kiana-session / kiana-interactive / kiana-coding-agent 等 crate 持有 SettingsManager』来自 grep 到的字段/参数用法（agent_session/mod.rs、interactive_mode.rs、package_manager_cli.rs 等），未验证运行期所有权与生命周期。
 - 『settings.json 键序与无结尾换行由逐字节黄金用例锁定』依据 tests/settings_manager_bug.rs 的测试头与 persist_golden_fixture_matches_typescript_bytes，未实际运行该测试。
 - 『嵌套 setter 内存与磁盘均不变』在单线程调用语义下由 mutate_global_nested_and_save 在 apply 前返回保证；并发场景下其他线程可能同时写盘，未做额外断言。
 - 原注释『每个 settings_object! 结构体实现一次』与代码不符（schema.rs 的 17 个结构中本文件只有 12 个 impl_settings_merge!），已按实际实现改写，依据为两处的声明与调用点。
@@ -1294,7 +1294,7 @@
 ### u146-kiana-core-large
 
 - 模块文档沿用“281 条黄金语料锁定错误消息”的说法，但 golden_tests::matches_yaml_package_on_corpus 对错误用例只比较 message().lines().next()（首行）；完整消息由 tests/frontmatter.rs 中的若干 assert_eq 覆盖，本次未逐条核对 281 条的全部消息。
-- 调用方行为描述依据当前源码：kiana-resources 的 skills/discover.rs 与 prompts/mod.rs、kiana-session 的 agent_session.rs、kiana-extensions 的 virtual_modules.rs、kiana-coding-agent 的 sdk_exports.rs；若这些调用点后续变化，模块文档“在系统中的位置”需同步。
+- 调用方行为描述依据当前源码：kiana-resources 的 skills/discover.rs 与 prompts/mod.rs、kiana-session 的 agent_session/plan_artifacts.rs、kiana-extensions 的 virtual_modules.rs、kiana-coding-agent 的 sdk_exports.rs；若这些调用点后续变化，模块文档“在系统中的位置”需同步。
 - “错误消息逐字复刻 yaml 的 prettifyError”为仓库既有结论，本次未在真实 yaml 2.9.0 运行时重新验证，只能以 tests/frontmatter.rs 的精确断言与 tests/fixtures/yaml_corpus.json 为据。
 - Parser 的 chars 下标与 line/column（UTF-16）的对应关系只从 new/advance/restore 与单测读到；未穷举验证所有分支的列号正确性。
 
@@ -1975,7 +1975,7 @@
 
 - “186 个公开名字”只在 index.rs 注释与 tests/public_surface.rs 的模块头之间交叉核对，未从上游 TS 源码（仓库内无 packages/）重新清点导出表。
 - “41 个事件名”以 events.rs 的 ExtensionEventKind::ALL（[_; 41]）与测试头注释为依据；“32 个顶层变体”由脚本统计 enum 得出，若事件增删需同步 Update 文档。
-- 下游行为只读了代表性文件：kiana-extensions/src/runner/dispatch.rs（ts_event_json 重排的 5 类事件）与 kiana-session/src/agent_session.rs（emit 调用点），未穷尽所有 emit/构造点；描述按这些文件成立。
+- 下游行为只读了代表性文件：kiana-extensions/src/runner/dispatch.rs（ts_event_json 重排的 5 类事件）与 kiana-session/src/agent_session/agent_events.rs（emit 调用点），未穷尽所有 emit/构造点；描述按这些文件成立。
 - 直接依赖列表来自 crates/*/Cargo.toml 的 kiana-ext-api 字符串匹配，未逐个检查这些 crate 是否实际使用；列表是“Cargo 依赖”而非“实际使用”的精确清单。
 
 ### u227-kiana-extensions-large
@@ -2140,7 +2140,7 @@
 ### u244-kiana-extensions-group
 
 - 现有 //! 首段“且与交互式共用**同一个**实现”措辞有歧义：交互式模式本身使用 kiana-interactive 的独立实现（kiana-ext-api/src/ui.rs:36-40 明确“交互式实现”是另一个实现）；若该句指“任意模式在 set_ui_context(None) 时的无 UI 回落共用同一单例”（runner/mod.rs:1443-1460），则成立。按“不改写已有注释”的规则保留原文，请审阅者确认原意。
-- “print/json 的装配路径是 set_ui_context(None, mode)”依据 spec/ca-extensions.md §2.8.3（print/json 不提供 uiContext）与 kiana-session 的 extension_ui_context 初值 None（agent_session.rs:1636-1637、6479-6481）；若存在仓库外的装配方显式传入 Some(print_json_ui_context())，该结论不适用，无法从本仓库确认。
+- “print/json 的装配路径是 set_ui_context(None, mode)”依据 spec/ca-extensions.md §2.8.3（print/json 不提供 uiContext）与 kiana-session 的 extension_ui_context 初值 None（agent_session/mod.rs:459、agent_session/core_init.rs:313）；若存在仓库外的装配方显式传入 Some(print_json_ui_context())，该结论不适用，无法从本仓库确认。
 - print_json_ui_context 在仓库内的直接调用方只有 tests/print_json_ui.rs（全 crates 目录 grep 结果）；是否存在仓库外消费者无法确认。
 - 本次未运行 cargo check/doc（任务禁止），rustdoc 链接有效性为逐条人工核对：crate::runner::noop_ui、crate::runner::noop_ui::is_no_op_ui_context、crate::runner::ui_prompt::UiPromptContext 与 print_json_ui_context 均为公开项；仍需主代理用 RUSTDOCFLAGS='-D warnings' 复核。
 - 公开项计数 1 采用 docs/COMMENT_PROGRESS.md 的统计口径（仅匹配 pub fn/struct/enum/trait/type/const/static/mod）；pub use 再导出的 UI_NOT_AVAILABLE/is_no_op_ui_context/no_op_ui_context 不计入，其文档由 runner::noop_ui 的定义处提供。
@@ -2261,7 +2261,7 @@
 ### u261-kiana-interactive-large
 
 - restore_compaction_queue 在部分消息已成功提交、后续失败时会把这些成功条目也放回压缩队列（代码直接可见：restore_queue 用的是提交前的原始 queued 切片）。注释里如实描述了这一行为，但没有运行时证据证明 TS 侧行为一致（未读 TS 源），只写了"调用方持有的是提交前的原始切片"这一代码事实，未断言与 TS 等价。
-- flush_compaction_queue 的 will_retry==true 路径对扩展命令也走 prompt（代码 1604-1626 行可见），注释只描述了这一事实；扩展命令经 prompt 是否总是同步执行完毕（try_execute_extension_command 分支）在 agent_session.rs:5240-5246 有源码依据，但未追踪扩展命令内部是否会启动 run，注释未对此做断言。
+- flush_compaction_queue 的 will_retry==true 路径对扩展命令也走 prompt（代码 1604-1626 行可见），注释只描述了这一事实；扩展命令经 prompt 是否总是同步执行完毕（try_execute_extension_command 分支）在 agent_session/run.rs:49-58 有源码依据，但未追踪扩展命令内部是否会启动 run，注释未对此做断言。
 - render.rs 1847→约 2150 行全文件已读，覆盖：文件级 //!、全部 46 个 pub(crate)/pub 函数（其中 11 个 doc(hidden) 测试接缝保持原有一句话文档未扩充）、自由函数。私有小函数（fg/iso_now/assistant_of/text_block 等）原本已有文档，未改动。
 - show_status 去重条件中"last_status_text/last_status_spacer 还持有句柄"的描述来自代码的直接结构（Option 句柄 + 指针比较），未验证 managed_tool_status 清空后 show_status 紧随的实际运行时表现；注释只写了代码保证（身份对不上就追加），未断言更多。
 
@@ -2373,7 +2373,7 @@
 - lifecycle.rs 的 //! 原文声称 `app.suspend` 键位经 `run_after_dispatch` 调用 `handle_ctrl_z()`，我已在 commands/mod.rs:445 看到 handle_ctrl_z 调用，但未核对该调用是否确实挂在 app.suspend 键位下（属于原有注释，未擅自改写）。
 - drain_terminal_input 的注释写“关停前清空终端里尚未被消费的输入”，参数 1000/50 的语义依据是 kiana-tui/src/terminal.rs:1503 的 drain_input(max_ms, idle_ms) 与实现（总时长/空闲窗口），但未实测 drain 期间被丢弃字节的实际去向。
 - stdout_supports_color 的注释只陈述代码可见事实（NO_COLOR 存在即 false、FORCE_COLOR=="0" 即 false、否则 is_terminal），未声称与 Node 的 supportsColor 库完全等价。
-- reload.rs 的 //! 说“会话本身的重建在 AgentSession::reload”，仅从 kiana-session/src/agent_session.rs:7747 的签名与实现确认它是会话重载入口，未逐段核对其内部全部副作用。
+- reload.rs 的 //! 说“会话本身的重建在 AgentSession::reload”，仅从 kiana-session/src/agent_session/extension_api.rs:108 的签名与实现确认它是会话重载入口，未逐段核对其内部全部副作用。
 - uncaught_crash_code 注释称死终端错误返回退出码 129，依据是 emergency_terminal_exit_code 的字面返回 129；未核对该值在 TS 侧是否也是 129（退出码映射不在本单元可验证范围内）。
 - handle_ctrl_z_with_platform 注释称恢复回调由轮询任务触发，依据是 ProcessCtrlZPlatform::on_sigcont 里 25ms 轮询 RESUMED 的实现；未验证 Windows 分支以外的平台差异。
 
@@ -2669,7 +2669,7 @@
 ### u316-kiana-resources-group
 
 - 编译无法整体验证：crates/kiana-resources/src/package/paths.rs 第 1067-1071 行有一段写在文件中部（#[cfg(test)] mod tests 之前）的 //! 块，触发 5 个 E0753（expected outer doc comment）。该错误在我介入前已存在于磁盘状态，且 paths.rs 不属于本单元（绝对规则禁止我改动非负责文件，即使这段 //! 明显应移入 tests 模块文档位置或改为 //）。同错误也出现在 cargo doc 中，导致无法对 kiana-resources 运行 RUSTDOCFLAGS=-D warnings 验证新增链接——但新增链接 [PathMetadata]/[SourceOrigin]/[SourceScope]/[InstallScope] 全部指向本文件 pub use/pub enum，均为公开项，不触发 private_intra_doc_links。
-- check_comment_only_diff.py 最后一次全仓运行报告 1 条违规：crates/kiana-session/src/agent_session.rs 代码行序列变化（thread_local! RESOURCE_LOADERS 被删除）。该文件不属于本单元，应是并行单元的工作；本单元两个文件相对基线的代码行序列零差异（用过滤注释后的 diff 逐一验证）。
+- check_comment_only_diff.py 最后一次全仓运行报告 1 条违规：crates/kiana-session/src/agent_session/session_thread.rs 代码行序列变化（thread_local! RESOURCE_LOADERS 被删除）。该文件不属于本单元，应是并行单元的工作；本单元两个文件相对基线的代码行序列零差异（用过滤注释后的 diff 逐一验证）。
 
 ### u317-kiana-resources-group
 
@@ -2747,7 +2747,7 @@
 ### u328-kiana-session-large
 
 - 模块 //! 中“kiana-interactive 与 kiana-evals 的测试/挂具也直接调用本工厂”仅核对到 grep 命中文件名（crates/kiana-interactive/tests/common/mod.rs、crates/kiana-evals/src/harness.rs），未逐文件确认调用形态；若需绝对精确可改为“测试/挂具中引用”。
-- “事件类钩子静默丢弃”表述基于 run_on_session_thread_blocking 返回 Option 而调用处用 let _ = 忽略的源码事实；若派发表缺失时同步轮询失败的具体行为（agent_session.rs 的 run_local_blocking）有更细的差异，未逐行追入。
+- “事件类钩子静默丢弃”表述基于 run_on_session_thread_blocking 返回 Option 而调用处用 let _ = 忽略的源码事实；若派发表缺失时同步轮询失败的具体行为（agent_session/session_thread.rs 的 run_local_blocking）有更细的差异，未逐行追入。
 - H32 注释断言“正常流程中 stream_fn 只会在会话开始 run 之后被调用，expect 不会触发”是推断：agent_ref 在构造后立即 set，而 stream_fn 需要 agent 状态；未找到显式测试锁定“stream_fn 不会在 set 之前被调用”，谨慎起见保留了原代码 expect 语义的描述。
 
 ### u329-kiana-session-group
@@ -2759,7 +2759,7 @@
 
 ### u330-kiana-session-root
 
-- 「持久化/压缩失败记入内部错误并在 run 结束点返回」：来自 agent_session.rs//! 对 Core::persistence_error 的说明，属于模块文档自述，本次未逐行核对 start_run 的实际实现（agent_session.rs 9191 行超出本单元范围）。
+- 「持久化/压缩失败记入内部错误并在 run 结束点返回」：来自 agent_session/mod.rs//! 对 Core::persistence_error 的说明，属于模块文档自述，本次未逐行核对 start_run 的实际实现（agent_session/run.rs 408 行超出本单元范围）。
 - 「下游为 kiana-interactive / kiana-rpc-print / kiana-coding-agent」基于这三个 crate 的 Cargo.toml 直接依赖；是否还有间接消费者未全面排查。
 
 ### u331-kiana-session-core-large
@@ -2776,7 +2776,7 @@
 - //! 中的链接按 COMMENT_STYLE §4.2 的说明写成 crate::模块::条目 全限定形式，以规避 lib.rs 外层 /// 与文件内 //! 合并时的 rustdoc 作用域问题；任务禁止构建，未运行 cargo doc 验证。
 - “结构体字段声明顺序 = JSON 键序”的结论依据 workspace Cargo.toml 的 serde_json preserve_order 特性与 serde 的字段序列化顺序，未用测试做逐字节验证。
 - bash_execution_to_text 与 bash_execution_to_text_from_object 在 full_output_path 为 Some("") 时行为不同（前者附加空路径，后者按 JS 真值跳过）；这是阅读代码得到的行为差异，已在私有文档中标注，未改代码。
-- 交互式调用方的时序可能不满足 detect_cache_miss 的前置条件：agent_session.rs 先 emit(MessageEnd) 再 append_message，而 kiana-interactive 经 mpsc/tokio::spawn_local 异步转发后才调用 detect_cache_miss（可能拿到已包含该消息的 entries）。未实测，也未修改调用方；文档只按 TS 约定写“应在消息写入会话之前调用”。
+- 交互式调用方的时序可能不满足 detect_cache_miss 的前置条件：agent_session/agent_events.rs 先 emit(MessageEnd) 再 append_message，而 kiana-interactive 经 mpsc/tokio::spawn_local 异步转发后才调用 detect_cache_miss（可能拿到已包含该消息的 entries）。未实测，也未修改调用方；文档只按 TS 约定写“应在消息写入会话之前调用”。
 - is_successful_response 与 tool_result_content_json 在仓库内 grep 不到调用方（仅定义），文档未声称具体调用方用途。
 
 ### u333-kiana-session-core-group
@@ -2792,7 +2792,7 @@
 - public_total 采用 docs/COMMENT_PROGRESS.md 的口径（pub fn/struct/enum/type/const/mod 行），本文件实测 21 项且全部有文档；另有 29 个公开结构体字段也已有 ///，未计入该数字。
 - 任务禁止运行 cargo doc，因此未验证 rustdoc：lib.rs 对本模块存在外层 ///，按规范 //! 内链接写成 crate::virtual_models::… 全限定形式，仍需最终 RUSTDOCFLAGS=-D warnings 复核无 broken-intra-doc-link。
 - with_virtual_models 的 filter_all_models 总是覆盖实现，而 TS 仅在存在 filterAllModels 时才安装；内层默认实现语义相近且 has_filter_all_models 转发内层值，该结构差异未见本 crate 测试覆盖。
-- ModelRouteReason 文档中 Direct 的使用位置（Models::stream_simple 与压缩摘要）依据调用方源码 crates/kiana-config/src/models/runtime.rs 与 crates/kiana-session/src/agent_session.rs，不在本 crate 测试范围内。
+- ModelRouteReason 文档中 Direct 的使用位置（Models::stream_simple 与压缩摘要）依据调用方源码 crates/kiana-config/src/models/runtime.rs 与 crates/kiana-session/src/agent_session/compaction.rs，不在本 crate 测试范围内。
 - VirtualModelDefinition::route 的并发说明（ModelRuntime 克隆 Arc 后在锁外 await 回调）依据 runtime.rs 的取值顺序与 Fn + Send + Sync 类型，仓库中未见并发测试验证。
 
 ### u335-kiana-session-core-root

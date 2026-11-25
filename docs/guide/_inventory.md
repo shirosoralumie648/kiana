@@ -234,10 +234,10 @@
 | `/debug` | `[INTERNAL]` | 调试命令；在分派表中，但**不在** 25 项内建表，也不进自动补全 | `commands/mod.rs:1111-1115`；`commands/misc.rs:328` |
 | `/mcp` | `[VERIFIED]` | 扩展已加载时打开实时管理器，并处理 login/logout/reconnect 子命令。未加载时无参命令展示服务器配置 | `crates/kiana-builtin-extensions/src/mcp/index.rs:4227`；`commands/panels.rs` |
 | `/llama` | `[VERIFIED]` | 由内建 `llama.cpp` 扩展注册；仅交互模式可用（非 TUI 模式会提示） | `crates/kiana-builtin-extensions/src/llama/index.rs:652`；`crates/kiana-builtin-extensions/src/index.rs:73-79` |
-| `/skill:<name> [args]` | `[VERIFIED]` | 技能命令；校验 `user-invocable` 后激活，`allowed-tools` 生效 | `crates/kiana-session/src/agent_session.rs:7929-7934,10782`；注册见 `crates/kiana-interactive/src/interactive_mode.rs:2498-2510` |
-| `/skill:deactivate <name>` / `/skill:off <name>` | `[VERIFIED]` | 显式停用技能 | `crates/kiana-session/src/agent_session.rs:7933-7934` |
+| `/skill:<name> [args]` | `[VERIFIED]` | 技能命令；校验 `user-invocable` 后激活，`allowed-tools` 生效 | `crates/kiana-session/src/agent_session/commands.rs:49-64,crates/kiana-session/src/agent_session/session_init.rs:346`；注册见 `crates/kiana-interactive/src/interactive_mode.rs:2498-2510` |
+| `/skill:deactivate <name>` / `/skill:off <name>` | `[VERIFIED]` | 显式停用技能 | `crates/kiana-session/src/agent_session/commands.rs:23-35` |
 | `/skill:<name>` 自动补全 | `[PARTIAL]` | 只有 `enableSkillCommands` 为真时注册技能命令（settings 默认 true） | `interactive_mode.rs:2492-2510`；`settings/defaults.rs:201` |
-| `/<template-name> [args]` | `[VERIFIED]` | prompt template 展开；名字精确、大小写敏感，未命中时原样返回 | `crates/kiana-resources/src/prompts/expand.rs:39-79`；命令注册 `agent_session.rs:10769-10776` |
+| `/<template-name> [args]` | `[VERIFIED]` | prompt template 展开；名字精确、大小写敏感，未命中时原样返回 | `crates/kiana-resources/src/prompts/expand.rs:39-79`；命令注册 `agent_session/session_init.rs:336-343` |
 
 扩展命令的来源种类：`extension`、`prompt`、`skill`（`crates/kiana-core/src/slash_commands.rs:39-50`）。
 `/llama` 与 `/mcp` **不在** 25 项内建表（`slash_commands.rs:16,24-26`）。
@@ -335,7 +335,7 @@
 | 变量 | 作用与取值 | 状态 | 来源 |
 | --- | --- | --- | --- |
 | `KIANA_LANG` | 环境检测辅助函数读取此变量。交互界面启动时读取 settings 的 `ui.locale` | `[VERIFIED]` | `crates/kiana-interactive/src/render_core/i18n.rs:860-869` |
-| `KIANA_OUTPUT_LANGUAGE` | 模型回答语言；显式配置 > 该环境变量 > settings；与 UI locale 分离 | `[VERIFIED]` | `crates/kiana-session/src/agent_session.rs:2328-2336` |
+| `KIANA_OUTPUT_LANGUAGE` | 模型回答语言；显式配置 > 该环境变量 > settings；与 UI locale 分离 | `[VERIFIED]` | `crates/kiana-session/src/agent_session/core_init.rs:33-41` |
 | `KIANA_EXPERIMENTAL` | 实验特性开关；只认字符串 `"1"`（`"0"`/`""`/`"true"` 均为 false，大小写敏感） | `[INTERNAL]` | `crates/kiana-config/src/defaults.rs:75-80` |
 | `KIANA_MEMORY` | `1`/`true`/`yes`/`on` 启用持久记忆（trim、大小写不敏感）；默认关闭 | `[VERIFIED]` | `crates/kiana-session/src/memory_wiring.rs:77-82,99-107` |
 | `KIANA_MEMORY_AUTO_EXTRACT` | 同上，打开自动抽取；默认关闭 | `[VERIFIED]` | `crates/kiana-session/src/memory_wiring.rs:80-82` |
@@ -508,7 +508,7 @@
 | `images` | `autoResize` | bool | true | `schema.rs:713-716`；`defaults.rs:208-211` |
 | `images` | `blockImages` | bool | false | 同上 |
 | `ui` | `locale` | string | —（缺失时回退旧键 `language`，再回退 `"en"`） | `schema.rs:725-727`；`settings/mod.rs:1674-1696` |
-| `ui` | `outputLanguage` / `output_language` | string | 仅通过 raw 读取，不在 schema | `agent_session.rs:2292-2294` |
+| `ui` | `outputLanguage` / `output_language` | string | 仅通过 raw 读取，不在 schema | `agent_session/setup.rs:371-373` |
 | `thinkingBudgets` | `minimal` / `low` / `medium` / `high` | number | — | `schema.rs:732-737` |
 | `markdown` | `codeBlockIndent` | string | 恰好两个空格 | `schema.rs:745-748`；`defaults.rs:217-221` |
 | `markdown` | `mermaid` | `off`/`final`/`streaming` | `streaming` | 同上 |
@@ -540,14 +540,14 @@
 | 键 | 形状 / 用途 | 来源 |
 | --- | --- | --- |
 | `permissions` | 权限对象；字段见 §5.5 | `crates/kiana-permissions/src/policy.rs:758-800`；`crates/kiana-coding-agent/src/app.rs:2443` |
-| `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }`；见 hooks 文档 | `crates/kiana-hooks/src/lib.rs:36-90`；`crates/kiana-session/src/agent_session.rs:2219-2220` |
+| `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }`；见 hooks 文档 | `crates/kiana-hooks/src/lib.rs:36-90`；`crates/kiana-session/src/agent_session/setup.rs:287-305` |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | `crates/kiana-coding-agent/src/app.rs:2588-2630` |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, acceptance }` | `crates/kiana-session/src/continuity.rs:117-148` |
 | `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | `crates/kiana-session/src/agent_session_services.rs:493-580` |
 | `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | `crates/kiana-session/src/agent_session_services.rs:588-627` |
-| `tools` | `tools.applyPatch.models` / `tools.apply_patch.models` | `crates/kiana-session/src/agent_session.rs:4814-4827` |
-| `output_language` | 模型输出语言（raw 字符串） | `crates/kiana-session/src/agent_session.rs:2285-2296` |
-| `skillActivationTtlSeconds` / `skillActivationTtl` | 技能激活 TTL（raw） | `crates/kiana-session/src/agent_session.rs:9875-9876` |
+| `tools` | `tools.applyPatch.models` / `tools.apply_patch.models` | `crates/kiana-session/src/agent_session/builtin_tools.rs:105-113` |
+| `output_language` | 模型输出语言（raw 字符串） | `crates/kiana-session/src/agent_session/setup.rs:361-374` |
+| `skillActivationTtlSeconds` / `skillActivationTtl` | 技能激活 TTL（raw） | `crates/kiana-session/src/agent_session/plan_artifacts.rs:69-72` |
 | `language` | 旧 UI 语言键 | `crates/kiana-config/src/settings/mod.rs:1691-1695` |
 
 ### 5.5 `permissions` 对象字段（schema 外）
@@ -572,7 +572,7 @@
 会话配置层会把整个文件按 local 配置层加载，其 `permissions`、`hooks` 等顶层键参与分层合并
 （见 §6）。项目 settings 与 local 的 `permissions` 合并时，`rules`/`allow`/`deny`/`addDirs`
 取并集，`mode` 以 local 为准（`crates/kiana-config/src/settings/permissions.rs:1-16`，
-`crates/kiana-session/src/agent_session.rs:2044,2215`）。
+`crates/kiana-session/src/agent_session/setup.rs:75,80`）。
 
 ### 5.6 配置分层与策略文件
 
@@ -595,7 +595,7 @@
 | 用途 | 全局（用户） | 项目 | 项目本地 | 覆盖 / 说明 | 来源 |
 | --- | --- | --- | --- | --- | --- |
 | agent 目录 | `~/.kiana/agent` | — | — | `KIANA_CODING_AGENT_DIR` | `config.rs:1632-1647` |
-| settings | `<agentDir>/settings.json` | `<cwd>/.kiana/settings.json` | `<cwd>/.kiana/settings.local.json` | 项目层需项目受信；local 作为 local 配置层参与 `permissions`、`hooks` 等合并（类型化 Settings 键不读取） | `crates/kiana-config/src/settings/storage.rs:92-100`；`crates/kiana-config/src/settings/permissions.rs:27-44`；`crates/kiana-session/src/agent_session.rs:2044,2215` |
+| settings | `<agentDir>/settings.json` | `<cwd>/.kiana/settings.json` | `<cwd>/.kiana/settings.local.json` | 项目层需项目受信；local 作为 local 配置层参与 `permissions`、`hooks` 等合并（类型化 Settings 键不读取） | `crates/kiana-config/src/settings/storage.rs:92-100`；`crates/kiana-config/src/settings/permissions.rs:27-44`；`crates/kiana-session/src/agent_session/setup.rs:75,80` |
 | 会话 | `<agentDir>/sessions/--<cwd>--/<timestamp>_<session-id>.jsonl` | 同一全局根下按 cwd 分目录 | — | 优先级：`--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > `settings.sessionDir` > 默认 | `crates/kiana-session-core/src/session_manager.rs:2547-2590,4510-4512`；`app.rs:445-463` |
 | memory（用户） | `~/.kiana/memory` | — | — | `MEMORY.md`、`memory_summary.md`、`topics/`、`audit.jsonl`、`state/`、`.memory.lock` | `crates/kiana-memory/src/config.rs:1-25,203-260` |
 | memory（项目） | — | `<cwd>/.kiana/memory` | — | 同上布局 | `crates/kiana-memory/src/config.rs:1-25,255-260` |
@@ -806,7 +806,7 @@ settings 的 `hooks` 键（§5.4）。
   Allow once，`Deny` 规则与灾难性命令检查仍优先；每次自动批准写 `permission_decided`
   （`decision = "allow-once"`）。
   来源：`crates/kiana-coding-agent/src/cli/args.rs`、`crates/kiana-rpc-print/src/print_mode.rs`、
-  `crates/kiana-session/src/agent_session.rs`。
+  `crates/kiana-session/src/agent_session/tool_policy.rs`。
 - `[PARTIAL]` MCP stdio 沙箱残余：`Unconfirmed`/`BackendUnavailable`/`Interrupted` 错误路径仍以
   `Err` 文本返回，不带结构化状态；扩展 JS `user_bash` 不解析 `executionStatus`；提前返回的
   CLI 子命令（`kiana mcp ...`、package、config）不经过默认沙箱安装点。

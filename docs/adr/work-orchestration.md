@@ -31,8 +31,8 @@ Kiana 已经是「高保真单 Agent 执行内核 + 扩展与治理底座 + 一�
 
 | 事实 | 证据 |
 |---|---|
-| 子代理运行时已实现，但没有产品入口 | `docs/guide/subagents.md` 明确说明交互式工具与 CLI 均未暴露；`AgentSession::spawn_named_subagent` 只有宿主 API（`crates/kiana-session/src/agent_session.rs:10433`） |
-| 子代理验收使用空执行记录 | `agent_session.rs:10420-10427` 以 `AcceptanceContext::new(&self.core.cwd, &[])` 调用 `evaluate_acceptance`，`tests_passed` 只能落 `Unverified` |
+| 子代理运行时已实现，但没有产品入口 | `docs/guide/subagents.md` 明确说明交互式工具与 CLI 均未暴露；`AgentSession::spawn_named_subagent` 只有宿主 API（`crates/kiana-session/src/agent_session/subagent.rs:236`） |
+| 子代理验收使用空执行记录 | `agent_session/recovery_api.rs:101-109` 以 `AcceptanceContext::new(&self.core.cwd, &[])` 调用 `evaluate_acceptance`，`tests_passed` 只能落 `Unverified` |
 | durable 已有完整的持久任务引擎 | `TaskDefinition` / `TaskRecord` / `TaskState` / `TaskScheduler` / `TaskGraph`（`crates/kiana-durable/src/types.rs`、`harness/scheduler.rs`） |
 | durable 未被产品路径使用 | 能力矩阵结论；目前只有 `background/durable.rs` 的文档投影在使用 |
 | AgentDefinition 已是声明式 profile | `crates/kiana-session/src/agent_definition/mod.rs:174-215`，18 个字段、6 种来源、3 个内置定义 |

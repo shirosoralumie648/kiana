@@ -2,7 +2,7 @@
 
 - 状态：设计已裁决；P2 已实现（`9c85181`、`eaed322`），待独立 Gate 审查
 - 目标：所有最终 Provider Request 经过唯一强制路径，任何入口不能旁路
-- 证据：V1.1 审计 F-02（`agent_session.rs:6096`、`6193/6293`）
+- 证据：V1.1 审计 F-02（`agent_session/request.rs` 的 `ensure_request_fits_context`、`agent_session/request.rs:361/469`）
 
 ## 0. 能力边界（V1.1 评审补充）
 

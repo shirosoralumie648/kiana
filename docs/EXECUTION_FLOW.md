@@ -100,7 +100,7 @@ RPC 模式在分发前还会后台刷新模型目录（15 秒超时），不阻�
 
 ## 3. 会话与代理的边界
 
-- `AgentSession`（`kiana-session/src/agent_session.rs`）是**业务门面**：
+- `AgentSession`（`kiana-session/src/agent_session/`）是**业务门面**：
   持有 `Agent`、`ModelRuntime`、`SettingsManager`、`SessionManager`、事件监听器；
   公开 `prompt`、`abort`、`set_model`、`subscribe`、`dispose` 等。
 - `Agent`（`kiana-agent-core/src/agent.rs`）是**循环的持有者**：
@@ -109,7 +109,7 @@ RPC 模式在分发前还会后台刷新模型目录（15 秒超时），不阻�
   `AgentEvent`，会话层转发给监听器，同时由会话层负责持久化与压缩。
 
 会话线程辅助函数 `run_on_session_thread` / `spawn_on_session_thread`
-（`agent_session.rs`）用于把工作投递回会话所在线程，避免跨线程访问 `!Send` 状态。
+（`agent_session/session_thread.rs`）用于把工作投递回会话所在线程，避免跨线程访问 `!Send` 状态。
 
 ---
 

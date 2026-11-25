@@ -382,7 +382,7 @@ Work 是宿主 opt-in 的结构化委派协议（`docs/adr/work-orchestration.md
 | 隔离子代理的文件验收结果不符合预期 | `spawn_subagent` 的自动验收使用父会话 cwd 作为文件检查根目录 | 宿主自行用子代理工作区调用 `evaluate_acceptance`，不要依赖自动验收的相对路径 |
 | 真实模型下行为与测试不同 | 现有测试使用 faux provider；真实 provider 未做端到端冒烟 | 先在测试环境验证模型解析、usage 与 stop reason；平台目前只验证 Linux x86_64 |
 
-本页事实核对自 `crates/kiana-session/src/subagent/`、`crates/kiana-session/src/agent_definition/mod.rs`、`crates/kiana-session/src/agent_session.rs`（`spawn_subagent` / `spawn_named_subagent` / `resume_subagent`）、`crates/kiana-session/src/background/` 与 `crates/kiana-session/src/continuity.rs`。`effort`、`mcpServers`、`hooks`、`skills` 正文、`memory`、`background`、`omitClaudeMd` 的“已解析但未消费”状态来自上述源码，不是推测。
+本页事实核对自 `crates/kiana-session/src/subagent/`、`crates/kiana-session/src/agent_definition/mod.rs`、`crates/kiana-session/src/agent_session/subagent.rs`（`spawn_subagent` / `spawn_named_subagent` / `resume_subagent`）、`crates/kiana-session/src/background/` 与 `crates/kiana-session/src/continuity.rs`。`effort`、`mcpServers`、`hooks`、`skills` 正文、`memory`、`background`、`omitClaudeMd` 的“已解析但未消费”状态来自上述源码，不是推测。
 
 ## 相关页面
 

@@ -118,7 +118,7 @@
 ### `kiana-session`
 
 - **职责**：把 Agent、配置、工具、扩展、持久化组装成可运行的 `AgentSession`。
-- **顺序**：`lib.rs` → `agent_session.rs` 模块文档 → `new`/`prompt`/`abort`
+- **顺序**：`lib.rs` → `agent_session/mod.rs` 模块文档 → `new`/`prompt`/`abort`
   → `agent_session_runtime.rs` → `agent_session_services.rs` → `sdk.rs`。
 - **读完应能回答**：会话线程辅助函数解决什么问题？事件如何从 Agent 到前端？
 - **坑**：这是业务门面，不要把策略逻辑下沉到 Agent；`!Send` 状态要回到会话线程。

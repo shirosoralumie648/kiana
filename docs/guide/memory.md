@@ -368,7 +368,7 @@ rm -rf ~/.kiana/memory
 | 启动后记忆被禁用 | `MEMORY.md` 损坏或 scope 目录不可写；写路径会生成 `.bak` 并拒绝覆盖 | 检查 `.bak`，修复或删除损坏的索引后重启 |
 | 手工新增 topic 不进入索引 | 索引只由写入/重建生成 | 通过 `memory` 工具写入，或由宿主调用 `MemoryService::rebuild_index` |
 
-本页事实核对自 `crates/kiana-memory/src/config.rs`、`entry.rs`、`index.rs`、`store.rs`、`service.rs`、`redact.rs`、`recall.rs`、`extract.rs`，以及 `crates/kiana-session/src/memory_wiring.rs`、`crates/kiana-session/src/agent_session.rs` 的记忆 section/召回/工具注册路径。`KIANA_MEMORY` / `KIANA_MEMORY_AUTO_EXTRACT` 的读取位置在 `memory_wiring.rs` 的 `MemoryWiringOptions::from_env`，未在 `--help` 中出现。
+本页事实核对自 `crates/kiana-memory/src/config.rs`、`entry.rs`、`index.rs`、`store.rs`、`service.rs`、`redact.rs`、`recall.rs`、`extract.rs`，以及 `crates/kiana-session/src/memory_wiring.rs`、`crates/kiana-session/src/agent_session/` 的记忆 section/召回/工具注册路径。`KIANA_MEMORY` / `KIANA_MEMORY_AUTO_EXTRACT` 的读取位置在 `memory_wiring.rs` 的 `MemoryWiringOptions::from_env`，未在 `--help` 中出现。
 
 ## 相关页面
 
