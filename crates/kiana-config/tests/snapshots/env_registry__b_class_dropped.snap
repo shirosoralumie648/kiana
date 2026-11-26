@@ -1,0 +1,15 @@
+---
+source: crates/kiana-config/tests/env_registry.rs
+expression: b_class_dropped
+---
+env.KIANA_TELEMETRY: ignored builtin settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored env-default settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored system settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored managed settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored enterprise settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored user settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored project settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored local settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored profile settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored cli-flag settings environment entry because B-class environment switches can only be set in the process environment
+env.KIANA_TELEMETRY: ignored session settings environment entry because B-class environment switches can only be set in the process environment

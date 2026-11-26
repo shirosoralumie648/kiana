@@ -10,6 +10,7 @@ use crate::resolve_config_value::{
     ConfigEnv, get_config_value_env_var_names, is_command_config_value, resolve_config_value,
 };
 
+use super::env_registry::{EnvAliasResolver, EnvClass};
 use super::key_path::child_key_path;
 use super::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, ordered_layers};
 use super::strict::{SettingsRecord, StrictDiagnostic, StrictDiagnosticKind};
@@ -101,7 +102,7 @@ const UNTRUSTED_CREDENTIAL_FRAGMENTS: &[&str] =
 
 const UNTRUSTED_DENIED_SUFFIXES: &[&str] = &["_BASE_URL", "_API_BASE"];
 
-/// Process variables captured once for settings template substitution.
+/// Immutable UTF-8 environment used by configuration and its consumers.
 #[derive(Clone, Default)]
 pub struct EnvSnapshot(ConfigEnv);
 
@@ -120,6 +121,25 @@ impl EnvSnapshot {
     /// Use an explicit environment snapshot.
     pub fn from_map(variables: ConfigEnv) -> Self {
         Self(variables)
+    }
+
+    /// Get a captured value, preserving the distinction between empty and absent.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let value = self.0.get(name).map(String::as_str);
+        #[cfg(windows)]
+        let value = value.or_else(|| {
+            self.iter()
+                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        });
+        value
+    }
+
+    /// Iterate over captured names and values.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
     }
 }
 
@@ -141,6 +161,7 @@ impl EffectiveEnv {
     ) -> Self {
         let mut effective = Self::default();
         let mut candidates = IndexMap::new();
+        let mut aliases = EnvAliasResolver::default();
         for layer in ordered_layers(layers.layers()) {
             if layer.field_error_count() != 0 {
                 continue;
@@ -154,6 +175,27 @@ impl EffectiveEnv {
                 continue;
             };
             for (name, value) in entries {
+                // Treat case variants the same so Windows cannot reintroduce a hard switch.
+                let (spec, alias_warning) = aliases.resolve(&name.to_ascii_uppercase());
+                if let Some(warning) = alias_warning {
+                    effective.diagnostics.push(StrictDiagnostic::new(
+                        layer
+                            .path
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("<memory>")),
+                        child_key_path("env", &name),
+                        StrictDiagnosticKind::DeprecatedKey,
+                        warning,
+                    ));
+                }
+                if spec.is_some_and(|spec| spec.class == EnvClass::B) {
+                    effective.warn(
+                        layer,
+                        &name,
+                        "B-class environment switches can only be set in the process environment",
+                    );
+                    continue;
+                }
                 let value = value
                     .as_str()
                     .expect("env record normalization yields strings");

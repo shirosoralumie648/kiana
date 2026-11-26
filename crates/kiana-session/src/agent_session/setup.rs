@@ -33,6 +33,7 @@ pub(super) fn sanitize_config_layer_value(mut value: JsonValue) -> JsonValue {
 
 /// 组装本会话的配置层。
 ///
+/// - EnvDefault 使用调用方提供的进程环境快照。
 /// - System / Managed / Enterprise 从标准位置读文件（`/etc/kiana/...`）。
 /// - User / Project 使用 `SettingsManager` 已加载的值：文件后端与内存后端（测试、SDK）
 ///   因此走同一条路径；重复读盘会让内存 manager 的设置丢失，也会让测试依赖宿主
@@ -43,12 +44,13 @@ pub(super) fn sanitize_config_layer_value(mut value: JsonValue) -> JsonValue {
 pub(super) fn load_session_config_layers(
     settings_manager: &SettingsManager,
     cwd: &str,
+    snapshot: &EnvSnapshot,
 ) -> (
     ConfigLayers,
     Vec<LayerLoadError>,
     Option<(String, ConfigLayerSource)>,
 ) {
-    let mut layers = ConfigLayers::new();
+    let mut layers = ConfigLayers::new().with_env_defaults(snapshot);
     let mut errors = Vec::new();
     // managed policy 只认管理员层。
     for source in ConfigLayerSource::ALL {
@@ -105,11 +107,12 @@ pub(crate) fn load_session_effective_env(
     settings_manager: &SettingsManager,
     cwd: &str,
 ) -> Arc<EffectiveEnv> {
-    let (layers, _, profile) = load_session_config_layers(settings_manager, cwd);
+    let snapshot = EnvSnapshot::from_process();
+    let (layers, _, profile) = load_session_config_layers(settings_manager, cwd, &snapshot);
     Arc::new(EffectiveEnv::from_layers(
         &layers,
         profile.map(|(_, source)| source),
-        &EnvSnapshot::from_process(),
+        &snapshot,
     ))
 }
 
@@ -148,7 +151,8 @@ pub(super) fn strip_null_permission_fields(value: JsonValue) -> JsonValue {
 /// 与 [`Core::new`] 使用同一套层组装逻辑；供 `kiana-coding-agent` 在会话创建前把
 /// managed 文件错误、未知字段等信息并入启动诊断。
 pub fn session_config_diagnostics(settings_manager: &SettingsManager, cwd: &str) -> Vec<String> {
-    let (layers, errors, _) = load_session_config_layers(settings_manager, cwd);
+    let (layers, errors, _) =
+        load_session_config_layers(settings_manager, cwd, &EnvSnapshot::from_process());
     let mut diagnostics: Vec<_> = errors.iter().map(ToString::to_string).collect();
     match layers.resolve() {
         Ok(effective) => {
@@ -382,19 +386,32 @@ fn http_hook_policy_from_settings(settings: &JsonValue) -> HttpHookPolicy {
     }
 }
 
-/// settings 里的模型回答语言：顶层 `output_language` 优先，其次 `ui.outputLanguage`
-/// / `ui.output_language`。
-pub(super) fn settings_language(settings_manager: &kiana_config::settings::SettingsManager) -> Option<String> {
-    let settings = settings_manager.get_settings();
-    let read = |value: Option<serde_json::Value>| {
+/// 回答语言依次使用显式参数、settings 和环境默认值。
+pub(super) fn output_language_from(
+    explicit: Option<String>,
+    resolved: &MergedConfig,
+) -> Option<String> {
+    if let Some(explicit) = explicit.filter(|value| !value.trim().is_empty()) {
+        return Some(explicit);
+    }
+
+    let read = |value: Option<&JsonValue>| {
         value
-            .and_then(|value| value.as_str().map(str::to_string))
+            .and_then(JsonValue::as_str)
             .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
     };
-    read(settings.raw("output_language")).or_else(|| {
-        let ui = settings.raw("ui")?;
-        read(ui.get("outputLanguage").cloned()).or_else(|| read(ui.get("output_language").cloned()))
-    })
+    let value = resolved.value();
+    let top_level = value.get("output_language");
+    [
+        ("output_language", top_level),
+        ("ui.outputLanguage", value.pointer("/ui/outputLanguage")),
+        ("ui.output_language", value.pointer("/ui/output_language")),
+    ]
+    .into_iter()
+    .filter(|(key, _)| resolved.origin(key) != Some(ConfigLayerSource::EnvDefault))
+    .find_map(|(_, value)| read(value))
+    .or_else(|| read(resolved.env_default_value("output_language")))
 }
 
 /// 校验一次即将分发的请求是否由会话编译器签发（faux 脚本化 provider 除外）。
@@ -499,7 +516,8 @@ mod tests {
         }));
         manager.push_session_layer(json!({"compaction": {"enabled": false}}));
 
-        let (layers, _, _) = load_session_config_layers(&manager, cwd);
+        let snapshot = EnvSnapshot::default();
+        let (layers, _, _) = load_session_config_layers(&manager, cwd, &snapshot);
         assert!(layers.layers().iter().all(|layer| !matches!(
             layer.source,
             ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
@@ -527,7 +545,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(manager.get_theme().as_deref(), Some("light"));
-        let (layers, _, _) = load_session_config_layers(&manager, cwd);
+        let (layers, _, _) = load_session_config_layers(&manager, cwd, &snapshot);
         assert!(
             !layers
                 .layers()

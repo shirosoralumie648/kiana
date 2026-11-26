@@ -60,6 +60,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::settings::env::EnvSnapshot;
+use crate::settings::env_registry::{EnvAliasResolver, EnvClass, env_registry};
 use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
 use crate::settings::profiles::ProfileError;
@@ -606,6 +608,10 @@ fn resolved_layer_schema() -> &'static FieldSchema {
         schema
             .fields
             .insert("settingsVersion".to_string(), FieldSchema::any());
+        // The response language is a raw setting and must also work in policy files.
+        schema
+            .fields
+            .insert("output_language".to_string(), FieldSchema::string());
         schema
     })
 }
@@ -749,6 +755,45 @@ impl ConfigLayers {
         }
     }
 
+    /// Add the defaults supplied by an explicit environment snapshot.
+    pub fn with_env_defaults(mut self, snapshot: &EnvSnapshot) -> Self {
+        let mut values = Map::new();
+        let mut diagnostics = Vec::new();
+        let mut aliases = EnvAliasResolver::default();
+        for spec in env_registry()
+            .iter()
+            .filter(|spec| spec.class == EnvClass::A && spec.wired)
+        {
+            let Some(key) = spec.settings_key else {
+                continue;
+            };
+            let names = std::iter::once(spec.name).chain(spec.aliases.iter().copied());
+            let Some((name, value)) = names
+                .filter_map(|name| snapshot.get(name).map(|value| (name, value)))
+                .find(|(_, value)| !value.trim().is_empty())
+            else {
+                continue;
+            };
+            if let (_, Some(warning)) = aliases.resolve(name) {
+                diagnostics.push(StrictDiagnostic::new(
+                    PathBuf::from("<environment>"),
+                    key.to_string(),
+                    StrictDiagnosticKind::DeprecatedKey,
+                    warning,
+                ));
+            }
+            values.insert(key.to_string(), Value::String(value.to_string()));
+        }
+        if values.is_empty() {
+            self.remove_source(ConfigLayerSource::EnvDefault);
+        } else {
+            let mut layer = ConfigLayer::new(ConfigLayerSource::EnvDefault, Value::Object(values));
+            layer.diagnostics.extend(diagnostics);
+            self.replace_layer(layer);
+        }
+        self
+    }
+
     pub(super) fn replace_layer(&mut self, layer: ConfigLayer) {
         let layers = Arc::make_mut(&mut self.layers);
         if let Some(existing) = layers.iter_mut().find(|item| item.source == layer.source) {
@@ -815,10 +860,14 @@ impl ConfigLayers {
         paths: &ConfigPaths,
         include: impl Fn(ConfigLayerSource) -> bool,
     ) -> (Self, Vec<LayerLoadError>) {
-        let mut layers = Self::new();
         let mut errors = Vec::new();
+        let mut layers = Self::new();
         for source in ConfigLayerSource::ALL {
             if !include(source) {
+                continue;
+            }
+            if source == ConfigLayerSource::EnvDefault {
+                layers = layers.with_env_defaults(&EnvSnapshot::from_process());
                 continue;
             }
             let Some(path) = source.standard_path_with(paths, cwd) else {
@@ -1017,6 +1066,16 @@ impl MergedConfig {
     /// 逐 key path 的胜出来源（叶子、数组下标与 `defaultTools` 的最后声明层）。
     pub fn origins(&self) -> &BTreeMap<String, ConfigLayerSource> {
         &self.origins
+    }
+
+    /// Look up a top-level environment default before explicit layers override it.
+    pub fn env_default_value(&self, key: &str) -> Option<&Value> {
+        self.fingerprints
+            .layers
+            .iter()
+            .rev()
+            .filter(|layer| layer.source == ConfigLayerSource::EnvDefault)
+            .find_map(|layer| layer.value.get(key))
     }
 
     /// 某个 key path 的胜出来源。

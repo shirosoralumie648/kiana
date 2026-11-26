@@ -35,15 +35,7 @@ impl Core {
             telemetry: telemetry_override,
         } = config;
         let memory_options = memory_options.unwrap_or_else(MemoryWiringOptions::from_env);
-        // 第 12 周：output language 与 UI locale 分离。显式配置 > 环境变量 > settings。
-        let output_language = output_language
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                std::env::var("KIANA_OUTPUT_LANGUAGE")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-            })
-            .or_else(|| settings_language(&settings_manager));
+        let output_language = output_language_from(output_language, &settings_manager.resolved());
         // 连续性接线默认关闭；KIANA_CONTINUITY=1 时才创建状态目录与执行 claim。
         let continuity_options = if continuity_disabled {
             // settings 显式关闭：环境变量只是部署侧的额外开关，不能把它重新打开。
@@ -193,13 +185,14 @@ impl Core {
         // - Profile 来自 SettingsManager 的已解析选择，之后叠加 CliFlag / Session。
         //
         // 文件损坏不阻止会话启动：该层被跳过并记录诊断；真正的写回路径会单独报错。
+        let env_snapshot = EnvSnapshot::from_process();
         let (config_layers, layer_errors, config_profile) =
-            load_session_config_layers(&settings_manager, &cwd);
+            load_session_config_layers(&settings_manager, &cwd, &env_snapshot);
         let effective_env = effective_env.unwrap_or_else(|| {
             Arc::new(EffectiveEnv::from_layers(
                 &config_layers,
                 config_profile.as_ref().map(|(_, source)| *source),
-                &EnvSnapshot::from_process(),
+                &env_snapshot,
             ))
         });
         let effective_config = config_layers

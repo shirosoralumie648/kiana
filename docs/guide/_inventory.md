@@ -260,6 +260,8 @@
 
 ## 4. 环境变量表
 
+环境变量分类、别名、常量默认值和前缀族统一以代码注册表为准。本节记录用户可见行为和读写位置，供维护指南时核对。见 [`env_registry.rs`](../../crates/kiana-config/src/settings/env_registry.rs)。
+
 ### 4.1 `--help` 的 Environment Variables 段（KIANA_* 用户变量）
 
 来源：`kiana --help`（`crates/kiana-coding-agent/src/cli/args.rs:870-921`）。
@@ -335,7 +337,7 @@
 | 变量 | 作用与取值 | 状态 | 来源 |
 | --- | --- | --- | --- |
 | `KIANA_LANG` | 环境检测辅助函数读取此变量。交互界面启动时读取 settings 的 `ui.locale` | `[VERIFIED]` | `crates/kiana-interactive/src/render_core/i18n.rs:860-869` |
-| `KIANA_OUTPUT_LANGUAGE` | 模型回答语言；显式配置 > 该环境变量 > settings；与 UI locale 分离 | `[VERIFIED]` | `crates/kiana-session/src/agent_session/core_init.rs:33-41` |
+| `KIANA_OUTPUT_LANGUAGE` | 模型回答语言的 A 类缺省值；显式会话参数 > 合并设置的 `output_language`、`ui.outputLanguage`、`ui.output_language` > `EnvDefault` | `[VERIFIED]` | `crates/kiana-session/src/agent_session/setup.rs` 的 `output_language_from` |
 | `KIANA_EXPERIMENTAL` | 实验特性开关；只认字符串 `"1"`（`"0"`/`""`/`"true"` 均为 false，大小写敏感） | `[INTERNAL]` | `crates/kiana-config/src/defaults.rs:75-80` |
 | `KIANA_MEMORY` | `1`/`true`/`yes`/`on` 启用持久记忆（trim、大小写不敏感）；默认关闭 | `[VERIFIED]` | `crates/kiana-session/src/memory_wiring.rs:77-82,99-107` |
 | `KIANA_MEMORY_AUTO_EXTRACT` | 同上，打开自动抽取；默认关闭 | `[VERIFIED]` | `crates/kiana-session/src/memory_wiring.rs:80-82` |

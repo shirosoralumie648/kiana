@@ -54,6 +54,26 @@ kiana [options] [--] [@files...] [messages...]
 | `--tui-mode <mode>` | `fullscreen`（默认）/ `regular` | 本次运行的 TUI 模式；未给时读 settings `tuiMode` |
 | `--` | 无 | 结束选项解析，其后 token 全部按消息 / `@file` 处理 |
 
+### 单次运行配置
+
+| Flag | 取值 | 说明 |
+| --- | --- | --- |
+| `--settings <file-or-json>` | 文件路径、内联 JSON 对象或 `-` | 相对路径以当前目录为准。用位置参数提供提示词时可从管道 stdin 载入设置。stdin 只能用于配置、提示词或 RPC 其中一项 |
+| `--config <key=value>` | 点分键路径，可带数组下标 | 按 JSON 字面量解析值，解析失败时用字符串。`key:=value` 按原样取字符串，例如 `--config 'theme:=123'` |
+| `--config-json <json>` | JSON 对象 | 将对象合并到本次运行的 CLI 配置层 |
+| `--profile <name>` | 配置档名 | 选择 `profiles` 中的配置档，优先于 `KIANA_PROFILE`。未知名称退出 `1` |
+| `--no-config` | 无 | 跳过用户、项目和项目本地设置，把设置管理器设为只读。管理员配置和显式 CLI 覆盖仍可生效。附带值时退出 `1` |
+
+前三项可交替重复，按 argv 顺序应用。后出现的同键标量优先，嵌套对象递归合并。数组下标只针对本次 CLI 层中的数组。专用 flag 优先于相应的通用设置，例如 `--permission-mode` 优先于 `--config permissions.mode=...`。`-c` 是 `--continue` 的短选项。
+
+```bash
+kiana --profile ci --settings ./overrides.json --config theme=dark
+cat overrides.json | kiana --settings - -p "Review src/"
+kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
+```
+
+配置层和配置档继承规则见 [设置](settings.md#设置文件与优先级)。
+
 ## 会话
 
 | Flag | 取值 | 说明 |
@@ -375,6 +395,8 @@ curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
 | --- | --- |
 | `--verbose` | 强制 verbose 启动，覆盖 settings 的 `quietStartup` |
 | `--offline` | 关闭启动期网络操作，等价于 `KIANA_OFFLINE=1` |
+
+`kiana doctor` 运行只读环境体检，全部检查为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`。`kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，只读取进程环境和注册表中的常量默认值。凭据值显示为 `***`，未设置且没有常量默认值的项显示为 `-`。该视图正常退出码为 `0`。选项见 `kiana doctor --help`。
 
 诊断约定：
 

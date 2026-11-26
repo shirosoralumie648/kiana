@@ -209,11 +209,18 @@ pub struct MainOptions {
 /// 同样的冲刷纪律（见 `kiana_core::output_guard` 的模块文档：raw stdout 队列不冲刷
 /// 就可能丢失未写出的字节）。
 pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
+    // Doctor returns before loading configuration or writing to an installed logger.
+    if crate::doctor::is_doctor_command(&args) {
+        return match crate::doctor::run_doctor_command(&args, &Output::process()).await {
+            Ok(code) => code,
+            Err(exit) => exit.code,
+        };
+    }
     let code = match run_main(args, options).await {
         Ok(code) => code,
         Err(exit) => exit.code,
     };
-    // 退出码是排障最常用的一条元数据；doctor 在日志初始化前返回，这里对它是空操作。
+    // 退出码是排障最常用的一条元数据。
     kiana_config::logging::log(
         kiana_config::logging::LogLevel::Info,
         "kiana::app",
@@ -250,13 +257,6 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         skip_user_project_local: no_config,
         read_only: no_config,
     };
-
-    // 1.5 `doctor` 子命令：纯只读诊断，必须早于迁移、设置加载与日志初始化返回，否则这次
-    // “体检”会改写用户文件或创建日志目录。后续步骤（扩展工厂、auth 短路、包/配置命令）
-    // 对 doctor 都没有意义，因此在这里直接返回。
-    if crate::doctor::is_doctor_command(&args) {
-        return crate::doctor::run_doctor_command(&args, &output).await;
-    }
 
     // 2. `extensionFactories = [...builtInExtensions, ...options?.extensionFactories]`。
     let mut extension_factories = kiana_builtin_extensions::builtin_extensions();

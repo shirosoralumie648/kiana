@@ -774,7 +774,7 @@ pub(crate) use setup::{
 };
 use setup::{
     PendingRecoveryAttachment, SessionHookAudit, build_hook_runner, execution_context_for,
-    load_session_config_layers, settings_language, strip_null_permission_fields,
+    load_session_config_layers, output_language_from, strip_null_permission_fields,
     verify_dispatch_attestation, wrap_stream_with_session_policy,
 };
 

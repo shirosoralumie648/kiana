@@ -103,6 +103,7 @@ pub mod defaults;
 pub mod deprecated;
 pub mod diagnostics;
 pub mod env;
+pub mod env_registry;
 pub mod key_path;
 pub mod layers;
 pub mod load_policy;
@@ -135,6 +136,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
 
 use crate::settings::defaults::SETTINGS_DEFAULTS;
+use crate::settings::env::EnvSnapshot;
 use crate::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig,
 };
@@ -1827,10 +1829,12 @@ impl SettingsManager {
         let empty = ConfigLayers::new()
             .resolve()
             .expect("an empty layer stack has no invalid policy files");
-        let layers = ConfigLayers::for_settings_manager().with_layer(ConfigLayer::new(
-            ConfigLayerSource::Builtin,
-            SETTINGS_DEFAULTS.builtin_value(),
-        ));
+        let layers = ConfigLayers::for_settings_manager()
+            .with_layer(ConfigLayer::new(
+                ConfigLayerSource::Builtin,
+                SETTINGS_DEFAULTS.builtin_value(),
+            ))
+            .with_env_defaults(&EnvSnapshot::from_process());
         let mut state = ManagerState {
             global_settings: ScopeSnapshot::default(),
             project_settings: ScopeSnapshot::default(),

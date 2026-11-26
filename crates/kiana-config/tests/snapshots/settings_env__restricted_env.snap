@@ -5,7 +5,7 @@ expression: restricted_env
 env.AWS_BEARER_TOKEN_BEDROCK: ignored project settings environment entry because this name is restricted to trusted settings sources
 env.DYLD_INSERT_LIBRARIES: ignored project settings environment entry because this name is restricted to trusted settings sources
 env.INVALID_VALUE: ignored project settings environment entry because the value contains a NUL character
-env.KIANA_OFFLINE: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.KIANA_OFFLINE: ignored project settings environment entry because B-class environment switches can only be set in the process environment
 env.KIANA_SESSION_FILE: ignored project settings environment entry because the name is reserved for session metadata
 env.KIANA_SESSION_ID: ignored user settings environment entry because the name is reserved for session metadata
 env.LD_PRELOAD: ignored project settings environment entry because this name is restricted to trusted settings sources

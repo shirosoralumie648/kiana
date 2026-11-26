@@ -48,7 +48,7 @@ $EDITOR ~/.kiana/agent/settings.json
 
 | 文件 | 路径 | 用途 | 生效条件 |
 | --- | --- | --- | --- |
-| 用户（全局）设置 | `~/.kiana/agent/settings.json` | 个人偏好，作用于所有项目 | 总是读取；`KIANA_CODING_AGENT_DIR` 可改配置目录 |
+| 用户（全局）设置 | `~/.kiana/agent/settings.json` | 个人偏好，作用于所有项目 | 默认读取；`KIANA_CODING_AGENT_DIR` 可改配置目录 |
 | 项目设置 | `<项目>/.kiana/settings.json` | 项目共享配置，通常提交到仓库 | 仅在项目受信任时读取 |
 | 项目本地设置 | `<项目>/.kiana/settings.local.json` | 机器本地配置，通常加入 `.gitignore` | 仅在项目受信任时读取，作为 local 配置层参与 `permissions`、`hooks`、`env`、`profiles` 等键的合并 |
 
@@ -59,9 +59,9 @@ $EDITOR ~/.kiana/agent/settings.json
 1. **用户 → 项目**：同一个键以项目值为准。
 2. **嵌套对象递归合并**：例如用户设置 `compaction.enabled`，项目只设置 `compaction.reserveTokens`，两者都会生效。
 3. **普通数组整体替换**：高层数组替换低层数组；`defaultTools` 是例外，纯 `+name` / `-name` 列表会追加到继承列表。
-4. **项目本地只参与分层配置**：`settings.local.json` 作为 local 配置层参与分层合并。`theme`、`defaultModel` 等日常偏好请写进 `settings.json`。
+4. **项目本地覆盖项目设置**。受信项目的 `settings.local.json` 属于 Local 层，适合只在当前机器生效的偏好或规则。
 5. **权限数组合并**：`permissions.rules`、`allow`、`deny`、`ask`、`addDirs` 等跨层取并集（去重）；`permissions.mode` 以项目本地层为准。
-6. **命令行 flag 覆盖本次运行**：例如 `--tui-mode`、`--permission-mode`、`--thinking`、`--use-theme` 只影响当前进程，不写回设置文件。
+6. **命令行 flag 参与内存指纹但不写回**。通过 `--settings`、`--config-json` 和 `--config` 提供的设置进入 `CliFlag` 层，参与本次运行的配置指纹。专用选项（如 `--model`、`--permission-mode`）在对应功能中优先于同键的通用配置覆盖。
 
 此外还存在系统/管理员层文件（不是日常编辑的三个文件）：
 
@@ -71,7 +71,20 @@ $EDITOR ~/.kiana/agent/settings.json
 | `/etc/kiana/managed-settings.json` | 管理员下发的托管配置 |
 | `/etc/kiana/enterprise-settings.json` | 企业策略配置 |
 
-普通设置键由用户/项目两层决定，项目层高于用户层；在权限等分层解析路径中，用户/项目层同样高于系统/管理员层。策略键（`allowManagedPermissionRulesOnly`、`allowManagedHooksOnly`、`disableBypassPermissionsMode`、`allowedMcpServers`、`deniedMcpServers`）在合并后由管理员层强制生效，下层无法放宽。Windows 上这些路径位于 `%ProgramData%\kiana\`。
+下面的顺序由低优先级到高优先级。
+
+```text
+Builtin (0) < EnvDefault (5) < System (10) < Managed (20) < Enterprise (30)
+  < User (40) < Project (50) < Local (60) < Profile (65) < CliFlag (70) < Session (80)
+```
+
+`EnvDefault` 是进程环境提供的内存默认层。`Profile`、`CliFlag` 和 `Session` 也是内存层。策略键（`allowManagedPermissionRulesOnly`、`allowManagedHooksOnly`、`disableBypassPermissionsMode`、`allowedMcpServers`、`deniedMcpServers`）在合并后由管理员层强制生效，后续层无法放宽。Windows 上系统与管理员文件位于 `%ProgramData%\kiana\`。
+
+### 单次运行覆盖和 `--no-config`
+
+`--settings`、`--config-json` 和 `--config` 按命令行出现顺序应用到同一个 `CliFlag` 层。同一标量键以最后一次赋值为准。去掉对应 flag 即可撤销覆盖，已有设置和会话无需迁移。语法见 [CLI 参考](cli.md#单次运行配置)。
+
+`--no-config` 从启动阶段起跳过 User、Project、Local 文件，并把设置管理器设为只读。内置默认值、进程环境默认值、System、Managed、Enterprise 和显式 CLI 覆盖仍可生效。只在被跳过层中定义的 profile 无法选择。写入设置时会报 `settings are read-only (--no-config)`。
 
 ### Profiles
 
@@ -122,12 +135,12 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 
 - 用户设置：`~/.kiana/agent/settings.json`。
 - 项目设置：`<项目>/.kiana/settings.json`（需要项目受信；kiana 内部的写入路径会做信任检查）。
-- 项目本地：`<项目>/.kiana/settings.local.json`（参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键不生效）。
+- 项目本地：`<项目>/.kiana/settings.local.json`（需要项目受信；高于项目设置）。
 
 编辑后：
 
-- 在交互界面执行 `/reload`，会重新读取全局与项目两个设置作用域并应用运行期设置；键位文件也会一起重载。
-- `permissions` 与 `hooks` 在会话创建时装配，`/reload` 不会重建权限引擎或 hooks 配置；修改它们后请新建会话或重启 kiana。`settings.local.json` 也只在会话创建时读取。
+- 在交互界面执行 `/reload` 会重新读取设置文件，包括受信项目的 `settings.local.json`，并重载键位文件。
+- 权限引擎、hooks、会话 `env` 和模型回答语言在会话创建时装配。修改这些值后请新建会话或重启 Kiana。
 - 重启 `kiana` 最稳妥。
 - 如果文件不是合法 JSON，该作用域会保留上一次的值（首次启动则使用默认值），加载错误会被记录，不会阻止会话启动。
 
@@ -203,7 +216,7 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 
 ## 顶层键参考
 
-`schema` 声明了 61 个类型化顶层键。下表“已知默认”只列出 `SETTINGS_DEFAULTS` 中明确存在的值；`—` 表示没有可确认的全局默认，由 getter 或调用方决定，不要把它当作“空值”。`permissions`、`hooks`、`cron` 等不在 61 个类型化键中，见后文“schema 之外、运行期会读取的键”。
+运行期 `Settings` 有 61 个类型化顶层键，输入 schema 另含 `queueMode` 和 `websockets` 两个兼容键，共 63 个。最后两个键依次是 `env` 和 `profiles`。下表“已知默认”只列出 `SETTINGS_DEFAULTS` 中明确存在的值；`—` 表示由 getter 或调用方决定默认值。`permissions`、`hooks`、`cron` 等运行期读取的原始键见后文“schema 之外、运行期会读取的键”。
 
 ### 模型与思考
 
@@ -302,8 +315,17 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 
 - 用户、系统、企业、托管、CLI 和会话层是可信来源。只有可信来源可以使用命令模板或向模型认证提供环境变量。配置档按定义它的来源判断信任，继承的条目保留其来源限制。
 - 项目和项目本地层可以向子进程提供普通变量。路径、加载器、凭证、代理以及 `KIANA_*` 等拒绝名单中的变量和模板引用会被跳过。五个会话保留名在所有来源中都会被跳过。
+- bash 先清理继承环境，再注入 settings `env`，最后注入会话元数据。MCP stdio 按继承环境、settings `env`、服务器自带的 `env` 的顺序应用，同名变量以最后一项为准。
 - 会话环境的诊断和调试视图隐藏变量值。掩码格式为 `NAME=*** (origin=user, len=1)`。
 - 调用方传入预构建的模型运行时，模型认证沿用该运行时已有的配置，并产生一次警告。会话环境仍会用于 bash 和 MCP stdio 子进程。
+
+#### 进程环境与设置的优先级
+
+- A 类提供设置缺省值。`KIANA_OUTPUT_LANGUAGE` 通过 `EnvDefault` 层提供模型回答语言，空串或全空白视为未设置。`KIANA_CLEAR_ON_SHRINK` 和 `KIANA_HARDWARE_CURSOR` 仍在各自的设置读取路径中作回退。
+- B 类由进程环境控制。所有 settings 层的 `env` 一旦出现 B 类变量名，该条会被忽略并产生警告。例如 `KIANA_TELEMETRY` 在进程环境中只要存在就优先，`1`、`true`、`yes`（大小写不敏感）开启安装遥测，空串、`0` 和其他值关闭。变量缺失时读取类型化的 `enableInstallTelemetry`。
+- Selector 类用于选择配置档，例如 `KIANA_PROFILE`。Credential 类包含 provider 凭据与相关认证变量。Internal 类包含内部开关、诊断变量及子进程注入名。运行 `kiana doctor --env` 可查看注册表对应的进程环境和常量默认值，凭据值会被掩码。
+
+移除 `env` 条目并新建会话即可撤销对应覆盖，已有设置和会话无需迁移。
 
 ### 弃用键
 
@@ -375,7 +397,9 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 | --- | --- | --- | --- |
 | `locale` | string | — | 界面语言标识；缺失时回退旧键 `language`，再回退 `"en"` |
 
-模型回答语言与 UI 语言是两套设置：UI 使用 `ui.locale`。模型回答语言按“显式配置 > `KIANA_OUTPUT_LANGUAGE` > 设置文件”决定；设置文件中先读顶层 `output_language`，再读 `ui.outputLanguage` / `ui.output_language`。当前 `ui.locale` 可读；`/settings` 的 `Language` 项会写入 `ui.locale` 并立即重新加载翻译器，但内置语言包只有 en/zh，覆盖范围有限，详见 [国际化（i18n）](i18n.md)。
+模型回答语言的优先级从高到低为显式会话参数、合并设置的顶层 `output_language`、`ui.outputLanguage`、`ui.output_language`，最后是 `EnvDefault` 层的 `KIANA_OUTPUT_LANGUAGE`。空串或全空白的语言值会被跳过。**本次有意调整了优先级**。例如设置文件指定 `ui.outputLanguage=zh` 且进程环境给出 `KIANA_OUTPUT_LANGUAGE=fr` 时，现在使用 `zh`，旧版使用 `fr`。
+
+界面语言由 `ui.locale` 控制。`/settings` 的 `Language` 项会写入该键并立即重载翻译器，内置语言包为 en/zh。详见 [国际化（i18n）](i18n.md)。
 
 ### `notifications`
 
@@ -419,7 +443,7 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 
 ## schema 之外、运行期会读取的键
 
-以下键不在 61 个类型化顶层键中，但会通过原始 JSON 读取。它们没有类型化 schema 校验，写错时不会在加载阶段报错。
+下列键通过原始 JSON 读取。分层加载对部分键有独立校验，例如严格的管理员层会检查回答语言的类型。
 
 | 键 | 形状 | 说明 |
 | --- | --- | --- |
@@ -455,7 +479,7 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 | `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | 循环保护；缺省使用保守默认 guard |
 | `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | 回合/token/墙钟/费用预算；未配置任何 cap 时不启用 |
 | `tools.applyPatch.models` / `tools.apply_patch.models` | string[] | 对指定模型暴露 `apply_patch` 而不是 `edit` |
-| `output_language` | string | 模型回答语言（原始键）；顶层优先于 `ui.outputLanguage` |
+| `output_language` | string | 模型回答语言，优先于 `ui.outputLanguage`、`ui.output_language` 和环境默认值 |
 | `skillActivationTtlSeconds` / `skillActivationTtl` | number | 技能激活有效期（秒）；也接受 `skills.activationTtlSeconds` |
 | `language` | string | 旧的 UI 语言键；`ui.locale` 缺失时回退读取 |
 

@@ -382,3 +382,50 @@ async fn project_env_does_not_set_provider_key() {
     assert!(!stderr.contains("sk-e2e-settings"), "{stderr}");
     assert!(workspace.provider.authorization_headers().is_empty());
 }
+
+#[test]
+fn doctor_env_lists_and_masks() {
+    let root = tempfile::tempdir().expect("workspace");
+    let agent = root.path().join("agent");
+    fs::create_dir(&agent).expect("agent dir");
+    let settings = agent.join("settings.json");
+    fs::write(&settings, "{broken").expect("write invalid settings");
+    let unique = root.path().file_name().unwrap().to_string_lossy();
+    let secret = format!("sk-doctor-{unique}");
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kiana"))
+            .args(args)
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").expect("test process PATH"))
+            .env("HOME", root.path())
+            .env("KIANA_CODING_AGENT_DIR", &agent)
+            .env("KIANA_OUTPUT_LANGUAGE", "fr")
+            .env("OPENAI_API_KEY", &secret)
+            .output()
+            .expect("run kiana doctor")
+    };
+
+    let output = run(&["doctor", "--env"]);
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 report");
+    assert!(!stdout.contains(&secret));
+    assert!(stdout.contains("OPENAI_API_KEY Credential process ***\n"));
+    assert!(stdout.contains("KIANA_OUTPUT_LANGUAGE A process fr\n"));
+    assert!(output.stderr.is_empty());
+    assert_eq!(fs::read_to_string(settings).unwrap(), "{broken");
+    assert!(!agent.join("logs").exists());
+    assert!(!agent.join("sessions").exists());
+
+    let normalized = stdout.replace(root.path().to_str().expect("UTF-8 workspace"), "[TMP]");
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!("doctor_env", normalized);
+    });
+
+    let output = run(&["doctor", "--env", "--help", "--no-config=true"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 diagnostic");
+    assert!(stderr.contains("unknown doctor argument: --no-config=true"));
+}

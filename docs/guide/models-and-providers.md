@@ -52,7 +52,7 @@ kiana auth print-api-key --provider openai
    （如 `openai-codex`）会忽略它。
 2. **已保存凭据**（`<agentDir>/auth.json`，默认 `~/.kiana/agent/auth.json`，受
    `KIANA_CODING_AGENT_DIR` 影响）：由 `/login` 写入。
-3. **环境变量 / 云凭据链**：provider 自己的 API key 变量、AWS 凭据链、Google ADC 等。
+3. **环境变量 / 云凭据链**。查找同名环境变量时，优先使用可信 settings `env` 中解析后的非空值，再查进程环境。provider 还可使用 AWS 凭据链、Google ADC 等来源。
 
 关键规则：
 
@@ -60,7 +60,8 @@ kiana auth print-api-key --provider openai
   provider 没有对应 OAuth 处理器，或 OAuth 刷新失败，结果是“没有可用认证”，不会静默改用
   env key。
 - 只有什么都没保存时，才对有 API-key 处理器的 provider 读取环境变量/ambient 凭据。
-- 环境变量空串等同于未设置。
+- 只有可信来源的 settings `env` 能向模型认证提供变量，包括用户、系统、托管、企业、CLI 和会话层。Profile 及其继承条目按定义层确定信任。项目和项目本地变量只在满足限制时进入子进程环境。环境覆盖只在本次会话中使用。
+- settings `env` 的空串会回退到进程环境。调用方传入预构建的模型运行时时，认证沿用该运行时已有的配置，并产生一次 `Warning: prebuilt model runtime: settings env not applied to auth`。
 - Anthropic 的 `ANTHROPIC_AUTH_TOKEN` 作为 `Authorization: Bearer` 发送，不按普通 API key
   处理；请求 key 的选择会跳过它。Anthropic 的发现顺序是
   `ANTHROPIC_AUTH_TOKEN` → `ANTHROPIC_OAUTH_TOKEN` → `ANTHROPIC_API_KEY`。

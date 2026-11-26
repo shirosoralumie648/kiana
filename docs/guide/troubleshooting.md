@@ -11,6 +11,9 @@
 # 会话目录与磁盘、沙箱后端、崩溃记录、滚动日志。全部 OK/WARN 退出 0，任一 FAIL 退出 1。
 kiana doctor
 
+# 查看变量分类、进程值与常量默认值，凭据值会被掩码
+kiana doctor --env
+
 # 版本与帮助
 kiana --version
 kiana --help
@@ -37,6 +40,12 @@ kiana list
 - `/model`、`/login`：切换模型或配置 provider 凭据。
 
 > 版本号差异见 [遥测、离线与外部服务](telemetry-and-offline.md) 开头的版本说明。
+
+### 环境变量诊断
+
+`kiana doctor --env` 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表。`process` 表示变量存在于进程环境，`default` 表示注册表提供了常量默认值，`unset` 表示两者均缺失。凭据值显示为 `***`，未设置项的值显示为 `-`。内部变量在进程中存在时才显示。
+
+该命令在读取设置前运行，用来核对传给 Kiana 的环境。排查会话内的覆盖时，还需检查生效配置层的 `env`，以及启动时报告的条目跳过原因。注册表中的弃用别名命中时，同一解析上下文对该别名显示一次 `Warning:`，按警告给出的正式名称更新即可。优先级和来源规则见 [设置](settings.md#进程环境与设置的优先级)。
 
 ## 启动失败
 

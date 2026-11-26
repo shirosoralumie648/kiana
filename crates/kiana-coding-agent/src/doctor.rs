@@ -7,7 +7,7 @@
 //!
 //! 用户通常在“已经出问题”的时候运行本命令，此时任何写盘都可能扩大故障面：迁移会改写旧
 //! 文件、`SettingsManager::create*` 会为外部可改的 `settings.json` 加锁、日志初始化会创建
-//! 日志目录。因此 `doctor` 在 [`crate::app::run_main`] 中于迁移、设置加载与日志初始化
+//! 日志目录。因此 `doctor` 在 [`crate::app::main`] 中于迁移、设置加载与日志初始化
 //! **之前**短路，并且：
 //!
 //! - 配置文件只用 `std::fs::read` 读取，解析走与运行期相同的加载语义
@@ -26,6 +26,8 @@
 //! 片段（V8 的 excerpt、serde 的字符串值），报告只保留错误类别、字段路径与位置
 //! （见 [`sanitize_error_text`]）。
 //!
+//! `doctor --env` 只快照进程环境，并从注册表读取常量默认值。它掩码敏感值，转义控制字符。
+//!
 //! # 判定与退出码
 //!
 //! 每项检查是 [`CheckStatus`] 之一：`OK`、`WARN`、`FAIL`。`WARN` 表示功能可用但有风险
@@ -36,6 +38,7 @@
 //! 所有判定逻辑都抽成不触碰文件系统与终端的纯函数，便于在 CI 上单测；真正的探测（读文件、
 //! 跑 `bwrap --version`、`statvfs`）集中在 `probe_*` 函数里。
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io::{IsTerminal, Read as _};
 use std::path::{Path, PathBuf};
@@ -45,6 +48,8 @@ use std::time::{Duration, Instant};
 use kiana_config::logging;
 use kiana_config::models::config_file::ModelConfig;
 use kiana_config::settings::SettingsScope;
+use kiana_config::settings::env::EnvSnapshot;
+use kiana_config::settings::env_registry::{EnvClass, env_internal_family, env_registry};
 use kiana_config::settings::storage::{
     InMemorySettingsStorage, SettingsStorage, SettingsStorageError,
 };
@@ -1301,9 +1306,85 @@ fn one_line(value: &str) -> String {
     }
 }
 
+fn diagnostic_env_snapshot() -> EnvSnapshot {
+    // Preserve process origin even when a variable's value is not valid UTF-8.
+    EnvSnapshot::from_map(
+        std::env::vars_os()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.into_string().ok()?,
+                    value.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+fn render_environment(snapshot: &EnvSnapshot) -> String {
+    let mut rows = BTreeMap::new();
+    for spec in env_registry() {
+        let process = snapshot.get(spec.name);
+        if spec.class != EnvClass::Internal || process.is_some() {
+            rows.insert(
+                spec.name,
+                environment_row(spec.name, spec.class, process, spec.default, spec.secret),
+            );
+        }
+    }
+    for (name, value) in snapshot.iter() {
+        if let Some(family) = env_internal_family(name) {
+            rows.entry(name).or_insert_with(|| {
+                environment_row(name, family.class, Some(value), None, family.secret)
+            });
+        }
+    }
+
+    let mut report = String::from("NAME CLASS ORIGIN VALUE\n");
+    report.extend(rows.into_values());
+    report
+}
+
+fn environment_row(
+    name: &str,
+    class: EnvClass,
+    process: Option<&str>,
+    default: Option<&str>,
+    secret: bool,
+) -> String {
+    let (origin, value) = match (process, default) {
+        (Some(value), _) => ("process", Some(value)),
+        (None, Some(value)) => ("default", Some(value)),
+        (None, None) => ("unset", None),
+    };
+    let value = match value {
+        None => "-".to_owned(),
+        Some(_) if secret => "***".to_owned(),
+        Some(value) => escape_control_characters(value),
+    };
+    format!(
+        "{} {} {origin} {value}\n",
+        escape_control_characters(name),
+        class.as_str(),
+    )
+}
+
+fn escape_control_characters(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_debug());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 // ---------------------------------------------------------------------------
 // 命令入口
 // ---------------------------------------------------------------------------
+
+const DOCTOR_USAGE: &str = "Usage: kiana doctor [--help] [--env]";
 
 /// 帮助文本。
 const DOCTOR_HELP: &str = "\
@@ -1311,14 +1392,17 @@ kiana doctor - read-only environment diagnostics
 
 Usage:
   kiana doctor [--help]
+  kiana doctor --env
 
 Checks version/platform, terminal capabilities, settings/models/auth files, the
 session directory, free disk space, the sandbox backend, recent crash records,
 and the rolling log setup. Secrets are never printed.
 
-Exit code: 0 when every check is OK or WARN, 1 when any check FAILs.";
+--env lists registered environment variables, their origins, and masked values.
 
-/// `args` 是否以 `doctor` 开头。
+Exit code: 0 for --env or when every check is OK or WARN, 1 when any check FAILs.";
+
+/// Match both doctor modes before the application parses its global flags.
 pub fn is_doctor_command(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("doctor")
 }
@@ -1326,14 +1410,24 @@ pub fn is_doctor_command(args: &[String]) -> bool {
 /// 执行 `kiana doctor`。调用方必须先用 [`is_doctor_command`] 判断。
 pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i32> {
     let rest = args.get(1..).unwrap_or_default();
-    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
+    let show_environment = rest.iter().any(|arg| arg == "--env");
+    if (!help || show_environment)
+        && let Some(unknown) = rest
+            .iter()
+            .find(|arg| !matches!(arg.as_str(), "" | "--env" | "--help" | "-h"))
+    {
+        output.write_line_stderr(&format!("Error: unknown doctor argument: {unknown}"));
+        output.write_line_stderr(DOCTOR_USAGE);
+        return Ok(1);
+    }
+    if help {
         output.write_line_stdout(DOCTOR_HELP);
         return Ok(0);
     }
-    if let Some(unknown) = rest.iter().find(|arg| !arg.is_empty()) {
-        output.write_line_stderr(&format!("Error: unknown doctor argument: {unknown}"));
-        output.write_line_stderr("Usage: kiana doctor [--help]");
-        return Ok(1);
+    if show_environment {
+        output.write_stdout(&render_environment(&diagnostic_env_snapshot()));
+        return Ok(0);
     }
 
     let agent_dir = get_agent_dir();
@@ -1350,6 +1444,26 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_escapes_values_and_reports_internal_families() {
+        let snapshot = EnvSnapshot::from_map(
+            [
+                (
+                    "KIANA_OUTPUT_LANGUAGE".to_owned(),
+                    "a\nb\t\u{1b}".to_owned(),
+                ),
+                ("KIANA_EVAL_DOCTOR".to_owned(), "".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let report = render_environment(&snapshot);
+
+        assert!(report.contains("KIANA_EVAL_DOCTOR Internal process ***\n"));
+        assert!(report.contains("KIANA_OUTPUT_LANGUAGE A process a\\nb\\t\\u{1b}\n"));
+        assert!(!report.contains("KIANA_SESSION_ID "));
+    }
 
     fn path_info(path: &str, exists: bool, is_dir: bool, writable: Writability) -> PathInfo {
         PathInfo {

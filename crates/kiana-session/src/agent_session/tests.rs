@@ -3,6 +3,64 @@
 
 use super::*;
 
+#[test]
+fn output_language_prefers_settings_over_env_default() {
+    let snapshot = EnvSnapshot::from_map(IndexMap::from([(
+        "KIANA_OUTPUT_LANGUAGE".to_owned(),
+        "fr".to_owned(),
+    )]));
+    let layers = ConfigLayers::new().with_env_defaults(&snapshot);
+
+    let env_only = layers.resolve().unwrap();
+    assert_eq!(
+        env_only.origins()["output_language"],
+        ConfigLayerSource::EnvDefault
+    );
+    assert_eq!(output_language_from(None, &env_only).as_deref(), Some("fr"));
+
+    let with_user = |value| {
+        layers
+            .clone()
+            .with_layer(ConfigLayer::new(ConfigLayerSource::User, value))
+            .resolve()
+            .unwrap()
+    };
+
+    let user = with_user(serde_json::json!({
+        "output_language": "zh",
+        "ui": {"outputLanguage": "de", "output_language": "it"}
+    }));
+    assert_eq!(user.origins()["output_language"], ConfigLayerSource::User);
+    assert_eq!(output_language_from(None, &user).as_deref(), Some("zh"));
+    assert_eq!(
+        output_language_from(Some("ja".to_owned()), &user).as_deref(),
+        Some("ja")
+    );
+
+    let nested = with_user(serde_json::json!({
+        "ui": {"outputLanguage": "zh", "output_language": "it"}
+    }));
+    assert_eq!(
+        nested.origins()["output_language"],
+        ConfigLayerSource::EnvDefault
+    );
+    assert_eq!(
+        nested.origins()["ui.outputLanguage"],
+        ConfigLayerSource::User
+    );
+    assert_eq!(output_language_from(None, &nested).as_deref(), Some("zh"));
+
+    let snake = with_user(serde_json::json!({
+        "output_language": " ",
+        "ui": {"output_language": "it"}
+    }));
+    assert_eq!(output_language_from(None, &snake).as_deref(), Some("it"));
+
+    let blank = with_user(serde_json::json!({"output_language": " "}));
+    assert_eq!(blank.origins()["output_language"], ConfigLayerSource::User);
+    assert_eq!(output_language_from(None, &blank).as_deref(), Some("fr"));
+}
+
 #[tokio::test]
 async fn session_exposes_profile_metadata() {
     use crate::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};

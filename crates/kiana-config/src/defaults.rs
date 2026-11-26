@@ -14,8 +14,8 @@
 //! - [`is_install_telemetry_enabled`]（`KIANA_TELEMETRY` 与 settings 的优先级）。
 //!
 //! # 这个文件为什么存在
-//! 这些符号大多是纯常量/纯函数（`RADIUS_MCP_URL` 是带进程级惰性缓存的静态，另有三个
-//! 函数读取环境变量），但读者分散在多个 crate：`kiana-config` 的模型解析器、
+//! 这些符号大多是纯常量或纯函数（`RADIUS_MCP_URL` 在首次访问时计算），
+//! 但读者分散在多个 crate：`kiana-config` 的模型解析器、
 //! `kiana-session`（默认 thinking level）、`kiana-interactive`（设置界面、footer、安装
 //! 遥测上报、Radius 登录）、`kiana-coding-agent`（首次设置界面）与 `kiana-resources`
 //! （bug 报告里的网关地址）。集中到一处可以避免每个 crate 各存一份默认值而逐渐漂移。
@@ -34,13 +34,9 @@
 //! - `KIANA_RADIUS_GATEWAY`：每次调用 [`get_radius_gateway_url`] 都重新读取；而
 //!   [`RADIUS_MCP_URL`] 由**默认**网关在首次访问时算出，不读该变量。
 //!
-//! 三处都用 `std::env::var`：变量缺失或值不是合法 UTF-8 时得到 `Err`，此时
-//! `are_experimental_features_enabled` 返回 `false`，`is_install_telemetry_enabled`
-//! 回落到 settings，`get_radius_gateway_url` 使用默认网关。
-//!
-//! # 测试
-//! `tests/defaults.rs` 与 `tests/experimental.rs` 锁定上述取值与优先级；测试用互斥锁
-//! 串行化同一测试二进制内的环境变量读写。
+//! 包装函数每次捕获 [`EnvSnapshot`]，并将它交给对应的 `*_from` 函数判定。
+//! 快照将无法表示为 UTF-8 的变量视为缺失。环境缺失时，实验特性关闭，
+//! 安装遥测读取 settings，Radius 使用默认网关。
 
 use std::sync::LazyLock;
 
@@ -48,6 +44,7 @@ use kiana_agent_core::ThinkingLevel;
 use kiana_ai::providers::radius_config::{DEFAULT_RADIUS_GATEWAY, normalize_radius_gateway_url};
 
 use crate::settings::SettingsManager;
+use crate::settings::env::EnvSnapshot;
 
 /// `DEFAULT_THINKING_LEVEL`：`"medium"`。
 ///
@@ -76,7 +73,12 @@ pub const THINKING_LEVEL_OPTIONS: [ThinkingLevel; 7] = [
 /// 缺失或不是合法 UTF-8）同样返回 `false`。当前用于 footer 的 `xp` 标记与首次设置界面
 /// 的实验特性选项。
 pub fn are_experimental_features_enabled() -> bool {
-    std::env::var("KIANA_EXPERIMENTAL").is_ok_and(|value| value == "1")
+    are_experimental_features_enabled_from(&EnvSnapshot::from_process())
+}
+
+/// Read the experimental feature switch from a supplied environment.
+pub fn are_experimental_features_enabled_from(snapshot: &EnvSnapshot) -> bool {
+    snapshot.get("KIANA_EXPERIMENTAL") == Some("1")
 }
 
 /// `RADIUS_PROVIDER_ID`。
@@ -114,9 +116,16 @@ pub static RADIUS_MCP_URL: LazyLock<String> = LazyLock::new(|| {
 /// **所有**尾随 `/`。它不做主机名或路径校验，非法字符串也会被补上前缀原样返回。调用方
 /// （例如 bug 报告）把它直接当作网关地址使用。
 pub fn get_radius_gateway_url() -> String {
-    let value =
-        std::env::var(ENV_RADIUS_GATEWAY).unwrap_or_else(|_| DEFAULT_RADIUS_GATEWAY.to_string());
-    normalize_radius_gateway_url(&value)
+    get_radius_gateway_url_from(&EnvSnapshot::from_process())
+}
+
+/// Resolve the Radius gateway using a supplied environment.
+pub fn get_radius_gateway_url_from(snapshot: &EnvSnapshot) -> String {
+    normalize_radius_gateway_url(
+        snapshot
+            .get(ENV_RADIUS_GATEWAY)
+            .unwrap_or(DEFAULT_RADIUS_GATEWAY),
+    )
 }
 
 /// `isTruthyEnvFlag(value)`：`"1"` / `"true"` / `"yes"`（大小写不敏感）。
@@ -137,12 +146,19 @@ fn is_truthy_env_flag(value: Option<&str>) -> bool {
 /// `isInstallTelemetryEnabled(settingsManager)`：`KIANA_TELEMETRY` 只要**已定义**（含空串）
 /// 就完全覆盖设置；空串 → `false`。
 ///
-/// 每次调用都读环境变量，不缓存。变量缺失（或值不是合法 UTF-8，`std::env::var` 返回
-/// `Err`）时回落到 `settingsManager.get_enable_install_telemetry()`。调用方包括客户端
+/// 每次调用都捕获环境快照。变量缺失时回落到
+/// `settingsManager.get_enable_install_telemetry()`。调用方包括客户端
 /// 身份构造与交互式启动时的安装遥测上报，两者都以“本次调用”的结果为准。
 pub fn is_install_telemetry_enabled(settings_manager: &SettingsManager) -> bool {
-    let telemetry_env = std::env::var("KIANA_TELEMETRY").ok();
-    is_install_telemetry_enabled_with_env(settings_manager, telemetry_env.as_deref())
+    is_install_telemetry_enabled_from(&EnvSnapshot::from_process(), settings_manager)
+}
+
+/// Resolve the telemetry hard switch from a supplied environment.
+pub fn is_install_telemetry_enabled_from(
+    snapshot: &EnvSnapshot,
+    settings_manager: &SettingsManager,
+) -> bool {
+    is_install_telemetry_enabled_with_env(settings_manager, snapshot.get("KIANA_TELEMETRY"))
 }
 
 /// [`is_install_telemetry_enabled`] 的显式环境值版本（测试用）：`None` = 未定义，

@@ -90,6 +90,10 @@
 | **delta** | 对对象图的最小变更集，可应用、可合并 | `crates/kiana-chord/src/delta/` |
 | **trust（信任）** | 项目级安全决策：是否允许执行该项目的配置/扩展/命令 | `crates/kiana-config/src/trust/` |
 | **settings / auth store / models store** | 三类持久化配置：普通设置、凭据、模型目录缓存 | `crates/kiana-config/src/` |
+| **`EnvDefault`** | 优先级为 5 的内存默认层，以进程环境填充已接线的 A 类设置键 | `crates/kiana-config/src/settings/layers.rs` |
+| **A / B / Selector / Credential / Internal** | 环境变量分类，依次表示设置缺省值、进程硬开关、选择器、认证相关变量、内部及注入变量 | `crates/kiana-config/src/settings/env_registry.rs` |
+| **`EnvVarSpec`** | 单个注册表条目，记录名称、弃用别名、分类、关联设置键、信任和掩码标记、接线状态以及可选常量默认值 | `crates/kiana-config/src/settings/env_registry.rs` |
+| **`EffectiveEnv`** | 会话设置解析出的变量及其来源和警告，供 bash、MCP stdio 子进程及模型认证使用。认证只接收可信来源的变量 | `crates/kiana-config/src/settings/env.rs` |
 
 ---
 

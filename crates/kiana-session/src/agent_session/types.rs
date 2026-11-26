@@ -704,8 +704,8 @@ pub struct AgentSessionConfig {
     pub session_start_event: Option<SessionStartEvent>,
     /// 第 10 周持久记忆接线；`None` 时回退到 `KIANA_MEMORY` 环境变量（默认关闭）。
     pub memory: Option<MemoryWiringOptions>,
-    /// 模型回答语言（`zh` / `en` / …）。`None` 时回退到 `KIANA_OUTPUT_LANGUAGE` 设置
-    /// （`output_language` 或 `ui.outputLanguage`）；与 UI locale 分离。
+    /// 模型回答语言（`zh` / `en` / …），独立于 UI locale。缺省时依次查找 settings
+    /// 的 `output_language`、`ui.outputLanguage`、`ui.output_language` 和环境默认值。
     pub output_language: Option<String>,
     /// 第 11 周后半的连续性接线（执行所有权 / checkpoint / ledger / 验收 / 后台任务）。
     /// `None` 时回退到 `KIANA_CONTINUITY` 环境变量（默认关闭）。
