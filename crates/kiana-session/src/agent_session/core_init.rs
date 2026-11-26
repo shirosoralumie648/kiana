@@ -185,9 +185,11 @@ impl Core {
         // - User/Project 使用 `SettingsManager` 已加载的值（内存后端与文件后端一致）；
         // - Local（`settings.local.json`）在项目受信时叠加，项目未受信时完全跳过
         //   （其中可能有 `mode: "bypass"`，未受信项目不能给自己授权）。
+        // - Profile 来自 SettingsManager 的已解析选择，之后叠加 CliFlag / Session。
         //
         // 文件损坏不阻止会话启动：该层被跳过并记录诊断；真正的写回路径会单独报错。
-        let (config_layers, layer_errors) = load_session_config_layers(&settings_manager, &cwd);
+        let (config_layers, layer_errors, config_profile) =
+            load_session_config_layers(&settings_manager, &cwd);
         let effective_config = config_layers
             .resolve()
             .expect("session layer resolution cannot fail before policy version validation");
@@ -338,6 +340,7 @@ impl Core {
             execution_policy: Mutex::new(execution_policy),
             sandbox: Mutex::new(sandbox),
             config_fingerprint,
+            config_profile,
             config_origins,
             config_diagnostics,
             extension_mode: Mutex::new(ExtensionMode::Print),

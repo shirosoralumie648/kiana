@@ -83,7 +83,7 @@ use kiana_config::settings::diagnostics::{
 };
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource};
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
-use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
+use kiana_config::settings::{ProfileSelector, SettingsManager, SettingsManagerCreateOptions};
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_config::trust::project_trust::{
     AppMode, ProjectTrustContext as ConfigProjectTrustContext, ResolveProjectTrustedOptions,
@@ -547,12 +547,38 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
 
     // 18. 启动设置与诊断。
     //
-    // 这里用默认构造（默认信任项目）创建启动期实例：它服务于首次设置、
-    // 主题、sessionDir 与设置诊断。会话运行期会按项目信任结果重建另一个实例。
-    let startup_settings_manager =
-        SettingsManager::create_with_policy(&cwd, &agent_dir, settings_policy);
+    // Profile 选择只看当前可信的配置。需要扩展或信任存储参与决策时，等运行期确定信任。
+    let profile_selector =
+        ProfileSelector::from_inputs(parsed.profile.clone(), std::env::var("KIANA_PROFILE").ok());
+    let startup_project_trust = if profile_selector.is_some() && !no_config {
+        parsed
+            .project_trust_override
+            .or_else(|| (!has_trust_requiring_project_resources(&cwd)).then_some(true))
+    } else {
+        Some(true)
+    };
+    let startup_settings_manager = SettingsManager::create_with_policy_and_options(
+        &cwd,
+        &agent_dir,
+        settings_policy,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(startup_project_trust.unwrap_or(false)),
+        },
+    );
     if let Some(layer) = &cli_layer {
         startup_settings_manager.set_cli_overrides(layer.value.clone());
+    }
+    startup_settings_manager.set_profile_selector(profile_selector.clone());
+    if startup_project_trust.is_some()
+        && let Some(error) = startup_settings_manager.profile_error()
+    {
+        output.write_line_stderr(&Style::detect().red(&format!("Error: {error}")));
+        return Ok(1);
+    }
+    let startup_profile_warning =
+        startup_project_trust.and_then(|_| startup_settings_manager.profile_warning());
+    if let Some(warning) = &startup_profile_warning {
+        output.write_line_stderr(&Style::detect().yellow(&format!("Warning: {warning}")));
     }
     let startup_settings_diagnostics =
         settings_diagnostics_to_runtime(collect_settings_diagnostics(&startup_settings_manager));
@@ -685,6 +711,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         let trust_store = trust_store.clone();
         let startup_settings_manager = startup_settings_manager.clone();
         let cli_layer = cli_layer.clone();
+        let profile_warning_reported = Arc::new(AtomicBool::new(startup_profile_warning.is_some()));
         let extension_factories = clone_inline_extensions(&extension_factories);
         let output = output.clone();
         // 工厂闭包捕获扩展工厂（`Arc<dyn Fn(...) -> LocalBoxFuture>`，没有 Send/Sync 超trait）；
@@ -701,6 +728,8 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                 let trust_store = trust_store.clone();
                 let startup_settings_manager = startup_settings_manager.clone();
                 let cli_layer = cli_layer.clone();
+                let profile_selector = profile_selector.clone();
+                let profile_warning_reported = Arc::clone(&profile_warning_reported);
                 let extension_factories = clone_inline_extensions(&extension_factories);
                 let output = output.clone();
                 let resolved_extension_paths = resolved_extension_paths.clone();
@@ -717,6 +746,8 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                             startup_settings_manager,
                             settings_policy,
                             cli_layer,
+                            profile_selector,
+                            profile_warning_reported,
                             extension_factories,
                             output,
                             resolved_extension_paths,
@@ -2004,8 +2035,10 @@ fn build_session_options(
                 model_runtime.get_model(provider, model_id)
             }
             (None, Some(model_id))
-                if settings_manager.resolved().origin("defaultModel")
-                    == Some(ConfigLayerSource::CliFlag) =>
+                if matches!(
+                    settings_manager.resolved().origin("defaultModel"),
+                    Some(ConfigLayerSource::Profile | ConfigLayerSource::CliFlag)
+                ) =>
             {
                 find_exact_model_reference_match(model_id, &model_runtime.get_available_snapshot())
             }
@@ -2162,6 +2195,8 @@ struct CreateRuntimeCaptures {
     startup_settings_manager: SettingsManager,
     settings_policy: SettingsLoadPolicy,
     cli_layer: Option<Arc<ConfigLayer>>,
+    profile_selector: Option<ProfileSelector>,
+    profile_warning_reported: Arc<AtomicBool>,
     extension_factories: Vec<InlineExtension>,
     output: Output,
     resolved_extension_paths: Vec<String>,
@@ -2231,6 +2266,10 @@ async fn create_runtime_factory(
     );
     if let Some(layer) = &captures.cli_layer {
         runtime_settings_manager.set_cli_overrides(layer.value.clone());
+    }
+    runtime_settings_manager.set_profile_selector(captures.profile_selector.clone());
+    if !should_resolve_project_trust && let Some(error) = runtime_settings_manager.profile_error() {
+        return Err(AgentSessionRuntimeError::Other(error.to_string()));
     }
     // 进程级默认 MCP 沙箱必须在真正加载扩展之前安装，但必须用**信任结论已知**的
     // manager：启动期 `SettingsManager::create` 默认信任项目，会把未受信仓库里的
@@ -2373,6 +2412,18 @@ async fn create_runtime_factory(
     let services = services.map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
 
     let settings_manager = services.settings_manager.clone();
+    if let Some(error) = settings_manager.profile_error() {
+        return Err(AgentSessionRuntimeError::Other(error.to_string()));
+    }
+    if let Some(warning) = settings_manager.profile_warning()
+        && !captures
+            .profile_warning_reported
+            .swap(true, Ordering::Relaxed)
+    {
+        captures
+            .output
+            .write_line_stderr(&Style::detect().yellow(&format!("Warning: {warning}")));
+    }
     let model_runtime = services.model_runtime.clone();
     let resource_loader = Arc::clone(&services.resource_loader);
 
@@ -2495,6 +2546,15 @@ async fn create_runtime_factory(
     })
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
+    kiana_config::logging::log(
+        kiana_config::logging::LogLevel::Info,
+        "kiana::config",
+        &format!(
+            "config_fingerprint={} profile={}",
+            created.session.settings_config_fingerprint(),
+            created.session.config_profile().unwrap_or("-")
+        ),
+    );
 
     // 显式 `--thinking` 或由 `--model` 解析出的级别在会话创建后再应用一次；
     // `persist: None` 表示不把它写回设置的默认值。只在会话确实有模型时执行。

@@ -12,6 +12,88 @@ fn layer(source: ConfigLayerSource, value: serde_json::Value) -> ConfigLayer {
     ConfigLayer::new(source, value)
 }
 
+fn baseline_layers() -> ConfigLayers {
+    use ConfigLayerSource::{
+        Builtin, CliFlag, Enterprise, Local, Managed, Project, Session, System, User,
+    };
+
+    ConfigLayers::new()
+        .with_layer(layer(Builtin, json!({"theme": "light"})))
+        .with_layer(layer(System, json!({"defaultModel": "system-model"})))
+        .with_layer(layer(Managed, json!({"permissions": {"mode": "default"}})))
+        .with_layer(layer(Enterprise, json!({"compaction": {"enabled": true}})))
+        .with_layer(layer(User, json!({"theme": "dark"})))
+        .with_layer(layer(Project, json!({"defaultModel": "project-model"})))
+        .with_layer(layer(Local, json!({"compaction": {"reserveTokens": 512}})))
+        .with_layer(layer(CliFlag, json!({"permissions": {"mode": "plan"}})))
+        .with_layer(layer(Session, json!({"defaultModel": "session-model"})))
+}
+
+#[test]
+fn baseline_fingerprint_matches_wp01_fixture() {
+    let fixture = include_str!("fixtures/wp01_baseline_fingerprint.txt");
+    let expected = fixture.lines().find(|line| !line.starts_with('#')).unwrap();
+    assert_eq!(baseline_layers().resolve().unwrap().fingerprint(), expected);
+}
+
+#[test]
+fn labels_change_fingerprint() {
+    let resolve = |label: &str| {
+        ConfigLayers::new()
+            .with_layer(
+                layer(ConfigLayerSource::Profile, json!({"theme": "dark"})).with_label(label),
+            )
+            .resolve()
+            .unwrap()
+    };
+    let ci = resolve("ci");
+    let ci_again = resolve("ci");
+    let work = resolve("work");
+    assert_eq!(ci.value(), work.value());
+    assert_eq!(ci.fingerprint(), ci_again.fingerprint());
+    assert_ne!(ci.fingerprint(), work.fingerprint());
+    let first = &ci.layer_fingerprints()[0];
+    assert_eq!(first.label.as_deref(), Some("ci"));
+    assert_eq!(first, &ci_again.layer_fingerprints()[0]);
+    assert_ne!(first.fingerprint, work.layer_fingerprints()[0].fingerprint);
+}
+
+#[test]
+fn managed_policy_flags_survive_cli_layer() {
+    let merged = ConfigLayers::new()
+        .with_layer(layer(
+            ConfigLayerSource::Managed,
+            json!({"permissions": {
+                "disableBypassPermissionsMode": true,
+                "allowManagedPermissionRulesOnly": true
+            }}),
+        ))
+        .with_layer(layer(
+            ConfigLayerSource::CliFlag,
+            json!({"permissions": {
+                "mode": "bypassPermissions",
+                "disableBypassPermissionsMode": false,
+                "allowManagedPermissionRulesOnly": false,
+                "rules": [{"command": ["git", "status"], "decision": "allow"}]
+            }}),
+        ))
+        .resolve()
+        .unwrap();
+
+    assert!(merged.policy().disable_bypass_permissions_mode);
+    assert!(merged.policy().allow_managed_permission_rules_only);
+    assert_eq!(merged.value()["permissions"]["mode"], "default");
+    assert_eq!(
+        merged.origin("permissions.mode"),
+        Some(ConfigLayerSource::Managed)
+    );
+    assert_eq!(
+        merged.value()["permissions"]["disableBypassPermissionsMode"],
+        true
+    );
+    assert_eq!(merged.value()["permissions"]["rules"], json!([]));
+}
+
 #[test]
 fn higher_layer_wins_for_every_source() {
     let mut layers = ConfigLayers::new();
@@ -308,6 +390,13 @@ fn standard_paths_point_at_project_and_local_files() {
         Some(Path::new("/workspace/.kiana/settings.local.json").to_path_buf())
     );
     assert_eq!(ConfigLayerSource::Session.standard_path(cwd), None);
+    assert_eq!(ConfigLayerSource::EnvDefault.standard_path(cwd), None);
+    assert_eq!(ConfigLayerSource::Profile.standard_path(cwd), None);
+    assert!(
+        ConfigLayerSource::ALL
+            .windows(2)
+            .all(|pair| pair[0].precedence() < pair[1].precedence())
+    );
 }
 
 #[test]

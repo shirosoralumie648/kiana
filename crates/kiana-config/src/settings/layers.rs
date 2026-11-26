@@ -12,7 +12,7 @@
 //!
 //! [`ConfigLayerSource::ALL`] 按**低 → 高**排列：
 //!
-//! `Builtin < System < Managed < Enterprise < User < Project < Local < CliFlag < Session`
+//! `Builtin < EnvDefault < System < Managed < Enterprise < User < Project < Local < Profile < CliFlag < Session`
 //!
 //! 同一 key 出现在多层时高层的非 null 值胜；对象递归合并；数组由
 //! [`array_merge_mode`] 的 key 表决定 `concat + 去重` 还是整体替换。默认替换：
@@ -55,12 +55,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use kiana_permissions::PermissionMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
+use crate::settings::profiles::ProfileError;
 use crate::settings::schema::Settings;
 use crate::settings::strict::{
     FieldSchema, SettingsRecord, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
@@ -101,6 +103,8 @@ impl Default for ConfigPaths {
 pub enum ConfigLayerSource {
     /// 程序内置默认值（`SettingsDefaults`）。
     Builtin,
+    /// 环境变量提供的默认值。
+    EnvDefault,
     /// 主机级配置（Unix `/etc/kiana`，Windows `%ProgramData%\kiana`）。
     System,
     /// 管理员下发的托管配置（`managed-settings.json`）。
@@ -113,6 +117,8 @@ pub enum ConfigLayerSource {
     Project,
     /// 项目本地配置（`<cwd>/.kiana/settings.local.json`）。
     Local,
+    /// 本次运行选中的 profile。
+    Profile,
     /// 命令行 flag（`--permission-mode`、`--allow` 等）。
     CliFlag,
     /// 当前会话内覆盖。
@@ -121,14 +127,16 @@ pub enum ConfigLayerSource {
 
 impl ConfigLayerSource {
     /// 全部来源，按优先级从低到高。
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Builtin,
+        Self::EnvDefault,
         Self::System,
         Self::Managed,
         Self::Enterprise,
         Self::User,
         Self::Project,
         Self::Local,
+        Self::Profile,
         Self::CliFlag,
         Self::Session,
     ];
@@ -137,12 +145,14 @@ impl ConfigLayerSource {
     pub fn precedence(self) -> i16 {
         match self {
             Self::Builtin => 0,
+            Self::EnvDefault => 5,
             Self::System => 10,
             Self::Managed => 20,
             Self::Enterprise => 30,
             Self::User => 40,
             Self::Project => 50,
             Self::Local => 60,
+            Self::Profile => 65,
             Self::CliFlag => 70,
             Self::Session => 80,
         }
@@ -152,12 +162,14 @@ impl ConfigLayerSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Builtin => "builtin",
+            Self::EnvDefault => "env-default",
             Self::System => "system",
             Self::Managed => "managed",
             Self::Enterprise => "enterprise",
             Self::User => "user",
             Self::Project => "project",
             Self::Local => "local",
+            Self::Profile => "profile",
             Self::CliFlag => "cli-flag",
             Self::Session => "session",
         }
@@ -176,7 +188,7 @@ impl ConfigLayerSource {
         self.is_policy_source()
     }
 
-    /// 该层对应的标准文件路径（`Builtin` / `CliFlag` / `Session` 没有文件）。
+    /// 该层对应的标准文件路径。内存层没有标准文件。
     ///
     /// User 层用 `kiana_core::config::get_settings_path()`（默认
     /// `~/.kiana/agent/settings.json`，可被 `KIANA_CODING_AGENT_DIR` 覆盖）；
@@ -189,7 +201,9 @@ impl ConfigLayerSource {
     /// 使用显式路径计算文件层的位置。内存层返回 `None`。
     pub fn standard_path_with(self, paths: &ConfigPaths, cwd: &Path) -> Option<PathBuf> {
         match self {
-            Self::Builtin | Self::CliFlag | Self::Session => None,
+            Self::Builtin | Self::EnvDefault | Self::Profile | Self::CliFlag | Self::Session => {
+                None
+            }
             Self::User => Some(paths.user_settings.clone()),
             Self::Project => Some(crate::settings::permissions::project_settings_path(cwd)),
             Self::Local => Some(crate::settings::permissions::local_settings_path(cwd)),
@@ -318,12 +332,16 @@ impl std::error::Error for LayerLoadError {}
 pub struct ConfigLayer {
     /// 来源。
     pub source: ConfigLayerSource,
+    /// 区分同一来源的配置，例如选中的 profile 名称。
+    pub label: Option<String>,
     /// 文件路径（内存层为 `None`）。
     pub path: Option<PathBuf>,
     /// 解析后的 JSON 对象。非对象输入会被规范化为空对象并记录诊断。
     pub value: Value,
     /// Schema 诊断。宽松加载仍会检查 `env` 和 `profiles`。
     pub diagnostics: Vec<StrictDiagnostic>,
+    // A flattened profile can carry a defaultTools base used when no lower list exists.
+    default_tools_start_from_empty: bool,
 }
 
 impl ConfigLayer {
@@ -333,10 +351,23 @@ impl ConfigLayer {
         diagnostics.extend(validate_settings_records(Path::new("<memory>"), "", &value));
         Self {
             source,
+            label: None,
             path: None,
             value,
             diagnostics,
+            default_tools_start_from_empty: false,
         }
+    }
+
+    /// 设置参与指纹计算的标签。
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub(super) fn with_default_tools_start_from_empty(mut self, enabled: bool) -> Self {
+        self.default_tools_start_from_empty = enabled;
+        self
     }
 
     /// 带文件路径的内存层。
@@ -361,7 +392,7 @@ impl ConfigLayer {
         self.value.as_object().is_none_or(Map::is_empty)
     }
 
-    /// 对本层完整 JSON 内容生成 SHA-256 指纹。路径与对象键顺序不参与计算。
+    /// 对本层 JSON 内容与可选标签生成 SHA-256 指纹。
     pub fn fingerprint(&self) -> String {
         layer_fingerprint(self)
     }
@@ -452,9 +483,11 @@ impl ConfigLayer {
         let (value, _) = normalize_root(Some(path), value, false);
         Ok(Some(Self {
             source,
+            label: None,
             path: Some(path.to_path_buf()),
             value,
             diagnostics,
+            default_tools_start_from_empty: false,
         }))
     }
 
@@ -669,6 +702,9 @@ fn describe_value(value: &Value) -> &'static str {
 /// 会阻止发布有效配置的层栈错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigLayersError {
+    /// 选中的 profile 无法解析。
+    #[error(transparent)]
+    Profile(#[from] ProfileError),
     /// 策略文件由更高版本的设置格式生成。
     #[error("Policy settings file {path} uses version {found}; supported version is {supported}")]
     PolicyVersionTooNew {
@@ -834,13 +870,12 @@ impl ConfigLayers {
                 continue;
             }
             restrictions.push(Cow::Borrowed(layer));
-            merge_value_into(
+            merge.merge_layer(
                 &mut value,
                 &layer.value,
-                "",
                 layer.source,
-                &mut merge,
                 self.mode,
+                layer.default_tools_start_from_empty,
             );
         }
         let MergeState {
@@ -890,7 +925,7 @@ impl ConfigLayers {
     }
 }
 
-fn ordered_layers(layers: &[ConfigLayer]) -> Vec<&ConfigLayer> {
+pub(super) fn ordered_layers(layers: &[ConfigLayer]) -> Vec<&ConfigLayer> {
     let mut ordered: Vec<_> = layers.iter().collect();
     // 稳定排序使同来源的层保留追加顺序。
     ordered.sort_by_key(|layer| layer.source.precedence());
@@ -898,10 +933,13 @@ fn ordered_layers(layers: &[ConfigLayer]) -> Vec<&ConfigLayer> {
 }
 
 /// 单层的指纹。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerFingerprint {
     /// 来源。
     pub source: ConfigLayerSource,
+    /// 参与指纹计算的可选标签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// 文件（内存层为 `None`）。
     pub path: Option<PathBuf>,
     /// `sha256:<hex>`。
@@ -927,6 +965,7 @@ impl ConfigFingerprints {
                 .zip(&self.applied)
                 .map(|(layer, &applied)| LayerFingerprint {
                     source: layer.source,
+                    label: layer.label.clone(),
                     path: layer.path.clone(),
                     fingerprint: layer.fingerprint(),
                     applied,
@@ -1013,6 +1052,10 @@ impl MergedConfig {
         &self.diagnostics
     }
 
+    pub(super) fn push_diagnostic(&mut self, diagnostic: StrictDiagnostic) {
+        self.diagnostics.push(diagnostic);
+    }
+
     /// 生效的 managed policy。
     pub fn policy(&self) -> &ManagedPolicy {
         &self.policy
@@ -1034,6 +1077,22 @@ struct MergeState {
     default_tools_start_from_empty: bool,
 }
 
+impl MergeState {
+    fn merge_layer(
+        &mut self,
+        base: &mut Value,
+        overlay: &Value,
+        source: ConfigLayerSource,
+        mode: MergeMode,
+        overlay_starts_from_empty: bool,
+    ) {
+        let use_overlay_base =
+            overlay_starts_from_empty && !base.get("defaultTools").is_some_and(Value::is_array);
+        merge_value_into(base, overlay, "", source, self, mode);
+        self.default_tools_start_from_empty |= use_overlay_base;
+    }
+}
+
 /// Merge an object into the CLI layer while it is still being assembled.
 pub(super) fn merge_cli_overlay(base: &mut Value, overlay: &Value) {
     merge_value_into(
@@ -1044,6 +1103,26 @@ pub(super) fn merge_cli_overlay(base: &mut Value, overlay: &Value) {
         &mut MergeState::default(),
         MergeMode::CliOverlay,
     );
+}
+
+pub(super) fn merge_profile_overlay(
+    base: &mut Value,
+    overlay: &Value,
+    base_starts_from_empty: &mut bool,
+    overlay_starts_from_empty: bool,
+) {
+    let mut merge = MergeState {
+        default_tools_start_from_empty: *base_starts_from_empty,
+        ..MergeState::default()
+    };
+    merge.merge_layer(
+        base,
+        overlay,
+        ConfigLayerSource::Profile,
+        MergeMode::Layered,
+        overlay_starts_from_empty,
+    );
+    *base_starts_from_empty = merge.default_tools_start_from_empty;
 }
 
 fn merge_value_into(
@@ -1308,9 +1387,7 @@ pub fn canonical_json(value: &Value) -> String {
     }
 }
 
-fn sha256_hex(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
+fn finish_fingerprint(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut output = String::with_capacity(7 + digest.len() * 2);
     output.push_str("sha256:");
@@ -1322,7 +1399,24 @@ fn sha256_hex(text: &str) -> String {
 }
 
 fn layer_fingerprint(layer: &ConfigLayer) -> String {
-    sha256_hex(&canonical_json(&layer.value))
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_json(&layer.value).as_bytes());
+    if let Some(label) = &layer.label {
+        hasher.update([0u8]);
+        hash_label(&mut hasher, label, layer.default_tools_start_from_empty);
+    }
+    finish_fingerprint(hasher)
+}
+
+// Labeled layers append a tagged, NUL-delimited JSON string. A profile that carries an
+// explicit empty tools base appends a tag to distinguish identical lists of modifiers.
+fn hash_label(hasher: &mut Sha256, label: &str, default_tools_start_from_empty: bool) {
+    hasher.update(b"label\0");
+    hasher.update(kiana_json::js_object::stringify(&Value::String(label.to_string())).as_bytes());
+    hasher.update([0u8]);
+    if default_tools_start_from_empty {
+        hasher.update(b"default-tools-start-from-empty\0");
+    }
 }
 
 fn aggregate_fingerprint(layers: &[&ConfigLayer]) -> String {
@@ -1332,14 +1426,11 @@ fn aggregate_fingerprint(layers: &[&ConfigLayer]) -> String {
         hasher.update([0u8]);
         hasher.update(canonical_json(&layer.value).as_bytes());
         hasher.update([0u8]);
+        if let Some(label) = &layer.label {
+            hash_label(&mut hasher, label, layer.default_tools_start_from_empty);
+        }
     }
-    let digest = hasher.finalize();
-    let mut output = String::from("sha256:");
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
+    finish_fingerprint(hasher)
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,6 +1776,7 @@ impl ManagedPolicy {
                         source,
                     );
                 }
+                enforce_non_bypass_mode(permissions, origins, layers);
             }
         }
 
@@ -2140,6 +2232,60 @@ fn mcp_rules_key(object: &Map<String, Value>, names: &[&str]) -> Option<McpRules
         }
     }
     Some(rules)
+}
+
+fn permissions_mode(permissions: &Map<String, Value>) -> Option<&str> {
+    permissions
+        .get("mode")
+        .and_then(Value::as_str)
+        .or_else(|| permissions.get("defaultMode").and_then(Value::as_str))
+}
+
+fn enforce_non_bypass_mode(
+    permissions: &mut Map<String, Value>,
+    origins: &mut BTreeMap<String, ConfigLayerSource>,
+    layers: &[&ConfigLayer],
+) {
+    if !permissions_mode(permissions).is_some_and(|mode| {
+        PermissionMode::parse(mode).is_some_and(PermissionMode::is_bypass)
+            || matches!(
+                mode.trim().to_ascii_lowercase().as_str(),
+                "off" | "disabled" | "none" | "false" | "0"
+            )
+    }) {
+        return;
+    }
+
+    let policy_layers = || {
+        layers
+            .iter()
+            .rev()
+            .filter(|layer| layer.source.is_policy_source())
+    };
+    let managed_mode = policy_layers().find_map(|layer| {
+        let mode = permissions_mode(layer.value.get("permissions")?.as_object()?)?;
+        let parsed = PermissionMode::parse(mode)?;
+        (!parsed.is_bypass()).then_some((mode, layer.source))
+    });
+    let fallback = || {
+        policy_layers().find_map(|layer| {
+            let fields = layer.value.as_object()?;
+            policy_field(
+                fields,
+                &[
+                    "disableBypassPermissionsMode",
+                    "disable_bypass_permissions_mode",
+                ],
+            )
+            .is_some_and(is_true_or_disable)
+            .then_some((PermissionMode::Default.as_str(), layer.source))
+        })
+    };
+    if let Some((mode, source)) = managed_mode.or_else(fallback) {
+        permissions.insert("mode".to_string(), Value::String(mode.to_string()));
+        clear_descendant_origins(origins, "permissions.mode");
+        origins.insert("permissions.mode".to_string(), source);
+    }
 }
 
 fn policy_field<'a>(object: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {

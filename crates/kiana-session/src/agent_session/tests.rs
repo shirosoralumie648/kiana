@@ -3,6 +3,85 @@
 
 use super::*;
 
+#[tokio::test]
+async fn session_exposes_profile_metadata() {
+    use crate::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+    use kiana_config::settings::schema::Settings;
+    use kiana_config::settings::{ProfileSelector, ProfileSelectorOrigin};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let manager = SettingsManager::in_memory(Settings {
+        profiles: Some(IndexMap::from([(
+            "ci".to_string(),
+            serde_json::json!({"theme": "dark"}),
+        )])),
+        ..Default::default()
+    });
+    let create_session = || async {
+        create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.to_string()),
+            agent_dir: Some(cwd.to_string()),
+            session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+            settings_manager: Some(manager.clone()),
+            no_tools: Some(NoTools::All),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session
+    };
+
+    let baseline = local.run_until(create_session()).await;
+    assert_eq!(baseline.config_profile(), None);
+    assert_eq!(baseline.config_profile_defined_in(), None);
+    let baseline_fingerprint = baseline.settings_config_fingerprint();
+    baseline.dispose();
+
+    manager.set_profile_selector(Some(ProfileSelector {
+        name: "ci".to_string(),
+        origin: ProfileSelectorOrigin::Flag,
+    }));
+    let selected = local.run_until(create_session()).await;
+    assert_eq!(selected.config_profile(), Some("ci"));
+    assert_eq!(
+        selected.config_profile_defined_in(),
+        Some(ConfigLayerSource::User)
+    );
+    assert_eq!(
+        selected.settings_config_origin("theme"),
+        Some(ConfigLayerSource::Profile)
+    );
+    assert_ne!(selected.settings_config_fingerprint(), baseline_fingerprint);
+    selected.dispose();
+}
+
+#[test]
+fn fingerprint_is_stable_across_resolutions() {
+    let layers = ConfigLayers::new()
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::User,
+            serde_json::json!({"theme": "light"}),
+        ))
+        .with_layer(
+            ConfigLayer::new(
+                ConfigLayerSource::Profile,
+                serde_json::json!({"theme": "dark"}),
+            )
+            .with_label("ci"),
+        );
+    let first = layers.resolve().unwrap();
+    let second = layers.resolve().unwrap();
+    assert_eq!(first.fingerprint(), second.fingerprint());
+    let hex = first.fingerprint().strip_prefix("sha256:").unwrap();
+    assert_eq!(hex.len(), 64);
+    assert!(
+        hex.bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+}
+
 fn precheck_tool(name: &str) -> kiana_agent_core::types::AgentTool {
     struct UnusedExecute;
     impl kiana_agent_core::types::AgentToolExecute for UnusedExecute {

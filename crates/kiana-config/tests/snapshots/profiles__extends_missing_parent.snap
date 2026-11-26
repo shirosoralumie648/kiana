@@ -1,0 +1,5 @@
+---
+source: crates/kiana-config/tests/profiles.rs
+expression: extends_missing_parent
+---
+profile extends unknown profile: "x" (from "y")

@@ -531,8 +531,10 @@ pub(crate) struct Core {
     execution_policy: Mutex<Arc<ExecutionPolicy>>,
     /// 与 [`Core::execution_policy`] 对应的沙箱 manager；策略不需要隔离时为 `None`。
     sandbox: Mutex<Option<Arc<SandboxManager>>>,
-    /// 配置层（System/Managed/Enterprise/User/Project/Local）合并后的整体指纹。
+    /// 会话创建时合并配置层得到的整体指纹。
     config_fingerprint: String,
+    /// 会话创建时选中的 profile 名称和定义来源。
+    config_profile: Option<(String, ConfigLayerSource)>,
     /// 配置层逐 key path 的胜出来源（“这个值从哪来”）。
     config_origins: std::collections::BTreeMap<String, ConfigLayerSource>,
     /// 配置层加载/严格诊断（启动诊断用）。

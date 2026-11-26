@@ -35,11 +35,16 @@ pub(super) fn sanitize_config_layer_value(mut value: JsonValue) -> JsonValue {
 ///   因此走同一条路径；重复读盘会让内存 manager 的设置丢失，也会让测试依赖宿主
 ///   `~/.kiana/settings.json`。
 /// - Local 从 `<cwd>/.kiana/settings.local.json` 读取。项目未受信时跳过 Project / Local。
-/// - 加载策略可以跳过 User / Project / Local。显式 CliFlag / Session 覆盖保留原始值。
+/// - 加载策略可以跳过 User / Project / Local。
+/// - Profile 使用 `SettingsManager` 已解析的层，之后叠加原始 CliFlag / Session 覆盖。
 pub(super) fn load_session_config_layers(
     settings_manager: &SettingsManager,
     cwd: &str,
-) -> (ConfigLayers, Vec<LayerLoadError>) {
+) -> (
+    ConfigLayers,
+    Vec<LayerLoadError>,
+    Option<(String, ConfigLayerSource)>,
+) {
     let mut layers = ConfigLayers::new();
     let mut errors = Vec::new();
     // managed policy 只认管理员层。
@@ -83,10 +88,11 @@ pub(super) fn load_session_config_layers(
             }
         }
     }
-    for layer in settings_manager.session_override_layers() {
+    let (overrides, profile) = settings_manager.session_overrides_with_profile();
+    for layer in overrides {
         layers.push(layer);
     }
-    (layers, errors)
+    (layers, errors, profile)
 }
 
 const WORKSPACE_DIRECTORY_KEYS: [&str; 3] = ["addDirs", "workspaceRoots", "additionalDirectories"];
@@ -120,7 +126,7 @@ pub(super) fn strip_null_permission_fields(value: JsonValue) -> JsonValue {
 /// 与 [`Core::new`] 使用同一套层组装逻辑；供 `kiana-coding-agent` 在会话创建前把
 /// managed 文件错误、未知字段等信息并入启动诊断。
 pub fn session_config_diagnostics(settings_manager: &SettingsManager, cwd: &str) -> Vec<String> {
-    let (layers, errors) = load_session_config_layers(settings_manager, cwd);
+    let (layers, errors, _) = load_session_config_layers(settings_manager, cwd);
     let mut diagnostics: Vec<_> = errors.iter().map(ToString::to_string).collect();
     match layers.resolve() {
         Ok(effective) => {
@@ -471,7 +477,7 @@ mod tests {
         }));
         manager.push_session_layer(json!({"compaction": {"enabled": false}}));
 
-        let (layers, _) = load_session_config_layers(&manager, cwd);
+        let (layers, _, _) = load_session_config_layers(&manager, cwd);
         assert!(layers.layers().iter().all(|layer| !matches!(
             layer.source,
             ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
@@ -499,7 +505,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(manager.get_theme().as_deref(), Some("light"));
-        let (layers, _) = load_session_config_layers(&manager, cwd);
+        let (layers, _, _) = load_session_config_layers(&manager, cwd);
         assert!(
             !layers
                 .layers()

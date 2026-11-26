@@ -295,6 +295,19 @@ impl AgentSession {
         self.core.config_fingerprint().to_string()
     }
 
+    /// 会话创建时选中的 profile 名称。
+    pub fn config_profile(&self) -> Option<&str> {
+        self.core
+            .config_profile
+            .as_ref()
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// 定义会话所选 profile 的配置层。
+    pub fn config_profile_defined_in(&self) -> Option<ConfigLayerSource> {
+        self.core.config_profile.as_ref().map(|(_, source)| *source)
+    }
+
     /// 某个 key path 的胜出来源（例如 `permissions.mode`）；容器 key 返回其后代里
     /// 优先级最高的来源。
     pub fn settings_config_origin(&self, key_path: &str) -> Option<ConfigLayerSource> {

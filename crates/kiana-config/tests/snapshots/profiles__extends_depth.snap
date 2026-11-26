@@ -1,0 +1,5 @@
+---
+source: crates/kiana-config/tests/profiles.rs
+expression: extends_depth
+---
+profile extends depth exceeds 8: a -> b -> c -> d -> e -> f -> g -> h -> i

@@ -107,6 +107,7 @@ pub mod layers;
 pub mod load_policy;
 pub mod migrations;
 pub mod permissions;
+pub mod profiles;
 pub mod schema;
 pub mod storage;
 pub mod strict;
@@ -139,6 +140,8 @@ use crate::settings::layers::{
 pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
 use crate::settings::load_policy::{READ_ONLY_SETTINGS_MESSAGE, SettingsLoadPolicy};
 use crate::settings::migrations::{SettingsMigrationError, migrate_settings};
+use crate::settings::profiles::{ProfileCatalog, ProfileError};
+pub use crate::settings::profiles::{ProfileSelector, ProfileSelectorOrigin};
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
 // 下游可以写 `kiana_config::settings::Settings`（与 TS 同名），也可以走 `settings::schema`。
 pub use crate::settings::schema::{
@@ -893,6 +896,8 @@ struct ManagerState {
     layers: ConfigLayers,
     resolved: Arc<MergedConfig>,
     resolve_error: Option<ConfigLayersError>,
+    profile_selector: Option<ProfileSelector>,
+    active_profile: Option<(String, ConfigLayerSource)>,
     legacy_overrides: bool,
     settings: OnceLock<Settings>,
     project_trusted: bool,
@@ -918,19 +923,54 @@ impl ManagerState {
 
     fn rebuild_effective(
         &mut self,
-        layers: ConfigLayers,
+        mut layers: ConfigLayers,
         before_publish: impl FnOnce() -> Result<(), SettingsValueError>,
     ) -> Result<(), SettingsValueError> {
-        let resolved = layers.resolve().map_err(|error| {
+        if self.active_profile.is_some() {
+            layers.remove_source(ConfigLayerSource::Profile);
+        }
+        let mut active_profile = None;
+        let mut profile_warning = None;
+        let mut profile_error = None;
+        if let Some(selector) = &self.profile_selector {
+            match ProfileCatalog::from_layers(&layers).resolve_profile(&selector.name) {
+                Ok(profile) => {
+                    let mut layer = ConfigLayer::new(ConfigLayerSource::Profile, profile.value)
+                        .with_label(profile.name.clone())
+                        .with_default_tools_start_from_empty(
+                            profile.default_tools_start_from_empty,
+                        );
+                    layer.diagnostics.extend(profile.diagnostics);
+                    layers.replace_layer(layer);
+                    active_profile = Some((profile.name, profile.defined_in));
+                }
+                Err(error @ ProfileError::UnknownProfile(_))
+                    if selector.origin == ProfileSelectorOrigin::Env =>
+                {
+                    profile_warning = Some(strict::StrictDiagnostic::new(
+                        PathBuf::from("<environment>"),
+                        "KIANA_PROFILE".to_string(),
+                        strict::StrictDiagnosticKind::UnknownProfile,
+                        format!("{error} (from KIANA_PROFILE)"),
+                    ));
+                }
+                Err(error) => profile_error = Some(ConfigLayersError::from(error)),
+            }
+        }
+        let mut resolved = layers.resolve().map_err(|error| {
             let message = SettingsValueError::new(error.to_string());
             self.resolve_error = Some(error);
             message
         })?;
+        if let Some(warning) = profile_warning {
+            resolved.push_diagnostic(warning);
+        }
         before_publish()?;
         self.settings = OnceLock::new();
         self.resolved = Arc::new(resolved);
         self.layers = layers;
-        self.resolve_error = None;
+        self.active_profile = active_profile;
+        self.resolve_error = profile_error;
         Ok(())
     }
 
@@ -1548,8 +1588,9 @@ fn record_error_locked(state: &mut ManagerState, scope: SettingsScope, message: 
 }
 
 fn record_resolve_error_locked(state: &mut ManagerState, message: &str) {
-    let path = state.resolve_error.as_ref().map(|error| match error {
-        ConfigLayersError::PolicyVersionTooNew { path, .. } => path.display().to_string(),
+    let path = state.resolve_error.as_ref().and_then(|error| match error {
+        ConfigLayersError::PolicyVersionTooNew { path, .. } => Some(path.display().to_string()),
+        ConfigLayersError::Profile(_) => None,
     });
     state.errors.push(SettingsError {
         scope: SettingsScope::Global,
@@ -1794,6 +1835,8 @@ impl SettingsManager {
             layers,
             resolved: Arc::new(empty),
             resolve_error: None,
+            profile_selector: None,
+            active_profile: None,
             legacy_overrides: false,
             settings: OnceLock::new(),
             project_trusted,
@@ -1898,23 +1941,59 @@ impl SettingsManager {
     /// Raw runtime overlays for building a session layer stack.
     /// Legacy overrides keep their original scope in this manager's effective settings.
     pub fn session_override_layers(&self) -> Vec<ConfigLayer> {
+        self.session_overrides_with_profile().0
+    }
+
+    /// Read the runtime layers and the selected profile's provenance from the same snapshot.
+    pub fn session_overrides_with_profile(
+        &self,
+    ) -> (Vec<ConfigLayer>, Option<(String, ConfigLayerSource)>) {
         let state = self.read_state();
-        state
+        let layers = state
             .layers
             .layers()
             .iter()
             .filter(|layer| match layer.source {
                 ConfigLayerSource::CliFlag => !state.legacy_overrides,
-                ConfigLayerSource::Session => true,
+                ConfigLayerSource::Profile | ConfigLayerSource::Session => true,
                 _ => false,
             })
             .cloned()
-            .collect()
+            .collect();
+        (layers, state.active_profile.clone())
     }
 
     /// 最近一次层栈解析错误。返回读锁内取得的副本。
     pub fn resolve_error(&self) -> Option<ConfigLayersError> {
         self.read_state().resolve_error.clone()
+    }
+
+    /// The configured selector, even if its profile is currently unavailable.
+    pub fn profile_selector(&self) -> Option<ProfileSelector> {
+        self.read_state().profile_selector.clone()
+    }
+
+    /// The active profile name and the source of its definition.
+    pub fn active_profile(&self) -> Option<(String, ConfigLayerSource)> {
+        self.read_state().active_profile.clone()
+    }
+
+    /// The fatal error from resolving the current selector, if any.
+    pub fn profile_error(&self) -> Option<ProfileError> {
+        match self.resolve_error() {
+            Some(ConfigLayersError::Profile(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The warning for an unavailable profile selected through `KIANA_PROFILE`.
+    pub fn profile_warning(&self) -> Option<String> {
+        self.read_state()
+            .resolved
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| diagnostic.kind == strict::StrictDiagnosticKind::UnknownProfile)
+            .map(|diagnostic| diagnostic.message.clone())
     }
 
     /// `isProjectTrusted()`。
@@ -1981,6 +2060,16 @@ impl SettingsManager {
             Some(value),
             false,
         );
+    }
+
+    /// Select or clear the profile overlay for this manager.
+    pub fn set_profile_selector(&self, selector: Option<ProfileSelector>) {
+        let mut state = self.write_state();
+        state.profile_selector = selector;
+        let layers = state.layers.clone();
+        if let Err(error) = state.rebuild_effective(layers, || Ok(())) {
+            record_resolve_error_locked(&mut state, error.message());
+        }
     }
 
     /// 清除命令行覆盖层并重算有效配置。

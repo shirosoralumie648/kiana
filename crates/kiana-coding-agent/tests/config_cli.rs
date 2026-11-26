@@ -62,6 +62,19 @@ async fn run_cli(root: &Path, args: &[&str]) -> Output {
 }
 
 async fn run_cli_with_stdin(root: &Path, args: &[&str], stdin: Option<&str>) -> Output {
+    run_cli_with_inputs(root, args, stdin, &[]).await
+}
+
+async fn run_cli_with_env(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    run_cli_with_inputs(root, args, None, env).await
+}
+
+async fn run_cli_with_inputs(
+    root: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    env: &[(&str, &str)],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kiana"));
     command
         .args(args)
@@ -79,6 +92,7 @@ async fn run_cli_with_stdin(root: &Path, args: &[&str], stdin: Option<&str>) -> 
         .env("FORCE_COLOR", "0")
         .env("TERM", "dumb")
         .env("NO_PROXY", "127.0.0.1")
+        .envs(env.iter().copied())
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -297,6 +311,119 @@ async fn assert_models(provider: &MockServer, expected: &[&str]) {
         models,
         expected.iter().copied().map(Some).collect::<Vec<_>>()
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn profile_sets_model() {
+    let (root, provider) = mock_workspace(None).await;
+    write_json(
+        &root.path().join("agent/settings.json"),
+        &json!({"profiles": {
+            "ci": {"defaultModel": "e2e-model-b"},
+            "fallback": {"defaultModel": "e2e-model"},
+        }}),
+    );
+    let args = ["--profile", "ci", "-p", "probe"];
+    assert_success(&run_cli(root.path(), &args).await);
+    assert_success(
+        &run_cli_with_env(root.path(), &["-p", "probe"], &[("KIANA_PROFILE", "ci")]).await,
+    );
+    assert_success(&run_cli_with_env(root.path(), &args, &[("KIANA_PROFILE", "fallback")]).await);
+    assert_models(&provider, &["e2e-model-b", "e2e-model-b", "e2e-model-b"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_profile_exits_one() {
+    let (root, provider) = mock_workspace(None).await;
+    assert_config_error(
+        root.path(),
+        &["--profile", "nope", "-p", "probe"],
+        r#"Error: unknown profile "nope""#,
+    )
+    .await;
+    assert_models(&provider, &[]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_env_profile() {
+    let (root, provider) = mock_workspace(None).await;
+    let output =
+        run_cli_with_env(root.path(), &["-p", "probe"], &[("KIANA_PROFILE", "nope")]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Error:"), "{stderr}");
+    let warning = r#"Warning: unknown profile "nope" (from KIANA_PROFILE)"#;
+    assert!(stderr.lines().any(|line| line == warning), "{stderr}");
+    assert_eq!(
+        stderr.matches(r#"unknown profile "nope""#).count(),
+        1,
+        "{stderr}"
+    );
+    assert_models(&provider, &["e2e-model"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn extends_cycle_exits_one() {
+    let (root, provider) = mock_workspace(None).await;
+    write_json(
+        &root.path().join("agent/settings.json"),
+        &json!({"profiles": {"a": {"extends": "b"}, "b": {"extends": "a"}}}),
+    );
+    assert_config_error(
+        root.path(),
+        &["--profile", "a", "-p", "probe"],
+        "Error: profile extends cycle: a -> b -> a",
+    )
+    .await;
+    assert_models(&provider, &[]).await;
+}
+
+fn last_config_fingerprint(root: &Path, expected_profile: &str) -> String {
+    let log = fs::read_to_string(root.join("agent/logs/kiana.log")).expect("read runtime log");
+    let (fingerprint, profile) = log
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let (_, metadata) = line.split_once("kiana::config: config_fingerprint=")?;
+            metadata.split_once(" profile=")
+        })
+        .expect("session fingerprint in runtime log");
+    assert_eq!(profile, expected_profile);
+    assert_eq!(fingerprint.len(), 71);
+    assert!(fingerprint.starts_with("sha256:"));
+    fingerprint.to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn removing_flags_restores_baseline_fingerprint() {
+    let (root, provider) = mock_workspace(None).await;
+    let root = root.path();
+    write_json(
+        &root.join("agent/settings.json"),
+        &json!({
+            "defaultProvider": "e2e",
+            "defaultModel": "e2e-model",
+            "profiles": {"ci": {"defaultModel": "e2e-model-b"}},
+        }),
+    );
+    let env = [("KIANA_LOG", "info")];
+    let args = ["-p", "probe"];
+    assert_success(&run_cli_with_env(root, &args, &env).await);
+    let baseline = last_config_fingerprint(root, "-");
+
+    assert_success(
+        &run_cli_with_env(
+            root,
+            &["--profile", "ci", "--config", "theme=dark", "-p", "probe"],
+            &env,
+        )
+        .await,
+    );
+    assert_ne!(last_config_fingerprint(root, "ci"), baseline);
+
+    assert_success(&run_cli_with_env(root, &args, &env).await);
+    assert_eq!(last_config_fingerprint(root, "-"), baseline);
+    assert_models(&provider, &["e2e-model", "e2e-model-b", "e2e-model"]).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

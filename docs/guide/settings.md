@@ -73,6 +73,33 @@ $EDITOR ~/.kiana/agent/settings.json
 
 普通设置键由用户/项目两层决定，项目层高于用户层；在权限等分层解析路径中，用户/项目层同样高于系统/管理员层。策略键（`allowManagedPermissionRulesOnly`、`allowManagedHooksOnly`、`disableBypassPermissionsMode`、`allowedMcpServers`、`deniedMcpServers`）在合并后由管理员层强制生效，下层无法放宽。Windows 上这些路径位于 `%ProgramData%\kiana\`。
 
+### Profiles
+
+在设置文件的 `profiles` 对象中定义可按名称启用的设置组合。
+
+```json
+{
+  "profiles": {
+    "base": { "theme": "dark" },
+    "ci": { "extends": "base", "defaultModel": "gpt-4o-mini" }
+  }
+}
+```
+
+用 `kiana --profile ci` 或 `KIANA_PROFILE=ci kiana` 选择。两者同时设置时，`--profile` 优先。空的 `KIANA_PROFILE` 视为未设置。未知 `--profile` 名称会以 `Error: unknown profile "nope"` 退出，未知的 `KIANA_PROFILE` 名称只提示一次 `Warning: unknown profile "nope" (from KIANA_PROFILE)` 并继续。
+
+同名 profile 以最高来源层的完整定义为准。启用后的设置层位是 `Local < Profile < CliFlag`，管理员策略仍然生效。Profile 的信任跟随定义层（`defined_in`），项目和项目本地定义仅在项目受信时可选。
+
+`extends` 接受单个名称或名称数组。按照数组顺序合并父 profile，后面的父级优先，最后合并所选 profile 自身。从所选 profile 起最多八层。继承失败时，错误会显示对应的名称或完整链。
+
+- `profile extends cycle: a -> b -> a`
+- `profile extends depth exceeds 8: a -> b -> c -> d -> e -> f -> g -> h -> i`
+- `profile extends unknown profile: "x" (from "y")`
+
+Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每个键产生一条 `profile-forbidden-key` 警告。`extends` 在解析继承时消费。
+
+回滚时去掉 `--profile`、清除 `KIANA_PROFILE`，或删除相应的 `profiles` 成员。已有设置和会话无需迁移。
+
 ## 如何编辑
 
 ### `/settings` 面板

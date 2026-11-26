@@ -58,6 +58,10 @@ pub enum StrictDiagnosticKind {
     UnknownField,
     /// 已弃用的键或值形状。
     DeprecatedKey,
+    /// The environment selected a name absent from the profile catalog.
+    UnknownProfile,
+    /// A reserved key was ignored while resolving a profile.
+    ProfileForbiddenKey,
     /// 字段类型不对（例如 `permissions` 写成数组）。
     InvalidType,
     /// 类型对但值不在允许集合里（例如 `transport: "ws"`）。
@@ -73,6 +77,8 @@ impl StrictDiagnosticKind {
             Self::ParseError => "parse-error",
             Self::UnknownField => "unknown-field",
             Self::DeprecatedKey => "deprecated-key",
+            Self::UnknownProfile => "unknown-profile",
+            Self::ProfileForbiddenKey => "profile-forbidden-key",
             Self::InvalidType => "invalid-type",
             Self::InvalidValue => "invalid-value",
             Self::LayerRejected => "layer-rejected",
@@ -760,6 +766,14 @@ impl ValidationIssue {
             suggestion: Some(format!("expected one of {options}")),
         }
     }
+
+    fn deprecated_key(key: &deprecated::DeprecatedKey) -> Self {
+        Self {
+            kind: StrictDiagnosticKind::DeprecatedKey,
+            message: format!("`{}` is deprecated. {}", key.path, key.note),
+            suggestion: Some(key.replacement.to_owned()),
+        }
+    }
 }
 
 fn visit_issues<B>(
@@ -801,17 +815,7 @@ fn visit_issues<B>(
                 if mode == ValidationMode::Strict
                     && let Some(deprecated_key) = deprecated::lookup(&child_path, child_value)
                 {
-                    report(
-                        &child_path,
-                        ValidationIssue {
-                            kind: StrictDiagnosticKind::DeprecatedKey,
-                            message: format!(
-                                "`{}` is deprecated. {}",
-                                deprecated_key.path, deprecated_key.note
-                            ),
-                            suggestion: Some(deprecated_key.replacement.to_owned()),
-                        },
-                    )?;
+                    report(&child_path, ValidationIssue::deprecated_key(deprecated_key))?;
                     visit_issues(
                         child_value,
                         &deprecated_key.input_schema(),
@@ -858,8 +862,11 @@ fn visit_issues<B>(
         }
         (FieldKind::SettingsRecord(record), Value::Object(object)) => {
             for (key, value) in object {
+                let entry_path = mode.child(path, key);
                 if let Some(issue) = record.entry_issue(key, value) {
-                    report(&mode.child(path, key), issue)?;
+                    report(&entry_path, issue)?;
+                } else if *record == SettingsRecord::Profiles && mode == ValidationMode::Strict {
+                    visit_profile_deprecated_keys(value, &entry_path, report)?;
                 }
             }
         }
@@ -913,6 +920,30 @@ fn visit_issues<B>(
                     ValidationIssue::new(StrictDiagnosticKind::InvalidValue, expected),
                 );
             }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn visit_profile_deprecated_keys<B>(
+    profile: &Value,
+    path: &str,
+    report: &mut dyn FnMut(&str, ValidationIssue) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    // Profiles retain open setting bodies. Check the legacy registry paths without
+    // enabling unknown-field validation for other entries.
+    for key in deprecated::DEPRECATED_KEYS {
+        let relative_path = key.path;
+        let value = relative_path
+            .split('.')
+            .try_fold(profile, |value, segment| value.get(segment));
+        if let Some(value) = value
+            && let Some(key) = deprecated::lookup(relative_path, value)
+        {
+            report(
+                &format!("{path}.{relative_path}"),
+                ValidationIssue::deprecated_key(key),
+            )?;
         }
     }
     ControlFlow::Continue(())

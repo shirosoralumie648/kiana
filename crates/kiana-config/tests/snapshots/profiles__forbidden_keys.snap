@@ -1,0 +1,7 @@
+---
+source: crates/kiana-config/tests/profiles.rs
+expression: forbidden_keys
+---
+Warning [profile-forbidden-key] settings.json:1:1: ignored forbidden profile key "profiles" (at profiles.base.profiles)
+Warning [profile-forbidden-key] settings.json:1:1: ignored forbidden profile key "$schema" (at profiles.base.$schema)
+Warning [profile-forbidden-key] settings.json:1:1: ignored forbidden profile key "settingsVersion" (at profiles.base.settingsVersion)

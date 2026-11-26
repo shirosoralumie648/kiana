@@ -1,0 +1,5 @@
+---
+source: crates/kiana-config/tests/profiles.rs
+expression: extends_cycle
+---
+profile extends cycle: a -> b -> a
