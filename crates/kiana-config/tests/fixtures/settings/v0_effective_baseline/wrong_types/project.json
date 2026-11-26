@@ -1,0 +1,7 @@
+{
+  "defaultModel": false,
+  "compaction": {
+    "keepRecentTokens": true
+  },
+  "enabledModels": "*"
+}

@@ -1,0 +1,14 @@
+{
+  "transport": "websocket",
+  "steeringMode": "all",
+  "retry": {
+    "enabled": false,
+    "provider": {
+      "maxRetryDelayMs": 22000
+    }
+  },
+  "skills": [
+    "/skills"
+  ],
+  "enableSkillCommands": false
+}

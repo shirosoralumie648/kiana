@@ -1,0 +1,13 @@
+{
+  "enabledModels": [
+    "user-a",
+    "shared"
+  ],
+  "extensions": [
+    "user-ext"
+  ],
+  "custom": [
+    "a",
+    "b"
+  ]
+}

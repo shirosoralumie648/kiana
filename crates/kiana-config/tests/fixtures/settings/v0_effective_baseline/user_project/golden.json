@@ -1,0 +1,9 @@
+{
+  "defaultModel": "project-model",
+  "theme": "dark",
+  "compaction": {
+    "enabled": false,
+    "reserveTokens": 4096,
+    "keepRecentTokens": 8192
+  }
+}

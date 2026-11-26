@@ -251,6 +251,15 @@ impl Default for SettingsDefaults {
 }
 
 impl SettingsDefaults {
+    /// 将 Builtin 层的数值与键序归一化为 kiana-json 的磁盘读取语义。
+    pub(super) fn builtin_value(&self) -> serde_json::Value {
+        let value = serde_json::to_value(self.to_settings())
+            .expect("settings defaults serialize to a JSON object");
+        let json = kiana_json::js_object::stringify(&value);
+        kiana_json::js_parse::parse(&json)
+            .expect("kiana-json can read serialized settings defaults")
+    }
+
     /// 把全部默认值展开成一份 [`Settings`]（其余字段保持缺省）。
     ///
     /// 注意：这是「默认值基底」，不是 `SettingsManager` 的整体默认设置；例如

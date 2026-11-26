@@ -21,7 +21,7 @@ fn higher_layer_wins_for_every_source() {
             json!({"theme": source.as_str(), "permissions": {"mode": source.as_str()}}),
         ));
     }
-    let merged = layers.resolve();
+    let merged = layers.resolve().unwrap();
     assert_eq!(merged.value()["theme"], json!("session"));
     assert_eq!(merged.value()["permissions"]["mode"], json!("session"));
     assert_eq!(
@@ -46,7 +46,8 @@ fn origins_identify_the_actual_winner() {
             ConfigLayerSource::Project,
             json!({"compaction": {"enabled": false}}),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     assert_eq!(
         merged.origin("compaction.enabled"),
         Some(ConfigLayerSource::Project)
@@ -65,13 +66,15 @@ fn fingerprints_are_order_insensitive_and_value_sensitive() {
             ConfigLayerSource::Project,
             json!({"a": {"x": 1, "y": [1, 2]}, "b": true}),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     let reordered = ConfigLayers::new()
         .with_layer(layer(
             ConfigLayerSource::Project,
             json!({"b": true, "a": {"y": [1, 2], "x": 1}}),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     assert_eq!(first.fingerprint(), reordered.fingerprint());
 
     let changed = ConfigLayers::new()
@@ -79,7 +82,8 @@ fn fingerprints_are_order_insensitive_and_value_sensitive() {
             ConfigLayerSource::Project,
             json!({"a": {"x": 1, "y": [1, 3]}, "b": true}),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     assert_ne!(first.fingerprint(), changed.fingerprint());
 
     // 数组顺序是有效值的一部分，不能被视为键序。
@@ -88,7 +92,8 @@ fn fingerprints_are_order_insensitive_and_value_sensitive() {
             ConfigLayerSource::Project,
             json!({"a": {"x": 1, "y": [2, 1]}, "b": true}),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     assert_ne!(first.fingerprint(), reordered_array.fingerprint());
 }
 
@@ -120,7 +125,8 @@ fn array_merge_is_table_driven() {
             ConfigLayerSource::Local,
             json!({"permissions": {"deny": ["bash:rm", "write:/etc"]}}),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     assert_eq!(
         merged.value()["permissions"]["deny"],
         json!(["read:/etc", "bash:rm", "write:/etc"])
@@ -149,7 +155,8 @@ fn managed_policy_cannot_be_overridden_by_project() {
                 "allowedMcpServers": [{"serverName": "user"}]
             }),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     let policy = merged.policy();
     assert!(policy.allow_managed_permission_rules_only);
     assert!(policy.allow_managed_hooks_only);
@@ -188,7 +195,8 @@ fn user_deny_still_applies_under_a_managed_allowlist() {
             ConfigLayerSource::User,
             json!({"deniedMcpServers": [{"serverName": "shared"}]}),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     assert_eq!(
         merged.policy().mcp_server_decision("shared", None, None),
         McpServerDecision::Denied,
@@ -221,7 +229,8 @@ fn managed_permission_rules_only_keeps_all_deny_rules() {
                 }
             }),
         ))
-        .resolve();
+        .resolve()
+        .unwrap();
     let permissions = &merged.value()["permissions"];
     assert_eq!(permissions["allow"], json!(["bash"]));
     assert_eq!(permissions["deny"], json!(["curl"]));

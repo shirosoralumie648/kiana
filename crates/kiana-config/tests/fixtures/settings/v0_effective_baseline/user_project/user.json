@@ -1,0 +1,8 @@
+{
+  "theme": "dark",
+  "defaultModel": "user-model",
+  "compaction": {
+    "enabled": false,
+    "reserveTokens": 4096
+  }
+}

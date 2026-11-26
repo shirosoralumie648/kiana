@@ -51,8 +51,7 @@
 //!
 //! 1. `create*` / `from_storage*` / `in_memory*` 都汇入 `from_storage_with_paths`：按
 //!    global → project 顺序各加载一次（`try_load_from_storage`），失败的作用域用
-//!    `Settings::default()` 占位并把错误压入 `errors`，最后 [`deep_merge_settings`]
-//!    生成有效设置快照。
+//!    空快照占位并把错误压入 `errors`，最后解析层栈生成有效设置快照。
 //! 2. getter 走 `with_settings`（读锁内执行闭包，不克隆整份设置）或 `get_settings`
 //!    （克隆）；类型化字段缺失时回落到 `extra` 里的原始 JSON（见上文「类型不符」）。
 //! 3. setter 走 `mutate_global_and_save` / `mutate_global_nested_and_save` /
@@ -122,13 +121,18 @@ pub use storage::{
     SettingsStorageError,
 };
 
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
 
 use crate::settings::defaults::SETTINGS_DEFAULTS;
+use crate::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
+pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
 use crate::settings::migrations::migrate_settings;
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
 // 下游可以写 `kiana_config::settings::Settings`（与 TS 同名），也可以走 `settings::schema`。
@@ -142,7 +146,6 @@ pub use crate::settings::schema::{
     TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
 };
 use crate::settings::tools::resolve_default_tools;
-use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, parse_http_idle_timeout_ms};
 use kiana_core::paths::{PathInputOptions, normalize_path};
 use kiana_core::text::strip_bom;
@@ -698,21 +701,169 @@ pub fn deep_merge_settings(base: &Settings, overrides: &Settings) -> Settings {
 // 内部状态与写队列
 // ---------------------------------------------------------------------------
 
-/// 诊断用的两个 `settings.json` 路径。
+/// 各作用域的文件与诊断路径。
 ///
 /// `create*` 会填入真实路径；`from_storage*` 不知道后端对应哪个文件，两者都是 `None`，
 /// 因此这些 manager 记录的错误条目 `SettingsError::path` 也为 `None`。
 #[derive(Debug, Clone, Default)]
 struct SettingsPaths {
-    global: Option<String>,
-    project: Option<String>,
+    global: Option<PathBuf>,
+    project: Option<PathBuf>,
+    #[allow(dead_code, reason = "the Local scope is wired into the manager in S2")]
+    local: Option<PathBuf>,
+}
+
+impl SettingsPaths {
+    fn for_files(cwd: &Path, global: PathBuf, project: PathBuf) -> Self {
+        Self {
+            global: Some(global),
+            project: Some(project),
+            local: Some(permissions::local_settings_path(cwd)),
+        }
+    }
+
+    fn for_scope(&self, scope: SettingsScope) -> Option<&Path> {
+        match scope {
+            SettingsScope::Global => self.global.as_deref(),
+            SettingsScope::Project => self.project.as_deref(),
+        }
+    }
+
+    fn diagnostic_path(&self, scope: SettingsScope) -> Option<String> {
+        self.for_scope(scope).map(|path| path.display().to_string())
+    }
+}
+
+/// 为显式注入且文件名不固定的 User 路径适配现有写队列。Project 复用标准后端。
+struct ConfigPathSettingsStorage {
+    user_path: PathBuf,
+    project: FileSettingsStorage,
+}
+
+impl ConfigPathSettingsStorage {
+    fn with_user_lock(
+        &self,
+        f: &mut SettingsLockCallback<'_>,
+        atomic: bool,
+    ) -> Result<(), SettingsStorageError> {
+        use crate::auth::lock::acquire_lock_sync_with_retry;
+
+        let path = &self.user_path;
+        let parent = path.parent().unwrap_or(Path::new("."));
+        if atomic {
+            fs::create_dir_all(parent)?;
+        }
+        let mut guard = (atomic || path.exists())
+            .then(|| acquire_lock_sync_with_retry(path))
+            .transpose()?;
+        let target = if atomic && path.is_symlink() {
+            Some(fs::canonicalize(path)?)
+        } else {
+            None
+        };
+        let target = target.as_deref().unwrap_or(path);
+        let read = || match fs::read(target) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let Some(mut next) = f(read()?.as_deref())? else {
+            return Ok(());
+        };
+        if guard.is_none() {
+            fs::create_dir_all(parent)?;
+            guard = Some(acquire_lock_sync_with_retry(path)?);
+            if let Some(current) = read()? {
+                let Some(updated) = f(Some(&current))? else {
+                    return Ok(());
+                };
+                next = updated;
+            }
+        }
+        if atomic {
+            storage::write_settings_atomic(target, next.as_bytes())?;
+        } else {
+            fs::write(path, next)?;
+        }
+        drop(guard);
+        Ok(())
+    }
+}
+
+impl SettingsStorage for ConfigPathSettingsStorage {
+    fn with_lock(
+        &self,
+        scope: SettingsScope,
+        f: &mut SettingsLockCallback<'_>,
+    ) -> Result<(), SettingsStorageError> {
+        match scope {
+            SettingsScope::Global => self.with_user_lock(f, false),
+            SettingsScope::Project => self.project.with_lock(scope, f),
+        }
+    }
+
+    fn with_lock_atomic(
+        &self,
+        scope: SettingsScope,
+        f: &mut SettingsLockCallback<'_>,
+    ) -> Result<(), SettingsStorageError> {
+        match scope {
+            SettingsScope::Global => self.with_user_lock(f, true),
+            SettingsScope::Project => self.project.with_lock_atomic(scope, f),
+        }
+    }
+}
+
+/// 内存迁移后的原始对象与类型化视图，以及读取时的内容供版本化写回使用。
+struct ScopeSnapshot {
+    raw: Value,
+    typed: Settings,
+    original_bytes: Option<Arc<[u8]>>,
+    version: u64,
+}
+
+impl Default for ScopeSnapshot {
+    fn default() -> Self {
+        Self {
+            raw: Value::Object(serde_json::Map::new()),
+            typed: Settings::default(),
+            original_bytes: None,
+            version: 0,
+        }
+    }
+}
+
+impl ScopeSnapshot {
+    fn with_edited_settings<'a>(
+        &self,
+        typed: Settings,
+        fields: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut raw = self
+            .raw
+            .as_object()
+            .expect("scope snapshots have object roots")
+            .clone();
+        for field in fields {
+            if let Some(value) = typed.raw(field) {
+                raw.insert(field.to_string(), value);
+            } else {
+                raw.shift_remove(field);
+            }
+        }
+        Self {
+            raw: Value::Object(raw),
+            typed,
+            original_bytes: self.original_bytes.clone(),
+            version: self.version,
+        }
+    }
 }
 
 /// `RwLock` 保护的完整可变状态。
 ///
 /// 不变量：
-/// - `settings` 是供 getter 读取的有效快照，由 `global_settings` 与 `project_settings`
-///   合并而成（`apply_overrides` 会在其上再叠一层临时覆盖）；
+/// - `resolved` 来自最近一次成功解析的层栈，类型化视图在首次读取时缓存；
 /// - `*_load_error` 非 `None` 表示该作用域最近一次加载失败（读文件、锁、解析或迁移），
 ///   写盘路径必须跳过它，避免把读不到/损坏的文件覆盖成内存里的空设置；
 /// - 四个 modified 集合记录**本会话**改过的 JSON 属性名：顶层集合给出写盘时的字段顺序
@@ -720,9 +871,13 @@ struct SettingsPaths {
 struct ManagerState {
     global_permissions_commit_version: u64,
     project_permissions_commit_version: u64,
-    global_settings: Settings,
-    project_settings: Settings,
-    settings: Settings,
+    global_settings: ScopeSnapshot,
+    project_settings: ScopeSnapshot,
+    layers: ConfigLayers,
+    resolved: Arc<MergedConfig>,
+    resolve_error: Option<ConfigLayersError>,
+    legacy_overrides: bool,
+    settings: OnceLock<Settings>,
     project_trusted: bool,
     /// 本会话修改过的全局顶层字段（JS `Set` 顺序）。
     modified_fields: IndexSet<String>,
@@ -738,6 +893,97 @@ struct ManagerState {
     settings_paths: SettingsPaths,
 }
 
+impl ManagerState {
+    fn settings(&self) -> &Settings {
+        self.settings.get_or_init(|| self.resolved.to_settings())
+    }
+
+    fn rebuild_effective(
+        &mut self,
+        layers: ConfigLayers,
+        before_publish: impl FnOnce() -> Result<(), SettingsValueError>,
+    ) -> Result<(), SettingsValueError> {
+        let resolved = layers.resolve().map_err(|error| {
+            let message = SettingsValueError::new(error.to_string());
+            self.resolve_error = Some(error);
+            message
+        })?;
+        before_publish()?;
+        self.settings = OnceLock::new();
+        self.resolved = Arc::new(resolved);
+        self.layers = layers;
+        self.resolve_error = None;
+        Ok(())
+    }
+
+    fn check_resolve_error(&self) -> Result<(), SettingsValueError> {
+        match &self.resolve_error {
+            Some(error) => Err(SettingsValueError::new(error.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    fn set_scope_layer(
+        &self,
+        layers: &mut ConfigLayers,
+        scope: SettingsScope,
+        snapshot: &ScopeSnapshot,
+    ) {
+        let (source, path) = match scope {
+            SettingsScope::Global => (ConfigLayerSource::User, &self.settings_paths.global),
+            SettingsScope::Project if self.project_trusted => {
+                (ConfigLayerSource::Project, &self.settings_paths.project)
+            }
+            SettingsScope::Project => {
+                layers.remove_source(ConfigLayerSource::Project);
+                return;
+            }
+        };
+        let mut layer = ConfigLayer::new(source, snapshot.raw.clone());
+        if let Some(path) = path {
+            layer = layer.with_path(path);
+        }
+        layers.replace_layer(layer);
+    }
+
+    fn refresh_scope_layers(&mut self, clear_legacy: bool) {
+        let mut layers = self.layers.clone();
+        self.set_scope_layer(&mut layers, SettingsScope::Global, &self.global_settings);
+        self.set_scope_layer(&mut layers, SettingsScope::Project, &self.project_settings);
+        if clear_legacy && self.legacy_overrides {
+            layers.remove_source(ConfigLayerSource::CliFlag);
+        }
+        match self.rebuild_effective(layers, || Ok(())) {
+            Ok(()) if clear_legacy => self.legacy_overrides = false,
+            Ok(()) => {}
+            Err(error) => record_resolve_error_locked(self, error.message()),
+        }
+    }
+
+    fn publish_scope_edit(
+        &mut self,
+        scope: SettingsScope,
+        snapshot: ScopeSnapshot,
+        clear_legacy: bool,
+        before_publish: impl FnOnce() -> Result<(), SettingsValueError>,
+    ) -> Result<(), SettingsValueError> {
+        let mut layers = self.layers.clone();
+        self.set_scope_layer(&mut layers, scope, &snapshot);
+        if clear_legacy && self.legacy_overrides {
+            layers.remove_source(ConfigLayerSource::CliFlag);
+        }
+        self.rebuild_effective(layers, before_publish)?;
+        if clear_legacy {
+            self.legacy_overrides = false;
+        }
+        match scope {
+            SettingsScope::Global => self.global_settings = snapshot,
+            SettingsScope::Project => self.project_settings = snapshot,
+        }
+        Ok(())
+    }
+}
+
 /// 一次待写的持久化任务（TS 的 `persistScopedSettings` 参数快照）。
 struct PendingPersist {
     permissions_commit_version: u64,
@@ -747,22 +993,17 @@ struct PendingPersist {
     modified_nested_fields: IndexMap<String, IndexSet<String>>,
 }
 
-/// `save()` 的锁内部分：重算有效设置，返回 global 的写快照。
-///
-/// 无论是否返回快照都会先重算 `state.settings`，所以 `apply_overrides` 叠加的临时覆盖
-/// 在任何一次全局写路径（即使因加载失败而没有真正写盘）中都会被丢弃。
+/// 组装 global 的写快照。
 ///
 /// 文件加载失败时返回 `None`（TS 直接 `return`，不覆盖损坏的文件）。
-fn snapshot_global_locked(state: &mut ManagerState) -> Option<PendingPersist> {
-    let merged = deep_merge_settings(&state.global_settings, &state.project_settings);
-    state.settings = merged;
+fn snapshot_global_locked(state: &ManagerState) -> Option<PendingPersist> {
     if state.global_settings_load_error.is_some() {
         return None;
     }
     Some(PendingPersist {
         permissions_commit_version: state.global_permissions_commit_version,
         scope: SettingsScope::Global,
-        snapshot: state.global_settings.clone(),
+        snapshot: state.global_settings.typed.clone(),
         modified_fields: state.modified_fields.clone(),
         modified_nested_fields: state.modified_nested_fields.clone(),
     })
@@ -776,7 +1017,7 @@ fn snapshot_project_locked(state: &ManagerState) -> Option<PendingPersist> {
     Some(PendingPersist {
         permissions_commit_version: state.project_permissions_commit_version,
         scope: SettingsScope::Project,
-        snapshot: state.project_settings.clone(),
+        snapshot: state.project_settings.typed.clone(),
         modified_fields: state.modified_project_fields.clone(),
         modified_nested_fields: state.modified_project_nested_fields.clone(),
     })
@@ -882,6 +1123,7 @@ impl Shared {
         if scope == SettingsScope::Project && !state.project_trusted {
             return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
         }
+        state.check_resolve_error()?;
         let (settings, load_error) = match scope {
             SettingsScope::Global => (&state.global_settings, &state.global_settings_load_error),
             SettingsScope::Project => (&state.project_settings, &state.project_settings_load_error),
@@ -894,36 +1136,34 @@ impl Shared {
         let conflict = || {
             SettingsValueError::new("Permissions settings changed. Reload settings and try again.")
         };
-        if settings.raw("permissions") != expected {
+        if settings.typed.raw("permissions") != expected {
             return Err(conflict());
         }
-        self.storage
-            .with_lock_atomic(scope, &mut |current| {
-                let mut root = match current {
-                    Some(content) if !content.trim().is_empty() => {
-                        let mut value = kiana_json::js_parse::parse(&strip_bom(content))?;
-                        migrate_settings(&mut value)?;
-                        value
+        let mut typed = settings.typed.clone();
+        typed.extra.insert("permissions".to_string(), next.clone());
+        let snapshot = settings.with_edited_settings(typed, ["permissions"]);
+        state.publish_scope_edit(scope, snapshot, true, || {
+            self.storage
+                .with_lock_atomic(scope, &mut |current| {
+                    let mut root = match current {
+                        Some(content) if !content.trim().is_empty() => {
+                            let mut value = kiana_json::js_parse::parse(&strip_bom(content))?;
+                            migrate_settings(&mut value)?;
+                            value
+                        }
+                        _ => Value::Object(serde_json::Map::new()),
+                    };
+                    let object = root.as_object_mut().ok_or_else(|| {
+                        SettingsValueError::new("Settings file must contain a JSON object")
+                    })?;
+                    if object.get("permissions") != expected.as_ref() {
+                        return Err(Box::new(conflict()));
                     }
-                    _ => Value::Object(serde_json::Map::new()),
-                };
-                let object = root.as_object_mut().ok_or_else(|| {
-                    SettingsValueError::new("Settings file must contain a JSON object")
-                })?;
-                if object.get("permissions") != expected.as_ref() {
-                    return Err(Box::new(conflict()));
-                }
-                object.insert("permissions".to_string(), next.clone());
-                Ok(Some(kiana_json::js_object::stringify_pretty(&root, 2)))
-            })
-            .map_err(|error| SettingsValueError::new(error.to_string()))?;
-
-        let settings = match scope {
-            SettingsScope::Global => &mut state.global_settings,
-            SettingsScope::Project => &mut state.project_settings,
-        };
-        settings.extra.insert("permissions".to_string(), next);
-        state.settings = deep_merge_settings(&state.global_settings, &state.project_settings);
+                    object.insert("permissions".to_string(), next.clone());
+                    Ok(Some(kiana_json::js_object::stringify_pretty(&root, 2)))
+                })
+                .map_err(|error| SettingsValueError::new(error.to_string()))
+        })?;
         match scope {
             SettingsScope::Global => state.global_permissions_commit_version += 1,
             SettingsScope::Project => state.project_permissions_commit_version += 1,
@@ -1107,12 +1347,20 @@ fn spread_object(value: Value) -> serde_json::Map<String, Value> {
 
 /// 追加一条错误（保持产生顺序）；路径取构造时记录的诊断路径（`fromStorage` 为 `None`）。
 fn record_error_locked(state: &mut ManagerState, scope: SettingsScope, message: &str) {
-    let path = match scope {
-        SettingsScope::Global => state.settings_paths.global.clone(),
-        SettingsScope::Project => state.settings_paths.project.clone(),
-    };
+    let path = state.settings_paths.diagnostic_path(scope);
     state.errors.push(SettingsError {
         scope,
+        path,
+        error: message.to_string(),
+    });
+}
+
+fn record_resolve_error_locked(state: &mut ManagerState, message: &str) {
+    let path = state.resolve_error.as_ref().map(|error| match error {
+        ConfigLayersError::PolicyVersionTooNew { path, .. } => path.display().to_string(),
+    });
+    state.errors.push(SettingsError {
+        scope: SettingsScope::Global,
         path,
         error: message.to_string(),
     });
@@ -1146,6 +1394,38 @@ fn mark_project_modified(state: &mut ManagerState, field: &str, nested_key: Opti
 
 fn invalid_setting_error(setting_name: &str, value: &str) -> SettingsValueError {
     SettingsValueError::new(format!("Invalid {setting_name} setting: {value}"))
+}
+
+fn legacy_overrides_value(overrides: &Settings) -> Value {
+    let mut value = serde_json::to_value(overrides).expect("Settings serialize to a JSON object");
+    let Some(compaction) = &overrides.compaction else {
+        return value;
+    };
+
+    // 旧式内存 API 可以传入 JSON 无法表示的数值。保留诊断值，供现有 token 校验报告。
+    let preserve_tokens = |object: &mut Value, reserve: Option<f64>, recent: Option<f64>| {
+        for (key, token) in [("reserveTokens", reserve), ("keepRecentTokens", recent)] {
+            if let Some(token) = token.filter(|token| !token.is_finite()) {
+                object[key] = Value::String(js_string_number(token));
+            }
+        }
+    };
+    let object = &mut value["compaction"];
+    preserve_tokens(
+        object,
+        compaction.reserve_tokens,
+        compaction.keep_recent_tokens,
+    );
+    if let Some(model_overrides) = &compaction.model_overrides {
+        for (key, entry) in model_overrides {
+            preserve_tokens(
+                &mut object["modelOverrides"][key],
+                entry.reserve_tokens,
+                entry.keep_recent_tokens,
+            );
+        }
+    }
+    value
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,14 +1484,39 @@ impl SettingsManager {
         let resolved_cwd = storage::resolve_from_cwd(cwd);
         let resolved_agent_dir = storage::resolve_from_cwd(agent_dir);
         let storage = Arc::new(FileSettingsStorage::new(&resolved_cwd, &resolved_agent_dir));
-        let paths = SettingsPaths {
-            global: Some(storage::join_path(&resolved_agent_dir, &["settings.json"])),
-            project: Some(storage::join_path(
-                &resolved_cwd,
-                &[CONFIG_DIR_NAME, "settings.json"],
-            )),
-        };
+        let paths = SettingsPaths::for_files(
+            Path::new(&resolved_cwd),
+            PathBuf::from(storage.global_settings_path()),
+            PathBuf::from(storage.project_settings_path()),
+        );
         Self::from_storage_with_paths(storage, options, paths)
+    }
+
+    /// 从注入的 User 文件与 cwd 下的 Project 文件加载设置。
+    ///
+    /// `paths.user_settings` 是全局读写目标。相对文件路径按进程当前目录解析。
+    pub fn create_with_config_paths(
+        cwd: &str,
+        agent_dir: &str,
+        options: SettingsManagerCreateOptions,
+        paths: &ConfigPaths,
+    ) -> Self {
+        let cwd = storage::resolve_from_cwd(cwd);
+        let project = FileSettingsStorage::new(&cwd, agent_dir);
+        let user_path = std::path::absolute(&paths.user_settings)
+            .unwrap_or_else(|_| paths.user_settings.clone());
+        let settings_paths = SettingsPaths::for_files(
+            Path::new(&cwd),
+            user_path.clone(),
+            PathBuf::from(project.project_settings_path()),
+        );
+        let storage: Arc<dyn SettingsStorage> =
+            if user_path == Path::new(project.global_settings_path()) {
+                Arc::new(project)
+            } else {
+                Arc::new(ConfigPathSettingsStorage { user_path, project })
+            };
+        Self::from_storage_with_paths(storage, options, settings_paths)
     }
 
     /// `SettingsManager.fromStorage(storage)`：任意后端，默认信任项目。
@@ -1242,9 +1547,18 @@ impl SettingsManager {
         settings_paths: SettingsPaths,
     ) -> Self {
         let project_trusted = options.project_trusted.unwrap_or(true);
-        let global_load = try_load_from_storage(&*storage, SettingsScope::Global, true);
-        let project_load =
-            try_load_from_storage(&*storage, SettingsScope::Project, project_trusted);
+        let global_load = try_load_from_storage(
+            &*storage,
+            SettingsScope::Global,
+            true,
+            settings_paths.global.as_deref(),
+        );
+        let project_load = try_load_from_storage(
+            &*storage,
+            SettingsScope::Project,
+            project_trusted,
+            settings_paths.project.as_deref(),
+        );
 
         let mut initial_errors = Vec::new();
         let (global_settings, global_error) = match global_load {
@@ -1252,10 +1566,10 @@ impl SettingsManager {
             Err(error) => {
                 initial_errors.push(SettingsError {
                     scope: SettingsScope::Global,
-                    path: settings_paths.global.clone(),
+                    path: settings_paths.diagnostic_path(SettingsScope::Global),
                     error: error.message().to_string(),
                 });
-                (Settings::default(), Some(error.message().to_string()))
+                (ScopeSnapshot::default(), Some(error.message().to_string()))
             }
         };
         let (project_settings, project_error) = match project_load {
@@ -1263,33 +1577,45 @@ impl SettingsManager {
             Err(error) => {
                 initial_errors.push(SettingsError {
                     scope: SettingsScope::Project,
-                    path: settings_paths.project.clone(),
+                    path: settings_paths.diagnostic_path(SettingsScope::Project),
                     error: error.message().to_string(),
                 });
-                (Settings::default(), Some(error.message().to_string()))
+                (ScopeSnapshot::default(), Some(error.message().to_string()))
             }
         };
 
-        let settings = deep_merge_settings(&global_settings, &project_settings);
+        let empty = ConfigLayers::new()
+            .resolve()
+            .expect("an empty layer stack has no invalid policy files");
+        let layers = ConfigLayers::for_settings_manager().with_layer(ConfigLayer::new(
+            ConfigLayerSource::Builtin,
+            SETTINGS_DEFAULTS.builtin_value(),
+        ));
+        let mut state = ManagerState {
+            global_settings,
+            project_settings,
+            layers,
+            resolved: Arc::new(empty),
+            resolve_error: None,
+            legacy_overrides: false,
+            settings: OnceLock::new(),
+            project_trusted,
+            global_permissions_commit_version: 0,
+            project_permissions_commit_version: 0,
+            modified_fields: IndexSet::new(),
+            modified_nested_fields: IndexMap::new(),
+            modified_project_fields: IndexSet::new(),
+            modified_project_nested_fields: IndexMap::new(),
+            global_settings_load_error: global_error,
+            project_settings_load_error: project_error,
+            errors: initial_errors,
+            settings_paths,
+        };
+        state.refresh_scope_layers(false);
         let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             storage,
-            state: RwLock::new(ManagerState {
-                global_settings,
-                project_settings,
-                settings,
-                project_trusted,
-                global_permissions_commit_version: 0,
-                project_permissions_commit_version: 0,
-                modified_fields: IndexSet::new(),
-                modified_nested_fields: IndexMap::new(),
-                modified_project_fields: IndexSet::new(),
-                modified_project_nested_fields: IndexMap::new(),
-                global_settings_load_error: global_error,
-                project_settings_load_error: project_error,
-                errors: initial_errors,
-                settings_paths,
-            }),
+            state: RwLock::new(state),
             write_rx: Mutex::new(Some(write_rx)),
             worker_started: AtomicBool::new(false),
         });
@@ -1341,22 +1667,32 @@ impl SettingsManager {
 
     /// 在有效设置快照上执行 `f`（不克隆整份设置）。
     pub(crate) fn with_settings<R>(&self, f: impl FnOnce(&Settings) -> R) -> R {
-        f(&self.read_state().settings)
+        f(self.read_state().settings())
     }
 
-    /// `getSettings()`：global + project 合并后的有效设置（深拷贝）。
+    /// 从最近一次成功解析的有效配置生成的类型化设置（深拷贝）。
     pub fn get_settings(&self) -> Settings {
-        self.read_state().settings.clone()
+        self.read_state().settings().clone()
     }
 
     /// `getGlobalSettings()`。
     pub fn get_global_settings(&self) -> Settings {
-        self.read_state().global_settings.clone()
+        self.read_state().global_settings.typed.clone()
     }
 
     /// `getProjectSettings()`。
     pub fn get_project_settings(&self) -> Settings {
-        self.read_state().project_settings.clone()
+        self.read_state().project_settings.typed.clone()
+    }
+
+    /// 最近一次成功解析的有效配置。克隆句柄后可在读锁外查值、来源和指纹。
+    pub fn resolved(&self) -> Arc<MergedConfig> {
+        Arc::clone(&self.read_state().resolved)
+    }
+
+    /// 最近一次层栈解析错误。返回读锁内取得的副本。
+    pub fn resolve_error(&self) -> Option<ConfigLayersError> {
+        self.read_state().resolve_error.clone()
     }
 
     /// `isProjectTrusted()`。
@@ -1373,12 +1709,21 @@ impl SettingsManager {
     pub async fn reload(&self) {
         self.flush().await;
 
-        let global_load = try_load_from_storage(&*self.shared.storage, SettingsScope::Global, true);
-        let project_trusted = self.is_project_trusted();
+        let (paths, project_trusted) = {
+            let state = self.read_state();
+            (state.settings_paths.clone(), state.project_trusted)
+        };
+        let global_load = try_load_from_storage(
+            &*self.shared.storage,
+            SettingsScope::Global,
+            true,
+            paths.global.as_deref(),
+        );
         let project_load = try_load_from_storage(
             &*self.shared.storage,
             SettingsScope::Project,
             project_trusted,
+            paths.project.as_deref(),
         );
 
         let mut state = self.write_state();
@@ -1409,19 +1754,85 @@ impl SettingsManager {
             }
         }
 
-        let merged = deep_merge_settings(&state.global_settings, &state.project_settings);
-        state.settings = merged;
+        state.refresh_scope_layers(true);
     }
 
-    /// `applyOverrides(overrides)`：在有效设置上再叠一层覆盖（不标记 modified、不写盘）。
-    ///
-    /// 只改 `state.settings`，不动 `global_settings` / `project_settings`。因此下一次成功的
-    /// 写盘（`snapshot_global_locked` 会重新合并两个作用域）或 `reload` 都会让这层覆盖
-    /// 消失；它适合启动期的临时覆盖，不能当作持久设置。
+    /// 在命令行层追加旧式覆盖。随下一次作用域变更或重载清除。
     pub fn apply_overrides(&self, overrides: Settings) {
         let mut state = self.write_state();
-        let merged = deep_merge_settings(&state.settings, &overrides);
-        state.settings = merged;
+        let previous = state
+            .layers
+            .layers()
+            .iter()
+            .find(|layer| layer.source == ConfigLayerSource::CliFlag);
+        let overrides = if let Some(previous) = previous {
+            let previous = serde_json::from_value(previous.value.clone())
+                .expect("a CLI layer is a JSON settings object");
+            deep_merge_settings(&previous, &overrides)
+        } else {
+            overrides
+        };
+        let value = legacy_overrides_value(&overrides);
+        Self::update_override_locked(&mut state, ConfigLayerSource::CliFlag, Some(value), true);
+    }
+
+    /// 设置本次运行的命令行覆盖对象。重复调用会替换同一层。
+    pub fn set_cli_overrides(&self, value: Value) {
+        Self::update_override_locked(
+            &mut self.write_state(),
+            ConfigLayerSource::CliFlag,
+            Some(value),
+            false,
+        );
+    }
+
+    /// 清除命令行覆盖层并重算有效配置。
+    pub fn clear_cli_overrides(&self) {
+        Self::update_override_locked(
+            &mut self.write_state(),
+            ConfigLayerSource::CliFlag,
+            None,
+            false,
+        );
+    }
+
+    /// 设置当前会话的覆盖对象。重复调用会替换同一层。
+    pub fn push_session_layer(&self, value: Value) {
+        Self::update_override_locked(
+            &mut self.write_state(),
+            ConfigLayerSource::Session,
+            Some(value),
+            false,
+        );
+    }
+
+    /// 清除会话覆盖层并重算有效配置。
+    pub fn clear_session_layers(&self) {
+        Self::update_override_locked(
+            &mut self.write_state(),
+            ConfigLayerSource::Session,
+            None,
+            false,
+        );
+    }
+
+    fn update_override_locked(
+        state: &mut ManagerState,
+        source: ConfigLayerSource,
+        value: Option<Value>,
+        legacy: bool,
+    ) {
+        let mut layers = state.layers.clone();
+        if let Some(value) = value {
+            layers.replace_layer(ConfigLayer::new(source, value));
+        } else {
+            layers.remove_source(source);
+        }
+        match state.rebuild_effective(layers, || Ok(())) {
+            Ok(()) if source == ConfigLayerSource::CliFlag => state.legacy_overrides = legacy,
+            Ok(()) => {}
+            Err(error) => record_resolve_error_locked(state, error.message()),
+        }
     }
 
     /// 原子更新项目 settings 里的 `permissions` 对象。
@@ -1445,7 +1856,7 @@ impl SettingsManager {
 
     /// 当前项目作用域里的 `permissions` 对象（不做 global 合并）。
     pub fn project_permissions(&self) -> Option<Value> {
-        self.read_state().project_settings.raw("permissions")
+        self.read_state().project_settings.typed.raw("permissions")
     }
 
     /// 原子更新全局 settings 里的 `permissions` 对象（`/permissions` 面板的 User 作用域）。
@@ -1457,24 +1868,26 @@ impl SettingsManager {
         &self,
         update: impl FnOnce(Option<&Value>) -> Value,
     ) -> Result<(), SettingsValueError> {
-        let load_error = {
-            let state = self.read_state();
-            state.global_settings_load_error.clone()
-        };
-        if let Some(error) = load_error {
-            return Err(SettingsValueError::new(format!(
-                "Cannot save global settings because the global settings file failed to load: {error}"
-            )));
+        {
+            let mut state = self.write_state();
+            if let Some(error) = &state.global_settings_load_error {
+                return Err(SettingsValueError::new(format!(
+                    "Cannot save global settings because the global settings file failed to load: {error}"
+                )));
+            }
+            self.mutate_global_locked(&mut state, |state| {
+                let current = state.global_settings.typed.raw("permissions");
+                let next = update(current.as_ref());
+                state
+                    .global_settings
+                    .typed
+                    .extra
+                    .insert("permissions".to_string(), next);
+                mark_modified(state, "permissions", None);
+                true
+            })?;
         }
-        self.mutate_global_and_save(|state| {
-            let current = state.global_settings.raw("permissions");
-            let next = update(current.as_ref());
-            state
-                .global_settings
-                .extra
-                .insert("permissions".to_string(), next);
-            mark_modified(state, "permissions", None);
-        });
+        self.shared.ensure_worker();
         Ok(())
     }
 
@@ -1547,24 +1960,47 @@ impl SettingsManager {
     fn mutate_global_and_save_if(&self, apply: impl FnOnce(&mut ManagerState) -> bool) -> bool {
         let should_write = {
             let mut state = self.write_state();
-            if !apply(&mut state) {
-                false
-            } else {
-                match snapshot_global_locked(&mut state) {
-                    Some(pending) => {
-                        // 无界通道的 `send` 不会阻塞；在锁内发送保证 FIFO 顺序 == 快照顺序
-                        // （后创建的快照不会被先创建、后入队的旧快照覆盖）。
-                        let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
-                        true
-                    }
-                    // 文件加载失败：只更新内存，不覆盖损坏的文件。
-                    None => true,
+            match self.mutate_global_locked(&mut state, apply) {
+                Ok(should_write) => should_write,
+                Err(error) => {
+                    record_resolve_error_locked(&mut state, error.message());
+                    false
                 }
             }
         };
         // 同步上下文（没有 tokio 运行时）在这里就地排空队列；不能在持锁时调用（会自锁）。
         self.shared.ensure_worker();
         should_write
+    }
+
+    fn mutate_global_locked(
+        &self,
+        state: &mut ManagerState,
+        apply: impl FnOnce(&mut ManagerState) -> bool,
+    ) -> Result<bool, SettingsValueError> {
+        state.check_resolve_error()?;
+        let previous = state.global_settings.typed.clone();
+        let previous_fields = state.modified_fields.clone();
+        let previous_nested = state.modified_nested_fields.clone();
+        if !apply(state) {
+            return Ok(false);
+        }
+        let next = std::mem::replace(&mut state.global_settings.typed, previous);
+        let snapshot = state
+            .global_settings
+            .with_edited_settings(next, state.modified_fields.iter().map(String::as_str));
+        if let Err(error) =
+            state.publish_scope_edit(SettingsScope::Global, snapshot, true, || Ok(()))
+        {
+            state.modified_fields = previous_fields;
+            state.modified_nested_fields = previous_nested;
+            return Err(error);
+        }
+        if let Some(pending) = snapshot_global_locked(state) {
+            // 在锁内发送保证 FIFO 顺序等于快照顺序。
+            let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
+        }
+        Ok(true)
     }
 
     /// 嵌套 setter 的原子版本：在写锁内先按 JS 严格模式检查父值是否可赋值，再改内存、
@@ -1583,19 +2019,18 @@ impl SettingsManager {
         let result = {
             let mut state = self.write_state();
             if let Some(error) = nested_parent_assignment_error(
-                &state.global_settings,
+                &state.global_settings.typed,
                 parent_key,
                 property_key,
                 nullish_replace,
             ) {
                 Err(error)
             } else {
-                apply(&mut state);
-                if let Some(pending) = snapshot_global_locked(&mut state) {
-                    // 无界通道的 `send` 不会阻塞；在锁内发送保证 FIFO 顺序 == 快照顺序。
-                    let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
-                }
-                Ok(())
+                self.mutate_global_locked(&mut state, |state| {
+                    apply(state);
+                    true
+                })
+                .map(|_| ())
             }
         };
         if result.is_ok() {
@@ -1626,17 +2061,19 @@ impl SettingsManager {
             if !state.project_trusted {
                 return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
             }
+            state.check_resolve_error()?;
             if let Some(error) = &state.project_settings_load_error {
                 return Err(SettingsValueError::new(format!(
                     "Cannot save project settings because the project settings file failed to load: {error}"
                 )));
             }
-            let mut project_settings = state.project_settings.clone();
+            let mut project_settings = state.project_settings.typed.clone();
             update(&mut project_settings);
-            state.project_settings = project_settings;
+            let snapshot = state
+                .project_settings
+                .with_edited_settings(project_settings, [field]);
+            state.publish_scope_edit(SettingsScope::Project, snapshot, true, || Ok(()))?;
             mark_project_modified(&mut state, field, None);
-            let merged = deep_merge_settings(&state.global_settings, &state.project_settings);
-            state.settings = merged;
             if let Some(pending) = snapshot_project_locked(&state) {
                 let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
             }
@@ -1663,16 +2100,20 @@ impl SettingsManager {
             state.modified_project_fields.clear();
             state.modified_project_nested_fields.clear();
             if !trusted {
-                state.project_settings = Settings::default();
+                state.project_settings = ScopeSnapshot::default();
                 state.project_settings_load_error = None;
-                let merged = deep_merge_settings(&state.global_settings, &state.project_settings);
-                state.settings = merged;
+                state.refresh_scope_layers(true);
                 return;
             }
         }
 
-        let project_load =
-            try_load_from_storage(&*self.shared.storage, SettingsScope::Project, true);
+        let path = self.read_state().settings_paths.project.clone();
+        let project_load = try_load_from_storage(
+            &*self.shared.storage,
+            SettingsScope::Project,
+            true,
+            path.as_deref(),
+        );
         let mut state = self.write_state();
         match project_load {
             Ok(settings) => {
@@ -1684,8 +2125,7 @@ impl SettingsManager {
                 record_error_locked(&mut state, SettingsScope::Project, error.message());
             }
         }
-        let merged = deep_merge_settings(&state.global_settings, &state.project_settings);
-        state.settings = merged;
+        state.refresh_scope_layers(true);
     }
 
     // -- changelog / 会话目录 / 默认模型 ------------------------------------
@@ -1698,9 +2138,10 @@ impl SettingsManager {
     /// `setLastChangelogVersion(version)`。
     pub fn set_last_changelog_version(&self, version: String) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.last_changelog_version = Some(version);
+            state.global_settings.typed.last_changelog_version = Some(version);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("lastChangelogVersion");
             mark_modified(state, "lastChangelogVersion", None);
@@ -1731,8 +2172,12 @@ impl SettingsManager {
     /// `setDefaultProvider(provider)`。
     pub fn set_default_provider(&self, provider: String) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.default_provider = Some(provider);
-            state.global_settings.extra.shift_remove("defaultProvider");
+            state.global_settings.typed.default_provider = Some(provider);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("defaultProvider");
             mark_modified(state, "defaultProvider", None);
         });
     }
@@ -1740,8 +2185,12 @@ impl SettingsManager {
     /// `setDefaultModel(modelId)`。
     pub fn set_default_model(&self, model_id: String) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.default_model = Some(model_id);
-            state.global_settings.extra.shift_remove("defaultModel");
+            state.global_settings.typed.default_model = Some(model_id);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("defaultModel");
             mark_modified(state, "defaultModel", None);
         });
     }
@@ -1749,7 +2198,11 @@ impl SettingsManager {
     /// `setDefaultModelAndProvider(provider, modelId)`。
     pub fn set_default_model_and_provider(&self, provider: String, model_id: String) {
         self.mutate_global_and_save(|state| {
-            Self::assign_default_model_and_provider(&mut state.global_settings, provider, model_id);
+            Self::assign_default_model_and_provider(
+                &mut state.global_settings.typed,
+                provider,
+                model_id,
+            );
             mark_modified(state, "defaultProvider", None);
             mark_modified(state, "defaultModel", None);
         });
@@ -1766,7 +2219,8 @@ impl SettingsManager {
         let key = format!("{provider}/{model_id}");
         {
             let mut state = self.write_state();
-            let project = &state.project_settings;
+            state.check_resolve_error()?;
+            let project = &state.project_settings.typed;
             let project_overrides = state.project_trusted
                 && (project.raw("defaultProvider").is_some()
                     || project.raw("defaultModel").is_some()
@@ -1786,12 +2240,12 @@ impl SettingsManager {
                 )));
             }
             if let Some(error) =
-                nested_parent_assignment_error(settings, "modelThinkingLevels", &key, false)
+                nested_parent_assignment_error(&settings.typed, "modelThinkingLevels", &key, false)
             {
                 return Err(error);
             }
             if matches!(
-                settings.extra.get("modelThinkingLevels"),
+                settings.typed.extra.get("modelThinkingLevels"),
                 Some(Value::Array(_))
             ) {
                 return Err(SettingsValueError::new(
@@ -1799,23 +2253,29 @@ impl SettingsManager {
                 ));
             }
 
-            let mut next = settings.clone();
+            let mut next = settings.typed.clone();
             Self::assign_model_thinking_level(&mut next, key.clone(), level);
             Self::assign_default_model_and_provider(&mut next, provider, model_id);
+            let snapshot = settings.with_edited_settings(
+                next,
+                ["defaultProvider", "defaultModel", "modelThinkingLevels"],
+            );
+            let scope = if project_overrides {
+                SettingsScope::Project
+            } else {
+                SettingsScope::Global
+            };
+            state.publish_scope_edit(scope, snapshot, true, || Ok(()))?;
             let pending = if project_overrides {
-                state.project_settings = next;
                 mark_project_modified(&mut state, "defaultProvider", None);
                 mark_project_modified(&mut state, "defaultModel", None);
                 mark_project_modified(&mut state, "modelThinkingLevels", Some(&key));
-                state.settings =
-                    deep_merge_settings(&state.global_settings, &state.project_settings);
                 snapshot_project_locked(&state)
             } else {
-                state.global_settings = next;
                 mark_modified(&mut state, "defaultProvider", None);
                 mark_modified(&mut state, "defaultModel", None);
                 mark_modified(&mut state, "modelThinkingLevels", Some(&key));
-                snapshot_global_locked(&mut state)
+                snapshot_global_locked(&state)
             };
             if let Some(pending) = pending {
                 let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
@@ -1850,8 +2310,12 @@ impl SettingsManager {
     /// `setSteeringMode(mode)`。
     pub fn set_steering_mode(&self, mode: SteeringMode) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.steering_mode = Some(mode);
-            state.global_settings.extra.shift_remove("steeringMode");
+            state.global_settings.typed.steering_mode = Some(mode);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("steeringMode");
             mark_modified(state, "steeringMode", None);
         });
     }
@@ -1868,8 +2332,12 @@ impl SettingsManager {
     /// `setFollowUpMode(mode)`。
     pub fn set_follow_up_mode(&self, mode: SteeringMode) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.follow_up_mode = Some(mode);
-            state.global_settings.extra.shift_remove("followUpMode");
+            state.global_settings.typed.follow_up_mode = Some(mode);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("followUpMode");
             mark_modified(state, "followUpMode", None);
         });
     }
@@ -1890,8 +2358,8 @@ impl SettingsManager {
     /// `setTheme(theme)`。
     pub fn set_theme(&self, theme: String) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.theme = Some(theme);
-            state.global_settings.extra.shift_remove("theme");
+            state.global_settings.typed.theme = Some(theme);
+            state.global_settings.typed.extra.shift_remove("theme");
             mark_modified(state, "theme", None);
         });
     }
@@ -1935,7 +2403,7 @@ impl SettingsManager {
     /// 下标键。
     pub fn set_ui_locale(&self, locale: &str) {
         self.mutate_global_and_save(|state| {
-            Self::assign_ui_locale(&mut state.global_settings, locale);
+            Self::assign_ui_locale(&mut state.global_settings.typed, locale);
             mark_modified(state, "ui", None);
         });
     }
@@ -1944,7 +2412,7 @@ impl SettingsManager {
     pub fn set_effective_ui_locale(&self, locale: &str) -> Result<(), SettingsValueError> {
         let project_has_override = {
             let state = self.read_state();
-            let settings = &state.project_settings;
+            let settings = &state.project_settings.typed;
             settings.extra.contains_key("ui")
                 || settings
                     .ui
@@ -1956,7 +2424,15 @@ impl SettingsManager {
                 Self::assign_ui_locale(settings, locale);
             })
         } else {
-            self.set_ui_locale(locale);
+            {
+                let mut state = self.write_state();
+                self.mutate_global_locked(&mut state, |state| {
+                    Self::assign_ui_locale(&mut state.global_settings.typed, locale);
+                    mark_modified(state, "ui", None);
+                    true
+                })?;
+            }
+            self.shared.ensure_worker();
             Ok(())
         }
     }
@@ -1978,9 +2454,10 @@ impl SettingsManager {
     /// `setDefaultThinkingLevel(level)`。
     pub fn set_default_thinking_level(&self, level: ModelThinkingLevel) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.default_thinking_level = Some(level);
+            state.global_settings.typed.default_thinking_level = Some(level);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("defaultThinkingLevel");
             mark_modified(state, "defaultThinkingLevel", None);
@@ -2051,7 +2528,7 @@ impl SettingsManager {
     ) -> Result<(), SettingsValueError> {
         let key = format!("{provider}/{model_id}");
         self.mutate_global_nested_and_save("modelThinkingLevels", &key, false, |state| {
-            Self::assign_model_thinking_level(&mut state.global_settings, key.clone(), level);
+            Self::assign_model_thinking_level(&mut state.global_settings.typed, key.clone(), level);
             mark_modified(state, "modelThinkingLevels", None);
         })
     }
@@ -2086,10 +2563,10 @@ impl SettingsManager {
     pub fn remove_model_thinking_level(&self, provider: &str, model_id: &str) {
         let key = format!("{provider}/{model_id}");
         self.mutate_global_and_save_if(|state| {
-            if state.global_settings.model_thinking_levels.is_none() {
+            if state.global_settings.typed.model_thinking_levels.is_none() {
                 // 记录无法整体解析时在原始对象上删除（TS 直接 `delete` 属性）。
                 let Some(Value::Object(levels)) =
-                    state.global_settings.extra.get("modelThinkingLevels")
+                    state.global_settings.typed.extra.get("modelThinkingLevels")
                 else {
                     return false;
                 };
@@ -2098,21 +2575,24 @@ impl SettingsManager {
                 if levels.is_empty() {
                     state
                         .global_settings
+                        .typed
                         .extra
                         .shift_remove("modelThinkingLevels");
                 } else {
                     state
                         .global_settings
+                        .typed
                         .extra
                         .insert("modelThinkingLevels".to_string(), Value::Object(levels));
                 }
                 mark_modified(state, "modelThinkingLevels", None);
             } else {
-                let Some(mut levels) = state.global_settings.model_thinking_levels.take() else {
+                let Some(mut levels) = state.global_settings.typed.model_thinking_levels.take()
+                else {
                     return false;
                 };
                 levels.shift_remove(&key);
-                state.global_settings.model_thinking_levels = if levels.is_empty() {
+                state.global_settings.typed.model_thinking_levels = if levels.is_empty() {
                     None
                 } else {
                     Some(levels)
@@ -2133,8 +2613,8 @@ impl SettingsManager {
     /// `setTransport(transport)`。
     pub fn set_transport(&self, transport: TransportSetting) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.transport = Some(transport);
-            state.global_settings.extra.shift_remove("transport");
+            state.global_settings.typed.transport = Some(transport);
+            state.global_settings.typed.extra.shift_remove("transport");
             mark_modified(state, "transport", None);
         });
     }
@@ -2151,9 +2631,10 @@ impl SettingsManager {
     /// `setSessionShareDestination(destination)`。
     pub fn set_session_share_destination(&self, destination: SessionShareDestination) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.session_share_destination = Some(destination);
+            state.global_settings.typed.session_share_destination = Some(destination);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("sessionShareDestination");
             mark_modified(state, "sessionShareDestination", None);
@@ -2189,10 +2670,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("compaction", "enabled", false, |state| {
             state
                 .global_settings
+                .typed
                 .compaction
                 .get_or_insert_with(CompactionSettings::default)
                 .enabled = Some(enabled);
-            state.global_settings.extra.shift_remove("compaction");
+            state.global_settings.typed.extra.shift_remove("compaction");
             mark_modified(state, "compaction", Some("enabled"));
         })
     }
@@ -2247,10 +2729,15 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("branchSummary", "skipPrompt", false, |state| {
             state
                 .global_settings
+                .typed
                 .branch_summary
                 .get_or_insert_with(BranchSummarySettings::default)
                 .skip_prompt = Some(skip);
-            state.global_settings.extra.shift_remove("branchSummary");
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("branchSummary");
             mark_modified(state, "branchSummary", Some("skipPrompt"));
         })
     }
@@ -2281,10 +2768,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("retry", "enabled", false, |state| {
             state
                 .global_settings
+                .typed
                 .retry
                 .get_or_insert_with(RetrySettings::default)
                 .enabled = Some(enabled);
-            state.global_settings.extra.shift_remove("retry");
+            state.global_settings.typed.extra.shift_remove("retry");
             mark_modified(state, "retry", Some("enabled"));
         })
     }
@@ -2381,10 +2869,11 @@ impl SettingsManager {
             ));
         }
         self.mutate_global_and_save(|state| {
-            state.global_settings.http_idle_timeout_ms =
+            state.global_settings.typed.http_idle_timeout_ms =
                 Some(TimeoutSetting::Millis(js_floor(timeout_ms)));
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("httpIdleTimeoutMs");
             mark_modified(state, "httpIdleTimeoutMs", None);
@@ -2396,6 +2885,7 @@ impl SettingsManager {
     pub fn get_cache_warming_mode(&self) -> CacheWarmingMode {
         self.read_state()
             .global_settings
+            .typed
             .cache_warming
             .filter(|mode| CACHE_WARMING_MODES.contains(mode))
             .unwrap_or(SETTINGS_DEFAULTS.cache_warming)
@@ -2404,8 +2894,12 @@ impl SettingsManager {
     /// `setCacheWarmingMode(mode)`。
     pub fn set_cache_warming_mode(&self, mode: CacheWarmingMode) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.cache_warming = Some(mode);
-            state.global_settings.extra.shift_remove("cacheWarming");
+            state.global_settings.typed.cache_warming = Some(mode);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("cacheWarming");
             mark_modified(state, "cacheWarming", None);
         });
     }
@@ -2448,9 +2942,10 @@ impl SettingsManager {
     /// `setHideThinkingBlock(hide)`。
     pub fn set_hide_thinking_block(&self, hide: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.hide_thinking_block = Some(hide);
+            state.global_settings.typed.hide_thinking_block = Some(hide);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("hideThinkingBlock");
             mark_modified(state, "hideThinkingBlock", None);
@@ -2460,9 +2955,10 @@ impl SettingsManager {
     /// `setShowCacheMissNotices(show)`。
     pub fn set_show_cache_miss_notices(&self, show: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.show_cache_miss_notices = Some(show);
+            state.global_settings.typed.show_cache_miss_notices = Some(show);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("showCacheMissNotices");
             mark_modified(state, "showCacheMissNotices", None);
@@ -2498,8 +2994,12 @@ impl SettingsManager {
     /// `setExternalEditorCommand(command)`（空值时回退到环境变量或平台默认）。
     pub fn set_external_editor_command(&self, command: Option<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.external_editor = command;
-            state.global_settings.extra.shift_remove("externalEditor");
+            state.global_settings.typed.external_editor = command;
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("externalEditor");
             mark_modified(state, "externalEditor", None);
         });
     }
@@ -2518,8 +3018,8 @@ impl SettingsManager {
     /// `setShellPath(path)`（允许 `undefined`：写盘时该键被删除）。
     pub fn set_shell_path(&self, path: Option<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.shell_path = path;
-            state.global_settings.extra.shift_remove("shellPath");
+            state.global_settings.typed.shell_path = path;
+            state.global_settings.typed.extra.shift_remove("shellPath");
             mark_modified(state, "shellPath", None);
         });
     }
@@ -2536,8 +3036,12 @@ impl SettingsManager {
     /// `setQuietStartup(quiet)`。
     pub fn set_quiet_startup(&self, quiet: QuietStartup) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.quiet_startup = Some(quiet);
-            state.global_settings.extra.shift_remove("quietStartup");
+            state.global_settings.typed.quiet_startup = Some(quiet);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("quietStartup");
             mark_modified(state, "quietStartup", None);
         });
     }
@@ -2546,6 +3050,7 @@ impl SettingsManager {
     pub fn get_default_project_trust(&self) -> DefaultProjectTrust {
         self.read_state()
             .global_settings
+            .typed
             .default_project_trust
             .filter(|trust| {
                 matches!(
@@ -2559,9 +3064,10 @@ impl SettingsManager {
     /// `setDefaultProjectTrust(defaultProjectTrust)`。
     pub fn set_default_project_trust(&self, default_project_trust: DefaultProjectTrust) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.default_project_trust = Some(default_project_trust);
+            state.global_settings.typed.default_project_trust = Some(default_project_trust);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("defaultProjectTrust");
             mark_modified(state, "defaultProjectTrust", None);
@@ -2576,9 +3082,10 @@ impl SettingsManager {
     /// `setShellCommandPrefix(prefix)`。
     pub fn set_shell_command_prefix(&self, prefix: Option<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.shell_command_prefix = prefix;
+            state.global_settings.typed.shell_command_prefix = prefix;
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("shellCommandPrefix");
             mark_modified(state, "shellCommandPrefix", None);
@@ -2593,8 +3100,8 @@ impl SettingsManager {
     /// `setNpmCommand(command)`。
     pub fn set_npm_command(&self, command: Option<Vec<String>>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.npm_command = command;
-            state.global_settings.extra.shift_remove("npmCommand");
+            state.global_settings.typed.npm_command = command;
+            state.global_settings.typed.extra.shift_remove("npmCommand");
             mark_modified(state, "npmCommand", None);
         });
     }
@@ -2614,9 +3121,10 @@ impl SettingsManager {
     /// `setCollapseChangelog(collapse)`。
     pub fn set_collapse_changelog(&self, collapse: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.collapse_changelog = Some(collapse);
+            state.global_settings.typed.collapse_changelog = Some(collapse);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("collapseChangelog");
             mark_modified(state, "collapseChangelog", None);
@@ -2640,9 +3148,10 @@ impl SettingsManager {
     /// `setEnableInstallTelemetry(enabled)`。
     pub fn set_enable_install_telemetry(&self, enabled: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.enable_install_telemetry = Some(enabled);
+            state.global_settings.typed.enable_install_telemetry = Some(enabled);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("enableInstallTelemetry");
             mark_modified(state, "enableInstallTelemetry", None);
@@ -2681,19 +3190,23 @@ impl SettingsManager {
     /// `false`、`null` 都是 falsy，会生成新的 UUID。
     pub fn set_enable_analytics(&self, enabled: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.enable_analytics = Some(enabled);
-            state.global_settings.extra.shift_remove("enableAnalytics");
+            state.global_settings.typed.enable_analytics = Some(enabled);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("enableAnalytics");
             mark_modified(state, "enableAnalytics", None);
             let has_tracking_id = truthy_string_setting(
-                &state.global_settings,
+                &state.global_settings.typed,
                 "trackingId",
-                &state.global_settings.tracking_id,
+                &state.global_settings.typed.tracking_id,
             )
             .is_some();
             if enabled && !has_tracking_id {
                 let tracking_id = uuid::Uuid::new_v4().to_string();
-                state.global_settings.tracking_id = Some(tracking_id);
-                state.global_settings.extra.shift_remove("trackingId");
+                state.global_settings.typed.tracking_id = Some(tracking_id);
+                state.global_settings.typed.extra.shift_remove("trackingId");
                 mark_modified(state, "trackingId", None);
             }
         });
@@ -2708,18 +3221,20 @@ impl SettingsManager {
         let device_id = {
             let mut state = self.write_state();
             if let Some(device_id) = truthy_string_setting(
-                &state.global_settings,
+                &state.global_settings.typed,
                 "deviceId",
-                &state.global_settings.device_id,
+                &state.global_settings.typed.device_id,
             ) {
                 return device_id;
             }
             let device_id = uuid::Uuid::new_v4().to_string();
-            state.global_settings.device_id = Some(device_id.clone());
-            state.global_settings.extra.shift_remove("deviceId");
-            mark_modified(&mut state, "deviceId", None);
-            if let Some(pending) = snapshot_global_locked(&mut state) {
-                let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
+            if let Err(error) = self.mutate_global_locked(&mut state, |state| {
+                state.global_settings.typed.device_id = Some(device_id.clone());
+                state.global_settings.typed.extra.shift_remove("deviceId");
+                mark_modified(state, "deviceId", None);
+                true
+            }) {
+                record_resolve_error_locked(&mut state, error.message());
             }
             device_id
         };
@@ -2739,8 +3254,8 @@ impl SettingsManager {
     /// `setPackages(packages)`。
     pub fn set_packages(&self, packages: Vec<PackageSource>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.packages = Some(packages);
-            state.global_settings.extra.shift_remove("packages");
+            state.global_settings.typed.packages = Some(packages);
+            state.global_settings.typed.extra.shift_remove("packages");
             mark_modified(state, "packages", None);
         });
     }
@@ -2769,8 +3284,8 @@ impl SettingsManager {
     /// `setExtensionPaths(paths)`。
     pub fn set_extension_paths(&self, paths: Vec<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.extensions = Some(paths);
-            state.global_settings.extra.shift_remove("extensions");
+            state.global_settings.typed.extensions = Some(paths);
+            state.global_settings.typed.extra.shift_remove("extensions");
             mark_modified(state, "extensions", None);
         });
     }
@@ -2797,8 +3312,8 @@ impl SettingsManager {
     /// `setSkillPaths(paths)`。
     pub fn set_skill_paths(&self, paths: Vec<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.skills = Some(paths);
-            state.global_settings.extra.shift_remove("skills");
+            state.global_settings.typed.skills = Some(paths);
+            state.global_settings.typed.extra.shift_remove("skills");
             mark_modified(state, "skills", None);
         });
     }
@@ -2822,8 +3337,8 @@ impl SettingsManager {
     /// `setPromptTemplatePaths(paths)`。
     pub fn set_prompt_template_paths(&self, paths: Vec<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.prompts = Some(paths);
-            state.global_settings.extra.shift_remove("prompts");
+            state.global_settings.typed.prompts = Some(paths);
+            state.global_settings.typed.extra.shift_remove("prompts");
             mark_modified(state, "prompts", None);
         });
     }
@@ -2850,8 +3365,8 @@ impl SettingsManager {
     /// `setThemePaths(paths)`。
     pub fn set_theme_paths(&self, paths: Vec<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.themes = Some(paths);
-            state.global_settings.extra.shift_remove("themes");
+            state.global_settings.typed.themes = Some(paths);
+            state.global_settings.typed.extra.shift_remove("themes");
             mark_modified(state, "themes", None);
         });
     }
@@ -2882,9 +3397,10 @@ impl SettingsManager {
     /// `setEnableSkillCommands(enabled)`。
     pub fn set_enable_skill_commands(&self, enabled: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.enable_skill_commands = Some(enabled);
+            state.global_settings.typed.enable_skill_commands = Some(enabled);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("enableSkillCommands");
             mark_modified(state, "enableSkillCommands", None);
@@ -2960,10 +3476,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("terminal", "showImages", false, |state| {
             state
                 .global_settings
+                .typed
                 .terminal
                 .get_or_insert_with(TerminalSettings::default)
                 .show_images = Some(show);
-            state.global_settings.extra.shift_remove("terminal");
+            state.global_settings.typed.extra.shift_remove("terminal");
             mark_modified(state, "terminal", Some("showImages"));
         })
     }
@@ -2992,30 +3509,32 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("terminal", "imageWidthCells", false, |state| {
             state
                 .global_settings
+                .typed
                 .terminal
                 .get_or_insert_with(TerminalSettings::default)
                 .image_width_cells = Some(js_max(1.0, js_floor(width)));
-            state.global_settings.extra.shift_remove("terminal");
+            state.global_settings.typed.extra.shift_remove("terminal");
             mark_modified(state, "terminal", Some("imageWidthCells"));
         })
     }
 
     /// `getClearOnShrink()`：设置优先，其次 `KIANA_CLEAR_ON_SHRINK === "1"`，最后默认 `false`。
     pub fn get_clear_on_shrink(&self) -> bool {
-        let configured = self.with_settings(|settings| {
+        let state = self.read_state();
+        let settings = state.settings();
+        if state.resolved.origin("terminal.clearOnShrink") != Some(ConfigLayerSource::Builtin) {
             if let Some(value) = settings
                 .terminal
                 .as_ref()
                 .and_then(|terminal| terminal.clear_on_shrink)
             {
-                return Some(value);
+                return value;
             }
             // `terminal?.clearOnShrink !== undefined`：原始值（含 `null`）参与真假判定，
             // 只有父对象/字段不存在时才看环境变量。
-            nested_raw(settings, "terminal", "clearOnShrink").map(|raw| js_truthy(&raw))
-        });
-        if let Some(value) = configured {
-            return value;
+            if let Some(raw) = nested_raw(settings, "terminal", "clearOnShrink") {
+                return js_truthy(&raw);
+            }
         }
         if std::env::var("KIANA_CLEAR_ON_SHRINK").is_ok_and(|value| value == "1") {
             return true;
@@ -3033,10 +3552,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("terminal", "clearOnShrink", false, |state| {
             state
                 .global_settings
+                .typed
                 .terminal
                 .get_or_insert_with(TerminalSettings::default)
                 .clear_on_shrink = Some(enabled);
-            state.global_settings.extra.shift_remove("terminal");
+            state.global_settings.typed.extra.shift_remove("terminal");
             mark_modified(state, "terminal", Some("clearOnShrink"));
         })
     }
@@ -3068,10 +3588,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("terminal", "showTerminalProgress", false, |state| {
             state
                 .global_settings
+                .typed
                 .terminal
                 .get_or_insert_with(TerminalSettings::default)
                 .show_terminal_progress = Some(enabled);
-            state.global_settings.extra.shift_remove("terminal");
+            state.global_settings.typed.extra.shift_remove("terminal");
             mark_modified(state, "terminal", Some("showTerminalProgress"));
         })
     }
@@ -3102,10 +3623,15 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("notifications", "enabled", false, |state| {
             state
                 .global_settings
+                .typed
                 .notifications
                 .get_or_insert_with(NotificationsSettings::default)
                 .enabled = Some(enabled);
-            state.global_settings.extra.shift_remove("notifications");
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("notifications");
             mark_modified(state, "notifications", Some("enabled"));
         })
     }
@@ -3123,8 +3649,8 @@ impl SettingsManager {
     /// `setTuiMode(mode)`。
     pub fn set_tui_mode(&self, mode: TuiMode) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.tui_mode = Some(mode);
-            state.global_settings.extra.shift_remove("tuiMode");
+            state.global_settings.typed.tui_mode = Some(mode);
+            state.global_settings.typed.extra.shift_remove("tuiMode");
             mark_modified(state, "tuiMode", None);
         });
     }
@@ -3140,9 +3666,10 @@ impl SettingsManager {
     /// `setFullscreenExitOutput(output)`。
     pub fn set_fullscreen_exit_output(&self, output: FullscreenExitOutput) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.fullscreen_exit_output = Some(output);
+            state.global_settings.typed.fullscreen_exit_output = Some(output);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("fullscreenExitOutput");
             mark_modified(state, "fullscreenExitOutput", None);
@@ -3170,9 +3697,10 @@ impl SettingsManager {
             ScrollViewScrollbar::Auto => FullscreenScrollbar::Auto,
         };
         self.mutate_global_and_save(|state| {
-            state.global_settings.fullscreen_scrollbar = Some(mode);
+            state.global_settings.typed.fullscreen_scrollbar = Some(mode);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("fullscreenScrollbar");
             mark_modified(state, "fullscreenScrollbar", None);
@@ -3194,9 +3722,10 @@ impl SettingsManager {
     /// `setFullscreenCopyOnSelect(enabled)`。
     pub fn set_fullscreen_copy_on_select(&self, enabled: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.fullscreen_copy_on_select = Some(enabled);
+            state.global_settings.typed.fullscreen_copy_on_select = Some(enabled);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("fullscreenCopyOnSelect");
             mark_modified(state, "fullscreenCopyOnSelect", None);
@@ -3229,9 +3758,10 @@ impl SettingsManager {
             }
         };
         self.mutate_global_and_save(|state| {
-            state.global_settings.fullscreen_wheel_scroll_lines = Some(value);
+            state.global_settings.typed.fullscreen_wheel_scroll_lines = Some(value);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("fullscreenWheelScrollLines");
             mark_modified(state, "fullscreenWheelScrollLines", None);
@@ -3266,10 +3796,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("images", "autoResize", false, |state| {
             state
                 .global_settings
+                .typed
                 .images
                 .get_or_insert_with(ImageSettings::default)
                 .auto_resize = Some(enabled);
-            state.global_settings.extra.shift_remove("images");
+            state.global_settings.typed.extra.shift_remove("images");
             mark_modified(state, "images", Some("autoResize"));
         })
     }
@@ -3300,10 +3831,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("images", "blockImages", false, |state| {
             state
                 .global_settings
+                .typed
                 .images
                 .get_or_insert_with(ImageSettings::default)
                 .block_images = Some(blocked);
-            state.global_settings.extra.shift_remove("images");
+            state.global_settings.typed.extra.shift_remove("images");
             mark_modified(state, "images", Some("blockImages"));
         })
     }
@@ -3320,8 +3852,12 @@ impl SettingsManager {
     /// `setEnabledModels(patterns)`。
     pub fn set_enabled_models(&self, patterns: Option<Vec<String>>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.enabled_models = patterns;
-            state.global_settings.extra.shift_remove("enabledModels");
+            state.global_settings.typed.enabled_models = patterns;
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("enabledModels");
             mark_modified(state, "enabledModels", None);
         });
     }
@@ -3359,9 +3895,10 @@ impl SettingsManager {
     /// `setDoubleEscapeAction(action)`。
     pub fn set_double_escape_action(&self, action: DoubleEscapeAction) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.double_escape_action = Some(action);
+            state.global_settings.typed.double_escape_action = Some(action);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("doubleEscapeAction");
             mark_modified(state, "doubleEscapeAction", None);
@@ -3380,8 +3917,12 @@ impl SettingsManager {
     /// `setTreeFilterMode(mode)`。
     pub fn set_tree_filter_mode(&self, mode: TreeFilterMode) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.tree_filter_mode = Some(mode);
-            state.global_settings.extra.shift_remove("treeFilterMode");
+            state.global_settings.typed.tree_filter_mode = Some(mode);
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("treeFilterMode");
             mark_modified(state, "treeFilterMode", None);
         });
     }
@@ -3402,9 +3943,10 @@ impl SettingsManager {
     /// `setShowHardwareCursor(enabled)`。
     pub fn set_show_hardware_cursor(&self, enabled: bool) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.show_hardware_cursor = Some(enabled);
+            state.global_settings.typed.show_hardware_cursor = Some(enabled);
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("showHardwareCursor");
             mark_modified(state, "showHardwareCursor", None);
@@ -3426,9 +3968,13 @@ impl SettingsManager {
     /// `setEditorPaddingX(padding)`：写 `max(0, min(3, floor))`。
     pub fn set_editor_padding_x(&self, padding: f64) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.editor_padding_x =
+            state.global_settings.typed.editor_padding_x =
                 Some(js_max(0.0, js_min(3.0, js_floor(padding))));
-            state.global_settings.extra.shift_remove("editorPaddingX");
+            state
+                .global_settings
+                .typed
+                .extra
+                .shift_remove("editorPaddingX");
             mark_modified(state, "editorPaddingX", None);
         });
     }
@@ -3447,8 +3993,8 @@ impl SettingsManager {
     /// `setOutputPad(padding)`（`0` / `1`）。
     pub fn set_output_pad(&self, padding: i64) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.output_pad = Some(padding as f64);
-            state.global_settings.extra.shift_remove("outputPad");
+            state.global_settings.typed.output_pad = Some(padding as f64);
+            state.global_settings.typed.extra.shift_remove("outputPad");
             mark_modified(state, "outputPad", None);
         });
     }
@@ -3468,10 +4014,11 @@ impl SettingsManager {
     /// `setAutocompleteMaxVisible(maxVisible)`：写 `max(3, min(20, floor))`。
     pub fn set_autocomplete_max_visible(&self, max_visible: f64) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.autocomplete_max_visible =
+            state.global_settings.typed.autocomplete_max_visible =
                 Some(js_max(3.0, js_min(20.0, js_floor(max_visible))));
             state
                 .global_settings
+                .typed
                 .extra
                 .shift_remove("autocompleteMaxVisible");
             mark_modified(state, "autocompleteMaxVisible", None);
@@ -3519,10 +4066,11 @@ impl SettingsManager {
         self.mutate_global_nested_and_save("markdown", "mermaid", true, |state| {
             state
                 .global_settings
+                .typed
                 .markdown
                 .get_or_insert_with(MarkdownSettings::default)
                 .mermaid = Some(mode);
-            state.global_settings.extra.shift_remove("markdown");
+            state.global_settings.typed.extra.shift_remove("markdown");
             mark_modified(state, "markdown", Some("mermaid"));
         })
     }
@@ -3535,8 +4083,8 @@ impl SettingsManager {
     /// `setWarnings(warnings)`。
     pub fn set_warnings(&self, warnings: WarningSettings) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.warnings = Some(warnings);
-            state.global_settings.extra.shift_remove("warnings");
+            state.global_settings.typed.warnings = Some(warnings);
+            state.global_settings.typed.extra.shift_remove("warnings");
             mark_modified(state, "warnings", None);
         });
     }
@@ -3595,39 +4143,60 @@ fn try_load_from_storage(
     storage: &dyn SettingsStorage,
     scope: SettingsScope,
     project_trusted: bool,
-) -> Result<Settings, SettingsValueError> {
+    path: Option<&Path>,
+) -> Result<ScopeSnapshot, SettingsValueError> {
     if scope == SettingsScope::Project && !project_trusted {
-        return Ok(Settings::default());
+        return Ok(ScopeSnapshot::default());
     }
 
-    let mut content: Option<String> = None;
+    let mut original_bytes = None;
     storage
         .with_lock(scope, &mut |current| {
-            content = current.map(str::to_string);
+            if let Some(current) = current {
+                // 存储回调给出 UTF-8 文本。仅在可能发生有损解码时持锁取回源字节。
+                original_bytes = Some(match path {
+                    Some(path) if current.contains('\u{fffd}') => fs::read(path)?,
+                    _ => current.as_bytes().to_vec(),
+                });
+            }
             Ok(None)
         })
         .map_err(|error| SettingsValueError::new(error.to_string()))?;
 
-    let Some(content) = content else {
-        return Ok(Settings::default());
+    let Some(original_bytes) = original_bytes else {
+        return Ok(ScopeSnapshot::default());
     };
-    if content.is_empty() {
-        return Ok(Settings::default());
+    if original_bytes.is_empty() {
+        return Ok(ScopeSnapshot {
+            original_bytes: Some(original_bytes.into()),
+            ..ScopeSnapshot::default()
+        });
     }
 
+    let content = String::from_utf8_lossy(&original_bytes);
     let mut value = kiana_json::js_parse::parse(&strip_bom(&content))
         .map_err(|error| SettingsValueError::new(error.message))?;
     migrate_settings(&mut value).map_err(|error| SettingsValueError::new(error.message))?;
     // TS 的 `deepMergeSettings` 对顶层值做 `{...base}`：顶层是数组时得到下标键对象
     // （`[1,2]` → `{"0":1,"1":2}`）。[`Settings`] 的宽松反序列化对数组返回空对象，
     // 因此在进入类型化视图前先做同样的展开。
-    let value = if value.is_array() {
+    let raw = if value.is_array() {
         Value::Object(spread_object(value))
     } else {
         value
     };
-    serde_json::from_value::<Settings>(value)
-        .map_err(|error| SettingsValueError::new(error.to_string()))
+    let typed = serde_json::from_value(raw.clone())
+        .map_err(|error| SettingsValueError::new(error.to_string()))?;
+    let version = raw
+        .get("settingsVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Ok(ScopeSnapshot {
+        raw,
+        typed,
+        original_bytes: Some(original_bytes.into()),
+        version,
+    })
 }
 
 // ---------------------------------------------------------------------------

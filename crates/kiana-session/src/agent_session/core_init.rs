@@ -188,7 +188,9 @@ impl Core {
         //
         // 文件损坏不阻止会话启动：该层被跳过并记录诊断；真正的写回路径会单独报错。
         let (config_layers, layer_errors) = load_session_config_layers(&settings_manager, &cwd);
-        let effective_config = config_layers.resolve();
+        let effective_config = config_layers
+            .resolve()
+            .expect("session layer resolution cannot fail before policy version validation");
         let permission_settings = effective_config
             .value()
             .get("permissions")

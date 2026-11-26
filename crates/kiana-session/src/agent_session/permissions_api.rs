@@ -141,7 +141,7 @@ impl AgentSession {
             );
         }
         let changed = Self::workspace_layers_with_edit(&layers, source, permissions);
-        let effective = changed.resolve();
+        let effective = changed.resolve().map_err(|error| error.to_string())?;
         let remains = effective
             .value()
             .get("permissions")

@@ -1,0 +1,7 @@
+{
+  "defaultTools": [
+    "+grep",
+    "-write",
+    "+grep"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "theme": 17,
+  "compaction": {
+    "enabled": 0,
+    "reserveTokens": "4096"
+  },
+  "extensions": [
+    "ext",
+    3
+  ]
+}

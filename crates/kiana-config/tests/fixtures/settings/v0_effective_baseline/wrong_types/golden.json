@@ -1,0 +1,14 @@
+{
+  "defaultModel": false,
+  "theme": 17,
+  "compaction": {
+    "enabled": 0,
+    "reserveTokens": "4096",
+    "keepRecentTokens": true
+  },
+  "extensions": [
+    "ext",
+    3
+  ],
+  "enabledModels": "*"
+}

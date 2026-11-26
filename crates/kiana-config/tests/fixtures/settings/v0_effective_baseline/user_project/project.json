@@ -1,0 +1,6 @@
+{
+  "defaultModel": "project-model",
+  "compaction": {
+    "keepRecentTokens": 8192
+  }
+}

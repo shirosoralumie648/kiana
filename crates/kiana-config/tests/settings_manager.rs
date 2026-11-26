@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kiana_ai::ModelThinkingLevel;
+use kiana_config::settings::defaults::SETTINGS_DEFAULTS;
+use kiana_config::settings::layers::{ConfigLayerSource, MergedConfig};
 use kiana_config::settings::schema::{
     BooleanOrAuto, DefaultProjectTrust, FullscreenExitOutput, MermaidRenderingMode, PackageSource,
     QuietStartup, Settings, TerminalImageProtocol, TerminalImagesSetting, TerminalSettings,
@@ -24,6 +26,8 @@ use kiana_config::settings::{
     SettingsScope, SettingsStorage,
 };
 use kiana_core::http_dispatcher::DEFAULT_HTTP_IDLE_TIMEOUT_MS;
+use kiana_json::js_object::{sort_js_keys, stringify};
+use kiana_json::js_parse::parse;
 use kiana_tui::terminal_image::CapabilityOverrides;
 use kiana_tui::{ImageProtocol, ScrollViewScrollbar, WheelScrollLines};
 use serde_json::{Value, json};
@@ -96,6 +100,125 @@ fn read_text(path: &Path) -> String {
 
 fn read_json(path: &Path) -> Value {
     serde_json::from_str(&read_text(path)).expect("parse json")
+}
+
+fn normalized(value: &Value) -> Value {
+    parse(&stringify(&sort_js_keys(value))).expect("parse normalized JSON")
+}
+
+fn assert_effective_settings(manager: &SettingsManager, expected: &Value) {
+    let expected = normalized(expected);
+    let builtin =
+        normalized(&serde_json::to_value(SETTINGS_DEFAULTS.to_settings()).expect("defaults"));
+    let typed =
+        normalized(&serde_json::to_value(manager.get_settings()).expect("effective settings"));
+    let resolved = manager.resolved();
+    let value = normalized(resolved.value());
+
+    for (view, actual) in [("resolved", &value), ("typed", &typed)] {
+        let mut differences = Vec::new();
+        compare_paths(
+            Some(&expected),
+            Some(actual),
+            Some(&builtin),
+            "",
+            &resolved,
+            &mut differences,
+        );
+        assert!(
+            differences.is_empty(),
+            "{view}:\n{}",
+            differences.join("\n")
+        );
+    }
+}
+
+fn append_key(path: &str, key: &str) -> String {
+    let key = key.replace('\\', "\\\\").replace('.', "\\.");
+    if path.is_empty() {
+        key
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn compare_paths(
+    expected: Option<&Value>,
+    actual: Option<&Value>,
+    builtin: Option<&Value>,
+    path: &str,
+    resolved: &MergedConfig,
+    differences: &mut Vec<String>,
+) {
+    if expected == actual {
+        return;
+    }
+    if expected.is_none()
+        && (actual != builtin
+            || builtin.is_none()
+            || resolved.origin(path) != Some(ConfigLayerSource::Builtin))
+    {
+        differences.push(format!(
+            "{path}: unexpected addition {actual:?} ({:?})",
+            resolved.origin(path)
+        ));
+        return;
+    }
+    match (expected, actual) {
+        (Some(Value::Object(expected)), Some(Value::Object(actual))) => {
+            for key in expected
+                .keys()
+                .chain(actual.keys().filter(|key| !expected.contains_key(*key)))
+            {
+                compare_paths(
+                    expected.get(key),
+                    actual.get(key),
+                    builtin.and_then(|value| value.get(key)),
+                    &append_key(path, key),
+                    resolved,
+                    differences,
+                );
+            }
+        }
+        (Some(Value::Array(expected)), Some(Value::Array(actual))) => {
+            for index in 0..expected.len().max(actual.len()) {
+                compare_paths(
+                    expected.get(index),
+                    actual.get(index),
+                    builtin.and_then(|value| value.get(index)),
+                    &append_key(path, &index.to_string()),
+                    resolved,
+                    differences,
+                );
+            }
+        }
+        (None, Some(Value::Object(actual))) => {
+            for (key, value) in actual {
+                compare_paths(
+                    None,
+                    Some(value),
+                    builtin.and_then(|value| value.get(key)),
+                    &append_key(path, key),
+                    resolved,
+                    differences,
+                );
+            }
+        }
+        (None, Some(Value::Array(actual))) => {
+            for (index, value) in actual.iter().enumerate() {
+                compare_paths(
+                    None,
+                    Some(value),
+                    builtin.and_then(|value| value.get(index)),
+                    &append_key(path, &index.to_string()),
+                    resolved,
+                    differences,
+                );
+            }
+        }
+        (None, Some(_)) => {}
+        _ => differences.push(format!("{path}: expected {expected:?}, got {actual:?}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1376,6 +1499,18 @@ fn deep_merges_nested_objects_records_and_unknown_keys() {
     );
     assert!(manager.get_show_images());
 
+    let mut expected = json!({
+        "compaction": {
+            "reserveTokens": 8192,
+            "modelOverrides": { "a/b": { "reserveTokens": 1, "keepRecentTokens": 2 } },
+        },
+        "modelThinkingLevels": { "p/a": "high" },
+        "terminal": { "showImages": true },
+        "extensionSetting": { "a": 1, "nested": { "x": 1, "y": 2 }, "b": 2 },
+        "theme": "dark",
+    });
+    assert_effective_settings(&manager, &expected);
+
     manager.apply_overrides(
         serde_json::from_value(json!({
             "compaction": {
@@ -1390,25 +1525,17 @@ fn deep_merges_nested_objects_records_and_unknown_keys() {
         .expect("overrides"),
     );
 
-    let settings = manager.get_settings();
+    expected["compaction"]["modelOverrides"]["a/b"]["keepRecentTokens"] = json!(9);
+    expected["compaction"]["modelOverrides"]["c/d"] = json!({ "reserveTokens": 5 });
+    expected["modelThinkingLevels"]["p/b"] = json!("low");
+    expected["terminal"]["clearOnShrink"] = json!(true);
+    assert_effective_settings(&manager, &expected);
     assert_eq!(
-        kiana_json::js_object::stringify(
-            &serde_json::to_value(settings.compaction.as_ref().expect("compaction")).expect("json")
-        ),
-        r#"{"reserveTokens":8192,"modelOverrides":{"a/b":{"reserveTokens":1,"keepRecentTokens":9},"c/d":{"reserveTokens":5}}}"#
-    );
-    assert_eq!(
-        settings.model_thinking_levels.as_ref(),
+        manager.get_settings().model_thinking_levels.as_ref(),
         Some(&indexmap::IndexMap::from([
             ("p/a".to_string(), ModelThinkingLevel::High),
             ("p/b".to_string(), ModelThinkingLevel::Low),
         ]))
-    );
-    assert_eq!(
-        kiana_json::js_object::stringify(
-            &serde_json::to_value(settings.terminal.as_ref().expect("terminal")).expect("json")
-        ),
-        r#"{"showImages":true,"clearOnShrink":true}"#
     );
 }
 
@@ -1989,10 +2116,7 @@ fn spreads_a_top_level_array_into_index_keys() {
     write_file(&dirs.global_settings_path(), "[1,2]");
 
     let manager = dirs.manager();
-    assert_eq!(
-        serde_json::to_value(manager.get_settings()).expect("json"),
-        json!({ "0": 1, "1": 2 })
-    );
+    assert_effective_settings(&manager, &json!({ "0": 1, "1": 2 }));
     // TS: `[1,2]`（数组）；Rust 的类型化返回只能给出同一个展开对象。
     assert_eq!(
         serde_json::to_value(manager.get_global_settings()).expect("json"),

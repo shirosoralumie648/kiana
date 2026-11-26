@@ -1,8 +1,6 @@
 //! 分层配置：来源、递归合并、`origins()`、`fingerprint()` 与 managed policy。
 //!
-//! `SettingsManager` 只认识 global（用户）与 project 两个作用域，而且它的写回路径是
-//! 字节级、面向“外部编辑保留”的。本模块是另一条**只读**的解析路径：把系统、管理员、
-//! 企业、用户、项目、项目本地、命令行与会话八类来源按优先级合并成一份有效配置，并
+//! 本模块按优先级合并内置默认值、文件和内存覆盖层，并
 //! 回答三个问题：
 //!
 //! 1. 这个值最终从哪一层来？—— [`MergedConfig::origins`]；
@@ -46,29 +44,54 @@
 //!
 //! # 与 `SettingsManager` 的关系
 //!
-//! 本模块**不**替换 `SettingsManager` 的加载/写回路径，也不修改 `settings.json`
-//! 的字节。接线方式是：启动时把各层文件（或内存值）交给 [`ConfigLayers::resolve`]，
-//! 把 `MergedConfig::value()` 当作有效设置、把 `origins()`/`fingerprint()` 用于“值为
-//! 什么来自这里”的展示与缓存失效。把有效值回灌 `SettingsManager` 属于后续接线
-//! （见 `docs/history/porting/handoffs/phase-03.md`）。
+//! `SettingsManager` 将 Builtin、User、Project 与临时覆盖交给 [`ConfigLayers::resolve`]，
+//! 按原作用域读写文件。会话暂时独立装配管理员层与项目本地层。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::settings::key_path::{child_key_path, index_key_path};
+use crate::settings::schema::Settings;
 use crate::settings::strict::{
     StrictDiagnostic, StrictDiagnosticKind, parse_strict_settings, strict_settings_schema,
 };
+use crate::settings::tools::is_tool_modifier_value;
+
+/// 可注入的主机与用户配置路径。项目文件从调用方提供的 cwd 解析。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPaths {
+    /// 主机配置目录，其中的 `settings.json` 是 System 层。
+    pub system_dir: PathBuf,
+    /// Managed 层文件。
+    pub managed_settings: PathBuf,
+    /// Enterprise 层文件。
+    pub enterprise_settings: PathBuf,
+    /// User 层文件。
+    pub user_settings: PathBuf,
+}
+
+impl Default for ConfigPaths {
+    fn default() -> Self {
+        let system_dir = system_config_dir();
+        Self {
+            managed_settings: system_dir.join("managed-settings.json"),
+            enterprise_settings: system_dir.join("enterprise-settings.json"),
+            system_dir,
+            user_settings: kiana_core::config::get_settings_path(),
+        }
+    }
+}
 
 /// 配置来源（按优先级从低到高）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ConfigLayerSource {
-    /// 程序内置默认值（`Settings::default()` 等）。
+    /// 程序内置默认值（`SettingsDefaults`）。
     Builtin,
     /// 主机级配置（Unix `/etc/kiana`，Windows `%ProgramData%\kiana`）。
     System,
@@ -76,7 +99,7 @@ pub enum ConfigLayerSource {
     Managed,
     /// 企业云/策略包下发的配置。
     Enterprise,
-    /// 用户配置（`~/.kiana/settings.json`）。
+    /// 用户配置（默认 `~/.kiana/agent/settings.json`）。
     User,
     /// 项目配置（`<cwd>/.kiana/settings.json`）。
     Project,
@@ -152,14 +175,19 @@ impl ConfigLayerSource {
     /// Project / Local 用 `cwd/.kiana/...`。System / Managed / Enterprise 在 Unix 用
     /// `/etc/kiana/...`，Windows 用 `%ProgramData%\kiana\...`。
     pub fn standard_path(self, cwd: &Path) -> Option<PathBuf> {
+        self.standard_path_with(&ConfigPaths::default(), cwd)
+    }
+
+    /// 使用显式路径计算文件层的位置。内存层返回 `None`。
+    pub fn standard_path_with(self, paths: &ConfigPaths, cwd: &Path) -> Option<PathBuf> {
         match self {
             Self::Builtin | Self::CliFlag | Self::Session => None,
-            Self::User => Some(user_settings_path()),
+            Self::User => Some(paths.user_settings.clone()),
             Self::Project => Some(crate::settings::permissions::project_settings_path(cwd)),
             Self::Local => Some(crate::settings::permissions::local_settings_path(cwd)),
-            Self::System => Some(system_config_dir().join("settings.json")),
-            Self::Managed => Some(system_config_dir().join("managed-settings.json")),
-            Self::Enterprise => Some(system_config_dir().join("enterprise-settings.json")),
+            Self::System => Some(paths.system_dir.join("settings.json")),
+            Self::Managed => Some(paths.managed_settings.clone()),
+            Self::Enterprise => Some(paths.enterprise_settings.clone()),
         }
     }
 }
@@ -168,15 +196,6 @@ impl std::fmt::Display for ConfigLayerSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
     }
-}
-
-/// 用户配置路径：`<agent-dir>/settings.json`（通常是 `~/.kiana/agent/settings.json`，
-/// 可用 `KIANA_CODING_AGENT_DIR` 覆盖）。
-///
-/// 直接复用 `kiana_core::config::get_settings_path`，避免与 `SettingsManager` 的实际
-/// 读写路径出现分叉。
-fn user_settings_path() -> PathBuf {
-    kiana_core::config::get_settings_path()
 }
 
 /// 系统级配置目录。
@@ -326,6 +345,11 @@ impl ConfigLayer {
         self.value.as_object().is_none_or(Map::is_empty)
     }
 
+    /// 对本层完整 JSON 内容生成 SHA-256 指纹。路径与对象键顺序不参与计算。
+    pub fn fingerprint(&self) -> String {
+        layer_fingerprint(self)
+    }
+
     /// 从文件加载。
     ///
     /// 文件不存在返回 `Ok(None)`（调用方跳过该层）；IO 错误与 JSON 语法错误返回
@@ -428,10 +452,33 @@ fn describe_value(value: &Value) -> &'static str {
     }
 }
 
+/// 会阻止发布有效配置的层栈错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigLayersError {
+    /// 策略文件由更高版本的设置格式生成。
+    #[error("Policy settings file {path} uses version {found}; supported version is {supported}")]
+    PolicyVersionTooNew {
+        /// 出错的策略文件。
+        path: PathBuf,
+        /// 文件声明的版本。
+        found: u64,
+        /// 支持的最高版本。
+        supported: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum MergeMode {
+    #[default]
+    Layered,
+    SettingsV0,
+}
+
 /// 多层配置集合。
 #[derive(Debug, Clone, Default)]
 pub struct ConfigLayers {
-    layers: Vec<ConfigLayer>,
+    layers: Arc<Vec<ConfigLayer>>,
+    mode: MergeMode,
 }
 
 impl ConfigLayers {
@@ -440,15 +487,39 @@ impl ConfigLayers {
         Self::default()
     }
 
+    pub(super) fn for_settings_manager() -> Self {
+        Self {
+            mode: MergeMode::SettingsV0,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn replace_layer(&mut self, layer: ConfigLayer) {
+        let layers = Arc::make_mut(&mut self.layers);
+        if let Some(existing) = layers.iter_mut().find(|item| item.source == layer.source) {
+            *existing = layer;
+        } else {
+            let index = layers
+                .iter()
+                .position(|item| item.source.precedence() > layer.source.precedence())
+                .unwrap_or(layers.len());
+            layers.insert(index, layer);
+        }
+    }
+
+    pub(super) fn remove_source(&mut self, source: ConfigLayerSource) {
+        Arc::make_mut(&mut self.layers).retain(|layer| layer.source != source);
+    }
+
     /// 追加一层。同一来源可以出现多次，按追加顺序合并（后追加的更高）。
     pub fn push(&mut self, layer: ConfigLayer) -> &mut Self {
-        self.layers.push(layer);
+        Arc::make_mut(&mut self.layers).push(layer);
         self
     }
 
     /// 链式追加。
     pub fn with_layer(mut self, layer: ConfigLayer) -> Self {
-        self.layers.push(layer);
+        self.push(layer);
         self
     }
 
@@ -470,10 +541,23 @@ impl ConfigLayers {
         Self::load_standard_filtered(cwd, |_| true)
     }
 
+    /// 按注入路径加载存在的文件层，逐层返回加载错误。
+    pub fn with_paths(cwd: &Path, paths: &ConfigPaths) -> (Self, Vec<LayerLoadError>) {
+        Self::load_filtered_with_paths(cwd, paths, |_| true)
+    }
+
     /// 同 [`Self::load_standard`]，但按来源过滤（例如项目未受信时跳过
     /// Project/Local 层）。
     pub fn load_standard_filtered(
         cwd: &Path,
+        include: impl Fn(ConfigLayerSource) -> bool,
+    ) -> (Self, Vec<LayerLoadError>) {
+        Self::load_filtered_with_paths(cwd, &ConfigPaths::default(), include)
+    }
+
+    fn load_filtered_with_paths(
+        cwd: &Path,
+        paths: &ConfigPaths,
         include: impl Fn(ConfigLayerSource) -> bool,
     ) -> (Self, Vec<LayerLoadError>) {
         let mut layers = Self::new();
@@ -482,7 +566,7 @@ impl ConfigLayers {
             if !include(source) {
                 continue;
             }
-            let Some(path) = source.standard_path(cwd) else {
+            let Some(path) = source.standard_path_with(paths, cwd) else {
                 continue;
             };
             let mode = LayerLoadMode::default_for(source);
@@ -502,10 +586,8 @@ impl ConfigLayers {
     /// 层按 [`ConfigLayerSource::precedence`] 排序（同优先级保持追加顺序），
     /// 低层先、高层后。`origins` 只记录叶值与数组下标的胜出来源；容器 key（例如
     /// `permissions`）由 [`MergedConfig::origin`] 汇总其后代里优先级最高的来源。
-    pub fn resolve(&self) -> MergedConfig {
-        let mut ordered: Vec<&ConfigLayer> = self.layers.iter().collect();
-        // 稳定排序：同来源/同优先级按追加顺序。
-        ordered.sort_by_key(|layer| layer.source.precedence());
+    pub fn resolve(&self) -> Result<MergedConfig, ConfigLayersError> {
+        let ordered = ordered_layers(&self.layers);
 
         let mut value = Value::Object(Map::new());
         let mut origins = BTreeMap::new();
@@ -516,7 +598,8 @@ impl ConfigLayers {
                 "",
                 layer.source,
                 &mut origins,
-                &mut Vec::new(),
+                0,
+                self.mode,
             );
         }
 
@@ -528,31 +611,25 @@ impl ConfigLayers {
             .iter()
             .flat_map(|layer| layer.diagnostics.iter().cloned())
             .collect();
-        let layer_fingerprints = ordered
-            .iter()
-            .map(|layer| LayerFingerprint {
-                source: layer.source,
-                path: layer.path.clone(),
-                fingerprint: layer_fingerprint(layer),
-            })
-            .collect();
-        let fingerprint = aggregate_fingerprint(&ordered);
-
-        MergedConfig {
+        Ok(MergedConfig {
             value,
             origins,
-            layer_fingerprints,
-            fingerprint,
+            fingerprints: ConfigFingerprints {
+                layers: Arc::clone(&self.layers),
+                computed: OnceLock::new(),
+            },
             diagnostics,
             policy,
             policy_conflicts,
-        }
+        })
     }
+}
 
-    /// [`Self::resolve`] 的别名。
-    pub fn merge(&self) -> MergedConfig {
-        self.resolve()
-    }
+fn ordered_layers(layers: &[ConfigLayer]) -> Vec<&ConfigLayer> {
+    let mut ordered: Vec<_> = layers.iter().collect();
+    // 稳定排序使同来源的层保留追加顺序。
+    ordered.sort_by_key(|layer| layer.source.precedence());
+    ordered
 }
 
 /// 单层的指纹。
@@ -566,19 +643,54 @@ pub struct LayerFingerprint {
     pub fingerprint: String,
 }
 
+/// setter 发布配置时保留层输入，读取指纹时再做 canonical JSON 序列化和哈希。
+#[derive(Debug, Clone)]
+struct ConfigFingerprints {
+    layers: Arc<Vec<ConfigLayer>>,
+    computed: OnceLock<(Vec<LayerFingerprint>, String)>,
+}
+
+impl ConfigFingerprints {
+    fn get(&self) -> &(Vec<LayerFingerprint>, String) {
+        self.computed.get_or_init(|| {
+            let ordered = ordered_layers(&self.layers);
+            let per_layer = ordered
+                .iter()
+                .map(|layer| LayerFingerprint {
+                    source: layer.source,
+                    path: layer.path.clone(),
+                    fingerprint: layer.fingerprint(),
+                })
+                .collect();
+            (per_layer, aggregate_fingerprint(&ordered))
+        })
+    }
+}
+
+impl PartialEq for ConfigFingerprints {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.layers, &other.layers) || self.get() == other.get()
+    }
+}
+
 /// 合并后的有效配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedConfig {
     value: Value,
     origins: BTreeMap<String, ConfigLayerSource>,
-    layer_fingerprints: Vec<LayerFingerprint>,
-    fingerprint: String,
+    fingerprints: ConfigFingerprints,
     diagnostics: Vec<StrictDiagnostic>,
     policy: ManagedPolicy,
     policy_conflicts: Vec<ManagedPolicyConflict>,
 }
 
 impl MergedConfig {
+    /// 从有效 JSON 对象构造宽松的类型化设置视图。
+    pub fn to_settings(&self) -> Settings {
+        serde_json::from_value(self.value.clone())
+            .expect("the effective configuration is a JSON object with permissive settings fields")
+    }
+
     /// 合并后的有效 JSON 对象。
     pub fn value(&self) -> &Value {
         &self.value
@@ -611,12 +723,12 @@ impl MergedConfig {
 
     /// 每层 canonical JSON 的 SHA256（按优先级从低到高）。
     pub fn layer_fingerprints(&self) -> &[LayerFingerprint] {
-        &self.layer_fingerprints
+        &self.fingerprints.get().0
     }
 
     /// 整体指纹：`sha256:<hex>`，对键序不敏感，改任一有效值都会变。
     pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
+        &self.fingerprints.get().1
     }
 
     /// 各层严格诊断（按优先级从低到高）。
@@ -645,18 +757,21 @@ fn merge_value_into(
     path: &str,
     source: ConfigLayerSource,
     origins: &mut BTreeMap<String, ConfigLayerSource>,
-    ancestors: &mut Vec<String>,
+    depth: usize,
+    mode: MergeMode,
 ) {
     // 防止恶意/意外的深层嵌套耗尽栈：超过上限后整体替换并记录最深层来源。
-    if !path.is_empty() && ancestors.len() >= MAX_MERGE_DEPTH {
+    if !path.is_empty() && depth >= MAX_MERGE_DEPTH {
         *base = overlay.clone();
         clear_descendant_origins(origins, path);
         record_tree_origins(origins, path, overlay, source);
         return;
     }
     if let (Value::Object(base_object), Value::Object(overlay_object)) = (&mut *base, overlay) {
-        ancestors.push(path.to_string());
         for (key, overlay_value) in overlay_object {
+            if depth == 0 && matches!(key.as_str(), "$schema" | "settingsVersion" | "profiles") {
+                continue;
+            }
             let child_path = child_key_path(path, key);
             match base_object.get_mut(key) {
                 Some(base_value) => merge_value_into(
@@ -665,7 +780,8 @@ fn merge_value_into(
                     &child_path,
                     source,
                     origins,
-                    ancestors,
+                    depth + 1,
+                    mode,
                 ),
                 None => {
                     record_tree_origins(origins, &child_path, overlay_value, source);
@@ -673,26 +789,28 @@ fn merge_value_into(
                 }
             }
         }
-        ancestors.pop();
         return;
     }
+    let dedup =
+        matches!(mode, MergeMode::Layered) && array_merge_mode(path) == ArrayMergeMode::ConcatDedup;
+    // v0 的普通数组整体替换，纯 defaultTools 修饰符列表保留顺序及重复项。
     if let (Value::Array(base_items), Value::Array(overlay_items)) = (&mut *base, overlay)
-        && array_merge_mode(path) == ArrayMergeMode::ConcatDedup
+        && (dedup
+            || (matches!(mode, MergeMode::SettingsV0)
+                && path == "defaultTools"
+                && overlay_items.iter().all(is_tool_modifier_value)))
     {
         for overlay_item in overlay_items {
-            match base_items.iter().position(|item| item == overlay_item) {
-                Some(index) => {
-                    // 高层重复声明同一个元素：值不变，但胜出来源变成高层。
-                    let item_path = index_key_path(path, index);
-                    record_tree_origins(origins, &item_path, overlay_item, source);
-                }
-                None => {
-                    let index = base_items.len();
-                    base_items.push(overlay_item.clone());
-                    let item_path = index_key_path(path, index);
-                    record_tree_origins(origins, &item_path, overlay_item, source);
-                }
-            }
+            let existing = dedup
+                .then(|| base_items.iter().position(|item| item == overlay_item))
+                .flatten();
+            let index = existing.unwrap_or_else(|| {
+                let index = base_items.len();
+                base_items.push(overlay_item.clone());
+                index
+            });
+            // 去重时，高层重复声明同一个元素也会更新胜出来源。
+            record_tree_origins(origins, &index_key_path(path, index), overlay_item, source);
         }
         return;
     }
@@ -740,7 +858,7 @@ fn clear_descendant_origins(origins: &mut BTreeMap<String, ConfigLayerSource>, p
         return;
     }
     let prefix = format!("{path}.");
-    origins.retain(|candidate, _| !candidate.starts_with(&prefix));
+    origins.retain(|candidate, _| candidate != path && !candidate.starts_with(&prefix));
 }
 
 // ---------------------------------------------------------------------------
@@ -761,7 +879,7 @@ pub fn canonical_json(value: &Value) -> String {
                 if index > 0 {
                     output.push(',');
                 }
-                output.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into()));
+                output.push_str(&kiana_json::js_string::js_quote(key));
                 output.push(':');
                 output.push_str(&canonical_json(&object[key]));
             }
@@ -779,7 +897,7 @@ pub fn canonical_json(value: &Value) -> String {
             output.push(']');
             output
         }
-        other => serde_json::to_string(other).unwrap_or_else(|_| "null".into()),
+        other => kiana_json::js_object::stringify(other),
     }
 }
 
@@ -1365,7 +1483,8 @@ fn merge_policy_subtree(layers: &[&ConfigLayer], key: &str) -> Option<Value> {
                 key,
                 layer.source,
                 &mut origins,
-                &mut Vec::new(),
+                0,
+                MergeMode::Layered,
             );
         }
     }
@@ -1548,7 +1667,7 @@ mod tests {
                 json!({"theme": source.as_str(), "nested": {"value": source.as_str()}}),
             ));
         }
-        let merged = layers.resolve();
+        let merged = layers.resolve().unwrap();
         assert_eq!(merged.value()["theme"], json!("session"));
         assert_eq!(merged.value()["nested"]["value"], json!("session"));
         assert_eq!(merged.origin("theme"), Some(ConfigLayerSource::Session));
@@ -1570,7 +1689,8 @@ mod tests {
                 ConfigLayerSource::Project,
                 json!({"permissions": {"mode": "read-only"}}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(merged.value()["permissions"]["mode"], json!("read-only"));
         assert_eq!(merged.value()["permissions"]["allow"], json!(["read"]));
         assert_eq!(merged.value()["theme"], json!("dark"));
@@ -1628,7 +1748,8 @@ mod tests {
                 ConfigLayerSource::Project,
                 json!({"permissions": {"deny": ["b", "c"], "addDirs": ["/two"]}}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.value()["permissions"]["deny"],
             json!(["a", "b", "c"])
@@ -1659,7 +1780,8 @@ mod tests {
                 ConfigLayerSource::Project,
                 json!({"npmCommand": ["pnpm", "install"]}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(merged.value()["npmCommand"], json!(["pnpm", "install"]));
         assert_eq!(
             merged.origin("npmCommand"),
@@ -1674,20 +1796,23 @@ mod tests {
                 ConfigLayerSource::User,
                 json!({"a": 1, "b": {"c": 2, "d": 3}}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         let second = ConfigLayers::new()
             .with_layer(layer(
                 ConfigLayerSource::User,
                 json!({"b": {"d": 3, "c": 2}, "a": 1}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(first.fingerprint(), second.fingerprint());
         let changed = ConfigLayers::new()
             .with_layer(layer(
                 ConfigLayerSource::User,
                 json!({"a": 1, "b": {"c": 99, "d": 3}}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_ne!(first.fingerprint(), changed.fingerprint());
         assert_eq!(first.layer_fingerprints().len(), 1);
         assert!(first.fingerprint().starts_with("sha256:"));
@@ -1717,7 +1842,8 @@ mod tests {
                     "deniedMcpServers": [{"serverName": "user-denied"}]
                 }),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         let policy = merged.policy();
         assert!(policy.allow_managed_permission_rules_only);
         assert!(policy.allow_managed_hooks_only);
@@ -1768,7 +1894,8 @@ mod tests {
                 ConfigLayerSource::Project,
                 json!({"deniedMcpServers": [{"serverName": "shared"}]}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.policy().mcp_server_decision("docs", None, None),
             McpServerDecision::Allowed
@@ -1801,7 +1928,8 @@ mod tests {
                     }
                 }),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.policy().mcp_server_decision("docs", None, None),
             McpServerDecision::Allowed
@@ -1825,7 +1953,8 @@ mod tests {
                 // 类型错误：作者显然想限制 MCP，不能退化成「没有配置」。
                 json!({"allowedMcpServers": {"serverName": "docs"}}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.policy().mcp_server_decision("docs", None, None),
             McpServerDecision::Denied
@@ -1846,7 +1975,8 @@ mod tests {
                     "deniedMcpServers": null
                 }),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.policy().mcp_server_decision("docs", None, None),
             McpServerDecision::Unspecified,
@@ -1862,7 +1992,8 @@ mod tests {
                 ConfigLayerSource::Project,
                 json!({"deniedMcpServers": [42]}),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.policy().mcp_server_decision("docs", None, None),
             McpServerDecision::Denied,
@@ -1895,7 +2026,8 @@ mod tests {
                     }
                 }),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         let permissions = &merged.value()["permissions"];
         // allow/ask 只来自 managed。
         assert_eq!(permissions["allow"], json!(["bash"]));
@@ -1927,7 +2059,8 @@ mod tests {
                     "hooks": {"PreToolUse": [{"matcher": "read"}]}
                 }),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.value()["hooks"]["PreToolUse"],
             json!([{"matcher": "read"}])
@@ -1944,7 +2077,8 @@ mod tests {
                     "deniedMcpServers": [{"serverName": "both"}]
                 }),
             ))
-            .resolve();
+            .resolve()
+            .unwrap();
         assert_eq!(
             merged.policy().mcp_server_decision("docs", None, None),
             McpServerDecision::Allowed
@@ -2053,7 +2187,8 @@ mod tests {
         let merged = ConfigLayers::new()
             .with_layer(layer(ConfigLayerSource::User, json!({"a": 1})))
             .with_layer(layer(ConfigLayerSource::Project, json!({"b": 2})))
-            .resolve();
+            .resolve()
+            .unwrap();
         let fingerprints = merged.layer_fingerprints();
         assert_eq!(fingerprints.len(), 2);
         assert_eq!(fingerprints[0].source, ConfigLayerSource::User);

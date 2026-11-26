@@ -1,0 +1,10 @@
+{
+  "custom": {
+    "nested": {
+      "one": 1
+    },
+    "shared": "user",
+    "onlyUser": true
+  },
+  "12": "twelve"
+}

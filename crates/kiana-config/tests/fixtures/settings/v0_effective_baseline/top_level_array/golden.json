@@ -1,0 +1,9 @@
+{
+  "0": "first",
+  "1": {
+    "fromUser": true,
+    "fromProject": true
+  },
+  "2": 123,
+  "theme": "dark"
+}

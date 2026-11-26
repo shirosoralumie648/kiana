@@ -1,0 +1,10 @@
+{
+  "enabledModels": [
+    "shared",
+    "project-a"
+  ],
+  "extensions": [],
+  "custom": [
+    "c"
+  ]
+}

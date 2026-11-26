@@ -127,12 +127,14 @@ pub(super) fn strip_null_permission_fields(value: JsonValue) -> JsonValue {
 /// managed 文件错误、未知字段等信息并入启动诊断。
 pub fn session_config_diagnostics(settings_manager: &SettingsManager, cwd: &str) -> Vec<String> {
     let (layers, errors) = load_session_config_layers(settings_manager, cwd);
-    let effective = layers.resolve();
-    errors
-        .iter()
-        .map(ToString::to_string)
-        .chain(effective.diagnostics().iter().map(ToString::to_string))
-        .collect()
+    let mut diagnostics: Vec<_> = errors.iter().map(ToString::to_string).collect();
+    match layers.resolve() {
+        Ok(effective) => {
+            diagnostics.extend(effective.diagnostics().iter().map(ToString::to_string))
+        }
+        Err(error) => diagnostics.push(error.to_string()),
+    }
+    diagnostics
 }
 
 /// 权限模式 → 执行策略 + 沙箱 manager。

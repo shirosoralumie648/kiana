@@ -1,0 +1,13 @@
+{
+  "queueMode": "all",
+  "websockets": true,
+  "skills": {
+    "enableSkillCommands": false,
+    "customDirectories": [
+      "/skills"
+    ]
+  },
+  "retry": {
+    "maxDelayMs": 22000
+  }
+}
