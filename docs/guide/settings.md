@@ -273,6 +273,17 @@ $EDITOR ~/.kiana/agent/settings.json
 
 `env` 的值经校验后保存在分层配置中，尚未注入子进程。现有设置文件无需迁移。要回滚，从设置文件删除 `env` 和 `profiles`。
 
+### 弃用键
+
+严格校验读取迁移前的配置文本，用 `deprecated-key` 警告标出旧键的位置，并建议使用下表中的现行键。策略层中的弃用诊断同样是警告，字段类型仍按原有规则校验。`shellPath` 仍是现行键。
+
+| 弃用键 | 现行键 | 迁移规则 |
+| --- | --- | --- |
+| `queueMode` | `steeringMode` | `steeringMode` 缺失时移动旧值。两键并存时保留 `steeringMode` 和旧键。 |
+| `websockets` | `transport` | `transport` 缺失时将 `true` 转为 `websocket`、`false` 转为 `sse`，并删除旧键。已有 `transport` 时保留两键。 |
+| `retry.maxDelayMs` | `retry.provider.maxRetryDelayMs` | 目标缺失或为 `null` 时迁移旧键的数值。已有非 `null` 的目标值优先，旧键总会移除。 |
+| `skills`（对象形式） | `skills`（数组形式） | 非空的 `customDirectories` 数组替换 `skills`，否则移除旧对象。`enableSkillCommands`、`activationTtlSeconds` 和 `activationTtl` 分别填入缺失的顶层 `enableSkillCommands`、`skillActivationTtlSeconds` 和 `skillActivationTtl`。 |
+
 ## 嵌套键参考
 
 ### `compaction`
@@ -305,7 +316,7 @@ $EDITOR ~/.kiana/agent/settings.json
 | `provider.maxRetries` | number | — | provider 层最大重试次数 |
 | `provider.maxRetryDelayMs` | number | `60000` | provider 层最大重试延迟（毫秒） |
 
-旧键 `retry.maxDelayMs` 会在加载迁移中写入 `retry.provider.maxRetryDelayMs`。
+加载时会移除旧键 `retry.maxDelayMs`。当 `retry.provider.maxRetryDelayMs` 缺失或为 `null` 时，迁移会用旧键的数值填充它。
 
 ### `terminal`
 

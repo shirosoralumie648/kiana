@@ -1,7 +1,7 @@
 //! Help for diagnostics that can point to a specific settings format or guide.
 
 use super::strict::StrictDiagnosticKind::{
-    self, InvalidType, InvalidValue, ParseError, UnknownField,
+    self, DeprecatedKey, InvalidType, InvalidValue, ParseError, UnknownField,
 };
 
 const SETTINGS_DOC: &str = "docs/guide/settings.md";
@@ -44,7 +44,7 @@ pub(super) fn for_diagnostic(key_path: &str, kind: StrictDiagnosticKind) -> Vali
     };
 
     let doc_link = match kind {
-        InvalidType | InvalidValue | UnknownField => {
+        DeprecatedKey | InvalidType | InvalidValue | UnknownField => {
             let section = key_path.split('.').next().unwrap_or_default();
             Some(match section {
                 "permissions" => PERMISSIONS_DOC,

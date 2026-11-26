@@ -410,7 +410,8 @@ impl ConfigLayer {
                 (parse_manager_layer(source, path, text)?, Vec::new())
             }
             (false, LayerLoadMode::Lenient) => {
-                let value = serde_json::from_str(&text).map_err(|error| {
+                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                let value = serde_json::from_str(text).map_err(|error| {
                     layer_parse_error(
                         source,
                         path,
@@ -424,7 +425,7 @@ impl ConfigLayer {
             (_, LayerLoadMode::Strict) => {
                 parse_strict_settings(path, &text, resolved_layer_schema()).map_err(
                     |mut diagnostic| {
-                        diagnostic.severity = severity_for_source(source);
+                        diagnostic.severity = severity_for_source(source, diagnostic.kind);
                         LayerLoadError::Parse(diagnostic)
                     },
                 )?
@@ -441,7 +442,7 @@ impl ConfigLayer {
         // 从文件加载时就确定严重性，直接读取层诊断和读取合并诊断的调用方看到相同结果。
         for diagnostic in &mut diagnostics {
             if !is_settings_record_path(&diagnostic.key_path) {
-                diagnostic.severity = severity_for_source(source);
+                diagnostic.severity = severity_for_source(source, diagnostic.kind);
             }
         }
         if migrate && (mode == LayerLoadMode::Lenient || value.is_object()) {
@@ -572,8 +573,8 @@ fn resolved_layer_schema() -> &'static FieldSchema {
     })
 }
 
-fn severity_for_source(source: ConfigLayerSource) -> Severity {
-    if source.is_policy_source() {
+fn severity_for_source(source: ConfigLayerSource, kind: StrictDiagnosticKind) -> Severity {
+    if source.is_policy_source() && kind != StrictDiagnosticKind::DeprecatedKey {
         Severity::Error
     } else {
         Severity::Warning
@@ -584,7 +585,7 @@ fn diagnostic_for_source(
     source: ConfigLayerSource,
     mut diagnostic: StrictDiagnostic,
 ) -> StrictDiagnostic {
-    diagnostic.severity = severity_for_source(source);
+    diagnostic.severity = severity_for_source(source, diagnostic.kind);
     diagnostic
 }
 

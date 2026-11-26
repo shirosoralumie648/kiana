@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use kiana_permissions::PermissionMode;
 use serde_json::{Map, Value};
 
+use crate::settings::deprecated;
 use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::schema::{MAX_SAFE_INTEGER, Settings};
 use crate::settings::validation_tips;
@@ -55,6 +56,8 @@ pub enum StrictDiagnosticKind {
     ParseError,
     /// schema 里没有这个字段。
     UnknownField,
+    /// 已弃用的键或值形状。
+    DeprecatedKey,
     /// 字段类型不对（例如 `permissions` 写成数组）。
     InvalidType,
     /// 类型对但值不在允许集合里（例如 `transport: "ws"`）。
@@ -69,6 +72,7 @@ impl StrictDiagnosticKind {
         match self {
             Self::ParseError => "parse-error",
             Self::UnknownField => "unknown-field",
+            Self::DeprecatedKey => "deprecated-key",
             Self::InvalidType => "invalid-type",
             Self::InvalidValue => "invalid-value",
             Self::LayerRejected => "layer-rejected",
@@ -664,6 +668,7 @@ pub fn parse_strict_settings(
     text: &str,
     schema: &FieldSchema,
 ) -> Result<(Value, Vec<StrictDiagnostic>), Box<StrictDiagnostic>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let value: Value = serde_json::from_str(text).map_err(|error| {
         let diagnostic = StrictDiagnostic::new(
             file.to_path_buf(),
@@ -793,7 +798,28 @@ fn visit_issues<B>(
             }
             for (key, child_value) in object {
                 let child_path = mode.child(path, key);
-                if let Some(child_schema) = schema.fields.get(key) {
+                if mode == ValidationMode::Strict
+                    && let Some(deprecated_key) = deprecated::lookup(&child_path, child_value)
+                {
+                    report(
+                        &child_path,
+                        ValidationIssue {
+                            kind: StrictDiagnosticKind::DeprecatedKey,
+                            message: format!(
+                                "`{}` is deprecated. {}",
+                                deprecated_key.path, deprecated_key.note
+                            ),
+                            suggestion: Some(deprecated_key.replacement.to_owned()),
+                        },
+                    )?;
+                    visit_issues(
+                        child_value,
+                        &deprecated_key.input_schema(),
+                        &child_path,
+                        mode,
+                        report,
+                    )?;
+                } else if let Some(child_schema) = schema.fields.get(key) {
                     visit_issues(child_value, child_schema, &child_path, mode, report)?;
                 } else if !schema.allow_unknown && mode == ValidationMode::Strict {
                     report(
@@ -1039,8 +1065,11 @@ fn diagnostic_at(
         issue.message,
     );
     if let Some(span) = spans.location(path) {
-        let position = if issue.kind == StrictDiagnosticKind::UnknownField
-            || (issue.kind == StrictDiagnosticKind::InvalidValue && path.starts_with("env."))
+        let position = if matches!(
+            issue.kind,
+            StrictDiagnosticKind::UnknownField | StrictDiagnosticKind::DeprecatedKey
+        ) || (issue.kind == StrictDiagnosticKind::InvalidValue
+            && path.starts_with("env."))
         {
             span.key
         } else {
@@ -1068,6 +1097,7 @@ struct JsonSpanIndex {
 
 impl JsonSpanIndex {
     fn build(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut scanner = Scanner::new(text);
         let mut spans = BTreeMap::new();
         if scanner.skip_value("", &mut spans, 0).is_none() {

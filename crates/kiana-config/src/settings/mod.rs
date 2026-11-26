@@ -100,6 +100,7 @@
 pub mod cli_overrides;
 pub mod compaction;
 pub mod defaults;
+pub mod deprecated;
 pub mod diagnostics;
 pub mod key_path;
 pub mod layers;

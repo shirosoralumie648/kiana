@@ -1,16 +1,18 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use kiana_config::settings::deprecated::DEPRECATED_KEYS;
 use kiana_config::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, ConfigPaths, LayerLoadError, LayerLoadMode,
     McpServerDecision,
 };
+use kiana_config::settings::migrations::migrate_settings;
 use kiana_config::settings::schema::{Settings, SettingsInput, settings_schema_accepts};
 use kiana_config::settings::strict::{
     FieldKind, FieldSchema, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
     parse_strict_settings, strict_settings_schema,
 };
-use kiana_json::js_object::stringify_pretty;
+use kiana_json::js_object::{stringify, stringify_pretty};
 use serde_json::{Value, json};
 
 const SOURCE: &str = "settings.json";
@@ -152,6 +154,232 @@ fn boolean_validator_and_strict_agree_on_known_keys() {
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].code, "unknown-field");
     assert_eq!(diagnostics[0].key_path, "extensionSetting");
+}
+
+#[test]
+fn deprecated_migration_keys_warn_before_migration() {
+    let (mut value, diagnostics) = validate(
+        r#"{"queueMode":"all","websockets":true,"retry":{"maxDelayMs":1000},"shellPath":"/bin/zsh"}"#,
+    );
+    assert_eq!(diagnostics.len(), 3);
+    for (diagnostic, (path, replacement)) in diagnostics.iter().zip([
+        ("queueMode", "steeringMode"),
+        ("websockets", "transport"),
+        ("retry.maxDelayMs", "retry.provider.maxRetryDelayMs"),
+    ]) {
+        assert_eq!(diagnostic.kind, StrictDiagnosticKind::DeprecatedKey);
+        assert_eq!(diagnostic.code, "deprecated-key");
+        assert_eq!(diagnostic.severity, Severity::Warning);
+        assert_eq!(diagnostic.key_path, path);
+        assert_eq!(diagnostic.suggestion.as_deref(), Some(replacement));
+    }
+    assert!(diagnostics[1].message.contains("`true` to `websocket`"));
+    assert!(diagnostics[1].message.contains("`false` to `sse`"));
+    let (_, schema_diagnostics) = validate(r#"{"$schema":"./settings.schema.json"}"#);
+    assert!(schema_diagnostics.is_empty(), "{schema_diagnostics:?}");
+
+    migrate_settings(&mut value).expect("migrate settings");
+    assert_eq!(value["steeringMode"], "all");
+    assert_eq!(value["transport"], "websocket");
+    assert_eq!(value["retry"]["provider"]["maxRetryDelayMs"], 1000);
+    let (_, diagnostics) = validate(&stringify(&value));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn current_keys_are_not_reported_deprecated() {
+    for &key in SettingsInput::known_keys() {
+        if DEPRECATED_KEYS.iter().any(|entry| entry.path == key) {
+            continue;
+        }
+        let (_, diagnostics) = validate(&stringify(&json!({ (key): null })));
+        assert!(
+            diagnostics.iter().all(|d| d.code != "deprecated-key"),
+            "{key}: {diagnostics:?}"
+        );
+    }
+
+    let (_, diagnostics) = validate(r#"{"skills":["./skills"]}"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let (_, diagnostics) = validate(r#"{"skills":true}"#);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "invalid-type");
+}
+
+#[test]
+fn deprecated_keys_are_not_also_unknown() {
+    let (_, diagnostics) = validate(
+        r#"{
+  "queueMode": 7,
+  "websockets": "true",
+  "retry": { "maxDelayMs": false }
+}"#,
+    );
+    assert_eq!(diagnostics.len(), 6);
+    let (diagnostic_pairs, _) = diagnostics.as_chunks::<2>();
+    let expected_positions = [
+        ("queueMode", 2, 3, 16),
+        ("websockets", 3, 3, 17),
+        ("retry.maxDelayMs", 4, 14, 28),
+    ];
+    for ([deprecated, invalid_type], (key, line, key_column, value_column)) in
+        diagnostic_pairs.iter().zip(expected_positions)
+    {
+        // A malformed deprecated value still receives its type diagnostic.
+        assert_eq!(deprecated.code, "deprecated-key");
+        assert_eq!(invalid_type.code, "invalid-type");
+        for (diagnostic, column) in [(deprecated, key_column), (invalid_type, value_column)] {
+            assert_eq!(diagnostic.key_path, key);
+            assert_eq!(diagnostic.severity, Severity::Warning);
+            assert_eq!((diagnostic.line, diagnostic.column), (line, column));
+        }
+    }
+
+    let (_, diagnostics) = validate(r#"{"retry.maxDelayMs":1000}"#);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "unknown-field");
+    assert_eq!(diagnostics[0].key_path, r"retry\.maxDelayMs");
+}
+
+#[test]
+fn skills_object_form_is_deprecated() {
+    let (mut value, diagnostics) =
+        validate(r#"{"skills":{"enableSkillCommands":false,"customDirectories":["./skills"]}}"#);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.code, "deprecated-key");
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert_eq!(diagnostic.key_path, "skills");
+    assert_eq!(diagnostic.suggestion.as_deref(), Some("skills"));
+    assert!(diagnostic.message.contains("enableSkillCommands"));
+    assert!(diagnostic.message.contains("customDirectories"));
+
+    migrate_settings(&mut value).expect("migrate skills");
+    assert_eq!(
+        value,
+        json!({"skills":["./skills"],"enableSkillCommands":false})
+    );
+    let (_, diagnostics) = validate(&stringify(&value));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn deprecated_keys_warn_when_replacements_already_exist() {
+    let (mut value, diagnostics) = validate(
+        r#"{"queueMode":"all","steeringMode":"one-at-a-time","websockets":true,"transport":"sse","retry":{"maxDelayMs":1000,"provider":{"maxRetryDelayMs":2000}}}"#,
+    );
+    assert_eq!(diagnostics.len(), 3);
+    for (diagnostic, (key, replacement)) in diagnostics.iter().zip([
+        ("queueMode", "steeringMode"),
+        ("websockets", "transport"),
+        ("retry.maxDelayMs", "retry.provider.maxRetryDelayMs"),
+    ]) {
+        assert_eq!(diagnostic.code, "deprecated-key");
+        assert_eq!(diagnostic.key_path, key);
+        assert!(diagnostic.message.contains(replacement));
+    }
+    for diagnostic in &diagnostics[..2] {
+        assert!(diagnostic.message.contains("retains"));
+        assert!(diagnostic.message.contains("takes precedence"));
+    }
+    assert!(diagnostics[2].message.contains("always removes"));
+
+    migrate_settings(&mut value).expect("migrate with replacements already present");
+    assert_eq!(value["steeringMode"], "one-at-a-time");
+    assert_eq!(value["queueMode"], "all");
+    assert_eq!(value["transport"], "sse");
+    assert_eq!(value["websockets"], true);
+    assert_eq!(value["retry"]["provider"]["maxRetryDelayMs"], 2000);
+    assert!(value["retry"].get("maxDelayMs").is_none());
+}
+
+#[test]
+fn deprecated_key_never_rejects_policy_layer() {
+    let temp = tempfile::tempdir().expect("temp config directory");
+    let path = temp.path().join("managed-settings.json");
+    write_settings(&path, &json!({"queueMode":"all","theme":"dark"}));
+
+    for source in ConfigLayerSource::ALL {
+        let layer = strict_layer(source, &path);
+        assert_eq!(layer.diagnostics.len(), 1);
+        assert_eq!(layer.diagnostics[0].code, "deprecated-key");
+        assert_eq!(layer.diagnostics[0].severity, Severity::Warning);
+        let merged = ConfigLayers::new()
+            .with_layer(layer)
+            .resolve()
+            .expect("resolve settings containing a deprecated key");
+        assert!(merged.layer_fingerprints()[0].applied);
+        assert_eq!(merged.origin("theme"), Some(source));
+        assert_eq!(merged.value()["theme"], "dark");
+        assert_eq!(merged.diagnostics().len(), 1);
+        assert_eq!(merged.diagnostics()[0].code, "deprecated-key");
+        assert_eq!(merged.diagnostics()[0].severity, Severity::Warning);
+    }
+}
+
+#[test]
+fn legacy_settings_file_has_no_error_diagnostics() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_dirty_settings.json");
+    let text = std::fs::read_to_string(&path).expect("read legacy fixture");
+    assert!(text.starts_with('\u{feff}'));
+    // parse_strict_settings strips the BOM before indexing the first line's columns.
+    let (value, diagnostics) = parse_strict_settings(&path, &text, &strict_settings_schema())
+        .expect("parse legacy config with BOM");
+    assert_eq!(value.get("env"), Some(&Value::Null));
+    assert_eq!(value.get("profiles"), Some(&Value::Null));
+    assert_eq!(diagnostics.len(), 4);
+    for (diagnostic, (key, code)) in diagnostics.iter().zip([
+        ("queueMode", "deprecated-key"),
+        ("websockets", "deprecated-key"),
+        ("retry.maxDelayMs", "deprecated-key"),
+        ("extensionSetting", "unknown-field"),
+    ]) {
+        assert_eq!(diagnostic.key_path, key);
+        assert_eq!(diagnostic.code, code);
+        assert_eq!(diagnostic.severity, Severity::Warning);
+    }
+    assert_eq!(
+        diagnostics[0].range.unwrap().start,
+        TextPosition { line: 1, column: 2 }
+    );
+
+    for source in [ConfigLayerSource::Project, ConfigLayerSource::Managed] {
+        let layer = strict_layer(source, &path);
+        assert_eq!(layer.value, value);
+        let mut expected = diagnostics.clone();
+        if source == ConfigLayerSource::Managed {
+            // Applying policy layers keeps AC05's stricter handling of unrecognized settings.
+            expected[3].severity = Severity::Error;
+        }
+        assert_eq!(layer.diagnostics, expected, "{source:?}");
+    }
+
+    let lenient = ConfigLayer::load_file(ConfigLayerSource::Project, &path, LayerLoadMode::Lenient)
+        .expect("load raw legacy config with BOM")
+        .expect("existing settings file");
+    assert_eq!(lenient.value, value);
+}
+
+#[test]
+fn array_root_yields_single_type_warning() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_array_root.json");
+    let text = std::fs::read_to_string(&path).expect("read array-root fixture");
+    let (value, diagnostics) = parse_strict_settings(&path, &text, &strict_settings_schema())
+        .expect("parse array-root settings");
+    assert!(value.is_array());
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.code, "invalid-type");
+    assert_eq!(diagnostic.key_path, "");
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert_eq!((diagnostic.line, diagnostic.column), (1, 1));
+
+    let layer = strict_layer(ConfigLayerSource::Project, &path);
+    assert_eq!(layer.value, json!({}));
+    assert_eq!(layer.diagnostics, diagnostics);
 }
 
 #[test]
