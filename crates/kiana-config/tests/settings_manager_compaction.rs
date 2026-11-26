@@ -351,6 +351,13 @@ fn reports_invalid_model_override_token_values() {
         ] {
             let storage = storage_with_global(model_override_field_settings(field, value.clone()));
             let manager = SettingsManager::from_storage(storage);
+            if value.is_null() {
+                assert_eq!(
+                    manager.get_compaction_settings(Some(MODEL)).expect("valid"),
+                    defaults()
+                );
+                continue;
+            }
             let error = manager
                 .get_compaction_settings(Some(MODEL))
                 .expect_err("invalid token");
@@ -436,6 +443,22 @@ fn reports_invalid_ordinary_values_even_when_a_valid_model_override_exists() {
             );
             let storage = storage_with_global(map(vec![("compaction", Value::Object(compaction))]));
             let manager = SettingsManager::from_storage(storage);
+            if value.is_null() {
+                assert_eq!(
+                    manager.get_compaction_settings(None).expect("valid"),
+                    defaults()
+                );
+                let mut expected = defaults();
+                match field {
+                    "reserveTokens" => expected.reserve_tokens = 4096.0,
+                    _ => expected.keep_recent_tokens = 4096.0,
+                }
+                assert_eq!(
+                    manager.get_compaction_settings(Some(MODEL)).expect("valid"),
+                    expected
+                );
+                continue;
+            }
             let expected = format!(
                 "Invalid compaction.{field} setting: {}. Expected a non-negative safe integer.",
                 string_of(&value)
@@ -507,9 +530,13 @@ fn reports_malformed_model_entries() {
         json!([]),
     ] {
         let storage = storage_with_global(model_override_settings(entry.clone()));
-        let error = SettingsManager::from_storage(storage)
-            .get_compaction_settings(Some(MODEL))
-            .expect_err("malformed entry");
+        let manager = SettingsManager::from_storage(storage);
+        let resolved = manager.get_compaction_settings(Some(MODEL));
+        if entry.is_null() {
+            assert_eq!(resolved.expect("valid"), defaults());
+            continue;
+        }
+        let error = resolved.expect_err("malformed entry");
         assert_eq!(
             error.to_string(),
             format!(
@@ -582,7 +609,8 @@ fn reads_valid_entries_alongside_malformed_model_overrides() {
             "modelOverrides",
             map(vec![
                 ("provider/good", map(vec![("reserveTokens", json!(400000))])),
-                ("provider/bad", Value::Null),
+                ("provider/bad", json!(false)),
+                ("provider/inherit", Value::Null),
             ]),
         )]),
     )]));
@@ -598,6 +626,12 @@ fn reads_valid_entries_alongside_malformed_model_overrides() {
         .expect_err("malformed entry");
     assert_eq!(
         error.to_string(),
-        "Invalid compaction.modelOverrides[\"provider/bad\"] setting: null. Expected an object."
+        "Invalid compaction.modelOverrides[\"provider/bad\"] setting: false. Expected an object."
+    );
+    assert_eq!(
+        manager
+            .get_compaction_settings(Some(CompactionModelRef::new("provider", "inherit")))
+            .expect("valid"),
+        defaults()
     );
 }

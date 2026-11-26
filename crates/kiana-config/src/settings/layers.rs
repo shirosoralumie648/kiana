@@ -14,10 +14,10 @@
 //!
 //! `Builtin < System < Managed < Enterprise < User < Project < Local < CliFlag < Session`
 //!
-//! 同一 key 出现在多层时高层胜；对象递归合并；数组由
+//! 同一 key 出现在多层时高层的非 null 值胜；对象递归合并；数组由
 //! [`array_merge_mode`] 的 key 表决定 `concat + 去重` 还是整体替换。默认替换：
 //! 只有明确列出的“集合型”键才跨层累加，避免无意把 `npmCommand` 之类的顺序敏感
-//! 配置拼在一起。
+//! 配置拼在一起。`defaultTools` 按专用规则合并工具名单与修饰符。
 //!
 //! # managed policy
 //!
@@ -61,7 +61,7 @@ use crate::settings::schema::Settings;
 use crate::settings::strict::{
     StrictDiagnostic, StrictDiagnosticKind, parse_strict_settings, strict_settings_schema,
 };
-use crate::settings::tools::is_tool_modifier_value;
+use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
 
 /// 可注入的主机与用户配置路径。项目文件从调用方提供的 cwd 解析。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,8 +252,9 @@ pub fn array_merge_mode(path: &str) -> ArrayMergeMode {
             ArrayMergeMode::ConcatDedup
         }
         // 资源/扩展类列表：用户装一份、项目再装一份是常见需求。
-        "extensions" | "prompts" | "themes" | "packages" | "skills" | "enabledModels"
-        | "defaultTools" => ArrayMergeMode::ConcatDedup,
+        "extensions" | "prompts" | "themes" | "packages" | "skills" | "enabledModels" => {
+            ArrayMergeMode::ConcatDedup
+        }
         // hooks 的事件名是开放的（PreToolUse/PostToolUse/...），所有事件数组都累加。
         path if path.starts_with("hooks.") => ArrayMergeMode::ConcatDedup,
         _ => ArrayMergeMode::Replace,
@@ -504,7 +505,6 @@ enum MergeMode {
     #[default]
     Layered,
     SettingsV0,
-    LegacyCliOverrides,
 }
 
 /// 多层配置集合。
@@ -617,24 +617,27 @@ impl ConfigLayers {
     /// 合并所有层，应用 managed policy，产出有效配置。
     ///
     /// 层按 [`ConfigLayerSource::precedence`] 排序（同优先级保持追加顺序），
-    /// 低层先、高层后。`origins` 只记录叶值与数组下标的胜出来源；容器 key（例如
-    /// `permissions`）由 [`MergedConfig::origin`] 汇总其后代里优先级最高的来源。
+    /// 低层先、高层后。普通容器 key（例如 `permissions`）由
+    /// [`MergedConfig::origin`] 汇总其后代里优先级最高的来源。
     pub fn resolve(&self) -> Result<MergedConfig, ConfigLayersError> {
         let ordered = ordered_layers(&self.layers);
 
         let mut value = Value::Object(Map::new());
-        let mut origins = BTreeMap::new();
+        let mut merge = MergeState::default();
         for layer in &ordered {
             merge_value_into(
                 &mut value,
                 &layer.value,
                 "",
                 layer.source,
-                &mut origins,
-                0,
+                &mut merge,
                 self.mode,
             );
         }
+        let MergeState {
+            mut origins,
+            default_tools_start_from_empty,
+        } = merge;
 
         let mut policy = ManagedPolicy::from_layers(&ordered);
         let policy_conflicts = policy.conflicts();
@@ -647,6 +650,7 @@ impl ConfigLayers {
         Ok(MergedConfig {
             value,
             origins,
+            default_tools_start_from_empty,
             fingerprints: ConfigFingerprints {
                 layers: Arc::clone(&self.layers),
                 computed: OnceLock::new(),
@@ -711,6 +715,7 @@ impl PartialEq for ConfigFingerprints {
 pub struct MergedConfig {
     value: Value,
     origins: BTreeMap<String, ConfigLayerSource>,
+    default_tools_start_from_empty: bool,
     fingerprints: ConfigFingerprints,
     diagnostics: Vec<StrictDiagnostic>,
     policy: ManagedPolicy,
@@ -729,7 +734,11 @@ impl MergedConfig {
         &self.value
     }
 
-    /// 逐 key path 的胜出来源（只含叶子与数组下标）。
+    pub(super) fn default_tools_start_from_empty(&self) -> bool {
+        self.default_tools_start_from_empty
+    }
+
+    /// 逐 key path 的胜出来源（叶子、数组下标与 `defaultTools` 的最后声明层）。
     pub fn origins(&self) -> &BTreeMap<String, ConfigLayerSource> {
         &self.origins
     }
@@ -784,107 +793,148 @@ impl MergedConfig {
 // 合并
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct MergeState {
+    origins: BTreeMap<String, ConfigLayerSource>,
+    default_tools_start_from_empty: bool,
+}
+
 fn merge_value_into(
     base: &mut Value,
     overlay: &Value,
     path: &str,
     source: ConfigLayerSource,
-    origins: &mut BTreeMap<String, ConfigLayerSource>,
-    depth: usize,
+    merge: &mut MergeState,
     mode: MergeMode,
 ) {
-    // 防止恶意/意外的深层嵌套耗尽栈：超过上限后整体替换并记录最深层来源。
-    if !path.is_empty() && depth >= MAX_MERGE_DEPTH {
-        *base = overlay.clone();
-        clear_descendant_origins(origins, path);
-        record_tree_origins(origins, path, overlay, source);
-        return;
-    }
-    if let (Value::Object(base_object), Value::Object(overlay_object)) = (&mut *base, overlay) {
-        for (key, overlay_value) in overlay_object {
-            if depth == 0
-                && !matches!(mode, MergeMode::LegacyCliOverrides)
-                && matches!(key.as_str(), "$schema" | "settingsVersion" | "profiles")
-            {
-                continue;
+    let mut pending = vec![(base, overlay, path.to_string(), 0)];
+    while let Some((base, overlay, path, depth)) = pending.pop() {
+        if overlay.is_null() {
+            continue;
+        }
+        if depth == 1 && path == "defaultTools" {
+            merge_default_tools_into(base, overlay, source, merge);
+            continue;
+        }
+        match (base, overlay) {
+            (Value::Object(base_object), Value::Object(overlay_object)) => {
+                // 先按高层键顺序追加新键，再借用子值放入遍历栈。
+                for (key, value) in overlay_object {
+                    let is_metadata = depth == 0
+                        && path.is_empty()
+                        && matches!(key.as_str(), "$schema" | "settingsVersion" | "profiles");
+                    if !value.is_null() && !is_metadata {
+                        base_object.entry(key.clone()).or_insert(Value::Null);
+                    }
+                }
+                pending.extend(base_object.iter_mut().filter_map(|(key, base_value)| {
+                    let overlay_value = overlay_object.get(key)?;
+                    Some((
+                        base_value,
+                        overlay_value,
+                        child_key_path(&path, key),
+                        depth + 1,
+                    ))
+                }));
             }
-            let child_path = child_key_path(path, key);
-            match base_object.get_mut(key) {
-                Some(base_value) => merge_value_into(
-                    base_value,
-                    overlay_value,
-                    &child_path,
-                    source,
-                    origins,
-                    depth + 1,
-                    mode,
-                ),
-                None => {
-                    record_tree_origins(origins, &child_path, overlay_value, source);
-                    base_object.insert(key.clone(), overlay_value.clone());
+            (Value::Array(base_items), Value::Array(overlay_items))
+                if concat_layer_arrays(&path, mode) =>
+            {
+                for overlay_item in overlay_items {
+                    let item = clone_without_null_keys(overlay_item);
+                    let index = base_items
+                        .iter()
+                        .position(|existing| *existing == item)
+                        .unwrap_or(base_items.len());
+                    if index == base_items.len() {
+                        base_items.push(item);
+                    }
+                    // 去重时，高层重复声明同一个元素也会更新胜出来源。
+                    record_tree_origins(
+                        &mut merge.origins,
+                        &index_key_path(&path, index),
+                        &base_items[index],
+                        source,
+                    );
                 }
             }
+            (base, overlay) => {
+                if !base.is_null() {
+                    clear_descendant_origins(&mut merge.origins, &path);
+                }
+                *base = clone_without_null_keys(overlay);
+                record_tree_origins(&mut merge.origins, &path, base, source);
+            }
         }
-        return;
     }
-    let use_array_table = match mode {
-        MergeMode::Layered => true,
-        MergeMode::SettingsV0 => {
-            // 权限与 MCP 策略依赖规则累加。类型化数组继续沿用 v0 的替换语义。
-            path.starts_with("permissions.")
-                || path.starts_with("hooks.")
-                || matches!(
-                    path,
-                    "allowedMcpServers"
-                        | "allowed_mcp_servers"
-                        | "deniedMcpServers"
-                        | "denied_mcp_servers"
-                )
-        }
-        MergeMode::LegacyCliOverrides => false,
-    };
-    let dedup = use_array_table && array_merge_mode(path) == ArrayMergeMode::ConcatDedup;
-    // v0 的普通数组整体替换，纯 defaultTools 修饰符列表保留顺序及重复项。
-    if let (Value::Array(base_items), Value::Array(overlay_items)) = (&mut *base, overlay)
-        && (dedup
-            || (!matches!(mode, MergeMode::Layered)
-                && path == "defaultTools"
-                && overlay_items.iter().all(is_tool_modifier_value)))
-    {
-        for overlay_item in overlay_items {
-            let existing = dedup
-                .then(|| base_items.iter().position(|item| item == overlay_item))
-                .flatten();
-            let index = existing.unwrap_or_else(|| {
-                let index = base_items.len();
-                base_items.push(overlay_item.clone());
-                index
-            });
-            // 去重时，高层重复声明同一个元素也会更新胜出来源。
-            record_tree_origins(origins, &index_key_path(path, index), overlay_item, source);
-        }
-        return;
-    }
-    *base = overlay.clone();
-    clear_descendant_origins(origins, path);
-    record_tree_origins(origins, path, overlay, source);
 }
 
-pub(super) fn merge_legacy_cli_overrides(base: &mut Value, overlay: &Value) {
-    merge_value_into(
-        base,
-        overlay,
-        "",
-        ConfigLayerSource::CliFlag,
-        &mut BTreeMap::new(),
-        0,
-        MergeMode::LegacyCliOverrides,
-    );
+fn concat_layer_arrays(path: &str, mode: MergeMode) -> bool {
+    // 权限与 MCP 策略依赖规则累加。类型化数组继续沿用 v0 的替换语义。
+    array_merge_mode(path) == ArrayMergeMode::ConcatDedup
+        && (matches!(mode, MergeMode::Layered)
+            || path.starts_with("permissions.")
+            || path.starts_with("hooks.")
+            || matches!(
+                path,
+                "allowedMcpServers"
+                    | "allowed_mcp_servers"
+                    | "deniedMcpServers"
+                    | "denied_mcp_servers"
+            ))
 }
 
-/// 合并深度的防护上限。配置嵌套远不该到这个深度；超过时退化为整体替换，
-/// 避免递归栈溢出（与 shell 分析的 fail-closed 思路一致）。
-const MAX_MERGE_DEPTH: usize = 128;
+fn merge_default_tools_into(
+    base: &mut Value,
+    overlay: &Value,
+    source: ConfigLayerSource,
+    merge: &mut MergeState,
+) {
+    const PATH: &str = "defaultTools";
+    let merged = merge_default_tools_raw(Some(base), Some(overlay))
+        .expect("defaultTools overlay is present");
+    // The raw helper appends the overlay unchanged when it inherits an earlier list.
+    let inherited_len = merged
+        .as_array()
+        .zip(overlay.as_array())
+        .map_or(0, |(merged, overlay)| merged.len() - overlay.len());
+    let origins = &mut merge.origins;
+    if inherited_len == 0 {
+        // An explicit empty lower list and an absent lower list can produce the same raw
+        // expression but start from different tool selections.
+        merge.default_tools_start_from_empty = base.as_array().is_some_and(Vec::is_empty)
+            && merged
+                .as_array()
+                .is_some_and(|items| items.iter().all(is_tool_modifier_value));
+        clear_descendant_origins(origins, PATH);
+        record_tree_origins(origins, PATH, &merged, source);
+    } else if let Some(items) = merged.as_array() {
+        for (index, item) in items.iter().enumerate().skip(inherited_len) {
+            record_tree_origins(origins, &index_key_path(PATH, index), item, source);
+        }
+    }
+    origins.insert(PATH.to_string(), source);
+    *base = merged;
+}
+
+fn clone_without_null_keys(value: &Value) -> Value {
+    let mut value = value.clone();
+    if !value.is_object() && !value.is_array() {
+        return value;
+    }
+    let mut pending = vec![&mut value];
+    while let Some(node) = pending.pop() {
+        match node {
+            Value::Object(object) => {
+                object.retain(|_, value| !value.is_null());
+                pending.extend(object.values_mut());
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    value
+}
 
 fn record_tree_origins(
     origins: &mut BTreeMap<String, ConfigLayerSource>,
@@ -892,25 +942,28 @@ fn record_tree_origins(
     value: &Value,
     source: ConfigLayerSource,
 ) {
-    match value {
-        // 对象/数组本身不记录，只记录叶子与数组下标；容器路径由
-        // [`MergedConfig::origin`] 汇总其后代来源。
-        Value::Object(object) => {
-            for (key, child) in object {
-                let child_path = child_key_path(path, key);
-                record_tree_origins(origins, &child_path, child, source);
+    let mut pending = vec![(path.to_string(), value)];
+    while let Some((path, value)) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                pending.extend(
+                    object
+                        .iter()
+                        .map(|(key, child)| (child_key_path(&path, key), child)),
+                );
             }
-        }
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                let item_path = index_key_path(path, index);
-                record_tree_origins(origins, &item_path, item, source);
+            Value::Array(items) => {
+                pending.extend(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| (index_key_path(&path, index), item)),
+                );
             }
-        }
-        _ => {
-            if !path.is_empty() {
-                origins.insert(path.to_string(), source);
+            _ if !path.is_empty() => {
+                origins.insert(path, source);
             }
+            _ => {}
         }
     }
 }
@@ -1181,24 +1234,9 @@ impl ManagedPolicy {
         let Some(object) = value.as_object() else {
             return Self::default();
         };
-        let permissions = object.get("permissions").and_then(Value::as_object);
-        let bool_key = |names: &[&str]| {
-            names
-                .iter()
-                .find_map(|name| object.get(*name))
-                .or_else(|| {
-                    permissions.and_then(|permissions| {
-                        names.iter().find_map(|name| permissions.get(*name))
-                    })
-                })
-                .is_some_and(is_true_or_disable)
-        };
-        let denied = mcp_rules_key(
-            object,
-            permissions,
-            &["deniedMcpServers", "denied_mcp_servers"],
-        )
-        .unwrap_or_default();
+        let bool_key = |names: &[&str]| policy_field(object, names).is_some_and(is_true_or_disable);
+        let denied =
+            mcp_rules_key(object, &["deniedMcpServers", "denied_mcp_servers"]).unwrap_or_default();
         Self {
             allow_managed_permission_rules_only: bool_key(&[
                 "allowManagedPermissionRulesOnly",
@@ -1214,7 +1252,6 @@ impl ManagedPolicy {
             ]),
             allowed_mcp_servers: match mcp_rules_key(
                 object,
-                permissions,
                 &["allowedMcpServers", "allowed_mcp_servers"],
             ) {
                 None => None,
@@ -1537,16 +1574,14 @@ fn merge_policy_subtree(layers: &[&ConfigLayer], key: &str) -> Option<Value> {
         .copied()
         .filter(|layer| layer.source.is_policy_source())
     {
-        if let Some(field) = nested_value(&layer.value, key) {
+        if let Some(field) = nested_value(&layer.value, key).filter(|value| !value.is_null()) {
             any = true;
-            let mut origins = BTreeMap::new();
             merge_value_into(
                 &mut value,
                 field,
                 key,
                 layer.source,
-                &mut origins,
-                0,
+                &mut MergeState::default(),
                 MergeMode::Layered,
             );
         }
@@ -1570,23 +1605,16 @@ fn merge_policy_mcp_list(layers: &[&ConfigLayer], keys: &[&str]) -> Value {
     {
         // 与 `ManagedPolicy::from_value` 一致：顶层键优先，其次接受放在
         // `permissions` 对象里的兼容写法。
-        let field = keys
-            .iter()
-            .find_map(|key| layer.value.get(*key))
-            .or_else(|| {
-                layer
-                    .value
-                    .get("permissions")
-                    .and_then(|permissions| keys.iter().find_map(|key| permissions.get(*key)))
-            });
-        let Some(field) = field else {
-            continue;
-        };
-        let Some(list) = field.as_array() else {
+        let Some(list) = layer
+            .value
+            .as_object()
+            .and_then(|object| policy_field(object, keys))
+            .and_then(Value::as_array)
+        else {
             continue;
         };
         for item in list {
-            push_unique(&mut items, item.clone());
+            push_unique(&mut items, clone_without_null_keys(item));
         }
     }
     Value::Array(items)
@@ -1618,19 +1646,8 @@ struct McpRules {
     invalid_entries: bool,
 }
 
-fn mcp_rules_key(
-    object: &Map<String, Value>,
-    permissions: Option<&Map<String, Value>>,
-    names: &[&str],
-) -> Option<McpRules> {
-    let value = names
-        .iter()
-        .find_map(|name| object.get(*name))
-        .or_else(|| {
-            permissions.and_then(|permissions| names.iter().find_map(|name| permissions.get(*name)))
-        })
-        // 与其它 settings 语义一致：`null` 表示「没有配置」，不是空列表。
-        .filter(|value| !value.is_null())?;
+fn mcp_rules_key(object: &Map<String, Value>, names: &[&str]) -> Option<McpRules> {
+    let value = policy_field(object, names)?;
     let Some(items) = value.as_array() else {
         return Some(McpRules {
             shape_invalid: true,
@@ -1639,12 +1656,27 @@ fn mcp_rules_key(
     };
     let mut rules = McpRules::default();
     for item in items {
-        match McpServerRule::from_value(item) {
+        match McpServerRule::from_value(&clone_without_null_keys(item)) {
             Some(rule) => rules.rules.push(rule),
             None => rules.invalid_entries = true,
         }
     }
     Some(rules)
+}
+
+fn policy_field<'a>(object: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    let get = |fields: &'a Map<String, Value>| {
+        names
+            .iter()
+            .filter_map(|name| fields.get(*name))
+            .find(|value| !value.is_null())
+    };
+    get(object).or_else(|| {
+        object
+            .get("permissions")
+            .and_then(Value::as_object)
+            .and_then(get)
+    })
 }
 
 fn rules_overlap(allowed: &McpServerRule, denied: &McpServerRule) -> bool {

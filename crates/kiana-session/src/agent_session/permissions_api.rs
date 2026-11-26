@@ -2,7 +2,7 @@
 //! 会话前端通过这些方法查看或更新会话配置。
 
 use super::*;
-use setup::{sanitize_config_layer_value, workspace_paths};
+use setup::workspace_paths;
 
 impl AgentSession {
     // -- permissions --------------------------------------------------------
@@ -174,7 +174,7 @@ impl AgentSession {
         }
         edited.push(ConfigLayer::new(
             source,
-            sanitize_config_layer_value(serde_json::json!({"permissions": permissions})),
+            serde_json::json!({"permissions": permissions}),
         ));
         edited
     }

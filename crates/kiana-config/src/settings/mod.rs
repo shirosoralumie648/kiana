@@ -131,7 +131,6 @@ use serde_json::Value;
 use crate::settings::defaults::SETTINGS_DEFAULTS;
 use crate::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig,
-    merge_legacy_cli_overrides,
 };
 pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
 use crate::settings::migrations::{SettingsMigrationError, migrate_settings};
@@ -146,7 +145,7 @@ pub use crate::settings::schema::{
     Settings, SteeringMode, TerminalImagesSetting, TerminalSettings, ThinkingBudgetsSettings,
     TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
 };
-use crate::settings::tools::resolve_default_tools;
+use crate::settings::tools::{apply_tool_modifiers, is_tool_modifier, resolve_default_tools};
 use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, parse_http_idle_timeout_ms};
 use kiana_core::paths::{PathInputOptions, normalize_path};
 use kiana_core::text::strip_bom;
@@ -1772,21 +1771,14 @@ impl SettingsManager {
         state.refresh_file_layers(&*self.shared.storage, true);
     }
 
-    /// 在命令行层追加旧式覆盖。随下一次作用域变更或重载清除。
+    /// 替换命令行层的旧式覆盖。随下一次作用域变更或重载清除。
     pub fn apply_overrides(&self, overrides: Settings) {
-        let mut state = self.write_state();
-        let previous = state
-            .layers
-            .layers()
-            .iter()
-            .find(|layer| layer.source == ConfigLayerSource::CliFlag);
-        let mut value = legacy_overrides_value(&overrides);
-        if let Some(previous) = previous {
-            let mut accumulated = previous.value.clone();
-            merge_legacy_cli_overrides(&mut accumulated, &value);
-            value = accumulated;
-        }
-        Self::update_override_locked(&mut state, ConfigLayerSource::CliFlag, Some(value), true);
+        Self::update_override_locked(
+            &mut self.write_state(),
+            ConfigLayerSource::CliFlag,
+            Some(legacy_overrides_value(&overrides)),
+            true,
+        );
     }
 
     /// 设置本次运行的命令行覆盖对象。重复调用会替换同一层。
@@ -3851,20 +3843,24 @@ impl SettingsManager {
 
     /// `getDefaultTools()`：`undefined` 当且仅当没有任何设置层定义 `defaultTools`。
     ///
-    /// TS 逐字：`const tools = this.settings.defaultTools; if (tools === undefined) return
-    /// undefined; return resolveDefaultTools(Array.isArray(tools) ? tools.filter(t =>
-    /// typeof t === "string") : []);`
+    /// 名单去重后按原顺序应用修饰符，同一修饰符可以在移除工具后重新添加它。
     pub fn get_default_tools(&self) -> Option<Vec<String>> {
-        self.with_settings(|settings| {
-            let raw = settings.raw("defaultTools")?;
-            let entries: Vec<String> = match raw {
-                Value::Array(items) => items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            Some(resolve_default_tools(&entries))
+        let state = self.read_state();
+        let raw = state.resolved.value().get("defaultTools")?;
+        let mut plain_names = IndexSet::new();
+        let entries: Vec<String> = match raw {
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|entry| is_tool_modifier(entry) || plain_names.insert(*entry))
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(if state.resolved.default_tools_start_from_empty() {
+            apply_tool_modifiers(&[], &entries)
+        } else {
+            resolve_default_tools(&entries)
         })
     }
 

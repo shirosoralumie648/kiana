@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use kiana_config::settings::defaults::SETTINGS_DEFAULTS;
-use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
+use kiana_config::settings::layers::{
+    ConfigLayer, ConfigLayerSource, ConfigLayers, McpServerDecision, MergedConfig,
+};
 use kiana_config::settings::schema::{SettingsInput, validate_settings_schema};
 use kiana_config::settings::{
     ConfigPaths, Settings, SettingsManager, SettingsManagerCreateOptions, SettingsScope,
@@ -926,4 +928,277 @@ async fn policy_layers_feed_typed_keys_in_precedence_order() {
         parse(&fs::read_to_string(&paths.user_settings).unwrap()).unwrap()["defaultModel"],
         "user"
     );
+}
+
+#[test]
+fn null_deletes_key_at_layer() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let local_path = ConfigLayerSource::Local
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    write_json(
+        &paths.user_settings,
+        &json!({
+            "": {"existing": true},
+            "http": {"proxy": "p"},
+            "theme": "light",
+            "permissions": {"deny": ["a"], "mode": "read-only"},
+            "defaultTools": ["read"],
+        }),
+    );
+    write_json(
+        &local_path,
+        &json!({
+            "": {"$schema": "nested"},
+            "http": {
+                "proxy": null,
+                "tls": {"certificates": {"client": null, "server": "cert.pem"}},
+            },
+            "theme": null,
+            "permissions": {"deny": null, "mode": null},
+            "defaultTools": null,
+            "unsetCustomKey": null,
+        }),
+    );
+    let local_bytes = fs::read(&local_path).unwrap();
+
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+    let (layers, errors) = ConfigLayers::with_paths(&cwd, &paths);
+    assert!(errors.is_empty(), "{errors:?}");
+    let manager_config = manager.resolved();
+    let layered_config = layers.resolve().unwrap();
+    for resolved in [manager_config.as_ref(), &layered_config] {
+        let value = resolved.value();
+        assert_eq!(value[""]["$schema"], "nested");
+        assert_eq!(value["http"]["proxy"], "p");
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["permissions"]["deny"], json!(["a"]));
+        assert_eq!(value["permissions"]["mode"], "read-only");
+        assert_eq!(value["defaultTools"], json!(["read"]));
+        assert_eq!(resolved.origin("http.proxy"), Some(ConfigLayerSource::User));
+        assert_eq!(
+            value["http"]["tls"]["certificates"],
+            json!({"server": "cert.pem"})
+        );
+        assert!(resolved.origin("http.tls.certificates.client").is_none());
+        assert!(value.get("unsetCustomKey").is_none());
+        assert!(resolved.origin("unsetCustomKey").is_none());
+    }
+    assert_eq!(manager.get_theme().as_deref(), Some("light"));
+    assert_eq!(manager.get_default_tools(), Some(vec!["read".to_string()]));
+    assert_eq!(fs::read(&local_path).unwrap(), local_bytes);
+    assert!(manager.drain_errors().is_empty());
+
+    let nest = |leaf| (0..150).fold(leaf, |child, _| json!({"nested": child}));
+    let deep = ConfigLayers::new()
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::User,
+            nest(json!({"key": 1})),
+        ))
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::Local,
+            nest(json!({"key": null})),
+        ))
+        .resolve()
+        .unwrap();
+    let path = "/nested".repeat(150) + "/key";
+    assert_eq!(deep.value().pointer(&path), Some(&json!(1)));
+
+    let policy = ConfigLayers::new()
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::Managed,
+            json!({"allowedMcpServers": [{"serverName": null, "server_name": "docs"}]}),
+        ))
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        policy.value()["allowed_mcp_servers"],
+        json!([{"server_name": "docs"}])
+    );
+    assert_eq!(
+        policy.policy().mcp_server_decision("docs", None, None),
+        McpServerDecision::Allowed
+    );
+}
+
+#[tokio::test]
+async fn default_tools_modifiers_apply_across_layers() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let project_path = ConfigLayerSource::Project
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    let local_path = ConfigLayerSource::Local
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    write_json(
+        &paths.user_settings,
+        &json!({"defaultTools": ["read", "bash"]}),
+    );
+    write_json(&project_path, &json!({"defaultTools": ["+edit", "-bash"]}));
+    write_json(&local_path, &json!({"defaultTools": ["+grep"]}));
+
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+    let resolved = manager.resolved();
+    let expected = ["read", "edit", "grep"].map(str::to_string).to_vec();
+    assert_eq!(manager.get_default_tools().as_ref(), Some(&expected));
+    assert_eq!(
+        resolved.origin("defaultTools"),
+        Some(ConfigLayerSource::Local)
+    );
+
+    write_json(
+        &paths.user_settings,
+        &json!({"defaultTools": ["read", "bash", "bash"]}),
+    );
+    write_json(
+        &local_path,
+        &json!({"defaultTools": ["+grep", "-grep", "+grep", "+edit"]}),
+    );
+    manager.reload().await;
+    assert_eq!(manager.get_default_tools(), Some(expected));
+
+    write_json(&local_path, &json!({"defaultTools": ["write"]}));
+    manager.reload().await;
+    assert_eq!(manager.resolved().value()["defaultTools"], json!(["write"]));
+    assert_eq!(manager.get_default_tools(), Some(vec!["write".to_string()]));
+    let (layers, errors) = ConfigLayers::with_paths(&cwd, &paths);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        layers.resolve().unwrap().value()["defaultTools"],
+        json!(["write"])
+    );
+
+    write_json(&paths.user_settings, &json!({"defaultTools": []}));
+    write_json(
+        &project_path,
+        &json!({"defaultTools": ["+grep", "++extra"]}),
+    );
+    write_json(&local_path, &json!({"defaultTools": ["+edit"]}));
+    manager.reload().await;
+    assert_eq!(
+        manager.get_default_tools(),
+        Some(vec!["grep".into(), "+extra".into(), "edit".into()])
+    );
+
+    for (raw, expected) in [
+        (json!([1]), vec![]),
+        (json!(["write", 1]), vec!["write".to_string()]),
+        (json!("write"), vec![]),
+    ] {
+        write_json(&local_path, &json!({"defaultTools": raw}));
+        manager.reload().await;
+        let resolved = manager.resolved();
+        let settings = manager.get_settings();
+        assert_eq!(resolved.value()["defaultTools"], raw);
+        assert_eq!(settings.extra.get("defaultTools"), Some(&raw));
+        assert_eq!(settings.raw("defaultTools"), Some(raw));
+        assert_eq!(manager.get_default_tools(), Some(expected));
+    }
+    assert!(manager.drain_errors().is_empty());
+}
+
+#[test]
+fn cli_flag_and_session_layers_override_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let local_path = ConfigLayerSource::Local
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    write_json(
+        &paths.user_settings,
+        &json!({"theme": "user", "defaultModel": "user-model", "defaultProvider": "user-provider"}),
+    );
+    write_json(
+        &local_path,
+        &json!({"theme": "local", "permissions": {"mode": "read-only"}}),
+    );
+
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+    let baseline = manager.resolved();
+    let cli = |number: Value| json!({"theme": "cli", "permissions": {"mode": "plan"}, "cliNumber": number});
+    let session = |number: Value| json!({"theme": "session", "defaultModel": "session-model", "sessionNumber": [number]});
+    manager.set_cli_overrides(cli(json!(1)));
+    let cli_config = manager.resolved();
+    assert_eq!(manager.get_theme().as_deref(), Some("cli"));
+    assert_eq!(cli_config.origin("theme"), Some(ConfigLayerSource::CliFlag));
+    assert_ne!(cli_config.fingerprint(), baseline.fingerprint());
+
+    manager.push_session_layer(session(json!(1)));
+    let both = manager.resolved();
+    assert_eq!(manager.get_theme().as_deref(), Some("session"));
+    assert_eq!(both.origin("theme"), Some(ConfigLayerSource::Session));
+    assert_eq!(
+        manager.get_default_model().as_deref(),
+        Some("session-model")
+    );
+    assert_eq!(both.value()["permissions"]["mode"], "plan");
+    assert_ne!(both.fingerprint(), cli_config.fingerprint());
+    for source in [
+        ConfigLayerSource::Builtin,
+        ConfigLayerSource::CliFlag,
+        ConfigLayerSource::Session,
+    ] {
+        let entry = both
+            .layer_fingerprints()
+            .iter()
+            .find(|entry| entry.source == source)
+            .unwrap();
+        assert!(entry.path.is_none(), "{entry:?}");
+    }
+
+    manager.set_cli_overrides(cli(json!(1.0)));
+    manager.push_session_layer(session(json!(1.0)));
+    let float_config = manager.resolved();
+    assert_eq!(float_config.layer_fingerprints(), both.layer_fingerprints());
+    assert_eq!(float_config.fingerprint(), both.fingerprint());
+
+    manager.clear_cli_overrides();
+    let session_only = manager.resolved();
+    assert_eq!(session_only.value()["theme"], "session");
+    assert_eq!(session_only.value()["permissions"]["mode"], "read-only");
+    assert_eq!(
+        session_only.origin("permissions.mode"),
+        Some(ConfigLayerSource::Local)
+    );
+    assert_ne!(session_only.fingerprint(), both.fingerprint());
+    manager.clear_session_layers();
+    let cleared = manager.resolved();
+    assert_eq!(cleared.value()["theme"], "local");
+    assert_eq!(cleared.origin("theme"), Some(ConfigLayerSource::Local));
+    assert_eq!(cleared.fingerprint(), baseline.fingerprint());
+    assert_eq!(cleared.layer_fingerprints(), baseline.layer_fingerprints());
+
+    manager.apply_overrides(
+        serde_json::from_value(json!({
+            "theme": "typed-cli",
+            "defaultModel": "typed-model",
+            "defaultProvider": "typed-provider",
+        }))
+        .unwrap(),
+    );
+    assert_eq!(manager.get_theme().as_deref(), Some("typed-cli"));
+    assert_eq!(manager.get_default_model().as_deref(), Some("typed-model"));
+    assert_eq!(
+        manager.get_default_provider().as_deref(),
+        Some("typed-provider")
+    );
+    let typed_cli = manager.resolved();
+    for key in ["theme", "defaultModel", "defaultProvider"] {
+        assert_eq!(typed_cli.origin(key), Some(ConfigLayerSource::CliFlag));
+    }
+    manager.apply_overrides(serde_json::from_value(json!({"theme": "replacement-cli"})).unwrap());
+    assert_eq!(manager.get_theme().as_deref(), Some("replacement-cli"));
+    assert_eq!(manager.get_default_model().as_deref(), Some("user-model"));
+    assert_eq!(
+        manager.get_default_provider().as_deref(),
+        Some("user-provider")
+    );
+    manager.clear_cli_overrides();
+    assert_eq!(manager.resolved().fingerprint(), baseline.fingerprint());
+    assert!(manager.drain_errors().is_empty());
 }

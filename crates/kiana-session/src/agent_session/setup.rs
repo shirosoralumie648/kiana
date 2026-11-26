@@ -12,14 +12,13 @@ use super::*;
 /// `Settings` 的 `Serialize` 只写出显式配置过的键（`None` 与未出现的键不输出），
 /// 因此可以直接作为一层参与合并。
 fn settings_layer_value(settings: &kiana_config::settings::schema::Settings) -> JsonValue {
-    sanitize_config_layer_value(serde_json::to_value(settings).unwrap_or(JsonValue::Null))
+    serde_json::to_value(settings).unwrap_or(JsonValue::Null)
 }
 
 /// 把一层配置里的 `permissions` 规范成“`null` = 没有值”。
 ///
-/// 旧 `merge_permission_settings` 明确忽略 `null`（`{"mode": null}` 不能关掉低层的
-/// `read-only`）；分层合并默认让高层 `null` 覆盖低层，因此必须在合并**之前**逐层清理，
-/// 否则 local 的 `{"mode": null}` 会把项目里的 mode 整个抹掉。
+/// 旧会话装配用它保留低层的权限值。WP01-S3 起由 `ConfigLayers::resolve` 处理。
+#[allow(dead_code, reason = "removed with load_session_config_layers in WP01-S4")]
 pub(super) fn sanitize_config_layer_value(mut value: JsonValue) -> JsonValue {
     let JsonValue::Object(object) = &mut value else {
         return value;
@@ -51,7 +50,7 @@ pub(super) fn load_session_config_layers(
 ) -> (ConfigLayers, Vec<LayerLoadError>) {
     let mut layers = ConfigLayers::new();
     let mut errors = Vec::new();
-    // managed policy 只认管理员层；逐层加载以便在合并前统一 `null` 语义。
+    // managed policy 只认管理员层。
     for source in ConfigLayerSource::ALL {
         if !source.is_policy_source() {
             continue;
@@ -60,8 +59,7 @@ pub(super) fn load_session_config_layers(
             continue;
         };
         match ConfigLayer::load_file(source, &path, LayerLoadMode::default_for(source)) {
-            Ok(Some(mut layer)) => {
-                layer.value = sanitize_config_layer_value(layer.value);
+            Ok(Some(layer)) => {
                 layers.push(layer);
             }
             Ok(None) => {}
@@ -83,8 +81,7 @@ pub(super) fn load_session_config_layers(
             &local_path,
             LayerLoadMode::Lenient,
         ) {
-            Ok(Some(mut layer)) => {
-                layer.value = sanitize_config_layer_value(layer.value);
+            Ok(Some(layer)) => {
                 layers.push(layer);
             }
             Ok(None) => {}
