@@ -544,22 +544,8 @@ pub(crate) fn parse_shorthand_rule_value(
 }
 
 /// 规则的稳定展示文本。
-///
-/// 与设计文档 §3.3 的 `PermissionRule::display_text()` 对应（该方法在本任务范围内不在
-/// `kiana_permissions` 中，暂以自由函数提供）。前缀固定为
-/// `tool:` / `command:` / `path:` / `exact:` / `wildcard:` / `approved:`。
 pub fn display_rule_text(rule: &PermissionRule) -> String {
-    match rule {
-        PermissionRule::Tool { pattern, .. } => format!("tool:{pattern}"),
-        PermissionRule::CommandPrefix { tokens, .. } => format!("command:{}", tokens.join(" ")),
-        PermissionRule::PathPrefix { prefix, .. } => format!("path:{}", prefix.display()),
-        PermissionRule::ExactCommand { command, .. } => format!("exact:{command}"),
-        PermissionRule::CommandWildcard { pattern, .. } => format!("wildcard:{pattern}"),
-        PermissionRule::ExactArgv { argv, .. } => format!("argv:{}", argv.join(" ")),
-        PermissionRule::Approved { rule, .. } => {
-            format!("approved:{}", display_rule_text(rule))
-        }
-    }
+    rule.display_text()
 }
 
 /// 规则的原因文本；没有时返回 `None`。
@@ -568,6 +554,8 @@ pub fn rule_reason(rule: &PermissionRule) -> Option<&str> {
         PermissionRule::Tool { reason, .. }
         | PermissionRule::CommandPrefix { reason, .. }
         | PermissionRule::PathPrefix { reason, .. }
+        | PermissionRule::PathGlob { reason, .. }
+        | PermissionRule::Domain { reason, .. }
         | PermissionRule::ExactCommand { reason, .. }
         | PermissionRule::CommandWildcard { reason, .. }
         | PermissionRule::ExactArgv { reason, .. } => reason.as_deref(),

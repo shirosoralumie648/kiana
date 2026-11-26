@@ -757,19 +757,9 @@ fn shows_output_path(tool: &str) -> bool {
     matches!(task_kind_label(tool), "agent" | "shell")
 }
 
-/// 规则的稳定展示文本（与 `/permissions` 面板的 `display_rule_text` 同形）。
+/// 规则的稳定展示文本。
 fn display_rule_text(rule: &PermissionRule) -> String {
-    match rule {
-        PermissionRule::Tool { pattern, .. } => format!("tool:{pattern}"),
-        PermissionRule::CommandPrefix { tokens, .. } => format!("command:{}", tokens.join(" ")),
-        PermissionRule::PathPrefix { prefix, .. } => format!("path:{}", prefix.display()),
-        PermissionRule::ExactCommand { command, .. } => format!("exact:{command}"),
-        PermissionRule::CommandWildcard { pattern, .. } => format!("wildcard:{pattern}"),
-        PermissionRule::ExactArgv { argv, .. } => format!("argv:{}", argv.join(" ")),
-        PermissionRule::Approved { rule, .. } => {
-            format!("approved:{}", display_rule_text(rule))
-        }
-    }
+    rule.display_text()
 }
 
 /// 去掉 ANSI 转义与 C0/C1 控制字符，把换行/制表折叠成单个空格。

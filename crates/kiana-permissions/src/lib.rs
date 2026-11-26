@@ -79,6 +79,7 @@ mod command;
 mod mode;
 mod policy;
 mod request;
+mod rule_parse;
 mod sensitive;
 mod shell;
 
@@ -89,6 +90,9 @@ pub use policy::{
     RuleDecision, parse_cli_rule,
 };
 pub use request::{ActionKind, PERMISSION_PATHS_ARG, PermissionRequest, resolve_permission_path};
+pub use rule_parse::{
+    RuleDiagnostic, RuleDisposition, RuleParseOutcome, RuleSeverity, parse_rule_spec,
+};
 pub use sensitive::{request_floor_denial, sensitive_path_reason};
 pub use shell::{
     MAX_SUBCOMMANDS, Redirection, RedirectionKind, ShellAnalysis, ShellAnalysisStatus,

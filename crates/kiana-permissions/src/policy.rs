@@ -7,6 +7,7 @@ use std::sync::{Mutex, RwLock};
 use crate::command;
 use crate::mode::PermissionMode;
 use crate::request::{ActionKind, PermissionRequest, path_is_inside};
+use crate::rule_parse::{ACTION_ORDER, parse_rule_spec};
 
 /// 单条规则的决策。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -63,6 +64,26 @@ pub enum PermissionRule {
         /// 审批生成的规则只作用于当初批准的动作，避免「允许写这个文件」连带放行
         /// shell/MCP 对该路径的访问。
         actions: Option<Vec<ActionKind>>,
+        /// 决策。
+        decision: RuleDecision,
+        /// 原因。
+        reason: Option<String>,
+    },
+    /// 按路径 glob 和动作匹配。
+    PathGlob {
+        /// 原始 glob 模式。
+        glob: String,
+        /// 规则适用的动作。
+        actions: Vec<ActionKind>,
+        /// 决策。
+        decision: RuleDecision,
+        /// 原因。
+        reason: Option<String>,
+    },
+    /// 按网络请求的主机名匹配。
+    Domain {
+        /// 主机名。
+        host: String,
         /// 决策。
         decision: RuleDecision,
         /// 原因。
@@ -192,6 +213,32 @@ impl PermissionRule {
         }
     }
 
+    /// 路径 glob 规则。
+    pub fn path_glob(
+        actions: Vec<ActionKind>,
+        glob: impl Into<String>,
+        decision: RuleDecision,
+    ) -> Self {
+        Self::PathGlob {
+            glob: glob.into(),
+            actions: ACTION_ORDER
+                .into_iter()
+                .filter(|action| actions.contains(action))
+                .collect(),
+            decision,
+            reason: None,
+        }
+    }
+
+    /// 域名规则。
+    pub fn domain(host: impl AsRef<str>, decision: RuleDecision) -> Self {
+        Self::Domain {
+            host: host.as_ref().trim().to_ascii_lowercase(),
+            decision,
+            reason: None,
+        }
+    }
+
     /// 完整命令规则。
     pub fn exact_command(command: impl Into<String>, decision: RuleDecision) -> Self {
         Self::ExactCommand {
@@ -255,6 +302,8 @@ impl PermissionRule {
                     Self::Tool { reason: slot, .. }
                     | Self::CommandPrefix { reason: slot, .. }
                     | Self::PathPrefix { reason: slot, .. }
+                    | Self::PathGlob { reason: slot, .. }
+                    | Self::Domain { reason: slot, .. }
                     | Self::ExactCommand { reason: slot, .. }
                     | Self::CommandWildcard { reason: slot, .. }
                     | Self::ExactArgv { reason: slot, .. } => *slot = Some(reason),
@@ -271,6 +320,8 @@ impl PermissionRule {
             Self::Tool { decision, .. }
             | Self::CommandPrefix { decision, .. }
             | Self::PathPrefix { decision, .. }
+            | Self::PathGlob { decision, .. }
+            | Self::Domain { decision, .. }
             | Self::ExactCommand { decision, .. }
             | Self::CommandWildcard { decision, .. }
             | Self::ExactArgv { decision, .. } => *decision,
@@ -283,9 +334,46 @@ impl PermissionRule {
         matches!(self, Self::Approved { .. })
     }
 
-    /// 规则的 JSON 形态（写回 settings 用）。    ///
-    /// 键序固定为 `tool`/`command`/`path`/`argv`、`decision`、`reason`、`exact`，与
-    /// [`rule_from_settings_value`] 互逆。
+    /// 规则的规范显示文本。决策和原因由调用方单独处理。
+    pub fn display_text(&self) -> String {
+        let action_names = |actions: &[ActionKind]| {
+            actions
+                .iter()
+                .map(|action| action.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match self {
+            Self::Tool { pattern, .. } => format!("tool:{pattern}"),
+            Self::CommandPrefix { tokens, .. } => format!("command:{}", tokens.join(" ")),
+            Self::PathPrefix {
+                prefix, actions, ..
+            } => match actions {
+                Some(actions) => format!(
+                    "path:actions={}:{}",
+                    action_names(actions),
+                    prefix.display()
+                ),
+                None => format!("path:{}", prefix.display()),
+            },
+            Self::PathGlob { glob, actions, .. } => {
+                let names = ACTION_ORDER
+                    .into_iter()
+                    .filter(|action| actions.contains(action))
+                    .map(ActionKind::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("glob:actions={names}:{glob}")
+            }
+            Self::Domain { host, .. } => format!("domain:{host}"),
+            Self::ExactCommand { command, .. } => format!("exact:{command}"),
+            Self::CommandWildcard { pattern, .. } => format!("wildcard:{pattern}"),
+            Self::ExactArgv { argv, .. } => format!("argv:{}", argv.join(" ")),
+            Self::Approved { rule, .. } => format!("approved:{}", rule.display_text()),
+        }
+    }
+
+    /// 规则的 JSON 形态（写回 settings 用），与 [`rule_from_settings_value`] 互逆。
     pub fn to_settings_value(&self) -> serde_json::Value {
         let reason = self.reason().map(str::to_string);
         match self {
@@ -326,6 +414,32 @@ impl PermissionRule {
                 if let Some(actions) = actions {
                     value["actions"] = serde_json::to_value(actions).unwrap_or_default();
                 }
+                if let Some(reason) = reason {
+                    value["reason"] = serde_json::Value::String(reason);
+                }
+                value
+            }
+            Self::PathGlob {
+                glob,
+                actions,
+                decision,
+                ..
+            } => {
+                let mut value = serde_json::json!({
+                    "glob": glob,
+                    "actions": actions,
+                    "decision": decision.as_str(),
+                });
+                if let Some(reason) = reason {
+                    value["reason"] = serde_json::Value::String(reason);
+                }
+                value
+            }
+            Self::Domain { host, decision, .. } => {
+                let mut value = serde_json::json!({
+                    "domain": host,
+                    "decision": decision.as_str(),
+                });
                 if let Some(reason) = reason {
                     value["reason"] = serde_json::Value::String(reason);
                 }
@@ -401,7 +515,14 @@ impl PermissionRule {
                         .iter()
                         .any(|alias| tool_matches(pattern, alias))
             }
-            _ => false,
+            Self::CommandPrefix { .. }
+            | Self::PathPrefix { .. }
+            | Self::PathGlob { .. }
+            | Self::Domain { .. }
+            | Self::ExactCommand { .. }
+            | Self::CommandWildcard { .. }
+            | Self::ExactArgv { .. }
+            | Self::Approved { .. } => false,
         }
     }
 
@@ -490,6 +611,16 @@ impl PermissionRule {
                     }
                 }
             }
+            Self::PathGlob {
+                actions, decision, ..
+            } => {
+                // S2 替换为真实 glob 匹配。占位期间只允许规则收窄权限。
+                *decision != RuleDecision::Allow && actions.contains(&request.action)
+            }
+            Self::Domain { decision, .. } => {
+                // S3 替换为真实主机匹配。占位期间收紧所有 Network 请求。
+                *decision != RuleDecision::Allow && request.action == ActionKind::Network
+            }
             Self::ExactCommand { command, .. } => {
                 request.action == ActionKind::Execute
                     && !allow_rule_blocked(request)
@@ -565,7 +696,18 @@ impl PermissionRule {
                         decision: RuleDecision::Allow,
                         ..
                     } => precise_allow_rule_blocked(request),
-                    _ => allow_rule_blocked(request),
+                    Self::Tool { .. }
+                    | Self::CommandPrefix { .. }
+                    | Self::PathPrefix { .. }
+                    | Self::PathGlob { .. }
+                    | Self::Domain { .. }
+                    | Self::ExactCommand { .. }
+                    | Self::CommandWildcard { .. }
+                    | Self::ExactArgv {
+                        decision: RuleDecision::Ask | RuleDecision::Deny,
+                        ..
+                    }
+                    | Self::Approved { .. } => allow_rule_blocked(request),
                 };
                 !blocked && rule.matches(request)
             }
@@ -577,6 +719,8 @@ impl PermissionRule {
             Self::Tool { reason, .. }
             | Self::CommandPrefix { reason, .. }
             | Self::PathPrefix { reason, .. }
+            | Self::PathGlob { reason, .. }
+            | Self::Domain { reason, .. }
             | Self::ExactCommand { reason, .. }
             | Self::CommandWildcard { reason, .. }
             | Self::ExactArgv { reason, .. } => reason.as_deref(),
@@ -1332,11 +1476,12 @@ impl PermissionEngine {
             };
         }
 
-        if let Some(rule) = policy
-            .rules
-            .iter()
-            .find(|rule| rule.decision() == RuleDecision::Allow && rule.matches(request))
-        {
+        if let Some(rule) = policy.rules.iter().find(|rule| {
+            rule.decision() == RuleDecision::Allow
+                // 完整复合命令可通过上面的显式审批放行。普通精确 Allow 只适用简单命令。
+                && (request.simple_command || !matches!(rule, PermissionRule::ExactCommand { .. }))
+                && rule.matches(request)
+        }) {
             return PermissionDecision::Allow {
                 reason: rule.reason().map_or_else(
                     || {
@@ -1659,123 +1804,9 @@ fn base_decision(
     }
 }
 
-/// 裸规则文本是否是一个路径（而不是工具名/命令）。
-///
-/// 除 Unix 的 `/`、`./`、`../`、`~`、`$` 之外，也识别 Windows 盘符绝对路径与 UNC。
-fn looks_like_path(spec: &str) -> bool {
-    // `/` 绝对路径、`~`/`$` 展开、以及任何以 `.` 开头的相对路径或隐藏目录
-    // （`./x`、`../x`、`.git`）。
-    if spec.starts_with('/')
-        || spec.starts_with('~')
-        || spec.starts_with('$')
-        || spec.starts_with('.')
-    {
-        return true;
-    }
-    // UNC：`\\server\share`。
-    if spec.starts_with("\\\\") {
-        return true;
-    }
-    // 盘符绝对路径：`C:\...` / `C:/...`。
-    let bytes = spec.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-}
-
 /// 解析命令行 `--allow` / `--deny` 的规则文本。
-///
-/// 支持的写法（大小写不敏感的前缀）：
-/// - `tool:<pattern>` / 裸 `<pattern>`：工具名规则，`*` 用于开头/结尾通配；
-/// - `command:<words>` / 含空白的文本：命令前缀规则（只对简单命令生效）；
-/// - `path:<prefix>` / 绝对路径形态（含 Windows 盘符/UNC，即使包含空白）：路径前缀规则；
-/// - `path=` / `command=` / `tool=` 也接受。
-///
-/// 无法识别的输入返回 `None`，由调用方决定是否报诊断。
 pub fn parse_cli_rule(spec: &str, decision: RuleDecision) -> Option<PermissionRule> {
-    let spec = spec.trim();
-    if spec.is_empty() {
-        return None;
-    }
-    if let Some(value) = strip_prefix_any(spec, &["path:", "path="]) {
-        let value = value.trim();
-        if value.is_empty() {
-            return None;
-        }
-        return Some(PermissionRule::PathPrefix {
-            prefix: PathBuf::from(value),
-            actions: None,
-            decision,
-            reason: None,
-        });
-    }
-    if let Some(value) = strip_prefix_any(spec, &["command:", "command="]) {
-        let text = value.trim();
-        if text.is_empty() {
-            return None;
-        }
-        // 显式以 `*` 结尾表示通配规则；其它文本仍按前缀规则（只对简单命令生效）。
-        if text.ends_with('*') {
-            return Some(PermissionRule::wildcard_command(text, decision));
-        }
-        let tokens = text
-            .split_whitespace()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        if tokens.is_empty() {
-            return None;
-        }
-        return Some(PermissionRule::CommandPrefix {
-            tokens,
-            decision,
-            reason: None,
-        });
-    }
-    if let Some(value) = strip_prefix_any(spec, &["tool:", "tool="]) {
-        let pattern = value.trim();
-        if pattern.is_empty() {
-            return None;
-        }
-        return Some(PermissionRule::Tool {
-            pattern: pattern.to_string(),
-            decision,
-            reason: None,
-        });
-    }
-    // 路径判断先于「含空白 → 命令」：`C:\Users\me\Private Files` 这类带空格的
-    // Windows 路径（以及 `/opt/My Apps`）必须成为 PathPrefix，否则规则静默失效。
-    if looks_like_path(spec) {
-        return Some(PermissionRule::PathPrefix {
-            prefix: PathBuf::from(spec),
-            actions: None,
-            decision,
-            reason: None,
-        });
-    }
-    if spec.contains(char::is_whitespace) {
-        if spec.ends_with('*') {
-            return Some(PermissionRule::wildcard_command(spec, decision));
-        }
-        return Some(PermissionRule::CommandPrefix {
-            tokens: spec.split_whitespace().map(str::to_string).collect(),
-            decision,
-            reason: None,
-        });
-    }
-    Some(PermissionRule::Tool {
-        pattern: spec.to_string(),
-        decision,
-        reason: None,
-    })
-}
-
-fn strip_prefix_any<'a>(value: &'a str, prefixes: &[&str]) -> Option<&'a str> {
-    let lower = value.to_ascii_lowercase();
-    prefixes
-        .iter()
-        .find(|prefix| lower.starts_with(&prefix.to_ascii_lowercase()))
-        .map(|prefix| &value[prefix.len()..])
+    parse_rule_spec(spec, decision).rule
 }
 
 fn rule_decision(value: Option<&serde_json::Value>) -> Option<RuleDecision> {
@@ -1831,6 +1862,24 @@ fn rule_from_settings_value(value: &serde_json::Value) -> Option<PermissionRule>
             argv,
             decision,
             reason,
+        }
+    } else if let Some(glob) = object.get("glob") {
+        let actions = object
+            .get("actions")?
+            .as_array()?
+            .iter()
+            .map(|action| serde_json::from_value(action.clone()).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let rule = PermissionRule::path_glob(actions, glob.as_str()?, decision);
+        match reason {
+            Some(reason) => rule.with_reason(reason),
+            None => rule,
+        }
+    } else if let Some(host) = object.get("domain") {
+        let rule = PermissionRule::domain(host.as_str()?, decision);
+        match reason {
+            Some(reason) => rule.with_reason(reason),
+            None => rule,
         }
     } else if let Some(tool) = object.get("tool").and_then(serde_json::Value::as_str) {
         PermissionRule::Tool {
