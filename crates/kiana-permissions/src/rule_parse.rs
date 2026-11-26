@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::domain::normalize_domain_host;
 use crate::path_glob::{PathGlobPattern, parse_glob};
 use crate::policy::{PermissionRule, RuleDecision};
 use crate::request::ActionKind;
@@ -202,16 +203,19 @@ impl RuleParser<'_> {
     }
 
     fn parse_domain(&self, host: &str, tool: Option<&str>) -> RuleParseOutcome {
-        if host.trim().is_empty() {
-            let message = "域名规则需要非空主机名";
-            return match tool {
-                Some(name) => {
-                    self.recover(Some(name), "invalid-domain", message, self.error_severity())
-                }
-                None => self.dropped("invalid-domain", message),
-            };
+        match normalize_domain_host(host) {
+            Ok(host) => RuleParseOutcome::parsed(PermissionRule::Domain {
+                host,
+                decision: self.decision,
+                reason: None,
+            }),
+            Err(error) => self.recover(
+                Some(tool.unwrap_or("web_fetch")),
+                "invalid-domain",
+                error.message(),
+                self.error_severity(),
+            ),
         }
-        RuleParseOutcome::parsed(PermissionRule::domain(host, self.decision))
     }
 
     fn parse_unprefixed(&self, spec: &str) -> RuleParseOutcome {

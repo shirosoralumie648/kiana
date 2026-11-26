@@ -61,6 +61,7 @@
 //! [`ShellAnalysis::virtual_operations`] 还会把 `cat`/`ls`/`curl`/`wget`/重定向映射成
 //! `read_file`/`list_directory`/`web_fetch`/`write_file`，让路径规则也能约束 shell 的
 //! 等价操作。这只是启发式而不是完整 shell 解析；真正的隔离由 `kiana-sandbox` 负责。
+//! Domain 规则按 `hosts` 匹配，Allow 只对 Network 生效。
 //!
 //! # 与 UI 的关系
 //!
@@ -76,6 +77,7 @@
 
 mod approval;
 mod command;
+mod domain;
 mod mode;
 pub mod path_glob;
 mod policy;
@@ -85,6 +87,7 @@ mod sensitive;
 mod shell;
 
 pub use approval::{ApprovalDecision, ApprovalScope, approval_rules};
+pub use domain::normalize_domain_host;
 pub use mode::PermissionMode;
 pub use path_glob::{GlobRoot, GlobRoots, PathGlobPattern};
 pub use policy::{

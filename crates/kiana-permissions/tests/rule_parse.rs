@@ -351,7 +351,7 @@ fn display_text_with_reason_and_actions() {
     assert_eq!(parse(&path.display_text(), deny), path);
 
     let glob = PermissionRule::path_glob(vec![ActionKind::Read, ActionKind::Write], "src/**", deny);
-    let domain = PermissionRule::domain("example.com", deny);
+    let domain = parse("domain:example.com", deny);
     let rules = [path.clone(), glob, domain].map(|rule| rule.with_reason("reviewed"));
     assert_eq!(rules[0].display_text(), path_spec);
     assert_eq!(parse(&rules[0].display_text(), deny), path);
@@ -417,9 +417,14 @@ fn display_text_with_reason_and_actions() {
         &json!({"url": "https://other.example"}),
         std::env::temp_dir(),
     );
+    let matching_network = PermissionRequest::from_tool_call(
+        "web_fetch",
+        &json!({"url": "https://example.com"}),
+        std::env::temp_dir(),
+    );
     for decision in [RuleDecision::Allow, RuleDecision::Ask, RuleDecision::Deny] {
         let glob = PermissionRule::path_glob(vec![ActionKind::Read], "src/**", decision);
-        let domain = PermissionRule::domain("example.com", decision);
+        let domain = parse("domain:example.com", decision);
         let restrictive = decision != RuleDecision::Allow;
         assert_eq!(
             (glob.matches(&read), glob.matches(&network)),
@@ -427,7 +432,8 @@ fn display_text_with_reason_and_actions() {
         );
         assert_eq!(
             (domain.matches(&read), domain.matches(&network)),
-            (false, restrictive)
+            (false, false)
         );
+        assert!(domain.matches(&matching_network));
     }
 }

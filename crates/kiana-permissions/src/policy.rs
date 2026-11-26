@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use crate::command;
+use crate::domain::normalize_domain_host;
 use crate::mode::PermissionMode;
 use crate::path_glob::{CompiledGlob, GlobRoots, PathGlobPattern, compile, parse_glob};
 use crate::request::{ActionKind, PermissionRequest, path_is_inside};
@@ -228,7 +229,9 @@ impl PermissionRule {
         }
     }
 
-    /// 域名规则。
+    /// 构造域名规则。只去首尾空白并转为 ASCII 小写，不校验主机。
+    ///
+    /// 匹配要求 host 已规范化。文本和设置解析会调用 [`normalize_domain_host`]。
     pub fn domain(host: impl AsRef<str>, decision: RuleDecision) -> Self {
         Self::Domain {
             host: host.as_ref().trim().to_ascii_lowercase(),
@@ -641,10 +644,24 @@ impl PermissionRule {
                     }
                 }
             }
-            Self::Domain { decision, .. } => {
-                // S3 替换为真实主机匹配。占位期间收紧所有 Network 请求。
-                *decision != RuleDecision::Allow && request.action == ActionKind::Network
-            }
+            Self::Domain { host, decision, .. } => match decision {
+                RuleDecision::Allow => {
+                    request.action == ActionKind::Network
+                        && !allow_rule_blocked(request)
+                        && !request.hosts.is_empty()
+                        && request.hosts.iter().all(|target| target == host)
+                }
+                RuleDecision::Ask | RuleDecision::Deny => match request.action {
+                    ActionKind::Network => request.hosts.iter().any(|target| target == host),
+                    ActionKind::Execute => {
+                        request.analysis_incomplete
+                            || request.hosts.iter().any(|target| target == host)
+                    }
+                    ActionKind::Read | ActionKind::Write | ActionKind::Mcp | ActionKind::Other => {
+                        false
+                    }
+                },
+            },
             Self::ExactCommand { command, .. } => {
                 request.action == ActionKind::Execute
                     && !allow_rule_blocked(request)
@@ -2004,10 +2021,10 @@ fn rule_from_settings_value(value: &serde_json::Value) -> Option<PermissionRule>
             None => rule,
         }
     } else if let Some(host) = object.get("domain") {
-        let rule = PermissionRule::domain(host.as_str()?, decision);
-        match reason {
-            Some(reason) => rule.with_reason(reason),
-            None => rule,
+        PermissionRule::Domain {
+            host: normalize_domain_host(host.as_str()?).ok()?,
+            decision,
+            reason,
         }
     } else if let Some(tool) = object.get("tool").and_then(serde_json::Value::as_str) {
         PermissionRule::Tool {

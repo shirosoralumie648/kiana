@@ -1253,6 +1253,7 @@ impl SessionMemoryGate {
                 cwd: self.cwd.clone(),
                 paths: vec![path],
                 read_paths: Vec::new(),
+                hosts: Vec::new(),
                 command: None,
                 command_tokens: Vec::new(),
                 shell: None,

@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 use kiana_permissions::{
     ActionKind, PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy,
-    PermissionRequest, PermissionRule, RuleDecision, approval_rules, request_floor_denial,
+    PermissionRequest, PermissionRule, RuleDecision, approval_rules, parse_rule_spec,
+    request_floor_denial,
 };
 use serde_json::json;
 
@@ -154,20 +155,37 @@ fn new_rule_variants_keep_deny_first_order() {
         ));
     }
 
-    engine.set_rules(vec![
-        allow,
-        PermissionRule::domain("example.com", RuleDecision::Allow),
-    ]);
+    let domain_allow = parse_rule_spec("domain:example.com", RuleDecision::Allow)
+        .rule
+        .expect("valid domain allow");
+    engine.set_rules(vec![allow, domain_allow.clone()]);
     let mut incomplete_write = target;
     incomplete_write.analysis_incomplete = true;
-    let mut incomplete_network = PermissionRequest::from_tool_call(
+    let network = PermissionRequest::from_tool_call(
         "web_fetch",
         &json!({"url": "https://example.com"}),
         root,
     );
+    assert!(!network.analysis_incomplete);
+    assert!(engine.evaluate(&network).is_allow());
+    let mut incomplete_network = network;
     incomplete_network.analysis_incomplete = true;
     assert!(engine.evaluate(&incomplete_write).is_ask());
     assert!(engine.evaluate(&incomplete_network).is_ask());
+
+    let curl = PermissionRequest::from_tool_call(
+        "bash",
+        &json!({"command": "curl https://example.com"}),
+        root,
+    );
+    let domain_deny = parse_rule_spec("domain:example.com", RuleDecision::Deny)
+        .rule
+        .expect("valid domain deny");
+    let bash_allow = PermissionRule::tool("bash", RuleDecision::Allow);
+    engine.set_rules(vec![bash_allow.clone(), domain_deny]);
+    assert!(engine.evaluate(&curl).is_deny());
+    engine.set_rules(vec![bash_allow, domain_allow]);
+    assert!(engine.evaluate(&curl).is_ask());
 }
 
 #[test]

@@ -3,8 +3,10 @@
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
+use url::Url;
 
 use crate::command;
+use crate::domain::normalize_domain_host;
 use crate::shell::{ShellAnalysis, ShellKind, VirtualOperation};
 
 /// 工具调用的动作类别。
@@ -54,6 +56,9 @@ pub struct PermissionRequest {
     /// 本次调用会**读取**的路径（执行命令时从参数提取）。PathPrefix 的 Ask/Deny
     /// 规则同时检查它；Allow 不看它（工作区写策略通常允许读区外文件）。
     pub read_paths: Vec<PathBuf>,
+    /// 本次调用要访问的规范化主机，来自 `web_fetch` 的 `url`/`urls` 或 shell 的
+    /// `curl`/`wget`。为空表示没有可识别主机。
+    pub hosts: Vec<String>,
     /// shell 命令原文（仅执行类工具）。
     pub command: Option<String>,
     /// 命令的粗分词。
@@ -67,7 +72,7 @@ pub struct PermissionRequest {
     pub network: bool,
     /// 命令是否是一条简单命令（前缀规则只对简单命令生效）。
     pub simple_command: bool,
-    /// 命令分析是否不完整（嵌套超过上限）。为真时所有 Allow 规则都必须失效。
+    /// 命令或网络目标分析是否不完整。为真时阻止常规 Allow 规则放行。
     pub analysis_incomplete: bool,
     /// 工具原始参数。
     pub args: Value,
@@ -108,6 +113,7 @@ impl PermissionRequest {
         let action = classify_with(tool_name, builtin);
         let mut paths = Vec::new();
         let mut read_paths = Vec::new();
+        let mut hosts = Vec::new();
         let mut command = None;
         let mut command_tokens = Vec::new();
         let mut network = false;
@@ -138,11 +144,7 @@ impl PermissionRequest {
                 // incomplete，让任何 Allow 规则（含「总是允许」的 Approved 记忆）
                 // 都不能放行，只能走 Ask/Deny。真正的隔离仍由 kiana-sandbox 负责。
                 analysis_incomplete |= crate::shell::has_dynamic_expansion(text);
-                network = command::looks_like_network(text)
-                    || analysis
-                        .virtual_operations(&cwd)
-                        .iter()
-                        .any(|operation| matches!(operation, VirtualOperation::WebFetch { .. }));
+                network = command::looks_like_network(text);
                 simple_command = analysis.is_simple();
                 analysis_incomplete |= !analysis.is_trustworthy();
                 let (write_paths, complete) = command::extract_write_paths_with_completeness(text);
@@ -161,7 +163,13 @@ impl PermissionRequest {
                         VirtualOperation::ReadFile { path } => read_paths.push(path),
                         VirtualOperation::WriteFile { path } => paths.push(path),
                         VirtualOperation::ListDirectory { path } => read_paths.push(path),
-                        VirtualOperation::WebFetch { .. } => {}
+                        VirtualOperation::WebFetch { host, .. } => {
+                            network = true;
+                            match normalize_domain_host(&host) {
+                                Ok(host) => hosts.push(host),
+                                Err(_) => analysis_incomplete = true,
+                            }
+                        }
                     }
                 }
                 shell = Some(analysis);
@@ -171,13 +179,40 @@ impl PermissionRequest {
             ActionKind::Mcp | ActionKind::Other => {
                 paths.extend(generic_path_arguments(args, &cwd));
             }
-            ActionKind::Network => {}
+            ActionKind::Network => {
+                if tool_name == "web_fetch" {
+                    // 与 web_fetch 执行器一致：非空 urls 数组优先于单个 url。
+                    let targets = if let Some(urls) = args.get("urls").and_then(Value::as_array)
+                        && !urls.is_empty()
+                    {
+                        urls.as_slice()
+                    } else {
+                        args.get("url")
+                            .filter(|url| url.is_string())
+                            .map(std::slice::from_ref)
+                            .unwrap_or_default()
+                    };
+                    for target in targets {
+                        let host = target
+                            .as_str()
+                            .and_then(|raw| Url::parse(raw.trim()).ok())
+                            .and_then(|url| normalize_domain_host(url.host_str()?).ok());
+                        if let Some(host) = host {
+                            hosts.push(host);
+                        } else {
+                            analysis_incomplete = true;
+                        }
+                    }
+                }
+            }
         }
 
         paths.sort();
         paths.dedup();
         read_paths.sort();
         read_paths.dedup();
+        hosts.sort();
+        hosts.dedup();
 
         Self {
             tool_name: tool_name.to_string(),
@@ -185,6 +220,7 @@ impl PermissionRequest {
             cwd,
             paths,
             read_paths,
+            hosts,
             command,
             command_tokens,
             shell,
