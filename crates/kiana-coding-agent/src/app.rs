@@ -2380,7 +2380,8 @@ async fn create_runtime_factory(
         agent_dir: Some(agent_dir.clone()),
         settings_manager: Some(runtime_settings_manager),
         model_runtime: None,
-        model_runtime_signal: Some(abort_scope_with_timeout(15_000)),
+        model_runtime_signal: None,
+        model_runtime_signal_factory: Some(|| abort_scope_with_timeout(15_000)),
         extension_flag_values: Some(captures.parsed.unknown_flags.clone()),
         resource_loader_options: Some(DefaultResourceLoaderOptions {
             additional_extension_paths: captures.resolved_extension_paths,

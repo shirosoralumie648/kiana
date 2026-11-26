@@ -1,0 +1,5 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: command_template_timeout
+---
+env.A: ignored user settings environment entry because the command failed, returned no output, or exceeded its timeout

@@ -734,6 +734,16 @@ pub fn create_default_transport_with_sandbox(
     auth_provider: Option<Arc<dyn AuthProvider>>,
     sandbox: Option<Arc<SandboxManager>>,
 ) -> Arc<dyn McpTransport> {
+    create_default_transport_with_settings_env(entry, cwd, auth_provider, sandbox, &IndexMap::new())
+}
+
+pub(super) fn create_default_transport_with_settings_env(
+    entry: &McpServerEntry,
+    cwd: &Path,
+    auth_provider: Option<Arc<dyn AuthProvider>>,
+    sandbox: Option<Arc<SandboxManager>>,
+    settings_env: &IndexMap<String, String>,
+) -> Arc<dyn McpTransport> {
     // TS: `if ("url" in config)`——stdio 条目带 `url` 时也走 HTTP（`new URL(config.url)`
     // 对 null/非字符串抛 "Invalid URL"，服务器因此 failed，而不是启动 command）。
     if config_has_url(&entry.config) {
@@ -786,6 +796,7 @@ pub fn create_default_transport_with_sandbox(
         args,
         cwd: Some(resolved_cwd),
         env: if env.is_empty() { None } else { Some(env) },
+        settings_env: settings_env.clone(),
         // 默认白名单：PATH/HOME/SHELL/LANG/LC_*/TMPDIR/代理 + 配置里的 env；剥离
         // *_KEY/*_TOKEN/*_SECRET/*_PASSWORD/*_CREDENTIAL*。
         env_policy: Some(StdioEnvPolicy::default()),

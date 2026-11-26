@@ -86,6 +86,7 @@ impl Core {
                 shell_path,
                 sandbox: sandbox.clone(),
                 trace_context: Some(trace_context_provider),
+                settings_env: self.effective_env.child_env(),
                 ..Default::default()
             }),
             powershell: Some(PowerShellToolOptions {

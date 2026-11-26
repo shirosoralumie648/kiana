@@ -340,6 +340,8 @@ pub struct ConfigLayer {
     pub value: Value,
     /// Schema 诊断。宽松加载仍会检查 `env` 和 `profiles`。
     pub diagnostics: Vec<StrictDiagnostic>,
+    // Preserve which profile definitions can control each flattened environment entry.
+    pub(super) profile_env_defined_in: HashMap<String, ConfigLayerSource>,
     // A flattened profile can carry a defaultTools base used when no lower list exists.
     default_tools_start_from_empty: bool,
 }
@@ -355,6 +357,7 @@ impl ConfigLayer {
             path: None,
             value,
             diagnostics,
+            profile_env_defined_in: HashMap::new(),
             default_tools_start_from_empty: false,
         }
     }
@@ -487,11 +490,12 @@ impl ConfigLayer {
             path: Some(path.to_path_buf()),
             value,
             diagnostics,
+            profile_env_defined_in: HashMap::new(),
             default_tools_start_from_empty: false,
         }))
     }
 
-    fn field_error_count(&self) -> usize {
+    pub(super) fn field_error_count(&self) -> usize {
         if !self.source.is_policy_source() {
             return 0;
         }

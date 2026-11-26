@@ -28,8 +28,8 @@
 //!
 //! # 一次创建的执行顺序（代码内有与阶段编号对应的 A1…J36 注释）
 //!
-//! 1. A：解析 cwd / agentDir 的三态，缺省时创建 ModelRuntime / SettingsManager /
-//!    SessionManager / DefaultResourceLoader（外部提供 loader 时不 reload、不打点）；
+//! 1. A：解析 cwd / agentDir，组装 SettingsManager / SessionManager / DefaultResourceLoader，
+//!    然后计算会话环境并创建 ModelRuntime（外部提供 loader 时不 reload、不打点）；
 //! 2. B：从会话 branch 恢复上次的模型与 thinking level；恢复不了或没有历史会话时走
 //!    `find_initial_model`，差异写进 `model_fallback_message`；
 //! 3. C-D：确定 thinking level 与工具名单（允许 / 排除 / `+name`-`-name` 修饰符）；
@@ -85,6 +85,7 @@ use kiana_config::defaults::DEFAULT_THINKING_LEVEL;
 use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
+use kiana_config::settings::env::EffectiveEnv;
 use kiana_config::settings::schema::{SteeringMode, TransportSetting};
 use kiana_config::settings::tools::{
     DEFAULT_TOOL_NAMES, apply_tool_modifiers, get_tool_list_error, is_tool_modifier,
@@ -104,7 +105,9 @@ use kiana_session_core::messages::convert_to_llm;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use kiana_session_core::virtual_models::get_branch_selection;
 
-use crate::agent_session::{AgentSession, AgentSessionConfig, ScopedModel};
+use crate::agent_session::{
+    AgentSession, AgentSessionConfig, ScopedModel, load_session_effective_env, session_auth_context,
+};
 use crate::continuity::ContinuityOptions;
 
 // ============================================================================
@@ -292,6 +295,13 @@ impl From<kiana_session_core::session_manager::SessionManagerError> for CreateAg
 pub async fn create_agent_session(
     options: CreateAgentSessionOptions,
 ) -> Result<CreateAgentSessionResult, CreateAgentSessionError> {
+    create_agent_session_with_env(options, None).await
+}
+
+pub(crate) async fn create_agent_session_with_env(
+    options: CreateAgentSessionOptions,
+    services_env: Option<Arc<EffectiveEnv>>,
+) -> Result<CreateAgentSessionResult, CreateAgentSessionError> {
     ensure_default_stream_fn();
 
     let CreateAgentSessionOptions {
@@ -341,17 +351,6 @@ pub async fn create_agent_session(
     } else {
         ModelsPathOption::Default
     };
-    let model_runtime = match model_runtime_option {
-        Some(model_runtime) => model_runtime,
-        None => {
-            ModelRuntime::create(CreateModelRuntimeOptions {
-                auth_path,
-                models_path,
-                ..Default::default()
-            })
-            .await?
-        }
-    };
     let settings_manager =
         settings_manager_option.unwrap_or_else(|| SettingsManager::create(&cwd, &agent_dir));
     let session_manager = match session_manager_option {
@@ -381,6 +380,21 @@ pub async fn create_agent_session(
             }
             time("resourceLoader.reload", TimingLabel::Main);
             loader
+        }
+    };
+    let warn_prebuilt_runtime = model_runtime_option.is_some() && services_env.is_none();
+    let effective_env =
+        services_env.unwrap_or_else(|| load_session_effective_env(&settings_manager, &cwd));
+    let model_runtime = match model_runtime_option {
+        Some(model_runtime) => model_runtime,
+        None => {
+            ModelRuntime::create(CreateModelRuntimeOptions {
+                auth_path,
+                models_path,
+                auth_context: Some(session_auth_context(&effective_env)),
+                ..Default::default()
+            })
+            .await?
         }
     };
 
@@ -790,7 +804,7 @@ pub async fn create_agent_session(
     let continuity_disabled =
         ContinuityOptions::settings_disable_continuity(continuity_setting.as_ref());
     let continuity = ContinuityOptions::from_settings(continuity_setting.as_ref());
-    let session = AgentSession::new(AgentSessionConfig {
+    let session_config = AgentSessionConfig {
         agent,
         session_manager,
         settings_manager: settings_manager.clone(),
@@ -815,7 +829,9 @@ pub async fn create_agent_session(
         continuity,
         continuity_disabled,
         telemetry: None,
-    });
+    };
+    let session =
+        AgentSession::new_with_env(session_config, Some(effective_env), warn_prebuilt_runtime);
 
     // I02：会话元数据落盘后移到 AgentSession 构造之后。AgentSession::new 先取 writer
     // lease + execution claim，再做恢复修复；元数据写入不能在 claim 之前发生，否则被

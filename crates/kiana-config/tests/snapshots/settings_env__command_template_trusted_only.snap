@@ -1,0 +1,8 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: command_template_trusted_only
+---
+env.A: ignored project settings environment entry because command templates require a trusted settings source
+env.EMPTY_OUTPUT: ignored user settings environment entry because the command failed, returned no output, or exceeded its timeout
+env.FAILED: ignored user settings environment entry because the command failed, returned no output, or exceeded its timeout
+env.UNTRUSTED: ignored project settings environment entry because command templates require a trusted settings source

@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
+use super::env::source_is_trusted;
 use super::key_path::child_key_path;
 use super::layers::{ConfigLayerSource, ConfigLayers, merge_profile_overlay, ordered_layers};
 use super::migrations::migrate_settings;
-use super::strict::{StrictDiagnostic, StrictDiagnosticKind};
+use super::strict::{SettingsRecord, StrictDiagnostic, StrictDiagnosticKind};
 
 const MAX_PROFILE_DEPTH: usize = 8;
 
@@ -58,6 +59,7 @@ pub struct ResolvedProfile {
     pub defined_in: ConfigLayerSource,
     pub path: Option<PathBuf>,
     pub diagnostics: Vec<StrictDiagnostic>,
+    pub(super) env_defined_in: HashMap<String, ConfigLayerSource>,
     pub(super) default_tools_start_from_empty: bool,
 }
 
@@ -118,14 +120,15 @@ impl ProfileCatalog {
             diagnosed: HashSet::new(),
             diagnostics: Vec::new(),
         };
-        let (value, default_tools_start_from_empty) = resolver.resolve(name)?;
+        let resolved = resolver.resolve(name)?;
         Ok(ResolvedProfile {
             name: name.clone(),
-            value,
+            value: resolved.value,
             defined_in: entry.defined_in,
             path: entry.path.clone(),
             diagnostics: resolver.diagnostics,
-            default_tools_start_from_empty,
+            env_defined_in: resolved.env_defined_in,
+            default_tools_start_from_empty: resolved.default_tools_start_from_empty,
         })
     }
 }
@@ -134,13 +137,20 @@ struct ProfileResolver<'a> {
     catalog: &'a ProfileCatalog,
     chain: Vec<&'a str>,
     // A subtree that fits at one depth may be too deep under another parent.
-    cache: HashMap<(&'a str, usize), (Value, bool)>,
+    cache: HashMap<(&'a str, usize), ProfileOverlay>,
     diagnosed: HashSet<&'a str>,
     diagnostics: Vec<StrictDiagnostic>,
 }
 
+#[derive(Clone)]
+struct ProfileOverlay {
+    value: Value,
+    env_defined_in: HashMap<String, ConfigLayerSource>,
+    default_tools_start_from_empty: bool,
+}
+
 impl<'a> ProfileResolver<'a> {
-    fn resolve(&mut self, name: &'a str) -> Result<(Value, bool), ProfileError> {
+    fn resolve(&mut self, name: &'a str) -> Result<ProfileOverlay, ProfileError> {
         if let Some(start) = self.chain.iter().position(|current| *current == name) {
             return Err(ProfileError::Cycle(
                 self.chain[start..]
@@ -180,6 +190,7 @@ impl<'a> ProfileResolver<'a> {
 
         self.chain.push(name);
         let mut value = Value::Object(Map::new());
+        let mut env_defined_in = HashMap::new();
         let mut default_tools_start_from_empty = false;
         for parent in parents {
             let parent = parent
@@ -191,13 +202,14 @@ impl<'a> ProfileResolver<'a> {
                     from: name.to_owned(),
                 });
             }
-            let (parent_value, parent_starts_from_empty) = self.resolve(parent)?;
+            let parent = self.resolve(parent)?;
             merge_profile_overlay(
                 &mut value,
-                &parent_value,
+                &parent.value,
                 &mut default_tools_start_from_empty,
-                parent_starts_from_empty,
+                parent.default_tools_start_from_empty,
             );
+            env_defined_in.extend(parent.env_defined_in);
         }
         self.chain.pop();
 
@@ -221,7 +233,28 @@ impl<'a> ProfileResolver<'a> {
         let mut own = Value::Object(body);
         migrate_settings(&mut own).expect("a profile body has been checked to be an object");
         merge_profile_overlay(&mut value, &own, &mut default_tools_start_from_empty, false);
-        let resolved = (value, default_tools_start_from_empty);
+        if let Some(entries) = own
+            .get("env")
+            .cloned()
+            .and_then(|env| SettingsRecord::Env.normalize(env))
+        {
+            env_defined_in.extend(
+                entries
+                    .into_iter()
+                    .map(|(name, _)| (name, entry.defined_in)),
+            );
+        }
+        // An untrusted profile also controls which parents contribute entries.
+        if !source_is_trusted(entry.defined_in) {
+            for source in env_defined_in.values_mut() {
+                *source = entry.defined_in;
+            }
+        }
+        let resolved = ProfileOverlay {
+            value,
+            env_defined_in,
+            default_tools_start_from_empty,
+        };
         self.cache.insert((name, depth), resolved.clone());
         Ok(resolved)
     }

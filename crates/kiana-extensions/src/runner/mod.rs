@@ -451,6 +451,7 @@ pub struct RunnerCore {
     cwd: PathBuf,
     session_manager: Arc<dyn ReadonlySessionManager>,
     model_registry: Arc<ModelRegistry>,
+    mcp_settings_env: Mutex<Arc<IndexMap<String, String>>>,
     actions: Mutex<Option<ExtensionContextActions>>,
     command_actions: Mutex<Option<ExtensionCommandContextActions>>,
     ui_context: Mutex<Arc<dyn ExtensionUiContext>>,
@@ -513,6 +514,7 @@ impl RunnerCore {
             cwd,
             session_manager,
             model_registry,
+            mcp_settings_env: Mutex::default(),
             actions: Mutex::new(None),
             command_actions: Mutex::new(None),
             ui_context: Mutex::new(noop_ui::no_op_ui_context()),
@@ -894,6 +896,10 @@ impl ContextHost for RunnerHost {
             Some(actions) => (actions.is_project_trusted)(),
             None => true,
         }
+    }
+
+    fn mcp_settings_env(&self) -> Arc<IndexMap<String, String>> {
+        lock(&self.core.mcp_settings_env).clone()
     }
 
     fn signal(&self) -> Option<CancellationToken> {
@@ -1543,6 +1549,12 @@ impl ExtensionRunner {
                 ),
             },
         );
+    }
+
+    /// 在派发 `SessionStart` 前设置原生 MCP stdio 子进程的会话环境覆盖。
+    #[doc(hidden)]
+    pub fn set_mcp_settings_env(&self, env: IndexMap<String, String>) {
+        *lock(&self.core.mcp_settings_env) = Arc::new(env);
     }
 
     /// 绑定命令上下文动作（TS `bindCommandContext`）。

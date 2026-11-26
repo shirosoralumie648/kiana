@@ -239,6 +239,7 @@ pub fn create_power_shell_tool_definition(
         command_prefix: None,
         shell_path: None,
         expose_session_environment: options.expose_session_environment,
+        settings_env: Default::default(),
         spawn_hook: options.spawn_hook,
         sandbox: None,
         trace_context: None,

@@ -234,6 +234,11 @@ pub trait ExtensionContextApi: Send + Sync {
     fn is_idle(&self) -> bool;
     /// 项目本地信任是否生效。TS: `isProjectTrusted()`。
     fn is_project_trusted(&self) -> bool;
+    /// 供原生 MCP 扩展启动 stdio 服务器的会话环境覆盖。
+    #[doc(hidden)]
+    fn mcp_settings_env(&self) -> Arc<IndexMap<String, String>> {
+        Arc::default()
+    }
     /// 当前中止信号；非流式时为 `None`。TS: `signal`。
     fn signal(&self) -> Option<CancellationToken>;
     /// 中止当前 agent 操作。TS: `abort()`。

@@ -98,6 +98,7 @@ async fn does_not_append_the_aborted_turn_to_the_replacement_session() {
             agent_dir: cwd.clone(),
             model_runtime: harness.session.model_runtime().clone(),
             settings_manager: harness.settings_manager.clone(),
+            effective_env: None,
             resource_loader: harness.session.resource_loader(),
             diagnostics: Vec::new(),
         };

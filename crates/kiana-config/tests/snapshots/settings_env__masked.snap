@@ -1,0 +1,7 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: masked
+---
+A=*** (origin=user, len=1)
+M_VAR=*** (origin=cli-flag, len=10)
+Z_VAR=*** (origin=user, len=9)

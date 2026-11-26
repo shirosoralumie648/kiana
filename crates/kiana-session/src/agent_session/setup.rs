@@ -2,6 +2,9 @@
 //! Core 在构建及更新会话时使用这些函数，并通过流包装器执行请求策略。
 
 use super::*;
+use kiana_ai::auth::context::default_provider_auth_context;
+use kiana_ai::auth::resolve::overlay_env_auth_context;
+use kiana_ai::auth::types::AuthContext;
 use kiana_config::settings::SettingsScope;
 
 // ============================================================================
@@ -93,6 +96,25 @@ pub(super) fn load_session_config_layers(
         layers.push(layer);
     }
     (layers, errors, profile)
+}
+
+pub(crate) const PREBUILT_RUNTIME_ENV_WARNING: &str =
+    "prebuilt model runtime: settings env not applied to auth";
+
+pub(crate) fn load_session_effective_env(
+    settings_manager: &SettingsManager,
+    cwd: &str,
+) -> Arc<EffectiveEnv> {
+    let (layers, _, profile) = load_session_config_layers(settings_manager, cwd);
+    Arc::new(EffectiveEnv::from_layers(
+        &layers,
+        profile.map(|(_, source)| source),
+        &EnvSnapshot::from_process(),
+    ))
+}
+
+pub(crate) fn session_auth_context(env: &EffectiveEnv) -> Arc<dyn AuthContext> {
+    overlay_env_auth_context(default_provider_auth_context(), env.auth_overlay())
 }
 
 const WORKSPACE_DIRECTORY_KEYS: [&str; 3] = ["addDirs", "workspaceRoots", "additionalDirectories"];

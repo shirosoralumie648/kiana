@@ -1,0 +1,7 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: inherited_profile_env
+---
+env.DENIED_COMMAND: ignored profile settings environment entry because command templates require a trusted settings source
+env.INDIRECT: ignored profile settings environment entry because command templates require a trusted settings source
+env.OPENAI_API_KEY: ignored profile settings environment entry because this name is restricted to trusted settings sources

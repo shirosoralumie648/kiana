@@ -97,8 +97,8 @@ use indexmap::IndexMap;
 use kiana_ai::api::lazy::{LazySetup, create_setup_error_message, lazy_stream};
 use kiana_ai::auth::resolve::AuthResolutionOverrides;
 use kiana_ai::auth::types::{
-    ApiKeyCredential, AuthCheck, AuthError, AuthInteraction, AuthOperationOptions, AuthResult,
-    AuthType, Credential, CredentialInfo, CredentialStore, LoginOptions, ModelAuth,
+    ApiKeyCredential, AuthCheck, AuthContext, AuthError, AuthInteraction, AuthOperationOptions,
+    AuthResult, AuthType, Credential, CredentialInfo, CredentialStore, LoginOptions, ModelAuth,
     throw_if_aborted,
 };
 use kiana_ai::error::{AiError, AiErrorKind};
@@ -240,6 +240,8 @@ pub struct CreateModelRuntimeOptions {
     /// `authPath`：仅在 `credentials` 未提供时生效；再缺省则用
     /// `AuthStorage::create_default()`。
     pub auth_path: Option<String>,
+    /// Context used to resolve provider authentication and its environment references.
+    pub auth_context: Option<Arc<dyn AuthContext>>,
     /// `modelsPath`（三态）；`Default` 用 `getAgentDir()/models.json`，`Disabled` 与显式
     /// 空串路径都等价于“没有 models.json”。
     pub models_path: ModelsPathOption,
@@ -827,6 +829,7 @@ impl ModelRuntime {
             models_store,
             providers,
             std::env::var_os("KIANA_OFFLINE").is_none(),
+            options.auth_context,
         );
         runtime.configure_radius_providers();
         runtime.rebuild_providers();
@@ -887,6 +890,7 @@ impl ModelRuntime {
         models_store: Arc<dyn ModelsStore>,
         providers: Vec<Arc<dyn Provider>>,
         model_network_enabled: bool,
+        auth_context: Option<Arc<dyn AuthContext>>,
     ) -> Self {
         let default_builtins: IndexMap<String, Arc<dyn Provider>> = providers
             .into_iter()
@@ -896,7 +900,7 @@ impl ModelRuntime {
         let models = create_models(CreateModelsOptions {
             credentials: Some(Arc::clone(&credentials) as Arc<dyn CredentialStore>),
             models_store: Some(models_store),
-            auth_context: None,
+            auth_context,
             identity: None,
         });
         let runtime = ModelRuntime {

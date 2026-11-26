@@ -4,7 +4,12 @@
 use super::*;
 
 impl Core {
-    pub(super) fn new(config: AgentSessionConfig, resource_loader_id: usize) -> Self {
+    pub(super) fn new(
+        config: AgentSessionConfig,
+        resource_loader_id: usize,
+        effective_env: Option<Arc<EffectiveEnv>>,
+        warn_prebuilt_runtime: bool,
+    ) -> Self {
         let AgentSessionConfig {
             agent,
             mut session_manager,
@@ -190,6 +195,13 @@ impl Core {
         // 文件损坏不阻止会话启动：该层被跳过并记录诊断；真正的写回路径会单独报错。
         let (config_layers, layer_errors, config_profile) =
             load_session_config_layers(&settings_manager, &cwd);
+        let effective_env = effective_env.unwrap_or_else(|| {
+            Arc::new(EffectiveEnv::from_layers(
+                &config_layers,
+                config_profile.as_ref().map(|(_, source)| *source),
+                &EnvSnapshot::from_process(),
+            ))
+        });
         let effective_config = config_layers
             .resolve()
             .expect("session layer resolution cannot fail before policy version validation");
@@ -253,7 +265,11 @@ impl Core {
                     .iter()
                     .map(ToString::to_string),
             )
+            .chain(effective_env.diagnostics().iter().map(ToString::to_string))
             .collect();
+        if warn_prebuilt_runtime {
+            config_diagnostics.push(PREBUILT_RUNTIME_ENV_WARNING.to_string());
+        }
         if let Some(diagnostic) = memory_diagnostic {
             config_diagnostics.push(diagnostic);
         }
@@ -320,6 +336,7 @@ impl Core {
             auto_approve_ask: AtomicBool::new(false),
             additional_writable_roots: Mutex::new(Vec::new()),
             workspace_config_layers: Mutex::new(config_layers),
+            effective_env,
             workspace_edit_lock: Mutex::new(()),
             memory,
             output_language,

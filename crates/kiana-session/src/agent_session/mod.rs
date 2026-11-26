@@ -133,6 +133,7 @@ use kiana_config::models::registry::ModelRegistry;
 use kiana_config::models::runtime::{ModelRuntime, ModelRuntimeAuthOverrides, ResolveModelOptions};
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::compaction::CompactionModelRef;
+use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
 use kiana_config::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, LayerLoadMode, MergedConfig,
 };
@@ -504,6 +505,7 @@ pub(crate) struct Core {
     additional_writable_roots: Mutex<Vec<PathBuf>>,
     /// Settings layers used to attribute workspace roots throughout the session.
     workspace_config_layers: Mutex<ConfigLayers>,
+    effective_env: Arc<EffectiveEnv>,
     workspace_edit_lock: Mutex<()>,
     /// Hook 执行器；配置解析失败时为 `None`（hook 初始化失败不阻断会话启动）。
     hook_runner: Mutex<Option<Arc<HookRunner>>>,
@@ -767,6 +769,9 @@ fn throw_provider_error(error: impl std::fmt::Display) -> ! {
 
 mod setup;
 pub use setup::session_config_diagnostics;
+pub(crate) use setup::{
+    PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
+};
 use setup::{
     PendingRecoveryAttachment, SessionHookAudit, build_hook_runner, execution_context_for,
     load_session_config_layers, settings_language, strip_null_permission_fields,

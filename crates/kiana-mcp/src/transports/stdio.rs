@@ -189,6 +189,14 @@ pub const DEFAULT_ENV_ALLOWLIST: &[&str] = &[
     "ALL_PROXY",
 ];
 
+const SESSION_ENV_NAMES: &[&str] = &[
+    "KIANA_SESSION_ID",
+    "KIANA_SESSION_FILE",
+    "KIANA_PROVIDER",
+    "KIANA_MODEL",
+    "KIANA_REASONING_LEVEL",
+];
+
 /// 名字是否命中默认敏感模式：`*_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` /
 /// `*_CREDENTIAL*`。
 ///
@@ -212,8 +220,7 @@ pub fn is_default_allowed_env_name(name: &str) -> bool {
 ///
 /// 默认行为（字段全空）只继承 [`DEFAULT_ENV_ALLOWLIST`] 与 `LC_*`，并剥离所有敏感名。
 /// `extra_allow` 用于显式放行额外变量（例如某个服务器需要的 `GITHUB_HOST`）。
-/// 服务器配置里的 `env` 条目总是最后写入，允许显式覆盖（包括敏感变量）——这是配置者
-/// 的明确意图，不是继承泄漏。
+/// 会话设置与服务器配置都可以显式覆盖继承环境（包括敏感变量）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StdioEnvPolicy {
     /// 额外放行的环境变量名（精确匹配）。
@@ -405,7 +412,7 @@ pub enum StdioStderrMode {
 /// `StdioTransportOptions`（§15）。
 ///
 /// TS 的 `options` 会被 `Object.freeze` 且 `args` 被拷贝一份；[`StdioTransport::new`] 做同样的冻结
-/// （克隆 `args`/`env`，忽略调用方之后的修改）。
+/// （克隆参数和环境变量，忽略调用方之后的修改）。
 ///
 /// TS: `transports/stdio.ts#StdioTransportOptions`
 #[derive(Clone)]
@@ -423,10 +430,12 @@ pub struct StdioTransportOptions {
     pub cwd: Option<PathBuf>,
     /// 追加/覆盖的环境变量。键或值含 NUL 会被 `start()` 拒绝。
     pub env: Option<IndexMap<String, String>>,
+    /// 会话已解析的 settings env。跳过会话保留名，服务器 `env` 优先。
+    pub settings_env: IndexMap<String, String>,
     /// `inheritEnv === false` 时**不**继承 `process.env`（默认 `true`）。
     pub inherit_env: Option<bool>,
     /// 继承环境变量的白名单。`None` 保持旧行为（完整继承）；`Some` 时只继承
-    /// [`StdioEnvPolicy`] 允许且非敏感的变量，再叠加 `env` 的显式覆盖。
+    /// [`StdioEnvPolicy`] 允许且非敏感的变量，再叠加 `settings_env` 和 `env`。
     ///
     /// MCP 默认传输会设置 `Some(StdioEnvPolicy::default())`，避免把宿主进程的
     /// `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` 泄漏给第三方 MCP 服务器。
@@ -467,6 +476,7 @@ impl StdioTransportOptions {
             args: None,
             cwd: None,
             env: None,
+            settings_env: IndexMap::new(),
             inherit_env: None,
             env_policy: None,
             stderr: None,
@@ -485,6 +495,7 @@ impl StdioTransportOptions {
             args: self.args.clone(),
             cwd: self.cwd.clone(),
             env: self.env.clone(),
+            settings_env: self.settings_env.clone(),
             inherit_env: self.inherit_env,
             env_policy: self.env_policy.clone(),
             stderr: self.stderr,
@@ -505,6 +516,7 @@ impl std::fmt::Debug for StdioTransportOptions {
             .field("args", &self.args)
             .field("cwd", &self.cwd)
             .field("env", &self.env)
+            .field("settings_env_count", &self.settings_env.len())
             .field("inherit_env", &self.inherit_env)
             .field("env_policy", &self.env_policy)
             .field("stderr", &self.stderr)
@@ -517,10 +529,19 @@ impl std::fmt::Debug for StdioTransportOptions {
     }
 }
 
-/// `{ ...process.env, ...options.env }`（§15.1），可选的子进程白名单。
+/// 继承环境按策略过滤，随后依次应用会话设置与服务器覆盖。
 fn computed_env(options: &StdioTransportOptions) -> IndexMap<String, String> {
+    let mut overrides = options.settings_env.clone();
+    overrides.retain(|key, _| {
+        !SESSION_ENV_NAMES
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+    });
+    if let Some(explicit) = &options.env {
+        overrides.extend(explicit.clone());
+    }
     if options.inherit_env == Some(false) {
-        return options.env.clone().unwrap_or_default();
+        return overrides;
     }
     // `{...process.env}` 枚举不到名字不是合法 UTF-8 的条目（Node 把它们藏在
     // `getOwnPropertyNames` 里且 descriptor 为 undefined，spread/`Object.keys` 都丢弃），
@@ -530,14 +551,11 @@ fn computed_env(options: &StdioTransportOptions) -> IndexMap<String, String> {
         let key = key.into_string().ok()?;
         Some((key, value.to_string_lossy().into_owned()))
     });
-    let explicit = options.env.clone().unwrap_or_default();
     if let Some(policy) = &options.env_policy {
-        return sanitized_env(parent, &explicit, policy);
+        return sanitized_env(parent, &overrides, policy);
     }
     let mut env: IndexMap<String, String> = parent.collect();
-    for (key, value) in &explicit {
-        env.insert(key.clone(), value.clone());
-    }
+    env.extend(overrides);
     env
 }
 
@@ -560,8 +578,7 @@ fn configure_command(program: &str, args: &[String], options: &StdioTransportOpt
     {
         command.current_dir(cwd);
     }
-    // 先清空再整体写入 `computed_env`：`inherit_env = false` 时子进程只看到 `options.env`；
-    // 继承模式下 `computed_env` 已经把父进程环境合并进来，因此不会丢失。
+    // 先清空再整体写入 `computed_env`。`inherit_env = false` 时只写会话和服务器设置。
     command.env_clear();
     command.envs(computed_env(options));
     command.stdin(std::process::Stdio::piped());
@@ -1858,6 +1875,69 @@ impl McpTransport for StdioTransport {
 #[cfg(test)]
 mod env_policy_tests {
     use super::*;
+
+    #[test]
+    fn computed_env_settings_env_before_options_env() {
+        let mut options = StdioTransportOptions::new("test-server");
+        options.env_policy = Some(StdioEnvPolicy::default());
+        options.settings_env = IndexMap::from([
+            ("PATH".to_string(), "settings-path".to_string()),
+            (
+                "KIANA_TEST_MCP_API_KEY".to_string(),
+                "from-settings".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            computed_env(&options).get("PATH").map(String::as_str),
+            Some("settings-path")
+        );
+        options.env = Some(IndexMap::from([
+            ("PATH".to_string(), "server-path".to_string()),
+            ("KIANA_TEST_MCP_MARK".to_string(), "from-server".to_string()),
+        ]));
+        let expected = IndexMap::from([
+            ("PATH".to_string(), "server-path".to_string()),
+            (
+                "KIANA_TEST_MCP_API_KEY".to_string(),
+                "from-settings".to_string(),
+            ),
+            ("KIANA_TEST_MCP_MARK".to_string(), "from-server".to_string()),
+        ]);
+        let inherited = computed_env(&options);
+        for (name, value) in &expected {
+            assert_eq!(inherited.get(name), Some(value));
+        }
+        options.inherit_env = Some(false);
+        assert_eq!(computed_env(&options), expected);
+        assert!(!format!("{options:?}").contains("from-settings"));
+    }
+
+    #[test]
+    fn settings_env_reserved_names_dropped() {
+        let mut options = StdioTransportOptions::new("test-server");
+        options.inherit_env = Some(false);
+        options.settings_env = SESSION_ENV_NAMES
+            .iter()
+            .map(|name| (name.to_string(), "spoofed".to_string()))
+            .collect();
+        options
+            .settings_env
+            .insert("kiana_session_id".to_string(), "spoofed".to_string());
+        options
+            .settings_env
+            .insert("E2E_MARK".to_string(), "project".to_string());
+        options.env = Some(IndexMap::from([(
+            "KIANA_MODEL".to_string(),
+            "server-option".to_string(),
+        )]));
+        assert_eq!(
+            computed_env(&options),
+            IndexMap::from([
+                ("E2E_MARK".to_string(), "project".to_string()),
+                ("KIANA_MODEL".to_string(), "server-option".to_string()),
+            ])
+        );
+    }
 
     fn parent() -> Vec<(String, String)> {
         [

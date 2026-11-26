@@ -1078,6 +1078,53 @@ async fn bash_uses_ctx_cwd_when_provided() {
 }
 
 #[tokio::test]
+async fn session_keys_win_over_settings_env() {
+    let temp = TempDir::new().expect("temp");
+    let manager = SessionManager::in_memory(&temp.path().to_string_lossy(), None, None)
+        .expect("session manager");
+    let session_id = manager.get_session_id().to_string();
+    let ctx = TestContext::with_session(
+        temp.path(),
+        Some(test_model("anthropic", "test-model")),
+        manager,
+        Some(ThinkingLevel::High),
+    );
+    let settings_env = [
+        "KIANA_SESSION_ID",
+        "KIANA_SESSION_FILE",
+        "KIANA_PROVIDER",
+        "KIANA_MODEL",
+        "KIANA_REASONING_LEVEL",
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), "spoofed".to_string()))
+    .collect();
+    let definition = create_bash_tool_definition(
+        temp.path().to_string_lossy().into_owned(),
+        Some(BashToolOptions {
+            operations: Some(scripted(|_, _, _| Ok(Some(0)))),
+            settings_env,
+            spawn_hook: Some(Arc::new(move |context| {
+                assert_eq!(context.env.get("KIANA_SESSION_ID"), Some(&session_id));
+                assert_eq!(context.env.get("KIANA_SESSION_FILE"), None);
+                for (name, value) in [
+                    ("KIANA_PROVIDER", "anthropic"),
+                    ("KIANA_MODEL", "test-model"),
+                    ("KIANA_REASONING_LEVEL", "high"),
+                ] {
+                    assert_eq!(context.env.get(name).map(String::as_str), Some(value));
+                }
+                context
+            })),
+            ..BashToolOptions::default()
+        }),
+    );
+    execute(&definition, json!({ "command": "true" }), &ctx)
+        .await
+        .expect("execute");
+}
+
+#[tokio::test]
 async fn exposes_session_state_before_custom_bash_spawn_hooks_and_supports_opting_out() {
     let temp = TempDir::new().expect("temp");
     let manager = SessionManager::in_memory(&temp.path().to_string_lossy(), None, None)

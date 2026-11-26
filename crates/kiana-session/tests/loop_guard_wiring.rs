@@ -271,6 +271,7 @@ async fn services_fixture(
         agent_dir: fixture.agent_dir.clone(),
         model_runtime: fixture.model_runtime.clone(),
         settings_manager: fixture.settings_manager.clone(),
+        effective_env: None,
         resource_loader: loader,
         diagnostics: Vec::new(),
     };
@@ -371,6 +372,7 @@ async fn services_path_honors_an_explicit_loop_guard_override() {
             agent_dir: fixture.agent_dir.clone(),
             model_runtime: fixture.model_runtime.clone(),
             settings_manager: fixture.settings_manager.clone(),
+            effective_env: None,
             resource_loader: loader,
             diagnostics: Vec::new(),
         };

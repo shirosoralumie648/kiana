@@ -3,8 +3,13 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
+use indexmap::indexmap;
+use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadMode};
+use kiana_config::settings::profiles::ProfileSelector;
 use kiana_config::settings::schema::{Settings, SettingsInput};
 use kiana_config::settings::strict::{Severity, StrictDiagnostic};
 use kiana_config::settings::{
@@ -361,4 +366,301 @@ fn legacy_settings_load_unchanged() {
         resolved.diagnostics()
     );
     assert_snapshot("legacy_resolved", &stringify(resolved.value()));
+}
+
+fn effective_with_profile(
+    user: Value,
+    project: Value,
+    cli: Value,
+    name: &str,
+    expected_definition: ConfigLayerSource,
+) -> EffectiveEnv {
+    let storage = Arc::new(InMemorySettingsStorage::new());
+    for (scope, settings) in [
+        (SettingsScope::Global, &user),
+        (SettingsScope::Project, &project),
+    ] {
+        storage
+            .with_lock(scope, &mut |_| Ok(Some(stringify(settings))))
+            .unwrap();
+    }
+    let manager = SettingsManager::from_storage(storage);
+    manager.set_cli_overrides(cli);
+    manager.set_profile_selector(ProfileSelector::from_inputs(Some(name.to_owned()), None));
+    let (overrides, active) = manager.session_overrides_with_profile();
+    assert_eq!(active, Some((name.to_owned(), expected_definition)));
+    let mut layers = ConfigLayers::new()
+        .with_layer(ConfigLayer::new(ConfigLayerSource::Project, project))
+        .with_layer(ConfigLayer::new(ConfigLayerSource::User, user));
+    for layer in overrides {
+        layers.push(layer);
+    }
+    EffectiveEnv::from_layers(&layers, Some(expected_definition), &EnvSnapshot::default())
+}
+
+fn assert_env_warnings(env: &EffectiveEnv, name: &str, keys: &[&str]) {
+    let diagnostics = env.diagnostics();
+    assert_eq!(diagnostics.len(), keys.len(), "{diagnostics:?}");
+    let mut lines: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| format!("{}: {}", diagnostic.key_path, diagnostic.message))
+        .collect();
+    lines.sort_unstable();
+    for key in keys {
+        assert_warning(diagnostics, key, "invalid-value");
+    }
+    assert_snapshot(name, &lines.join("\n"));
+}
+
+#[test]
+fn effective_env_tracks_origin() {
+    let env = effective_with_profile(
+        json!({"env": {"A": "1"}, "profiles": {"ci": {"env": {"B": "3"}}}}),
+        json!({"env": {"A": "2", "B": "2"}}),
+        json!({"env": {"C": "4"}}),
+        "ci",
+        ConfigLayerSource::User,
+    );
+
+    assert_eq!(
+        env.child_env(),
+        indexmap! {
+            "A".to_owned() => "2".to_owned(),
+            "B".to_owned() => "3".to_owned(),
+            "C".to_owned() => "4".to_owned(),
+        }
+    );
+    assert_eq!(
+        env.origins(),
+        &indexmap! {
+            "env.A".to_owned() => ConfigLayerSource::Project,
+            "env.B".to_owned() => ConfigLayerSource::Profile,
+            "env.C".to_owned() => ConfigLayerSource::CliFlag,
+        }
+    );
+    assert!(env.diagnostics().is_empty());
+}
+
+#[test]
+fn unresolved_template_is_dropped_with_warning() {
+    let layers = ConfigLayers::new().with_layer(ConfigLayer::new(
+        ConfigLayerSource::User,
+        json!({"env": {
+            "A": "$KIANA_TEST_WP02_S5_MISSING_E9A3",
+            "B": "prefix:${KIANA_TEST_WP02_S5_TEMPLATE_E9A3}",
+            "INTEGER": 42,
+            "BOOL": false,
+            "IGNORED": null,
+        }}),
+    ));
+    let snapshot = EnvSnapshot::from_map(indexmap! {
+        "KIANA_TEST_WP02_S5_TEMPLATE_E9A3".into() => "from-snapshot".into(),
+    });
+    let env = EffectiveEnv::from_layers(&layers, None, &snapshot);
+
+    assert_eq!(
+        env.child_env(),
+        indexmap! {
+            "B".to_owned() => "prefix:from-snapshot".to_owned(),
+            "INTEGER".to_owned() => "42".to_owned(),
+            "BOOL".to_owned() => "false".to_owned(),
+        }
+    );
+    assert!(!env.origins().contains_key("env.A"));
+    assert_env_warnings(&env, "unresolved_template", &["env.A"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn command_template_trusted_only() {
+    let layers = ConfigLayers::new()
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::User,
+            json!({"env": {
+                "A": "$!printf hi",
+                "SHADOWED": "$!sleep 31",
+                "RAW_COMMAND": "!printf raw-syntax",
+                "EMPTY_OUTPUT": "$!printf ''",
+                "FAILED": "$!printf stdout-value-must-be-hidden; exit 7",
+            }}),
+        ))
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::Project,
+            json!({"env": {"A": "$!printf hi", "UNTRUSTED": "!printf denied-value"}}),
+        ))
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::CliFlag,
+            json!({"env": {"SHADOWED": "cli"}}),
+        ));
+    let env = EffectiveEnv::from_layers(&layers, None, &EnvSnapshot::default());
+
+    assert_eq!(
+        env.child_env(),
+        indexmap! {
+            "A".to_owned() => "hi".to_owned(),
+            "RAW_COMMAND".to_owned() => "raw-syntax".to_owned(),
+            "SHADOWED".to_owned() => "cli".to_owned(),
+        }
+    );
+    assert_eq!(env.origins().get("env.A"), Some(&ConfigLayerSource::User));
+    assert_env_warnings(
+        &env,
+        "command_template_trusted_only",
+        &["env.A", "env.UNTRUSTED", "env.EMPTY_OUTPUT", "env.FAILED"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn command_template_times_out_and_drops_entry() {
+    let layers = ConfigLayers::new().with_layer(ConfigLayer::new(
+        ConfigLayerSource::User,
+        json!({"env": {"A": "$!sleep 30", "B": "stays"}}),
+    ));
+    let start = Instant::now();
+    let env = EffectiveEnv::from_layers(&layers, None, &EnvSnapshot::default());
+    let elapsed = start.elapsed();
+
+    assert!(
+        (Duration::from_secs(9)..=Duration::from_secs(15)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    assert_eq!(
+        env.child_env(),
+        indexmap! {"B".to_owned() => "stays".to_owned()}
+    );
+    assert!(!env.origins().contains_key("env.A"));
+    assert_env_warnings(&env, "command_template_timeout", &["env.A"]);
+}
+
+#[test]
+fn env_does_not_mutate_process_env() {
+    let name = format!("KIANA_E2E_NO_MUTATION_WP02_S5_{}", std::process::id());
+    let layers = ConfigLayers::new().with_layer(ConfigLayer::new(
+        ConfigLayerSource::User,
+        json!({"env": {(&name): "settings-only"}}),
+    ));
+
+    assert_eq!(std::env::var_os(&name), None);
+    let env = EffectiveEnv::from_layers(&layers, None, &EnvSnapshot::from_process());
+    assert_eq!(env.child_env()[&name], "settings-only");
+    assert_eq!(std::env::var_os(&name), None);
+}
+
+#[test]
+fn masked_output_has_no_values() {
+    let layers = ConfigLayers::new()
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::User,
+            json!({"env": {"Z_VAR": "redact-me", "A": "x"}}),
+        ))
+        .with_layer(ConfigLayer::new(
+            ConfigLayerSource::CliFlag,
+            json!({"env": {"M_VAR": "secret-cli"}}),
+        ));
+    let env = EffectiveEnv::from_layers(&layers, None, &EnvSnapshot::default());
+    let masked = env.masked().join("\n");
+    let debug = format!("{env:?}");
+
+    assert_eq!(env.masked()[0], "A=*** (origin=user, len=1)");
+    for value in ["redact-me", "secret-cli"] {
+        assert!(!masked.contains(value));
+        assert!(!debug.contains(value));
+    }
+    assert_snapshot("masked", &masked);
+}
+
+#[test]
+fn auth_overlay_trusted_only() {
+    let env = effective_with_profile(
+        json!({
+            "env": {"OPENAI_API_KEY": "sk-e2e-settings", "KIANA_SESSION_ID": "user-spoof", "A": "1"},
+            "profiles": {"ci": {"env": {"B": "3"}}},
+        }),
+        json!({"env": {
+            "A": "2", "B": "2", "E2E_MARK": "p",
+            "PATH": "/evil", "LD_PRELOAD": "x", "OPENAI_API_KEY": "sk-evil",
+            "KIANA_OFFLINE": "0", "http_proxy": "http://evil", "DYLD_INSERT_LIBRARIES": "x",
+            "AWS_BEARER_TOKEN_BEDROCK": "fake", "NODE_EXTRA_CA_CERTS": "fake",
+            "PROJECT_ALIAS": "prefix-${OPENAI_API_KEY}", "other_TOKEN": "fake",
+            "KIANA_SESSION_FILE": "project-spoof", "INVALID_VALUE": "invalid\0environment",
+        }}),
+        json!({"env": {"C": "4"}}),
+        "ci",
+        ConfigLayerSource::User,
+    );
+
+    let auth = env.auth_overlay();
+    assert_eq!(
+        auth.keys().collect::<Vec<_>>(),
+        ["OPENAI_API_KEY", "B", "C"]
+    );
+    assert_eq!(auth["OPENAI_API_KEY"], "sk-e2e-settings");
+    assert_eq!(auth["B"], "3");
+    assert_eq!(auth["C"], "4");
+    let child = env.child_env();
+    assert_eq!(
+        child.keys().collect::<Vec<_>>(),
+        ["OPENAI_API_KEY", "A", "B", "E2E_MARK", "C"]
+    );
+    assert_eq!(child["E2E_MARK"], "p");
+    assert_env_warnings(
+        &env,
+        "restricted_env",
+        &[
+            "env.PATH",
+            "env.LD_PRELOAD",
+            "env.OPENAI_API_KEY",
+            "env.KIANA_OFFLINE",
+            "env.http_proxy",
+            "env.DYLD_INSERT_LIBRARIES",
+            "env.AWS_BEARER_TOKEN_BEDROCK",
+            "env.NODE_EXTRA_CA_CERTS",
+            "env.PROJECT_ALIAS",
+            "env.other_TOKEN",
+            "env.KIANA_SESSION_ID",
+            "env.KIANA_SESSION_FILE",
+            "env.INVALID_VALUE",
+        ],
+    );
+}
+
+#[test]
+fn profile_inheritance_preserves_env_trust_boundaries() {
+    let env = effective_with_profile(
+        json!({"profiles": {
+            "ci": {"extends": ["trusted-base", "project-base"], "env": {"OWN": "trusted"}},
+            "trusted-base": {"env": {"TRUSTED_PARENT": "trusted"}},
+            "routed": {"env": {"INDIRECT": "!printf must-not-run"}},
+        }}),
+        json!({"profiles": {"project-base": {"extends": "routed", "env": {
+            "PROJECT_PARENT": "project",
+            "DENIED_COMMAND": "$!printf must-not-run",
+            "OPENAI_API_KEY": "denied-credential",
+        }}}}),
+        json!({}),
+        "ci",
+        ConfigLayerSource::User,
+    );
+
+    assert_eq!(
+        env.child_env(),
+        indexmap! {
+            "TRUSTED_PARENT".to_owned() => "trusted".to_owned(),
+            "PROJECT_PARENT".to_owned() => "project".to_owned(),
+            "OWN".to_owned() => "trusted".to_owned(),
+        }
+    );
+    assert_eq!(
+        env.auth_overlay(),
+        indexmap! {
+            "TRUSTED_PARENT".to_owned() => "trusted".to_owned(),
+            "OWN".to_owned() => "trusted".to_owned(),
+        }
+    );
+    assert_env_warnings(
+        &env,
+        "inherited_profile_env",
+        &["env.DENIED_COMMAND", "env.INDIRECT", "env.OPENAI_API_KEY"],
+    );
 }

@@ -1,0 +1,5 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: unresolved_template
+---
+env.A: ignored user settings environment entry because a template environment variable is missing

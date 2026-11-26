@@ -141,6 +141,14 @@ struct OverlayEnvAuthContext {
     env: ProviderEnv,
 }
 
+/// Use nonempty overlay values before consulting the base context.
+pub fn overlay_env_auth_context(
+    base: Arc<dyn AuthContext>,
+    env: ProviderEnv,
+) -> Arc<dyn AuthContext> {
+    Arc::new(OverlayEnvAuthContext { base, env })
+}
+
 #[async_trait]
 impl AuthContext for OverlayEnvAuthContext {
     async fn env(&self, name: &str) -> Option<String> {
@@ -247,10 +255,7 @@ async fn resolve_provider_auth_with_signal(
     throw_if_aborted(&signal)?;
     // env 覆盖只在本次请求内生效：包一层覆盖 base，不改动调用方的 context。
     let request_auth_context: Arc<dyn AuthContext> = match overrides.env.clone() {
-        Some(env) => Arc::new(OverlayEnvAuthContext {
-            base: auth_context,
-            env,
-        }),
+        Some(env) => overlay_env_auth_context(auth_context, env),
         None => auth_context,
     };
 
@@ -652,6 +657,35 @@ mod tests {
         async fn file_exists(&self, _path: &str) -> bool {
             false
         }
+    }
+
+    #[tokio::test]
+    async fn overlay_env_falls_back_on_empty() {
+        struct Base;
+
+        #[async_trait]
+        impl AuthContext for Base {
+            async fn env(&self, _name: &str) -> Option<String> {
+                Some("base".into())
+            }
+
+            async fn file_exists(&self, path: &str) -> bool {
+                path == "present"
+            }
+        }
+
+        let overlay = overlay_env_auth_context(
+            Arc::new(Base),
+            ProviderEnv::from([
+                ("EMPTY".into(), String::new()),
+                ("SET".into(), "overlay".into()),
+            ]),
+        );
+        assert_eq!(overlay.env("EMPTY").await.as_deref(), Some("base"));
+        assert_eq!(overlay.env("MISSING").await.as_deref(), Some("base"));
+        assert_eq!(overlay.env("SET").await.as_deref(), Some("overlay"));
+        assert!(overlay.file_exists("present").await);
+        assert!(!overlay.file_exists("absent").await);
     }
 
     struct FixedApiKey {

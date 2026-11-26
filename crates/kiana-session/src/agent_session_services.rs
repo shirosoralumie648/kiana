@@ -18,16 +18,15 @@
 //! # 执行流程（`create_agent_session_services`）
 //!
 //! 1. 解析 `cwd`（相对路径按进程 cwd）与 `agent_dir`（未提供时取 `get_agent_dir()`）；
-//! 2. 组装 `ModelRuntime`（未提供时从 `<agent_dir>/auth.json`、`<agent_dir>/models.json`
-//!    创建，`ModelRuntime::create` 失败直接返回 `Err`）与 `SettingsManager`（未提供时按
-//!    cwd/agent_dir 新建）——两者都允许调用方
-//!    注入既有实例，`kiana-coding-agent` 与 `kiana-evals` 都用这个口子做隔离/复用；
+//! 2. 使用调用方提供的 `SettingsManager`，缺省时按 cwd/agent_dir 新建；
 //! 3. 创建 `DefaultResourceLoader` 并 `reload()`：这一步加载扩展/技能等资源，失败直接
 //!    返回 `Err(AiError)`——资源加载不完整时会话无法继续，与 TS 的 `reload()` 抛出一致；
-//! 4. 从扩展运行时取走（取走即清空）三组 pending 注册队列，逐条登记到 `ModelRuntime`。
+//! 4. 从重载后的设置解析会话环境，再使用调用方提供的 `ModelRuntime`，或从
+//!    `<agent_dir>/auth.json`、`<agent_dir>/models.json` 和会话认证环境创建；
+//! 5. 从扩展运行时取走（取走即清空）三组 pending 注册队列，逐条登记到 `ModelRuntime`。
 //!    单条注册失败只记入 diagnostics、循环继续：其余扩展不受影响（TS 同为逐条 try/catch）；
-//! 5. `model_runtime.refresh(allow_network: false)` 失败同样返回 `Err`；
-//! 6. 应用 CLI 的扩展 flag，把产生的 diagnostics 并入返回值。
+//! 6. `model_runtime.refresh(allow_network: false)` 失败同样返回 `Err`；
+//! 7. 应用 CLI 的扩展 flag，把产生的 diagnostics 并入返回值。
 //!
 //! # 调用方与注意事项
 //!
@@ -51,6 +50,7 @@ use kiana_config::models::composer::ProviderConfigInput;
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::diagnostics::DiagnosticKind;
+use kiana_config::settings::env::EffectiveEnv;
 use kiana_ext_api::types::{FlagType, FlagValue};
 use kiana_extensions::ProviderConfig;
 use kiana_extensions::loader::{
@@ -64,8 +64,11 @@ use kiana_resources::loader::{
 use kiana_session_core::session_manager::SessionManager;
 use serde::{Deserialize, Serialize};
 
+use crate::agent_session::{
+    PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
+};
 use crate::sdk::{
-    CreateAgentSessionOptions, CreateAgentSessionResult, NoTools, create_agent_session,
+    CreateAgentSessionOptions, CreateAgentSessionResult, NoTools, create_agent_session_with_env,
 };
 
 /// 创建服务或会话期间收集的非致命问题。
@@ -167,6 +170,8 @@ pub struct CreateAgentSessionServicesOptions {
     pub model_runtime: Option<ModelRuntime>,
     /// `ModelRuntime.create` 的取消信号。
     pub model_runtime_signal: Option<kiana_ai::utils::abort::AbortScope>,
+    /// Signal factory invoked just before runtime creation when no signal was supplied.
+    pub model_runtime_signal_factory: Option<fn() -> kiana_ai::utils::abort::AbortScope>,
     /// CLI 未知 flag 的取值。
     pub extension_flag_values: Option<IndexMap<String, FlagValue>>,
     /// 资源加载器选项（`cwd`/`agent_dir`/`settings_manager` 会被覆盖）。
@@ -223,6 +228,9 @@ pub struct AgentSessionServices {
     pub model_runtime: ModelRuntime,
     /// 设置管理器。
     pub settings_manager: SettingsManager,
+    /// Session environment when the services were built by `create_agent_session_services`.
+    #[doc(hidden)]
+    pub effective_env: Option<Arc<EffectiveEnv>>,
     /// 资源加载器。
     pub resource_loader: Arc<dyn ResourceLoader>,
     /// 诊断。
@@ -314,8 +322,8 @@ pub fn apply_extension_flag_values(
 
 /// `createAgentSessionServices(options)`。
 ///
-/// 组装 cwd 绑定的运行时服务：解析目录 → 复用或新建 ModelRuntime/SettingsManager →
-/// 创建并 reload 资源加载器 → 把扩展的 provider/模型注册登记进 ModelRuntime →
+/// 组装 cwd 绑定的运行时服务：解析目录 → 加载设置和资源 → 解析会话环境 →
+/// 复用或新建 ModelRuntime → 登记扩展的 provider 和模型 →
 /// 应用 CLI flag。完整阶段划分见文件级文档。失败路径有三处直接返回 `Err`
 /// （`ModelRuntime::create`、资源加载 reload、模型刷新 refresh），其余问题进
 /// `diagnostics` 字段随成功值返回。
@@ -344,18 +352,6 @@ pub async fn create_agent_session_services(
             .to_string_lossy()
             .into_owned(),
     };
-    let model_runtime = match options.model_runtime {
-        Some(model_runtime) => model_runtime,
-        None => {
-            ModelRuntime::create(CreateModelRuntimeOptions {
-                auth_path: Some(join_path(&agent_dir, "auth.json")),
-                models_path: ModelsPathOption::Path(join_path(&agent_dir, "models.json")),
-                signal: options.model_runtime_signal,
-                ..Default::default()
-            })
-            .await?
-        }
-    };
     let settings_manager = options
         .settings_manager
         .unwrap_or_else(|| SettingsManager::create(&cwd, &agent_dir));
@@ -378,7 +374,38 @@ pub async fn create_agent_session_services(
         ));
     }
 
-    let mut diagnostics: Vec<AgentSessionRuntimeDiagnostic> = Vec::new();
+    // Reload can resolve project trust and update the settings manager's visible layers.
+    let effective_env = load_session_effective_env(&settings_manager, &cwd);
+    let mut diagnostics: Vec<_> = effective_env
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            AgentSessionRuntimeDiagnostic::new(DiagnosticKind::Warning, diagnostic.to_string())
+        })
+        .collect();
+    let model_runtime = match options.model_runtime {
+        Some(model_runtime) => {
+            diagnostics.push(AgentSessionRuntimeDiagnostic::new(
+                DiagnosticKind::Warning,
+                PREBUILT_RUNTIME_ENV_WARNING,
+            ));
+            model_runtime
+        }
+        None => {
+            ModelRuntime::create(CreateModelRuntimeOptions {
+                auth_path: Some(join_path(&agent_dir, "auth.json")),
+                models_path: ModelsPathOption::Path(join_path(&agent_dir, "models.json")),
+                auth_context: Some(session_auth_context(&effective_env)),
+                signal: options.model_runtime_signal.or_else(|| {
+                    options
+                        .model_runtime_signal_factory
+                        .map(|factory| factory())
+                }),
+                ..Default::default()
+            })
+            .await?
+        }
+    };
     let extensions_result = resource_loader.get_extensions();
     // 三个 take_* 各自"取走并清空"运行时的 pending 队列：注册责任从扩展运行时移交给
     // 本函数，重复调用不会二次注册（spec §2.5.3 明确要求处理后清空）。三条循环单条
@@ -441,6 +468,7 @@ pub async fn create_agent_session_services(
         agent_dir,
         model_runtime,
         settings_manager,
+        effective_env: Some(effective_env),
         resource_loader,
         diagnostics,
     })
@@ -468,7 +496,7 @@ pub async fn create_agent_session_from_services(
     let budget_config = options
         .budget_config
         .or_else(|| budget_config_from_settings(&settings));
-    create_agent_session(CreateAgentSessionOptions {
+    let session_options = CreateAgentSessionOptions {
         cwd: Some(options.services.cwd.clone()),
         agent_dir: Some(options.services.agent_dir.clone()),
         model_runtime: Some(options.services.model_runtime.clone()),
@@ -486,8 +514,8 @@ pub async fn create_agent_session_from_services(
         loop_guard,
         budget_config,
         ..Default::default()
-    })
-    .await
+    };
+    create_agent_session_with_env(session_options, options.services.effective_env).await
 }
 
 /// 读取 `settings.loopGuard`；键缺省时返回保守默认 guard。

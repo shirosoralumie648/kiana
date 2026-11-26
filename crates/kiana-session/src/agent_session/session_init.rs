@@ -15,12 +15,25 @@ use tool_bridge::SessionTaskDelegator;
 impl AgentSession {
     /// `new AgentSession(config)`。
     pub fn new(config: AgentSessionConfig) -> Self {
+        Self::new_with_env(config, None, false)
+    }
+
+    pub(crate) fn new_with_env(
+        config: AgentSessionConfig,
+        effective_env: Option<Arc<EffectiveEnv>>,
+        warn_prebuilt_runtime: bool,
+    ) -> Self {
         // 在宿主线程的 `LocalSet` 上下文里安装扩展派发桥（ARCHITECTURE §4.2）。构造期
         // 安装失败（调用方没有 `LocalSet`）时桥退化为同步轮询。
         let _ = bridge_local();
         let resource_loader = Arc::clone(&config.resource_loader);
         let resource_loader_id = register_loader(&resource_loader);
-        let core = Arc::new(Core::new(config, resource_loader_id));
+        let core = Arc::new(Core::new(
+            config,
+            resource_loader_id,
+            effective_env,
+            warn_prebuilt_runtime,
+        ));
         core.install_agent_hooks();
         core.initialize_memory_runtime();
         // 子代理工作区回收统一延迟到 `recover_work` 之后由 sdk 带着完整 keep-set
@@ -662,6 +675,7 @@ impl AgentSession {
             unregister_virtual_model,
         };
 
+        runner.set_mcp_settings_env(self.core.effective_env.child_env());
         runner.bind_core(actions, context_actions, Some(provider_actions));
     }
 

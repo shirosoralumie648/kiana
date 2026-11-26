@@ -102,6 +102,7 @@ pub mod compaction;
 pub mod defaults;
 pub mod deprecated;
 pub mod diagnostics;
+pub mod env;
 pub mod key_path;
 pub mod layers;
 pub mod load_policy;
@@ -940,6 +941,7 @@ impl ManagerState {
                         .with_default_tools_start_from_empty(
                             profile.default_tools_start_from_empty,
                         );
+                    layer.profile_env_defined_in = profile.env_defined_in;
                     layer.diagnostics.extend(profile.diagnostics);
                     layers.replace_layer(layer);
                     active_profile = Some((profile.name, profile.defined_in));

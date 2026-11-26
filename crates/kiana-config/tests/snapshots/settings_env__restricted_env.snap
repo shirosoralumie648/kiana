@@ -1,0 +1,17 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: restricted_env
+---
+env.AWS_BEARER_TOKEN_BEDROCK: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.DYLD_INSERT_LIBRARIES: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.INVALID_VALUE: ignored project settings environment entry because the value contains a NUL character
+env.KIANA_OFFLINE: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.KIANA_SESSION_FILE: ignored project settings environment entry because the name is reserved for session metadata
+env.KIANA_SESSION_ID: ignored user settings environment entry because the name is reserved for session metadata
+env.LD_PRELOAD: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.NODE_EXTRA_CA_CERTS: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.OPENAI_API_KEY: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.PATH: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.PROJECT_ALIAS: ignored project settings environment entry because the template refers to a restricted environment variable
+env.http_proxy: ignored project settings environment entry because this name is restricted to trusted settings sources
+env.other_TOKEN: ignored project settings environment entry because this name is restricted to trusted settings sources

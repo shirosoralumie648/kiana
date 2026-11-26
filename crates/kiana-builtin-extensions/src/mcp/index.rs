@@ -73,6 +73,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use futures::FutureExt;
 use futures::future::{Shared, join_all};
+use indexmap::IndexMap;
 use kiana_ai::types::UserContent;
 use kiana_core::config::get_agent_dir;
 use kiana_core::mcp_servers::{RegisteredMcpServer, mcp_namespace};
@@ -118,7 +119,7 @@ use crate::mcp::resources::{
 pub use crate::mcp::runtime::McpTransportFactory;
 use crate::mcp::runtime::{
     McpServerConnection, McpServerConnectionOptions, McpServerLog, ProviderTokenFn, ServerState,
-    create_default_transport,
+    create_default_transport_with_settings_env,
 };
 use crate::mcp::tools::{
     McpGetClientFn, McpToolCaller, McpToolDefinitionOptions, create_mcp_tool_definition,
@@ -266,6 +267,8 @@ struct State {
     waited_for_startup: bool,
     /// 会话工作目录（stdio 服务器用）。
     session_cwd: PathBuf,
+    /// 由会话解析的 stdio 子进程环境覆盖。
+    settings_env: Arc<IndexMap<String, String>>,
     /// 会话的模型注册表（解析 `auth.provider` token）。
     model_registry: Option<kiana_config::models::registry::ModelRegistry>,
     /// 注入的凭据存储；`None` 时由 `credentials_for` 首次使用时按默认路径创建。
@@ -306,6 +309,7 @@ impl State {
             warned_unreachable: false,
             waited_for_startup: false,
             session_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            settings_env: Arc::default(),
             model_registry: None,
             credentials: None,
             log_path: None,
@@ -1773,7 +1777,7 @@ fn create_connection(
     server_name: &str,
     attempt: u64,
 ) -> Option<Arc<McpServerConnection>> {
-    let (entry, cwd, registry) = {
+    let (entry, cwd, registry, settings_env) = {
         let guard = lock(state);
         let entry = guard
             .servers
@@ -1785,23 +1789,21 @@ fn create_connection(
             entry,
             guard.session_cwd.clone(),
             guard.model_registry.clone(),
+            Arc::clone(&guard.settings_env),
         )
     };
-    let default_transport: McpTransportFactory = match options.sandbox.clone() {
-        Some(sandbox) => Arc::new(move |entry, cwd, auth_provider| {
-            crate::mcp::runtime::create_default_transport_with_sandbox(
+    let create_transport = options.create_transport.clone().unwrap_or_else(|| {
+        let sandbox = options.sandbox.clone();
+        Arc::new(move |entry, cwd, auth_provider| {
+            create_default_transport_with_settings_env(
                 entry,
                 cwd,
                 auth_provider,
-                Some(Arc::clone(&sandbox)),
+                sandbox.clone(),
+                &settings_env,
             )
-        }),
-        None => Arc::new(create_default_transport),
-    };
-    let create_transport = options
-        .create_transport
-        .clone()
-        .unwrap_or(default_transport);
+        })
+    });
     let credentials = credentials_for(state);
     let provider_token: Option<ProviderTokenFn> = registry.map(|registry| {
         Arc::new(move |provider: String| {
@@ -3553,6 +3555,7 @@ async fn session_start(
         Some(load) => load(ctx.as_ref()),
         None => default_load_config(ctx.as_ref()),
     };
+    let settings_env = ctx.mcp_settings_env();
     {
         let mut guard = lock(state);
         guard.config_errors = loaded.errors.clone();
@@ -3561,6 +3564,7 @@ async fn session_start(
         guard.warned_unreachable = false;
         guard.waited_for_startup = false;
         guard.session_cwd = ctx.cwd().to_path_buf();
+        guard.settings_env = settings_env;
         guard.model_registry = Some(ctx.model_registry().clone());
         guard.session = CancellationToken::new();
         guard.configured_entries = loaded.servers.clone();
@@ -4260,6 +4264,7 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::runtime::create_default_transport;
     use kiana_core::mcp_servers::validate_mcp_server_config;
     use serde_json::json;
 

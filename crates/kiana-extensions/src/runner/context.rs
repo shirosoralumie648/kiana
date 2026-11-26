@@ -103,6 +103,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
+use indexmap::IndexMap;
 use kiana_agent_core::{AgentTool, AgentToolCallOutcome, ThinkingLevel};
 use kiana_ai::event_stream::AssistantMessageEventStream;
 use kiana_ai::types::{
@@ -229,6 +230,10 @@ pub trait ContextHost: Send + Sync {
     fn is_idle(&self) -> bool;
     /// 项目本地信任。TS: `isProjectTrustedFn()`。
     fn is_project_trusted(&self) -> bool;
+    /// 供原生 MCP 扩展启动 stdio 服务器的会话环境覆盖。
+    fn mcp_settings_env(&self) -> Arc<IndexMap<String, String>> {
+        Arc::default()
+    }
     /// 当前 abort signal。TS: `getSignalFn()`。
     fn signal(&self) -> Option<CancellationToken>;
     /// 中止当前 agent 操作。TS: `abortFn()`。
@@ -562,6 +567,11 @@ impl ExtensionContextApi for ExtensionContext {
     fn is_project_trusted(&self) -> bool {
         self.ensure_active();
         self.host.is_project_trusted()
+    }
+
+    fn mcp_settings_env(&self) -> Arc<IndexMap<String, String>> {
+        self.ensure_active();
+        self.host.mcp_settings_env()
     }
 
     fn signal(&self) -> Option<CancellationToken> {

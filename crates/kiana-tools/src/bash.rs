@@ -101,6 +101,20 @@ pub const MAX_TIMEOUT_SECONDS: f64 = 2_147_483.647;
 /// `STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024`（程序化调用者读到的上限）。
 pub const STRUCTURED_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 
+const SESSION_ENV_NAMES: &[&str] = &[
+    "KIANA_SESSION_ID",
+    "KIANA_SESSION_FILE",
+    "KIANA_PROVIDER",
+    "KIANA_MODEL",
+    "KIANA_REASONING_LEVEL",
+];
+
+fn is_session_env_name(name: &str) -> bool {
+    SESSION_ENV_NAMES
+        .iter()
+        .any(|key| name.eq_ignore_ascii_case(key))
+}
+
 /// relay 在命令启动后被 kill 时追加的安全提示。
 ///
 /// 与 `ExecutionStatus::Unconfirmed::user_message` 的契约一致：明确「可能已经执行」与
@@ -267,7 +281,7 @@ pub fn scrubbed_shell_env() -> IndexMap<String, String> {
 /// `BashSpawnContext`：spawn hook 看到的命令、cwd 与环境变量。
 ///
 /// TS: `bash.ts#BashSpawnContext`（`env: NodeJS.ProcessEnv`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BashSpawnContext {
     /// 已经拼接 `commandPrefix` 的命令。
     pub command: String,
@@ -275,6 +289,17 @@ pub struct BashSpawnContext {
     pub cwd: String,
     /// 替换子进程环境（键序与 `getShellEnv()` 一致）。
     pub env: IndexMap<String, String>,
+}
+
+impl std::fmt::Debug for BashSpawnContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BashSpawnContext")
+            .field("command", &self.command)
+            .field("cwd", &self.cwd)
+            .field("env_count", &self.env.len())
+            .finish()
+    }
 }
 
 /// W3C trace context 提供者：每次执行前返回 `(traceparent, tracestate)`。
@@ -305,6 +330,8 @@ pub struct BashToolOptions {
     pub shell_path: Option<String>,
     /// 是否把当前 Kiana 会话元数据暴露为 KIANA_* 环境变量。默认 `true`。
     pub expose_session_environment: bool,
+    /// 会话已解析的 settings env，在宿主环境清理后、会话元数据注入前应用。
+    pub settings_env: IndexMap<String, String>,
     /// spawn 前调整命令/cwd/env 的 hook。
     pub spawn_hook: Option<BashSpawnHook>,
     /// 本地 shell 的沙箱。`None` 时由 `KIANA_SANDBOX_POLICY` 决定（见
@@ -322,6 +349,7 @@ impl Default for BashToolOptions {
             command_prefix: None,
             shell_path: None,
             expose_session_environment: true,
+            settings_env: IndexMap::new(),
             spawn_hook: None,
             sandbox: None,
             trace_context: None,
@@ -342,6 +370,7 @@ impl std::fmt::Debug for BashToolOptions {
                 "expose_session_environment",
                 &self.expose_session_environment,
             )
+            .field("settings_env_count", &self.settings_env.len())
             .field("spawn_hook", &self.spawn_hook.is_some())
             .field("sandbox", &self.sandbox.is_some())
             .field("trace_context", &self.trace_context.is_some())
@@ -1039,11 +1068,9 @@ fn parse_tool_input(params: &JsonValue) -> BashToolInput {
     }
 }
 
-/// `resolveSpawnContext(command, cwd, spawnHook, exposeSessionEnvironment, ctx)`。
-///
 /// 环境变量的构造顺序固定：
-/// 1. 取 `getShellEnv()` 的完整环境快照；
-/// 2. 先删除 5 个 `KIANA_*` 键——即使本次不注入，hook 也看不到宿主进程里残留的旧值；
+/// 1. 取宿主环境快照，剥离敏感凭据与会话保留名；
+/// 2. 应用 settings env，跳过会话保留名；
 /// 3. 只有当 `expose_session_environment` 为真且 ctx 不是占位上下文时才写入会话 ID、
 ///    会话文件（非空时）、provider/model（`ctx.model()` 存在时）与推理等级；
 /// 4. 最后调用 `spawn_hook`，返回值即最终 spawn 上下文。
@@ -1056,18 +1083,17 @@ fn resolve_spawn_context(
     cwd: String,
     spawn_hook: Option<&BashSpawnHook>,
     expose_session_environment: bool,
+    settings_env: &IndexMap<String, String>,
     ctx: &Arc<dyn ExtensionToolContextApi>,
 ) -> BashSpawnContext {
     let mut env = scrubbed_shell_env();
-    for key in [
-        "KIANA_SESSION_ID",
-        "KIANA_SESSION_FILE",
-        "KIANA_PROVIDER",
-        "KIANA_MODEL",
-        "KIANA_REASONING_LEVEL",
-    ] {
-        remove_env(&mut env, key);
-    }
+    env.retain(|key, _| !is_session_env_name(key));
+    env.extend(
+        settings_env
+            .iter()
+            .filter(|(key, _)| !is_session_env_name(key))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     if expose_session_environment && !crate::definition::is_missing_tool_context(ctx) {
         let session_file = ctx.session_manager().get_session_file().map(str::to_string);
         env.insert(
@@ -1405,6 +1431,7 @@ struct ShellExecute {
     operations: Arc<dyn BashOperations>,
     command_prefix: Option<String>,
     expose_session_environment: bool,
+    settings_env: IndexMap<String, String>,
     spawn_hook: Option<BashSpawnHook>,
     trace_context: Option<TraceContextProvider>,
     temp_file_prefix: String,
@@ -1435,6 +1462,7 @@ impl ToolDefinitionExecute for ShellExecute {
                 cwd,
                 self.spawn_hook.as_ref(),
                 self.expose_session_environment,
+                &self.settings_env,
                 &ctx,
             );
 
@@ -1744,6 +1772,7 @@ pub fn create_shell_tool_definition(
             operations,
             command_prefix: options.command_prefix,
             expose_session_environment,
+            settings_env: options.settings_env,
             spawn_hook: options.spawn_hook,
             trace_context: options.trace_context,
             temp_file_prefix: config.temp_file_prefix,
@@ -1796,6 +1825,52 @@ pub fn create_bash_tool(cwd: impl Into<String>, options: Option<BashToolOptions>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_env_is_applied_after_scrub() {
+        let name = "KIANA_TEST_BASH_API_KEY";
+        let settings_env = IndexMap::from([(name.to_string(), "configured".to_string())]);
+        assert!(is_sensitive_subprocess_env_name(name));
+        let context = resolve_spawn_context(
+            "true".to_string(),
+            ".".to_string(),
+            None,
+            false,
+            &settings_env,
+            &crate::definition::missing_tool_context(),
+        );
+        assert_eq!(
+            context.env.get(name).map(String::as_str),
+            Some("configured")
+        );
+        assert!(!format!("{context:?}").contains("configured"));
+    }
+
+    #[test]
+    fn project_env_reserved_names_are_dropped() {
+        let mut settings_env: IndexMap<String, String> = SESSION_ENV_NAMES
+            .iter()
+            .map(|name| (name.to_string(), "spoofed".to_string()))
+            .collect();
+        settings_env.insert("kiana_session_id".to_string(), "spoofed".to_string());
+        settings_env.insert("E2E_MARK".to_string(), "project".to_string());
+        let context = resolve_spawn_context(
+            "true".to_string(),
+            ".".to_string(),
+            None,
+            false,
+            &settings_env,
+            &crate::definition::missing_tool_context(),
+        );
+        for key in SESSION_ENV_NAMES {
+            assert!(!context.env.contains_key(*key));
+        }
+        assert!(!context.env.contains_key("kiana_session_id"));
+        assert_eq!(
+            context.env.get("E2E_MARK").map(String::as_str),
+            Some("project")
+        );
+    }
 
     #[test]
     fn timeout_validation_matches_ts() {
