@@ -909,7 +909,7 @@ settings_object! {
     /// `retry` 不含旧字段 `maxDelayMs`，`skills` 只剩数组形式。
     ///
     /// 本类型既用于单个作用域（global 或 project）的文件内容，也用于合并后的有效设置；
-    /// 两层合并由 [`crate::settings::deep_merge_settings`] 完成，本结构不负责合并语义。
+    /// 合并语义由 [`ConfigLayers::resolve`](crate::settings::layers::ConfigLayers::resolve) 定义。
     pub struct Settings {
         schema: String = "$schema",
         last_changelog_version: String = "lastChangelogVersion",

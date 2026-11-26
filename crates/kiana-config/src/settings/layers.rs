@@ -19,6 +19,11 @@
 //! 只有明确列出的“集合型”键才跨层累加，避免无意把 `npmCommand` 之类的顺序敏感
 //! 配置拼在一起。`defaultTools` 按专用规则合并工具名单与修饰符。
 //!
+//! `SettingsV0` 模式下，合并表中的 `permissions.*`、`hooks.*` 和
+//! `allowedMcpServers` / `deniedMcpServers` 数组跨层累加，以保持管理器与会话的
+//! 合并语义一致。这是与 v0 的 `deep_merge_settings` 有意保留的差异。
+//! 除上述键与专用处理的 `defaultTools` 外，数组整体替换。
+//!
 //! # managed policy
 //!
 //! [`ManagedPolicy`] 只从管理员可控的层（[`ConfigLayerSource::is_policy_source`]：
@@ -47,7 +52,7 @@
 //! `SettingsManager` 将内置默认值、文件层与临时覆盖交给 [`ConfigLayers::resolve`]。
 //! User 和 Project 的读写继续由作用域存储负责。会话仍有自己的权限与钩子装配入口。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -219,7 +224,7 @@ fn system_config_dir() -> PathBuf {
 pub enum ArrayMergeMode {
     /// 高层数组整体替换低层数组（默认）。
     Replace,
-    /// 低层在前、高层在后拼接，并去掉完全重复的 JSON 元素。
+    /// 低层在前、高层在后拼接，按 canonical JSON 去重。
     ConcatDedup,
 }
 
@@ -645,7 +650,13 @@ impl ConfigLayers {
 
         let diagnostics = ordered
             .iter()
-            .flat_map(|layer| layer.diagnostics.iter().cloned())
+            .flat_map(|layer| {
+                layer
+                    .diagnostics
+                    .iter()
+                    .cloned()
+                    .chain(invalid_permission_deny(layer))
+            })
             .collect();
         Ok(MergedConfig {
             value,
@@ -745,6 +756,8 @@ impl MergedConfig {
 
     /// 某个 key path 的胜出来源。
     ///
+    /// 查询路径遵循 `child_key_path` 的转义规则，键内的 `.` 和 `\` 分别写为
+    /// `\.` 和 `\\`。
     /// 叶子/数组下标直接命中；容器 key（例如 `permissions`）返回其后代里优先级最高的
     /// 来源，便于 UI 回答“这个对象整体上是谁配的”。
     pub fn origin(&self, key_path: &str) -> Option<ConfigLayerSource> {
@@ -773,7 +786,7 @@ impl MergedConfig {
         &self.fingerprints.get().1
     }
 
-    /// 各层严格诊断（按优先级从低到高）。
+    /// 各层严格诊断与权限 deny 类型诊断（按优先级从低到高）。
     pub fn diagnostics(&self) -> &[StrictDiagnostic] {
         &self.diagnostics
     }
@@ -840,15 +853,17 @@ fn merge_value_into(
             (Value::Array(base_items), Value::Array(overlay_items))
                 if concat_layer_arrays(&path, mode) =>
             {
+                let mut indices = HashMap::new();
+                for (index, item) in base_items.iter().enumerate() {
+                    indices.entry(canonical_json(item)).or_insert(index);
+                }
                 for overlay_item in overlay_items {
                     let item = clone_without_null_keys(overlay_item);
-                    let index = base_items
-                        .iter()
-                        .position(|existing| *existing == item)
-                        .unwrap_or(base_items.len());
-                    if index == base_items.len() {
+                    let index = *indices.entry(canonical_json(&item)).or_insert_with(|| {
+                        let index = base_items.len();
                         base_items.push(item);
-                    }
+                        index
+                    });
                     // 去重时，高层重复声明同一个元素也会更新胜出来源。
                     record_tree_origins(
                         &mut merge.origins,
@@ -870,7 +885,6 @@ fn merge_value_into(
 }
 
 fn concat_layer_arrays(path: &str, mode: MergeMode) -> bool {
-    // 权限与 MCP 策略依赖规则累加。类型化数组继续沿用 v0 的替换语义。
     array_merge_mode(path) == ArrayMergeMode::ConcatDedup
         && (matches!(mode, MergeMode::Layered)
             || path.starts_with("permissions.")
@@ -1364,9 +1378,7 @@ impl ManagedPolicy {
             }
         }
 
-        if self.allow_managed_permission_rules_only {
-            self.restrict_permission_rules(object, origins, layers);
-        }
+        self.restrict_permission_rules(object, origins, layers);
 
         if self.allow_managed_hooks_only {
             let managed_hooks = merge_policy_subtree(layers, "hooks");
@@ -1492,77 +1504,141 @@ impl ManagedPolicy {
         origins: &mut BTreeMap<String, ConfigLayerSource>,
         layers: &[&ConfigLayer],
     ) {
+        // 从原始层收集 deny，避免非数组覆盖较低层的有效规则。
+        let (deny, deny_origins) =
+            merge_permission_array(layers.iter().copied(), PERMISSION_DENY_PATH, |_, _| true);
+        if deny.is_none() && !self.allow_managed_permission_rules_only {
+            if let Some(permissions) = object.get_mut("permissions").and_then(Value::as_object_mut)
+                && permissions.remove("deny").is_some()
+            {
+                clear_descendant_origins(origins, PERMISSION_DENY_PATH);
+            }
+            return;
+        }
+
         let permissions = object
             .entry("permissions".to_string())
             .or_insert_with(|| Value::Object(Map::new()));
         if !permissions.is_object() {
             *permissions = Value::Object(Map::new());
+            clear_descendant_origins(origins, "permissions");
         }
         let Some(permissions) = permissions.as_object_mut() else {
             return;
         };
+        permissions.insert(
+            "deny".to_string(),
+            deny.unwrap_or_else(|| Value::Array(Vec::new())),
+        );
+        clear_descendant_origins(origins, PERMISSION_DENY_PATH);
+        origins.extend(deny_origins);
+        if !self.allow_managed_permission_rules_only {
+            return;
+        }
 
-        // 有效 deny = 所有层 deny 的并集（通用合并已经按 concat 表累加）。
-        let all_deny = permissions
-            .get("deny")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        // allow/ask 只采信管理员层。
-        for key in ["allow", "ask"] {
-            let managed = merge_policy_subtree(layers, &format!("permissions.{key}"));
-            match managed {
-                Some(value) => {
-                    permissions.insert(key.to_string(), value.clone());
-                    clear_descendant_origins(origins, &format!("permissions.{key}"));
-                    if let Some(source) = layers
-                        .iter()
-                        .rev()
-                        .find(|layer| layer.source.is_policy_source())
-                        .map(|layer| layer.source)
-                    {
-                        record_tree_origins(origins, &format!("permissions.{key}"), &value, source);
-                    }
-                }
-                None => {
-                    permissions.remove(key);
-                    clear_descendant_origins(origins, &format!("permissions.{key}"));
-                }
+        let managed = || {
+            layers
+                .iter()
+                .copied()
+                .filter(|layer| layer.source.is_policy_source())
+        };
+        // allow/ask 只采信管理员层的数组。
+        for (key, path) in [("allow", "permissions.allow"), ("ask", "permissions.ask")] {
+            let (list, list_origins) = merge_permission_array(managed(), path, |_, _| true);
+            clear_descendant_origins(origins, path);
+            if let Some(list) = list {
+                permissions.insert(key.to_string(), list);
+                origins.extend(list_origins);
+            } else {
+                permissions.remove(key);
             }
         }
-        permissions.insert("deny".to_string(), Value::Array(all_deny));
 
-        // rules：管理员层的全部规则 + 其它层的 deny 规则。
-        let mut rules = Vec::new();
-        if let Some(managed_rules) = merge_policy_subtree(layers, "permissions.rules")
-            .and_then(|value| value.as_array().cloned())
-        {
-            rules.extend(managed_rules);
-        }
-        if let Some(all_rules) = permissions.get("rules").and_then(Value::as_array).cloned() {
-            for rule in all_rules {
-                if rule
-                    .get("decision")
-                    .and_then(Value::as_str)
-                    .is_some_and(|decision| decision.eq_ignore_ascii_case("deny"))
-                {
-                    push_unique(&mut rules, rule);
-                }
-            }
-        }
-        let rules_value = Value::Array(rules);
-        permissions.insert("rules".to_string(), rules_value.clone());
-        clear_descendant_origins(origins, "permissions.rules");
-        if let Some(source) = layers
+        // rules：先收集管理员层的全部规则，再收集其它层的 deny 规则。
+        let other_layers = layers
             .iter()
-            .rev()
-            .find(|layer| layer.source.is_policy_source())
-            .map(|layer| layer.source)
-        {
-            record_tree_origins(origins, "permissions.rules", &rules_value, source);
+            .copied()
+            .filter(|layer| !layer.source.is_policy_source());
+        let (rules, rule_origins) = merge_permission_array(
+            managed().chain(other_layers),
+            "permissions.rules",
+            |layer, rule| {
+                layer.source.is_policy_source()
+                    || rule
+                        .get("decision")
+                        .and_then(Value::as_str)
+                        .is_some_and(|decision| decision.trim().eq_ignore_ascii_case("deny"))
+            },
+        );
+        permissions.insert(
+            "rules".to_string(),
+            rules.unwrap_or_else(|| Value::Array(Vec::new())),
+        );
+        clear_descendant_origins(origins, "permissions.rules");
+        origins.extend(rule_origins);
+    }
+}
+
+const PERMISSION_DENY_PATH: &str = "permissions.deny";
+
+fn invalid_permission_deny(layer: &ConfigLayer) -> Option<StrictDiagnostic> {
+    let value = nested_value(&layer.value, PERMISSION_DENY_PATH)?;
+    if value.is_null()
+        || value.is_array()
+        || layer.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key_path == PERMISSION_DENY_PATH
+                && diagnostic.kind == StrictDiagnosticKind::InvalidType
+        })
+    {
+        return None;
+    }
+    Some(StrictDiagnostic {
+        file: layer
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("<memory>")),
+        line: 1,
+        column: 1,
+        key_path: PERMISSION_DENY_PATH.to_string(),
+        kind: StrictDiagnosticKind::InvalidType,
+        message: format!("expected array, found {}", describe_value(value)),
+    })
+}
+
+fn merge_permission_array<'a>(
+    layers: impl Iterator<Item = &'a ConfigLayer>,
+    path: &str,
+    keep: impl Fn(&ConfigLayer, &Value) -> bool,
+) -> (Option<Value>, BTreeMap<String, ConfigLayerSource>) {
+    let mut items = Vec::new();
+    let mut indices = HashMap::new();
+    let mut declared = false;
+    for layer in layers {
+        let Some(array) = nested_value(&layer.value, path).and_then(Value::as_array) else {
+            continue;
+        };
+        declared = true;
+        for item in array.iter().filter(|item| keep(layer, item)) {
+            let item = clone_without_null_keys(item);
+            let index = *indices.entry(canonical_json(&item)).or_insert_with(|| {
+                let index = items.len();
+                items.push((item, layer.source));
+                index
+            });
+            let (_, source) = &mut items[index];
+            *source = (*source).max(layer.source);
         }
     }
+    let mut origins = BTreeMap::new();
+    let items = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, (item, source))| {
+            record_tree_origins(&mut origins, &index_key_path(path, index), &item, source);
+            item
+        })
+        .collect();
+    (declared.then_some(Value::Array(items)), origins)
 }
 
 /// 合并管理员层里的某个子树（不存在时返回 `None`）。
@@ -1829,6 +1905,29 @@ mod tests {
         assert_eq!(
             array_merge_mode("modelThinkingLevels"),
             ArrayMergeMode::Replace
+        );
+    }
+
+    #[test]
+    fn hooks_deduplicate_js_equivalent_timeouts() {
+        let user_group = json!({"hooks": [{"command": "check", "timeout": 600}]});
+        let local_group = json!({"hooks": [{"command": "check", "timeout": 600.0}]});
+        let merged = ConfigLayers::for_settings_manager()
+            .with_layer(layer(
+                ConfigLayerSource::User,
+                json!({"hooks": {"PreToolUse": [user_group.clone()]}}),
+            ))
+            .with_layer(layer(
+                ConfigLayerSource::Local,
+                json!({"hooks": {"PreToolUse": [local_group]}}),
+            ))
+            .resolve()
+            .unwrap();
+
+        assert_eq!(merged.value()["hooks"]["PreToolUse"], json!([user_group]));
+        assert_eq!(
+            merged.origin("hooks.PreToolUse.0.hooks.0.timeout"),
+            Some(ConfigLayerSource::Local)
         );
     }
 
@@ -2138,6 +2237,92 @@ mod tests {
             merged.origin("permissions.allow"),
             Some(ConfigLayerSource::Managed)
         );
+    }
+
+    #[test]
+    fn malformed_project_deny_preserves_all_array_denies() {
+        for restrict_rules in [false, true] {
+            let project_path = Path::new("project-settings.json");
+            let merged = ConfigLayers::new()
+                .with_layer(layer(
+                    ConfigLayerSource::Managed,
+                    json!({
+                        "allowManagedPermissionRulesOnly": restrict_rules,
+                        "permissions": {"deny": ["Bash(rm:*)", "Bash(rm:*)"]}
+                    }),
+                ))
+                .with_layer(layer(
+                    ConfigLayerSource::User,
+                    json!({"permissions": {"deny": ["Bash(curl:*)", "Bash(curl:*)"]}}),
+                ))
+                .with_layer(
+                    layer(
+                        ConfigLayerSource::Project,
+                        json!({"permissions": {"deny": "none"}}),
+                    )
+                    .with_path(project_path),
+                )
+                .with_layer(layer(
+                    ConfigLayerSource::Local,
+                    json!({"permissions": {"deny": null}}),
+                ))
+                .resolve()
+                .unwrap();
+
+            assert_eq!(
+                merged.value()["permissions"]["deny"],
+                json!(["Bash(rm:*)", "Bash(curl:*)"])
+            );
+            assert_eq!(
+                merged.origin("permissions.deny.0"),
+                Some(ConfigLayerSource::Managed)
+            );
+            let [diagnostic] = merged.diagnostics() else {
+                panic!("expected a single type diagnostic for the project deny");
+            };
+            assert_eq!(diagnostic.file, project_path);
+            assert_eq!(diagnostic.key_path, "permissions.deny");
+            assert_eq!(diagnostic.kind, StrictDiagnosticKind::InvalidType);
+        }
+    }
+
+    #[test]
+    fn malformed_permission_arrays_preserve_managed_allow_ask_and_restrictive_rules() {
+        let managed_deny = json!({"tool": "bash", "decision": "deny"});
+        let user_deny = json!({"tool": "curl", "decision": " Deny "});
+        let merged = ConfigLayers::new()
+            .with_layer(layer(
+                ConfigLayerSource::Managed,
+                json!({
+                    "allowManagedPermissionRulesOnly": true,
+                    "permissions": {
+                        "ask": ["write"],
+                        "allow": ["read"],
+                        "rules": [managed_deny]
+                    }
+                }),
+            ))
+            .with_layer(layer(
+                ConfigLayerSource::Enterprise,
+                json!({"permissions": {"allow": false, "ask": "none", "rules": false}}),
+            ))
+            .with_layer(layer(
+                ConfigLayerSource::User,
+                json!({"permissions": {
+                    "rules": [user_deny, {"tool": "write", "decision": "allow"}]
+                }}),
+            ))
+            .with_layer(layer(
+                ConfigLayerSource::Project,
+                json!({"permissions": {"ask": ["read"], "allow": ["write"], "rules": "none"}}),
+            ))
+            .resolve()
+            .unwrap();
+
+        let permissions = &merged.value()["permissions"];
+        assert_eq!(permissions["ask"], json!(["write"]));
+        assert_eq!(permissions["allow"], json!(["read"]));
+        assert_eq!(permissions["rules"], json!([managed_deny, user_deny]));
     }
 
     #[test]

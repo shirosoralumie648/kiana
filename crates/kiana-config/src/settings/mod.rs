@@ -706,7 +706,7 @@ pub fn deep_merge_settings(base: &Settings, overrides: &Settings) -> Settings {
 ///
 /// `create*` 会填入真实路径；`from_storage*` 不知道后端对应哪个文件，两者都是 `None`，
 /// 因此这些 manager 记录的错误条目 `SettingsError::path` 也为 `None`。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct SettingsPaths {
     global: Option<PathBuf>,
     project: Option<PathBuf>,
@@ -880,6 +880,7 @@ impl ScopeSnapshot {
 /// - 四个 modified 集合记录**本会话**改过的 JSON 属性名：顶层集合给出写盘时的字段顺序
 ///   （TS `Set` 的插入序），嵌套集合给出该字段下要逐键合并的子键。
 struct ManagerState {
+    file_layers_revision: u64,
     global_permissions_commit_version: u64,
     project_permissions_commit_version: u64,
     global_settings: ScopeSnapshot,
@@ -890,6 +891,7 @@ struct ManagerState {
     legacy_overrides: bool,
     settings: OnceLock<Settings>,
     project_trusted: bool,
+    pending_project_trust: Option<Arc<()>>,
     /// 本会话修改过的全局顶层字段（JS `Set` 顺序）。
     modified_fields: IndexSet<String>,
     /// 本会话修改过的全局嵌套字段。
@@ -957,71 +959,102 @@ impl ManagerState {
         layers.replace_layer(layer);
     }
 
-    fn refresh_file_layers(&mut self, storage: &dyn SettingsStorage, clear_legacy: bool) {
+    fn apply_file_layers(
+        &mut self,
+        global: GlobalLayersLoad,
+        project: ProjectLayersLoad,
+        clear_legacy: bool,
+    ) {
         let mut layers = self.layers.clone();
-        for (source, path) in &self.settings_paths.policy {
-            if let Err(error) = refresh_read_only_layer(&mut layers, *source, path) {
-                self.errors
-                    .push(file_layer_settings_error(SettingsScope::Global, error));
-            }
+        for (source, load) in global.policy {
+            self.apply_read_only_layer(&mut layers, source, SettingsScope::Global, load);
         }
-        self.refresh_storage_layer(storage, SettingsScope::Global, &mut layers);
-        self.refresh_project_layers(storage, &mut layers);
+        self.apply_storage_layer(&mut layers, SettingsScope::Global, global.user);
+        self.apply_project_layers(&mut layers, project);
         self.publish_refreshed_layers(layers, clear_legacy);
     }
 
-    fn refresh_storage_layer(
+    fn apply_storage_layer(
         &mut self,
-        storage: &dyn SettingsStorage,
-        scope: SettingsScope,
         layers: &mut ConfigLayers,
+        scope: SettingsScope,
+        load: StorageLayerLoad,
     ) {
-        let load = try_load_from_storage(
-            storage,
-            scope,
-            self.project_trusted,
-            self.settings_paths.for_scope(scope),
-        );
-        let (snapshot, load_error) = match scope {
+        let (source, snapshot, load_error) = match scope {
             SettingsScope::Global => (
+                ConfigLayerSource::User,
                 &mut self.global_settings,
                 &mut self.global_settings_load_error,
             ),
             SettingsScope::Project => (
+                ConfigLayerSource::Project,
                 &mut self.project_settings,
                 &mut self.project_settings_load_error,
             ),
         };
         match load {
-            Ok(settings) => {
+            Ok(Some(settings)) => {
                 *snapshot = settings;
                 *load_error = None;
+                let snapshot = match scope {
+                    SettingsScope::Global => &self.global_settings,
+                    SettingsScope::Project => &self.project_settings,
+                };
+                self.set_scope_layer(layers, scope, snapshot);
+            }
+            Ok(None) => {
+                *snapshot = ScopeSnapshot::default();
+                *load_error = None;
+                layers.remove_source(source);
             }
             Err(error) => {
                 *load_error = Some(error.message().to_string());
                 record_error_locked(self, scope, error.message());
             }
         }
-        let snapshot = match scope {
-            SettingsScope::Global => &self.global_settings,
-            SettingsScope::Project => &self.project_settings,
-        };
-        self.set_scope_layer(layers, scope, snapshot);
     }
 
-    fn refresh_project_layers(&mut self, storage: &dyn SettingsStorage, layers: &mut ConfigLayers) {
-        self.refresh_storage_layer(storage, SettingsScope::Project, layers);
-        if !self.project_trusted {
-            layers.remove_source(ConfigLayerSource::Local);
-        } else if let Some(path) = &self.settings_paths.local
-            && let Err(error) = refresh_read_only_layer(layers, ConfigLayerSource::Local, path)
-        {
-            self.errors
-                .push(file_layer_settings_error(SettingsScope::Project, error));
+    fn apply_project_layers(&mut self, layers: &mut ConfigLayers, project: ProjectLayersLoad) {
+        self.apply_storage_layer(layers, SettingsScope::Project, project.project);
+        self.apply_read_only_layer(
+            layers,
+            ConfigLayerSource::Local,
+            SettingsScope::Project,
+            project.local,
+        );
+    }
+
+    fn apply_project_trust(&mut self, trusted: bool, project: ProjectLayersLoad) {
+        self.project_trusted = trusted;
+        self.modified_project_fields.clear();
+        self.modified_project_nested_fields.clear();
+        let mut layers = self.layers.clone();
+        self.apply_project_layers(&mut layers, project);
+        self.publish_refreshed_layers(layers, true);
+    }
+
+    fn has_pending_project_trust(&self, request: &Arc<()>) -> bool {
+        self.pending_project_trust
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, request))
+    }
+
+    fn apply_read_only_layer(
+        &mut self,
+        layers: &mut ConfigLayers,
+        source: ConfigLayerSource,
+        scope: SettingsScope,
+        load: ReadOnlyLayerLoad,
+    ) {
+        match load {
+            Ok(Some(layer)) => layers.replace_layer(layer),
+            Ok(None) => layers.remove_source(source),
+            Err(error) => self.errors.push(file_layer_settings_error(scope, error)),
         }
     }
 
     fn publish_refreshed_layers(&mut self, mut layers: ConfigLayers, clear_legacy: bool) {
+        self.file_layers_revision += 1;
         if clear_legacy && self.legacy_overrides {
             layers.remove_source(ConfigLayerSource::CliFlag);
         }
@@ -1052,20 +1085,61 @@ impl ManagerState {
             SettingsScope::Global => self.global_settings = snapshot,
             SettingsScope::Project => self.project_settings = snapshot,
         }
+        self.file_layers_revision += 1;
         Ok(())
     }
 }
 
-fn refresh_read_only_layer(
-    layers: &mut ConfigLayers,
-    source: ConfigLayerSource,
-    path: &Path,
-) -> Result<(), LayerLoadError> {
-    match ConfigLayer::load_settings_file(source, path)? {
-        Some(layer) => layers.replace_layer(layer),
-        None => layers.remove_source(source),
+type StorageLayerLoad = Result<Option<ScopeSnapshot>, SettingsValueError>;
+type ReadOnlyLayerLoad = Result<Option<ConfigLayer>, LayerLoadError>;
+
+struct GlobalLayersLoad {
+    policy: Vec<(ConfigLayerSource, ReadOnlyLayerLoad)>,
+    user: StorageLayerLoad,
+}
+
+impl GlobalLayersLoad {
+    fn read(storage: &dyn SettingsStorage, paths: &SettingsPaths) -> Self {
+        let policy = paths
+            .policy
+            .iter()
+            .map(|(source, path)| (*source, ConfigLayer::load_settings_file(*source, path)))
+            .collect();
+        let user = try_load_from_storage(storage, SettingsScope::Global, paths.global.as_deref());
+        Self { policy, user }
     }
-    Ok(())
+}
+
+struct ProjectLayersLoad {
+    project: StorageLayerLoad,
+    local: ReadOnlyLayerLoad,
+}
+
+impl ProjectLayersLoad {
+    fn untrusted() -> Self {
+        Self {
+            project: Ok(None),
+            local: Ok(None),
+        }
+    }
+
+    fn read(
+        storage: &dyn SettingsStorage,
+        paths: &SettingsPaths,
+        trusted: bool,
+        should_read_local: impl FnOnce() -> bool,
+    ) -> Self {
+        if !trusted {
+            return Self::untrusted();
+        }
+        let project =
+            try_load_from_storage(storage, SettingsScope::Project, paths.project.as_deref());
+        let local = match paths.local.as_deref().filter(|_| should_read_local()) {
+            Some(path) => ConfigLayer::load_settings_file(ConfigLayerSource::Local, path),
+            None => Ok(None),
+        };
+        Self { project, local }
+    }
 }
 
 fn file_layer_settings_error(scope: SettingsScope, load_error: LayerLoadError) -> SettingsError {
@@ -1638,6 +1712,9 @@ impl SettingsManager {
         options: SettingsManagerCreateOptions,
         settings_paths: SettingsPaths,
     ) -> Self {
+        let project_trusted = options.project_trusted.unwrap_or(true);
+        let global = GlobalLayersLoad::read(&*storage, &settings_paths);
+        let project = ProjectLayersLoad::read(&*storage, &settings_paths, project_trusted, || true);
         let empty = ConfigLayers::new()
             .resolve()
             .expect("an empty layer stack has no invalid policy files");
@@ -1653,7 +1730,9 @@ impl SettingsManager {
             resolve_error: None,
             legacy_overrides: false,
             settings: OnceLock::new(),
-            project_trusted: options.project_trusted.unwrap_or(true),
+            project_trusted,
+            pending_project_trust: None,
+            file_layers_revision: 0,
             global_permissions_commit_version: 0,
             project_permissions_commit_version: 0,
             modified_fields: IndexSet::new(),
@@ -1665,7 +1744,7 @@ impl SettingsManager {
             errors: Vec::new(),
             settings_paths,
         };
-        state.refresh_file_layers(&*storage, false);
+        state.apply_file_layers(global, project, false);
         let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             storage,
@@ -1760,15 +1839,36 @@ impl SettingsManager {
     ///
     /// 加载失败保留该层上一次的值并记录错误。重载会清空修改标记，包括写入失败的标记。
     pub async fn reload(&self) {
-        self.flush().await;
+        let paths = self.read_state().settings_paths.clone();
+        loop {
+            // Start before the barrier so edits made during I/O are never replaced by older reads.
+            let revision = self.read_state().file_layers_revision;
+            self.flush().await;
 
-        let mut state = self.write_state();
-        state.modified_fields.clear();
-        state.modified_nested_fields.clear();
-        state.modified_project_fields.clear();
-        state.modified_project_nested_fields.clear();
+            let global = GlobalLayersLoad::read(&*self.shared.storage, &paths);
+            let project_trusted = {
+                let state = self.read_state();
+                if state.file_layers_revision != revision {
+                    continue;
+                }
+                state.project_trusted
+            };
+            let project =
+                ProjectLayersLoad::read(&*self.shared.storage, &paths, project_trusted, || {
+                    self.read_state().file_layers_revision == revision
+                });
 
-        state.refresh_file_layers(&*self.shared.storage, true);
+            let mut state = self.write_state();
+            if state.file_layers_revision != revision {
+                continue;
+            }
+            state.modified_fields.clear();
+            state.modified_nested_fields.clear();
+            state.modified_project_fields.clear();
+            state.modified_project_nested_fields.clear();
+            state.apply_file_layers(global, project, true);
+            return;
+        }
     }
 
     /// 替换命令行层的旧式覆盖。随下一次作用域变更或重载清除。
@@ -2094,17 +2194,34 @@ impl SettingsManager {
     ///   不记错误；之后项目写 setter 返回 [`PROJECT_NOT_TRUSTED_WRITE_MESSAGE`]。
     /// - 变为可信：加载 Project 与 Local，逐层记录加载错误。
     pub fn set_project_trusted(&self, trusted: bool) {
-        let mut state = self.write_state();
-        if state.project_trusted == trusted {
-            return;
-        }
+        let (paths, request) = {
+            let mut state = self.write_state();
+            if !trusted {
+                state.pending_project_trust = None;
+                if state.project_trusted {
+                    state.apply_project_trust(false, ProjectLayersLoad::untrusted());
+                }
+                return;
+            }
+            if state.project_trusted {
+                return;
+            }
+            // Revocation invalidates the token even before a pending grant has been published.
+            let request = state
+                .pending_project_trust
+                .get_or_insert_with(|| Arc::new(()))
+                .clone();
+            (state.settings_paths.clone(), request)
+        };
+        let project = ProjectLayersLoad::read(&*self.shared.storage, &paths, true, || {
+            self.read_state().has_pending_project_trust(&request)
+        });
 
-        state.project_trusted = trusted;
-        state.modified_project_fields.clear();
-        state.modified_project_nested_fields.clear();
-        let mut layers = state.layers.clone();
-        state.refresh_project_layers(&*self.shared.storage, &mut layers);
-        state.publish_refreshed_layers(layers, true);
+        let mut state = self.write_state();
+        if state.has_pending_project_trust(&request) {
+            state.pending_project_trust = None;
+            state.apply_project_trust(true, project);
+        }
     }
 
     // -- changelog / 会话目录 / 默认模型 ------------------------------------
@@ -4113,25 +4230,19 @@ pub struct ResolvedProviderRetrySettings {
 /// `loadFromStorage` / `tryLoadFromStorage`：读取并迁移一个作用域。
 ///
 /// 阶段：
-/// 1. 项目未受信 → 直接返回空设置，不读文件，也不产生错误；
-/// 2. 借 `storage.with_lock` 以只读方式取当前内容（回调返回 `Ok(None)`，不会写回）；
-///    文件不存在或内容为空串 → 空设置；`with_lock` 本身失败（加锁/读文件）→ `Err`；
-/// 3. 去 BOM、`JSON.parse`、`migrate_settings`；任一步失败 → `Err`，错误处理（记录还是
+/// 1. 借 `storage.with_lock` 以只读方式取当前内容（回调返回 `Ok(None)`，不会写回）；
+///    文件不存在 → `Ok(None)`；文件内容为空串 → 空设置；加锁或读文件失败 → `Err`；
+/// 2. 去 BOM、`JSON.parse`、`migrate_settings`；任一步失败 → `Err`，错误处理（记录还是
 ///    保留旧值）由调用方决定；
-/// 4. 顶层是 JSON 数组时先展开成下标键对象，再宽松反序列化成 [`Settings`]：TS 的
+/// 3. 顶层是 JSON 数组时先展开成下标键对象，再宽松反序列化成 [`Settings`]：TS 的
 ///    `deepMergeSettings` 对顶层值做 `{...base}`，数组会变成 `{"0":…}` 这样的对象。
 ///
 /// 本函数**不**记录错误，也不修改 manager 状态。
 fn try_load_from_storage(
     storage: &dyn SettingsStorage,
     scope: SettingsScope,
-    project_trusted: bool,
     path: Option<&Path>,
-) -> Result<ScopeSnapshot, SettingsValueError> {
-    if scope == SettingsScope::Project && !project_trusted {
-        return Ok(ScopeSnapshot::default());
-    }
-
+) -> StorageLayerLoad {
     let mut original_bytes = None;
     storage
         .with_lock(scope, &mut |current| {
@@ -4147,13 +4258,13 @@ fn try_load_from_storage(
         .map_err(|error| SettingsValueError::new(error.to_string()))?;
 
     let Some(original_bytes) = original_bytes else {
-        return Ok(ScopeSnapshot::default());
+        return Ok(None);
     };
     if original_bytes.is_empty() {
-        return Ok(ScopeSnapshot {
+        return Ok(Some(ScopeSnapshot {
             original_bytes: Some(original_bytes.into()),
             ..ScopeSnapshot::default()
-        });
+        }));
     }
 
     let content = String::from_utf8_lossy(&original_bytes);
@@ -4166,12 +4277,12 @@ fn try_load_from_storage(
         .get("settingsVersion")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    Ok(ScopeSnapshot {
+    Ok(Some(ScopeSnapshot {
         raw,
         typed,
         original_bytes: Some(original_bytes.into()),
         version,
-    })
+    }))
 }
 
 fn migrate_scope_value(mut value: Value) -> Result<Value, SettingsMigrationError> {
@@ -4511,5 +4622,160 @@ fn timeout_setting(
             None => Err(invalid_setting_error(setting_name, &js_string_value(&raw))),
         },
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    enum LoadStatus {
+        Waiting(mpsc::Sender<()>),
+        Finished,
+    }
+
+    struct PausedSettingsStorage {
+        inner: InMemorySettingsStorage,
+        paused_scope: SettingsScope,
+        load_status: Mutex<Option<mpsc::Sender<LoadStatus>>>,
+    }
+
+    impl PausedSettingsStorage {
+        fn new(paused_scope: SettingsScope) -> Self {
+            Self {
+                inner: InMemorySettingsStorage::new(),
+                paused_scope,
+                load_status: Mutex::new(None),
+            }
+        }
+
+        fn set_contents(&self, scope: SettingsScope, contents: &str) {
+            self.inner
+                .with_lock(scope, &mut |_| Ok(Some(contents.to_string())))
+                .unwrap();
+        }
+    }
+
+    impl SettingsStorage for PausedSettingsStorage {
+        fn with_lock(
+            &self,
+            scope: SettingsScope,
+            callback: &mut SettingsLockCallback<'_>,
+        ) -> Result<(), SettingsStorageError> {
+            if scope == self.paused_scope {
+                let load_status = self.load_status.lock().unwrap().take();
+                if let Some(load_status) = load_status {
+                    let (resume, released) = mpsc::channel();
+                    load_status.send(LoadStatus::Waiting(resume)).unwrap();
+                    let _ = released.recv();
+                }
+            }
+            self.inner.with_lock(scope, callback)
+        }
+    }
+
+    fn while_load_waits<T>(
+        manager: &SettingsManager,
+        storage: &PausedSettingsStorage,
+        refresh: impl FnOnce(&SettingsManager) + Send,
+        while_waiting: impl FnOnce(&SettingsManager) -> T,
+    ) -> T {
+        let (load_status, status) = mpsc::channel();
+        *storage.load_status.lock().unwrap() = Some(load_status.clone());
+        thread::scope(|threads| {
+            let refresh = threads.spawn(move || {
+                refresh(manager);
+                let _ = load_status.send(LoadStatus::Finished);
+            });
+            let LoadStatus::Waiting(resume) = status.recv().unwrap() else {
+                panic!("expected a storage read");
+            };
+            let observed = while_waiting(manager);
+            resume.send(()).unwrap();
+            refresh.join().unwrap();
+            observed
+        })
+    }
+
+    fn read_unblocked_settings(manager: &SettingsManager) -> Settings {
+        // Fail immediately if the getter would deadlock against the paused load.
+        let probe = manager.shared.state.try_read();
+        assert!(probe.is_ok(), "settings state is locked during storage I/O");
+        drop(probe);
+        manager.get_settings()
+    }
+
+    #[test]
+    fn reload_keeps_settings_readable_while_waiting_for_storage() {
+        let storage = Arc::new(PausedSettingsStorage::new(SettingsScope::Global));
+        storage.set_contents(SettingsScope::Global, r#"{"theme":"old"}"#);
+        let manager = SettingsManager::from_storage(storage.clone());
+        storage.set_contents(SettingsScope::Global, r#"{"theme":"new"}"#);
+
+        let during = while_load_waits(
+            &manager,
+            &storage,
+            |manager| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(manager.reload());
+            },
+            read_unblocked_settings,
+        );
+        assert_eq!(during.theme.as_deref(), Some("old"));
+        assert_eq!(manager.get_settings().theme.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn set_project_trusted_keeps_settings_readable_while_waiting_for_storage() {
+        let storage = Arc::new(PausedSettingsStorage::new(SettingsScope::Project));
+        storage.set_contents(SettingsScope::Global, r#"{"theme":"user"}"#);
+        storage.set_contents(SettingsScope::Project, r#"{"theme":"project"}"#);
+        let manager = SettingsManager::from_storage_with_options(
+            storage.clone(),
+            SettingsManagerCreateOptions {
+                project_trusted: Some(false),
+            },
+        );
+
+        let during = while_load_waits(
+            &manager,
+            &storage,
+            |manager| manager.set_project_trusted(true),
+            read_unblocked_settings,
+        );
+        assert_eq!(during.theme.as_deref(), Some("user"));
+        assert_eq!(manager.get_settings().theme.as_deref(), Some("project"));
+    }
+
+    #[test]
+    fn revoking_project_trust_discards_a_pending_grant() {
+        let storage = Arc::new(PausedSettingsStorage::new(SettingsScope::Project));
+        storage.set_contents(SettingsScope::Project, r#"{"theme":"project"}"#);
+        let manager = SettingsManager::from_storage_with_options(
+            storage.clone(),
+            SettingsManagerCreateOptions {
+                project_trusted: Some(false),
+            },
+        );
+
+        while_load_waits(
+            &manager,
+            &storage,
+            |manager| manager.set_project_trusted(true),
+            |manager| {
+                assert!(manager.shared.state.try_write().is_ok());
+                manager.set_project_trusted(false);
+            },
+        );
+        assert!(!manager.is_project_trusted());
+        assert_ne!(
+            manager.resolved().origin("theme"),
+            Some(ConfigLayerSource::Project)
+        );
     }
 }

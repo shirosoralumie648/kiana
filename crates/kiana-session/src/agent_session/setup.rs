@@ -105,9 +105,8 @@ pub(super) fn workspace_paths(cwd: &Path, permissions: &JsonValue) -> impl Itera
 
 /// 去掉 `permissions` 顶层的 `null`。
 ///
-/// 分层合并里显式 `null` 会覆盖低层；旧的 `merge_permission_settings` 把 `null` 当作
-/// “没有值”。这里保持旧语义（`{"mode": null}` 不应关掉项目里的 `read-only`），同时
-/// 不改变深层结构（规则条目里的 `null` 仍由权限层自行判断）。
+/// 分层合并时，`null` 表示该层不提供此键。例如，`{"mode": null}` 会保留低层的
+/// `read-only`。规则条目里的 `null` 仍由权限层自行判断。
 pub(super) fn strip_null_permission_fields(value: JsonValue) -> JsonValue {
     match value {
         JsonValue::Object(mut object) => {

@@ -491,7 +491,6 @@ async fn explicit_overrides_replace_and_clear_one_layer_per_source() {
         [
             ConfigLayerSource::Builtin,
             ConfigLayerSource::User,
-            ConfigLayerSource::Project,
             ConfigLayerSource::CliFlag,
             ConfigLayerSource::Session,
         ]

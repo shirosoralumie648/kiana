@@ -7,9 +7,10 @@
 //! - [`get_tool_list_error`]：校验 `--tools` / SDK `tools` 列表；
 //! - [`apply_tool_modifiers`]：按顺序应用 `+name` / `-name`。
 //!
-//! 以及两个辅助函数（TS 里是模块私有；Rust 侧 [`merge_default_tools`] 是 `pub`，
-//! `tests/default_tools_setting.rs` 直接调用它；`merge_default_tools_raw` 是 `pub(crate)`，
-//! 只给 `settings::mod` 的 `deep_merge_settings` 使用）：
+//! 以下两个辅助函数对应 TS 的模块私有函数。Rust 侧 [`merge_default_tools`] 是
+//! `pub`，由 `tests/default_tools_setting.rs` 直接调用。`pub(crate)` 的
+//! `merge_default_tools_raw` 供分层合并的 `merge_default_tools_into` 和旧的
+//! `deep_merge_settings` 使用。
 //!
 //! - [`merge_default_tools`]：合并 global/project 两层的 `defaultTools`；
 //! - [`resolve_default_tools`]：把合并后的列表解析成最终工具名列表。
