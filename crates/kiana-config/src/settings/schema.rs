@@ -22,9 +22,8 @@
 //! 写出 JSON 时数字格式由 `kiana_json`（`JSON.stringify` 语义）负责，`60.0` 写成 `60`。
 //!
 //! 生成的 JSON Schema 产物（`packages/coding-agent/schemas/*.json`）属于阶段 8
-//! （`ARCHITECTURE.md` §8.25、GAPS G3.4）：本模块**不**嵌入描述字符串，也**不**依赖
-//! `schemars`。这里只有一份手写校验器 [`validate_settings_schema`]，复刻 TS 测试里
-//! `Compile(SettingsSchema).Check` 的判定（TypeBox/JSON Schema 2020-12 语义）。
+//! （`ARCHITECTURE.md` §8.25、GAPS G3.4）。字段类型由 `settings_object!` 同时用于
+//! 宽松反序列化和 schema 生成，校验器共享字段表。
 //!
 //! # 为什么手写 serde，而不是 derive
 //!
@@ -70,9 +69,50 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::strict::{FieldSchema, validate_known_schema};
+
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
 /// "xhigh" | "max"`）。复用 kiana-ai 的 7 值枚举，serde 表示与 TS 相同。
 pub use kiana_ai::ModelThinkingLevel;
+
+/// Rust 设置字段对应的 JSON schema。字面量枚举按声明顺序提供合法字符串。
+pub trait FieldTypeSchema {
+    fn schema() -> FieldSchema;
+
+    fn allowed_values() -> &'static [&'static str] {
+        &[]
+    }
+}
+
+impl FieldTypeSchema for String {
+    fn schema() -> FieldSchema {
+        FieldSchema::string()
+    }
+}
+
+impl FieldTypeSchema for bool {
+    fn schema() -> FieldSchema {
+        FieldSchema::boolean()
+    }
+}
+
+impl FieldTypeSchema for f64 {
+    fn schema() -> FieldSchema {
+        FieldSchema::number()
+    }
+}
+
+impl<T: FieldTypeSchema> FieldTypeSchema for Vec<T> {
+    fn schema() -> FieldSchema {
+        FieldSchema::array(T::schema())
+    }
+}
+
+impl<T: FieldTypeSchema> FieldTypeSchema for IndexMap<String, T> {
+    fn schema() -> FieldSchema {
+        FieldSchema::record(T::schema())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 原样保留的设置对象
@@ -81,7 +121,8 @@ pub use kiana_ai::ModelThinkingLevel;
 /// 声明一个设置对象结构体：已知字段 + 原样保留的 `extra`。
 ///
 /// 每个字段写作 `field: Type = "jsonName"`。生成的结构体字段类型是 `Option<Type>`，
-/// 并实现 `Serialize`/`Deserialize`（宽松解析）、`known_keys` 与 `raw`。
+/// 并实现 `Serialize`/`Deserialize`（宽松解析）、`known_keys`、`field_schema` 与 `raw`。
+/// 数字范围等附加约束可用 `=> schema` 声明，且不影响宽松反序列化。
 /// 结构体名前写 `top_level` 时额外接受顶层 JSON 数组（settings.json 的 `JSON.parse`
 /// 语义，见该分支注释）；嵌套对象不在此列。
 ///
@@ -110,14 +151,14 @@ macro_rules! settings_object {
         pub struct $name:ident {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty = $key:literal,
+                $field:ident : $ty:ty = $key:literal $(=> $schema:expr)?,
             )*
         }
     ) => {
-        settings_object!(@object $(#[$struct_meta])* pub struct $name {
+        settings_object!(@object $(#[$struct_meta])* pub struct $name [] {
             $(
                 $(#[$field_meta])*
-                $field : $ty = $key,
+                $field : $ty = $key $(=> $schema)?,
             )*
         });
 
@@ -142,17 +183,17 @@ macro_rules! settings_object {
     // 让整份 settings.json 解析失败。
     (
         $(#[$struct_meta:meta])*
-        pub struct $name:ident {
+        pub struct $name:ident $( (required: [$($required:literal),+]) )? {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty = $key:literal,
+                $field:ident : $ty:ty = $key:literal $(=> $schema:expr)?,
             )*
         }
     ) => {
-        settings_object!(@object $(#[$struct_meta])* pub struct $name {
+        settings_object!(@object $(#[$struct_meta])* pub struct $name [$($($required),+)?] {
             $(
                 $(#[$field_meta])*
-                $field : $ty = $key,
+                $field : $ty = $key $(=> $schema)?,
             )*
         });
 
@@ -171,10 +212,10 @@ macro_rules! settings_object {
     (
         @object
         $(#[$struct_meta:meta])*
-        pub struct $name:ident {
+        pub struct $name:ident [$($required:literal),*] {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty = $key:literal,
+                $field:ident : $ty:ty = $key:literal $(=> $schema:expr)?,
             )*
         }
     ) => {
@@ -200,6 +241,14 @@ macro_rules! settings_object {
             /// 的 59 项，调整声明顺序会让该测试失败。
             pub fn known_keys() -> &'static [&'static str] {
                 &[$($key),*]
+            }
+
+            /// 由字段声明生成的类型和取值约束。
+            pub fn field_schema(key: &str) -> Option<FieldSchema> {
+                match key {
+                    $($key => Some(settings_object!(@field_schema $ty $(=> $schema)?)),)*
+                    _ => None,
+                }
             }
 
             /// 从 JSON 对象构造。已知键按声明类型解析；解析失败（含 `null`）时原值进入
@@ -251,6 +300,13 @@ macro_rules! settings_object {
             }
         }
 
+        impl FieldTypeSchema for $name {
+            fn schema() -> FieldSchema {
+                let fields = [$(($key, settings_object!(@field_schema $ty $(=> $schema)?))),*];
+                settings_object!(@object_schema fields [$($required),*])
+            }
+        }
+
         impl Serialize for $name {
             fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
             where
@@ -283,134 +339,186 @@ macro_rules! settings_object {
             }
         }
     };
+    (@field_schema $ty:ty) => {
+        <$ty as FieldTypeSchema>::schema()
+    };
+    (@field_schema $ty:ty => $schema:expr) => {
+        $schema
+    };
+    (@object_schema $fields:ident []) => {
+        FieldSchema::object_open($fields)
+    };
+    (@object_schema $fields:ident [$($required:literal),+]) => {
+        FieldSchema::object_with_required($fields, &[$($required),+])
+    };
 }
 
 // ---------------------------------------------------------------------------
 // 字符串字面量联合
 // ---------------------------------------------------------------------------
 
-/// `transport`：`"auto" | "sse" | "websocket" | "websocket-cached"`。
-///
-/// 旧键 `websockets`（布尔）在加载时迁移成 `websocket`/`sse`（见 `migrations`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TransportSetting {
-    Auto,
-    Sse,
-    Websocket,
-    WebsocketCached,
+macro_rules! settings_enum {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_meta:meta])* $variant:ident = $value:literal,)*
+        }
+    ) => {
+        $(#[$enum_meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name {
+            $(
+                $(#[$variant_meta])*
+                #[serde(rename = $value)]
+                $variant,
+            )*
+        }
+
+        impl FieldTypeSchema for $name {
+            fn schema() -> FieldSchema {
+                FieldSchema::enum_of(Self::allowed_values())
+            }
+
+            fn allowed_values() -> &'static [&'static str] {
+                &[$($value),*]
+            }
+        }
+    };
 }
 
-/// `sessionShareDestination`：`"auto" | "gist" | "radius"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SessionShareDestination {
-    Auto,
-    Gist,
-    Radius,
+impl FieldTypeSchema for ModelThinkingLevel {
+    fn schema() -> FieldSchema {
+        FieldSchema::enum_of(Self::allowed_values())
+    }
+
+    fn allowed_values() -> &'static [&'static str] {
+        &kiana_ai::providers::model_schema::MODEL_THINKING_LEVELS
+    }
 }
 
-/// `steeringMode` / `followUpMode` / 旧 `queueMode`：`"all" | "one-at-a-time"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SteeringMode {
-    All,
-    OneAtATime,
+settings_enum! {
+    /// `transport`：`"auto" | "sse" | "websocket" | "websocket-cached"`。
+    ///
+    /// 旧键 `websockets`（布尔）在加载时迁移成 `websocket`/`sse`（见 `migrations`）。
+    pub enum TransportSetting {
+        Auto = "auto",
+        Sse = "sse",
+        Websocket = "websocket",
+        WebsocketCached = "websocket-cached",
+    }
 }
 
-/// `defaultProjectTrust`：`"ask" | "always" | "never"`。
-///
-/// 缺省值是 `Ask`（`#[default]`），与 `SETTINGS_DEFAULTS.default_project_trust` 一致。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DefaultProjectTrust {
-    #[default]
-    Ask,
-    Always,
-    Never,
+settings_enum! {
+    /// `sessionShareDestination`：`"auto" | "gist" | "radius"`。
+    pub enum SessionShareDestination {
+        Auto = "auto",
+        Gist = "gist",
+        Radius = "radius",
+    }
 }
 
-/// `doubleEscapeAction`：`"fork" | "tree" | "none"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DoubleEscapeAction {
-    Fork,
-    Tree,
-    None,
+settings_enum! {
+    /// `steeringMode` / `followUpMode` / 旧 `queueMode`：`"all" | "one-at-a-time"`。
+    pub enum SteeringMode {
+        All = "all",
+        OneAtATime = "one-at-a-time",
+    }
 }
 
-/// `treeFilterMode`：`"default" | "no-tools" | "user-only" | "labeled-only" | "all"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TreeFilterMode {
-    Default,
-    NoTools,
-    UserOnly,
-    LabeledOnly,
-    All,
+settings_enum! {
+    /// `defaultProjectTrust`：`"ask" | "always" | "never"`。
+    ///
+    /// 缺省值是 `Ask`（`#[default]`），与 `SETTINGS_DEFAULTS.default_project_trust` 一致。
+    #[derive(Default)]
+    pub enum DefaultProjectTrust {
+        #[default]
+        Ask = "ask",
+        Always = "always",
+        Never = "never",
+    }
 }
 
-/// `markdown.mermaid`：`"off" | "final" | "streaming"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MermaidRenderingMode {
-    Off,
-    Final,
-    Streaming,
+settings_enum! {
+    /// `doubleEscapeAction`：`"fork" | "tree" | "none"`。
+    pub enum DoubleEscapeAction {
+        Fork = "fork",
+        Tree = "tree",
+        None = "none",
+    }
 }
 
-/// `codemode.mode`：`"on" | "only"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CodemodeMode {
-    On,
-    Only,
+settings_enum! {
+    /// `treeFilterMode`：`"default" | "no-tools" | "user-only" | "labeled-only" | "all"`。
+    pub enum TreeFilterMode {
+        Default = "default",
+        NoTools = "no-tools",
+        UserOnly = "user-only",
+        LabeledOnly = "labeled-only",
+        All = "all",
+    }
 }
 
-/// `cacheWarming`：`"off" | "streaming" | "idle"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheWarmingMode {
-    Off,
-    Streaming,
-    Idle,
+settings_enum! {
+    /// `markdown.mermaid`：`"off" | "final" | "streaming"`。
+    pub enum MermaidRenderingMode {
+        Off = "off",
+        Final = "final",
+        Streaming = "streaming",
+    }
 }
 
-/// `tuiMode`：`"regular" | "fullscreen"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TuiMode {
-    Regular,
-    Fullscreen,
+settings_enum! {
+    /// `codemode.mode`：`"on" | "only"`。
+    pub enum CodemodeMode {
+        On = "on",
+        Only = "only",
+    }
 }
 
-/// `fullscreenExitOutput`：`"transcript" | "resume-hint"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FullscreenExitOutput {
-    Transcript,
-    ResumeHint,
+settings_enum! {
+    /// `cacheWarming`：`"off" | "streaming" | "idle"`。
+    pub enum CacheWarmingMode {
+        Off = "off",
+        Streaming = "streaming",
+        Idle = "idle",
+    }
 }
 
-/// `fullscreenScrollbar`：`"auto" | "always" | "hidden"`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FullscreenScrollbar {
-    Auto,
-    Always,
-    Hidden,
+settings_enum! {
+    /// `tuiMode`：`"regular" | "fullscreen"`。
+    pub enum TuiMode {
+        Regular = "regular",
+        Fullscreen = "fullscreen",
+    }
 }
 
-/// `terminal.images` 的协议部分：`"kitty" | "iterm2" | "auto"`。
-///
-/// 与 `false`（关闭）一起组成 [`TerminalImagesSetting`]；把本枚举单独用于反序列化时，
-/// `false` 不是合法值。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TerminalImageProtocol {
-    Kitty,
-    Iterm2,
-    Auto,
+settings_enum! {
+    /// `fullscreenExitOutput`：`"transcript" | "resume-hint"`。
+    pub enum FullscreenExitOutput {
+        Transcript = "transcript",
+        ResumeHint = "resume-hint",
+    }
+}
+
+settings_enum! {
+    /// `fullscreenScrollbar`：`"auto" | "always" | "hidden"`。
+    pub enum FullscreenScrollbar {
+        Auto = "auto",
+        Always = "always",
+        Hidden = "hidden",
+    }
+}
+
+settings_enum! {
+    /// `terminal.images` 的协议部分：`"kitty" | "iterm2" | "auto"`。
+    ///
+    /// 与 `false`（关闭）一起组成 [`TerminalImagesSetting`]；把本枚举单独用于反序列化时，
+    /// `false` 不是合法值。
+    pub enum TerminalImageProtocol {
+        Kitty = "kitty",
+        Iterm2 = "iterm2",
+        Auto = "auto",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -526,7 +634,7 @@ impl<'de> Deserialize<'de> for TerminalImagesSetting {
 /// 反序列化接受任意 JSON 数字（包括负数与小数）：运行期不校验 schema，
 /// `parseHttpIdleTimeoutMs` 在 getter 里负责判定并给出逐字错误。
 ///
-/// 校验器 [`validate_settings_schema`] 另要求数字 `>= 0`（`validate_timeout_setting`），
+/// 校验器 [`validate_settings_schema`] 另要求数字 `>= 0`，
 /// 因此「能反序列化」不等于「schema 接受」。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TimeoutSetting {
@@ -605,8 +713,8 @@ settings_object! {
     /// （`settings/compaction.rs` 用精确字符串查找，不做 glob）；字段缺省表示该模型
     /// 沿用 [`CompactionSettings`] 的普通值。
     pub struct CompactionModelOverride {
-        reserve_tokens: f64 = "reserveTokens",
-        keep_recent_tokens: f64 = "keepRecentTokens",
+        reserve_tokens: f64 = "reserveTokens" => FieldSchema::non_negative_safe_integer(),
+        keep_recent_tokens: f64 = "keepRecentTokens" => FieldSchema::non_negative_safe_integer(),
     }
 }
 
@@ -620,9 +728,10 @@ settings_object! {
     /// 由 getter 报错（[`CompactionSettings::raw_token_setting`]）。
     pub struct CompactionSettings {
         enabled: bool = "enabled",
-        reserve_tokens: f64 = "reserveTokens",
-        keep_recent_tokens: f64 = "keepRecentTokens",
-        model_overrides: IndexMap<String, CompactionModelOverride> = "modelOverrides",
+        reserve_tokens: f64 = "reserveTokens" => FieldSchema::non_negative_safe_integer(),
+        keep_recent_tokens: f64 = "keepRecentTokens" => FieldSchema::non_negative_safe_integer(),
+        model_overrides: IndexMap<String, CompactionModelOverride> = "modelOverrides"
+            => FieldSchema::bracketed_record(CompactionModelOverride::schema()),
     }
 }
 
@@ -648,7 +757,7 @@ settings_object! {
     /// `BranchSummarySettingsSchema`。
     ///
     /// `reserveTokens` 在 schema 中是普通 `number`（小数、负数也合法），与 compaction
-    /// token 的非负安全整数限制不同（`validate_branch_summary`）。
+    /// token 的非负安全整数限制不同。
     pub struct BranchSummarySettings {
         reserve_tokens: f64 = "reserveTokens",
         skip_prompt: bool = "skipPrompt",
@@ -769,7 +878,7 @@ settings_object! {
     /// `CodemodeSettingsSchema`：codemode 的展示模式与内联声明的 token 预算。
     pub struct CodemodeSettings {
         mode: CodemodeMode = "mode",
-        inline_budget: f64 = "inlineBudget",
+        inline_budget: f64 = "inlineBudget" => FieldSchema::number_at_least_zero(),
     }
 }
 
@@ -779,7 +888,7 @@ settings_object! {
     /// `source` 缺失时本类型反序列化不会报错（`source` 只是 `None`）：校验器会报
     /// `missing "source"`；运行期消费方（`kiana-resources` 的包解析）会返回与 TS 相同的
     /// 错误 `Cannot read properties of undefined (reading 'startsWith')`。
-    pub struct PackageSourceObject {
+    pub struct PackageSourceObject(required: ["source"]) {
         source: String = "source",
         autoload: bool = "autoload",
         extensions: Vec<String> = "extensions",
@@ -823,6 +932,74 @@ pub enum SkillsInput {
     List(Vec<String>),
     /// 旧对象形式（`deprecated: true`）。
     Object(SkillsSettings),
+}
+
+impl FieldTypeSchema for QuietStartup {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([bool::schema(), FieldSchema::enum_of(Self::allowed_values())])
+    }
+
+    fn allowed_values() -> &'static [&'static str] {
+        &["header"]
+    }
+}
+
+impl FieldTypeSchema for BooleanOrAuto {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([bool::schema(), FieldSchema::enum_of(Self::allowed_values())])
+    }
+
+    fn allowed_values() -> &'static [&'static str] {
+        &["auto"]
+    }
+}
+
+impl FieldTypeSchema for TerminalImagesSetting {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([
+            TerminalImageProtocol::schema(),
+            FieldSchema::bool_literal(false),
+        ])
+    }
+
+    fn allowed_values() -> &'static [&'static str] {
+        TerminalImageProtocol::allowed_values()
+    }
+}
+
+impl FieldTypeSchema for TimeoutSetting {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([
+            FieldSchema::enum_of(Self::allowed_values()),
+            FieldSchema::number_at_least_zero(),
+        ])
+    }
+
+    fn allowed_values() -> &'static [&'static str] {
+        &["disabled"]
+    }
+}
+
+impl FieldTypeSchema for FullscreenWheelScrollLines {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([FieldSchema::enum_of(Self::allowed_values()), f64::schema()])
+    }
+
+    fn allowed_values() -> &'static [&'static str] {
+        &["auto"]
+    }
+}
+
+impl FieldTypeSchema for PackageSource {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([String::schema(), PackageSourceObject::schema()])
+    }
+}
+
+impl FieldTypeSchema for SkillsInput {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([Vec::<String>::schema(), SkillsSettings::schema()])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -880,7 +1057,7 @@ settings_object! {
         tree_filter_mode: TreeFilterMode = "treeFilterMode",
         thinking_budgets: ThinkingBudgetsSettings = "thinkingBudgets",
         editor_padding_x: f64 = "editorPaddingX",
-        output_pad: f64 = "outputPad",
+        output_pad: f64 = "outputPad" => FieldSchema::number_literals(&[0.0, 1.0]),
         autocomplete_max_visible: f64 = "autocompleteMaxVisible",
         show_hardware_cursor: bool = "showHardwareCursor",
         markdown: MarkdownSettings = "markdown",
@@ -954,7 +1131,7 @@ settings_object! {
         tree_filter_mode: TreeFilterMode = "treeFilterMode",
         thinking_budgets: ThinkingBudgetsSettings = "thinkingBudgets",
         editor_padding_x: f64 = "editorPaddingX",
-        output_pad: f64 = "outputPad",
+        output_pad: f64 = "outputPad" => FieldSchema::number_literals(&[0.0, 1.0]),
         autocomplete_max_visible: f64 = "autocompleteMaxVisible",
         show_hardware_cursor: bool = "showHardwareCursor",
         markdown: MarkdownSettings = "markdown",
@@ -977,10 +1154,6 @@ settings_object! {
 // 校验（复刻 `Compile(SettingsSchema).Check`）
 // ---------------------------------------------------------------------------
 //
-// 下面的 `match` 为每个顶层已知键列一个分支，未知键走最后的 `_ => {}`。新增设置项时
-// 若忘记在这里加分支，校验器会静默放行该字段：`SettingsInput` 的字段清单与本函数
-// 需要同步维护。
-
 /// TypeBox `Number.MAX_SAFE_INTEGER`。
 ///
 /// 与 `settings/compaction.rs` 里的私有 `MAX_SAFE_INTEGER` 是同一个值，两处各自定义；
@@ -1030,487 +1203,10 @@ pub fn settings_schema_accepts(value: &Value) -> bool {
     validate_settings_schema(value).is_ok()
 }
 
-/// 手写版的 settings schema 校验（TypeBox/JSON Schema 2020-12 语义）。
+/// 校验原始 settings 输入，保留对拓展字段和迁移前字段的兼容。
 ///
-/// - 顶层与所有对象都允许未知键（TS 只给**顶层**显式写了 `additionalProperties: true`，
-///   TypeBox 的 `Value.Check` 对未声明 `additionalProperties` 的对象同样放行）；
-/// - 不要求任何字段；但出现的字段必须满足声明的类型/字面量/范围。
-///
-/// # 判定与错误顺序
-///
-/// - 顶层必须是 JSON 对象：数组、`null`、字符串、数字、布尔一律拒绝。这与 [`Settings`]
-///   的宽松反序列化（顶层数组得到空设置）不同，别把两者混用。
-/// - 返回第一条失败的 [`SettingsSchemaError`]。顶层键与 `modelThinkingLevels` 等 record
-///   的条目按输入顺序遍历（`serde_json` 启用了 `preserve_order`），而各个 `validate_*`
-///   内部的已知字段按本文件写死的顺序检查；多条错误时报告哪一条由遍历顺序决定。
+/// 顶层必须是对象，各级对象中的未知键被忽略。返回首个已知字段错误。
 pub fn validate_settings_schema(value: &Value) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, "")?;
-    // 按输入键分派：每个分支只校验出现的值，未列出的键（未知键）放行。
-    for (key, field) in object {
-        let path = key.clone();
-        match key.as_str() {
-            "$schema"
-            | "lastChangelogVersion"
-            | "defaultProvider"
-            | "defaultModel"
-            | "theme"
-            | "externalEditor"
-            | "shellPath"
-            | "shellCommandPrefix"
-            | "trackingId"
-            | "deviceId"
-            | "sessionDir"
-            | "httpProxy" => expect_string(field, &path)?,
-            "defaultThinkingLevel" => expect_model_thinking_level(field, &path)?,
-            "modelThinkingLevels" => {
-                let levels = expect_object(field, &path)?;
-                for (model_key, level) in levels {
-                    // 见 [`record_pattern_matches`]：行终止符键不参与校验。
-                    if !record_pattern_matches(model_key) {
-                        continue;
-                    }
-                    expect_model_thinking_level(level, &format!("{path}.{model_key}"))?;
-                }
-            }
-            "transport" => expect_one_of(
-                field,
-                &path,
-                &["auto", "sse", "websocket", "websocket-cached"],
-            )?,
-            "sessionShareDestination" => {
-                expect_one_of(field, &path, &["auto", "gist", "radius"])?;
-            }
-            "steeringMode" | "followUpMode" | "queueMode" => {
-                expect_one_of(field, &path, &["all", "one-at-a-time"])?;
-            }
-            "compaction" => validate_compaction(field, &path)?,
-            "branchSummary" => validate_branch_summary(field, &path)?,
-            "retry" => validate_retry(field, &path)?,
-            "hideThinkingBlock"
-            | "showCacheMissNotices"
-            | "collapseChangelog"
-            | "enableInstallTelemetry"
-            | "enableAnalytics"
-            | "enableSkillCommands"
-            | "showHardwareCursor"
-            | "fullscreenCopyOnSelect"
-            | "websockets" => expect_bool(field, &path)?,
-            "quietStartup" => {
-                if field.as_bool().is_none() && field.as_str() != Some("header") {
-                    return Err(type_error(&path, "boolean or \"header\""));
-                }
-            }
-            "defaultProjectTrust" => {
-                expect_one_of(field, &path, &["ask", "always", "never"])?;
-            }
-            "npmCommand" | "extensions" | "prompts" | "themes" | "enabledModels"
-            | "defaultTools" => expect_string_array(field, &path)?,
-            "packages" => validate_packages(field, &path)?,
-            "skills" => validate_skills(field, &path)?,
-            "terminal" => validate_terminal(field, &path)?,
-            "images" => validate_images(field, &path)?,
-            "ui" => validate_ui(field, &path)?,
-            "notifications" => validate_notifications(field, &path)?,
-            "doubleEscapeAction" => expect_one_of(field, &path, &["fork", "tree", "none"])?,
-            "treeFilterMode" => expect_one_of(
-                field,
-                &path,
-                &["default", "no-tools", "user-only", "labeled-only", "all"],
-            )?,
-            "thinkingBudgets" => validate_thinking_budgets(field, &path)?,
-            "editorPaddingX" | "outputPad" | "autocompleteMaxVisible" => {
-                expect_number(field, &path)?;
-                if key == "outputPad" {
-                    // `outputPad` 在 schema 中是 `0 | 1` 的字面量联合，不是任意数字；
-                    // 上面的 expect_number 已排除非数字值。
-                    let number = field.as_f64().unwrap_or(f64::NAN);
-                    if number != 0.0 && number != 1.0 {
-                        return Err(type_error(&path, "0 or 1"));
-                    }
-                }
-            }
-            "markdown" => validate_markdown(field, &path)?,
-            "warnings" => validate_warnings(field, &path)?,
-            "codemode" => validate_codemode(field, &path)?,
-            "httpIdleTimeoutMs" | "websocketConnectTimeoutMs" => {
-                validate_timeout_setting(field, &path)?;
-            }
-            "cacheWarming" => expect_one_of(field, &path, &["off", "streaming", "idle"])?,
-            "tuiMode" => expect_one_of(field, &path, &["regular", "fullscreen"])?,
-            "fullscreenExitOutput" => {
-                expect_one_of(field, &path, &["transcript", "resume-hint"])?;
-            }
-            "fullscreenScrollbar" => expect_one_of(field, &path, &["auto", "always", "hidden"])?,
-            "fullscreenWheelScrollLines" => match field.as_f64() {
-                Some(_) => {}
-                None if field.as_str() == Some("auto") => {}
-                None => return Err(type_error(&path, "number or \"auto\"")),
-            },
-            // 顶层 `{ additionalProperties: true }`。
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// `Type.Record(Type.String(), T)` 的键是否参与值校验。
-///
-/// TypeBox 1.3.27 把它编译成 `patternProperties: { "^.*$": T }`，且不写
-/// `additionalProperties`（缺省为 true）。JSON Schema 的 `patternProperties` 键按
-/// ECMA-262 正则匹配，`^.*$` 没有 `s` 标志时 `.` 不匹配行终止符（`\n`、`\r`、
-/// U+2028、U+2029），所以含这些字符的键既不匹配模式、也不受 `additionalProperties`
-/// 约束，对应值可以是任意 JSON。其余键都匹配 `^.*$`，必须满足 `T`。
-///
-/// 参考行为：`Compile(SettingsSchema).Check({ modelThinkingLevels: { "a\nb": "bogus" } })`
-/// 在 TS 侧返回 true。
-fn record_pattern_matches(key: &str) -> bool {
-    !key.chars()
-        .any(|character| matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-}
-
-// 校验辅助函数的约定：`path` 空串表示顶层（`SettingsSchemaError` 的 `Display` 实现
-// 依赖这一约定——只对空 `path` 做特判）。属性用 `.` 连接；record 条目的拼接方式由各
-// 校验函数自行决定，并不统一：`modelOverrides` 的条目用 `["key"]` 追加，
-// `modelThinkingLevels` 的条目则用 `.{key}` 追加。
-// 所有检查失败即返回，调用方用 `?` 上传，因此一次只报告第一个错误。
-
-type JsonObject = serde_json::Map<String, Value>;
-
-// 对象是嵌套校验的入口；顶层传入空 path。
-fn expect_object<'a>(value: &'a Value, path: &str) -> Result<&'a JsonObject, SettingsSchemaError> {
-    value
-        .as_object()
-        .ok_or_else(|| type_error(path, "an object"))
-}
-
-fn expect_string(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    if value.is_string() {
-        Ok(())
-    } else {
-        Err(type_error(path, "a string"))
-    }
-}
-
-fn expect_bool(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    if value.is_boolean() {
-        Ok(())
-    } else {
-        Err(type_error(path, "a boolean"))
-    }
-}
-
-fn expect_number(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    if value.as_f64().is_some() {
-        Ok(())
-    } else {
-        Err(type_error(path, "a number"))
-    }
-}
-
-fn expect_string_array(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let items = value
-        .as_array()
-        .ok_or_else(|| type_error(path, "an array"))?;
-    // 每个元素都必须是字符串；错误路径带下标（如 `extensions[1]`）。
-    for (index, item) in items.iter().enumerate() {
-        expect_string(item, &format!("{path}[{index}]"))?;
-    }
-    Ok(())
-}
-
-// 只接受 allowlist 中的字符串；错误文案列出全部合法值。
-fn expect_one_of(value: &Value, path: &str, allowed: &[&str]) -> Result<(), SettingsSchemaError> {
-    match value.as_str() {
-        Some(text) if allowed.contains(&text) => Ok(()),
-        Some(_) => Err(type_error(path, &format!("one of {}", quote_list(allowed)))),
-        None => Err(type_error(path, &format!("one of {}", quote_list(allowed)))),
-    }
-}
-
-// Debug 格式给每个值加双引号：`"a", "b"`。
-fn quote_list(values: &[&str]) -> String {
-    values
-        .iter()
-        .map(|value| format!("{value:?}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// `nonNegativeSafeInteger()`：`Type.Integer({ minimum: 0, maximum: MAX_SAFE_INTEGER })`。
-///
-/// JSON 没有独立的整数类型，因此用 `fract() == 0` 判断整数；上限取 2^53-1，超过后
-/// `f64` 已无法精确表示每个整数。
-fn expect_non_negative_safe_integer(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let Some(number) = value.as_f64() else {
-        return Err(type_error(path, "a non-negative safe integer"));
-    };
-    if number.is_finite() && number.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&number) {
-        Ok(())
-    } else {
-        Err(type_error(path, "a non-negative safe integer"))
-    }
-}
-
-/// `Type.Number({ minimum: 0 })`。
-///
-/// 允许小数（例如 `codemode.inlineBudget`），与 `expect_non_negative_safe_integer`
-/// 的整数限制不同。
-fn expect_non_negative_number(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    match value.as_f64() {
-        Some(number) if number >= 0.0 => Ok(()),
-        _ => Err(type_error(path, "a number >= 0")),
-    }
-}
-
-// 7 个字面量与 TS `ModelThinkingLevelSchema` 逐一对应；增删
-// `kiana_ai::ModelThinkingLevel` 的变体时这里也要同步。
-fn expect_model_thinking_level(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    expect_one_of(
-        value,
-        path,
-        &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-    )
-}
-
-// 普通 token 字段与 per-model override 都要求非负安全整数；条目里的其它键（包括
-// `enabled`）不在 schema 中，按未知键放行。
-fn validate_compaction(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("enabled") {
-        expect_bool(field, &format!("{path}.enabled"))?;
-    }
-    for key in ["reserveTokens", "keepRecentTokens"] {
-        if let Some(field) = object.get(key) {
-            expect_non_negative_safe_integer(field, &format!("{path}.{key}"))?;
-        }
-    }
-    if let Some(overrides) = object.get("modelOverrides") {
-        let overrides_path = format!("{path}.modelOverrides");
-        let entries = expect_object(overrides, &overrides_path)?;
-        for (model_key, entry) in entries {
-            // 见 [`record_pattern_matches`]：行终止符键不参与校验。
-            if !record_pattern_matches(model_key) {
-                continue;
-            }
-            let entry_path = format!("{overrides_path}[\"{model_key}\"]");
-            let entry = expect_object(entry, &entry_path)?;
-            for key in ["reserveTokens", "keepRecentTokens"] {
-                if let Some(field) = entry.get(key) {
-                    expect_non_negative_safe_integer(field, &format!("{entry_path}.{key}"))?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-// `reserveTokens` 是普通 number（小数、负数也合法），`skipPrompt` 是布尔；注意这里
-// 与 compaction 的非负安全整数限制不同。
-fn validate_branch_summary(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("reserveTokens") {
-        expect_number(field, &format!("{path}.reserveTokens"))?;
-    }
-    if let Some(field) = object.get("skipPrompt") {
-        expect_bool(field, &format!("{path}.skipPrompt"))?;
-    }
-    Ok(())
-}
-
-// 兼容迁移前的形状：同时校验顶层 `maxDelayMs` 与 `provider.maxRetryDelayMs`。
-fn validate_retry(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("enabled") {
-        expect_bool(field, &format!("{path}.enabled"))?;
-    }
-    for key in ["maxRetries", "baseDelayMs", "maxAgentDelayMs", "maxDelayMs"] {
-        if let Some(field) = object.get(key) {
-            expect_number(field, &format!("{path}.{key}"))?;
-        }
-    }
-    if let Some(provider) = object.get("provider") {
-        let provider_path = format!("{path}.provider");
-        let provider = expect_object(provider, &provider_path)?;
-        for key in ["timeoutMs", "maxRetries", "maxRetryDelayMs"] {
-            if let Some(field) = provider.get(key) {
-                expect_number(field, &format!("{provider_path}.{key}"))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-// 字符串形式直接通过；对象形式要求 `source` 是字符串，其余四个资源列表可选。
-fn validate_packages(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let items = value
-        .as_array()
-        .ok_or_else(|| type_error(path, "an array"))?;
-    for (index, item) in items.iter().enumerate() {
-        let item_path = format!("{path}[{index}]");
-        match item {
-            Value::String(_) => {}
-            Value::Object(object) => {
-                expect_string(
-                    object.get("source").ok_or_else(|| {
-                        SettingsSchemaError::new(&item_path, "missing \"source\"")
-                    })?,
-                    &format!("{item_path}.source"),
-                )?;
-                if let Some(field) = object.get("autoload") {
-                    expect_bool(field, &format!("{item_path}.autoload"))?;
-                }
-                for key in ["extensions", "skills", "prompts", "themes"] {
-                    if let Some(field) = object.get(key) {
-                        expect_string_array(field, &format!("{item_path}.{key}"))?;
-                    }
-                }
-            }
-            _ => return Err(type_error(&item_path, "a string or an object")),
-        }
-    }
-    Ok(())
-}
-
-// 联合类型：`string[]` 或旧对象形式（对象只校验两个已知键）。
-fn validate_skills(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    match value {
-        Value::Array(_) => expect_string_array(value, path),
-        Value::Object(object) => {
-            if let Some(field) = object.get("enableSkillCommands") {
-                expect_bool(field, &format!("{path}.enableSkillCommands"))?;
-            }
-            if let Some(field) = object.get("customDirectories") {
-                expect_string_array(field, &format!("{path}.customDirectories"))?;
-            }
-            Ok(())
-        }
-        _ => Err(type_error(path, "an array or an object")),
-    }
-}
-
-// 三个布尔字段、一个数字字段、两个 `boolean | "auto"` 联合和一个 `images` 联合。
-// 注意 `images` 只接受 `false` 或三个协议名：`true` 会被拒绝（`tests/config_schemas.rs`）。
-fn validate_terminal(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    for key in ["showImages", "clearOnShrink", "showTerminalProgress"] {
-        if let Some(field) = object.get(key) {
-            expect_bool(field, &format!("{path}.{key}"))?;
-        }
-    }
-    if let Some(field) = object.get("imageWidthCells") {
-        expect_number(field, &format!("{path}.imageWidthCells"))?;
-    }
-    for key in ["hyperlinks", "trueColor"] {
-        let invalid = object
-            .get(key)
-            .is_some_and(|field| field.as_bool().is_none() && field.as_str() != Some("auto"));
-        if invalid {
-            return Err(type_error(&format!("{path}.{key}"), "boolean or \"auto\""));
-        }
-    }
-    if let Some(field) = object.get("images") {
-        let images_path = format!("{path}.images");
-        let valid = field.as_bool() == Some(false)
-            || matches!(field.as_str(), Some("kitty" | "iterm2" | "auto"));
-        if !valid {
-            return Err(type_error(
-                &images_path,
-                "\"kitty\", \"iterm2\", \"auto\", or false",
-            ));
-        }
-    }
-    Ok(())
-}
-
-// 两个布尔开关。
-fn validate_images(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    for key in ["autoResize", "blockImages"] {
-        if let Some(field) = object.get(key) {
-            expect_bool(field, &format!("{path}.{key}"))?;
-        }
-    }
-    Ok(())
-}
-
-// 目前只有 `locale`（字符串）；其它键按未知键放行（对象允许扩展）。
-fn validate_ui(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("locale") {
-        expect_string(field, &format!("{path}.locale"))?;
-    }
-    Ok(())
-}
-
-// 目前只有布尔开关 `enabled`；其它键按未知键放行。
-fn validate_notifications(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("enabled") {
-        expect_bool(field, &format!("{path}.enabled"))?;
-    }
-    Ok(())
-}
-
-// 四个键都只是 number（允许负数与小数）；schema 没有设置上下限。
-fn validate_thinking_budgets(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    for key in ["minimal", "low", "medium", "high"] {
-        if let Some(field) = object.get(key) {
-            expect_number(field, &format!("{path}.{key}"))?;
-        }
-    }
-    Ok(())
-}
-
-// `codeBlockIndent` 是字符串；`mermaid` 是三个字面量之一。
-fn validate_markdown(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("codeBlockIndent") {
-        expect_string(field, &format!("{path}.codeBlockIndent"))?;
-    }
-    if let Some(field) = object.get("mermaid") {
-        expect_one_of(
-            field,
-            &format!("{path}.mermaid"),
-            &["off", "final", "streaming"],
-        )?;
-    }
-    Ok(())
-}
-
-// 目前只有一个布尔开关。
-fn validate_warnings(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("anthropicExtraUsage") {
-        expect_bool(field, &format!("{path}.anthropicExtraUsage"))?;
-    }
-    Ok(())
-}
-
-// `mode` 是 `"on" | "only"`；`inlineBudget` 是非负 number（允许小数）。
-fn validate_codemode(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    let object = expect_object(value, path)?;
-    if let Some(field) = object.get("mode") {
-        expect_one_of(field, &format!("{path}.mode"), &["on", "only"])?;
-    }
-    if let Some(field) = object.get("inlineBudget") {
-        expect_non_negative_number(field, &format!("{path}.inlineBudget"))?;
-    }
-    Ok(())
-}
-
-// 与 TS 的 `timeoutSetting()` 相同：`"disabled"` 或 >= 0 的数字；小数在 schema 层合法。
-fn validate_timeout_setting(value: &Value, path: &str) -> Result<(), SettingsSchemaError> {
-    if value.as_str() == Some("disabled") {
-        return Ok(());
-    }
-    match value.as_f64() {
-        Some(number) if number >= 0.0 => Ok(()),
-        _ => Err(type_error(path, "a number >= 0 or \"disabled\"")),
-    }
-}
-
-// 统一文案为 `expected <expected>`；路径由调用方给出。
-fn type_error(path: &str, expected: &str) -> SettingsSchemaError {
-    SettingsSchemaError::new(path, format!("expected {expected}"))
+    validate_known_schema(value, &SettingsInput::schema())
+        .map_err(|(path, message)| SettingsSchemaError::new(path, message))
 }

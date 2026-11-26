@@ -23,6 +23,7 @@ kiana-session-core = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-tui = { workspace = true }
 kiana-json = { workspace = true }
+kiana-permissions = { workspace = true }
 # CredentialStore / ModelsStore / Models 的 async trait 实现（auth、models、trust 单元）。
 async-trait = { workspace = true }
 # 远程 catalog 的 HTTP 请求（复用 kiana-core 的共享 Client）。

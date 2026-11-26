@@ -109,6 +109,7 @@ pub mod schema;
 pub mod storage;
 pub mod strict;
 pub mod tools;
+mod validation_tips;
 
 pub use compaction::{CompactionModelRef, ResolvedCompactionSettings};
 pub use diagnostics::{

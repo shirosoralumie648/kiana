@@ -2694,6 +2694,7 @@ dependencies = [
  "kiana-ai",
  "kiana-core",
  "kiana-json",
+ "kiana-permissions",
  "kiana-session-core",
  "kiana-tui",
  "libc",

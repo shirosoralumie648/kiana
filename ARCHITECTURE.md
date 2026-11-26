@@ -114,7 +114,7 @@ kiana-env-client    -> kiana-chord, kiana-durable
 kiana-session-core  -> kiana-agent-core, kiana-ai, kiana-core
 kiana-permissions   -> kiana-core, kiana-sandbox
 kiana-compaction    -> kiana-agent-core, kiana-ai, kiana-core, kiana-session-core
-kiana-config        -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-session-core, kiana-tui
+kiana-config        -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-permissions, kiana-session-core, kiana-tui
 kiana-theme         -> kiana-config, kiana-core, kiana-tui
 kiana-ext-api       -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-session-core, kiana-theme, kiana-tui
 kiana-ui-kit        -> kiana-core, kiana-theme, kiana-tui
@@ -1618,7 +1618,7 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 | 2 | `kiana-env-client` | env-team | `kiana-chord`、`kiana-durable` | 8 文件 / 2,346 行；SSH 部署、`RemoteExecutionEnv` |
 | 2 | `kiana-core` | ca-core-team | `kiana-ai`、`kiana-agent-core`、`kiana-tui` | 47 文件 / 5,360 行（`utils/**` + `config.ts` + 10 个 core 模块；含 `syntax_highlight`/`fs_watch`） |
 | 2 | `kiana-session-core` | ca-session-team | `kiana-core`、`kiana-ai`、`kiana-agent-core` | 8 文件 / 3,092 行（session-manager 2,018 行是重点） |
-| 3 | `kiana-config` | ca-config-team | `kiana-core`、`kiana-session-core`、`kiana-ai`、`kiana-tui`、`kiana-json` | 26 文件 / 7,465 行 |
+| 3 | `kiana-config` | ca-config-team | `kiana-core`、`kiana-session-core`、`kiana-ai`、`kiana-tui`、`kiana-json`、`kiana-permissions` | 26 文件 / 7,465 行 |
 | 3 | `kiana-theme` | tui-team | `kiana-config`、`kiana-core`、`kiana-tui` | 5 文件 / 2,261 行（`theme.ts` 的 `highlightCode` 在此；highlight.js 21 种语言的等价实现在 `kiana-core::syntax_highlight`，阶段 2 交付） |
 | 3 | `kiana-compaction` | ca-session-team | `kiana-core`、`kiana-session-core`、`kiana-ai`、`kiana-agent-core` | 4 文件 / 1,654 行 |
 | 4 | `kiana-ext-api` | ca-ext-team | 见 §2（L7） | 1 个 2,308 行的 TS 文件拆成 7 个 `.rs`；**扩展 API 的唯一权威** |

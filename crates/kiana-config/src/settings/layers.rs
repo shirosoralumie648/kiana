@@ -42,16 +42,15 @@
 //!
 //! # 严格诊断
 //!
-//! [`ConfigLayer::load_file`] 默认只对 System / Managed / Enterprise 启用
-//! [`LayerLoadMode::Strict`]，旧用户/项目 settings 保持宽松（未知字段不报错）。严格
-//! 模式的诊断复用 [`crate::settings::strict`]：文件、1-based 行列、dotted key path。
-//! 诊断不会阻止层参与合并；语法错误才会让该层加载失败。
+//! 标准文件层会收集 schema 诊断。用户层的警告不阻止合并，策略层的字段错误会拒绝
+//! 整层。被拒层中的权限和 MCP 限制仍参与策略计算。
 //!
 //! # 与 `SettingsManager` 的关系
 //!
 //! `SettingsManager` 将内置默认值、文件层与临时覆盖交给 [`ConfigLayers::resolve`]。
 //! User 和 Project 的读写继续由作用域存储负责。会话仍有自己的权限与钩子装配入口。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -64,7 +63,8 @@ use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
 use crate::settings::schema::Settings;
 use crate::settings::strict::{
-    StrictDiagnostic, StrictDiagnosticKind, parse_strict_settings, strict_settings_schema,
+    FieldSchema, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition, TextRange,
+    parse_strict_settings, strict_settings_schema, validate_strict_settings,
 };
 use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
 
@@ -297,7 +297,7 @@ pub enum LayerLoadError {
         error: std::io::Error,
     },
     /// JSON 语法错误（带 1-based 行列）。
-    Parse(StrictDiagnostic),
+    Parse(Box<StrictDiagnostic>),
 }
 
 impl std::fmt::Display for LayerLoadError {
@@ -360,20 +360,21 @@ impl ConfigLayer {
     /// 从文件加载。
     ///
     /// 文件不存在返回 `Ok(None)`（调用方跳过该层）；IO 错误与 JSON 语法错误返回
-    /// `Err`。字段级问题放在 [`ConfigLayer::diagnostics`] 里，不阻止层参与合并。
+    /// `Err`。严格模式的字段级问题放在 [`ConfigLayer::diagnostics`] 中，由
+    /// [`ConfigLayers::resolve`] 决定该层能否参与合并。
     pub fn load_file(
         source: ConfigLayerSource,
         path: &Path,
         mode: LayerLoadMode,
     ) -> Result<Option<Self>, LayerLoadError> {
-        Self::load_file_inner(source, path, mode, false)
+        Self::load_file_inner(source, path, mode, false, false)
     }
 
     pub(super) fn load_settings_file(
         source: ConfigLayerSource,
         path: &Path,
     ) -> Result<Option<Self>, LayerLoadError> {
-        Self::load_file_inner(source, path, LayerLoadMode::default_for(source), true)
+        Self::load_file_inner(source, path, LayerLoadMode::default_for(source), true, true)
     }
 
     fn load_file_inner(
@@ -381,6 +382,7 @@ impl ConfigLayer {
         path: &Path,
         mode: LayerLoadMode,
         migrate: bool,
+        warn: bool,
     ) -> Result<Option<Self>, LayerLoadError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -392,15 +394,16 @@ impl ConfigLayer {
                 });
             }
         };
-        let (mut value, diagnostics) = match (migrate, mode) {
+        let (mut value, mut diagnostics) = match (migrate, mode) {
             _ if text.trim().is_empty() => (Value::Object(Map::new()), Vec::new()),
             (true, LayerLoadMode::Lenient) => {
                 let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                (parse_manager_layer(path, text)?, Vec::new())
+                (parse_manager_layer(source, path, text)?, Vec::new())
             }
             (false, LayerLoadMode::Lenient) => {
                 let value = serde_json::from_str(&text).map_err(|error| {
                     layer_parse_error(
+                        source,
                         path,
                         error.line().max(1),
                         error.column().max(1),
@@ -410,13 +413,25 @@ impl ConfigLayer {
                 (value, Vec::new())
             }
             (_, LayerLoadMode::Strict) => {
-                parse_strict_settings(path, &text, &strict_settings_schema())
-                    .map_err(LayerLoadError::Parse)?
+                parse_strict_settings(path, &text, resolved_layer_schema()).map_err(
+                    |mut diagnostic| {
+                        diagnostic.severity = severity_for_source(source);
+                        LayerLoadError::Parse(diagnostic)
+                    },
+                )?
             }
         };
+        if warn && mode == LayerLoadMode::Lenient && !text.trim().is_empty() {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            diagnostics = validate_strict_settings(path, text, &value, resolved_layer_schema());
+        }
+        // 从文件加载时就确定严重性，直接读取层诊断和读取合并诊断的调用方看到相同结果。
+        for diagnostic in &mut diagnostics {
+            diagnostic.severity = severity_for_source(source);
+        }
         if migrate && (mode == LayerLoadMode::Lenient || value.is_object()) {
             value = migrate_scope_value(value)
-                .map_err(|error| layer_parse_error(path, 1, 1, error.message))?;
+                .map_err(|error| layer_parse_error(source, path, 1, 1, error.message))?;
         }
         let (value, _) = normalize_root(Some(path), value, false);
         Ok(Some(Self {
@@ -426,9 +441,123 @@ impl ConfigLayer {
             diagnostics,
         }))
     }
+
+    fn field_error_count(&self) -> usize {
+        if !self.source.is_policy_source() {
+            return 0;
+        }
+        self.diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.severity == Severity::Error
+                    && matches!(
+                        diagnostic.kind,
+                        StrictDiagnosticKind::InvalidType
+                            | StrictDiagnosticKind::InvalidValue
+                            | StrictDiagnosticKind::UnknownField
+                    )
+            })
+            .count()
+            + usize::from(has_invalid_permission_deny(self))
+    }
+
+    fn rejected_restrictions(&self) -> Self {
+        let project = |fields: &Map<String, Value>, parent: &str| {
+            fields
+                .iter()
+                .filter(|(key, _)| {
+                    let mcp_key = matches!(
+                        key.as_str(),
+                        "allowedMcpServers"
+                            | "allowed_mcp_servers"
+                            | "deniedMcpServers"
+                            | "denied_mcp_servers"
+                    );
+                    // MCP 的坏名单已有 fail-closed 语义，保留给策略解析器处理。
+                    mcp_key
+                        || (matches!(
+                            key.as_str(),
+                            "allowManagedPermissionRulesOnly"
+                                | "allow_managed_permission_rules_only"
+                                | "allowManagedHooksOnly"
+                                | "allow_managed_hooks_only"
+                                | "disableBypassPermissionsMode"
+                                | "disable_bypass_permissions_mode"
+                        ) || (parent == "permissions"
+                            && matches!(key.as_str(), "deny" | "ask")))
+                            && !self.has_field_error(&child_key_path(parent, key))
+                })
+                .map(|(key, value)| {
+                    let mut value = value.clone();
+                    if parent == "permissions"
+                        && matches!(key.as_str(), "deny" | "ask")
+                        && let Some(rules) = value.as_array_mut()
+                    {
+                        add_rejected_command_prefixes(rules);
+                    }
+                    (key.clone(), value)
+                })
+                .collect::<Map<_, _>>()
+        };
+        let mut restrictions = self
+            .value
+            .as_object()
+            .map(|fields| project(fields, ""))
+            .unwrap_or_default();
+        if let Some(fields) = self.value.get("permissions").and_then(Value::as_object) {
+            let permissions = project(fields, "permissions");
+            if !permissions.is_empty() {
+                restrictions.insert("permissions".to_string(), Value::Object(permissions));
+            }
+        }
+        Self::new(self.source, Value::Object(restrictions))
+    }
+
+    fn has_field_error(&self, path: &str) -> bool {
+        self.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && (diagnostic.key_path == path
+                    || diagnostic
+                        .key_path
+                        .strip_prefix(path)
+                        .is_some_and(|suffix| suffix.starts_with('.')))
+        })
+    }
 }
 
-fn parse_manager_layer(path: &Path, text: &str) -> Result<Value, LayerLoadError> {
+fn resolved_layer_schema() -> &'static FieldSchema {
+    static SCHEMA: OnceLock<FieldSchema> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut schema = strict_settings_schema();
+        // WP01/WP02 的文件元数据在合并前消费，不属于公开的设置字段表。
+        for key in ["settingsVersion", "profiles"] {
+            schema.fields.insert(key.to_string(), FieldSchema::any());
+        }
+        schema
+    })
+}
+
+fn severity_for_source(source: ConfigLayerSource) -> Severity {
+    if source.is_policy_source() {
+        Severity::Error
+    } else {
+        Severity::Warning
+    }
+}
+
+fn diagnostic_for_source(
+    source: ConfigLayerSource,
+    mut diagnostic: StrictDiagnostic,
+) -> StrictDiagnostic {
+    diagnostic.severity = severity_for_source(source);
+    diagnostic
+}
+
+fn parse_manager_layer(
+    source: ConfigLayerSource,
+    path: &Path,
+    text: &str,
+) -> Result<Value, LayerLoadError> {
     kiana_json::js_parse::parse(text).map_err(|error| {
         // 某些 V8 错误模板不附带坐标。再取一次语法诊断的行列，保留原始错误文案。
         let (line, column) = error.position.unwrap_or_else(|| {
@@ -436,19 +565,31 @@ fn parse_manager_layer(path: &Path, text: &str) -> Result<Value, LayerLoadError>
                 .err()
                 .map_or((1, 1), |error| (error.line().max(1), error.column().max(1)))
         });
-        layer_parse_error(path, line, column, format!("invalid JSON: {error}"))
+        layer_parse_error(source, path, line, column, format!("invalid JSON: {error}"))
     })
 }
 
-fn layer_parse_error(path: &Path, line: usize, column: usize, message: String) -> LayerLoadError {
-    LayerLoadError::Parse(StrictDiagnostic {
-        file: path.to_path_buf(),
-        line,
-        column,
-        key_path: String::new(),
-        kind: StrictDiagnosticKind::ParseError,
+fn layer_parse_error(
+    source: ConfigLayerSource,
+    path: &Path,
+    line: usize,
+    column: usize,
+    message: String,
+) -> LayerLoadError {
+    let mut diagnostic = StrictDiagnostic::new(
+        path.to_path_buf(),
+        String::new(),
+        StrictDiagnosticKind::ParseError,
         message,
-    })
+    );
+    let position = TextPosition { line, column };
+    diagnostic.line = line;
+    diagnostic.column = column;
+    diagnostic.range = Some(TextRange {
+        start: position,
+        end: position,
+    });
+    LayerLoadError::Parse(Box::new(diagnostic_for_source(source, diagnostic)))
 }
 
 /// 非对象根（数组/标量）按空对象处理；`emit_diagnostic` 为真时补一条诊断。
@@ -460,17 +601,16 @@ fn normalize_root(
     if value.is_object() {
         return (value, Vec::new());
     }
-    let diagnostic = StrictDiagnostic {
-        file: path.unwrap_or_else(|| Path::new("<memory>")).to_path_buf(),
-        line: 1,
-        column: 1,
-        key_path: String::new(),
-        kind: StrictDiagnosticKind::InvalidType,
-        message: format!(
+    let mut diagnostic = StrictDiagnostic::new(
+        path.unwrap_or_else(|| Path::new("<memory>")).to_path_buf(),
+        String::new(),
+        StrictDiagnosticKind::InvalidType,
+        format!(
             "expected object at the top level, found {}",
             describe_value(&value)
         ),
-    };
+    );
+    diagnostic.severity = Severity::Error;
     let diagnostics = if emit_diagnostic {
         vec![diagnostic]
     } else {
@@ -608,7 +748,7 @@ impl ConfigLayers {
                 continue;
             };
             let mode = LayerLoadMode::default_for(source);
-            match ConfigLayer::load_file(source, &path, mode) {
+            match ConfigLayer::load_file_inner(source, &path, mode, false, true) {
                 Ok(Some(layer)) => {
                     layers.push(layer);
                 }
@@ -629,7 +769,34 @@ impl ConfigLayers {
 
         let mut value = Value::Object(Map::new());
         let mut merge = MergeState::default();
-        for layer in &ordered {
+        let mut diagnostics = Vec::new();
+        let mut restrictions = Vec::with_capacity(ordered.len());
+        let mut applied = Vec::with_capacity(ordered.len());
+        for layer in ordered {
+            diagnostics.extend(layer.diagnostics.iter().cloned());
+            diagnostics.extend(invalid_permission_deny(layer));
+            let errors = layer.field_error_count();
+            applied.push(errors == 0);
+            if errors != 0 {
+                diagnostics.push(diagnostic_for_source(
+                    layer.source,
+                    StrictDiagnostic::new(
+                        layer
+                            .path
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("<memory>")),
+                        String::new(),
+                        StrictDiagnosticKind::LayerRejected,
+                        format!(
+                            "{} layer rejected due to {errors} field diagnostics",
+                            layer.source
+                        ),
+                    ),
+                ));
+                restrictions.push(Cow::Owned(layer.rejected_restrictions()));
+                continue;
+            }
+            restrictions.push(Cow::Borrowed(layer));
             merge_value_into(
                 &mut value,
                 &layer.value,
@@ -644,26 +811,39 @@ impl ConfigLayers {
             default_tools_start_from_empty,
         } = merge;
 
-        let mut policy = ManagedPolicy::from_layers(&ordered);
-        let policy_conflicts = policy.conflicts();
-        policy.apply(&mut value, &mut origins, &ordered);
-
-        let diagnostics = ordered
+        let policy_layers: Vec<_> = restrictions.iter().map(Cow::as_ref).collect();
+        let rejected: Vec<_> = restrictions
             .iter()
-            .flat_map(|layer| {
-                layer
-                    .diagnostics
-                    .iter()
-                    .cloned()
-                    .chain(invalid_permission_deny(layer))
+            .filter_map(|layer| match layer {
+                Cow::Owned(layer) => Some(layer),
+                Cow::Borrowed(_) => None,
             })
             .collect();
+        let mut policy = ManagedPolicy::from_layers(&policy_layers);
+        if !rejected.is_empty() {
+            let accepted_allowlist = restrictions.iter().rev().find_map(|layer| match layer {
+                Cow::Borrowed(layer) if layer.source.is_policy_source() => {
+                    ManagedPolicy::from_value(&layer.value).allowed_mcp_servers
+                }
+                _ => None,
+            });
+            if let Some(allowlist) = accepted_allowlist {
+                policy.allowed_mcp_servers = Some(allowlist);
+            }
+        }
+        for layer in &rejected {
+            policy.retain_rejected_mcp_limits(&layer.value);
+        }
+        let policy_conflicts = policy.conflicts();
+        policy.apply(&mut value, &mut origins, &policy_layers, &rejected);
+
         Ok(MergedConfig {
             value,
             origins,
             default_tools_start_from_empty,
             fingerprints: ConfigFingerprints {
                 layers: Arc::clone(&self.layers),
+                applied,
                 computed: OnceLock::new(),
             },
             diagnostics,
@@ -689,12 +869,15 @@ pub struct LayerFingerprint {
     pub path: Option<PathBuf>,
     /// `sha256:<hex>`。
     pub fingerprint: String,
+    /// 是否参与普通配置合并。
+    pub applied: bool,
 }
 
 /// setter 发布配置时保留层输入，读取指纹时再做 canonical JSON 序列化和哈希。
 #[derive(Debug, Clone)]
 struct ConfigFingerprints {
     layers: Arc<Vec<ConfigLayer>>,
+    applied: Vec<bool>,
     computed: OnceLock<(Vec<LayerFingerprint>, String)>,
 }
 
@@ -704,10 +887,12 @@ impl ConfigFingerprints {
             let ordered = ordered_layers(&self.layers);
             let per_layer = ordered
                 .iter()
-                .map(|layer| LayerFingerprint {
+                .zip(&self.applied)
+                .map(|(layer, &applied)| LayerFingerprint {
                     source: layer.source,
                     path: layer.path.clone(),
                     fingerprint: layer.fingerprint(),
+                    applied,
                 })
                 .collect();
             (per_layer, aggregate_fingerprint(&ordered))
@@ -1229,6 +1414,8 @@ pub struct ManagedPolicy {
     /// deny 配置存在却无法解析（不是数组，或数组里有坏条目）时为 `true`：无法证明
     /// 某台服务器被允许，按“全部拒绝”fail-closed，而不是把限制当成没写。
     pub deny_all_mcp_servers: bool,
+    /// Each rejected allowlist can only further restrict the ordinary policy decision.
+    rejected_mcp_allowlists: Vec<Vec<McpServerRule>>,
 }
 
 impl ManagedPolicy {
@@ -1288,6 +1475,31 @@ impl ManagedPolicy {
             },
             denied_mcp_servers: denied.rules,
             deny_all_mcp_servers: denied.shape_invalid || denied.invalid_entries,
+            rejected_mcp_allowlists: Vec::new(),
+        }
+    }
+
+    fn retain_rejected_mcp_limits(&mut self, value: &Value) {
+        if let Some(allowed) = Self::from_value(value).allowed_mcp_servers {
+            self.rejected_mcp_allowlists.push(allowed);
+        }
+        // from_value sees the first alias. The ordinary merge also considers the other
+        // spellings and the nested entries, so keep those denials when it skips this layer.
+        for fields in [Some(value), value.get("permissions")]
+            .into_iter()
+            .flatten()
+        {
+            let Some(fields) = fields.as_object() else {
+                continue;
+            };
+            for key in ["deniedMcpServers", "denied_mcp_servers"] {
+                if let Some(denied) = mcp_rules_key(fields, &[key]) {
+                    self.deny_all_mcp_servers |= denied.shape_invalid || denied.invalid_entries;
+                    for rule in denied.rules {
+                        push_unique(&mut self.denied_mcp_servers, rule);
+                    }
+                }
+            }
         }
     }
 
@@ -1311,6 +1523,11 @@ impl ManagedPolicy {
                 .denied_mcp_servers
                 .iter()
                 .any(|rule| rule.matches(server_name, server_command, server_url))
+            || self.rejected_mcp_allowlists.iter().any(|rules| {
+                !rules
+                    .iter()
+                    .any(|rule| rule.matches(server_name, server_command, server_url))
+            })
         {
             return McpServerDecision::Denied;
         }
@@ -1359,6 +1576,7 @@ impl ManagedPolicy {
         value: &mut Value,
         origins: &mut BTreeMap<String, ConfigLayerSource>,
         layers: &[&ConfigLayer],
+        rejected: &[&ConfigLayer],
     ) {
         let Some(object) = value.as_object_mut() else {
             return;
@@ -1390,7 +1608,7 @@ impl ManagedPolicy {
             }
         }
 
-        self.restrict_permission_rules(object, origins, layers);
+        self.restrict_permission_rules(object, origins, layers, rejected);
 
         if self.allow_managed_hooks_only {
             let managed_hooks = merge_policy_subtree(layers, "hooks");
@@ -1470,7 +1688,26 @@ impl ManagedPolicy {
             let managed_allowed =
                 merge_policy_mcp_list(layers, &["allowedMcpServers", "allowed_mcp_servers"]);
             // 冲突拒绝：allow 与 deny 同时命中的条目从有效 allowlist 中移除。
-            let filtered = filter_conflicting_allowed(&managed_allowed, &self.denied_mcp_servers);
+            let mut filtered =
+                filter_conflicting_allowed(&managed_allowed, &self.denied_mcp_servers);
+            if !self.rejected_mcp_allowlists.is_empty()
+                && let Some(items) = filtered.as_array_mut()
+            {
+                // The flat JSON list can represent identical rules across restrictions.
+                // The policy decision also handles intersections between different matchers.
+                items.retain(|item| {
+                    !self.deny_all_mcp_servers
+                        && McpServerRule::from_value(item).is_some_and(|rule| {
+                            self.allowed_mcp_servers
+                                .as_ref()
+                                .is_some_and(|allowed| allowed.contains(&rule))
+                                && self
+                                    .rejected_mcp_allowlists
+                                    .iter()
+                                    .all(|allowed| allowed.contains(&rule))
+                        })
+                });
+            }
             object.insert("allowed_mcp_servers".to_string(), filtered.clone());
             object.remove("allowedMcpServers");
             clear_descendant_origins(origins, "allowed_mcp_servers");
@@ -1515,11 +1752,17 @@ impl ManagedPolicy {
         object: &mut Map<String, Value>,
         origins: &mut BTreeMap<String, ConfigLayerSource>,
         layers: &[&ConfigLayer],
+        rejected: &[&ConfigLayer],
     ) {
         // 从原始层收集 deny，避免非数组覆盖较低层的有效规则。
         let (deny, deny_origins) =
             merge_permission_array(layers.iter().copied(), PERMISSION_DENY_PATH, |_, _| true);
-        if deny.is_none() && !self.allow_managed_permission_rules_only {
+        let rejected_ask = rejected.iter().any(|layer| {
+            nested_value(&layer.value, PERMISSION_ASK_PATH)
+                .and_then(Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        });
+        if deny.is_none() && !self.allow_managed_permission_rules_only && !rejected_ask {
             if let Some(permissions) = object.get_mut("permissions").and_then(Value::as_object_mut)
                 && permissions.remove("deny").is_some()
             {
@@ -1538,15 +1781,15 @@ impl ManagedPolicy {
         let Some(permissions) = permissions.as_object_mut() else {
             return;
         };
-        permissions.insert(
-            "deny".to_string(),
-            deny.unwrap_or_else(|| Value::Array(Vec::new())),
-        );
         clear_descendant_origins(origins, PERMISSION_DENY_PATH);
-        origins.extend(deny_origins);
-        if !self.allow_managed_permission_rules_only {
-            return;
+        if let Some(deny) = deny {
+            permissions.insert("deny".to_string(), deny);
+        } else if self.allow_managed_permission_rules_only {
+            permissions.insert("deny".to_string(), Value::Array(Vec::new()));
+        } else {
+            permissions.remove("deny");
         }
+        origins.extend(deny_origins);
 
         let managed = || {
             layers
@@ -1554,16 +1797,60 @@ impl ManagedPolicy {
                 .copied()
                 .filter(|layer| layer.source.is_policy_source())
         };
-        // allow/ask 只采信管理员层的数组。
-        for (key, path) in [("allow", "permissions.allow"), ("ask", "permissions.ask")] {
-            let (list, list_origins) = merge_permission_array(managed(), path, |_, _| true);
-            clear_descendant_origins(origins, path);
-            if let Some(list) = list {
-                permissions.insert(key.to_string(), list);
-                origins.extend(list_origins);
+        if self.allow_managed_permission_rules_only || rejected_ask {
+            let (ask, ask_origins) = if self.allow_managed_permission_rules_only {
+                merge_permission_array(managed(), PERMISSION_ASK_PATH, |_, _| true)
             } else {
-                permissions.remove(key);
+                merge_permission_array(layers.iter().copied(), PERMISSION_ASK_PATH, |_, _| true)
+            };
+            clear_descendant_origins(origins, PERMISSION_ASK_PATH);
+            if let Some(ask) = ask {
+                permissions.insert("ask".to_string(), ask);
+                origins.extend(ask_origins);
+            } else {
+                permissions.remove("ask");
             }
+        }
+
+        // The permission engine's legacy off mode skips all rules. Keep the engine active
+        // if a rejected policy contributed deny/ask rules.
+        if permissions
+            .get("mode")
+            .and_then(Value::as_str)
+            .or_else(|| permissions.get("defaultMode").and_then(Value::as_str))
+            .is_some_and(|mode| {
+                matches!(
+                    mode.trim().to_ascii_lowercase().as_str(),
+                    "off" | "disabled" | "none" | "false" | "0"
+                )
+            })
+            && let Some(source) = rejected.iter().rev().find_map(|layer| {
+                [PERMISSION_DENY_PATH, PERMISSION_ASK_PATH]
+                    .iter()
+                    .any(|path| {
+                        nested_value(&layer.value, path)
+                            .and_then(Value::as_array)
+                            .is_some_and(|rules| !rules.is_empty())
+                    })
+                    .then_some(layer.source)
+            })
+        {
+            permissions.insert("mode".to_string(), Value::String("default".to_string()));
+            origins.insert("permissions.mode".to_string(), source);
+        }
+
+        if !self.allow_managed_permission_rules_only {
+            return;
+        }
+
+        let (allow, allow_origins) =
+            merge_permission_array(managed(), "permissions.allow", |_, _| true);
+        clear_descendant_origins(origins, "permissions.allow");
+        if let Some(allow) = allow {
+            permissions.insert("allow".to_string(), allow);
+            origins.extend(allow_origins);
+        } else {
+            permissions.remove("allow");
         }
 
         // rules：先收集管理员层的全部规则，再收集其它层的 deny 规则。
@@ -1592,29 +1879,52 @@ impl ManagedPolicy {
 }
 
 const PERMISSION_DENY_PATH: &str = "permissions.deny";
+const PERMISSION_ASK_PATH: &str = "permissions.ask";
 
-fn invalid_permission_deny(layer: &ConfigLayer) -> Option<StrictDiagnostic> {
-    let value = nested_value(&layer.value, PERMISSION_DENY_PATH)?;
-    if value.is_null()
-        || value.is_array()
-        || layer.diagnostics.iter().any(|diagnostic| {
+fn add_rejected_command_prefixes(rules: &mut Vec<Value>) {
+    // Keep the original rule. Also feed simple Bash(command:*) rules to Kiana's
+    // command matcher so a retained restriction is enforced on the bash tool.
+    let prefixes: Vec<_> = rules
+        .iter()
+        .filter_map(|rule| rule.as_str()?.strip_prefix("Bash(")?.strip_suffix(":*)"))
+        .filter(|prefix| {
+            !prefix.is_empty()
+                && prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b" /_-.".contains(&byte))
+                && !prefix.trim().is_empty()
+        })
+        .map(|prefix| Value::String(format!("command:{}", prefix.trim())))
+        .collect();
+    for rule in prefixes {
+        push_unique(rules, rule);
+    }
+}
+
+fn has_invalid_permission_deny(layer: &ConfigLayer) -> bool {
+    nested_value(&layer.value, PERMISSION_DENY_PATH)
+        .is_some_and(|value| !value.is_null() && !value.is_array())
+        && !layer.diagnostics.iter().any(|diagnostic| {
             diagnostic.key_path == PERMISSION_DENY_PATH
                 && diagnostic.kind == StrictDiagnosticKind::InvalidType
         })
-    {
+}
+
+fn invalid_permission_deny(layer: &ConfigLayer) -> Option<StrictDiagnostic> {
+    if !has_invalid_permission_deny(layer) {
         return None;
     }
-    Some(StrictDiagnostic {
-        file: layer
+    let value = nested_value(&layer.value, PERMISSION_DENY_PATH)?;
+    let diagnostic = StrictDiagnostic::new(
+        layer
             .path
             .clone()
             .unwrap_or_else(|| PathBuf::from("<memory>")),
-        line: 1,
-        column: 1,
-        key_path: PERMISSION_DENY_PATH.to_string(),
-        kind: StrictDiagnosticKind::InvalidType,
-        message: format!("expected array, found {}", describe_value(value)),
-    })
+        PERMISSION_DENY_PATH.to_string(),
+        StrictDiagnosticKind::InvalidType,
+        format!("expected array, but received {}", describe_value(value)),
+    );
+    Some(diagnostic_for_source(layer.source, diagnostic))
 }
 
 fn merge_permission_array<'a>(

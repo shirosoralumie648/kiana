@@ -28,16 +28,25 @@
 //! managed policy 的键。对 `permissions` / policy 对象内部启用 unknown-field 检查；
 //! 其它嵌套对象（例如 `hooks` 的事件名）保持开放，避免把合法的自定义键当成错误。
 //!
-//! 这条路径**不替换** `SettingsManager` 的加载逻辑；只有调用方显式选择
-//! [`crate::settings::layers::LayerLoadMode::Strict`] 时才会运行。
+//! 分层加载使用此校验；`SettingsManager` 仍保留宽松的反序列化行为。
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
+use kiana_permissions::PermissionMode;
 use serde_json::Value;
 
 use crate::settings::key_path::{child_key_path, index_key_path};
-use crate::settings::schema::Settings;
+use crate::settings::schema::{MAX_SAFE_INTEGER, Settings};
+use crate::settings::validation_tips;
+
+/// Diagnostic severity assigned by layer source, or warning for standalone validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Severity {
+    Warning,
+    Error,
+}
 
 /// 诊断类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,8 +57,10 @@ pub enum StrictDiagnosticKind {
     UnknownField,
     /// 字段类型不对（例如 `permissions` 写成数组）。
     InvalidType,
-    /// 类型对但值不在允许集合里（例如 `disableBypassPermissionsMode: "yes"`）。
+    /// 类型对但值不在允许集合里（例如 `transport: "ws"`）。
     InvalidValue,
+    /// A policy layer contains field errors and was skipped during merging.
+    LayerRejected,
 }
 
 impl StrictDiagnosticKind {
@@ -60,8 +71,29 @@ impl StrictDiagnosticKind {
             Self::UnknownField => "unknown-field",
             Self::InvalidType => "invalid-type",
             Self::InvalidValue => "invalid-value",
+            Self::LayerRejected => "layer-rejected",
         }
     }
+}
+
+/// 1-based source position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextPosition {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl Default for TextPosition {
+    fn default() -> Self {
+        Self { line: 1, column: 1 }
+    }
+}
+
+/// Inclusive source range. Identical endpoints mark a single position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextRange {
+    pub start: TextPosition,
+    pub end: TextPosition,
 }
 
 /// 一条严格诊断。
@@ -79,6 +111,69 @@ pub struct StrictDiagnostic {
     pub kind: StrictDiagnosticKind,
     /// 面向用户的说明（不含 file/line 前缀）。
     pub message: String,
+    pub severity: Severity,
+    pub code: &'static str,
+    pub suggestion: Option<String>,
+    pub doc_link: Option<String>,
+    pub range: Option<TextRange>,
+}
+
+impl StrictDiagnostic {
+    pub(super) fn new(
+        file: PathBuf,
+        key_path: String,
+        kind: StrictDiagnosticKind,
+        message: String,
+    ) -> Self {
+        let tip = validation_tips::for_diagnostic(&key_path, kind);
+        Self {
+            file,
+            line: 1,
+            column: 1,
+            key_path,
+            kind,
+            message,
+            severity: Severity::Warning,
+            code: kind.as_str(),
+            suggestion: tip.suggestion.map(str::to_owned),
+            doc_link: tip.doc_link.map(str::to_owned),
+            range: None,
+        }
+    }
+
+    pub(super) fn at(mut self, position: TextPosition) -> Self {
+        self.line = position.line;
+        self.column = position.column;
+        self.range = Some(TextRange {
+            start: position,
+            end: position,
+        });
+        self
+    }
+
+    /// Render the diagnostic with its source line and a caret, when a range is available.
+    pub fn format_with_source(&self, source: &str) -> String {
+        let summary = self.to_string();
+        let Some(range) = self.range else {
+            return summary;
+        };
+        let TextPosition { line, column } = range.start;
+        let Some(source_line) = source.lines().nth(line.saturating_sub(1)) else {
+            return summary;
+        };
+        let gutter = line.to_string().len();
+        let spaces = " ".repeat(column.saturating_sub(1));
+        let width = if range.end.line == line {
+            range.end.column.saturating_sub(column) + 1
+        } else {
+            1
+        };
+        let carets = "^".repeat(width);
+        format!(
+            "{summary}\n{:gutter$} |\n{line:>gutter$} | {source_line}\n{:gutter$} | {spaces}{carets}",
+            "", ""
+        )
+    }
 }
 
 impl std::fmt::Display for StrictDiagnostic {
@@ -121,6 +216,25 @@ pub enum FieldKind {
     DisableFlag,
     /// 允许的字符串集合。
     Enum(&'static [&'static str]),
+    /// Parse the permission mode, accepting the runtime aliases.
+    PermissionMode,
+    /// An object whose named fields are required.
+    RequiredObject(&'static [&'static str]),
+    /// A string-keyed record with a shared value schema.
+    Record {
+        items: Box<FieldSchema>,
+        bracketed: bool,
+    },
+    /// Alternatives for settings with more than one JSON shape.
+    Union(Vec<FieldSchema>),
+    /// Non-negative numbers.
+    NonNegativeNumber,
+    /// Non-negative integers representable exactly as JavaScript numbers.
+    NonNegativeSafeInteger,
+    /// A numeric literal or a set of numeric literals.
+    NumberLiterals(&'static [f64]),
+    /// A boolean literal.
+    BoolLiteral(bool),
 }
 
 /// 一个字段的 schema。
@@ -162,6 +276,22 @@ impl FieldSchema {
         Self::leaf(FieldKind::Number)
     }
 
+    pub fn number_at_least_zero() -> Self {
+        Self::leaf(FieldKind::NonNegativeNumber)
+    }
+
+    pub fn non_negative_safe_integer() -> Self {
+        Self::leaf(FieldKind::NonNegativeSafeInteger)
+    }
+
+    pub fn number_literals(values: &'static [f64]) -> Self {
+        Self::leaf(FieldKind::NumberLiterals(values))
+    }
+
+    pub fn bool_literal(value: bool) -> Self {
+        Self::leaf(FieldKind::BoolLiteral(value))
+    }
+
     /// 字符串或字符串数组。
     pub fn string_or_array() -> Self {
         Self::leaf(FieldKind::StringOrArray)
@@ -182,6 +312,24 @@ impl FieldSchema {
         Self::leaf(FieldKind::Enum(values))
     }
 
+    pub fn union(alternatives: impl IntoIterator<Item = FieldSchema>) -> Self {
+        Self::leaf(FieldKind::Union(alternatives.into_iter().collect()))
+    }
+
+    pub fn record(items: FieldSchema) -> Self {
+        Self::leaf(FieldKind::Record {
+            items: Box::new(items),
+            bracketed: false,
+        })
+    }
+
+    pub fn bracketed_record(items: FieldSchema) -> Self {
+        Self::leaf(FieldKind::Record {
+            items: Box::new(items),
+            bracketed: true,
+        })
+    }
+
     /// 对象；`fields` 之外出现未知键会被报告。
     pub fn object(fields: impl IntoIterator<Item = (&'static str, FieldSchema)>) -> Self {
         Self {
@@ -192,6 +340,23 @@ impl FieldSchema {
                 .collect(),
             items: None,
             allow_unknown: false,
+        }
+    }
+
+    pub fn object_open(fields: impl IntoIterator<Item = (&'static str, FieldSchema)>) -> Self {
+        Self {
+            allow_unknown: true,
+            ..Self::object(fields)
+        }
+    }
+
+    pub fn object_with_required(
+        fields: impl IntoIterator<Item = (&'static str, FieldSchema)>,
+        required: &'static [&'static str],
+    ) -> Self {
+        Self {
+            kind: FieldKind::RequiredObject(required),
+            ..Self::object_open(fields)
         }
     }
 
@@ -231,16 +396,19 @@ impl FieldSchema {
 /// 这里额外补上 managed policy 键。`permissions` 与 policy 对象内部关闭 unknown 检查，
 /// 其余嵌套对象保持开放（见模块文档“严格范围”）。
 pub fn strict_settings_schema() -> FieldSchema {
-    let mut fields: BTreeMap<String, FieldSchema> = Settings::known_keys()
+    let mut fields = Settings::known_keys()
         .iter()
-        .map(|key| ((*key).to_string(), FieldSchema::any()))
-        .collect();
+        .map(|key| {
+            let schema = Settings::field_schema(key).expect("schema for each declared setting");
+            ((*key).to_string(), schema)
+        })
+        .collect::<BTreeMap<_, _>>();
 
     fields.insert(
         "permissions".to_string(),
         FieldSchema::object([
-            ("mode", FieldSchema::string()),
-            ("defaultMode", FieldSchema::string()),
+            ("mode", FieldSchema::leaf(FieldKind::PermissionMode)),
+            ("defaultMode", FieldSchema::leaf(FieldKind::PermissionMode)),
             ("rules", FieldSchema::array(permission_rule_schema())),
             ("allow", FieldSchema::array(FieldSchema::any())),
             ("deny", FieldSchema::array(FieldSchema::any())),
@@ -289,9 +457,32 @@ pub fn strict_settings_schema() -> FieldSchema {
     fields.insert("hooks".to_string(), FieldSchema::object_any());
     // 这些键由运行时通过 `Settings::raw` 读取，但不在 `known_keys` 的声明表里；
     // 不补进来会让合法的 managed settings 报 unknown-field。
-    for key in ["continuity", "cron"] {
-        fields.insert(key.to_string(), FieldSchema::any());
-    }
+    fields.insert(
+        "continuity".to_string(),
+        FieldSchema::union([
+            FieldSchema::boolean(),
+            FieldSchema::object_open([
+                ("enabled", FieldSchema::boolean()),
+                ("dir", FieldSchema::string()),
+                ("execution", FieldSchema::boolean()),
+                ("checkpoints", FieldSchema::boolean()),
+                ("background", FieldSchema::boolean()),
+                ("work", FieldSchema::boolean()),
+                ("acceptance", FieldSchema::boolean()),
+            ]),
+        ]),
+    );
+    fields.insert(
+        "cron".to_string(),
+        FieldSchema::union([
+            FieldSchema::boolean(),
+            FieldSchema::object_open([
+                ("enabled", FieldSchema::boolean()),
+                ("dir", FieldSchema::string()),
+                ("intervalSecs", FieldSchema::number()),
+            ]),
+        ]),
+    );
 
     for key in [
         "allowManagedPermissionRulesOnly",
@@ -351,11 +542,20 @@ pub fn validate_strict_settings(
 ) -> Vec<StrictDiagnostic> {
     let spans = JsonSpanIndex::build(text);
     let mut diagnostics = Vec::new();
-    validate_value(file, "", value, schema, &spans, &mut diagnostics);
+    let _: ControlFlow<()> = visit_issues(
+        value,
+        schema,
+        "",
+        ValidationMode::Strict,
+        &mut |path, issue| {
+            diagnostics.push(diagnostic_at(file, &spans, path, issue));
+            ControlFlow::Continue(())
+        },
+    );
     diagnostics
 }
 
-/// 解析并校验一份严格 settings 文件。
+/// 从原始 JSON 文本解析并校验 settings。
 ///
 /// 语法错误返回 `Err`（带 `serde_json` 的 1-based 行列）；语法正确但字段有问题时返回
 /// `Ok((value, diagnostics))`，调用方决定是警告还是拒绝加载。
@@ -363,113 +563,240 @@ pub fn parse_strict_settings(
     file: &Path,
     text: &str,
     schema: &FieldSchema,
-) -> Result<(Value, Vec<StrictDiagnostic>), StrictDiagnostic> {
-    let value: Value = serde_json::from_str(text).map_err(|error| StrictDiagnostic {
-        file: file.to_path_buf(),
-        line: error.line().max(1),
-        column: error.column().max(1),
-        key_path: String::new(),
-        kind: StrictDiagnosticKind::ParseError,
-        message: format!("invalid JSON: {error}"),
+) -> Result<(Value, Vec<StrictDiagnostic>), Box<StrictDiagnostic>> {
+    let value: Value = serde_json::from_str(text).map_err(|error| {
+        let diagnostic = StrictDiagnostic::new(
+            file.to_path_buf(),
+            String::new(),
+            StrictDiagnosticKind::ParseError,
+            format!("invalid JSON: {error}"),
+        )
+        .at(TextPosition {
+            line: error.line().max(1),
+            column: error.column().max(1),
+        });
+        Box::new(diagnostic)
     })?;
     let diagnostics = validate_strict_settings(file, text, &value, schema);
     Ok((value, diagnostics))
 }
 
-fn validate_value(
-    file: &Path,
-    path: &str,
+pub(super) fn validate_known_schema(
     value: &Value,
     schema: &FieldSchema,
-    spans: &JsonSpanIndex,
-    diagnostics: &mut Vec<StrictDiagnostic>,
-) {
+) -> Result<(), (String, String)> {
+    match visit_issues(
+        value,
+        schema,
+        "",
+        ValidationMode::Known,
+        &mut |path, issue| ControlFlow::Break((path.to_owned(), issue.message)),
+    ) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValidationMode {
+    Known,
+    Strict,
+}
+
+impl ValidationMode {
+    fn child(self, parent: &str, key: &str) -> String {
+        match self {
+            Self::Strict => child_key_path(parent, key),
+            Self::Known if parent.is_empty() => key.to_owned(),
+            Self::Known => format!("{parent}.{key}"),
+        }
+    }
+
+    fn index(self, parent: &str, index: usize) -> String {
+        match self {
+            Self::Strict => index_key_path(parent, index),
+            Self::Known => format!("{parent}[{index}]"),
+        }
+    }
+
+    fn record_key(self, parent: &str, key: &str, bracketed: bool) -> String {
+        if self == Self::Known && bracketed {
+            format!(r#"{parent}["{key}"]"#)
+        } else {
+            self.child(parent, key)
+        }
+    }
+}
+
+struct ValidationIssue {
+    kind: StrictDiagnosticKind,
+    message: String,
+    suggestion: Option<String>,
+}
+
+impl ValidationIssue {
+    fn new(kind: StrictDiagnosticKind, message: String) -> Self {
+        Self {
+            kind,
+            message,
+            suggestion: None,
+        }
+    }
+
+    fn enum_value(allowed: &[&str]) -> Self {
+        let options = allowed
+            .iter()
+            .map(|candidate| format!(r#""{candidate}""#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Self {
+            kind: StrictDiagnosticKind::InvalidValue,
+            message: format!("invalid value, expected one of {options}"),
+            suggestion: Some(format!("expected one of {options}")),
+        }
+    }
+}
+
+fn visit_issues<B>(
+    value: &Value,
+    schema: &FieldSchema,
+    path: &str,
+    mode: ValidationMode,
+    report: &mut dyn FnMut(&str, ValidationIssue) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     if !matches_kind(&schema.kind, value) {
-        let (kind, message) = type_error(&schema.kind, value);
-        diagnostics.push(diagnostic_at(file, spans, path, false, kind, message));
-        return;
+        return report(
+            path,
+            ValidationIssue::new(
+                StrictDiagnosticKind::InvalidType,
+                format!(
+                    "expected {}, but received {}",
+                    expected_type(&schema.kind),
+                    describe_value(value)
+                ),
+            ),
+        );
     }
 
     match (&schema.kind, value) {
-        (FieldKind::Object, Value::Object(object)) => {
-            for (key, child_value) in object {
-                let child_path = child_key_path(path, key);
-                if let Some(child_schema) = schema.fields.get(key) {
-                    validate_value(
-                        file,
-                        &child_path,
-                        child_value,
-                        child_schema,
-                        spans,
-                        diagnostics,
-                    );
-                } else if !schema.allow_unknown {
-                    diagnostics.push(diagnostic_at(
-                        file,
-                        spans,
-                        &child_path,
-                        true,
-                        StrictDiagnosticKind::UnknownField,
-                        format!("unknown field \"{key}\""),
-                    ));
+        (FieldKind::Object | FieldKind::RequiredObject(_), Value::Object(object)) => {
+            if let FieldKind::RequiredObject(required) = schema.kind {
+                for key in required.iter().filter(|key| !object.contains_key(**key)) {
+                    report(
+                        path,
+                        ValidationIssue::new(
+                            StrictDiagnosticKind::InvalidValue,
+                            format!(r#"missing "{key}""#),
+                        ),
+                    )?;
                 }
+            }
+            for (key, child_value) in object {
+                let child_path = mode.child(path, key);
+                if let Some(child_schema) = schema.fields.get(key) {
+                    visit_issues(child_value, child_schema, &child_path, mode, report)?;
+                } else if !schema.allow_unknown && mode == ValidationMode::Strict {
+                    report(
+                        &child_path,
+                        ValidationIssue {
+                            kind: StrictDiagnosticKind::UnknownField,
+                            message: format!(r#"unknown field "{key}""#),
+                            suggestion: suggest_nearest_key(
+                                key,
+                                schema.fields.keys().map(String::as_str),
+                            )
+                            .map(str::to_owned),
+                        },
+                    )?;
+                }
+            }
+        }
+        (FieldKind::Record { items, bracketed }, Value::Object(object)) => {
+            for (key, item) in object {
+                // TypeBox matches record keys with `^.*$`. Line terminators are outside
+                // that pattern and their values remain unconstrained.
+                if key
+                    .chars()
+                    .any(|character| matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+                {
+                    continue;
+                }
+                visit_issues(
+                    item,
+                    items,
+                    &mode.record_key(path, key, *bracketed),
+                    mode,
+                    report,
+                )?;
             }
         }
         (FieldKind::Array, Value::Array(items)) => {
             if let Some(item_schema) = &schema.items {
                 for (index, item) in items.iter().enumerate() {
-                    validate_value(
-                        file,
-                        &index_key_path(path, index),
-                        item,
-                        item_schema,
-                        spans,
-                        diagnostics,
-                    );
+                    visit_issues(item, item_schema, &mode.index(path, index), mode, report)?;
                 }
             }
         }
-        (FieldKind::Enum(allowed), Value::String(text)) => {
-            if !allowed.iter().any(|candidate| candidate == text) {
-                let options = allowed
-                    .iter()
-                    .map(|candidate| format!("\"{candidate}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                diagnostics.push(diagnostic_at(
-                    file,
-                    spans,
+        (FieldKind::Union(alternatives), _) => {
+            let mut matching = alternatives
+                .iter()
+                .filter(|alternative| matches_kind(&alternative.kind, value));
+            let first = matching
+                .next()
+                .expect("the union matches at least one type");
+            if matching.clone().next().is_some() {
+                let valid = std::iter::once(first).chain(matching).any(|alternative| {
+                    visit_issues(value, alternative, path, mode, &mut |_, _| {
+                        ControlFlow::Break(())
+                    })
+                    .is_continue()
+                });
+                if valid {
+                    return ControlFlow::Continue(());
+                }
+            }
+            return visit_issues(value, first, path, mode, report);
+        }
+        (FieldKind::Enum(allowed), Value::String(text)) if !allowed.contains(&text.as_str()) => {
+            return report(path, ValidationIssue::enum_value(allowed));
+        }
+        (FieldKind::PermissionMode, Value::String(text))
+            if PermissionMode::parse(text).is_none() =>
+        {
+            let allowed = [
+                PermissionMode::ReadOnly,
+                PermissionMode::Workspace,
+                PermissionMode::Default,
+                PermissionMode::AcceptEdits,
+                PermissionMode::BypassPermissions,
+            ]
+            .map(PermissionMode::as_str);
+            return report(path, ValidationIssue::enum_value(&allowed));
+        }
+        _ => {
+            if let Some(expected) = invalid_value_expectation(&schema.kind, value) {
+                return report(
                     path,
-                    false,
-                    StrictDiagnosticKind::InvalidValue,
-                    format!("value \"{text}\" is not one of {options}"),
-                ));
+                    ValidationIssue::new(StrictDiagnosticKind::InvalidValue, expected),
+                );
             }
         }
-        (FieldKind::DisableFlag, Value::String(text)) => {
-            // 运行时（policy.rs 的 disable_flag_enabled）同时接受 "true" 与 "disable"。
-            if !text.eq_ignore_ascii_case("disable") && !text.eq_ignore_ascii_case("true") {
-                diagnostics.push(diagnostic_at(
-                    file,
-                    spans,
-                    path,
-                    false,
-                    StrictDiagnosticKind::InvalidValue,
-                    "expected true, \"true\", or \"disable\"".to_string(),
-                ));
-            }
-        }
-        _ => {}
     }
+    ControlFlow::Continue(())
 }
 
 fn matches_kind(kind: &FieldKind, value: &Value) -> bool {
     match kind {
         FieldKind::Any => true,
-        FieldKind::Bool => value.is_boolean(),
-        FieldKind::String => value.is_string(),
-        FieldKind::Number => value.is_number(),
-        FieldKind::Object => value.is_object(),
+        FieldKind::Bool | FieldKind::BoolLiteral(_) => value.is_boolean(),
+        FieldKind::String | FieldKind::Enum(_) | FieldKind::PermissionMode => value.is_string(),
+        FieldKind::Number
+        | FieldKind::NonNegativeNumber
+        | FieldKind::NonNegativeSafeInteger
+        | FieldKind::NumberLiterals(_) => value.is_number(),
+        FieldKind::Object | FieldKind::RequiredObject(_) | FieldKind::Record { .. } => {
+            value.is_object()
+        }
         FieldKind::Array => value.is_array(),
         FieldKind::StringOrArray => match value {
             Value::String(_) => true,
@@ -483,27 +810,65 @@ fn matches_kind(kind: &FieldKind, value: &Value) -> bool {
                     text.eq_ignore_ascii_case("disable") || text.eq_ignore_ascii_case("true")
                 })
         }
-        FieldKind::Enum(_) => value.is_string(),
+        FieldKind::Union(alternatives) => alternatives
+            .iter()
+            .any(|alternative| matches_kind(&alternative.kind, value)),
     }
 }
 
-fn type_error(kind: &FieldKind, value: &Value) -> (StrictDiagnosticKind, String) {
-    let expected = match kind {
-        FieldKind::Any => "any value",
-        FieldKind::Bool => "boolean",
-        FieldKind::String => "string",
-        FieldKind::Number => "number",
-        FieldKind::Object => "object",
-        FieldKind::Array => "array",
-        FieldKind::StringOrArray => "string or array of strings",
-        FieldKind::StringOrBool => "string or boolean",
-        FieldKind::DisableFlag => "boolean, \"true\", or \"disable\"",
-        FieldKind::Enum(_) => "string",
-    };
-    (
-        StrictDiagnosticKind::InvalidType,
-        format!("expected {expected}, found {}", describe_value(value)),
-    )
+fn invalid_value_expectation(kind: &FieldKind, value: &Value) -> Option<String> {
+    match kind {
+        FieldKind::NonNegativeNumber if value.as_f64().is_some_and(|number| number < 0.0) => {
+            Some("expected a number >= 0".to_owned())
+        }
+        FieldKind::NonNegativeSafeInteger
+            if !value.as_f64().is_some_and(|number| {
+                number.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&number)
+            }) =>
+        {
+            Some("expected a non-negative safe integer".to_owned())
+        }
+        FieldKind::NumberLiterals(allowed)
+            if !value
+                .as_f64()
+                .is_some_and(|number| allowed.contains(&number)) =>
+        {
+            let literals = allowed
+                .iter()
+                .map(|number| number.to_string())
+                .collect::<Vec<_>>()
+                .join(" or ");
+            Some(format!("expected {literals}"))
+        }
+        FieldKind::BoolLiteral(allowed) if value.as_bool() != Some(*allowed) => {
+            Some(format!("expected {allowed}"))
+        }
+        _ => None,
+    }
+}
+
+fn expected_type(kind: &FieldKind) -> String {
+    match kind {
+        FieldKind::Any => "any value".to_owned(),
+        FieldKind::Bool | FieldKind::BoolLiteral(_) => "boolean".to_owned(),
+        FieldKind::String | FieldKind::Enum(_) | FieldKind::PermissionMode => "String".to_owned(),
+        FieldKind::Number
+        | FieldKind::NonNegativeNumber
+        | FieldKind::NonNegativeSafeInteger
+        | FieldKind::NumberLiterals(_) => "number".to_owned(),
+        FieldKind::Object | FieldKind::RequiredObject(_) | FieldKind::Record { .. } => {
+            "object".to_owned()
+        }
+        FieldKind::Array => "array".to_owned(),
+        FieldKind::StringOrArray => "string or array of strings".to_owned(),
+        FieldKind::StringOrBool => "string or boolean".to_owned(),
+        FieldKind::DisableFlag => "boolean, \"true\", or \"disable\"".to_owned(),
+        FieldKind::Union(alternatives) => alternatives
+            .iter()
+            .map(|alternative| expected_type(&alternative.kind))
+            .collect::<Vec<_>>()
+            .join(" or "),
+    }
 }
 
 fn describe_value(value: &Value) -> &'static str {
@@ -517,49 +882,75 @@ fn describe_value(value: &Value) -> &'static str {
     }
 }
 
+/// Find the closest key after ASCII case folding, with bytewise ties broken by key.
+pub fn suggest_nearest_key<'a>(
+    key: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let key: Vec<_> = key
+        .chars()
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|candidate| key.len().abs_diff(candidate.chars().count()) <= 2)
+        .map(|candidate| (levenshtein(&key, candidate), candidate))
+        .filter(|(distance, _)| *distance <= 2)
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
+fn levenshtein(key: &[char], candidate: &str) -> usize {
+    let mut row: Vec<_> = (0..=key.len()).collect();
+    for (index, character) in candidate.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = index + 1;
+        for (column, key_character) in key.iter().enumerate() {
+            let above = row[column + 1];
+            let substitution = usize::from(*key_character != character.to_ascii_lowercase());
+            row[column + 1] = (row[column] + 1)
+                .min(above + 1)
+                .min(diagonal + substitution);
+            diagonal = above;
+        }
+    }
+    row[key.len()]
+}
+
 fn diagnostic_at(
     file: &Path,
     spans: &JsonSpanIndex,
     path: &str,
-    use_key_span: bool,
-    kind: StrictDiagnosticKind,
-    message: String,
+    issue: ValidationIssue,
 ) -> StrictDiagnostic {
-    let location = spans
-        .location(path)
-        .map(|span| if use_key_span { span.key } else { span.value })
-        .unwrap_or_default();
-    StrictDiagnostic {
-        file: file.to_path_buf(),
-        line: location.line,
-        column: location.column,
-        key_path: path.to_string(),
-        kind,
-        message,
+    let mut diagnostic = StrictDiagnostic::new(
+        file.to_path_buf(),
+        path.to_owned(),
+        issue.kind,
+        issue.message,
+    );
+    if let Some(span) = spans.location(path) {
+        let position = if issue.kind == StrictDiagnosticKind::UnknownField {
+            span.key
+        } else {
+            span.value
+        };
+        diagnostic = diagnostic.at(position);
     }
-}
-
-/// 1-based 行列。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Location {
-    line: usize,
-    column: usize,
-}
-
-impl Default for Location {
-    fn default() -> Self {
-        Self { line: 1, column: 1 }
+    if issue.suggestion.is_some() {
+        diagnostic.suggestion = issue.suggestion;
     }
+    diagnostic
 }
 
 /// 一个 key path 的 key 起点与 value 起点。
 #[derive(Debug, Clone, Copy, Default)]
 struct Span {
-    key: Location,
-    value: Location,
+    key: TextPosition,
+    value: TextPosition,
 }
 
-/// 轻量 JSON 结构扫描：只记录每个 key path 的起止位置，不理解值语义。
+/// 轻量 JSON 结构扫描：只记录每个 key path 的 key 与 value 起点，不理解值语义。
 struct JsonSpanIndex {
     spans: BTreeMap<String, Span>,
 }
@@ -568,7 +959,7 @@ impl JsonSpanIndex {
     fn build(text: &str) -> Self {
         let mut scanner = Scanner::new(text);
         let mut spans = BTreeMap::new();
-        if scanner.skip_value("", &mut spans).is_none() {
+        if scanner.skip_value("", &mut spans, 0).is_none() {
             // serde_json 已经接受这份文本，理论上不会走到这里；退化为 1:1 而不是丢诊断。
             return Self {
                 spans: BTreeMap::new(),
@@ -615,8 +1006,8 @@ impl Scanner {
         Some(character)
     }
 
-    fn location(&self) -> Location {
-        Location {
+    fn location(&self) -> TextPosition {
+        TextPosition {
             line: self.line,
             column: self.column,
         }
@@ -632,10 +1023,18 @@ impl Scanner {
     }
 
     /// 跳过任意 JSON 值，同时记录 `path` 的 value 起点和所有子路径的起点。
-    fn skip_value(&mut self, path: &str, spans: &mut BTreeMap<String, Span>) -> Option<()> {
+    fn skip_value(
+        &mut self,
+        path: &str,
+        spans: &mut BTreeMap<String, Span>,
+        depth: usize,
+    ) -> Option<()> {
         self.skip_whitespace();
         spans.entry(path.to_string()).or_default().value = self.location();
         match self.peek()? {
+            // The lenient parser accepts deeper values than serde_json. Skip deeply
+            // nested containers iteratively so they do not exhaust the diagnostic stack.
+            '{' | '[' if depth >= 128 => self.skip_deep_container(),
             '"' => {
                 self.parse_string()?;
                 Some(())
@@ -657,7 +1056,7 @@ impl Scanner {
                     }
                     let child = child_key_path(path, &key);
                     spans.entry(child.clone()).or_default().key = key_location;
-                    self.skip_value(&child, spans)?;
+                    self.skip_value(&child, spans, depth + 1)?;
                     self.skip_whitespace();
                     match self.bump()? {
                         ',' => continue,
@@ -676,7 +1075,7 @@ impl Scanner {
                 let mut index = 0usize;
                 loop {
                     let child = index_key_path(path, index);
-                    self.skip_value(&child, spans)?;
+                    self.skip_value(&child, spans, depth + 1)?;
                     index += 1;
                     self.skip_whitespace();
                     match self.bump()? {
@@ -696,6 +1095,31 @@ impl Scanner {
                     self.bump();
                 }
                 Some(())
+            }
+        }
+    }
+
+    fn skip_deep_container(&mut self) -> Option<()> {
+        let mut depth = 0;
+        loop {
+            match self.bump()? {
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(());
+                    }
+                }
+                '"' => loop {
+                    match self.bump()? {
+                        '"' => break,
+                        '\\' => {
+                            self.bump()?;
+                        }
+                        _ => {}
+                    }
+                },
+                _ => {}
             }
         }
     }
@@ -807,7 +1231,27 @@ mod tests {
         assert_eq!(diagnostic.key_path, "permissions");
         assert_eq!(diagnostic.line, 2);
         assert_eq!(diagnostic.column, 18);
-        assert_eq!(diagnostic.message, "expected object, found array");
+        assert_eq!(diagnostic.message, "expected object, but received array");
+    }
+
+    #[test]
+    fn locates_fields_after_deep_lenient_values() {
+        let text = format!(
+            r#"{{"unknown":{}"escaped\" ] }} ["{}, "theme":7}}"#,
+            "[{\"nested\":".repeat(512),
+            "}]".repeat(512),
+        );
+        let value = kiana_json::js_parse::parse(&text).expect("valid lenient JSON");
+        let diagnostics = validate_strict_settings(
+            Path::new("settings.json"),
+            &text,
+            &value,
+            &strict_settings_schema(),
+        );
+        assert_eq!(diagnostics.len(), 2);
+        let type_error = &diagnostics[1];
+        assert_eq!(type_error.key_path, "theme");
+        assert_eq!(type_error.column, text.find('7').unwrap() + 1);
     }
 
     #[test]
