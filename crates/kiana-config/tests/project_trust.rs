@@ -111,6 +111,33 @@ async fn returns_true_without_trust_requiring_resources() {
     assert!(resolve_project_trusted(options).await.unwrap());
 }
 
+#[tokio::test]
+async fn no_resources_short_circuits_without_reading_trust_store() {
+    let temp_dir = TempDir::new().unwrap();
+    let cwd = temp_dir.path().join("project");
+    fs::create_dir(&cwd).unwrap();
+    let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+    fs::write(store.trust_path(), "{not-json").unwrap();
+
+    let options = || {
+        let mut options = base_options(path_string(&cwd), store.clone());
+        options.default_project_trust = Some(DefaultProjectTrust::Ask);
+        options
+    };
+    assert_eq!(resolve_project_trusted(options()).await, Ok(true));
+
+    let agents = cwd.join(".kiana").join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("x.md"), "# 模拟项目代理").unwrap();
+    let error = resolve_project_trusted(options()).await.unwrap_err();
+    assert!(error.message.contains("Expected property name"), "{error}");
+    fs::remove_dir_all(cwd.join(".kiana")).unwrap();
+
+    fs::write(cwd.join("AGENTS.md"), "# 模拟项目指令").unwrap();
+    let error = resolve_project_trusted(options()).await.unwrap_err();
+    assert!(error.message.contains("Expected property name"), "{error}");
+}
+
 /// 3. 扩展事件：yes/no、remember、错误回调、无结果回退
 #[tokio::test]
 async fn extension_event_outcome_is_applied() {

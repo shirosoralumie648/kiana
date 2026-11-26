@@ -105,8 +105,8 @@ pub struct ProjectTrustOption {
 /// `type TrustFile = Record<string, boolean | null | undefined>`（`None` = `null`）。
 type TrustFile = IndexMap<String, Option<bool>>;
 
-/// 需要项目信任才会加载的项目资源（`TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES`，顺序即定义）。
-pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 8] = [
+/// 当前目录 `.kiana` 下触发项目信任判定的资源。WP07 新增的 `agents` 对应 `.kiana/agents`。
+pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 9] = [
     "settings.json",
     "mcp.json",
     "extensions",
@@ -115,6 +115,17 @@ pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 8] = [
     "themes",
     "SYSTEM.md",
     "APPEND_SYSTEM.md",
+    "agents",
+];
+
+/// 项目指令文件的候选名，按加载优先级排列。
+/// `kiana-resources` 的上下文文件加载器直接引用此常量，与信任触发判断共用同一份名单。
+pub const PROJECT_INSTRUCTION_FILE_CANDIDATES: [&str; 5] = [
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
 ];
 
 /// trust.json 读写错误（`new Error(message)` 等价物；`Display` == TS `error.message`）。
@@ -428,17 +439,13 @@ fn with_trust_file_lock<T>(
     result
 }
 
-/// cwd 是否含有必须由项目信任门控的项目本地资源。
+/// 检查 `cwd` 是否有触发项目信任判定的资源。
 ///
-/// 规则（TS 逐字）：`<cwd>/.kiana` 下任一 `TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES`；或
-/// cwd 及其祖先中的 `.agents/skills`。`$HOME/.agents/skills` 是用户级资源，永远不算。
-///
-/// 两个检查的搜索范围不同，不能合并：
-/// - `<cwd>/.kiana` 下的资源只检查**当前目录**这一层，父目录的 `.kiana` 不影响结果；
-/// - `.agents/skills` 从 `cwd` 逐级查到根，但字符串上等于 `$HOME/.agents/skills` 的那一级
-///   被排除。`$HOME` 未设置或为空时回退 `dirs::home_dir()`。
-///
-/// 命中判断使用 `Path::exists()`。
+/// - `.kiana` 资源只检查 `cwd` 这一层，条目存在即触发（`Path::exists()`）。
+/// - `.agents/skills` 从 `cwd` 逐级查到根，条目存在即触发（`Path::exists()`），但排除用户级的
+///   `$HOME/.agents/skills`。`$HOME` 未设置或为空时回退到 `dirs::home_dir()`。
+/// - 指令文件从 `cwd` 逐级查到根，候选名对应普通文件才触发（`Path::is_file()`）。
+///   `$HOME` 在链上时也检查。全局 `<agent_dir>` 中的指令文件只有在该目录正好位于链上时才参与检查。
 pub fn has_trust_requiring_project_resources(cwd: &str) -> bool {
     let base = current_dir_string();
     let home = std::env::var("HOME")
@@ -464,6 +471,12 @@ pub fn has_trust_requiring_project_resources(cwd: &str) -> bool {
     loop {
         let agents_skills_dir = join_path(&[&current_dir, ".agents", "skills"]);
         if agents_skills_dir != user_agents_skills_dir && Path::new(&agents_skills_dir).exists() {
+            return true;
+        }
+        if PROJECT_INSTRUCTION_FILE_CANDIDATES
+            .iter()
+            .any(|name| Path::new(&join_path(&[&current_dir, name])).is_file())
+        {
             return true;
         }
         let parent_dir = dirname(&current_dir);

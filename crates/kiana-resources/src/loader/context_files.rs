@@ -25,8 +25,8 @@
 //! # 注意事项
 //! - 去重键是**原始路径字符串**（`seen_paths`），不是 canonicalize 后的真实路径；同一个
 //!   文件经符号链接以不同字符串出现时可能重复收录。
-//! - 候选文件名、顺序由集成测试（`tests/resource_loader.rs`）锁定；大小写变体与读取失败时
-//!   的警告文案与 TS 对齐（`spec/ca-resources.md` §2.8.4），但目前没有测试锁定。
+//! - 候选文件名与顺序由 `kiana-config` 定义，集成测试（`tests/resource_loader.rs`）覆盖加载优先级。
+//!   读取失败时的警告文案见 `spec/ca-resources.md` §2.8.4。
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -38,15 +38,9 @@ use kiana_ext_api::system_prompt::ContextFile;
 use crate::footer_data_provider::find_git_paths;
 use crate::loader::source_info_map::{basename, dirname, join_path, node_error_to_string};
 
-/// 每个目录的候选文件（顺序即优先级；大小写变体逐字保留，以匹配不同文件系统上的实际文件名）。
-/// TS: `resource-loader.ts#loadContextFileFromDir` 的 `candidates`。
-const CONTEXT_FILE_CANDIDATES: [&str; 5] = [
-    "AGENTS.override.md",
-    "AGENTS.md",
-    "AGENTS.MD",
-    "CLAUDE.md",
-    "CLAUDE.MD",
-];
+/// 每个目录的候选文件，按加载优先级排列。候选名、大小写变体和顺序以 `kiana-config` 为准。
+const CONTEXT_FILE_CANDIDATES: [&str; 5] =
+    kiana_config::trust::manager::PROJECT_INSTRUCTION_FILE_CANDIDATES;
 
 /// 读取一个目录里的上下文文件；`None` 表示该目录没有可读的候选文件。
 /// TS: `resource-loader.ts#loadContextFileFromDir`。
@@ -204,4 +198,17 @@ pub fn load_project_context_files(cwd: &str, agent_dir: &str) -> Vec<ContextFile
 
     context_files.extend(ancestor_context_files);
     context_files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CONTEXT_FILE_CANDIDATES;
+
+    #[test]
+    fn context_file_candidates_are_shared_with_trust_trigger() {
+        assert_eq!(
+            CONTEXT_FILE_CANDIDATES,
+            kiana_config::trust::manager::PROJECT_INSTRUCTION_FILE_CANDIDATES
+        );
+    }
 }

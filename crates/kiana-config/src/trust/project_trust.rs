@@ -8,7 +8,8 @@
 //!
 //! 判定顺序（不得改变，顺序决定信任决策的优先级）：
 //! 1. `trustOverride` 给出 → 返回它；
-//! 2. 没有需要信任的项目资源 → `true`；
+//! 2. 没有需要信任的项目资源 → `true`。这一步不读信任存储，
+//!    因此损坏的 `trust.json` 不影响无项目资源的目录。
 //! 3. 扩展 `project_trust` 事件的结果（`trusted === "yes"`，`remember === true` 时写入）；
 //! 4. `trustStore.get(cwd)` 的最近决定；
 //! 5. `defaultProjectTrust`（`always` / `never` / `ask`）；
@@ -42,8 +43,8 @@
 //! # 同步 I/O 与 async
 //!
 //! [`resolve_project_trusted`] 是 async 函数（需要 await 扩展与 UI），但 [`ProjectTrustStore`]
-//! 的读写是同步的：锁竞争时 `auth::lock` 的 `std::thread::sleep` 重试（最多 9 次 × 20 ms）
-//! 发生在调用者的执行器线程上。正常路径（无竞争）只有普通文件 I/O。
+//! 的读写是同步的。锁竞争时，`auth::lock` 最多尝试 10 次，两次尝试之间用 `std::thread::sleep`
+//! 睡眠 20 ms（最多睡眠 9 次），占用调用者的执行器线程。无竞争时只有普通文件 I/O。
 
 use std::sync::Arc;
 

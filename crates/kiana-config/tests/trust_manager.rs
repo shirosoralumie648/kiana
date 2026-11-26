@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use kiana_config::trust::manager::{
-    ProjectTrustStore, ProjectTrustUpdate, get_project_trust_options,
+    PROJECT_INSTRUCTION_FILE_CANDIDATES, ProjectTrustStore, ProjectTrustUpdate,
+    TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES, get_project_trust_options,
     has_trust_requiring_project_resources, normalize_cwd, render_trust_store_json,
 };
 use tempfile::TempDir;
@@ -142,6 +143,75 @@ fn detects_trust_requiring_project_resources() {
     fs::remove_dir_all(cwd.join(".kiana")).unwrap();
     fs::create_dir_all(cwd.join(".agents").join("skills")).unwrap();
     assert!(has_trust_requiring_project_resources(&path_string(&cwd)));
+
+    fs::remove_dir_all(cwd.join(".agents")).unwrap();
+    assert!(!has_trust_requiring_project_resources(&path_string(&cwd)));
+
+    let agents = cwd.join(".kiana").join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    assert!(has_trust_requiring_project_resources(&path_string(&cwd)));
+
+    fs::write(agents.join("x.md"), "# 模拟项目代理").unwrap();
+    assert!(has_trust_requiring_project_resources(&path_string(&cwd)));
+    assert_eq!(TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.len(), 9);
+    assert!(TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.contains(&"agents"));
+}
+
+#[test]
+fn detects_project_instruction_files_as_trust_requiring() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp_dir = TempDir::new().unwrap();
+    let _home = HomeGuard::set(&path_string(temp_dir.path()));
+    assert!(
+        !has_trust_requiring_project_resources(&path_string(temp_dir.path())),
+        "测试前提：临时目录及其真实祖先（含 TMPDIR）必须没有指令候选文件或其他信任触发资源"
+    );
+
+    let parent = temp_dir.path().join("root").join("parent");
+    let cwd = parent.join("child");
+    fs::create_dir_all(&cwd).unwrap();
+    let cwd_string = path_string(&cwd);
+
+    for name in PROJECT_INSTRUCTION_FILE_CANDIDATES {
+        let file = cwd.join(name);
+        fs::write(&file, "# 模拟项目指令").unwrap();
+        assert!(has_trust_requiring_project_resources(&cwd_string), "{name}");
+        fs::remove_file(file).unwrap();
+    }
+
+    let parent_instruction = parent.join("AGENTS.md");
+    fs::write(&parent_instruction, "# 模拟父目录指令").unwrap();
+    assert!(has_trust_requiring_project_resources(&cwd_string));
+    fs::remove_file(parent_instruction).unwrap();
+
+    let same_name_dir = cwd.join("AGENTS.md");
+    fs::create_dir(&same_name_dir).unwrap();
+    assert!(!has_trust_requiring_project_resources(&cwd_string));
+    fs::remove_dir(same_name_dir).unwrap();
+
+    let readme = cwd.join("README.md");
+    fs::write(&readme, "# 项目说明").unwrap();
+    assert!(!has_trust_requiring_project_resources(&cwd_string));
+    fs::remove_file(readme).unwrap();
+
+    fs::write(temp_dir.path().join("AGENTS.md"), "# 模拟用户主目录指令").unwrap();
+    assert!(has_trust_requiring_project_resources(&cwd_string));
+}
+
+#[test]
+fn project_instruction_candidates_are_frozen() {
+    assert_eq!(
+        PROJECT_INSTRUCTION_FILE_CANDIDATES,
+        [
+            "AGENTS.override.md",
+            "AGENTS.md",
+            "AGENTS.MD",
+            "CLAUDE.md",
+            "CLAUDE.MD",
+        ]
+    );
 }
 
 /// trust.json 的渲染字节与 TS `writeTrustFile` 一致（黄金测试；含 UTF-16 排序）。
