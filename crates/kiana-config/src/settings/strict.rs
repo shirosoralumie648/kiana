@@ -35,7 +35,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use kiana_permissions::PermissionMode;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::schema::{MAX_SAFE_INTEGER, Settings};
@@ -225,6 +225,8 @@ pub enum FieldKind {
         items: Box<FieldSchema>,
         bracketed: bool,
     },
+    /// An optional top-level settings map with per-entry validation.
+    SettingsRecord(SettingsRecord),
     /// Alternatives for settings with more than one JSON shape.
     Union(Vec<FieldSchema>),
     /// Non-negative numbers.
@@ -235,6 +237,72 @@ pub enum FieldKind {
     NumberLiterals(&'static [f64]),
     /// A boolean literal.
     BoolLiteral(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRecord {
+    Env,
+    Profiles,
+}
+
+impl SettingsRecord {
+    const ALL: [Self; 2] = [Self::Env, Self::Profiles];
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Profiles => "profiles",
+        }
+    }
+
+    pub(super) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|record| record.key() == key)
+    }
+
+    fn entry_issue(self, key: &str, value: &Value) -> Option<ValidationIssue> {
+        let expected = match self {
+            Self::Env if key.is_empty() || key.contains(['=', '\0']) => {
+                return Some(ValidationIssue::new(
+                    StrictDiagnosticKind::InvalidValue,
+                    "invalid environment variable name".to_owned(),
+                ));
+            }
+            Self::Env if value.is_string() || value.is_boolean() || value.as_f64().is_some() => {
+                return None;
+            }
+            Self::Profiles if value.is_object() => return None,
+            Self::Env => "a string, number, or boolean",
+            Self::Profiles => "an object",
+        };
+        Some(ValidationIssue::new(
+            StrictDiagnosticKind::InvalidType,
+            format!(
+                "expected {expected}, but received {}",
+                describe_value(value)
+            ),
+        ))
+    }
+
+    pub(super) fn normalize(self, value: Value) -> Option<Map<String, Value>> {
+        let Value::Object(mut entries) = value else {
+            return None;
+        };
+        entries.retain(|key, value| self.entry_issue(key, value).is_none());
+        if self == Self::Env {
+            for value in entries.values_mut() {
+                if let Some(number) = value.as_f64() {
+                    *value = Value::String(kiana_json::js_num::format_js_number(number));
+                } else if let Some(boolean) = value.as_bool() {
+                    *value = Value::String(boolean.to_string());
+                }
+            }
+        }
+        Some(entries)
+    }
+}
+
+pub(super) fn is_settings_record_path(path: &str) -> bool {
+    SettingsRecord::from_key(path.split('.').next().unwrap_or_default()).is_some()
 }
 
 /// 一个字段的 schema。
@@ -328,6 +396,10 @@ impl FieldSchema {
             items: Box::new(items),
             bracketed: true,
         })
+    }
+
+    pub(super) fn settings_record(record: SettingsRecord) -> Self {
+        Self::leaf(FieldKind::SettingsRecord(record))
     }
 
     /// 对象；`fields` 之外出现未知键会被报告。
@@ -555,6 +627,34 @@ pub fn validate_strict_settings(
     diagnostics
 }
 
+/// Validate the settings records even on otherwise lenient layer entry points.
+pub(super) fn validate_settings_records(
+    file: &Path,
+    text: &str,
+    value: &Value,
+) -> Vec<StrictDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut spans = None;
+    for record in SettingsRecord::ALL {
+        let key = record.key();
+        let Some(value) = value.get(key) else {
+            continue;
+        };
+        let spans = spans.get_or_insert_with(|| JsonSpanIndex::build(text));
+        let _: ControlFlow<()> = visit_issues(
+            value,
+            &FieldSchema::settings_record(record),
+            key,
+            ValidationMode::Strict,
+            &mut |path, issue| {
+                diagnostics.push(diagnostic_at(file, spans, path, issue));
+                ControlFlow::Continue(())
+            },
+        );
+    }
+    diagnostics
+}
+
 /// 从原始 JSON 文本解析并校验 settings。
 ///
 /// 语法错误返回 `Err`（带 `serde_json` 的 1-based 行列）；语法正确但字段有问题时返回
@@ -730,6 +830,13 @@ fn visit_issues<B>(
                 )?;
             }
         }
+        (FieldKind::SettingsRecord(record), Value::Object(object)) => {
+            for (key, value) in object {
+                if let Some(issue) = record.entry_issue(key, value) {
+                    report(&mode.child(path, key), issue)?;
+                }
+            }
+        }
         (FieldKind::Array, Value::Array(items)) => {
             if let Some(item_schema) = &schema.items {
                 for (index, item) in items.iter().enumerate() {
@@ -797,6 +904,7 @@ fn matches_kind(kind: &FieldKind, value: &Value) -> bool {
         FieldKind::Object | FieldKind::RequiredObject(_) | FieldKind::Record { .. } => {
             value.is_object()
         }
+        FieldKind::SettingsRecord(_) => value.is_object() || value.is_null(),
         FieldKind::Array => value.is_array(),
         FieldKind::StringOrArray => match value {
             Value::String(_) => true,
@@ -856,9 +964,10 @@ fn expected_type(kind: &FieldKind) -> String {
         | FieldKind::NonNegativeNumber
         | FieldKind::NonNegativeSafeInteger
         | FieldKind::NumberLiterals(_) => "number".to_owned(),
-        FieldKind::Object | FieldKind::RequiredObject(_) | FieldKind::Record { .. } => {
-            "object".to_owned()
-        }
+        FieldKind::Object
+        | FieldKind::RequiredObject(_)
+        | FieldKind::Record { .. }
+        | FieldKind::SettingsRecord(_) => "object".to_owned(),
         FieldKind::Array => "array".to_owned(),
         FieldKind::StringOrArray => "string or array of strings".to_owned(),
         FieldKind::StringOrBool => "string or boolean".to_owned(),
@@ -930,7 +1039,9 @@ fn diagnostic_at(
         issue.message,
     );
     if let Some(span) = spans.location(path) {
-        let position = if issue.kind == StrictDiagnosticKind::UnknownField {
+        let position = if issue.kind == StrictDiagnosticKind::UnknownField
+            || (issue.kind == StrictDiagnosticKind::InvalidValue && path.starts_with("env."))
+        {
             span.key
         } else {
             span.value

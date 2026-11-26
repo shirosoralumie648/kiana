@@ -707,8 +707,8 @@ fn settings_accept_every_literal_and_union_branch() {
 }
 
 #[test]
-fn settings_input_mirrors_the_61_top_level_properties() {
-    // 顺序即 `SettingsSchema.properties` 的键序（TS 侧 `Object.keys(SettingsSchema.properties)`）。
+fn settings_input_mirrors_the_63_top_level_properties() {
+    // 既有字段沿用 `SettingsSchema.properties` 的顺序，Kiana 新字段追加在末尾。
     let expected = [
         "$schema",
         "lastChangelogVersion",
@@ -771,9 +771,11 @@ fn settings_input_mirrors_the_61_top_level_properties() {
         "fullscreenWheelScrollLines",
         "queueMode",
         "websockets",
+        "env",
+        "profiles",
     ];
     assert_eq!(SettingsInput::known_keys(), expected);
-    assert_eq!(SettingsInput::known_keys().len(), 61);
+    assert_eq!(SettingsInput::known_keys().len(), 63);
 
     // 运行期视图去掉两个旧字段，其余顺序不变。
     let expected_runtime: Vec<&str> = expected
@@ -782,7 +784,7 @@ fn settings_input_mirrors_the_61_top_level_properties() {
         .filter(|key| *key != "queueMode" && *key != "websockets")
         .collect();
     assert_eq!(Settings::known_keys(), expected_runtime);
-    assert_eq!(Settings::known_keys().len(), 59);
+    assert_eq!(Settings::known_keys().len(), 61);
 
     // `SettingsInput` 接受 input-only 的字段形状。
     let input: SettingsInput = serde_json::from_value(json!({

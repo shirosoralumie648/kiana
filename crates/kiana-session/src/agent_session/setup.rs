@@ -2,18 +2,11 @@
 //! Core 在构建及更新会话时使用这些函数，并通过流包装器执行请求策略。
 
 use super::*;
+use kiana_config::settings::SettingsScope;
 
 // ============================================================================
 // 配置层与执行策略接线
 // ============================================================================
-
-/// 把一个作用域的 `Settings` 投影成配置层的 JSON 值。
-///
-/// `Settings` 的 `Serialize` 只写出显式配置过的键（`None` 与未出现的键不输出），
-/// 因此可以直接作为一层参与合并。
-fn settings_layer_value(settings: &kiana_config::settings::schema::Settings) -> JsonValue {
-    serde_json::to_value(settings).unwrap_or(JsonValue::Null)
-}
 
 /// 把一层配置里的 `permissions` 规范成“`null` = 没有值”。
 ///
@@ -68,12 +61,12 @@ pub(super) fn load_session_config_layers(
     if !settings_manager.load_policy().skip_user_project_local {
         layers.push(ConfigLayer::new(
             ConfigLayerSource::User,
-            settings_layer_value(&settings_manager.get_global_settings()),
+            settings_manager.scoped_config_layer_value(SettingsScope::Global),
         ));
         if settings_manager.is_project_trusted() {
             layers.push(ConfigLayer::new(
                 ConfigLayerSource::Project,
-                settings_layer_value(&settings_manager.get_project_settings()),
+                settings_manager.scoped_config_layer_value(SettingsScope::Project),
             ));
             let local_path =
                 kiana_config::settings::permissions::local_settings_path(Path::new(cwd));

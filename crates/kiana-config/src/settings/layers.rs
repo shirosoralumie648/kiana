@@ -63,10 +63,12 @@ use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
 use crate::settings::schema::Settings;
 use crate::settings::strict::{
-    FieldSchema, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition, TextRange,
-    parse_strict_settings, strict_settings_schema, validate_strict_settings,
+    FieldSchema, SettingsRecord, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
+    TextRange, is_settings_record_path, parse_strict_settings, strict_settings_schema,
+    validate_settings_records, validate_strict_settings,
 };
 use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
+use crate::settings::{SettingsManager, SettingsScope};
 
 /// 可注入的主机与用户配置路径。项目文件从调用方提供的 cwd 解析。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,14 +322,15 @@ pub struct ConfigLayer {
     pub path: Option<PathBuf>,
     /// 解析后的 JSON 对象。非对象输入会被规范化为空对象并记录诊断。
     pub value: Value,
-    /// 严格诊断（宽松加载时为空）。
+    /// Schema 诊断。宽松加载仍会检查 `env` 和 `profiles`。
     pub diagnostics: Vec<StrictDiagnostic>,
 }
 
 impl ConfigLayer {
     /// 从内存 JSON 值构造。非对象根会被规范化为 `{}`。
     pub fn new(source: ConfigLayerSource, value: Value) -> Self {
-        let (value, diagnostics) = normalize_root(None, value, source.is_strict_by_default());
+        let (value, mut diagnostics) = normalize_root(None, value, source.is_strict_by_default());
+        diagnostics.extend(validate_settings_records(Path::new("<memory>"), "", &value));
         Self {
             source,
             path: None,
@@ -338,7 +341,13 @@ impl ConfigLayer {
 
     /// 带文件路径的内存层。
     pub fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.path = Some(path.into());
+        let path = path.into();
+        for diagnostic in &mut self.diagnostics {
+            if is_settings_record_path(&diagnostic.key_path) {
+                diagnostic.file = path.clone();
+            }
+        }
+        self.path = Some(path);
         self
     }
 
@@ -421,13 +430,19 @@ impl ConfigLayer {
                 )?
             }
         };
-        if warn && mode == LayerLoadMode::Lenient && !text.trim().is_empty() {
+        if mode == LayerLoadMode::Lenient && !text.trim().is_empty() {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            diagnostics = validate_strict_settings(path, text, &value, resolved_layer_schema());
+            diagnostics = if warn {
+                validate_strict_settings(path, text, &value, resolved_layer_schema())
+            } else {
+                validate_settings_records(path, text, &value)
+            };
         }
         // 从文件加载时就确定严重性，直接读取层诊断和读取合并诊断的调用方看到相同结果。
         for diagnostic in &mut diagnostics {
-            diagnostic.severity = severity_for_source(source);
+            if !is_settings_record_path(&diagnostic.key_path) {
+                diagnostic.severity = severity_for_source(source);
+            }
         }
         if migrate && (mode == LayerLoadMode::Lenient || value.is_object()) {
             value = migrate_scope_value(value)
@@ -525,14 +540,34 @@ impl ConfigLayer {
     }
 }
 
+impl SettingsManager {
+    /// Project a scope into a session layer, preserving raw settings records for validation.
+    pub fn scoped_config_layer_value(&self, scope: SettingsScope) -> Value {
+        let state = self.read_state();
+        let snapshot = match scope {
+            SettingsScope::Global => &state.global_settings,
+            SettingsScope::Project => &state.project_settings,
+        };
+        let mut value = serde_json::to_value(&snapshot.typed).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            for key in ["env", "profiles"] {
+                if let Some(raw) = snapshot.raw.get(key) {
+                    object.insert(key.to_owned(), raw.clone());
+                }
+            }
+        }
+        value
+    }
+}
+
 fn resolved_layer_schema() -> &'static FieldSchema {
     static SCHEMA: OnceLock<FieldSchema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         let mut schema = strict_settings_schema();
-        // WP01/WP02 的文件元数据在合并前消费，不属于公开的设置字段表。
-        for key in ["settingsVersion", "profiles"] {
-            schema.fields.insert(key.to_string(), FieldSchema::any());
-        }
+        // settingsVersion 是文件元数据，不属于公开的设置字段表。
+        schema
+            .fields
+            .insert("settingsVersion".to_string(), FieldSchema::any());
         schema
     })
 }
@@ -1036,14 +1071,25 @@ fn merge_value_into(
             merge_default_tools_into(base, overlay, source, merge);
             continue;
         }
+        if !preserve_raw
+            && depth == 1
+            && let Some(record) = SettingsRecord::from_key(&path)
+        {
+            if let Some(entries) = record.normalize(overlay.clone()) {
+                merge_settings_record_into(base, entries, &path, source, &mut merge.origins);
+            }
+            continue;
+        }
         match (base, overlay) {
             (Value::Object(base_object), Value::Object(overlay_object)) => {
                 // 先按高层键顺序追加新键，再借用子值放入遍历栈。
                 for (key, value) in overlay_object {
                     let is_metadata = depth == 0
                         && path.is_empty()
-                        && matches!(key.as_str(), "$schema" | "settingsVersion" | "profiles");
-                    if preserve_raw || (!value.is_null() && !is_metadata) {
+                        && matches!(key.as_str(), "$schema" | "settingsVersion");
+                    let invalid_record =
+                        depth == 0 && !value.is_object() && SettingsRecord::from_key(key).is_some();
+                    if preserve_raw || (!value.is_null() && !is_metadata && !invalid_record) {
                         base_object.entry(key.clone()).or_insert(Value::Null);
                     }
                 }
@@ -1087,6 +1133,29 @@ fn merge_value_into(
                 *base = clone_value(overlay);
                 record_tree_origins(&mut merge.origins, &path, base, source);
             }
+        }
+    }
+}
+
+fn merge_settings_record_into(
+    base: &mut Value,
+    entries: Map<String, Value>,
+    path: &str,
+    source: ConfigLayerSource,
+    origins: &mut BTreeMap<String, ConfigLayerSource>,
+) {
+    if !base.is_object() {
+        *base = Value::Object(Map::new());
+    }
+    if let Value::Object(base) = base {
+        for (key, entry) in entries {
+            let path = child_key_path(path, &key);
+            if base.contains_key(&key) {
+                clear_descendant_origins(origins, &path);
+            }
+            record_tree_origins(origins, &path, &entry, source);
+            origins.insert(path, source);
+            base.insert(key, entry);
         }
     }
 }
@@ -2211,7 +2280,11 @@ mod tests {
             resolved.value()["permissions"]["rules"],
             json!([{"tool": "read"}])
         );
-        for key in ["profiles", "$schema", "settingsVersion"] {
+        assert_eq!(
+            resolved.value()["profiles"],
+            json!({"ci": {"theme": null, "defaultModel": "model-b"}})
+        );
+        for key in ["$schema", "settingsVersion"] {
             assert!(resolved.value().get(key).is_none(), "{key}");
         }
     }

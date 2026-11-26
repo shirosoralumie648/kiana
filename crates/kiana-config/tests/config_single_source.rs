@@ -211,6 +211,8 @@ async fn all_typed_keys_come_from_merged_layers() {
             transport,
             &[("/websockets", "websockets")]
         ),
+        key_case!("env", {"CI": true}, "env", json!({"CI": "true"}), env, &[]),
+        key_case!("profiles", {"ci": {"theme": "dark"}}, profiles),
     ];
 
     let known_keys: BTreeSet<_> = Settings::known_keys()
@@ -364,7 +366,7 @@ fn builtin_layer_is_prefilled_and_fingerprint_stable() {
 }
 
 fn assert_no_metadata(resolved: &MergedConfig) {
-    for key in ["$schema", "settingsVersion", "profiles"] {
+    for key in ["$schema", "settingsVersion"] {
         assert!(resolved.value().get(key).is_none(), "{key}");
         assert!(resolved.origin(key).is_none(), "{key}");
         let prefix = format!("{key}.");
@@ -414,7 +416,14 @@ fn metadata_keys_never_enter_effective_config() {
     assert_no_metadata(&manager.resolved());
     assert!(manager.get_settings().schema.is_none());
     assert!(manager.get_settings().raw("settingsVersion").is_none());
-    assert!(manager.get_settings().raw("profiles").is_none());
+    assert_eq!(
+        manager.get_settings().raw("profiles"),
+        Some(json!({
+            "user": {"theme": "light"},
+            "project": {"theme": "dark"},
+            "local": {"theme": "system"},
+        }))
+    );
     assert_eq!(
         manager.get_global_settings().schema.as_deref(),
         Some("https://example/user.json")
@@ -452,6 +461,10 @@ fn metadata_keys_never_enter_effective_config() {
         .resolve()
         .unwrap();
     assert_no_metadata(&local_only);
+    assert_eq!(
+        local_only.value()["profiles"],
+        json!({"local": {"theme": "system"}})
+    );
     assert_eq!(local_only.origin("theme"), Some(ConfigLayerSource::Local));
 }
 

@@ -44,6 +44,7 @@
 //!    （对应 TS 迁移在 `in` 运算符处抛 TypeError）。
 //! 2. `from_map` 按字段声明顺序 `shift_remove` 每个已知键：值为 `null` 或无法解析成声明
 //!    类型时把原值放进 `extra`，成功则写入类型化字段。
+//!    `env` 和 `profiles` 使用各自的解析规则，只保留可接受的条目。
 //! 3. 已知键处理完后，剩余键（未知键）按输入顺序追加到 `extra`。嵌套对象重复同一过程，
 //!    但它只接受 JSON 对象：形状不对时反序列化失败，错误由父级 `from_map` 捕获并把整个
 //!    原值放进父对象的 `extra`。
@@ -69,7 +70,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use super::strict::{FieldSchema, validate_known_schema};
+use super::strict::{FieldSchema, SettingsRecord, validate_known_schema};
 
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
 /// "xhigh" | "max"`）。复用 kiana-ai 的 7 值枚举，serde 表示与 TS 相同。
@@ -123,6 +124,7 @@ impl<T: FieldTypeSchema> FieldTypeSchema for IndexMap<String, T> {
 /// 每个字段写作 `field: Type = "jsonName"`。生成的结构体字段类型是 `Option<Type>`，
 /// 并实现 `Serialize`/`Deserialize`（宽松解析）、`known_keys`、`field_schema` 与 `raw`。
 /// 数字范围等附加约束可用 `=> schema` 声明，且不影响宽松反序列化。
+/// 可在 schema 后加 `; parser`，用字段专用解析器替代默认的原值回退。
 /// 结构体名前写 `top_level` 时额外接受顶层 JSON 数组（settings.json 的 `JSON.parse`
 /// 语义，见该分支注释）；嵌套对象不在此列。
 ///
@@ -151,14 +153,14 @@ macro_rules! settings_object {
         pub struct $name:ident {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty = $key:literal $(=> $schema:expr)?,
+                $field:ident : $ty:ty = $key:literal $(=> $schema:expr $(; $parse:path)?)?,
             )*
         }
     ) => {
         settings_object!(@object $(#[$struct_meta])* pub struct $name [] {
             $(
                 $(#[$field_meta])*
-                $field : $ty = $key $(=> $schema)?,
+                $field : $ty = $key $(=> $schema $(; $parse)?)?,
             )*
         });
 
@@ -186,14 +188,14 @@ macro_rules! settings_object {
         pub struct $name:ident $( (required: [$($required:literal),+]) )? {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty = $key:literal $(=> $schema:expr)?,
+                $field:ident : $ty:ty = $key:literal $(=> $schema:expr $(; $parse:path)?)?,
             )*
         }
     ) => {
         settings_object!(@object $(#[$struct_meta])* pub struct $name [$($($required),+)?] {
             $(
                 $(#[$field_meta])*
-                $field : $ty = $key $(=> $schema)?,
+                $field : $ty = $key $(=> $schema $(; $parse)?)?,
             )*
         });
 
@@ -215,7 +217,7 @@ macro_rules! settings_object {
         pub struct $name:ident [$($required:literal),*] {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty = $key:literal $(=> $schema:expr)?,
+                $field:ident : $ty:ty = $key:literal $(=> $schema:expr $(; $parse:path)?)?,
             )*
         }
     ) => {
@@ -237,8 +239,8 @@ macro_rules! settings_object {
             /// 全部 schema 已知键（JSON 名称，声明顺序）。
             ///
             /// 顺序即结构体声明顺序（= `settings-schema.ts` 的属性顺序）：
-            /// `tests/config_schemas.rs` 逐个锁定 `SettingsInput` 的 61 项与 `Settings`
-            /// 的 59 项，调整声明顺序会让该测试失败。
+            /// `tests/config_schemas.rs` 逐个锁定 `SettingsInput` 的 63 项与 `Settings`
+            /// 的 61 项，调整声明顺序会让该测试失败。
             pub fn known_keys() -> &'static [&'static str] {
                 &[$($key),*]
             }
@@ -261,19 +263,8 @@ macro_rules! settings_object {
             pub fn from_map(mut raw: IndexMap<String, Value>) -> Self {
                 let mut parsed = Self::default();
                 $(
-                    // 取出并删除该已知键：成功则类型化；`null` 与解析失败都把原值放进
-                    // `extra`。
                     if let Some(raw_value) = raw.shift_remove($key) {
-                        if raw_value.is_null() {
-                            parsed.extra.insert($key.to_string(), raw_value);
-                        } else {
-                            match serde_json::from_value::<$ty>(raw_value.clone()) {
-                                Ok(value) => parsed.$field = Some(value),
-                                Err(_) => {
-                                    parsed.extra.insert($key.to_string(), raw_value);
-                                }
-                            }
-                        }
+                        settings_object!(@parse_field parsed, $field, $ty, $key, raw_value $(, $schema $(; $parse)?)?);
                     }
                 )*
                 // 剩下的是未知键，保持它们在输入中的相对顺序。
@@ -336,6 +327,21 @@ macro_rules! settings_object {
                     map.serialize_entry(key, raw)?;
                 }
                 map.end()
+            }
+        }
+    };
+    (@parse_field $parsed:ident, $field:ident, $ty:ty, $key:literal, $value:ident, $schema:expr; $parse:path) => {
+        $parsed.$field = $parse($value);
+    };
+    (@parse_field $parsed:ident, $field:ident, $ty:ty, $key:literal, $value:ident $(, $schema:expr)?) => {
+        if $value.is_null() {
+            $parsed.extra.insert($key.to_string(), $value);
+        } else {
+            match serde_json::from_value::<$ty>($value.clone()) {
+                Ok(value) => $parsed.$field = Some(value),
+                Err(_) => {
+                    $parsed.extra.insert($key.to_string(), $value);
+                }
             }
         }
     };
@@ -1003,8 +1009,17 @@ impl FieldTypeSchema for SkillsInput {
 }
 
 // ---------------------------------------------------------------------------
-// SettingsInput / Settings（§2.8.3，61 个顶层字段的声明顺序）
+// SettingsInput / Settings（§2.8.3，顶层字段的声明顺序）
 // ---------------------------------------------------------------------------
+
+fn parse_env(value: Value) -> Option<IndexMap<String, Value>> {
+    Some(SettingsRecord::Env.normalize(value)?.into_iter().collect())
+}
+
+fn parse_profiles(value: Value) -> Option<IndexMap<String, Value>> {
+    let entries = SettingsRecord::Profiles.normalize(value)?;
+    Some(entries.into_iter().collect())
+}
 
 settings_object! {
     top_level
@@ -1075,6 +1090,8 @@ settings_object! {
         fullscreen_wheel_scroll_lines: FullscreenWheelScrollLines = "fullscreenWheelScrollLines",
         queue_mode: SteeringMode = "queueMode",
         websockets: bool = "websockets",
+        env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
+        profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
     }
 }
 
@@ -1147,6 +1164,8 @@ settings_object! {
         fullscreen_scrollbar: FullscreenScrollbar = "fullscreenScrollbar",
         fullscreen_copy_on_select: bool = "fullscreenCopyOnSelect",
         fullscreen_wheel_scroll_lines: FullscreenWheelScrollLines = "fullscreenWheelScrollLines",
+        env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
+        profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
     }
 }
 
@@ -1209,4 +1228,24 @@ pub fn settings_schema_accepts(value: &Value) -> bool {
 pub fn validate_settings_schema(value: &Value) -> Result<(), SettingsSchemaError> {
     validate_known_schema(value, &SettingsInput::schema())
         .map_err(|(path, message)| SettingsSchemaError::new(path, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_key_matches_snapshot() {
+        let expected = FieldSchema::settings_record(SettingsRecord::Env);
+        assert_eq!(SettingsInput::field_schema("env").as_ref(), Some(&expected));
+        assert_eq!(Settings::field_schema("env"), Some(expected));
+
+        let raw = kiana_json::js_parse::parse(r#"{"env":{"Z":1.0,"A":true}}"#).unwrap();
+        let parsed: SettingsInput = serde_json::from_value(raw).unwrap();
+        let env = Value::Object(parsed.env.unwrap().into_iter().collect());
+        assert_eq!(
+            kiana_json::js_object::stringify(&env),
+            r#"{"Z":"1","A":"true"}"#
+        );
+    }
 }

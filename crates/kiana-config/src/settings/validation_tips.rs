@@ -29,6 +29,17 @@ pub(super) fn for_diagnostic(key_path: &str, kind: StrictDiagnosticKind) -> Vali
             InvalidType,
         ) => Some(r#"Use an array of directory paths, such as ["./src", "/tmp/workspace"]."#),
         ("hooks", InvalidType) => Some("Use an object whose keys are hook event names."),
+        ("env", InvalidType) => Some("Use an object whose keys are environment variable names."),
+        ("profiles", InvalidType) => Some("Use an object whose keys are profile names."),
+        (path, InvalidType) if path.starts_with("env.") => {
+            Some("Use a string, number, or boolean for the variable value.")
+        }
+        (path, InvalidValue) if path.starts_with("env.") => {
+            Some(r#"Use a non-empty environment variable name without "=" or NUL."#)
+        }
+        (path, InvalidType) if path.starts_with("profiles.") => {
+            Some("Use a JSON object for the profile definition.")
+        }
         _ => None,
     };
 

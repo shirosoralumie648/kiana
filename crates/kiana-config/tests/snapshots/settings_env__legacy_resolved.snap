@@ -1,0 +1,5 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: legacy_resolved
+---
+{"theme":"dark","defaultModel":"project-model","compaction":{"enabled":false,"reserveTokens":4096,"keepRecentTokens":8192}}

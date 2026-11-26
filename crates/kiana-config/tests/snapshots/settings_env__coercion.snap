@@ -1,0 +1,15 @@
+---
+source: crates/kiana-config/tests/settings_env.rs
+expression: coercion
+---
+"  a\nb  " => "  a\nb  " (warnings: 0)
+"" => "" (warnings: 0)
+42 => "42" (warnings: 0)
+1.0 => "1" (warnings: 0)
+1e21 => "1e+21" (warnings: 0)
+-0 => "0" (warnings: 0)
+true => "true" (warnings: 0)
+false => "false" (warnings: 0)
+null => (ignored) (warnings: 1)
+[] => (ignored) (warnings: 1)
+{} => (ignored) (warnings: 1)

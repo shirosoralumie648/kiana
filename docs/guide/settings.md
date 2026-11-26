@@ -50,7 +50,7 @@ $EDITOR ~/.kiana/agent/settings.json
 | --- | --- | --- | --- |
 | 用户（全局）设置 | `~/.kiana/agent/settings.json` | 个人偏好，作用于所有项目 | 总是读取；`KIANA_CODING_AGENT_DIR` 可改配置目录 |
 | 项目设置 | `<项目>/.kiana/settings.json` | 项目共享配置，通常提交到仓库 | 仅在项目受信任时读取 |
-| 项目本地设置 | `<项目>/.kiana/settings.local.json` | 机器本地配置，通常加入 `.gitignore` | 仅在项目受信任时读取；作为 local 配置层参与 `permissions`、`hooks` 等分层合并，类型化 Settings 键不从该文件读取 |
+| 项目本地设置 | `<项目>/.kiana/settings.local.json` | 机器本地配置，通常加入 `.gitignore` | 仅在项目受信任时读取，作为 local 配置层参与 `permissions`、`hooks`、`env`、`profiles` 等键的合并 |
 
 `<agentDir>` 默认为 `~/.kiana/agent`，可用环境变量 `KIANA_CODING_AGENT_DIR` 覆盖。
 
@@ -59,7 +59,7 @@ $EDITOR ~/.kiana/agent/settings.json
 1. **用户 → 项目**：同一个键以项目值为准。
 2. **嵌套对象递归合并**：例如用户设置 `compaction.enabled`，项目只设置 `compaction.reserveTokens`，两者都会生效。
 3. **普通数组整体替换**：高层数组替换低层数组；`defaultTools` 是例外，纯 `+name` / `-name` 列表会追加到继承列表。
-4. **项目本地只参与分层配置**：`settings.local.json` 作为 local 配置层参与 `permissions`、`hooks` 等读取；类型化 Settings 键（`theme`、`defaultModel` 等）不从该文件读取，请写进 `settings.json`。
+4. **项目本地只参与分层配置**：`settings.local.json` 作为 local 配置层参与分层合并。`theme`、`defaultModel` 等日常偏好请写进 `settings.json`。
 5. **权限数组合并**：`permissions.rules`、`allow`、`deny`、`ask`、`addDirs` 等跨层取并集（去重）；`permissions.mode` 以项目本地层为准。
 6. **命令行 flag 覆盖本次运行**：例如 `--tui-mode`、`--permission-mode`、`--thinking`、`--use-theme` 只影响当前进程，不写回设置文件。
 
@@ -176,7 +176,7 @@ $EDITOR ~/.kiana/agent/settings.json
 
 ## 顶层键参考
 
-`schema` 声明了 59 个类型化顶层键。下表“已知默认”只列出 `SETTINGS_DEFAULTS` 中明确存在的值；`—` 表示没有可确认的全局默认，由 getter 或调用方决定，不要把它当作“空值”。`permissions`、`hooks`、`cron` 等不在 59 个类型化键中，见后文“schema 之外、运行期会读取的键”。
+`schema` 声明了 61 个类型化顶层键。下表“已知默认”只列出 `SETTINGS_DEFAULTS` 中明确存在的值；`—` 表示没有可确认的全局默认，由 getter 或调用方决定，不要把它当作“空值”。`permissions`、`hooks`、`cron` 等不在 61 个类型化键中，见后文“schema 之外、运行期会读取的键”。
 
 ### 模型与思考
 
@@ -266,6 +266,12 @@ $EDITOR ~/.kiana/agent/settings.json
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `$schema` | string | — | 可选的 JSON Schema 引用；运行期不读取其值 |
+| `env` | object | — | 按变量名合并，高层覆盖同名变量。字符串保持原样，数字和布尔值转为字符串，例如 `1.0` 变成 `"1"`，`true` 变成 `"true"`。 |
+| `profiles` | object | — | 按名称合并配置档，高层整体替换同名配置档。每个配置档必须是对象，内部原样保留。 |
+
+`env` 的变量名须为非空字符串，且不能含 `=` 或 NUL 字符。非法变量名，以及值为 `null`、数组或对象的变量条目，都会触发警告并被忽略。`profiles` 的非对象成员也会触发警告并被忽略。两个键的顶层值须为对象或 `null`，其他类型会触发警告并忽略整个键。顶层 `null` 表示当前层未提供该键，低层的值继续保留。
+
+`env` 的值经校验后保存在分层配置中，尚未注入子进程。现有设置文件无需迁移。要回滚，从设置文件删除 `env` 和 `profiles`。
 
 ## 嵌套键参考
 
@@ -370,7 +376,7 @@ $EDITOR ~/.kiana/agent/settings.json
 
 ## schema 之外、运行期会读取的键
 
-以下键不在 59 个类型化顶层键中，但会通过原始 JSON 读取。它们没有类型化 schema 校验，写错时不会在加载阶段报错。
+以下键不在 61 个类型化顶层键中，但会通过原始 JSON 读取。它们没有类型化 schema 校验，写错时不会在加载阶段报错。
 
 | 键 | 形状 | 说明 |
 | --- | --- | --- |
@@ -426,13 +432,13 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 
 没有 `permissions` 配置（也没有环境变量或命令行覆盖）时，产品会直接安装 `workspace` 模式的工作区审批引擎，而不是枚举里的 `Default`；只有显式 `mode: "off"`（或 `off` 的同义值）才会关闭权限引擎。
 
-`permissions` 不是 `Settings` schema 的 59 个类型化键之一；它通过原始 JSON 读取。项目设置与项目本地设置合并时，规则数组取并集，`mode` 以项目本地为准。完整行为见 [权限与审批](permissions.md)。
+`permissions` 通过原始 JSON 读取，独立于 `Settings` schema 的 61 个类型化键。项目设置与项目本地设置合并时，规则数组取并集，`mode` 以项目本地为准。完整行为见 [权限与审批](permissions.md)。
 
 ## 未知键保留
 
 - 用户设置与项目设置按宽松模式加载：未知顶层键不会报错，会保存在内存的原始值区（`extra`）中。
 - 写回采用“只覆盖本会话修改过的字段”的选择性持久化，因此磁盘上其它字段以及未修改的未知键会保留。
-- 已知键类型不符或为 `null` 时也会保留原始值，getter 按 JS 语义回退；不要把 `null` 当作“删除该键”的可靠方式。
+- `env` 和 `profiles` 使用上文的类型校验和分层合并规则。其余已知键即使类型不符或为 `null` 也会保留原始值，getter 按 JS 语义回退。
 - 系统/管理员层默认启用严格诊断：未知字段会带文件、行列与 key path 记录到诊断里，但诊断不阻止该层参与合并。
 - 未知键不会被 schema 校验，也不会获得默认值；写错名字不会生效，也不会自动纠正。
 
