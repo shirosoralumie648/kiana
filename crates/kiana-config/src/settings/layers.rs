@@ -650,6 +650,7 @@ enum MergeMode {
     #[default]
     Layered,
     SettingsV0,
+    CliOverlay,
 }
 
 /// 多层配置集合。
@@ -1005,7 +1006,7 @@ pub(super) fn merge_cli_overlay(base: &mut Value, overlay: &Value) {
         "",
         ConfigLayerSource::CliFlag,
         &mut MergeState::default(),
-        MergeMode::Layered,
+        MergeMode::CliOverlay,
     );
 }
 
@@ -1017,9 +1018,18 @@ fn merge_value_into(
     merge: &mut MergeState,
     mode: MergeMode,
 ) {
+    let preserve_raw = matches!(mode, MergeMode::CliOverlay);
+    let clone_value = if preserve_raw {
+        Value::clone
+    } else {
+        clone_without_null_keys
+    };
     let mut pending = vec![(base, overlay, path.to_string(), 0)];
     while let Some((base, overlay, path, depth)) = pending.pop() {
         if overlay.is_null() {
+            if preserve_raw {
+                *base = Value::Null;
+            }
             continue;
         }
         if depth == 1 && path == "defaultTools" {
@@ -1033,7 +1043,7 @@ fn merge_value_into(
                     let is_metadata = depth == 0
                         && path.is_empty()
                         && matches!(key.as_str(), "$schema" | "settingsVersion" | "profiles");
-                    if !value.is_null() && !is_metadata {
+                    if preserve_raw || (!value.is_null() && !is_metadata) {
                         base_object.entry(key.clone()).or_insert(Value::Null);
                     }
                 }
@@ -1055,7 +1065,7 @@ fn merge_value_into(
                     indices.entry(canonical_json(item)).or_insert(index);
                 }
                 for overlay_item in overlay_items {
-                    let item = clone_without_null_keys(overlay_item);
+                    let item = clone_value(overlay_item);
                     let index = *indices.entry(canonical_json(&item)).or_insert_with(|| {
                         let index = base_items.len();
                         base_items.push(item);
@@ -1074,7 +1084,7 @@ fn merge_value_into(
                 if !base.is_null() {
                     clear_descendant_origins(&mut merge.origins, &path);
                 }
-                *base = clone_without_null_keys(overlay);
+                *base = clone_value(overlay);
                 record_tree_origins(&mut merge.origins, &path, base, source);
             }
         }
@@ -1083,7 +1093,7 @@ fn merge_value_into(
 
 fn concat_layer_arrays(path: &str, mode: MergeMode) -> bool {
     array_merge_mode(path) == ArrayMergeMode::ConcatDedup
-        && (matches!(mode, MergeMode::Layered)
+        && (matches!(mode, MergeMode::Layered | MergeMode::CliOverlay)
             || path.starts_with("permissions.")
             || path.starts_with("hooks.")
             || matches!(
@@ -2149,6 +2159,61 @@ mod tests {
 
     fn layer(source: ConfigLayerSource, value: Value) -> ConfigLayer {
         ConfigLayer::new(source, value)
+    }
+
+    #[test]
+    fn cli_overlay_preserves_metadata_and_nulls_until_resolution() {
+        let mut cli = json!({});
+        merge_cli_overlay(
+            &mut cli,
+            &json!({
+                "$schema": "settings.schema.json",
+                "settingsVersion": 1,
+                "profiles": {"ci": {"theme": "dark"}},
+                "theme": "dark",
+                "compaction": {"enabled": false},
+                "permissions": {"rules": [{"tool": "read", "reason": null}]},
+            }),
+        );
+        merge_cli_overlay(
+            &mut cli,
+            &json!({
+                "profiles": {"ci": {"theme": null, "defaultModel": "model-b"}},
+                "theme": null,
+                "compaction": {"enabled": null, "reserveTokens": null},
+                "permissions": {"rules": [{"tool": "read", "reason": null}]},
+            }),
+        );
+        assert_eq!(
+            cli,
+            json!({
+                "$schema": "settings.schema.json",
+                "settingsVersion": 1,
+                "profiles": {"ci": {"theme": null, "defaultModel": "model-b"}},
+                "theme": null,
+                "compaction": {"enabled": null, "reserveTokens": null},
+                "permissions": {"rules": [{"tool": "read", "reason": null}]},
+            })
+        );
+
+        let resolved = ConfigLayers::new()
+            .with_layer(layer(
+                ConfigLayerSource::User,
+                json!({"theme": "light", "compaction": {"enabled": true}}),
+            ))
+            .with_layer(layer(ConfigLayerSource::CliFlag, cli))
+            .resolve()
+            .unwrap();
+        assert_eq!(resolved.value()["theme"], "light");
+        assert_eq!(resolved.origin("theme"), Some(ConfigLayerSource::User));
+        assert_eq!(resolved.value()["compaction"], json!({"enabled": true}));
+        assert_eq!(
+            resolved.value()["permissions"]["rules"],
+            json!([{"tool": "read"}])
+        );
+        for key in ["profiles", "$schema", "settingsVersion"] {
+            assert!(resolved.value().get(key).is_none(), "{key}");
+        }
     }
 
     #[test]

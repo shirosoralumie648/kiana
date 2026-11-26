@@ -37,13 +37,12 @@ pub(super) fn sanitize_config_layer_value(mut value: JsonValue) -> JsonValue {
 
 /// 组装本会话的配置层。
 ///
-/// - System / Managed / Enterprise 从标准位置读文件（`/etc/kiana/...`）；这是 managed
-///   policy 的唯一来源，`SettingsManager` 不认识这些层。
+/// - System / Managed / Enterprise 从标准位置读文件（`/etc/kiana/...`）。
 /// - User / Project 使用 `SettingsManager` 已加载的值：文件后端与内存后端（测试、SDK）
 ///   因此走同一条路径；重复读盘会让内存 manager 的设置丢失，也会让测试依赖宿主
 ///   `~/.kiana/settings.json`。
-/// - Local 是 `SettingsManager` 不读的 `<cwd>/.kiana/settings.local.json`；项目未受信时
-///   跳过，避免项目通过 local 给自己授予 `bypass`。
+/// - Local 从 `<cwd>/.kiana/settings.local.json` 读取。项目未受信时跳过 Project / Local。
+/// - 加载策略可以跳过 User / Project / Local。显式 CliFlag / Session 覆盖保留原始值。
 pub(super) fn load_session_config_layers(
     settings_manager: &SettingsManager,
     cwd: &str,
@@ -66,27 +65,33 @@ pub(super) fn load_session_config_layers(
             Err(error) => errors.push(error),
         }
     }
-    layers.push(ConfigLayer::new(
-        ConfigLayerSource::User,
-        settings_layer_value(&settings_manager.get_global_settings()),
-    ));
-    if settings_manager.is_project_trusted() {
+    if !settings_manager.load_policy().skip_user_project_local {
         layers.push(ConfigLayer::new(
-            ConfigLayerSource::Project,
-            settings_layer_value(&settings_manager.get_project_settings()),
+            ConfigLayerSource::User,
+            settings_layer_value(&settings_manager.get_global_settings()),
         ));
-        let local_path = kiana_config::settings::permissions::local_settings_path(Path::new(cwd));
-        match ConfigLayer::load_file(
-            ConfigLayerSource::Local,
-            &local_path,
-            LayerLoadMode::Lenient,
-        ) {
-            Ok(Some(layer)) => {
-                layers.push(layer);
+        if settings_manager.is_project_trusted() {
+            layers.push(ConfigLayer::new(
+                ConfigLayerSource::Project,
+                settings_layer_value(&settings_manager.get_project_settings()),
+            ));
+            let local_path =
+                kiana_config::settings::permissions::local_settings_path(Path::new(cwd));
+            match ConfigLayer::load_file(
+                ConfigLayerSource::Local,
+                &local_path,
+                LayerLoadMode::Lenient,
+            ) {
+                Ok(Some(layer)) => {
+                    layers.push(layer);
+                }
+                Ok(None) => {}
+                Err(error) => errors.push(error),
             }
-            Ok(None) => {}
-            Err(error) => errors.push(error),
         }
+    }
+    for layer in settings_manager.session_override_layers() {
+        layers.push(layer);
     }
     (layers, errors)
 }
@@ -446,4 +451,67 @@ pub(super) fn wrap_stream_with_session_policy(
             original(model, context, options).await
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiana_config::settings::load_policy::SettingsLoadPolicy;
+    use kiana_config::settings::schema::Settings;
+    use serde_json::json;
+
+    #[test]
+    fn session_layers_keep_explicit_overrides_with_no_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let manager = SettingsManager::create_with_policy(
+            cwd,
+            cwd,
+            SettingsLoadPolicy {
+                skip_user_project_local: true,
+                read_only: true,
+            },
+        );
+        manager.set_cli_overrides(json!({
+            "compaction": {"enabled": true, "reserveTokens": null},
+            "profiles": {"ci": {"theme": "dark"}},
+        }));
+        manager.push_session_layer(json!({"compaction": {"enabled": false}}));
+
+        let (layers, _) = load_session_config_layers(&manager, cwd);
+        assert!(layers.layers().iter().all(|layer| !matches!(
+            layer.source,
+            ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
+        )));
+        let cli = layers
+            .layers()
+            .iter()
+            .find(|layer| layer.source == ConfigLayerSource::CliFlag)
+            .unwrap();
+        assert_eq!(
+            cli.value["compaction"].get("reserveTokens"),
+            Some(&JsonValue::Null)
+        );
+        assert_eq!(cli.value["profiles"]["ci"]["theme"], "dark");
+
+        let resolved = layers.resolve().unwrap();
+        assert_eq!(resolved.value()["compaction"]["enabled"], false);
+        assert_eq!(
+            resolved.origin("compaction.enabled"),
+            Some(ConfigLayerSource::Session)
+        );
+
+        manager.apply_overrides(Settings {
+            theme: Some("light".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(manager.get_theme().as_deref(), Some("light"));
+        let (layers, _) = load_session_config_layers(&manager, cwd);
+        assert!(
+            !layers
+                .layers()
+                .iter()
+                .any(|layer| layer.source == ConfigLayerSource::CliFlag)
+        );
+    }
 }

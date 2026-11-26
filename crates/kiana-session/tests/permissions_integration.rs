@@ -15,6 +15,7 @@ use kiana_ai::providers::faux::{
 };
 use kiana_ai::types::{Message, StopReason};
 use kiana_config::settings::schema::Settings;
+use kiana_config::settings::{ConfigPaths, SettingsManager};
 use kiana_permissions::{
     PermissionEngine, PermissionFlags, PermissionMode, PermissionRequest, PermissionRule,
     RuleDecision,
@@ -30,6 +31,32 @@ fn settings_with_permissions(permissions: serde_json::Value) -> Settings {
         .extra
         .insert("permissions".to_string(), permissions);
     settings
+}
+
+async fn create_local_approval_harness(
+    permissions: serde_json::Value,
+) -> (Harness, tempfile::TempDir) {
+    let project = tempfile::tempdir().expect("settings project");
+    let paths = ConfigPaths {
+        system_dir: project.path().join("system"),
+        managed_settings: project.path().join("managed-settings.json"),
+        enterprise_settings: project.path().join("enterprise-settings.json"),
+        user_settings: project.path().join("settings.json"),
+    };
+    std::fs::write(
+        &paths.user_settings,
+        kiana_json::js_object::stringify_pretty(&json!({"permissions": permissions}), 2),
+    )
+    .expect("write user settings");
+
+    let cwd = project.path().to_string_lossy();
+    let manager = SettingsManager::create_with_config_paths(&cwd, &cwd, Default::default(), &paths);
+    let harness = create_harness(HarnessOptions {
+        settings_manager: Some(manager),
+        ..Default::default()
+    })
+    .await;
+    (harness, project)
 }
 
 /// settings 里的 `permissions.mode=read-only` 会让 `execute_bash` 直接拒绝。
@@ -325,13 +352,10 @@ async fn allow_once_asks_again_on_the_next_identical_call() {
 #[tokio::test]
 async fn always_allow_local_overrides_a_configured_ask_rule() {
     run(async {
-        let harness = create_harness(HarnessOptions {
-            settings: Some(settings_with_permissions(json!({
-                "mode": "default",
-                "ask": ["bash"]
-            }))),
-            ..Default::default()
-        })
+        let (harness, project) = create_local_approval_harness(json!({
+            "mode": "default",
+            "ask": ["bash"]
+        }))
         .await;
         let ui = ScriptedUi::new(
             vec![
@@ -372,8 +396,7 @@ async fn always_allow_local_overrides_a_configured_ask_rule() {
         );
 
         // 模拟重启：只用文件里的 permissions + 原始 Ask 规则构造引擎。
-        let path =
-            kiana_config::settings::permissions::local_settings_path(harness.temp_dir.path());
+        let path = kiana_config::settings::permissions::local_settings_path(project.path());
         let permissions = kiana_config::settings::permissions::read_permissions_file(&path)
             .expect("read local settings")
             .expect("permissions written");
@@ -588,11 +611,7 @@ async fn allow_always_session_stops_further_prompts() {
 #[tokio::test]
 async fn allow_always_local_persists_a_rule_to_local_settings() {
     run(async {
-        let harness = create_harness(HarnessOptions {
-            settings: Some(settings_with_permissions(json!({"mode": "default"}))),
-            ..Default::default()
-        })
-        .await;
+        let (harness, project) = create_local_approval_harness(json!({"mode": "default"})).await;
         let ui = ScriptedUi::new(
             vec![
                 Some("Always allow".to_string()),
@@ -613,8 +632,7 @@ async fn allow_always_local_persists_a_rule_to_local_settings() {
             .await
             .expect("local always-allow must run the command");
 
-        let path =
-            kiana_config::settings::permissions::local_settings_path(harness.temp_dir.path());
+        let path = kiana_config::settings::permissions::local_settings_path(project.path());
         let permissions = kiana_config::settings::permissions::read_permissions_file(&path)
             .expect("read local settings")
             .expect("permissions written");

@@ -174,6 +174,38 @@ fn unknown_option_is_reported_on_stderr_with_exit_one() {
     );
 }
 
+#[test]
+fn no_config_with_value_exits_one() {
+    let root = create_workspace();
+    let agent = root.join("agent");
+    let settings = agent.join("settings.json");
+    let legacy = kiana_json::stringify(&serde_json::json!({
+        "apiKeys": {"anthropic": "sk-test"},
+    }));
+    fs::write(&settings, &legacy).expect("legacy settings fixture");
+    for flag in ["--no-config=true", "--no-config=false", "--no-config="] {
+        let result = run_cli(
+            env!("CARGO_BIN_EXE_kiana"),
+            &[flag],
+            &root,
+            &[],
+            "no-config-value",
+        );
+        assert_eq!(result.code, 1, "{flag}");
+        assert!(result.stdout.is_empty(), "{flag}");
+        assert_eq!(
+            result.stderr_text(),
+            "Error: --no-config does not take a value\n",
+            "{flag}"
+        );
+        assert_eq!(fs::read(&settings).unwrap(), legacy.as_bytes());
+        assert!(
+            !agent.join("auth.json").exists(),
+            "{flag}: settings migration ran"
+        );
+    }
+}
+
 /// 回归：迁移阶段的 Node fs 异常在 kiana-rpc 里同样必须映射为 `Error: <message>` + 退出码 1。
 ///
 /// TS 的 `rpc-entry.ts` 不调用 `setupCli()`，但仍然没有 catch `main()` 的错误：迁移抛出的

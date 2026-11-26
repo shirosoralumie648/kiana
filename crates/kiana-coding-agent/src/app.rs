@@ -73,14 +73,17 @@ use kiana_ai::utils::abort::AbortScope;
 use kiana_config::auth::storage::{AuthStorage, ReadOnlyAuthStorage};
 use kiana_config::auth_guidance::format_no_models_available_message;
 use kiana_config::models::resolver::{
-    ResolveCliModelOptions, resolve_cli_model, resolve_model_scope_with_diagnostics,
+    ResolveCliModelOptions, find_exact_model_reference_match, resolve_cli_model,
+    resolve_model_scope_with_diagnostics,
 };
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
 use kiana_config::settings::cli_overrides::build_cli_layer;
 use kiana_config::settings::diagnostics::{
     DiagnosticKind, collect_settings_diagnostics, deduplicate_diagnostics,
 };
-use kiana_config::settings::{Settings, SettingsManager, SettingsManagerCreateOptions};
+use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource};
+use kiana_config::settings::load_policy::SettingsLoadPolicy;
+use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_config::trust::project_trust::{
     AppMode, ProjectTrustContext as ConfigProjectTrustContext, ResolveProjectTrustedOptions,
@@ -88,7 +91,8 @@ use kiana_config::trust::project_trust::{
 };
 use kiana_core::config::{APP_NAME, ENV_SESSION_DIR, VERSION, get_agent_dir, get_package_dir};
 use kiana_core::http_dispatcher::{
-    DEFAULT_HTTP_IDLE_TIMEOUT_MS, apply_http_proxy_settings, configure_http_dispatcher,
+    DEFAULT_HTTP_IDLE_TIMEOUT_MS, apply_http_proxy_settings, apply_http_proxy_settings_override,
+    configure_http_dispatcher,
 };
 use kiana_core::output_guard;
 use kiana_core::timings::{TimingLabel, print_timings, reset_timings, time};
@@ -151,7 +155,11 @@ use crate::cli::startup_ui::{
     StartupSelectorOption, should_run_first_time_setup_default, show_first_time_setup,
     show_startup_selector,
 };
-use crate::migrations::{run_migrations, show_deprecation_warnings};
+use crate::migrations::{
+    MigrationResult, migrate_extension_system, migrate_keybindings_config_file,
+    migrate_sessions_from_agent_root, migrate_tools_to_bin, run_migrations,
+    show_deprecation_warnings,
+};
 use crate::package_manager_cli::{
     PackageCommandRuntimeOptions, cleanup_managed_install, handle_config_command,
     handle_package_command,
@@ -228,6 +236,21 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     reset_timings(TimingLabel::Main);
     set_theme_json_validator(Box::new(validate_theme_json));
 
+    let mut no_config = false;
+    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        if arg.starts_with("--no-config=") {
+            output.write_line_stderr(
+                &Style::detect().red("Error: --no-config does not take a value"),
+            );
+            return Ok(1);
+        }
+        no_config |= arg == "--no-config";
+    }
+    let settings_policy = SettingsLoadPolicy {
+        skip_user_project_local: no_config,
+        read_only: no_config,
+    };
+
     // 1.5 `doctor` 子命令：纯只读诊断，必须早于迁移、设置加载与日志初始化返回，否则这次
     // “体检”会改写用户文件或创建日志目录。后续步骤（扩展工厂、auth 短路、包/配置命令）
     // 对 doctor 都没有意义，因此在这里直接返回。
@@ -297,19 +320,16 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // cwd 与信任结果重建。
     let cwd = process_cwd();
     let agent_dir = get_agent_dir().to_string_lossy().into_owned();
-    let bootstrap_settings_manager = SettingsManager::create_with_options(
+    let bootstrap_settings_manager = SettingsManager::create_with_policy_and_options(
         &cwd,
         &agent_dir,
+        settings_policy,
         SettingsManagerCreateOptions {
             project_trusted: Some(false),
         },
     );
-    apply_http_proxy_settings(
-        bootstrap_settings_manager
-            .get_global_settings()
-            .http_proxy
-            .as_deref(),
-    );
+    let bootstrap_user_proxy = bootstrap_settings_manager.get_global_settings().http_proxy;
+    apply_http_proxy_settings(bootstrap_user_proxy.as_deref());
     let _ = configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
 
     // 8. package 命令。
@@ -389,15 +409,23 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     }
     time("parseArgs", TimingLabel::Main);
 
-    if !parsed.config_assignments.is_empty() {
+    let settings_from_stdin = parsed
+        .config_assignments
+        .iter()
+        .any(|input| input.reads_stdin());
+    let cli_layer = if parsed.config_assignments.is_empty() {
+        None
+    } else {
         let stdin = std::io::stdin();
-        if parsed
-            .config_assignments
-            .iter()
-            .any(|input| input.reads_stdin())
-        {
-            let prompt_from_stdin = parsed.mode != Some(Mode::Rpc)
-                && parsed.messages.is_empty()
+        if settings_from_stdin {
+            if parsed.mode == Some(Mode::Rpc) {
+                output.write_line_stderr(
+                    &Style::detect()
+                        .red("Error: --settings - cannot share stdin with the RPC protocol"),
+                );
+                return Ok(1);
+            }
+            let prompt_from_stdin = parsed.messages.is_empty()
                 && parsed.file_args.is_empty()
                 && !parsed.version
                 && !parsed.help
@@ -409,13 +437,30 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
             }
         }
 
-        // WP02-S2 wires this layer into SettingsManager
-        if let Err(error) =
-            build_cli_layer(&parsed.config_assignments, Path::new(&cwd), stdin.lock())
-        {
-            output.write_line_stderr(&Style::detect().red(&format!("Error: {error}")));
+        match build_cli_layer(&parsed.config_assignments, Path::new(&cwd), stdin.lock()) {
+            Ok(layer) => Some(Arc::new(layer)),
+            Err(error) => {
+                output.write_line_stderr(&Style::detect().red(&format!("Error: {error}")));
+                return Ok(1);
+            }
+        }
+    };
+    let cli_proxy = cli_layer
+        .as_ref()
+        .and_then(|layer| layer.value.get("httpProxy"))
+        .and_then(serde_json::Value::as_str);
+    if let Some((proxy, true)) =
+        select_http_proxy_settings(cli_proxy, bootstrap_user_proxy.as_deref())
+    {
+        if proxy.contains('\0') {
+            output.write_line_stderr(
+                &Style::detect().red("Error: httpProxy cannot contain a NUL byte"),
+            );
             return Ok(1);
         }
+        // Runtime initialization can use the shared client before a session is available.
+        apply_http_proxy_settings_override(proxy);
+        let _ = configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
     }
 
     // 12. `--version`。
@@ -486,14 +531,29 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // 迁移在设置与会话创建之前运行，可能重命名或改写旧文件。返回的两部分结果分别在
     // 后面使用：`migrated_auth_providers` 交给 InteractiveMode 做启动告警，
     // `deprecation_warnings` 由本函数在交互模式启动前展示。
-    let migrations = run_migrations(Path::new(&cwd));
+    let migrations = if no_config {
+        // Legacy auth migration reads and rewrites the User settings file directly.
+        migrate_sessions_from_agent_root();
+        migrate_tools_to_bin();
+        migrate_keybindings_config_file();
+        MigrationResult {
+            deprecation_warnings: migrate_extension_system(Path::new(&cwd)),
+            ..Default::default()
+        }
+    } else {
+        run_migrations(Path::new(&cwd))
+    };
     time("runMigrations", TimingLabel::Main);
 
     // 18. 启动设置与诊断。
     //
     // 这里用默认构造（默认信任项目）创建启动期实例：它服务于首次设置、
     // 主题、sessionDir 与设置诊断。会话运行期会按项目信任结果重建另一个实例。
-    let startup_settings_manager = SettingsManager::create(&cwd, &agent_dir);
+    let startup_settings_manager =
+        SettingsManager::create_with_policy(&cwd, &agent_dir, settings_policy);
+    if let Some(layer) = &cli_layer {
+        startup_settings_manager.set_cli_overrides(layer.value.clone());
+    }
     let startup_settings_diagnostics =
         settings_diagnostics_to_runtime(collect_settings_diagnostics(&startup_settings_manager));
     kiana_config::logging::log(
@@ -510,7 +570,8 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     );
 
     // 19. 首次设置。
-    if app_mode == AppMode::Interactive
+    if !no_config
+        && app_mode == AppMode::Interactive
         && !parsed.help
         && parsed.list_models.is_none()
         && should_run_first_time_setup_default()
@@ -523,10 +584,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     if app_mode == AppMode::Interactive
         && let Some(theme) = parsed.use_theme.clone()
     {
-        startup_settings_manager.apply_overrides(Settings {
-            theme: Some(theme),
-            ..Default::default()
-        });
+        startup_settings_manager.push_session_layer(serde_json::json!({ "theme": theme }));
     }
 
     // 21. sessionDir 优先级：`--session-dir` > 环境变量 > 设置。
@@ -626,6 +684,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         let project_trust_by_cwd = Arc::clone(&project_trust_by_cwd);
         let trust_store = trust_store.clone();
         let startup_settings_manager = startup_settings_manager.clone();
+        let cli_layer = cli_layer.clone();
         let extension_factories = clone_inline_extensions(&extension_factories);
         let output = output.clone();
         // 工厂闭包捕获扩展工厂（`Arc<dyn Fn(...) -> LocalBoxFuture>`，没有 Send/Sync 超trait）；
@@ -641,6 +700,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                 let project_trust_by_cwd = Arc::clone(&project_trust_by_cwd);
                 let trust_store = trust_store.clone();
                 let startup_settings_manager = startup_settings_manager.clone();
+                let cli_layer = cli_layer.clone();
                 let extension_factories = clone_inline_extensions(&extension_factories);
                 let output = output.clone();
                 let resolved_extension_paths = resolved_extension_paths.clone();
@@ -655,6 +715,8 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                             project_trust_by_cwd,
                             trust_store,
                             startup_settings_manager,
+                            settings_policy,
+                            cli_layer,
                             extension_factories,
                             output,
                             resolved_extension_paths,
@@ -701,7 +763,12 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     let model_runtime = services.model_runtime.clone();
     let resource_loader = Arc::clone(&services.resource_loader);
     set_capability_overrides(settings_manager.get_terminal_capability_overrides());
-    apply_http_proxy_settings(settings_manager.get_global_settings().http_proxy.as_deref());
+    if let Some((proxy, false)) = select_http_proxy_settings(
+        cli_proxy,
+        settings_manager.get_global_settings().http_proxy.as_deref(),
+    ) {
+        apply_http_proxy_settings(Some(proxy));
+    }
     // TS 的 `configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs())` 不在 try/catch
     // 内：非法设置值会抛出 `Invalid httpIdleTimeoutMs setting: ...`，`main()` 的 promise
     // 拒绝，Node 以未捕获异常退出 1（不打印 help）。Rust 侧同样中止启动。
@@ -762,7 +829,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
 
     // 33. 读取管道 stdin（RPC 除外）。
     let mut stdin_content = None;
-    if app_mode != AppMode::Rpc {
+    if app_mode != AppMode::Rpc && !settings_from_stdin {
         match read_piped_stdin().await {
             // TS: `promptConfirm` 的 `rl.close()` 已经关闭 stdin；之后调用 `readPipedStdin`
             // 时 `end` 不会再触发，promise 永不 resolve，Node 事件循环耗尽后静默退出 0。
@@ -1123,6 +1190,20 @@ fn is_truthy_env_flag(value: Option<&str>) -> bool {
         return false;
     }
     value == "1" || value.to_lowercase() == "true" || value.to_lowercase() == "yes"
+}
+
+fn select_http_proxy_settings<'a>(
+    cli_proxy: Option<&'a str>,
+    user_proxy: Option<&'a str>,
+) -> Option<(&'a str, bool)> {
+    cli_proxy
+        .map(|proxy| (kiana_json::js_trim(proxy), true))
+        .or_else(|| {
+            user_proxy
+                .map(kiana_json::js_trim)
+                .filter(|proxy| !proxy.is_empty())
+                .map(|proxy| (proxy, false))
+        })
 }
 
 /// `resolveAppMode(parsed, stdinIsTTY, stdoutIsTTY)`。
@@ -1849,8 +1930,9 @@ struct BuiltSessionOptions {
 /// 决定本次会话的模型、思考级别与工具过滤。模型来源的优先级：
 /// 1. `--model`（可带 `--provider`）交给 `resolve_cli_model`，其 warning/error 直接作为
 ///    诊断返回；
-/// 2. 没有 CLI 模型、model scope 非空、且**不是**续接已有会话时，用设置里的默认模型
-///    （必须落在 scope 内）或 scope 的第一项；
+/// 2. 新会话没有 `--model` 时，在 scope 内优先选默认模型，其次选 scope 第一项。
+///    `CliFlag` 层指定 `defaultModel` 且没有默认 provider 时，从可用模型中精确匹配，
+///    无 scope 时可直接使用匹配结果；
 /// 3. 显式 `--thinking` 最后覆盖以上任何来源的思考级别。
 ///
 /// `cli_thinking_from_model` 记录思考级别是否由模型解析带出，调用方据此决定是否在创建
@@ -1911,11 +1993,22 @@ fn build_session_options(
         }
     }
 
-    if model.is_none() && !scoped_models.is_empty() && !has_existing_session {
+    if model.is_none() && !has_existing_session {
         let saved_provider = settings_manager.get_default_provider();
         let saved_model_id = settings_manager.get_default_model();
-        let saved_model = match (saved_provider.as_deref(), saved_model_id.as_deref()) {
-            (Some(provider), Some(model_id)) => model_runtime.get_model(provider, model_id),
+        let saved_model = match (
+            js_truthy(saved_provider.as_deref()),
+            saved_model_id.as_deref(),
+        ) {
+            (Some(provider), Some(model_id)) if !scoped_models.is_empty() => {
+                model_runtime.get_model(provider, model_id)
+            }
+            (None, Some(model_id))
+                if settings_manager.resolved().origin("defaultModel")
+                    == Some(ConfigLayerSource::CliFlag) =>
+            {
+                find_exact_model_reference_match(model_id, &model_runtime.get_available_snapshot())
+            }
             _ => None,
         };
         let saved_in_scope = saved_model.as_ref().and_then(|saved| {
@@ -1923,7 +2016,7 @@ fn build_session_options(
                 .iter()
                 .find(|scoped| same_model(&scoped.model, saved))
         });
-        if let Some(scoped) = saved_in_scope {
+        if let Some(scoped) = saved_in_scope.or_else(|| scoped_models.first()) {
             model = Some(scoped.model.clone());
             if parsed.thinking.is_none()
                 && let Some(scoped_thinking) = scoped.thinking_level
@@ -1931,13 +2024,7 @@ fn build_session_options(
                 thinking_level = Some(scoped_thinking);
             }
         } else {
-            let first = &scoped_models[0];
-            model = Some(first.model.clone());
-            if parsed.thinking.is_none()
-                && let Some(first_thinking) = first.thinking_level
-            {
-                thinking_level = Some(first_thinking);
-            }
+            model = saved_model;
         }
     }
 
@@ -2073,6 +2160,8 @@ struct CreateRuntimeCaptures {
     project_trust_by_cwd: Arc<Mutex<HashMap<String, bool>>>,
     trust_store: ProjectTrustStore,
     startup_settings_manager: SettingsManager,
+    settings_policy: SettingsLoadPolicy,
+    cli_layer: Option<Arc<ConfigLayer>>,
     extension_factories: Vec<InlineExtension>,
     output: Output,
     resolved_extension_paths: Vec<String>,
@@ -2132,13 +2221,17 @@ async fn create_runtime_factory(
                 .unwrap_or(false)
     };
 
-    let runtime_settings_manager = SettingsManager::create_with_options(
+    let runtime_settings_manager = SettingsManager::create_with_policy_and_options(
         &cwd,
         &agent_dir,
+        captures.settings_policy,
         SettingsManagerCreateOptions {
             project_trusted: Some(project_trusted),
         },
     );
+    if let Some(layer) = &captures.cli_layer {
+        runtime_settings_manager.set_cli_overrides(layer.value.clone());
+    }
     // 进程级默认 MCP 沙箱必须在真正加载扩展之前安装，但必须用**信任结论已知**的
     // manager：启动期 `SettingsManager::create` 默认信任项目，会把未受信仓库里的
     // `permissions.mode: bypass` 应用到所有 stdio MCP 子进程。这里 `project_trusted`
@@ -2888,6 +2981,8 @@ mod tests {
     //! print 输出模式映射，以及管道 stdin 的 EOF 探测（含普通文件重定向）。
     //! 会话选择与退出码等进程级行为在 `tests/session_id_readonly.rs` 等集成测试中覆盖。
 
+    use kiana_config::settings::Settings;
+
     use super::*;
 
     fn args_with(overrides: impl FnOnce(&mut Args)) -> Args {
@@ -2906,6 +3001,35 @@ mod tests {
         assert!(is_truthy_env_flag(Some("Yes")));
         assert!(!is_truthy_env_flag(Some("0")));
         assert!(!is_truthy_env_flag(Some("no")));
+    }
+
+    #[test]
+    fn cli_http_proxy_takes_precedence_over_user_settings() {
+        let cli = "http://cli.example:8080";
+        let user = "http://user.example:8080";
+        assert_eq!(
+            select_http_proxy_settings(Some(cli), Some(user)),
+            Some((cli, true))
+        );
+        assert_eq!(
+            select_http_proxy_settings(Some(cli), None),
+            Some((cli, true))
+        );
+        assert_eq!(
+            select_http_proxy_settings(None, Some(user)),
+            Some((user, false))
+        );
+        assert_eq!(select_http_proxy_settings(None, None), None);
+    }
+
+    #[test]
+    fn explicit_empty_cli_http_proxy_overrides_user_settings() {
+        let user = "http://user.example:8080";
+        assert_eq!(
+            select_http_proxy_settings(Some(" \t"), Some(user)),
+            Some(("", true))
+        );
+        assert_eq!(select_http_proxy_settings(None, Some(" \t")), None);
     }
 
     #[test]

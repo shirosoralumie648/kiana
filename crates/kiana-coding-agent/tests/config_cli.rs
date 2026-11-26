@@ -7,8 +7,12 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use kiana_json::{parse, stringify};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn create_workspace() -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("workspace");
@@ -54,6 +58,10 @@ fn write_models(root: &Path, base_url: &str) {
 }
 
 async fn run_cli(root: &Path, args: &[&str]) -> Output {
+    run_cli_with_stdin(root, args, None).await
+}
+
+async fn run_cli_with_stdin(root: &Path, args: &[&str], stdin: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kiana"));
     command
         .args(args)
@@ -70,14 +78,25 @@ async fn run_cli(root: &Path, args: &[&str]) -> Output {
         .env("KIANA_SKIP_VERSION_CHECK", "1")
         .env("FORCE_COLOR", "0")
         .env("TERM", "dumb")
-        .stdin(Stdio::null())
+        .env("NO_PROXY", "127.0.0.1")
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(30), command.output())
-        .await
-        .unwrap_or_else(|_| panic!("kiana {args:?} did not exit within 30s"))
-        .expect("run kiana")
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut child = command.spawn().expect("spawn kiana");
+        if let Some(stdin) = stdin {
+            let mut pipe = child.stdin.take().expect("child stdin");
+            pipe.write_all(stdin.as_bytes()).await.expect("write stdin");
+        }
+        child.wait_with_output().await.expect("run kiana")
+    })
+    .await
+    .unwrap_or_else(|_| panic!("kiana {args:?} did not exit within 30s"))
 }
 
 async fn assert_config_error(root: &Path, args: &[&str], expected: &str) {
@@ -112,6 +131,7 @@ async fn invalid_config_exits_one() {
         .unwrap_or_else(|| "http://127.0.0.1:1/v1".to_string());
     write_models(root, &base_url);
 
+    let nul_proxy = stringify(&json!({"httpProxy": "\0"}));
     let cases: &[(&[&str], &str)] = &[
         (&["--config", "=x"], "Error: invalid --config"),
         (&["--config", "theme"], "Error: invalid --config"),
@@ -126,6 +146,10 @@ async fn invalid_config_exits_one() {
         (
             &["--config-json", "[]"],
             "Error: --config-json must be a JSON object",
+        ),
+        (
+            &["--config-json", &nul_proxy],
+            "Error: httpProxy cannot contain a NUL byte",
         ),
         (&["--config-json", "{bad"], "Error: invalid --config-json"),
         (
@@ -171,6 +195,12 @@ async fn invalid_config_exits_one() {
         "Error: --settings - cannot share stdin with the prompt",
     )
     .await;
+    assert_config_error(
+        root,
+        &["--mode", "rpc", "--settings", "-"],
+        "Error: --settings - cannot share stdin with the RPC protocol",
+    )
+    .await;
     if let Some(provider) = provider {
         assert!(
             provider
@@ -191,4 +221,314 @@ async fn help_matches_golden() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(output.stdout, include_bytes!("golden/help.txt"));
     assert!(output.stderr.is_empty(), "{stderr}");
+}
+
+fn write_json(path: &Path, value: &Value) {
+    fs::write(path, stringify(value)).expect("write JSON fixture");
+}
+
+fn model_response(request: &Request, bash: Option<&str>) -> ResponseTemplate {
+    let body = parse(std::str::from_utf8(&request.body).unwrap()).unwrap();
+    let tool_call =
+        bash.filter(|_| body["messages"].as_array().unwrap().last().unwrap()["role"] == "user");
+    let (delta, finish_reason) = match tool_call {
+        Some(command) => (
+            json!({"role": "assistant", "tool_calls": [{
+                "index": 0,
+                "id": "call_config_e2e",
+                "type": "function",
+                "function": {"name": "bash", "arguments": stringify(&json!({"command": command}))},
+            }]}),
+            "tool_calls",
+        ),
+        None => (json!({"role": "assistant", "content": "ok"}), "stop"),
+    };
+    let chunk = json!({
+        "id": "chatcmpl-config-e2e",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": body["model"],
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+    });
+    ResponseTemplate::new(200).set_body_raw(
+        format!("data: {}\n\ndata: [DONE]\n\n", stringify(&chunk)),
+        "text/event-stream",
+    )
+}
+
+async fn mock_workspace(bash: Option<&'static str>) -> (tempfile::TempDir, MockServer) {
+    let root = create_workspace();
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |request: &Request| model_response(request, bash))
+        .mount(&provider)
+        .await;
+    write_models(root.path(), &format!("{}/v1", provider.uri()));
+    write_json(
+        &root.path().join("agent/settings.json"),
+        &json!({"defaultProvider": "e2e"}),
+    );
+    (root, provider)
+}
+
+async fn request_bodies(provider: &MockServer) -> Vec<Value> {
+    provider
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .iter()
+        .map(|request| parse(std::str::from_utf8(&request.body).unwrap()).unwrap())
+        .collect()
+}
+
+fn assert_success(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Error:"), "{stderr}");
+    assert!(!stderr.contains("Warning:"), "{stderr}");
+}
+
+async fn assert_models(provider: &MockServer, expected: &[&str]) {
+    let bodies = request_bodies(provider).await;
+    let models: Vec<_> = bodies.iter().map(|body| body["model"].as_str()).collect();
+    assert_eq!(
+        models,
+        expected.iter().copied().map(Some).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn settings_file_sets_model() {
+    let (root, provider) = mock_workspace(None).await;
+    write_json(
+        &root.path().join("project/model.json"),
+        &json!({"defaultModel": "e2e-model-b"}),
+    );
+    let output = run_cli(root.path(), &["--settings", "model.json", "-p", "probe"]).await;
+    assert_success(&output);
+    assert_models(&provider, &["e2e-model-b"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stdin_settings_set_model() {
+    let (root, provider) = mock_workspace(None).await;
+    let stdin = stringify(&json!({"defaultModel": "e2e-model-b"}));
+    let output = run_cli_with_stdin(
+        root.path(),
+        &["--settings", "-", "-p", "probe"],
+        Some(&stdin),
+    )
+    .await;
+    assert_success(&output);
+    assert_models(&provider, &["e2e-model-b"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn inline_settings_set_model() {
+    let (root, provider) = mock_workspace(None).await;
+    let inline = stringify(&json!({"defaultModel": "e2e-model-b"}));
+    let output = run_cli(root.path(), &["--settings", &inline, "-p", "probe"]).await;
+    assert_success(&output);
+    assert_models(&provider, &["e2e-model-b"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn later_settings_wins() {
+    let (root, provider) = mock_workspace(None).await;
+    for (file, model) in [("first.json", "e2e-model"), ("second.json", "e2e-model-b")] {
+        write_json(
+            &root.path().join("project").join(file),
+            &json!({"defaultModel": model}),
+        );
+    }
+    for (first, second) in [("first.json", "second.json"), ("second.json", "first.json")] {
+        let output = run_cli(
+            root.path(),
+            &["--settings", first, "--settings", second, "-p", "probe"],
+        )
+        .await;
+        assert_success(&output);
+    }
+    assert_models(&provider, &["e2e-model-b", "e2e-model"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn source_order_is_argv_order() {
+    let (root, provider) = mock_workspace(None).await;
+    write_json(
+        &root.path().join("project/model.json"),
+        &json!({"defaultModel": "e2e-model-b"}),
+    );
+    let json = stringify(&json!({"defaultModel": "e2e-model"}));
+    for flags in [
+        vec!["--config-json", &json, "--settings", "model.json"],
+        vec!["--settings", "model.json", "--config-json", &json],
+        vec![
+            "--settings",
+            "model.json",
+            "--config-json",
+            &json,
+            "--config",
+            "defaultModel=e2e-model-b",
+        ],
+    ] {
+        let mut args = vec!["-p", "probe"];
+        args.extend(flags);
+        assert_success(&run_cli(root.path(), &args).await);
+    }
+    assert_models(&provider, &["e2e-model-b", "e2e-model", "e2e-model-b"]).await;
+}
+
+fn put_ignored_settings(root: &Path) {
+    let settings = json!({
+        "defaultProvider": "e2e",
+        "defaultModel": "e2e-model-b",
+        "httpProxy": "http://127.0.0.1:9",
+    });
+    let project = root.join("project");
+    fs::create_dir(project.join(".kiana")).unwrap();
+    for file in [
+        root.join("agent/settings.json"),
+        project.join(".kiana/settings.json"),
+        project.join(".kiana/settings.local.json"),
+    ] {
+        write_json(&file, &settings);
+    }
+    write_json(
+        &root.join("agent/trust.json"),
+        &json!({(project.canonicalize().unwrap().to_string_lossy()): true}),
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_config_ignores_user_settings() {
+    let (root, provider) = mock_workspace(None).await;
+    put_ignored_settings(root.path());
+    assert_success(&run_cli(root.path(), &["--no-config", "-p", "probe"]).await);
+    assert_models(&provider, &["e2e-model"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_config_still_applies_cli() {
+    let (root, provider) = mock_workspace(None).await;
+    put_ignored_settings(root.path());
+    let output = run_cli(
+        root.path(),
+        &[
+            "--no-config",
+            "--config",
+            "defaultModel=e2e-model-b",
+            "-p",
+            "probe",
+        ],
+    )
+    .await;
+    assert_success(&output);
+    assert_models(&provider, &["e2e-model-b"]).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_config_skips_bootstrap_proxy() {
+    let (root, provider) = mock_workspace(Some("printenv HTTP_PROXY")).await;
+    put_ignored_settings(root.path());
+    let output = run_cli(
+        root.path(),
+        &[
+            "--no-config",
+            "--permission-mode",
+            "bypass",
+            "-p",
+            "probe proxy",
+        ],
+    )
+    .await;
+    assert_success(&output);
+
+    let bodies = request_bodies(&provider).await;
+    assert_eq!(bodies.len(), 2, "expected an actual bash tool result");
+    let tool = bodies[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(tool["role"], "tool");
+    let actual = stringify(&tool["content"]);
+    assert!(actual.contains("Command exited with code 1"), "{actual}");
+    assert!(!actual.contains("http://127.0.0.1:9"), "{actual}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_session_still_resumes() {
+    let (root, provider) = mock_workspace(None).await;
+    let project = root.path().join("project").canonicalize().unwrap();
+    let entries = [
+        json!({
+            "type": "session",
+            "version": 3,
+            "id": "legacy-config-e2e",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "cwd": project.to_string_lossy(),
+            "parentSession": "parent.jsonl",
+        }),
+        json!({
+            "type": "message",
+            "id": "legacy-config-e2e-u",
+            "parentId": null,
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "retained legacy conversation"}],
+                "timestamp": 1,
+            },
+        }),
+        json!({
+            "type": "message",
+            "id": "legacy-config-e2e-a",
+            "parentId": "legacy-config-e2e-u",
+            "timestamp": "2026-01-01T00:00:02Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "retained legacy reply"}],
+                "api": "openai-completions",
+                "provider": "e2e",
+                "model": "e2e-model",
+                "usage": {
+                    "input": 1,
+                    "output": 2,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 3,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+                },
+                "stopReason": "stop",
+                "timestamp": 2,
+            },
+        }),
+    ];
+    let session = project.join("legacy.jsonl");
+    let mut jsonl = String::new();
+    for entry in &entries {
+        jsonl.push_str(&stringify(entry));
+        jsonl.push('\n');
+    }
+    fs::write(&session, jsonl).unwrap();
+    let output = run_cli(
+        root.path(),
+        &["--session", session.to_str().unwrap(), "-p", "resume"],
+    )
+    .await;
+    assert_success(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Replayed the interrupted prompt"),
+        "{stderr}"
+    );
+    let bodies = request_bodies(&provider).await;
+    assert_eq!(bodies.len(), 1);
+    assert!(stringify(&bodies[0]["messages"]).contains("retained legacy conversation"));
+    let last_user = bodies[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|message| message["role"] == "user")
+        .expect("a user message in the resume request");
+    assert_eq!(last_user["content"][0]["text"], "resume");
 }

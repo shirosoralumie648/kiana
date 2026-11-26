@@ -487,24 +487,20 @@ impl Core {
                 return Ok(());
             }
             ApprovalScope::Local => {
-                // 未受信项目不会加载 Local 层；写进去只会「报告成功、重启后失效」。
-                // 与项目设置写入口径一致：直接报错，让调用方 fail-closed。
-                if !self.settings_manager.is_project_trusted() {
-                    return Err(
-                        kiana_config::settings::PROJECT_NOT_TRUSTED_WRITE_MESSAGE.to_string()
-                    );
-                }
-                let path =
-                    kiana_config::settings::permissions::local_settings_path(Path::new(&self.cwd));
-                for rule in &rules {
-                    kiana_config::settings::permissions::append_permission_rule(
-                        &path,
-                        &rule.to_settings_value(),
-                    )
+                self.settings_manager
+                    .update_local_permissions(|permissions| {
+                        let previous = permissions.clone();
+                        for rule in &rules {
+                            kiana_config::settings::permissions::append_rule_to_permissions(
+                                permissions,
+                                &rule.to_settings_value(),
+                            )?;
+                        }
+                        Ok(*permissions != previous)
+                    })
                     .map_err(|error| {
                         format!("Could not save the local permission rule: {error}")
                     })?;
-                }
             }
             ApprovalScope::Project => {
                 let values = rules

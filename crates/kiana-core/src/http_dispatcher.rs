@@ -76,6 +76,7 @@
 //! 通过 `into_inner` 恢复：槽位里只有 `Arc`，不存在需要回滚的半更新状态。
 //!
 //! `apply_http_proxy_settings` 只写**大写** `HTTP_PROXY`/`HTTPS_PROXY`，且只写缺失的键；
+//! `apply_http_proxy_settings_override` 用显式 CLI 设置覆盖这两个键；
 //! 而 `apply_proxy_env` **按协议分别读取**、小写优先（`http_proxy ?? HTTP_PROXY` 与
 //! `https_proxy ?? HTTPS_PROXY`，后者读取结果为 `None` 时回退到 HTTP 代理）。因此若已有
 //! 小写 `http_proxy`，写入的 `HTTP_PROXY` 不会被 http 分支采用；但小写 `https_proxy`
@@ -226,21 +227,26 @@ pub fn format_http_idle_timeout_ms(timeout_ms: f64) -> String {
 /// 写环境变量是进程级全局副作用，调用方必须保证没有并发的 `getenv`（见函数体的 SAFETY
 /// 注释）。
 pub fn apply_http_proxy_settings(http_proxy: Option<&str>) {
-    let Some(http_proxy) = http_proxy.map(kiana_json::js_trim) else {
-        return;
-    };
-    if http_proxy.is_empty() {
-        return;
+    if let Some(http_proxy) = http_proxy
+        .map(kiana_json::js_trim)
+        .filter(|proxy| !proxy.is_empty())
+    {
+        write_http_proxy_env(http_proxy, false);
     }
-    if std::env::var_os("HTTP_PROXY").is_none() {
-        // SAFETY: edition 2024 把 `set_var` 标成 unsafe（并发 getenv/setenv 在 C 层是数据竞争）。
-        // 本函数与 TS 的 `process.env.X ??= ...` 一样只在启动期调用一次（`kiana-coding-agent` 的
-        // `main` 在创建任何网络任务之前），不存在并发访问；测试里由测试自身的锁串行化。
-        unsafe { std::env::set_var("HTTP_PROXY", http_proxy) };
-    }
-    if std::env::var_os("HTTPS_PROXY").is_none() {
-        // SAFETY: 同上。
-        unsafe { std::env::set_var("HTTPS_PROXY", http_proxy) };
+}
+
+/// Write the explicit CLI proxy to `HTTP_PROXY` and `HTTPS_PROXY`, including an empty value.
+/// Call during startup before concurrent environment access.
+pub fn apply_http_proxy_settings_override(http_proxy: &str) {
+    write_http_proxy_env(kiana_json::js_trim(http_proxy), true);
+}
+
+fn write_http_proxy_env(http_proxy: &str, force: bool) {
+    for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
+        if force || std::env::var_os(key).is_none() {
+            // SAFETY: The caller must prevent concurrent environment access during startup.
+            unsafe { std::env::set_var(key, http_proxy) };
+        }
     }
 }
 

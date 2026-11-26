@@ -75,9 +75,8 @@ impl InteractiveMode {
                     let settings = settings.clone();
                     let slot = Rc::clone(&slot);
                     let weak = weak.clone();
-                    let cwd = cwd.clone();
                     Box::new(move |rule, choice| {
-                        add_rule_to_scope(&session, &settings, &cwd, rule, choice)?;
+                        add_rule_to_scope(&session, &settings, rule, choice)?;
                         schedule_refresh(&slot, &session, &settings, &weak, true);
                         Ok(())
                     })
@@ -99,9 +98,8 @@ impl InteractiveMode {
                     let settings = settings.clone();
                     let slot = Rc::clone(&slot);
                     let weak = weak.clone();
-                    let cwd = cwd.clone();
                     Box::new(move |mode, scope| {
-                        set_permission_mode(&session, &settings, &cwd, mode, scope)?;
+                        set_permission_mode(&session, &settings, mode, scope)?;
                         // footer 指示器只在模式变化后刷新；组件自己的快照由它更新。
                         let weak_footer = weak.clone();
                         let mode_for_footer = Some(mode);
@@ -335,7 +333,6 @@ fn preflight_permissions_object(current: Option<&Value>) -> Result<(), String> {
 fn add_rule_to_scope(
     session: &AgentSession,
     settings: &SettingsManager,
-    cwd: &Path,
     rule: &PermissionRule,
     choice: PermissionRuleScopeChoice,
 ) -> Result<(), String> {
@@ -348,11 +345,14 @@ fn add_rule_to_scope(
                 .map_err(|error| error.to_string())?;
         }
         PermissionRuleScopeChoice::Local => {
-            let path = permissions_settings::local_settings_path(cwd);
-            let existing = permissions_settings::read_permissions_file(&path)
-                .map_err(|error| error.to_string())?;
-            preflight_permissions_object(existing.as_ref())?;
-            permissions_settings::append_permission_rule(&path, &raw)
+            settings
+                .update_local_permissions(|permissions| {
+                    preflight_permissions_object(Some(permissions))
+                        .map_err(SettingsValueError::new)?;
+                    let previous = permissions.clone();
+                    permissions_settings::append_rule_to_permissions(permissions, &raw)?;
+                    Ok(*permissions != previous)
+                })
                 .map_err(|error| error.to_string())?;
         }
         PermissionRuleScopeChoice::User => {
@@ -401,11 +401,11 @@ fn delete_rule_from_scopes(
                     .map_err(|error| error.to_string())?;
             }
             PermissionRuleScope::Local => {
-                let path = permissions_settings::local_settings_path(cwd);
-                permissions_settings::update_permissions_file(&path, |permissions| {
-                    Ok(remove_rule_value_in_place(permissions, &entry.rule, cwd))
-                })
-                .map_err(|error| error.to_string())?;
+                settings
+                    .update_local_permissions(|permissions| {
+                        Ok(remove_rule_value_in_place(permissions, &entry.rule, cwd))
+                    })
+                    .map_err(|error| error.to_string())?;
             }
             PermissionRuleScope::Managed
             | PermissionRuleScope::Cli
@@ -490,7 +490,6 @@ fn remove_rule_value_in_place(permissions: &mut Value, rule: &PermissionRule, cw
 fn set_permission_mode(
     session: &AgentSession,
     settings: &SettingsManager,
-    cwd: &Path,
     mode: PermissionMode,
     scope: ModePersistenceScope,
 ) -> Result<(), String> {
@@ -504,12 +503,12 @@ fn set_permission_mode(
                 .map_err(|error| error.to_string())?;
         }
         ModePersistenceScope::Local => {
-            let path = permissions_settings::local_settings_path(cwd);
-            permissions_settings::update_permissions_file(&path, |permissions| {
-                set_mode_value_in_place(permissions, &mode_value);
-                Ok(true)
-            })
-            .map_err(|error| error.to_string())?;
+            settings
+                .update_local_permissions(|permissions| {
+                    set_mode_value_in_place(permissions, &mode_value);
+                    Ok(true)
+                })
+                .map_err(|error| error.to_string())?;
         }
         ModePersistenceScope::User => {
             preflight_permissions_object(
@@ -609,15 +608,13 @@ async fn persist_workspace_edit(
     let permissions = match edit.source {
         ConfigLayerSource::Local => {
             let mut saved = Value::Null;
-            permissions_settings::update_permissions_file(
-                &permissions_settings::local_settings_path(&edit.cwd),
-                |permissions| {
+            settings
+                .update_local_permissions(|permissions| {
                     update(permissions).map_err(SettingsValueError::new)?;
                     saved = permissions.clone();
                     Ok(true)
-                },
-            )
-            .map_err(|error| error.to_string())?;
+                })
+                .map_err(|error| error.to_string())?;
             saved
         }
         ConfigLayerSource::User | ConfigLayerSource::Project => {

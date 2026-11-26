@@ -103,6 +103,7 @@ pub mod defaults;
 pub mod diagnostics;
 pub mod key_path;
 pub mod layers;
+pub mod load_policy;
 pub mod migrations;
 pub mod permissions;
 pub mod schema;
@@ -135,6 +136,7 @@ use crate::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig,
 };
 pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
+use crate::settings::load_policy::{READ_ONLY_SETTINGS_MESSAGE, SettingsLoadPolicy};
 use crate::settings::migrations::{SettingsMigrationError, migrate_settings};
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
 // 下游可以写 `kiana_config::settings::Settings`（与 TS 同名），也可以走 `settings::schema`。
@@ -1101,13 +1103,21 @@ struct GlobalLayersLoad {
 }
 
 impl GlobalLayersLoad {
-    fn read(storage: &dyn SettingsStorage, paths: &SettingsPaths) -> Self {
+    fn read(
+        storage: &dyn SettingsStorage,
+        paths: &SettingsPaths,
+        load_policy: SettingsLoadPolicy,
+    ) -> Self {
         let policy = paths
             .policy
             .iter()
             .map(|(source, path)| (*source, ConfigLayer::load_settings_file(*source, path)))
             .collect();
-        let user = try_load_from_storage(storage, SettingsScope::Global, paths.global.as_deref());
+        let user = if load_policy.skip_user_project_local {
+            Ok(None)
+        } else {
+            try_load_from_storage(storage, SettingsScope::Global, paths.global.as_deref())
+        };
         Self { policy, user }
     }
 }
@@ -1128,10 +1138,10 @@ impl ProjectLayersLoad {
     fn read(
         storage: &dyn SettingsStorage,
         paths: &SettingsPaths,
-        trusted: bool,
+        enabled: bool,
         should_read_local: impl FnOnce() -> bool,
     ) -> Self {
-        if !trusted {
+        if !enabled {
             return Self::untrusted();
         }
         let project =
@@ -1214,6 +1224,7 @@ enum WriteMessage {
 struct Shared {
     storage: Arc<dyn SettingsStorage>,
     state: RwLock<ManagerState>,
+    load_policy: SettingsLoadPolicy,
     // 发送端**不**放在 `Shared` 里：每个 [`SettingsManager`] 句柄各持一份。最后一个句柄
     // 销毁时所有 sender 一起 drop，worker 的 `recv()` 返回 `None` 后退出（此时它仍会在退出
     // 前排空队列里的写任务，对应 TS 的写队列在调用方丢失引用后继续执行）。
@@ -1222,6 +1233,13 @@ struct Shared {
 }
 
 impl Shared {
+    fn check_writable(&self) -> Result<(), SettingsValueError> {
+        if self.load_policy.read_only {
+            return Err(SettingsValueError::new(READ_ONLY_SETTINGS_MESSAGE));
+        }
+        Ok(())
+    }
+
     /// 惰性启动写 worker；没有 tokio 运行时的同步上下文改为就地排空队列。
     ///
     /// 调用点通常在 `send` 之后调用；条件写路径（闭包返回 `false` 或加载失败抑制入队，
@@ -1385,6 +1403,7 @@ impl Shared {
     /// 失败返回可直接展示的错误文案：序列化失败、读文件失败、`JSON.parse`/迁移失败、
     /// 写文件失败都会变成队列里的 `SettingsError`，不会 panic。
     fn persist_scoped_settings(&self, pending: &PendingPersist) -> Result<(), String> {
+        self.check_writable().map_err(|error| error.to_string())?;
         let snapshot = serde_json::to_value(&pending.snapshot)
             .map_err(|error| format!("Failed to serialize settings: {error}"))?;
         self.storage
@@ -1610,6 +1629,7 @@ fn legacy_overrides_value(overrides: &Settings) -> Value {
 ///
 /// `Clone` 是**浅克隆**：克隆出的句柄与原来共享同一份 `Shared`（同一份设置、同一个写
 /// 队列），只是各自持有一个发送端；不会复制设置快照，也不会新建 worker。
+/// 只读策略下，返回 `Result` 的持久化方法会报错，其余持久化方法保留当前设置。
 #[derive(Clone)]
 pub struct SettingsManager {
     shared: Arc<Shared>,
@@ -1652,6 +1672,21 @@ impl SettingsManager {
         agent_dir: &str,
         options: SettingsManagerCreateOptions,
     ) -> Self {
+        Self::create_with_policy_and_options(cwd, agent_dir, SettingsLoadPolicy::default(), options)
+    }
+
+    /// Load settings with the selected policy and the default project trust.
+    pub fn create_with_policy(cwd: &str, agent_dir: &str, policy: SettingsLoadPolicy) -> Self {
+        Self::create_with_policy_and_options(cwd, agent_dir, policy, Default::default())
+    }
+
+    /// Load settings with independent source selection and project trust.
+    pub fn create_with_policy_and_options(
+        cwd: &str,
+        agent_dir: &str,
+        policy: SettingsLoadPolicy,
+        options: SettingsManagerCreateOptions,
+    ) -> Self {
         let resolved_cwd = storage::resolve_from_cwd(cwd);
         let resolved_agent_dir = storage::resolve_from_cwd(agent_dir);
         let storage = Arc::new(FileSettingsStorage::new(&resolved_cwd, &resolved_agent_dir));
@@ -1661,7 +1696,7 @@ impl SettingsManager {
             PathBuf::from(storage.project_settings_path()),
             &ConfigPaths::default(),
         );
-        Self::from_storage_with_paths(storage, options, paths)
+        Self::from_storage_with_paths(storage, options, paths, policy)
     }
 
     /// 从注入的 User、管理员文件和 cwd 下的可信项目文件加载设置。
@@ -1672,6 +1707,23 @@ impl SettingsManager {
         agent_dir: &str,
         options: SettingsManagerCreateOptions,
         paths: &ConfigPaths,
+    ) -> Self {
+        Self::create_with_config_paths_and_policy(
+            cwd,
+            agent_dir,
+            options,
+            paths,
+            SettingsLoadPolicy::default(),
+        )
+    }
+
+    /// Load settings with injected paths and an explicit source and write policy.
+    pub fn create_with_config_paths_and_policy(
+        cwd: &str,
+        agent_dir: &str,
+        options: SettingsManagerCreateOptions,
+        paths: &ConfigPaths,
+        policy: SettingsLoadPolicy,
     ) -> Self {
         let cwd = storage::resolve_from_cwd(cwd);
         let project = FileSettingsStorage::new(&cwd, agent_dir);
@@ -1689,7 +1741,7 @@ impl SettingsManager {
             } else {
                 Arc::new(ConfigPathSettingsStorage { user_path, project })
             };
-        Self::from_storage_with_paths(storage, options, settings_paths)
+        Self::from_storage_with_paths(storage, options, settings_paths, policy)
     }
 
     /// `SettingsManager.fromStorage(storage)`：任意后端，默认信任项目。
@@ -1705,7 +1757,12 @@ impl SettingsManager {
         storage: Arc<dyn SettingsStorage>,
         options: SettingsManagerCreateOptions,
     ) -> Self {
-        Self::from_storage_with_paths(storage, options, SettingsPaths::default())
+        Self::from_storage_with_paths(
+            storage,
+            options,
+            SettingsPaths::default(),
+            SettingsLoadPolicy::default(),
+        )
     }
 
     /// 所有构造函数的公共路径，按优先级加载层、记录初始错误、合并并建立写队列。
@@ -1713,10 +1770,16 @@ impl SettingsManager {
         storage: Arc<dyn SettingsStorage>,
         options: SettingsManagerCreateOptions,
         settings_paths: SettingsPaths,
+        policy: SettingsLoadPolicy,
     ) -> Self {
         let project_trusted = options.project_trusted.unwrap_or(true);
-        let global = GlobalLayersLoad::read(&*storage, &settings_paths);
-        let project = ProjectLayersLoad::read(&*storage, &settings_paths, project_trusted, || true);
+        let global = GlobalLayersLoad::read(&*storage, &settings_paths, policy);
+        let project = ProjectLayersLoad::read(
+            &*storage,
+            &settings_paths,
+            project_trusted && !policy.skip_user_project_local,
+            || true,
+        );
         let empty = ConfigLayers::new()
             .resolve()
             .expect("an empty layer stack has no invalid policy files");
@@ -1751,6 +1814,7 @@ impl SettingsManager {
         let shared = Arc::new(Shared {
             storage,
             state: RwLock::new(state),
+            load_policy: policy,
             write_rx: Mutex::new(Some(write_rx)),
             worker_started: AtomicBool::new(false),
         });
@@ -1825,6 +1889,28 @@ impl SettingsManager {
         Arc::clone(&self.read_state().resolved)
     }
 
+    /// Source selection and write access for this manager and its clones.
+    pub fn load_policy(&self) -> SettingsLoadPolicy {
+        self.shared.load_policy
+    }
+
+    /// Raw runtime overlays for building a session layer stack.
+    /// Legacy overrides keep their original scope in this manager's effective settings.
+    pub fn session_override_layers(&self) -> Vec<ConfigLayer> {
+        let state = self.read_state();
+        state
+            .layers
+            .layers()
+            .iter()
+            .filter(|layer| match layer.source {
+                ConfigLayerSource::CliFlag => !state.legacy_overrides,
+                ConfigLayerSource::Session => true,
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    }
+
     /// 最近一次层栈解析错误。返回读锁内取得的副本。
     pub fn resolve_error(&self) -> Option<ConfigLayersError> {
         self.read_state().resolve_error.clone()
@@ -1842,12 +1928,13 @@ impl SettingsManager {
     /// 加载失败保留该层上一次的值并记录错误。重载会清空修改标记，包括写入失败的标记。
     pub async fn reload(&self) {
         let paths = self.read_state().settings_paths.clone();
+        let policy = self.load_policy();
         loop {
             // Start before the barrier so edits made during I/O are never replaced by older reads.
             let revision = self.read_state().file_layers_revision;
             self.flush().await;
 
-            let global = GlobalLayersLoad::read(&*self.shared.storage, &paths);
+            let global = GlobalLayersLoad::read(&*self.shared.storage, &paths, policy);
             let project_trusted = {
                 let state = self.read_state();
                 if state.file_layers_revision != revision {
@@ -1855,10 +1942,12 @@ impl SettingsManager {
                 }
                 state.project_trusted
             };
-            let project =
-                ProjectLayersLoad::read(&*self.shared.storage, &paths, project_trusted, || {
-                    self.read_state().file_layers_revision == revision
-                });
+            let project = ProjectLayersLoad::read(
+                &*self.shared.storage,
+                &paths,
+                project_trusted && !policy.skip_user_project_local,
+                || self.read_state().file_layers_revision == revision,
+            );
 
             let mut state = self.write_state();
             if state.file_layers_revision != revision {
@@ -1961,6 +2050,52 @@ impl SettingsManager {
         })
     }
 
+    /// 读改写本项目的 Local 权限，成功写盘后刷新缓存的 Local 层。
+    pub fn update_local_permissions(
+        &self,
+        update: impl FnOnce(&mut Value) -> Result<bool, SettingsValueError>,
+    ) -> Result<(), SettingsValueError> {
+        self.shared.check_writable()?;
+        let path = {
+            let state = self.read_state();
+            if !state.project_trusted {
+                return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
+            }
+            state.settings_paths.local.clone().ok_or_else(|| {
+                SettingsValueError::new("Local settings require a file-backed settings manager")
+            })?
+        };
+
+        let mut changed_state = None;
+        permissions::update_permissions_file(&path, |permissions| {
+            // Validation can read this manager. Take the write lock afterward and keep it
+            // through the file commit and cache refresh so trust cannot change between them.
+            if !update(permissions)? {
+                return Ok(false);
+            }
+            let state = self.write_state();
+            if !state.project_trusted {
+                return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
+            }
+            changed_state = Some(state);
+            Ok(true)
+        })?;
+        if let Some(mut state) = changed_state
+            && !self.load_policy().skip_user_project_local
+        {
+            let local = ConfigLayer::load_settings_file(ConfigLayerSource::Local, &path);
+            let mut layers = state.layers.clone();
+            state.apply_read_only_layer(
+                &mut layers,
+                ConfigLayerSource::Local,
+                SettingsScope::Project,
+                local,
+            );
+            state.publish_refreshed_layers(layers, false);
+        }
+        Ok(())
+    }
+
     /// 当前项目作用域里的 `permissions` 对象（不做 global 合并）。
     pub fn project_permissions(&self) -> Option<Value> {
         self.read_state().project_settings.typed.raw("permissions")
@@ -1975,6 +2110,7 @@ impl SettingsManager {
         &self,
         update: impl FnOnce(Option<&Value>) -> Value,
     ) -> Result<(), SettingsValueError> {
+        self.shared.check_writable()?;
         {
             let mut state = self.write_state();
             if let Some(error) = &state.global_settings_load_error {
@@ -2005,6 +2141,7 @@ impl SettingsManager {
         expected: Option<Value>,
         next: Value,
     ) -> Result<(), SettingsValueError> {
+        self.shared.check_writable()?;
         let (result, receiver) = tokio::sync::oneshot::channel();
         self.enqueue_message(WriteMessage::CommitPermissions {
             scope,
@@ -2021,8 +2158,11 @@ impl SettingsManager {
     ///
     /// 屏障本身也走写队列，因此天然排在已入队任务之后；屏障之后再入队的任务不在本次
     /// 等待范围内。同步上下文里 `ensure_worker` 会在 `receiver.await` 之前就地执行屏障，
-    /// 所以返回时队列已排空。
+    /// 所以返回时队列已排空。只读实例没有待写任务，直接返回。
     pub async fn flush(&self) {
+        if self.load_policy().read_only {
+            return;
+        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.enqueue_message(WriteMessage::Barrier(sender));
         let _ = receiver.await;
@@ -2065,6 +2205,9 @@ impl SettingsManager {
     /// [`Self::mutate_global_and_save`] 的条件版本：闭包返回 `false` 表示不写盘
     /// （对应 TS 里提前 `return`、没有调用 `save()` 的分支）。
     fn mutate_global_and_save_if(&self, apply: impl FnOnce(&mut ManagerState) -> bool) -> bool {
+        if self.load_policy().read_only {
+            return false;
+        }
         let should_write = {
             let mut state = self.write_state();
             match self.mutate_global_locked(&mut state, apply) {
@@ -2085,6 +2228,7 @@ impl SettingsManager {
         state: &mut ManagerState,
         apply: impl FnOnce(&mut ManagerState) -> bool,
     ) -> Result<bool, SettingsValueError> {
+        self.shared.check_writable()?;
         state.check_resolve_error()?;
         let previous = state.global_settings.typed.clone();
         let previous_fields = state.modified_fields.clone();
@@ -2123,6 +2267,7 @@ impl SettingsManager {
         nullish_replace: bool,
         apply: impl FnOnce(&mut ManagerState),
     ) -> Result<(), SettingsValueError> {
+        self.shared.check_writable()?;
         let result = {
             let mut state = self.write_state();
             if let Some(error) = nested_parent_assignment_error(
@@ -2153,7 +2298,8 @@ impl SettingsManager {
     /// modified、重算有效设置并入队；因此调用方看到的项目快照要么完全没变，要么包含本次
     /// 修改。这里只标记顶层字段（`update` 是整字段替换，没有嵌套合并）。
     ///
-    /// 返回 `Err` 的两种情况（都是 fail-closed）：
+    /// 以下情况返回 `Err`：
+    /// - 设置为只读；
     /// - 项目未受信（[`PROJECT_NOT_TRUSTED_WRITE_MESSAGE`]）；
     /// - 项目 settings 文件加载失败（损坏 JSON 等）。此时磁盘上的文件不可解析，写回会
     ///   覆盖用户内容，所以**不写盘、也不更新内存**，并把错误交给调用方。静默返回
@@ -2163,6 +2309,7 @@ impl SettingsManager {
         field: &str,
         update: impl FnOnce(&mut Settings),
     ) -> Result<(), SettingsValueError> {
+        self.shared.check_writable()?;
         {
             let mut state = self.write_state();
             if !state.project_trusted {
@@ -2194,7 +2341,7 @@ impl SettingsManager {
     /// - 值未变化时是空操作（不重载文件、不产生错误）。
     /// - 变为不可信：丢弃内存中的项目设置（置空对象）、清空项目 modified 标记与加载错误，
     ///   不记错误；之后项目写 setter 返回 [`PROJECT_NOT_TRUSTED_WRITE_MESSAGE`]。
-    /// - 变为可信：加载 Project 与 Local，逐层记录加载错误。
+    /// - 变为可信：策略允许时加载 Project 与 Local，逐层记录加载错误。
     pub fn set_project_trusted(&self, trusted: bool) {
         let (paths, request) = {
             let mut state = self.write_state();
@@ -2215,9 +2362,12 @@ impl SettingsManager {
                 .clone();
             (state.settings_paths.clone(), request)
         };
-        let project = ProjectLayersLoad::read(&*self.shared.storage, &paths, true, || {
-            self.read_state().has_pending_project_trust(&request)
-        });
+        let project = ProjectLayersLoad::read(
+            &*self.shared.storage,
+            &paths,
+            !self.load_policy().skip_user_project_local,
+            || self.read_state().has_pending_project_trust(&request),
+        );
 
         let mut state = self.write_state();
         if state.has_pending_project_trust(&request) {
@@ -2314,6 +2464,7 @@ impl SettingsManager {
         model_id: String,
         level: ModelThinkingLevel,
     ) -> Result<(), SettingsValueError> {
+        self.shared.check_writable()?;
         let key = format!("{provider}/{model_id}");
         {
             let mut state = self.write_state();
@@ -2960,6 +3111,7 @@ impl SettingsManager {
     ///
     /// `timeoutMs` 非有限或为负时返回 `Invalid httpIdleTimeoutMs setting: ${String(ms)}`。
     pub fn set_http_idle_timeout_ms(&self, timeout_ms: f64) -> Result<(), SettingsValueError> {
+        self.shared.check_writable()?;
         if !timeout_ms.is_finite() || timeout_ms < 0.0 {
             return Err(invalid_setting_error(
                 "httpIdleTimeoutMs",
@@ -3315,6 +3467,7 @@ impl SettingsManager {
     /// TS 的判定是 `if (!this.globalSettings.deviceId)`：空串是 falsy，会被替换成新 UUID。
     /// 这里用写锁把「检查 → 生成 → 标记 → 入队」做成一个原子步骤，两个并发调用不会各自
     /// 生成一个 UUID；`ensure_worker` 放在锁外，避免同步上下文就地排空时自锁。
+    /// 只读实例缺少 ID 时返回临时 UUID。
     pub fn get_or_create_device_id(&self) -> String {
         let device_id = {
             let mut state = self.write_state();
@@ -3326,6 +3479,9 @@ impl SettingsManager {
                 return device_id;
             }
             let device_id = uuid::Uuid::new_v4().to_string();
+            if self.load_policy().read_only {
+                return device_id;
+            }
             if let Err(error) = self.mutate_global_locked(&mut state, |state| {
                 state.global_settings.typed.device_id = Some(device_id.clone());
                 state.global_settings.typed.extra.shift_remove("deviceId");
