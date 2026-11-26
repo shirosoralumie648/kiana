@@ -1,12 +1,14 @@
-//! WP01-S1 的层栈、元数据隔离和 v0 有效配置兼容性。
+//! WP01 的层栈、类型化设置、元数据隔离和 v0 有效配置兼容性。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use kiana_config::settings::defaults::SETTINGS_DEFAULTS;
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
+use kiana_config::settings::schema::{SettingsInput, validate_settings_schema};
 use kiana_config::settings::{
-    ConfigPaths, SettingsManager, SettingsManagerCreateOptions, SettingsScope,
+    ConfigPaths, Settings, SettingsManager, SettingsManagerCreateOptions, SettingsScope,
 };
 use kiana_json::js_object::{sort_js_keys, stringify, stringify_pretty};
 use kiana_json::js_parse::parse;
@@ -43,6 +45,281 @@ fn builtin_value() -> Value {
 fn write_json(path: &Path, value: &Value) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, stringify_pretty(&sort_js_keys(value), 2)).unwrap();
+}
+
+#[tokio::test]
+async fn all_typed_keys_come_from_merged_layers() {
+    struct KeyCase {
+        input_key: &'static str,
+        input_value: Value,
+        effective_key: &'static str,
+        expected: Value,
+        check_field: fn(&Settings, &Value),
+        removed_paths: &'static [(&'static str, &'static str)],
+    }
+
+    macro_rules! key_case {
+        ($key:literal, $value:tt, $field:ident) => {
+            key_case!($key, $value, $key, json!($value), $field, &[])
+        };
+        ($input:literal, $value:tt, $effective:literal, $expected:expr, $field:ident, $removed:expr) => {
+            KeyCase {
+                input_key: $input,
+                input_value: json!($value),
+                effective_key: $effective,
+                expected: $expected,
+                check_field: |settings, expected| {
+                    let expected = serde_json::from_value(expected.clone()).unwrap();
+                    assert_eq!(settings.$field.as_ref(), Some(&expected), "{}", $input);
+                },
+                removed_paths: $removed,
+            }
+        };
+    }
+
+    let mut migrated_retry = builtin_value()["retry"].clone();
+    migrated_retry["provider"]["maxRetryDelayMs"] = json!(4500);
+    let cases = [
+        key_case!("lastChangelogVersion", "2.8.1", last_changelog_version),
+        key_case!("defaultProvider", "local-provider", default_provider),
+        key_case!("defaultModel", "local-model", default_model),
+        key_case!("defaultThinkingLevel", "high", default_thinking_level),
+        key_case!(
+            "modelThinkingLevels",
+            {"local-provider/local-model": "low"},
+            model_thinking_levels
+        ),
+        key_case!("transport", "websocket-cached", transport),
+        key_case!("sessionShareDestination", "gist", session_share_destination),
+        key_case!("steeringMode", "all", steering_mode),
+        key_case!("followUpMode", "all", follow_up_mode),
+        key_case!("theme", "dark", theme),
+        key_case!(
+            "compaction",
+            {"enabled": false, "reserveTokens": 4096, "keepRecentTokens": 8192},
+            compaction
+        ),
+        key_case!("branchSummary", {"reserveTokens": 2048, "skipPrompt": true}, branch_summary),
+        key_case!(
+            "retry",
+            {"maxDelayMs": 4500},
+            "retry",
+            migrated_retry,
+            retry,
+            &[("/retry/maxDelayMs", "retry.maxDelayMs")]
+        ),
+        key_case!("hideThinkingBlock", true, hide_thinking_block),
+        key_case!("showCacheMissNotices", true, show_cache_miss_notices),
+        key_case!("externalEditor", "local-editor", external_editor),
+        key_case!("shellPath", "/bin/local-shell", shell_path),
+        key_case!("quietStartup", "header", quiet_startup),
+        key_case!("defaultProjectTrust", "never", default_project_trust),
+        key_case!("shellCommandPrefix", "set -eu", shell_command_prefix),
+        key_case!("npmCommand", ["local-npm", "install"], npm_command),
+        key_case!("collapseChangelog", true, collapse_changelog),
+        key_case!("enableInstallTelemetry", false, enable_install_telemetry),
+        key_case!("enableAnalytics", true, enable_analytics),
+        key_case!("trackingId", "local-tracking-id", tracking_id),
+        key_case!(
+            "packages",
+            [{"source": "npm:local-package", "autoload": false}],
+            packages
+        ),
+        key_case!("extensions", ["./local-extension.ts"], extensions),
+        key_case!("deviceId", "local-device-id", device_id),
+        key_case!(
+            "skills",
+            {"customDirectories": ["./local-skills"]},
+            "skills",
+            json!(["./local-skills"]),
+            skills,
+            &[("/skills/customDirectories", "skills.customDirectories")]
+        ),
+        key_case!("prompts", ["./local-prompts"], prompts),
+        key_case!("themes", ["./local-themes"], themes),
+        key_case!("enableSkillCommands", false, enable_skill_commands),
+        key_case!(
+            "terminal",
+            {
+                "showImages": false,
+                "imageWidthCells": 72,
+                "clearOnShrink": true,
+                "showTerminalProgress": true,
+            },
+            terminal
+        ),
+        key_case!("images", {"autoResize": false, "blockImages": true}, images),
+        key_case!("ui", {"locale": "zh-CN"}, ui),
+        key_case!("notifications", {"enabled": false}, notifications),
+        key_case!(
+            "enabledModels",
+            ["local-provider/local-model"],
+            enabled_models
+        ),
+        key_case!("defaultTools", ["read", "grep"], default_tools),
+        key_case!("doubleEscapeAction", "fork", double_escape_action),
+        key_case!("treeFilterMode", "no-tools", tree_filter_mode),
+        key_case!("thinkingBudgets", {"low": 1024}, thinking_budgets),
+        key_case!("editorPaddingX", 2, editor_padding_x),
+        key_case!("outputPad", 0, output_pad),
+        key_case!("autocompleteMaxVisible", 8, autocomplete_max_visible),
+        key_case!("showHardwareCursor", true, show_hardware_cursor),
+        key_case!(
+            "markdown",
+            {"codeBlockIndent": "    ", "mermaid": "final"},
+            markdown
+        ),
+        key_case!("warnings", {"anthropicExtraUsage": false}, warnings),
+        key_case!("codemode", {"mode": "only", "inlineBudget": 1800}, codemode),
+        key_case!("sessionDir", "./local-sessions", session_dir),
+        key_case!("httpProxy", "http://localhost:8123", http_proxy),
+        key_case!("httpIdleTimeoutMs", 16000, http_idle_timeout_ms),
+        key_case!("cacheWarming", "idle", cache_warming),
+        key_case!(
+            "websocketConnectTimeoutMs",
+            "disabled",
+            websocket_connect_timeout_ms
+        ),
+        key_case!("tuiMode", "regular", tui_mode),
+        key_case!(
+            "fullscreenExitOutput",
+            "resume-hint",
+            fullscreen_exit_output
+        ),
+        key_case!("fullscreenScrollbar", "hidden", fullscreen_scrollbar),
+        key_case!("fullscreenCopyOnSelect", false, fullscreen_copy_on_select),
+        key_case!(
+            "fullscreenWheelScrollLines",
+            4,
+            fullscreen_wheel_scroll_lines
+        ),
+        key_case!(
+            "queueMode",
+            "all",
+            "steeringMode",
+            json!("all"),
+            steering_mode,
+            &[("/queueMode", "queueMode")]
+        ),
+        key_case!(
+            "websockets",
+            true,
+            "transport",
+            json!("websocket"),
+            transport,
+            &[("/websockets", "websockets")]
+        ),
+    ];
+
+    let known_keys: BTreeSet<_> = Settings::known_keys()
+        .iter()
+        .chain(SettingsInput::known_keys())
+        .copied()
+        .filter(|key| *key != "$schema")
+        .collect();
+    let mut case_keys: Vec<_> = cases.iter().map(|case| case.input_key).collect();
+    case_keys.sort_unstable();
+    assert_eq!(case_keys, known_keys.into_iter().collect::<Vec<_>>());
+
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let local_path = ConfigLayerSource::Local
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    let schema = "https://example.invalid/user-settings.schema.json";
+    write_json(&paths.user_settings, &json!({"$schema": schema}));
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+
+    for case in cases {
+        let input = json!({(case.input_key): case.input_value});
+        validate_settings_schema(&input)
+            .unwrap_or_else(|error| panic!("{}: {error}", case.input_key));
+        write_json(&local_path, &input);
+        manager.reload().await;
+        assert!(manager.drain_errors().is_empty(), "{}", case.input_key);
+        let resolved = manager.resolved();
+        (case.check_field)(&manager.get_settings(), &case.expected);
+        assert_eq!(
+            resolved.value()[case.effective_key],
+            case.expected,
+            "{}",
+            case.input_key
+        );
+        assert_eq!(
+            resolved.origin(case.effective_key),
+            Some(ConfigLayerSource::Local),
+            "{}",
+            case.input_key
+        );
+        for &(pointer, key_path) in case.removed_paths {
+            assert!(resolved.value().pointer(pointer).is_none(), "{pointer}");
+            assert_eq!(resolved.origin(key_path), None, "{key_path}");
+        }
+    }
+
+    let resolved = manager.resolved();
+    assert_eq!(
+        manager.get_global_settings().schema.as_deref(),
+        Some(schema)
+    );
+    assert_eq!(manager.get_settings().schema, None);
+    assert!(resolved.value().get("$schema").is_none());
+    assert!(resolved.origin("$schema").is_none());
+
+    let raw_cases = [
+        ("permissions", json!({"mode": "accept-edits"})),
+        (
+            "hooks",
+            json!({
+                "PreToolUse": [{
+                    "matcher": "read",
+                    "hooks": [{"type": "command", "command": "true"}],
+                }],
+            }),
+        ),
+        ("cron", json!({"enabled": true, "intervalSecs": 30})),
+        ("continuity", json!({"enabled": true})),
+    ];
+    let raw = Value::Object(
+        raw_cases
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect(),
+    );
+    write_json(&local_path, &raw);
+    manager.reload().await;
+    assert!(manager.drain_errors().is_empty());
+    let resolved = manager.resolved();
+    for (key, value) in raw_cases {
+        assert_eq!(resolved.value()[key], value, "{key}");
+        assert_eq!(
+            resolved.origin(key),
+            Some(ConfigLayerSource::Local),
+            "{key}"
+        );
+    }
+
+    let wrong_types = json!({
+        "theme": 7,
+        "transport": false,
+        "hideThinkingBlock": "false",
+        "branchSummary": {"reserveTokens": "4096"},
+    });
+    write_json(&local_path, &wrong_types);
+    manager.reload().await;
+    assert!(manager.drain_errors().is_empty());
+    let settings = manager.get_settings();
+    for key in ["theme", "transport", "hideThinkingBlock"] {
+        assert_eq!(settings.extra.get(key), wrong_types.get(key), "{key}");
+    }
+    let branch_summary = settings.branch_summary.as_ref().unwrap();
+    assert_eq!(branch_summary.reserve_tokens, None);
+    assert_eq!(branch_summary.extra["reserveTokens"], json!("4096"));
+    assert_eq!(manager.get_theme_setting(), None);
+    assert_eq!(manager.get_transport(), SETTINGS_DEFAULTS.transport);
+    assert!(manager.get_hide_thinking_block());
+    assert_eq!(manager.get_branch_summary_settings().reserve_tokens, 4096.0);
 }
 
 #[test]
@@ -152,7 +429,7 @@ fn metadata_keys_never_enter_effective_config() {
         manager.resolved().value()["custom"]["profiles"],
         "nested data"
     );
-    assert!(manager.get_theme().is_none(), "Local is wired in S2");
+    assert_eq!(manager.get_theme().as_deref(), Some("dark"));
 
     manager.set_theme("light".to_string());
     let saved = parse(&fs::read_to_string(&paths.user_settings).unwrap()).unwrap();
@@ -164,7 +441,7 @@ fn metadata_keys_never_enter_effective_config() {
     assert_no_metadata(&manager.resolved());
     assert_eq!(
         manager.resolved().origin("theme"),
-        Some(ConfigLayerSource::User)
+        Some(ConfigLayerSource::Local)
     );
     assert!(manager.drain_errors().is_empty());
 
@@ -373,4 +650,280 @@ fn compare_paths(
         (None, Some(_)) => {}
         _ => differences.push(format!("{path}: expected {expected:?}, got {actual:?}")),
     }
+}
+
+#[tokio::test]
+async fn local_scope_typed_keys_are_effective() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let project_path = ConfigLayerSource::Project
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    let local_path = ConfigLayerSource::Local
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    write_json(&paths.user_settings, &json!({"theme": "light"}));
+    write_json(
+        &project_path,
+        &json!({"theme": "light", "defaultModel": "project-model"}),
+    );
+    let mut local = json!({
+        "theme": "dark",
+        "defaultModel": "local-model",
+        "permissions": {"mode": "accept-edits"},
+        "queueMode": "all",
+    });
+    write_json(&local_path, &local);
+
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+    let typed = manager.get_settings();
+    assert_eq!(typed.theme.as_deref(), Some("dark"));
+    assert_eq!(typed.default_model.as_deref(), Some("local-model"));
+    let resolved = manager.resolved();
+    assert_eq!(resolved.origin("theme"), Some(ConfigLayerSource::Local));
+    assert_eq!(resolved.value()["permissions"]["mode"], "accept-edits");
+    let local_fingerprint = resolved
+        .layer_fingerprints()
+        .iter()
+        .find(|layer| layer.source == ConfigLayerSource::Local)
+        .expect("Local layer fingerprint");
+    kiana_config::settings::migrations::migrate_settings(&mut local).unwrap();
+    assert_eq!(
+        local_fingerprint.path.as_deref(),
+        Some(local_path.as_path())
+    );
+    assert_eq!(
+        local_fingerprint.fingerprint,
+        ConfigLayer::new(ConfigLayerSource::Local, local).fingerprint()
+    );
+    assert!(manager.drain_errors().is_empty());
+
+    write_json(
+        &local_path,
+        &json!({"defaultModel": "local-model-reloaded"}),
+    );
+    manager.reload().await;
+    assert_eq!(
+        manager.get_settings().default_model.as_deref(),
+        Some("local-model-reloaded")
+    );
+    assert_eq!(
+        manager.resolved().origin("theme"),
+        Some(ConfigLayerSource::Project)
+    );
+
+    fs::write(&local_path, "{\n  \"theme\": }").unwrap();
+    manager.reload().await;
+    assert_eq!(
+        manager.get_settings().default_model.as_deref(),
+        Some("local-model-reloaded")
+    );
+    let errors = manager.drain_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].path.as_deref(), local_path.to_str());
+    assert!(errors[0].message().contains(":2:"));
+
+    fs::remove_file(&local_path).unwrap();
+    manager.reload().await;
+    assert_eq!(
+        manager.get_settings().default_model.as_deref(),
+        Some("project-model")
+    );
+    assert!(manager.drain_errors().is_empty());
+}
+
+#[tokio::test]
+async fn untrusted_project_ignores_project_and_local_layers() {
+    use kiana_config::settings::PROJECT_NOT_TRUSTED_WRITE_MESSAGE;
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let project_path = ConfigLayerSource::Project
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    let local_path = ConfigLayerSource::Local
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    let untrusted = json!({"theme": "dark", "permissions": {"mode": "bypassPermissions"}});
+    write_json(&paths.user_settings, &json!({"theme": "light"}));
+    write_json(&project_path, &untrusted);
+    write_json(&local_path, &untrusted);
+    let hash = |path: &Path| Sha256::digest(fs::read(path).unwrap());
+    let (project_hash, local_hash) = (hash(&project_path), hash(&local_path));
+    let create_untrusted = || {
+        SettingsManager::create_with_config_paths(
+            cwd.to_str().unwrap(),
+            temp.path().join("agent").to_str().unwrap(),
+            SettingsManagerCreateOptions {
+                project_trusted: Some(false),
+            },
+            &paths,
+        )
+    };
+
+    let manager = create_untrusted();
+    assert_eq!(manager.get_settings().theme.as_deref(), Some("light"));
+    let resolved = manager.resolved();
+    assert_ne!(resolved.value()["permissions"]["mode"], "bypassPermissions");
+    assert_eq!(resolved.origin("theme"), Some(ConfigLayerSource::User));
+    let is_project_source = |source| {
+        matches!(
+            source,
+            ConfigLayerSource::Project | ConfigLayerSource::Local
+        )
+    };
+    assert!(!resolved.origins().values().copied().any(is_project_source));
+    assert!(
+        !resolved
+            .layer_fingerprints()
+            .iter()
+            .any(|layer| is_project_source(layer.source))
+    );
+    assert!(manager.drain_errors().is_empty());
+
+    manager.set_project_trusted(true);
+    assert_eq!(manager.get_settings().theme.as_deref(), Some("dark"));
+    assert_eq!(
+        manager.resolved().origin("theme"),
+        Some(ConfigLayerSource::Local)
+    );
+    manager.set_project_trusted(false);
+    assert_eq!(manager.get_settings().theme.as_deref(), Some("light"));
+    assert!(manager.drain_errors().is_empty());
+
+    let error = manager
+        .update_project_permissions(|_| panic!("untrusted project mutation must not run"))
+        .unwrap_err();
+    assert_eq!(error.message(), PROJECT_NOT_TRUSTED_WRITE_MESSAGE);
+    manager.set_theme("user-theme".to_string());
+    manager.flush().await;
+    assert_eq!(
+        parse(&fs::read_to_string(&paths.user_settings).unwrap()).unwrap()["theme"],
+        "user-theme"
+    );
+    assert_eq!(hash(&project_path), project_hash);
+    assert_eq!(hash(&local_path), local_hash);
+
+    // Invalid files would report load errors if either path were read.
+    for path in [&project_path, &local_path] {
+        fs::write(path, "{").unwrap();
+    }
+    assert!(create_untrusted().drain_errors().is_empty());
+    manager.reload().await;
+    assert!(manager.drain_errors().is_empty());
+    assert_eq!(manager.get_settings().theme.as_deref(), Some("user-theme"));
+
+    fs::remove_file(&local_path).unwrap();
+    manager.set_theme("another-user-theme".to_string());
+    manager.flush().await;
+    assert!(!local_path.exists());
+}
+
+#[tokio::test]
+async fn policy_layers_feed_typed_keys_in_precedence_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let system = ConfigLayerSource::System
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    let project = ConfigLayerSource::Project
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    write_json(
+        &system,
+        &json!({"defaultModel": "s", "theme": "system", "unknownPolicyField": true}),
+    );
+    write_json(
+        &paths.managed_settings,
+        &json!({
+            "defaultModel": "m",
+            "disableBypassPermissionsMode": true,
+            "allowManagedPermissionRulesOnly": true,
+            "permissions": {"deny": ["bash:managed-deny"]}
+        }),
+    );
+    write_json(
+        &paths.enterprise_settings,
+        &json!({"defaultModel": "e", "theme": "enterprise"}),
+    );
+    write_json(&paths.user_settings, &json!({}));
+    write_json(
+        &project,
+        &json!({"permissions": {
+            "mode": "bypassPermissions",
+            "disableBypassPermissionsMode": false,
+            "deny": ["bash:project-deny"]
+        }}),
+    );
+
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+    let typed = manager.get_settings();
+    assert_eq!(typed.default_model.as_deref(), Some("e"));
+    assert_eq!(typed.theme.as_deref(), Some("enterprise"));
+    let resolved = manager.resolved();
+    assert_eq!(
+        resolved.origin("defaultModel"),
+        Some(ConfigLayerSource::Enterprise)
+    );
+    assert!(resolved.policy().disable_bypass_permissions_mode);
+    assert_eq!(
+        resolved.value()["permissions"]["disableBypassPermissionsMode"],
+        true
+    );
+    assert_eq!(
+        resolved.value()["permissions"]["deny"],
+        json!(["bash:managed-deny", "bash:project-deny"])
+    );
+    assert!(resolved.diagnostics().iter().any(|diagnostic| {
+        diagnostic.file == system && diagnostic.key_path == "unknownPolicyField"
+    }));
+    assert!(manager.drain_errors().is_empty());
+
+    fs::remove_file(&paths.enterprise_settings).unwrap();
+    manager.reload().await;
+    assert_eq!(manager.get_settings().default_model.as_deref(), Some("m"));
+    assert_eq!(
+        manager.resolved().origin("defaultModel"),
+        Some(ConfigLayerSource::Managed)
+    );
+
+    fs::remove_file(&paths.managed_settings).unwrap();
+    write_json(&system, &json!({"defaultModel": "s2", "theme": "system2"}));
+    fs::write(&paths.enterprise_settings, "{").unwrap();
+    manager.reload().await;
+    assert_eq!(manager.get_settings().default_model.as_deref(), Some("s2"));
+    assert_eq!(manager.get_settings().theme.as_deref(), Some("system2"));
+    assert_eq!(
+        manager.resolved().origin("defaultModel"),
+        Some(ConfigLayerSource::System)
+    );
+    let errors = manager.drain_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0].path.as_deref(),
+        paths.enterprise_settings.to_str()
+    );
+    assert!(manager.drain_errors().is_empty());
+
+    write_json(&paths.enterprise_settings, &json!({"defaultModel": "e"}));
+    manager.reload().await;
+    assert_eq!(manager.get_settings().default_model.as_deref(), Some("e"));
+    manager.set_default_model("user".to_string());
+    manager.flush().await;
+    assert_eq!(
+        manager.get_settings().default_model.as_deref(),
+        Some("user")
+    );
+    assert_eq!(
+        manager.resolved().origin("defaultModel"),
+        Some(ConfigLayerSource::User)
+    );
+    assert_eq!(
+        parse(&fs::read_to_string(&paths.user_settings).unwrap()).unwrap()["defaultModel"],
+        "user"
+    );
 }

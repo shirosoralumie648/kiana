@@ -44,8 +44,8 @@
 //!
 //! # 与 `SettingsManager` 的关系
 //!
-//! `SettingsManager` 将 Builtin、User、Project 与临时覆盖交给 [`ConfigLayers::resolve`]，
-//! 按原作用域读写文件。会话暂时独立装配管理员层与项目本地层。
+//! `SettingsManager` 将内置默认值、文件层与临时覆盖交给 [`ConfigLayers::resolve`]。
+//! User 和 Project 的读写继续由作用域存储负责。会话仍有自己的权限与钩子装配入口。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::settings::key_path::{child_key_path, index_key_path};
+use crate::settings::migrate_scope_value;
 use crate::settings::schema::Settings;
 use crate::settings::strict::{
     StrictDiagnostic, StrictDiagnosticKind, parse_strict_settings, strict_settings_schema,
@@ -359,6 +360,22 @@ impl ConfigLayer {
         path: &Path,
         mode: LayerLoadMode,
     ) -> Result<Option<Self>, LayerLoadError> {
+        Self::load_file_inner(source, path, mode, false)
+    }
+
+    pub(super) fn load_settings_file(
+        source: ConfigLayerSource,
+        path: &Path,
+    ) -> Result<Option<Self>, LayerLoadError> {
+        Self::load_file_inner(source, path, LayerLoadMode::default_for(source), true)
+    }
+
+    fn load_file_inner(
+        source: ConfigLayerSource,
+        path: &Path,
+        mode: LayerLoadMode,
+        migrate: bool,
+    ) -> Result<Option<Self>, LayerLoadError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -369,48 +386,63 @@ impl ConfigLayer {
                 });
             }
         };
-        if text.trim().is_empty() {
-            return Ok(Some(Self {
-                source,
-                path: Some(path.to_path_buf()),
-                value: Value::Object(Map::new()),
-                diagnostics: Vec::new(),
-            }));
-        }
-        match mode {
-            LayerLoadMode::Lenient => {
-                let value: Value = serde_json::from_str(&text).map_err(|error| {
-                    LayerLoadError::Parse(StrictDiagnostic {
-                        file: path.to_path_buf(),
-                        line: error.line().max(1),
-                        column: error.column().max(1),
-                        key_path: String::new(),
-                        kind: StrictDiagnosticKind::ParseError,
-                        message: format!("invalid JSON: {error}"),
-                    })
+        let (mut value, diagnostics) = match (migrate, mode) {
+            _ if text.trim().is_empty() => (Value::Object(Map::new()), Vec::new()),
+            (true, LayerLoadMode::Lenient) => {
+                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                (parse_manager_layer(path, text)?, Vec::new())
+            }
+            (false, LayerLoadMode::Lenient) => {
+                let value = serde_json::from_str(&text).map_err(|error| {
+                    layer_parse_error(
+                        path,
+                        error.line().max(1),
+                        error.column().max(1),
+                        format!("invalid JSON: {error}"),
+                    )
                 })?;
-                let (value, diagnostics) = normalize_root(Some(path), value, false);
-                Ok(Some(Self {
-                    source,
-                    path: Some(path.to_path_buf()),
-                    value,
-                    diagnostics,
-                }))
+                (value, Vec::new())
             }
-            LayerLoadMode::Strict => {
-                let schema = strict_settings_schema();
-                let (value, diagnostics) =
-                    parse_strict_settings(path, &text, &schema).map_err(LayerLoadError::Parse)?;
-                let (value, _) = normalize_root(Some(path), value, false);
-                Ok(Some(Self {
-                    source,
-                    path: Some(path.to_path_buf()),
-                    value,
-                    diagnostics,
-                }))
+            (_, LayerLoadMode::Strict) => {
+                parse_strict_settings(path, &text, &strict_settings_schema())
+                    .map_err(LayerLoadError::Parse)?
             }
+        };
+        if migrate && (mode == LayerLoadMode::Lenient || value.is_object()) {
+            value = migrate_scope_value(value)
+                .map_err(|error| layer_parse_error(path, 1, 1, error.message))?;
         }
+        let (value, _) = normalize_root(Some(path), value, false);
+        Ok(Some(Self {
+            source,
+            path: Some(path.to_path_buf()),
+            value,
+            diagnostics,
+        }))
     }
+}
+
+fn parse_manager_layer(path: &Path, text: &str) -> Result<Value, LayerLoadError> {
+    kiana_json::js_parse::parse(text).map_err(|error| {
+        // 某些 V8 错误模板不附带坐标。再取一次语法诊断的行列，保留原始错误文案。
+        let (line, column) = error.position.unwrap_or_else(|| {
+            serde_json::from_str::<Value>(text)
+                .err()
+                .map_or((1, 1), |error| (error.line().max(1), error.column().max(1)))
+        });
+        layer_parse_error(path, line, column, format!("invalid JSON: {error}"))
+    })
+}
+
+fn layer_parse_error(path: &Path, line: usize, column: usize, message: String) -> LayerLoadError {
+    LayerLoadError::Parse(StrictDiagnostic {
+        file: path.to_path_buf(),
+        line,
+        column,
+        key_path: String::new(),
+        kind: StrictDiagnosticKind::ParseError,
+        message,
+    })
 }
 
 /// 非对象根（数组/标量）按空对象处理；`emit_diagnostic` 为真时补一条诊断。
@@ -472,6 +504,7 @@ enum MergeMode {
     #[default]
     Layered,
     SettingsV0,
+    LegacyCliOverrides,
 }
 
 /// 多层配置集合。
@@ -769,7 +802,10 @@ fn merge_value_into(
     }
     if let (Value::Object(base_object), Value::Object(overlay_object)) = (&mut *base, overlay) {
         for (key, overlay_value) in overlay_object {
-            if depth == 0 && matches!(key.as_str(), "$schema" | "settingsVersion" | "profiles") {
+            if depth == 0
+                && !matches!(mode, MergeMode::LegacyCliOverrides)
+                && matches!(key.as_str(), "$schema" | "settingsVersion" | "profiles")
+            {
                 continue;
             }
             let child_path = child_key_path(path, key);
@@ -791,12 +827,27 @@ fn merge_value_into(
         }
         return;
     }
-    let dedup =
-        matches!(mode, MergeMode::Layered) && array_merge_mode(path) == ArrayMergeMode::ConcatDedup;
+    let use_array_table = match mode {
+        MergeMode::Layered => true,
+        MergeMode::SettingsV0 => {
+            // 权限与 MCP 策略依赖规则累加。类型化数组继续沿用 v0 的替换语义。
+            path.starts_with("permissions.")
+                || path.starts_with("hooks.")
+                || matches!(
+                    path,
+                    "allowedMcpServers"
+                        | "allowed_mcp_servers"
+                        | "deniedMcpServers"
+                        | "denied_mcp_servers"
+                )
+        }
+        MergeMode::LegacyCliOverrides => false,
+    };
+    let dedup = use_array_table && array_merge_mode(path) == ArrayMergeMode::ConcatDedup;
     // v0 的普通数组整体替换，纯 defaultTools 修饰符列表保留顺序及重复项。
     if let (Value::Array(base_items), Value::Array(overlay_items)) = (&mut *base, overlay)
         && (dedup
-            || (matches!(mode, MergeMode::SettingsV0)
+            || (!matches!(mode, MergeMode::Layered)
                 && path == "defaultTools"
                 && overlay_items.iter().all(is_tool_modifier_value)))
     {
@@ -817,6 +868,18 @@ fn merge_value_into(
     *base = overlay.clone();
     clear_descendant_origins(origins, path);
     record_tree_origins(origins, path, overlay, source);
+}
+
+pub(super) fn merge_legacy_cli_overrides(base: &mut Value, overlay: &Value) {
+    merge_value_into(
+        base,
+        overlay,
+        "",
+        ConfigLayerSource::CliFlag,
+        &mut BTreeMap::new(),
+        0,
+        MergeMode::LegacyCliOverrides,
+    );
 }
 
 /// 合并深度的防护上限。配置嵌套远不该到这个深度；超过时退化为整体替换，

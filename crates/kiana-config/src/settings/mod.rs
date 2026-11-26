@@ -9,8 +9,7 @@
 //! - 写队列按 FIFO 串行执行，写失败只记录到 [`SettingsManager::drain_errors`]（与 TS 的
 //!   `writeQueue.catch(recordError)` 一致），不向调用方抛出；
 //! - [`SettingsManager::flush`] 等待此前入队的写任务全部完成；
-//! - [`SettingsManager::reload`] 先 flush，再重新读两个作用域的文件；某个作用域读取失败时
-//!   **保留**该作用域上一次的值，只记录错误；
+//! - [`SettingsManager::reload`] 先 flush，再重新读文件层。加载失败保留该层上一次的值并记录错误；
 //! - 写队列的生命周期与 TS 的 Promise 链一致：已入队的任务不再依赖调用方的句柄，最后一个
 //!   `SettingsManager` 被 drop 后 worker 会先排空队列再退出。
 //!
@@ -49,9 +48,9 @@
 //!
 //! # 一次典型调用
 //!
-//! 1. `create*` / `from_storage*` / `in_memory*` 都汇入 `from_storage_with_paths`：按
-//!    global → project 顺序各加载一次（`try_load_from_storage`），失败的作用域用
-//!    空快照占位并把错误压入 `errors`，最后解析层栈生成有效设置快照。
+//! 1. `create*` / `from_storage*` / `in_memory*` 都汇入 `from_storage_with_paths`。
+//!    文件构造器按优先级读管理员层、User、Project 和 Local，存储后端只提供 User 与 Project。
+//!    各层独立加载，失败进入 `errors`，最后解析层栈生成有效设置快照。
 //! 2. getter 走 `with_settings`（读锁内执行闭包，不克隆整份设置）或 `get_settings`
 //!    （克隆）；类型化字段缺失时回落到 `extra` 里的原始 JSON（见上文「类型不符」）。
 //! 3. setter 走 `mutate_global_and_save` / `mutate_global_nested_and_save` /
@@ -59,8 +58,7 @@
 //!    快照、入队；出锁后才 `ensure_worker`，因为同步上下文的就地排空会在持锁时自锁。
 //! 4. worker 串行执行 `Persist`：读磁盘当前内容并迁移 → 只覆盖 modified 字段 →
 //!    `JSON.stringify(..., null, 2)` 写回；失败只记录到 `errors`。
-//! 5. `flush` 入队 `Barrier`，等此前入队的写任务全部结束；`reload` 先 `flush` 再重新
-//!    加载两个作用域。
+//! 5. `flush` 入队 `Barrier`，等此前入队的写任务全部结束。`reload` 先 `flush` 再重新加载文件层。
 //!
 //! # 并发与锁
 //!
@@ -131,9 +129,12 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
 
 use crate::settings::defaults::SETTINGS_DEFAULTS;
-use crate::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
+use crate::settings::layers::{
+    ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig,
+    merge_legacy_cli_overrides,
+};
 pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
-use crate::settings::migrations::migrate_settings;
+use crate::settings::migrations::{SettingsMigrationError, migrate_settings};
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
 // 下游可以写 `kiana_config::settings::Settings`（与 TS 同名），也可以走 `settings::schema`。
 pub use crate::settings::schema::{
@@ -202,7 +203,7 @@ pub struct SettingsManagerCreateOptions {
 /// TS 里 `error` 是 `Error` 对象；Rust 侧只保留 `error.message`（`Display` 文案）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsError {
-    /// 出错的作用域。
+    /// 出错的作用域。管理员文件错误归于 Global，Local 文件错误归于 Project。
     pub scope: SettingsScope,
     /// 文件路径（`create` 创建的 manager 才有；`fromStorage` 没有）。
     pub path: Option<String>,
@@ -674,6 +675,7 @@ impl_settings_merge!(Settings {
 /// `Vec<String>` 的任意 JSON（混合数组、字符串等，见 `tools::merge_default_tools_raw` 的
 /// 文档说明）；这类值只存在于 `extra`，因此统一从 `raw("defaultTools")` 按 TS 的
 /// `Array.isArray` / 全修饰符规则处理。
+#[deprecated(note = "use ConfigLayers::resolve for effective settings")]
 pub fn deep_merge_settings(base: &Settings, overrides: &Settings) -> Settings {
     let mut merged = SettingsMerge::merge(base, overrides);
     let base_tools = base.raw("defaultTools");
@@ -705,20 +707,30 @@ pub fn deep_merge_settings(base: &Settings, overrides: &Settings) -> Settings {
 ///
 /// `create*` 会填入真实路径；`from_storage*` 不知道后端对应哪个文件，两者都是 `None`，
 /// 因此这些 manager 记录的错误条目 `SettingsError::path` 也为 `None`。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct SettingsPaths {
     global: Option<PathBuf>,
     project: Option<PathBuf>,
-    #[allow(dead_code, reason = "the Local scope is wired into the manager in S2")]
     local: Option<PathBuf>,
+    policy: Vec<(ConfigLayerSource, PathBuf)>,
 }
 
 impl SettingsPaths {
-    fn for_files(cwd: &Path, global: PathBuf, project: PathBuf) -> Self {
+    fn for_files(cwd: &Path, global: PathBuf, project: PathBuf, paths: &ConfigPaths) -> Self {
         Self {
             global: Some(global),
             project: Some(project),
-            local: Some(permissions::local_settings_path(cwd)),
+            local: ConfigLayerSource::Local.standard_path_with(paths, cwd),
+            policy: ConfigLayerSource::ALL
+                .into_iter()
+                .filter(|source| source.is_policy_source())
+                .filter_map(|source| {
+                    source.standard_path_with(paths, cwd).map(|path| {
+                        let absolute_path = std::path::absolute(&path).unwrap_or(path);
+                        (source, absolute_path)
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -946,10 +958,71 @@ impl ManagerState {
         layers.replace_layer(layer);
     }
 
-    fn refresh_scope_layers(&mut self, clear_legacy: bool) {
+    fn refresh_file_layers(&mut self, storage: &dyn SettingsStorage, clear_legacy: bool) {
         let mut layers = self.layers.clone();
-        self.set_scope_layer(&mut layers, SettingsScope::Global, &self.global_settings);
-        self.set_scope_layer(&mut layers, SettingsScope::Project, &self.project_settings);
+        for (source, path) in &self.settings_paths.policy {
+            if let Err(error) = refresh_read_only_layer(&mut layers, *source, path) {
+                self.errors
+                    .push(file_layer_settings_error(SettingsScope::Global, error));
+            }
+        }
+        self.refresh_storage_layer(storage, SettingsScope::Global, &mut layers);
+        self.refresh_project_layers(storage, &mut layers);
+        self.publish_refreshed_layers(layers, clear_legacy);
+    }
+
+    fn refresh_storage_layer(
+        &mut self,
+        storage: &dyn SettingsStorage,
+        scope: SettingsScope,
+        layers: &mut ConfigLayers,
+    ) {
+        let load = try_load_from_storage(
+            storage,
+            scope,
+            self.project_trusted,
+            self.settings_paths.for_scope(scope),
+        );
+        let (snapshot, load_error) = match scope {
+            SettingsScope::Global => (
+                &mut self.global_settings,
+                &mut self.global_settings_load_error,
+            ),
+            SettingsScope::Project => (
+                &mut self.project_settings,
+                &mut self.project_settings_load_error,
+            ),
+        };
+        match load {
+            Ok(settings) => {
+                *snapshot = settings;
+                *load_error = None;
+            }
+            Err(error) => {
+                *load_error = Some(error.message().to_string());
+                record_error_locked(self, scope, error.message());
+            }
+        }
+        let snapshot = match scope {
+            SettingsScope::Global => &self.global_settings,
+            SettingsScope::Project => &self.project_settings,
+        };
+        self.set_scope_layer(layers, scope, snapshot);
+    }
+
+    fn refresh_project_layers(&mut self, storage: &dyn SettingsStorage, layers: &mut ConfigLayers) {
+        self.refresh_storage_layer(storage, SettingsScope::Project, layers);
+        if !self.project_trusted {
+            layers.remove_source(ConfigLayerSource::Local);
+        } else if let Some(path) = &self.settings_paths.local
+            && let Err(error) = refresh_read_only_layer(layers, ConfigLayerSource::Local, path)
+        {
+            self.errors
+                .push(file_layer_settings_error(SettingsScope::Project, error));
+        }
+    }
+
+    fn publish_refreshed_layers(&mut self, mut layers: ConfigLayers, clear_legacy: bool) {
         if clear_legacy && self.legacy_overrides {
             layers.remove_source(ConfigLayerSource::CliFlag);
         }
@@ -981,6 +1054,30 @@ impl ManagerState {
             SettingsScope::Project => self.project_settings = snapshot,
         }
         Ok(())
+    }
+}
+
+fn refresh_read_only_layer(
+    layers: &mut ConfigLayers,
+    source: ConfigLayerSource,
+    path: &Path,
+) -> Result<(), LayerLoadError> {
+    match ConfigLayer::load_settings_file(source, path)? {
+        Some(layer) => layers.replace_layer(layer),
+        None => layers.remove_source(source),
+    }
+    Ok(())
+}
+
+fn file_layer_settings_error(scope: SettingsScope, load_error: LayerLoadError) -> SettingsError {
+    let (path, error) = match load_error {
+        LayerLoadError::Io { path, error } => (path, error.to_string()),
+        LayerLoadError::Parse(diagnostic) => (diagnostic.file.clone(), diagnostic.to_string()),
+    };
+    SettingsError {
+        scope,
+        path: Some(path.display().to_string()),
+        error,
     }
 }
 
@@ -1473,9 +1570,8 @@ impl SettingsManager {
 
     /// `SettingsManager.create(cwd, agentDir, options)`。
     ///
-    /// `cwd` 与 `agentDir` 先经 `resolve_from_cwd`（相对路径按进程当前目录解析），再分别
-    /// 拼出 `<cwd>/.kiana/settings.json` 与 `<agentDir>/settings.json`。这两个字符串只用于
-    /// 错误诊断；真正的读写由 `FileSettingsStorage` 按同样的路径完成。
+    /// `cwd` 与 `agentDir` 按进程当前目录解析。User 从 `<agentDir>/settings.json` 读写，
+    /// 管理员文件使用主机标准路径。
     pub fn create_with_options(
         cwd: &str,
         agent_dir: &str,
@@ -1488,11 +1584,12 @@ impl SettingsManager {
             Path::new(&resolved_cwd),
             PathBuf::from(storage.global_settings_path()),
             PathBuf::from(storage.project_settings_path()),
+            &ConfigPaths::default(),
         );
         Self::from_storage_with_paths(storage, options, paths)
     }
 
-    /// 从注入的 User 文件与 cwd 下的 Project 文件加载设置。
+    /// 从注入的 User、管理员文件和 cwd 下的可信项目文件加载设置。
     ///
     /// `paths.user_settings` 是全局读写目标。相对文件路径按进程当前目录解析。
     pub fn create_with_config_paths(
@@ -1509,6 +1606,7 @@ impl SettingsManager {
             Path::new(&cwd),
             user_path.clone(),
             PathBuf::from(project.project_settings_path()),
+            paths,
         );
         let storage: Arc<dyn SettingsStorage> =
             if user_path == Path::new(project.global_settings_path()) {
@@ -1535,55 +1633,12 @@ impl SettingsManager {
         Self::from_storage_with_paths(storage, options, SettingsPaths::default())
     }
 
-    /// 所有构造函数的公共路径：加载两个作用域 → 记录初始错误 → 合并 → 建队列。
-    ///
-    /// 加载顺序固定 global 在前、project 在后，`errors` 的初始顺序也据此排列。`project_trusted`
-    /// 缺省为 `true`；未受信时 project 作用域直接当作空设置且**不**产生错误（没有解析就
-    /// 谈不上解析失败）。加载失败的作用域用 `Settings::default()` 占位，错误同时进入
-    /// `errors` 与该作用域的 `*_settings_load_error`（后者用于抑制之后的写盘）。
+    /// 所有构造函数的公共路径，按优先级加载层、记录初始错误、合并并建立写队列。
     fn from_storage_with_paths(
         storage: Arc<dyn SettingsStorage>,
         options: SettingsManagerCreateOptions,
         settings_paths: SettingsPaths,
     ) -> Self {
-        let project_trusted = options.project_trusted.unwrap_or(true);
-        let global_load = try_load_from_storage(
-            &*storage,
-            SettingsScope::Global,
-            true,
-            settings_paths.global.as_deref(),
-        );
-        let project_load = try_load_from_storage(
-            &*storage,
-            SettingsScope::Project,
-            project_trusted,
-            settings_paths.project.as_deref(),
-        );
-
-        let mut initial_errors = Vec::new();
-        let (global_settings, global_error) = match global_load {
-            Ok(settings) => (settings, None),
-            Err(error) => {
-                initial_errors.push(SettingsError {
-                    scope: SettingsScope::Global,
-                    path: settings_paths.diagnostic_path(SettingsScope::Global),
-                    error: error.message().to_string(),
-                });
-                (ScopeSnapshot::default(), Some(error.message().to_string()))
-            }
-        };
-        let (project_settings, project_error) = match project_load {
-            Ok(settings) => (settings, None),
-            Err(error) => {
-                initial_errors.push(SettingsError {
-                    scope: SettingsScope::Project,
-                    path: settings_paths.diagnostic_path(SettingsScope::Project),
-                    error: error.message().to_string(),
-                });
-                (ScopeSnapshot::default(), Some(error.message().to_string()))
-            }
-        };
-
         let empty = ConfigLayers::new()
             .resolve()
             .expect("an empty layer stack has no invalid policy files");
@@ -1592,26 +1647,26 @@ impl SettingsManager {
             SETTINGS_DEFAULTS.builtin_value(),
         ));
         let mut state = ManagerState {
-            global_settings,
-            project_settings,
+            global_settings: ScopeSnapshot::default(),
+            project_settings: ScopeSnapshot::default(),
             layers,
             resolved: Arc::new(empty),
             resolve_error: None,
             legacy_overrides: false,
             settings: OnceLock::new(),
-            project_trusted,
+            project_trusted: options.project_trusted.unwrap_or(true),
             global_permissions_commit_version: 0,
             project_permissions_commit_version: 0,
             modified_fields: IndexSet::new(),
             modified_nested_fields: IndexMap::new(),
             modified_project_fields: IndexSet::new(),
             modified_project_nested_fields: IndexMap::new(),
-            global_settings_load_error: global_error,
-            project_settings_load_error: project_error,
-            errors: initial_errors,
+            global_settings_load_error: None,
+            project_settings_load_error: None,
+            errors: Vec::new(),
             settings_paths,
         };
-        state.refresh_scope_layers(false);
+        state.refresh_file_layers(&*storage, false);
         let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             storage,
@@ -1702,59 +1757,19 @@ impl SettingsManager {
 
     // -- 重载 / 覆盖 / 错误 -------------------------------------------------
 
-    /// `async reload()`：先等写队列，再按 global → project 顺序重新加载。
+    /// `async reload()`：先等写队列，再按优先级重新读取文件层。
     ///
-    /// 某个作用域加载失败时**保留**上一次的值，只记录错误。四个 modified 集合在两次
-    /// 加载之间无条件清空：此前写失败遗留的「待重试」标记也会一起丢弃。
+    /// 加载失败保留该层上一次的值并记录错误。重载会清空修改标记，包括写入失败的标记。
     pub async fn reload(&self) {
         self.flush().await;
 
-        let (paths, project_trusted) = {
-            let state = self.read_state();
-            (state.settings_paths.clone(), state.project_trusted)
-        };
-        let global_load = try_load_from_storage(
-            &*self.shared.storage,
-            SettingsScope::Global,
-            true,
-            paths.global.as_deref(),
-        );
-        let project_load = try_load_from_storage(
-            &*self.shared.storage,
-            SettingsScope::Project,
-            project_trusted,
-            paths.project.as_deref(),
-        );
-
         let mut state = self.write_state();
-        match global_load {
-            Ok(settings) => {
-                state.global_settings = settings;
-                state.global_settings_load_error = None;
-            }
-            Err(error) => {
-                state.global_settings_load_error = Some(error.message().to_string());
-                record_error_locked(&mut state, SettingsScope::Global, error.message());
-            }
-        }
-
         state.modified_fields.clear();
         state.modified_nested_fields.clear();
         state.modified_project_fields.clear();
         state.modified_project_nested_fields.clear();
 
-        match project_load {
-            Ok(settings) => {
-                state.project_settings = settings;
-                state.project_settings_load_error = None;
-            }
-            Err(error) => {
-                state.project_settings_load_error = Some(error.message().to_string());
-                record_error_locked(&mut state, SettingsScope::Project, error.message());
-            }
-        }
-
-        state.refresh_scope_layers(true);
+        state.refresh_file_layers(&*self.shared.storage, true);
     }
 
     /// 在命令行层追加旧式覆盖。随下一次作用域变更或重载清除。
@@ -1765,14 +1780,12 @@ impl SettingsManager {
             .layers()
             .iter()
             .find(|layer| layer.source == ConfigLayerSource::CliFlag);
-        let overrides = if let Some(previous) = previous {
-            let previous = serde_json::from_value(previous.value.clone())
-                .expect("a CLI layer is a JSON settings object");
-            deep_merge_settings(&previous, &overrides)
-        } else {
-            overrides
-        };
-        let value = legacy_overrides_value(&overrides);
+        let mut value = legacy_overrides_value(&overrides);
+        if let Some(previous) = previous {
+            let mut accumulated = previous.value.clone();
+            merge_legacy_cli_overrides(&mut accumulated, &value);
+            value = accumulated;
+        }
         Self::update_override_locked(&mut state, ConfigLayerSource::CliFlag, Some(value), true);
     }
 
@@ -2082,50 +2095,24 @@ impl SettingsManager {
         Ok(())
     }
 
-    /// `setProjectTrusted(trusted)`：切换项目信任状态并同步内存中的项目设置。
+    /// `setProjectTrusted(trusted)`：切换项目信任状态并同步 Project 与 Local。
     ///
     /// - 值未变化时是空操作（不重载文件、不产生错误）。
     /// - 变为不可信：丢弃内存中的项目设置（置空对象）、清空项目 modified 标记与加载错误，
     ///   不记错误；之后项目写 setter 返回 [`PROJECT_NOT_TRUSTED_WRITE_MESSAGE`]。
-    /// - 变为可信：重新从磁盘加载项目作用域；失败时保留当前内存值并记录错误（与 `reload`
-    ///   的失败语义一致）。
+    /// - 变为可信：加载 Project 与 Local，逐层记录加载错误。
     pub fn set_project_trusted(&self, trusted: bool) {
-        if self.is_project_trusted() == trusted {
+        let mut state = self.write_state();
+        if state.project_trusted == trusted {
             return;
         }
 
-        {
-            let mut state = self.write_state();
-            state.project_trusted = trusted;
-            state.modified_project_fields.clear();
-            state.modified_project_nested_fields.clear();
-            if !trusted {
-                state.project_settings = ScopeSnapshot::default();
-                state.project_settings_load_error = None;
-                state.refresh_scope_layers(true);
-                return;
-            }
-        }
-
-        let path = self.read_state().settings_paths.project.clone();
-        let project_load = try_load_from_storage(
-            &*self.shared.storage,
-            SettingsScope::Project,
-            true,
-            path.as_deref(),
-        );
-        let mut state = self.write_state();
-        match project_load {
-            Ok(settings) => {
-                state.project_settings = settings;
-                state.project_settings_load_error = None;
-            }
-            Err(error) => {
-                state.project_settings_load_error = Some(error.message().to_string());
-                record_error_locked(&mut state, SettingsScope::Project, error.message());
-            }
-        }
-        state.refresh_scope_layers(true);
+        state.project_trusted = trusted;
+        state.modified_project_fields.clear();
+        state.modified_project_nested_fields.clear();
+        let mut layers = state.layers.clone();
+        state.refresh_project_layers(&*self.shared.storage, &mut layers);
+        state.publish_refreshed_layers(layers, true);
     }
 
     // -- changelog / 会话目录 / 默认模型 ------------------------------------
@@ -4174,17 +4161,9 @@ fn try_load_from_storage(
     }
 
     let content = String::from_utf8_lossy(&original_bytes);
-    let mut value = kiana_json::js_parse::parse(&strip_bom(&content))
+    let value = kiana_json::js_parse::parse(&strip_bom(&content))
         .map_err(|error| SettingsValueError::new(error.message))?;
-    migrate_settings(&mut value).map_err(|error| SettingsValueError::new(error.message))?;
-    // TS 的 `deepMergeSettings` 对顶层值做 `{...base}`：顶层是数组时得到下标键对象
-    // （`[1,2]` → `{"0":1,"1":2}`）。[`Settings`] 的宽松反序列化对数组返回空对象，
-    // 因此在进入类型化视图前先做同样的展开。
-    let raw = if value.is_array() {
-        Value::Object(spread_object(value))
-    } else {
-        value
-    };
+    let raw = migrate_scope_value(value).map_err(|error| SettingsValueError::new(error.message))?;
     let typed = serde_json::from_value(raw.clone())
         .map_err(|error| SettingsValueError::new(error.to_string()))?;
     let version = raw
@@ -4196,6 +4175,16 @@ fn try_load_from_storage(
         typed,
         original_bytes: Some(original_bytes.into()),
         version,
+    })
+}
+
+fn migrate_scope_value(mut value: Value) -> Result<Value, SettingsMigrationError> {
+    migrate_settings(&mut value)?;
+    // 顶层数组沿用旧作用域合并的对象展开规则，保留下标对应的未知键。
+    Ok(if value.is_array() {
+        Value::Object(spread_object(value))
+    } else {
+        value
     })
 }
 
