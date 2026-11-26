@@ -87,6 +87,11 @@ pub trait SettingsStorage: Send + Sync + 'static {
     ) -> Result<(), SettingsStorageError> {
         self.with_lock(scope, f)
     }
+
+    /// 首次迁移 shell 别名前为当前设置文件留一份备份；调用方须持有该作用域的锁。
+    fn backup_before_shell_migration(&self, _scope: SettingsScope) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `FileSettingsStorage`：`<agent-dir>/settings.json` 与 `<cwd>/.kiana/settings.json`。
@@ -225,6 +230,10 @@ impl SettingsStorage for FileSettingsStorage {
         }
         Ok(())
     }
+
+    fn backup_before_shell_migration(&self, scope: SettingsScope) -> io::Result<()> {
+        backup_settings_before_shell_migration(Path::new(self.path_for(scope)))
+    }
 }
 
 /// `InMemorySettingsStorage`：两个作用域各存一份 JSON 字符串。
@@ -297,6 +306,34 @@ pub(crate) fn join_path(base: &str, parts: &[&str]) -> String {
 // ---------------------------------------------------------------------------
 // 文件 I/O
 // ---------------------------------------------------------------------------
+
+pub(super) fn backup_settings_before_shell_migration(path: &Path) -> io::Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".pre-shell-migration.bak");
+    let backup = PathBuf::from(backup);
+    match fs::symlink_metadata(&backup) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // 复制失败时不能留下残缺的备份文件，否则后续重试会因备份已存在而跳过。
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    fs::copy(path, temp.path())?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(backup) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
 
 /// `readFileSync(path, "utf-8")`：Node 用 UTF-8 解码，非法字节替换为 U+FFFD。
 ///

@@ -279,7 +279,8 @@ async fn should_preserve_custom_settings_when_changing_theme() {
     manager.flush().await;
 
     let saved = read_json(&settings_path);
-    assert_eq!(saved["shellPath"], json!("/bin/zsh"));
+    assert_eq!(saved["shell"]["path"], json!("/bin/zsh"));
+    assert!(saved.get("shellPath").is_none());
     assert_eq!(saved["extensions"], json!(["/path/to/extension.ts"]));
     assert_eq!(saved["theme"], json!("light"));
 }
@@ -1198,9 +1199,10 @@ async fn should_preserve_shell_command_prefix_when_saving_unrelated_settings() {
 
     let saved = read_json(&settings_path);
     assert_eq!(
-        saved["shellCommandPrefix"],
+        saved["shell"]["commandPrefix"],
         json!("shopt -s expand_aliases")
     );
+    assert!(saved.get("shellCommandPrefix").is_none());
     assert_eq!(saved["theme"], json!("light"));
 }
 

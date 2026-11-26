@@ -239,8 +239,8 @@ macro_rules! settings_object {
             /// 全部 schema 已知键（JSON 名称，声明顺序）。
             ///
             /// 顺序即结构体声明顺序（= `settings-schema.ts` 的属性顺序）：
-            /// `tests/config_schemas.rs` 逐个锁定 `SettingsInput` 的 63 项与 `Settings`
-            /// 的 61 项，调整声明顺序会让该测试失败。
+            /// `tests/config_schemas.rs` 逐个锁定 `SettingsInput` 的 65 项与 `Settings`
+            /// 的 63 项，调整声明顺序会让该测试失败。
             pub fn known_keys() -> &'static [&'static str] {
                 &[$($key),*]
             }
@@ -1090,6 +1090,8 @@ settings_object! {
         fullscreen_wheel_scroll_lines: FullscreenWheelScrollLines = "fullscreenWheelScrollLines",
         queue_mode: SteeringMode = "queueMode",
         websockets: bool = "websockets",
+        shell: Value = "shell" => shell_schema(),
+        background: Value = "background" => background_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
     }
@@ -1164,9 +1166,38 @@ settings_object! {
         fullscreen_scrollbar: FullscreenScrollbar = "fullscreenScrollbar",
         fullscreen_copy_on_select: bool = "fullscreenCopyOnSelect",
         fullscreen_wheel_scroll_lines: FullscreenWheelScrollLines = "fullscreenWheelScrollLines",
+        shell: Value = "shell" => shell_schema(),
+        background: Value = "background" => background_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
     }
+}
+
+fn shell_schema() -> FieldSchema {
+    FieldSchema::object_open([
+        ("path", FieldSchema::string()),
+        ("commandPrefix", FieldSchema::string()),
+        ("login", FieldSchema::boolean()),
+        ("persistCwd", FieldSchema::boolean()),
+        ("defaultTimeoutMs", FieldSchema::number()),
+        ("maxTimeoutMs", FieldSchema::number()),
+        ("maxOutputChars", FieldSchema::number()),
+        (
+            "snapshot",
+            FieldSchema::object_open([
+                ("enabled", FieldSchema::boolean()),
+                ("dir", FieldSchema::string()),
+                ("timeoutMs", FieldSchema::number()),
+            ]),
+        ),
+    ])
+}
+
+fn background_schema() -> FieldSchema {
+    FieldSchema::object_open([
+        ("maxConcurrency", FieldSchema::number()),
+        ("retentionMs", FieldSchema::number()),
+    ])
 }
 
 // ---------------------------------------------------------------------------

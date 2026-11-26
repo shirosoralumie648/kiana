@@ -38,8 +38,8 @@ fn every_known_key_has_typed_schema() {
     // Document any future intentionally untyped settings here.
     const UNTYPED_KEYS: &[&str] = &[];
 
-    assert_eq!(Settings::known_keys().len(), 61);
-    assert_eq!(SettingsInput::known_keys().len(), 63);
+    assert_eq!(Settings::known_keys().len(), 63);
+    assert_eq!(SettingsInput::known_keys().len(), 65);
     for (name, keys, field_schema) in [
         (
             "Settings",
@@ -161,11 +161,12 @@ fn deprecated_migration_keys_warn_before_migration() {
     let (mut value, diagnostics) = validate(
         r#"{"queueMode":"all","websockets":true,"retry":{"maxDelayMs":1000},"shellPath":"/bin/zsh"}"#,
     );
-    assert_eq!(diagnostics.len(), 3);
+    assert_eq!(diagnostics.len(), 4);
     for (diagnostic, (path, replacement)) in diagnostics.iter().zip([
         ("queueMode", "steeringMode"),
         ("websockets", "transport"),
         ("retry.maxDelayMs", "retry.provider.maxRetryDelayMs"),
+        ("shellPath", "shell.path"),
     ]) {
         assert_eq!(diagnostic.kind, StrictDiagnosticKind::DeprecatedKey);
         assert_eq!(diagnostic.code, "deprecated-key");

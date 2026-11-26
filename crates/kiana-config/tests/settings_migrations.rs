@@ -18,6 +18,7 @@ use kiana_config::settings::schema::{
 use kiana_config::settings::{
     InMemorySettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
 };
+use kiana_json::js_parse::parse;
 use serde_json::{Value, json};
 
 fn migrate(mut value: Value) -> Value {
@@ -380,6 +381,129 @@ async fn applies_migrations_when_persisting_and_keeps_key_order() {
             "enableSkillCommands",
         ]
     );
+}
+
+#[tokio::test]
+async fn shell_migration_backup_and_rollback() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let agent_dir = temp.path().join("agent");
+    let project_dir = temp.path().join("project");
+    fs::create_dir_all(&agent_dir).expect("agent dir");
+    fs::create_dir_all(project_dir.join(".kiana")).expect("project dir");
+    let settings_path = agent_dir.join("settings.json");
+    let backup_path = agent_dir.join("settings.json.pre-shell-migration.bak");
+    let old_bytes = b"{\n  \"shellPath\":\"/opt/bash\", \"shellCommandPrefix\": \"set -x\"\n}\n";
+    fs::write(&settings_path, old_bytes).expect("write original settings");
+    let open = || {
+        SettingsManager::create(
+            project_dir.to_str().expect("utf-8 project dir"),
+            agent_dir.to_str().expect("utf-8 agent dir"),
+        )
+    };
+
+    let manager = open();
+    assert!(manager.drain_errors().is_empty());
+    assert_eq!(manager.get_shell_path().as_deref(), Some("/opt/bash"));
+    assert_eq!(
+        manager.get_shell_command_prefix().as_deref(),
+        Some("set -x")
+    );
+    assert!(!backup_path.exists());
+    assert_eq!(
+        fs::read(&settings_path).expect("read unchanged settings"),
+        old_bytes
+    );
+
+    manager.set_theme("light".to_string());
+    manager.flush().await;
+    assert!(manager.drain_errors().is_empty());
+    assert_eq!(fs::read(&backup_path).expect("read backup"), old_bytes);
+    let migrated = fs::read_to_string(&settings_path).expect("read migrated settings");
+    assert!(!migrated.contains("\"shellPath\""));
+    assert!(!migrated.contains("\"shellCommandPrefix\""));
+    assert_eq!(
+        parse(&migrated).expect("parse migrated settings")["shell"],
+        json!({"path": "/opt/bash", "commandPrefix": "set -x"})
+    );
+    assert_eq!(open().get_shell_path().as_deref(), Some("/opt/bash"));
+
+    // An external edit can introduce an alias again, with distinct bytes.
+    fs::write(&settings_path, r#"{"shellPath":"/other/bash"}"#).expect("write new legacy settings");
+    manager.set_theme("dark".to_string());
+    manager.flush().await;
+    assert!(manager.drain_errors().is_empty());
+    assert_eq!(open().get_shell_path().as_deref(), Some("/other/bash"));
+    assert_eq!(
+        fs::read(&backup_path).expect("read original backup"),
+        old_bytes
+    );
+
+    fs::copy(&backup_path, &settings_path).expect("restore backup");
+    let rolled_back = open();
+    assert!(rolled_back.drain_errors().is_empty());
+    assert_eq!(rolled_back.get_shell_path().as_deref(), Some("/opt/bash"));
+    assert_eq!(
+        rolled_back.get_shell_command_prefix().as_deref(),
+        Some("set -x")
+    );
+    assert_eq!(
+        fs::read(&settings_path).expect("read rolled-back settings"),
+        old_bytes
+    );
+
+    let project_path = project_dir.join(".kiana/settings.json");
+    let project_backup = project_path.with_file_name("settings.json.pre-shell-migration.bak");
+    let project_bytes = b"{\n\"shellCommandPrefix\":\"set -eu\"\n}\n";
+    fs::write(&project_path, project_bytes).expect("write project legacy settings");
+    let manager = open();
+    assert!(!project_backup.exists());
+    manager
+        .commit_permissions(SettingsScope::Project, None, json!({"allow": []}))
+        .await
+        .expect("write project permissions");
+    assert_eq!(
+        fs::read(project_backup).expect("read project backup"),
+        project_bytes
+    );
+    let project = parse(&fs::read_to_string(project_path).expect("read migrated project"))
+        .expect("parse migrated project");
+    assert_eq!(project["shell"]["commandPrefix"], json!("set -eu"));
+    assert!(!keys(&project).contains(&"shellCommandPrefix"));
+    assert_eq!(
+        fs::read(settings_path).expect("read global settings"),
+        old_bytes
+    );
+}
+
+#[test]
+fn shell_migration_is_idempotent() {
+    for (original, expected) in [
+        (
+            json!({"shellPath": "/opt/bash", "shellCommandPrefix": ""}),
+            json!({"shell": {"path": "/opt/bash", "commandPrefix": ""}}),
+        ),
+        (
+            json!({"shell": {"path": "", "login": true},
+                   "shellPath": "/opt/bash", "shellCommandPrefix": "set -x"}),
+            json!({"shell": {"path": "", "login": true, "commandPrefix": "set -x"}}),
+        ),
+        (
+            json!({"shell": {"path": null, "commandPrefix": "set -e"},
+                   "shellPath": "/opt/bash", "shellCommandPrefix": "set -x"}),
+            json!({"shell": {"path": null, "commandPrefix": "set -e"}}),
+        ),
+    ] {
+        let first = migrate(original);
+        assert_eq!(first, expected);
+        assert_eq!(migrate(first.clone()), first);
+    }
+
+    for shell in [json!(true), json!([]), json!("bash"), Value::Null] {
+        let original = json!({"shell": shell, "shellPath": "/opt/bash", "shellCommandPrefix": ""});
+        let first = migrate(original.clone());
+        assert_eq!(first, original);
+        assert_eq!(migrate(first.clone()), first);
+    }
 }
 
 // ---------------------------------------------------------------------------

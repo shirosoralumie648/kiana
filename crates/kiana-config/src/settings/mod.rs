@@ -97,6 +97,7 @@
 //! `settings.json` 的键序与「无结尾换行」被 `settings_manager_bug.rs` 的逐字节黄金用例
 //! 锁定，改「选择性持久化」会破坏外部编辑保留测试。
 
+mod background;
 pub mod cli_overrides;
 pub mod compaction;
 pub mod defaults;
@@ -111,16 +112,19 @@ pub mod migrations;
 pub mod permissions;
 pub mod profiles;
 pub mod schema;
+mod shell;
 pub mod storage;
 pub mod strict;
 pub mod tools;
 mod validation_tips;
 
+pub use background::BackgroundSettings;
 pub use compaction::{CompactionModelRef, ResolvedCompactionSettings};
 pub use diagnostics::{
     DiagnosticKind, DiagnosticLike, SettingsDiagnostic, collect_settings_diagnostics,
     deduplicate_diagnostics,
 };
+pub use shell::{ShellSettings, ShellSnapshotSettings, validate_shell_settings};
 pub use storage::{
     FileSettingsStorage, InMemorySettingsStorage, SettingsLockCallback, SettingsStorage,
     SettingsStorageError,
@@ -138,11 +142,13 @@ use serde_json::Value;
 use crate::settings::defaults::SETTINGS_DEFAULTS;
 use crate::settings::env::EnvSnapshot;
 use crate::settings::layers::{
-    ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig,
+    ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig, ordered_layers,
 };
 pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
 use crate::settings::load_policy::{READ_ONLY_SETTINGS_MESSAGE, SettingsLoadPolicy};
-use crate::settings::migrations::{SettingsMigrationError, migrate_settings};
+use crate::settings::migrations::{
+    SettingsMigrationError, migrate_settings, migrate_settings_for_load, migrate_shell,
+};
 use crate::settings::profiles::{ProfileCatalog, ProfileError};
 pub use crate::settings::profiles::{ProfileSelector, ProfileSelectorOrigin};
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
@@ -396,6 +402,7 @@ fn deserialize_merged<T: serde::de::DeserializeOwned>(
 //   值清成 `None`。
 // - `(object T)` / `(record T)` / `(map T)`：尽量递归合并类型化值；只要一侧无法整体解析，
 //   就退回原始 JSON 逐键合并再尝试反序列化，让合法条目不被另一侧的非法值吞掉。
+// - `(raw_object)`：直接递归合并 JSON，保留非法值供 getter 诊断。
 //
 // 每个分支都同步维护 `extra`：类型化成功则删除同名原始值，失败则把合并后的原始 JSON
 // 放回 `extra`。因此 `Settings::raw(key)`（类型化优先、其次 extra）始终返回合并后的当前
@@ -428,6 +435,14 @@ macro_rules! impl_settings_merge {
             // `null` / 类型不符的原始值整体覆盖（getter 读 `extra` 时按 JS 语义回落）。
             $result.$field = None;
             $result.extra.insert($key.to_string(), raw.clone());
+        }
+    };
+
+    (@field $result:ident, $base:ident, $over:ident, $field:ident, $key:literal, (raw_object)) => {
+        if let Some(value) = $over.$field.as_ref().or_else(|| $over.extra.get($key)) {
+            let base = $base.$field.as_ref().or_else(|| $base.extra.get($key));
+            $result.$field = Some(merge_json_value(base, value));
+            $result.extra.shift_remove($key);
         }
     };
 
@@ -670,6 +685,8 @@ impl_settings_merge!(Settings {
     fullscreen_scrollbar: "fullscreenScrollbar": (scalar),
     fullscreen_copy_on_select: "fullscreenCopyOnSelect": (scalar),
     fullscreen_wheel_scroll_lines: "fullscreenWheelScrollLines": (scalar),
+    shell: "shell": (raw_object),
+    background: "background": (raw_object),
 });
 
 /// `deepMergeSettings(base, overrides)`：project/overrides 优先，嵌套对象递归合并。
@@ -789,7 +806,8 @@ impl ConfigPathSettingsStorage {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         };
-        let Some(mut next) = f(read()?.as_deref())? else {
+        let current = if guard.is_some() { read()? } else { None };
+        let Some(mut next) = f(current.as_deref())? else {
             return Ok(());
         };
         if guard.is_none() {
@@ -832,6 +850,15 @@ impl SettingsStorage for ConfigPathSettingsStorage {
         match scope {
             SettingsScope::Global => self.with_user_lock(f, true),
             SettingsScope::Project => self.project.with_lock_atomic(scope, f),
+        }
+    }
+
+    fn backup_before_shell_migration(&self, scope: SettingsScope) -> std::io::Result<()> {
+        match scope {
+            SettingsScope::Global => {
+                storage::backup_settings_before_shell_migration(&self.user_path)
+            }
+            SettingsScope::Project => self.project.backup_before_shell_migration(scope),
         }
     }
 }
@@ -922,6 +949,19 @@ struct ManagerState {
 impl ManagerState {
     fn settings(&self) -> &Settings {
         self.settings.get_or_init(|| self.resolved.to_settings())
+    }
+
+    /// 保留显式的 null，让对象读取方能据此诊断，并按“键是否存在”判断遮蔽。
+    fn raw_object_setting(&self, key: &str) -> Option<Value> {
+        let mut merged = None;
+        for layer in ordered_layers(self.layers.layers()) {
+            if let Some(value) = layer.value.get(key)
+                && layer.field_error_count() == 0
+            {
+                merged = Some(merge_json_value(merged.as_ref(), value));
+            }
+        }
+        merged
     }
 
     fn rebuild_effective(
@@ -1268,6 +1308,7 @@ enum WriteMessage {
 /// `write_rx` 只被 worker 取走一次；`worker_started` 是启动标记而不是状态锁。
 struct Shared {
     storage: Arc<dyn SettingsStorage>,
+    agent_dir: PathBuf,
     state: RwLock<ManagerState>,
     load_policy: SettingsLoadPolicy,
     // 发送端**不**放在 `Shared` 里：每个 [`SettingsManager`] 句柄各持一份。最后一个句柄
@@ -1380,13 +1421,14 @@ impl Shared {
         state.publish_scope_edit(scope, snapshot, true, || {
             self.storage
                 .with_lock_atomic(scope, &mut |current| {
-                    let mut root = match current {
+                    let (mut root, backup) = match current {
                         Some(content) if !content.trim().is_empty() => {
                             let mut value = kiana_json::js_parse::parse(&strip_bom(content))?;
+                            let backup = has_shell_aliases(&value);
                             migrate_settings(&mut value)?;
-                            value
+                            (value, backup)
                         }
-                        _ => Value::Object(serde_json::Map::new()),
+                        _ => (Value::Object(serde_json::Map::new()), false),
                     };
                     let object = root.as_object_mut().ok_or_else(|| {
                         SettingsValueError::new("Settings file must contain a JSON object")
@@ -1395,6 +1437,9 @@ impl Shared {
                         return Err(Box::new(conflict()));
                     }
                     object.insert("permissions".to_string(), next.clone());
+                    if backup {
+                        self.backup_before_shell_migration(scope);
+                    }
                     Ok(Some(kiana_json::js_object::stringify_pretty(&root, 2)))
                 })
                 .map_err(|error| SettingsValueError::new(error.to_string()))
@@ -1453,15 +1498,16 @@ impl Shared {
             .map_err(|error| format!("Failed to serialize settings: {error}"))?;
         self.storage
             .with_lock(pending.scope, &mut |current| {
-                let current_value = match current {
+                let (current_value, backup) = match current {
                     Some(content) if !content.is_empty() => {
                         let mut value = kiana_json::js_parse::parse(&strip_bom(content))
                             .map_err(|error| -> SettingsStorageError { Box::new(error) })?;
+                        let backup = has_shell_aliases(&value);
                         migrate_settings(&mut value)
                             .map_err(|error| -> SettingsStorageError { Box::new(error) })?;
-                        value
+                        (value, backup)
                     }
-                    _ => Value::Object(serde_json::Map::new()),
+                    _ => (Value::Object(serde_json::Map::new()), false),
                 };
                 let current_map = spread_object(current_value);
                 let mut merged = current_map.clone();
@@ -1474,6 +1520,30 @@ impl Shared {
                 for field in &pending.modified_fields {
                     let value = snapshot_object.get(field);
                     let nested_modified = pending.modified_nested_fields.get(field);
+                    if field == "shell"
+                        && let Some(nested_modified) = nested_modified
+                    {
+                        // 清除 shell 成员后快照里可能已没有 shell 对象，此时仍要保留磁盘上的
+                        // 其它成员，包括外部并发写入的修改。
+                        let mut shell = current_map
+                            .get(field)
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        for key in nested_modified {
+                            if let Some(member) = value.and_then(|shell| shell.get(key)) {
+                                shell.insert(key.clone(), member.clone());
+                            } else {
+                                shell.shift_remove(key);
+                            }
+                        }
+                        if shell.is_empty() {
+                            merged.shift_remove(field);
+                        } else {
+                            merged.insert(field.clone(), Value::Object(shell));
+                        }
+                        continue;
+                    }
                     // TS: `typeof value === "object" && value !== null`（数组也算对象）。
                     let nested_object = match value {
                         Some(Value::Object(_)) | Some(Value::Array(_)) => {
@@ -1513,12 +1583,27 @@ impl Shared {
                     }
                 }
 
+                if backup {
+                    // shell setter 可能已把阻止迁移的非对象值替换掉，这里补做迁移。
+                    migrate_shell(&mut merged);
+                    self.backup_before_shell_migration(pending.scope);
+                }
                 Ok(Some(kiana_json::js_object::stringify_pretty(
                     &Value::Object(merged),
                     2,
                 )))
             })
             .map_err(|error| error.to_string())
+    }
+
+    fn backup_before_shell_migration(&self, scope: SettingsScope) {
+        if let Err(error) = self.storage.backup_before_shell_migration(scope) {
+            crate::logging::log(
+                crate::logging::LogLevel::Warn,
+                "settings",
+                &format!("Failed to back up {scope} settings before shell migration: {error}"),
+            );
+        }
     }
 
     fn is_project_trusted(&self) -> bool {
@@ -1555,6 +1640,10 @@ impl Shared {
             }
         }
     }
+}
+
+fn has_shell_aliases(value: &Value) -> bool {
+    value.get("shellPath").is_some() || value.get("shellCommandPrefix").is_some()
 }
 
 /// `{...value}`（JS 对象展开）：对象原样；数组展开成下标键；字符串按索引展开成字符
@@ -1615,6 +1704,22 @@ fn mark_modified(state: &mut ManagerState, field: &str, nested_key: Option<&str>
             .or_default()
             .insert(nested_key.to_string());
     }
+}
+
+fn set_shell_member(state: &mut ManagerState, key: &str, value: Option<Value>) {
+    let settings = &mut state.global_settings.typed;
+    let extra = settings.extra.shift_remove("shell");
+    let mut shell = match settings.shell.take().or(extra) {
+        Some(Value::Object(shell)) => shell,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(value) = value {
+        shell.insert(key.to_string(), value);
+    } else {
+        shell.shift_remove(key);
+    }
+    settings.shell = (!shell.is_empty()).then_some(Value::Object(shell));
+    mark_modified(state, "shell", Some(key));
 }
 
 /// `mark_modified` 的项目作用域版本（两套集合互不影响）。
@@ -1742,7 +1847,7 @@ impl SettingsManager {
             PathBuf::from(storage.project_settings_path()),
             &ConfigPaths::default(),
         );
-        Self::from_storage_with_paths(storage, options, paths, policy)
+        Self::from_storage_with_paths(storage, options, paths, policy, resolved_agent_dir.into())
     }
 
     /// 从注入的 User、管理员文件和 cwd 下的可信项目文件加载设置。
@@ -1772,7 +1877,8 @@ impl SettingsManager {
         policy: SettingsLoadPolicy,
     ) -> Self {
         let cwd = storage::resolve_from_cwd(cwd);
-        let project = FileSettingsStorage::new(&cwd, agent_dir);
+        let resolved_agent_dir = storage::resolve_from_cwd(agent_dir);
+        let project = FileSettingsStorage::new(&cwd, &resolved_agent_dir);
         let user_path = std::path::absolute(&paths.user_settings)
             .unwrap_or_else(|_| paths.user_settings.clone());
         let settings_paths = SettingsPaths::for_files(
@@ -1787,7 +1893,13 @@ impl SettingsManager {
             } else {
                 Arc::new(ConfigPathSettingsStorage { user_path, project })
             };
-        Self::from_storage_with_paths(storage, options, settings_paths, policy)
+        Self::from_storage_with_paths(
+            storage,
+            options,
+            settings_paths,
+            policy,
+            resolved_agent_dir.into(),
+        )
     }
 
     /// `SettingsManager.fromStorage(storage)`：任意后端，默认信任项目。
@@ -1808,6 +1920,7 @@ impl SettingsManager {
             options,
             SettingsPaths::default(),
             SettingsLoadPolicy::default(),
+            kiana_core::config::get_agent_dir(),
         )
     }
 
@@ -1817,6 +1930,7 @@ impl SettingsManager {
         options: SettingsManagerCreateOptions,
         settings_paths: SettingsPaths,
         policy: SettingsLoadPolicy,
+        agent_dir: PathBuf,
     ) -> Self {
         let project_trusted = options.project_trusted.unwrap_or(true);
         let global = GlobalLayersLoad::read(&*storage, &settings_paths, policy);
@@ -1863,6 +1977,7 @@ impl SettingsManager {
         let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             storage,
+            agent_dir,
             state: RwLock::new(state),
             load_policy: policy,
             write_rx: Mutex::new(Some(write_rx)),
@@ -1878,17 +1993,13 @@ impl SettingsManager {
 
     /// `SettingsManager.inMemory(settings, options)`。
     ///
-    /// 先做一次 `serialize → migrate → stringify`，把调用方传入的对象变成与磁盘文件
-    /// 相同的 JSON 形态再交给后端，后续读取路径因此与文件后端完全一致。两个 `expect`
-    /// 编码了这一假设：`Settings` 一定能序列化成 JSON 对象，`migrate_settings` 对对象
-    /// 不会失败（顶层不是对象时才会返回错误，而这里序列化结果必是对象）。
+    /// 先将调用方传入的对象填入内存后端，后续沿用文件后端的读取与内存迁移路径。
     pub fn in_memory_with_options(
         settings: Settings,
         options: SettingsManagerCreateOptions,
     ) -> Self {
         let storage = Arc::new(InMemorySettingsStorage::new());
-        let mut value = serde_json::to_value(&settings).expect("Settings must serialize to JSON");
-        migrate_settings(&mut value).expect("a Settings object is always a JSON object");
+        let value = serde_json::to_value(&settings).expect("Settings must serialize to JSON");
         let text = kiana_json::js_object::stringify_pretty(&value, 2);
         storage
             .with_lock(SettingsScope::Global, &mut |_| Ok(Some(text.clone())))
@@ -3350,24 +3461,86 @@ impl SettingsManager {
         });
     }
 
+    /// 生效的 shell 设置，非法字段逐个回落默认值。
+    pub fn get_shell_settings(&self) -> ShellSettings {
+        self.get_shell_settings_with_diagnostics().0
+    }
+
+    /// 解析 shell 设置与读取旧别名时产生的 Warning。
+    pub fn shell_settings_diagnostics(&self) -> Vec<SettingsDiagnostic> {
+        self.get_shell_settings_with_diagnostics().1
+    }
+
+    /// 从同一份快照读出生效的 shell 设置及其 Warning。
+    pub fn get_shell_settings_with_diagnostics(&self) -> (ShellSettings, Vec<SettingsDiagnostic>) {
+        let state = self.read_state();
+        let raw = state.raw_object_setting("shell");
+        let (mut shell, mut diagnostics) =
+            shell::parse_shell_settings(raw.as_ref(), &self.shared.agent_dir);
+        let settings = state.settings();
+        let canonical = |key| raw.as_ref().and_then(|shell| shell.get(key)).is_some();
+        if !canonical("path")
+            && let Some(path) = &settings.shell_path
+        {
+            shell.path = Some(shell::normalize_shell_path(path));
+            diagnostics.push(shell::warning("shellPath is deprecated; use shell.path"));
+        }
+        if !canonical("commandPrefix")
+            && let Some(prefix) = &settings.shell_command_prefix
+        {
+            shell.command_prefix = Some(prefix.clone());
+            diagnostics.push(shell::warning(
+                "shellCommandPrefix is deprecated; use shell.commandPrefix",
+            ));
+        }
+        (shell, diagnostics)
+    }
+
     /// `getShellPath()`：非空值经 `normalizePath`（展开 `~`）。
     pub fn get_shell_path(&self) -> Option<String> {
-        let shell_path = self.with_settings(|settings| settings.shell_path.clone());
-        match shell_path {
-            Some(value) if !value.is_empty() => {
-                Some(normalize_path(&value, &PathInputOptions::default()))
-            }
-            other => other,
-        }
+        self.get_shell_settings().path
     }
 
     /// `setShellPath(path)`（允许 `undefined`：写盘时该键被删除）。
     pub fn set_shell_path(&self, path: Option<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.typed.shell_path = path;
+            set_shell_member(state, "path", path.map(Value::String));
+            state.global_settings.typed.shell_path = None;
             state.global_settings.typed.extra.shift_remove("shellPath");
             mark_modified(state, "shellPath", None);
         });
+    }
+
+    /// 写入 global 作用域的 `shell.login`。
+    pub fn set_shell_login(&self, login: bool) {
+        self.mutate_global_and_save(|state| {
+            set_shell_member(state, "login", Some(Value::Bool(login)))
+        });
+    }
+
+    /// 写入 global 作用域的 `shell.persistCwd`。
+    pub fn set_shell_persist_cwd(&self, persist_cwd: bool) {
+        self.mutate_global_and_save(|state| {
+            set_shell_member(state, "persistCwd", Some(Value::Bool(persist_cwd)));
+        });
+    }
+
+    /// 生效的后台任务并发上限与保留时长。
+    pub fn get_background_settings(&self) -> BackgroundSettings {
+        self.get_background_settings_with_diagnostics().0
+    }
+
+    /// 解析 background 设置时产生的 Warning。
+    pub fn background_settings_diagnostics(&self) -> Vec<SettingsDiagnostic> {
+        self.get_background_settings_with_diagnostics().1
+    }
+
+    /// 从同一份快照读出生效的 background 设置及其 Warning。
+    pub fn get_background_settings_with_diagnostics(
+        &self,
+    ) -> (BackgroundSettings, Vec<SettingsDiagnostic>) {
+        let raw = self.read_state().raw_object_setting("background");
+        background::parse_background_settings(raw.as_ref())
     }
 
     /// `getQuietStartup()`：`true` / `"header"` 原样，其余 `false`。
@@ -3422,13 +3595,14 @@ impl SettingsManager {
 
     /// `getShellCommandPrefix()`。
     pub fn get_shell_command_prefix(&self) -> Option<String> {
-        self.with_settings(|settings| settings.shell_command_prefix.clone())
+        self.get_shell_settings().command_prefix
     }
 
     /// `setShellCommandPrefix(prefix)`。
     pub fn set_shell_command_prefix(&self, prefix: Option<String>) {
         self.mutate_global_and_save(|state| {
-            state.global_settings.typed.shell_command_prefix = prefix;
+            set_shell_member(state, "commandPrefix", prefix.map(Value::String));
+            state.global_settings.typed.shell_command_prefix = None;
             state
                 .global_settings
                 .typed
@@ -4540,7 +4714,7 @@ fn try_load_from_storage(
 }
 
 fn migrate_scope_value(mut value: Value) -> Result<Value, SettingsMigrationError> {
-    migrate_settings(&mut value)?;
+    migrate_settings_for_load(&mut value)?;
     // 顶层数组沿用旧作用域合并的对象展开规则，保留下标对应的未知键。
     Ok(if value.is_array() {
         Value::Object(spread_object(value))

@@ -1,7 +1,7 @@
 //! Deprecated settings forms handled by `settings::migrations`.
 //!
-//! `shellPath` is a current Kiana setting. Do not import Claude Code's
-//! `shellPath` to `shell.path` alias.
+//! `shellPath`/`shellCommandPrefix` 是 `shell.path`/`shell.commandPrefix` 的弃用别名：
+//! 读取时仍兼容，写盘时迁移到规范键（WP05）。
 
 use serde_json::Value;
 
@@ -37,6 +37,16 @@ pub const DEPRECATED_KEYS: &[DeprecatedKey] = &[
         path: "skills",
         replacement: "skills",
         note: "Migration moves `enableSkillCommands`, `activationTtlSeconds`, and `activationTtl` to their top-level settings when absent, and replaces `skills` with a nonempty `customDirectories` array or removes it.",
+    },
+    DeprecatedKey {
+        path: "shellPath",
+        replacement: "shell.path",
+        note: "Migration moves the alias when `shell.path` is absent and removes it when `shell.path` is already set, provided `shell` is absent or an object.",
+    },
+    DeprecatedKey {
+        path: "shellCommandPrefix",
+        replacement: "shell.commandPrefix",
+        note: "Migration moves the alias when `shell.commandPrefix` is absent and removes it when `shell.commandPrefix` is already set, provided `shell` is absent or an object.",
     },
 ];
 

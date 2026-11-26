@@ -1,4 +1,4 @@
-//! 四个 settings 迁移（`ca-config-models.md` §2.9.7）。
+//! settings 迁移（`ca-config-models.md` §2.9.7、WP05）。
 //!
 //! TS: `packages/coding-agent/src/core/settings-manager.ts#migrateSettings`。
 //!
@@ -17,7 +17,7 @@
 //! # 调用点
 //!
 //! - 加载：`settings::mod::try_load_from_storage` 在 `JSON.parse` 之后、反序列化成
-//!   [`crate::settings::Settings`] 之前调用；
+//!   [`crate::settings::Settings`] 之前运行原有迁移，并保留 shell 别名以供 getter 诊断；
 //! - 写盘：`Shared::persist_scoped_settings` 在重读磁盘当前内容之后、覆盖本会话修改字段
 //!   之前调用，因此一次保存会把旧格式一并升级后写回（`tests/settings_migrations.rs` 的
 //!   黄金用例锁定逐字节结果与键序）。
@@ -26,7 +26,7 @@
 //!
 //! 唯一会返回错误的情况是顶层为 JSON 标量：TS 的 `"queueMode" in <scalar>` 抛
 //! `TypeError`，这里用 [`SettingsMigrationError`] 复刻文案。顶层数组直接通过（`in` 对
-//! 数组合法，四个迁移都找不到字段）。各迁移对字段类型不匹配不会报错：多数情况原样留在
+//! 数组合法，迁移都找不到字段）。各迁移对字段类型不匹配不会报错：多数情况原样留在
 //! 对象里，由后续宽松反序列化放进 `Settings::extra`；例外是 `retry.maxDelayMs` 无论
 //! 是否为数字都会被删除（见 `migrate_retry_max_delay`）。
 
@@ -73,6 +73,17 @@ impl std::error::Error for SettingsMigrationError {}
 ///
 /// 顶层数组没有可迁移的属性（`"queueMode" in []` 为 false），原样返回。
 pub fn migrate_settings(settings: &mut Value) -> Result<(), SettingsMigrationError> {
+    migrate_settings_for_load(settings)?;
+    if let Value::Object(object) = settings {
+        migrate_shell(object);
+    }
+    Ok(())
+}
+
+/// 执行 shell 之前的各项迁移，保留 shell 别名，供 getter 报弃用诊断。
+pub(super) fn migrate_settings_for_load(
+    settings: &mut Value,
+) -> Result<(), SettingsMigrationError> {
     let object = match settings {
         Value::Object(object) => object,
         Value::Array(_) => return Ok(()),
@@ -209,4 +220,35 @@ fn migrate_retry_max_delay(settings: &mut Map<String, Value>) {
     }
     // 无论是否复制成功（`maxDelayMs` 不是数字、目标已有值），旧键都要删除。
     retry.shift_remove("maxDelayMs");
+}
+
+/// 5. 写盘时把 `shellPath`、`shellCommandPrefix` 移入 `shell` 对象（WP05）。
+pub(super) fn migrate_shell(settings: &mut Map<String, Value>) {
+    match settings.get("shell") {
+        Some(Value::Object(_)) => {}
+        Some(_) => return,
+        None => {
+            let anchor = if settings.contains_key("shellPath") {
+                "shellPath"
+            } else {
+                "shellCommandPrefix"
+            };
+            let Some(index) = settings.keys().position(|key| key == anchor) else {
+                return;
+            };
+            settings.shift_insert(index, "shell".to_string(), Value::Object(Map::new()));
+        }
+    }
+
+    let path = settings.shift_remove("shellPath");
+    let prefix = settings.shift_remove("shellCommandPrefix");
+    if let Some(Value::Object(shell)) = settings.get_mut("shell") {
+        // 规范键已存在时也删除旧键：规范键本就遮蔽别名，删除不丢信息，且 WP05-AC16
+        // 要求写盘后不再含旧键。这与 queueMode 保留旧键的做法不同。
+        for (key, value) in [("path", path), ("commandPrefix", prefix)] {
+            if let Some(value) = value {
+                shell.entry(key.to_string()).or_insert(value);
+            }
+        }
+    }
 }

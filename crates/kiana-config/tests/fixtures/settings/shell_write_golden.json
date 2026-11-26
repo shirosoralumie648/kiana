@@ -1,0 +1,10 @@
+{
+  "theme": "dark",
+  "shell": {
+    "path": "/opt/bash",
+    "login": true
+  },
+  "compaction": {
+    "reserveTokens": 120000
+  }
+}

@@ -211,6 +211,16 @@ async fn all_typed_keys_come_from_merged_layers() {
             transport,
             &[("/websockets", "websockets")]
         ),
+        key_case!(
+            "shell",
+            {"path": "/bin/local-shell", "snapshot": {"enabled": false}},
+            shell
+        ),
+        key_case!(
+            "background",
+            {"maxConcurrency": 2, "retentionMs": 0},
+            background
+        ),
         key_case!("env", {"CI": true}, "env", json!({"CI": "true"}), env, &[]),
         key_case!("profiles", {"ci": {"theme": "dark"}}, profiles),
     ];
