@@ -45,6 +45,7 @@
 use indexmap::IndexMap;
 use kiana_agent_core::types::ThinkingLevel;
 use kiana_config::settings::TuiMode;
+use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
 use kiana_config::settings::tools::get_tool_list_error;
 use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
 use kiana_permissions::{PermissionMode, RuleDecision, parse_cli_rule};
@@ -229,6 +230,12 @@ pub struct Args {
     pub list_models: Option<ListModelsArg>,
     /// `--offline`（**死字段**：main 不读取它，见 spec §A.2）。
     pub offline: bool,
+    /// `--settings`、`--config-json`、`--config`，按 argv 顺序保存。
+    pub config_assignments: Vec<CliConfigInput>,
+    /// `--profile`。
+    pub profile: Option<String>,
+    /// `--no-config`。
+    pub no_config: bool,
     /// `--tui-mode`。
     pub tui_mode: Option<TuiMode>,
     /// `--verbose`。
@@ -281,6 +288,27 @@ pub fn parse_thinking_level(level: &str) -> Option<ThinkingLevel> {
 pub fn normalize_session_name(value: &str) -> Option<String> {
     let name = trim_js(value);
     (!name.is_empty()).then(|| name.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsStdinError {
+    #[error("cannot read --settings from a terminal")]
+    Terminal,
+    #[error("--settings - cannot share stdin with the prompt")]
+    PromptConflict,
+}
+
+pub fn settings_stdin_policy(
+    is_terminal: bool,
+    prompt_from_stdin: bool,
+) -> Result<(), SettingsStdinError> {
+    if is_terminal {
+        Err(SettingsStdinError::Terminal)
+    } else if prompt_from_stdin {
+        Err(SettingsStdinError::PromptConflict)
+    } else {
+        Ok(())
+    }
 }
 
 fn push_error(result: &mut Args, message: impl Into<String>) {
@@ -671,31 +699,58 @@ pub fn parse_args(args: &[String]) -> Args {
         } else if let Some(file) = arg.strip_prefix('@') {
             result.file_args.push(file.to_string());
         } else if let Some(long) = arg.strip_prefix("--") {
-            // 未知长选项可能是扩展注册的 flag：先原样记下，等扩展加载后由下游判定
-            // 是否真的未知（因此这里不产生诊断）。
-            match long.find('=') {
-                Some(eq_index) => {
-                    let name = &long[..eq_index];
-                    let value = &long[eq_index + 1..];
-                    result
-                        .unknown_flags
-                        .insert(name.to_string(), FlagValue::Str(value.to_string()));
-                }
-                None => {
-                    let next = args.get(i + 1);
-                    if let Some(next) = next
-                        && !next.starts_with('-')
-                        && !next.starts_with('@')
-                    {
-                        result
-                            .unknown_flags
-                            .insert(long.to_string(), FlagValue::Str(next.clone()));
-                        i += 1;
+            let (name, inline_value) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            match name {
+                "no-config" => {
+                    if inline_value.is_some() {
+                        push_error(&mut result, "--no-config does not take a value");
                     } else {
-                        result
-                            .unknown_flags
-                            .insert(long.to_string(), FlagValue::Bool(true));
+                        result.no_config = true;
                     }
+                }
+                "settings" | "config-json" | "config" | "profile" => {
+                    let value = inline_value.or_else(|| {
+                        let next = args.get(i + 1)?;
+                        if !next.starts_with('-') || (name == "settings" && next == "-") {
+                            i += 1;
+                            Some(next.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(value) = value.filter(|value| !value.is_empty()) {
+                        let raw = value.to_string();
+                        match name {
+                            "settings" => result
+                                .config_assignments
+                                .push(CliConfigSource::Settings { raw }.into()),
+                            "config-json" => result
+                                .config_assignments
+                                .push(CliConfigSource::ConfigJson { raw }.into()),
+                            "config" => result
+                                .config_assignments
+                                .push(CliConfigSource::Config { raw }.into()),
+                            _ => result.profile = Some(raw),
+                        }
+                    } else {
+                        push_error(&mut result, format!("--{name} requires a value"));
+                    }
+                }
+                _ => {
+                    // 未知长选项可能是扩展注册的 flag，留给扩展加载后的下游判定。
+                    let value = match inline_value {
+                        Some(value) => FlagValue::Str(value.to_string()),
+                        None => match args.get(i + 1) {
+                            Some(next) if !next.starts_with('-') && !next.starts_with('@') => {
+                                i += 1;
+                                FlagValue::Str(next.clone())
+                            }
+                            _ => FlagValue::Bool(true),
+                        },
+                    };
+                    result.unknown_flags.insert(name.to_string(), value);
                 }
             }
         } else if arg.starts_with('-') {
@@ -765,6 +820,11 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --fork <path|id>               Fork specific session file or partial UUID into a new session
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
+  --settings <file-or-json>      Load settings from a file, inline JSON, or stdin (-)
+  --config <key=value>           Override a setting by dotted path (use := for a literal string)
+  --config-json <json>           Override settings with a JSON object
+  --profile <name>               Select a named settings profile
+  --no-config                    Skip user, project, and local settings
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
@@ -1035,4 +1095,31 @@ pub fn print_help_with_style(
     output: &Output,
 ) {
     output.write_stdout(&help_text_with_style(extension_flags, style));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_stdin_policy_matrix() {
+        for (is_terminal, prompt_from_stdin, expected) in [
+            (false, false, None),
+            (
+                false,
+                true,
+                Some("--settings - cannot share stdin with the prompt"),
+            ),
+            (true, false, Some("cannot read --settings from a terminal")),
+            (true, true, Some("cannot read --settings from a terminal")),
+        ] {
+            assert_eq!(
+                settings_stdin_policy(is_terminal, prompt_from_stdin)
+                    .err()
+                    .map(|error| error.to_string())
+                    .as_deref(),
+                expected
+            );
+        }
+    }
 }

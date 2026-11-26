@@ -76,6 +76,7 @@ use kiana_config::models::resolver::{
     ResolveCliModelOptions, resolve_cli_model, resolve_model_scope_with_diagnostics,
 };
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
+use kiana_config::settings::cli_overrides::build_cli_layer;
 use kiana_config::settings::diagnostics::{
     DiagnosticKind, collect_settings_diagnostics, deduplicate_diagnostics,
 };
@@ -126,7 +127,7 @@ use crate::cron::{
 
 use crate::cli::args::{
     Args, DiagnosticKind as ArgsDiagnosticKind, ListModelsArg, Mode, normalize_session_name,
-    parse_args, print_help,
+    parse_args, print_help, settings_stdin_policy,
 };
 use crate::cli::auth_check::{
     AuthCheckOptions, AuthCheckReason, AuthCheckResult, AuthCheckStatus, check_provider_auth,
@@ -387,6 +388,35 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         }
     }
     time("parseArgs", TimingLabel::Main);
+
+    if !parsed.config_assignments.is_empty() {
+        let stdin = std::io::stdin();
+        if parsed
+            .config_assignments
+            .iter()
+            .any(|input| input.reads_stdin())
+        {
+            let prompt_from_stdin = parsed.mode != Some(Mode::Rpc)
+                && parsed.messages.is_empty()
+                && parsed.file_args.is_empty()
+                && !parsed.version
+                && !parsed.help
+                && parsed.list_models.is_none()
+                && js_truthy(parsed.export.as_deref()).is_none();
+            if let Err(error) = settings_stdin_policy(stdin.is_terminal(), prompt_from_stdin) {
+                output.write_line_stderr(&Style::detect().red(&format!("Error: {error}")));
+                return Ok(1);
+            }
+        }
+
+        // WP02-S2 wires this layer into SettingsManager
+        if let Err(error) =
+            build_cli_layer(&parsed.config_assignments, Path::new(&cwd), stdin.lock())
+        {
+            output.write_line_stderr(&Style::detect().red(&format!("Error: {error}")));
+            return Ok(1);
+        }
+    }
 
     // 12. `--version`。
     if parsed.version {

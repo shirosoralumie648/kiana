@@ -97,6 +97,7 @@
 //! `settings.json` 的键序与「无结尾换行」被 `settings_manager_bug.rs` 的逐字节黄金用例
 //! 锁定，改「选择性持久化」会破坏外部编辑保留测试。
 
+pub mod cli_overrides;
 pub mod compaction;
 pub mod defaults;
 pub mod diagnostics;

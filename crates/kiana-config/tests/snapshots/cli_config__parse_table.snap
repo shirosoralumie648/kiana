@@ -1,0 +1,16 @@
+---
+source: crates/kiana-config/tests/cli_config.rs
+expression: parse_table
+---
+theme=dark => {"theme":"dark"}
+theme:="123" => {"theme":"123"}
+theme=123 => {"theme":123}
+quietStartup=true => {"quietStartup":true}
+modelThinkingLevels.x=null => {"modelThinkingLevels":{"x":null}}
+defaultTools=["read"] => {"defaultTools":["read"]}
+permissions.rules[0]={"command":["git","status"],"decision":"allow"} => {"permissions":{"rules":[{"command":["git","status"],"decision":"allow"}]}}
+a.b.c=1 => {"a":{"b":{"c":1}}}
+a[0]=x ; a[1]=y => {"a":["x","y"]}
+theme=dark ; theme=light => {"theme":"light"}
+x=1e21 => {"x":1e+21}
+x=-0 => {"x":0}

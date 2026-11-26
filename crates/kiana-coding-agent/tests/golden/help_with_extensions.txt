@@ -30,6 +30,11 @@ Options:
   --fork <path|id>               Fork specific session file or partial UUID into a new session
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
+  --settings <file-or-json>      Load settings from a file, inline JSON, or stdin (-)
+  --config <key=value>           Override a setting by dotted path (use := for a literal string)
+  --config-json <json>           Override settings with a JSON object
+  --profile <name>               Select a named settings profile
+  --no-config                    Skip user, project, and local settings
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching

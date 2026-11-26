@@ -812,6 +812,18 @@ struct MergeState {
     default_tools_start_from_empty: bool,
 }
 
+/// Merge an object into the CLI layer while it is still being assembled.
+pub(super) fn merge_cli_overlay(base: &mut Value, overlay: &Value) {
+    merge_value_into(
+        base,
+        overlay,
+        "",
+        ConfigLayerSource::CliFlag,
+        &mut MergeState::default(),
+        MergeMode::Layered,
+    );
+}
+
 fn merge_value_into(
     base: &mut Value,
     overlay: &Value,

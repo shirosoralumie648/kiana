@@ -9,6 +9,7 @@ use kiana_coding_agent::cli::args::{
 };
 use kiana_coding_agent::cli::setup::{Output, Style};
 use kiana_config::settings::TuiMode;
+use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
 use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
 use kiana_permissions::PermissionMode;
 
@@ -974,6 +975,106 @@ fn print_help_writes_the_same_bytes() {
     let output = Output::capture();
     print_help_with_style(None, Style::plain(), &output);
     assert_eq!(output.captured_stdout(), include_str!("golden/help.txt"));
+}
+
+#[test]
+fn short_c_is_still_continue() {
+    let result = parse(&["-c"]);
+    assert!(result.r#continue);
+    assert!(result.config_assignments.is_empty());
+    assert!(result.diagnostics.is_empty());
+}
+
+#[test]
+fn no_config_rejects_value() {
+    for flag in ["--no-config=true", "--no-config=false", "--no-config="] {
+        let result = parse(&[flag]);
+        assert!(!result.no_config);
+        assert!(result.unknown_flags.is_empty());
+        assert_eq!(
+            result.diagnostics,
+            vec![error("--no-config does not take a value")]
+        );
+    }
+}
+
+#[test]
+fn unknown_flags_unchanged() {
+    let result = parse(&[
+        "--extension-string=a=b",
+        "--extension-bool",
+        "@note.txt",
+        "--extension-string",
+        "later",
+        "--extension-empty=",
+    ]);
+    assert_eq!(
+        result.unknown_flags.into_iter().collect::<Vec<_>>(),
+        vec![
+            ("extension-string".into(), FlagValue::Str("later".into())),
+            ("extension-bool".into(), FlagValue::Bool(true)),
+            ("extension-empty".into(), FlagValue::Str(String::new())),
+        ]
+    );
+    assert_eq!(result.file_args, ["note.txt"]);
+    assert!(result.diagnostics.is_empty());
+    assert_eq!(
+        parse(&["--extension-string=a=b"]).unknown_flags["extension-string"],
+        FlagValue::Str("a=b".into())
+    );
+}
+
+#[test]
+fn config_flags_preserve_argv_order_and_parse_forms() {
+    let result = parse(&[
+        "--settings",
+        "-",
+        "--config=theme=dark",
+        "--config-json",
+        "{}",
+        "--settings=settings.json",
+        "--config",
+        "theme=light",
+        "--config-json={}",
+        "--profile=base",
+        "--profile",
+        "ci",
+        "--no-config",
+    ]);
+    assert_eq!(
+        result.config_assignments,
+        [
+            CliConfigSource::Settings { raw: "-".into() },
+            CliConfigSource::Config {
+                raw: "theme=dark".into(),
+            },
+            CliConfigSource::ConfigJson { raw: "{}".into() },
+            CliConfigSource::Settings {
+                raw: "settings.json".into(),
+            },
+            CliConfigSource::Config {
+                raw: "theme=light".into(),
+            },
+            CliConfigSource::ConfigJson { raw: "{}".into() },
+        ]
+        .map(CliConfigInput::from)
+    );
+    assert_eq!(result.profile.as_deref(), Some("ci"));
+    assert!(result.no_config);
+    assert!(result.unknown_flags.is_empty());
+    assert!(result.diagnostics.is_empty());
+}
+
+#[test]
+fn config_value_flags_report_missing_values() {
+    for flag in ["--settings", "--config", "--config-json", "--profile"] {
+        let expected = vec![error(format!("{flag} requires a value"))];
+        assert_eq!(parse(&[flag]).diagnostics, expected);
+        assert_eq!(parse(&[&format!("{flag}=")]).diagnostics, expected);
+        let result = parse(&[flag, "--help"]);
+        assert!(result.help);
+        assert_eq!(result.diagnostics, expected);
+    }
 }
 
 // ---------------------------------------------------------------------------
