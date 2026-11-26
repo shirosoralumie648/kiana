@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use kiana_permissions::{
     ActionKind, PermissionDecision, PermissionEngine, PermissionMode, PermissionPolicy,
-    PermissionRequest, request_floor_denial,
+    PermissionRequest, PermissionRule, RuleDecision, approval_rules, request_floor_denial,
 };
 use serde_json::json;
 
@@ -87,6 +87,87 @@ fn plain_commands_inside_the_workspace_are_allowed() {
             "`{command}` must be allowed in workspace mode: {decision:?}"
         );
     }
+}
+
+#[test]
+fn new_rule_variants_keep_deny_first_order() {
+    let workspace = workspace();
+    let root = workspace.path();
+    let engine = PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, root));
+    let write =
+        |path: &str| PermissionRequest::from_tool_call("write", &json!({"path": path}), root);
+    let target = write("src/a.rs");
+    let write_glob =
+        |pattern, decision| PermissionRule::path_glob(vec![ActionKind::Write], pattern, decision);
+    let allow = write_glob("./src/**", RuleDecision::Allow).with_reason("allow glob");
+    let ask = write_glob("./src/**", RuleDecision::Ask).with_reason("ask glob");
+    let deny = write_glob("./src/**", RuleDecision::Deny).with_reason("deny glob");
+    engine.set_rules(vec![allow.clone()]);
+    assert_eq!(
+        engine.evaluate(&target),
+        PermissionDecision::Allow {
+            reason: "allow glob".into()
+        }
+    );
+    engine.add_rules([ask]);
+    assert!(matches!(
+        engine.evaluate(&target),
+        PermissionDecision::Ask { reason, .. } if reason == "ask glob"
+    ));
+    engine.add_rules([deny]);
+    let denied = PermissionDecision::Deny {
+        reason: "deny glob".into(),
+    };
+    assert_eq!(engine.evaluate(&target), denied);
+
+    let approvals = approval_rules(&target);
+    assert_eq!(approvals.len(), 1);
+    assert!(approvals[0].matches(&target));
+    engine.add_rules(approvals);
+    assert_eq!(engine.evaluate(&target), denied);
+    engine.record_session_allow(&target);
+    assert!(engine.is_session_allowed(&target));
+    assert_eq!(engine.evaluate(&target), denied);
+
+    let git = PermissionRequest::from_tool_call("bash", &json!({"command": "git status"}), root);
+    engine.set_rules(vec![PermissionRule::wildcard_command(
+        "git *",
+        RuleDecision::Allow,
+    )]);
+    assert!(engine.evaluate(&git).is_allow());
+    engine.add_rules([PermissionRule::command(
+        vec!["git".into()],
+        RuleDecision::Deny,
+    )]);
+    assert!(engine.evaluate(&git).is_deny());
+
+    for (pattern, path) in [
+        ("./.git/**", ".git/config"),
+        ("./.kiana/**", ".kiana/settings.json"),
+    ] {
+        engine.set_rules(vec![write_glob(pattern, RuleDecision::Allow)]);
+        let protected = write(path);
+        assert!(engine.policy().rules[0].matches(&protected));
+        assert!(matches!(
+            engine.evaluate(&protected),
+            PermissionDecision::Ask { reason, .. } if reason.contains("protected subdirectory")
+        ));
+    }
+
+    engine.set_rules(vec![
+        allow,
+        PermissionRule::domain("example.com", RuleDecision::Allow),
+    ]);
+    let mut incomplete_write = target;
+    incomplete_write.analysis_incomplete = true;
+    let mut incomplete_network = PermissionRequest::from_tool_call(
+        "web_fetch",
+        &json!({"url": "https://example.com"}),
+        root,
+    );
+    incomplete_network.analysis_incomplete = true;
+    assert!(engine.evaluate(&incomplete_write).is_ask());
+    assert!(engine.evaluate(&incomplete_network).is_ask());
 }
 
 #[test]

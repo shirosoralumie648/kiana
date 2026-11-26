@@ -52,7 +52,7 @@ fn is_env_file_name(path: &Path) -> bool {
 }
 
 /// 用户主目录；无法确定时返回 `None`（此时 home 规则不生效，但 `.env` 规则仍然有效）。
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let variable = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
     #[cfg(not(windows))]

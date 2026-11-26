@@ -6,8 +6,9 @@ use std::sync::{Mutex, RwLock};
 
 use crate::command;
 use crate::mode::PermissionMode;
+use crate::path_glob::{CompiledGlob, GlobRoots, PathGlobPattern, compile, parse_glob};
 use crate::request::{ActionKind, PermissionRequest, path_is_inside};
-use crate::rule_parse::{ACTION_ORDER, parse_rule_spec};
+use crate::rule_parse::{RuleDiagnostic, RuleDisposition, RuleSeverity, parse_rule_spec};
 
 /// 单条规则的决策。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -71,10 +72,8 @@ pub enum PermissionRule {
     },
     /// 按路径 glob 和动作匹配。
     PathGlob {
-        /// 原始 glob 模式。
-        glob: String,
-        /// 规则适用的动作。
-        actions: Vec<ActionKind>,
+        /// 路径模式及其适用的动作。
+        pattern: PathGlobPattern,
         /// 决策。
         decision: RuleDecision,
         /// 原因。
@@ -219,12 +218,11 @@ impl PermissionRule {
         glob: impl Into<String>,
         decision: RuleDecision,
     ) -> Self {
+        let glob = glob.into();
+        let pattern = parse_glob(&glob, actions.clone())
+            .unwrap_or_else(|_| PathGlobPattern::unparsed(glob, actions));
         Self::PathGlob {
-            glob: glob.into(),
-            actions: ACTION_ORDER
-                .into_iter()
-                .filter(|action| actions.contains(action))
-                .collect(),
+            pattern,
             decision,
             reason: None,
         }
@@ -356,14 +354,12 @@ impl PermissionRule {
                 ),
                 None => format!("path:{}", prefix.display()),
             },
-            Self::PathGlob { glob, actions, .. } => {
-                let names = ACTION_ORDER
-                    .into_iter()
-                    .filter(|action| actions.contains(action))
-                    .map(ActionKind::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("glob:actions={names}:{glob}")
+            Self::PathGlob { pattern, .. } => {
+                format!(
+                    "glob:actions={}:{}",
+                    action_names(pattern.actions()),
+                    pattern.source()
+                )
             }
             Self::Domain { host, .. } => format!("domain:{host}"),
             Self::ExactCommand { command, .. } => format!("exact:{command}"),
@@ -420,14 +416,11 @@ impl PermissionRule {
                 value
             }
             Self::PathGlob {
-                glob,
-                actions,
-                decision,
-                ..
+                pattern, decision, ..
             } => {
                 let mut value = serde_json::json!({
-                    "glob": glob,
-                    "actions": actions,
+                    "glob": pattern.source(),
+                    "actions": pattern.actions(),
                     "decision": decision.as_str(),
                 });
                 if let Some(reason) = reason {
@@ -584,9 +577,8 @@ impl PermissionRule {
                 {
                     return false;
                 }
-                if prefix.as_os_str().is_empty() {
-                    // 空前缀是配置错误（`--allow path:`）：Allow 绝不能匹配一切；
-                    // Deny/Ask 保持保守（匹配）。
+                if !prefix.is_absolute() {
+                    // 缺少有效前缀时，Allow 不匹配，Deny/Ask 按动作保守匹配。
                     return !matches!(decision, RuleDecision::Allow);
                 }
                 let inside =
@@ -612,10 +604,42 @@ impl PermissionRule {
                 }
             }
             Self::PathGlob {
-                actions, decision, ..
+                pattern, decision, ..
             } => {
-                // S2 替换为真实 glob 匹配。占位期间只允许规则收窄权限。
-                *decision != RuleDecision::Allow && actions.contains(&request.action)
+                let actions = pattern.actions();
+                let action_matches = actions.contains(&request.action);
+                let is_execute = request.action == ActionKind::Execute;
+                if !action_matches && !is_execute {
+                    return false;
+                }
+                let read = actions.contains(&ActionKind::Read);
+                let use_paths = actions.contains(&ActionKind::Write)
+                    || (read && request.action == ActionKind::Read);
+                let mut paths = request
+                    .paths
+                    .iter()
+                    .filter(|_| use_paths)
+                    .chain(request.read_paths.iter().filter(|_| read));
+                match decision {
+                    RuleDecision::Allow => {
+                        matches!(request.action, ActionKind::Read | ActionKind::Write)
+                            && pattern.is_compiled()
+                            && !allow_rule_blocked(request)
+                            && paths.next().is_some_and(|first| {
+                                pattern.matches_path(first)
+                                    && paths.all(|path| pattern.matches_path(path))
+                            })
+                    }
+                    RuleDecision::Ask | RuleDecision::Deny => {
+                        if is_execute && request.analysis_incomplete {
+                            return true;
+                        }
+                        if !pattern.is_compiled() {
+                            return action_matches || paths.next().is_some();
+                        }
+                        paths.any(|path| pattern.matches_path(path))
+                    }
+                }
             }
             Self::Domain { decision, .. } => {
                 // S3 替换为真实主机匹配。占位期间收紧所有 Network 请求。
@@ -909,6 +933,9 @@ pub struct PermissionFlags {
 pub struct PermissionEngine {
     policy: RwLock<PermissionPolicy>,
     session_allow: Mutex<HashSet<String>>,
+    glob_home: Option<PathBuf>,
+    // S4 接线：将编译失败与解析诊断一起报告。
+    glob_diagnostics: Mutex<Vec<RuleDiagnostic>>,
     /// managed policy 的 `disableBypassPermissionsMode`：为真时任何路径都不能进入
     /// `bypass`（settings、`--permission-mode bypass`、运行期 `set_mode`）。
     bypass_disabled: bool,
@@ -917,28 +944,101 @@ pub struct PermissionEngine {
 impl PermissionEngine {
     /// 用策略构造。
     pub fn new(mut policy: PermissionPolicy) -> Self {
-        Self::normalize_rule_paths(&mut policy);
+        let glob_home = crate::sensitive::home_dir();
+        let mut glob_diagnostics = Vec::new();
+        Self::normalize_rule_paths(&mut policy, glob_home.as_deref(), &mut glob_diagnostics, 0);
         Self {
             policy: RwLock::new(policy),
             session_allow: Mutex::new(HashSet::new()),
+            glob_home,
+            glob_diagnostics: Mutex::new(glob_diagnostics),
             bypass_disabled: false,
         }
     }
 
-    /// 规则前缀与工作区根统一按工作区根解析 `~`/`$HOME`/相对路径。
-    fn normalize_rule_paths(policy: &mut PermissionPolicy) {
-        let base = policy
-            .workspace_roots
-            .first()
-            .cloned()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
-        for root in &mut policy.workspace_roots {
-            *root = crate::request::resolve_rule_path(&base, root);
+    /// 显式设置 glob 的主目录，并用新的主目录重新编译路径 glob。
+    pub fn with_glob_home(mut self, home: Option<PathBuf>) -> Self {
+        self.glob_home = home;
+        let policy = self
+            .policy
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let diagnostics = self
+            .glob_diagnostics
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::compile_rule_paths(policy, self.glob_home.as_deref(), diagnostics, 0);
+        self.clear_session_allow();
+        self
+    }
+
+    /// 使用显式工作区根解析前缀和新增规则；从头处理时替换旧诊断。
+    fn normalize_rule_paths(
+        policy: &mut PermissionPolicy,
+        home: Option<&Path>,
+        diagnostics: &mut Vec<RuleDiagnostic>,
+        first_rule: usize,
+    ) {
+        if let Some((base, additional)) = policy.workspace_roots.split_first_mut() {
+            *base = crate::request::resolve_rule_path(None, base);
+            if base.is_absolute() {
+                for root in additional {
+                    *root = crate::request::resolve_rule_path(Some(base), root);
+                }
+                policy.workspace_roots.retain(|root| root.is_absolute());
+            } else {
+                // 空根不能交给边界判断或沙箱，也不能让附加目录代替主工作区根。
+                policy.workspace_roots.clear();
+            }
         }
-        for rule in &mut policy.rules {
+        let base = policy.workspace_roots.first().map(PathBuf::as_path);
+        for rule in &mut policy.rules[first_rule..] {
+            let rule = Self::underlying_rule(rule);
             if let PermissionRule::PathPrefix { prefix, .. } = rule {
-                *prefix = crate::request::resolve_rule_path(&base, prefix);
+                let resolved = crate::request::resolve_rule_path(base, prefix);
+                if resolved.is_absolute() {
+                    *prefix = resolved;
+                }
+            }
+        }
+        Self::compile_rule_paths(policy, home, diagnostics, first_rule);
+    }
+
+    fn underlying_rule(mut rule: &mut PermissionRule) -> &mut PermissionRule {
+        while let PermissionRule::Approved { rule: inner, .. } = rule {
+            rule = inner;
+        }
+        rule
+    }
+
+    fn compile_rule_paths(
+        policy: &mut PermissionPolicy,
+        home: Option<&Path>,
+        diagnostics: &mut Vec<RuleDiagnostic>,
+        first_rule: usize,
+    ) {
+        if first_rule == 0 {
+            diagnostics.clear();
+        }
+        let roots = GlobRoots {
+            workspace_root: policy.workspace_roots.first().map(PathBuf::as_path),
+            home,
+        };
+        for rule in &mut policy.rules[first_rule..] {
+            if let PermissionRule::PathGlob {
+                pattern, decision, ..
+            } = Self::underlying_rule(rule)
+            {
+                let compiled = compile(pattern, &roots).unwrap_or_else(|mut diagnostic| {
+                    if *decision != RuleDecision::Allow {
+                        diagnostic.disposition = RuleDisposition::DowngradedToToolWide;
+                    } else if diagnostic.code == "invalid-glob" {
+                        diagnostic.severity = RuleSeverity::Warning;
+                    }
+                    diagnostics.push(diagnostic);
+                    CompiledGlob::invalid()
+                });
+                pattern.set_compiled(compiled);
             }
         }
     }
@@ -1166,6 +1266,11 @@ impl PermissionEngine {
             if self.bypass_disabled && policy.mode.is_bypass() {
                 policy.mode = PermissionMode::Default;
             }
+            let first_rule = if policy.workspace_roots.is_empty() && !flags.add_dirs.is_empty() {
+                0
+            } else {
+                policy.rules.len()
+            };
             for spec in &flags.allow {
                 if let Some(rule) = parse_cli_rule(spec, RuleDecision::Allow) {
                     policy.rules.push(rule);
@@ -1179,7 +1284,7 @@ impl PermissionEngine {
             policy
                 .workspace_roots
                 .extend(flags.add_dirs.iter().cloned());
-            Self::normalize_rule_paths(&mut policy);
+            self.normalize_updated_rules(&mut policy, first_rule);
         }
         // 规则变更后，之前按旧规则记住的会话批准不能继续生效。
         self.clear_session_allow();
@@ -1277,6 +1382,19 @@ impl PermissionEngine {
         }
     }
 
+    fn normalize_updated_rules(&self, policy: &mut PermissionPolicy, first_rule: usize) {
+        let mut diagnostics = self
+            .glob_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::normalize_rule_paths(
+            policy,
+            self.glob_home.as_deref(),
+            &mut diagnostics,
+            first_rule,
+        );
+    }
+
     /// 替换全部规则。
     pub fn set_rules(&self, rules: Vec<PermissionRule>) {
         let mut policy = self
@@ -1284,7 +1402,7 @@ impl PermissionEngine {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         policy.rules = rules;
-        Self::normalize_rule_paths(&mut policy);
+        self.normalize_updated_rules(&mut policy, 0);
         drop(policy);
         self.clear_session_allow();
     }
@@ -1295,8 +1413,9 @@ impl PermissionEngine {
             .policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first_rule = policy.rules.len();
         policy.rules.extend(rules);
-        Self::normalize_rule_paths(&mut policy);
+        self.normalize_updated_rules(&mut policy, first_rule);
         drop(policy);
         self.clear_session_allow();
     }
@@ -1307,9 +1426,18 @@ impl PermissionEngine {
             .policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let base = policy.workspace_roots.first().cloned().unwrap_or_default();
-        let root = crate::request::resolve_rule_path(&base, &root.into());
+        let base = policy.workspace_roots.first().map(PathBuf::as_path);
+        let first_root = base.is_none();
+        let root = crate::request::resolve_rule_path(base, &root.into());
+        if !root.is_absolute() {
+            return;
+        }
         policy.workspace_roots.push(root);
+        if first_root {
+            self.normalize_updated_rules(&mut policy, 0);
+            drop(policy);
+            self.clear_session_allow();
+        }
     }
 
     /// Remove revoked settings roots and clear approvals that used the previous workspace.

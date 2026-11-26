@@ -3081,6 +3081,7 @@ dependencies = [
 name = "kiana-permissions"
 version = "0.1.0"
 dependencies = [
+ "ignore",
  "kiana-core",
  "kiana-sandbox",
  "serde",

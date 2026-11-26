@@ -489,6 +489,10 @@ fn path_argument(args: &Value, cwd: &Path) -> Vec<PathBuf> {
 /// 去掉 CLI 的 `@` 前缀、展开 `~`、处理 `file://`。否则审批看到的是
 /// `/workspace/@/etc/x`，工具却真的写到 `/etc/x`。
 pub(crate) fn resolve_path(cwd: &Path, value: &str) -> PathBuf {
+    resolve_path_with_base(Some(cwd), value)
+}
+
+fn resolve_path_with_base(cwd: Option<&Path>, value: &str) -> PathBuf {
     let value = expand_home_variable(value);
     let options = kiana_core::paths::PathInputOptions {
         normalize_unicode_spaces: true,
@@ -499,6 +503,11 @@ pub(crate) fn resolve_path(cwd: &Path, value: &str) -> PathBuf {
     // 折叠**，规范化本身仍要执行。否则 `~/../x` 里的 `~` 会被当成普通目录名，
     // 权限层与工具解析出不同位置（工具写 `$HOME/x`，权限层以为在工作区内）。
     let normalized = kiana_core::paths::normalize_path(&value, &options);
+    // 规则没有绝对基准时，禁止底层解析器把相对路径解析到进程工作目录。
+    if cwd.is_none() && !Path::new(&normalized).is_absolute() {
+        return PathBuf::new();
+    }
+    let cwd = cwd.unwrap_or_else(|| Path::new(""));
     // 含 `..` 时**不能**词法折叠：内核先解析符号链接再处理 `..`
     // （`link/../x` 是 `link` 目标的父目录，不是当前目录的 `x`）。保留 `..` 交给
     // `canonical_with_missing` 按真实语义解析。
@@ -523,11 +532,14 @@ pub(crate) fn resolve_path(cwd: &Path, value: &str) -> PathBuf {
 ///
 /// 必须与请求路径使用同一套解析，否则 `path:~/secrets` 会按进程 cwd 解析，
 /// 与工具实际路径不一致，规则永远匹配不到。空路径保持为空（由规则匹配层处理）。
-pub(crate) fn resolve_rule_path(base: &Path, path: &Path) -> PathBuf {
+pub(crate) fn resolve_rule_path(base: Option<&Path>, path: &Path) -> PathBuf {
     if path.as_os_str().is_empty() {
         return path.to_path_buf();
     }
-    resolve_path(base, &path.to_string_lossy())
+    resolve_path_with_base(
+        base.filter(|base| base.is_absolute()),
+        &path.to_string_lossy(),
+    )
 }
 
 /// 与权限引擎一致的路径解析门面。

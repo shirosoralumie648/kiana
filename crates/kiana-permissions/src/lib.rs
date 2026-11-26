@@ -77,6 +77,7 @@
 mod approval;
 mod command;
 mod mode;
+pub mod path_glob;
 mod policy;
 mod request;
 mod rule_parse;
@@ -85,6 +86,7 @@ mod shell;
 
 pub use approval::{ApprovalDecision, ApprovalScope, approval_rules};
 pub use mode::PermissionMode;
+pub use path_glob::{GlobRoot, GlobRoots, PathGlobPattern};
 pub use policy::{
     PermissionDecision, PermissionEngine, PermissionFlags, PermissionPolicy, PermissionRule,
     RuleDecision, parse_cli_rule,

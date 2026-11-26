@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::path_glob::{PathGlobPattern, parse_glob};
 use crate::policy::{PermissionRule, RuleDecision};
 use crate::request::ActionKind;
 
@@ -13,6 +14,7 @@ pub(crate) const ACTION_ORDER: [ActionKind; 6] = [
     ActionKind::Mcp,
     ActionKind::Other,
 ];
+pub(crate) const RULE_DIAGNOSTIC_RAW_LIMIT: usize = 200;
 
 /// 权限规则文本的解析诊断。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,18 +155,50 @@ impl RuleParser<'_> {
     }
 
     fn parse_glob(&self, value: &str) -> RuleParseOutcome {
+        // 保留 S1 对缺失动作或模式的处置。只有完整规则的非法模式才能按动作收紧。
         if let Some((list, glob)) = action_spec(value)
             && let Some(actions) = parse_actions(list)
             && !actions.is_empty()
             && nonempty(glob.trim()).is_some()
         {
-            return RuleParseOutcome::parsed(PermissionRule::path_glob(
-                actions,
-                glob,
-                self.decision,
-            ));
+            return self.parse_path_glob(glob, actions, None);
         }
         self.dropped("invalid-glob", "路径 glob 规则需要有效的动作列表和非空模式")
+    }
+
+    fn parse_path_glob(
+        &self,
+        source: &str,
+        actions: Vec<ActionKind>,
+        tool: Option<&str>,
+    ) -> RuleParseOutcome {
+        match parse_glob(source, actions.clone()) {
+            Ok(pattern) => RuleParseOutcome::parsed(PermissionRule::PathGlob {
+                pattern,
+                decision: self.decision,
+                reason: None,
+            }),
+            Err(diagnostic) if let Some(tool) = tool => self.recover(
+                Some(tool),
+                &diagnostic.code,
+                &diagnostic.message,
+                self.error_severity(),
+            ),
+            Err(diagnostic) if self.decision == RuleDecision::Allow => {
+                self.dropped(&diagnostic.code, &diagnostic.message)
+            }
+            Err(diagnostic) => self.diagnostic(
+                Some(PermissionRule::PathGlob {
+                    pattern: PathGlobPattern::unparsed(source.to_owned(), actions),
+                    decision: self.decision,
+                    reason: None,
+                }),
+                &diagnostic.code,
+                &diagnostic.message,
+                RuleSeverity::Error,
+                RuleDisposition::DowngradedToToolWide,
+            ),
+        }
     }
 
     fn parse_domain(&self, host: &str, tool: Option<&str>) -> RuleParseOutcome {
@@ -231,10 +265,10 @@ impl RuleParser<'_> {
             (_, "" | "*") => PermissionRule::tool(tool, self.decision),
             ("bash", content) => bash_rule(&unescape_content(content), self.decision),
             ("read" | "grep" | "find" | "ls", content) => {
-                PermissionRule::path_glob(vec![ActionKind::Read], content, self.decision)
+                return self.parse_path_glob(content, vec![ActionKind::Read], Some(tool));
             }
             ("edit" | "write" | "apply_patch", content) => {
-                PermissionRule::path_glob(vec![ActionKind::Write], content, self.decision)
+                return self.parse_path_glob(content, vec![ActionKind::Write], Some(tool));
             }
             ("web_fetch", content) if let Some(host) = content.strip_prefix("domain:") => {
                 return self.parse_domain(host, Some(tool));
@@ -301,7 +335,7 @@ impl RuleParser<'_> {
             rule,
             diagnostics: vec![RuleDiagnostic {
                 key_path: String::new(),
-                raw: self.raw.chars().take(200).collect(),
+                raw: self.raw.chars().take(RULE_DIAGNOSTIC_RAW_LIMIT).collect(),
                 code: code.to_owned(),
                 message: message.to_owned(),
                 severity,
