@@ -1,114 +1,25 @@
-//! 组装会话配置层、执行策略、沙箱与钩子。
+//! 将已解析的会话配置接入执行策略、沙箱与钩子。
 //! Core 在构建及更新会话时使用这些函数，并通过流包装器执行请求策略。
 
 use super::*;
 use kiana_ai::auth::context::default_provider_auth_context;
 use kiana_ai::auth::resolve::overlay_env_auth_context;
 use kiana_ai::auth::types::AuthContext;
-use kiana_config::settings::SettingsScope;
+use kiana_config::settings::strict::StrictDiagnosticKind;
 
 // ============================================================================
 // 配置层与执行策略接线
 // ============================================================================
-
-/// 把一层配置里的 `permissions` 规范成“`null` = 没有值”。
-///
-/// 旧会话装配用它保留低层的权限值。WP01-S3 起由 `ConfigLayers::resolve` 处理。
-#[allow(dead_code, reason = "removed with load_session_config_layers in WP01-S4")]
-pub(super) fn sanitize_config_layer_value(mut value: JsonValue) -> JsonValue {
-    let JsonValue::Object(object) = &mut value else {
-        return value;
-    };
-    match object.get_mut("permissions") {
-        Some(JsonValue::Null) => {
-            object.remove("permissions");
-        }
-        Some(JsonValue::Object(permissions)) => {
-            permissions.retain(|_, value| !value.is_null());
-        }
-        _ => {}
-    }
-    value
-}
-
-/// 组装本会话的配置层。
-///
-/// - EnvDefault 使用调用方提供的进程环境快照。
-/// - System / Managed / Enterprise 从标准位置读文件（`/etc/kiana/...`）。
-/// - User / Project 使用 `SettingsManager` 已加载的值：文件后端与内存后端（测试、SDK）
-///   因此走同一条路径；重复读盘会让内存 manager 的设置丢失，也会让测试依赖宿主
-///   `~/.kiana/settings.json`。
-/// - Local 从 `<cwd>/.kiana/settings.local.json` 读取。项目未受信时跳过 Project / Local。
-/// - 加载策略可以跳过 User / Project / Local。
-/// - Profile 使用 `SettingsManager` 已解析的层，之后叠加原始 CliFlag / Session 覆盖。
-pub(super) fn load_session_config_layers(
-    settings_manager: &SettingsManager,
-    cwd: &str,
-    snapshot: &EnvSnapshot,
-) -> (
-    ConfigLayers,
-    Vec<LayerLoadError>,
-    Option<(String, ConfigLayerSource)>,
-) {
-    let mut layers = ConfigLayers::new().with_env_defaults(snapshot);
-    let mut errors = Vec::new();
-    // managed policy 只认管理员层。
-    for source in ConfigLayerSource::ALL {
-        if !source.is_policy_source() {
-            continue;
-        }
-        let Some(path) = source.standard_path(Path::new(cwd)) else {
-            continue;
-        };
-        match ConfigLayer::load_file(source, &path, LayerLoadMode::default_for(source)) {
-            Ok(Some(layer)) => {
-                layers.push(layer);
-            }
-            Ok(None) => {}
-            Err(error) => errors.push(error),
-        }
-    }
-    if !settings_manager.load_policy().skip_user_project_local {
-        layers.push(ConfigLayer::new(
-            ConfigLayerSource::User,
-            settings_manager.scoped_config_layer_value(SettingsScope::Global),
-        ));
-        if settings_manager.is_project_trusted() {
-            layers.push(ConfigLayer::new(
-                ConfigLayerSource::Project,
-                settings_manager.scoped_config_layer_value(SettingsScope::Project),
-            ));
-            let local_path =
-                kiana_config::settings::permissions::local_settings_path(Path::new(cwd));
-            match ConfigLayer::load_file(
-                ConfigLayerSource::Local,
-                &local_path,
-                LayerLoadMode::Lenient,
-            ) {
-                Ok(Some(layer)) => {
-                    layers.push(layer);
-                }
-                Ok(None) => {}
-                Err(error) => errors.push(error),
-            }
-        }
-    }
-    let (overrides, profile) = settings_manager.session_overrides_with_profile();
-    for layer in overrides {
-        layers.push(layer);
-    }
-    (layers, errors, profile)
-}
 
 pub(crate) const PREBUILT_RUNTIME_ENV_WARNING: &str =
     "prebuilt model runtime: settings env not applied to auth";
 
 pub(crate) fn load_session_effective_env(
     settings_manager: &SettingsManager,
-    cwd: &str,
+    _cwd: &str,
 ) -> Arc<EffectiveEnv> {
     let snapshot = EnvSnapshot::from_process();
-    let (layers, _, profile) = load_session_config_layers(settings_manager, cwd, &snapshot);
+    let (layers, _, profile) = settings_manager.resolved_with_layers();
     Arc::new(EffectiveEnv::from_layers(
         &layers,
         profile.map(|(_, source)| source),
@@ -132,35 +43,21 @@ pub(super) fn workspace_paths(cwd: &Path, permissions: &JsonValue) -> impl Itera
         .map(|path| kiana_permissions::resolve_permission_path(cwd, path))
 }
 
-/// 去掉 `permissions` 顶层的 `null`。
-///
-/// 分层合并时，`null` 表示该层不提供此键。例如，`{"mode": null}` 会保留低层的
-/// `read-only`。规则条目里的 `null` 仍由权限层自行判断。
-pub(super) fn strip_null_permission_fields(value: JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Object(mut object) => {
-            object.retain(|_, value| !value.is_null());
-            JsonValue::Object(object)
-        }
-        other => other,
-    }
-}
-
-/// 配置层加载/严格诊断（启动诊断用）。
-///
-/// 与 [`Core::new`] 使用同一套层组装逻辑；供 `kiana-coding-agent` 在会话创建前把
-/// managed 文件错误、未知字段等信息并入启动诊断。
-pub fn session_config_diagnostics(settings_manager: &SettingsManager, cwd: &str) -> Vec<String> {
-    let (layers, errors, _) =
-        load_session_config_layers(settings_manager, cwd, &EnvSnapshot::from_process());
-    let mut diagnostics: Vec<_> = errors.iter().map(ToString::to_string).collect();
-    match layers.resolve() {
-        Ok(effective) => {
-            diagnostics.extend(effective.diagnostics().iter().map(ToString::to_string))
-        }
-        Err(error) => diagnostics.push(error.to_string()),
-    }
-    diagnostics
+/// 从设置管理器读取文件加载和合并诊断，供 CLI 在构建会话前展示。
+pub fn session_config_diagnostics(settings_manager: &SettingsManager, _cwd: &str) -> Vec<String> {
+    let (_, resolved, _) = settings_manager.resolved_with_layers();
+    settings_manager
+        .layer_load_diagnostics()
+        .into_iter()
+        .chain(
+            resolved
+                .diagnostics()
+                .iter()
+                // CLI 已通过 `profile_warning` 单独显示未知环境 profile 的警告。
+                .filter(|diagnostic| diagnostic.kind != StrictDiagnosticKind::UnknownProfile)
+                .map(ToString::to_string),
+        )
+        .collect()
 }
 
 /// 权限模式 → 执行策略 + 沙箱 manager。
@@ -294,8 +191,7 @@ impl HookAuditSink for SessionHookAudit {
 ///
 /// `allowManagedHooksOnly` 为真时，`kiana-hooks` 目前没有 `Managed` 来源，无法表达
 /// “只允许管理员 hook”；按 handoff §11 的最安全做法整体停用，并把原因写入诊断。
-/// 项目未受信时 `load_session_config_layers` 已经跳过 Project/Local，这里仍把真实的
-/// trust 结论传给 `add_source`，防止未来调用路径变化时静默加载。
+/// 设置管理器跳过未受信项目的 Project/Local 层，`add_source` 同样接收项目的信任状态。
 pub(super) fn build_hook_runner(
     layers: &ConfigLayers,
     effective: &MergedConfig,
@@ -516,8 +412,7 @@ mod tests {
         }));
         manager.push_session_layer(json!({"compaction": {"enabled": false}}));
 
-        let snapshot = EnvSnapshot::default();
-        let (layers, _, _) = load_session_config_layers(&manager, cwd, &snapshot);
+        let (layers, resolved, _) = manager.resolved_with_layers();
         assert!(layers.layers().iter().all(|layer| !matches!(
             layer.source,
             ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
@@ -533,7 +428,6 @@ mod tests {
         );
         assert_eq!(cli.value["profiles"]["ci"]["theme"], "dark");
 
-        let resolved = layers.resolve().unwrap();
         assert_eq!(resolved.value()["compaction"]["enabled"], false);
         assert_eq!(
             resolved.origin("compaction.enabled"),
@@ -545,12 +439,8 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(manager.get_theme().as_deref(), Some("light"));
-        let (layers, _, _) = load_session_config_layers(&manager, cwd, &snapshot);
-        assert!(
-            !layers
-                .layers()
-                .iter()
-                .any(|layer| layer.source == ConfigLayerSource::CliFlag)
-        );
+        let (_, resolved, _) = manager.resolved_with_layers();
+        assert_eq!(resolved.fingerprint(), manager.resolved().fingerprint());
+        assert_eq!(resolved.origin("theme"), Some(ConfigLayerSource::CliFlag));
     }
 }

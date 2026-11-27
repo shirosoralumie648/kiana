@@ -35,7 +35,9 @@ impl Core {
             telemetry: telemetry_override,
         } = config;
         let memory_options = memory_options.unwrap_or_else(MemoryWiringOptions::from_env);
-        let output_language = output_language_from(output_language, &settings_manager.resolved());
+        let (config_layers, effective_config, config_profile) =
+            settings_manager.resolved_with_layers();
+        let output_language = output_language_from(output_language, &effective_config);
         // 连续性接线默认关闭；KIANA_CONTINUITY=1 时才创建状态目录与执行 claim。
         let continuity_options = if continuity_disabled {
             // settings 显式关闭：环境变量只是部署侧的额外开关，不能把它重新打开。
@@ -173,41 +175,22 @@ impl Core {
             })));
         }
 
-        // settings 的 `permissions` 对象启用权限引擎；命令行 flags 由调用方在会话创建后
-        // 通过 `set_permission_*` 追加。两者都没有配置时回退到环境变量，行为与引入权限层
-        // 之前一致。
-        //
-        // 有效值来自第 3 周的配置分层：
-        // - System/Managed/Enterprise 从磁盘读，`ManagedPolicy` 在合并后强制生效；
-        // - User/Project 使用 `SettingsManager` 已加载的值（内存后端与文件后端一致）；
-        // - Local（`settings.local.json`）在项目受信时叠加，项目未受信时完全跳过
-        //   （其中可能有 `mode: "bypass"`，未受信项目不能给自己授权）。
-        // - Profile 来自 SettingsManager 的已解析选择，之后叠加 CliFlag / Session。
-        //
-        // 文件损坏不阻止会话启动：该层被跳过并记录诊断；真正的写回路径会单独报错。
-        let env_snapshot = EnvSnapshot::from_process();
-        let (config_layers, layer_errors, config_profile) =
-            load_session_config_layers(&settings_manager, &cwd, &env_snapshot);
+        // 权限和工作区根来自设置管理器的有效配置。环境、钩子和目录来源使用同一快照的
+        // 原始层栈，以保留逐层来源。调用方仍可在创建后通过 `set_permission_*` 应用命令行
+        // 权限选项。
         let effective_env = effective_env.unwrap_or_else(|| {
             Arc::new(EffectiveEnv::from_layers(
                 &config_layers,
                 config_profile.as_ref().map(|(_, source)| *source),
-                &env_snapshot,
+                &EnvSnapshot::from_process(),
             ))
         });
-        let effective_config = config_layers
-            .resolve()
-            .expect("session layer resolution cannot fail before policy version validation");
-        let permission_settings = effective_config
-            .value()
-            .get("permissions")
-            .cloned()
-            .map(strip_null_permission_fields);
+        let permission_settings = effective_config.value().get("permissions");
         let permissions_disabled =
-            PermissionEngine::configuration_disables(cwd.as_str(), permission_settings.as_ref());
+            PermissionEngine::configuration_disables(cwd.as_str(), permission_settings);
         let mut permissions = PermissionEngine::from_settings_and_flags(
             cwd.as_str(),
-            permission_settings.as_ref(),
+            permission_settings,
             &PermissionFlags::default(),
         )
         .map(Arc::new);
@@ -249,9 +232,9 @@ impl Core {
         let (execution_policy, sandbox) = execution_context_for(permissions.as_deref(), &cwd, &[]);
         let config_fingerprint = effective_config.fingerprint().to_string();
         let config_origins = effective_config.origins().clone();
-        let mut config_diagnostics: Vec<String> = layer_errors
-            .iter()
-            .map(ToString::to_string)
+        let mut config_diagnostics: Vec<String> = settings_manager
+            .layer_load_diagnostics()
+            .into_iter()
             .chain(
                 effective_config
                     .diagnostics()

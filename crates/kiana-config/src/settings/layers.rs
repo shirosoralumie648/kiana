@@ -811,6 +811,14 @@ impl ConfigLayers {
         Arc::make_mut(&mut self.layers).retain(|layer| layer.source != source);
     }
 
+    /// 返回替换指定来源后的层栈，保留原来的合并模式。
+    pub fn with_replaced_source(&self, layer: ConfigLayer) -> Self {
+        let mut layers = self.clone();
+        layers.remove_source(layer.source);
+        layers.replace_layer(layer);
+        layers
+    }
+
     /// 追加一层。同一来源可以出现多次，按追加顺序合并（后追加的更高）。
     pub fn push(&mut self, layer: ConfigLayer) -> &mut Self {
         Arc::make_mut(&mut self.layers).push(layer);

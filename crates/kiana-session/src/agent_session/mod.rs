@@ -134,9 +134,7 @@ use kiana_config::models::runtime::{ModelRuntime, ModelRuntimeAuthOverrides, Res
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::compaction::CompactionModelRef;
 use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
-use kiana_config::settings::layers::{
-    ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, LayerLoadMode, MergedConfig,
-};
+use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
 use kiana_config::settings::schema::SteeringMode;
 use kiana_core::artifact_store::ArtifactStore;
 use kiana_core::mcp_servers::is_mcp_tool_name;
@@ -503,7 +501,7 @@ pub(crate) struct Core {
     auto_approve_ask: AtomicBool,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
-    /// Settings layers used to attribute workspace roots throughout the session.
+    /// 会话初始化时取得的配置层栈，记录工作区根的来源及已持久化的目录编辑。
     workspace_config_layers: Mutex<ConfigLayers>,
     effective_env: Arc<EffectiveEnv>,
     workspace_edit_lock: Mutex<()>,
@@ -774,8 +772,7 @@ pub(crate) use setup::{
 };
 use setup::{
     PendingRecoveryAttachment, SessionHookAudit, build_hook_runner, execution_context_for,
-    load_session_config_layers, output_language_from, strip_null_permission_fields,
-    verify_dispatch_attestation, wrap_stream_with_session_policy,
+    output_language_from, verify_dispatch_attestation, wrap_stream_with_session_policy,
 };
 
 mod accessors;

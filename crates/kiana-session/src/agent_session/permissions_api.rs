@@ -164,19 +164,14 @@ impl AgentSession {
         source: ConfigLayerSource,
         permissions: &JsonValue,
     ) -> ConfigLayers {
-        let mut edited = ConfigLayers::new();
-        for layer in layers
+        let mut layer = layers
             .layers()
             .iter()
-            .filter(|layer| layer.source != source)
-        {
-            edited.push(layer.clone());
-        }
-        edited.push(ConfigLayer::new(
-            source,
-            serde_json::json!({"permissions": permissions}),
-        ));
-        edited
+            .find(|layer| layer.source == source)
+            .cloned()
+            .unwrap_or_else(|| ConfigLayer::new(source, serde_json::json!({})));
+        layer.value["permissions"] = permissions.clone();
+        layers.with_replaced_source(layer)
     }
 
     /// Apply a persisted workspace grant to the engine and rebuild sandboxed tools.

@@ -130,6 +130,7 @@ pub use storage::{
     SettingsStorageError,
 };
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -942,6 +943,8 @@ struct ManagerState {
     modified_project_nested_fields: IndexMap<String, IndexSet<String>>,
     global_settings_load_error: Option<String>,
     project_settings_load_error: Option<String>,
+    /// 管理员和 Local 层最近一次加载的错误，供启动诊断重复读取。
+    layer_load_diagnostics: BTreeMap<ConfigLayerSource, String>,
     errors: Vec<SettingsError>,
     settings_paths: SettingsPaths,
 }
@@ -1135,10 +1138,15 @@ impl ManagerState {
         scope: SettingsScope,
         load: ReadOnlyLayerLoad,
     ) {
+        self.layer_load_diagnostics.remove(&source);
         match load {
             Ok(Some(layer)) => layers.replace_layer(layer),
             Ok(None) => layers.remove_source(source),
-            Err(error) => self.errors.push(file_layer_settings_error(scope, error)),
+            Err(error) => {
+                self.layer_load_diagnostics
+                    .insert(source, error.to_string());
+                self.errors.push(file_layer_settings_error(scope, error));
+            }
         }
     }
 
@@ -1970,6 +1978,7 @@ impl SettingsManager {
             modified_project_nested_fields: IndexMap::new(),
             global_settings_load_error: None,
             project_settings_load_error: None,
+            layer_load_diagnostics: BTreeMap::new(),
             errors: Vec::new(),
             settings_paths,
         };
@@ -2050,18 +2059,42 @@ impl SettingsManager {
         Arc::clone(&self.read_state().resolved)
     }
 
+    /// 克隆当前配置层栈，保留各层的原始值和合并模式。
+    pub fn config_layers(&self) -> ConfigLayers {
+        self.read_state().layers.clone()
+    }
+
+    /// 在同一读锁内获取配置层栈、有效配置和选中 profile 的来源。
+    pub fn resolved_with_layers(
+        &self,
+    ) -> (
+        ConfigLayers,
+        Arc<MergedConfig>,
+        Option<(String, ConfigLayerSource)>,
+    ) {
+        let state = self.read_state();
+        (
+            state.layers.clone(),
+            Arc::clone(&state.resolved),
+            state.active_profile.clone(),
+        )
+    }
+
+    /// 按层优先级返回管理员和 Local 文件的当前加载诊断，保留错误队列供其他消费者读取。
+    pub fn layer_load_diagnostics(&self) -> Vec<String> {
+        self.read_state()
+            .layer_load_diagnostics
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// Source selection and write access for this manager and its clones.
     pub fn load_policy(&self) -> SettingsLoadPolicy {
         self.shared.load_policy
     }
 
-    /// Raw runtime overlays for building a session layer stack.
-    /// Legacy overrides keep their original scope in this manager's effective settings.
-    pub fn session_override_layers(&self) -> Vec<ConfigLayer> {
-        self.session_overrides_with_profile().0
-    }
-
-    /// Read the runtime layers and the selected profile's provenance from the same snapshot.
+    /// 从同一快照读取运行时覆盖层和选中 profile 的来源，沿用排除旧式覆盖的规则。
     pub fn session_overrides_with_profile(
         &self,
     ) -> (Vec<ConfigLayer>, Option<(String, ConfigLayerSource)>) {
