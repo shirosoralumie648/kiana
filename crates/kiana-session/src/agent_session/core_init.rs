@@ -50,7 +50,7 @@ impl Core {
         let memory_options = memory_options.unwrap_or_else(MemoryWiringOptions::from_env);
         let output_language = output_language_from(output_language, &effective_config);
         // 连续性接线默认关闭；KIANA_CONTINUITY=1 时才创建状态目录与执行 claim。
-        let continuity_options = if continuity_disabled {
+        let mut continuity_options = if continuity_disabled {
             // settings 显式关闭：环境变量只是部署侧的额外开关，不能把它重新打开。
             None
         } else {
@@ -60,6 +60,11 @@ impl Core {
                 None => ContinuityOptions::from_env(),
             }
         };
+        // 使用 settings 校验后的后台并发上限，在创建后台管理器前落定。
+        if let Some(options) = continuity_options.as_mut() {
+            options.background_max_concurrency =
+                Some(settings_manager.get_background_settings().max_concurrency);
+        }
         let continuity = continuity_options.map(ContinuityRuntime::new);
         // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
         // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成

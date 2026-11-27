@@ -55,7 +55,10 @@ use crate::acceptance::{
     AcceptanceContext, AcceptanceReport, ExecutionRecord, evaluate_acceptance,
 };
 use crate::background::journal::BackgroundTaskNotification;
-use crate::background::{BackgroundTaskManager, BackgroundTaskOptions, DurableTaskJournal};
+use crate::background::{
+    BackgroundDiagnostic, BackgroundTaskManager, BackgroundTaskOptions, DurableTaskJournal,
+    configure_background_concurrency, effective_background_concurrency, resolve_background_limits,
+};
 use crate::checkpoint::{CheckpointManager, CheckpointOptions};
 use crate::execution::{
     ExecutionController, ExecutionLease, ExecutionStatus, FileExecutionStore, RecoverResult,
@@ -75,6 +78,9 @@ pub struct ContinuityOptions {
     pub checkpoints: bool,
     /// 启用后台任务管理器。
     pub background: bool,
+    /// `background.maxConcurrency` 的已解析值，`None` 表示未配置（默认 8）。
+    /// 仅在 [`Self::background`] 开启时生效。
+    pub background_max_concurrency: Option<u32>,
     /// 启用 Work 账本（只在宿主注入 `WorkStore` 时生效）。
     pub work: bool,
     /// 采集验收执行记录。
@@ -91,6 +97,7 @@ impl ContinuityOptions {
             execution: true,
             checkpoints: true,
             background: true,
+            background_max_concurrency: None,
             work: true,
             acceptance: true,
             max_execution_attempts: crate::execution::DEFAULT_MAX_EXECUTION_ATTEMPTS,
@@ -145,6 +152,7 @@ impl ContinuityOptions {
             execution: features.execution,
             checkpoints: features.checkpoints,
             background: features.background,
+            background_max_concurrency: None,
             work: features.work,
             acceptance: features.acceptance,
             max_execution_attempts: crate::execution::DEFAULT_MAX_EXECUTION_ATTEMPTS,
@@ -376,7 +384,17 @@ impl ContinuityRuntime {
         let checkpoints = options.checkpoints.then(|| {
             CheckpointManager::new(options.checkpoint_dir(), CheckpointOptions::default())
         });
-        let (background, background_journal) = if options.background {
+        let (background, background_journal, diagnostics) = if options.background {
+            // 在创建后台管理器前落定进程级上限，后续会话的设置请求只产生诊断。
+            let env = std::env::var("KIANA_BACKGROUND_CONCURRENCY").ok();
+            let (limit, mut diagnostics) =
+                resolve_background_limits(options.background_max_concurrency, env.as_deref());
+            if !configure_background_concurrency(limit) {
+                diagnostics.push(BackgroundDiagnostic::warning(format!(
+                    "background.maxConcurrency ignored: process pool already initialized to {}",
+                    effective_background_concurrency()
+                )));
+            }
             // 生产 journal/notifier：durable 事务存储 + 通知队列（见 `background::durable`）。
             let journal = Arc::new(DurableTaskJournal::new(options.background_dir()));
             let manager = BackgroundTaskManager::new(BackgroundTaskOptions::new(
@@ -384,9 +402,13 @@ impl ContinuityRuntime {
                 Arc::clone(&journal) as Arc<dyn crate::background::BackgroundTaskJournal>,
                 Arc::clone(&journal) as Arc<dyn crate::background::BackgroundTaskNotifier>,
             ));
-            (Some(manager), Some(journal))
+            let diagnostics = diagnostics
+                .into_iter()
+                .map(|warning| warning.message)
+                .collect();
+            (Some(manager), Some(journal), diagnostics)
         } else {
-            (None, None)
+            (None, None, Vec::new())
         };
         let work_store = options
             .work
@@ -402,7 +424,7 @@ impl ContinuityRuntime {
             pending_background_acks: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             next_record_seq: AtomicU64::new(1),
-            diagnostics: Mutex::new(Vec::new()),
+            diagnostics: Mutex::new(diagnostics),
             options,
         })
     }

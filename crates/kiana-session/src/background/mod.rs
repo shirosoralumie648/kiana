@@ -32,6 +32,7 @@
 
 pub mod durable;
 pub mod journal;
+pub mod limits;
 pub mod output;
 pub mod tool;
 
@@ -51,14 +52,15 @@ pub use journal::{
     BackgroundTaskRecord, BackgroundTaskResumer, BackgroundTaskStatus, BackgroundTaskTerminal,
     MemoryTaskJournal, RecordingNotifier, TaskOutcome, TaskUsage,
 };
+pub use limits::{BackgroundDiagnostic, resolve_background_limits};
 pub use output::{AppendOutcome, BackgroundTaskOutput, DEFAULT_MAX_OUTPUT_BYTES};
 pub use tool::wrap_bash_background;
 
 /// 默认恢复尝试上限。
 pub const DEFAULT_MAX_RESUME_ATTEMPTS: u32 = 3;
 
-/// 进程级后台并发默认上限（W-03）。可用 `KIANA_BACKGROUND_CONCURRENCY` 或
-/// [`configure_background_concurrency`] 覆盖。
+/// 进程级后台并发默认上限。配置优先使用 `background.maxConcurrency`，
+/// `KIANA_BACKGROUND_CONCURRENCY` 可进一步收紧配置值。
 pub const DEFAULT_BACKGROUND_CONCURRENCY: usize = 8;
 
 static BACKGROUND_CONCURRENCY: OnceLock<usize> = OnceLock::new();
@@ -66,23 +68,31 @@ static BACKGROUND_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 /// 显式设置进程级后台并发上限（必须在第一次启动后台任务之前调用）。
 ///
-/// 返回 `false` 表示已经初始化过（包括已经被环境变量/首次使用初始化），本次调用
-/// 不生效。测试用它把上限固定成 2，验证 3 个 Worker 的第 3 个进入 `Queued`。
+/// 返回 `false` 表示上限为零或进程上限已经落定。遇到初始化冲突时，
+/// 调用方可用 [`effective_background_concurrency`] 取得生效值并生成诊断。
 pub fn configure_background_concurrency(limit: usize) -> bool {
     limit > 0 && BACKGROUND_CONCURRENCY.set(limit).is_ok()
+}
+
+/// 返回当前进程的后台并发上限。
+///
+/// 上限由 [`configure_background_concurrency`] 或首次取许可落定。落定前根据环境变量
+/// 与默认值预解析，读取时保持进程状态不变。
+pub fn effective_background_concurrency() -> usize {
+    if let Some(limit) = BACKGROUND_CONCURRENCY.get() {
+        return *limit;
+    }
+    let env = std::env::var("KIANA_BACKGROUND_CONCURRENCY").ok();
+    resolve_background_limits(None, env.as_deref()).0
 }
 
 /// 进程级许可池（所有会话、所有 manager 共享）。
 fn background_permits() -> Arc<Semaphore> {
     BACKGROUND_PERMITS
         .get_or_init(|| {
-            let limit = BACKGROUND_CONCURRENCY.get().copied().unwrap_or_else(|| {
-                std::env::var("KIANA_BACKGROUND_CONCURRENCY")
-                    .ok()
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .filter(|value| *value > 0)
-                    .unwrap_or(DEFAULT_BACKGROUND_CONCURRENCY)
-            });
+            let limit = effective_background_concurrency();
+            // 首次取许可也会落定上限，竞争时以率先写入的值构造信号量。
+            let limit = *BACKGROUND_CONCURRENCY.get_or_init(|| limit);
             Arc::new(Semaphore::new(limit))
         })
         .clone()
