@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::fs;
+
 use common::{
     HarnessOptions, create_harness, faux_text_response, faux_tool_response, get_message_text,
     get_tool_result, run, settings_from_json,
@@ -9,6 +11,7 @@ use common::{
 use kiana_agent_core::types::{AgentMessage, AgentTool};
 use kiana_ai::providers::faux::faux_tool_call;
 use kiana_ai::types::{Message, StopReason, UserContentBlock};
+use kiana_core::shell::shell_quote;
 use kiana_extensions::with_cwd_override;
 use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_session::agent_session::PromptOptions;
@@ -25,6 +28,22 @@ async fn run_bash(bash: &AgentTool, tool_call_id: &str, command: &str) -> String
         panic!("Expected bash output, got {:?}", result.content);
     };
     output.text.trim_end_matches('\n').to_string()
+}
+
+async fn run_tool_text(
+    tool: &AgentTool,
+    tool_call_id: &str,
+    args: serde_json::Value,
+) -> (bool, String) {
+    let result = tool
+        .execute
+        .execute(tool_call_id, args, None, None)
+        .await
+        .expect("run tool");
+    let [UserContentBlock::Text(output)] = result.content.as_slice() else {
+        panic!("Expected text output, got {:?}", result.content);
+    };
+    (result.is_error == Some(true), output.text.clone())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -105,6 +124,129 @@ async fn session_cwd_follows_shell() {
         assert!(text.contains(reason), "{text}");
         assert!(!blocked.exists());
         assert!(!project.join("blocked.txt").exists());
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn builtin_tools_follow_shell_cwd() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_from_json(json!({
+                "shell": {"persistCwd": true, "snapshot": {"enabled": false}}
+            }))),
+            initial_active_tool_names: Some(vec!["bash".into(), "read".into(), "ls".into()]),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        session.set_permission_mode(PermissionMode::BypassPermissions);
+        let project = harness.temp_dir.path();
+        fs::write(project.join("root-only.txt"), "root only").expect("write root fixture");
+        let sub = project.join("sub");
+        fs::create_dir(&sub).expect("create subdirectory");
+        fs::write(sub.join("f.txt"), "inside sub").expect("write subdirectory fixture");
+
+        let tools = session.state().tools;
+        let bash = tools
+            .iter()
+            .find(|tool| tool.name == "bash")
+            .expect("bash tool");
+        let read = tools
+            .iter()
+            .find(|tool| tool.name == "read")
+            .expect("read tool");
+        let ls = tools
+            .iter()
+            .find(|tool| tool.name == "ls")
+            .expect("ls tool");
+
+        let changed = run_bash(bash, "change-cwd", "mkdir -p sub && cd sub && pwd").await;
+        let expected = sub.canonicalize().expect("sub");
+        assert_eq!(changed, expected.to_string_lossy());
+        assert_eq!(session.session_cwd(), expected.to_string_lossy());
+
+        let (is_error, text) = run_tool_text(read, "read-relative", json!({"path": "f.txt"})).await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("inside sub"), "{text}");
+
+        let (is_error, text) = run_tool_text(ls, "ls-cwd", json!({})).await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("f.txt"), "{text}");
+        assert!(!text.contains("root-only.txt"), "{text}");
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn builtin_tools_fall_back_when_shell_cwd_is_outside() {
+    run(async {
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_from_json(json!({
+                "shell": {"persistCwd": true, "snapshot": {"enabled": false}}
+            }))),
+            initial_active_tool_names: Some(vec!["bash".into(), "read".into(), "ls".into()]),
+            ..Default::default()
+        })
+        .await;
+        let session = &harness.session;
+        session.set_permission_mode(PermissionMode::BypassPermissions);
+        let project = harness.temp_dir.path();
+        fs::write(project.join("root-only.txt"), "root only").expect("write root fixture");
+        let outside = tempfile::tempdir().expect("create directory outside project");
+        fs::write(outside.path().join("marker-outside.txt"), "outside")
+            .expect("write outside fixture");
+
+        let tools = session.state().tools;
+        let bash = tools
+            .iter()
+            .find(|tool| tool.name == "bash")
+            .expect("bash tool");
+        let read = tools
+            .iter()
+            .find(|tool| tool.name == "read")
+            .expect("read tool");
+        let ls = tools
+            .iter()
+            .find(|tool| tool.name == "ls")
+            .expect("ls tool");
+
+        run_bash(bash, "enter-sub", "mkdir -p sub && cd sub && pwd").await;
+        let command = format!(
+            "cd {} && false",
+            shell_quote(&outside.path().to_string_lossy())
+        );
+        let (is_error, text) =
+            run_tool_text(bash, "leave-roots", json!({"command": command})).await;
+        assert!(is_error, "{text}");
+        let outside_physical = outside.path().canonicalize().expect("outside cwd");
+        assert_eq!(session.session_cwd(), outside_physical.to_string_lossy());
+
+        let (is_error, text) =
+            run_tool_text(read, "read-fallback", json!({"path": "root-only.txt"})).await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("root only"), "{text}");
+
+        let (is_error, text) = run_tool_text(ls, "ls-fallback", json!({})).await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("root-only.txt"), "{text}");
+        assert!(!text.contains("marker-outside.txt"), "{text}");
+
+        let (is_error, text) =
+            run_tool_text(bash, "reset-after-outside", json!({"command": "pwd"})).await;
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains(&format!("Shell cwd was reset to {}", project.display())),
+            "{text}"
+        );
+        let project_physical = project.canonicalize().expect("project cwd");
+        assert_eq!(
+            text.trim_end_matches('\n').lines().next(),
+            Some(project_physical.to_string_lossy().as_ref())
+        );
+        assert_eq!(session.session_cwd(), project.to_string_lossy());
         session.dispose();
     })
     .await;

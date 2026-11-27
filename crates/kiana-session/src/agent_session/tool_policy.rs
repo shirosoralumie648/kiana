@@ -79,14 +79,14 @@ impl Core {
             return;
         }
         // 只对能枚举路径的文件工具记 ledger；bash 的任意写入无法枚举。
-        let workdir = Path::new(&self.cwd);
+        let workdir = self.bash_cwd_for_spawn();
         for relative in written_paths_from_args(&context.tool_call.name, &context.args) {
             let path = if Path::new(&relative).is_absolute() {
                 PathBuf::from(&relative)
             } else {
                 workdir.join(&relative)
             };
-            continuity.record_agent_write(workdir, &path);
+            continuity.record_agent_write(&workdir, &path);
         }
     }
 
@@ -203,7 +203,7 @@ impl Core {
     fn tool_permission_request(&self, tool_name: &str, args: JsonValue) -> PermissionRequest {
         let builtin = self.tool_is_builtin(tool_name);
         let args = self.permission_args(tool_name, builtin, args);
-        let cwd = if builtin && tool_name == "bash" {
+        let cwd = if builtin {
             kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())
         } else {
             PathBuf::from(&self.cwd)
@@ -238,8 +238,8 @@ impl Core {
         args: JsonValue,
     ) -> Option<String> {
         let mut request = self.tool_permission_request(&tool_name, args);
-        if request.builtin && tool_name == "bash" && request.cwd != Path::new(&self.cwd) {
-            // 扩展直调的权限回调无法区分会话工具和独立构造的工具，同时保留启动目录的路径检查。
+        if request.builtin && request.cwd != Path::new(&self.cwd) {
+            // 扩展直调可能执行会话工具或同名的独立工具，两种执行目录的路径都需检查。
             let from_startup =
                 PermissionRequest::from_tool_call(&tool_name, &request.args, self.cwd.as_str());
             request.paths.extend(from_startup.paths);

@@ -163,6 +163,7 @@ impl AgentSession {
         if let Some(runner_ref) = &self.core.extension_runner_ref {
             *lock(runner_ref) = Some(Arc::clone(&runner));
         }
+        self.core.refresh_runner_shell_cwd();
         // 扩展直接执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）绕过
         // `before_tool_call`；把权限检查装到扩展 JS 所在的线程上。闭包只持有 `Weak`，
         // 会话销毁后自然失效（此时扩展也不应再执行）。

@@ -210,6 +210,7 @@ use kiana_config::models::registry::ModelRegistry;
 use kiana_config::models::resolver::ScopedModel;
 use kiana_core::diagnostics::ResourceDiagnostic;
 use kiana_core::event_bus::Unsubscribe;
+use kiana_core::shell::ShellCwdState;
 use kiana_ext_api::events::SessionShutdownEvent;
 use kiana_ext_api::system_prompt::{BuildSystemPromptOptions, NormalizedBuildSystemPromptOptions};
 use kiana_ext_api::types::{
@@ -435,6 +436,12 @@ pub struct BeforeAgentStartCombinedResult {
 // JS 可见的上下文宿主（`ContextHost` 要求 `Send + Sync`）
 // ============================================================================
 
+#[derive(Clone)]
+struct ShellCwdBinding {
+    state: Arc<ShellCwdState>,
+    roots: Vec<PathBuf>,
+}
+
 /// `createContext()` 读时求值的宿主状态（全部 `Send + Sync`）。
 ///
 /// TS 的 `ExtensionRunner` 字段分成两部分：上下文相关字段（cwd/sessionManager/
@@ -449,6 +456,7 @@ pub struct BeforeAgentStartCombinedResult {
 pub struct RunnerCore {
     runtime: Arc<ExtensionRuntime>,
     cwd: PathBuf,
+    shell_cwd: Mutex<Option<ShellCwdBinding>>,
     session_manager: Arc<dyn ReadonlySessionManager>,
     model_registry: Arc<ModelRegistry>,
     mcp_settings_env: Mutex<Arc<IndexMap<String, String>>>,
@@ -512,6 +520,7 @@ impl RunnerCore {
         Self {
             runtime,
             cwd,
+            shell_cwd: Mutex::new(None),
             session_manager,
             model_registry,
             mcp_settings_env: Mutex::default(),
@@ -542,7 +551,14 @@ impl RunnerCore {
     /// 值：工具与扩展上下文都必须与实际执行目录一致，否则权限检查和文件写入会落在
     /// 不同目录。
     fn cwd(&self) -> PathBuf {
-        scoped_cwd().unwrap_or_else(|| self.cwd.clone())
+        if let Some(cwd) = scoped_cwd() {
+            return cwd;
+        }
+        let binding = lock(&self.shell_cwd).clone();
+        match binding {
+            Some(binding) => binding.state.current_or_initial(&binding.roots),
+            None => self.cwd.clone(),
+        }
     }
 
     fn stale_message(&self) -> Option<String> {
@@ -1564,6 +1580,16 @@ impl ExtensionRunner {
     /// 不会报错。动作本身是 `Arc` 闭包，克隆后存进 [`RunnerCore`]。
     pub fn bind_command_context(&self, actions: Option<ExtensionCommandContextActions>) {
         *lock(&self.core.command_actions) = actions;
+    }
+
+    /// 为后续创建的上下文绑定会话 shell 的目录状态和允许根。
+    pub fn set_shell_cwd(&self, state: Arc<ShellCwdState>, roots: Vec<PathBuf>) {
+        *lock(&self.core.shell_cwd) = Some(ShellCwdBinding { state, roots });
+    }
+
+    /// 清除会话 shell 的目录绑定。
+    pub fn clear_shell_cwd(&self) {
+        *lock(&self.core.shell_cwd) = None;
     }
 
     /// 设置 UI 上下文（TS `setUIContext`）。

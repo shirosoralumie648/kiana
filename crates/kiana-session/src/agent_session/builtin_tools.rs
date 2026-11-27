@@ -31,7 +31,21 @@ impl Core {
     /// 中途改动注册表。
     pub(super) fn refresh_execution_policy_and_tools(&self) {
         self.refresh_execution_policy();
+        self.refresh_runner_shell_cwd();
         self.rebuild_builtin_tool_definitions();
+    }
+
+    /// 按当前 shell 设置与权限根刷新工具上下文的 cwd 绑定。
+    pub(super) fn refresh_runner_shell_cwd(&self) {
+        let runner = lock(&self.extension_runner).clone();
+        let Some(runner) = runner else {
+            return;
+        };
+        if self.settings_manager.get_shell_settings().persist_cwd {
+            runner.set_shell_cwd(Arc::clone(&self.shell_cwd), self.bash_cwd_roots());
+        } else {
+            runner.clear_shell_cwd();
+        }
     }
 
     /// 从会话启动目录和当前权限配置收集 bash cwd 可以停留的根目录。
