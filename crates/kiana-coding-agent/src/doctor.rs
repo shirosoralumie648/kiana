@@ -54,6 +54,7 @@ use kiana_config::settings::env_registry::{EnvClass, env_internal_family, env_re
 use kiana_config::settings::storage::{
     InMemorySettingsStorage, SettingsStorage, SettingsStorageError,
 };
+use kiana_config::settings::watch::{HeartbeatStatus, inspect_heartbeat};
 use kiana_config::settings::{SettingsError, SettingsManager, SettingsManagerCreateOptions};
 use kiana_core::config::{ENV_SESSION_DIR, expand_tilde_path, get_agent_dir};
 use kiana_core::text::strip_bom;
@@ -70,6 +71,7 @@ pub const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 const BWRAP_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
 
 const CONFIG_AUDIT_CHECK: &str = "config.audit";
+const CONFIG_WATCH_CHECK: &str = "config.watch";
 
 /// 检查结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +222,13 @@ pub fn render_json_report(checks: &[Check]) -> String {
             || json!({ "status": "warn", "detail": "config audit check was not collected" }),
             |check| json!({ "status": check.status.json_label(), "detail": check.detail }),
         );
+    let watch = checks
+        .iter()
+        .find(|check| check.name == CONFIG_WATCH_CHECK)
+        .map_or_else(
+            || json!({ "status": "warn", "detail": "config watch check was not collected" }),
+            |check| json!({ "status": check.status.json_label(), "detail": check.detail }),
+        );
     let rows: Vec<_> = checks
         .iter()
         .map(|check| {
@@ -234,7 +243,7 @@ pub fn render_json_report(checks: &[Check]) -> String {
     kiana_json::stringify(&json!({
         "ok": !summary_has_failure(checks),
         "checks": rows,
-        "config": { "audit": audit },
+        "config": { "audit": audit, "watch": watch },
     }))
 }
 
@@ -1313,6 +1322,18 @@ pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
         ),
     });
 
+    let heartbeat = inspect_heartbeat(agent_dir);
+    checks.push(match heartbeat.status {
+        HeartbeatStatus::Running => Check::ok(CONFIG_WATCH_CHECK, heartbeat.detail),
+        HeartbeatStatus::Stale | HeartbeatStatus::Malformed | HeartbeatStatus::Unavailable => {
+            Check::warn(
+                CONFIG_WATCH_CHECK,
+                heartbeat.detail,
+                "start a session to refresh the config watcher",
+            )
+        }
+    });
+
     checks
 }
 
@@ -2016,6 +2037,10 @@ mod tests {
                     "audit": {
                         "status": "warn",
                         "detail": "config audit check was not collected",
+                    },
+                    "watch": {
+                        "status": "warn",
+                        "detail": "config watch check was not collected",
                     },
                 },
             })

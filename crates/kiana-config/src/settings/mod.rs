@@ -94,6 +94,7 @@ pub mod strict;
 pub mod tools;
 mod validation_tips;
 pub mod versioning;
+pub mod watch;
 
 pub use background::BackgroundSettings;
 pub use compaction::{CompactionModelRef, ResolvedCompactionSettings};

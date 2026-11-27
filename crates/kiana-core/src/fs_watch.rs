@@ -42,6 +42,9 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 /// `FS_WATCH_RETRY_DELAY_MS = 5000`（watcher 失败后的重试间隔）。
 pub const FS_WATCH_RETRY_DELAY_MS: u64 = 5000;
 
+/// 必须持有的 watcher 句柄。`Drop` 即注销监听。
+pub type WatchHandle = notify::RecommendedWatcher;
+
 /// Node `fs.watch` 的 `eventType`。
 ///
 /// 与 `notify::EventKind` 的对应关系见模块文档：

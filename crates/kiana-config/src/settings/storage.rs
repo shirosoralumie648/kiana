@@ -553,6 +553,7 @@ pub(super) fn write_settings_atomic_before_rename<E: From<io::Error>>(
     contents: &[u8],
     before_rename: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
+    super::watch::mark_internal_write(path);
     let permissions = settings_write_permissions(path, false)?;
     let mut temp = tempfile::NamedTempFile::new_in(settings_parent(path))?;
     if let Some(permissions) = permissions {

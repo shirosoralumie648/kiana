@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kiana_coding_agent::doctor::{CheckStatus, collect_checks, exit_code, render_json_report};
+use kiana_config::logging::timestamp_now;
+use kiana_config::settings::watch::{heartbeat_path, write_heartbeat};
 
 /// 一次子进程运行的结果。
 struct ChildResult {
@@ -306,11 +308,12 @@ fn doctor_json_reports_checks_and_respects_mode_priority() {
     let report = kiana_json::parse(&json.stdout).unwrap();
     assert_eq!(report["ok"], true);
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 12);
+    assert_eq!(checks.len(), 13);
     assert_eq!(checks[11]["name"], "config.audit");
     assert_eq!(checks[11]["status"], "warn");
     assert_eq!(report["config"]["audit"]["status"], "warn");
     assert_eq!(report["config"]["audit"]["detail"], checks[11]["detail"]);
+    assert_eq!(checks[12]["name"], "config.watch");
 
     let env = run_doctor(&root, &["doctor", "--json", "--env"], "env-before-json");
     assert_eq!(env.code, 0, "{}", env.stderr);
@@ -324,4 +327,41 @@ fn doctor_json_reports_checks_and_respects_mode_priority() {
     assert_eq!(help.code, 0, "{}", help.stderr);
     assert!(help.stdout.contains("kiana doctor --json"));
     assert!(help.stdout.contains("Usage:"));
+}
+
+#[test]
+fn doctor_reports_config_watch_from_heartbeat() {
+    let root = create_workspace();
+    let agent = root.join("agent");
+
+    let check_watch = |name, status| {
+        let result = run_doctor(&root, &["doctor", "--json"], name);
+        assert_eq!(result.code, 0, "{name}: {}", result.stderr);
+        let report = kiana_json::parse(&result.stdout).unwrap();
+        let check = &report["checks"][12];
+        assert_eq!(check["name"], "config.watch");
+        assert_eq!(check["status"], status, "{name}");
+        assert_eq!(report["config"]["watch"]["status"], status, "{name}");
+        assert_eq!(report["config"]["watch"]["detail"], check["detail"]);
+        report
+    };
+
+    let missing = check_watch("watch-missing", "warn");
+    assert_eq!(
+        missing["config"]["watch"]["detail"],
+        "config watcher is not running (no heartbeat)"
+    );
+    assert!(!heartbeat_path(&agent).exists());
+
+    let now = timestamp_now();
+    write_heartbeat(&agent, &now, &now).unwrap();
+    check_watch("watch-running", "ok");
+
+    let past = "2000-01-01T00:00:00.000Z";
+    write_heartbeat(&agent, past, past).unwrap();
+    let stale = check_watch("watch-stale", "warn");
+    assert_eq!(
+        stale["checks"][12]["hint"],
+        "start a session to refresh the config watcher"
+    );
 }
