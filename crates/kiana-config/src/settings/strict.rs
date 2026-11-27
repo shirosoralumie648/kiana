@@ -558,6 +558,24 @@ pub(super) fn permissions_schema(rule: FieldSchema) -> FieldSchema {
     ])
 }
 
+/// 管理员策略的严格校验需要识别工作区边界键，同时保持发布 schema 的字节稳定。
+pub(super) fn strict_permissions_schema() -> FieldSchema {
+    let mut schema = permissions_schema(permission_rule_schema());
+    for key in [
+        "blockReadsOutsideWorkingDirectories",
+        "block_reads_outside_working_directories",
+        "blockWritesOutsideWorkingDirectories",
+        "block_writes_outside_working_directories",
+        "denyInsteadOfPrompting",
+        "deny_instead_of_prompting",
+    ] {
+        schema
+            .fields
+            .insert(key.to_owned(), FieldSchema::string_or_bool());
+    }
+    schema
+}
+
 pub(super) fn continuity_schema() -> FieldSchema {
     FieldSchema::union([
         FieldSchema::boolean(),
@@ -589,6 +607,8 @@ pub(super) fn permission_rule_schema() -> FieldSchema {
         ("tool", FieldSchema::string()),
         ("command", FieldSchema::string_or_array()),
         ("path", FieldSchema::string()),
+        ("glob", FieldSchema::string()),
+        ("domain", FieldSchema::string()),
         // 「总是允许这条精确命令」：完整 argv（可执行文件 + 全部参数）。
         ("argv", FieldSchema::array(FieldSchema::string())),
         // 与 `rule_from_settings_value` 保持一致：路径规则可以限定动作。

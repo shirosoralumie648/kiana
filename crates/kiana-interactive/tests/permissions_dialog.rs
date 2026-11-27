@@ -38,7 +38,7 @@ use components::permissions_dialog::{
     PermissionRuleScopeChoice, PermissionSettingsLayer, PermissionSnapshot,
     PermissionSnapshotInput, PermissionsCallbacks, PermissionsDialog, PermissionsDialogOptions,
     PermissionsView, RuleTab, WorkspaceWrite, collect_settings_layers, display_rule_text,
-    parse_settings_rule_value,
+    parse_settings_rule_value, parse_shorthand_rule_value,
 };
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_permissions::{
@@ -1278,6 +1278,65 @@ fn snapshot_build_records_malformed_rules() {
     );
     // addDirs 形状错误不产生错误（引擎同样静默忽略）；根回退到 cwd。
     assert_eq!(snapshot.workspace_roots, vec![PathBuf::from("/repo")]);
+}
+
+#[test]
+fn permission_snapshot_dedupes_rule_diagnostics() {
+    let _guard = setup();
+    let cwd = PathBuf::from("/repo");
+    let good = json!({"glob": "./src/**", "actions": ["read"], "decision": "allow"});
+    let permissions = json!({
+        "rules": [{"tool": "read"}],
+        "allow": ["Read(../secret/**)", good],
+    });
+    let layers = vec![
+        PermissionSettingsLayer::new(PermissionRuleScope::User, Some(permissions.clone())),
+        PermissionSettingsLayer::new(PermissionRuleScope::Project, Some(permissions)),
+    ];
+    let expected_rule = parse_settings_rule_value(&good, &cwd).expect("glob rule");
+    assert_eq!(
+        parse_shorthand_rule_value("Read(./src/**)", RuleDecision::Allow, &cwd).as_ref(),
+        Some(&expected_rule)
+    );
+    let snapshot = PermissionSnapshot::build(PermissionSnapshotInput {
+        cwd,
+        mode: Some(PermissionMode::Default),
+        bypass_disabled: false,
+        policy_rules: vec![expected_rule],
+        workspace_roots: Vec::new(),
+        session_allow_count: 0,
+        layers,
+        errors: Vec::new(),
+    });
+
+    assert_eq!(snapshot.rules.len(), 1);
+    assert_eq!(
+        display_rule_text(&snapshot.rules[0].rule),
+        "glob:actions=read:./src/**"
+    );
+    assert_eq!(
+        snapshot.rules[0].scopes,
+        vec![PermissionRuleScope::User, PermissionRuleScope::Project]
+    );
+    assert_eq!(snapshot.errors.len(), 2);
+    assert!(
+        snapshot
+            .errors
+            .iter()
+            .all(|error| !error.contains("Ignored malformed"))
+    );
+    assert!(
+        snapshot
+            .errors
+            .iter()
+            .any(|error| error.starts_with("User settings: permissions.rules.0: "))
+    );
+    assert!(
+        snapshot
+            .errors
+            .iter()
+            .any(|error| error.starts_with("User settings: permissions.allow.0: "))
+    );
 }
 
 #[test]

@@ -14,6 +14,8 @@
 //! accurately`（都依赖 `generate-schemas.ts` 产物，阶段 8，`ARCHITECTURE.md` §8.25）；
 //! models.json / keybindings.json / theme 的用例分别在 models-config、keybindings、kiana-theme 单元。
 
+use std::path::Path;
+
 use kiana_ai::utils::retry::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
 use kiana_config::settings::defaults::{SETTINGS_DEFAULTS, SettingsDefaults};
 use kiana_config::settings::schema::{
@@ -22,6 +24,9 @@ use kiana_config::settings::schema::{
     ModelThinkingLevel, QuietStartup, SessionShareDestination, Settings, SettingsInput,
     SteeringMode, TerminalImagesSetting, TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode,
     validate_settings_schema,
+};
+use kiana_config::settings::strict::{
+    StrictDiagnosticKind, parse_strict_settings, strict_settings_schema,
 };
 use serde_json::{Value, json};
 
@@ -911,4 +916,55 @@ fn raw_accessor_returns_typed_or_preserved_values() {
     assert_eq!(settings.raw("tuiMode"), Some(json!("other")));
     assert_eq!(settings.raw("extensions"), Some(json!(["a", 1])));
     assert_eq!(settings.raw("missing"), None);
+}
+
+#[test]
+fn permission_rule_schema_accepts_glob_domain_boundaries() {
+    let file = Path::new("managed.json");
+    let schema = strict_settings_schema();
+    let text = r#"{
+        "permissions": {
+            "rules": [
+                { "glob": "./src/**", "actions": ["read"], "decision": "allow" },
+                { "domain": "example.com", "decision": "deny", "reason": "no network" },
+                { "tool": "read", "decision": "allow" }
+            ],
+            "blockReadsOutsideWorkingDirectories": true,
+            "block_reads_outside_working_directories": "false",
+            "blockWritesOutsideWorkingDirectories": false,
+            "block_writes_outside_working_directories": "true",
+            "denyInsteadOfPrompting": false,
+            "deny_instead_of_prompting": "false"
+        }
+    }"#;
+    let (value, diagnostics) = parse_strict_settings(file, text, &schema).expect("valid JSON");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value, serde_json::from_str::<Value>(text).unwrap());
+
+    for (text, kind, key_path) in [
+        (
+            r#"{"permissions":{"rules":[{"glob":"./src/**","globx":true,"decision":"allow"}]}}"#,
+            StrictDiagnosticKind::UnknownField,
+            "permissions.rules.0.globx",
+        ),
+        (
+            r#"{"permissions":{"rules":"nope"}}"#,
+            StrictDiagnosticKind::InvalidType,
+            "permissions.rules",
+        ),
+        (
+            r#"{"permissions":{"blockReadsOutsideWorkingDirectories":1}}"#,
+            StrictDiagnosticKind::InvalidType,
+            "permissions.blockReadsOutsideWorkingDirectories",
+        ),
+    ] {
+        let (_, diagnostics) = parse_strict_settings(file, text, &schema).expect("valid JSON");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].kind, kind);
+        assert_eq!(diagnostics[0].key_path, key_path);
+    }
+
+    let text = r#"{"permissions":{"blockReadsOutsideWorkingDirectories":"yes"}}"#;
+    let (_, diagnostics) = parse_strict_settings(file, text, &schema).expect("valid JSON");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

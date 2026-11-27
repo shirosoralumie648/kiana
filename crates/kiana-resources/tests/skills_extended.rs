@@ -7,6 +7,7 @@ use chrono::{TimeZone, Utc};
 use kiana_core::source_info::{
     SourceScope, SyntheticSourceInfoOptions, create_synthetic_source_info,
 };
+use kiana_permissions::ActionKind;
 use kiana_permissions::PermissionMode;
 use kiana_permissions::{
     PermissionDecision, PermissionEngine, PermissionPolicy, PermissionRequest, PermissionRule,
@@ -25,6 +26,7 @@ use kiana_resources::skills::prompt::{
 };
 use kiana_resources::skills::tool::{SkillTool, create_skill_tool_definition};
 use kiana_resources::skills::{Skill, SkillActivation};
+use serde_json::json;
 
 fn skill(name: &str, description: &str, source: &str, scope: SourceScope) -> Skill {
     Skill {
@@ -269,6 +271,77 @@ fn allowed_tools_parse_into_precise_permission_rules() {
     assert!(activations.revoke("git"));
     let after = evaluate_with_activations(&engine, &activations, &request, now);
     assert!(after.is_ask(), "{after:?}");
+}
+
+#[test]
+fn allowed_tools_use_unified_parser() {
+    let parsed = parse_allowed_tools(
+        &[
+            "Bash(git status:*)",
+            "Read(./src/**)",
+            "Edit(src/**)",
+            "WebFetch(domain:example.com)",
+            "Task(**)",
+            "Read(../secret/**)",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(parsed.rules.len(), 4);
+    assert_eq!(parsed.invalid, vec!["Task(**)", "Read(../secret/**)"]);
+    assert!(matches!(
+        &parsed.rules[0],
+        PermissionRule::CommandPrefix { tokens, .. } if tokens == &["git", "status"]
+    ));
+    assert!(matches!(
+        &parsed.rules[1],
+        PermissionRule::PathGlob { pattern, .. }
+            if pattern.source() == "./src/**" && pattern.actions() == [ActionKind::Read].as_slice()
+    ));
+    assert!(matches!(
+        &parsed.rules[2],
+        PermissionRule::PathGlob { pattern, .. }
+            if pattern.source() == "src/**" && pattern.actions() == [ActionKind::Write].as_slice()
+    ));
+    assert!(matches!(
+        &parsed.rules[3],
+        PermissionRule::Domain { host, .. } if host == "example.com"
+    ));
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let engine = PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, root));
+    let request = PermissionRequest::from_tool_call(
+        "edit",
+        &json!({"path": root.join("src/lib.rs").to_string_lossy()}),
+        root,
+    );
+    let activations = SkillActivationSet::new();
+    let now = Utc::now();
+    assert!(engine.evaluate(&request).is_ask());
+    assert!(evaluate_with_activations(&engine, &activations, &request, now).is_ask());
+
+    let allowed_tools = vec!["Edit(src/**)".into()];
+    let parsed = parse_allowed_tools(&allowed_tools);
+    activations.activate(SkillActivation {
+        skill_name: "edit-src".into(),
+        permission_rules: parsed.rules,
+        allowed_tools,
+        invalid_allowed_tools: parsed.invalid,
+        hooks: None,
+        agent_scope: None,
+        expires_at: None,
+        context: SkillContext::Inline,
+        model: None,
+        effort: None,
+    });
+    assert!(evaluate_with_activations(&engine, &activations, &request, now).is_allow());
+
+    let outside_glob = PermissionRequest::from_tool_call(
+        "edit",
+        &json!({"path": root.join("other/x.rs").to_string_lossy()}),
+        root,
+    );
+    assert!(evaluate_with_activations(&engine, &activations, &outside_glob, now).is_ask());
 }
 
 #[test]

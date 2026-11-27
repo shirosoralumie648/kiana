@@ -12,7 +12,7 @@ use super::defaults::SettingsDefaults;
 use super::schema::{MAX_SAFE_INTEGER, Settings, SettingsInput};
 use super::strict::{
     FieldKind, FieldSchema, PERMISSION_MODES, SettingsRecord, continuity_schema, cron_schema,
-    permission_rule_schema, permissions_schema,
+    permission_rule_schema, permissions_schema, strict_permissions_schema,
 };
 
 /// 顶层字段约束的来源。
@@ -97,14 +97,7 @@ impl SchemaFieldMeta {
         match self.kind {
             SchemaFieldKind::Typed => SettingsInput::field_schema(self.key)
                 .expect("published setting must have an input field schema"),
-            SchemaFieldKind::Permissions => {
-                // 用户设置可包含由权限系统保存的路径通配和域名规则。
-                let mut rule = permission_rule_schema();
-                rule.fields.insert("glob".to_owned(), FieldSchema::string());
-                rule.fields
-                    .insert("domain".to_owned(), FieldSchema::string());
-                permissions_schema(rule)
-            }
+            SchemaFieldKind::Permissions => permissions_schema(permission_rule_schema()),
             _ => self.strict_schema(),
         }
     }
@@ -115,7 +108,7 @@ impl SchemaFieldMeta {
                 .or_else(|| SettingsInput::field_schema(self.key))
                 .expect("typed setting must have a field schema"),
             SchemaFieldKind::SettingsVersion => FieldSchema::non_negative_integer(),
-            SchemaFieldKind::Permissions => permissions_schema(permission_rule_schema()),
+            SchemaFieldKind::Permissions => strict_permissions_schema(),
             SchemaFieldKind::Hooks => FieldSchema::object_any(),
             SchemaFieldKind::Continuity => continuity_schema(),
             SchemaFieldKind::Cron => cron_schema(),

@@ -68,12 +68,14 @@
 //! TS 源：`packages/cli/src/ui/components/PermissionsDialog.tsx`（qwen-code，只读参考）。
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::SettingsManager;
 use kiana_config::settings::permissions as permissions_settings;
 use kiana_permissions::{
-    PermissionEngine, PermissionFlags, PermissionMode, PermissionRule, RuleDecision, parse_cli_rule,
+    PermissionEngine, PermissionFlags, PermissionMode, PermissionRule, RuleDecision,
+    RuleDiagnostic, parse_cli_rule,
 };
 use kiana_theme::{THEME, ThemeColor};
 use kiana_tui::keybindings::get_keybindings;
@@ -273,9 +275,8 @@ impl PermissionSnapshot {
     /// 从引擎策略与 settings 层组装快照。
     ///
     /// 算法（确定性，供测试锁定）：
-    /// 1. 遍历每层 `permissions`，解析 `rules` 数组（走与启动路径相同的引擎解析）与
-    ///    `allow/deny/ask` 简写（[`parse_cli_rule`]），得到 `(scope, raw, rule)`；
-    ///    解析失败记入 `errors`，不阻断其余层。
+    /// 1. 遍历每层 `permissions`，把 `rules`、`allow`、`deny`、`ask` 各自交给引擎解析，
+    ///    得到 `(scope, rule)`。诊断按设置路径去重后记入 `errors`。
     /// 2. 遍历 `policy_rules`（引擎的有效规则），按 [`PermissionRule::to_settings_value`]
     ///    去重；对每条规则收集在所有层里出现的作用域。找不到来源时标 `ManagedOrCli`。
     /// 3. 工作区根：第一项是 cwd；其余根按各层 `addDirs`/`workspaceRoots`/
@@ -296,8 +297,9 @@ impl PermissionSnapshot {
             mut errors,
         } = input;
 
-        // 1. 解析文件层。这里的错误是“文件内容有问题”，与写盘错误分开累积。
-        let mut layer_rules: Vec<(PermissionRuleScope, Value, PermissionRule)> = Vec::new();
+        // 同一条配置可能出现在多层，按设置路径记录首次出现的规则诊断。
+        let mut layer_rules: Vec<(PermissionRuleScope, PermissionRule)> = Vec::new();
+        let mut seen_diagnostics: HashSet<String> = HashSet::new();
         for layer in &layers {
             // `{"permissions": null}` 与“没有配置”等价（与 `read_permissions_file` 一致），
             // 不能当成形状错误。
@@ -314,6 +316,11 @@ impl PermissionSnapshot {
                 ));
                 continue;
             };
+            // 诊断前缀使用句首大写，形状错误仍使用现有的作用域标签。
+            let mut diagnostic_scope = layer.scope.label().to_owned();
+            if let Some(initial) = diagnostic_scope.get_mut(..1) {
+                initial.make_ascii_uppercase();
+            }
             if let Some(value) = object.get("rules") {
                 let Some(items) = value.as_array() else {
                     errors.push(format!(
@@ -322,22 +329,15 @@ impl PermissionSnapshot {
                     ));
                     continue;
                 };
-                for raw in items {
-                    match parse_settings_rule_value(raw, &cwd) {
-                        Some(rule) => layer_rules.push((layer.scope, raw.clone(), rule)),
-                        None => errors.push(format!(
-                            "Ignored malformed {} rule: {}",
-                            layer.scope.label(),
-                            raw
-                        )),
+                let (parsed, diagnostics) = parse_permission_array("rules", items, &cwd);
+                layer_rules.extend(parsed.into_iter().map(|rule| (layer.scope, rule)));
+                for diagnostic in diagnostics {
+                    if seen_diagnostics.insert(diagnostic.key_path.clone()) {
+                        errors.push(format!("{diagnostic_scope} settings: {diagnostic}"));
                     }
                 }
             }
-            for (key, decision) in [
-                ("allow", RuleDecision::Allow),
-                ("deny", RuleDecision::Deny),
-                ("ask", RuleDecision::Ask),
-            ] {
+            for key in ["allow", "deny", "ask"] {
                 let Some(value) = object.get(key) else {
                     continue;
                 };
@@ -348,20 +348,11 @@ impl PermissionSnapshot {
                     ));
                     continue;
                 };
-                for item in items {
-                    let Some(text) = item.as_str() else {
-                        errors.push(format!(
-                            "Ignored malformed {} {key} entry: {item}",
-                            layer.scope.label()
-                        ));
-                        continue;
-                    };
-                    match parse_shorthand_rule_value(text, decision, &cwd) {
-                        Some(rule) => layer_rules.push((layer.scope, item.clone(), rule)),
-                        None => errors.push(format!(
-                            "Ignored malformed {} {key} rule: {text}",
-                            layer.scope.label()
-                        )),
+                let (parsed, diagnostics) = parse_permission_array(key, items, &cwd);
+                layer_rules.extend(parsed.into_iter().map(|rule| (layer.scope, rule)));
+                for diagnostic in diagnostics {
+                    if seen_diagnostics.insert(diagnostic.key_path.clone()) {
+                        errors.push(format!("{diagnostic_scope} settings: {diagnostic}"));
                     }
                 }
             }
@@ -378,7 +369,7 @@ impl PermissionSnapshot {
             }
             seen.push(raw.clone());
             let mut scopes: Vec<PermissionRuleScope> = Vec::new();
-            for (scope, _, parsed) in &layer_rules {
+            for (scope, parsed) in &layer_rules {
                 if parsed == &rule && !scopes.contains(scope) {
                     scopes.push(*scope);
                 }
@@ -493,24 +484,31 @@ pub fn collect_settings_layers(
     (layers, errors)
 }
 
-/// 把 settings 里的一条 `rules` 条目解析成 [`PermissionRule`]。
-///
-/// `kiana_permissions` 的 `rule_from_settings_value` 是私有的；这里用**同一个引擎**
-/// 构造一个只含该条目的临时 settings 再取回策略里的规则，保证与启动路径的解析逐字一致
-/// （包括 `exact`/`wildcard`/`actions`/`approved` 等分支），而不是在 UI 里另写一份解析器。
-///
-/// 传入无法解析的条目时返回 `None`；空规则数组不会走到这里。
-pub fn parse_settings_rule_value(raw: &Value, cwd: &Path) -> Option<PermissionRule> {
+/// 整个数组交给引擎，以保留启动时使用的解析规则及原始诊断索引。
+fn parse_permission_array(
+    key: &str,
+    items: &[Value],
+    cwd: &Path,
+) -> (Vec<PermissionRule>, Vec<RuleDiagnostic>) {
     let settings = Value::Object(Map::from_iter([(
-        "rules".to_string(),
-        Value::Array(vec![raw.clone()]),
+        key.to_string(),
+        Value::Array(items.to_vec()),
     )]));
-    let engine = PermissionEngine::from_settings_and_flags(
+    let Some(engine) = PermissionEngine::from_settings_and_flags(
         cwd,
         Some(&settings),
         &PermissionFlags::default(),
-    )?;
-    let mut rules = engine.policy().rules;
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    (engine.policy().rules, engine.rule_diagnostics())
+}
+
+/// 按引擎的设置规则解析单条 `rules` 条目。
+///
+/// 写回与删除按引擎生成的规则比对，无法解析的条目返回 `None`。
+pub fn parse_settings_rule_value(raw: &Value, cwd: &Path) -> Option<PermissionRule> {
+    let (mut rules, _) = parse_permission_array("rules", std::slice::from_ref(raw), cwd);
     if rules.len() == 1 { rules.pop() } else { None }
 }
 
@@ -530,16 +528,7 @@ pub(crate) fn parse_shorthand_rule_value(
         RuleDecision::Deny => "deny",
         RuleDecision::Ask => "ask",
     };
-    let settings = Value::Object(Map::from_iter([(
-        key.to_string(),
-        Value::Array(vec![Value::String(text.to_string())]),
-    )]));
-    let engine = PermissionEngine::from_settings_and_flags(
-        cwd,
-        Some(&settings),
-        &PermissionFlags::default(),
-    )?;
-    let mut rules = engine.policy().rules;
+    let (mut rules, _) = parse_permission_array(key, &[Value::String(text.to_string())], cwd);
     if rules.len() == 1 { rules.pop() } else { None }
 }
 

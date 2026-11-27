@@ -1090,6 +1090,30 @@ impl PermissionEngine {
         rule
     }
 
+    /// 为外部构造的规则（如技能激活规则）编译路径 glob。
+    ///
+    /// 引擎构造时只编译策略里已有的规则。激活规则在匹配前需要补一次编译，
+    /// 因为 `PathGlobPattern` 没有匹配器时无法命中任何路径。
+    pub fn compile_rule_globs(&self, rules: &mut [PermissionRule]) {
+        let policy = self
+            .policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let roots = GlobRoots {
+            workspace_root: policy.workspace_roots.first().map(PathBuf::as_path),
+            home: self.glob_home.as_deref(),
+        };
+        for rule in rules {
+            if let PermissionRule::PathGlob { pattern, .. } = Self::underlying_rule(rule)
+                && pattern.is_unparsed()
+            {
+                pattern.set_compiled(
+                    compile(pattern, &roots).unwrap_or_else(|_| CompiledGlob::invalid()),
+                );
+            }
+        }
+    }
+
     fn compile_rule_paths(
         policy: &mut PermissionPolicy,
         home: Option<&Path>,

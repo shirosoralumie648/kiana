@@ -1,5 +1,7 @@
 //! 技能激活：`allowed-tools` → 权限规则、hooks、agent scope 与生命周期。
 //!
+//! `allowed-tools` 与设置及命令行共用 [`parse_rule_spec`]，以保持规则语义一致。
+//!
 //! 设计参考 Claude Code `SkillTool`（`allowedTools` 加入 `alwaysAllowRules.command`，
 //! deny 仍然优先；`context: fork` 走子代理；`addInvokedSkill` 在压缩后恢复）与
 //! oh-my-pi 的 skill 渲染（正文按需读取、`baseDir` 供相对路径解析）。
@@ -20,8 +22,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use kiana_permissions::{
-    ActionKind, PermissionDecision, PermissionEngine, PermissionRequest, PermissionRule,
-    RuleDecision,
+    PermissionDecision, PermissionEngine, PermissionRequest, PermissionRule, RuleDecision,
+    parse_rule_spec,
 };
 
 use crate::skills::definition::{SkillContext, SkillMetadata};
@@ -35,97 +37,27 @@ pub struct ParsedAllowedTools {
     pub invalid: Vec<String>,
 }
 
-/// 把 `allowed-tools` 的条目解析成权限规则。
+/// 用设置及命令行共用的 [`parse_rule_spec`] 把 `allowed-tools` 解析成 Allow 规则。
 ///
 /// 支持语法（大小写不敏感的工具名）：
-/// - `Bash(git status)` → 命令前缀 `git status`；
-/// - `Bash(git status:*)` / `Bash(git status*)` → 命令通配；
-/// - `Bash(*)` → `bash` 工具名；
-/// - `Read(src/**)` / `Edit(src/**)` → 路径前缀 `src`（读/写动作）；
+/// - `Bash(git status:*)` → 命令前缀 `git status`；
+/// - `Bash(git status)` → 精确命令 `git status`；
+/// - `Read(src/**)` / `Edit(src/**)` → 路径 glob（读/写动作）；
+/// - `WebFetch(domain:example.com)` → 域名规则；
 /// - `Read` / `mcp__docs__search` / `*` → 工具名规则。
 ///
-/// 无法匹配的括号语法进入 [`ParsedAllowedTools::invalid`]，**不会**退化成宽泛的
+/// 解析失败的条目进入 [`ParsedAllowedTools::invalid`]，**不会**退化成宽泛的
 /// 工具名规则（避免拼错的条目反而授予更多权限）。
 pub fn parse_allowed_tools(specs: &[String]) -> ParsedAllowedTools {
     let mut parsed = ParsedAllowedTools::default();
     for spec in specs {
-        match parse_allowed_tool(spec) {
+        let outcome = parse_rule_spec(spec.trim(), RuleDecision::Allow);
+        match outcome.rule {
             Some(rule) => parsed.rules.push(rule),
             None => parsed.invalid.push(spec.clone()),
         }
     }
     parsed
-}
-
-fn parse_allowed_tool(spec: &str) -> Option<PermissionRule> {
-    let spec = spec.trim();
-    if spec.is_empty() {
-        return None;
-    }
-    let (tool, argument) = match spec.split_once('(') {
-        Some((tool, rest)) => {
-            let rest = rest.strip_suffix(')')?;
-            (tool.trim(), Some(rest.trim()))
-        }
-        None => (spec, None),
-    };
-    if tool.is_empty() {
-        return None;
-    }
-    let lower = tool.to_ascii_lowercase();
-    match argument {
-        None => Some(PermissionRule::tool(tool, RuleDecision::Allow)),
-        Some(argument) => match lower.as_str() {
-            "bash" | "powershell" => {
-                if argument.is_empty() || argument == "*" {
-                    return Some(PermissionRule::tool(lower, RuleDecision::Allow));
-                }
-                // Claude Code 的 `cmd:*` 表示“以 cmd 开头”；普通 `cmd` 是命令前缀。
-                if let Some(prefix) = argument.strip_suffix(":*") {
-                    return Some(PermissionRule::wildcard_command(
-                        format!("{prefix}*"),
-                        RuleDecision::Allow,
-                    ));
-                }
-                if argument.ends_with('*') {
-                    return Some(PermissionRule::wildcard_command(
-                        argument,
-                        RuleDecision::Allow,
-                    ));
-                }
-                let tokens: Vec<String> = argument.split_whitespace().map(str::to_string).collect();
-                if tokens.is_empty() {
-                    return None;
-                }
-                Some(PermissionRule::command(tokens, RuleDecision::Allow))
-            }
-            "read" | "ls" | "grep" | "glob" | "find" => path_rule(tool, argument, ActionKind::Read),
-            "edit" | "write" | "apply_patch" => path_rule(tool, argument, ActionKind::Write),
-            // 其它工具带参数：不猜测语义，避免把 `WebFetch(domain:x)` 错配成工具名。
-            _ => None,
-        },
-    }
-}
-
-/// 路径参数：`src/**`/`src/*` 取前缀 `src`；裸路径原样作为前缀。
-fn path_rule(tool: &str, argument: &str, action: ActionKind) -> Option<PermissionRule> {
-    let argument = argument.trim();
-    if argument.is_empty() || argument == "*" {
-        return Some(PermissionRule::tool(tool, RuleDecision::Allow));
-    }
-    let prefix = argument
-        .strip_suffix("/**")
-        .or_else(|| argument.strip_suffix("/*"))
-        .unwrap_or(argument);
-    if prefix.is_empty() {
-        return None;
-    }
-    Some(PermissionRule::PathPrefix {
-        prefix: std::path::PathBuf::from(prefix),
-        actions: Some(vec![action]),
-        decision: RuleDecision::Allow,
-        reason: None,
-    })
 }
 
 /// 一次技能激活的完整授权载荷。
@@ -258,12 +190,19 @@ impl SkillActivationSet {
     }
 
     /// 某个请求是否被一个仍然有效的激活放行；返回造成放行的技能名。
-    pub fn allows(&self, request: &PermissionRequest, now: DateTime<Utc>) -> Option<String> {
-        let guard = self.lock();
+    /// 匹配前先编译激活规则中的 `PathGlob`，使路径按引擎的工作区根解析。
+    pub fn allows(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let mut guard = self.lock();
         for activation in guard
-            .iter()
+            .iter_mut()
             .filter(|activation| activation.is_active_at(now))
         {
+            engine.compile_rule_globs(&mut activation.permission_rules);
             if activation
                 .permission_rules
                 .iter()
@@ -299,7 +238,7 @@ pub fn evaluate_with_activations(
     if !decision.is_ask() {
         return decision;
     }
-    match activations.allows(request, now) {
+    match activations.allows(engine, request, now) {
         Some(skill) => PermissionDecision::Allow {
             reason: format!("Allowed by active skill \"{skill}\"."),
         },

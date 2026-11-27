@@ -3,12 +3,18 @@
 //! 第 1 周的「总是允许（项目）」写回只能改 `permissions` 一个键；磁盘上的其它字段与
 //! 键序必须保留，否则会覆盖用户/外部工具的修改。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use kiana_config::settings::permissions::append_permission_rule;
 use kiana_config::settings::{
     FileSettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
 };
-use serde_json::json;
+use kiana_json::js_object::stringify_pretty;
+use kiana_permissions::{
+    PermissionEngine, PermissionFlags, PermissionRule, RuleDecision, parse_rule_spec,
+};
+use serde_json::{Value, json};
 
 /// 项目 settings 文件加载失败（损坏 JSON）时，写回必须失败而不是「报告成功但没写」。
 #[tokio::test]
@@ -325,5 +331,141 @@ async fn committed_global_permissions_preserve_existing_settings_symlink() {
     assert_eq!(
         persisted,
         json!({"settingsVersion": 1, "theme": "dark", "permissions": next})
+    );
+}
+
+#[test]
+fn glob_and_domain_rule_roundtrip() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let cwd = workspace.path();
+    let flags = PermissionFlags::default();
+    // 文本简写需要由 allow 数组提供决策，写回时则由对象携带显式 decision。
+    let settings = json!({"allow": ["Read(./src/**)", "WebFetch(domain:example.com)"]});
+    let engine = PermissionEngine::from_settings_and_flags(cwd, Some(&settings), &flags)
+        .expect("permission engine");
+    let mut rules = engine.policy().rules;
+    assert_eq!(rules.len(), 2);
+
+    let glob_value = rules[0].to_settings_value();
+    assert_eq!(
+        glob_value.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["glob", "actions", "decision"]
+    );
+    assert_eq!(glob_value["glob"], "./src/**");
+    assert_eq!(glob_value["actions"], json!(["read"]));
+    assert_eq!(glob_value["decision"], "allow");
+    assert_eq!(rules[0].display_text(), "glob:actions=read:./src/**");
+
+    let domain_value = rules[1].to_settings_value();
+    assert_eq!(
+        domain_value.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["domain", "decision"]
+    );
+    assert_eq!(domain_value["domain"], "example.com");
+    assert_eq!(domain_value["decision"], "allow");
+    assert_eq!(rules[1].display_text(), "domain:example.com");
+
+    let mut legacy_rules = [
+        PermissionRule::tool("read", RuleDecision::Allow),
+        PermissionRule::command(vec!["git".into(), "status".into()], RuleDecision::Allow),
+        PermissionRule::PathPrefix {
+            prefix: PathBuf::from("generated"),
+            actions: None,
+            decision: RuleDecision::Allow,
+            reason: None,
+        },
+        PermissionRule::ExactArgv {
+            argv: vec!["ls".into(), "-la".into()],
+            decision: RuleDecision::Allow,
+            reason: None,
+        },
+    ];
+    let [tool_value, command_value, path_value, argv_value] = legacy_rules
+        .each_ref()
+        .map(PermissionRule::to_settings_value);
+    assert_eq!(tool_value["tool"], "read");
+    assert_eq!(command_value["command"], json!(["git", "status"]));
+    assert_eq!(path_value["path"], "generated");
+    assert_eq!(argv_value["argv"], json!(["ls", "-la"]));
+
+    let path = cwd.join("settings.json");
+    let values = [
+        glob_value,
+        domain_value,
+        tool_value,
+        command_value,
+        path_value,
+        argv_value,
+    ];
+    for (index, value) in values.iter().enumerate() {
+        append_permission_rule(&path, value).expect("append rule");
+        let text = std::fs::read_to_string(&path).expect("read settings");
+        let expected = json!({"permissions": {"rules": &values[..=index]}});
+        assert_eq!(text, stringify_pretty(&expected, 2));
+    }
+
+    let text = std::fs::read_to_string(&path).expect("read settings before duplicate");
+    assert!(!text.ends_with('\n'));
+    append_permission_rule(&path, &values[0]).expect("append duplicate glob rule");
+    let reloaded_text = std::fs::read_to_string(&path).expect("read settings after duplicate");
+    assert_eq!(reloaded_text, text);
+
+    let reloaded: Value = serde_json::from_str(&reloaded_text).expect("settings JSON");
+    let reloaded_engine =
+        PermissionEngine::from_settings_and_flags(cwd, reloaded.get("permissions"), &flags)
+            .expect("reloaded permission engine");
+    // 旧路径前缀在引擎加载时相对于工作区根解析，磁盘上的值仍是相对路径。
+    legacy_rules[2] = PermissionRule::path(cwd.join("generated"), RuleDecision::Allow);
+    rules.extend(legacy_rules);
+    assert_eq!(reloaded_engine.policy().rules, rules);
+
+    for spec in ["Read(./src/**)", "WebFetch(domain:example.com)"] {
+        let original = parse_rule_spec(spec, RuleDecision::Allow)
+            .rule
+            .expect("rule");
+        let outcome = parse_rule_spec(&original.display_text(), RuleDecision::Allow);
+        assert!(outcome.diagnostics.is_empty());
+        assert_eq!(outcome.rule, Some(original));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_write_leaves_original_intact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let parent = workspace.path().join(".kiana");
+    std::fs::create_dir(&parent).expect("settings directory");
+    let path = parent.join("settings.local.json");
+    let original = r#"{
+  "theme": "dark",
+  "permissions": {"rules": []}
+}
+"#;
+    std::fs::write(&path, original).expect("seed local settings");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))
+        .expect("make settings directory read-only");
+
+    // 有 DAC override 权限的进程可能仍能写入，先探测目录权限是否真的生效。
+    let probe = std::fs::write(parent.join("probe"), b"probe");
+    if probe.is_ok() {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+            .expect("restore settings directory permissions");
+        eprintln!("Skipping read-only directory check: write probe succeeded");
+        return;
+    }
+
+    let result = append_permission_rule(&path, &json!({"tool": "read", "decision": "allow"}));
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+        .expect("restore settings directory permissions");
+    assert_eq!(
+        probe.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read local settings"),
+        original
     );
 }
