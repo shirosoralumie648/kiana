@@ -1011,6 +1011,30 @@ impl InteractiveMode {
                 }
                 self.request_render();
             }
+            AgentSessionEvent::ConfigChanged {
+                file,
+                source,
+                keys,
+                applied,
+                block_reason,
+            } => {
+                // 外部配置变更：应用成功后刷新运行时设置与主题，并给一行状态；
+                // 被阻止时只提示原因。设置面板是打开时快照，不在这里重建。
+                if *applied {
+                    self.apply_runtime_settings();
+                    self.apply_theme_from_settings();
+                    let keys = if keys.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{}）", keys.join(", "))
+                    };
+                    self.show_status(&format!("配置已热加载（{source}）：{file}{keys}"));
+                } else {
+                    let reason = block_reason.as_deref().unwrap_or("已阻止");
+                    self.show_warning(&format!("配置变更未生效（{source}）：{reason}"));
+                }
+                self.request_render();
+            }
             _ => {}
         }
     }

@@ -564,3 +564,51 @@ fn radius_catalog_models_keep_model_external_keys() {
     assert!(value.get("enabled").is_some());
     assert!(value.get("providers").is_some());
 }
+
+#[test]
+fn config_changed_wire_shape_is_locked() {
+    let applied = AgentSessionEvent::ConfigChanged {
+        file: "/home/user/.kiana/agent/settings.json".into(),
+        source: "user_settings".into(),
+        keys: vec!["theme".into()],
+        applied: true,
+        block_reason: None,
+    };
+    let expected_applied = json!({
+        "type": "config_changed",
+        "file": "/home/user/.kiana/agent/settings.json",
+        "source": "user_settings",
+        "keys": ["theme"],
+        "applied": true,
+    });
+    assert_eq!(to_json_event(&applied).expect("project"), expected_applied);
+    let line = serialize_event_line(&applied).expect("serialize");
+    assert!(line.ends_with('\n'));
+    assert_eq!(
+        line,
+        format!("{}\n", kiana_json::js_object::stringify(&expected_applied))
+    );
+
+    let blocked = AgentSessionEvent::ConfigChanged {
+        file: "/home/user/project/.kiana/settings.json".into(),
+        source: "project_settings".into(),
+        keys: vec![],
+        applied: false,
+        block_reason: Some("denied by hook".into()),
+    };
+    let expected_blocked = json!({
+        "type": "config_changed",
+        "file": "/home/user/project/.kiana/settings.json",
+        "source": "project_settings",
+        "keys": [],
+        "applied": false,
+        "blockReason": "denied by hook",
+    });
+    assert_eq!(to_json_event(&blocked).expect("project"), expected_blocked);
+    let line = serialize_event_line(&blocked).expect("serialize");
+    assert!(line.ends_with('\n'));
+    assert_eq!(
+        line,
+        format!("{}\n", kiana_json::js_object::stringify(&expected_blocked))
+    );
+}
