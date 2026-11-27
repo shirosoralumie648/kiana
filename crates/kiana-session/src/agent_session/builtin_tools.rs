@@ -40,7 +40,9 @@ impl Core {
         let read_state = Arc::clone(&self.read_state);
         let execution_policy = self.execution_policy();
         let sandbox = self.sandbox_manager();
-        let shell_path = self.settings_manager.get_shell_path();
+        let shell_settings = self.settings_manager.get_shell_settings();
+        let shell_path = shell_settings.path.clone();
+        let timeout_policy = kiana_tools::bash::TimeoutPolicy::from_shell_settings(&shell_settings);
         // `BashToolOptions::sandbox = None` 的含义是“由 KIANA_SANDBOX_POLICY 决定”，
         // 不是“明确不隔离”。会话策略若已经是 DangerFullAccess（例如 bypass 模式），
         // 必须显式给一个不带沙箱的执行器，否则工具会绕过会话策略重新读环境变量。
@@ -87,11 +89,13 @@ impl Core {
                 sandbox: sandbox.clone(),
                 trace_context: Some(trace_context_provider),
                 settings_env: self.effective_env.child_env(),
+                timeout_policy: Some(timeout_policy),
                 ..Default::default()
             }),
             powershell: Some(PowerShellToolOptions {
                 operations: powershell_operations,
                 sandbox: sandbox.clone(),
+                timeout_policy: Some(timeout_policy),
                 ..Default::default()
             }),
             ..Default::default()
@@ -207,5 +211,48 @@ impl Core {
     /// 配置层加载/严格诊断。
     pub(super) fn config_diagnostics(&self) -> Vec<String> {
         lock(&self.config_snapshot).diagnostics.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk::{CreateAgentSessionOptions, create_agent_session};
+    use kiana_config::settings::schema::Settings;
+
+    #[tokio::test]
+    async fn shell_definitions_use_session_timeout_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        let settings = SettingsManager::in_memory(Settings {
+            extra: IndexMap::from([(
+                "shell".to_owned(),
+                serde_json::json!({"defaultTimeoutMs": 1_000, "maxTimeoutMs": 1_800_000}),
+            )]),
+            ..Default::default()
+        });
+        let local = tokio::task::LocalSet::new();
+        let session = local
+            .run_until(create_agent_session(CreateAgentSessionOptions {
+                cwd: Some(cwd.to_owned()),
+                agent_dir: Some(cwd.to_owned()),
+                session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                settings_manager: Some(settings),
+                tools: Some(vec!["bash".to_owned(), "powershell".to_owned()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .session;
+
+        for name in ["bash", "powershell"] {
+            let definition = session.get_tool_definition(name).unwrap();
+            assert_eq!(
+                definition.parameters["properties"]["timeout"]["description"],
+                "Timeout in seconds (optional, default 1, maximum 1800)",
+                "{name}"
+            );
+        }
+        session.dispose();
     }
 }

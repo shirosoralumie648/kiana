@@ -108,6 +108,7 @@ async fn custom_operations_receive_the_raw_command_without_the_utf8_prefix() {
             expose_session_environment: false,
             spawn_hook: None,
             sandbox: None,
+            timeout_policy: None,
         },
     );
     let result = execute(
@@ -208,6 +209,7 @@ async fn golden_shape_is_stable() {
             expose_session_environment: false,
             spawn_hook: None,
             sandbox: None,
+            timeout_policy: None,
         },
     );
     let result = execute(

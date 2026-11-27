@@ -51,8 +51,9 @@
 //!
 //! # 注意事项
 //!
-//! - `timeout` 以**秒**传入本模块，[`resolve_timeout_ms`] 校验后换算成毫秒；本地实现再换
-//!   算成 `tokio::time::sleep` 的期限；
+//! - `timeout` 以**秒**传入本模块。工具层按 [`TimeoutPolicy`] 注入生效默认值后，把秒数
+//!   交给本地执行层。[`resolve_timeout_ms`] 执行协议校验并换算成毫秒，本地实现再换算成
+//!   `tokio::time::sleep` 的期限；
 //! - 本地实现的错误消息是字符串协议：`ShellExecute` 只识别 `"aborted"` 与
 //!   `"timeout:<原始秒数>"` 两种文本，其余错误原样透传给模型；
 //! - 临时文件写入失败不会在流式回调里立即抛出（回调没有错误通道），而是记录首个错误，
@@ -67,6 +68,7 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback};
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
+use kiana_config::settings::ShellSettings;
 use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::shell::{
     CommandTransport, ShellConfig, ShellConfigError, get_shell_config, get_shell_env,
@@ -170,6 +172,52 @@ impl std::fmt::Display for BashOperationError {
 
 impl std::error::Error for BashOperationError {}
 
+/// shell 超时策略（毫秒），取自 `shell.defaultTimeoutMs` 和 `shell.maxTimeoutMs`。
+///
+/// 工具构造时解析一次，每次调用在启动进程前把生效超时（秒）写入
+/// [`BashExecOptions::timeout`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutPolicy {
+    /// 未提供 `timeout` 参数时使用的默认值（毫秒）。
+    pub default_ms: u64,
+    /// 显式 `timeout` 允许的上限（毫秒）。
+    pub max_ms: u64,
+}
+
+impl Default for TimeoutPolicy {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl TimeoutPolicy {
+    /// 内置默认值与 [`ShellSettings::defaults`] 同源。
+    pub fn builtin() -> Self {
+        let settings = ShellSettings::defaults(std::path::Path::new(""));
+        Self {
+            default_ms: settings.default_timeout_ms,
+            max_ms: settings.max_timeout_ms,
+        }
+    }
+
+    /// 从生效的 [`ShellSettings`] 构造策略，并为直接构造的零值或超限默认值提供回落。
+    pub fn from_shell_settings(settings: &ShellSettings) -> Self {
+        let builtin = Self::builtin();
+        let max_ms = if settings.max_timeout_ms == 0 {
+            builtin.max_ms
+        } else {
+            settings.max_timeout_ms
+        };
+        let default_ms = if settings.default_timeout_ms == 0 || settings.default_timeout_ms > max_ms
+        {
+            builtin.default_ms.min(max_ms)
+        } else {
+            settings.default_timeout_ms
+        };
+        Self { default_ms, max_ms }
+    }
+}
+
 /// `resolveTimeoutMs(timeout)`：`None` → `None`；非有限/≤0 → 错误；超过 Node 定时器上限 → 错误。
 ///
 /// TS: `bash.ts#resolveTimeoutMs`。输入是**秒**，返回**毫秒**。上限 [`MAX_TIMEOUT_MS`]
@@ -192,6 +240,34 @@ pub fn resolve_timeout_ms(timeout: Option<f64>) -> Result<Option<f64>, BashOpera
         )));
     }
     Ok(Some(timeout_ms))
+}
+
+/// 解析工具调用的生效超时（毫秒）。缺省时使用策略默认值，显式值按策略上限校验。
+///
+/// 本地操作通过 [`resolve_timeout_ms`] 按协议校验，保留直连调用的 `None`。
+pub fn resolve_timeout_ms_with_policy(
+    timeout: Option<f64>,
+    policy: &TimeoutPolicy,
+) -> Result<f64, BashOperationError> {
+    match timeout {
+        None => Ok(policy.default_ms as f64),
+        Some(seconds) => {
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return Err(BashOperationError::new(
+                    "Invalid timeout: must be a finite number of seconds",
+                ));
+            }
+            // 按秒比较，确保 schema 展示的小数上限也可作为合法边界值。
+            let max_seconds = policy.max_ms as f64 / 1000.0;
+            if seconds > max_seconds {
+                return Err(BashOperationError::new(format!(
+                    "Invalid timeout: maximum is {} seconds",
+                    js_number_text(max_seconds)
+                )));
+            }
+            Ok(seconds * 1000.0)
+        }
+    }
 }
 
 /// JS `String(number)`（ECMAScript 数字格式化）。
@@ -340,6 +416,8 @@ pub struct BashToolOptions {
     pub sandbox: Option<Arc<SandboxManager>>,
     /// 当前 trace context 提供者（注入 `TRACEPARENT`/`TRACESTATE` 到子进程）。
     pub trace_context: Option<TraceContextProvider>,
+    /// 工具超时策略。`None` 时使用内置策略。
+    pub timeout_policy: Option<TimeoutPolicy>,
 }
 
 impl Default for BashToolOptions {
@@ -353,6 +431,7 @@ impl Default for BashToolOptions {
             spawn_hook: None,
             sandbox: None,
             trace_context: None,
+            timeout_policy: None,
         }
     }
 }
@@ -374,6 +453,7 @@ impl std::fmt::Debug for BashToolOptions {
             .field("spawn_hook", &self.spawn_hook.is_some())
             .field("sandbox", &self.sandbox.is_some())
             .field("trace_context", &self.trace_context.is_some())
+            .field("timeout_policy", &self.timeout_policy)
             .finish()
     }
 }
@@ -463,14 +543,25 @@ fn serialize_js_f64<S: serde::Serializer>(value: &f64, serializer: S) -> Result<
     serde::Serialize::serialize(&raw, serializer)
 }
 
-/// `read` 工具导出面之外，bash schema 也必须与黄金 fixture 逐字节一致（`tests/tool_definitions_golden.rs`）。
-fn bash_parameters_schema() -> JsonValue {
+fn timeout_seconds_text(ms: u64) -> String {
+    js_number_text(ms as f64 / 1000.0)
+}
+
+/// 共享的 shell 参数 schema。内置超时策略下的描述由黄金 fixture 校验。
+fn bash_parameters_schema(policy: &TimeoutPolicy) -> JsonValue {
     serde_json::json!({
         "type": "object",
         "required": ["command"],
         "properties": {
             "command": { "type": "string", "description": "Shell command to execute" },
-            "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" }
+            "timeout": {
+                "type": "number",
+                "description": format!(
+                    "Timeout in seconds (optional, default {}, maximum {})",
+                    timeout_seconds_text(policy.default_ms),
+                    timeout_seconds_text(policy.max_ms)
+                )
+            }
         }
     })
 }
@@ -1040,22 +1131,20 @@ pub fn create_local_bash_operations_from_env(
 
 /// 取原始参数里的 `timeout`：只有 JSON 数字能通过 `Number.isFinite`。
 ///
-/// 缺失返回 `None`；存在但不是 JSON 数字时返回 `Some(NaN)`——`Number.isFinite` 对
-/// `null`/字符串/布尔/对象都为 false，`resolve_timeout_ms` 会把它们统一报成 invalid
-/// timeout。只有键缺失才表示“不设超时”。
+/// 缺失返回 `None`，由工具层选用策略默认值。`null`、字符串、布尔值和对象返回 `Some(NaN)`，
+/// 由 [`resolve_timeout_ms_with_policy`] 按非法超时处理。
 fn input_timeout(params: &JsonValue) -> Option<f64> {
     match params.as_object().and_then(|object| object.get("timeout")) {
         None => None,
         Some(JsonValue::Number(number)) => number.as_f64(),
-        // `Number.isFinite(null|string|bool|object)` 均为 false → 本地操作报 invalid timeout。
+        // `Number.isFinite(null|string|bool|object)` 均为 false，保留非法值供工具层校验。
         Some(_) => Some(f64::NAN),
     }
 }
 
 /// 解析工具参数（TS 的 schema 在更早的管线里校验）。
 ///
-/// 这里对缺失/类型错误一律回落到缺省值（`command` 为空串、`timeout` 缺失），不返回错误；
-/// 入参是已擦除的 `JsonValue`，函数本身不假设调用方一定已经按 schema 校验过。
+/// 缺失的 `command` 用空串。`input_timeout` 区分缺省与非法值，供工具层的策略校验使用。
 fn parse_tool_input(params: &JsonValue) -> BashToolInput {
     BashToolInput {
         command: params
@@ -1435,6 +1524,7 @@ struct ShellExecute {
     spawn_hook: Option<BashSpawnHook>,
     trace_context: Option<TraceContextProvider>,
     temp_file_prefix: String,
+    timeout_policy: TimeoutPolicy,
 }
 
 impl ToolDefinitionExecute for ShellExecute {
@@ -1546,7 +1636,12 @@ impl ToolDefinitionExecute for ShellExecute {
 
             // 墙钟计时从调用 ops.exec 之前开始，不包含参数解析、cwd/hook 与初始空更新。
             let started_at = Instant::now();
-            let timeout = input.timeout;
+            // 工具层在启动进程前补齐默认超时，并按配置的上限校验显式值。
+            let timeout = Some(
+                resolve_timeout_ms_with_policy(input.timeout, &self.timeout_policy)
+                    .map_err(|error| tool_error(error.message))?
+                    / 1000.0,
+            );
             // 第 9 周：把当前（agent run/turn）trace context 注入子进程环境。
             // `TRACEPARENT`/`TRACESTATE` 在 env 替换之后仍是最终值，直接与 KIANA_* 同列。
             let mut exec_env = spawn_context.env.clone();
@@ -1706,9 +1801,10 @@ fn tool_error(message: impl Into<String>) -> AgentToolError {
 /// 组装 bash/powershell 的 `ToolDefinition`：
 /// - `operations` 缺省时用 `create_local_bash_operations(options.shell_path)`（powershell 由
 ///   调用方传入自己的 operations）；
-/// - `description` 由 `config.shell_name` 与 [`DEFAULT_MAX_LINES`]/[`DEFAULT_MAX_BYTES`] 代入；
-/// - `parameters`/`output_schema` 是固定的 schema（`bash_parameters_schema` /
-///   `bash_output_schema`），`constrained_sampling` 为 `{type:"json_schema", strict:"prefer"}`；
+/// - `description` 由 `config.shell_name`、[`DEFAULT_MAX_LINES`]/[`DEFAULT_MAX_BYTES`] 与
+///   生效超时策略生成，`parameters` 的超时描述也用同一策略；
+/// - `output_schema` 固定为 `bash_output_schema`，`constrained_sampling` 为
+///   `{type:"json_schema", strict:"prefer"}`；
 /// - `prompt_guidelines` 只在 `expose_session_environment` 为真时取自 config；
 /// - 渲染器由 `create_shell_renderers(config.prompt)` 生成。
 pub fn create_shell_tool_definition(
@@ -1745,17 +1841,20 @@ pub fn create_shell_tool_definition(
         None
     };
     let renderers: ToolRenderers = create_shell_renderers(&config.prompt);
+    let timeout_policy = options.timeout_policy.unwrap_or_default();
     ToolDefinition {
         name: config.name.clone(),
         label: config.label.clone(),
         description: format!(
-            "Execute a {} command in the current working directory. Returns stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+            "Execute a {} command in the current working directory. Returns stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default {}, maximum {}).",
             config.shell_name,
-            DEFAULT_MAX_BYTES / 1024
+            DEFAULT_MAX_BYTES / 1024,
+            timeout_seconds_text(timeout_policy.default_ms),
+            timeout_seconds_text(timeout_policy.max_ms)
         ),
         prompt_snippet: Some(config.prompt_snippet.clone()),
         prompt_guidelines,
-        parameters: bash_parameters_schema(),
+        parameters: bash_parameters_schema(&timeout_policy),
         constrained_sampling: Some(json_schema_prefer()),
         render_shell: renderers.render_shell,
         prepare_arguments: None,
@@ -1776,6 +1875,7 @@ pub fn create_shell_tool_definition(
             spawn_hook: options.spawn_hook,
             trace_context: options.trace_context,
             temp_file_prefix: config.temp_file_prefix,
+            timeout_policy,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,
@@ -1899,6 +1999,24 @@ mod tests {
     #[test]
     fn max_timeout_seconds_prints_with_js_number_formatting() {
         assert_eq!(js_number_text(MAX_TIMEOUT_SECONDS), "2147483.647");
+    }
+
+    #[test]
+    fn schema_timeout_text_uses_js_number_formatting() {
+        let builtin = bash_parameters_schema(&TimeoutPolicy::default());
+        assert_eq!(
+            builtin["properties"]["timeout"]["description"],
+            "Timeout in seconds (optional, default 120, maximum 600)"
+        );
+
+        let custom = bash_parameters_schema(&TimeoutPolicy {
+            default_ms: 300_000,
+            max_ms: 1_800_000,
+        });
+        assert_eq!(
+            custom["properties"]["timeout"]["description"],
+            "Timeout in seconds (optional, default 300, maximum 1800)"
+        );
     }
 
     #[test]

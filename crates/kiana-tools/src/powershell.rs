@@ -39,7 +39,7 @@ use kiana_ext_api::tool_types::ToolDefinition;
 
 pub use crate::bash::BashOperations as PowerShellOperations;
 use crate::bash::{
-    BashSpawnContext, BashSpawnHook, BashToolOptions, ShellToolConfig,
+    BashSpawnContext, BashSpawnHook, BashToolOptions, ShellToolConfig, TimeoutPolicy,
     create_local_shell_operations, create_local_shell_operations_from_env,
     create_local_shell_operations_with_sandbox, create_shell_tool_definition,
 };
@@ -105,6 +105,8 @@ pub struct PowerShellToolOptions {
     /// `None` 时由 `KIANA_SANDBOX_POLICY` 决定；显式传入会话的 `SandboxManager` 后，
     /// PowerShell 与会话里的 bash 使用同一份策略（包括 `--add-dir` 追加的可写根）。
     pub sandbox: Option<Arc<kiana_sandbox::SandboxManager>>,
+    /// 工具的默认与最大超时。`None` 使用内置策略。
+    pub timeout_policy: Option<TimeoutPolicy>,
 }
 
 impl Default for PowerShellToolOptions {
@@ -114,6 +116,7 @@ impl Default for PowerShellToolOptions {
             expose_session_environment: true,
             spawn_hook: None,
             sandbox: None,
+            timeout_policy: None,
         }
     }
 }
@@ -131,6 +134,7 @@ impl std::fmt::Debug for PowerShellToolOptions {
             )
             .field("spawn_hook", &self.spawn_hook.is_some())
             .field("sandbox", &self.sandbox.is_some())
+            .field("timeout_policy", &self.timeout_policy)
             .finish()
     }
 }
@@ -243,6 +247,7 @@ pub fn create_power_shell_tool_definition(
         spawn_hook: options.spawn_hook,
         sandbox: None,
         trace_context: None,
+        timeout_policy: options.timeout_policy,
     };
     create_shell_tool_definition(cwd, powershell_tool_config(), Some(bash_options))
 }

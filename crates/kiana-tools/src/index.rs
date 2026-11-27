@@ -77,9 +77,10 @@ pub use crate::multi_edit::{
 
 pub use crate::bash::{
     BashOperations, BashRenderState, BashSpawnContext, BashSpawnHook, BashToolDetails,
-    BashToolInput, BashToolOptions, BashToolOutput, ShellToolConfig, create_bash_tool,
-    create_bash_tool_definition, create_local_bash_operations, create_local_shell_operations,
-    create_local_shell_operations_with_sandbox, create_shell_tool_definition,
+    BashToolInput, BashToolOptions, BashToolOutput, ShellToolConfig, TimeoutPolicy,
+    create_bash_tool, create_bash_tool_definition, create_local_bash_operations,
+    create_local_shell_operations, create_local_shell_operations_with_sandbox,
+    create_shell_tool_definition,
 };
 pub use crate::edit::{
     EditOperations, EditToolDetails, EditToolInput, EditToolOptions, create_edit_tool,

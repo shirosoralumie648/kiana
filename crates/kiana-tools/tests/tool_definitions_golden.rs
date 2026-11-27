@@ -5,6 +5,8 @@
 //! 比较是**字节级**的：Rust 侧按 TS 的对象字面量键序重建同样的 JSON，再用
 //! `serde_json::to_string_pretty`（与 `JSON.stringify(value, null, 2)` 同格式）输出，
 //! 因此键顺序、`undefined` 字段的缺省、数组顺序都被固定。
+//! 自 WP05（ADR-016）起，bash 和 PowerShell 的工具描述与 schema 中共有四处超时文案
+//! 按生效策略生成，fixture 的其余内容与 TS 参考实现逐字节一致。
 
 use kiana_tools::index::{ToolName, create_all_tool_definitions};
 use serde_json::{Map, Value};
@@ -58,7 +60,7 @@ fn all_tool_definitions_match_the_ts_golden_byte_for_byte() {
 }
 
 #[test]
-fn descriptions_are_the_verbatim_ts_texts() {
+fn descriptions_match_the_expected_texts() {
     let definitions = create_all_tool_definitions("/workspace", None);
     let expected = [
         (
@@ -67,11 +69,11 @@ fn descriptions_are_the_verbatim_ts_texts() {
         ),
         (
             ToolName::Bash,
-            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+            "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
         ),
         (
             ToolName::PowerShell,
-            "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+            "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default 120, maximum 600).",
         ),
         (
             ToolName::Edit,
@@ -99,6 +101,44 @@ fn descriptions_are_the_verbatim_ts_texts() {
             definitions.get(&name).expect("defined").description,
             description,
             "{name}"
+        );
+    }
+}
+
+#[test]
+fn shell_description_reflects_timeout_settings() {
+    let policy = kiana_tools::bash::TimeoutPolicy {
+        default_ms: 300_000,
+        max_ms: 600_000,
+    };
+    let definitions = create_all_tool_definitions(
+        "/workspace",
+        Some(kiana_tools::index::ToolsOptions {
+            bash: Some(kiana_tools::bash::BashToolOptions {
+                timeout_policy: Some(policy),
+                ..Default::default()
+            }),
+            powershell: Some(kiana_tools::powershell::PowerShellToolOptions {
+                timeout_policy: Some(policy),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    );
+    for name in [ToolName::Bash, ToolName::PowerShell] {
+        let definition = definitions.get(&name).expect("defined");
+        assert!(
+            definition
+                .description
+                .contains("Optionally provide a timeout in seconds (default 300, maximum 600)."),
+            "{name}: {}",
+            definition.description
+        );
+        assert!(!definition.description.contains("300.0"), "{name}");
+        assert!(!definition.description.contains("3e2"), "{name}");
+        assert_eq!(
+            definition.parameters["properties"]["timeout"]["description"],
+            "Timeout in seconds (optional, default 300, maximum 600)"
         );
     }
 }
