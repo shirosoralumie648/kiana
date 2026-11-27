@@ -21,8 +21,9 @@
 //! [`main`] 保留 TS `main()` 的线性流程，`run_main` 内的编号注释对应
 //! `spec/ca-cli.md` §2.4.7 的步骤。整体可以分成五段：
 //!
-//! 1. **早期短路**：`auth` 子命令、`package`/`config` 命令、`mcp` 子命令都在解析普通
-//!    参数之前直接返回，因此这些路径不会创建会话，也不会被后续参数校验影响。
+//! 1. **早期短路**：`auth`、包管理、单键配置与 `mcp` 命令都在解析普通参数之前直接返回，
+//!    因此这些路径不会创建会话，也不会被后续参数校验影响。资源配置入口中，`packages`
+//!    为正式名，`config` 为弃用别名。
 //! 2. **参数与模式**：`parse_args` 的诊断先打印（存在 error 即退出 1），随后处理
 //!    `--version` / `--export`，再按 `--mode`、`--print` 以及 stdin/stdout 是否为 TTY
 //!    决定 `AppMode`（交互 / 打印 / JSON / RPC）。
@@ -378,7 +379,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         return Ok(package_outcome.exit_code);
     }
 
-    // 9. config 命令。
+    // 9. 资源配置入口：`packages` 为正式名，`config` 为弃用别名。
     let config_outcome = handle_config_command(
         &args,
         PackageCommandRuntimeOptions {

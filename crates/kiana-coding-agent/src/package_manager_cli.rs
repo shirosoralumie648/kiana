@@ -25,7 +25,7 @@
 //!
 //! # 这个文件负责什么
 //!
-//! `kiana install|remove|uninstall|update|list` 与 `kiana config` 两条子命令的完整处理链：
+//! `kiana install|remove|uninstall|update|list` 与资源配置入口 `kiana packages` 的完整处理链：
 //! 参数解析 → 按项目信任状态创建设置管理器 → 调用 `kiana-resources` 的包管理器完成
 //! 安装/删除/更新/列出 → 输出与退出码；`update` 还包含自身更新（普通安装与 managed
 //! 安装两条路径）。本模块**不结束进程**：所有结果都通过 [`PackageCommandOutcome`] 交回
@@ -37,13 +37,13 @@
 //!
 //! 1. [`cleanup_managed_install`]（启动期，清理上次中断的 managed 更新 staging）；
 //! 2. [`handle_package_command`]（install / remove / uninstall / update / list）；
-//! 3. 上一步未接管时再调用 [`handle_config_command`]（config）；
+//! 3. 上一步未接管时再调用 [`handle_config_command`]（packages，旧名 config）；
 //! 4. 两者都返回 `handled == false` 才继续其它子命令。
 //!
 //! package 命令内部顺序：解析（[`parse_package_command`]）→ `--help` 短路 → 四类参数
 //! 错误 → install/remove 的缺 source 检查 → `update --models` 短路 → 创建设置管理器并
 //! 解析项目信任 → `-l` 的信任门禁 → 打印设置警告 → 构造 `DefaultPackageManager` →
-//! 执行动作 → `flush()` 设置写队列 → 返回结果。config 命令另有 `-l` 的信任门禁，
+//! 执行动作 → `flush()` 设置写队列 → 返回结果。packages 命令另有 `-l` 的信任门禁，
 //! 并在最后打开配置 TUI（`select_config`）。
 //!
 //! # 重要约束
@@ -257,9 +257,8 @@ pub struct PackageCommandRuntimeOptions {
     pub agent_dir: String,
     /// 内联扩展（`MainOptions.extensionFactories` + 内置扩展）。
     ///
-    /// 只在需要向扩展询问项目信任时使用：`config` 与未给 `--approve/--no-approve` 的
-    /// install/remove/list，在工作目录包含需要信任的资源时会加载它们；`update` 只读已
-    /// 保存的信任记录，不加载扩展。
+    /// `packages`（旧名 `config`）和 install/remove/list 在工作目录含有需要信任的资源且
+    /// 未给 `--approve/--no-approve` 时加载扩展。`update` 只读已保存的信任记录。
     pub extension_factories: Vec<InlineExtension>,
     /// 本模块提示文本的输出通道（帮助、错误、警告、进度）。子进程（npm、自更新命令）使用
     /// 继承的 stdio 直接写终端，不经过它。
@@ -1088,24 +1087,36 @@ pub fn get_package_command_usage(command: PackageCommand) -> String {
     }
 }
 
-/// `CONFIG_COMMAND_USAGE`：`kiana config` 的单行用法。
+/// 弃用别名 `kiana config` 的单行用法。
 ///
 /// 被帮助文本与参数错误提示复用，单元测试 `usage_strings_are_verbatim` 逐字锁定。
 pub fn config_command_usage() -> String {
     format!("{APP_NAME} config [-l] [--approve|--no-approve]")
 }
 
-/// `kiana config --help` 的帮助文本（换行按 golden 文本锁定）。
+/// 资源配置入口 `kiana packages` 的单行用法。
+pub fn packages_command_usage() -> String {
+    format!("{APP_NAME} packages [-l] [--approve|--no-approve]")
+}
+
+fn config_usage_for(invoked_as: &str) -> String {
+    if invoked_as == "packages" {
+        packages_command_usage()
+    } else {
+        config_command_usage()
+    }
+}
+
+/// `kiana packages --help` 和 `kiana config --help` 共用的帮助文本，用法行使用调用名。
 ///
 /// `Style::detect()` 决定是否插入 ANSI（chalk 语义，每进程只检测一次），非 TTY 下是纯
-/// 文本。`tests/golden/package_help/config.txt` 锁定该文本，`kiana config --help` 把它
-/// 直接写到 stdout。
-pub fn render_config_command_help() -> String {
+/// 文本。`tests/golden/package_help/{config,packages}.txt` 锁定这两份文本。
+pub fn render_config_command_help(invoked_as: &str) -> String {
     let style = Style::detect();
     format!(
         "{}\n  {}\n\nOpen the resource configuration TUI to enable or disable package resources.\nWithout -l, starts in global settings (~/{}/agent/settings.json).\nPress Tab in the TUI to switch between global and project-local modes.\n\nOptions:\n  -l, --local       Edit project overrides ({}/settings.json)\n  -a, --approve     Trust project-local files for this command with -l\n  -na, --no-approve Ignore project-local files for this command with -l\n\n",
         style.bold("Usage:"),
-        config_command_usage(),
+        config_usage_for(invoked_as),
         kiana_core::config::CONFIG_DIR_NAME,
         kiana_core::config::CONFIG_DIR_NAME,
     )
@@ -1141,10 +1152,6 @@ pub fn render_package_command_help(command: PackageCommand) -> String {
     }
 }
 
-fn print_config_command_help(output: &Output) {
-    output.write_stdout(&render_config_command_help());
-}
-
 fn print_package_command_help(command: PackageCommand, output: &Output) {
     output.write_stdout(&render_package_command_help(command));
 }
@@ -1162,7 +1169,7 @@ fn js_truthy(value: Option<&str>) -> bool {
 /// `parsePackageCommand(args)`：把 argv（不含程序名）解析成 [`PackageCommandOptions`]。
 ///
 /// 返回 `None` 表示首个参数不是 `install`/`remove`/`uninstall`/`update`/`list`，调用方
-/// 应交给后续子命令（`config`/`auth`/...）。本函数只做语法分类：不打印、不读文件、
+/// 应交给后续子命令（`packages`/`config`/`auth`/...）。本函数只做语法分类：不打印、不读文件、
 /// 不访问环境。
 ///
 /// # 解析规则
@@ -2025,7 +2032,7 @@ async fn create_command_settings_manager(
     })
 }
 
-/// 内联扩展里 `builtin: true` 的名字（`kiana config` 的内置扩展开关列表）。
+/// 内联扩展里 `builtin: true` 的名字（资源配置 TUI 的内置扩展开关列表）。
 fn builtin_extension_names(extension_factories: &[InlineExtension]) -> Vec<String> {
     extension_factories
         .iter()
@@ -2043,13 +2050,55 @@ fn builtin_extension_names(extension_factories: &[InlineExtension]) -> Vec<Strin
 // handleConfigCommand
 // ---------------------------------------------------------------------------
 
-/// `handleConfigCommand(args, runtimeOptions)`：处理 `kiana config [...]`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigRoute {
+    /// 打开资源配置 TUI。`deprecated` 表示调用名是旧的 `config`。
+    Packages {
+        local: bool,
+        trust: Option<bool>,
+        deprecated: bool,
+    },
+    /// 显示帮助。`deprecated` 表示调用名是旧的 `config`。
+    Help { deprecated: bool },
+    /// 首个参数未命中 `config` 或 `packages`。
+    NotHandled,
+}
+
+/// 按首参数与已知开关分类资源配置调用。帮助优先，参数错误由处理函数报告。
+pub fn classify_config_invocation(args: &[String]) -> ConfigRoute {
+    let Some((command, rest)) = args.split_first() else {
+        return ConfigRoute::NotHandled;
+    };
+    let deprecated = match command.as_str() {
+        "config" => true,
+        "packages" => false,
+        _ => return ConfigRoute::NotHandled,
+    };
+    let mut local = false;
+    let mut trust = None;
+    for argument in rest {
+        match argument.as_str() {
+            "-h" | "--help" => return ConfigRoute::Help { deprecated },
+            "-l" | "--local" => local = true,
+            "-a" | "--approve" => trust = Some(true),
+            "-na" | "--no-approve" => trust = Some(false),
+            _ => {}
+        }
+    }
+    ConfigRoute::Packages {
+        local,
+        trust,
+        deprecated,
+    }
+}
+
+/// 处理资源配置入口 `kiana packages` 及其弃用别名 `kiana config`。
 ///
-/// `args` 是完整 argv（含 `config`）；首参数不是 `config` 时返回
-/// [`PackageCommandOutcome::NOT_HANDLED`] 且不产生输出。`-h/--help` 优先于其它参数校验。
+/// `args` 是含命令名的 argv。`-h/--help` 优先于其它参数校验，按调用名显示用法。
+/// 其它命令返回 [`PackageCommandOutcome::NOT_HANDLED`]。
 ///
-/// 流程：解析 `-l/--local`、`--approve/-a`、`--no-approve/-na`（未知开关或任何位置参数
-/// 直接打印用法，未知开关返回 1、未知子命令返回 2）→ 创建设置管理器与项目信任 →
+/// 流程：解析 `-l/--local`、`--approve/-a`、`--no-approve/-na`（未知开关返回 1，
+/// 位置参数返回 2）→ 旧入口打印弃用提示 → 创建设置管理器与项目信任 →
 /// 打印信任/扩展警告 → `-l` 且项目
 /// 未受信时拒绝 → 分别解析全局与项目两套包路径 → 打开配置 TUI（`select_config`）→
 /// flush 设置写队列。
@@ -2078,56 +2127,65 @@ async fn handle_config_command_inner(
     args: &[String],
     runtime: PackageCommandRuntimeOptions,
 ) -> Result<PackageCommandOutcome, String> {
-    let Some(command) = args.first() else {
+    let Some((command, rest)) = args.split_first() else {
         return Ok(PackageCommandOutcome::NOT_HANDLED);
     };
-    if command != "config" {
-        return Ok(PackageCommandOutcome::NOT_HANDLED);
-    }
     let output = runtime.output;
+    let (local, project_trust_override, deprecated) = match classify_config_invocation(args) {
+        ConfigRoute::Packages {
+            local,
+            trust,
+            deprecated,
+        } => (local, trust, deprecated),
+        ConfigRoute::Help { .. } => {
+            output.write_stdout(&render_config_command_help(command));
+            return Ok(PackageCommandOutcome::HANDLED);
+        }
+        ConfigRoute::NotHandled => return Ok(PackageCommandOutcome::NOT_HANDLED),
+    };
     let style = Style::detect();
-    let rest = &args[1..];
 
-    // help 优先于所有校验，且允许出现在任意位置。
-    if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
-        print_config_command_help(&output);
-        return Ok(PackageCommandOutcome::HANDLED);
+    // 遇到首个未知开关或位置参数时报告用法并退出。
+    for argument in rest {
+        match argument.as_str() {
+            "-l" | "--local" | "-a" | "--approve" | "-na" | "--no-approve" => {}
+            _ if argument.starts_with('-') => {
+                output.write_line_stderr(
+                    &style.red(&format!("Unknown option {argument} for \"{command}\".")),
+                );
+                output.write_line_stderr(&style.dim(&format!(
+                    "Use \"{APP_NAME} --help\" or \"{}\".",
+                    config_usage_for(command)
+                )));
+                return Ok(PackageCommandOutcome::FAILED);
+            }
+            _ => {
+                let message = if deprecated {
+                    "未知配置子命令"
+                } else {
+                    "无效参数"
+                };
+                output.write_line_stderr(&style.red(&format!("{message} {argument:?}。")));
+                output
+                    .write_line_stderr(&style.dim(&format!("用法：{}", config_usage_for(command))));
+                return Ok(PackageCommandOutcome {
+                    handled: true,
+                    exit_code: 2,
+                });
+            }
+        }
     }
 
-    // 与 package 命令不同，config 只接受 -l / -a / -na / -h；未知开关与位置参数立即失败，
-    // 不收集错误（TS 的循环里直接 return）。
-    let mut local = false;
-    let mut project_trust_override: Option<bool> = None;
-    for argument in rest {
-        if argument == "-l" || argument == "--local" {
-            local = true;
-        } else if argument == "-a" || argument == "--approve" {
-            project_trust_override = Some(true);
-        } else if argument == "-na" || argument == "--no-approve" {
-            project_trust_override = Some(false);
-        } else if argument.starts_with('-') {
-            output.write_line_stderr(
-                &style.red(&format!("Unknown option {argument} for \"config\".")),
-            );
-            output.write_line_stderr(&style.dim(&format!(
-                "Use \"{APP_NAME} --help\" or \"{}\".",
-                config_command_usage()
-            )));
-            return Ok(PackageCommandOutcome::FAILED);
-        } else {
-            output.write_line_stderr(&style.red(&format!("未知配置子命令 {argument:?}。")));
-            output.write_line_stderr(&style.dim(&format!("用法：{}", config_command_usage())));
-            return Ok(PackageCommandOutcome {
-                handled: true,
-                exit_code: 2,
-            });
-        }
+    if deprecated {
+        output.write_line_stderr(&format!(
+            "\"{APP_NAME} config\" is deprecated; use \"{APP_NAME} packages\""
+        ));
     }
 
     let cwd = runtime.cwd.clone();
     let agent_dir = runtime.agent_dir.clone();
     let builtin_extensions = builtin_extension_names(&runtime.extension_factories);
-    // config 一定走完整信任解析（不限于已保存的信任记录）。
+    // 资源配置入口走完整信任解析。
     let CommandSettingsResult {
         settings_manager,
         project_trust_warnings,
@@ -2900,10 +2958,84 @@ mod tests {
     }
 
     #[test]
+    fn legacy_config_routes_to_packages_with_deprecation() {
+        let cases: &[(&[&str], ConfigRoute)] = &[
+            (
+                &["config"],
+                ConfigRoute::Packages {
+                    local: false,
+                    trust: None,
+                    deprecated: true,
+                },
+            ),
+            (
+                &["config", "-l"],
+                ConfigRoute::Packages {
+                    local: true,
+                    trust: None,
+                    deprecated: true,
+                },
+            ),
+            (
+                &["config", "-l", "--approve"],
+                ConfigRoute::Packages {
+                    local: true,
+                    trust: Some(true),
+                    deprecated: true,
+                },
+            ),
+            (
+                &["packages", "-l", "--no-approve"],
+                ConfigRoute::Packages {
+                    local: true,
+                    trust: Some(false),
+                    deprecated: false,
+                },
+            ),
+            (
+                &["packages", "-a", "--local", "invalid", "-na"],
+                ConfigRoute::Packages {
+                    local: true,
+                    trust: Some(false),
+                    deprecated: false,
+                },
+            ),
+            (
+                &["config", "--help"],
+                ConfigRoute::Help { deprecated: true },
+            ),
+            (
+                &["packages", "--help"],
+                ConfigRoute::Help { deprecated: false },
+            ),
+            (
+                &["packages", "--unknown", "-h", "invalid"],
+                ConfigRoute::Help { deprecated: false },
+            ),
+            (&["install"], ConfigRoute::NotHandled),
+            (&[], ConfigRoute::NotHandled),
+        ];
+        for (args, expected) in cases {
+            let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            assert_eq!(classify_config_invocation(&owned), *expected, "{args:?}");
+        }
+    }
+
+    #[test]
     fn help_text_matches_typescript_goldens() {
+        let config_help = render_config_command_help("config");
+        let packages_help = render_config_command_help("packages");
         assert_eq!(
-            render_config_command_help(),
+            config_help,
             include_str!("../tests/golden/package_help/config.txt")
+        );
+        assert_eq!(
+            packages_help,
+            include_str!("../tests/golden/package_help/packages.txt")
+        );
+        assert_eq!(
+            packages_help.replace("kiana packages", "kiana config"),
+            config_help
         );
         assert_eq!(
             render_package_command_help(PackageCommand::Install),
@@ -2944,6 +3076,10 @@ mod tests {
         assert_eq!(
             config_command_usage(),
             "kiana config [-l] [--approve|--no-approve]"
+        );
+        assert_eq!(
+            packages_command_usage(),
+            "kiana packages [-l] [--approve|--no-approve]"
         );
     }
 

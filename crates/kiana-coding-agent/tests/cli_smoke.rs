@@ -370,30 +370,32 @@ fn rpc_resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean() {
     assert!(result.stderr_text().contains("\x1b[?2026h"));
 }
 
-/// `kiana config` 的启动选择器（`cli/config-selector.ts`）同样在 stdin EOF 后退出 0。
+/// 两个资源配置入口都在 stdin EOF 后退出 0。
 ///
 /// 该命令在 `takeOverStdout` 之前处理，stdout 未被接管：TUI 帧与终端恢复序列都写 stdout，
-/// stderr 保持为空。
+/// 只有旧入口 `config` 在 stderr 打印弃用提示。
 #[test]
 fn config_with_closed_stdin_exits_zero_with_tui_on_stdout() {
-    let root = create_workspace();
-    let result = run_cli(
-        env!("CARGO_BIN_EXE_kiana"),
-        &["config"],
-        &root,
-        &[],
-        "config-eof",
-    );
-    assert_eq!(result.code, 0, "stdin EOF must exit 0 like Node");
-    assert_eq!(result.stderr_text(), "", "config writes nothing to stderr");
-    assert!(
-        result.stdout.windows(8).any(|w| w == b"\x1b[?2026h"),
-        "the TUI frame must be rendered on stdout (stdout is not taken over)"
-    );
-    assert!(
-        result.stdout.ends_with(b"\x1b[?25h\x1b[?2004l\x1b[<u"),
-        "the process exit handler must restore the terminal last"
-    );
+    for (command, stderr) in [
+        (
+            "config",
+            "\"kiana config\" is deprecated; use \"kiana packages\"\n",
+        ),
+        ("packages", ""),
+    ] {
+        let root = create_workspace();
+        let result = run_cli(env!("CARGO_BIN_EXE_kiana"), &[command], &root, &[], command);
+        assert_eq!(result.code, 0, "{command}: stdin EOF must exit 0 like Node");
+        assert_eq!(result.stderr_text(), stderr, "{command}");
+        assert!(
+            result.stdout.windows(8).any(|w| w == b"\x1b[?2026h"),
+            "{command}: the TUI frame must be rendered on stdout (stdout is not taken over)"
+        );
+        assert!(
+            result.stdout.ends_with(b"\x1b[?25h\x1b[?2004l\x1b[<u"),
+            "{command}: the process exit handler must restore the terminal last"
+        );
+    }
 }
 
 /// 回归（`main.ts:299-336`）：空串 `--session` 在 TS 里是假值，等价于未提供；它不能触发

@@ -799,11 +799,12 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   {app} uninstall <source> [-l]   Alias for remove
   {app} update [source|self|kiana]   Update kiana, extensions, or model catalogs
   {app} list                      List installed extensions from settings
-  {app} config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
+  {app} packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
+  {app} config [-l]               Deprecated alias for packages
   {app} doctor                    Run read-only environment diagnostics
   {app} auth <command>            Print credentials or check provider readiness
   {app} mcp <command>             Manage MCP servers
-  {app} <command> --help          Show help for install/remove/uninstall/update/list/config/doctor/auth/mcp
+  {app} <command> --help          Show help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)

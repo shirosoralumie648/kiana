@@ -1,9 +1,11 @@
-//! 设置单键命令与原始文件诊断，不启动资源加载或信任对话框。
+//! 设置单键命令、原始文件诊断和 schema 导出，不启动资源加载或信任对话框。
 
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers, LayerLoadError};
-use kiana_config::settings::schema_meta::generate_settings_schema;
+use kiana_config::settings::schema_meta::{generate_settings_schema, settings_schema_json};
 use kiana_config::settings::strict::{
     Severity, StrictDiagnostic, StrictDiagnosticKind, suggest_nearest_key,
 };
@@ -33,6 +35,7 @@ enum Command {
     Unset,
     Explain,
     Validate,
+    Schema,
 }
 
 impl Command {
@@ -51,6 +54,7 @@ impl Command {
             }
             Self::Explain => "explain <键> [--json] [--scope <作用域>]",
             Self::Validate => "validate [--json] [--scope <作用域>]",
+            Self::Schema => "schema [--json] [--pretty] [--out <路径>]",
         };
         format!("用法：{APP_NAME} config {args}")
     }
@@ -249,6 +253,7 @@ pub fn handle_settings_subcommand(
         ("config", "unset") => Command::Unset,
         ("config", "explain") => Command::Explain,
         ("config", "validate") => Command::Validate,
+        ("config", "schema") => Command::Schema,
         _ => return SettingsCommandOutcome::NotHandled,
     };
     let output = &options.output;
@@ -262,10 +267,89 @@ pub fn handle_settings_subcommand(
         return SettingsCommandOutcome::Handled { exit_code: 0 };
     }
     let json_output = flags().any(|arg| arg == "--json");
-    let exit_code = parse_args(command, args)
-        .and_then(|args| run_command(args, options, json_output))
-        .unwrap_or_else(|error| error.report(command, json_output, output));
+    let result = if matches!(command, Command::Schema) {
+        run_schema(args, options)
+    } else {
+        parse_args(command, args).and_then(|args| run_command(args, options, json_output))
+    };
+    let exit_code = result.unwrap_or_else(|error| error.report(command, json_output, output));
     SettingsCommandOutcome::Handled { exit_code }
+}
+
+fn run_schema(
+    args: &[String],
+    options: &PackageCommandRuntimeOptions,
+) -> Result<i32, CommandError> {
+    let mut pretty = false;
+    let mut destination = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--json" => {}
+            "--pretty" => pretty = true,
+            "--out" if destination.is_some() => {
+                return Err(CommandError::usage("--out 只能指定一次。"));
+            }
+            "--out" => {
+                let path = args
+                    .next()
+                    .filter(|path| !path.starts_with("--"))
+                    .ok_or_else(|| CommandError::usage("--out 缺少参数。"))?;
+                destination = Some(Path::new(&options.cwd).join(path));
+            }
+            _ if arg.starts_with('-') => {
+                return Err(CommandError::usage(format!("未知选项 {arg:?}。")));
+            }
+            _ => return Err(CommandError::usage(format!("无效位置参数 {arg:?}。"))),
+        }
+    }
+    let schema = if pretty {
+        settings_schema_json()
+    } else {
+        let sorted = kiana_json::sort_js_keys(&generate_settings_schema());
+        format!("{}\n", kiana_json::stringify(&sorted))
+    };
+    if let Some(path) = destination {
+        write_schema_atomic(&path, schema.as_bytes()).map_err(|error| {
+            CommandError::new(1, "io", format!("无法写入设置 schema {path:?}：{error}"))
+        })?;
+    } else {
+        options.output.write_stdout(&schema);
+    }
+    Ok(0)
+}
+
+fn write_schema_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|_| path.file_name().is_some())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的输出文件路径"))?;
+    let pid = std::process::id();
+    let mut attempt = 0;
+    let (temporary, mut file) = loop {
+        let temporary = parent.join(format!(".kiana-schema-{pid}-{attempt}.tmp"));
+        attempt += 1;
+        if temporary == path {
+            continue;
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    // 关闭临时文件后再重命名或清理，兼容不能重命名打开文件的平台。
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn run_command(

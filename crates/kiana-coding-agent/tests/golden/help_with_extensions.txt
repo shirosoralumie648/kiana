@@ -9,11 +9,12 @@ Commands:
   kiana uninstall <source> [-l]   Alias for remove
   kiana update [source|self|kiana]   Update kiana, extensions, or model catalogs
   kiana list                      List installed extensions from settings
-  kiana config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
+  kiana packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
+  kiana config [-l]               Deprecated alias for packages
   kiana doctor                    Run read-only environment diagnostics
   kiana auth <command>            Print credentials or check provider readiness
   kiana mcp <command>             Manage MCP servers
-  kiana <command> --help          Show help for install/remove/uninstall/update/list/config/doctor/auth/mcp
+  kiana <command> --help          Show help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp
 
 Options:
   --provider <name>              Provider to search for --model (requires --model)

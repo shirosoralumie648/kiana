@@ -1,11 +1,15 @@
-//! 用隔离的真实 CLI 进程验收单键设置命令、分层诊断和原子写入。
+//! 用隔离的真实 CLI 进程验收单键设置命令、分层诊断、schema 导出和原子写入。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use kiana_config::settings::PROJECT_NOT_TRUSTED_WRITE_MESSAGE;
 use kiana_config::settings::layers::ConfigLayerSource;
+use kiana_config::settings::schema_meta::{
+    generate_settings_schema, settings_schema_fields, settings_schema_json,
+};
 use kiana_config::trust::manager::ProjectTrustStore;
 use serde_json::{Value, json};
 
@@ -679,6 +683,11 @@ fn usage_errors_exit_two() {
         &["unset", "theme", "--scope"],
         &["explain", "theme", "extra"],
         &["validate", "extra"],
+        &["schema", "extra"],
+        &["schema", "--out"],
+        &["schema", "--out", "--pretty"],
+        &["schema", "--out", "first.json", "--out", "second.json"],
+        &["schema", "--scope", "global"],
         &["bogus"],
     ];
     for case in cases {
@@ -686,7 +695,7 @@ fn usage_errors_exit_two() {
         let stderr = String::from_utf8_lossy(&error.stderr);
         assert!(stderr.contains("kiana config"), "{case:?}: {stderr}");
     }
-    for subcommand in ["get", "set", "unset", "explain", "validate"] {
+    for subcommand in ["get", "set", "unset", "explain", "validate", "schema"] {
         let help = workspace.run(&[subcommand, "--help"], 0);
         assert!(help.stderr.is_empty());
         let stdout = std::str::from_utf8(&help.stdout).unwrap();
@@ -703,6 +712,83 @@ fn usage_errors_exit_two() {
         include_bytes!("golden/package_help/config.txt")
     );
     assert!(config_help.stderr.is_empty());
+}
+
+#[test]
+fn schema_json_is_deterministic_and_complete() {
+    let workspace = Workspace::new();
+    fs::write(workspace.user(), "{").unwrap();
+    fs::write(workspace.project(), "{").unwrap();
+    fs::create_dir(workspace.trust_store().trust_path()).unwrap();
+
+    let compact = workspace.run(&["schema", "--json"], 0);
+    assert!(compact.stderr.is_empty());
+    assert_eq!(
+        compact.stdout,
+        workspace.run(&["schema", "--json"], 0).stdout
+    );
+    assert_eq!(compact.stdout, workspace.run(&["schema"], 0).stdout);
+    let expected = kiana_json::stringify(&kiana_json::sort_js_keys(&generate_settings_schema()));
+    assert_eq!(compact.stdout, format!("{expected}\n").as_bytes());
+    let schema = json_line(&compact);
+    assert_eq!(schema["type"], "object");
+    assert!(schema["$schema"].as_str().unwrap().contains("2020-12"));
+    assert_eq!(schema["additionalProperties"], true);
+
+    let metadata_keys: BTreeSet<_> = settings_schema_fields()
+        .iter()
+        .map(|field| field.key)
+        .collect();
+    let properties = schema["properties"].as_object().unwrap();
+    assert_eq!(properties.len(), metadata_keys.len());
+    assert!(
+        metadata_keys
+            .iter()
+            .all(|key| properties.contains_key(*key))
+    );
+    let permissions = &properties["permissions"]["properties"];
+    let modes = json!([
+        "read-only",
+        "workspace",
+        "default",
+        "accept-edits",
+        "bypass"
+    ]);
+    assert_eq!(permissions["mode"]["enum"], modes);
+    assert_eq!(permissions["defaultMode"]["enum"], modes);
+    assert_eq!(
+        properties["transport"]["enum"],
+        json!(["auto", "sse", "websocket", "websocket-cached"])
+    );
+
+    let golden = include_bytes!("golden/config_schema.json");
+    let pretty = workspace.run(&["schema", "--pretty"], 0);
+    assert_eq!(pretty.stdout, golden);
+    assert_eq!(pretty.stdout, settings_schema_json().as_bytes());
+    assert!(pretty.stderr.is_empty());
+
+    let path = workspace.cwd.join("schema.json");
+    for _ in 0..2 {
+        let written = workspace.run(&["schema", "--pretty", "--out", "schema.json"], 0);
+        assert!(written.stdout.is_empty());
+        assert!(written.stderr.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), golden);
+    }
+
+    let missing = "missing/schema.json";
+    let error = workspace.run(&["schema", "--json", "--out", missing], 1);
+    assert_eq!(json_line(&error)["code"], "io");
+    assert!(String::from_utf8_lossy(&error.stderr).contains("无法写入设置 schema"));
+    assert!(!workspace.cwd.join(missing).exists());
+
+    let directory = workspace.cwd.join("schema-directory");
+    fs::create_dir(&directory).unwrap();
+    let before = fs::read_dir(&workspace.cwd).unwrap().count();
+    let error = workspace.run(&["schema", "--out", "schema-directory"], 1);
+    assert!(error.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("无法写入设置 schema"));
+    assert!(directory.is_dir());
+    assert_eq!(fs::read_dir(&workspace.cwd).unwrap().count(), before);
 }
 
 #[test]

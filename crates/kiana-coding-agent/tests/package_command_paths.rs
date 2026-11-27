@@ -249,6 +249,20 @@ async fn shows_config_subcommand_help_verbatim() {
 }
 
 #[tokio::test]
+async fn shows_packages_help_verbatim() {
+    let workspace = Workspace::new();
+    let output = Output::capture();
+    let outcome =
+        handle_config_command(&args(&["packages", "--help"]), workspace.runtime(&output)).await;
+    assert_eq!(outcome, PackageCommandOutcome::HANDLED);
+    assert_eq!(
+        output.captured_stdout(),
+        include_str!("golden/package_help/packages.txt")
+    );
+    assert_eq!(output.captured_stderr(), "");
+}
+
+#[tokio::test]
 async fn shows_a_friendly_error_for_unknown_install_options() {
     let _env = EnvGuard::new();
     let workspace = Workspace::new();
