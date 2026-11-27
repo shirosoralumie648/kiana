@@ -350,6 +350,13 @@ pub struct ConfigLayer {
     default_tools_start_from_empty: bool,
 }
 
+enum FileLoadPurpose<'a> {
+    Layer,
+    SettingsManager,
+    Standard,
+    Validation(&'a mut Sha256),
+}
+
 impl ConfigLayer {
     /// 从内存 JSON 值构造。非对象根会被规范化为 `{}`。
     pub fn new(source: ConfigLayerSource, value: Value) -> Self {
@@ -414,22 +421,26 @@ impl ConfigLayer {
         path: &Path,
         mode: LayerLoadMode,
     ) -> Result<Option<Self>, LayerLoadError> {
-        Self::load_file_inner(source, path, mode, false, false)
+        Self::load_file_inner(source, path, mode, FileLoadPurpose::Layer)
     }
 
     pub(super) fn load_settings_file(
         source: ConfigLayerSource,
         path: &Path,
     ) -> Result<Option<Self>, LayerLoadError> {
-        Self::load_file_inner(source, path, LayerLoadMode::default_for(source), true, true)
+        Self::load_file_inner(
+            source,
+            path,
+            LayerLoadMode::default_for(source),
+            FileLoadPurpose::SettingsManager,
+        )
     }
 
     fn load_file_inner(
         source: ConfigLayerSource,
         path: &Path,
         mode: LayerLoadMode,
-        migrate: bool,
-        warn: bool,
+        purpose: FileLoadPurpose<'_>,
     ) -> Result<Option<Self>, LayerLoadError> {
         let io_error = |error| LayerLoadError::Io {
             path: path.to_path_buf(),
@@ -440,7 +451,7 @@ impl ConfigLayer {
         };
         let mut text = String::new();
         file.read_to_string(&mut text).map_err(io_error)?;
-        Self::parse_file_text(source, path, &text, mode, migrate, warn).map(Some)
+        Self::parse_file_text(source, path, &text, mode, purpose).map(Some)
     }
 
     /// 用已读出的设置文本加载该层，使单键查询的值和指纹来自同一次读取。
@@ -454,8 +465,7 @@ impl ConfigLayer {
             path,
             text,
             LayerLoadMode::default_for(source),
-            true,
-            true,
+            FileLoadPurpose::SettingsManager,
         )
     }
 
@@ -464,11 +474,18 @@ impl ConfigLayer {
         path: &Path,
         text: &str,
         mode: LayerLoadMode,
-        migrate: bool,
-        warn: bool,
+        purpose: FileLoadPurpose<'_>,
     ) -> Result<Self, LayerLoadError> {
+        let migrate = matches!(purpose, FileLoadPurpose::SettingsManager);
         let (mut value, mut diagnostics) = match (migrate, mode) {
-            _ if text.trim().is_empty() => (Value::Object(Map::new()), Vec::new()),
+            _ if text
+                .strip_prefix('\u{feff}')
+                .unwrap_or(text)
+                .trim()
+                .is_empty() =>
+            {
+                (Value::Object(Map::new()), Vec::new())
+            }
             (true, LayerLoadMode::Lenient) => {
                 let text = text.strip_prefix('\u{feff}').unwrap_or(text);
                 (parse_manager_layer(source, path, text)?, Vec::new())
@@ -497,10 +514,10 @@ impl ConfigLayer {
         };
         if mode == LayerLoadMode::Lenient && !text.trim().is_empty() {
             let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-            diagnostics = if warn {
-                validate_strict_settings(path, text, &value, resolved_layer_schema())
-            } else {
+            diagnostics = if matches!(purpose, FileLoadPurpose::Layer) {
                 validate_settings_records(path, text, &value)
+            } else {
+                validate_strict_settings(path, text, &value, resolved_layer_schema())
             };
         }
         // 从文件加载时就确定严重性，直接读取层诊断和读取合并诊断的调用方看到相同结果。
@@ -512,6 +529,11 @@ impl ConfigLayer {
         if migrate && (mode == LayerLoadMode::Lenient || value.is_object()) {
             value = migrate_scope_value(value)
                 .map_err(|error| layer_parse_error(source, path, 1, 1, error.to_string()))?;
+        }
+        if let FileLoadPurpose::Validation(aggregate) = purpose {
+            aggregate.update(source.as_str().as_bytes());
+            aggregate.update([0u8]);
+            aggregate.update(Sha256::digest(canonical_json(&value).as_bytes()));
         }
         let (value, _) = normalize_root(Some(path), value, false);
         Ok(Self {
@@ -884,7 +906,7 @@ impl ConfigLayers {
 
     /// 按注入路径加载存在的文件层，逐层返回加载错误。
     pub fn with_paths(cwd: &Path, paths: &ConfigPaths) -> (Self, Vec<LayerLoadError>) {
-        Self::load_filtered_with_paths(cwd, paths, |_| true)
+        Self::load_filtered_with_paths(cwd, paths, |_| true, None)
     }
 
     /// 同 [`Self::load_standard`]，但按来源过滤（例如项目未受信时跳过
@@ -893,13 +915,33 @@ impl ConfigLayers {
         cwd: &Path,
         include: impl Fn(ConfigLayerSource) -> bool,
     ) -> (Self, Vec<LayerLoadError>) {
-        Self::load_filtered_with_paths(cwd, &ConfigPaths::default(), include)
+        Self::load_filtered_with_paths(cwd, &ConfigPaths::default(), include, None)
+    }
+
+    /// 加载文件层及其诊断，同时计算归一化之前的原始层聚合指纹。
+    ///
+    /// 聚合按优先级写入来源名、NUL 与层内容 canonical JSON 的 32 字节 SHA-256；
+    /// 缺失或解析失败的文件不参与聚合。
+    pub fn load_for_validation(
+        cwd: &Path,
+        paths: &ConfigPaths,
+        include: impl Fn(ConfigLayerSource) -> bool,
+    ) -> (Self, Vec<LayerLoadError>, String) {
+        let mut aggregate = Sha256::new();
+        let (layers, errors) = Self::load_filtered_with_paths(
+            cwd,
+            paths,
+            |source| source != ConfigLayerSource::EnvDefault && include(source),
+            Some(&mut aggregate),
+        );
+        (layers, errors, finish_fingerprint(aggregate))
     }
 
     fn load_filtered_with_paths(
         cwd: &Path,
         paths: &ConfigPaths,
         include: impl Fn(ConfigLayerSource) -> bool,
+        mut aggregate: Option<&mut Sha256>,
     ) -> (Self, Vec<LayerLoadError>) {
         let mut errors = Vec::new();
         let mut layers = Self::new();
@@ -915,7 +957,10 @@ impl ConfigLayers {
                 continue;
             };
             let mode = LayerLoadMode::default_for(source);
-            match ConfigLayer::load_file_inner(source, &path, mode, false, true) {
+            let purpose = aggregate
+                .as_deref_mut()
+                .map_or(FileLoadPurpose::Standard, FileLoadPurpose::Validation);
+            match ConfigLayer::load_file_inner(source, &path, mode, purpose) {
                 Ok(Some(layer)) => {
                     layers.push(layer);
                 }

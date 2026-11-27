@@ -14,6 +14,7 @@ use kiana_config::settings::strict::{
 };
 use kiana_json::js_object::{stringify, stringify_pretty};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const SOURCE: &str = "settings.json";
 
@@ -790,4 +791,51 @@ fn policy_parse_error_is_not_a_layer_rejection() {
     assert_eq!(diagnostic.key_path, "");
     assert_eq!(diagnostic.file, path);
     assert_eq!(diagnostic.line, 2);
+}
+
+#[test]
+fn validation_fingerprint_includes_empty_settings_but_excludes_invalid_json() {
+    let temp = tempfile::tempdir().expect("创建临时配置目录");
+    let paths = ConfigPaths {
+        system_dir: temp.path().join("system"),
+        managed_settings: temp.path().join("managed-settings.json"),
+        enterprise_settings: temp.path().join("enterprise-settings.json"),
+        user_settings: temp.path().join("user-settings.json"),
+    };
+    let source = ConfigLayerSource::User;
+    let load = || ConfigLayers::load_for_validation(temp.path(), &paths, |layer| layer == source);
+    let fingerprint = |aggregate: Sha256| {
+        let digest: String = aggregate
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("sha256:{digest}")
+    };
+
+    std::fs::write(&paths.user_settings, "").expect("写入空设置文件");
+    let (layers, errors, actual) = load();
+    assert!(errors.is_empty(), "{errors:?}");
+    let [layer] = layers.layers() else {
+        panic!("应加载一个用户设置层，实际为 {:?}", layers.layers());
+    };
+    assert_eq!(layer.source, source);
+    assert_eq!(layer.value, json!({}));
+    assert!(layer.diagnostics.is_empty(), "{:?}", layer.diagnostics);
+
+    let mut expected = Sha256::new();
+    expected.update(source.as_str().as_bytes());
+    expected.update([0u8]);
+    expected.update(Sha256::digest(b"{}"));
+    assert_eq!(actual, fingerprint(expected));
+
+    std::fs::write(&paths.user_settings, "{\"theme\": }").expect("写入语法错误的设置文件");
+    let (layers, errors, actual) = load();
+    let [LayerLoadError::Parse(diagnostic)] = errors.as_slice() else {
+        panic!("应返回一个解析错误，实际为 {errors:?}");
+    };
+    assert_eq!(diagnostic.code, "parse-error");
+    assert_eq!(diagnostic.file, paths.user_settings);
+    assert!(layers.layers().is_empty());
+    assert_eq!(actual, fingerprint(Sha256::new()));
 }

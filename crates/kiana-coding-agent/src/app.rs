@@ -154,6 +154,7 @@ use crate::cli::project_trust::{
     create_project_trust_context_views,
 };
 use crate::cli::session_picker::select_session;
+use crate::cli::settings_command::{SettingsCommandOutcome, handle_settings_subcommand};
 use crate::cli::setup::{CliExit, CliResult, Output, Style};
 use crate::cli::startup_ui::{
     StartupSelectorOption, should_run_first_time_setup_default, show_first_time_setup,
@@ -246,6 +247,19 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // 1. `resetTimings()` / `setThemeJsonValidator(validateThemeJson)`。
     reset_timings(TimingLabel::Main);
     set_theme_json_validator(Box::new(validate_theme_json));
+
+    // 单键设置命令自行解析参数，避免全局开关将设置值误认成启动选项。
+    if args.first().is_some_and(|arg| arg == "config")
+        && let SettingsCommandOutcome::Handled { exit_code } = handle_settings_subcommand(
+            &args,
+            &PackageCommandRuntimeOptions {
+                output: output.clone(),
+                ..PackageCommandRuntimeOptions::default()
+            },
+        )
+    {
+        return Ok(exit_code);
+    }
 
     let mut no_config = false;
     for arg in args.iter().take_while(|arg| arg.as_str() != "--") {

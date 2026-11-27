@@ -2049,7 +2049,8 @@ fn builtin_extension_names(extension_factories: &[InlineExtension]) -> Vec<Strin
 /// [`PackageCommandOutcome::NOT_HANDLED`] 且不产生输出。`-h/--help` 优先于其它参数校验。
 ///
 /// 流程：解析 `-l/--local`、`--approve/-a`、`--no-approve/-na`（未知开关或任何位置参数
-/// 直接打印用法并返回 1）→ 创建设置管理器与项目信任 → 打印信任/扩展警告 → `-l` 且项目
+/// 直接打印用法，未知开关返回 1、未知子命令返回 2）→ 创建设置管理器与项目信任 →
+/// 打印信任/扩展警告 → `-l` 且项目
 /// 未受信时拒绝 → 分别解析全局与项目两套包路径 → 打开配置 TUI（`select_config`）→
 /// flush 设置写队列。
 ///
@@ -2114,9 +2115,12 @@ async fn handle_config_command_inner(
             )));
             return Ok(PackageCommandOutcome::FAILED);
         } else {
-            output.write_line_stderr(&style.red(&format!("Unexpected argument {argument}.")));
-            output.write_line_stderr(&style.dim(&format!("Usage: {}", config_command_usage())));
-            return Ok(PackageCommandOutcome::FAILED);
+            output.write_line_stderr(&style.red(&format!("未知配置子命令 {argument:?}。")));
+            output.write_line_stderr(&style.dim(&format!("用法：{}", config_command_usage())));
+            return Ok(PackageCommandOutcome {
+                handled: true,
+                exit_code: 2,
+            });
         }
     }
 

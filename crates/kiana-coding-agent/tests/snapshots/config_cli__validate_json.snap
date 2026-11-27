@@ -1,0 +1,5 @@
+---
+source: crates/kiana-coding-agent/tests/config_settings_cli.rs
+expression: normalized
+---
+{"ok":false,"diagnostics":[{"file":"[TMP]/project/.kiana/settings.json","scope":"project","line":2,"column":12,"keyPath":"theme","severity":"warning","code":"invalid-type","message":"设置键 `theme`的类型无效，期望 String，实际为 number。","suggestion":"使用 JSON 字符串填写主题名称，例如 \"dark\"。","docLink":"docs/guide/settings.md"},{"file":"[TMP]/project/.kiana/settings.json","scope":"project","line":3,"column":3,"keyPath":"theem","severity":"warning","code":"unknown-field","message":"未知设置键 `theem`。","suggestion":"theme","docLink":"docs/guide/settings.md"}],"fingerprint":"sha256:3678c9f3e979a0b03eddde0a6e3077678d444bb6fcff903522fb2d288c5ea501"}

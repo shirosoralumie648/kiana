@@ -284,9 +284,15 @@ impl SettingsError {
 /// 也用于两类同步失败：嵌套 setter 的严格模式 `TypeError` 文案，以及项目未受信时的
 /// 写拒绝（[`PROJECT_NOT_TRUSTED_WRITE_MESSAGE`]）。`Display` 逐字等于 TS 的
 /// `error.message`，测试按字符串精确比对。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SettingsValueError {
     message: String,
+    conflict: Option<FingerprintConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FingerprintConflict {
+    actual: Option<String>,
 }
 
 impl SettingsValueError {
@@ -294,6 +300,21 @@ impl SettingsValueError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            conflict: None,
+        }
+    }
+
+    /// 冲突时返回写锁内观测到的实际指纹；内层 `None` 表示文件不存在。
+    pub fn conflict_actual_fingerprint(&self) -> Option<Option<&str>> {
+        self.conflict
+            .as_ref()
+            .map(|conflict| conflict.actual.as_deref())
+    }
+
+    fn from_edit_storage_error(error: SettingsStorageError) -> Self {
+        match error.downcast::<Self>() {
+            Ok(error) => *error,
+            Err(error) => Self::new(error.to_string()),
         }
     }
 
@@ -302,6 +323,14 @@ impl SettingsValueError {
         &self.message
     }
 }
+
+impl PartialEq for SettingsValueError {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+
+impl Eq for SettingsValueError {}
 
 impl std::fmt::Display for SettingsValueError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2231,7 +2260,7 @@ impl SettingsManager {
                     Ok(None)
                 }
             })
-            .map_err(|error| SettingsValueError::new(error.to_string()))?;
+            .map_err(SettingsValueError::from_edit_storage_error)?;
         if let Some(next) = prepared {
             next.publish(&mut state, scope);
         }
@@ -2266,7 +2295,7 @@ impl SettingsManager {
             }
             Ok(outcome)
         })
-        .map_err(|error: SettingsStorageError| SettingsValueError::new(error.to_string()))
+        .map_err(SettingsValueError::from_edit_storage_error)
     }
 
     /// 按层优先级返回管理员和 Local 文件的当前加载诊断，保留错误队列供其他消费者读取。
@@ -5088,9 +5117,14 @@ impl KeyEdit<'_> {
                     FingerprintExpectation::Sha256(hash) => hash,
                 };
                 let actual = fingerprint.as_deref().unwrap_or("无文件");
-                return Err(SettingsValueError::new(format!(
-                    "config_conflict：设置文件指纹不匹配（期望 {expected}，实际 {actual}）。"
-                ))
+                return Err(SettingsValueError {
+                    message: format!(
+                        "config_conflict：设置文件指纹不匹配（期望 {expected}，实际 {actual}）。"
+                    ),
+                    conflict: Some(FingerprintConflict {
+                        actual: fingerprint,
+                    }),
+                }
                 .into());
             }
         }
@@ -5184,7 +5218,8 @@ impl PreparedKeyEdit {
     }
 }
 
-fn split_settings_key_path(path: &str) -> Option<Vec<String>> {
+/// 解析单键命令共用的点分路径，反斜杠可以转义点和反斜杠本身。
+pub fn split_settings_key_path(path: &str) -> Option<Vec<String>> {
     let mut segments = Vec::new();
     let mut segment = String::new();
     let mut chars = path.chars();
