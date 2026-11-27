@@ -1,0 +1,326 @@
+===WP01-config-single-source
+  73:### WP01-AC01 Local 层类型化键生效（正例）
+  83:### WP01-AC02 未受信项目：Project/Local 不生效且拒绝写入（负例）
+  93:### WP01-AC03 三档管理员文件喂给类型化键（正例 + 优先级）
+  102:### WP01-AC04 Builtin 预填、指纹稳定、不依赖宿主
+  113:### WP01-AC05 全部类型化键与输入键（今 59/61 个）来自合并结果
+  123:### WP01-AC06 元数据键不参与合并、按作用域保留（负例）
+  132:### WP01-AC07 `null` 在该层删除该键
+  142:### WP01-AC08 `defaultTools` 修饰符跨层解析
+  152:### WP01-AC09 CliFlag/Session 层进入合并与指纹
+  162:### WP01-AC10 v0 有效配置回归 golden（兼容）
+  171:### WP01-AC11 会话消费同一份合并结果（单一真源）
+  181:### WP01-AC12 v0→v1 迁移 golden（版本化迁移）
+  191:### WP01-AC13 迁移幂等、备份、审计
+  203:### WP01-AC14 解析失败与更高版本：绝不破坏文件（负例）
+  212:### WP01-AC15 回滚按字节还原、冲突拒绝、auth 排除
+  223:### WP01-AC16 写盘统一原子、选择性保留、版本盖章、冲突中止
+  234:### WP01-AC17 崩溃与取消安全
+  245:### WP01-AC18 提交的 schema 与生成器输出逐字节相等
+  255:### WP01-AC19 schema 覆盖全部键、默认值与 Builtin 一致
+  265:### WP01-AC20 严格 schema 接受新元数据键且与生成器同源
+  275:### WP01-AC21 旧数据兼容（兼容）
+  285:### WP01-AC22 DoD（全部 AC 通过 + 门禁）
+===WP02-config-cli-profiles-env
+  161:### WP02-AC01 `--config` 解析与层合并（正向）
+  167:### WP02-AC02 非法输入一律失败且无部分应用（负向）
+  173:### WP02-AC03 `--settings` 三种形态与 argv 顺序
+  179:### WP02-AC04 `--config-json` 与来源顺序
+  185:### WP02-AC05 profile 选择与层位
+  191:### WP02-AC06 profiles.extends 链、环、深度与禁键
+  197:### WP02-AC07 profile/CLI 不能放宽管理员策略
+  203:### WP02-AC08 `--no-config` 行为（含启动期泄漏与负向）
+  209:### WP02-AC09 `env` / `profiles` 的 schema 与类型强制
+  215:### WP02-AC10 EffectiveEnv：来源、模板、无进程污染、掩码、超时
+  221:### WP02-AC11 settings env 注入 bash 与 MCP 子进程（信任、拒绝名单、顺序）
+  227:### WP02-AC12 可信 env 影响模型认证，项目源不能
+  233:### WP02-AC13 A 类默认值 / B 类硬开关
+  239:### WP02-AC14 环境变量注册表与 `kiana doctor --env`
+  245:### WP02-AC15 指纹 label、profile 元数据与会话接口
+  251:### WP02-AC16 旧配置/旧会话兼容与回滚面
+  257:### WP02-AC17 `--help` golden 与 `-c` 兼容
+  263:### WP02-AC18 kill -9 恢复：设置文件与 session 均不损坏
+  269:### WP02-AC19 headless 无 UI + 权限拒绝
+===WP03-config-diagnostics-hotreload
+===WP04-permission-rules
+===WP05-shell-runtime
+  147:### WP05-AC01 `shell.*` 解析、默认值与写回
+  158:### WP05-AC02 旧键别名 `shellPath` / `shellCommandPrefix`
+  169:### WP05-AC03 跨字段校验与诊断（负例）
+  183:### WP05-AC04 缺省超时 = `defaultTimeoutMs`（功能 + 负例）
+  196:### WP05-AC05 显式超时上限与错误文案（负例）
+  207:### WP05-AC06 工具 schema/描述与 golden（兼容性 + 有意变更）
+  223:### WP05-AC07 login（`-lc` / `-c` / WSL 诊断 / 快照回退）
+  237:### WP05-AC08 快照生成（内容、权限、超时、非阻塞）
+  249:### WP05-AC09 快照注入与失效回退
+  259:### WP05-AC10 persistCwd 生效（bash 内 + 跨工具）
+  272:### WP05-AC11 persistCwd 越界与目录失效（负例 + 安全）
+  284:### WP05-AC12 persistCwd 不污染退出码与输出（负例）
+  294:### WP05-AC13 `shell.maxOutputChars` 生效与下限（含兼容）
+  305:### WP05-AC14 `background.*` 解析、`background.maxConcurrency` 生效与诊断（负例）
+  323:### WP05-AC15 `background.retentionMs` 清理（负例含“不许删的” + 崩溃恢复顺序）
+  339:### WP05-AC16 兼容性：旧配置 / 旧会话 / 旧 journal / 旧 transcript（迁移与回滚）
+  353:### WP05-AC17 `kiana-json` 字节稳定
+  364:### WP05-AC18 完成定义（DoD）
+  380:### WP05-AC19 headless / 无 UI 路径
+===WP06-hooks
+===WP07-project-trust
+===WP08-sandbox
+  170:### WP08-AC01 `sandbox.*` 解析、默认值、类型错误与规范写回
+  181:### WP08-AC02 `sandbox.*` 校验与诊断（负例矩阵）
+  197:### WP08-AC03 已知键、严格模式与旧配置兼容
+  208:### WP08-AC04 层优先级与单向收紧
+  221:### WP08-AC05 类型化 `backend=none` 与旧环境变量逃生舱（负例 + 兼容）
+  233:### WP08-AC06 平台与后端矩阵（含显式不降级、Unsupported、Windows 指引）
+  247:### WP08-AC07 文件系统与网络的跨层合并
+  259:### WP08-AC08 旧环境变量兼容矩阵
+  271:### WP08-AC09 来源（origins）、策略冲突与诊断去重
+  281:### WP08-AC10 权限模式 × `sandbox.mode` 矩阵
+  294:### WP08-AC11 权限模式、目录与 `/sandbox` 变更后的即时刷新
+  305:### WP08-AC12 `sandbox_status()` 契约与平台能力
+  316:### WP08-AC13 可写根并集与受保护子路径真实生效
+  327:### WP08-AC14 默认会话行为零回归
+  336:### WP08-AC15 Seatbelt profile golden（workspace-write）
+  345:### WP08-AC16 read-only profile 与网络门控
+  355:### WP08-AC17 SBPL 注入防护、路径归一与去重
+  367:### WP08-AC18 不可关闭的拒绝项与规则顺序
+  382:### WP08-AC19 Seatbelt 可执行探测与 argv 形状
+  394:### WP08-AC20 启动路径统一：任何非 None 后端都必须包装（修 `lib.rs:729-732`）
+  407:### WP08-AC21 macOS 真机行为（cfg 门禁）
+  419:### WP08-AC22 CI 与可复现验证脚本
+  429:### WP08-AC23 `--sandbox` / `--sandbox-backend` / `--no-sandbox` 参数与错误
+  446:### WP08-AC24 帮助文本与 golden
+  459:### WP08-AC25 真实二进制 e2e（零模型请求）
+  471:### WP08-AC26 `/sandbox` 面板命令（headless + TUI 路由）
+  484:### WP08-AC27 `sandbox_degraded` 事件：JSON 契约、去重、仅显式配置、不落盘
+  498:### WP08-AC28 doctor：同一解析器、平台结论与真实信任
+  512:### WP08-AC29 doctor 与会话结论一致
+  521:### WP08-AC30 文档、ADR 与 DoD
+===WP09-plan-todo-ask
+  190:### WP09-AC01 `planning` 默认值与字节稳定渲染
+  199:### WP09-AC02 分层合并、managed 锁定与数组并集
+  209:### WP09-AC03 非法值诊断与回退（负例 + strict 升级）
+  222:### WP09-AC04 CLI/env 优先级与冲突退出码
+  238:### WP09-AC05 旧别名与旧 settings 兼容
+  249:### WP09-AC06 `update_plan` 持久化 `kiana.plan.state` 与 revision
+  260:### WP09-AC07 `TodoWrite` 兼容语义（映射、清空、拒绝）
+  272:### WP09-AC08 `update_plan` 输入负例与 `requireReconcile`
+  287:### WP09-AC09 会话恢复：新旧条目折叠与未知版本容忍
+  297:### WP09-AC10 压缩恢复 `## Plan` 段带步骤与 pruning 保护
+  308:### WP09-AC11 `EnterPlanMode` 语义与幂等
+  319:### WP09-AC12 `ExitPlanMode` 四档行为与空计划拒绝
+  331:### WP09-AC13 计划模式写门控（负例 + 文件系统断言）
+  343:### WP09-AC14 `readOnlyShell` 分类器矩阵
+  368:### WP09-AC15 审批事实：绑定、first-wins、TTL、digest
+  380:### WP09-AC16 三选项菜单映射与 fail-closed
+  393:### WP09-AC17 审批 fold 重放与损坏容忍
+  403:### WP09-AC18 计划文件原子写、frontmatter 与 `/plan edit`
+  415:### WP09-AC19 `AskUserQuestion` schema 校验（负例矩阵）
+  431:### WP09-AC20 答案映射与结果 JSON 字节稳定（含取消/超时）
+  442:### WP09-AC21 `AskUserDialog` UI：Single 的 Other、多题推进、快照
+  453:### WP09-AC22 无 UI / 取消 / 会话不可用：fail-closed
+  464:### WP09-AC23 工具名：出站规范名、入站归一化、`ToolName` 不扩
+  475:### WP09-AC24 键位默认值、冲突诊断、`/hotkeys`、footer 冻结
+  486:### WP09-AC25 Shift+Tab 循环语义（含 off 两态、模态优先）
+  498:### WP09-AC26 above-editor 计划面板
+  510:### WP09-AC27 `/todos` 面板命令（TUI + headless）
+  522:### WP09-AC28 `/plan` 五子命令与命令表
+  537:### WP09-AC29 工具暴露矩阵与 exclude-tools
+  554:### WP09-AC30 系统提示注入与无残留
+  567:### WP09-AC31 真实二进制计划模式 e2e（自动 + tmux 手工）
+  584:### WP09-AC32 崩溃/重启恢复与前向兼容
+===WP10-project-instructions
+  335:### WP10-AC01 配置解析、默认值与非法值容错（正例+负例）
+  341:### WP10-AC02 无配置时加载视图字节兼容（兼容）
+  347:### WP10-AC03 加载顺序、override 与 worktree 遮蔽（回归）
+  353:### WP10-AC04 `enabled=false` 与 `--no-context-files` 全关（负例）
+  359:### WP10-AC05 自定义 `files` 与 `projectFiles`（正例+负例）
+  365:### WP10-AC06 exclude 与 managed 豁免（负例+边界）
+  371:### WP10-AC07 `requireTrust`（负例+兼容）
+  377:### WP10-AC08 `maxFileBytes` 截断与诊断（负例）
+  383:### WP10-AC09 总预算 `maxBytes` 与跳过（负例）
+  389:### WP10-AC10 编码、BOM 与零/一字节边界（边界）
+  395:### WP10-AC11 转义默认与 `off` 字节相等（正例+兼容）
+  401:### WP10-AC12 `@import` 基础语法与顺序（正例）
+  407:### WP10-AC13 导入深度上限（负例）
+  413:### WP10-AC14 环检测与菱形去重（负例）
+  419:### WP10-AC15 导入包含性与拒绝（负例）
+  425:### WP10-AC16 代码区/邮箱假阳性/缺失静默（负例）
+  431:### WP10-AC17 导入与预算、转义、全局去重共同作用（正例）
+  437:### WP10-AC18 子目录按需加载（正例）
+  443:### WP10-AC19 子目录负例与 `/reload` 重触发（负例）
+  449:### WP10-AC20 overlay 生命周期与 recall 隔离（回归）
+  455:### WP10-AC21 `additionalDirectories` 与 `--add-dir`（正例+负例）
+  461:### WP10-AC22 子代理继承（正例）
+  467:### WP10-AC23 `omit_claude_md` 例外（负例）
+  473:### WP10-AC24 `/init` 内置模板展开（正例）
+  479:### WP10-AC25 `/init` 覆盖、参数与未知命令（负例+兼容）
+  485:### WP10-AC26 `/init` 端到端写文件与权限（正例+负例，真实二进制）
+  491:### WP10-AC27 `/context` 摘要（正例）
+  497:### WP10-AC28 `/context all` 与诊断（正例）
+  503:### WP10-AC29 `/context` 错误、流式与非法参数（负例）
+  509:### WP10-AC30 旧会话文件兼容与 overlay 不落盘（兼容）
+  515:### WP10-AC31 资源面板 `Instruction issues` 与恢复（正例）
+  521:### WP10-AC32 系统提示字节稳定（正例）
+  527:### WP10-AC33 `/reload` 重新读取指令文件（正例）
+  533:### WP10-AC34 不可读与非普通指令文件（负例：权限拒绝/不阻塞）
+  539:### WP10-AC35 SIGKILL 后的会话完整性与 overlay 不重放（崩溃恢复）
+  545:### WP10-AC36 print/headless 路径（正例+负例，无 UI）
+  551:### WP10-AC37 `instructions` 配置的旧数据兼容、往返与回滚（迁移/回滚）
+  557:### WP10-AC38 导入扇出上限（负例：资源耗尽防护）
+===WP11-memory
+  340:### WP11-AC01 settings 解析与 CLI `--memory`
+  346:### WP11-AC02 非法/越权配置 fail-closed
+  352:### WP11-AC03 默认权限下自动提取成功（受保护路径）
+  358:### WP11-AC04 引擎 Deny 优先于 auto-approve（Ask+Deny 混合批）
+  364:### WP11-AC05 非法 id / 路径逃逸在引擎前拒绝
+  370:### WP11-AC06 AllowAlways(Session) 覆盖后续写入
+  376:### WP11-AC07 权限层显式关闭 → Trusted；无引擎 → fail-closed
+  382:### WP11-AC08 `/memory` status/list/show/audit + 用法错误 + 只读无副作用 + 注册表 26
+  388:### WP11-AC09 `/memory edit` 往返与拒绝路径
+  394:### WP11-AC10 `kiana memory list|show|audit --json` 字节稳定 + 只读 + 退出码
+  400:### WP11-AC11 `kiana memory rebuild` 自愈/幂等/版本门
+  406:### WP11-AC12 `/reload` 与 `refresh_memory()` 刷新快照
+  412:### WP11-AC13 headless fail-closed 默认与放行变体
+  418:### WP11-AC14 兼容性（旧配置/旧数据/提示字节）
+  424:### WP11-AC15 死代码清理与 lint/DoD
+  430:### WP11-AC16 并发写者的锁超时（业务文件零写入）
+===WP12-work-multiagent
+===WP13-headless-sdk
+===WP14-sessions-checkpoint
+  104:### WP14-AC01 `sessionRetention` 解析、默认值与非法值
+  111:### WP14-AC02 `checkpointRetention` 与 `doubleEscapeAction:"rewind"`
+  118:### WP14-AC03 旧 settings 与旧会话兼容
+  124:### WP14-AC04 交互模式默认只开 checkpoints
+  131:### WP14-AC05 显式关闭与 headless 不被默认值重开
+  138:### WP14-AC06 checkpoint 映射条目（字节稳定）
+  145:### WP14-AC07 旧会话无映射、旧格式与流式拒绝
+  152:### WP14-AC08 仅代码恢复的安全性
+  159:### WP14-AC09 对话恢复与「代码 + 对话」
+  166:### WP14-AC10 `/restore` 列举与指定提交
+  173:### WP14-AC11 `/rewind`、`/checkpoint`、`/undo` 命令
+  180:### WP14-AC12 双击 Escape `rewind`
+  187:### WP14-AC13 `kiana sessions list`
+  194:### WP14-AC14 `kiana sessions doctor`
+  201:### WP14-AC15 `kiana sessions repair`
+  208:### WP14-AC16 CLI 短路与只读保证
+  215:### WP14-AC17 retention 计划与应用
+  222:### WP14-AC18 GC 并发、崩溃与权限安全
+  234:### WP14-AC19 检查点 retention 与展示上限
+  241:### WP14-AC20 `/side`
+  248:### WP14-AC21 兼容、字节稳定与帮助黄金
+===WP15-commands-tui
+  164:### WP15-AC01 命令元数据单一真源
+  176:### WP15-AC02 `/help` 两页与 headless 文本
+  188:### WP15-AC03 headless 分发契约
+  200:### WP15-AC04 `/status` 只读快照
+  211:### WP15-AC05 `/cost`
+  222:### WP15-AC06 `/usage`
+  233:### WP15-AC07 `/context`
+  244:### WP15-AC08 `/doctor` 与 `--json`
+  256:### WP15-AC09 `/autocompact`
+  267:### WP15-AC10 `/init`
+  278:### WP15-AC11 `/review`
+  289:### WP15-AC12 `/agents` `/skills` `/hooks` `/mcp` 只读面板
+  301:### WP15-AC13 队列批量出队（文本/顺序/光标）
+  313:### WP15-AC14 队列附件与 compaction 归属
+  324:### WP15-AC15 粘贴折叠可配置
+  336:### WP15-AC16 粘贴内容持久化与清理
+  350:### WP15-AC17 图片粘贴进入 `PromptOptions.images`
+  363:### WP15-AC18 diff 渲染
+  375:### WP15-AC19 `/theme`
+  388:### WP15-AC20 statusLine 与 terminalTitle
+===WP16-tools-web-media
+===WP17-mcp-governance
+===WP18-models-auth
+===WP19-ops-telemetry
+===WP20-integrations
+  209:### WP20-AC01 `/ide status` 状态报告（已连接 / 未连接 / 发现列表）
+  222:### WP20-AC02 `/ide connect|disconnect|reconnect` 状态机（负例：无锁文件 / 死 pid / ws / 初始化超时）
+  236:### WP20-AC03 逐轮 `ide/contextUpdate` 与选区（含截断/关闭/未连接负例）
+  249:### WP20-AC04 `ide_diagnostics` 工具（连接 / 未连接 / 畸形返回 / 截断）
+  261:### WP20-AC05 openDiff 接线：接受 / 拒绝 / 降级（负例：read_only、超时、传输错误、apply_patch）
+  278:### WP20-AC06 `git_status` / `git_diff` 工具（非 git / 干净 / 截断 / 超时 / 大 diff）
+  295:### WP20-AC07 `git_status` 系统提示段（快照语义 / 关闭 / 非 git / 兼容）
+  308:### WP20-AC08 `/review` 入口：scope/effort 解析与 reviewer 子代理
+  323:### WP20-AC09 `/review` findings 持久化与 gate（错误 findings 翻转 Work 状态）
+  337:### WP20-AC10 `/security-review`（安全 rubric，无 shell 插值）
+  349:### WP20-AC11 `/commit`（原生提示构建器 + 安全协议 + attribution）
+  362:### WP20-AC12 `/pr`（gh 检测、分支命名、PR 正文模板）
+  375:### WP20-AC13 `/worktree create|list|remove`（slug / 重名 / 未出生 HEAD / 脏删除 / 符号链接）
+  391:### WP20-AC14 命令注册与三入口一致（交互 / print / 重名）
+  405:### WP20-AC15 settings `ide`/`git`/`review` 命名空间（默认 / 校验 / 写回 / env 优先级）
+  419:### WP20-AC16 无 IDE / IDE 崩溃的降级（跨功能负例）
+  430:### WP20-AC17 时序与共享 runtime（会话先建、IDE 后连；多会话）
+  440:### WP20-AC18 取消与超时（`CancellationToken` 贯穿）
+  451:### WP20-AC19 `kiana-json` 字节稳定（落盘与协议）
+  461:### WP20-AC20 兼容性（旧锁文件 / 旧 review.json / 旧 settings / 旧会话）
+  476:### WP20-AC21 完成定义（DoD）
+===WP21-control-plane-protocol
+  132:### WP21-AC01 协议 manifest 是唯一真源且 CI 锁定
+  139:### WP21-AC02 `hello` 握手与版本协商
+  150:### WP21-AC03 信封校验与错误分类
+  168:### WP21-AC04 行框架健壮性
+  181:### WP21-AC05 输出字节稳定（kiana-json）
+  188:### WP21-AC06 `sessions.list` / `get` / `messages` 只读面
+  201:### WP21-AC07 订阅、seq 与补偿重放
+  214:### WP21-AC08 崩溃恢复：seq 与日志尾部
+  221:### WP21-AC09 `sessions.prompt` 流式与取消
+  232:### WP21-AC10 `permission_card` 往返
+  243:### WP21-AC11 审批卡的超时、重复与晚到
+  256:### WP21-AC12 `ui.request` / `respond_ui` 与旧 `extension_ui_response`
+  267:### WP21-AC13 `work.*` 只读方法与写方法拒绝
+  274:### WP21-AC14 `config.*` 读取、白名单写入与热加载事件
+  286:### WP21-AC15 `auth.status` 只读且不泄露凭据
+  293:### WP21-AC16 daemon `POST /rpc` 与写开关
+  305:### WP21-AC17 daemon GET 路由字节不变
+  312:### WP21-AC18 配对码 → 会话 cookie
+  325:### WP21-AC19 拒绝通配与非回环绑定
+  338:### WP21-AC20 daemon 上的审批卡往返
+  345:### WP21-AC21 `kiana-host` 二进制与 stdout 纪律
+  357:### WP21-AC22 向后兼容
+  364:### WP21-AC23 关闭语义
+  377:### WP21-AC24 安全不变量
+  388:### WP21-AC25 并发与背压
+  399:### WP21-AC26 DoD：文档与全量门禁
+===WP22-desktop-mvp
+===WP23-desktop-v1
+===WP24-work-productization
+  91:### WP24-AC01 `kiana work list --json` 基线
+  97:### WP24-AC02 过滤、human 输出与空列表
+  103:### WP24-AC03 show 与未找到
+  109:### WP24-AC04 活会话保护
+  115:### WP24-AC05 未知会话无副作用
+  121:### WP24-AC06 `--all`、legacy 与损坏数据
+  127:### WP24-AC07 `/work` 列表面板与详情（含兼容）
+  133:### WP24-AC08 面板只读
+  139:### WP24-AC09 空/加载/错误态
+  145:### WP24-AC10 刷新代际与取消
+  151:### WP24-AC11 离线验收：文件族
+  157:### WP24-AC12 `tests_passed:`、空条件与未知 workdir 不可判定
+  163:### WP24-AC13 证据门 fail-closed
+  169:### WP24-AC14 `--ci` 单行输出
+  175:### WP24-AC15 审计包确定性与信封
+  181:### WP24-AC16 审计包内容完整性
+  187:### WP24-AC17 原子写与覆盖保护
+  193:### WP24-AC18 转录扫描有界且只读
+  199:### WP24-AC19 审计包跨入口一致（TUI 与 CLI 共用构建器）
+  205:### WP24-AC20 `kiana worktree create` 与 `--worktree` 启动创建
+  211:### WP24-AC21 slug、校验、帮助 golden
+  217:### WP24-AC22 脏工作区携带
+  223:### WP24-AC23 信任继承
+  229:### WP24-AC24 resume×worktree 与退出保留
+  235:### WP24-AC25 `kiana worktree list/remove`
+  241:### WP24-AC26 孤儿清扫 fail-closed
+  247:### WP24-AC27 drop-in 枚举与合并顺序
+  253:### WP24-AC28 非法 drop-in 不阻断启动
+  259:### WP24-AC29 优先级、策略与兼容
+  265:### WP24-AC30 macOS MDM
+  271:### WP24-AC31 Windows MDM
+  277:### WP24-AC32 Linux 无 MDM
+  283:### WP24-AC33 审计校验脚本
+  289:### WP24-AC34 CI 示例工作流
+  295:### WP24-AC35 权限拒绝的失败路径
+  301:### WP24-AC36 MDM 探测超时
+  307:### WP24-AC37 kill -9 后恢复与陈旧租约
+  313:### WP24-AC38 旧数据只读与回退

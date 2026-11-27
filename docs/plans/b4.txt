@@ -1,0 +1,200 @@
+799: impl Core {
+800:     // -- Hooks --------------------------------------------------------------
+802:     fn hook_runner
+807:     fn hook_input
+827:     async fn run_hook_event
+851:     fn emit_hook_notifications
+881:     fn queue_hook_context
+889:     fn take_hook_contexts
+901:     async fn pre_tool_use_hook
+967:     async fn approve_hook_ask
+983:     async fn post_tool_use_hook
+1015:     async fn permission_denied_hook
+1029:     async fn user_prompt_submit_hook
+1042:     async fn stop_hook
+1048:     async fn pre_compact_hook
+1062:     async fn post_compact_hook
+1080:     pub
+1088:     pub
+1093:     fn hook_audit_records
+1097:     // -- 工具钩子 ---------------------------------------------------------
+1103:     async fn before_tool_call
+1148:     fn checkpoint_before_mutating_tool
+1161:     fn record_tool_effects
+1192:     fn take_background_notification_messages
+1244:     fn ack_background_notification_message
+1288:     fn tool_is_builtin
+1297:     fn record_touched_for_tool_call
+1306:     async fn permission_before_tool_call
+1331:     async fn tool_permission_refusal
+1349:     fn set_permission_mode
+1381:     fn execution_policy
+1386:     fn sandbox_manager
+1391:     fn refresh_execution_policy
+1405:     fn refresh_execution_policy_and_tools
+1412:     fn builtin_tool_options
+1480:     fn apply_patch_settings
+1492:     fn builtin_tool_definitions
+1521:     fn task_tool_definition
+1532:     fn rebuild_builtin_tool_definitions
+1556:     fn config_fingerprint
+1561:     fn config_origin
+1578:     fn config_diagnostics
+1583:     fn set_permission_rules
+1616:     fn add_permission_rules
+1649:     fn add_permission_directory
+1654:     fn add_permission_directories
+1704:     fn permission_args
+1727:     async fn bash_refusal
+1752:     async fn refusal_for
+1765:     async fn permission_denied_message
+1793:     async fn safety_floor_refusal
+1815:     fn record_permission_audit
+1838:     async fn permission_refusal_inner
+1998:     async fn extension_before_tool_call
+2059:     async fn after_tool_call
+2221:     // -- 模型辅助 ---------------------------------------------------------
+2223:     fn current_model
+2227:     fn routed_model
+2242:     fn limits_model
+2249:     fn model_for_message
+2266:     fn record_selection
+2293:     fn exceeds_compaction_threshold
+2310:     fn compaction_settings
+2324:     fn is_retryable_error
+2337:     fn attach_recovery_context
+2393:     fn attach_hook_contexts
+2415:     async fn ensure_request_fits_context
+2464:     // -- prepareRequest 投影 ------------------------------------------------
+2471:     async fn prepare_request
+2691:     async fn compact_before_next_assistant_response
+2722:     // -- 压缩 ---------------------------------------------------------------
+2724:     fn estimate_messages_tokens
+2728:     async fn summarization_request_auth
+2826:     async fn required_request_auth
+2886:     fn summarization_retry_callbacks
+2924:     async fn run_default_compaction
+2961:     fn retry_policy
+2971:     fn clear_manual_compaction_state
+2976:     async fn emit_session_compact_failed
+2998:     async fn check_compaction
+3187:     async fn run_auto_compaction
+3614:     fn omit_recovery_attempt
+3677:     // -- 自动重试 ---------------------------------------------------------
+3679:     fn finish_cancelled_retry
+3694:     async fn prepare_retry
+3735:     fn abort_retry
+3741:     fn is_retrying
+3745:     // -- 运行后处理 ------------------------------------------------------
+3750:     async fn handle_post_agent_run
+3790:     async fn run_before_settle_boundary
+3896:     // -- 工具注册表 ------------------------------------------------------
+3898:     fn get_active_tool_names
+3908:     fn edit_tool_name
+3913:     fn canonical_tool_name
+3926:     fn allowlist_alias
+3940:     fn is_allowed_tool
+3957:     fn is_activatable
+3969:     fn tool_exposure
+3976:     fn get_callable_tools_for
+3988:     fn get_callable_tools
+3994:     fn is_declarable
+4001:     fn is_activated_on_registration
+4009:     fn normalize_prompt_snippet
+4033:     fn normalize_prompt_guidelines
+4052:     fn apply_tool_loadout
+4165:     fn set_active_tools
+4177:     fn set_active_tools_by_name
+4189:     fn initialize_memory_runtime
+4209:     fn sweep_subagent_workspaces
+4228:     fn register_isolation_state_dir
+4240:     fn refresh_memory_after_compaction
+4257:     fn rebuild_system_prompt
+4336:     fn prepare_prompt_and_tool_loadout
+4389:     fn normalize_build_options
+4427: struct RequestAuth {
+4435: struct SummarizationAuth {
+4444: struct SessionToolLoadout<'a> {
+4455: impl ToolLoadout for SessionToolLoadout<'_> {
+4456:     fn declared
+4459:     fn callable
+4462:     fn registered
+4465:     fn get_exposure
+4468:     fn get_namespace
+4471:     fn get_prompt_guidelines
+4479: impl Core {
+4481:     async fn execute_nested_tool_call
+4569:     async fn set_model_impl
+4626:     fn add_persisted_default_to_non_empty_scope
+4661:     fn thinking_level_for_model_switch
+4681:     fn available_thinking_levels
+4688:     fn supports_thinking
+4694:     fn set_thinking_level_impl
+4735:     async fn emit_model_select
+4756:     fn sync_queue_modes_from_settings
+4768:     fn get_context_usage_inner
+4819:     fn get_session_stats_inner
+4888:     fn get_last_assistant_text_inner
+4908: impl Core {
+4909:     // -- prompt / 运行循环 ------------------------------------------------
+4911:     fn prompt_templates_snapshot
+4920:     fn expand_skill_command
+5015:     fn emit_skill_expansion_error
+5027:     async fn try_execute_extension_command
+5044:     async fn run_input_handlers
+5070:     fn normalize_prompt_images
+5117:     fn queue_message
+5138:     fn throw_if_extension_command
+5156:     async fn queue_user_input
+5202:     async fn prompt
+5206:     async fn prompt_with_replay_session
+5354:     fn queue_streaming_prompt
+5376:     async fn send_custom_message
+5421:     async fn send_user_message
+5469:     async fn prepare_run
+5593:     async fn start_run
+5641:     async fn start_run_inner
+5745:     async fn continue_agent_if_ready
+5755:     async fn emit_agent_settled
+5810:     fn is_streaming_active
+5814:     fn clear_queue
+5822:     fn request_abort
+5836:     async fn abort
+5841:     fn abort_compaction
+5850:     fn abort_branch_summary
+5861:     async fn compact
+6283:     fn record_bash_result
+6311: impl Core {
+6315:     fn refresh_command_sources_from_loader
+6338:     fn sync_skill_definitions
+6349:     fn ensure_skill_tool
+6371:     fn skill_activation_ttl
+6389:     fn tool_annotations
+6397:     fn record_touched_paths
+6404:     fn plan_state_snapshot
+6415:     fn plan_prune_config
+6421:     fn plan_recovery
+6426:     fn observe_plan_custom_entry
+6434:     fn current_model_context_window
+6443:     fn skill_prompt_section
+6460:     fn end_skill_session
+6467:     fn artifact_store
+6486:     fn compaction_boundary_id
+6497:     fn enforce_aggregate_tool_result_budget
+6554: fn skill_definitions_match
+6563: fn plan_state_from_entries
+6579: fn apply_plan_entry_data
+6603: fn read_plan_content
+6618: fn transcript_for_context
+6653: fn provider_status_from_message
+6654:     fn is_boundary
+6687: fn assistant_error_is_retryable
+6715: fn stop_reason_label
+6733: fn skill_reader_for_tools
+6747: fn skill_definitions_from_skills
+6771: // ============================================================================
+6772: // AgentSession
+6773: // ============================================================================
+6779: #[derive
+6780: pub struct AgentSession {
+6795: impl AgentSession {

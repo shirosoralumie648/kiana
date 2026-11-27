@@ -1,0 +1,52 @@
+[G1] Work 在通知未能投递时是否继续、降级还是阻塞：本地实现（deer-flow 的 model 文档明确执行状态与投递状态独立、AutoGPT、open-swe）都没有让 Work 等待用户 ack，也没有任何产品文档描述 agent 的 Work 会因通知失败而暂停；这个产品裁决需要 Kiana 自己做（证据只支持“Work 不阻塞，只有 approval 决策本身阻塞”）。
+
+[G2] 跨渠道升级顺序与时限：只找到 open-swe 的单级 app→Slack（60s/8h），没有 TUI→桌面→邮件→IM 多级升级链、升级上限、安静时段或用户偏好优先级的证据。
+
+[G3] 按 principal / Work 可见性裁剪通知正文：deer-flow 只做正则脱敏（URL userinfo/Authorization/Cookie/Digest），GitHub/Slack 依赖频道成员 ACL；没有找到 agent 产品在生成通知正文时做逐主体可见性投影或字段级裁剪的先例。
+
+[G4] 深链版本绑定到具体 verification/approval：A2A 只规定携带 taskId 后 GetTask；没有找到针对 superseded approval/verification 的稳定深链或防重放证据。PagerDuty 的 dedup_key 过期/ack 语义未能打开官方页（docs.pagerduty.com 与 support.pagerduty.com 均 404），因此无法作为 opened-source 引用。
+
+[G5] 多设备“只打扰一次”：GitHub 提供服务器端 thread read state 与轮询，但没有任何来源证明第二台设备不会重复弹通知；需要自建 per-device shown/ack 注册表，或明确接受重复打扰，找不到现成机制。
+
+[G6] 跨 Work 的通知风暴抑制：只找到 per-recipient daily cap（AutoGPT）与 digest/batch window（Novu/Knock），没有跨多个并发 Work 的全局令牌桶、优先级抢占或“每个 Work 每分钟最多 N 条”的证据。
+
+[G7] TUI OSC/BEL 与桌面 toast 没有回执：这些通道最多只能证明“已交给终端/OS”，Knock 也只说 push/chat 不超过 sent；无法从证据确定 Kiana 应把 TUI 通知算作 sent 还是 delivered，需要产品定义。
+
+[G8] APNs 细节未验证：WebFetch 只返回页面标题，未能确认 payload、优先级、collapse-id/thread-id 等具体字段与合并语义，因此未引用；若要 iOS 推送需另查官方文档。
+
+[G9] 本次 WebSearch 配额只成功执行 1 次（会话共享 200 次限制），产品证据主要靠直接抓取官方文档与站点地图获得，可能遗漏未公开 URL 的官方页面或工程博客。
+
+[G10] 2024–2026 的通知/告警投递文献未能系统检索：本会话共享 WebSearch 配额已耗尽，只直接抓取了已知的经典论文与标准；因此本报告不能声称覆盖最新研究，recency 是明确缺口。
+
+[G11] 没有找到针对编码 Agent / Work 审批通知的实证研究（用户看到 approval 通知后多久决策、合适的合并窗口、通知失败后是否继续工作）；现有结论来自人类中断研究、临床警报研究和消息协议的类比。
+
+[G12] 没有测量数据支持具体的合并窗口、每 principal 的通知预算、升级阶梯超时值；本报告给出的 60s/3–5min/TTL 分数只是设计起点，需要用 Kiana 真实事件率做实验。
+
+[G13] 没有找到 Agent 产物/审批 deep link 的版本化研究；Memento/URI 工作针对 web 资源，无法证明在 approval args_digest/policy_version 场景下的可用性。
+
+[G14] 没有找到按 principal 裁剪通知正文的实证（可用性、泄露率、用户是否理解被裁剪内容）；DIFC 只提供机制与类型保证，不提供产品层证据。
+
+[G15] CRDT / session guarantees 的原始论文（如 Terry 1994）未能打开（HAL 403），多设备收敛设计主要依据 Matrix/XEP 的协议语义，缺少 CRDT 层面的形式保证。
+
+[G16] FCM collapse key、Kafka 持久化、Tail at Scale、DBOS、Horvitz 的部分数字未能从可打开的一手来源核实，已排除而不是引用；因此 coalescing/延迟数字只来自 RFC 8030、APNs 和 AWS 模拟。
+
+[G17] APNs/FCM 的离线 collapse 行为可能随平台版本变化；本报告依据抓取时的公开文档，未做跨版本、跨厂商实测。
+
+[G18] 未验证：通知失败是否应阻塞 Work。本报告基于 End-to-End 论证和 approval TTL 建议“不阻塞、显式降级/过期”，这是设计判断而非实验结论，需要产品层拍板。
+
+[G19] 多端已读折叠没有找到定量证据：未发现测量跨设备 ack 收敛速度、重复提醒率或 badge 一致性的研究/基准；Matrix 规范只显示 read receipt 是 ephemeral 事件，未说明持久化与跨设备保证。需要 Kiana 自测多端 ack 竞态与离线设备收敛。
+
+[G20] 合并/摘要式通知对决策正确率的影响没有直接对照实验：临床 alert fatigue 是有力类比，但不是 agent-work 场景；未找到把多条 Work 事件合并为一条摘要后误判完成率/漏看关键失败变化的测量。
+
+[G21] fallback 升级时限（open-swe 的 60s/8h）没有公开依据：未找到比较不同升级延迟对重复打扰、用户信任、MTTR 影响的研究或事故报告；本模块只能先按 approval TTL 与用户活跃状态设定，再用审计数据调参。
+
+[G22] 未找到 agent/编码助手产品中 notification storm 导致故障或数据丢失的公开复盘；AWS 2021 是相邻的监控/重试风暴证据，不是通知投递系统本身的事故。
+
+[G23] 未找到锁屏预览/通知正文泄露的定量研究（Android lock-screen 文档抓取 404），因此正文按 principal 裁剪只能从 Work ownerConversationId/WorkReference 模型推导，缺少可引用的泄露率或用户研究。
+
+[G24] 移动通知日常量与忽略率的经典数字（如 Pielot 2014 的每天 60+ 条、多数未即时查看）未能核实：论文 PDF 返回 404，本条未采用其数字，保留为未核实线索。
+
+[G25] 未找到 agent 产品中深链钓鱼、旧审批深链被利用或跨 Work 权限提升的公开案例；RFC 7636 与 Android App Links 提供的是通用移动安全/路由证据，不是本类产品的实证。
+
+[G26] 未找到通知正文按 principal 裁剪的合规标准或判例（例如哪些证据定位/文件名可出现在系统通知），需要后续从权限模型与审计要求自行定义。
+

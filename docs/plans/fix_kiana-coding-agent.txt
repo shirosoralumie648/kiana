@@ -1,0 +1,527 @@
+    Finished `test` profile [unoptimized] target(s) in 1.43s
+────────────
+ Nextest run ID f855f6b3-35fc-47bc-be36-eb3adaa8dab0 with nextest profile: default
+    Starting 521 tests across 31 binaries (5 tests skipped)
+        PASS [   0.014s] (  1/521) kiana-coding-agent app::tests::default_and_accept_edits_map_to_workspace_write_with_add_dirs
+        PASS [   0.015s] (  2/521) kiana-coding-agent app::tests::read_only_permission_mode_maps_to_read_only_sandbox
+        PASS [   0.017s] (  3/521) kiana-coding-agent app::tests::empty_session_value_is_falsy_for_conflict_validation
+        PASS [   0.017s] (  4/521) kiana-coding-agent app::tests::resolve_app_mode_matches_ts_precedence
+        PASS [   0.017s] (  5/521) kiana-coding-agent app::tests::bypass_permission_mode_maps_to_danger_full_access
+        PASS [   0.019s] (  6/521) kiana-coding-agent app::tests::settings_and_cli_flags_produce_the_effective_permission_mode
+        PASS [   0.019s] (  7/521) kiana-coding-agent app::tests::sandbox_none_disables_the_process_default
+        PASS [   0.023s] (  8/521) kiana-coding-agent app::tests::cron_settings_object_enables_startup_with_dir_and_interval
+        PASS [   0.024s] (  9/521) kiana-coding-agent app::tests::cli_http_proxy_takes_precedence_over_user_settings
+        PASS [   0.028s] ( 10/521) kiana-coding-agent app::tests::plain_runtime_metadata_command_requires_no_mode_and_no_print
+        PASS [   0.032s] ( 11/521) kiana-coding-agent app::tests::print_output_mode_maps_json_only
+        PASS [   0.032s] ( 12/521) kiana-coding-agent app::tests::environment_enables_cron_only_when_settings_say_nothing
+        PASS [   0.033s] ( 13/521) kiana-coding-agent app::tests::explicit_sandbox_policy_env_wins_over_permission_mode
+        PASS [   0.033s] ( 14/521) kiana-coding-agent app::tests::explicit_empty_cli_http_proxy_overrides_user_settings
+        PASS [   0.033s] ( 15/521) kiana-coding-agent app::tests::empty_fork_value_is_treated_as_absent
+        PASS [   0.016s] ( 16/521) kiana-coding-agent cli::args::tests::settings_stdin_policy_matrix
+        PASS [   0.016s] ( 17/521) kiana-coding-agent cli::list_models::tests::format_token_count_matches_js_to_fixed_semantics
+        PASS [   0.021s] ( 18/521) kiana-coding-agent app::tests::stdin_eof_detection_matches_node_stream_end_semantics
+        PASS [   0.019s] ( 19/521) kiana-coding-agent app::tests::truthy_env_flag_matches_ts
+        PASS [   0.038s] ( 20/521) kiana-coding-agent app::tests::explicit_settings_disable_overrides_the_environment
+        PASS [   0.025s] ( 21/521) kiana-coding-agent app::tests::stdin_eof_detection_handles_redirected_regular_files
+        PASS [   0.017s] ( 22/521) kiana-coding-agent cli::project_trust::tests::maps_app_modes_to_extension_modes
+        PASS [   0.024s] ( 23/521) kiana-coding-agent cli::project_trust::tests::interactive_notify_is_a_no_op
+        PASS [   0.020s] ( 24/521) kiana-coding-agent cli::project_trust::tests::non_interactive_notify_writes_to_stderr
+        PASS [   0.025s] ( 25/521) kiana-coding-agent app::tests::untrusted_project_permissions_do_not_loosen_mcp_sandbox
+        PASS [   0.020s] ( 26/521) kiana-coding-agent cli::project_trust::tests::non_interactive_select_confirm_input_short_circuit
+        PASS [   0.015s] ( 27/521) kiana-coding-agent cli::setup::tests::node_fs_error_messages_match_node_libuv_text
+        PASS [   0.021s] ( 28/521) kiana-coding-agent cli::project_trust::tests::views_share_has_ui_and_mode
+        PASS [   0.016s] ( 29/521) kiana-coding-agent cli::startup_ui::tests::default_environment_reads_first_run_flag_and_agent_dir
+        PASS [   0.018s] ( 30/521) kiana-coding-agent cli::startup_ui::tests::first_time_setup_returns_false_when_first_run_disabled
+        PASS [   0.022s] ( 31/521) kiana-coding-agent cli::startup_ui::tests::apply_result_writes_theme_analytics_and_default_model
+        PASS [   0.024s] ( 32/521) kiana-coding-agent cli::startup_ui::tests::apply_result_without_a_model_keeps_existing_defaults
+        PASS [   0.013s] ( 33/521) kiana-coding-agent cli::startup_ui::tests::fork_distribution_never_runs_first_time_setup
+        PASS [   0.018s] ( 34/521) kiana-coding-agent cli::startup_ui::tests::first_time_setup_returns_false_when_settings_exist
+        PASS [   0.015s] ( 35/521) kiana-coding-agent cli::startup_ui::tests::first_time_setup_returns_false_with_custom_agent_dir
+        PASS [   0.027s] ( 36/521) kiana-coding-agent cli::setup::tests::fatal_startup_error_exits_with_status_one
+        PASS [   0.026s] ( 37/521) kiana-coding-agent cli::setup::tests::writes_stdout_synchronously_before_process_exit
+        PASS [   0.015s] ( 38/521) kiana-coding-agent cli::startup_ui::tests::first_time_setup_returns_true_for_official_environment
+        PASS [   0.031s] ( 39/521) kiana-coding-agent cli::startup_ui::tests::create_startup_tui_failure_exits_with_status_one
+        PASS [   0.014s] ( 40/521) kiana-coding-agent cli::startup_ui::tests::official_distribution_requires_all_three_names
+        PASS [   0.016s] ( 41/521) kiana-coding-agent cli::startup_ui::tests::terminal_color_repaint_is_differential_and_keeps_scrollback
+        PASS [   0.016s] ( 42/521) kiana-coding-agent cron::runner::tests::cron_worker_consumes_channel_requests_and_replies
+        PASS [   0.017s] ( 43/521) kiana-coding-agent cron::runner::tests::cron_loop_exits_when_shutdown_is_already_set
+        PASS [   0.039s] ( 44/521) kiana-coding-agent cli::startup_ui::tests::create_startup_tui_raises_a_fatal_startup_error
+        PASS [   0.020s] ( 45/521) kiana-coding-agent cli::startup_ui::tests::startup_theme_resolution_errors_are_propagated
+        PASS [   0.020s] ( 46/521) kiana-coding-agent cron::schedule::tests::cron_full_range_fields_count_as_wildcards
+        PASS [   0.024s] ( 47/521) kiana-coding-agent cron::runner::tests::cron_loop_ticks_immediately_and_stops_on_shutdown
+        PASS [   0.046s] ( 48/521) kiana-coding-agent cli::startup_ui::tests::clear_startup_tui_renders_the_erased_frame_before_stop
+        PASS [   0.018s] ( 49/521) kiana-coding-agent cron::schedule::tests::cron_rejects_invalid_expressions
+        PASS [   0.032s] ( 50/521) kiana-coding-agent cli::startup_ui::tests::load_themes_skips_disabled_and_duplicates
+        PASS [   0.021s] ( 51/521) kiana-coding-agent cron::schedule::tests::cron_next_run_respects_fields
+        PASS [   0.012s] ( 52/521) kiana-coding-agent cron::schedule::tests::every_aligns_to_epoch_multiples
+        PASS [   0.016s] ( 53/521) kiana-coding-agent cron::schedule::tests::cron_timezone_offset_applies
+        PASS [   0.018s] ( 54/521) kiana-coding-agent cron::schedule::tests::cron_steps_require_star_or_range_and_never_overflow
+        PASS [   0.014s] ( 55/521) kiana-coding-agent cron::schedule::tests::invalid_object_combination_is_rejected
+        PASS [   0.017s] ( 56/521) kiana-coding-agent cron::schedule::tests::cron_weekday_range_and_dom_or_semantics
+        PASS [   0.016s] ( 57/521) kiana-coding-agent cron::schedule::tests::parses_intervals_with_units_and_combinations
+        PASS [   0.020s] ( 58/521) kiana-coding-agent cron::schedule::tests::schedule_specs_compile_to_expected_shapes
+        PASS [   0.016s] ( 59/521) kiana-coding-agent cron::scheduler::tests::delivery_is_claimed_once_and_unknown_after_owner_death
+        PASS [   0.015s] ( 60/521) kiana-coding-agent cron::scheduler::tests::expired_pending_slot_is_missed_not_dispatched
+        PASS [   0.016s] ( 61/521) kiana-coding-agent cron::scheduler::tests::dispatch_failure_is_recorded_as_failed
+        PASS [   0.021s] ( 62/521) kiana-coding-agent cron::schedule::tests::unsupported_timezone_is_an_error
+        PASS [   0.016s] ( 63/521) kiana-coding-agent cron::scheduler::tests::dead_owner_execution_becomes_unknown_and_is_never_redelivered
+        PASS [   0.058s] ( 64/521) kiana-coding-agent cli::startup_ui::tests::invalid_registered_theme_names_are_propagated
+        PASS [   0.017s] ( 65/521) kiana-coding-agent cron::scheduler::tests::missing_next_run_is_initialized_on_first_tick
+        PASS [   0.018s] ( 66/521) kiana-coding-agent cron::scheduler::tests::live_owner_execution_is_left_alone
+        PASS [   0.016s] ( 67/521) kiana-coding-agent cron::scheduler::tests::next_run_at_and_pending_slot_are_persisted_before_dispatch
+        PASS [   0.016s] ( 68/521) kiana-coding-agent cron::scheduler::tests::one_shot_fires_once_and_stops
+        PASS [   0.016s] ( 69/521) kiana-coding-agent cron::scheduler::tests::script_escaping_managed_directory_is_rejected_by_validation
+        PASS [   0.018s] ( 70/521) kiana-coding-agent cron::scheduler::tests::overdue_jobs_are_missed_and_next_run_uses_catch_up_clamp
+        PASS [   0.015s] ( 71/521) kiana-coding-agent cron::store::tests::memory_store_cas_advances_version_and_rejects_stale_writes
+        PASS [   0.015s] ( 72/521) kiana-coding-agent cron::store::tests::job_validation_rejects_bad_ids_and_relative_workdirs
+        PASS [   0.019s] ( 73/521) kiana-coding-agent cron::scheduler::tests::pending_slot_without_execution_is_recovered_exactly_once
+        PASS [   0.014s] ( 74/521) kiana-coding-agent cron::time::tests::fixed_offsets_parse
+        PASS [   0.014s] ( 75/521) kiana-coding-agent cron::time::tests::civil_conversions_round_trip
+        PASS [   0.014s] ( 76/521) kiana-coding-agent cron::store::tests::script_paths_cannot_escape_managed_directory
+        PASS [   0.017s] ( 77/521) kiana-coding-agent cron::store::tests::process_fingerprint_detects_pid_reuse_via_start_time
+        PASS [   0.026s] ( 78/521) kiana-coding-agent cron::store::tests::file_store_rejects_path_like_ids
+        PASS [   0.013s] ( 79/521) kiana-coding-agent cron::time::tests::parses_iso_variants
+        PASS [   0.015s] ( 80/521) kiana-coding-agent cron::time::tests::formats_utc
+        PASS [   0.012s] ( 81/521) kiana-coding-agent doctor::tests::config_file_states_map_to_expected_statuses
+        PASS [   0.015s] ( 82/521) kiana-coding-agent cron::time::tests::malformed_offsets_do_not_panic_on_char_boundaries
+        PASS [   0.015s] ( 83/521) kiana-coding-agent doctor::tests::auth_probe_never_retains_secret_values
+        PASS [   0.014s] ( 84/521) kiana-coding-agent doctor::tests::crash_check_reports_only_counts
+        PASS [   0.017s] ( 85/521) kiana-coding-agent cron::time::tests::rejects_invalid_timestamps
+        PASS [   0.016s] ( 86/521) kiana-coding-agent doctor::tests::auth_reports_configuration_without_any_values
+        PASS [   0.038s] ( 87/521) kiana-coding-agent cron::store::tests::file_store_persists_across_instances_and_cas
+        PASS [   0.018s] ( 88/521) kiana-coding-agent doctor::tests::crash_probe_requires_a_top_level_array
+        PASS [   0.013s] ( 89/521) kiana-coding-agent doctor::tests::disk_check_uses_the_one_gib_threshold
+        PASS [   0.012s] ( 90/521) kiana-coding-agent doctor::tests::format_bytes_uses_binary_units
+        PASS [   0.014s] ( 91/521) kiana-coding-agent doctor::tests::long_details_are_single_line_and_truncated
+        PASS [   0.013s] ( 92/521) kiana-coding-agent doctor::tests::models_states_report_provider_counts
+        PASS [   0.015s] ( 93/521) kiana-coding-agent doctor::tests::logging_check_honors_off_and_invalid_env_values
+        PASS [   0.017s] ( 94/521) kiana-coding-agent doctor::tests::exit_code_is_one_only_when_something_fails
+        PASS [   0.018s] ( 95/521) kiana-coding-agent doctor::tests::json_syntax_errors_drop_the_excerpt_but_keep_the_position
+        PASS [   0.015s] ( 96/521) kiana-coding-agent doctor::tests::path_info_probes_do_not_create_directories
+        PASS [   0.017s] ( 97/521) kiana-coding-agent doctor::tests::migration_errors_do_not_echo_the_top_level_value
+        PASS [   0.015s] ( 98/521) kiana-coding-agent doctor::tests::sandbox_evaluation_tracks_policy_and_backend_availability
+        PASS [   0.054s] ( 99/521) kiana-coding-agent cron::store::tests::file_store_delivery_is_claimed_at_most_once
+        PASS [   0.017s] (100/521) kiana-coding-agent doctor::tests::report_lists_every_check_with_status_and_summary
+        PASS [   0.018s] (101/521) kiana-coding-agent doctor::tests::serde_string_values_are_redacted_from_error_text
+        PASS [   0.016s] (102/521) kiana-coding-agent doctor::tests::session_dir_check_rejects_files_and_unwritable_parents
+        PASS [   0.015s] (103/521) kiana-coding-agent doctor::tests::terminal_warns_only_on_a_tty_with_limited_term
+        PASS [   0.016s] (104/521) kiana-coding-agent doctor::tests::session_dir_precedence_matches_startup_order
+        PASS [   0.016s] (105/521) kiana-coding-agent doctor::tests::status_labels_and_prefixes_are_stable
+        PASS [   0.014s] (106/521) kiana-coding-agent doctor::tests::version_check_uses_the_package_version
+        PASS [   0.014s] (107/521) kiana-coding-agent ide::lockfile::tests::pidless_lockfiles_are_not_deleted_by_cleanup
+        PASS [   0.017s] (108/521) kiana-coding-agent ide::lockfile::tests::filename_port_overrides_json_port
+        PASS [   0.018s] (109/521) kiana-coding-agent ide::lockfile::tests::parses_json_and_legacy_lockfiles
+        PASS [   0.015s] (110/521) kiana-coding-agent ide::lockfile::tests::unparseable_lockfiles_are_removed_by_cleanup
+        PASS [   0.018s] (111/521) kiana-coding-agent ide::lockfile::tests::process_liveness_for_current_and_impossible_pids
+        PASS [   0.029s] (112/521) kiana-coding-agent ide::lockfile::tests::discovers_only_live_matching_workspaces_and_sorts_by_mtime
+        PASS [   0.016s] (113/521) kiana-coding-agent ide::protocol::tests::accepted_response_returns_user_final_content
+        PASS [   0.035s] (114/521) kiana-coding-agent doctor::tests::settings_probe_matches_runtime_loading_semantics
+        PASS [   0.016s] (115/521) kiana-coding-agent ide::protocol::tests::auth_failure_does_not_leak_token
+        PASS [   0.018s] (116/521) kiana-coding-agent ide::lockfile::tests::workspace_parent_directory_matches_child
+        PASS [   0.019s] (117/521) kiana-coding-agent ide::protocol::tests::accepted_without_content_falls_back_to_proposed_content
+        PASS [   0.014s] (118/521) kiana-coding-agent ide::protocol::tests::json_rpc_id_mismatch_is_rejected
+        PASS [   0.016s] (119/521) kiana-coding-agent ide::protocol::tests::http_transport_sends_bearer_and_parses_json_rpc
+        PASS [   0.017s] (120/521) kiana-coding-agent ide::protocol::tests::http_transport_parses_sse_response
+        PASS [   0.143s] (121/521) kiana-coding-agent cron::runner::tests::dispatcher_executes_managed_script_and_forwards_turn_fields
+        PASS [   0.016s] (122/521) kiana-coding-agent ide::protocol::tests::small_context_is_not_truncated
+        PASS [   0.015s] (123/521) kiana-coding-agent ide::protocol::tests::transport_failure_cancels_pending_entry
+        PASS [   0.145s] (124/521) kiana-coding-agent cron::runner::tests::failed_script_marks_execution_failed_and_does_not_run_a_turn
+        PASS [   0.018s] (125/521) kiana-coding-agent ide::protocol::tests::rejected_response_is_not_an_error
+        PASS [   0.033s] (126/521) kiana-coding-agent ide::protocol::tests::context_update_is_sent_as_notification_with_capped_payload
+        PASS [   0.020s] (127/521) kiana-coding-agent ide::protocol::tests::read_only_diff_degrades_explicitly_without_any_request
+        PASS [   0.015s] (128/521) kiana-coding-agent ide::startup::tests::empty_directory_means_no_ide
+        PASS [   0.040s] (129/521) kiana-coding-agent ide::protocol::tests::context_update_caps_files_and_bytes
+        PASS [   0.021s] (130/521) kiana-coding-agent ide::startup::tests::dead_pid_lockfile_is_cleaned_instead_of_connected
+        PASS [   0.017s] (131/521) kiana-coding-agent ide::startup::tests::ide_diff_notifications_resolve_the_global_broker
+        PASS [   0.018s] (132/521) kiana-coding-agent migrations::tests::deprecation_warnings_are_silent_when_empty
+        PASS [   0.042s] (133/521) kiana-coding-agent ide::protocol::tests::diff_rejected_notification_resolves_pending
+        PASS [   0.018s] (134/521) kiana-coding-agent migrations::tests::deprecation_warnings_print_the_exact_plain_lines
+        PASS [   0.016s] (135/521) kiana-coding-agent migrations::tests::stringify_pretty_escapes_strings_like_js
+        PASS [   0.016s] (136/521) kiana-coding-agent migrations::tests::stringify_pretty_formats_numbers_like_js
+        PASS [   0.172s] (137/521) kiana-coding-agent cli::startup_ui::tests::late_terminal_color_reply_applies_without_reentering_the_ui_borrow
+        PASS [   0.013s] (138/521) kiana-coding-agent package_manager_cli::tests::derives_update_targets_in_order
+        PASS [   0.015s] (139/521) kiana-coding-agent package_manager_cli::tests::defaults_update_target_to_self_with_skipped_note
+        PASS [   0.018s] (140/521) kiana-coding-agent migrations::tests::stringify_pretty_matches_json_stringify_for_objects_and_arrays
+        PASS [   0.015s] (141/521) kiana-coding-agent package_manager_cli::tests::detects_missing_and_duplicate_extension_values
+        PASS [   0.017s] (142/521) kiana-coding-agent package_manager_cli::tests::first_unknown_option_wins
+        PASS [   0.020s] (143/521) kiana-coding-agent package_manager_cli::tests::detects_update_conflicts
+        PASS [   0.017s] (144/521) kiana-coding-agent package_manager_cli::tests::help_flag_stops_parsing_into_help
+        PASS [   0.016s] (145/521) kiana-coding-agent package_manager_cli::tests::help_text_matches_typescript_goldens
+        PASS [   0.015s] (146/521) kiana-coding-agent package_manager_cli::tests::managed_lock_heartbeat_keeps_a_live_lock_fresh
+        PASS [   0.022s] (147/521) kiana-coding-agent package_manager_cli::tests::encode_uri_component_escapes_like_javascript
+        PASS [   0.013s] (148/521) kiana-coding-agent package_manager_cli::tests::second_positional_argument_is_invalid
+        PASS [   0.049s] (149/521) kiana-coding-agent ide::protocol::tests::pending_diff_is_resolved_by_diff_accepted_notification
+        PASS [   0.015s] (150/521) kiana-coding-agent package_manager_cli::tests::model_catalog_refresh_uses_the_exact_create_and_refresh_options
+        PASS [   0.018s] (151/521) kiana-coding-agent package_manager_cli::tests::parses_install_options
+        PASS [   0.018s] (152/521) kiana-coding-agent package_manager_cli::tests::touch_lock_refreshes_the_lock_directory_mtime
+        PASS [   0.015s] (153/521) kiana-coding-agent package_manager_cli::tests::usage_strings_are_verbatim
+        PASS [   0.024s] (154/521) kiana-coding-agent package_manager_cli::tests::manages_release_version_regex
+        PASS [   0.023s] (155/521) kiana-coding-agent package_manager_cli::tests::parses_each_command_and_uninstall_alias
+        PASS [   0.026s] (156/521) kiana-coding-agent package_manager_cli::tests::signal_names_match_node_for_the_full_linux_signal_table
+        PASS [   0.018s] (157/521) kiana-coding-agent web::fetch::tests::html_to_text_strips_scripts_styles_and_tags
+        PASS [   0.017s] (158/521) kiana-coding-agent web::fetch::tests::long_pages_are_truncated_to_ten_thousand_chars
+        PASS [   0.020s] (159/521) kiana-coding-agent web::fetch::tests::fetches_in_parallel_and_returns_pages_in_input_order
+        PASS [   0.022s] (160/521) kiana-coding-agent package_manager_cli::tests::treats_empty_string_arguments_as_absent_like_javascript
+        PASS [   0.022s] (161/521) kiana-coding-agent web::fetch::tests::blocked_redirect_final_url_is_rejected
+        PASS [   0.019s] (162/521) kiana-coding-agent web::fetch::tests::panicking_transport_reports_the_url_in_input_order
+        PASS [   0.017s] (163/521) kiana-coding-agent web::fetch::tests::private_and_metadata_urls_never_reach_the_transport
+        PASS [   0.022s] (164/521) kiana-coding-agent web::fetch::tests::too_many_urls_are_reported_without_calling_transport
+        PASS [   0.020s] (165/521) kiana-coding-agent web::fetch::tests::truncates_on_char_boundaries
+        PASS [   0.021s] (166/521) kiana-coding-agent web::fetch::tests::unsupported_content_type_is_a_per_url_failure
+        PASS [   0.016s] (167/521) kiana-coding-agent web::http::tests::redirect_to_metadata_is_rejected_before_the_next_hop_is_sent
+        PASS [   0.024s] (168/521) kiana-coding-agent web::http::tests::cross_origin_redirect_strips_headers_and_body
+        PASS [   0.022s] (169/521) kiana-coding-agent web::http::tests::redirect_loop_is_bounded
+        PASS [   0.019s] (170/521) kiana-coding-agent web::search::tests::brave_response_is_normalized
+        PASS [   0.018s] (171/521) kiana-coding-agent web::search::tests::chain_max_retries_caps_global_retry_budget
+        PASS [   0.019s] (172/521) kiana-coding-agent web::search::tests::all_failures_produce_actionable_error_with_engine_and_reason
+        PASS [   0.020s] (173/521) kiana-coding-agent web::http::tests::relative_redirects_are_resolved_and_followed
+        PASS [   0.018s] (174/521) kiana-coding-agent web::search::tests::non_2xx_auth_failure_is_not_retried
+        PASS [   0.021s] (175/521) kiana-coding-agent web::search::tests::normalize_item_accepts_case_insensitive_schemes
+        PASS [   0.020s] (176/521) kiana-coding-agent web::search::tests::google_and_bing_responses_share_the_same_schema
+        PASS [   0.021s] (177/521) kiana-coding-agent web::search::tests::encodes_queries_without_ambiguous_characters
+        PASS [   0.023s] (178/521) kiana-coding-agent web::search::tests::primary_failure_falls_back_to_next_engine_with_same_schema
+        PASS [   0.019s] (179/521) kiana-coding-agent web::search::tests::unavailable_engine_is_skipped_without_request
+        PASS [   0.016s] (180/521) kiana-coding-agent web::ssrf::tests::accepts_public_http_and_https
+        PASS [   0.029s] (181/521) kiana-coding-agent web::search::tests::results_are_truncated_to_config_limit
+        PASS [   0.016s] (182/521) kiana-coding-agent web::ssrf::tests::ipv6_and_ports_round_trip
+        PASS [   0.025s] (183/521) kiana-coding-agent web::search::tests::retryable_engine_is_retried_three_times_before_fallback
+        PASS [   0.018s] (184/521) kiana-coding-agent web::ssrf::tests::loopback_can_be_allowed_for_explicit_local_use
+        PASS [   0.020s] (185/521) kiana-coding-agent web::ssrf::tests::address_classification_matches_ranges
+        PASS [   0.017s] (186/521) kiana-coding-agent web::ssrf::tests::redirect_targets_are_revalidated_with_actionable_error
+        PASS [   0.019s] (187/521) kiana-coding-agent web::ssrf::tests::literal_ip_resolution_does_not_need_network
+        PASS [   0.019s] (188/521) kiana-coding-agent web::ssrf::tests::rejects_non_http_schemes_and_credentials
+        PASS [   0.018s] (189/521) kiana-coding-agent web::tools::cancellation_tests::work_runs_without_a_signal
+        PASS [   0.019s] (190/521) kiana-coding-agent web::ssrf::tests::rejects_private_link_local_and_metadata_literals
+        PASS [   0.022s] (191/521) kiana-coding-agent web::tools::cancellation_tests::cancelled_signal_wins_over_ready_work
+        PASS [   0.051s] (192/521) kiana-coding-agent web::http::tests::guarded_client_builds
+        PASS [   0.012s] (193/521) kiana-coding-agent::args audit_invalid_tui_mode_consumes_the_value
+        PASS [   0.011s] (194/521) kiana-coding-agent::args audit_print_treats_triple_dash_as_message
+        PASS [   0.010s] (195/521) kiana-coding-agent::args audit_single_dash_and_multi_char_short_options_are_whole_token_errors
+        PASS [   0.011s] (196/521) kiana-coding-agent::args audit_name_consumes_a_leading_dash_value
+        PASS [   0.012s] (197/521) kiana-coding-agent::args audit_tools_error_leaves_tools_unset
+        PASS [   0.012s] (198/521) kiana-coding-agent::args audit_unknown_equals_split_applies_to_any_long_option
+        PASS [   0.021s] (199/521) kiana-coding-agent web::tools::tests::tool_definitions_have_object_schemas
+        PASS [   0.014s] (200/521) kiana-coding-agent::args audit_trailing_value_options_fall_into_unknown_long_branch
+        PASS [   0.014s] (201/521) kiana-coding-agent::args audit_unknown_long_option_does_not_consume_at_or_dash_values
+        PASS [   0.022s] (202/521) kiana-coding-agent web::tools::tests::web_search_default_activation_follows_api_key_presence
+        PASS [   0.028s] (203/521) kiana-coding-agent web::tools::tests::fetch_params_accept_url_or_urls
+        PASS [   0.010s] (204/521) kiana-coding-agent::args does_not_consume_options_after_p_as_prompts
+        PASS [   0.012s] (205/521) kiana-coding-agent::args config_flags_preserve_argv_order_and_parse_forms
+        PASS [   0.026s] (206/521) kiana-coding-agent web::tools::tests::web_fetch_is_active_by_default
+        PASS [   0.011s] (207/521) kiana-coding-agent::args does_not_recognize_the_old_ui_mode_flag
+        PASS [   0.014s] (208/521) kiana-coding-agent::args captures_unknown_long_flags_with_equals_syntax
+        PASS [   0.017s] (209/521) kiana-coding-agent::args captures_unknown_boolean_long_flags
+        PASS [   0.018s] (210/521) kiana-coding-agent::args does_not_consume_another_option_as_a_mode_value
+        PASS [   0.018s] (211/521) kiana-coding-agent::args captures_unknown_long_flags_with_string_values
+        PASS [   0.023s] (212/521) kiana-coding-agent::args audit_unknown_flag_with_empty_equals_value
+        PASS [   0.011s] (213/521) kiana-coding-agent::args invalid_permission_mode_is_an_error
+        PASS [   0.017s] (214/521) kiana-coding-agent::args help_matches_ts_cli_golden
+        PASS [   0.022s] (215/521) kiana-coding-agent::args config_value_flags_report_missing_values
+        PASS [   0.013s] (216/521) kiana-coding-agent::args name_works_alongside_other_flags
+        PASS [   0.012s] (217/521) kiana-coding-agent::args invalid_permission_rule_is_an_error
+        PASS [   0.011s] (218/521) kiana-coding-agent::args normalizes_display_names_and_rejects_whitespace_only_values
+        PASS [   0.013s] (219/521) kiana-coding-agent::args no_config_rejects_value
+        PASS [   0.015s] (220/521) kiana-coding-agent::args help_with_extensions_matches_ts_golden
+        PASS [   0.014s] (221/521) kiana-coding-agent::args ignores_empty_entries_in_models
+        PASS [   0.021s] (222/521) kiana-coding-agent::args empty_extension_flags_and_none_are_identical
+        PASS [   0.012s] (223/521) kiana-coding-agent::args parses_append_system_prompt
+        PASS [   0.013s] (224/521) kiana-coding-agent::args parses_api_key
+        PASS [   0.012s] (225/521) kiana-coding-agent::args parses_approve
+        PASS [   0.013s] (226/521) kiana-coding-agent::args parses_budget_and_loop_guard_flags
+        PASS [   0.011s] (227/521) kiana-coding-agent::args parses_continue_flag
+        PASS [   0.013s] (228/521) kiana-coding-agent::args parses_c_shorthand
+        PASS [   0.012s] (229/521) kiana-coding-agent::args parses_e_shorthand
+        PASS [   0.011s] (230/521) kiana-coding-agent::args parses_fullscreen_mode
+        PASS [   0.012s] (231/521) kiana-coding-agent::args parses_help_flag
+        PASS [   0.013s] (232/521) kiana-coding-agent::args parses_fork
+        PASS [   0.013s] (233/521) kiana-coding-agent::args parses_h_shorthand
+        PASS [   0.013s] (234/521) kiana-coding-agent::args parses_export
+        PASS [   0.014s] (235/521) kiana-coding-agent::args parses_exclude_tools_flag
+        PASS [   0.014s] (236/521) kiana-coding-agent::args parses_file_arguments
+        PASS [   0.026s] (237/521) kiana-coding-agent::args parses_a_shorthand
+        PASS [   0.012s] (238/521) kiana-coding-agent::args parses_mixed_messages_and_file_args
+        PASS [   0.013s] (239/521) kiana-coding-agent::args parses_mode_json
+        PASS [   0.011s] (240/521) kiana-coding-agent::args parses_model
+        PASS [   0.012s] (241/521) kiana-coding-agent::args parses_models_as_comma_separated_list
+        PASS [   0.017s] (242/521) kiana-coding-agent::args parses_mode_rpc
+        PASS [   0.013s] (243/521) kiana-coding-agent::args parses_multiple_extension_flags
+        PASS [   0.018s] (244/521) kiana-coding-agent::args parses_mode_text
+        PASS [   0.011s] (245/521) kiana-coding-agent::args parses_multiple_skill_flags
+        PASS [   0.012s] (246/521) kiana-coding-agent::args parses_multiple_prompt_template_flags
+        PASS [   0.013s] (247/521) kiana-coding-agent::args parses_multiple_flags_together
+        PASS [   0.014s] (248/521) kiana-coding-agent::args parses_multiple_theme_flags
+        PASS [   0.017s] (249/521) kiana-coding-agent::args parses_multiple_append_system_prompt_flags
+        PASS [   0.016s] (250/521) kiana-coding-agent::args parses_n_shorthand
+        PASS [   0.011s] (251/521) kiana-coding-agent::args parses_no_approve
+        PASS [   0.016s] (252/521) kiana-coding-agent::args parses_na_shorthand
+        PASS [   0.012s] (253/521) kiana-coding-agent::args parses_nc_shorthand
+        PASS [   0.013s] (254/521) kiana-coding-agent::args parses_nbt_shorthand
+        PASS [   0.016s] (255/521) kiana-coding-agent::args parses_name_flag_with_value
+        PASS [   0.013s] (256/521) kiana-coding-agent::args parses_no_builtin_tools_flag
+        PASS [   0.011s] (257/521) kiana-coding-agent::args parses_no_extensions_with_explicit_e_flags
+        PASS [   0.011s] (258/521) kiana-coding-agent::args parses_no_loop_guard
+        PASS [   0.013s] (259/521) kiana-coding-agent::args parses_no_builtin_tools_with_explicit_tools_flags
+        PASS [   0.012s] (260/521) kiana-coding-agent::args parses_no_prompt_templates_flag
+        PASS [   0.015s] (261/521) kiana-coding-agent::args parses_no_extensions_flag
+        PASS [   0.016s] (262/521) kiana-coding-agent::args parses_no_context_files_flag
+        PASS [   0.012s] (263/521) kiana-coding-agent::args parses_nt_shorthand
+        PASS [   0.016s] (264/521) kiana-coding-agent::args parses_no_mcp_flag
+        PASS [   0.012s] (265/521) kiana-coding-agent::args parses_no_skills_flag
+        PASS [   0.013s] (266/521) kiana-coding-agent::args parses_no_tools_flag
+        PASS [   0.015s] (267/521) kiana-coding-agent::args parses_no_session_flag
+        PASS [   0.013s] (268/521) kiana-coding-agent::args parses_no_themes_flag
+        PASS [   0.013s] (269/521) kiana-coding-agent::args parses_no_tools_with_explicit_tools_flags
+        PASS [   0.012s] (270/521) kiana-coding-agent::args parses_p_shorthand
+        PASS [   0.011s] (271/521) kiana-coding-agent::args parses_plain_text_messages
+        PASS [   0.012s] (272/521) kiana-coding-agent::args parses_permission_mode_and_rules
+        PASS [   0.017s] (273/521) kiana-coding-agent::args parses_offline_flag
+        PASS [   0.011s] (274/521) kiana-coding-agent::args parses_plus_name_and_minus_name_tool_modifiers
+        PASS [   0.011s] (275/521) kiana-coding-agent::args parses_print_flag
+        PASS [   0.012s] (276/521) kiana-coding-agent::args parses_prompt_after_p_even_when_it_starts_with_yaml_frontmatter
+        PASS [   0.013s] (277/521) kiana-coding-agent::args parses_provider
+        PASS [   0.011s] (278/521) kiana-coding-agent::args parses_serve_flags
+        PASS [   0.011s] (279/521) kiana-coding-agent::args parses_session_id
+        PASS [   0.012s] (280/521) kiana-coding-agent::args parses_session
+        PASS [   0.013s] (281/521) kiana-coding-agent::args parses_r_shorthand
+        PASS [   0.013s] (282/521) kiana-coding-agent::args parses_regular_mode
+        PASS [   0.013s] (283/521) kiana-coding-agent::args parses_single_extension
+        PASS [   0.010s] (284/521) kiana-coding-agent::args parses_single_skill
+        PASS [   0.015s] (285/521) kiana-coding-agent::args parses_resume_flag
+        PASS [   0.011s] (286/521) kiana-coding-agent::args parses_single_theme
+        PASS [   0.010s] (287/521) kiana-coding-agent::args parses_t_shorthand
+        PASS [   0.011s] (288/521) kiana-coding-agent::args parses_system_prompt
+        PASS [   0.011s] (289/521) kiana-coding-agent::args parses_single_prompt_template
+        PASS [   0.011s] (290/521) kiana-coding-agent::args parses_thinking
+        PASS [   0.013s] (291/521) kiana-coding-agent::args parses_tools_flag
+        PASS [   0.010s] (292/521) kiana-coding-agent::args parses_v_shorthand
+        PASS [   0.012s] (293/521) kiana-coding-agent::args parses_use_theme
+        PASS [   0.010s] (294/521) kiana-coding-agent::args parses_version_flag
+        PASS [   0.009s] (295/521) kiana-coding-agent::args parses_xt_shorthand
+        PASS [   0.012s] (296/521) kiana-coding-agent::args parses_verbose_flag
+        PASS [   0.009s] (297/521) kiana-coding-agent::args permission_flags_accept_equals_values
+        PASS [   0.010s] (298/521) kiana-coding-agent::args preserves_custom_session_ids_for_non_persisting_commands
+        PASS [   0.013s] (299/521) kiana-coding-agent::args parses_yes_flag_and_shorthand
+        PASS [   0.010s] (300/521) kiana-coding-agent::args preserves_empty_values_for_main_validation
+        PASS [   0.012s] (301/521) kiana-coding-agent::args permission_flags_report_missing_values_at_end_of_args
+        PASS [   0.012s] (302/521) kiana-coding-agent::args permission_flags_reject_a_following_option_as_value
+        PASS [   0.015s] (303/521) kiana-coding-agent::args print_help_writes_the_same_bytes
+        PASS [   0.014s] (304/521) kiana-coding-agent::args rejects_invalid_budget_values
+        PASS [   0.012s] (305/521) kiana-coding-agent::args rejects_invalid_mode_value_empty
+        PASS [   0.011s] (306/521) kiana-coding-agent::args rejects_invalid_mode_value_yaml
+        PASS [   0.012s] (307/521) kiana-coding-agent::args rejects_invalid_modes
+        PASS [   0.012s] (308/521) kiana-coding-agent::args rejects_tool_names_mixed_with_modifiers
+        PASS [   0.011s] (309/521) kiana-coding-agent::args reports_an_invalid_mode_value_after_a_valid_one
+        PASS [   0.013s] (310/521) kiana-coding-agent::args rejects_patterns_in_tool_modifiers
+        PASS [   0.012s] (311/521) kiana-coding-agent::args reports_a_missing_mode_value
+        PASS [   0.011s] (312/521) kiana-coding-agent::args reports_missing_value
+        PASS [   0.012s] (313/521) kiana-coding-agent::args reports_when_the_theme_name_value_is_missing
+        PASS [   0.014s] (314/521) kiana-coding-agent::args reports_an_invalid_thinking_level_as_a_warning
+        PASS [   0.012s] (315/521) kiana-coding-agent::args short_c_is_still_continue
+        PASS [   0.014s] (316/521) kiana-coding-agent::args requires_a_mode
+        PASS [   0.014s] (317/521) kiana-coding-agent::args serve_defaults_are_off
+        PASS [   0.011s] (318/521) kiana-coding-agent::args thinking_levels_cover_all_seven_values
+        PASS [   0.011s] (319/521) kiana-coding-agent::args unknown_flags_unchanged
+        PASS [   0.009s] (320/521) kiana-coding-agent::args yes_flag_does_not_consume_the_prompt
+        PASS [   0.011s] (321/521) kiana-coding-agent::args version_takes_precedence_over_other_args
+        PASS [   0.015s] (322/521) kiana-coding-agent::auth_check accepts_optional_json_output_credential_output_and_no_refresh
+        PASS [   0.018s] (323/521) kiana-coding-agent::auth_check auth_check_json_uses_ts_field_order
+        PASS [   0.384s] (324/521) kiana-coding-agent::auth_check does_not_create_an_auth_file_or_its_parent_directory
+        PASS [   0.381s] (325/521) kiana-coding-agent::auth_check reports_malformed_auth_state_as_invalid
+        PASS [   0.397s] (326/521) kiana-coding-agent::auth_check does_not_treat_an_unresolved_stored_environment_reference_as_configured
+        PASS [   0.410s] (327/521) kiana-coding-agent::auth_check creates_an_auth_check_runtime_without_catalog_storage
+        PASS [   0.411s] (328/521) kiana-coding-agent::auth_check reports_a_configured_provider_as_ready
+        PASS [   0.434s] (329/521) kiana-coding-agent::auth_check reports_an_unknown_provider_as_not_ready
+        PASS [   0.460s] (330/521) kiana-coding-agent::auth_check resolves_the_provider_from_model
+        PASS [   0.542s] (331/521) kiana-coding-agent::auth_check refreshes_oauth_by_default
+        PASS [   0.575s] (332/521) kiana-coding-agent::auth_check reads_credentials_without_refreshing_oauth_when_requested
+        PASS [   1.021s] (333/521) kiana-coding-agent cron::runner::tests::silent_long_running_script_is_killed_by_the_timeout
+        PASS [   0.881s] (334/521) kiana-coding-agent::cli_smoke config_with_closed_stdin_exits_zero_with_tui_on_stdout
+        PASS [   0.908s] (335/521) kiana-coding-agent::cli_smoke resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean
+        PASS [   0.893s] (336/521) kiana-coding-agent::cli_smoke rpc_resume_with_closed_stdin_exits_zero_and_keeps_protocol_stdout_clean
+        PASS [   0.951s] (337/521) kiana-coding-agent::cli_smoke rpc_binary_prints_the_same_version
+        PASS [   1.002s] (338/521) kiana-coding-agent::cli_smoke rpc_binary_maps_fatal_startup_errors_to_node_style_exit
+        PASS [   0.865s] (339/521) kiana-coding-agent::cli_smoke session_directory_creation_errors_use_node_fs_messages
+        PASS [   1.006s] (340/521) kiana-coding-agent::cli_smoke rpc_mode_rejects_file_arguments
+        PASS [   0.879s] (341/521) kiana-coding-agent::cli_smoke version_prints_the_release_and_exits_zero
+        PASS [   1.741s] (342/521) kiana-coding-agent::cli_smoke json_mode_help_keeps_stdout_empty_and_prints_usage_on_stderr
+        PASS [   1.865s] (343/521) kiana-coding-agent::cli_smoke help_matches_the_checked_in_golden_on_stdout
+        PASS [   1.591s] (344/521) kiana-coding-agent::cli_smoke unknown_option_is_reported_on_stderr_with_exit_one
+        PASS [   1.903s] (345/521) kiana-coding-agent::cli_smoke serve_mode_serves_health_and_events_then_shuts_down_on_sigint
+        PASS [   1.728s] (346/521) kiana-coding-agent::config_cli help_matches_golden
+        PASS [   2.678s] (347/521) kiana-coding-agent::cli_smoke no_config_with_value_exits_one
+        PASS [   3.186s] (348/521) kiana-coding-agent::cli_smoke empty_session_value_is_falsy_for_conflict_validation
+        PASS [   0.025s] (349/521) kiana-coding-agent::config_value_migration accepts_lone_surrogate_escapes_during_migration
+        PASS [   0.023s] (350/521) kiana-coding-agent::config_value_migration auth_json_write_failure_aborts_startup
+        PASS [   0.021s] (351/521) kiana-coding-agent::config_value_migration commands_rename_failure_warns_with_the_node_fs_message
+        PASS [   2.078s] (352/521) kiana-coding-agent::config_cli inline_settings_set_model
+        PASS [   2.083s] (353/521) kiana-coding-agent::config_cli legacy_session_still_resumes
+        PASS [   0.020s] (354/521) kiana-coding-agent::config_value_migration does_not_write_auth_json_when_auth_exists_or_migration_is_empty
+        PASS [   3.498s] (355/521) kiana-coding-agent::cli_smoke print_mode_reports_the_default_workspace_permission_mode
+        PASS [   0.023s] (356/521) kiana-coding-agent::config_value_migration leaves_uppercase_auth_json_api_key_values_unchanged
+        PASS [   0.017s] (357/521) kiana-coding-agent::config_value_migration migrates_commands_to_prompts_and_collects_deprecation_warnings
+        PASS [   0.019s] (358/521) kiana-coding-agent::config_value_migration migrates_managed_binaries_from_tools_to_bin
+        PASS [   0.029s] (359/521) kiana-coding-agent::config_value_migration migrates_oauth_credentials_with_out_of_range_expiry_like_json_parse
+        PASS [   0.030s] (360/521) kiana-coding-agent::config_value_migration migrates_oauth_json_and_settings_api_keys_to_auth_json
+        PASS [   2.231s] (361/521) kiana-coding-agent::config_cli no_config_ignores_user_settings
+        PASS [   0.052s] (362/521) kiana-coding-agent::config_value_migration migrates_settings_with_out_of_range_numbers_like_json_parse
+        PASS [   0.040s] (363/521) kiana-coding-agent::config_value_migration migrates_top_level_sessions_and_skips_empty_first_lines
+        PASS [   0.015s] (364/521) kiana-coding-agent::config_value_migration oauth_json_root_values_follow_js_object_entries
+        PASS [   0.020s] (365/521) kiana-coding-agent::config_value_migration migration_json_writers_follow_js_integer_key_order
+        PASS [   0.024s] (366/521) kiana-coding-agent::config_value_migration oauth_proto_provider_sets_the_prototype_and_is_still_reported
+        PASS [   0.028s] (367/521) kiana-coding-agent::config_value_migration session_migration_encodes_the_raw_header_cwd
+        PASS [   1.976s] (368/521) kiana-coding-agent::config_cli settings_file_sets_model
+        PASS [   0.020s] (369/521) kiana-coding-agent::config_value_migration settings_api_keys_with_object_prototype_names_are_skipped
+        PASS [   0.019s] (370/521) kiana-coding-agent::credential_print auth_command_help_text_matches_ts
+        PASS [   0.028s] (371/521) kiana-coding-agent::config_value_migration settings_rewrite_preserves_key_order_like_a_js_delete
+        PASS [   0.491s] (372/521) kiana-coding-agent::config_value_migration does_not_throw_on_blank_models_json_during_migrations
+        PASS [   0.027s] (373/521) kiana-coding-agent::credential_print bearer_token_extraction_matches_the_js_regex
+        PASS [   0.418s] (374/521) kiana-coding-agent::config_value_migration does_not_throw_on_malformed_models_json_during_migrations
+        PASS [   0.045s] (375/521) kiana-coding-agent::credential_print min_expiry_uses_js_number_semantics_instead_of_u128
+        PASS [   2.404s] (376/521) kiana-coding-agent::config_cli no_config_skips_bootstrap_proxy
+        PASS [   2.280s] (377/521) kiana-coding-agent::config_cli no_config_still_applies_cli
+        PASS [   0.022s] (378/521) kiana-coding-agent::credential_print reports_unknown_auth_options_like_package_commands
+        PASS [   0.513s] (379/521) kiana-coding-agent::config_value_migration leaves_uppercase_models_json_api_key_and_header_values_unchanged
+        PASS [   2.016s] (380/521) kiana-coding-agent::config_cli stdin_settings_set_model
+        PASS [   0.447s] (381/521) kiana-coding-agent::credential_print parses_credential_commands_and_rejects_invalid_arguments_or_credential_types
+        PASS [   0.452s] (382/521) kiana-coding-agent::credential_print credential_store_read_failures_print_the_ts_fallback_message
+        PASS [   0.468s] (383/521) kiana-coding-agent::credential_print prints_a_resolved_api_key
+        PASS [   0.477s] (384/521) kiana-coding-agent::credential_print refreshes_an_expired_oauth_token_before_printing_it
+        PASS [   0.502s] (385/521) kiana-coding-agent::credential_print prints_bearer_tokens_resolved_from_an_authorization_header
+        PASS [   0.479s] (386/521) kiana-coding-agent::credential_print resolves_model_without_provider_only_among_catalog_models_of_configured_providers
+        PASS [   0.036s] (387/521) kiana-coding-agent::file_processor can_defer_resizing_file_attachments_until_prompt_dispatch
+        PASS [   0.018s] (388/521) kiana-coding-agent::file_processor file_processor_omits_image_attachments_when_auto_resize_cannot_produce_a_safe_image
+        PASS [   0.012s] (389/521) kiana-coding-agent::file_processor mime_sniff_errors_propagate_instead_of_becoming_could_not_read_file
+        PASS [   0.021s] (390/521) kiana-coding-agent::file_processor mime_sniff_open_errors_use_the_node_message_with_path
+        PASS [   0.018s] (391/521) kiana-coding-agent::file_processor should_always_process_images_filtering_happens_at_convert_to_llm_layer
+        PASS [   0.015s] (392/521) kiana-coding-agent::file_processor should_process_text_files_normally
+        PASS [   0.021s] (393/521) kiana-coding-agent::file_processor should_process_bmp_images_from_disk_as_png_attachments
+        PASS [   0.023s] (394/521) kiana-coding-agent::file_processor should_skip_empty_files
+        PASS [   0.020s] (395/521) kiana-coding-agent::first_time_setup analytics_defaults_to_disabled_with_no_tracking_identifier
+        PASS [   0.015s] (396/521) kiana-coding-agent::first_time_setup does_not_generate_a_tracking_identifier_on_opt_out
+        PASS [   0.029s] (397/521) kiana-coding-agent::first_time_setup generates_a_tracking_identifier_on_opt_in
+        PASS [   0.026s] (398/521) kiana-coding-agent::first_time_setup keeps_the_tracking_identifier_when_toggling_analytics
+        PASS [   0.025s] (399/521) kiana-coding-agent::first_time_setup other_first_run_values_do_not_disable_the_wizard
+        PASS [   0.020s] (400/521) kiana-coding-agent::first_time_setup returns_false_when_a_custom_agent_dir_is_set
+        PASS [   0.019s] (401/521) kiana-coding-agent::first_time_setup returns_false_when_first_run_is_turned_off
+        PASS [   0.021s] (402/521) kiana-coding-agent::first_time_setup returns_false_when_settings_json_already_exists
+        PASS [   0.015s] (403/521) kiana-coding-agent::first_time_setup returns_true_when_first_run_is_enabled_and_no_settings_json
+        PASS [   0.015s] (404/521) kiana-coding-agent::first_time_setup_fork returns_false_for_a_forked_package
+        PASS [   0.012s] (405/521) kiana-coding-agent::initial_message combines_stdin_file_text_and_first_cli_message_in_one_prompt
+        PASS [   0.016s] (406/521) kiana-coding-agent::initial_message merges_piped_stdin_with_the_first_cli_message_into_one_prompt
+        PASS [   0.014s] (407/521) kiana-coding-agent::initial_message returns_file_images_only_when_non_empty
+        PASS [   0.021s] (408/521) kiana-coding-agent::initial_message uses_stdin_as_the_initial_prompt_when_no_cli_message_is_present
+        PASS [   0.026s] (409/521) kiana-coding-agent::keybindings_migration keeps_the_namespaced_value_when_old_and_new_names_both_exist
+        PASS [   0.017s] (410/521) kiana-coding-agent::keybindings_migration loads_old_key_names_in_memory_before_the_file_is_rewritten
+        PASS [   0.019s] (411/521) kiana-coding-agent::keybindings_migration rewrites_old_key_names_to_namespaced_ids
+        PASS [   0.019s] (412/521) kiana-coding-agent::max_thinking max_thinking_level_is_accepted_by_cli
+        PASS [   0.023s] (413/521) kiana-coding-agent::migrations_file_moves moves_fd_and_rg_binaries_from_tools_to_bin
+        PASS [   0.017s] (414/521) kiana-coding-agent::migrations_file_moves moves_top_level_sessions_into_the_encoded_cwd_directory
+        PASS [   0.019s] (415/521) kiana-coding-agent::migrations_file_moves renames_commands_to_prompts_for_global_and_project_scope
+        PASS [   0.021s] (416/521) kiana-coding-agent::migrations_file_moves reports_deprecated_hooks_and_custom_tools_directories_in_ts_order
+        PASS [   0.018s] (417/521) kiana-coding-agent::migrations_file_moves session_migration_does_not_overwrite_an_existing_target
+        PASS [   0.021s] (418/521) kiana-coding-agent::migrations_file_moves session_migration_keeps_the_alias_encoding_for_relative_and_windows_like_cwds
+        PASS [   0.019s] (419/521) kiana-coding-agent::migrations_file_moves skips_sessions_with_empty_or_non_session_first_lines
+        PASS [   0.030s] (420/521) kiana-coding-agent::migrations_file_moves tools_migration_removes_a_leftover_when_the_target_already_exists
+        PASS [   0.949s] (421/521) kiana-coding-agent::doctor doctor_fails_with_exit_one_on_an_invalid_global_settings_file
+        PASS [   0.818s] (422/521) kiana-coding-agent::doctor doctor_help_explains_usage_and_writes_nothing
+        PASS [   0.053s] (423/521) kiana-coding-agent::package_command_paths allows_local_package_install_to_initialize_fresh_project_settings
+        PASS [   0.194s] (424/521) kiana-coding-agent::package_command_paths allows_explicit_self_update_checks_when_automatic_checks_are_disabled
+        PASS [   0.238s] (425/521) kiana-coding-agent::package_command_paths accepts_a_managed_install_marker_with_a_utf8_bom
+        PASS [   0.030s] (426/521) kiana-coding-agent::package_command_paths approves_project_trust_for_list_with_approve
+        PASS [   0.034s] (427/521) kiana-coding-agent::package_command_paths blocks_local_package_changes_when_project_is_untrusted
+        PASS [   0.057s] (428/521) kiana-coding-agent::package_command_paths cleanup_managed_install_cleans_staging_with_a_stale_lock
+        PASS [   2.223s] (429/521) kiana-coding-agent::config_headless headless_output_has_no_ansi
+        PASS [   0.039s] (430/521) kiana-coding-agent::package_command_paths cleanup_managed_install_is_silent_for_invalid_markers
+        PASS [   0.038s] (431/521) kiana-coding-agent::package_command_paths cleanup_managed_install_skips_a_locked_staging_directory
+        PASS [   0.054s] (432/521) kiana-coding-agent::package_command_paths does_not_prompt_or_ask_extensions_for_project_trust_during_update
+        PASS [   0.051s] (433/521) kiana-coding-agent::package_command_paths lets_trust_json_override_default_project_trust
+        PASS [   0.778s] (434/521) kiana-coding-agent::doctor doctor_rejects_unknown_arguments
+        PASS [   0.029s] (435/521) kiana-coding-agent::package_command_paths overrides_remembered_trust_for_list_with_no_approve
+        PASS [   0.844s] (436/521) kiana-coding-agent::doctor doctor_is_read_only_and_creates_no_logs_or_sessions
+        PASS [   0.120s] (437/521) kiana-coding-agent::package_command_paths installs_the_active_package_name_from_the_update_check_during_self_update
+        PASS [   0.125s] (438/521) kiana-coding-agent::package_command_paths fails_self_update_when_renamed_npm_package_installation_fails
+        PASS [   0.121s] (439/521) kiana-coding-agent::package_command_paths keeps_npm_self_updates_non_managed_when_the_managed_environment_is_inherited
+        PASS [   0.126s] (440/521) kiana-coding-agent::package_command_paths keeps_the_managed_release_active_when_its_update_fails
+        PASS [   0.032s] (441/521) kiana-coding-agent::package_command_paths persists_global_relative_local_package_paths_relative_to_settings_json
+        PASS [   0.855s] (442/521) kiana-coding-agent::doctor doctor_never_prints_credential_values
+        PASS [   0.865s] (443/521) kiana-coding-agent::doctor doctor_never_echoes_file_content_from_parse_errors
+        PASS [   0.033s] (444/521) kiana-coding-agent::package_command_paths rejects_forced_managed_reinstalls
+        PASS [   0.033s] (445/521) kiana-coding-agent::package_command_paths rejects_unexpected_arguments_and_missing_option_values
+        PASS [   0.034s] (446/521) kiana-coding-agent::package_command_paths reports_invalid_managed_install_markers
+        PASS [   0.057s] (447/521) kiana-coding-agent::package_command_paths removes_local_packages_using_a_path_with_a_trailing_slash
+        PASS [   0.092s] (448/521) kiana-coding-agent::package_command_paths prints_a_pnpm_metadata_hint_when_self_update_fails
+        PASS [   0.841s] (449/521) kiana-coding-agent::doctor doctor_reports_environment_and_exits_zero_in_a_clean_setup
+        PASS [   2.502s] (450/521) kiana-coding-agent::config_headless headless_denies_bash_with_reason
+        PASS [   0.096s] (451/521) kiana-coding-agent::package_command_paths rejects_a_concurrent_managed_update
+        PASS [   0.029s] (452/521) kiana-coding-agent::package_command_paths returns_not_handled_for_other_commands
+        PASS [   0.022s] (453/521) kiana-coding-agent::package_command_paths shows_a_friendly_error_for_missing_install_source
+        PASS [   0.074s] (454/521) kiana-coding-agent::package_command_paths reports_self_update_check_failures
+        PASS [   0.024s] (455/521) kiana-coding-agent::package_command_paths shows_all_subcommand_help_verbatim
+        PASS [   0.091s] (456/521) kiana-coding-agent::package_command_paths reports_mkdtemp_failures_with_the_node_mkdtemp_syscall
+        PASS [   0.025s] (457/521) kiana-coding-agent::package_command_paths shows_config_subcommand_help_verbatim
+        PASS [   0.038s] (458/521) kiana-coding-agent::package_command_paths shows_a_friendly_error_for_unknown_install_options
+        PASS [   0.031s] (459/521) kiana-coding-agent::package_command_paths shows_install_subcommand_help_verbatim
+        PASS [   0.089s] (460/521) kiana-coding-agent::package_command_paths reports_stale_lock_removal_failures_with_the_rmdir_syscall
+        PASS [   0.097s] (461/521) kiana-coding-agent::package_command_paths reports_self_update_unavailable_with_the_executable_location
+        PASS [   0.125s] (462/521) kiana-coding-agent::package_command_paths removes_older_managed_releases_after_an_update
+        PASS [   0.035s] (463/521) kiana-coding-agent::package_command_paths skips_untrusted_project_package_settings
+        PASS [   0.032s] (464/521) kiana-coding-agent::package_command_paths treats_an_empty_install_source_as_missing
+        PASS [   0.010s] (465/521) kiana-coding-agent::package_distribution get_package_dir_honors_kiana_package_dir_and_falls_back_to_the_exe_directory
+        PASS [   0.046s] (466/521) kiana-coding-agent::package_command_paths suggests_the_configured_source_when_update_input_omits_the_npm_prefix
+        PASS [   0.013s] (467/521) kiana-coding-agent::permission_cli cli_add_dir_extends_the_workspace
+        PASS [   0.015s] (468/521) kiana-coding-agent::permission_cli cli_deny_wins_over_cli_allow
+        PASS [   0.013s] (469/521) kiana-coding-agent::permission_cli cli_mode_overrides_settings
+        PASS [   0.049s] (470/521) kiana-coding-agent::package_command_paths uses_default_project_trust_for_list
+        PASS [   0.014s] (471/521) kiana-coding-agent::permission_cli headless_default_mode_still_returns_ask
+        PASS [   0.025s] (472/521) kiana-coding-agent::permission_cli explicit_allow_rule_is_visible_to_the_engine
+        PASS [   0.136s] (473/521) kiana-coding-agent::package_command_paths retries_a_transient_self_update_version_check
+        PASS [   0.016s] (474/521) kiana-coding-agent::permission_cli permission_flag_values_do_not_swallow_following_options
+        PASS [   0.013s] (475/521) kiana-coding-agent::permission_cli runtime_rule_decisions_still_respect_deny
+        PASS [   0.064s] (476/521) kiana-coding-agent::package_command_paths uses_remembered_project_trust_for_list
+        PASS [   0.026s] (477/521) kiana-coding-agent::permission_cli parses_all_permission_flags
+        PASS [   0.076s] (478/521) kiana-coding-agent::package_command_paths uses_saved_project_trust_during_update
+        PASS [   0.089s] (479/521) kiana-coding-agent::package_command_paths uses_the_current_package_name_when_the_update_check_omits_package_name
+        PASS [   0.014s] (480/521) kiana-coding-agent::regressions_7269_cli_end_of_options passes_dash_summarize_prompt_after_end_of_options
+        PASS [   0.126s] (481/521) kiana-coding-agent::package_command_paths updates_installer_managed_kiana_through_a_staged_immutable_release
+        PASS [   4.899s] (482/521) kiana-coding-agent::cli_smoke print_mode_work_command_reports_state_without_a_model_request
+        PASS [   0.011s] (483/521) kiana-coding-agent::regressions_7269_cli_end_of_options stops_parsing_options_while_retaining_file_handling
+        PASS [   0.016s] (484/521) kiana-coding-agent::regressions_7269_cli_end_of_options passes_double_dash_answer_prompt_after_end_of_options
+        PASS [   4.268s] (485/521) kiana-coding-agent::config_cli later_settings_wins
+        PASS [   0.473s] (486/521) kiana-coding-agent::regressions_5661_uppercase_header_values keeps_uppercase_header_strings_as_literals_during_startup_migrations
+        PASS [   0.776s] (487/521) kiana-coding-agent::package_command_paths uses_project_trust_extensions_for_package_commands
+        PASS [   4.103s] (488/521) kiana-coding-agent::config_crash kill_minus_nine_leaves_valid_session
+        PASS [   1.582s] (489/521) kiana-coding-agent::regressions_gate_fixes invalid_http_idle_timeout_setting_aborts_startup
+        PASS [   1.707s] (490/521) kiana-coding-agent::package_distribution ships_both_binaries_that_report_the_release_version
+        PASS [   1.731s] (491/521) kiana-coding-agent::regressions_gate_fixes prompt_confirm_continues_when_the_pipe_still_holds_data
+        PASS [   2.438s] (492/521) kiana-coding-agent::product_e2e e2e_nested_disallowed_tool_is_denied_by_the_subagent_scope
+        PASS [   1.764s] (493/521) kiana-coding-agent::regressions_gate_fixes prompt_confirm_continues_with_stdin_written_after_the_answer
+        PASS [   0.022s] (494/521) kiana-coding-agent::sdk_surface sdk_reexports_the_release_version_and_public_types
+        PASS [   2.435s] (495/521) kiana-coding-agent::regressions_gate_fixes auth_check_treats_an_empty_credential_as_missing
+        PASS [   0.040s] (496/521) kiana-coding-agent::session_id_readonly creates_missing_ids_and_reopens_existing_ids_in_process
+        PASS [   2.499s] (497/521) kiana-coding-agent::regressions_gate_fixes empty_settings_session_dir_still_scans_all_projects_for_session_ids
+        PASS [   5.914s] (498/521) kiana-coding-agent::config_cli source_order_is_argv_order
+        PASS [   1.710s] (499/521) kiana-coding-agent::regressions_gate_fixes prompt_confirm_discards_the_rest_of_the_first_readline_chunk
+        PASS [   0.028s] (500/521) kiana-coding-agent::session_id_readonly filters_exact_ids_by_cwd_in_a_custom_session_directory
+        PASS [   0.031s] (501/521) kiana-coding-agent::session_id_readonly looks_up_exact_ids_without_building_full_session_listings
+        PASS [   0.043s] (502/521) kiana-coding-agent::session_id_readonly rejects_an_existing_fork_target_in_process
+        PASS [   0.027s] (503/521) kiana-coding-agent::session_id_readonly reopens_an_exact_id_from_a_renamed_session_file
+        PASS [   0.816s] (504/521) kiana-coding-agent::session_file_invalid prints_a_friendly_error_and_preserves_non_session_file_content
+        PASS [   1.678s] (505/521) kiana-coding-agent::regressions_gate_fixes rpc_session_file_path_is_lexically_normalized
+        PASS [   0.820s] (506/521) kiana-coding-agent::session_id_readonly empty_session_dir_env_still_scans_all_projects_for_session_ids
+        PASS [   1.558s] (507/521) kiana-coding-agent::regressions_gate_fixes trust_store_read_error_aborts_startup_instead_of_warning
+        PASS [   1.395s] (508/521) kiana-coding-agent::regressions_gate_fixes trust_store_write_error_aborts_startup
+        PASS [   1.518s] (509/521) kiana-coding-agent::session_id_readonly does_not_persist_a_custom_id_for_metadata_commands
+        PASS [   4.127s] (510/521) kiana-coding-agent::product_e2e e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect
+        PASS [   1.650s] (511/521) kiana-coding-agent::session_id_readonly empty_session_dir_env_falls_back_to_the_settings_session_dir
+        PASS [   2.665s] (512/521) kiana-coding-agent::regressions_gate_fixes prompt_confirm_ignores_a_line_without_terminator
+        PASS [   4.098s] (513/521) kiana-coding-agent::regressions_gate_fixes non_iterable_settings_values_abort_startup
+        PASS [   1.636s] (514/521) kiana-coding-agent::startup_session_name sets_name_on_the_selected_session_before_runtime_model_validation
+        PASS [   1.500s] (515/521) kiana-coding-agent::stdout_cleanliness prints_plain_help_to_stdout_when_stdout_is_redirected
+        PASS [   1.569s] (516/521) kiana-coding-agent::stdout_cleanliness keeps_stdout_empty_for_json_help_while_routing_trusted_startup_chatter_to_stderr
+        PASS [   6.833s] (517/521) kiana-coding-agent::product_e2e e2e_a_create_zero_run_work_and_carry_its_header_into_the_request
+        PASS [   7.866s] (518/521) kiana-coding-agent::product_e2e e2e_default_permissions_allow_inside_and_deny_escape_paths
+        PASS [   9.442s] (519/521) kiana-coding-agent::product_e2e e2e_d_verify_never_accepts_without_evidence_and_records_user_override
+        PASS [  13.698s] (520/521) kiana-coding-agent::config_cli invalid_config_exits_one
+        PASS [  13.005s] (521/521) kiana-coding-agent::product_e2e e2e_b_work_scope_isolates_a_from_b_across_a_b_a
+────────────
+     Summary [  18.622s] 521 tests run: 521 passed, 5 skipped

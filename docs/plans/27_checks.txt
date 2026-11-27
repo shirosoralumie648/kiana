@@ -1,0 +1,190 @@
+[C1] A2A 协议: 推送只带 taskId，客户端必须 GetTask 取权威状态
+  locator: /home/ctyun/code/kiana/reference_project/A2A/docs/topics/streaming-and-async.md
+  exists=True claim_status=accurate
+  correction: 核对无误。原文'Push Notifications for Disconnected Scenarios'段逐条对应：capabilities.pushNotifications:true；TaskPushNotificationConfig 含 url/token/authentication；payload 为 StreamResponse（含 task/message/statusUpdate/artifactUpdate）；客户端收到后'typically uses the GetTask RPC with the taskId ... to retrieve the complete, updated Task object'；'The A2A Server decides when to send a push notification'。文件行号未给出，但内容完全吻合。
+
+[C2] GitHub notifications: 服务端 thread 已读状态 + X-Poll-Interval
+  locator: https://docs.github.com/en/rest/activity/notifications
+  exists=True claim_status=accurate
+  correction: 核对无误。响应 schema 含 unread(必填 boolean)与 last_read_at(必填 string|null)；PATCH /notifications/threads/{thread_id} 标记 read(205)，DELETE 标记 done(204)；'There is an X-Poll-Interval header that specifies how often (in seconds) you are allowed to poll'（示例 X-Poll-Interval: 60）；'If there are no new notifications, you will see a 304 Not Modified response, leaving your current rate limit untouched'（示例带 If-Modified-Since: ...，返回 HTTP/2 304）。
+
+[C3] Slack Events API: 3 次有界重试与失败率熔断
+  locator: https://docs.slack.dev/apis/events-api/
+  exists=True claim_status=accurate
+  correction: 核对无误。'retrying a failed request up to 3 times'，首次'nearly immediately'，第二次'after 1 minute'，第三次'after 5 minutes'；x-slack-retry-num 为 1/2/3；x-slack-retry-reason 取值 http_timeout/too_many_redirects/connection_failed/ssl_error/http_error/unknown_error；best-effort，'not ... more than two hours late'；Delayed Events 开启后'hourly retries for 24 hours'；'more than 95% of delivery attempts within 60 minutes'会'temporarily disabled'并发 email 告警；响应可带'x-slack-no-retry: 1'。全部数字与措辞吻合。
+
+[C4] Novu Digest: 按 subscriber + grouping key 收进窗口，窗口结束只继续一次
+  locator: https://docs.novu.co/platform/workflow/digest
+  exists=True claim_status=accurate
+  correction: 核对无误。原文：'Workflow trigger events are collected instead of immediately flowing downstream'；'Events are grouped per subscriber (and optional grouping key)'；'Once the digest window completes, the workflow continues once, with the aggregated events available as context'。与 claim 三条一一对应。
+
+[C5] Knock: sent 与 delivered 分级，push/chat 永远到不了 delivered
+  locator: https://docs.knock.app/send-notifications/message-statuses
+  exists=True claim_status=accurate
+  correction: 主体核对无误：状态共 7 个，按 ascending order of precedence 为 Undelivered、Bounced、Delivery attempted、Queued、Not sent、Sent、Delivered（原文用列表而非'<'符号表述）；push 'will never have a delivery status greater than sent'，chat 'never have a delivery status greater than sent'；可重试且未达 retry limit 会 re-enqueue，Bounced 'will not retry delivery'。小瑕疵：'否则标记 Undelivered' 属合理推断，原文把 Undelivered 单列定义为'we will not retry delivery'，未逐字写'非可重试错误→Undelivered'，方向一致不算错。
+
+[C6] Knock batch: 窗口不可变、新 trigger 终止底层 run、渲染条数有界
+  locator: https://docs.knock.app/designing-workflows/batch-function
+  exists=True claim_status=accurate
+  correction: 基本吻合：'A batch function always captures events per recipient'；默认 key 为 recipient_id，自定义后为 concat(recipient_id, batch_key)；首个 trigger 打开后'window interval is immutable'，sliding 可延长但'never extends a sliding window more than 90 days past when the batch opened'且'can stay open for at most 90 days'；窗口内新 trigger 加入 batch 且'underlying workflow runs are terminated'；默认'up to ten items'暴露给模板，'always ... sorted in chronological order (oldest to most recent)'；'< 2s'顺序不保证。修正：'2-100 条/2-1000 activities'的含义需分清——最多累积 activities 可设'2 and 1000'；'2 and 100'是企业版渲染条数配置，claim 的表述把两者并列为'可配'略有含混，但两个数字都真实存在。
+
+[C7] Kiana 现状: approval first-wins + 10 分钟 TTL + Work header 唯一权威
+  locator: /home/ctyun/code/kiana/crates/kiana-session/src/approval_broker.rs:7-11,34,148; /home/ctyun/code/kiana/docs/implementation/kiana-v1/WORK-DOMAIN-MODEL.md:7-14,37,102-109
+  exists=True claim_status=accurate
+  correction: 内容核对无误，仅一处行号需订正。approval_broker.rs:8 'decision 生效（first-wins）'、:11 '绑定 approvalId + toolCallId + argsDigest + work/run'、:34 `pub const DEFAULT_APPROVAL_TTL_MS: u64 = 600_000;`（=600000ms/10 分钟）、:148 '生效的决定（first-wins）' 均吻合。WORK-DOMAIN-MODEL.md:7-14 身份表、:37 state 枚举含 awaiting_approval、:102-109 select_tip_run 规则（active 非终态优先，否则 finishedAtMs 最大的终态）均吻合；但 'Header 是 Work 状态的唯一权威' 实际在 :65，不在所列 :37（:37 只是 state 字段枚举）。claim 实质成立，locator 的 :37 对'唯一权威'这一句不精确，应补 :65。
+
+[C8] End-to-End Arguments in System Design
+  locator: https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf
+  exists=True claim_status=accurate
+  correction: 核对无误。PDF 文本确认标题 'End-to-End Arguments in System Design'，作者 J.H. Saltzer, D.P. Reed and D.D. Clark（MIT Laboratory for Computer Science），'Published in ACM Transactions in Computer Systems 2, 4, November, 1984, pages 277-288'，year=1984 正确（1981 巴黎会议版为修订前身）。摘要明确：bit error recovery、security using encryption、duplicate message suppression、recovery from system crashes、delivery acknowledgement 等'Low level mechanisms to support these functions are justified only as performance enhancements'，即中继/低层机制最多是性能优化、正确性须靠两端应用知识保证，与 claim 一致。无实验数字，number 描述（覆盖 reliable delivery/duplicate suppression/acknowledgement）与原文相符。
+
+[C9] Metastable Failures in the Wild
+  locator: https://www.usenix.org/system/files/osdi22-huang-lexiang.pdf
+  exists=True claim_status=accurate
+  correction: 已核对 OSDI 2022 原文（Lexiang Huang 等 8 人，PSU/UNH/Twitter）。所有引用数字均可在原文找到：AWS 近十年 15 次重大故障中至少 4 次；retry 是 >50% 事故的维持效应；持续 1.5–73.53 小时、4–10 小时最常见（35%）；触发约 45% 为工程师错误/潜在 bug、约 35% 为负载尖峰；直接卸载负载用于 >55% 案例；多线程 Java 受控复现（JDK 8 默认 GC、Docker 1GB、MaxHeapSize）。唯一注意：摘要称 22 起/11 组织，但 §2.1 与 Table 1 实际只列出 21 个事故 ID（原文自相矛盾；引用与摘要一致）。
+
+[C10] Overriding of Drug Safety Alerts in Computerized Physician Order Entry
+  locator: https://pmc.ncbi.nlm.nih.gov/articles/PMC1447541/
+  exists=True claim_status=partial
+  correction: 论文真实存在：JAMIA 2006 Mar-Apr;13(2):138-147，DOI 10.1197/jamia.M1809。但给定 locator 的 PMC1447541 实际是 J. Hsu 的 Reply 信；正确为 https://pmc.ncbi.nlm.nih.gov/articles/PMC1447540/。第一作者应为 H. van der Sijs（Heleen van der Sijs），不是 E. W.。数字与原文一致：17 篇纳入（其中 9 篇有定量数据）；override 率 49%–96%；High-level overdose 仍被 override 27%。
+
+[C11] Disruption and Recovery of Computing Tasks: Field Study, Analysis, and Directions
+  locator: https://interruptions.net/literature/Iqbal-CHI07.pdf
+  exists=True claim_status=accurate
+  correction: 已核对 CHI 2007 原文（Shamsi T. Iqbal, Eric Horvitz）。数字全部吻合：27 名用户、两周现场日志；每小时 email 4.28 个（SD 5.56）、IM 3.21 个（SD 4.31）、总体 3.74/h（SD 4.94）；IM 立即响应 71.01%（3186/4487）；email 延迟响应 59.2%、平均 7m32s；返回原应用 email 9m33s（SD 13m15s）、IM 8m（SD 11m32s）；27% suspension 超过 2 小时；摘要称切换近 10 分钟后另需 10–15 分钟回到专注。
+
+[C12] The Cost of Interrupted Work: More Speed and Stress
+  locator: https://www.ics.uci.edu/~gmark/chi08-mark.pdf
+  exists=True claim_status=accurate
+  correction: 已核对 CHI 2008 原文（Gloria Mark, Daniela Gudith, Ulrich Klocke；DBLP conf/chi/MarkGK08，DOI 10.1145/1357054.1357072）。数字全部吻合：48 名被试、3×2 设计、每 2 分钟中断；中断组任务更快（20.31/20.60 vs 基线 22.77 分钟）、错误数与礼貌度无显著差异；stress/frustration/time pressure/effort 显著更高（modified NASA-TLX，20 点量表）。注意：把陈旧通知延迟批量补发会集中追赶压力，是引用者的推论，论文未直接研究该策略。
+
+[C13] Generic Event Delivery Using HTTP Push (RFC 8030)
+  locator: https://www.rfc-editor.org/rfc/rfc8030
+  exists=True claim_status=accurate
+  correction: 已核对 RFC 8030（2016-12，Standards Track）。Topic 限制为不超过 32 个 URL/filename-safe Base64 字符；TTL 必需、为非负整数，超出可表示范围或计算溢出按 2^31 处理；push service SHOULD 重试至 TTL（at-least-once）；同 topic 新消息替换并同时删除旧消息资源；被删消息的 delivery receipt SHOULD 抑制；TTL=0 可立即投递但应用服务器不能依赖收到 ack。细节：仅 B. Raymor 为编辑（M. Thomson、E. Damaggio 是作者）；“零 TTL 不产生 ack”更准确说法是“不保证收到 ack”。
+
+[C14] APNs collapse identifier (apns-collapse-id)
+  locator: https://developer.apple.com/documentation/usernotifications/generating-a-remote-notification
+  exists=True claim_status=partial
+  correction: apns-collapse-id 确实存在且上限 64 字节，但所指的 generating-a-remote-notification 页面不含该 header；正确页面为 https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns。当前 Apple 文档只说同一 collapse id 的请求会“merge into a single notification”；离线时仅说明 APNs 对每个 bundle ID 只存一条通知（多数为最新，短时间多条时不保证），并未承诺“每个 collapse id 只保留最新一条”。旧版 Apple 文档支持“same collapse identifier displayed as a single notification”。
+
+[C15] Matrix Client-Server API: read receipts (m.read / m.read.private)
+  locator: https://spec.matrix.org/latest/client-server-api/#receipts
+  exists=True claim_status=accurate
+  correction: 已核对 Matrix Client-Server API 的 receipts 与 push 模块：receipt 为“up to and including”前缀水位；m.read 公开、m.read.private 清通知且 MUST NOT 发给其他用户；同一用户取 more ahead/recent 的 receipt；receipt 之前及包含该事件的通知 MUST 标记已读；public receipt 落后 private 时不回退通知计数；notification_count/highlight_count 见 /sync 的 unread_notifications；线程 receipt 按 thread 分区计数。全部吻合。
+
+[C16] XEP-0184: Message Delivery Receipts
+  locator: https://xmpp.org/extensions/xep-0184.html
+  exists=True claim_status=accurate
+  correction: 已核对 XEP-0184（v1.4.0, 2018-08-02, Stable；作者 Peter Saint-Andre、Joe Hildebrand，XSF 发布）：<received id=...> 回显原消息 id；receipt 可选；仅证明到达收件人控制的客户端，不证明已读或理解；发送方可能收到多个 ack；明确不提供 complete/partial reliability 或 guaranteed delivery。全部吻合。
+
+[C17] XEP-0333: Chat Markers
+  locator: https://xmpp.org/extensions/xep-0333.html
+  exists=True claim_status=partial
+  correction: 文档存在，但现标题为 "Displayed Markers"（v0.7.0 起由 "Chat Markers" 改名；v1.0.0 Stable，2024-04-17）；作者是 Spencer MacDonald 与 Daniel Gultsch，XMPP Standards Foundation 是出版者而非作者。语义部分正确：displayed 是累积语义（"all messages up to this point"）；多条同时显示时 SHOULD 只对最新一条发送；且明确要求不操心跨设备 displayed 状态同步（"Do not be concerned about displayed state synchronization across multiple devices of the same user"）；marker 用 id 属性引用消息 id。错误点：规范并未声明"不定义已读回执"——它把 displayed 作为已读指示（"colloquially known as read"），只与 XEP-0184 的送达回执区分。无实验数字。
+
+[C18] Controlled Delay Active Queue Management (RFC 8289, CoDel)
+  locator: https://www.rfc-editor.org/rfc/rfc8289
+  exists=True claim_status=partial
+  correction: RFC 8289 存在：K. Nichols, V. Jacobson, A. McGregor (Ed.), J. Iyengar (Ed.)，2018 年 1 月，Experimental。机制与数字基本正确：以 sojourn time 而非队列长度判断；TARGET 默认 5ms、INTERVAL 默认 100ms；持续超过 TARGET 达 INTERVAL 才进入 drop state；drop 间隔为 t + INTERVAL/sqrt(count)；队列不足 1 MTU 不丢。错误点："建议为 5–10% RTT" 是 TARGET 的建议值（"an ideal TARGET is 5-10% of the connection round-trip time (RTT)"），不是 INTERVAL；INTERVAL 默认 100ms，宜略大于典型 RTT。另仅 McGregor 与 Iyengar 是 editor，Nichols、Jacobson 不是。
+
+[C19] Exponential Backoff and Jitter
+  locator: https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
+  exists=True claim_status=accurate
+  correction: 作者 Marc Brooker，2015-03-04（页面 datePublished 2015-03-04T10:48:56-08:00；旧 awsarchitectureblog.com/2015/03/backoff.html 301 到现址）。原文："the network introduces delay with a mean of 10ms and variance of 4ms"（是网络延迟，不是服务端处理延迟）；"In the case with 100 contending clients, we've reduced our call count by more than half"；无 jitter 的指数退避仍有 "clusters of calls"，且 "takes more work, but also takes more time"。Full Jitter 公式原文为 sleep = random_between(0, min(cap, base * 2 ** attempt))。claim 与原文一致。
+
+[C20] PagerDuty escalation policies (timeouts, repeats, acknowledgement)
+  locator: https://support.pagerduty.com/docs/escalation-policies
+  exists=True claim_status=partial
+  correction: 页面存在，现 301 到 https://docs.pagerduty.com/incident-management/schedules/escalation-policies。数字基本正确：默认升级超时 30 分钟；单目标规则最少 1 分钟、多目标最少 3 分钟；首条规则无延迟立即通知（"There is no delay before this first notification"）；任一 responder ack 后停止升级与通知；无 on-call 时跳到下一条有 on-call 的规则。错误点："最多 9 次重复" 是整个 escalation policy 的上限（"An escalation policy can be repeated up to nine times"），不是每条 rule 的上限；claim 的 numbers 写"每规则最多 9 次"有误。
+
+[C21] Sagas
+  locator: https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf
+  exists=True claim_status=accurate
+  correction: 1987 年 ACM SIGMOD 论文（PDF 版权 "© 1987 ACM 0-89791-236-5/87/0005/0249"，pp. 249–259），作者 Hector Garcia-Molina、Kenneth Salem。摘要原文：saga 是 "a sequence of transactions that can be interleaved with other transactions"；系统保证 "either all the transactions in a saga are successfully completed or compensating transactions are run to amend a partial execution"；补偿 "undoes, from a semantic point of view, any of the actions performed by T_i, but does not necessarily return the database to the state that existed..."。无实验数字，claim 与原文一致。
+
+[C22] Memento: Time Travel for the Web
+  locator: https://arxiv.org/abs/0911.1112
+  exists=True claim_status=partial
+  correction: 标题、作者（Van de Sompel, Nelson, Sanderson, Balakireva, Ainsworth, Shankar）、2009 年、arXiv:0911.1112 均正确。但术语与 2009 论文原文不符：论文用 URI-R/URI-G/URI-M 以及 URI-B（TimeBundle；TimeMap 是描述该聚合的信息资源的名称），没有 URI-T；datetime 协商头实验名为 X-Accept-Datetime，响应头为 X-Archive-Interval 等，论文没有 Memento-Datetime。URI-T 和 Memento-Datetime 是后续 Memento 协议（RFC 7089）的术语。论文确有 302 到 TimeGate/归档服务器、现有归档通常选 "closest" Memento 的描述；实验为定性 proof-of-concept，无定量数字。
+
+[C23] Scholarly Context Not Found: One in Five Articles Suffers from Reference Rot
+  locator: https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0115253
+  exists=True claim_status=partial
+  correction: 作者、2014 年、PLOS ONE 9(12): e115253 均正确。"约 25% 有代表性 Memento" 仅指 Elsevier 与 PMC 在最宽 delta 的比例（"both having representative Mementos for the [delta] day delta for about a quarter of the URI references"），不适用于整个语料；arXiv 的比例更低。其余数字正确：>3.5M 文章、>1M web 引用、1997–2012、1/5（20%）STM 文章有 reference rot、含 web 引用文章中 7/10、arXiv link rot 最低、扣除 PMC 稀疏年份后 Elsevier 显著差于 PMC。
+
+[C24] The Confused Deputy (or why capabilities might have been invented)
+  locator: https://css.csail.mit.edu/6.858/2020/readings/confused-deputy.html
+  exists=True claim_status=accurate
+  correction: Norm Hardy, "The Confused Deputy (or why capabilities might have been invented)", ACM SIGOPS Operating Systems Review 22(4):36–38, October 1988（Crossref DOI 10.1145/54289.871709）；所给课程页只是转载，未标年份。案例与原文一致：编译器有 home 目录的宽泛写权限，用户指定 (SYSX)BILL 作为调试输出，覆盖 billing 数据；修复是让 invoker 提供 capability（"The capability both identifies the file and authorizes the compiler to write there"），而非用 ambient authority 解析文件名。无实验数字。
+
+[C25] A Decentralized Model for Information Flow Control
+  locator: https://www.cs.cornell.edu/andru/papers/iflow-sosp97/paper.html
+  exists=True claim_status=partial
+  correction: 标题/作者/年份/会议核对无误（Andrew C. Myers, Barbara Liskov, SOSP 1997）。§3 定义 label 含 owner set，且对每个 owner O 含 readers(L,O)；§5.2-5.3、§6 是静态 label-checking rules / labeled types 与标签推断；§5.7 declassification 需 effective authority、由数据 owner 本地且可选择地降密；§5.9-5.10 有 Run-time Labels / Labelcase。原文 §1 用 "declassify (or downgrade)"，但正文未出现 "robust"；"robust downgrading" 属后续 robust declassification 工作的术语，不应算作本文结果。另 §4.1 强调静态检查优先，运行时检查可选且须静态论证失败不泄露信息。
+
+[C26] Certificate Transparency (RFC 6962)
+  locator: https://www.rfc-editor.org/rfc/rfc6962
+  exists=True claim_status=accurate
+  correction: 核对无误：作者 B. Laurie / A. Langley / E. Kasper，2013-06；SHA-256、32 字节 Merkle Tree Hash；叶子哈希前缀 0x00、内部节点前缀 0x01；tree_size 为 uint64；audit path 为 O(log n)；consistency proof 节点数上界原文为 "ceil(log2(n)) + 1"；日志须按需提供不超过 MMD 的 Signed Tree Head。RFC 9162 为后续 CT v2，但所引 6962 的标题/作者/年份与全部数字均正确。
+
+[C27] You Cannot Have Exactly-Once Delivery（并见 Two Generals 问题）
+  locator: https://bravenewgeek.com/you-cannot-have-exactly-once-delivery/ ; https://en.wikipedia.org/wiki/Two_Generals%27_Problem
+  exists=True claim_status=accurate
+  correction: 核对无误：Tyler Treat，2015-03-25；文中称 exactly-once 不可实现、实践中靠 idempotent messages 或 deduplication "faking it"，并援引 Two Generals 与 FLP。Two Generals 条目确认确认消息本身也可能丢失、有限次握手无法让双方同时确知；该问题最早由 Akkoyunlu / Ekanadham / Huber 1975 发表，Jim Gray 1978 命名。
+
+[C28] FCM message priority 与 Android 通知权限/渠道：投递是 best-effort 且受用户控制
+  locator: https://firebase.google.com/docs/cloud-messaging/android/message-priority ; https://developer.android.com/develop/ui/views/notifications/notification-permission ; https://developer.android.com/develop/ui/views/notifications/channels
+  exists=True claim_status=accurate
+  correction: 核对无误：normal priority 在 Doze 下 "delivery may be delayed ... until the device exits doze"；high priority 是 "FCM attempts to deliver high priority messages immediately"，若消息不产生用户可见通知可 "deprioritized to normal priority"（按每 app instance 的 7 天行为评估，不是单条即降）；"Several seconds are given to process the message payload"；Android 13/API 33 新安装应用通知默认关闭，拒绝后所有渠道 blocked（媒体会话、self-managed calls 豁免；FGS 通知仅在 Task Manager 可见）；Android 8/API 26 渠道创建后应用不能改重要性，用户可将渠道置为 IMPORTANCE_NONE。
+
+[C29] Apple Mail Privacy Protection：邮件打开/已读回执不再是用户已读证据
+  locator: https://www.apple.com/privacy/features/
+  exists=True claim_status=accurate
+  correction: 核对无误：Apple 隐私功能页写明 Mail Privacy Protection "hides your IP address so senders can't create a profile with your other online activity"，且 "they can't tell if you've opened their email"；无公开定量数据。"open pixel / read receipt 只能说明代理拉取了资源" 是对该机制的合理推论，Apple 页面的直接表述是发件人无法判断是否打开。
+
+[C30] Drug–drug interactions that should be non-interruptive in order to reduce alert fatigue in electronic health records
+  locator: https://pmc.ncbi.nlm.nih.gov/articles/PMC3628052/
+  exists=True claim_status=partial
+  correction: 文献与多数数字核对无误（Phansalkar 等, JAMIA 2013;20(3):489-493）：既往 override 49%-96%、DDI 约 90%；2010-06-01 至 2010-11-30；4,077 DDI pairs / 158,794 alerts；top 50 对约 51%；49 个评审交互中 33 个可非打断式，占 36.21% alerts。需要修正：原文是 top 50 对的 "average override rate of between 95.1% and 99.3%"（区间），不是两个独立的平均值 95.1% 与 99.3%。
+
+[C31] Exactly-once processing in Amazon SQS FIFO：去重窗口仅 5 分钟且 content-based 只哈希 body
+  locator: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-exactly-once-processing.html
+  exists=True claim_status=accurate
+  correction: 核对无误："If you retry the SendMessage action within the 5-minute deduplication interval, Amazon SQS doesn't introduce any duplicates"；content-based deduplication "use a SHA-256 hash ... using the body of the message—but not the attributes of the message"；5 分钟窗口外不再有去重保证。
+
+[C32] Rate limits（Slack Web API）：突发消息可能不存储/不展示，持续超限可禁用应用
+  locator: https://docs.slack.dev/apis/web-api/rate-limits
+  exists=True claim_status=accurate
+  correction: 核对无误："no more than one message per second per channel"；"Short bursts >1 allowed. If you attempt bursts, there is no guarantee that messages will be stored or displayed"，且 users "will see an error message indicating that some messages from your app are not being displayed"；Events API "30,000 per workspace/team per app per 60 minutes"；429 带 Retry-After；"Continuing to send messages after exceeding a rate limit runs the risk of your app being permanently disabled"（spammy app 先被 quiet down，永久禁用风险与持续超限直接相关）。
+
+[C33] FCM device groups 已弃用；Matrix read receipt 只是 ephemeral 事件：多端 fan-out/已读缺少持久平台原语
+  locator: https://firebase.google.com/docs/cloud-messaging/android/device-group ; https://spec.matrix.org/latest/client-server-api/#receipts
+  exists=True claim_status=accurate
+  correction: 两个来源均存在。Firebase 原文逐字一致：'Device groups are deprecated and will be removed on September 29, 2027.'；'New projects cannot onboard device groups after December 1, 2026.'；迁移建议为导出 FCM token、存入自有数据库、向每个 token 单独发送。Matrix /sync 规范原文：ephemeral 事件 'aren't recorded in the timeline or state of the room'，并明确该版规范中即 typing notification 与 read receipt；Receipts 模块未承诺持久化或跨设备一致。补充：Matrix receipt 在服务端仍有 per-room 映射并以 delta 更新，'只是 ephemeral 事件' 应理解为 /sync 传输语义，不等于服务端完全不保存。
+
+[C34] Handling failed webhook deliveries（GitHub）：失败不会自动重投
+  locator: https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries
+  exists=True claim_status=accurate
+  correction: 页面存在，标题为 'Handling failed webhook deliveries.'。原文：'GitHub does not automatically redeliver failed deliveries.'；'You can manually redeliver failed deliveries.'；'Each failed delivery will give a reason for failure.'，与引用一致。末句 '外部渠道的 retry 语义因平台而异' 是该页之外的推断，页面本身只讨论 GitHub。
+
+[C35] Timeouts, retries, and backoff with jitter；2021-12 us-east-1 事件：重试放大拥塞并拖垮可观测性
+  locator: https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter ; https://aws.amazon.com/message/12721/
+  exists=True claim_status=partial
+  correction: 两个来源都存在，但年份错：builder 文章页面标注 'Published Dec 5, 2019'（作者 Marc Brooker），不是 n.d.，应改为 2019-12-05；2021-12 事件出自 AWS 的 message/12721，与该文是两份材料。原文与数字一致：retries are 'selfish'、five-deep stack 每层 three retries、数据库负载增加 243x、token bucket（'AWS added this behavior to the AWS SDK in 2016'）、capped exponential backoff、jitter、依赖健康时才重试/重试无帮助时停止。注意 'retry at a single point in the stack' 原文限定为 'for low-cost control-plane and data-plane operations'。事件报告确认内部实时监控数据不可见、CloudWatch 延迟且少量数据未采集、重试导致更多连接尝试并造成持续拥塞。
+
+[C36] Perma: Scoping and Addressing the Problem of Link and Reference Rot；Android App Links 验证限制
+  locator: https://harvardlawreview.org/2014/03/perma-scoping-and-addressing-the-problem-of-link-and-reference-rot/ ; https://developer.android.com/training/app-links/verify-android-applinks
+  exists=True claim_status=partial
+  correction: 文章全题为 'Perma: Scoping and Addressing the Problem of Link and Reference Rot in Legal Citations'（引用漏了 'in Legal Citations'），Zittrain/Albert/Lessig，Harvard Law Review Forum vol. 127，2014-03-17。数字核对：SCOTUS 49.9%、HLR 26.8%、HRJ 29.9%、JOLT 34.2% 均与原文一致；但 76% 只指 'the 353 200 status links within the Supreme Court corpus'（原文 pp. 186-187），不能推广到所有返回 200 的链接——期刊 200 状态中仍含被引材料的比例为 HLR 68%、HRJ 64%、JOLT 66%。Android 页面确认 assetlinks 验证、同一设备上一个域名只能关联一个 app、用户可在设置中手动关联、Android 15 上 assetlinks 更新最长 7 天传播；未验证链接由浏览器/选择器处理符合官方 deep link 说明。
+
+[C37] Proof Key for Code Exchange by OAuth Public Clients (RFC 7636)
+  locator: https://www.rfc-editor.org/rfc/rfc7636
+  exists=True claim_status=accurate
+  correction: RFC 7636 存在：N. Sakimura (Ed.), J. Bradley, N. Agarwal，2015-09，Proposed Standard。摘要原文 'public clients utilizing the Authorization Code Grant are susceptible to the authorization code interception attack.'；引言说明 redirect endpoint 'typically uses a custom URI scheme'，且 'it is possible for a malicious app to register itself as a handler for the custom scheme'，与引用一致。
+
+[C38] The Cost of Interrupted Work: More Speed and Stress
+  locator: https://www.ics.uci.edu/~gmark/chi08-mark.pdf
+  exists=True claim_status=accurate
+  correction: 论文存在：Gloria Mark, Daniela Gudith, Ulrich Klocke，CHI '08（2008-04-06，pp. 107-110），DOI 10.1145/1357054.1357072。原文确认 context 不影响结果；被打断任务更快（baseline 22.77 min vs same-context 20.31 / different-context 20.60），错误数与礼貌度无显著差异（摘要称 'no difference in quality'），压力、挫败、时间压力、努力显著更高；48 名受试者。引用与原文一致。
+

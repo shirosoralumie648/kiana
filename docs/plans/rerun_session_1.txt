@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized] target(s) in 0.71s
+────────────
+ Nextest run ID 26cd172d-ca9d-4e42-a001-a8c823203cf2 with nextest profile: default
+    Starting 4 tests across 111 binaries (1039 tests skipped)
+        PASS [   0.796s] (1/4) kiana-session::subagent_stages a_review_is_persisted_even_when_its_stage_fails
+        PASS [   0.946s] (2/4) kiana-session::agent_session_concurrent allows_prompt_after_previous_completes
+        PASS [   1.759s] (3/4) kiana-session::regression_tree_empty_summary empty_extension_summary_is_treated_as_no_summary
+        PASS [  23.201s] (4/4) kiana-session::regression_live_resource_loader reloading_the_resource_loader_directly_refreshes_prompt_templates
+────────────
+     Summary [  23.205s] 4 tests run: 4 passed, 1039 skipped

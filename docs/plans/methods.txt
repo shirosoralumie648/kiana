@@ -1,0 +1,568 @@
+890:    pub fn recovery
+900:    pub fn prune_paths
+1010:    fn fmt
+1085:    pub fn other
+1252:    fn new
+1267:    fn set_owner
+1272:    fn with_manager<R>
+1282:    fn cached_entry
+1293:    fn cached_str
+1305:    fn get_cwd
+1308:    fn get_session_dir
+1311:    fn get_session_id
+1314:    fn get_session_file
+1317:    fn get_leaf_id
+1327:    fn get_leaf_entry
+1337:    fn get_entry
+1343:    fn get_label
+1353:    fn get_branch
+1356:    fn build_context_entries
+1359:    fn build_session_projection
+1370:    fn get_header
+1381:    fn get_entries
+1384:    fn get_tree
+1387:    fn get_session_name
+1595:    fn get_tools
+1615:    fn is_sequential
+1624:    fn run_tool_call<'a, F>
+1776:    fn emit<'a>
+2376:    fn new
+2382:    fn records
+2388:    fn record
+2589:    fn new
+3010:    fn record_persistence_error
+3017:    fn take_persistence_error
+3025:    fn is_pending_memory_context
+3038:    fn attach_pending_memory_overlays
+3057:    fn with_session_mut<R>
+3067:    fn with_session<R>
+3076:    fn projection
+3084:    fn scoped_request_projection
+3112:    async fn refresh_work_scope
+3147:    fn invalidate_work_scope
+3152:    fn resolve_scope_sync
+3188:    fn work_compaction_input
+3240:    fn check_work_scope
+3244:    fn set_context_error
+3252:    fn active_work_id
+3259:    async fn attach_active_work_context
+3322:    fn record_context_revision
+3344:    fn push_attestation_from_digest
+3361:    fn mint_main_attestation
+3377:    fn attested_stream_fn
+3396:    fn attested_subagent_stream_fn
+3432:    pub
+3437:    fn approval_broker_handle
+3445:    fn approval_store
+3459:    pub
+3481:    pub
+3550:    pub
+3670:    pub
+3687:    fn first_compaction_entry_by_summary
+3699:    fn branch
+3703:    fn session_id
+3707:    fn session_file
+3711:    fn session_name
+3715:    fn session_cwd
+3719:    fn runner
+3723:    fn runner_required
+3727:    fn emit
+3734:    fn emit_queue_update
+3761:    fn install_agent_hooks
+4010:    async fn observe_run_telemetry
+4142:    async fn handle_agent_event
+4382:    fn apply_message_replacements
+4402:    fn effective_message
+4410:    fn replace_agent_message
+4423:    async fn emit_extension_event
+4576:    fn will_retry_after_agent_end
+4598:    fn find_persisted_message_entry_id
+4632:    fn find_last_assistant_message
+4645:    fn refresh_finalized_context
+4653:    fn refresh_finalized_context_with_recovery
+4657:    fn refresh_finalized_context_inner
+4677:    fn recovery_needs_refresh
+4686:    fn recovery_replay_recorded
+4701:    fn record_recovery_replay
+4711:    fn recovery_replay_intent_recorded
+4726:    fn record_recovery_replay_intent
+4736:    async fn start_recovery_replay
+4759:    fn build_boundary_context
+4814:    fn get_pending_boundary_messages
+4824:    fn create_boundary_preview_manager
+4841:    fn apply_boundary_drafts
+4934:    async fn commit_boundary_drafts
+4965:    fn report_invalid_boundary_continuation
+4980:    async fn dispatch_turn_end_boundary
+5064:    fn flush_pending_custom_messages
+5076:    fn append_custom_message
+5096:    fn flush_pending_bash_messages
+5114:    fn is_idle
+5118:    fn is_compacting
+5124:    fn resolve_idle_wait_if_idle
+5135:    async fn wait_for_idle
+5350:    fn hook_runner
+5355:    fn hook_input
+5375:    async fn run_hook_event
+5399:    fn emit_hook_notifications
+5429:    fn queue_hook_context
+5437:    fn take_hook_contexts
+5449:    async fn pre_tool_use_hook
+5515:    async fn approve_hook_ask
+5531:    async fn post_tool_use_hook
+5563:    async fn permission_denied_hook
+5577:    async fn user_prompt_submit_hook
+5590:    async fn stop_hook
+5596:    async fn pre_compact_hook
+5610:    async fn post_compact_hook
+5628:    pub
+5636:    pub
+5641:    fn hook_audit_records
+5651:    async fn before_tool_call
+5696:    fn checkpoint_before_mutating_tool
+5709:    fn record_tool_effects
+5740:    fn take_background_notification_messages
+5792:    fn ack_background_notification_message
+5836:    fn tool_is_builtin
+5845:    fn record_touched_for_tool_call
+5854:    async fn permission_before_tool_call
+5879:    async fn tool_permission_refusal
+5897:    fn set_permission_mode
+5929:    fn execution_policy
+5934:    fn sandbox_manager
+5939:    fn refresh_execution_policy
+5953:    fn refresh_execution_policy_and_tools
+5960:    fn builtin_tool_options
+6028:    fn apply_patch_settings
+6040:    fn builtin_tool_definitions
+6069:    fn task_tool_definition
+6080:    fn rebuild_builtin_tool_definitions
+6104:    fn config_fingerprint
+6109:    fn config_origin
+6126:    fn config_diagnostics
+6131:    fn set_permission_rules
+6164:    fn add_permission_rules
+6197:    fn add_permission_directory
+6202:    fn add_permission_directories
+6252:    fn permission_args
+6275:    async fn bash_refusal
+6300:    async fn refusal_for
+6313:    async fn permission_denied_message
+6341:    async fn safety_floor_refusal
+6363:    fn record_permission_audit
+6386:    async fn permission_refusal_inner
+6548:    fn persist_approval
+6648:    async fn extension_before_tool_call
+6709:    async fn after_tool_call
+6873:    fn current_model
+6877:    fn routed_model
+6892:    fn limits_model
+6899:    fn model_for_message
+6916:    fn record_selection
+6943:    fn exceeds_compaction_threshold
+6960:    fn compaction_settings
+6974:    fn is_retryable_error
+6987:    fn attach_recovery_context
+7043:    fn attach_hook_contexts
+7065:    async fn ensure_request_fits_context
+7121:    async fn prepare_request
+7341:    async fn compact_before_next_assistant_response
+7374:    fn estimate_messages_tokens
+7378:    async fn summarization_request_auth
+7476:    async fn required_request_auth
+7536:    fn summarization_retry_callbacks
+7574:    async fn run_default_compaction
+7611:    fn retry_policy
+7621:    fn clear_manual_compaction_state
+7626:    async fn emit_session_compact_failed
+7648:    async fn check_compaction
+7837:    async fn run_auto_compaction
+8264:    fn omit_recovery_attempt
+8329:    fn finish_cancelled_retry
+8344:    async fn prepare_retry
+8385:    fn abort_retry
+8391:    fn is_retrying
+8400:    async fn handle_post_agent_run
+8440:    async fn run_before_settle_boundary
+8548:    fn get_active_tool_names
+8558:    fn edit_tool_name
+8563:    fn canonical_tool_name
+8576:    fn allowlist_alias
+8590:    fn is_allowed_tool
+8607:    fn is_activatable
+8619:    fn tool_exposure
+8626:    fn get_callable_tools_for
+8638:    fn get_callable_tools
+8644:    fn is_declarable
+8651:    fn is_activated_on_registration
+8659:    fn normalize_prompt_snippet
+8683:    fn normalize_prompt_guidelines
+8702:    fn apply_tool_loadout
+8815:    fn set_active_tools
+8827:    fn set_active_tools_by_name
+8839:    fn initialize_memory_runtime
+8859:    fn sweep_subagent_workspaces
+8878:    fn register_isolation_state_dir
+8890:    fn refresh_memory_after_compaction
+8907:    fn rebuild_system_prompt
+8986:    fn prepare_prompt_and_tool_loadout
+9039:    fn normalize_build_options
+9106:    fn declared
+9109:    fn callable
+9112:    fn registered
+9115:    fn get_exposure
+9118:    fn get_namespace
+9121:    fn get_prompt_guidelines
+9131:    async fn execute_nested_tool_call
+9219:    async fn set_model_impl
+9276:    fn add_persisted_default_to_non_empty_scope
+9311:    fn thinking_level_for_model_switch
+9331:    fn available_thinking_levels
+9338:    fn supports_thinking
+9344:    fn set_thinking_level_impl
+9385:    async fn emit_model_select
+9406:    fn sync_queue_modes_from_settings
+9418:    fn get_context_usage_inner
+9469:    fn get_session_stats_inner
+9538:    fn get_last_assistant_text_inner
+9561:    fn prompt_templates_snapshot
+9570:    fn expand_skill_command
+9665:    fn emit_skill_expansion_error
+9677:    async fn try_execute_extension_command
+9694:    async fn run_input_handlers
+9720:    fn normalize_prompt_images
+9767:    fn queue_message
+9788:    fn throw_if_extension_command
+9806:    async fn queue_user_input
+9852:    async fn prompt
+9856:    async fn prompt_with_replay_session
+10004:    fn queue_streaming_prompt
+10026:    async fn send_custom_message
+10071:    async fn send_user_message
+10119:    async fn prepare_run
+10243:    async fn start_run
+10291:    async fn start_run_inner
+10395:    async fn continue_agent_if_ready
+10405:    async fn emit_agent_settled
+10460:    fn is_streaming_active
+10464:    fn clear_queue
+10472:    fn request_abort
+10486:    async fn abort
+10491:    fn abort_compaction
+10500:    fn abort_branch_summary
+10511:    async fn compact
+10933:    fn record_bash_result
+11313:    fn drop
+11733:    fn refresh_command_sources_from_loader
+11756:    fn sync_skill_definitions
+11767:    fn ensure_skill_tool
+11789:    fn skill_activation_ttl
+11807:    fn tool_annotations
+11815:    fn record_touched_paths
+11822:    fn plan_state_snapshot
+11833:    fn plan_prune_config
+11839:    fn plan_recovery
+11844:    fn observe_plan_custom_entry
+11852:    fn current_model_context_window
+11861:    fn skill_prompt_section
+11878:    fn end_skill_session
+11885:    fn artifact_store
+11904:    fn compaction_boundary_id
+11915:    fn enforce_aggregate_tool_result_budget
+12072:    fn is_boundary
+12215:    pub fn current_turn_id
+12224:    pub fn subagent_parent_context
+12270:    pub fn prepare_subagent
+12294:    pub fn resume_subagent
+12323:    pub fn resolve_subagent_model
+12360:    pub async fn spawn_subagent
+12387:    async fn run_prepared_subagent
+12408:    fn load_subagent_definition
+12431:    pub async fn spawn_named_subagent
+12448:    pub async fn spawn_subagent_with_work
+12493:    pub async fn spawn_subagent_with_work_in_background
+12659:    async fn prepare_work
+12823:    fn background_task_outcome
+12887:    fn background_attempt_never_started
+12898:    fn background_attempt_interrupted
+12915:    async fn run_work_lifecycle
+13161:    async fn run_staged_work
+13618:    fn finalize_staged_outcome
+13679:    async fn finish_work_outcome
+13802:    fn stage_run_error
+13815:    fn staged_stage_token_budget
+13836:    fn stage_deadline_won
+13850:    fn stage_deadline_precedes_work
+13862:    async fn release_resume_claim
+13879:    async fn finish_failed_work
+13912:    pub async fn spawn_named_subagent_with_work
+13929:    pub async fn spawn_named_subagent_with_work_in_background
+13955:    pub async fn resume_work
+13975:    pub async fn resume_work_with_options
+14220:    pub async fn resume_and_run_subagent
+14274:    fn definition
+14282:    fn prepare
+14533:    fn drop
+14553:    fn execute<'a>
+14617:    fn delegate
+14658:    pub fn new
+14704:    fn loader
+14709:    fn refresh_command_sources
+14716:    fn build_runtime
+14810:    fn apply_extension_bindings
+14830:    fn bind_extension_core
+15312:    fn restore_tools_from_transcript
+15366:    pub fn model_runtime
+15375:    pub fn agent
+15380:    pub fn settings_manager
+15385:    pub fn subscribe
+15405:    pub async fn flush_telemetry
+15410:    pub fn run_summary
+15417:    pub fn run_coverage
+15423:    pub fn dispose
+15460:    pub fn refresh_context
+15465:    pub fn state
+15470:    pub fn cache_warming_status
+15475:    pub fn set_cache_warming_mode
+15483:    pub fn model
+15488:    pub fn thinking_level
+15493:    pub fn routed_model
+15498:    pub fn is_streaming
+15503:    pub fn is_idle
+15508:    pub fn system_prompt
+15513:    pub fn retry_attempt
+15518:    pub fn get_active_tool_names
+15526:    pub fn set_plan_state
+15531:    pub fn plan_state
+15539:    pub fn activate_skill
+15552:    pub fn deactivate_skill
+15562:    pub fn set_skill_activation_ttl
+15569:    pub fn active_skill_activations
+15579:    pub fn current_traceparent
+15587:    pub fn get_callable_tool_names
+15596:    pub fn get_all_tools
+15601:    pub fn get_tool_definition
+15611:    pub fn set_active_tools_by_name
+15616:    pub fn is_compacting
+15621:    pub fn messages
+15626:    pub fn message_count
+15631:    pub fn steering_mode
+15636:    pub fn follow_up_mode
+15641:    pub fn session_file
+15646:    pub fn session_id
+15651:    pub fn session_name
+15656:    pub fn scoped_models
+15661:    pub fn set_scoped_models
+15666:    pub fn prompt_templates
+15671:    pub fn resource_loader
+15676:    pub fn extension_runner
+15681:    pub fn session_manager
+15687:    pub fn with_session_manager_mut<R>
+15692:    pub
+15697:    pub fn has_extension_handlers
+15706:    pub async fn steer
+15723:    pub async fn follow_up
+15740:    pub async fn send_custom_message
+15752:    pub async fn send_user_message
+15761:    pub fn clear_queue
+15766:    pub fn pending_message_count
+15771:    pub fn get_steering_messages
+15779:    pub fn get_follow_up_messages
+15787:    pub fn queued_user_messages
+15798:    pub fn edit_queued_user_message
+15828:    pub fn remove_queued_user_message
+15841:    pub async fn prompt
+15853:    pub async fn replay_compaction_prompt
+15867:    pub fn recovery_classification
+15874:    pub fn recovery_plan
+15883:    pub fn take_recovery_continuation
+15896:    pub async fn resume_recovery_continuation
+15928:    pub fn continuity_enabled
+15933:    pub fn continuity_diagnostics
+15946:    pub fn acceptance_records
+15958:    pub fn evaluate_acceptance
+15971:    pub fn checkpoint_manager
+15980:    pub fn restore_checkpoint
+15995:    pub fn background_task_manager
+16008:    pub async fn start_background_task<F, Fut>
+16024:    pub fn pending_background_notifications
+16033:    pub async fn sweep_background_tasks
+16050:    pub fn execution_refusal
+16058:    pub fn work_recovery
+16065:    pub
+16073:    pub
+16080:    pub fn durable_work_store
+16095:    pub fn work_graph_view
+16101:    pub fn work_graph_set_view
+16107:    pub async fn create_work
+16162:    pub async fn work_headers
+16175:    pub async fn work_runs
+16191:    pub async fn submit_work
+16213:    pub async fn finish_work_verification
+16251:    pub async fn verify_work
+16455:    pub async fn force_accept_work
+16529:    fn record_work_verification_audit
+16558:    pub async fn close_work
+16595:    pub async fn fork_work
+16611:    pub async fn work_graph
+16628:    async fn terminalize_recovered_work
+16660:    pub async fn sweep_subagent_workspaces
+16685:    fn anchored_work_ids
+16703:    fn work_may_be_resumed
+16723:    fn session_header_cwd
+16740:    fn record_workspace_ownership
+16749:    fn sweep_keep_pids
+16796:    fn sweep_state_dirs
+16819:    fn default_isolation_state_dir
+16844:    pub async fn recover_work
+17062:    async fn reconcile_background_work
+17186:    pub async fn cancel_background_task
+17201:    pub fn request_abort
+17206:    pub async fn abort
+17211:    pub async fn wait_for_idle
+17218:    pub async fn set_model
+17228:    pub async fn set_model_with_thinking
+17243:    pub async fn cycle_model
+17350:    pub fn set_thinking_level
+17357:    pub fn cycle_thinking_level
+17380:    pub fn get_available_thinking_levels
+17385:    pub fn supports_thinking
+17392:    pub fn set_steering_mode
+17400:    pub fn set_follow_up_mode
+17411:    pub async fn check_compaction_for_test
+17420:    pub async fn run_auto_compaction
+17428:    pub async fn compact
+17438:    pub async fn compact_with_condensation_options
+17450:    pub fn context_tokens
+17455:    pub fn last_condensation
+17464:    pub fn context_report
+17491:    pub fn context_shadow
+17500:    pub fn abort_compaction
+17505:    pub fn abort_branch_summary
+17510:    pub fn set_auto_compaction_enabled
+17515:    pub fn auto_compaction_enabled
+17524:    pub async fn run_session_start_hook
+17530:    pub async fn run_session_end_hook
+17535:    pub fn hook_audit_records
+17540:    pub async fn bind_extensions
+17583:    async fn extend_resources_from_extensions
+17617:    pub async fn reload
+17703:    pub fn abort_retry
+17708:    pub fn is_retrying
+17713:    pub fn auto_retry_enabled
+17718:    pub fn set_auto_retry_enabled
+17728:    pub fn permissions_disabled
+17737:    pub fn set_auto_approve_ask
+17745:    pub fn set_permission_mode
+17750:    pub fn set_permission_rules
+17755:    pub fn add_permission_rules
+17760:    pub fn add_permission_directory
+17765:    pub fn add_permission_directories
+17770:    pub fn workspace_directory_sources
+17796:    pub fn validate_workspace_directory_edit
+17876:    fn workspace_layers_with_edit
+17897:    pub fn apply_workspace_directory_edit
+17946:    pub fn permission_mode
+17957:    pub fn permission_policy
+17964:    pub fn bypass_permissions_disabled
+17971:    pub fn permission_session_allow_count
+17982:    pub async fn list_background_tasks
+17995:    pub fn memory_enabled
+18000:    pub fn memory_prompt_index
+18008:    pub fn settings_config_fingerprint
+18014:    pub fn settings_config_origin
+18019:    pub fn settings_config_diagnostics
+18033:    pub async fn bash_permission_refusal
+18044:    pub async fn execute_bash
+18139:    pub fn record_bash_result
+18152:    pub fn abort_bash
+18159:    pub fn is_bash_running
+18164:    pub fn has_pending_bash_messages
+18174:    pub fn set_active_work
+18193:    pub fn active_work
+18198:    pub fn set_allow_degraded_scope
+18207:    pub fn set_work_legacy
+18226:    pub fn last_context_error
+18231:    pub fn approval_broker
+18236:    pub fn has_interactive_ui
+18241:    pub fn set_approval_ttl_ms
+18248:    pub async fn pending_approvals
+18261:    pub async fn approve_work
+18277:    pub async fn deny_work
+18294:    pub fn last_context_revision
+18299:    pub fn set_session_name
+18335:    pub async fn navigate_tree
+18577:    pub fn get_user_messages_for_forking
+18596:    pub fn get_session_stats
+18601:    pub fn get_context_usage
+18606:    pub fn export_to_html
+18686:    pub fn export_to_jsonl
+18696:    pub async fn summarize_for_bug_report
+18731:    pub fn get_last_assistant_text
+18736:    pub fn create_replaced_session_context
+18828:    fn base
+18969:    fn ui
+18972:    fn mode
+18975:    fn has_ui
+18978:    fn cwd
+18981:    fn session_manager
+18984:    fn model_registry
+18987:    fn model
+18990:    fn scoped_models
+18993:    fn thinking_level
+18996:    fn is_idle
+18999:    fn is_project_trusted
+19002:    fn signal
+19005:    fn abort
+19008:    fn has_pending_messages
+19011:    fn shutdown
+19014:    fn get_context_usage
+19017:    fn compact
+19020:    fn get_system_prompt
+19026:    fn get_system_prompt_options
+19029:    fn wait_for_idle
+19032:    fn new_session
+19038:    fn fork<'a>
+19045:    fn navigate_tree<'a>
+19052:    fn switch_session<'a>
+19059:    fn reload
+19065:    fn send_message
+19074:    fn send_user_message
+19086:    fn send_message_checked
+19109:    fn send_user_message_checked
+19128:    fn get_all_tools
+19152:    fn system_prompt_inner
+19165:    fn flush_pending_tool_refresh
+19177:    fn refresh_tool_registry
+19400:    async fn prepare_next_turn
+19461:    async fn transform_hidden_declarations
+19503:    async fn transform_forced_prompt
+19547:    fn set_session_name_inner
+19569:    fn refresh_current_model_from_registry
+19586:    fn precheck_tool
+19620:    fn precheck_counts_only_undeclared_tool_deltas
+19665:    fn timeout_does_not_override_parent_cancellation
+19680:    fn work_store_errors_are_not_dropped_from_failures
+19697:    async fn a_failed_release_after_finish_is_repaired_by_recovery
+19852:    fn finish_without_writing_a_terminal_is_reported_as_a_store_error
+19873:    fn staged_stage_budget_shares_the_work_level_limit
+19901:    fn equal_stage_and_work_deadlines_are_owned_by_the_work_timer
+19919:    fn stage_deadline_never_overrides_completed_or_work_cancellation
+19949:    fn sweep_test_record
+19975:    fn sweep_keep_set_is_bounded_after_a_successor_exists
+20003:    fn sweep_keep_set_scopes_anchors_to_the_parent_session
+20032:    fn sweep_state_dirs_include_a_declared_custom_state_dir_without_a_header
+20045:    fn sweep_state_dirs_include_the_default_state_dir_of_a_declared_workdir
+20065:    fn sweep_keep_set_keeps_the_current_workspace_owner_pid
+20141:    fn terminalize
+20149:    fn sweep_keep_set_includes_resumable_interrupted_records
+20193:    fn permission_card_request_marks_dangerous_commands
+20219:    fn message_update_serializes_in_ts_key_order
+20245:    fn normalize_prompt_snippet_uses_js_whitespace_class
+20264:    async fn provider_registration_error_throws_like_ts
+20297:    fn failure
+20306:    fn provider_status_participates_in_retry_decisions
+20343:    fn policy_model
+20355:    fn text_context
+20373:    async fn request_policy_writes_budget_and_cache_breakpoints
+20416:    fn request_policy_rejects_vision_for_a_text_model

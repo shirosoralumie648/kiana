@@ -1,0 +1,689 @@
+    Finished `test` profile [unoptimized] target(s) in 0.46s
+────────────
+ Nextest run ID 4f70ae4e-472a-4ae4-a04f-80b53e239dc4 with nextest profile: default
+    Starting 683 tests across 52 binaries (1 test skipped)
+        PASS [   0.012s] (  1/683) kiana-core clipboard::tests::node_tmpdir_checks_tmpdir_tmp_temp_then_slash_tmp
+        PASS [   0.013s] (  2/683) kiana-core config::tests::display_quotes_only_arguments_with_whitespace
+        PASS [   0.013s] (  3/683) kiana-core clipboard::tests::process_platform_matches_node_platform_names
+        PASS [   0.014s] (  4/683) kiana-core clipboard::tests::osc52_limit_is_private_and_exact
+        PASS [   0.013s] (  5/683) kiana-core changelog::tests::formats_node_read_errors
+        PASS [   0.015s] (  6/683) kiana-core config::tests::codemode_worker_specifier_three_states
+        PASS [   0.014s] (  7/683) kiana-core clipboard::tests::osc52_encodes_utf8_bytes
+        PASS [   0.017s] (  8/683) kiana-core child_process::tests::wait_for_child_process_returns_exit_code
+        PASS [   0.018s] (  9/683) kiana-core child_process::tests::wait_for_child_process_drains_output
+        PASS [   0.011s] ( 10/683) kiana-core config::tests::entrypoint_override_is_resolved_like_process_argv
+        PASS [   0.011s] ( 11/683) kiana-core config::tests::npm_command_destructuring
+        PASS [   0.011s] ( 12/683) kiana-core config::tests::version_is_the_workspace_package_version
+        PASS [   0.013s] ( 13/683) kiana-core config::tests::env_constants_derive_from_app_name
+        PASS [   0.013s] ( 14/683) kiana-core config::tests::self_update_command_combines_steps
+        PASS [   0.010s] ( 15/683) kiana-core diagnostics::tests::deserializes_all_type_strings
+        PASS [   0.015s] ( 16/683) kiana-core diagnostics::tests::collision_serializes_in_ts_field_order
+        PASS [   0.019s] ( 17/683) kiana-core config::tests::entrypoint_defaults_to_the_executable_path
+        PASS [   0.011s] ( 18/683) kiana-core event_bus::tests::a_panicking_handler_does_not_break_emit
+        PASS [   0.011s] ( 19/683) kiana-core event_bus::tests::calls_handlers_synchronously_in_registration_order
+        PASS [   0.011s] ( 20/683) kiana-core event_bus::tests::channels_are_isolated_and_handlers_are_not_awaited
+        PASS [   0.018s] ( 21/683) kiana-core diagnostics::tests::diagnostic_omits_absent_optional_fields
+        PASS [   0.037s] ( 22/683) kiana-core artifact_store::tests::save_and_read_range_is_byte_exact
+        PASS [   0.037s] ( 23/683) kiana-core artifact_store::tests::session_stores_are_isolated
+        PASS [   0.038s] ( 24/683) kiana-core artifact_store::tests::rejects_path_traversal
+        PASS [   0.012s] ( 25/683) kiana-core event_bus::tests::clear_removes_every_channel
+        PASS [   0.011s] ( 26/683) kiana-core event_bus::tests::controller_and_bus_trait_objects_are_interchangeable
+        PASS [   0.042s] ( 27/683) kiana-core artifact_store::tests::resume_allocates_past_existing_ids
+        PASS [   0.013s] ( 28/683) kiana-core exec::tests::incomplete_tail_detection
+        PASS [   0.015s] ( 29/683) kiana-core event_bus::tests::unsubscribe_removes_only_its_own_listener_and_is_idempotent
+        PASS [   0.044s] ( 30/683) kiana-core artifact_store::tests::handle_survives_and_resolves_to_same_artifact
+        PASS [   0.044s] ( 31/683) kiana-core artifact_store::tests::artifact_file_mode_is_0600
+        PASS [   0.045s] ( 32/683) kiana-core artifact_store::tests::redacts_secrets_before_write
+        PASS [   0.012s] ( 33/683) kiana-core exec::tests::splits_multibyte_characters_across_chunks
+        PASS [   0.010s] ( 34/683) kiana-core file_lock::tests::second_open_description_conflicts_and_release_unblocks
+        PASS [   0.011s] ( 35/683) kiana-core file_lock::tests::lock_file_is_not_removed
+        PASS [   0.010s] ( 36/683) kiana-core file_read_cache::tests::per_file_and_total_budgets_are_enforced
+        PASS [   0.011s] ( 37/683) kiana-core file_read_cache::tests::fingerprint_matches_known_fnv_value
+        PASS [   0.013s] ( 38/683) kiana-core file_read_cache::tests::dedupes_paths_and_keeps_newest
+        PASS [   0.017s] ( 39/683) kiana-core exec::tests::matches_node_string_decoder_goldens
+        PASS [   0.013s] ( 40/683) kiana-core http_dispatcher::tests::parses_no_proxy_entries_into_hostnames_and_ports
+        PASS [   0.014s] ( 41/683) kiana-core file_read_cache::tests::recent_orders_by_capture_time_not_insertion
+        PASS [   0.011s] ( 42/683) kiana-core json_outline::tests::depth_limit_still_produces_valid_prefix
+        PASS [   0.012s] ( 43/683) kiana-core http_dispatcher::tests::proxy_urls_parse_and_validate_like_undici
+        PASS [   0.011s] ( 44/683) kiana-core json_outline::tests::every_entry_slices_valid_json
+        PASS [   0.011s] ( 45/683) kiana-core json_outline::tests::invalid_json_is_rejected
+        PASS [   0.015s] ( 46/683) kiana-core http_dispatcher::tests::parses_no_proxy_entries_like_undici
+        PASS [   0.011s] ( 47/683) kiana-core json_outline::tests::offsets_and_lengths_are_exact
+        PASS [   0.012s] ( 48/683) kiana-core kiana_manifest::tests::accepts_lone_surrogate_escapes_like_json_parse
+        PASS [   0.014s] ( 49/683) kiana-core kiana_manifest::tests::empty_array_is_kept_but_invalid_entries_omit_the_field
+        PASS [   0.012s] ( 50/683) kiana-core kiana_manifest::tests::missing_file_is_none
+        PASS [   0.014s] ( 51/683) kiana-core kiana_manifest::tests::empty_kiana_object_is_some_default
+        PASS [   0.013s] ( 52/683) kiana-core kiana_manifest::tests::ignores_unknown_fields
+        PASS [   0.013s] ( 53/683) kiana-core kiana_manifest::tests::parses_like_json_parse_not_like_a_128_level_serde_limit
+        PASS [   0.012s] ( 54/683) kiana-core kiana_manifest::tests::reads_all_four_fields_in_order
+        PASS [   0.020s] ( 55/683) kiana-core kiana_manifest::tests::accepts_numeric_overflow_like_json_parse
+        PASS [   0.018s] ( 56/683) kiana-core kiana_manifest::tests::missing_or_non_object_kiana_is_none
+        PASS [   0.015s] ( 57/683) kiana-core output_budget::tests::middle_out_keeps_head_and_tail
+        PASS [   0.013s] ( 58/683) kiana-core output_budget::tests::small_output_is_untouched
+        PASS [   0.020s] ( 59/683) kiana-core kiana_manifest::tests::strips_a_utf8_bom
+        PASS [   0.020s] ( 60/683) kiana-core output_budget::tests::edit_cap_is_one_hundred_thousand
+        PASS [   0.021s] ( 61/683) kiana-core output_budget::tests::bash_cap_is_thirty_thousand_without_artifact
+        PASS [   0.042s] ( 62/683) kiana-core frontmatter::golden_tests::matches_yaml_package_on_corpus
+        PASS [   0.020s] ( 63/683) kiana-core output_files::tests::created_files_live_in_the_node_tmpdir
+        PASS [   0.020s] ( 64/683) kiana-core output_files::tests::output_path_uses_node_path_join_normalization
+        PASS [   0.015s] ( 65/683) kiana-core output_files::tests::windows_tmpdir_matches_node_26
+        PASS [   0.021s] ( 66/683) kiana-core output_files::tests::tmpdir_follows_node_precedence_and_skips_empty_values
+        PASS [   0.012s] ( 67/683) kiana-core paths::tests::file_url_to_path_matches_node_goldens
+        PASS [   0.013s] ( 68/683) kiana-core paths::tests::encoded_separator_detection_covers_backslash
+        PASS [   0.020s] ( 69/683) kiana-core output_files::tests::tmpdir_strips_exactly_one_trailing_separator
+        PASS [   0.012s] ( 70/683) kiana-core paths::tests::file_url_to_path_returns_invalid_urls_unchanged
+        PASS [   0.015s] ( 71/683) kiana-core paths::tests::normalize_windows_shell_path_keeps_js_line_terminator_semantics
+        PASS [   0.019s] ( 72/683) kiana-core paths::tests::canonicalize_path_matches_node_realpath_semantics
+        PASS [   0.015s] ( 73/683) kiana-core paths::tests::posix_dirname_basename_match_node
+        PASS [   0.012s] ( 74/683) kiana-core paths::tests::posix_relative_matches_node
+        PASS [   0.014s] ( 75/683) kiana-core paths::tests::posix_normalize_matches_node
+        PASS [   0.015s] ( 76/683) kiana-core paths::tests::unicode_spaces_and_js_trim
+        PASS [   0.014s] ( 77/683) kiana-core paths::tests::win32_normalize_matches_node
+        PASS [   0.017s] ( 78/683) kiana-core paths::tests::posix_resolve_matches_node
+        PASS [   0.014s] ( 79/683) kiana-core paths::tests::win32_resolve_strips_trailing_separators_like_node
+        PASS [   0.015s] ( 80/683) kiana-core process::tests::current_process_is_alive_and_has_a_start_time_on_linux
+        PASS [   0.011s] ( 81/683) kiana-core shell::tests::sanitize_binary_output_keeps_whitespace
+        PASS [   0.020s] ( 82/683) kiana-core paths::tests::win32_join_and_absolute_match_node
+        PASS [   0.015s] ( 83/683) kiana-core shell::tests::legacy_wsl_detection
+        PASS [   0.015s] ( 84/683) kiana-core process::tests::invalid_pids_are_not_alive
+        PASS [   0.051s] ( 85/683) kiana-core output_budget::tests::secret_is_redacted_in_preview_and_artifact
+        PASS [   0.014s] ( 86/683) kiana-core shell::tests::shell_env_prepends_the_bin_dir_and_keeps_key_casing
+        PASS [   0.013s] ( 87/683) kiana-core shell::tests::windows_shell_config_injected
+        PASS [   0.012s] ( 88/683) kiana-core source_info::tests::synthetic_path_only_checks_the_prefix
+        PASS [   0.012s] ( 89/683) kiana-core slash_commands::tests::quit_uses_app_name_and_docs_commands_are_absent
+        PASS [   0.012s] ( 90/683) kiana-core slash_commands::tests::argument_hints_match_the_builtin_table
+        PASS [   0.012s] ( 91/683) kiana-core slash_commands::tests::table_has_the_25_builtin_entries_in_order
+        PASS [   0.014s] ( 92/683) kiana-core source_info::tests::synthetic_source_uses_first_segment
+        PASS [   0.010s] ( 93/683) kiana-core timings::tests::keeps_namespace_insertion_order_and_sums
+        PASS [   0.011s] ( 94/683) kiana-core timings::tests::fills_missing_namespaces_like_a_reset_before_timing
+        PASS [   0.012s] ( 95/683) kiana-core timings::tests::skips_groups_without_printable_timings_and_negative_entries
+        PASS [   0.014s] ( 96/683) kiana-core timings::tests::renders_the_ts_layout_verbatim
+        PASS [   0.063s] ( 97/683) kiana-core output_budget::tests::read_is_unbounded_but_spills_above_threshold
+        PASS [   0.011s] ( 98/683) kiana-core tools_manager::tests::formats_spawn_sync_errors_like_node
+        PASS [   0.010s] ( 99/683) kiana-core::abort a_panicking_operation_propagates_the_panic
+        PASS [   0.010s] (100/683) kiana-core::abort abort_error_displays_the_ts_message_and_name
+        PASS [   0.011s] (101/683) kiana-core::abort operation_signal_returns_the_given_token_or_a_fresh_one
+        PASS [   0.016s] (102/683) kiana-core tools_manager::tests::formats_spawn_failure_from_stderr_stdout_and_exit_status
+        PASS [   0.017s] (103/683) kiana-core zip::tests::dos_date_time_matches_js_formulas
+        PASS [   0.011s] (104/683) kiana-core::ansi_utils overly_long_unterminated_sequences_are_not_held_back
+        PASS [   0.014s] (105/683) kiana-core::abort race_with_cancelled_signal_drops_the_operation_and_fails_immediately
+        PASS [   0.017s] (106/683) kiana-core::abort race_without_signal_returns_the_operation_result
+        PASS [   0.014s] (107/683) kiana-core::ansi_utils streaming_split_keeps_incomplete_escape_sequences_pending
+        PASS [   0.015s] (108/683) kiana-core::ansi_utils strips_common_ansi_sequences_used_in_tool_output
+        PASS [   0.014s] (109/683) kiana-core::ansi_utils strips_ris_without_leaking_the_final_byte
+        PASS [   0.023s] (110/683) kiana-core::ansi_utils matches_chalk_strip_ansi_for_generated_compatibility_inputs
+        PASS [   0.026s] (111/683) kiana-core::abort race_returns_ok_when_the_operation_wins
+        PASS [   0.018s] (112/683) kiana-core::ansi_utils strips_single_byte_esc_sequences_without_leaking_final_bytes
+        PASS [   0.011s] (113/683) kiana-core::changelog compares_versions_by_major_minor_patch
+        PASS [   0.031s] (114/683) kiana-core::abort abort_after_start_returns_abort_error
+        PASS [   0.025s] (115/683) kiana-core::ansi_utils matches_typescript_reference_corpus
+        PASS [   0.018s] (116/683) kiana-core::changelog keeps_text_outside_links_untouched_and_handles_multiple_links
+        PASS [   0.106s] (117/683) kiana-core json_outline::tests::large_json_outline_is_small
+        PASS [   0.011s] (118/683) kiana-core::changelog returns_empty_for_a_directory_path
+        PASS [   0.023s] (119/683) kiana-core::changelog canonicalizes_old_repository_urls_without_changing_external_links
+        PASS [   0.015s] (120/683) kiana-core::changelog parses_changelog_entries_including_the_heading_line
+        PASS [   0.010s] (121/683) kiana-core::changelog returns_empty_for_missing_or_empty_changelog
+        PASS [   0.011s] (122/683) kiana-core::changelog selects_entries_newer_than_last_version
+        PASS [   0.017s] (123/683) kiana-core::changelog parse_changelog_accepts_path_like_objects
+        PASS [   0.018s] (124/683) kiana-core::changelog matches_reference_link_rewriting_table
+        PASS [   0.012s] (125/683) kiana-core::child_process detached_spawn_creates_a_new_session
+        PASS [   0.016s] (126/683) kiana-core::changelog tolerates_invalid_utf8_like_node_utf8_decoding
+        PASS [   0.012s] (127/683) kiana-core::child_process spawn_process_reports_node_style_spawn_errors
+        PASS [   0.101s] (128/683) kiana-core output_budget::tests::spilled_json_includes_structural_outline_with_offsets
+        PASS [   0.017s] (129/683) kiana-core::child_process spawn_process_rejects_an_empty_command_like_node
+        PASS [   0.021s] (130/683) kiana-core::changelog rewrites_package_relative_links_to_tag_pinned_source_links
+        PASS [   0.014s] (131/683) kiana-core::child_process spawn_process_runs_in_the_process_cwd_for_an_empty_cwd
+        PASS [   0.015s] (132/683) kiana-core::child_process spawn_process_runs_and_waits
+        PASS [   0.012s] (133/683) kiana-core::child_process spawn_process_sync_fails_for_an_empty_cwd_like_node
+        PASS [   0.012s] (134/683) kiana-core::child_process spawn_process_sync_reports_an_empty_command_like_node
+        PASS [   0.018s] (135/683) kiana-core::child_process spawn_process_respects_cwd
+        PASS [   0.014s] (136/683) kiana-core::child_process spawn_process_sync_captures_output
+        PASS [   0.013s] (137/683) kiana-core::child_process spawn_process_sync_never_returns_err
+        PASS [   0.020s] (138/683) kiana-core::child_process spawn_process_sync_closes_piped_stdin_like_node
+        PASS [   0.015s] (139/683) kiana-core::child_process spawn_process_sync_reports_the_real_errno_name
+        PASS [   0.020s] (140/683) kiana-core::child_process spawn_process_sync_ignores_stdio
+        PASS [   0.012s] (141/683) kiana-core::clipboard a_read_only_native_clipboard_uses_the_command_writer
+        PASS [   0.011s] (142/683) kiana-core::clipboard command_results_stop_the_fallback_including_empty_text
+        PASS [   0.015s] (143/683) kiana-core::clipboard a_rejected_native_write_falls_back_to_pbcopy
+        PASS [   0.016s] (144/683) kiana-core::clipboard awaits_native_clipboard_text_and_catches_rejected_reads
+        PASS [   0.015s] (145/683) kiana-core::clipboard does_not_emit_oversized_osc52_payloads
+        PASS [   0.012s] (146/683) kiana-core::clipboard linux_skips_the_native_writer
+        PASS [   0.021s] (147/683) kiana-core::clipboard display_less_linux_falls_back_to_osc52
+        PASS [   0.014s] (148/683) kiana-core::clipboard kiana_clipboard_osc52_emits_osc52_after_a_successful_copy
+        PASS [   0.021s] (149/683) kiana-core::clipboard emits_the_exact_osc52_sequence
+        PASS [   0.014s] (150/683) kiana-core::clipboard falls_back_to_x11_tools_when_wl_paste_is_unavailable
+        PASS [   0.012s] (151/683) kiana-core::clipboard local_native_success_skips_osc52_and_commands
+        PASS [   0.010s] (152/683) kiana-core::clipboard open_browser_uses_the_platform_launcher_without_a_shell
+        PASS [   0.021s] (153/683) kiana-core::clipboard failed_wayland_and_x11_clipboard_tools_fall_back_to_terminal_osc52
+        PASS [   0.019s] (154/683) kiana-core::clipboard local_linux_failure_falls_back_to_terminal_osc52
+        PASS [   0.011s] (155/683) kiana-core::clipboard propagates_rejected_native_file_path_reads
+        PASS [   0.011s] (156/683) kiana-core::clipboard reports_the_termux_api_requirement_on_android
+        PASS [   0.011s] (157/683) kiana-core::clipboard reads_native_file_paths_and_maps_empty_to_none
+        PASS [   0.011s] (158/683) kiana-core::clipboard termux_on_android_writes_through_termux_clipboard_set
+        PASS [   0.011s] (159/683) kiana-core::clipboard termux_reads_termux_clipboard_get_on_android
+        PASS [   0.012s] (160/683) kiana-core::clipboard tries_xclip_and_xsel_after_wl_copy_fails
+        PASS [   0.011s] (161/683) kiana-core::clipboard uses_native_x11_after_command_failures
+        PASS [   0.011s] (162/683) kiana-core::clipboard uses_osc52_when_native_and_command_writes_fail_in_a_remote_session
+        PASS [   0.026s] (163/683) kiana-core::clipboard osc52_writes_reach_stdout_immediately
+        PASS [   0.017s] (164/683) kiana-core::clipboard wsl_in_windows_terminal_prefers_osc52_over_powershell
+        PASS [   0.018s] (165/683) kiana-core::clipboard wsl_falls_back_to_osc52_when_windows_interop_is_unavailable
+        PASS [   0.019s] (166/683) kiana-core::clipboard waits_for_the_native_write_before_emitting_remote_osc52
+        PASS [   0.017s] (167/683) kiana-core::clipboard wsl_in_windows_terminal_emits_osc52_once_in_a_remote_session
+        PASS [   0.017s] (168/683) kiana-core::clipboard wsl_in_windows_terminal_uses_powershell_for_oversized_osc52_payloads
+        PASS [   0.017s] (169/683) kiana-core::clipboard wsl_with_a_display_prefers_the_linux_clipboard_tools
+        PASS [   0.013s] (170/683) kiana-core::clipboard_command aborts_immediately_when_output_exceeds_the_buffer_limit
+        PASS [   0.103s] (171/683) kiana-core::abort race_aborts_but_keeps_driving_the_operation_to_completion
+        PASS [   0.017s] (172/683) kiana-core::clipboard_command preserves_binary_output_and_distinguishes_empty_success_from_failure
+        PASS [   0.023s] (173/683) kiana-core::clipboard_command discards_stdout_when_input_is_provided_but_keeps_stdin_open
+        PASS [   0.014s] (174/683) kiana-core::clipboard_image darwin_and_win32_read_the_native_image_once
+        PASS [   0.014s] (175/683) kiana-core::clipboard_image is_wayland_session_and_extension_mapping
+        PASS [   0.028s] (176/683) kiana-core::clipboard wsl_without_a_display_writes_the_windows_clipboard_through_powershell
+        PASS [   0.015s] (177/683) kiana-core::clipboard_command rejects_output_above_the_buffer_limit
+        PASS [   0.017s] (178/683) kiana-core::clipboard_image propagates_native_transfer_errors_without_fallback
+        PASS [   0.020s] (179/683) kiana-core::clipboard_image native_x11_result_stops_the_fallback
+        PASS [   0.025s] (180/683) kiana-core::clipboard_command sends_unicode_input_to_clipboard_writers
+        PASS [   0.016s] (181/683) kiana-core::clipboard_image public_options_short_circuit_on_termux_without_touching_the_system
+        PASS [   0.014s] (182/683) kiana-core::clipboard_image returns_null_without_a_native_helper
+        PASS [   0.012s] (183/683) kiana-core::clipboard_image termux_does_not_read_image_clipboards
+        PASS [   0.011s] (184/683) kiana-core::clipboard_image unknown_native_bytes_are_not_a_supported_image
+        PASS [   0.013s] (185/683) kiana-core::clipboard_image wsl_tries_powershell_before_a_broken_native_x11_bridge
+        PASS [   0.010s] (186/683) kiana-core::codemode_worker_config uses_a_relative_source_entrypoint_in_bun_binaries
+        PASS [   0.010s] (187/683) kiana-core::codemode_worker_config uses_the_kiana_codemode_worker_when_unbundled
+        PASS [   0.021s] (188/683) kiana-core::clipboard_image wayland_and_x11_command_images_stop_the_fallback
+        PASS [   0.021s] (189/683) kiana-core::clipboard_image wayland_falls_back_to_x11_when_wl_paste_or_the_helper_is_unavailable
+        PASS [   0.011s] (190/683) kiana-core::codemode_worker_config uses_the_emitted_worker_beside_the_bundled_node_module
+        PASS [   0.020s] (191/683) kiana-core::clipboard_image x11_does_not_probe_image_types_when_targets_fails
+        PASS [   0.016s] (192/683) kiana-core::clipboard_image x11_does_not_probe_unadvertised_image_types
+        PASS [   0.018s] (193/683) kiana-core::clipboard_image_bmp_conversion converts_command_and_native_bmp_to_png
+        PASS [   0.014s] (194/683) kiana-core::config agent_dir_uses_the_environment_and_expands_tilde
+        PASS [   0.013s] (195/683) kiana-core::config detect_install_change_reports_updates_and_ignores_the_current_version
+        PASS [   0.013s] (196/683) kiana-core::config detect_install_change_strips_a_bom
+        PASS [   0.012s] (197/683) kiana-core::config detect_install_change_uses_json_parse_semantics
+        PASS [   0.017s] (198/683) kiana-core::config detect_install_change_reports_a_removed_install
+        PASS [   0.018s] (199/683) kiana-core::config constants_are_the_expected_values
+        PASS [   0.014s] (200/683) kiana-core::config detect_install_change_without_a_path_uses_the_startup_package_json
+        PASS [   0.011s] (201/683) kiana-core::config detects_pnpm_from_windows_pnpm_install_paths
+        PASS [   0.022s] (202/683) kiana-core::config detect_install_change_accepts_truthy_non_string_versions
+        PASS [   0.015s] (203/683) kiana-core::config detects_install_method_from_paths
+        PASS [   0.116s] (204/683) kiana-core::child_process spawn_process_sync_timeout_destroys_stdio_after_the_child_exited
+        PASS [   0.115s] (205/683) kiana-core::child_process spawn_process_sync_times_out
+        PASS [   0.011s] (206/683) kiana-core::config directory_helpers_use_node_path_join_normalization
+        PASS [   0.011s] (207/683) kiana-core::config does_not_infer_windows_npm_custom_prefixes_from_package_paths
+        PASS [   0.120s] (208/683) kiana-core::child_process spawn_process_sync_timeout_sends_sigterm_instead_of_sigkill
+        PASS [   0.012s] (209/683) kiana-core::config does_not_self_update_unknown_wrapper_installs
+        PASS [   0.065s] (210/683) kiana-core::clipboard_command runs_commands_outside_kiana_process_group
+        PASS [   0.011s] (211/683) kiana-core::config find_node_package_dir_returns_start_dir_when_missing
+        PASS [   0.011s] (212/683) kiana-core::config find_node_package_dir_skips_binary_metadata_copied_into_dist
+        PASS [   0.014s] (213/683) kiana-core::config does_not_self_update_when_npm_install_path_is_not_writable
+        PASS [   0.010s] (214/683) kiana-core::config quickjs_wasm_path_prefers_the_embedded_path
+        PASS [   0.014s] (215/683) kiana-core::config relative_package_dir_yields_absolute_resolved_asset_paths
+        PASS [   0.015s] (216/683) kiana-core::config quotes_npm_self_update_display_paths
+        PASS [   0.015s] (217/683) kiana-core::config self_update_respects_configured_npm_command
+        PASS [   0.018s] (218/683) kiana-core::config package_json_and_readme_paths_follow_the_package_dir
+        PASS [   0.013s] (219/683) kiana-core::config self_updates_npm_installs_from_custom_prefixes
+        PASS [   0.014s] (220/683) kiana-core::config self_updates_exact_npm_versions_without_uninstalling
+        PASS [   0.019s] (221/683) kiana-core::config self_update_treats_empty_npm_command_as_unset
+        PASS [   0.015s] (222/683) kiana-core::config self_updates_bun_global_installs_from_bun_pm_bin
+        PASS [   0.023s] (223/683) kiana-core::config package_dir_reads_the_environment_on_every_call
+        PASS [   0.015s] (224/683) kiana-core::config self_updates_renamed_bun_global_installs_by_removing_the_old_package_first
+        PASS [   0.015s] (225/683) kiana-core::config self_updates_renamed_packages_from_the_current_install_prefix
+        PASS [   0.020s] (226/683) kiana-core::config self_updates_pnpm_v11_global_installs_resolved_through_the_store
+        PASS [   0.020s] (227/683) kiana-core::config self_updates_renamed_pnpm_global_installs_by_removing_the_old_package_first
+        PASS [   0.014s] (228/683) kiana-core::config share_viewer_url_uses_the_environment
+        PASS [   0.015s] (229/683) kiana-core::config themes_dir_uses_src_or_dist
+        PASS [   0.012s] (230/683) kiana-core::diagnostics diagnostic_omits_absent_optional_fields
+        PASS [   0.012s] (231/683) kiana-core::diagnostics diagnostic_serializes_type_message_path_and_collision
+        PASS [   0.014s] (232/683) kiana-core::deprecation distinct_messages_are_independent
+        PASS [   0.013s] (233/683) kiana-core::deprecation warns_only_once_per_message
+        PASS [   0.019s] (234/683) kiana-core::config windows_pnpm_install_uses_the_run_prefix_instruction
+        PASS [   0.019s] (235/683) kiana-core::config self_updates_renamed_yarn_global_installs_by_removing_the_old_package_first
+        PASS [   0.021s] (236/683) kiana-core::deprecation clear_allows_the_same_message_again
+        PASS [   0.010s] (237/683) kiana-core::exec empty_command_reports_the_node_type_error
+        PASS [   0.013s] (238/683) kiana-core::diagnostics resource_collision_omits_absent_sources
+        PASS [   0.012s] (239/683) kiana-core::diagnostics resource_types_use_the_ts_literals
+        PASS [   0.013s] (240/683) kiana-core::diagnostics resource_collision_serializes_with_ts_field_names_and_order
+        PASS [   0.012s] (241/683) kiana-core::diagnostics diagnostics_round_trip
+        PASS [   0.013s] (242/683) kiana-core::exec empty_cwd_runs_in_the_process_cwd
+        PASS [   0.019s] (243/683) kiana-core::exec already_aborted_signal_kills_immediately
+        PASS [   0.017s] (244/683) kiana-core::exec captures_stdout_and_stderr
+        PASS [   0.014s] (245/683) kiana-core::exec keeps_stderr_empty_when_a_command_exits_silently
+        PASS [   0.011s] (246/683) kiana-core::exec spawn_errors_report_the_real_errno_name
+        PASS [   0.011s] (247/683) kiana-core::exec nonexistent_cwd_reports_spawn_error
+        PASS [   0.010s] (248/683) kiana-core::exec reports_spawn_errors_in_stderr
+        PASS [   0.015s] (249/683) kiana-core::exec runs_in_the_given_cwd
+        PASS [   0.021s] (250/683) kiana-core::exec options_cwd_field_is_ignored
+        PASS [   0.015s] (251/683) kiana-core::exec timeout_zero_means_no_timeout
+        PASS [   0.017s] (252/683) kiana-core::frontmatter block_scalars_allow_tab_content
+        PASS [   0.018s] (253/683) kiana-core::frontmatter anchors_aliases_and_tags_resolve_like_the_yaml_package
+        PASS [   0.017s] (254/683) kiana-core::frontmatter block_scalars_keep_exact_trailing_newlines
+        PASS [   0.018s] (255/683) kiana-core::frontmatter block_scalars_honor_explicit_indentation_indicators
+        PASS [   0.012s] (256/683) kiana-core::frontmatter content_after_a_document_end_marker_is_a_multiple_documents_error
+        PASS [   0.018s] (257/683) kiana-core::frontmatter block_scalars_reject_more_indented_leading_blank_lines
+        PASS [   0.016s] (258/683) kiana-core::frontmatter duplicate_keys_are_an_error_like_the_yaml_package
+        PASS [   0.011s] (259/683) kiana-core::frontmatter empty_yaml_string_returns_empty_frontmatter
+        PASS [   0.017s] (260/683) kiana-core::frontmatter duplicate_keys_compare_yaml_values_not_object_keys
+        PASS [   0.017s] (261/683) kiana-core::frontmatter duplicate_properties_alias_props_and_unknown_tag_handles_error
+        PASS [   0.017s] (262/683) kiana-core::frontmatter error_snippets_include_the_previous_line_and_use_utf16_columns
+        PASS [   0.017s] (263/683) kiana-core::frontmatter escape_errors_match_the_yaml_package
+        PASS [   0.022s] (264/683) kiana-core::frontmatter explicit_block_keys_and_flow_collection_keys_parse_like_the_yaml_package
+        PASS [   0.018s] (265/683) kiana-core::frontmatter explicit_float_tag_requires_a_dot_or_exponent
+        PASS [   0.021s] (266/683) kiana-core::frontmatter flow_collections_span_lines_without_gaining_trailing_spaces
+        PASS [   0.018s] (267/683) kiana-core::frontmatter flow_explicit_key_pairs_match_the_yaml_package
+        PASS [   0.019s] (268/683) kiana-core::frontmatter integers_beyond_i64_range_stay_js_doubles
+        PASS [   0.016s] (269/683) kiana-core::frontmatter malformed_shapes_that_the_yaml_package_rejects_are_errors
+        PASS [   0.016s] (270/683) kiana-core::frontmatter multiline_implicit_keys_report_the_ts_error
+        PASS [   0.017s] (271/683) kiana-core::frontmatter non_ascii_content_after_the_opening_marker_does_not_panic
+        PASS [   0.020s] (272/683) kiana-core::frontmatter multiline_quoted_scalars_in_sequence_items_fold_like_the_yaml_package
+        PASS [   0.016s] (273/683) kiana-core::frontmatter non_finite_keys_use_js_number_strings
+        PASS [   0.018s] (274/683) kiana-core::frontmatter normalizes_newlines_and_handles_crlf
+        PASS [   0.019s] (275/683) kiana-core::frontmatter overflowing_numeric_keys_stringify_like_js
+        PASS [   0.217s] (276/683) kiana-core::clipboard_command times_out_without_blocking_the_event_loop
+        PASS [   0.017s] (277/683) kiana-core::frontmatter parses_keys_strips_quotes_and_returns_body
+        PASS [   0.015s] (278/683) kiana-core::frontmatter parses_pipe_multiline_yaml_syntax
+        PASS [   0.016s] (279/683) kiana-core::frontmatter parses_yaml_1_2_types_used_by_skills
+        PASS [   0.016s] (280/683) kiana-core::frontmatter plain_scalars_stop_at_document_end_marker
+        PASS [   0.019s] (281/683) kiana-core::frontmatter plain_scalars_cannot_start_with_flow_end_tokens
+        PASS [   0.010s] (282/683) kiana-core::frontmatter returns_body_when_no_frontmatter_present
+        PASS [   0.018s] (283/683) kiana-core::frontmatter plain_values_may_start_with_question_or_colon_when_not_followed_by_space
+        PASS [   0.017s] (284/683) kiana-core::frontmatter removes_frontmatter_and_trims_body
+        PASS [   0.142s] (285/683) kiana-core::exec decodes_multibyte_output_split_across_chunks
+        PASS [   0.019s] (286/683) kiana-core::frontmatter property_only_sequence_items_do_not_swallow_the_next_item
+        PASS [   0.010s] (287/683) kiana-core::frontmatter returns_empty_object_for_empty_or_comment_only_frontmatter
+        PASS [   0.010s] (288/683) kiana-core::frontmatter returns_original_content_when_frontmatter_is_missing_or_unterminated
+        PASS [   0.012s] (289/683) kiana-core::frontmatter root_block_scalar_documents_degrade_to_empty_frontmatter
+        PASS [   0.138s] (290/683) kiana-core::exec timeout_that_fires_during_the_post_exit_grace_marks_killed
+        PASS [   0.017s] (291/683) kiana-core::frontmatter surrogate_pair_escapes_decode_to_the_astral_character
+        PASS [   0.018s] (292/683) kiana-core::frontmatter self_referential_aliases_are_an_error_not_a_panic
+        PASS [   0.016s] (293/683) kiana-core::frontmatter tabs_inside_flow_collections_match_the_yaml_package
+        PASS [   0.020s] (294/683) kiana-core::frontmatter tab_only_blank_lines_and_tab_indented_comments_are_allowed
+        PASS [   0.019s] (295/683) kiana-core::frontmatter throws_on_invalid_yaml_frontmatter
+        PASS [   0.018s] (296/683) kiana-core::frontmatter unresolved_aliases_report_the_ts_error_without_a_position
+        PASS [   0.020s] (297/683) kiana-core::frontmatter timestamp_fractional_seconds_are_truncated_not_added
+        PASS [   0.010s] (298/683) kiana-core::fs_watch event_type_uses_the_node_strings
+        PASS [   0.012s] (299/683) kiana-core::fs_watch close_watcher_accepts_none_and_stops_delivering_events
+        PASS [   0.019s] (300/683) kiana-core::frontmatter unterminated_flow_collections_report_the_ts_position
+        PASS [   0.014s] (301/683) kiana-core::fs_watch reports_events_for_a_watched_directory
+        PASS [   0.010s] (302/683) kiana-core::fs_watch retry_delay_matches_typescript
+        PASS [   0.019s] (303/683) kiana-core::frontmatter verbatim_tags_match_the_yaml_package
+        PASS [   0.010s] (304/683) kiana-core::fs_watch synchronous_watch_failure_calls_the_error_handler_and_returns_none
+        PASS [   0.013s] (305/683) kiana-core::fs_watch reports_events_for_a_watched_file
+        PASS [   0.012s] (306/683) kiana-core::git_ssh_url scp_like_host_part_allows_line_breaks_like_the_ts_regex
+        PASS [   0.013s] (307/683) kiana-core::git_ssh_url should_parse_git_at_host_path_with_git_prefix
+        PASS [   0.013s] (308/683) kiana-core::git_ssh_url should_parse_host_path_shorthand_with_git_prefix
+        PASS [   0.018s] (309/683) kiana-core::git_ssh_url should_parse_https_url
+        PASS [   0.017s] (310/683) kiana-core::git_ssh_url should_parse_shorthand_with_ref_and_git_prefix
+        PASS [   0.026s] (311/683) kiana-core::git_ssh_url matches_typescript_reference_corpus
+        PASS [   0.018s] (312/683) kiana-core::git_ssh_url should_parse_protocol_url_with_ref
+        PASS [   0.013s] (313/683) kiana-core::git_ssh_url should_reject_git_at_host_path_without_git_prefix
+        PASS [   0.014s] (314/683) kiana-core::git_ssh_url should_reject_host_path_shorthand_without_git_prefix
+        PASS [   0.023s] (315/683) kiana-core::git_ssh_url should_parse_ssh_url
+        PASS [   0.011s] (316/683) kiana-core::html decode_html_entity_at_uses_utf16_offsets
+        PASS [   0.011s] (317/683) kiana-core::html decodes_numeric_entities_with_parse_int_semantics
+        PASS [   0.013s] (318/683) kiana-core::html decodes_named_entities
+        PASS [   0.021s] (319/683) kiana-core::git_ssh_url should_reject_unsafe_git_install_path_inputs
+        PASS [   0.010s] (320/683) kiana-core::html surrogate_code_points_become_replacement_characters
+        PASS [   0.016s] (321/683) kiana-core::git_ssh_url should_reject_user_repo_shorthand
+        PASS [   0.014s] (322/683) kiana-core::html matches_typescript_reference_corpus
+        PASS [   0.011s] (323/683) kiana-core::http_dispatcher does_not_override_existing_proxy_environment_variables
+        PASS [   0.010s] (324/683) kiana-core::http_dispatcher exposes_the_frozen_choice_table
+        PASS [   0.217s] (325/683) kiana-core::exec later_abort_kills_the_process
+        PASS [   0.014s] (326/683) kiana-core::http_dispatcher ignores_empty_proxy_values
+        PASS [   0.015s] (327/683) kiana-core::http_dispatcher formats_http_idle_timeouts_like_javascript
+        PASS [   0.011s] (328/683) kiana-core::http_dispatcher rejects_invalid_idle_timeouts
+        PASS [   0.012s] (329/683) kiana-core::http_dispatcher parses_http_idle_timeouts_like_javascript
+        PASS [   0.024s] (330/683) kiana-core::http_dispatcher applies_the_proxy_to_http_and_https
+        PASS [   0.215s] (331/683) kiana-core::exec timeout_kills_the_process
+        PASS [   0.010s] (332/683) kiana-core::http_dispatcher treats_an_empty_existing_environment_variable_as_present
+        PASS [   0.019s] (333/683) kiana-core::http_dispatcher rejects_invalid_proxy_urls_with_the_undici_messages
+        PASS [   0.015s] (334/683) kiana-core::image_process converts_bmp_files_before_auto_resizing
+        PASS [   0.010s] (335/683) kiana-core::image_process converts_bmp_files_to_png_attachments_when_auto_resize_is_disabled
+        PASS [   0.009s] (336/683) kiana-core::image_process detects_bmp_files_from_magic_bytes
+        PASS [   0.011s] (337/683) kiana-core::image_process detects_the_complete_gif87a_signature
+        PASS [   0.050s] (338/683) kiana-core::http_dispatcher no_proxy_host_and_port_bypasses_the_proxy
+        PASS [   0.010s] (339/683) kiana-core::image_process detects_the_complete_gif89a_signature
+        PASS [   0.011s] (340/683) kiana-core::image_process normalizes_jpg_and_parameterized_mime_types
+        PASS [   0.037s] (341/683) kiana-core::http_dispatcher routes_requests_through_the_http_proxy
+        PASS [   0.066s] (342/683) kiana-core::http_dispatcher accepts_zero_as_disabled_and_rebuilds_the_shared_client
+        PASS [   0.418s] (343/683) kiana-core::child_process spawn_process_sync_timeout_reports_null_status_for_a_late_exit
+        PASS [   0.012s] (344/683) kiana-core::image_process reports_the_conversion_failure_message_for_unsupported_formats
+        PASS [   0.012s] (345/683) kiana-core::image_process returns_the_original_bytes_when_auto_resize_is_disabled
+        PASS [   0.045s] (346/683) kiana-core::http_dispatcher shared_client_sends_undici_fetch_default_headers
+        PASS [   0.015s] (347/683) kiana-core::image_process reports_the_resize_failure_message_when_the_byte_limit_is_unreachable
+        PASS [   0.011s] (348/683) kiana-core::image_processing convert_to_png_returns_none_for_undecodable_input
+        PASS [   0.013s] (349/683) kiana-core::image_process worker_response_type_constant_is_preserved
+        PASS [   0.013s] (350/683) kiana-core::image_processing applies_every_exif_orientation_to_rgba_pixels
+        PASS [   0.011s] (351/683) kiana-core::image_processing ensure_png_transcoder_ignores_non_kitty_terminals
+        PASS [   0.011s] (352/683) kiana-core::image_processing ensure_png_transcoder_registers_once_on_kitty_terminals
+        PASS [   0.011s] (353/683) kiana-core::image_processing format_dimension_note_matches_the_ts_golden_vectors
+        PASS [   0.012s] (354/683) kiana-core::image_processing ignores_missing_or_invalid_orientation
+        PASS [   0.010s] (355/683) kiana-core::image_processing rotations_swap_width_and_height
+        PASS [   0.067s] (356/683) kiana-core::http_dispatcher returns_the_same_shared_client_instance
+        PASS [   0.011s] (357/683) kiana-core::image_processing returns_none_for_undecodable_input
+        PASS [   0.012s] (358/683) kiana-core::image_processing load_png_transcoder_converts_synchronously_to_oriented_png_data
+        PASS [   0.086s] (359/683) kiana-core::http_dispatcher no_proxy_ipv6_literals_bypass_the_proxy
+        PASS [   0.012s] (360/683) kiana-core::image_processing should_convert_jpeg_to_png
+        PASS [   0.011s] (361/683) kiana-core::image_processing should_handle_jpeg_input
+        PASS [   0.012s] (362/683) kiana-core::image_processing should_keep_caller_input_bytes_intact
+        PASS [   0.016s] (363/683) kiana-core::image_processing should_apply_exif_orientation_after_an_xmp_app1_segment
+        PASS [   0.011s] (364/683) kiana-core::image_processing should_return_formatted_note_for_resized_images
+        PASS [   0.011s] (365/683) kiana-core::image_processing should_return_original_data_for_png_input
+        PASS [   0.010s] (366/683) kiana-core::image_processing should_return_original_image_if_within_limits
+        PASS [   0.010s] (367/683) kiana-core::image_processing should_return_undefined_for_non_resized_images
+        PASS [   0.086s] (368/683) kiana-core::http_dispatcher routes_requests_through_a_socks5_proxy
+        PASS [   0.011s] (369/683) kiana-core::kiana_manifest an_empty_array_is_declared_but_invalid_entries_are_omitted
+        PASS [   0.059s] (370/683) kiana-core::image_process puts_the_conversion_hint_before_the_dimension_note
+        PASS [   0.017s] (371/683) kiana-core::json strips_line_comments_and_trailing_commas
+        PASS [   0.009s] (372/683) kiana-core::kiana_manifest ignores_unknown_fields_in_pkg_and_kiana
+        PASS [   0.011s] (373/683) kiana-core::kiana_manifest an_empty_kiana_object_is_some_but_a_missing_kiana_is_none
+        PASS [   0.012s] (374/683) kiana-core::kiana_manifest any_read_or_parse_error_is_none
+        PASS [   0.022s] (375/683) kiana-core::json matches_typescript_reference_corpus
+        PASS [   0.011s] (376/683) kiana-core::kiana_manifest invalid_utf8_is_decoded_lossily_like_node
+        PASS [   0.013s] (377/683) kiana-core::kiana_manifest non_object_kiana_values_are_none
+        PASS [   0.013s] (378/683) kiana-core::kiana_manifest parses_with_json_parse_semantics_not_serde_json_limits
+        PASS [   0.011s] (379/683) kiana-core::kiana_manifest strips_a_leading_utf8_bom
+        PASS [   0.037s] (380/683) kiana-core::image_processing should_resize_image_exceeding_dimension_limits
+        PASS [   0.014s] (381/683) kiana-core::kiana_manifest reads_the_four_declared_resource_fields_in_ts_order
+        PASS [   0.012s] (382/683) kiana-core::kiana_manifest top_level_non_objects_are_none
+        PASS [   0.320s] (383/683) kiana-core::exec timeout_does_not_force_kill_a_process_that_ignores_sigterm
+        PASS [   0.024s] (384/683) kiana-core::kiana_user_agent formats_the_user_agent_expected_by_kiana_dev
+        PASS [   0.023s] (385/683) kiana-core::kiana_user_agent keeps_the_given_version_verbatim
+        PASS [   0.040s] (386/683) kiana-core::management_http retries_a_transient_transport_failure_until_success
+        PASS [   0.045s] (387/683) kiana-core::management_http max_retries_counts_additional_attempts
+        PASS [   0.045s] (388/683) kiana-core::management_http retries_transient_http_responses_and_returns_the_successful_response
+        PASS [   0.043s] (389/683) kiana-core::management_http retry_on_status_false_returns_the_response_immediately
+        PASS [   0.054s] (390/683) kiana-core::management_http does_not_retry_caller_cancellation
+        PASS [   0.041s] (391/683) kiana-core::management_http returns_a_retryable_response_when_retries_are_exhausted
+        PASS [   0.012s] (392/683) kiana-core::mcp_servers config_equality_ignores_the_recorded_input_key_order
+        PASS [   0.015s] (393/683) kiana-core::mcp_servers configs_serialize_in_the_ts_input_order_and_keep_the_type_string
+        PASS [   0.012s] (394/683) kiana-core::mcp_servers exposes_use_the_ts_literals
+        PASS [   0.012s] (395/683) kiana-core::mcp_servers is_loopback_redirect_uri_matches_the_whatwg_rules
+        PASS [   0.020s] (396/683) kiana-core::mcp_servers create_tool_name_matcher_treats_only_star_as_special
+        PASS [   0.010s] (397/683) kiana-core::mcp_servers is_mcp_tool_name_and_constants
+        PASS [   0.040s] (398/683) kiana-core::management_http transport_failures_surface_as_fetch_failed_with_a_cause
+        PASS [   0.012s] (399/683) kiana-core::mcp_servers merges_global_and_trusted_project_servers_and_validates_entries
+        PASS [   0.417s] (400/683) kiana-core::exec descendants_die_on_their_first_write_after_finalize
+        PASS [   0.017s] (401/683) kiana-core::mcp_servers null_is_not_undefined_for_optional_fields
+        PASS [   0.021s] (402/683) kiana-core::mcp_servers matches_the_ts_golden_fixture_for_validation
+        PASS [   0.011s] (403/683) kiana-core::mcp_servers programmatic_configs_serialize_in_declaration_order_with_extras_last
+        PASS [   0.013s] (404/683) kiana-core::mcp_servers registry_fires_the_change_listener_on_every_register_and_successful_unregister
+        PASS [   0.012s] (405/683) kiana-core::mcp_servers registry_keeps_registration_order_when_replacing
+        PASS [   0.013s] (406/683) kiana-core::mcp_servers registry_list_and_get_return_deep_copies
+        PASS [   0.017s] (407/683) kiana-core::mcp_servers rejects_server_names_that_differ_only_in_dash_and_underscore
+        PASS [   0.013s] (408/683) kiana-core::mcp_servers timeout_serializes_with_js_number_formatting
+        PASS [   0.014s] (409/683) kiana-core::mcp_servers serialize_preserves_the_ts_input_key_order_and_unknown_keys
+        PASS [   0.013s] (410/683) kiana-core::mcp_servers validates_exposure_and_reads_autoenablecodemode_with_project_precedence
+        PASS [   0.011s] (411/683) kiana-core::mcp_servers validates_provider_auth_and_accepts_it_only_in_the_global_mcp_json
+        PASS [   0.013s] (412/683) kiana-core::mcp_servers validates_the_oauth_callback_url_scope_and_client_name
+        PASS [   0.027s] (413/683) kiana-core::mcp_servers tool_patterns_use_the_js_dot_which_excludes_line_terminators
+        PASS [   0.012s] (414/683) kiana-core::mime accepts_bmp_with_zero_declared_file_size
+        PASS [   0.012s] (415/683) kiana-core::mime a_three_byte_jpeg_prefix_is_accepted
+        PASS [   0.011s] (416/683) kiana-core::mime accepts_png_when_idat_precedes_actl
+        PASS [   0.144s] (417/683) kiana-core::management_http cancelling_mid_flight_aborts_the_attempt
+        PASS [   0.472s] (418/683) kiana-core::exec captures_descendant_output_written_after_a_silent_pre_exit_period
+        PASS [   0.009s] (419/683) kiana-core::mime bm_prefix_alone_is_not_a_bmp
+        PASS [   0.011s] (420/683) kiana-core::mime detects_jpeg_from_magic_bytes
+        PASS [   0.011s] (421/683) kiana-core::mime detects_bmp_files_from_magic_bytes
+        PASS [   0.012s] (422/683) kiana-core::mime detects_png_with_a_valid_ihdr
+        PASS [   0.010s] (423/683) kiana-core::mime detects_the_complete_gif87a_signature
+        PASS [   0.054s] (424/683) kiana-core::mcp_servers resolves_per_tool_exposure_from_exact_names_then_patterns_in_order
+        PASS [   0.010s] (425/683) kiana-core::mime detects_the_complete_gif89a_signature
+        PASS [   0.010s] (426/683) kiana-core::mime detects_webp_from_riff_container
+        PASS [   0.088s] (427/683) kiana-core::mcp_servers matches_the_ts_golden_fixture_for_tool_exposure
+        PASS [   0.010s] (428/683) kiana-core::mime propagates_io_errors_for_missing_files
+        PASS [   0.011s] (429/683) kiana-core::mime reads_the_first_4100_bytes_from_a_file
+        PASS [   0.011s] (430/683) kiana-core::mime rejects_animated_png_with_actl_before_idat
+        PASS [   0.013s] (431/683) kiana-core::mime rejects_bmp_when_declared_size_is_below_the_header_minimum
+        PASS [   0.017s] (432/683) kiana-core::mime matches_the_ts_reference_on_generated_vectors
+        PASS [   0.013s] (433/683) kiana-core::mime rejects_bmp_when_pixel_data_overlaps_the_headers
+        PASS [   0.012s] (434/683) kiana-core::mime rejects_bmp_when_pixel_data_starts_at_or_after_the_declared_size
+        PASS [   0.010s] (435/683) kiana-core::mime rejects_incomplete_gif_signatures
+        PASS [   0.010s] (436/683) kiana-core::mime rejects_png_without_ihdr
+        PASS [   0.009s] (437/683) kiana-core::mime rejects_short_bmp_files
+        PASS [   0.010s] (438/683) kiana-core::mime rejects_riff_without_webp_marker
+        PASS [   0.009s] (439/683) kiana-core::mime rejects_unsupported_bit_depths
+        PASS [   0.010s] (440/683) kiana-core::mime requires_30_bytes_for_40_to_124_byte_headers
+        PASS [   0.010s] (441/683) kiana-core::mime rejects_unknown_dib_header_sizes
+        PASS [   0.011s] (442/683) kiana-core::mime returns_none_for_files_without_a_known_image_magic
+        PASS [   0.014s] (443/683) kiana-core::mime rejects_the_jpeg_ls_f7_marker
+        PASS [   0.010s] (444/683) kiana-core::mime supports_bitmap_core_headers
+        PASS [   0.011s] (445/683) kiana-core::mime stops_scanning_when_a_chunk_overruns_the_buffer
+        PASS [   0.011s] (446/683) kiana-core::output_files extension_is_appended_verbatim
+        PASS [   0.016s] (447/683) kiana-core::output_files create_output_file_stream_opens_a_private_new_file
+        PASS [   0.011s] (448/683) kiana-core::output_files write_output_file_never_reuses_a_path
+        PASS [   0.012s] (449/683) kiana-core::output_files write_output_file_creates_a_private_new_file_with_expected_content
+        PASS [   0.012s] (450/683) kiana-core::paths accepts_file_urls
+        PASS [   0.012s] (451/683) kiana-core::paths canonicalize_falls_back_for_dangling_symlink
+        PASS [   0.012s] (452/683) kiana-core::paths canonicalize_falls_back_to_raw_path_when_missing
+        PASS [   0.011s] (453/683) kiana-core::paths canonicalize_resolves_symlinks
+        PASS [   0.010s] (454/683) kiana-core::paths canonicalize_returns_real_path_for_regular_file
+        PASS [   0.014s] (455/683) kiana-core::paths converts_git_bash_msys_cygwin_and_wsl_drive_paths
+        PASS [   0.014s] (456/683) kiana-core::paths cwd_relative_keeps_names_starting_with_dots
+        PASS [   0.010s] (457/683) kiana-core::paths cwd_relative_returns_dot_for_the_cwd_itself
+        PASS [   0.010s] (458/683) kiana-core::paths cwd_relative_rejects_parent_traversal
+        PASS [   0.011s] (459/683) kiana-core::paths expands_only_home_tilde_shortcuts
+        PASS [   0.015s] (460/683) kiana-core::paths expand_tilde_can_be_disabled_and_home_dir_overridden
+        PASS [   0.011s] (461/683) kiana-core::paths file_revision_is_none_for_missing_paths
+        PASS [   0.009s] (462/683) kiana-core::paths file_url_checks_and_decodes_only_the_pathname
+        PASS [   0.009s] (463/683) kiana-core::paths file_revision_matches_dev_ino_size_mtime_ctime_shape
+        PASS [   0.009s] (464/683) kiana-core::paths format_relative_path_uses_forward_slashes
+        PASS [   0.013s] (465/683) kiana-core::paths file_urls_follow_node_whatwg_pathnames
+        PASS [   0.009s] (466/683) kiana-core::paths is_local_path_cases
+        PASS [   0.011s] (467/683) kiana-core::paths invalid_file_urls_are_returned_unchanged
+        PASS [   0.011s] (468/683) kiana-core::paths leaves_other_windows_path_forms_unchanged
+        PASS [   0.011s] (469/683) kiana-core::paths normalizes_dot_and_dotdot_segments_lexically
+        PASS [   0.012s] (470/683) kiana-core::paths preserves_posix_absolute_paths_with_literal_percent_sequences
+        PASS [   0.012s] (471/683) kiana-core::paths resolves_relative_or_empty_bases_to_absolute_paths
+        PASS [   0.010s] (472/683) kiana-core::paths resolves_relative_paths_against_the_base_directory
+        PASS [   0.008s] (473/683) kiana-core::paths strip_at_prefix_and_unicode_spaces
+        PASS [   0.011s] (474/683) kiana-core::paths trim_is_opt_in
+        PASS [   0.008s] (475/683) kiana-core::powershell_config is_only_available_on_windows
+        PASS [   0.011s] (476/683) kiana-core::powershell_config finds_power_shell_7_under_program_files_before_power_shell_on_path
+        PASS [   0.009s] (477/683) kiana-core::powershell_config finds_windows_power_shell_under_system_root_when_path_lookup_is_unavailable
+        PASS [   0.008s] (478/683) kiana-core::powershell_config prefers_power_shell_7_on_path_over_known_installation_locations
+        PASS [   0.008s] (479/683) kiana-core::powershell_config reports_an_error_when_no_power_shell_installation_exists
+        PASS [   0.008s] (480/683) kiana-core::powershell_config prefers_windows_power_shell_on_path_over_its_system_installation
+        PASS [   0.009s] (481/683) kiana-core::regressions_5303_bash_output_truncation captures_output_emitted_after_exit_while_a_descendant_holds_stdout_open
+        PASS [   0.022s] (482/683) kiana-core::paths_reference resolve_relative_format_match_ts
+        PASS [   0.024s] (483/683) kiana-core::paths_reference normalize_matches_ts
+        PASS [   0.027s] (484/683) kiana-core::paths_reference local_and_windows_shell_match_ts
+        PASS [   0.245s] (485/683) kiana-core::management_http retries_an_attempt_timeout
+        PASS [   0.010s] (486/683) kiana-core::regressions_5303_bash_output_truncation exits_before_stream_data_is_still_returned
+        PASS [   0.009s] (487/683) kiana-core::regressions_5303_bash_output_truncation propagates_the_exit_future_error
+        PASS [   0.010s] (488/683) kiana-core::regressions_6596_taskkill_enoent uses_system32_taskkill_and_consumes_its_spawn_error
+        PASS [   0.011s] (489/683) kiana-core::regressions_5303_bash_output_truncation resolves_immediately_when_both_streams_end_after_exit
+        PASS [   0.011s] (490/683) kiana-core::regressions_5303_bash_output_truncation resolves_after_the_grace_when_a_descendant_holds_stdout_open_but_stays_quiet
+        PASS [   0.009s] (491/683) kiana-core::regressions_7193_event_bus_lifecycle removes_extension_owned_event_bus_listeners_on_reload_and_dispose
+        PASS [   0.011s] (492/683) kiana-core::shell_kill_process_tree keeps_linux_group_termination_unchanged
+        PASS [   0.011s] (493/683) kiana-core::shell_kill_process_tree falls_back_to_killing_the_shell_when_the_group_kill_fails
+        PASS [   0.008s] (494/683) kiana-core::shell_kill_process_tree other_unix_platforms_only_kill_the_group
+        PASS [   0.015s] (495/683) kiana-core::regressions_8337_utf8_bom_parsing loads_frontmatter_with_a_leading_bom
+        PASS [   0.010s] (496/683) kiana-core::shell_kill_process_tree tolerates_failure_of_both_group_signals_and_the_fallback
+        PASS [   0.010s] (497/683) kiana-core::shell_kill_process_tree still_kills_the_group_when_stopping_fails
+        PASS [   0.013s] (498/683) kiana-core::shell_kill_process_tree stops_the_macos_process_group_before_killing_it_without_resuming_it
+        PASS [   0.015s] (499/683) kiana-core::shell_kill_process_tree windows_spawns_taskkill_without_calling_kill
+        PASS [   0.011s] (500/683) kiana-core::shell_path_exists accepts_an_explicitly_configured_shell_alias
+        PASS [   0.010s] (501/683) kiana-core::shell_path_exists accepts_pwsh_exe_found_on_path
+        PASS [   0.011s] (502/683) kiana-core::shell_path_exists accepts_bin_bash_when_access_succeeds
+        PASS [   0.013s] (503/683) kiana-core::shell_path_exists accepts_bash_exe_found_on_path
+        PASS [   0.011s] (504/683) kiana-core::shell_path_exists empty_custom_shell_path_falls_back_to_the_platform_search
+        PASS [   0.011s] (505/683) kiana-core::shell_path_exists falls_back_to_bash_on_path_when_bin_bash_fails_access
+        PASS [   0.010s] (506/683) kiana-core::shell_path_exists still_rejects_path_results_that_fail_the_existence_check
+        PASS [   0.010s] (507/683) kiana-core::shell_path_exists unix_falls_back_to_sh_when_no_bash_exists
+        PASS [   0.010s] (508/683) kiana-core::shell_path_exists unix_path_lookup_trusts_which_output
+        PASS [   0.012s] (509/683) kiana-core::shell_path_exists rejects_an_explicitly_configured_shell_path_that_fails_access
+        PASS [   0.010s] (510/683) kiana-core::slash_commands builtin_table_matches_the_ts_golden_fixture
+        PASS [   0.013s] (511/683) kiana-core::slash_commands docs_only_commands_are_not_in_the_table
+        PASS [   0.010s] (512/683) kiana-core::slash_commands serialization_round_trips_the_fixture
+        PASS [   0.013s] (513/683) kiana-core::slash_commands quit_description_uses_app_name_at_runtime
+        PASS [   0.009s] (514/683) kiana-core::slash_commands slash_command_info_serializes_source_info_camel_case
+        PASS [   0.010s] (515/683) kiana-core::slash_commands slash_command_source_uses_the_ts_literals
+        PASS [   0.013s] (516/683) kiana-core::sleep sleep_rejects_when_the_signal_is_already_aborted
+        PASS [   0.008s] (517/683) kiana-core::source_info builtin_prefix_is_the_ts_literal
+        PASS [   0.253s] (518/683) kiana-core::management_http throws_the_attempt_timeout_once_retries_are_exhausted
+        PASS [   0.011s] (519/683) kiana-core::sleep sleep_zero_duration_is_ok
+        PASS [   0.008s] (520/683) kiana-core::source_info create_synthetic_source_info_defaults_scope_and_origin
+        PASS [   0.009s] (521/683) kiana-core::source_info create_source_info_copies_every_field
+        PASS [   0.009s] (522/683) kiana-core::source_info get_synthetic_path_source_matches_the_ts_branches
+        PASS [   0.021s] (523/683) kiana-core::sleep sleep_without_signal_completes
+        PASS [   0.022s] (524/683) kiana-core::sleep sleep_is_interrupted_by_abort
+        PASS [   0.010s] (525/683) kiana-core::source_info path_metadata_serializes_package_root
+        PASS [   0.009s] (526/683) kiana-core::source_info source_info_serializes_camel_case_and_skips_absent_base_dir
+        PASS [   0.012s] (527/683) kiana-core::source_info scope_and_origin_use_the_ts_literals
+        PASS [   0.013s] (528/683) kiana-core::source_info is_synthetic_path_only_requires_the_leading_character
+        PASS [   0.010s] (529/683) kiana-core::syntax_highlight decodes_entities_at_utf16_indices
+        PASS [   0.010s] (530/683) kiana-core::syntax_highlight decodes_entities_with_leading_whitespace_inside_the_name
+        PASS [   0.015s] (531/683) kiana-core::syntax_highlight decodes_html_entities_emitted_by_highlight_js
+        PASS [   0.344s] (532/683) kiana-core::management_http response_bodies_keep_the_shared_timeout_budget
+        PASS [   0.021s] (533/683) kiana-core::syntax_highlight formats_across_adjacent_spans
+        PASS [   0.012s] (534/683) kiana-core::syntax_highlight formats_text_after_unclosed_span_tag_verbatim
+        PASS [   0.017s] (535/683) kiana-core::syntax_highlight handles_span_openers_without_a_class
+        PASS [   0.243s] (536/683) kiana-core::output_guard output_guard_routes_stdout_and_raw_stdout_like_the_ts_contract
+        PASS [   0.508s] (537/683) kiana-core::image_processing should_resize_image_exceeding_byte_limit
+        PASS [   0.930s] (538/683) kiana-core::image_processing should_return_null_when_image_cannot_be_resized_below_max_bytes
+        PASS [   0.680s] (539/683) kiana-core::syntax_highlight auto_detection_ignores_unknown_language_subset_entries
+        PASS [   0.716s] (540/683) kiana-core::syntax_highlight colors_each_line_of_python_docstrings_independently
+        PASS [   0.715s] (541/683) kiana-core::syntax_highlight colors_json_attribute_names_and_literals
+        PASS [   0.718s] (542/683) kiana-core::syntax_highlight does_not_infer_function_declarations_at_call_sites
+        PASS [   0.752s] (543/683) kiana-core::syntax_highlight eager_languages_lists_twenty_one_names
+        PASS [   0.747s] (544/683) kiana-core::syntax_highlight falls_back_to_plaintext_for_catalog_only_languages
+        PASS [   0.743s] (545/683) kiana-core::syntax_highlight falls_back_to_plaintext_for_unknown_languages
+        PASS [   0.769s] (546/683) kiana-core::syntax_highlight colors_diff_additions_and_deletions
+        PASS [   0.777s] (547/683) kiana-core::syntax_highlight falls_back_to_escaped_plaintext_for_illegal_input
+        PASS [   0.714s] (548/683) kiana-core::syntax_highlight highlight_without_language_uses_auto_detection
+        PASS [   0.756s] (549/683) kiana-core::syntax_highlight highlight_round_trips_with_an_empty_theme
+        PASS [   0.747s] (550/683) kiana-core::syntax_highlight highlights_bash_variables_and_built_ins
+        PASS [   1.540s] (551/683) kiana-core::management_http shares_the_timeout_budget_across_attempts
+        PASS [   0.762s] (552/683) kiana-core::syntax_highlight highlights_bash_variables_substitutions_and_arithmetic
+        PASS [   2.297s] (553/683) kiana-core output_budget::tests::ten_megabyte_bash_output_wrapper_is_under_fifty_thousand_chars
+        PASS [   0.726s] (554/683) kiana-core::syntax_highlight highlights_declarations_with_title_and_params
+        PASS [   0.748s] (555/683) kiana-core::syntax_highlight highlights_code_through_highlight_js
+        PASS [   0.718s] (556/683) kiana-core::syntax_highlight highlights_java_expression_keywords
+        PASS [   0.728s] (557/683) kiana-core::syntax_highlight highlights_go_function_receiver_results_in_one_function_span
+        PASS [   0.725s] (558/683) kiana-core::syntax_highlight highlights_javascript_arrow_functions_and_template_substitutions
+        PASS [   0.777s] (559/683) kiana-core::syntax_highlight highlights_csharp_record_headers_with_title_mode
+        PASS [   0.819s] (560/683) kiana-core::syntax_highlight highlights_c_enum_struct_and_union_class_headers
+        PASS [   0.015s] (561/683) kiana-core::syntax_highlight ignores_tags_that_are_not_span_openers
+        PASS [   0.746s] (562/683) kiana-core::syntax_highlight highlights_java_record_headers_as_class_params_and_title
+        PASS [   0.721s] (563/683) kiana-core::syntax_highlight highlights_javascript_object_literal_keys_as_attr
+        PASS [   0.026s] (564/683) kiana-core::syntax_highlight inherits_parent_formatting_for_unmapped_nested_scopes
+        PASS [   0.024s] (565/683) kiana-core::syntax_highlight keeps_parent_formatting_across_unscoped_nested_spans
+        PASS [   0.767s] (566/683) kiana-core::syntax_highlight highlights_php_this_and_arrow_functions
+        PASS [   0.706s] (567/683) kiana-core::syntax_highlight highlights_python_raw_strings_and_multiline_parameter_lists
+        PASS [   0.012s] (568/683) kiana-core::syntax_highlight leaves_unknown_and_overlong_entities_untouched
+        PASS [   0.019s] (569/683) kiana-core::syntax_highlight leaves_empty_lines_unformatted
+        PASS [   0.727s] (570/683) kiana-core::syntax_highlight highlights_rust_function_and_built_in_types
+        PASS [   0.732s] (571/683) kiana-core::syntax_highlight highlights_rust_raw_strings_and_tuple_field_numbers
+        PASS [   0.755s] (572/683) kiana-core::syntax_highlight highlights_scala_method_trailing_space_inside_the_function_span
+        PASS [   0.695s] (573/683) kiana-core::syntax_highlight infers_c_family_function_declarations
+        PASS [   1.354s] (574/683) kiana-core::syntax_highlight highlights_large_quote_free_input_in_linear_time
+        PASS [   0.704s] (575/683) kiana-core::syntax_highlight keeps_decorator_indentation_inside_the_meta_span
+        PASS [   0.685s] (576/683) kiana-core::syntax_highlight keeps_string_spans_open_across_newlines
+        PASS [   0.022s] (577/683) kiana-core::syntax_highlight matches_js_whitespace_semantics_in_class_attributes
+        PASS [   0.022s] (578/683) kiana-core::syntax_highlight renders_highlighted_spans_with_the_provided_theme
+        PASS [   0.732s] (579/683) kiana-core::syntax_highlight keeps_highlighting_when_no_illegal_lexeme_is_present
+        PASS [   0.757s] (580/683) kiana-core::syntax_highlight highlights_swift_hash_directives
+        PASS [   0.777s] (581/683) kiana-core::syntax_highlight highlights_swift_function_parameters_inside_the_function_span
+        PASS [   0.022s] (582/683) kiana-core::syntax_highlight renders_thousands_of_entities_linearly
+        PASS [   0.033s] (583/683) kiana-core::syntax_highlight resolves_scope_by_dot_dash_prefix_and_default
+        PASS [   0.831s] (584/683) kiana-core::syntax_highlight highlights_strings_inside_parameter_lists
+        PASS [   0.756s] (585/683) kiana-core::syntax_highlight keeps_text_after_decl_keywords_without_a_title
+        PASS [   0.784s] (586/683) kiana-core::syntax_highlight keeps_leading_whitespace_before_preprocessor_directives
+        PASS [   0.703s] (587/683) kiana-core::syntax_highlight loads_the_twenty_most_common_languages_at_startup_and_defers_the_rest
+        PASS [   0.023s] (588/683) kiana-core::syntax_highlight_reference render_output_matches_the_typescript_reference
+        PASS [   0.011s] (589/683) kiana-core::text handles_empty_and_bom_only_inputs
+        PASS [   0.010s] (590/683) kiana-core::text leaves_text_without_bom_unchanged
+        PASS [   0.010s] (591/683) kiana-core::text splits_a_leading_bom
+        PASS [   0.009s] (592/683) kiana-core::text strips_only_one_bom
+        PASS [   0.012s] (593/683) kiana-core::timings disabled_without_kiana_timing_is_a_no_op
+        PASS [   0.012s] (594/683) kiana-core::timings empty_groups_print_nothing_at_all
+        PASS [   0.011s] (595/683) kiana-core::timings first_time_creates_the_namespace_like_a_reset
+        PASS [   0.012s] (596/683) kiana-core::timings print_timings_writes_the_report_to_stderr
+        PASS [   0.021s] (597/683) kiana-core::timings renders_groups_in_insertion_order_with_the_ts_layout
+        PASS [   0.839s] (598/683) kiana-core::syntax_highlight marks_html_tag_names
+        PASS [   0.013s] (599/683) kiana-core::tool_result_images converts_unsupported_image_formats_even_when_auto_resize_is_disabled
+        PASS [   0.011s] (600/683) kiana-core::tool_result_images keeps_undecodable_images_instead_of_dropping_tool_output
+        PASS [   0.808s] (601/683) kiana-core::syntax_highlight marks_javascript_regexp_literals
+        PASS [   0.716s] (602/683) kiana-core::syntax_highlight marks_python_decorators_as_meta
+        PASS [   0.013s] (603/683) kiana-core::tool_result_images returns_the_original_array_when_images_are_already_within_limits
+        PASS [   0.011s] (604/683) kiana-core::tool_result_images returns_the_original_array_when_there_are_no_image_blocks
+        PASS [   0.700s] (605/683) kiana-core::syntax_highlight nests_decorator_arguments_inside_the_meta_span
+        PASS [   0.710s] (606/683) kiana-core::syntax_highlight matches_xml_cdata_and_entity_behavior
+        PASS [   0.727s] (607/683) kiana-core::syntax_highlight marks_use_strict_directives_as_meta
+        PASS [   0.709s] (608/683) kiana-core::syntax_highlight round_trips_default_string_parameters
+        PASS [   0.046s] (609/683) kiana-core::tools_manager ensure_tool_does_not_download_x86_64_binaries_on_other_architectures
+        PASS [   0.013s] (610/683) kiana-core::tools_manager ensure_tool_prefers_an_existing_bin_over_downloading
+        PASS [   0.015s] (611/683) kiana-core::tools_manager ensure_tool_reports_offline_mode_through_the_callback
+        PASS [   0.765s] (612/683) kiana-core::syntax_highlight preserves_characters_before_python_decorators
+        PASS [   0.493s] (613/683) kiana-core::tool_result_images leaves_oversized_images_alone_when_auto_resize_is_disabled
+        PASS [   0.083s] (614/683) kiana-core::tools_manager ensure_tool_includes_the_transport_cause_in_the_warning
+        PASS [   0.750s] (615/683) kiana-core::syntax_highlight rust_quote_strings_never_trigger_illegal_newlines
+        PASS [   0.012s] (616/683) kiana-core::tools_manager ensure_tool_uses_the_termux_install_hint_on_android
+        PASS [   0.045s] (617/683) kiana-core::tools_manager ensure_tool_reports_the_truncated_body_cause_chain
+        PASS [   0.109s] (618/683) kiana-core::tools_manager ensure_tool_downloads_extracts_and_installs_the_binary
+        PASS [   0.735s] (619/683) kiana-core::syntax_highlight suppresses_keywords_after_dots_and_path_separators
+        PASS [   0.734s] (620/683) kiana-core::syntax_highlight_reference gate_regressions_match_the_typescript_reference
+        PASS [   0.773s] (621/683) kiana-core::syntax_highlight stops_diff_hunk_meta_at_the_second_at_at
+        PASS [   0.772s] (622/683) kiana-core::syntax_highlight supports_language_accepts_aliases_and_case
+        PASS [   0.070s] (623/683) kiana-core::tools_manager ensure_tool_treats_truthy_offline_values
+        PASS [   0.085s] (624/683) kiana-core::tools_manager ensure_tool_surfaces_the_error_cause_chain_when_a_download_fails
+        PASS [   0.225s] (625/683) kiana-core::tool_result_images uses_model_resize_options_when_provided
+        PASS [   0.017s] (626/683) kiana-core::tools_manager get_tool_path_falls_back_to_system_binary_names
+        PASS [   0.011s] (627/683) kiana-core::tools_manager get_tool_path_prefers_the_local_bin_directory
+        PASS [   0.013s] (628/683) kiana-core::tools_manager get_tool_path_returns_none_for_unknown_or_missing_tools
+        PASS [   0.011s] (629/683) kiana-core::tools_manager get_tool_path_uses_the_binary_name_for_ripgrep
+        PASS [   0.013s] (630/683) kiana-core::tools_manager get_tool_path_uses_exe_for_windows
+        PASS [   0.081s] (631/683) kiana-core::tools_manager get_latest_version_discards_the_redirect_response_body
+        PASS [   0.072s] (632/683) kiana-core::tools_manager get_latest_version_fails_clearly_without_a_redirect
+        PASS [   0.086s] (633/683) kiana-core::tools_manager get_latest_version_fails_clearly_for_non_release_redirects
+        PASS [   0.013s] (634/683) kiana-core::version_check compares_package_versions
+        PASS [   0.012s] (635/683) kiana-core::version_check formats_nested_network_error_details
+        PASS [   0.104s] (636/683) kiana-core::tools_manager get_latest_version_decodes_percent_encoded_tags
+        PASS [   0.086s] (637/683) kiana-core::tools_manager get_latest_version_keeps_tags_without_a_v_prefix
+        PASS [   0.013s] (638/683) kiana-core::version_check matches_the_node_semver_golden_fixture
+        PASS [   0.084s] (639/683) kiana-core::tools_manager get_latest_version_reports_malformed_percent_escapes
+        PASS [   0.081s] (640/683) kiana-core::tools_manager get_latest_version_resolves_relative_redirect_targets
+        PASS [   0.816s] (641/683) kiana-core::syntax_highlight_reference language_outputs_match_the_typescript_reference
+        PASS [   0.083s] (642/683) kiana-core::tools_manager get_latest_version_resolves_the_release_redirect
+        PASS [   0.083s] (643/683) kiana-core::tools_manager get_latest_version_treats_an_empty_location_as_missing
+        PASS [   0.061s] (644/683) kiana-core::version_check allows_direct_api_calls_when_automatic_version_checks_are_disabled
+        PASS [   0.055s] (645/683) kiana-core::version_check keeps_automatic_version_checks_to_one_request
+        PASS [   0.012s] (646/683) kiana-core::version_check skips_when_no_version_endpoint_is_configured
+        PASS [   0.015s] (647/683) kiana-core::version_check skips_automatic_api_calls_when_version_checks_are_disabled
+        PASS [   0.076s] (648/683) kiana-core::version_check ignores_payloads_without_a_non_empty_version_string
+        PASS [   0.069s] (649/683) kiana-core::version_check kiana_offline_uses_javascript_truthiness
+        PASS [   0.055s] (650/683) kiana-core::version_check propagates_the_json_null_type_error
+        PASS [   0.070s] (651/683) kiana-core::version_check maps_truncated_response_bodies_to_undici_terminated
+        PASS [   0.052s] (652/683) kiana-core::version_check retries_a_transient_version_request_when_explicitly_requested
+        PASS [   0.009s] (653/683) kiana-core::windows_self_update finds_node_modules_case_insensitively
+        PASS [   0.010s] (654/683) kiana-core::windows_self_update ignores_missing_quarantine_and_paths_without_node_modules
+        PASS [   0.055s] (655/683) kiana-core::version_check returns_none_for_non_ok_responses
+        PASS [   0.011s] (656/683) kiana-core::windows_self_update quarantine_is_a_documented_no_op
+        PASS [   0.061s] (657/683) kiana-core::version_check propagates_v8_json_parse_errors
+        PASS [   0.012s] (658/683) kiana-core::windows_self_update removes_a_regular_file_at_the_quarantine_path
+        PASS [   0.057s] (659/683) kiana-core::version_check returns_the_active_package_metadata_from_the_version_check_api
+        PASS [   0.011s] (660/683) kiana-core::windows_self_update resolves_dotdot_lexically_before_walking_up
+        PASS [   0.014s] (661/683) kiana-core::windows_self_update removes_the_quarantine_directory_under_node_modules
+        PASS [   0.012s] (662/683) kiana-core::windows_shell_config no_bash_mentions_every_searched_location
+        PASS [   0.013s] (663/683) kiana-core::windows_shell_config git_bash_in_program_files_is_preferred
+        PASS [   0.011s] (664/683) kiana-core::windows_shell_config program_files_x86_is_searched_second
+        PASS [   0.065s] (665/683) kiana-core::version_check returns_only_newer_versions
+        PASS [   0.010s] (666/683) kiana-core::wsl detects_wsl_from_wsl_env
+        PASS [   0.011s] (667/683) kiana-core::wsl detects_wsl_from_distro_name
+        PASS [   0.054s] (668/683) kiana-core::version_check returns_trimmed_update_notes_from_the_version_check_api
+        PASS [   0.015s] (669/683) kiana-core::windows_shell_config resolves_legacy_wsl_launchers_to_stdin_transport
+        PASS [   0.012s] (670/683) kiana-core::zip reports_io_errors_for_missing_directories
+        PASS [   0.105s] (671/683) kiana-core::version_check maps_transport_errnos_like_node
+        PASS [   0.011s] (672/683) kiana-core::zip writes_classic_zip_layout_readable_back
+        PASS [   0.011s] (673/683) kiana-core::zip writes_empty_archive_as_eocd_only
+        PASS [   0.021s] (674/683) kiana-core::wsl ignores_empty_markers_and_falls_back_to_proc_version
+        PASS [   0.016s] (675/683) kiana-core::zip utf8_names_are_flagged_and_preserved
+        PASS [   0.032s] (676/683) kiana-core::wsl falls_back_to_proc_version_without_markers
+        PASS [   0.030s] (677/683) kiana-core::wsl uses_the_process_environment_when_env_is_not_injected
+        PASS [   0.031s] (678/683) kiana-core::wsl only_checks_the_two_marker_variables
+        PASS [   0.062s] (679/683) kiana-core::version_check uses_the_version_check_api_with_a_kiana_user_agent
+        PASS [   0.351s] (680/683) kiana-core::version_check times_out_stalled_body_reads
+        PASS [   1.083s] (681/683) kiana-core::tool_result_images preserves_surrounding_text_blocks_and_their_order
+        PASS [   5.218s] (682/683) kiana-core::exec timeout_escalates_to_sigkill_when_sigterm_is_ignored
+        PASS [  24.172s] (683/683) kiana-core::tool_result_images resizes_oversized_images_and_reports_the_original_dimensions
+────────────
+     Summary [  27.907s] 683 tests run: 683 passed, 1 skipped

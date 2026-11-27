@@ -1,0 +1,324 @@
+===WP01-config-single-source
+===WP02-config-cli-profiles-env
+===WP03-config-diagnostics-hotreload
+  153:**WP03-AC01 单一类型真源、不漂移**
+  159:**WP03-AC02 未知键 warning + 拼写建议**
+  164:**WP03-AC03 类型错误带 file:line:column 与 expected/received**
+  169:**WP03-AC04 枚举/别名非法值给出合法集合**
+  175:**WP03-AC05 分层严格性：策略层 error 且拒绝合并、用户层 warning 继续合并**
+  181:**WP03-AC06 弃用键告警（且不误报迁移键与现行键）**
+  186:**WP03-AC07 `kiana config validate --json` 契约与退出码**
+  191:**WP03-AC08 存量配置兼容（不误伤）**
+  198:**WP03-AC09 `kiana config get` 契约**
+  204:**WP03-AC10 `kiana config set` 原子写 + 字节稳定 + 只读拒绝**
+  209:**WP03-AC11 set 校验拒绝，不写盘**
+  215:**WP03-AC12 指纹冲突 `config_conflict`**
+  220:**WP03-AC13 并发写不丢更新**
+  225:**WP03-AC14 崩溃恢复：写到一半不损坏原文件**
+  231:**WP03-AC15 `kiana config explain` 契约**
+  236:**WP03-AC16 `unset`、只读 scope、信任门与用法错误**
+  243:**WP03-AC17 `audit/config.jsonl` 记录、脱敏与并发**
+  249:**WP03-AC18 审计失败不影响主操作**
+  256:**WP03-AC19 250 ms 防抖与 ConfigChange 事件字段**
+  261:**WP03-AC20 内部写抑制 5 s（命中即消费）**
+  266:**WP03-AC21 删除宽限 1.7 s**
+  271:**WP03-AC22 ConfigChange hook 阻塞与策略层例外**
+  277:**WP03-AC23 端到端生效与信任门**
+  282:**WP03-AC24 watcher 降级、重试与 heartbeat**
+  289:**WP03-AC25 `kiana doctor --json` 层级视图（原始层，不迁移）**
+  295:**WP03-AC26 `/config`、`/doctor` 与 `kiana packages` 改名**
+  302:**WP03-AC27 `kiana config schema` 契约**
+===WP04-permission-rules
+  165:**WP04-AC01 括号语法、转义与工具级规则**
+  171:**WP04-AC02 Bash 三种形态的判定差异**
+  177:**WP04-AC03 旧前缀与 Claude 工具别名兼容**
+  183:**WP04-AC04 路径 glob 的基本匹配**
+  189:**WP04-AC05 路径根的解析（且不依赖进程 cwd）**
+  195:**WP04-AC06 非法 glob 与危险模式 fail-closed**
+  201:**WP04-AC07 域名规则与 host 规范化**
+  207:**WP04-AC08 settings 往返与写回**
+  213:**WP04-AC09 skills 解析统一**
+  219:**WP04-AC10 display_text 与解析往返**
+  225:**WP04-AC11 Deny / Ask / Allow 的优先级不被新变体破坏**
+  231:**WP04-AC12 PathGlob 在 Execute 请求上的安全语义**
+  239:**WP04-AC13 类型化诊断通道**
+  245:**WP04-AC14 非法 deny/ask 降级为对应动作的 Tool-wide**
+  251:**WP04-AC15 非法 allow 只丢弃、不放行**
+  257:**WP04-AC16 数组/对象类型错误与 decision 冲突**
+  263:**WP04-AC17 session 与 CLI 可见性**
+  270:**WP04-AC18 面板诊断去重与展示**
+  276:**WP04-AC19 没有静默丢弃点**
+  284:**WP04-AC20 blockReadsOutsideWorkingDirectories**
+  290:**WP04-AC21 blockWritesOutsideWorkingDirectories**
+  296:**WP04-AC22 analysis_incomplete 与边界键**
+  302:**WP04-AC23 denyInsteadOfPrompting**
+  308:**WP04-AC24 边界键解析与非法值**
+  316:**WP04-AC25 配置 schema 与旧格式兼容**
+  322:**WP04-AC26 规则解析与匹配不依赖进程 cwd**
+  328:**WP04-AC27 有界与无 panic**
+  334:**WP04-AC28 回归、文档与依赖记录**
+===WP05-shell-runtime
+===WP06-hooks
+===WP07-project-trust
+  99:**WP07-AC01 `.kiana/agents` 计入触发资源**
+  105:**WP07-AC02 项目/祖先指令文件计入触发资源**
+  111:**WP07-AC03 指令候选单一真源，跨 crate 不漂移**
+  117:**WP07-AC04 无资源的项目不读 `trust.json`**
+  125:**WP07-AC05 `with_default_roots` 按信任过滤 Project root**
+  131:**WP07-AC06 子代理：未受信时项目定义不可见也不可运行**
+  137:**WP07-AC07 未受信项目指令不加载，全局指令仍加载**
+  143:**WP07-AC08 受信时 3 参入口与旧 2 参入口结果完全一致**
+  149:**WP07-AC09 既有门禁全部不回归**
+  162:**WP07-AC10 七步判定顺序对 agents-only 项目同样成立**
+  168:**WP07-AC11 store 决定优先于 default（agents-only）**
+  174:**WP07-AC12 父目录继承与 `Trust parent folder` 写父删子**
+  180:**WP07-AC13 会话级选项不落盘，`trust.json` 字节格式不变**
+  186:**WP07-AC14 扩展 `project_trust` 事件与 remember 写回不受新触发项影响**
+  194:**WP07-AC15 默认 headless：一行 warning、stdout 干净、项目指令不进请求**
+  200:**WP07-AC16 `--approve`：加载项目指令且不告警**
+  206:**WP07-AC17 `--no-approve` 优先于 `trust.json` 的 true**
+  212:**WP07-AC18 `--help`/`--list-models` 不打印 warning**
+  231:**WP07-AC19 agents-only 项目 + 损坏 `trust.json`：启动中止**
+  237:**WP07-AC20 信任锁被占用：get/set 报固定文案**
+  243:**WP07-AC21 UI 选择后在写盘阶段失败：resolve 返回 `Err`，不静默受信**
+  249:**WP07-AC22 损坏 `trust.json` + `--approve`：不读 store，启动成功**
+  257:**WP07-AC23 选择器标签、顺序与提示文案保持逐字不变**
+  263:**WP07-AC24 reload 自动信任候选：有项目资源时为 `None`**
+  269:**WP07-AC25 交互模式的信任提示不重复、文案不变**
+  277:**WP07-AC26 kill -9 遗留的过期锁目录可被接管**
+  283:**WP07-AC27 0 字节 / 截断的 `trust.json`：fail-closed，删除后可恢复**
+===WP08-sandbox
+===WP09-plan-todo-ask
+===WP10-project-instructions
+===WP11-memory
+===WP12-work-multiagent
+===WP13-headless-sdk
+  313:**WP13-AC01 输出格式参数解析**
+  320:**WP13-AC02 输入格式参数解析**
+  327:**WP13-AC03 参数组合校验**
+  334:**WP13-AC04 `--json-schema` 读取与启动校验**
+  341:**WP13-AC05 权限工具与 `-o` 参数校验**
+  348:**WP13-AC06 help/usage 黄金**
+  355:**WP13-AC07 输出模式映射与优先级**
+  362:**WP13-AC08 result 固定键序与字节稳定**
+  369:**WP13-AC09 subtype/is_error/stop_reason/退出码矩阵**
+  376:**WP13-AC10 `--output-format json` 只输出单对象**
+  383:**WP13-AC11 `--mode json` 追加 result 且旧事件字节不变**
+  390:**WP13-AC12 stats 增量**
+  397:**WP13-AC13 `permission_denials` 聚合**
+  404:**WP13-AC14 stop_reason 映射**
+  411:**WP13-AC15 无 assistant 文本的 result**
+  418:**WP13-AC16 JSON 模式错误退出码**
+  425:**WP13-AC17 text 模式回归**
+  432:**WP13-AC18 信号退出码**
+  441:**WP13-AC19 预算 flag 进 help/docs**
+  448:**WP13-AC20 budget settings 与 CLI 逐字段合并**
+  455:**WP13-AC21 预算耗尽 result**
+  462:**WP13-AC22 loopGuard 合并与优先级**
+  471:**WP13-AC23 StructuredOutput 工具注册**
+  478:**WP13-AC24 结构化输出成功**
+  485:**WP13-AC25 非法后重试成功**
+  492:**WP13-AC26 连续非法达到上限**
+  499:**WP13-AC27 未调用工具的提醒重试**
+  506:**WP13-AC28 非法 schema 启动失败**
+  513:**WP13-AC29 schema 不持久化与旧会话兼容**
+  522:**WP13-AC30 stdio 权限允许**
+  529:**WP13-AC31 updatedInput 生效**
+  536:**WP13-AC32 拒绝并中断**
+  543:**WP13-AC33 abort 竞态**
+  550:**WP13-AC34 control 协议容错**
+  557:**WP13-AC35 MCP 权限工具 allow/deny 与隐藏**
+  564:**WP13-AC36 MCP 权限工具错误**
+  573:**WP13-AC37 两条 user 消息**
+  580:**WP13-AC38 排队顺序**
+  587:**WP13-AC39 interrupt/end_session/EOF**
+  594:**WP13-AC40 输入行校验错误**
+  601:**WP13-AC41 stream 输入不混用 piped stdin/位置参数**
+  610:**WP13-AC42 成功写入**
+  617:**WP13-AC43 失败/空内容**
+  624:**WP13-AC44 路径安全**
+  633:**WP13-AC45 SDK 轻量依赖与文档**
+  640:**WP13-AC46 SDK 基本查询/事件/错误**
+  647:**WP13-AC47 SDK 结构化输出与多轮**
+  654:**WP13-AC48 SDK 权限回调**
+  661:**WP13-AC49 SDK 中断/关闭/回收**
+  670:**WP13-AC50 文档与全量门禁**
+  677:**WP13-AC51 kill -9 崩溃恢复**
+  684:**WP13-AC52 headless 无 UI 拒绝路径**
+  691:**WP13-AC53 会话格式无版本变更（回滚安全）**
+===WP14-sessions-checkpoint
+===WP15-commands-tui
+===WP16-tools-web-media
+  122:**WP16-AC01 行号输出**
+  127:**WP16-AC02 文件大小与输出上限**
+  132:**WP16-AC03 二进制与编码**
+  137:**WP16-AC04 重复读占位符**
+  144:**WP16-AC05 `pages` 解析与上限**
+  149:**WP16-AC06 PDF 头校验、缺 poppler、强制分页**
+  156:**WP16-AC07 ipynb 读取**
+  163:**WP16-AC08 NotebookEdit 三模式**
+  168:**WP16-AC09 工具名与默认工具集兼容**
+  175:**WP16-AC10 排序与上限**
+  182:**WP16-AC11 `tools.applyPatch` 类型化**
+  189:**WP16-AC12 JSON-RPC 客户端**
+  195:**WP16-AC13 `lsp` 工具**
+  200:**WP16-AC14 取消与并发**
+  207:**WP16-AC15 HTML→Markdown**
+  212:**WP16-AC16 重定向、内容类型、字符集、超时**
+  217:**WP16-AC17 缓存**
+  222:**WP16-AC18 prompt 抽取与二进制落盘**
+  230:**WP16-AC19 域过滤与用量**
+  235:**WP16-AC20 key 来源与默认激活**
+  242:**WP16-AC21 `domain:` 规则**
+  249:**WP16-AC22 旧配置/旧会话兼容 + DoD**
+  260:**WP16-AC23 权限拒绝、headless、超时与进程被杀**
+  270:**WP16-AC24 Notebook 写回原子性、幂等与回滚**
+===WP17-mcp-governance
+  139:**WP17-AC01【正】读取与合并**
+  146:**WP17-AC02【正】local 整条覆盖**
+  153:**WP17-AC03【负/兼容】未受信任项目 + 其他项目键**
+  160:**WP17-AC04【正/负】mode 策略、原子写与崩溃现场**
+  176:**WP17-AC05【正】其他项目键语义保留**
+  183:**WP17-AC06【负】坏 local 文件不拖垮其他层**
+  190:**WP17-AC07【负】并发写不丢条目 + 锁竞争**
+  202:**WP17-AC08【正】严格 schema 接受新键**
+  211:**WP17-AC09【正/负】批准判定顺序与防自批**
+  221:**WP17-AC10【正】批准写回 Local 层**
+  230:**WP17-AC11【负】非交互 fail-closed**
+  237:**WP17-AC12【负】批准不能越过策略 deny**
+  246:**WP17-AC13【正】加载时过滤 + 可读原因**
+  253:**WP17-AC14【正】每次工具调用二次校验**
+  260:**WP17-AC15【负】`mcp login` 被策略拦住**
+  267:**WP17-AC16【负】fail-closed 的两种坏策略**
+  274:**WP17-AC17【负/兼容】allow 与 deny 冲突 + `--no-mcp` 不构成绕过**
+  284:**WP17-AC18【正】列表脱敏（快照）**
+  291:**WP17-AC19【负】错误文本不回显命令**
+  298:**WP17-AC20【正】日志脱敏 + 轮转不变**
+  308:**WP17-AC21【正】`!command` 与 stdio 子进程共用白名单**
+  317:**WP17-AC22【正/负】`systemPromptSections` 契约**
+  324:**WP17-AC23【正/负】MCP section 注入与删除**
+  331:**WP17-AC24【正】4096 预算仍成立**
+  340:**WP17-AC25【正/负/兼容】`--scope`、`-l`、`--transport`、help**
+  351:**WP17-AC26【正】`list --json` 字节稳定 + 退出码**
+  360:**WP17-AC27【兼容】旧配置语义不变**
+  367:**WP17-AC28【兼容/回滚】删除新文件即回到旧行为**
+  375:**WP17-AC29【兼容】`trust.json` 改原子写后旧文件可读**
+===WP18-models-auth
+  175:**WP18-AC01 默认行为不变（`file`）**
+  180:**WP18-AC02 keyring 模式读写 round-trip，绝不落明文**
+  185:**WP18-AC03 `auto` 模式迁移：keyring 优先、回读校验后删明文**
+  190:**WP18-AC04 `auto` 降级：keyring 不可用 → 一次性告警 + 明文**
+  195:**WP18-AC05 `keyring` 模式后端不可用是硬错误，不是“未登录”**
+  200:**WP18-AC06 缓存 TTL、stale-while-error 与 generation 失效**
+  205:**WP18-AC07 `ephemeral` 模式进程隔离**
+  210:**WP18-AC08 旧数据迁移保真与模式回滚**
+  215:**WP18-AC41 auto 迁移中途崩溃的恢复（kill -9 语义）**
+  224:**WP18-AC09 `http.caFile` 是叠加根，不是替换**
+  229:**WP18-AC10 env `NODE_EXTRA_CA_CERTS` 兼容与错误分级**
+  234:**WP18-AC11 mTLS 客户端证书（settings）**
+  239:**WP18-AC12 env 客户端证书兼容与密钥文件安全**
+  244:**WP18-AC13 TLS 选项与代理/超时共存，且配置变化才重建 client**
+  251:**WP18-AC14 设置解析、顺序与未知模型**
+  256:**WP18-AC15 连续 3 次 529 切到下一模型**
+  261:**WP18-AC16 非过载错误不触发切换，成功会清零计数**
+  266:**WP18-AC17 切换前清洗 thinking 签名、丢弃本轮半成品**
+  271:**WP18-AC18 无候选 / 候选无凭证 / 候选也过载**
+  276:**WP18-AC19 切换不污染会话持久化模型**
+  281:**WP18-AC20 durable/headless 路径一致 + 取消**
+  288:**WP18-AC21 设置、模型门槛与请求体**
+  293:**WP18-AC22 `/fast` 命令与三态**
+  298:**WP18-AC23 429 冷却与自动恢复**
+  303:**WP18-AC24 400 `Fast mode is not enabled` → 本会话禁用**
+  308:**WP18-AC25 529 交给 fallback，不自行冷却；回退到不支持 fast 的模型**
+  313:**WP18-AC26 OpenAI Responses 映射为 priority 服务层级**
+  318:**WP18-AC42 fast 模式下 429 短 retry-after：保持 fast 并重试同一模型**
+  325:**WP18-AC27 settings 生效（openai-responses）**
+  330:**WP18-AC28 模型默认值与优先级**
+  335:**WP18-AC29 codex 适配器默认行为不回退**
+  340:**WP18-AC30 不支持的 API 绝不发送**
+  347:**WP18-AC31 缺省仍是 Medium（字节不变）**
+  352:**WP18-AC32 `alwaysThinkingEnabled=false` 的三条优先级**
+  357:**WP18-AC33 所有默认解析点收敛到同一 helper**
+  362:**WP18-AC34 旧会话恢复兼容（不改写文件）**
+  369:**WP18-AC35 `auth status --json` 形状与退出码**
+  374:**WP18-AC36 `auth status --text` 与人读诊断**
+  379:**WP18-AC37 `auth login`（API key 非交互）落 keyring**
+  384:**WP18-AC38 `auth logout [provider]` 与清理**
+  389:**WP18-AC39 旧命令字节契约零回归**
+  394:**WP18-AC40 升级/回滚与错误码稳定性**
+  399:**WP18-AC43 损坏/不可读 auth.json 的显式失败**
+===WP19-ops-telemetry
+  165:**WP19-AC01 按信号的 exporter 解析矩阵**
+  170:**WP19-AC02 `telemetry` 设置命名空间与旧行为兼容**
+  175:**WP19-AC03 resource 属性集合固定且不含隐私字段**
+  180:**WP19-AC04 OTLP HTTP JSON body 由 `kiana_json` 生成且字节稳定**
+  185:**WP19-AC05 周期导出不重复、teardown 只导出剩余量**
+  190:**WP19-AC06 有界队列与丢弃计数（负例：洪泛）**
+  195:**WP19-AC07 单信号失败隔离、timeout 生效（负例：500/超时）**
+  200:**WP19-AC08 取消语义（负例：会话取消）**
+  205:**WP19-AC09 内容采集默认关闭（隐私负例）**
+  210:**WP19-AC10 日志桥默认关闭、开启后关联 trace（负例：既有日志文件不变）**
+  215:**WP19-AC11 离线与未配置（兼容/负例）**
+  222:**WP19-AC12 `CostSummary` JSON 契约**
+  227:**WP19-AC13 增删行数只从工具证据推导**
+  232:**WP19-AC14 `UsageSummary` 与既有 `/cost` 数字一致**
+  237:**WP19-AC15 `OpsStatusSnapshot` 是 `/status` 与 statusLine 的唯一数据源**
+  244:**WP19-AC16 `version.json` 缓存：20 h 内不重复请求、损坏可恢复（负例）**
+  249:**WP19-AC17 跳过条件矩阵与 `"0"` 语义修正（负例）**
+  254:**WP19-AC18 版本比较与三选项提示状态机**
+  259:**WP19-AC19 安装方式 → `UpdateAction` 映射，且命令不可注入**
+  264:**WP19-AC20 doctor `updates` 检查（负例：网络失败不得 Fail）**
+  271:**WP19-AC21 `kiana update --self` 的 JSON 与退出码矩阵（headless 契约）**
+  276:**WP19-AC22 SHA256SUMS 强校验（负例：篡改）**
+  281:**WP19-AC23 原子替换与失败恢复（负例：运行中/中途失败）**
+  286:**WP19-AC24 锁与并发（负例：两个更新同时开始）**
+  291:**WP19-AC25 staged 布局与 prune**
+  296:**WP19-AC26 `scripts/install.sh` 本地 manifest 端到端（bash 测试）**
+  301:**WP19-AC27 `scripts/install.ps1` 静态契约**
+  306:**WP19-AC28 发布工件与 CHANGELOG 打包**
+  311:**WP19-AC29 安装遥测触发与 CHANGELOG 解耦，且尊重开关（负例）**
+  318:**WP19-AC30 `/stats` 文本输出与命令注册**
+  323:**WP19-AC31 `/stats --json` 与 `kiana stats --json` 同字节，日期过滤生效**
+  328:**WP19-AC32 stats-cache 迁移、回滚与损坏恢复（兼容/负例）**
+  333:**WP19-AC33 `/release-notes` 版本选择、缺失降级与 `--json`**
+  338:**WP19-AC34 旧数据兼容矩阵（兼容例）**
+  345:**WP19-AC35 全量门禁**
+  350:**WP19-AC36 与 WP15 的联合边界**
+===WP20-integrations
+===WP21-control-plane-protocol
+===WP22-desktop-mvp
+===WP23-desktop-v1
+  105:**WP23-AC01 版本协商与 v1 兼容**
+  110:**WP23-AC02 seq、心跳与背压**
+  115:**WP23-AC03 重连 replay 与 snapshot**
+  120:**WP23-AC04 线格式字节稳定与 daemon 投影统一**
+  125:**WP23-AC05 错误码、分帧与既有命令兼容**
+  132:**WP23-AC06 Work 查询**
+  137:**WP23-AC07 创建幂等**
+  142:**WP23-AC08 use / clear / legacy**
+  147:**WP23-AC09 生命周期写操作与审计**
+  152:**WP23-AC10 close / archive / fork 与非法迁移**
+  157:**WP23-AC11 Work 事件实时与恢复对账**
+  164:**WP23-AC12 检查点列表**
+  169:**WP23-AC13 diff 名称状态与限额**
+  174:**WP23-AC14 diff 内容 golden**
+  179:**WP23-AC15 按路径恢复与用户改动保护**
+  184:**WP23-AC16 恢复失败回滚与旧数据兼容**
+  191:**WP23-AC17 fs.list / fs.read 工作区 jail**
+  196:**WP23-AC18 fs.write 冲突、原子性与审计**
+  201:**WP23-AC19 CodeMirror 编辑器行为**
+  206:**WP23-AC20 大文件树与刷新**
+  213:**WP23-AC21 kiana-pty 引擎移植**
+  218:**WP23-AC22 terminal RPC 生命周期、顺序与背压**
+  223:**WP23-AC23 cwd/权限/清理**
+  230:**WP23-AC24 MCP 配置 CRUD 与重载**
+  235:**WP23-AC25 MCP 信任与并发冲突**
+  240:**WP23-AC26 记忆页**
+  245:**WP23-AC27 扩展启用/禁用**
+  250:**WP23-AC28 设置来源、锁定与指纹**
+  257:**WP23-AC29 版本/通道/URL 策略**
+  262:**WP23-AC30 签名校验失败拒绝**
+  267:**WP23-AC31 安装失败回滚**
+  272:**WP23-AC32 发布流水线与 manifest**
+  279:**WP23-AC33 桌面 v1 全链路**
+===WP24-work-productization
