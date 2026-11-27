@@ -81,6 +81,7 @@ impl AgentSession {
         if core.uses_default_tools {
             session.restore_tools_from_transcript(&core.default_tool_modifiers);
         }
+        core.start_config_watch();
         Ok(session)
     }
 

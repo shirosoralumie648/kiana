@@ -78,7 +78,7 @@ impl AgentSession {
             .continuity
             .as_ref()
             .map(|continuity| {
-                let mut diagnostics = self.core.config_diagnostics.clone();
+                let mut diagnostics = self.core.config_diagnostics();
                 diagnostics.extend(continuity.diagnostics());
                 diagnostics
             })

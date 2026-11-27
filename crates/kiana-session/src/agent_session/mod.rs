@@ -426,6 +426,15 @@ struct WorkScopeSnapshot {
     headers: Vec<crate::work_context::WorkScopeHeader>,
 }
 
+/// 可在运行期整体替换的配置快照（外部配置变更后重建）。
+///
+/// 不含 effective env、profile 选择与执行策略，这些不随热加载变化。
+struct ConfigSnapshot {
+    fingerprint: String,
+    origins: std::collections::BTreeMap<String, ConfigLayerSource>,
+    diagnostics: Vec<String>,
+}
+
 pub(crate) struct Core {
     agent: Agent,
     session_manager: Mutex<SessionManager>,
@@ -531,14 +540,14 @@ pub(crate) struct Core {
     execution_policy: Mutex<Arc<ExecutionPolicy>>,
     /// 与 [`Core::execution_policy`] 对应的沙箱 manager；策略不需要隔离时为 `None`。
     sandbox: Mutex<Option<Arc<SandboxManager>>>,
-    /// 会话创建时合并配置层得到的整体指纹。
-    config_fingerprint: String,
+    /// 会话当前的配置快照；外部配置变更后整体替换。
+    config_snapshot: Mutex<ConfigSnapshot>,
     /// 会话创建时选中的 profile 名称和定义来源。
     config_profile: Option<(String, ConfigLayerSource)>,
-    /// 配置层逐 key path 的胜出来源（“这个值从哪来”）。
-    config_origins: std::collections::BTreeMap<String, ConfigLayerSource>,
-    /// 配置层加载/严格诊断（启动诊断用）。
-    config_diagnostics: Vec<String>,
+    /// 不随重载变化的诊断（env、prebuilt、memory、recovery、执行所有权）。
+    config_diagnostics_tail: Vec<String>,
+    /// 外部配置 watcher 的取消令牌；`dispose` 时取消。
+    config_watch_cancel: CancellationToken,
     extension_mode: Mutex<ExtensionMode>,
     extension_command_context_actions: Mutex<Option<ExtensionCommandContextActions>>,
     extension_abort_handler: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -791,6 +800,7 @@ mod boundary;
 mod builtin_tools;
 mod commands;
 mod compaction;
+mod config_watch;
 mod core_init;
 mod core_model;
 mod extension_api;

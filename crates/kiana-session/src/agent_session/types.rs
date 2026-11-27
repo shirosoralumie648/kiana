@@ -224,6 +224,19 @@ pub enum AgentSessionEvent {
         /// 事件名（`PreToolUse` 等）。
         hook_event: String,
     },
+    /// 一次外部配置变更已被处理（S7b）。
+    ///
+    /// `source` 与 `ConfigChange` hook stdin 的 `source` 一致；`applied` 为假时
+    /// `block_reason` 给出原因（hook 阻止、项目未受信等）。
+    #[serde(rename = "config_changed")]
+    ConfigChanged {
+        file: String,
+        source: String,
+        keys: Vec<String>,
+        applied: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_reason: Option<String>,
+    },
     /// `entry_appended`。
     #[serde(rename = "entry_appended")]
     EntryAppended {

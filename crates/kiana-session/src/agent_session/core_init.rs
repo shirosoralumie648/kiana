@@ -243,6 +243,23 @@ impl Core {
         let (execution_policy, sandbox) = execution_context_for(permissions.as_deref(), &cwd, &[]);
         let config_fingerprint = effective_config.fingerprint().to_string();
         let config_origins = effective_config.origins().clone();
+        let mut config_diagnostics_tail: Vec<String> = effective_env
+            .diagnostics()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        if warn_prebuilt_runtime {
+            config_diagnostics_tail.push(PREBUILT_RUNTIME_ENV_WARNING.to_string());
+        }
+        if let Some(diagnostic) = memory_diagnostic {
+            config_diagnostics_tail.push(diagnostic);
+        }
+        if let Some(diagnostic) = recovery_diagnostic {
+            config_diagnostics_tail.push(diagnostic);
+        }
+        if let Some(refusal) = &execution_refusal {
+            config_diagnostics_tail.push(format!("execution ownership: {refusal}"));
+        }
         let mut config_diagnostics: Vec<String> = settings_manager
             .layer_load_diagnostics()
             .into_iter()
@@ -252,20 +269,8 @@ impl Core {
                     .iter()
                     .map(ToString::to_string),
             )
-            .chain(effective_env.diagnostics().iter().map(ToString::to_string))
+            .chain(config_diagnostics_tail.iter().cloned())
             .collect();
-        if warn_prebuilt_runtime {
-            config_diagnostics.push(PREBUILT_RUNTIME_ENV_WARNING.to_string());
-        }
-        if let Some(diagnostic) = memory_diagnostic {
-            config_diagnostics.push(diagnostic);
-        }
-        if let Some(diagnostic) = recovery_diagnostic {
-            config_diagnostics.push(diagnostic);
-        }
-        if let Some(refusal) = &execution_refusal {
-            config_diagnostics.push(format!("execution ownership: {refusal}"));
-        }
 
         // Hooks：逐层注册以保留 local > project > user 的来源优先级。初始化失败只记
         // 诊断，不阻断会话启动。
@@ -278,6 +283,11 @@ impl Core {
             Arc::clone(&hook_audit),
         );
         config_diagnostics.extend(hook_diagnostics);
+        let config_snapshot = ConfigSnapshot {
+            fingerprint: config_fingerprint,
+            origins: config_origins,
+            diagnostics: config_diagnostics,
+        };
 
         // 第 9 周：OTLP exporter 从环境变量构造；没有 endpoint 时遥测保持内存模式。
         // 宿主/测试可以通过 `AgentSessionConfig::telemetry` 注入实例。
@@ -343,10 +353,10 @@ impl Core {
             read_state: Arc::new(ReadStateRegistry::new()),
             execution_policy: Mutex::new(execution_policy),
             sandbox: Mutex::new(sandbox),
-            config_fingerprint,
+            config_snapshot: Mutex::new(config_snapshot),
             config_profile,
-            config_origins,
-            config_diagnostics,
+            config_diagnostics_tail,
+            config_watch_cancel: CancellationToken::new(),
             extension_mode: Mutex::new(ExtensionMode::Print),
             extension_command_context_actions: Mutex::new(None),
             extension_abort_handler: Mutex::new(None),

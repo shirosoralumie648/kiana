@@ -72,6 +72,7 @@ impl AgentSession {
         self.core.abort_retry();
         self.core.abort_compaction();
         self.core.abort_branch_summary();
+        self.core.config_watch_cancel.cancel();
         for (_id, token) in lock(&self.core.bash_abort).iter() {
             token.cancel();
         }

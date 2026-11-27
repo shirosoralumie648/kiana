@@ -11,7 +11,7 @@ impl Core {
     }
 
     /// 构造一个带会话元数据的 hook 输入。
-    fn hook_input(&self, event: HookEvent) -> HookInput {
+    pub(super) fn hook_input(&self, event: HookEvent) -> HookInput {
         let mut input = HookInput::new(event, self.session_id(), self.cwd.as_str());
         if let Some(path) = self.session_file() {
             input = input.with_transcript_path(path);
@@ -31,7 +31,7 @@ impl Core {
     /// 成功返回的 `HookOutcome` 在这里统一转成用户可见事件（`systemMessage` 与非阻塞
     /// 警告），因此所有事件类型（包括 SessionStart/SessionEnd/PostCompact）都有同一条
     /// 展示通道，不会因某个事件没有专门消费点而静默丢弃。
-    async fn run_hook_event(
+    pub(super) async fn run_hook_event(
         &self,
         input: &HookInput,
     ) -> Result<Option<HookOutcome>, kiana_hooks::HookError> {

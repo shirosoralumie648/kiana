@@ -403,6 +403,7 @@ pub fn event_type_name(event: &AgentSessionEvent) -> &'static str {
         AgentSessionEvent::SummarizationRetryFinished => "summarization_retry_finished",
         AgentSessionEvent::Condensation { .. } => "condensation",
         AgentSessionEvent::HookNotification { .. } => "hook_notification",
+        AgentSessionEvent::ConfigChanged { .. } => "config_changed",
         AgentSessionEvent::BashExecutionUpdate { .. } => "bash_execution_update",
         AgentSessionEvent::PermissionRequested { .. } => "permission_requested",
         AgentSessionEvent::PermissionDecided { .. } => "permission_decided",

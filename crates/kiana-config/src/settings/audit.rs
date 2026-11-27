@@ -15,6 +15,7 @@ use super::versioning::settings_bytes_sha256;
 
 pub const AUDIT_VERSION: u32 = 1;
 pub const ACTOR_CLI: &str = "cli";
+pub const ACTOR_SESSION: &str = "session";
 
 const LOCK_ATTEMPTS: usize = 50;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
+use kiana_config::settings::audit::audit_path;
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers};
 use kiana_config::settings::permissions::{local_settings_path, project_settings_path};
 use kiana_config::settings::watch::{
@@ -655,4 +656,77 @@ fn heartbeat_for_exited_pid_is_stale() {
     let inspection = inspect_heartbeat(&paths.agent);
     assert_eq!(inspection.status, HeartbeatStatus::Stale);
     assert!(inspection.detail.contains(&pid.to_string()));
+}
+
+#[test]
+fn watch_source_reports_file_backend_paths() {
+    let paths = TestPaths::new();
+    let manager = paths.manager();
+    let source = manager
+        .watch_source()
+        .expect("file backend exposes a watch source");
+    assert_eq!(source.cwd, paths.cwd);
+    assert_eq!(source.agent_dir, paths.agent);
+    assert_eq!(source.paths, paths.config);
+    assert_eq!(manager.agent_dir(), paths.agent);
+    assert!(
+        SettingsManager::in_memory(Default::default())
+            .watch_source()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn apply_external_change_skips_untrusted_project() {
+    let paths = TestPaths::new();
+    let manager = paths.manager();
+    manager.set_project_trusted(false);
+    let file = project_settings_path(&paths.cwd);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    write_settings(&file, json!({ "theme": "dark" }));
+    let change = ConfigChange {
+        kind: WatchKind::Modify,
+        file,
+        scope: ConfigLayerSource::Project,
+        keys: vec!["theme".into()],
+        fingerprint: None,
+    };
+
+    let outcome = manager.apply_external_change(&change).await;
+    let reason = "project settings changed but the project is not trusted";
+    assert!(!outcome.applied);
+    assert_eq!(outcome.block_reason.as_deref(), Some(reason));
+    assert!(outcome.audit_warning.is_none());
+
+    let entries = fs::read_to_string(audit_path(&paths.agent)).unwrap();
+    let entries: Vec<Value> = entries
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let entry = entries.last().unwrap();
+    assert_eq!(entry["action"], "skipped");
+    assert_eq!(entry["result"], "skipped");
+    assert_eq!(entry["actor"], "session");
+    assert_eq!(entry["scope"], "project");
+    assert_eq!(entry["detail"]["reason"], reason);
+}
+
+#[tokio::test]
+async fn apply_external_change_applies_user_change() {
+    let paths = TestPaths::new();
+    let manager = paths.manager();
+    write_theme(&paths.config.user_settings, "dark");
+    let change = ConfigChange {
+        kind: WatchKind::Modify,
+        file: paths.config.user_settings.clone(),
+        scope: ConfigLayerSource::User,
+        keys: vec!["theme".into()],
+        fingerprint: None,
+    };
+
+    let outcome = manager.apply_external_change(&change).await;
+    assert!(outcome.applied);
+    assert!(outcome.block_reason.is_none());
+    assert!(outcome.audit_warning.is_none());
+    assert_eq!(manager.get_theme().as_deref(), Some("dark"));
 }

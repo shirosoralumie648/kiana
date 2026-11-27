@@ -264,6 +264,17 @@ pub struct SettingsManagerCreateOptions {
     pub project_trusted: Option<bool>,
 }
 
+/// 文件后端的监听目标：watcher 需要的 cwd、agent dir 与四层路径。
+///
+/// 由构造器从**自身的** cwd/agent_dir/paths 生成，与会话 cwd 无关；
+/// 内存后端（`from_storage_with_options`）没有监听目标。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsWatchSource {
+    pub cwd: PathBuf,
+    pub agent_dir: PathBuf,
+    pub paths: ConfigPaths,
+}
+
 /// `SettingsError`：一次加载/写盘失败。
 ///
 /// TS 里 `error` 是 `Error` 对象；Rust 侧只保留 `error.message`（`Display` 文案）。
@@ -1376,6 +1387,7 @@ fn file_layer_settings_error(scope: SettingsScope, load_error: LayerLoadError) -
 struct Shared {
     storage: Arc<dyn SettingsStorage>,
     agent_dir: PathBuf,
+    watch_source: Option<SettingsWatchSource>,
     audit_actor: Option<&'static str>,
     state: RwLock<ManagerState>,
     load_policy: SettingsLoadPolicy,
@@ -1828,11 +1840,19 @@ impl SettingsManager {
         let resolved_cwd = storage::resolve_from_cwd(cwd);
         let resolved_agent_dir = storage::resolve_from_cwd(agent_dir);
         let storage = Arc::new(FileSettingsStorage::new(&resolved_cwd, &resolved_agent_dir));
+        let watch_source = SettingsWatchSource {
+            cwd: resolved_cwd.clone().into(),
+            agent_dir: resolved_agent_dir.clone().into(),
+            paths: ConfigPaths {
+                user_settings: PathBuf::from(storage.global_settings_path()),
+                ..ConfigPaths::default()
+            },
+        };
         let paths = SettingsPaths::for_files(
             Path::new(&resolved_cwd),
-            PathBuf::from(storage.global_settings_path()),
+            watch_source.paths.user_settings.clone(),
             PathBuf::from(storage.project_settings_path()),
-            &ConfigPaths::default(),
+            &watch_source.paths,
         );
         Self::from_storage_with_paths(
             storage,
@@ -1841,6 +1861,7 @@ impl SettingsManager {
             policy,
             resolved_agent_dir.into(),
             Some(ACTOR_CLI),
+            Some(watch_source),
         )
     }
 
@@ -1881,6 +1902,14 @@ impl SettingsManager {
             PathBuf::from(project.project_settings_path()),
             paths,
         );
+        let watch_source = SettingsWatchSource {
+            cwd: PathBuf::from(&cwd),
+            agent_dir: resolved_agent_dir.clone().into(),
+            paths: ConfigPaths {
+                user_settings: user_path.clone(),
+                ..paths.clone()
+            },
+        };
         let storage: Arc<dyn SettingsStorage> =
             if user_path == Path::new(project.global_settings_path()) {
                 Arc::new(project)
@@ -1894,6 +1923,7 @@ impl SettingsManager {
             policy,
             resolved_agent_dir.into(),
             Some(ACTOR_CLI),
+            Some(watch_source),
         )
     }
 
@@ -1917,6 +1947,7 @@ impl SettingsManager {
             SettingsLoadPolicy::default(),
             kiana_core::config::get_agent_dir(),
             None,
+            None,
         )
     }
 
@@ -1928,6 +1959,7 @@ impl SettingsManager {
         policy: SettingsLoadPolicy,
         agent_dir: PathBuf,
         audit_actor: Option<&'static str>,
+        watch_source: Option<SettingsWatchSource>,
     ) -> Self {
         let project_trusted = options.project_trusted.unwrap_or(true);
         let global = GlobalLayersLoad::read(&*storage, &settings_paths, policy);
@@ -1974,6 +2006,7 @@ impl SettingsManager {
         let shared = Arc::new(Shared {
             storage,
             agent_dir,
+            watch_source,
             audit_actor,
             state: RwLock::new(state),
             load_policy: policy,
@@ -2000,6 +2033,16 @@ impl SettingsManager {
             .with_lock(SettingsScope::Global, &mut |_| Ok(Some(text.clone())))
             .expect("in-memory storage cannot fail");
         Self::from_storage_with_options(storage, options)
+    }
+
+    /// 文件后端的监听目标；内存后端返回 `None`。
+    pub fn watch_source(&self) -> Option<SettingsWatchSource> {
+        self.shared.watch_source.clone()
+    }
+
+    /// 设置管理器自己的 agent dir（配置审计与 watcher 心跳所在目录）。
+    pub fn agent_dir(&self) -> PathBuf {
+        self.shared.agent_dir.clone()
     }
 
     // -- 读 ----------------------------------------------------------------
@@ -2468,6 +2511,46 @@ impl SettingsManager {
     }
 
     // -- 重载 / 覆盖 / 错误 -------------------------------------------------
+
+    /// 应用一次外部配置变更：Project/Local 层在项目未受信时跳过并写审计，否则重载。
+    ///
+    /// hooks 的准入由会话层在调用本方法之前完成；本方法只负责信任门与重载。
+    pub async fn apply_external_change(
+        &self,
+        change: &watch::ConfigChange,
+    ) -> watch::ConfigChangeOutcome {
+        let untrusted_project = matches!(
+            change.scope,
+            ConfigLayerSource::Project | ConfigLayerSource::Local
+        ) && !self.is_project_trusted();
+        if untrusted_project {
+            let reason = "project settings changed but the project is not trusted".to_string();
+            let entry = audit::ConfigAuditEntry::new(
+                audit::ACTOR_SESSION,
+                audit::AuditAction::Skipped,
+                Some(change.scope.as_str().to_string()),
+                audit::AuditResult::Skipped,
+            )
+            .with_file(Some(change.file.display().to_string()))
+            .with_detail(serde_json::json!({ "reason": reason.clone() }));
+            let audit_warning = audit::append(&self.shared.agent_dir, &entry)
+                .err()
+                .map(|error| error.to_string());
+            return watch::ConfigChangeOutcome {
+                change: change.clone(),
+                applied: false,
+                block_reason: Some(reason),
+                audit_warning,
+            };
+        }
+        self.reload().await;
+        watch::ConfigChangeOutcome {
+            change: change.clone(),
+            applied: true,
+            block_reason: None,
+            audit_warning: None,
+        }
+    }
 
     /// 按优先级重新读取文件层。加载失败时保留该层上一次的值并记录错误。
     pub async fn reload(&self) {

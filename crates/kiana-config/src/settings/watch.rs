@@ -68,6 +68,19 @@ impl ConfigChange {
     }
 }
 
+/// 一次外部配置变更经过信任门与重载后的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigChangeOutcome {
+    /// 原始变更。
+    pub change: ConfigChange,
+    /// 是否已重载生效。
+    pub applied: bool,
+    /// 未生效的原因（项目未受信等）。
+    pub block_reason: Option<String>,
+    /// 审计写入失败的告警；不影响 `applied`。
+    pub audit_warning: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebouncedEvent {
     pub path: PathBuf,

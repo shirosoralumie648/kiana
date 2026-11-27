@@ -287,7 +287,7 @@ impl AgentSession {
 
     /// 配置层合并后的整体指纹（`sha256:<hex>`）；可用于会话/缓存版本判断。
     pub fn settings_config_fingerprint(&self) -> String {
-        self.core.config_fingerprint().to_string()
+        self.core.config_fingerprint()
     }
 
     /// 会话创建时选中的 profile 名称。
@@ -311,6 +311,6 @@ impl AgentSession {
 
     /// 配置层加载/严格诊断（文件、行列、key path）。
     pub fn settings_config_diagnostics(&self) -> Vec<String> {
-        self.core.config_diagnostics().to_vec()
+        self.core.config_diagnostics()
     }
 }

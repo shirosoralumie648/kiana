@@ -181,13 +181,14 @@ impl Core {
     }
 
     /// 配置层整体指纹（`sha256:<hex>`）。
-    pub(super) fn config_fingerprint(&self) -> &str {
-        &self.config_fingerprint
+    pub(super) fn config_fingerprint(&self) -> String {
+        lock(&self.config_snapshot).fingerprint.clone()
     }
 
     /// 某个 key path 的配置来源。
     pub(super) fn config_origin(&self, key_path: &str) -> Option<ConfigLayerSource> {
-        if let Some(source) = self.config_origins.get(key_path) {
+        let snapshot = lock(&self.config_snapshot);
+        if let Some(source) = snapshot.origins.get(key_path) {
             return Some(*source);
         }
         let prefix = if key_path.is_empty() {
@@ -195,7 +196,8 @@ impl Core {
         } else {
             format!("{key_path}.")
         };
-        self.config_origins
+        snapshot
+            .origins
             .iter()
             .filter(|(candidate, _)| candidate.starts_with(&prefix))
             .map(|(_, source)| *source)
@@ -203,7 +205,7 @@ impl Core {
     }
 
     /// 配置层加载/严格诊断。
-    pub(super) fn config_diagnostics(&self) -> &[String] {
-        &self.config_diagnostics
+    pub(super) fn config_diagnostics(&self) -> Vec<String> {
+        lock(&self.config_snapshot).diagnostics.clone()
     }
 }
