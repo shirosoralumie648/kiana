@@ -25,7 +25,8 @@ impl AgentSession {
             Some(prefix) if !prefix.is_empty() => format!("{prefix}\n{command}"),
             _ => command.to_string(),
         };
-        self.core.bash_refusal(&resolved).await
+        let cwd = self.core.bash_cwd_for_spawn();
+        self.core.bash_refusal(&resolved, &cwd).await
     }
 
     pub async fn execute_bash(
@@ -51,7 +52,8 @@ impl AgentSession {
         // 权限层对这条「直接执行」的路径同样生效（read-only 等模式下必须拒绝），
         // 与模型发起的 bash 工具调用共用同一套规则与会话批准。检查的是**实际执行**的
         // 文本：`shellCommandPrefix` 里的内容同样会被运行。
-        if let Some(refusal) = self.core.bash_refusal(&resolved_command).await {
+        let cwd = self.core.bash_cwd_for_spawn();
+        if let Some(refusal) = self.core.bash_refusal(&resolved_command, &cwd).await {
             return Err(AgentSessionError::other(refusal));
         }
         let options = options.unwrap_or_default();
@@ -104,7 +106,7 @@ impl AgentSession {
             });
         let result = execute_bash_with_operations(
             &resolved_command,
-            &self.core.session_cwd(),
+            &cwd.to_string_lossy(),
             &*operations,
             Some(kiana_tools::bash_executor::BashExecutorOptions {
                 on_chunk: Some(executor_on_chunk),

@@ -62,6 +62,8 @@
 //!   codemode 调用者看到的输出上限，属于对外契约。
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -71,9 +73,9 @@ use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
 use kiana_config::settings::ShellSettings;
 use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::shell::{
-    CommandTransport, ComposeShellScriptOptions, ShellConfig, ShellConfigError,
+    CommandTransport, ComposeShellScriptOptions, ShellConfig, ShellConfigError, ShellCwdState,
     compose_shell_script, get_shell_config, get_shell_env, kill_process_tree, shell_argv,
-    track_detached_child_pid, untrack_detached_child_pid,
+    shell_quote, track_detached_child_pid, untrack_detached_child_pid,
 };
 pub use kiana_ext_api::tool_result::{
     BashExecOptions, BashExecResult, BashExecutionStatus, BashOperations,
@@ -390,9 +392,9 @@ pub type TraceContextProvider = Arc<dyn Fn() -> Option<(String, Option<String>)>
 
 /// `BashSpawnHook`：在 spawn 前调整命令、cwd 或 env。
 ///
-/// 由 `resolve_spawn_context` 在 `execute` 的 future 里**同步**调用一次，返回值就是最终交给
-/// [`BashOperations::exec`] 的三元组；hook 可以改写任意字段（包括增删环境变量）。因为它运行
-/// 在异步执行路径上，hook 应快速返回，不能阻塞等待。
+/// 由 `resolve_spawn_context` 在 `execute` 的 future 里**同步**调用一次；hook 可以改写
+/// 任意字段（包括增删环境变量）。启用 cwd 持久化时，采集脚本会追加在 hook 改写后的命令末尾。
+/// 因为它运行在异步执行路径上，hook 应快速返回，不能阻塞等待。
 pub type BashSpawnHook = Arc<dyn Fn(BashSpawnContext) -> BashSpawnContext + Send + Sync>;
 
 /// `BashToolOptions`。
@@ -426,6 +428,14 @@ pub struct BashToolOptions {
     pub login: bool,
     /// 会话级快照提供者。仅本地 Bash 执行使用，`None` 表示禁用快照。
     pub snapshot: Option<Arc<ShellSnapshot>>,
+    /// 会话级持久 cwd。`None` 表示关闭 `shell.persistCwd` 或调用方无需持久化，省略 `pwd` 收尾。
+    pub shell_cwd: Option<Arc<ShellCwdState>>,
+    /// 持久 cwd 允许停留的根目录。为空时只检查目录有效性。
+    pub workspace_roots: Vec<PathBuf>,
+    /// `pwd -P` 临时文件所在目录。`None` 使用 `std::env::temp_dir()`。
+    pub cwd_capture_temp_dir: Option<PathBuf>,
+    /// 检测子代理的 cwd 覆盖，即使覆盖值与会话 cwd 相同也隔离持久状态。
+    pub shell_cwd_is_scoped: Option<fn() -> bool>,
 }
 
 impl Default for BashToolOptions {
@@ -442,6 +452,10 @@ impl Default for BashToolOptions {
             timeout_policy: None,
             login: false,
             snapshot: None,
+            shell_cwd: None,
+            workspace_roots: Vec::new(),
+            cwd_capture_temp_dir: None,
+            shell_cwd_is_scoped: None,
         }
     }
 }
@@ -466,6 +480,10 @@ impl std::fmt::Debug for BashToolOptions {
             .field("timeout_policy", &self.timeout_policy)
             .field("login", &self.login)
             .field("snapshot", &self.snapshot.is_some())
+            .field("shell_cwd", &self.shell_cwd.is_some())
+            .field("workspace_roots", &self.workspace_roots)
+            .field("cwd_capture_temp_dir", &self.cwd_capture_temp_dir)
+            .field("shell_cwd_is_scoped", &self.shell_cwd_is_scoped.is_some())
             .finish()
     }
 }
@@ -1254,7 +1272,7 @@ fn parse_tool_input(params: &JsonValue) -> BashToolInput {
 /// 2. 应用 settings env，跳过会话保留名；
 /// 3. 只有当 `expose_session_environment` 为真且 ctx 不是占位上下文时才写入会话 ID、
 ///    会话文件（非空时）、provider/model（`ctx.model()` 存在时）与推理等级；
-/// 4. 最后调用 `spawn_hook`，返回值即最终 spawn 上下文。
+/// 4. 最后调用 `spawn_hook`，由执行层为改写后的命令追加启用的 cwd 采集收尾。
 ///
 /// 占位判断用 `crate::definition::is_missing_tool_context` 复刻 TS 里 `ctx === undefined`；
 /// 占位上下文没有真实会话（session id 为空、model/thinking level 为 `None`），直接注入会
@@ -1603,11 +1621,63 @@ fn details_value(details: Option<BashToolDetails>) -> JsonValue {
 // 工具执行
 // ===========================================================================
 
+/// cwd 采集序号，避免同一进程内的并发命令重用临时目录。
+static CWD_CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// 保存用户命令的退出码，再用 `pwd -P` 写文件。显式 `exit` 会跳过收尾。
+fn append_cwd_capture(command: &str, path: &Path) -> String {
+    let quoted = shell_quote(&path.to_string_lossy());
+    format!(
+        "{command}\nkiana_shell_exit=$?\ncommand pwd -P 2>/dev/null > {quoted} || true\nexit $kiana_shell_exit\n"
+    )
+}
+
+/// 保存 cwd 采集文件的路径，覆盖正常返回和错误中的清理。
+struct CwdCapture {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl CwdCapture {
+    fn new(base_dir: &Path) -> std::io::Result<Self> {
+        let pid = std::process::id();
+        let sequence = CWD_CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::path::absolute(base_dir)?.join(format!("kiana-cwd-{pid}-{sequence}"));
+        // 先预留私有目录，避免在共享临时目录中跟随他人创建的链接。
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        let path = dir.join("cwd");
+        Ok(Self { dir, path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read(&self) -> Option<PathBuf> {
+        let output = std::fs::read_to_string(&self.path).ok()?;
+        let cwd = output.strip_suffix('\n')?;
+        (!cwd.is_empty()).then(|| PathBuf::from(cwd))
+    }
+}
+
+impl Drop for CwdCapture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 /// shell 工具的 `execute` 实现（bash 与 powershell 共用）。
 ///
-/// 只持有不随单次调用变化的配置；`OutputAccumulator`、`SharedOutput`、`Notify` 等可变
-/// 状态都在 `execute` 内新建，`&self` 上没有跨调用共享的可变字段。`cwd` 是构造时的缺省
-/// 目录，实际执行目录由 `effective_cwd` 优先取上下文 cwd。
+/// `cwd` 是构造时的缺省目录，实际执行目录由上下文和会话 cwd 共同决定。输出累加器、
+/// 流式更新状态与 cwd 采集文件均按单次调用创建。
 struct ShellExecute {
     cwd: String,
     operations: Arc<dyn BashOperations>,
@@ -1619,6 +1689,10 @@ struct ShellExecute {
     temp_file_prefix: String,
     timeout_policy: TimeoutPolicy,
     login: bool,
+    shell_cwd: Option<Arc<ShellCwdState>>,
+    workspace_roots: Vec<PathBuf>,
+    cwd_capture_temp_dir: Option<PathBuf>,
+    shell_cwd_is_scoped: Option<fn() -> bool>,
 }
 
 impl ToolDefinitionExecute for ShellExecute {
@@ -1632,16 +1706,57 @@ impl ToolDefinitionExecute for ShellExecute {
     ) -> kiana_agent_core::types::BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>>
     {
         Box::pin(async move {
-            // 阶段 1：参数与 spawn 上下文。命令前缀、cwd 覆盖与 KIANA_* 注入都在这里定稿，
-            // 之后的 hook 是最后一次改写机会。
+            // 阶段 1：参数与 spawn 上下文。命令前缀、cwd 覆盖与 KIANA_* 注入在这里完成，
+            // 然后调用 hook，最后追加 cwd 采集收尾。
             let input = parse_tool_input(&params);
             // `commandPrefix ? ... : command`：空字符串在 TS 里是假值，视为未配置。
             let resolved_command = match &self.command_prefix {
                 Some(prefix) if !prefix.is_empty() => format!("{prefix}\n{}", input.command),
                 _ => input.command.clone(),
             };
-            let cwd = effective_cwd(&ctx, &self.cwd);
-            let spawn_context = resolve_spawn_context(
+            let base_cwd = effective_cwd(&ctx, &self.cwd);
+            // 接受会话静态 cwd 与 runner 传入的当前会话 cwd。子代理的独立 cwd 继续按
+            // 上下文执行，跳过会话 cwd 的写回和采集收尾。
+            let active_shell_cwd = self.shell_cwd.as_ref().filter(|state| {
+                !self
+                    .shell_cwd_is_scoped
+                    .is_some_and(|is_scoped| is_scoped())
+                    && (base_cwd == self.cwd
+                        || base_cwd == state.current().to_string_lossy().as_ref())
+            });
+            let mut reset_notice = None;
+            let cwd = match active_shell_cwd {
+                Some(state) => {
+                    // 目录可能已被上一条命令或外部进程删除。
+                    let (cwd, was_reset) = state.current_or_reset(&self.workspace_roots);
+                    reset_notice = was_reset.then(|| cwd.clone());
+                    cwd.to_string_lossy().into_owned()
+                }
+                None => base_cwd,
+            };
+            let mut capture_diagnostic = None;
+            let cwd_capture = active_shell_cwd.and_then(|_| {
+                let dir = self
+                    .cwd_capture_temp_dir
+                    .clone()
+                    .unwrap_or_else(std::env::temp_dir);
+                match CwdCapture::new(&dir) {
+                    Ok(capture) => Some(capture),
+                    Err(error) => {
+                        let reason = match error.kind() {
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                                format!("{} is not a directory", dir.display())
+                            }
+                            _ => format!("{}: {error}", dir.display()),
+                        };
+                        capture_diagnostic = Some(ShellToolDiagnostic::warning(format!(
+                            "shell cwd capture unavailable: {reason}"
+                        )));
+                        None
+                    }
+                }
+            });
+            let mut spawn_context = resolve_spawn_context(
                 resolved_command,
                 cwd,
                 self.spawn_hook.as_ref(),
@@ -1649,6 +1764,9 @@ impl ToolDefinitionExecute for ShellExecute {
                 &self.settings_env,
                 &ctx,
             );
+            if let Some(capture) = &cwd_capture {
+                spawn_context.command = append_cwd_capture(&spawn_context.command, capture.path());
+            }
 
             // 阶段 2：每次调用独立的输出状态；临时文件只在截断时创建，前缀决定文件名。
             let output = Arc::new(Mutex::new(SharedOutput {
@@ -1821,7 +1939,7 @@ impl ToolDefinitionExecute for ShellExecute {
             let (snapshot, accumulator) = finish_output(&output, on_update.as_ref())
                 .await
                 .map_err(accumulator_tool_error)?;
-            let (output_text, mut details) =
+            let (mut output_text, mut details) =
                 format_output(&snapshot, accumulator.get_last_line_bytes(), "(no output)");
             let Some(exit_code) = result.exit_code else {
                 return Err(tool_error(append_status(
@@ -1829,14 +1947,37 @@ impl ToolDefinitionExecute for ShellExecute {
                     "Command terminated without an exit code",
                 )));
             };
-            if !result.diagnostics.is_empty() {
+            if let Some(capture) = &cwd_capture
+                && let Some(state) = active_shell_cwd
+                && !matches!(
+                    result.execution_status,
+                    Some(BashExecutionStatus::Unsandboxed {
+                        signal: Some(_),
+                        ..
+                    })
+                )
+                && let Some(captured) = capture.read()
+            {
+                // 用户命令的非零退出码也可携带有效 cwd。失败时将越界和失效检查留给
+                // 下一次 spawn，删目录的命令会由下一次调用在重置后继续执行。
+                if exit_code == 0 {
+                    reset_notice = state
+                        .set_or_reset(&captured, &self.workspace_roots)
+                        .or(reset_notice);
+                } else {
+                    state.set(&captured);
+                }
+            }
+            let shell_diagnostics: Vec<_> = result
+                .diagnostics
+                .into_iter()
+                .map(ShellToolDiagnostic::warning)
+                .chain(capture_diagnostic)
+                .collect();
+            if !shell_diagnostics.is_empty() {
                 details
                     .get_or_insert_with(BashToolDetails::default)
-                    .shell_diagnostics = result
-                    .diagnostics
-                    .into_iter()
-                    .map(ShellToolDiagnostic::warning)
-                    .collect();
+                    .shell_diagnostics = shell_diagnostics;
             }
 
             // 阶段 5：structuredContent。`read_full_output` 最多读 1 MiB，超出时保留首尾；
@@ -1863,24 +2004,20 @@ impl ToolDefinitionExecute for ShellExecute {
             // 非零退出码不是 `Err`：返回 `is_error: Some(true)` 的结果，同时保留
             // structuredContent 与截断 details，让上层既能重试/展示又能读取机器可读输出。
             if exit_code != 0 {
-                return Ok(AgentToolResult {
-                    content: vec![text_block(append_status(
-                        &output_text,
-                        &format!("Command exited with code {exit_code}"),
-                    ))],
-                    details: details_value(details),
-                    structured_content: Some(structured_content),
-                    usage: None,
-                    is_error: Some(true),
-                    terminate: None,
-                });
+                output_text = append_status(
+                    &output_text,
+                    &format!("Command exited with code {exit_code}"),
+                );
+            }
+            if let Some(reset_to) = reset_notice {
+                output_text.push_str(&format!("\nShell cwd was reset to {}", reset_to.display()));
             }
             Ok(AgentToolResult {
                 content: vec![text_block(output_text)],
                 details: details_value(details),
                 structured_content: Some(structured_content),
                 usage: None,
-                is_error: None,
+                is_error: (exit_code != 0).then_some(true),
                 terminate: None,
             })
         })
@@ -1979,6 +2116,10 @@ pub fn create_shell_tool_definition(
             temp_file_prefix: config.temp_file_prefix,
             timeout_policy,
             login: options.login,
+            shell_cwd: options.shell_cwd,
+            workspace_roots: options.workspace_roots,
+            cwd_capture_temp_dir: options.cwd_capture_temp_dir,
+            shell_cwd_is_scoped: options.shell_cwd_is_scoped,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

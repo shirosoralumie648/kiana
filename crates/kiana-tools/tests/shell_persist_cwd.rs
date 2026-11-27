@@ -1,0 +1,389 @@
+//! WP05-S4a：通过真实 shell 验证持久 cwd、目录重置和退出码。
+
+mod search_shell_test_support;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use indexmap::IndexMap;
+use kiana_agent_core::AgentToolResult;
+use kiana_core::artifact_store::ArtifactStore;
+use kiana_core::shell::{
+    CommandTransport, ShellConfig, ShellCwdState, get_shell_config, shell_quote,
+};
+use kiana_ext_api::BoxFuture;
+use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult, BashOperations};
+use kiana_ext_api::tool_types::ToolDefinition;
+use kiana_ext_api::types::ExtensionToolContextApi;
+use kiana_tools::bash::{
+    BashToolOptions, create_bash_tool_definition, create_local_bash_operations,
+    create_local_bash_operations_with_snapshot, create_local_shell_operations_with_snapshot,
+};
+use kiana_tools::definition::{OutputBudgetOptions, wrap_tool_definition_with_output_budget};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use search_shell_test_support::{TestContext, execute, text_output};
+
+struct Fixture {
+    temp: TempDir,
+    project: PathBuf,
+    captures: PathBuf,
+    state: Arc<ShellCwdState>,
+    ctx: Arc<dyn ExtensionToolContextApi>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = TempDir::new().expect("temp dir");
+        let project = temp.path().join("project");
+        let captures = temp.path().join("captures");
+        std::fs::create_dir(&project).expect("project dir");
+        std::fs::create_dir(&captures).expect("capture dir");
+        let state = Arc::new(ShellCwdState::new(&project));
+        let ctx = TestContext::new(&project);
+        Self {
+            temp,
+            project,
+            captures,
+            state,
+            ctx,
+        }
+    }
+
+    fn options(&self) -> BashToolOptions {
+        BashToolOptions {
+            operations: Some(create_local_bash_operations_with_snapshot(None, None)),
+            shell_cwd: Some(Arc::clone(&self.state)),
+            workspace_roots: vec![self.project.clone()],
+            cwd_capture_temp_dir: Some(self.captures.clone()),
+            settings_env: IndexMap::from([("LC_ALL".into(), "C".into())]),
+            expose_session_environment: false,
+            ..BashToolOptions::default()
+        }
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        self.definition_with_options(self.options())
+    }
+
+    fn definition_with_options(&self, options: BashToolOptions) -> ToolDefinition {
+        create_bash_tool_definition(self.project.to_str().expect("utf-8 cwd"), Some(options))
+    }
+
+    async fn run(&self, definition: &ToolDefinition, command: &str) -> AgentToolResult<Value> {
+        execute(definition, json!({ "command": command }), &self.ctx)
+            .await
+            .expect("shell returns a tool result")
+    }
+
+    fn reset_message(&self) -> String {
+        format!("Shell cwd was reset to {}", self.project.display())
+    }
+}
+
+fn assert_pwd(result: &AgentToolResult<Value>, path: &Path) {
+    assert_eq!(result.is_error, None);
+    assert_eq!(text_output(result), format!("{}\n", path.display()));
+}
+
+fn assert_exit_code(result: &AgentToolResult<Value>, code: i32) {
+    assert_eq!(
+        result
+            .structured_content
+            .as_ref()
+            .expect("structured content")["exit_code"],
+        code
+    );
+}
+
+#[tokio::test]
+async fn cwd_captured_and_reused_as_spawn_cwd() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let first = fixture
+        .run(&definition, "mkdir -p sub && cd sub && pwd")
+        .await;
+    let sub = fixture.project.join("sub").canonicalize().expect("sub");
+    assert_pwd(&first, &sub);
+    assert_eq!(fixture.state.current(), sub);
+
+    let second = fixture.run(&definition, "pwd").await;
+    assert_pwd(&second, &sub);
+    assert!(
+        std::fs::read_dir(&fixture.captures)
+            .expect("capture dir")
+            .next()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn failed_command_still_captures_cwd() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let failed = fixture
+        .run(&definition, "mkdir -p sub && cd sub && false")
+        .await;
+    assert_eq!(failed.is_error, Some(true));
+    assert_exit_code(&failed, 1);
+    assert!(text_output(&failed).contains("Command exited with code 1"));
+    let sub = fixture.project.join("sub").canonicalize().expect("sub");
+    assert_eq!(fixture.state.current(), sub);
+
+    let after = fixture.run(&definition, "pwd").await;
+    assert_pwd(&after, &sub);
+}
+
+#[tokio::test]
+async fn stdin_transport_captures_cwd() {
+    let fixture = Fixture::new();
+    let resolve = Arc::new(|| {
+        Ok(ShellConfig {
+            shell: get_shell_config(None)?.shell,
+            args: Vec::new(),
+            command_transport: Some(CommandTransport::Stdin),
+        })
+    });
+    let definition = fixture.definition_with_options(BashToolOptions {
+        operations: Some(create_local_shell_operations_with_snapshot(
+            "bash", resolve, None,
+        )),
+        ..fixture.options()
+    });
+
+    let first = fixture.run(&definition, "mkdir -p sub && cd sub").await;
+    assert_eq!(first.is_error, None);
+    let sub = fixture.project.join("sub").canonicalize().expect("sub");
+    let second = fixture.run(&definition, "pwd").await;
+    assert_pwd(&second, &sub);
+}
+
+#[tokio::test]
+async fn relative_paths_follow_persisted_cwd() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let first = fixture.run(&definition, "mkdir -p sub && cd sub").await;
+    assert_eq!(first.is_error, None);
+    let write = fixture.run(&definition, "printf x > after.txt").await;
+    assert_eq!(write.is_error, None);
+    assert_eq!(
+        std::fs::read_to_string(fixture.project.join("sub/after.txt")).expect("file in sub"),
+        "x"
+    );
+    assert!(!fixture.project.join("after.txt").exists());
+}
+
+#[tokio::test]
+async fn outside_cwd_resets_with_message() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let outside = fixture.run(&definition, "cd /tmp && pwd").await;
+    assert_eq!(outside.is_error, None);
+    assert!(text_output(&outside).ends_with(&format!("\n{}", fixture.reset_message())));
+    assert_eq!(fixture.state.current(), fixture.project);
+
+    let file_name = format!("kiana-s4a-outside-{}.txt", std::process::id());
+    let write = fixture
+        .run(&definition, &format!("printf x > {file_name}"))
+        .await;
+    assert_eq!(write.is_error, None);
+    assert!(!text_output(&write).contains("Shell cwd was reset"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.project.join(&file_name)).expect("file in project"),
+        "x"
+    );
+    assert!(!Path::new("/tmp").join(file_name).exists());
+}
+
+#[tokio::test]
+async fn inside_cwd_does_not_reset() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let first = fixture.run(&definition, "mkdir -p sub").await;
+    assert_eq!(first.is_error, None);
+    let sub = fixture.project.join("sub");
+    let inside = fixture
+        .run(
+            &definition,
+            &format!("cd {}", shell_quote(sub.to_str().expect("utf-8 sub"))),
+        )
+        .await;
+    assert_eq!(inside.is_error, None);
+    assert!(!text_output(&inside).contains("Shell cwd was reset"));
+    assert_eq!(fixture.state.current(), sub.canonicalize().expect("sub"));
+
+    let outside = fixture.project.join("../..");
+    let outside = fixture
+        .run(
+            &definition,
+            &format!(
+                "cd {}",
+                shell_quote(outside.to_str().expect("utf-8 outside path"))
+            ),
+        )
+        .await;
+    assert_eq!(outside.is_error, None);
+    assert!(text_output(&outside).ends_with(&format!("\n{}", fixture.reset_message())));
+    assert_eq!(fixture.state.current(), fixture.project);
+}
+
+#[tokio::test]
+async fn deleted_cwd_resets_without_error() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let mkdir = fixture.run(&definition, "mkdir -p sub").await;
+    assert_eq!(mkdir.is_error, None);
+    let cd = fixture.run(&definition, "cd sub").await;
+    assert_eq!(cd.is_error, None);
+    assert_eq!(
+        fixture.state.current(),
+        fixture.project.join("sub").canonicalize().expect("sub")
+    );
+
+    let failed = fixture.run(&definition, "rm -rf ../sub && cd ../sub").await;
+    assert_eq!(failed.is_error, Some(true));
+    assert_exit_code(&failed, 1);
+    let text = text_output(&failed);
+    assert!(text.contains("Command exited with code 1"));
+    assert!(!text.contains("Working directory does not exist"));
+
+    let after = fixture.run(&definition, "pwd").await;
+    assert_eq!(after.is_error, None);
+    assert_eq!(
+        text_output(&after),
+        format!(
+            "{}\n\n{}",
+            fixture.project.canonicalize().expect("project").display(),
+            fixture.reset_message()
+        )
+    );
+}
+
+/// 记录实际送往执行器的脚本，再交给本地 shell 执行。
+struct RecordingOps {
+    inner: Arc<dyn BashOperations>,
+    commands: Mutex<Vec<String>>,
+}
+
+impl BashOperations for RecordingOps {
+    fn exec<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a str,
+        options: BashExecOptions<'a>,
+    ) -> BoxFuture<'a, Result<BashExecResult, Box<dyn std::error::Error + Send + Sync>>> {
+        self.commands
+            .lock()
+            .expect("recorded commands")
+            .push(command.to_string());
+        self.inner.exec(command, cwd, options)
+    }
+}
+
+#[tokio::test]
+async fn persist_cwd_disabled_has_no_footer() {
+    let fixture = Fixture::new();
+    let recorded = Arc::new(RecordingOps {
+        inner: create_local_bash_operations(None),
+        commands: Mutex::new(Vec::new()),
+    });
+    let definition = fixture.definition_with_options(BashToolOptions {
+        operations: Some(recorded.clone()),
+        shell_cwd: None,
+        ..fixture.options()
+    });
+
+    let first = fixture.run(&definition, "mkdir -p sub && cd sub").await;
+    assert_eq!(first.is_error, None);
+    assert!(!text_output(&first).contains("Shell cwd was reset"));
+    let second = fixture.run(&definition, "pwd").await;
+    assert_pwd(&second, &fixture.project.canonicalize().expect("project"));
+    assert_eq!(
+        *recorded.commands.lock().expect("recorded commands"),
+        ["mkdir -p sub && cd sub", "pwd"]
+    );
+}
+
+#[tokio::test]
+async fn exit_code_preserved_with_capture() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let result = fixture.run(&definition, "exit 3").await;
+    assert_exit_code(&result, 3);
+    assert_eq!(result.is_error, Some(true));
+    let text = text_output(&result);
+    assert!(text.contains("Command exited with code 3"));
+    assert!(!text.contains(fixture.project.to_str().expect("utf-8 cwd")));
+    assert!(result.details.is_null());
+    assert_eq!(fixture.state.current(), fixture.project);
+}
+
+#[tokio::test]
+async fn stdout_stderr_order_preserved() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let result = fixture
+        .run(&definition, "echo out; echo err >&2; exit 7")
+        .await;
+    assert_exit_code(&result, 7);
+    assert_eq!(result.is_error, Some(true));
+    let text = text_output(&result);
+    assert!(text.starts_with("out\nerr\n"), "{text:?}");
+    assert!(!text.contains("kiana-cwd"));
+}
+
+#[tokio::test]
+async fn capture_failure_is_nonfatal() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition_with_options(BashToolOptions {
+        cwd_capture_temp_dir: Some(fixture.project.join("missing")),
+        ..fixture.options()
+    });
+    let result = fixture.run(&definition, "true").await;
+    assert_exit_code(&result, 0);
+    assert_eq!(result.is_error, None);
+    let diagnostics = result.details["shellDiagnostics"]
+        .as_array()
+        .expect("shell diagnostics");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["type"], "warning");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .expect("diagnostic message")
+            .contains("shell cwd capture unavailable")
+    );
+    assert_eq!(fixture.state.current(), fixture.project);
+    assert!(!text_output(&result).contains("shell cwd capture unavailable"));
+}
+
+#[tokio::test]
+async fn output_cap_does_not_change_exit_code() {
+    let fixture = Fixture::new();
+    let store =
+        Arc::new(ArtifactStore::new(fixture.temp.path(), "session").expect("artifact store"));
+    let tool = wrap_tool_definition_with_output_budget(
+        fixture.definition(),
+        None,
+        OutputBudgetOptions { store },
+    );
+    // 单行 60000 字节先触发 bash 截断，剩余文本再触发输出预算落盘。
+    let result = tool
+        .execute
+        .execute(
+            "test-call",
+            json!({ "command": "printf '%060000d' 0 | tr 0 x" }),
+            None,
+            None,
+        )
+        .await
+        .expect("shell returns a tool result");
+
+    let text = text_output(&result);
+    assert!(text.contains("<persisted-output>"));
+    assert!(result.details["artifact"].is_object());
+    assert_exit_code(&result, 0);
+    assert_eq!(result.is_error, None);
+    assert!(!text.contains("kiana-cwd"));
+}

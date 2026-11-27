@@ -34,6 +34,27 @@ impl Core {
         self.rebuild_builtin_tool_definitions();
     }
 
+    /// 从会话启动目录和当前权限配置收集 bash cwd 可以停留的根目录。
+    pub(super) fn bash_cwd_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![PathBuf::from(&self.cwd)];
+        roots.extend(lock(&self.additional_writable_roots).iter().cloned());
+        if let Some(engine) = lock(&self.permissions).as_ref() {
+            roots.extend(engine.policy().workspace_roots.iter().cloned());
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// 读取通过工作区校验的启动目录，由内建 bash 工具负责写回重置并提示。
+    pub(super) fn bash_cwd_for_spawn(&self) -> PathBuf {
+        if self.settings_manager.get_shell_settings().persist_cwd {
+            self.shell_cwd.current_or_initial(&self.bash_cwd_roots())
+        } else {
+            PathBuf::from(&self.cwd)
+        }
+    }
+
     /// 内建工具的构造选项：read/write/edit 共用会话读记录表，write/edit/bash 共用
     /// 同一份执行策略。
     fn builtin_tool_options(&self) -> ToolsOptions {
@@ -99,6 +120,12 @@ impl Core {
                 timeout_policy: Some(timeout_policy),
                 login: shell_settings.login,
                 snapshot: shell_snapshot,
+                shell_cwd: shell_settings
+                    .persist_cwd
+                    .then(|| Arc::clone(&self.shell_cwd)),
+                workspace_roots: self.bash_cwd_roots(),
+                cwd_capture_temp_dir: None,
+                shell_cwd_is_scoped: Some(|| kiana_extensions::current_cwd_override().is_some()),
                 ..Default::default()
             }),
             powershell: Some(PowerShellToolOptions {

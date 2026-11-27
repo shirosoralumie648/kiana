@@ -138,6 +138,7 @@ use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayer
 use kiana_config::settings::schema::SteeringMode;
 use kiana_core::artifact_store::ArtifactStore;
 use kiana_core::mcp_servers::is_mcp_tool_name;
+use kiana_core::shell::ShellCwdState;
 use kiana_core::source_info::{
     BUILTIN_PATH_PREFIX, SourceInfo, create_synthetic_source_info, is_synthetic_path,
 };
@@ -454,6 +455,7 @@ pub(crate) struct Core {
     cache_warmer: Option<CacheWarmer>,
 
     cwd: String,
+    pub(super) shell_cwd: Arc<ShellCwdState>,
     scoped_models: Mutex<Vec<ScopedModel>>,
     initial_active_tool_names: Option<Vec<String>>,
     uses_default_tools: bool,

@@ -39,10 +39,6 @@ impl Core {
             return extension_result;
         }
 
-        // `paths` 技能可见性：记录 hook/扩展改写后的参数实际触达的路径。即使会话没有
-        // 启用权限引擎（`permission_before_tool_call` 直接返回），这里也要记录。
-        self.record_touched_for_tool_call(&context.tool_call.name, context.args.get());
-
         if let Some(result) = self.permission_before_tool_call(&context, hook_allow).await {
             return Some(result);
         }
@@ -203,13 +199,16 @@ impl Core {
                 .is_some_and(|overrides| overrides.contains_key(tool_name))
     }
 
-    /// 记录一次工具调用会触达的路径（供 `paths` 技能下一轮可见性使用）。
-    fn record_touched_for_tool_call(&self, tool_name: &str, args: JsonValue) {
+    /// 按实际工具启动目录解析权限请求中的相对路径。
+    fn tool_permission_request(&self, tool_name: &str, args: JsonValue) -> PermissionRequest {
         let builtin = self.tool_is_builtin(tool_name);
         let args = self.permission_args(tool_name, builtin, args);
-        let request =
-            PermissionRequest::from_tool_call_with(tool_name, &args, self.cwd.as_str(), builtin);
-        self.record_touched_paths(&request);
+        let cwd = if builtin && tool_name == "bash" {
+            kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())
+        } else {
+            PathBuf::from(&self.cwd)
+        };
+        PermissionRequest::from_tool_call_with(tool_name, &args, cwd, builtin)
     }
 
     /// 权限层：`Allow` 放行，`Deny` 阻止，`Ask` 通过交互式 UI 确认（无 UI 时失败关闭）。
@@ -218,14 +217,9 @@ impl Core {
         context: &BeforeToolCallContext,
         hook_allowed: bool,
     ) -> Option<BeforeToolCallResult> {
-        let builtin = self.tool_is_builtin(&context.tool_call.name);
-        let args = self.permission_args(&context.tool_call.name, builtin, context.args.get());
-        let request = PermissionRequest::from_tool_call_with(
-            &context.tool_call.name,
-            &args,
-            self.cwd.as_str(),
-            builtin,
-        );
+        let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
+        // `paths` 技能可见性也使用钩子改写后的权限请求，即使会话未启用权限引擎。
+        self.record_touched_paths(&request);
         // ADR-005 Stage 1：凭据路径地板先于权限引擎，也先于“没有引擎”的早退。
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(blocked_tool_result(reason));
@@ -243,10 +237,18 @@ impl Core {
         tool_name: String,
         args: JsonValue,
     ) -> Option<String> {
-        let builtin = self.tool_is_builtin(&tool_name);
-        let args = self.permission_args(&tool_name, builtin, args);
-        let request =
-            PermissionRequest::from_tool_call_with(&tool_name, &args, self.cwd.as_str(), builtin);
+        let mut request = self.tool_permission_request(&tool_name, args);
+        if request.builtin && tool_name == "bash" && request.cwd != Path::new(&self.cwd) {
+            // 扩展直调的权限回调无法区分会话工具和独立构造的工具，同时保留启动目录的路径检查。
+            let from_startup =
+                PermissionRequest::from_tool_call(&tool_name, &request.args, self.cwd.as_str());
+            request.paths.extend(from_startup.paths);
+            request.paths.sort();
+            request.paths.dedup();
+            request.read_paths.extend(from_startup.read_paths);
+            request.read_paths.sort();
+            request.read_paths.dedup();
+        }
         self.record_touched_paths(&request);
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(reason);
@@ -436,7 +438,7 @@ impl Core {
     /// 直接执行 bash（`execute_bash` / RPC `user_bash`）的权限检查。
     ///
     /// 返回拒绝/未确认时的提示文本。
-    pub(super) async fn bash_refusal(&self, command: &str) -> Option<String> {
+    pub(super) async fn bash_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
         let args = JsonValue::Object(
             [(
                 "command".to_string(),
@@ -445,7 +447,7 @@ impl Core {
             .into_iter()
             .collect(),
         );
-        let request = PermissionRequest::from_tool_call("bash", &args, self.cwd.as_str());
+        let request = PermissionRequest::from_tool_call("bash", &args, cwd);
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             return Some(reason);
         }
@@ -506,13 +508,7 @@ impl Core {
         let allow_bypass = lock(&self.permissions)
             .as_ref()
             .is_some_and(|engine| engine.mode().is_bypass());
-        let mut roots = vec![std::path::PathBuf::from(&self.cwd)];
-        roots.extend(lock(&self.additional_writable_roots).iter().cloned());
-        if let Some(engine) = lock(&self.permissions).as_ref() {
-            roots.extend(engine.policy().workspace_roots.iter().cloned());
-        }
-        roots.sort();
-        roots.dedup();
+        let roots = self.bash_cwd_roots();
         let reason = kiana_permissions::request_floor_denial(request, &roots, allow_bypass)?;
         self.emit(AgentSessionEvent::PermissionDenied {
             tool_name: request.tool_name.clone(),

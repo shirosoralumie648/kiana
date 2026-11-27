@@ -48,11 +48,11 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use std::sync::LazyLock;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::child_process::{SpawnSyncOptions, SpawnSyncResult, spawn_process_sync};
 
@@ -100,6 +100,98 @@ pub struct ShellConfig {
 /// 用 POSIX shell 单引号包裹字面值，并将内嵌的单引号转义。
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// 会话级可变 shell cwd。
+///
+/// Bash 通过 `pwd -P` 记录命令结束时的实际目录，供下一次启动使用。
+/// `BashOperations::exec` 返回 `Send` future，因此跨 `await` 持有的状态需要
+/// 实现 `Send + Sync`。内部使用同步互斥锁，无需新增线程或后台任务。
+pub struct ShellCwdState {
+    initial: PathBuf,
+    current: Mutex<PathBuf>,
+}
+
+impl ShellCwdState {
+    /// 原样保存会话启动目录，作为当前值和重置目标。
+    pub fn new(initial: impl Into<PathBuf>) -> Self {
+        let initial = initial.into();
+        Self {
+            current: Mutex::new(initial.clone()),
+            initial,
+        }
+    }
+
+    /// 返回会话启动目录。
+    pub fn initial(&self) -> PathBuf {
+        self.initial.clone()
+    }
+
+    /// 返回当前目录的快照。
+    pub fn current(&self) -> PathBuf {
+        self.lock_current().clone()
+    }
+
+    /// 记录物理路径。解析失败时保留原路径，供后续检查目录有效性。
+    pub fn set(&self, path: &Path) {
+        *self.lock_current() = physical_cwd(path);
+    }
+
+    /// 记录有效的物理路径，或重置到会话启动目录并返回它。
+    pub fn set_or_reset(&self, path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+        let physical = physical_cwd(path);
+        if cwd_is_valid(&physical, roots) {
+            *self.lock_current() = physical;
+            return None;
+        }
+        *self.lock_current() = self.initial();
+        Some(self.initial())
+    }
+
+    /// 当前目录失效或不在允许根内时，重置到会话启动目录并返回它。
+    /// 根列表为空时只检查目录有效性。
+    pub fn reset_if_outside(&self, roots: &[PathBuf]) -> Option<PathBuf> {
+        let (cwd, was_reset) = self.current_or_reset(roots);
+        was_reset.then_some(cwd)
+    }
+
+    /// 在同一锁内检查并读取启动目录。布尔值表示是否已重置。
+    pub fn current_or_reset(&self, roots: &[PathBuf]) -> (PathBuf, bool) {
+        let mut current = self.lock_current();
+        let was_reset = !cwd_is_valid(&physical_cwd(&current), roots);
+        if was_reset {
+            current.clone_from(&self.initial);
+        }
+        (current.clone(), was_reset)
+    }
+
+    /// 读取有效的目录快照，供权限检查使用。重置和提示留给工具执行入口。
+    pub fn current_or_initial(&self, roots: &[PathBuf]) -> PathBuf {
+        let current = self.current();
+        if cwd_is_valid(&physical_cwd(&current), roots) {
+            current
+        } else {
+            self.initial()
+        }
+    }
+
+    fn lock_current(&self) -> MutexGuard<'_, PathBuf> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn physical_cwd(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn cwd_is_valid(physical: &Path, roots: &[PathBuf]) -> bool {
+    physical.is_dir()
+        && (roots.is_empty()
+            || roots
+                .iter()
+                .any(|root| physical.starts_with(physical_cwd(root))))
 }
 
 /// 返回应用登录模式后的参数和诊断。调用方负责传入命令文本。

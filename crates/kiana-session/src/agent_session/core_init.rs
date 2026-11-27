@@ -302,6 +302,7 @@ impl Core {
             })
         });
 
+        let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         Ok(Core {
             agent,
             session_manager: Mutex::new(session_manager),
@@ -312,6 +313,7 @@ impl Core {
             model_runtime,
             cache_warmer,
             cwd,
+            shell_cwd,
             scoped_models: Mutex::new(scoped_models),
             initial_active_tool_names,
             uses_default_tools: uses_default_tools.unwrap_or(false),
@@ -910,7 +912,7 @@ impl Core {
     }
 
     pub(super) fn session_cwd(&self) -> String {
-        self.with_session(|manager| manager.get_cwd().to_string())
+        self.shell_cwd.current().to_string_lossy().into_owned()
     }
 
     pub(super) fn runner(&self) -> Option<Arc<ExtensionRunner>> {

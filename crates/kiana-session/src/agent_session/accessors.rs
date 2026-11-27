@@ -113,6 +113,13 @@ impl AgentSession {
         self.core.agent.state()
     }
 
+    /// 当前会话的 shell cwd，随内建 bash 工具中的 `cd` 更新。
+    ///
+    /// bash 工具发现目录越界或失效时，会将它重置为会话启动目录。
+    pub fn session_cwd(&self) -> String {
+        self.core.session_cwd()
+    }
+
     /// `cacheWarmingStatus`。
     pub fn cache_warming_status(&self) -> Option<CacheWarmingStatus> {
         self.core.cache_warmer.as_ref().map(CacheWarmer::status)

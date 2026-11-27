@@ -250,6 +250,10 @@ pub fn create_power_shell_tool_definition(
         timeout_policy: options.timeout_policy,
         login: false,
         snapshot: None,
+        shell_cwd: None,
+        workspace_roots: Vec::new(),
+        cwd_capture_temp_dir: None,
+        shell_cwd_is_scoped: None,
     };
     create_shell_tool_definition(cwd, powershell_tool_config(), Some(bash_options))
 }
