@@ -23,5 +23,5 @@ __pycache__/
 /reports/evaluations/frontierharness-v1.1/
 
 # 计划工作目录的临时构建/测试日志与运行期 pid（随档保留，不入库）
-/docs/plans/*.log
-/docs/plans/*.pid
+/docs/plans/**/*.log
+/docs/plans/**/*.pid
