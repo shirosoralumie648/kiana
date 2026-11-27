@@ -56,7 +56,7 @@ docs/plans/
 5. **审计与调研**：`design/wf-ui/` 是 v2 规格的审计依据；`design/feature-gap/` 与
    `design/goal-contract-work/` 是输入材料，不是规格。
 
-## 当前进度（截至 WP03-S8b，2026-11-28）
+## 当前进度（截至 WP05-S2，2026-11-28）
 
 | WP | 状态 |
 |---|---|
@@ -64,7 +64,7 @@ docs/plans/
 | WP02 配置 CLI / profiles / env | 完成（S1–S6） |
 | WP03 配置诊断与热加载 | 完成（S1–S8b） |
 | WP04 权限规则统一解析 | 进行中（S1–S3 完成，S4–S7 待做） |
-| WP05 shell 运行时 | 进行中（S1 完成，S2–S9 待做） |
+| WP05 shell 运行时 | 进行中（S1–S2 完成，S3–S9 待做） |
 | WP07 项目信任门 | 进行中（S1 完成，S2–S8 待做） |
 | 其余 WP 与 WP-D0..D6 | 未开工 |
 
