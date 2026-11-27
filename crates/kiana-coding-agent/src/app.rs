@@ -1079,6 +1079,13 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                 InteractiveModeOptions {
                     migrated_providers: Some(migrations.migrated_auth_providers.clone()),
                     startup_diagnostics: Some(startup_diagnostics),
+                    doctor_checks: Some(
+                        crate::doctor::collect_checks(
+                            std::path::Path::new(&agent_dir),
+                            std::path::Path::new(&session_cwd),
+                        )
+                        .await,
+                    ),
                     model_fallback_message,
                     auto_trust_on_reload_cwd,
                     initial_message: initial.initial_message,

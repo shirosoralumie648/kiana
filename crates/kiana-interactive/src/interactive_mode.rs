@@ -877,6 +877,11 @@ pub struct InteractiveModeOptions {
     pub migrated_providers: Option<Vec<String>>,
     /// TUI 初始化前收集的诊断。
     pub startup_diagnostics: Option<Vec<AgentSessionRuntimeDiagnostic>>,
+    /// 宿主启动时注入的 `collect_checks()` 快照（`/doctor` 渲染用）。
+    ///
+    /// `kiana-interactive` 不依赖 `kiana-coding-agent`，采集由宿主完成；`None` 表示宿主
+    /// 没有提供快照，`/doctor` 仍渲染实时配置层级并在状态行说明。
+    pub doctor_checks: Option<Vec<kiana_core::doctor::Check>>,
     /// 会话模型无法恢复时的告警。
     pub model_fallback_message: Option<String>,
     /// reload 后要信任的 cwd。
@@ -2432,8 +2437,8 @@ impl InteractiveMode {
                 .collect();
 
         // 面板命令（`/permissions`、`/tasks`）：与内置命令共用同一份补全列表，
-        // 但不进入 `BUILTIN_SLASH_COMMANDS`（TS 冻结表仍为 24 项）。`/mcp` 不在此表，
-        // 由扩展注册。
+        // 但不进入 `BUILTIN_SLASH_COMMANDS`（内置表由 TS 的 24 项加
+        // `diff`/`config`/`doctor` 三个原生扩展组成）。`/mcp` 不在此表，由扩展注册。
         slash_commands.extend(kiana_session::panel_commands::PANEL_COMMANDS.iter().map(
             |command| {
                 let mut slash = SlashCommand::new(command.name.to_string())

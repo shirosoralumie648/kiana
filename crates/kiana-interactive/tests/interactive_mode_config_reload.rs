@@ -1,4 +1,5 @@
 //! WP03-S7c：interactive 侧配置热加载的主题刷新与提示（AC23a）
+//! WP03-S8b：`/config` 和 `/doctor` 命令分派（AC26）
 
 #![allow(
     clippy::await_holding_lock,
@@ -39,6 +40,27 @@ struct Fixture {
     _runtime_root: TempDir,
 }
 
+fn doctor_checks() -> Vec<kiana_core::doctor::Check> {
+    use kiana_core::doctor::Check;
+    vec![
+        Check::ok("version", "kiana 0.1.0"),
+        Check::ok("terminal", "TERM=xterm-256color"),
+        Check::ok("settings.global", "valid"),
+        Check::ok("settings.project", "valid"),
+        Check::ok("models", "1 provider entry configured"),
+        Check::ok("session_dir", "writable"),
+        Check::ok("sandbox", "none"),
+        Check::ok("logging", "debug logging disabled"),
+        Check::warn("auth", "no provider credentials", "run /login"),
+        Check::warn("crashes", "no recent crashes", "no action needed"),
+        Check::fail(
+            "config.audit",
+            "audit directory blocked",
+            "remove the blocker",
+        ),
+    ]
+}
+
 async fn fixture() -> Fixture {
     let project_root = tempfile::tempdir().expect("project root");
     let cwd = project_root.path().join("project");
@@ -70,6 +92,7 @@ async fn fixture() -> Fixture {
         InteractiveModeOptions {
             terminal: Some(Box::new(common::TestTerminal::new())),
             tui_mode: Some(TuiMode::Regular),
+            doctor_checks: Some(doctor_checks()),
             ..Default::default()
         },
     );
@@ -149,6 +172,66 @@ async fn blocked_config_change_renders_reason_warning() {
         let rendered = fixture.mode.chat_render_text();
         assert!(rendered.contains("配置变更未生效"), "{rendered}");
         assert!(rendered.contains(reason), "{rendered}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn config_slash_opens_same_settings_panel() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.test_set_editor_text("/settings");
+        fixture.mode.test_dispatch_submit("/settings");
+        assert_eq!(fixture.mode.test_editor_text(), "");
+        assert!(fixture.mode.test_has_active_selector());
+        let settings_panel = fixture.mode.test_selector_render_text();
+        assert!(!settings_panel.is_empty());
+        assert!(
+            settings_panel.contains("Type to search"),
+            "{settings_panel}"
+        );
+
+        fixture.mode.test_set_editor_text("/config");
+        fixture.mode.test_dispatch_submit("/config");
+        assert_eq!(fixture.mode.test_editor_text(), "");
+        assert!(fixture.mode.test_has_active_selector());
+        let config_panel = fixture.mode.test_selector_render_text();
+        assert_eq!(
+            settings_panel.lines().collect::<Vec<_>>(),
+            config_panel.lines().collect::<Vec<_>>(),
+            "配置面板应与设置面板逐行一致"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn doctor_slash_renders_report_and_fail_count() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut fixture = fixture().await;
+        fixture.mode.test_set_editor_text("/doctor");
+        fixture.mode.test_dispatch_submit("/doctor");
+        assert_eq!(fixture.mode.test_editor_text(), "");
+        assert_eq!(
+            fixture.mode.test_last_status_message(),
+            "doctor：11 项检查，1 项失败"
+        );
+        let rendered = fixture.mode.chat_render_text();
+        assert!(rendered.contains("诊断报告（只读）"), "{rendered}");
+        assert!(
+            rendered.contains("[FAIL] config.audit: audit directory blocked"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("配置层级（低 → 高优先级）："),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("汇总：11 项检查，2 项警告，1 项失败"),
+            "{rendered}"
+        );
     })
     .await;
 }

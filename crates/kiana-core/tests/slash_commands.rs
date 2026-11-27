@@ -1,9 +1,8 @@
 //! `core/slash-commands.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
-//! 25 项表来自 `tests/fixtures/builtin_slash_commands.json`：该文件的 24 项由 TS 参考实现
-//! （`/home/ctyun/kiana-work/upstream-reference`）的 `BUILTIN_SLASH_COMMANDS` 直接 `JSON.stringify` 生成，
-//! 保证名称、描述、参数提示在 fixture 与实现之间一致（改动内置表需同步更新 fixture）；
-//! 另有 `diff` 是 Kiana 原生新增项（ADR-015），插在 `session` 与 `changelog` 之间。
+//! 27 项表由 `tests/fixtures/builtin_slash_commands.json` 的 25 项与 `config`、`doctor`
+//! 两个原生扩展组成。fixture 是 TS 参考实现的 24 项 `BUILTIN_SLASH_COMMANDS` 加 `diff`
+//! 的逐字节金样，保留名称、描述、参数提示与顺序。`diff` 排在 `session` 与 `changelog` 之间。
 //!
 //! TS: `packages/coding-agent/src/core/slash-commands.ts`。
 
@@ -18,9 +17,17 @@ const FIXTURE: &str = include_str!("fixtures/builtin_slash_commands.json");
 
 #[test]
 fn builtin_table_matches_the_ts_golden_fixture() {
-    let expected: Vec<BuiltinSlashCommand> =
+    let mut expected: Vec<BuiltinSlashCommand> =
         serde_json::from_str(FIXTURE).expect("fixture is a BuiltinSlashCommand array");
-    assert_eq!(expected.len(), 25);
+    assert_eq!(expected.len(), 25, "fixture 是 TS 金样，保持 25 项不动");
+    let native: Vec<BuiltinSlashCommand> = serde_json::from_value(json!([
+        {"name": "config", "description": "Open the configuration panel (same as /settings)"},
+        {"name": "doctor", "description": "Run read-only environment diagnostics"},
+    ]))
+    .expect("native extensions");
+    // 在 `settings` 之后插入两项，与 BUILTIN_SLASH_COMMANDS 的 27 项顺序一致。
+    expected.splice(1..1, native);
+    assert_eq!(expected.len(), 27);
     assert_eq!(&*BUILTIN_SLASH_COMMANDS, &expected);
     assert_eq!(builtin_slash_commands(), expected.as_slice());
 }
@@ -28,10 +35,14 @@ fn builtin_table_matches_the_ts_golden_fixture() {
 #[test]
 fn serialization_round_trips_the_fixture() {
     let fixture: serde_json::Value = serde_json::from_str(FIXTURE).expect("fixture");
-    assert_eq!(
-        serde_json::to_value(&*BUILTIN_SLASH_COMMANDS).expect("serialize"),
-        fixture
-    );
+    let mut serialized = serde_json::to_value(&*BUILTIN_SLASH_COMMANDS).expect("serialize");
+    let array = serialized.as_array_mut().expect("array of commands");
+    assert_eq!(array.len(), 27);
+    assert_eq!(array[0]["name"], "settings");
+    assert_eq!(array[1]["name"], "config");
+    assert_eq!(array[2]["name"], "doctor");
+    array.retain(|command| !matches!(command["name"].as_str(), Some("config" | "doctor")));
+    assert_eq!(serialized, fixture);
 }
 
 #[test]

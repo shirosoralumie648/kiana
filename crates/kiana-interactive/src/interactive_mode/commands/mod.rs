@@ -34,6 +34,7 @@
 //!
 //! - 命令匹配顺序与参数切片长度是 TS 冻结契约（`spec/ca-interactive-mode.md` §3.2）。
 //!   即使调整实现，也按表序保留，便于逐条对照 TS；新增命令应放在表中对应位置。
+//!   原生扩展 `config`、`doctor` 固定排在 `settings` 之后。
 //! - 键位回调默认只捕获 `Weak<RefCell<InteractiveModeInner>>`，模式释放后升级失败即
 //!   静默跳过；`dispatch_submit` 里少数分支会直接 clone `InteractiveMode`/`AgentSession`
 //!   （例如 `/scoped-models` 与压缩、流式提交），这些任务不依赖模式存活。
@@ -41,8 +42,8 @@
 //!   两个槽位表示；`show_selector`/`done()` 的先后顺序见函数注释，改动会影响选择器能否
 //!   正确关闭。
 //! - 本模块按命令域拆成子模块；`mod.rs` 只放共享辅助、分派表和键盘接线，具体命令实现
-//!   在 `auth`/`bash_compact`/`diff`/`export_import_share`/`mcp`/`misc`/`model`/`panels`/
-//!   `permissions`/`session`/`settings`/`tasks`/`thinking` 里。
+//!   在 `auth`/`bash_compact`/`diff`/`doctor`/`export_import_share`/`mcp`/`misc`/`model`/
+//!   `panels`/`permissions`/`session`/`settings`/`tasks`/`thinking` 里。
 //! - `test_*` 方法为 `tests/` 集成测试而声明为 `pub` 并加 `#[doc(hidden)]`，只做转发或
 //!   状态读取，不参与生产路径。
 
@@ -50,6 +51,7 @@ pub mod auth;
 pub mod bash_compact;
 mod copy_code;
 pub mod diff;
+pub mod doctor;
 pub mod export_import_share;
 pub mod mcp;
 pub mod misc;
@@ -884,10 +886,20 @@ impl InteractiveMode {
             return;
         }
 
-        // 阶段 1：内置命令表。顺序与 TS 的 `onSubmit` 分派表逐条对齐（§3.2）；
+        // 阶段 1：内置命令表。保留 TS 的 `onSubmit` 相对分派顺序（§3.2）；
         // 每个分支处理完立即 `return`，不会落入后面的 bash/消息分支。
         if text == "/settings" {
             self.show_settings_selector();
+            self.clear_editor();
+            return;
+        }
+        if text == "/config" {
+            self.show_settings_selector();
+            self.clear_editor();
+            return;
+        }
+        if text == "/doctor" {
+            self.handle_doctor_command();
             self.clear_editor();
             return;
         }
