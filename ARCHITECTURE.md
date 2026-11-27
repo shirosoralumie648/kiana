@@ -569,6 +569,16 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 - 不引第三方 `unwrap()`/`expect()` 进入公开 API 路径；内部不变量用 `expect("...")` 并写明前提。
 - crate 间**不得**通过 `pub(crate)` 偷渡；跨 crate 接口一律 `pub` 且在 `lib.rs` 再导出。
 
+### 4.11 Shell cwd 状态
+
+`kiana-session` 的 `Core` 持有会话唯一的 `Arc<ShellCwdState>`。启用 `shell.persistCwd` 时，
+会话通过 `BashToolOptions.shell_cwd` 将状态注入内建 `bash`，并通过
+`ExtensionRunner::set_shell_cwd` 绑定到扩展的 `RunnerCore::cwd()`。
+
+工具调用优先采用显式指定的作用域 cwd，其次是 `ShellCwdState` 的当前目录，最后是构造时的 cwd。
+会话 cwd 超出允许根或已失效时重置为会话启动目录。`shell.persistCwd=false` 时每条命令独立处理目录变化。
+恢复会话时以会话记录的启动目录新建 cwd 状态。
+
 ---
 
 ## 5. 每个 crate 的模块树
@@ -2101,6 +2111,7 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 `Cargo.toml` 的 `[workspace.dependencies]` 共 119 项（31 个 path crate + 88 个外部 crate），
 全部精确 pin（`=x.y.z`），2026-10-26 用 `cargo info` 校验并由 `cargo check --workspace` 实际解析。
 未被任何 crate 引用的条目是惰性的（Cargo 不解析），保留它们是为了后续阶段不必临时选版本。
+- WP05（shell runtime）无新增依赖；下方 pin 表无变化。
 
 | crate | 版本 | 特性 |
 |---|---|---|

@@ -1,0 +1,1 @@
+{"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"ok"}],"details":{"shellDiagnostics":[{"type":"warning","message":"shell snapshot unavailable; falling back to login shell"}]},"isError":false,"timestamp":1700000000000}
