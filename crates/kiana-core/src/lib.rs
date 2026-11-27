@@ -104,6 +104,7 @@ pub mod child_process;
 pub mod clipboard;
 pub mod config;
 pub mod diagnostics;
+pub mod doctor;
 pub mod event_bus;
 pub mod exec;
 pub mod file_lock;

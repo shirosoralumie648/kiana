@@ -50,6 +50,16 @@ pub enum Severity {
     Error,
 }
 
+impl Severity {
+    /// 稳定字符串（协议/报告用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// 诊断类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StrictDiagnosticKind {

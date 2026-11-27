@@ -10,9 +10,10 @@
 //! 日志目录。因此 `doctor` 在 [`crate::app::main`] 中于迁移、设置加载与日志初始化
 //! **之前**短路，并且：
 //!
-//! - 配置文件只用 `std::fs::read` 读取，解析走与运行期相同的加载语义
-//!   （`SettingsManager` + `InMemorySettingsStorage`、`ModelConfig::load`），不经过任何
-//!   文件锁或写回；
+//! - 设置与模型检查沿用运行期的加载语义（`SettingsManager` + `InMemorySettingsStorage`、
+//!   `ModelConfig::load`），不加文件锁、不写回；
+//! - 配置层级视图用 [`ConfigLayerView`] 从只读文件句柄加载原始配置，用于计算层级指纹
+//!   与报告严格诊断；
 //! - 会话目录与日志目录的可写性用 `access(2)` 判断，不创建探针文件；
 //! - 磁盘余量用 `statvfs(2)` 读取；
 //! - 沙箱探测复用 [`kiana_sandbox::SandboxManager`] 的只读探针（`bwrap` 会真的跑一次
@@ -55,7 +56,9 @@ use kiana_config::settings::storage::{
     InMemorySettingsStorage, SettingsStorage, SettingsStorageError,
 };
 use kiana_config::settings::watch::{HeartbeatStatus, inspect_heartbeat};
-use kiana_config::settings::{SettingsError, SettingsManager, SettingsManagerCreateOptions};
+use kiana_config::settings::{
+    ConfigLayerView, SettingsError, SettingsManager, SettingsManagerCreateOptions,
+};
 use kiana_core::config::{ENV_SESSION_DIR, expand_tilde_path, get_agent_dir};
 use kiana_core::text::strip_bom;
 use kiana_resources::crash_log::crash_log_path;
@@ -63,6 +66,10 @@ use kiana_sandbox::{SandboxManager, SandboxPolicy, SandboxType};
 use serde_json::{Value, json};
 
 use crate::cli::{CliResult, Output};
+
+pub use kiana_core::doctor::{
+    Check, CheckStatus, Summary, exit_code, summarize, summary_has_failure,
+};
 
 /// 磁盘余量的告警阈值：低于 1 GiB 时给出 `WARN`。
 pub const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
@@ -73,125 +80,44 @@ const BWRAP_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
 const CONFIG_AUDIT_CHECK: &str = "config.audit";
 const CONFIG_WATCH_CHECK: &str = "config.watch";
 
-/// 检查结果。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckStatus {
-    /// 通过。
-    Ok,
-    /// 可用，但存在风险或用户尚未配置。
-    Warn,
-    /// 按当前配置运行会失败。
-    Fail,
-}
-
-impl CheckStatus {
-    /// 报告里显示的稳定词。
-    pub fn label(self) -> &'static str {
-        match self {
-            CheckStatus::Ok => "OK",
-            CheckStatus::Warn => "WARN",
-            CheckStatus::Fail => "FAIL",
-        }
+/// 渲染配置层级块。空视图返回空串，块末尾不带换行。
+pub fn render_config_layers(view: &ConfigLayerView) -> String {
+    if view.layers().is_empty() {
+        return String::new();
     }
 
-    fn json_label(self) -> &'static str {
-        match self {
-            CheckStatus::Ok => "ok",
-            CheckStatus::Warn => "warn",
-            CheckStatus::Fail => "fail",
+    let mut block = String::from("Config layers (low to high precedence):\n");
+    for layer in view.layers() {
+        let path = layer.path.as_deref().map(Path::to_string_lossy);
+        block.push_str(&format!(
+            "  {} path={} exists={} keys={} fingerprint={} strict={} applied={}\n",
+            layer.source.as_str(),
+            path.as_deref().unwrap_or("-"),
+            layer.exists,
+            layer.keys,
+            layer.fingerprint.as_deref().unwrap_or("-"),
+            layer.strict,
+            layer.applied,
+        ));
+        for diagnostic in &layer.diagnostics {
+            let key_path = if diagnostic.key_path.is_empty() {
+                "(root)"
+            } else {
+                &diagnostic.key_path
+            };
+            block.push_str(&format!(
+                "    diagnostic: {} at {} (line {}, column {}): {}\n",
+                diagnostic.code, key_path, diagnostic.line, diagnostic.column, diagnostic.message,
+            ));
         }
     }
-
-    /// 行首前缀，宽度固定为 7 列，保证后续列对齐。
-    fn prefix(self) -> &'static str {
-        match self {
-            CheckStatus::Ok => "[OK]   ",
-            CheckStatus::Warn => "[WARN] ",
-            CheckStatus::Fail => "[FAIL] ",
-        }
-    }
-}
-
-/// 一项检查。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Check {
-    /// 稳定的检查名（用于脚本/文档引用，不随文案改）。
-    pub name: &'static str,
-    /// 结果。
-    pub status: CheckStatus,
-    /// 一行详情。
-    pub detail: String,
-    /// 一行建议；`WARN`/`FAIL` 必须有。
-    pub hint: Option<String>,
-}
-
-impl Check {
-    /// 构造一个通过项。
-    pub fn ok(name: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            name,
-            status: CheckStatus::Ok,
-            detail: detail.into(),
-            hint: None,
-        }
-    }
-
-    /// 构造一个告警项。
-    pub fn warn(name: &'static str, detail: impl Into<String>, hint: impl Into<String>) -> Self {
-        Self {
-            name,
-            status: CheckStatus::Warn,
-            detail: detail.into(),
-            hint: Some(hint.into()),
-        }
-    }
-
-    /// 构造一个失败项。
-    pub fn fail(name: &'static str, detail: impl Into<String>, hint: impl Into<String>) -> Self {
-        Self {
-            name,
-            status: CheckStatus::Fail,
-            detail: detail.into(),
-            hint: Some(hint.into()),
-        }
-    }
-}
-
-/// 结果计数。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Summary {
-    /// `OK` 数量。
-    pub ok: usize,
-    /// `WARN` 数量。
-    pub warn: usize,
-    /// `FAIL` 数量。
-    pub fail: usize,
-}
-
-/// 统计各项结果。
-pub fn summarize(checks: &[Check]) -> Summary {
-    let mut summary = Summary::default();
-    for check in checks {
-        match check.status {
-            CheckStatus::Ok => summary.ok += 1,
-            CheckStatus::Warn => summary.warn += 1,
-            CheckStatus::Fail => summary.fail += 1,
-        }
-    }
-    summary
-}
-
-/// 由检查结果决定退出码：只有 `FAIL` 返回 1。
-pub fn exit_code(checks: &[Check]) -> i32 {
-    i32::from(summary_has_failure(checks))
-}
-
-fn summary_has_failure(checks: &[Check]) -> bool {
-    checks.iter().any(|check| check.status == CheckStatus::Fail)
+    block.push_str("Config fingerprint: ");
+    block.push_str(view.fingerprint());
+    block
 }
 
 /// 渲染人类可读报告。末尾不带换行；调用方用 `write_line_stdout` 写出。
-pub fn render_report(checks: &[Check]) -> String {
+pub fn render_report(checks: &[Check], layers: &ConfigLayerView) -> String {
     let mut report = String::from("Kiana doctor (read-only)\n\n");
     for check in checks {
         report.push_str(check.status.prefix());
@@ -205,6 +131,12 @@ pub fn render_report(checks: &[Check]) -> String {
             report.push('\n');
         }
     }
+    let block = render_config_layers(layers);
+    if !block.is_empty() {
+        report.push('\n');
+        report.push_str(&block);
+        report.push('\n');
+    }
     let summary = summarize(checks);
     report.push_str(&format!(
         "\nSummary: {} OK, {} WARN, {} FAIL",
@@ -214,7 +146,7 @@ pub fn render_report(checks: &[Check]) -> String {
 }
 
 /// 渲染单行 JSON 报告，末尾不带换行。
-pub fn render_json_report(checks: &[Check]) -> String {
+pub fn render_json_report(checks: &[Check], layers: &ConfigLayerView) -> String {
     let audit = checks
         .iter()
         .find(|check| check.name == CONFIG_AUDIT_CHECK)
@@ -240,10 +172,15 @@ pub fn render_json_report(checks: &[Check]) -> String {
             })
         })
         .collect();
+    let mut config = layers.to_json_value();
+    if let Some(config) = config.as_object_mut() {
+        config.insert("watch".to_owned(), watch);
+        config.insert("audit".to_owned(), audit);
+    }
     kiana_json::stringify(&json!({
         "ok": !summary_has_failure(checks),
         "checks": rows,
-        "config": { "audit": audit, "watch": watch },
+        "config": config,
     }))
 }
 
@@ -1337,6 +1274,11 @@ pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
     checks
 }
 
+/// 收集当前工作目录的只读配置层级视图。
+pub fn collect_config_layers(cwd: &Path) -> ConfigLayerView {
+    ConfigLayerView::collect(cwd)
+}
+
 /// `sessionDir` 优先级：环境变量 > settings > 默认目录。相对路径按 `cwd` 解析。
 ///
 /// 空环境变量按未设置处理（与启动流程的 JS 真值语义一致）。
@@ -1507,10 +1449,11 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
     let agent_dir = get_agent_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let checks = collect_checks(&agent_dir, &cwd).await;
+    let layers = collect_config_layers(&cwd);
     let report = if rest.iter().any(|arg| arg == "--json") {
-        render_json_report(&checks)
+        render_json_report(&checks, &layers)
     } else {
-        render_report(&checks)
+        render_report(&checks, &layers)
     };
     output.write_line_stdout(&report);
     Ok(exit_code(&checks))
@@ -2014,7 +1957,7 @@ mod tests {
             Check::warn("auth", "not configured", "set an API key"),
             Check::fail("settings.global", "invalid", "fix the file"),
         ];
-        let report = render_report(&checks);
+        let report = render_report(&checks, &ConfigLayerView::empty());
         assert!(report.starts_with("Kiana doctor (read-only)\n\n"));
         assert!(report.contains("[OK]   version: 1.0.0"));
         assert!(report.contains("[WARN] auth: not configured"));
@@ -2025,7 +1968,7 @@ mod tests {
 
     #[test]
     fn json_report_marks_missing_audit_check_as_warn() {
-        let report = render_json_report(&[]);
+        let report = render_json_report(&[], &ConfigLayerView::empty());
         assert!(!report.contains('\n'));
         let report = kiana_json::parse(&report).unwrap();
         assert_eq!(
@@ -2034,13 +1977,15 @@ mod tests {
                 "ok": true,
                 "checks": [],
                 "config": {
-                    "audit": {
-                        "status": "warn",
-                        "detail": "config audit check was not collected",
-                    },
+                    "fingerprint": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    "layers": [],
                     "watch": {
                         "status": "warn",
                         "detail": "config watch check was not collected",
+                    },
+                    "audit": {
+                        "status": "warn",
+                        "detail": "config audit check was not collected",
                     },
                 },
             })
@@ -2053,7 +1998,8 @@ mod tests {
             Check::warn(CONFIG_AUDIT_CHECK, "unreadable", "check permissions"),
             Check::ok("version", "available"),
         ];
-        let report = kiana_json::parse(&render_json_report(&checks)).unwrap();
+        let report = render_json_report(&checks, &ConfigLayerView::empty());
+        let report = kiana_json::parse(&report).unwrap();
         assert_eq!(
             report["checks"],
             json!([

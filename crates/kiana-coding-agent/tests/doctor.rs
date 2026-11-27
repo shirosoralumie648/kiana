@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use kiana_coding_agent::doctor::{CheckStatus, collect_checks, exit_code, render_json_report};
 use kiana_config::logging::timestamp_now;
+use kiana_config::settings::ConfigLayerView;
 use kiana_config::settings::watch::{heartbeat_path, write_heartbeat};
+use serde_json::json;
 
 /// 一次子进程运行的结果。
 struct ChildResult {
@@ -267,7 +269,8 @@ async fn doctor_reports_config_audit_warn() {
         .unwrap();
     assert_eq!(check.status, CheckStatus::Warn);
     assert_eq!(exit_code(&checks), 0, "{checks:?}");
-    let report = kiana_json::parse(&render_json_report(&checks)).unwrap();
+    let report =
+        kiana_json::parse(&render_json_report(&checks, &ConfigLayerView::empty())).unwrap();
     assert_eq!(report["config"]["audit"]["status"], "warn");
     assert_eq!(
         fs::read_to_string(audit).unwrap(),
@@ -289,7 +292,8 @@ async fn doctor_reports_missing_config_audit_as_ok() {
         .find(|check| check.name == "config.audit")
         .unwrap();
     assert_eq!(check.status, CheckStatus::Ok);
-    let report = kiana_json::parse(&render_json_report(&checks)).unwrap();
+    let report =
+        kiana_json::parse(&render_json_report(&checks, &ConfigLayerView::empty())).unwrap();
     assert_eq!(report["config"]["audit"]["status"], "ok");
     assert_eq!(report["config"]["audit"]["detail"], "no audit records yet");
     assert!(!agent.join("audit").exists());
@@ -364,4 +368,186 @@ fn doctor_reports_config_watch_from_heartbeat() {
         stale["checks"][12]["hint"],
         "start a session to refresh the config watcher"
     );
+}
+
+#[test]
+fn doctor_json_includes_config_layer_view() {
+    assert!(
+        !Path::new("/etc/kiana").exists(),
+        "snapshot 假设主机没有 policy 目录"
+    );
+    let root = create_workspace();
+    let root_str = root.to_str().expect("UTF-8 workspace");
+    let user_settings = root.join("agent/settings.json");
+    let project_settings = root.join("project/.kiana/settings.json");
+    let user_text = kiana_json::stringify(&json!({"theme": "dark"}));
+    let project_text = kiana_json::stringify(&json!({"theme": "light", "doctorUnknownKey": true}));
+    fs::write(&user_settings, &user_text).expect("write user settings");
+    fs::write(
+        root.join("agent/auth.json"),
+        kiana_json::stringify(&json!({
+            "anthropic": {"type": "api_key", "key": "sk-layer-secret-value"},
+        })),
+    )
+    .expect("write auth");
+    fs::create_dir(root.join("project/.kiana")).expect("project settings directory");
+    fs::write(&project_settings, &project_text).expect("write project settings");
+
+    let json = run_doctor(&root, &["doctor", "--json"], "json-layers");
+    assert_eq!(
+        json.code, 0,
+        "stdout: {}\nstderr: {}",
+        json.stdout, json.stderr
+    );
+    assert!(json.stderr.is_empty());
+    assert_eq!(json.stdout.lines().count(), 1);
+    assert!(!json.stdout.contains("sk-layer-secret-value"));
+
+    let report = kiana_json::parse(&json.stdout).unwrap();
+    let object_keys = |value: &serde_json::Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(object_keys(&report), ["ok", "checks", "config"]);
+    assert_eq!(report["ok"], true);
+    let config = &report["config"];
+    assert_eq!(
+        object_keys(config),
+        ["fingerprint", "layers", "watch", "audit"]
+    );
+    let layers = config["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 11);
+    assert_eq!(
+        layers
+            .iter()
+            .map(|layer| layer["source"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "builtin",
+            "env-default",
+            "system",
+            "managed",
+            "enterprise",
+            "user",
+            "project",
+            "local",
+            "profile",
+            "cli-flag",
+            "session",
+        ]
+    );
+    for layer in layers {
+        assert_eq!(
+            object_keys(layer),
+            [
+                "source",
+                "path",
+                "exists",
+                "keys",
+                "fingerprint",
+                "strict",
+                "applied",
+                "diagnostics",
+            ]
+        );
+        assert_eq!(layer["applied"], true);
+        let source = layer["source"].as_str().unwrap();
+        assert_eq!(
+            layer["strict"],
+            matches!(source, "system" | "managed" | "enterprise")
+        );
+        if !matches!(source, "user" | "project") {
+            assert!(layer["path"].is_null(), "{source}");
+            assert_eq!(layer["exists"], false, "{source}");
+            assert_eq!(layer["keys"], 0, "{source}");
+            assert!(layer["fingerprint"].is_null(), "{source}");
+            assert_eq!(layer["diagnostics"], json!([]), "{source}");
+        }
+    }
+
+    let user = &layers[5];
+    assert_eq!(user["path"], user_settings.to_str().unwrap());
+    assert_eq!(user["exists"], true);
+    assert_eq!(user["keys"], 1);
+    assert_eq!(user["diagnostics"], json!([]));
+
+    let project = &layers[6];
+    assert_eq!(project["path"], project_settings.to_str().unwrap());
+    assert_eq!(project["exists"], true);
+    assert_eq!(project["keys"], 2);
+    let diagnostics = project["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(
+        object_keys(diagnostic),
+        [
+            "file", "line", "column", "keyPath", "code", "severity", "message"
+        ]
+    );
+    assert_eq!(diagnostic["file"], project_settings.to_str().unwrap());
+    assert_eq!(diagnostic["line"], 1);
+    assert!(diagnostic["column"].as_u64().unwrap() >= 1);
+    assert_eq!(diagnostic["keyPath"], "doctorUnknownKey");
+    assert_eq!(diagnostic["code"], "unknown-field");
+    assert_eq!(diagnostic["severity"], "warning");
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("doctorUnknownKey")
+    );
+
+    for fingerprint in [
+        &config["fingerprint"],
+        &user["fingerprint"],
+        &project["fingerprint"],
+    ] {
+        let hex = fingerprint
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        );
+    }
+    assert_ne!(config["fingerprint"], user["fingerprint"]);
+    assert_ne!(config["fingerprint"], project["fingerprint"]);
+    assert_eq!(config["watch"]["status"], "warn");
+    assert_eq!(config["audit"]["status"], "ok");
+
+    let config_text = kiana_json::stringify_pretty(config, 2).replace(root_str, "<workspace>");
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!("doctor__json_layers", config_text);
+    });
+
+    let human = run_doctor(&root, &["doctor"], "layers-human");
+    assert_eq!(
+        human.code, 0,
+        "stdout: {}\nstderr: {}",
+        human.stdout, human.stderr
+    );
+    assert!(human.stderr.is_empty());
+    assert!(!human.stdout.contains("sk-layer-secret-value"));
+    let (_, layers_and_summary) = human
+        .stdout
+        .split_once("Config layers (low to high precedence):")
+        .expect("config layer heading");
+    let (block_body, _) = layers_and_summary
+        .split_once("\nSummary:")
+        .expect("config layers precede the summary");
+    let block = format!("Config layers (low to high precedence):{block_body}")
+        .replace(root_str, "<workspace>");
+    insta::with_settings!({ prepend_module_to_snapshot => false }, {
+        insta::assert_snapshot!("doctor__layers_human", block);
+    });
+
+    assert_eq!(fs::read_to_string(&user_settings).unwrap(), user_text);
+    assert_eq!(fs::read_to_string(&project_settings).unwrap(), project_text);
 }

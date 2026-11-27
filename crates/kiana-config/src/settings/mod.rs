@@ -82,6 +82,8 @@ pub mod env;
 pub mod env_registry;
 pub mod key_path;
 pub mod layers;
+
+pub mod layer_view;
 pub mod load_policy;
 pub mod migrations;
 pub mod permissions;
@@ -125,6 +127,7 @@ use tokio_util::sync::CancellationToken;
 use crate::settings::audit::{ACTOR_CLI, AuditAction, AuditResult, ConfigAuditEntry};
 use crate::settings::defaults::SETTINGS_DEFAULTS;
 use crate::settings::env::EnvSnapshot;
+pub use crate::settings::layer_view::{ConfigLayerView, ConfigLayerViewEntry};
 use crate::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig, canonical_json,
     ordered_layers,

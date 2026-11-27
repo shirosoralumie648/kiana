@@ -1,0 +1,137 @@
+---
+source: crates/kiana-coding-agent/tests/doctor.rs
+expression: config_text
+---
+{
+  "fingerprint": "sha256:b2be12e53ab220e8d35ea9add511e50966c4b7da0543d349245985a11cc1f049",
+  "layers": [
+    {
+      "source": "builtin",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": false,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "env-default",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": false,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "system",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": true,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "managed",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": true,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "enterprise",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": true,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "user",
+      "path": "<workspace>/agent/settings.json",
+      "exists": true,
+      "keys": 1,
+      "fingerprint": "sha256:0f4f87db4567232a7f1756aa1534ec1314777b39c3bf5209f87cf9739321cddc",
+      "strict": false,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "project",
+      "path": "<workspace>/project/.kiana/settings.json",
+      "exists": true,
+      "keys": 2,
+      "fingerprint": "sha256:ae490921b59ecc026ed7cfc57cc6d53baeda6a470f04eb49f4ef4ef32a5f668c",
+      "strict": false,
+      "applied": true,
+      "diagnostics": [
+        {
+          "file": "<workspace>/project/.kiana/settings.json",
+          "line": 1,
+          "column": 18,
+          "keyPath": "doctorUnknownKey",
+          "code": "unknown-field",
+          "severity": "warning",
+          "message": "unknown field \"doctorUnknownKey\""
+        }
+      ]
+    },
+    {
+      "source": "local",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": false,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "profile",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": false,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "cli-flag",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": false,
+      "applied": true,
+      "diagnostics": []
+    },
+    {
+      "source": "session",
+      "path": null,
+      "exists": false,
+      "keys": 0,
+      "fingerprint": null,
+      "strict": false,
+      "applied": true,
+      "diagnostics": []
+    }
+  ],
+  "watch": {
+    "status": "warn",
+    "detail": "config watcher is not running (no heartbeat)"
+  },
+  "audit": {
+    "status": "ok",
+    "detail": "no audit records yet"
+  }
+}
