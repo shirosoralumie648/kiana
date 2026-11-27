@@ -7,6 +7,10 @@ license.workspace = true
 publish = false
 description = "对应 ca-config-models 单元：settings/auth/model-runtime/provider-composer/keybindings/trust。"
 
+[[bin]]
+name = "kiana-settings-schema"
+path = "src/bin/settings_schema.rs"
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

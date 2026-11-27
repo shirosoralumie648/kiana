@@ -18,7 +18,7 @@ use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
 use serde_json::json;
 
-use session_support::{install_engine, run};
+use session_support::{empty_loader, install_engine, run};
 
 fn config_paths(root: &Path) -> ConfigPaths {
     ConfigPaths {
@@ -27,6 +27,50 @@ fn config_paths(root: &Path) -> ConfigPaths {
         enterprise_settings: root.join("enterprise-settings.json"),
         user_settings: root.join("user-settings.json"),
     }
+}
+
+#[tokio::test]
+async fn legacy_session_without_settings_version_creates_session() {
+    run(async {
+        let _engine = install_engine();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let cwd = temp.path().to_str().expect("project path");
+        let agent_dir = temp.path().join("agent");
+        fs::create_dir(&agent_dir).expect("agent dir");
+        let agent_dir = agent_dir.to_str().expect("agent path");
+        let paths = config_paths(temp.path());
+        let original = br#"{"theme":"dark","permissions":{"mode":"read-only"}}"#;
+        fs::write(&paths.user_settings, original).expect("unversioned user settings");
+        let manager =
+            SettingsManager::create_with_config_paths(cwd, agent_dir, Default::default(), &paths);
+        let resource_loader = empty_loader(cwd, agent_dir, &manager).await;
+        let session = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.to_owned()),
+            agent_dir: Some(agent_dir.to_owned()),
+            model: Some(
+                kiana_ai::compat::get_model("anthropic", "claude-sonnet-4-5").expect("model"),
+            ),
+            settings_manager: Some(manager),
+            session_manager: Some(SessionManager::in_memory(cwd, None, None).expect("session")),
+            resource_loader: Some(resource_loader),
+            ..Default::default()
+        })
+        .await
+        .expect("create session with unversioned settings")
+        .session;
+
+        assert_eq!(session.permission_mode(), Some(PermissionMode::ReadOnly));
+        assert_eq!(
+            session.settings_config_origin("theme"),
+            Some(ConfigLayerSource::User)
+        );
+        assert_eq!(
+            fs::read(&paths.user_settings).expect("read user settings"),
+            original
+        );
+        session.dispose();
+    })
+    .await;
 }
 
 #[tokio::test]

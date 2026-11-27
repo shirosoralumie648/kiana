@@ -65,7 +65,7 @@ fn every_known_key_has_typed_schema() {
 }
 
 #[test]
-fn strict_schema_extra_keys_are_exactly_the_14_policy_keys() {
+fn strict_schema_extra_keys_are_exactly_the_17_non_runtime_keys() {
     let schema = strict_settings_schema();
     assert_eq!(schema.kind, FieldKind::Object);
     assert!(!schema.allow_unknown);
@@ -92,6 +92,9 @@ fn strict_schema_extra_keys_are_exactly_the_14_policy_keys() {
             .copied()
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([
+            "settingsVersion",
+            "queueMode",
+            "websockets",
             "permissions",
             "hooks",
             "continuity",

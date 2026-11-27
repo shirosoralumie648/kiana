@@ -86,6 +86,7 @@ pub mod migrations;
 pub mod permissions;
 pub mod profiles;
 pub mod schema;
+pub mod schema_meta;
 mod shell;
 pub mod storage;
 pub mod strict;

@@ -605,10 +605,6 @@ fn resolved_layer_schema() -> &'static FieldSchema {
     static SCHEMA: OnceLock<FieldSchema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
         let mut schema = strict_settings_schema();
-        // settingsVersion 是文件元数据，不属于公开的设置字段表。
-        schema
-            .fields
-            .insert("settingsVersion".to_string(), FieldSchema::any());
         // The response language is a raw setting and must also work in policy files.
         schema
             .fields

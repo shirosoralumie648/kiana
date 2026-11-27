@@ -1,0 +1,70 @@
+{
+  "transport": "websocket",
+  "steeringMode": "all",
+  "retry": {
+    "enabled": false,
+    "provider": {
+      "maxRetryDelayMs": 22000
+    },
+    "maxRetries": 3,
+    "baseDelayMs": 2000,
+    "maxAgentDelayMs": 60000
+  },
+  "skills": [
+    "/skills"
+  ],
+  "enableSkillCommands": false,
+  "sessionShareDestination": "auto",
+  "followUpMode": "one-at-a-time",
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  },
+  "branchSummary": {
+    "reserveTokens": 16384,
+    "skipPrompt": false
+  },
+  "hideThinkingBlock": false,
+  "showCacheMissNotices": false,
+  "quietStartup": false,
+  "defaultProjectTrust": "ask",
+  "collapseChangelog": false,
+  "enableInstallTelemetry": true,
+  "enableAnalytics": false,
+  "terminal": {
+    "showImages": true,
+    "imageWidthCells": 60,
+    "clearOnShrink": false,
+    "showTerminalProgress": false
+  },
+  "images": {
+    "autoResize": true,
+    "blockImages": false
+  },
+  "notifications": {
+    "enabled": true
+  },
+  "doubleEscapeAction": "tree",
+  "treeFilterMode": "default",
+  "editorPaddingX": 0,
+  "outputPad": 1,
+  "autocompleteMaxVisible": 5,
+  "markdown": {
+    "codeBlockIndent": "  ",
+    "mermaid": "streaming"
+  },
+  "warnings": {
+    "anthropicExtraUsage": true
+  },
+  "codemode": {
+    "mode": "on",
+    "inlineBudget": 3000
+  },
+  "cacheWarming": "streaming",
+  "tuiMode": "fullscreen",
+  "fullscreenExitOutput": "transcript",
+  "fullscreenScrollbar": "auto",
+  "fullscreenCopyOnSelect": true,
+  "fullscreenWheelScrollLines": "auto"
+}

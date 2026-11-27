@@ -24,8 +24,8 @@
 //!
 //! # 严格范围
 //!
-//! 顶层已知键来自 [`Settings::known_keys`]（旧 settings 的字段不会被误报），再加上
-//! managed policy 的键。对 `permissions` / policy 对象内部启用 unknown-field 检查；
+//! 顶层已知键来自发布 schema 共用的设置元数据表，涵盖旧版输入和管理员策略。
+//! 对 `permissions` / policy 对象内部启用 unknown-field 检查；
 //! 其它嵌套对象（例如 `hooks` 的事件名）保持开放，避免把合法的自定义键当成错误。
 //!
 //! 分层加载使用此校验；`SettingsManager` 仍保留宽松的反序列化行为。
@@ -39,7 +39,8 @@ use serde_json::{Map, Value};
 
 use crate::settings::deprecated;
 use crate::settings::key_path::{child_key_path, index_key_path};
-use crate::settings::schema::{MAX_SAFE_INTEGER, Settings};
+use crate::settings::schema::MAX_SAFE_INTEGER;
+use crate::settings::schema_meta::settings_schema_fields;
 use crate::settings::validation_tips;
 
 /// Diagnostic severity assigned by layer source, or warning for standalone validation.
@@ -241,6 +242,8 @@ pub enum FieldKind {
     Union(Vec<FieldSchema>),
     /// Non-negative numbers.
     NonNegativeNumber,
+    /// 非负整数。
+    NonNegativeInteger,
     /// Non-negative integers representable exactly as JavaScript numbers.
     NonNegativeSafeInteger,
     /// A numeric literal or a set of numeric literals.
@@ -356,6 +359,10 @@ impl FieldSchema {
 
     pub fn number_at_least_zero() -> Self {
         Self::leaf(FieldKind::NonNegativeNumber)
+    }
+
+    pub(super) fn non_negative_integer() -> Self {
+        Self::leaf(FieldKind::NonNegativeInteger)
     }
 
     pub fn non_negative_safe_integer() -> Self {
@@ -474,128 +481,100 @@ impl FieldSchema {
 
 /// settings + managed policy 的严格 schema。
 ///
-/// 顶层已知键取自 [`Settings::known_keys`]，因此旧 settings 的全部合法字段都被接受；
-/// 这里额外补上 managed policy 键。`permissions` 与 policy 对象内部关闭 unknown 检查，
-/// 其余嵌套对象保持开放（见模块文档“严格范围”）。
+/// 顶层键与发布 schema 共用设置元数据表。这里会报告未知顶层键和未知权限字段，
+/// 普通设置的嵌套对象沿用各自的类型定义。
 pub fn strict_settings_schema() -> FieldSchema {
-    let mut fields = Settings::known_keys()
-        .iter()
-        .map(|key| {
-            let schema = Settings::field_schema(key).expect("schema for each declared setting");
-            ((*key).to_string(), schema)
-        })
-        .collect::<BTreeMap<_, _>>();
-
-    fields.insert(
-        "permissions".to_string(),
-        FieldSchema::object([
-            ("mode", FieldSchema::leaf(FieldKind::PermissionMode)),
-            ("defaultMode", FieldSchema::leaf(FieldKind::PermissionMode)),
-            ("rules", FieldSchema::array(permission_rule_schema())),
-            ("allow", FieldSchema::array(FieldSchema::any())),
-            ("deny", FieldSchema::array(FieldSchema::any())),
-            ("ask", FieldSchema::array(FieldSchema::any())),
-            ("addDirs", FieldSchema::array(FieldSchema::string())),
-            ("workspaceRoots", FieldSchema::array(FieldSchema::string())),
-            ("disableBypassPermissionsMode", FieldSchema::disable_flag()),
-            (
-                "disable_bypass_permissions_mode",
-                FieldSchema::disable_flag(),
-            ),
-            (
-                "additionalDirectories",
-                FieldSchema::array(FieldSchema::string()),
-            ),
-            (
-                "enabledMcpjsonServers",
-                FieldSchema::array(FieldSchema::string()),
-            ),
-            (
-                "disabledMcpjsonServers",
-                FieldSchema::array(FieldSchema::string()),
-            ),
-            // managed policy 键同样可以写在 `permissions` 里（`layers.rs` 的
-            // `PolicySettings::from_value` 会同时查两处）。
-            ("allowedMcpServers", FieldSchema::array(FieldSchema::any())),
-            (
-                "allowed_mcp_servers",
-                FieldSchema::array(FieldSchema::any()),
-            ),
-            ("deniedMcpServers", FieldSchema::array(FieldSchema::any())),
-            ("denied_mcp_servers", FieldSchema::array(FieldSchema::any())),
-            (
-                "allowManagedPermissionRulesOnly",
-                FieldSchema::disable_flag(),
-            ),
-            (
-                "allow_managed_permission_rules_only",
-                FieldSchema::disable_flag(),
-            ),
-            ("allowManagedHooksOnly", FieldSchema::disable_flag()),
-            ("allow_managed_hooks_only", FieldSchema::disable_flag()),
-        ]),
-    );
-    // hooks 的事件名是用户自定义的（PreToolUse/PostToolUse/…），只约束最外层类型。
-    fields.insert("hooks".to_string(), FieldSchema::object_any());
-    // 这些键由运行时通过 `Settings::raw` 读取，但不在 `known_keys` 的声明表里；
-    // 不补进来会让合法的 managed settings 报 unknown-field。
-    fields.insert(
-        "continuity".to_string(),
-        FieldSchema::union([
-            FieldSchema::boolean(),
-            FieldSchema::object_open([
-                ("enabled", FieldSchema::boolean()),
-                ("dir", FieldSchema::string()),
-                ("execution", FieldSchema::boolean()),
-                ("checkpoints", FieldSchema::boolean()),
-                ("background", FieldSchema::boolean()),
-                ("work", FieldSchema::boolean()),
-                ("acceptance", FieldSchema::boolean()),
-            ]),
-        ]),
-    );
-    fields.insert(
-        "cron".to_string(),
-        FieldSchema::union([
-            FieldSchema::boolean(),
-            FieldSchema::object_open([
-                ("enabled", FieldSchema::boolean()),
-                ("dir", FieldSchema::string()),
-                ("intervalSecs", FieldSchema::number()),
-            ]),
-        ]),
-    );
-
-    for key in [
-        "allowManagedPermissionRulesOnly",
-        "allow_managed_permission_rules_only",
-        "allowManagedHooksOnly",
-        "allow_managed_hooks_only",
-        "disableBypassPermissionsMode",
-        "disable_bypass_permissions_mode",
-    ] {
-        fields.insert(key.to_string(), FieldSchema::disable_flag());
-    }
-    for key in [
-        "allowedMcpServers",
-        "allowed_mcp_servers",
-        "deniedMcpServers",
-        "denied_mcp_servers",
-    ] {
-        // 条目既可以是字符串（服务器名简写），也可以是对象；类型不符时由运行时策略
-        // 解析负责 fail-closed，这里不因简写/别名拼写报 unknown-field。
-        fields.insert(key.to_string(), FieldSchema::array(FieldSchema::any()));
-    }
-
-    FieldSchema {
-        kind: FieldKind::Object,
-        fields,
-        items: None,
-        allow_unknown: false,
-    }
+    FieldSchema::object(
+        settings_schema_fields()
+            .iter()
+            .map(|field| (field.key, field.strict_schema())),
+    )
 }
 
-fn permission_rule_schema() -> FieldSchema {
+pub(super) const PERMISSION_MODES: [PermissionMode; 5] = [
+    PermissionMode::ReadOnly,
+    PermissionMode::Workspace,
+    PermissionMode::Default,
+    PermissionMode::AcceptEdits,
+    PermissionMode::BypassPermissions,
+];
+
+pub(super) fn permissions_schema(rule: FieldSchema) -> FieldSchema {
+    FieldSchema::object([
+        ("mode", FieldSchema::leaf(FieldKind::PermissionMode)),
+        ("defaultMode", FieldSchema::leaf(FieldKind::PermissionMode)),
+        ("rules", FieldSchema::array(rule)),
+        ("allow", FieldSchema::array(FieldSchema::any())),
+        ("deny", FieldSchema::array(FieldSchema::any())),
+        ("ask", FieldSchema::array(FieldSchema::any())),
+        ("addDirs", FieldSchema::array(FieldSchema::string())),
+        ("workspaceRoots", FieldSchema::array(FieldSchema::string())),
+        ("disableBypassPermissionsMode", FieldSchema::disable_flag()),
+        (
+            "disable_bypass_permissions_mode",
+            FieldSchema::disable_flag(),
+        ),
+        (
+            "additionalDirectories",
+            FieldSchema::array(FieldSchema::string()),
+        ),
+        (
+            "enabledMcpjsonServers",
+            FieldSchema::array(FieldSchema::string()),
+        ),
+        (
+            "disabledMcpjsonServers",
+            FieldSchema::array(FieldSchema::string()),
+        ),
+        // managed policy 键同样可以写在 `permissions` 里（`layers.rs` 的
+        // `PolicySettings::from_value` 会同时查两处）。
+        ("allowedMcpServers", FieldSchema::array(FieldSchema::any())),
+        (
+            "allowed_mcp_servers",
+            FieldSchema::array(FieldSchema::any()),
+        ),
+        ("deniedMcpServers", FieldSchema::array(FieldSchema::any())),
+        ("denied_mcp_servers", FieldSchema::array(FieldSchema::any())),
+        (
+            "allowManagedPermissionRulesOnly",
+            FieldSchema::disable_flag(),
+        ),
+        (
+            "allow_managed_permission_rules_only",
+            FieldSchema::disable_flag(),
+        ),
+        ("allowManagedHooksOnly", FieldSchema::disable_flag()),
+        ("allow_managed_hooks_only", FieldSchema::disable_flag()),
+    ])
+}
+
+pub(super) fn continuity_schema() -> FieldSchema {
+    FieldSchema::union([
+        FieldSchema::boolean(),
+        FieldSchema::object_open([
+            ("enabled", FieldSchema::boolean()),
+            ("dir", FieldSchema::string()),
+            ("execution", FieldSchema::boolean()),
+            ("checkpoints", FieldSchema::boolean()),
+            ("background", FieldSchema::boolean()),
+            ("work", FieldSchema::boolean()),
+            ("acceptance", FieldSchema::boolean()),
+        ]),
+    ])
+}
+
+pub(super) fn cron_schema() -> FieldSchema {
+    FieldSchema::union([
+        FieldSchema::boolean(),
+        FieldSchema::object_open([
+            ("enabled", FieldSchema::boolean()),
+            ("dir", FieldSchema::string()),
+            ("intervalSecs", FieldSchema::number()),
+        ]),
+    ])
+}
+
+pub(super) fn permission_rule_schema() -> FieldSchema {
     FieldSchema::object([
         ("tool", FieldSchema::string()),
         ("command", FieldSchema::string_or_array()),
@@ -903,14 +882,7 @@ fn visit_issues<B>(
         (FieldKind::PermissionMode, Value::String(text))
             if PermissionMode::parse(text).is_none() =>
         {
-            let allowed = [
-                PermissionMode::ReadOnly,
-                PermissionMode::Workspace,
-                PermissionMode::Default,
-                PermissionMode::AcceptEdits,
-                PermissionMode::BypassPermissions,
-            ]
-            .map(PermissionMode::as_str);
+            let allowed = PERMISSION_MODES.map(PermissionMode::as_str);
             return report(path, ValidationIssue::enum_value(&allowed));
         }
         _ => {
@@ -956,6 +928,7 @@ fn matches_kind(kind: &FieldKind, value: &Value) -> bool {
         FieldKind::String | FieldKind::Enum(_) | FieldKind::PermissionMode => value.is_string(),
         FieldKind::Number
         | FieldKind::NonNegativeNumber
+        | FieldKind::NonNegativeInteger
         | FieldKind::NonNegativeSafeInteger
         | FieldKind::NumberLiterals(_) => value.is_number(),
         FieldKind::Object | FieldKind::RequiredObject(_) | FieldKind::Record { .. } => {
@@ -985,6 +958,13 @@ fn invalid_value_expectation(kind: &FieldKind, value: &Value) -> Option<String> 
     match kind {
         FieldKind::NonNegativeNumber if value.as_f64().is_some_and(|number| number < 0.0) => {
             Some("expected a number >= 0".to_owned())
+        }
+        FieldKind::NonNegativeInteger
+            if !value
+                .as_f64()
+                .is_some_and(|number| number >= 0.0 && number.fract() == 0.0) =>
+        {
+            Some("expected a non-negative integer".to_owned())
         }
         FieldKind::NonNegativeSafeInteger
             if !value.as_f64().is_some_and(|number| {
@@ -1019,6 +999,7 @@ fn expected_type(kind: &FieldKind) -> String {
         FieldKind::String | FieldKind::Enum(_) | FieldKind::PermissionMode => "String".to_owned(),
         FieldKind::Number
         | FieldKind::NonNegativeNumber
+        | FieldKind::NonNegativeInteger
         | FieldKind::NonNegativeSafeInteger
         | FieldKind::NumberLiterals(_) => "number".to_owned(),
         FieldKind::Object

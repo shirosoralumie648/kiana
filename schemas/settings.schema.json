@@ -1,0 +1,1266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "由 kiana-settings-schema 生成，请在源码中修改设置定义。",
+  "title": "Kiana 设置",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "供编辑器加载的 JSON Schema 地址。"
+    },
+    "lastChangelogVersion": {
+      "type": "string",
+      "description": "上次已查看的更新日志版本。"
+    },
+    "defaultProvider": {
+      "type": "string",
+      "description": "新会话优先使用的模型提供方。"
+    },
+    "defaultModel": {
+      "type": "string",
+      "description": "新会话优先使用的模型 ID。"
+    },
+    "defaultThinkingLevel": {
+      "type": "string",
+      "enum": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "description": "默认思考级别。"
+    },
+    "modelThinkingLevels": {
+      "type": "object",
+      "patternProperties": {
+        "^.*$": {
+          "type": "string",
+          "enum": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      },
+      "description": "按提供方和模型指定思考级别。"
+    },
+    "transport": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "sse",
+        "websocket",
+        "websocket-cached"
+      ],
+      "default": "auto",
+      "description": "模型请求使用的传输方式。"
+    },
+    "sessionShareDestination": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "gist",
+        "radius"
+      ],
+      "default": "auto",
+      "description": "分享会话时使用的服务。"
+    },
+    "steeringMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "one-at-a-time"
+      ],
+      "default": "one-at-a-time",
+      "description": "引导消息的发送方式。"
+    },
+    "followUpMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "one-at-a-time"
+      ],
+      "default": "one-at-a-time",
+      "description": "后续消息的发送方式。"
+    },
+    "theme": {
+      "type": "string",
+      "description": "交互界面使用的颜色主题。"
+    },
+    "compaction": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "keepRecentTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "default": 20000
+        },
+        "modelOverrides": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "keepRecentTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "reserveTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            }
+          }
+        },
+        "reserveTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "default": 16384
+        }
+      },
+      "default": {
+        "enabled": true,
+        "reserveTokens": 16384,
+        "keepRecentTokens": 20000
+      },
+      "description": "对话压缩的开关、令牌预算和按模型覆盖。"
+    },
+    "branchSummary": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "reserveTokens": {
+          "type": "number",
+          "default": 16384
+        },
+        "skipPrompt": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "default": {
+        "reserveTokens": 16384,
+        "skipPrompt": false
+      },
+      "description": "分支摘要的令牌预算和提示设置。"
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "baseDelayMs": {
+          "type": "number",
+          "default": 2000
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "maxAgentDelayMs": {
+          "type": "number",
+          "default": 60000
+        },
+        "maxDelayMs": {
+          "type": "number"
+        },
+        "maxRetries": {
+          "type": "number",
+          "default": 3
+        },
+        "provider": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "maxRetries": {
+              "type": "number"
+            },
+            "maxRetryDelayMs": {
+              "type": "number",
+              "default": 60000
+            },
+            "timeoutMs": {
+              "type": "number"
+            }
+          },
+          "default": {
+            "maxRetryDelayMs": 60000
+          }
+        }
+      },
+      "default": {
+        "enabled": true,
+        "maxRetries": 3,
+        "baseDelayMs": 2000,
+        "maxAgentDelayMs": 60000,
+        "provider": {
+          "maxRetryDelayMs": 60000
+        }
+      },
+      "description": "代理与模型提供方的重试设置。"
+    },
+    "hideThinkingBlock": {
+      "type": "boolean",
+      "default": false,
+      "description": "隐藏模型的思考内容。"
+    },
+    "showCacheMissNotices": {
+      "type": "boolean",
+      "default": false,
+      "description": "显示模型缓存未命中的提示。"
+    },
+    "externalEditor": {
+      "type": "string",
+      "description": "编辑输入时调用的外部编辑器。"
+    },
+    "shellPath": {
+      "type": "string",
+      "description": "旧版 Shell 路径，现用 shell.path。"
+    },
+    "quietStartup": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "header"
+          ]
+        }
+      ],
+      "default": false,
+      "description": "缩减启动时显示的信息。"
+    },
+    "defaultProjectTrust": {
+      "type": "string",
+      "enum": [
+        "ask",
+        "always",
+        "never"
+      ],
+      "default": "ask",
+      "description": "默认项目受信策略。"
+    },
+    "shellCommandPrefix": {
+      "type": "string",
+      "description": "旧版 Shell 命令前缀，现用 shell.commandPrefix。"
+    },
+    "npmCommand": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "调用 npm 时使用的命令及参数。"
+    },
+    "collapseChangelog": {
+      "type": "boolean",
+      "default": false,
+      "description": "折叠启动时显示的更新日志。"
+    },
+    "enableInstallTelemetry": {
+      "type": "boolean",
+      "default": true,
+      "description": "允许发送安装遥测。"
+    },
+    "enableAnalytics": {
+      "type": "boolean",
+      "default": false,
+      "description": "允许匿名使用统计。"
+    },
+    "trackingId": {
+      "type": "string",
+      "description": "匿名使用统计标识。"
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "autoload": {
+                "type": "boolean"
+              },
+              "extensions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "prompts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "source": {
+                "type": "string"
+              },
+              "themes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "source"
+            ]
+          }
+        ]
+      },
+      "description": "加载的资源包及其筛选条件。"
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "加载的扩展路径。"
+    },
+    "deviceId": {
+      "type": "string",
+      "description": "安装设备标识。"
+    },
+    "skills": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "customDirectories": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enableSkillCommands": {
+              "type": "boolean"
+            }
+          }
+        }
+      ],
+      "description": "加载的技能路径，兼容旧版对象写法。"
+    },
+    "prompts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "加载的提示词模板路径。"
+    },
+    "themes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "加载的主题文件路径。"
+    },
+    "enableSkillCommands": {
+      "type": "boolean",
+      "default": true,
+      "description": "启用技能斜杠命令。"
+    },
+    "terminal": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "clearOnShrink": {
+          "type": "boolean",
+          "default": false
+        },
+        "hyperlinks": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto"
+              ]
+            }
+          ]
+        },
+        "imageWidthCells": {
+          "type": "number",
+          "default": 60
+        },
+        "images": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "kitty",
+                "iterm2",
+                "auto"
+              ]
+            },
+            {
+              "type": "boolean",
+              "const": false
+            }
+          ]
+        },
+        "showImages": {
+          "type": "boolean",
+          "default": true
+        },
+        "showTerminalProgress": {
+          "type": "boolean",
+          "default": false
+        },
+        "trueColor": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "auto"
+              ]
+            }
+          ]
+        }
+      },
+      "default": {
+        "showImages": true,
+        "imageWidthCells": 60,
+        "clearOnShrink": false,
+        "showTerminalProgress": false
+      },
+      "description": "终端图片、颜色、链接和渲染设置。"
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "autoResize": {
+          "type": "boolean",
+          "default": true
+        },
+        "blockImages": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "default": {
+        "autoResize": true,
+        "blockImages": false
+      },
+      "description": "控制发给模型的图片及其尺寸。"
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "locale": {
+          "type": "string"
+        }
+      },
+      "description": "交互界面的语言设置。"
+    },
+    "notifications": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "default": {
+        "enabled": true
+      },
+      "description": "控制终端桌面通知。"
+    },
+    "enabledModels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "限定模型选择器和切换命令中的模型。"
+    },
+    "defaultTools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "默认启用的工具，可用加减前缀调整低层列表。"
+    },
+    "doubleEscapeAction": {
+      "type": "string",
+      "enum": [
+        "fork",
+        "tree",
+        "none"
+      ],
+      "default": "tree",
+      "description": "连按两次 Escape 的动作。"
+    },
+    "treeFilterMode": {
+      "type": "string",
+      "enum": [
+        "default",
+        "no-tools",
+        "user-only",
+        "labeled-only",
+        "all"
+      ],
+      "default": "default",
+      "description": "会话树的默认筛选方式。"
+    },
+    "thinkingBudgets": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "high": {
+          "type": "number"
+        },
+        "low": {
+          "type": "number"
+        },
+        "medium": {
+          "type": "number"
+        },
+        "minimal": {
+          "type": "number"
+        }
+      },
+      "description": "各思考级别的令牌预算。"
+    },
+    "editorPaddingX": {
+      "type": "number",
+      "default": 0,
+      "description": "输入编辑器的水平内边距。"
+    },
+    "outputPad": {
+      "type": "number",
+      "enum": [
+        0,
+        1
+      ],
+      "default": 1,
+      "description": "消息和工具输出的水平内边距。"
+    },
+    "autocompleteMaxVisible": {
+      "type": "number",
+      "default": 5,
+      "description": "补全列表同时显示的最大条目数。"
+    },
+    "showHardwareCursor": {
+      "type": "boolean",
+      "description": "显示终端硬件光标。"
+    },
+    "markdown": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "codeBlockIndent": {
+          "type": "string",
+          "default": "  "
+        },
+        "mermaid": {
+          "type": "string",
+          "enum": [
+            "off",
+            "final",
+            "streaming"
+          ],
+          "default": "streaming"
+        }
+      },
+      "default": {
+        "codeBlockIndent": "  ",
+        "mermaid": "streaming"
+      },
+      "description": "Markdown 代码块缩进和 Mermaid 渲染设置。"
+    },
+    "warnings": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "anthropicExtraUsage": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "default": {
+        "anthropicExtraUsage": true
+      },
+      "description": "会话中显示的额外警告。"
+    },
+    "codemode": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "inlineBudget": {
+          "type": "number",
+          "minimum": 0,
+          "default": 3000
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "on",
+            "only"
+          ],
+          "default": "on"
+        }
+      },
+      "default": {
+        "mode": "on",
+        "inlineBudget": 3000
+      },
+      "description": "代码模式和内联工具声明的令牌预算。"
+    },
+    "sessionDir": {
+      "type": "string",
+      "description": "会话文件的保存目录。"
+    },
+    "httpProxy": {
+      "type": "string",
+      "description": "启动时使用的 HTTP 和 HTTPS 代理地址。"
+    },
+    "httpIdleTimeoutMs": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "disabled"
+          ]
+        },
+        {
+          "type": "number",
+          "minimum": 0
+        }
+      ],
+      "description": "HTTP 请求的空闲超时，单位为毫秒。"
+    },
+    "cacheWarming": {
+      "type": "string",
+      "enum": [
+        "off",
+        "streaming",
+        "idle"
+      ],
+      "default": "streaming",
+      "description": "模型缓存的预热方式。"
+    },
+    "websocketConnectTimeoutMs": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "disabled"
+          ]
+        },
+        {
+          "type": "number",
+          "minimum": 0
+        }
+      ],
+      "description": "WebSocket 建连超时，单位为毫秒。"
+    },
+    "tuiMode": {
+      "type": "string",
+      "enum": [
+        "regular",
+        "fullscreen"
+      ],
+      "default": "fullscreen",
+      "description": "交互界面使用普通或全屏模式。"
+    },
+    "fullscreenExitOutput": {
+      "type": "string",
+      "enum": [
+        "transcript",
+        "resume-hint"
+      ],
+      "default": "transcript",
+      "description": "退出全屏时显示的内容。"
+    },
+    "fullscreenScrollbar": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "always",
+        "hidden"
+      ],
+      "default": "auto",
+      "description": "全屏滚动条的显示方式。"
+    },
+    "fullscreenCopyOnSelect": {
+      "type": "boolean",
+      "default": true,
+      "description": "全屏中选择文本后自动复制。"
+    },
+    "fullscreenWheelScrollLines": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "auto"
+          ]
+        },
+        {
+          "type": "number"
+        }
+      ],
+      "default": "auto",
+      "description": "全屏中每次滚轮事件滚动的行数。"
+    },
+    "queueMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "one-at-a-time"
+      ],
+      "description": "旧版引导消息设置，现用 steeringMode。"
+    },
+    "websockets": {
+      "type": "boolean",
+      "description": "旧版 WebSocket 开关，现用 transport。"
+    },
+    "shell": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "commandPrefix": {
+          "type": "string"
+        },
+        "defaultTimeoutMs": {
+          "type": "number"
+        },
+        "login": {
+          "type": "boolean"
+        },
+        "maxOutputChars": {
+          "type": "number"
+        },
+        "maxTimeoutMs": {
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "persistCwd": {
+          "type": "boolean"
+        },
+        "snapshot": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "dir": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "timeoutMs": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "description": "Shell 路径、执行限制和快照设置。"
+    },
+    "background": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "maxConcurrency": {
+          "type": "number"
+        },
+        "retentionMs": {
+          "type": "number"
+        }
+      },
+      "description": "后台任务并发数和保留时长。"
+    },
+    "env": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "propertyNames": {
+        "minLength": 1,
+        "pattern": "^[^=\\u0000]+$"
+      },
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      },
+      "description": "为会话及其子进程设置环境变量。"
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      },
+      "description": "可按名称启用的设置配置组。"
+    },
+    "settingsVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "设置文件的格式版本。"
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "addDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "additionalDirectories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow": {
+          "type": "array",
+          "items": {}
+        },
+        "allowManagedHooksOnly": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "disable",
+                "true"
+              ]
+            }
+          ]
+        },
+        "allowManagedPermissionRulesOnly": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "disable",
+                "true"
+              ]
+            }
+          ]
+        },
+        "allow_managed_hooks_only": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "disable",
+                "true"
+              ]
+            }
+          ]
+        },
+        "allow_managed_permission_rules_only": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "disable",
+                "true"
+              ]
+            }
+          ]
+        },
+        "allowedMcpServers": {
+          "type": "array",
+          "items": {}
+        },
+        "allowed_mcp_servers": {
+          "type": "array",
+          "items": {}
+        },
+        "ask": {
+          "type": "array",
+          "items": {}
+        },
+        "defaultMode": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "workspace",
+            "default",
+            "accept-edits",
+            "bypass"
+          ]
+        },
+        "deniedMcpServers": {
+          "type": "array",
+          "items": {}
+        },
+        "denied_mcp_servers": {
+          "type": "array",
+          "items": {}
+        },
+        "deny": {
+          "type": "array",
+          "items": {}
+        },
+        "disableBypassPermissionsMode": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "disable",
+                "true"
+              ]
+            }
+          ]
+        },
+        "disable_bypass_permissions_mode": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "disable",
+                "true"
+              ]
+            }
+          ]
+        },
+        "disabledMcpjsonServers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabledMcpjsonServers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "workspace",
+            "default",
+            "accept-edits",
+            "bypass"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "actions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "approved": {
+                "type": "boolean"
+              },
+              "argv": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "command": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "allow",
+                  "ask",
+                  "deny"
+                ]
+              },
+              "domain": {
+                "type": "string"
+              },
+              "exact": {
+                "type": "boolean"
+              },
+              "glob": {
+                "type": "string"
+              },
+              "origin": {
+                "type": "string",
+                "enum": [
+                  "builtin",
+                  "custom"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              },
+              "wildcard": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "workspaceRoots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "工具权限模式、规则和工作区范围。"
+    },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "按会话事件触发的 hooks。"
+    },
+    "continuity": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "acceptance": {
+              "type": "boolean"
+            },
+            "background": {
+              "type": "boolean"
+            },
+            "checkpoints": {
+              "type": "boolean"
+            },
+            "dir": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "execution": {
+              "type": "boolean"
+            },
+            "work": {
+              "type": "boolean"
+            }
+          }
+        }
+      ],
+      "description": "会话连续性及其状态保存设置。"
+    },
+    "cron": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "dir": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "intervalSecs": {
+              "type": "number"
+            }
+          }
+        }
+      ],
+      "description": "定时任务的开关、目录和执行间隔。"
+    },
+    "allowManagedPermissionRulesOnly": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "disable",
+            "true"
+          ]
+        }
+      ],
+      "description": "允许与询问规则仅采用管理员层，拒绝规则仍跨层合并。"
+    },
+    "allow_managed_permission_rules_only": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "disable",
+            "true"
+          ]
+        }
+      ],
+      "description": "allowManagedPermissionRulesOnly 的兼容拼写。"
+    },
+    "allowManagedHooksOnly": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "disable",
+            "true"
+          ]
+        }
+      ],
+      "description": "仅采用管理员提供的 hooks。"
+    },
+    "allow_managed_hooks_only": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "disable",
+            "true"
+          ]
+        }
+      ],
+      "description": "allowManagedHooksOnly 的兼容拼写。"
+    },
+    "disableBypassPermissionsMode": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "disable",
+            "true"
+          ]
+        }
+      ],
+      "description": "禁用绕过权限检查的模式。"
+    },
+    "disable_bypass_permissions_mode": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "disable",
+            "true"
+          ]
+        }
+      ],
+      "description": "disableBypassPermissionsMode 的兼容拼写。"
+    },
+    "allowedMcpServers": {
+      "type": "array",
+      "items": {},
+      "description": "管理员允许的 MCP 服务器匹配列表。"
+    },
+    "allowed_mcp_servers": {
+      "type": "array",
+      "items": {},
+      "description": "allowedMcpServers 的兼容拼写。"
+    },
+    "deniedMcpServers": {
+      "type": "array",
+      "items": {},
+      "description": "管理员禁止的 MCP 服务器匹配列表。"
+    },
+    "denied_mcp_servers": {
+      "type": "array",
+      "items": {},
+      "description": "deniedMcpServers 的兼容拼写。"
+    }
+  }
+}

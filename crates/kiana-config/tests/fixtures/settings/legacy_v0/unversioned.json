@@ -1,0 +1,14 @@
+{
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-4o-mini",
+  "defaultThinkingLevel": "medium",
+  "theme": "system",
+  "tuiMode": "fullscreen",
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384
+  },
+  "permissions": {
+    "mode": "default"
+  }
+}

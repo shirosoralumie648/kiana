@@ -1,0 +1,14 @@
+{
+  "theme": { "type": "string" },
+  "transport": { "type": "string", "enum": ["auto", "sse", "websocket", "websocket-cached"] },
+  "compaction.enabled": { "type": "boolean" },
+  "compaction.reserveTokens": { "type": "integer" },
+  "retry.maxRetries": { "type": "number" },
+  "terminal.showImages": { "type": "boolean" },
+  "enabledModels": { "type": "array" },
+  "defaultTools": { "type": "array" },
+  "thinkingBudgets": { "type": "object" },
+  "permissions.mode": { "type": "string", "enum": ["read-only", "workspace", "default", "accept-edits", "bypass"] },
+  "$schema": { "type": "string" },
+  "settingsVersion": { "type": "integer" }
+}

@@ -13,8 +13,8 @@
 # 2. 直接编辑用户设置文件
 $EDITOR ~/.kiana/agent/settings.json
 
-# 3. 让普通设置的手工修改生效：在交互界面输入 /reload
-#    （重启 kiana 也可以；permissions / hooks 需新建会话）
+# 3. 修改普通设置后，在交互界面输入 /reload
+#    修改 permissions、hooks、env 或回答语言后，输入 /new 或重启 kiana
 ```
 
 一个最小的用户设置示例：
@@ -40,7 +40,7 @@ $EDITOR ~/.kiana/agent/settings.json
 
 - 设置文件是严格 JSON，不支持注释和尾逗号。
 - 文件内容应为 JSON 对象；顶层数组虽然会被按“下标键对象”展开，但不建议使用。
-- `kiana config` 打开的是“资源启用/禁用”界面，不是 settings 编辑器；不要把它和 `/settings` 混用。
+- 不带子命令的 `kiana config` 打开资源启用与禁用界面。编辑设置可以使用 `/settings` 或直接修改文件。
 
 ## 设置文件与优先级
 
@@ -50,17 +50,19 @@ $EDITOR ~/.kiana/agent/settings.json
 | --- | --- | --- | --- |
 | 用户（全局）设置 | `~/.kiana/agent/settings.json` | 个人偏好，作用于所有项目 | 默认读取；`KIANA_CODING_AGENT_DIR` 可改配置目录 |
 | 项目设置 | `<项目>/.kiana/settings.json` | 项目共享配置，通常提交到仓库 | 仅在项目受信任时读取 |
-| 项目本地设置 | `<项目>/.kiana/settings.local.json` | 机器本地配置，通常加入 `.gitignore` | 仅在项目受信任时读取，作为 local 配置层参与 `permissions`、`hooks`、`env`、`profiles` 等键的合并 |
+| 项目本地设置 | `<项目>/.kiana/settings.local.json` | 机器本地配置，通常加入 `.gitignore` | 仅在项目受信任时读取，可覆盖项目的主题、默认模型、规则和其他设置 |
 
 `<agentDir>` 默认为 `~/.kiana/agent`，可用环境变量 `KIANA_CODING_AGENT_DIR` 覆盖。
+
+### 层序与唯一真源
 
 叠加规则：
 
 1. **用户 → 项目**：同一个键以项目值为准。
 2. **嵌套对象递归合并**：例如用户设置 `compaction.enabled`，项目只设置 `compaction.reserveTokens`，两者都会生效。
-3. **普通数组整体替换**：高层数组替换低层数组；`defaultTools` 是例外，纯 `+name` / `-name` 列表会追加到继承列表。
-4. **项目本地覆盖项目设置**。受信项目的 `settings.local.json` 属于 Local 层，适合只在当前机器生效的偏好或规则。
-5. **权限数组合并**：`permissions.rules`、`allow`、`deny`、`ask`、`addDirs` 等跨层取并集（去重）；`permissions.mode` 以项目本地层为准。
+3. **普通数组整体替换**。高层数组替换低层数组。权限规则、部分资源列表等跨层合并并去重。纯 `+name` / `-name` 的 `defaultTools` 列表在继承列表上增删工具。
+4. **项目本地覆盖项目设置**。受信项目的 Local 层参与全部设置的合并，包括 `theme` 和 `defaultModel` 等类型化键。
+5. **对象字段的 `null` 等同于本层缺省**。低层已有的值继续生效。
 6. **命令行 flag 参与内存指纹但不写回**。通过 `--settings`、`--config-json` 和 `--config` 提供的设置进入 `CliFlag` 层，参与本次运行的配置指纹。专用选项（如 `--model`、`--permission-mode`）在对应功能中优先于同键的通用配置覆盖。
 
 此外还存在系统/管理员层文件（不是日常编辑的三个文件）：
@@ -79,6 +81,8 @@ Builtin (0) < EnvDefault (5) < System (10) < Managed (20) < Enterprise (30)
 ```
 
 `EnvDefault` 是进程环境提供的内存默认层。`Profile`、`CliFlag` 和 `Session` 也是内存层。策略键（`allowManagedPermissionRulesOnly`、`allowManagedHooksOnly`、`disableBypassPermissionsMode`、`allowedMcpServers`、`deniedMcpServers`）在合并后由管理员层强制生效，后续层无法放宽。Windows 上系统与管理员文件位于 `%ProgramData%\kiana\`。
+
+`SettingsManager` 将各层解析成同一份有效配置（`MergedConfig`）。普通设置的类型化视图和会话初始化时使用的权限、hooks、工作区根目录均来自该配置。逐项来源记录可用于查看生效值来自哪一层，配置指纹也纳入内置默认值。`$schema` 和 `settingsVersion` 保存在各自的文件中。合并后的 `profiles` 按名称保留配置档，选中的配置档形成独立的 `Profile` 层。
 
 ### 单次运行覆盖和 `--no-config`
 
@@ -101,7 +105,7 @@ Builtin (0) < EnvDefault (5) < System (10) < Managed (20) < Enterprise (30)
 
 用 `kiana --profile ci` 或 `KIANA_PROFILE=ci kiana` 选择。两者同时设置时，`--profile` 优先。空的 `KIANA_PROFILE` 视为未设置。未知 `--profile` 名称会以 `Error: unknown profile "nope"` 退出，未知的 `KIANA_PROFILE` 名称只提示一次 `Warning: unknown profile "nope" (from KIANA_PROFILE)` 并继续。
 
-同名 profile 以最高来源层的完整定义为准。启用后的设置层位是 `Local < Profile < CliFlag`，管理员策略仍然生效。Profile 的信任跟随定义层（`defined_in`），项目和项目本地定义仅在项目受信时可选。
+同名 profile 以最高来源层的完整定义为准。启用后的设置层位是 `Local < Profile < CliFlag`，管理员策略仍然生效。Profile 的信任跟随定义层（`defined_in`）。项目受信时，Project 和 Local 中的 profile 才可选，这两个层直接声明的普通设置也会参与合并。
 
 `extends` 接受单个名称或名称数组。按照数组顺序合并父 profile，后面的父级优先，最后合并所选 profile 自身。从所选 profile 起最多八层。继承失败时，错误会显示对应的名称或完整链。
 
@@ -140,15 +144,51 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 编辑后：
 
 - 在交互界面执行 `/reload` 会重新读取设置文件，包括受信项目的 `settings.local.json`，并重载键位文件。
-- 权限引擎、hooks、会话 `env` 和模型回答语言在会话创建时装配。修改这些值后请新建会话或重启 Kiana。
-- 重启 `kiana` 最稳妥。
+- 文件中的权限设置、hooks、会话 `env` 和模型回答语言在构建会话时装配。修改后可用 `/new` 新建会话，或重启 Kiana。
 - 如果文件不是合法 JSON，该作用域会保留上一次的值（首次启动则使用默认值），加载错误会被记录，不会阻止会话启动。
 
 ### 写入行为
 
-- 保存时只覆盖本会话修改过的字段，磁盘上其它字段与未知键会保留。
-- 程序内对项目设置与项目本地设置的写入在项目未受信时会被拒绝，错误文案为 `Project is not trusted; refusing to write project settings`。
+- 保存时以原子方式替换文件，按修改项更新内容，保留其他字段和未知键。若磁盘内容在读取后发生变化，写入会报告冲突。
+- 设置管理器在项目未受信时拒绝保存项目设置与项目本地设置，错误文案为 `Project is not trusted; refusing to write project settings`。
 - 权限审批里的 `Always allow (this machine)` 会向 `settings.local.json` 的 `permissions.rules` 追加规则；`Always allow (this project)` 会向项目 `settings.json` 追加规则（两者都要求项目受信）。`Always allow (this session)` 只记在内存里。
+
+### settingsVersion 与迁移/回滚
+
+`settingsVersion` 缺省时按版本 0 读取，当前版本为 1。读取旧对象时，Kiana 在内存中处理[弃用键](#弃用键)、移除顶层 `null` 字段，并补上版本号。
+
+CLI 首次启动交互式会话时自动尝试迁移 User 和受信项目的 Local 文件。Project 文件可在下一次保存该作用域的设置时随写入升级。普通读取、`/reload`、`doctor`、非交互模式和 SDK 会话创建只在内存中迁移。用户、项目或项目本地文件的版本较新时，已有设置仍可读取，该文件进入只读状态。管理员配置版本较新时会阻止会话创建。
+
+自动迁移写回前在设置文件旁备份原始字节，文件名形如 `settings.json.bak.v0.20261127T120000123Z`。后缀包含旧版本和精确到毫秒的 UTC 时间，同毫秒重名时追加 `-1`、`-2` 等编号。每个文件最多保留 3 份版本备份。自动迁移写回和回滚会在 `<agentDir>/audit/config.jsonl` 追加操作记录。
+
+```text
+kiana config backups --scope user|project|local
+kiana config rollback --scope user|project|local [--to <version>] [--force]
+```
+
+例如，用 `kiana config backups --scope user` 查看用户设置的备份，每个备份输出一行 JSON，包含 `version`、`path`、`createdAt` 和 `sha256`。用 `kiana config rollback --scope user --to 0` 按原始字节恢复版本 0 的最新备份。省略 `--to` 会选择该作用域的最新备份。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功，或显示 `--help` |
+| `1` | 文件操作或其他运行错误 |
+| `2` | 回滚冲突，输出预期和实际的 SHA-256 或相应的缺失提示 |
+| `3` | 参数错误、作用域不支持（例如 `auth`）或没有匹配的备份 |
+
+回滚会用迁移审计记录里的 SHA-256 核对当前文件。确认要覆盖冲突时可加 `--force`，当前文件的字节也会保留为备份。回滚后，在已打开的会话中按上文的生效时机重载设置。再次启动交互式会话时，符合自动迁移条件的旧文件会重新升级。
+
+### `$schema` 与编辑器补全
+
+将仓库内的 [`schemas/settings.schema.json`](../../schemas/settings.schema.json) 复制到设置文件旁，并在支持 JSON Schema 的编辑器中打开设置文件。
+
+```json
+{
+  "$schema": "./settings.schema.json",
+  "theme": "system"
+}
+```
+
+编辑器可使用该文件补全字段和枚举值、显示说明并检查类型。Schema 中的 `default` 来自 Kiana 的静态内置默认值。进程环境和各设置层可在运行时改变生效值。JSON Schema 允许自定义顶层键，管理员文件的运行时诊断采用严格规则。
 
 ## `/settings` 面板能改什么
 
@@ -216,7 +256,7 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 
 ## 顶层键参考
 
-运行期 `Settings` 有 61 个类型化顶层键，输入 schema 另含 `queueMode` 和 `websockets` 两个兼容键，共 63 个。最后两个键依次是 `env` 和 `profiles`。下表“已知默认”只列出 `SETTINGS_DEFAULTS` 中明确存在的值；`—` 表示由 getter 或调用方决定默认值。`permissions`、`hooks`、`cron` 等运行期读取的原始键见后文“schema 之外、运行期会读取的键”。
+下表“已知默认”列出各设置的默认行为。`—` 表示该键缺省时由读取方决定行为。编辑器使用的 JSON Schema 还收录兼容键 `queueMode` 和 `websockets`、版本元数据、管理员策略键，以及下文的 `permissions`、`hooks`、`cron` 和 `continuity`。
 
 ### 模型与思考
 
@@ -305,7 +345,8 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
-| `$schema` | string | — | 可选的 JSON Schema 引用；运行期不读取其值 |
+| `$schema` | string | — | 提供给编辑器的可选 JSON Schema 引用 |
+| `settingsVersion` | 非负整数 | `0` | 文件格式版本，当前为 `1` |
 | `env` | object | — | 按变量名合并，高层覆盖同名变量。字符串保持原样，数字和布尔值转为字符串，例如 `1.0` 变成 `"1"`，`true` 变成 `"true"`。 |
 | `profiles` | object | — | 按名称合并配置档，高层整体替换同名配置档。每个配置档必须是对象，内部原样保留。 |
 
@@ -441,9 +482,9 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 | `autoload` | bool | 是否自动加载 |
 | `extensions` / `skills` / `prompts` / `themes` | string[] | 只加载包内指定资源 |
 
-## schema 之外、运行期会读取的键
+## 运行期按原始 JSON 读取的键
 
-下列键通过原始 JSON 读取。分层加载对部分键有独立校验，例如严格的管理员层会检查回答语言的类型。
+下列四个键通过有效配置中的原始 JSON 读取，并收录在编辑器使用的 JSON Schema 中。
 
 | 键 | 形状 | 说明 |
 | --- | --- | --- |
@@ -451,6 +492,17 @@ Profile 内的 `profiles`、`$schema` 和 `settingsVersion` 会被忽略，每�
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }` | hooks 配置；事件名开放 |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭 |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, acceptance }` | continuity 增强；默认关闭 |
+
+其他组件也会从有效配置读取下列键。分层加载对部分键有独立校验，例如严格的管理员层会检查回答语言的类型。
+
+| 键 | 形状 | 说明 |
+| --- | --- | --- |
+| `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | 循环保护；缺省使用保守默认 guard |
+| `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | 回合/token/墙钟/费用预算；未配置任何 cap 时不启用 |
+| `tools.applyPatch.models` / `tools.apply_patch.models` | string[] | 对指定模型暴露 `apply_patch` 而不是 `edit` |
+| `output_language` | string | 模型回答语言，优先于 `ui.outputLanguage`、`ui.output_language` 和环境默认值 |
+| `skillActivationTtlSeconds` / `skillActivationTtl` | number | 技能激活有效期（秒）；也接受 `skills.activationTtlSeconds` |
+| `language` | string | 旧的 UI 语言键；`ui.locale` 缺失时回退读取 |
 
 ### 启用 Work / 审批 / 验收（Preview）
 
@@ -476,12 +528,6 @@ Work 账本、后台任务、审批 Broker 与验收记录依赖 continuity。�
 安全边界不随 continuity 改变：PermissionEngine、凭据安全地板与（显式配置的）沙箱
 仍然生效。Worker 审批默认仍是 Headless（Ask→Deny）；需要人工审批时必须显式选择
 Interactive，并确保存在审批 UI/RPC 客户端。
-| `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | 循环保护；缺省使用保守默认 guard |
-| `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | 回合/token/墙钟/费用预算；未配置任何 cap 时不启用 |
-| `tools.applyPatch.models` / `tools.apply_patch.models` | string[] | 对指定模型暴露 `apply_patch` 而不是 `edit` |
-| `output_language` | string | 模型回答语言，优先于 `ui.outputLanguage`、`ui.output_language` 和环境默认值 |
-| `skillActivationTtlSeconds` / `skillActivationTtl` | number | 技能激活有效期（秒）；也接受 `skills.activationTtlSeconds` |
-| `language` | string | 旧的 UI 语言键；`ui.locale` 缺失时回退读取 |
 
 ### `permissions` 对象
 
@@ -499,15 +545,14 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 
 没有 `permissions` 配置（也没有环境变量或命令行覆盖）时，产品会直接安装 `workspace` 模式的工作区审批引擎，而不是枚举里的 `Default`；只有显式 `mode: "off"`（或 `off` 的同义值）才会关闭权限引擎。
 
-`permissions` 通过原始 JSON 读取，独立于 `Settings` schema 的 61 个类型化键。项目设置与项目本地设置合并时，规则数组取并集，`mode` 以项目本地为准。完整行为见 [权限与审批](permissions.md)。
+`permissions` 通过合并后的有效配置读取。规则数组跨层合并并去重。各层对 `mode` 的覆盖遵循层序，最终权限还受管理员策略约束。完整行为见 [权限与审批](permissions.md)。
 
 ## 未知键保留
 
-- 用户设置与项目设置按宽松模式加载：未知顶层键不会报错，会保存在内存的原始值区（`extra`）中。
+- User、Project 和 Local 按宽松模式加载，未知顶层键保存在内存的原始值区（`extra`）中。
 - 写回采用“只覆盖本会话修改过的字段”的选择性持久化，因此磁盘上其它字段以及未修改的未知键会保留。
-- `env` 和 `profiles` 使用上文的类型校验和分层合并规则。其余已知键即使类型不符或为 `null` 也会保留原始值，getter 按 JS 语义回退。
-- 系统/管理员层默认启用严格诊断：未知字段会带文件、行列与 key path 记录到诊断里，但诊断不阻止该层参与合并。
-- 未知键不会被 schema 校验，也不会获得默认值；写错名字不会生效，也不会自动纠正。
+- `env` 和 `profiles` 使用上文的类型校验和分层合并规则。其余已知键的非 `null` 值如果类型不符，宽松加载仍保留原始值，由读取方按各自规则处理。
+- System、Managed 和 Enterprise 启用严格诊断。未知字段及类型、值错误会记录文件、行列和字段路径，常规设置合并会跳过有这类错误的策略层。该层的部分限制性规则仍可生效。
 
 ## 项目信任对项目设置的影响
 
@@ -524,7 +569,7 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 
 | 状态 | 项目设置 | `settings.local.json` | 项目 MCP / 扩展资源 |
 | --- | --- | --- | --- |
-| 受信 | 读取并生效；可写入 | 读取 `permissions` / `hooks` 等分层配置；可写入 | 读取 |
+| 受信 | 参与设置合并，可写入 | 参与设置合并，可写入 | 读取 |
 | 不受信 | 忽略；写入报错 | 忽略；写入报错 | 忽略 |
 
 - `--approve` / `--no-approve`：只影响本次进程，不写 `trust.json`。
@@ -534,13 +579,13 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 
 ## 限制与排查
 
-- **改了文件没生效**：设置是内存快照。普通设置执行 `/reload` 或重启；`permissions` / `hooks` 与 `settings.local.json` 需要新建会话或重启。`/reload` 在流式回复或压缩期间会被拒绝。
+- **改了文件没生效**。普通设置可用 `/reload` 重新读取，包括受信项目的 Local 层。修改文件中的权限设置、hooks、会话 `env` 或模型回答语言后，请新建会话或重启。`/reload` 在流式回复或压缩期间会被拒绝。
 - **项目设置被忽略**：检查项目是否受信。可运行 `/trust`，或用 `--approve` 临时信任；`defaultProjectTrust=never` 会直接拒绝。
 - **写项目设置报 `Project is not trusted...`**：先信任项目；不受信项目不能给自己写入权限或其它设置。
-- **`settings.local.json` 里的类型化设置没反应**：该文件只参与 `permissions`、`hooks` 等分层配置；`theme`、`defaultModel` 等键请写进 `settings.json`。
+- **`settings.local.json` 里的设置没反应**。检查项目信任、JSON 格式，以及当前 profile 或命令行参数是否覆盖了同一键。对于 `defaultModel`，可新建会话验证启动时选择的模型。
 - **JSON 写坏**：该作用域回退默认值或保留上一次的值，加载错误会被记录；修正 JSON 后 `/reload`。
 - **语言项**：内置语言包只有 `en` 与 `zh`，其它 locale 回退英文；界面文案覆盖仍不完整，详见 [国际化（i18n）](i18n.md)。
-- **`permissions` 不受 schema 约束**：字段拼错不会在加载时报错，只会静默不生效；请对照上表与 [权限与审批](permissions.md)。
+- **权限设置没生效**。在编辑器中核对 `permissions` 对象的键名和类型，并检查上文的层序及生效时机。更多规则见 [权限与审批](permissions.md)。
 - **管理员策略优先**：`allowManagedPermissionRulesOnly`、`disableBypassPermissionsMode` 等策略键无法被用户/项目设置放宽。
 - **统计开关**：`enableAnalytics`、`trackingId`、`deviceId` 的设置与 ID 生成路径可核对；实际上报链路未在本次核对中验证（未验证）。
 - **平台范围**：当前只在 Linux x86_64 上验证；macOS/Windows 的路径与终端行为未实测。
