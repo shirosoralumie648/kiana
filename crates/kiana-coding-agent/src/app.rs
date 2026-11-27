@@ -144,6 +144,7 @@ use crate::cli::auth_command::{
     AuthCommand, AuthCommandError, AuthCommandKind, get_auth_command_name, get_auth_command_usage,
     is_auth_command_help, parse_auth_command, print_auth_command_help, validate_auth_command_args,
 };
+use crate::cli::config_cli::{ConfigCommandOutcome, handle_settings_config_command};
 use crate::cli::credential_print::resolve_credential_for_print;
 use crate::cli::file_processor::{ProcessFileOptions, process_file_arguments};
 use crate::cli::initial_message::{InitialMessageInput, build_initial_message};
@@ -323,6 +324,18 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // cwd 与信任结果重建。
     let cwd = process_cwd();
     let agent_dir = get_agent_dir().to_string_lossy().into_owned();
+    // 设置文件子命令结束后直接退出，避免启动流程重新迁移刚恢复的文件。
+    if let ConfigCommandOutcome::Handled { exit_code } = handle_settings_config_command(
+        &args,
+        &PackageCommandRuntimeOptions {
+            cwd: cwd.clone(),
+            agent_dir: agent_dir.clone(),
+            extension_factories: Vec::new(),
+            output: output.clone(),
+        },
+    ) {
+        return Ok(exit_code);
+    }
     let bootstrap_settings_manager = SettingsManager::create_with_policy_and_options(
         &cwd,
         &agent_dir,

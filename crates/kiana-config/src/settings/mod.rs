@@ -144,7 +144,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}
 
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::settings::defaults::SETTINGS_DEFAULTS;
@@ -169,7 +168,9 @@ pub use crate::settings::schema::{
     TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
 };
 use crate::settings::tools::{apply_tool_modifiers, is_tool_modifier, resolve_default_tools};
-use crate::settings::versioning::{ensure_supported_version, settings_version};
+use crate::settings::versioning::{
+    ensure_supported_version, settings_bytes_sha256, settings_version,
+};
 use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, parse_http_idle_timeout_ms};
 use kiana_core::paths::{PathInputOptions, normalize_path};
 use kiana_core::text::strip_bom;
@@ -4932,13 +4933,6 @@ fn migrate_file_contents(
         path: path.to_path_buf(),
         outcome: MigrationFileOutcome::Migrated { from, to, backup },
     }))
-}
-
-fn settings_bytes_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 fn reject_local_migration_symlink(path: &Path) -> std::io::Result<()> {

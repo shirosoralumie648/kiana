@@ -1,10 +1,19 @@
-//! 设置文件的格式版本及逐版本内存迁移。
+//! 设置文件的格式版本、逐版本内存迁移和磁盘备份回滚。
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, SecondsFormat, Utc};
+use kiana_core::text::strip_bom;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
-use super::{SettingsStorageError, layers::ConfigLayerSource, migrations::migrate_legacy_fields};
+use super::{
+    SettingsStorageError, layers::ConfigLayerSource, migrations::migrate_legacy_fields,
+    reject_local_migration_symlink, storage,
+};
 
 /// 当前支持的最高设置文件版本。
 pub const CURRENT_SETTINGS_VERSION: u64 = 1;
@@ -53,6 +62,262 @@ pub enum MigrationError {
     },
     #[error(transparent)]
     ReadOnly(#[from] super::SettingsValueError),
+}
+
+/// 一份版本备份的路径、创建时间与原始字节摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupEntry {
+    pub version: u64,
+    pub path: PathBuf,
+    pub created_at: DateTime<Utc>,
+    pub sha256: String,
+}
+
+/// 回滚失败的原因。冲突会保留设置文件的当前字节。
+#[derive(Debug, thiserror::Error)]
+pub enum RollbackError {
+    #[error("no matching settings backup")]
+    NoBackup {
+        requested: Option<u64>,
+        available: Vec<u64>,
+    },
+    #[error(
+        "settings changed since migration (expected sha256: {expected}, actual sha256: {actual})",
+        expected = .expected.as_deref().unwrap_or("<no matching migration audit record>"),
+        actual = .actual.as_deref().unwrap_or("<missing settings file>")
+    )]
+    Conflict {
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    #[error("settings rollback cancelled")]
+    Cancelled,
+    #[error("settings restored and audited, but backup cleanup failed: {0}")]
+    Retention(#[source] io::Error),
+    #[error(transparent)]
+    File(#[from] SettingsStorageError),
+}
+
+impl From<io::Error> for RollbackError {
+    fn from(error: io::Error) -> Self {
+        Self::File(error.into())
+    }
+}
+
+/// 列出设置文件的版本备份，按时间和同毫秒的编号从新到旧排列。
+pub fn list_backups(path: &Path) -> Result<Vec<BackupEntry>, SettingsStorageError> {
+    let mut entries = Vec::new();
+    for backup in storage::find_settings_version_backups(path)? {
+        match fs::read(&backup.path) {
+            Ok(bytes) => entries.push(backup_entry(backup, &bytes)),
+            // 并发迁移或强制回滚可能刚清理掉旧备份。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(entries)
+}
+
+/// 持有设置文件锁，按原始字节恢复指定版本的最新备份，并追加回滚审计。
+///
+/// 调用方传入该作用域的标准设置路径。若持有已加载的设置管理器，成功后应重载其快照。
+pub fn rollback_file(
+    path: &Path,
+    agent_dir: &Path,
+    scope: ConfigLayerSource,
+    version: Option<u64>,
+    force: bool,
+    cancel: &CancellationToken,
+) -> Result<BackupEntry, RollbackError> {
+    check_rollback_cancelled(cancel)?;
+    if !matches!(
+        scope,
+        ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
+    ) {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "unsupported settings scope").into(),
+        );
+    }
+    let path = std::path::absolute(path)?;
+    // 无匹配备份时无需创建锁目录或读取当前设置，持锁后再确认选择。
+    select_backup(&path, version)?;
+    let agent_dir = storage::resolve_from_cwd(&agent_dir.to_string_lossy());
+    let audit = Path::new(&agent_dir).join("audit/config.jsonl");
+    if scope == ConfigLayerSource::Local {
+        reject_local_migration_symlink(&path)?;
+    }
+    let follow_symlink = scope == ConfigLayerSource::User;
+    check_rollback_cancelled(cancel)?;
+    storage::with_lock_atomic_file(&path, follow_symlink, |target, current| {
+        check_rollback_cancelled(cancel)?;
+        if scope == ConfigLayerSource::Local {
+            reject_local_migration_symlink(&path)?;
+        }
+        let selected = select_backup(&path, version)?;
+        let restored = fs::read(&selected.path)?;
+        let backup = backup_entry(selected, &restored);
+        let actual = current.as_deref().map(settings_bytes_sha256);
+        let expected = migration_sha256(&audit, &path, scope, &backup)?;
+        if !force && (expected.is_none() || expected != actual) {
+            return Err(RollbackError::Conflict { expected, actual });
+        }
+        if let Ok(audit_target) = fs::canonicalize(&audit)
+            && fs::canonicalize(target).is_ok_and(|target| target == audit_target)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "settings and migration audit must use distinct files",
+            )
+            .into());
+        }
+
+        let ts = Utc::now();
+        let from = current.as_deref().and_then(read_settings_version);
+        let replaced_backup = if let (true, Some(bytes)) = (force, current.as_deref()) {
+            // 无法解析的文件也要按原字节保留，审计用 null 表示版本未知。
+            Some(storage::backup_settings_version(
+                &path,
+                from.unwrap_or(0),
+                ts,
+                bytes,
+            )?)
+        } else {
+            None
+        };
+        if let Err(error) = check_rollback_cancelled(cancel).and_then(|()| {
+            storage::write_settings_atomic(target, &restored).map_err(RollbackError::from)
+        }) {
+            if let Some(backup) = replaced_backup {
+                let _ = fs::remove_file(backup);
+            }
+            return Err(error);
+        }
+
+        let entry = serde_json::json!({
+            "ts": ts.to_rfc3339_opts(SecondsFormat::Millis, true),
+            "action": "rollback",
+            "scope": scope.as_str(),
+            "path": path.to_string_lossy(),
+            "fromVersion": from,
+            "toVersion": backup.version,
+            "backup": backup.path.to_string_lossy(),
+            "sha256Before": actual,
+            "sha256After": backup.sha256,
+            "forced": force,
+        });
+        let audit_result = check_rollback_cancelled(cancel).and_then(|()| {
+            storage::append_migration_audit(&audit, kiana_json::stringify(&entry))
+                .map_err(|error| io::Error::other(format!("{}: {error}", audit.display())).into())
+        });
+        if let Err(error) = audit_result {
+            // 在释放设置锁前恢复原状态，避免把审计失败留成一次无记录的回滚。
+            let undo = match current {
+                Some(bytes) => storage::write_settings_atomic(target, &bytes),
+                None => fs::remove_file(target),
+            };
+            if let Err(undo_error) = undo {
+                return Err(io::Error::other(format!(
+                    "{error}; could not undo rollback: {undo_error}"
+                ))
+                .into());
+            }
+            if let Some(backup) = replaced_backup {
+                let _ = fs::remove_file(backup);
+            }
+            return Err(error);
+        }
+        if let Some(backup) = replaced_backup {
+            storage::retain_settings_version_backups_protecting(&path, Some(&backup))
+                .map_err(RollbackError::Retention)?;
+        }
+        Ok(backup)
+    })
+}
+
+fn select_backup(
+    path: &Path,
+    version: Option<u64>,
+) -> Result<storage::SettingsVersionBackup, RollbackError> {
+    let mut available = Vec::new();
+    for backup in storage::find_settings_version_backups(path)? {
+        if version.is_none_or(|version| version == backup.version) {
+            return Ok(backup);
+        }
+        available.push(backup.version);
+    }
+    available.sort_unstable();
+    available.dedup();
+    Err(RollbackError::NoBackup {
+        requested: version,
+        available,
+    })
+}
+
+fn backup_entry(backup: storage::SettingsVersionBackup, bytes: &[u8]) -> BackupEntry {
+    BackupEntry {
+        version: backup.version,
+        path: backup.path,
+        created_at: backup.ts.and_utc(),
+        sha256: settings_bytes_sha256(bytes),
+    }
+}
+
+fn migration_sha256(
+    audit: &Path,
+    path: &Path,
+    scope: ConfigLayerSource,
+    backup: &BackupEntry,
+) -> io::Result<Option<String>> {
+    match fs::symlink_metadata(audit) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "migration audit must be a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut expected = None;
+    for line in BufReader::new(fs::File::open(audit)?).split(b'\n') {
+        let line = line?;
+        let Some(record) = std::str::from_utf8(&line)
+            .ok()
+            .and_then(|line| kiana_json::js_parse::parse(line).ok())
+        else {
+            continue;
+        };
+        let field = |key| record.get(key).and_then(Value::as_str);
+        if field("action") == Some("migrate")
+            && field("scope") == Some(scope.as_str())
+            && field("path").map(Path::new) == Some(path)
+            && field("backup").map(Path::new) == Some(backup.path.as_path())
+            && field("sha256Before") == Some(backup.sha256.as_str())
+        {
+            expected = field("sha256After").map(str::to_owned);
+        }
+    }
+    Ok(expected)
+}
+
+fn check_rollback_cancelled(cancel: &CancellationToken) -> Result<(), RollbackError> {
+    if cancel.is_cancelled() {
+        return Err(RollbackError::Cancelled);
+    }
+    Ok(())
+}
+
+fn read_settings_version(bytes: &[u8]) -> Option<u64> {
+    let value = kiana_json::js_parse::parse(&strip_bom(std::str::from_utf8(bytes).ok()?)).ok()?;
+    settings_version(&value).ok()
+}
+
+pub(super) fn settings_bytes_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 pub(super) fn settings_version(value: &Value) -> Result<u64, VersioningError> {

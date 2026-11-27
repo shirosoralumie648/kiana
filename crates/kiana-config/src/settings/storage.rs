@@ -38,7 +38,7 @@
 //!   的 `Mutex`（文件不存在的只读调用不取锁）。
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -283,14 +283,14 @@ pub(crate) fn join_path(base: &str, parts: &[&str]) -> String {
 // ---------------------------------------------------------------------------
 
 /// 在原子写所用的锁内读取原始字节，并执行包括写后操作在内的回调。
-pub(super) fn with_lock_atomic_file<T>(
+pub(super) fn with_lock_atomic_file<T, E: From<SettingsStorageError>>(
     path: &Path,
     follow_symlink: bool,
-    f: impl FnOnce(&Path, Option<Vec<u8>>) -> Result<T, SettingsStorageError>,
-) -> Result<T, SettingsStorageError> {
+    f: impl FnOnce(&Path, Option<Vec<u8>>) -> Result<T, E>,
+) -> Result<T, E> {
     let parent = settings_parent(path);
     fs::create_dir_all(parent).map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
-    let _guard = acquire_lock_sync_with_retry(path)?;
+    let _guard = acquire_lock_sync_with_retry(path).map_err(SettingsStorageError::from)?;
     // 全局配置可以通过符号链接管理，替换目标时仍使用配置路径的锁。
     let target = if follow_symlink && path.is_symlink() {
         Some(
@@ -304,12 +304,13 @@ pub(super) fn with_lock_atomic_file<T>(
     let current = match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() => Some(read_settings_bytes(target)?),
         Ok(_) => {
-            return Err(Box::new(FsStorageError {
+            let error: SettingsStorageError = Box::new(FsStorageError {
                 message: format!("{} must be a regular settings file", target.display()),
-            }));
+            });
+            return Err(error.into());
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(node_fs_error_with_path(&error, "stat", target)),
+        Err(error) => return Err(node_fs_error_with_path(&error, "stat", target).into()),
     };
     f(target, current)
 }
@@ -353,14 +354,28 @@ pub(super) fn backup_settings_version(
     }
 }
 
-pub(super) fn retain_settings_version_backups(path: &Path) -> io::Result<()> {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SettingsVersionBackup {
+    pub ts: chrono::NaiveDateTime,
+    index: u64,
+    pub version: u64,
+    pub path: PathBuf,
+}
+
+/// 查找 S5 命名的常规文件，按时间和同毫秒的编号从新到旧排列。
+pub(super) fn find_settings_version_backups(path: &Path) -> io::Result<Vec<SettingsVersionBackup>> {
     let Some(name) = path.file_name() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let mut prefix = name.to_os_string();
     prefix.push(".bak.v");
     let mut backups = Vec::new();
-    for entry in fs::read_dir(settings_parent(path))? {
+    let entries = match fs::read_dir(settings_parent(path)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(backups),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some((version, suffix)) = name
@@ -378,13 +393,36 @@ pub(super) fn retain_settings_version_backups(path: &Path) -> io::Result<()> {
             index.parse::<u64>(),
         ) && entry.file_type()?.is_file()
         {
-            backups.push((ts, index, version, entry.path()));
+            backups.push(SettingsVersionBackup {
+                ts,
+                index,
+                version,
+                path: entry.path(),
+            });
         }
     }
-    backups.sort_unstable();
+    backups.sort_unstable_by(|left, right| right.cmp(left));
+    Ok(backups)
+}
+
+pub(super) fn retain_settings_version_backups(path: &Path) -> io::Result<()> {
+    retain_settings_version_backups_protecting(path, None)
+}
+
+pub(super) fn retain_settings_version_backups_protecting(
+    path: &Path,
+    keep: Option<&Path>,
+) -> io::Result<()> {
+    let backups = find_settings_version_backups(path)?;
     let excess = backups.len().saturating_sub(3);
-    for (_, _, _, backup) in backups.into_iter().take(excess) {
-        fs::remove_file(backup)?;
+    // 强制回滚必须留下被覆盖的字节，系统时钟回拨时也不能删掉新建的备份。
+    for backup in backups
+        .into_iter()
+        .rev()
+        .filter(|backup| keep != Some(backup.path.as_path()))
+        .take(excess)
+    {
+        fs::remove_file(backup.path)?;
     }
     Ok(())
 }
@@ -403,7 +441,7 @@ pub(super) fn append_migration_audit(
         .into());
     }
     let mut options = fs::OpenOptions::new();
-    options.append(true).create(true);
+    options.read(true).append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -412,13 +450,24 @@ pub(super) fn append_migration_audit(
     }
     let mut file = options.open(path)?;
     set_private_permissions(&file)?;
-    line.push('\n');
     let length = file.metadata()?.len();
-    if let Err(error) = file.write_all(line.as_bytes()) {
+    if length != 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        // 截断的旧记录保留在原处，新记录仍从独立的 JSON 行开始。
+        if last[0] != b'\n' {
+            line.insert(0, '\n');
+        }
+    }
+    line.push('\n');
+    if let Err(error) = file
+        .write_all(line.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         let _ = file.set_len(length);
         return Err(error.into());
     }
-    file.sync_all()?;
     Ok(())
 }
 
