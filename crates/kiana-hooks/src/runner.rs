@@ -17,7 +17,7 @@ use crate::config::{
 use crate::error::HookError;
 use crate::event::{HookDecision, HookEvent, HookSource};
 use crate::http::{self, CompiledHttpPolicy, HttpHookPolicy};
-use crate::input::HookInput;
+use crate::input::{HookInput, POLICY_SETTINGS_SOURCE};
 use crate::matcher::HookMatcher;
 use crate::output::{HookJsonOutput, ParsedStdout, escape_additional_context, parse_stdout};
 
@@ -95,7 +95,7 @@ struct RegisteredHook {
     handler: HookHandlerConfig,
 }
 
-/// Hook 注册表：按来源收集配置，查询时按 `local > project > user` 排序。
+/// Hook 注册表：按来源收集配置，查询时按 `local → project → user → policy` 排序。
 #[derive(Debug, Clone, Default)]
 pub struct HookRegistry {
     hooks: Vec<RegisteredHook>,
@@ -470,7 +470,23 @@ impl HookRunner {
         // `updatedInput` 是顺序替换后的最终参数；即使最终 deny，也保留最后一次改写，
         // 由调用方决定是否使用（deny 时不应使用）。没有任何 hook 改写时为 `None`。
         outcome.updated_input = updated_input;
+        self.downgrade_policy_config_change(input, &mut outcome);
         Ok(outcome)
+    }
+
+    fn downgrade_policy_config_change(&self, input: &HookInput, outcome: &mut HookOutcome) {
+        if outcome.event != HookEvent::ConfigChange
+            || input.source.as_deref() != Some(POLICY_SETTINGS_SOURCE)
+            || outcome.decision == HookDecision::Passthrough
+        {
+            return;
+        }
+        outcome.decision = HookDecision::Passthrough;
+        outcome.reason = None;
+        outcome.warnings.push(
+            "policy settings hooks cannot block config changes; decision downgraded to passthrough"
+                .to_string(),
+        );
     }
 
     fn validate_input(&self, input: &HookInput) -> Result<(), HookError> {

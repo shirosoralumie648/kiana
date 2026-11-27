@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use crate::event::HookEvent;
 
+/// 策略层（管理员）配置变更在 hook stdin 里的 `source` 值（Claude Code 兼容）。
+pub const POLICY_SETTINGS_SOURCE: &str = "policy_settings";
+
 /// 传给 hook 的事件输入。
 ///
 /// 序列化后写入 command hook 的 stdin，或作为 HTTP hook 的 POST body。
@@ -38,7 +41,7 @@ pub struct HookInput {
     /// 用户提交的原始 prompt（`UserPromptSubmit`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    /// 会话启动来源，例如 `startup` / `resume` / `clear` / `compact`。
+    /// 会话启动来源（如 `startup` / `resume` / `clear` / `compact`）或配置变更来源。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// 结束 / 拒绝原因（`SessionEnd` / `PermissionDenied`）。
@@ -50,6 +53,9 @@ pub struct HookInput {
     /// 压缩自定义指令（`PreCompact`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_instructions: Option<String>,
+    /// 发生变更的配置文件路径（`ConfigChange`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 impl HookInput {
@@ -70,6 +76,7 @@ impl HookInput {
             reason: None,
             trigger: None,
             custom_instructions: None,
+            file_path: None,
         }
     }
 
@@ -114,7 +121,7 @@ impl HookInput {
         self
     }
 
-    /// 设置会话启动来源。
+    /// 设置会话启动或配置变更来源。
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
         self
@@ -138,6 +145,12 @@ impl HookInput {
         self
     }
 
+    /// 设置变更文件路径。
+    pub fn with_file_path(mut self, path: impl Into<String>) -> Self {
+        self.file_path = Some(path.into());
+        self
+    }
+
     /// 当前事件 matcher 应该匹配的字段值。
     pub fn matcher_subject(&self) -> Option<&str> {
         match self.hook_event_name {
@@ -145,7 +158,7 @@ impl HookInput {
             | HookEvent::PostToolUse
             | HookEvent::PostToolUseFailure
             | HookEvent::PermissionDenied => self.tool_name.as_deref(),
-            HookEvent::SessionStart => self.source.as_deref(),
+            HookEvent::SessionStart | HookEvent::ConfigChange => self.source.as_deref(),
             HookEvent::SessionEnd => self.reason.as_deref(),
             HookEvent::PreCompact | HookEvent::PostCompact => self.trigger.as_deref(),
             HookEvent::UserPromptSubmit | HookEvent::Stop => None,
@@ -195,5 +208,21 @@ mod tests {
 
         let prompt = HookInput::new(HookEvent::UserPromptSubmit, "s", "/p").with_prompt("hi");
         assert_eq!(prompt.matcher_subject(), None);
+    }
+
+    #[test]
+    fn serializes_config_change_fields() {
+        let input = HookInput::new(HookEvent::ConfigChange, "s1", "/project");
+        let value: Value = serde_json::from_str(&input.to_json_string()).unwrap();
+        assert!(value.get("file_path").is_none());
+
+        let input = input
+            .with_source("project_settings")
+            .with_file_path("/project/.kiana/settings.json");
+        let value: Value = serde_json::from_str(&input.to_json_string()).unwrap();
+        assert_eq!(value["hook_event_name"], "ConfigChange");
+        assert_eq!(value["source"], "project_settings");
+        assert_eq!(value["file_path"], "/project/.kiana/settings.json");
+        assert_eq!(input.matcher_subject(), Some("project_settings"));
     }
 }

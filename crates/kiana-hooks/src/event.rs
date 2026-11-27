@@ -30,11 +30,13 @@ pub enum HookEvent {
     PreCompact,
     /// 压缩后。
     PostCompact,
+    /// 配置热加载检测到外部变更时（在应用变更之前）。
+    ConfigChange,
 }
 
 impl HookEvent {
     /// 全部事件，顺序稳定，便于 UI / 文档遍历。
-    pub const ALL: [HookEvent; 10] = [
+    pub const ALL: [HookEvent; 11] = [
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::PostToolUseFailure,
@@ -45,6 +47,7 @@ impl HookEvent {
         HookEvent::Stop,
         HookEvent::PreCompact,
         HookEvent::PostCompact,
+        HookEvent::ConfigChange,
     ];
 
     /// 配置 / stdin 中的名字。
@@ -60,6 +63,7 @@ impl HookEvent {
             HookEvent::Stop => "Stop",
             HookEvent::PreCompact => "PreCompact",
             HookEvent::PostCompact => "PostCompact",
+            HookEvent::ConfigChange => "ConfigChange",
         }
     }
 
@@ -81,7 +85,7 @@ impl HookEvent {
             | HookEvent::PostToolUse
             | HookEvent::PostToolUseFailure
             | HookEvent::PermissionDenied => Some("tool_name"),
-            HookEvent::SessionStart => Some("source"),
+            HookEvent::SessionStart | HookEvent::ConfigChange => Some("source"),
             HookEvent::SessionEnd => Some("reason"),
             HookEvent::PreCompact | HookEvent::PostCompact => Some("trigger"),
             HookEvent::UserPromptSubmit | HookEvent::Stop => None,
@@ -96,6 +100,7 @@ impl HookEvent {
                 | HookEvent::UserPromptSubmit
                 | HookEvent::Stop
                 | HookEvent::PreCompact
+                | HookEvent::ConfigChange
         )
     }
 
@@ -164,7 +169,7 @@ impl FromStr for HookEvent {
 
 /// Hook 配置来源。
 ///
-/// 优先级数值越小越先执行：local (0) → project (1) → user (2)。
+/// 按优先级数值从小到大执行，顺序为 local (0) → project (1) → user (2) → policy (3)。
 /// `Local` / `Project` 来自项目目录，项目未受信时必须整体丢弃。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -176,6 +181,9 @@ pub enum HookSource {
     Project,
     /// `~/.kiana/.../settings.json`（用户全局）。
     User,
+    /// 管理员策略层（System / Managed / Enterprise 配置里的 hooks）。
+    /// 不需要项目信任，执行顺序在 user 之后。
+    Policy,
 }
 
 impl HookSource {
@@ -185,6 +193,7 @@ impl HookSource {
             HookSource::Local => 0,
             HookSource::Project => 1,
             HookSource::User => 2,
+            HookSource::Policy => 3,
         }
     }
 
@@ -199,6 +208,7 @@ impl HookSource {
             HookSource::Local => "local",
             HookSource::Project => "project",
             HookSource::User => "user",
+            HookSource::Policy => "policy",
         }
     }
 }
@@ -248,5 +258,30 @@ impl HookDecision {
     /// 是否是 deny。
     pub fn is_denied(self) -> bool {
         matches!(self, HookDecision::Deny)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_change_event_contract() {
+        let event = HookEvent::ConfigChange;
+        assert_eq!(HookEvent::ALL.len(), 11);
+        assert_eq!(HookEvent::ALL[10], event);
+        assert_eq!(event.as_str(), "ConfigChange");
+        assert_eq!(HookEvent::from_name("ConfigChange"), Some(event));
+        assert_eq!(HookEvent::from_name("configchange"), Some(event));
+        assert_eq!(event.matcher_field(), Some("source"));
+        assert!(event.blocks_on_exit_two());
+        assert!(!event.feedback_on_exit_two());
+        assert!(!event.plain_stdout_is_context());
+        assert!(!event.accepts_additional_context());
+        assert!(!event.requires_tool_name());
+
+        assert_eq!(HookSource::Policy.priority(), 3);
+        assert!(!HookSource::Policy.requires_trust());
+        assert_eq!(HookSource::Policy.as_str(), "policy");
     }
 }

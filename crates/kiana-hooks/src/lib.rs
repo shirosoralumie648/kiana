@@ -18,12 +18,12 @@
 //! 支持 [`HookEvent`]：
 //! `PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionDenied`、
 //! `UserPromptSubmit`、`SessionStart`、`SessionEnd`、`Stop`、`PreCompact`、
-//! `PostCompact`。每个事件能匹配的字段不同：
+//! `PostCompact`、`ConfigChange`。每个事件能匹配的字段不同：
 //!
 //! | 事件 | matcher 匹配对象 |
 //! |---|---|
 //! | `PreToolUse` / `PostToolUse` / `PostToolUseFailure` / `PermissionDenied` | `tool_name` |
-//! | `SessionStart` | `source` |
+//! | `SessionStart` / `ConfigChange` | `source` |
 //! | `SessionEnd` | `reason` |
 //! | `PreCompact` / `PostCompact` | `trigger` |
 //! | `UserPromptSubmit` / `Stop` | 无（配置了 matcher 也视为匹配全部） |
@@ -62,7 +62,7 @@
 //! 每个 hook 从 stdin 收到一行 JSON（[`HookInput`]）：
 //! `session_id`、`cwd`、`hook_event_name`、`transcript_path`、`permission_mode`，
 //! 以及按事件出现的 `tool_name` / `tool_input` / `tool_response` / `error` /
-//! `prompt` / `source` / `reason` / `trigger` / `custom_instructions`。
+//! `prompt` / `source` / `reason` / `trigger` / `custom_instructions` / `file_path`。
 //! `cwd` 与进程工作目录都固定为项目根（`HookRunnerConfig::project_root`）。
 //!
 //! ## 退出码
@@ -75,9 +75,9 @@
 //! | 超时 | 杀掉整个进程组，按警告处理 |
 //!
 //! 退出码 2 的“阻塞”按事件解释：`PreToolUse` 拒绝工具调用，`UserPromptSubmit`
-//! 阻止提交，`Stop` 阻止结束回合，`PreCompact` 阻止压缩；`PostToolUse` /
-//! `PostToolUseFailure` / `PermissionDenied` 把 stderr 作为模型反馈；`SessionStart` /
-//! `SessionEnd` / `PostCompact` 忽略阻塞，只记警告。
+//! 阻止提交，`Stop` 阻止结束回合，`PreCompact` 阻止压缩，`ConfigChange` 可阻止应用配置变更。
+//! `PostToolUse` / `PostToolUseFailure` / `PermissionDenied` 把 stderr 作为模型反馈。
+//! `SessionStart` / `SessionEnd` / `PostCompact` 忽略阻塞，只记警告。
 //!
 //! ## stdout JSON
 //!
@@ -89,7 +89,7 @@
 //!
 //! # 顺序与聚合
 //!
-//! - 来源优先级：`local > project > user`（[`HookSource::priority`]）；
+//! - 来源执行顺序为 `local → project → user → policy`（[`HookSource::priority`]）。
 //! - 同一来源内按配置声明顺序执行（先 matcher 组顺序，再组内 `hooks` 顺序）；
 //! - 决策按 `deny > ask > allow > passthrough` 合并，任一 deny 胜出；
 //! - `updatedInput` **整体替换**当前工具参数，并顺序传给后续 hook：第二个 hook
@@ -103,7 +103,9 @@
 //!
 //! # 安全边界
 //!
-//! - **trust gating**：`Project` / `Local` 来源在项目未受信时整体丢弃；
+//! - 项目未受信时丢弃 `Project` / `Local` 来源的 hooks。`Policy` 来源无需项目信任。
+//! - **策略配置变更**不可被 hook 阻塞。`ConfigChange` 事件的 `source` 为 `policy_settings` 时，
+//!   非 `Passthrough` 决策降级为 `Passthrough` 并记录一条警告。
 //! - **环境变量白名单**：command hook 只拿到 [`DEFAULT_HOOK_ENV_ALLOWLIST`] 中的变量，
 //!   以及本 crate 注入的 `KIANA_PROJECT_DIR` / `KIANA_HOOK_EVENT` /
 //!   `KIANA_HOOK_SOURCE` / `KIANA_HOOK_DEPTH`；API key 等默认不可见；
@@ -184,7 +186,7 @@ pub use config::{
 pub use error::HookError;
 pub use event::{HookDecision, HookEvent, HookSource};
 pub use http::HttpHookPolicy;
-pub use input::HookInput;
+pub use input::{HookInput, POLICY_SETTINGS_SOURCE};
 pub use matcher::{HookMatcher, MatcherError};
 pub use output::{
     HookJsonOutput, HookSpecificOutput, ParsedStdout, escape_additional_context, parse_stdout,

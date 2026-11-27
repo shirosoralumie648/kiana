@@ -14,7 +14,8 @@ use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
 use kiana_ai::types::{Message, StopReason, ToolResultMessage};
-use kiana_hooks::HookEvent;
+use kiana_config::settings::{ConfigPaths, SettingsManager};
+use kiana_hooks::{HookAuditOutcome, HookEvent, HookSource};
 use kiana_session::agent_session::{AgentSession, PromptOptions};
 use serde_json::{Value, json};
 
@@ -232,6 +233,69 @@ async fn pre_tool_use_exit_two_blocks_before_execution() {
             }),
             "deny should be audited as blocked: {audit:?}"
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn policy_layer_hooks_are_loaded_even_when_project_is_untrusted() {
+    run(async {
+        let project = tempfile::tempdir().expect("settings project");
+        let paths = ConfigPaths {
+            system_dir: project.path().join("system"),
+            managed_settings: project.path().join("managed-settings.json"),
+            enterprise_settings: project.path().join("enterprise-settings.json"),
+            user_settings: project.path().join("settings.json"),
+        };
+        let settings = json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "printf 'managed blocks' >&2; exit 2"
+                    }]
+                }]
+            }
+        });
+        std::fs::write(&paths.managed_settings, kiana_json::stringify(&settings))
+            .expect("write managed settings");
+
+        let cwd = project.path().to_string_lossy();
+        let manager =
+            SettingsManager::create_with_config_paths(&cwd, &cwd, Default::default(), &paths);
+        manager.set_project_trusted(false);
+        let manager_for_assertion = manager.clone();
+        let harness = create_harness(HarnessOptions {
+            settings_manager: Some(manager),
+            ..Default::default()
+        })
+        .await;
+        assert!(!manager_for_assertion.is_project_trusted());
+        harness.set_responses(vec![
+            tool_call_step("touch .should-not-exist"),
+            text_step("done"),
+        ]);
+
+        harness
+            .session
+            .prompt("run it".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        let results = tool_results(&harness.session);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error);
+        assert!(tool_result_text(&results[0]).contains("managed blocks"));
+        assert!(!harness.temp_dir.path().join(".should-not-exist").exists());
+
+        let audit = harness.session.hook_audit_records();
+        assert!(audit.iter().any(|record| {
+            record.event == HookEvent::PreToolUse
+                && record.source == HookSource::Policy
+                && record.outcome == HookAuditOutcome::Blocked
+        }));
         harness.cleanup();
     })
     .await;

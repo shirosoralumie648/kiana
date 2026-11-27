@@ -778,6 +778,164 @@ async fn event_specific_exit_two_semantics() {
 }
 
 #[tokio::test]
+async fn config_change_hook_exit_two_denies() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let file_path = root.join(".kiana/settings.json");
+    let mut registry = HookRegistry::new();
+    add_source(
+        &mut registry,
+        HookSource::Project,
+        json!({"ConfigChange": [{"hooks": [command_hook(
+            "cat > stdin.json; printf 'settings blocked' >&2; exit 2"
+        )]}]}),
+        true,
+    );
+    let runner = build_runner(registry, root);
+
+    let input = HookInput::new(HookEvent::ConfigChange, "session-7", root.to_string_lossy())
+        .with_source("project_settings")
+        .with_file_path(file_path.to_string_lossy());
+    let outcome = runner.run_event(&input).await.unwrap();
+
+    assert_eq!(outcome.decision, HookDecision::Deny);
+    assert_eq!(outcome.blocking_error(), Some("settings blocked"));
+    assert_eq!(outcome.runs.len(), 1);
+    assert_eq!(outcome.runs[0].outcome, HookAuditOutcome::Blocked);
+
+    let stdin_json = std::fs::read_to_string(root.join("stdin.json")).unwrap();
+    let stdin = kiana_json::parse(&stdin_json).unwrap();
+    assert_eq!(stdin["hook_event_name"], "ConfigChange");
+    assert_eq!(stdin["source"], "project_settings");
+    assert_eq!(stdin["file_path"], file_path.to_string_lossy().as_ref());
+    assert_eq!(stdin["cwd"], root.to_string_lossy().as_ref());
+    assert_eq!(stdin["session_id"], "session-7");
+    assert!(stdin.get("permission_mode").is_none());
+    assert!(stdin.get("tool_name").is_none());
+}
+
+#[tokio::test]
+async fn config_change_hook_timeout_is_warning() {
+    let temp = TempDir::new().unwrap();
+    let runner = user_runner(
+        json!({"ConfigChange": [{"hooks": [
+            {"type": "command", "command": "sleep 5", "timeout": 0.2}
+        ]}]}),
+        temp.path(),
+    );
+    let input = HookInput::new(
+        HookEvent::ConfigChange,
+        "session-7",
+        temp.path().to_string_lossy(),
+    )
+    .with_source("project_settings");
+    let outcome = runner.run_event(&input).await.unwrap();
+
+    assert_eq!(outcome.decision, HookDecision::Passthrough);
+    assert_eq!(outcome.blocking_error(), None);
+    assert_eq!(outcome.runs.len(), 1);
+    assert_eq!(outcome.runs[0].outcome, HookAuditOutcome::Timeout);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("timed out")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[tokio::test]
+async fn policy_config_change_hook_cannot_block() {
+    let temp = TempDir::new().unwrap();
+    let mut registry = HookRegistry::new();
+    let decision = kiana_json::stringify(&json!({"decision": "deny", "reason": "managed says no"}));
+    let command = format!("printf '%s' '{decision}'");
+    let hooks = json!({"ConfigChange": [{"hooks": [command_hook(&command)]}]});
+    add_source(&mut registry, HookSource::Policy, hooks.clone(), false);
+    add_source(&mut registry, HookSource::Project, hooks, true);
+    let runner = build_runner(registry, temp.path());
+
+    let input = HookInput::new(
+        HookEvent::ConfigChange,
+        "session-7",
+        temp.path().to_string_lossy(),
+    )
+    .with_source(kiana_hooks::POLICY_SETTINGS_SOURCE);
+    let outcome = runner.run_event(&input).await.unwrap();
+
+    assert_eq!(outcome.runs.len(), 2);
+    assert_eq!(outcome.runs[0].source, HookSource::Project);
+    assert_eq!(outcome.runs[1].source, HookSource::Policy);
+    assert_eq!(outcome.decision, HookDecision::Passthrough);
+    assert_eq!(outcome.reason, None);
+    assert_eq!(outcome.warnings.len(), 1);
+    assert!(outcome.warnings[0].contains("downgraded"));
+    assert_eq!(outcome.blocking_error(), None);
+}
+
+#[tokio::test]
+async fn policy_hooks_can_still_deny_tool_events() {
+    let temp = TempDir::new().unwrap();
+    let mut registry = HookRegistry::new();
+    add_source(
+        &mut registry,
+        HookSource::Policy,
+        json!({"PreToolUse": [{"hooks": [command_hook("exit 2")]}]}),
+        false,
+    );
+    let runner = build_runner(registry, temp.path());
+    let outcome = runner
+        .run_event(&pre_tool_input(temp.path(), "bash", json!({})))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.decision, HookDecision::Deny);
+}
+
+#[tokio::test]
+async fn config_change_matcher_filters_on_source() {
+    let temp = TempDir::new().unwrap();
+    let mut registry = HookRegistry::new();
+    add_source(
+        &mut registry,
+        HookSource::Policy,
+        json!({"ConfigChange": [{
+            "matcher": kiana_hooks::POLICY_SETTINGS_SOURCE,
+            "hooks": [command_hook("exit 0")]
+        }]}),
+        false,
+    );
+    add_source(
+        &mut registry,
+        HookSource::Project,
+        json!({"ConfigChange": [{
+            "matcher": "project_settings",
+            "hooks": [command_hook("exit 0")]
+        }]}),
+        true,
+    );
+    let runner = build_runner(registry, temp.path());
+
+    for (source, hook_source) in [
+        (kiana_hooks::POLICY_SETTINGS_SOURCE, HookSource::Policy),
+        ("project_settings", HookSource::Project),
+    ] {
+        let input = HookInput::new(
+            HookEvent::ConfigChange,
+            "session-7",
+            temp.path().to_string_lossy(),
+        )
+        .with_source(source);
+        let outcome = runner.run_event(&input).await.unwrap();
+
+        assert_eq!(outcome.runs.len(), 1);
+        assert_eq!(outcome.runs[0].source, hook_source);
+        assert!(outcome.warnings.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn invalid_json_output_only_warns() {
     let temp = TempDir::new().unwrap();
     let runner = user_runner(

@@ -186,12 +186,11 @@ impl HookAuditSink for SessionHookAudit {
 
 /// 从分层配置构建 hook runner。
 ///
-/// 逐层 `add_source` 保留 `local > project > user` 的来源优先级；不能从合并后的
-/// 有效配置读 `hooks`，因为第 3 周的数组 concat 会丢失每条 hook 的来源。
+/// 逐层 `add_source` 保留 `local → project → user → policy` 的执行顺序和每条 hook 的来源。
 ///
-/// `allowManagedHooksOnly` 为真时，`kiana-hooks` 目前没有 `Managed` 来源，无法表达
-/// “只允许管理员 hook”；按 handoff §11 的最安全做法整体停用，并把原因写入诊断。
+/// `allowManagedHooksOnly` 为真时，整体停用 hooks，并把原因写入诊断。
 /// 设置管理器跳过未受信项目的 Project/Local 层，`add_source` 同样接收项目的信任状态。
+/// 策略层（System、Managed、Enterprise）的 hooks 不需要项目信任。
 pub(super) fn build_hook_runner(
     layers: &ConfigLayers,
     effective: &MergedConfig,
@@ -212,10 +211,12 @@ pub(super) fn build_hook_runner(
     let mut registry = HookRegistry::new();
     for layer in layers.layers() {
         let source = match layer.source {
+            ConfigLayerSource::System
+            | ConfigLayerSource::Managed
+            | ConfigLayerSource::Enterprise => HookSource::Policy,
             ConfigLayerSource::User => HookSource::User,
             ConfigLayerSource::Project => HookSource::Project,
             ConfigLayerSource::Local => HookSource::Local,
-            // System/Managed/Enterprise 没有对应的 HookSource；见函数文档。
             _ => continue,
         };
         let hooks = layer.value.get("hooks").cloned().unwrap_or(JsonValue::Null);
