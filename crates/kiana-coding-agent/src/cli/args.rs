@@ -42,13 +42,18 @@
 //! 由 TS 参考实现生成）：模板中的空格、换行、选项顺序都不能调整；扩展 flag 段由运行时
 //! 拼接，见私有函数 `extension_flags_text`。
 
+use std::path::Path;
+
 use indexmap::IndexMap;
 use kiana_agent_core::types::ThinkingLevel;
 use kiana_config::settings::TuiMode;
 use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
 use kiana_config::settings::tools::get_tool_list_error;
 use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
-use kiana_permissions::{PermissionMode, RuleDecision, parse_cli_rule};
+use kiana_permissions::path_glob::compile;
+use kiana_permissions::{
+    GlobRoots, PermissionMode, PermissionRule, RuleDecision, RuleSeverity, parse_rule_spec,
+};
 use kiana_tui::text::trim_js;
 
 use crate::cli::setup::{Output, Style};
@@ -189,10 +194,12 @@ pub struct Args {
     pub no_builtin_tools: bool,
     /// `--permission-mode`：覆盖 settings/env 的权限模式。
     pub permission_mode: Option<PermissionMode>,
-    /// `--allow`（可多次）：放行规则，语法见 `kiana_permissions::parse_cli_rule`。
+    /// `--allow`（可多次）：放行规则，语法见 `kiana_permissions::parse_rule_spec`。
     pub permission_allow: Vec<String>,
     /// `--deny`（可多次）：拒绝规则。
     pub permission_deny: Vec<String>,
+    /// `--ask`（可多次）：要求审批的规则。
+    pub permission_ask: Vec<String>,
     /// `--yes` / `-y`：print/json 无头模式下把 `Ask` 当作 `Allow once` 自动批准。
     ///
     /// 只在 `-p` / `--mode json` 的 print/json 路径生效；不是 `bypass`——`Deny` 规则、
@@ -325,6 +332,44 @@ fn push_warning(result: &mut Args, message: impl Into<String>) {
     });
 }
 
+fn push_permission_rule(result: &mut Args, value: &str, decision: RuleDecision) {
+    let rules = match decision {
+        RuleDecision::Allow => &mut result.permission_allow,
+        RuleDecision::Deny => &mut result.permission_deny,
+        RuleDecision::Ask => &mut result.permission_ask,
+    };
+    rules.push(value.to_owned());
+
+    let outcome = parse_rule_spec(value, decision);
+    let mut errors = outcome
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == RuleSeverity::Error)
+        .map(|diagnostic| diagnostic.summary())
+        .collect::<Vec<_>>();
+    // 用固定的绝对根检查 glob 语法，保持参数解析不依赖当前目录或环境变量。
+    let root = Path::new(if cfg!(windows) { "C:/" } else { "/" });
+    let roots = GlobRoots {
+        workspace_root: Some(root),
+        home: Some(root),
+    };
+    if errors.is_empty()
+        && let Some(PermissionRule::PathGlob { pattern, .. }) = &outcome.rule
+        && let Err(diagnostic) = compile(pattern, &roots)
+    {
+        errors.push(diagnostic.summary());
+    }
+    let option = decision.as_str();
+    if !errors.is_empty() {
+        push_error(
+            result,
+            format!("Invalid --{option} rule \"{value}\": {}", errors.join("; ")),
+        );
+    } else if outcome.rule.is_none() {
+        push_error(result, format!("Invalid --{option} rule \"{value}\""));
+    }
+}
+
 /// 逗号分割 → JS `trim()` → 过滤空串（`--models` / `--tools` / `--exclude-tools`）。
 fn split_list(value: &str) -> Vec<String> {
     value
@@ -355,9 +400,9 @@ fn split_list(value: &str) -> Vec<String> {
 ///   消息，因此 `-p "---\ntitle: ..."` 这类 YAML frontmatter 不会被当成选项。
 /// - `--list-models` 的可选搜索值必须不以 `-`/`@` 开头，否则退化为
 ///   [`ListModelsArg::True`]。
-/// - `--permission-mode` / `--allow` / `--deny` / `--add-dir` 的取值不能以 `-` 开头
-///   （`--flag=value` 形式除外）：缺值或后面紧跟另一个选项时记 error 诊断，且不消费
-///   该选项，后面的 flag 继续按正常流程解析。
+/// - `--permission-mode` / `--allow` / `--deny` / `--ask` / `--add-dir` 的取值不能
+///   以 `-` 开头（`--flag=value` 形式除外）：缺值或后面紧跟另一个选项时记 error
+///   诊断，且不消费该选项，后面的 flag 继续按正常流程解析。
 /// - 未知长选项：`--x=v` 一定取 `v`（`v` 可为空串）；`--x v` 仅在 `v` 不以
 ///   `-`/`@` 开头时消费 `v`，否则记 `Bool(true)` 且 `v` 留给后续分支。
 pub fn parse_args(args: &[String]) -> Args {
@@ -527,36 +572,34 @@ pub fn parse_args(args: &[String]) -> Args {
                 ),
             }
         } else if let Some(value) = arg.strip_prefix("--allow=") {
-            if parse_cli_rule(value, RuleDecision::Allow).is_none() {
-                push_error(&mut result, format!("Invalid --allow rule \"{value}\""));
-            }
-            result.permission_allow.push(value.to_string());
+            push_permission_rule(&mut result, value, RuleDecision::Allow);
         } else if arg == "--allow" {
             match args.get(i + 1) {
                 Some(next) if !next.starts_with('-') => {
                     i += 1;
-                    if parse_cli_rule(next, RuleDecision::Allow).is_none() {
-                        push_error(&mut result, format!("Invalid --allow rule \"{next}\""));
-                    }
-                    result.permission_allow.push(next.clone());
+                    push_permission_rule(&mut result, next, RuleDecision::Allow);
                 }
                 _ => push_error(&mut result, "--allow requires a rule value"),
             }
         } else if let Some(value) = arg.strip_prefix("--deny=") {
-            if parse_cli_rule(value, RuleDecision::Deny).is_none() {
-                push_error(&mut result, format!("Invalid --deny rule \"{value}\""));
-            }
-            result.permission_deny.push(value.to_string());
+            push_permission_rule(&mut result, value, RuleDecision::Deny);
         } else if arg == "--deny" {
             match args.get(i + 1) {
                 Some(next) if !next.starts_with('-') => {
                     i += 1;
-                    if parse_cli_rule(next, RuleDecision::Deny).is_none() {
-                        push_error(&mut result, format!("Invalid --deny rule \"{next}\""));
-                    }
-                    result.permission_deny.push(next.clone());
+                    push_permission_rule(&mut result, next, RuleDecision::Deny);
                 }
                 _ => push_error(&mut result, "--deny requires a rule value"),
+            }
+        } else if let Some(value) = arg.strip_prefix("--ask=") {
+            push_permission_rule(&mut result, value, RuleDecision::Ask);
+        } else if arg == "--ask" {
+            match args.get(i + 1) {
+                Some(next) if !next.starts_with('-') => {
+                    i += 1;
+                    push_permission_rule(&mut result, next, RuleDecision::Ask);
+                }
+                _ => push_error(&mut result, "--ask requires a rule value"),
             }
         } else if let Some(value) = arg.strip_prefix("--add-dir=") {
             if value.is_empty() {
@@ -839,6 +882,7 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
   --allow <rule>                 Allow a tool/command/path rule (can be used multiple times)
   --deny <rule>                  Deny a tool/command/path rule (can be used multiple times)
+  --ask <rule>                   Require approval for a tool/command/path rule (can be used multiple times)
   --yes, -y                      Auto-approve Ask in -p/--mode json as Allow once (Deny and rules still apply; not bypass)
   --add-dir <dir>                Add a writable workspace root (can be used multiple times)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max

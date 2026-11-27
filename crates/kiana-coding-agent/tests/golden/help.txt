@@ -49,6 +49,7 @@ Options:
   --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
   --allow <rule>                 Allow a tool/command/path rule (can be used multiple times)
   --deny <rule>                  Deny a tool/command/path rule (can be used multiple times)
+  --ask <rule>                   Require approval for a tool/command/path rule (can be used multiple times)
   --yes, -y                      Auto-approve Ask in -p/--mode json as Allow once (Deny and rules still apply; not bypass)
   --add-dir <dir>                Add a writable workspace root (can be used multiple times)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max

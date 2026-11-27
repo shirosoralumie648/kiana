@@ -4,12 +4,18 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
+use kiana_core::json::stringify_js_value;
+use serde_json::{Map, Value};
+
 use crate::command;
 use crate::domain::normalize_domain_host;
 use crate::mode::PermissionMode;
 use crate::path_glob::{CompiledGlob, GlobRoots, PathGlobPattern, compile, parse_glob};
 use crate::request::{ActionKind, PermissionRequest, path_is_inside};
-use crate::rule_parse::{RuleDiagnostic, RuleDisposition, RuleSeverity, parse_rule_spec};
+use crate::rule_parse::{
+    RULE_DIAGNOSTIC_RAW_LIMIT, RuleDiagnostic, RuleDisposition, RuleParseOutcome, RuleSeverity,
+    parse_rule_spec,
+};
 
 /// 单条规则的决策。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -372,7 +378,7 @@ impl PermissionRule {
         }
     }
 
-    /// 规则的 JSON 形态（写回 settings 用），与 [`rule_from_settings_value`] 互逆。
+    /// 规则的 JSON 形态（写回 settings 用），与 [`rule_from_settings_value_with_diagnostics`] 互逆。
     pub fn to_settings_value(&self) -> serde_json::Value {
         let reason = self.reason().map(str::to_string);
         match self {
@@ -941,6 +947,8 @@ pub struct PermissionFlags {
     pub allow: Vec<String>,
     /// `--deny`，每条是 [`parse_cli_rule`] 接受的规则文本。
     pub deny: Vec<String>,
+    /// `--ask`，命中时请求审批。
+    pub ask: Vec<String>,
     /// `--add-dir`，追加到可写工作区根。
     pub add_dirs: Vec<PathBuf>,
 }
@@ -951,8 +959,11 @@ pub struct PermissionEngine {
     policy: RwLock<PermissionPolicy>,
     session_allow: Mutex<HashSet<String>>,
     glob_home: Option<PathBuf>,
-    // S4 接线：将编译失败与解析诊断一起报告。
     glob_diagnostics: Mutex<Vec<RuleDiagnostic>>,
+    /// 设置和命令行条目的解析诊断。
+    parse_diagnostics: Mutex<Vec<RuleDiagnostic>>,
+    /// 与策略中的规则一一对应。仅设置规则带键路径。
+    rule_keys: Mutex<Vec<Option<String>>>,
     /// managed policy 的 `disableBypassPermissionsMode`：为真时任何路径都不能进入
     /// `bypass`（settings、`--permission-mode bypass`、运行期 `set_mode`）。
     bypass_disabled: bool,
@@ -960,15 +971,33 @@ pub struct PermissionEngine {
 
 impl PermissionEngine {
     /// 用策略构造。
-    pub fn new(mut policy: PermissionPolicy) -> Self {
+    pub fn new(policy: PermissionPolicy) -> Self {
+        Self::build(policy, Vec::new(), Vec::new())
+    }
+
+    fn build(
+        mut policy: PermissionPolicy,
+        parse_diagnostics: Vec<RuleDiagnostic>,
+        mut rule_keys: Vec<Option<String>>,
+    ) -> Self {
+        rule_keys.resize(policy.rules.len(), None);
         let glob_home = crate::sensitive::home_dir();
         let mut glob_diagnostics = Vec::new();
-        Self::normalize_rule_paths(&mut policy, glob_home.as_deref(), &mut glob_diagnostics, 0);
+        Self::normalize_rule_paths(
+            &mut policy,
+            glob_home.as_deref(),
+            &mut glob_diagnostics,
+            0,
+            &rule_keys,
+            &parse_diagnostics,
+        );
         Self {
             policy: RwLock::new(policy),
             session_allow: Mutex::new(HashSet::new()),
             glob_home,
             glob_diagnostics: Mutex::new(glob_diagnostics),
+            parse_diagnostics: Mutex::new(parse_diagnostics),
+            rule_keys: Mutex::new(rule_keys),
             bypass_disabled: false,
         }
     }
@@ -980,11 +1009,26 @@ impl PermissionEngine {
             .policy
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys = self
+            .rule_keys
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let diagnostics = self
             .glob_diagnostics
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::compile_rule_paths(policy, self.glob_home.as_deref(), diagnostics, 0);
+        let parse_diagnostics = self
+            .parse_diagnostics
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::compile_rule_paths(
+            policy,
+            self.glob_home.as_deref(),
+            diagnostics,
+            0,
+            keys,
+            parse_diagnostics,
+        );
         self.clear_session_allow();
         self
     }
@@ -995,6 +1039,8 @@ impl PermissionEngine {
         home: Option<&Path>,
         diagnostics: &mut Vec<RuleDiagnostic>,
         first_rule: usize,
+        keys: &[Option<String>],
+        parse_diagnostics: &[RuleDiagnostic],
     ) {
         if let Some((base, additional)) = policy.workspace_roots.split_first_mut() {
             *base = crate::request::resolve_rule_path(None, base);
@@ -1018,7 +1064,14 @@ impl PermissionEngine {
                 }
             }
         }
-        Self::compile_rule_paths(policy, home, diagnostics, first_rule);
+        Self::compile_rule_paths(
+            policy,
+            home,
+            diagnostics,
+            first_rule,
+            keys,
+            parse_diagnostics,
+        );
     }
 
     fn underlying_rule(mut rule: &mut PermissionRule) -> &mut PermissionRule {
@@ -1033,6 +1086,8 @@ impl PermissionEngine {
         home: Option<&Path>,
         diagnostics: &mut Vec<RuleDiagnostic>,
         first_rule: usize,
+        keys: &[Option<String>],
+        parse_diagnostics: &[RuleDiagnostic],
     ) {
         if first_rule == 0 {
             diagnostics.clear();
@@ -1041,18 +1096,33 @@ impl PermissionEngine {
             workspace_root: policy.workspace_roots.first().map(PathBuf::as_path),
             home,
         };
-        for rule in &mut policy.rules[first_rule..] {
+        for (index, rule) in policy.rules.iter_mut().enumerate().skip(first_rule) {
             if let PermissionRule::PathGlob {
                 pattern, decision, ..
             } = Self::underlying_rule(rule)
             {
+                let key_path = keys[index].as_deref();
+                let already_reported = |code: &str| {
+                    key_path.is_some_and(|key| {
+                        parse_diagnostics
+                            .iter()
+                            .any(|diagnostic| diagnostic.key_path == key && diagnostic.code == code)
+                    })
+                };
+                if pattern.is_unparsed() && already_reported("invalid-glob") {
+                    pattern.set_compiled(CompiledGlob::invalid());
+                    continue;
+                }
                 let compiled = compile(pattern, &roots).unwrap_or_else(|mut diagnostic| {
                     if *decision != RuleDecision::Allow {
                         diagnostic.disposition = RuleDisposition::DowngradedToToolWide;
                     } else if diagnostic.code == "invalid-glob" {
                         diagnostic.severity = RuleSeverity::Warning;
                     }
-                    diagnostics.push(diagnostic);
+                    if !already_reported(&diagnostic.code) {
+                        diagnostic.key_path = key_path.unwrap_or_default().to_owned();
+                        diagnostics.push(diagnostic);
+                    }
                     CompiledGlob::invalid()
                 });
                 pattern.set_compiled(compiled);
@@ -1103,6 +1173,7 @@ impl PermissionEngine {
                     if flags.mode.is_none()
                         && flags.allow.is_empty()
                         && flags.deny.is_empty()
+                        && flags.ask.is_empty()
                         && flags.add_dirs.is_empty()
                     {
                         return None;
@@ -1120,7 +1191,7 @@ impl PermissionEngine {
     /// 配置（settings 优先，其次环境变量）是否**显式关闭**权限检查。
     ///
     /// 与 [`Self::from_settings_and_flags`] 的区别：返回 `false` 只表示「没有显式关闭」，
-    /// 不代表已经启用。CLI 的 `--allow/--deny/--add-dir` 据此判断能否创建引擎：
+    /// 不代表已经启用。CLI 的 `--allow/--deny/--ask/--add-dir` 据此判断能否创建引擎：
     /// 关闭时只有 `--permission-mode` 可以重新启用。
     pub fn configuration_disables(
         cwd: impl AsRef<Path>,
@@ -1210,27 +1281,40 @@ impl PermissionEngine {
             }
         }
         let mut rules = Vec::new();
-        if let Some(list) = object.get("rules").and_then(serde_json::Value::as_array) {
-            for entry in list {
-                if let Some(rule) = rule_from_settings_value(entry) {
-                    rules.push(rule);
-                }
+        let mut rule_keys = Vec::new();
+        let mut parse_diagnostics = Vec::new();
+        let mut record = |outcome: RuleParseOutcome, key_path: String| {
+            if let Some(rule) = outcome.rule {
+                rules.push(rule);
+                rule_keys.push(Some(key_path));
             }
-        }
-        // `{ "allow": [...], "deny": [...], "ask": [...] }` 简写。`ask` 由配置层
-        // 合并、schema 校验，也必须真正进入引擎；否则写下的 Ask 规则会被静默忽略，
-        // 本该先询问的调用直接走模式默认。
-        for (key, decision) in [
-            ("allow", RuleDecision::Allow),
-            ("deny", RuleDecision::Deny),
-            ("ask", RuleDecision::Ask),
+            parse_diagnostics.extend(outcome.diagnostics);
+        };
+        for (key, context) in [
+            ("rules", None),
+            ("allow", Some(RuleDecision::Allow)),
+            ("deny", Some(RuleDecision::Deny)),
+            ("ask", Some(RuleDecision::Ask)),
         ] {
-            if let Some(list) = object.get(key).and_then(serde_json::Value::as_array) {
-                rules.extend(list.iter().filter_map(|entry| {
-                    entry
-                        .as_str()
-                        .and_then(|spec| parse_cli_rule(spec, decision))
-                }));
+            let Some(value) = object.get(key) else {
+                continue;
+            };
+            let key_path = format!("permissions.{key}");
+            let Some(list) = value.as_array() else {
+                let outcome = invalid_rule_entry(
+                    &setting_rule_raw(value),
+                    &key_path,
+                    context,
+                    None,
+                    "权限规则列表必须是数组",
+                );
+                record(outcome, key_path);
+                continue;
+            };
+            for (index, entry) in list.iter().enumerate() {
+                let key_path = format!("{key_path}.{index}");
+                let outcome = rule_from_settings_value_with_diagnostics(entry, context, &key_path);
+                record(outcome, key_path);
             }
         }
 
@@ -1252,7 +1336,27 @@ impl PermissionEngine {
             None => None,
         };
         // 只有规则/目录/策略标志而没有 mode 时，用 default 模式让它们生效。
-        if mode.is_none() && rules.is_empty() && roots.len() == 1 && !settings_disable_bypass(value)
+        let has_rules_config = object
+            .get("rules")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| !rules.is_empty());
+        let has_array_config = ["allow", "deny", "ask"]
+            .iter()
+            .any(|key| object.contains_key(*key));
+        let has_boundary_keys = [
+            "blockReadsOutsideWorkingDirectories",
+            "blockWritesOutsideWorkingDirectories",
+            "denyInsteadOfPrompting",
+        ]
+        .iter()
+        .any(|key| object.contains_key(*key));
+        if mode.is_none()
+            && !has_rules_config
+            && !has_array_config
+            && !has_boundary_keys
+            && roots.len() == 1
+            && !settings_disable_bypass(value)
+            && parse_diagnostics.is_empty()
         {
             return None;
         }
@@ -1262,7 +1366,7 @@ impl PermissionEngine {
             workspace_roots: roots,
             rules,
         };
-        Some(Some(Self::new(policy)))
+        Some(Some(Self::build(policy, parse_diagnostics, rule_keys)))
     }
 
     fn with_flags_and_bypass(mut self, flags: &PermissionFlags, bypass_disabled: bool) -> Self {
@@ -1288,14 +1392,26 @@ impl PermissionEngine {
             } else {
                 policy.rules.len()
             };
-            for spec in &flags.allow {
-                if let Some(rule) = parse_cli_rule(spec, RuleDecision::Allow) {
-                    policy.rules.push(rule);
-                }
-            }
-            for spec in &flags.deny {
-                if let Some(rule) = parse_cli_rule(spec, RuleDecision::Deny) {
-                    policy.rules.push(rule);
+            let keys = self
+                .rule_keys
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let parse_diagnostics = self
+                .parse_diagnostics
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (specs, decision) in [
+                (&flags.allow, RuleDecision::Allow),
+                (&flags.deny, RuleDecision::Deny),
+                (&flags.ask, RuleDecision::Ask),
+            ] {
+                for spec in specs {
+                    let outcome = parse_text_rule(spec, decision, "");
+                    if let Some(rule) = outcome.rule {
+                        policy.rules.push(rule);
+                        keys.push(None);
+                    }
+                    parse_diagnostics.extend(outcome.diagnostics);
                 }
             }
             policy
@@ -1356,6 +1472,23 @@ impl PermissionEngine {
             .clone()
     }
 
+    /// 返回解析及 glob 编译诊断，顺序稳定，读取后仍然保留。
+    pub fn rule_diagnostics(&self) -> Vec<RuleDiagnostic> {
+        let mut diagnostics = self
+            .parse_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        diagnostics.extend(
+            self.glob_diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .cloned(),
+        );
+        diagnostics
+    }
+
     /// 当前模式。
     pub fn mode(&self) -> PermissionMode {
         self.policy
@@ -1400,6 +1533,20 @@ impl PermissionEngine {
     }
 
     fn normalize_updated_rules(&self, policy: &mut PermissionPolicy, first_rule: usize) {
+        let keys = {
+            let mut keys = self
+                .rule_keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            keys.resize(policy.rules.len(), None);
+            keys.clone()
+        };
+        // 先读取解析诊断快照，编译时只持有编译诊断的锁。
+        let parse_diagnostics = self
+            .parse_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let mut diagnostics = self
             .glob_diagnostics
             .lock()
@@ -1409,6 +1556,8 @@ impl PermissionEngine {
             self.glob_home.as_deref(),
             &mut diagnostics,
             first_rule,
+            &keys,
+            &parse_diagnostics,
         );
     }
 
@@ -1419,6 +1568,14 @@ impl PermissionEngine {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         policy.rules = rules;
+        self.rule_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.parse_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.normalize_updated_rules(&mut policy, 0);
         drop(policy);
         self.clear_session_allow();
@@ -1983,144 +2140,382 @@ fn parse_rule_actions(value: Option<&serde_json::Value>) -> Option<Vec<ActionKin
     )
 }
 
-/// 把 settings 里的一条规则解析成 [`PermissionRule`]。
-fn rule_from_settings_value(value: &serde_json::Value) -> Option<PermissionRule> {
-    let object = value.as_object()?;
-    let decision = rule_decision(object.get("decision"))?;
-    let reason = object
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
+fn synthesized_diagnostic(
+    code: &str,
+    message: &str,
+    severity: RuleSeverity,
+    disposition: RuleDisposition,
+    raw: &str,
+    key_path: &str,
+) -> RuleDiagnostic {
+    RuleDiagnostic {
+        code: code.to_owned(),
+        message: message.to_owned(),
+        severity,
+        disposition,
+        raw: raw.chars().take(RULE_DIAGNOSTIC_RAW_LIMIT).collect(),
+        key_path: key_path.to_owned(),
+    }
+}
+
+fn invalid_rule_severity(decision: Option<RuleDecision>) -> RuleSeverity {
+    if decision == Some(RuleDecision::Allow) {
+        RuleSeverity::Warning
+    } else {
+        RuleSeverity::Error
+    }
+}
+
+fn recover_malformed_rule(
+    raw: &str,
+    key_path: &str,
+    decision: Option<RuleDecision>,
+    tool: Option<&str>,
+    code: &str,
+    message: &str,
+) -> RuleParseOutcome {
+    let (rule, disposition) = match (decision, tool) {
+        (Some(decision @ (RuleDecision::Ask | RuleDecision::Deny)), Some(tool)) => (
+            Some(PermissionRule::tool(tool, decision)),
+            RuleDisposition::DowngradedToToolWide,
+        ),
+        (Some(decision @ (RuleDecision::Ask | RuleDecision::Deny)), None) => (
+            Some(PermissionRule::tool("*", decision)),
+            RuleDisposition::DowngradedToGlobal,
+        ),
+        (Some(RuleDecision::Allow) | None, _) => (None, RuleDisposition::Dropped),
+    };
+    RuleParseOutcome {
+        rule,
+        diagnostics: vec![synthesized_diagnostic(
+            code,
+            message,
+            invalid_rule_severity(decision),
+            disposition,
+            raw,
+            key_path,
+        )],
+    }
+}
+
+fn invalid_rule_entry(
+    raw: &str,
+    key_path: &str,
+    decision: Option<RuleDecision>,
+    tool: Option<&str>,
+    message: &str,
+) -> RuleParseOutcome {
+    recover_malformed_rule(raw, key_path, decision, tool, "invalid-entry-type", message)
+}
+
+fn parse_text_rule(spec: &str, decision: RuleDecision, key_path: &str) -> RuleParseOutcome {
+    let mut outcome = parse_rule_spec(spec, decision);
+    if outcome.rule.is_none() && outcome.diagnostics.is_empty() {
+        return invalid_rule_entry(spec, key_path, Some(decision), None, "规则文本需要有效的值");
+    }
+    for diagnostic in &mut outcome.diagnostics {
+        diagnostic.key_path = key_path.to_owned();
+    }
+    outcome
+}
+
+/// 供兼容性单测读取设置规则本身。
+#[cfg(test)]
+fn rule_from_settings_value(value: &Value) -> Option<PermissionRule> {
+    rule_from_settings_value_with_diagnostics(value, None, "").rule
+}
+
+fn rule_from_settings_value_with_diagnostics(
+    value: &Value,
+    context: Option<RuleDecision>,
+    key_path: &str,
+) -> RuleParseOutcome {
+    if let Some(spec) = value.as_str()
+        && let Some(decision) = context
+    {
+        return parse_text_rule(spec, decision, key_path);
+    }
+    let Some(object) = value.as_object() else {
+        return invalid_rule_entry(
+            &setting_rule_raw(value),
+            key_path,
+            context,
+            None,
+            "权限规则条目的类型无效",
+        );
+    };
+    if ![
+        "argv", "glob", "domain", "tool", "command", "path", "pattern",
+    ]
+    .iter()
+    .any(|key| object.contains_key(*key))
+    {
+        let mut outcome = invalid_rule_entry(
+            &stringify_js_value(value),
+            key_path,
+            context,
+            None,
+            "权限规则对象缺少可识别的规则字段",
+        );
+        outcome.diagnostics[0].severity = RuleSeverity::Error;
+        return outcome;
+    }
+
+    let declared = rule_decision(object.get("decision"));
+    let Some(decision) = context.or(declared) else {
+        return recover_malformed_rule(
+            &stringify_js_value(value),
+            key_path,
+            None,
+            None,
+            "invalid-rule-decision",
+            "规则对象需要有效的 decision",
+        );
+    };
+    let rule = match settings_rule_shape(object, decision) {
+        Ok(rule) => rule,
+        Err(InvalidRuleShape::EntryType { tool, message }) => {
+            if let Some(tool) = tool {
+                return invalid_rule_entry(
+                    &stringify_js_value(value),
+                    key_path,
+                    Some(decision),
+                    Some(tool),
+                    message,
+                );
+            }
+            return RuleParseOutcome {
+                rule: None,
+                diagnostics: vec![synthesized_diagnostic(
+                    "invalid-entry-type",
+                    message,
+                    invalid_rule_severity(Some(decision)),
+                    RuleDisposition::Dropped,
+                    &stringify_js_value(value),
+                    key_path,
+                )],
+            };
+        }
+        Err(InvalidRuleShape::Domain(message)) => {
+            return recover_malformed_rule(
+                &stringify_js_value(value),
+                key_path,
+                Some(decision),
+                Some("web_fetch"),
+                "invalid-domain",
+                message,
+            );
+        }
+        Err(InvalidRuleShape::Glob {
+            source,
+            actions,
+            message,
+        }) => {
+            let (rule, disposition) = if decision == RuleDecision::Allow {
+                (None, RuleDisposition::Dropped)
+            } else {
+                (
+                    Some(PermissionRule::PathGlob {
+                        pattern: PathGlobPattern::unparsed(source.to_owned(), actions),
+                        decision,
+                        reason: None,
+                    }),
+                    RuleDisposition::DowngradedToToolWide,
+                )
+            };
+            return RuleParseOutcome {
+                rule,
+                diagnostics: vec![synthesized_diagnostic(
+                    "invalid-glob",
+                    &message,
+                    invalid_rule_severity(Some(decision)),
+                    disposition,
+                    &stringify_js_value(value),
+                    key_path,
+                )],
+            };
+        }
+    };
+    let diagnostics = if context.is_some() && declared != Some(decision) {
+        let severity = match (declared, decision) {
+            (Some(RuleDecision::Allow), RuleDecision::Ask | RuleDecision::Deny)
+            | (Some(RuleDecision::Ask), RuleDecision::Deny) => RuleSeverity::Error,
+            _ => RuleSeverity::Warning,
+        };
+        // 处置针对对象中无效或冲突的 decision，规则继续采用数组决策。
+        vec![synthesized_diagnostic(
+            "invalid-rule-decision",
+            &format!(
+                "规则对象的 decision 缺失、无效或冲突，已采用数组决策 {}",
+                decision.as_str()
+            ),
+            severity,
+            RuleDisposition::Dropped,
+            &stringify_js_value(value),
+            key_path,
+        )]
+    } else {
+        Vec::new()
+    };
+    RuleParseOutcome {
+        rule: Some(rule),
+        diagnostics,
+    }
+}
+
+fn setting_rule_raw(value: &Value) -> std::borrow::Cow<'_, str> {
+    match value.as_str() {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => std::borrow::Cow::Owned(stringify_js_value(value)),
+    }
+}
+
+enum InvalidRuleShape<'a> {
+    EntryType {
+        tool: Option<&'a str>,
+        message: &'static str,
+    },
+    Glob {
+        source: &'a str,
+        actions: Vec<ActionKind>,
+        message: String,
+    },
+    Domain(&'static str),
+}
+
+fn settings_rule_shape(
+    object: &Map<String, Value>,
+    decision: RuleDecision,
+) -> Result<PermissionRule, InvalidRuleShape<'_>> {
+    let tool = object
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|tool| !tool.trim().is_empty());
+    let invalid_entry = |message| InvalidRuleShape::EntryType { tool, message };
+    if object.contains_key("tool") && tool.is_none() {
+        return Err(invalid_entry("tool 需要非空字符串"));
+    }
     let rule = if let Some(argv) = object.get("argv") {
-        // 精确 argv 规则：必须是全字符串的非空数组。形状不符时丢弃整条规则
-        // （fail-closed），不能退化成按 `command` 的前缀规则。放在最前面：同一条目
-        // 同时带 `argv` 与 `command` 时按更窄的 argv 语义解析。
-        let items = argv.as_array()?;
-        let argv = items
-            .iter()
-            .map(|item| item.as_str().map(str::to_string))
-            .collect::<Option<Vec<_>>>()?;
+        // argv 优先于 command，保留精确匹配语义。
+        let invalid_argv = || invalid_entry("argv 需要由非空字符串组成的非空数组");
+        let argv = argv
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(invalid_argv)?;
         if argv.is_empty() || argv.iter().any(String::is_empty) {
-            return None;
+            return Err(invalid_argv());
         }
-        PermissionRule::ExactArgv {
-            argv,
-            decision,
-            reason,
-        }
+        PermissionRule::exact_argv(argv, decision)
     } else if let Some(glob) = object.get("glob") {
+        let source = glob
+            .as_str()
+            .ok_or_else(|| invalid_entry("glob 需要字符串"))?;
         let actions = object
-            .get("actions")?
-            .as_array()?
-            .iter()
-            .map(|action| serde_json::from_value(action.clone()).ok())
-            .collect::<Option<Vec<_>>>()?;
-        let rule = PermissionRule::path_glob(actions, glob.as_str()?, decision);
-        match reason {
-            Some(reason) => rule.with_reason(reason),
-            None => rule,
+            .get("actions")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|action| serde_json::from_value(action.clone()).ok())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| invalid_entry("glob 需要有效的 actions 数组"))?;
+        let pattern =
+            parse_glob(source, actions.clone()).map_err(|diagnostic| InvalidRuleShape::Glob {
+                source,
+                actions,
+                message: diagnostic.message,
+            })?;
+        PermissionRule::PathGlob {
+            pattern,
+            decision,
+            reason: None,
         }
     } else if let Some(host) = object.get("domain") {
+        let host = host
+            .as_str()
+            .ok_or_else(|| invalid_entry("domain 需要字符串"))?;
         PermissionRule::Domain {
-            host: normalize_domain_host(host.as_str()?).ok()?,
+            host: normalize_domain_host(host)
+                .map_err(|error| InvalidRuleShape::Domain(error.message()))?,
             decision,
-            reason,
+            reason: None,
         }
-    } else if let Some(tool) = object.get("tool").and_then(serde_json::Value::as_str) {
-        PermissionRule::Tool {
-            pattern: tool.to_string(),
-            decision,
-            reason,
-        }
+    } else if let Some(tool) = tool {
+        PermissionRule::tool(tool, decision)
     } else if let Some(command) = object.get("command") {
-        let command_text = match command {
-            serde_json::Value::String(text) => text.clone(),
-            serde_json::Value::Array(items) => items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => return None,
-        };
-        if command_text.trim().is_empty() {
-            return None;
-        }
-        // `exact: true` 表示完整命令规则（「总是允许」对复合命令的写回形态）。
-        if object
-            .get("exact")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            PermissionRule::ExactCommand {
-                command: command_text,
-                decision,
-                reason,
-            }
-        } else if object
-            .get("wildcard")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            PermissionRule::CommandWildcard {
-                pattern: command_text,
-                decision,
-                reason,
-            }
-        } else {
-            let tokens = match command {
-                serde_json::Value::Array(items) => items
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>(),
-                serde_json::Value::String(text) => {
-                    text.split_whitespace().map(str::to_string).collect()
-                }
-                _ => return None,
-            };
-            if tokens.is_empty() {
-                return None;
-            }
-            PermissionRule::CommandPrefix {
-                tokens,
-                decision,
-                reason,
-            }
-        }
-    } else if let Some(path) = object.get("path").and_then(serde_json::Value::as_str) {
+        settings_command_rule(object, command, decision).ok_or(InvalidRuleShape::EntryType {
+            tool: Some("bash"),
+            message: "command 需要非空命令文本或字符串数组",
+        })?
+    } else if let Some(path) = object.get("path") {
+        let path = path
+            .as_str()
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| invalid_entry("path 需要非空字符串"))?;
         PermissionRule::PathPrefix {
             prefix: PathBuf::from(path),
             actions: parse_rule_actions(object.get("actions")),
             decision,
-            reason,
-        }
-    } else if let Some(pattern) = object.get("pattern").and_then(serde_json::Value::as_str) {
-        PermissionRule::Tool {
-            pattern: pattern.to_string(),
-            decision,
-            reason,
+            reason: None,
         }
     } else {
-        return None;
+        let pattern = object
+            .get("pattern")
+            .and_then(Value::as_str)
+            .filter(|pattern| !pattern.trim().is_empty())
+            .ok_or_else(|| invalid_entry("pattern 需要非空字符串"))?;
+        PermissionRule::tool(pattern, decision)
     };
-    // 审批生成的规则带 `approved: true` 与工具来源（`origin`）。来源缺失/非法时丢弃
-    // 整条规则：审批规则只会是 Allow，丢弃是 fail-closed；不能退化成按名字匹配的
-    // `Tool` 规则（那正是自定义工具借用内建工具批准的漏洞）。
-    if object
-        .get("approved")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        let builtin = match object.get("origin").and_then(serde_json::Value::as_str) {
+    let rule = match object.get("reason").and_then(Value::as_str) {
+        Some(reason) => rule.with_reason(reason),
+        None => rule,
+    };
+    if object.get("approved").and_then(Value::as_bool) == Some(true) {
+        let builtin = match object.get("origin").and_then(Value::as_str) {
             Some("builtin") => true,
             Some("custom") => false,
-            _ => return None,
+            _ => return Err(invalid_entry("approved 需要有效的 origin")),
         };
-        return Some(PermissionRule::Approved {
+        return Ok(PermissionRule::Approved {
             rule: Box::new(rule),
             builtin,
         });
     }
+    Ok(rule)
+}
+
+fn settings_command_rule(
+    object: &Map<String, Value>,
+    command: &Value,
+    decision: RuleDecision,
+) -> Option<PermissionRule> {
+    let words = match command {
+        Value::String(text) => text.split_whitespace().collect::<Vec<_>>(),
+        Value::Array(items) => items
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let text = command
+        .as_str()
+        .map_or_else(|| words.join(" "), str::to_owned);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let rule = if object.get("exact").and_then(Value::as_bool) == Some(true) {
+        PermissionRule::exact_command(text, decision)
+    } else if object.get("wildcard").and_then(Value::as_bool) == Some(true) {
+        PermissionRule::wildcard_command(text, decision)
+    } else {
+        PermissionRule::command(words.into_iter().map(str::to_owned).collect(), decision)
+    };
     Some(rule)
 }
 

@@ -34,6 +34,17 @@ pub struct RuleDiagnostic {
     pub disposition: RuleDisposition,
 }
 
+impl RuleDiagnostic {
+    /// 供会话和命令行汇总的单行摘要，包含诊断代码及可用的设置路径。
+    pub fn summary(&self) -> String {
+        if self.key_path.is_empty() {
+            format!("{}: {}", self.code, self.message)
+        } else {
+            format!("{}: {}: {}", self.key_path, self.code, self.message)
+        }
+    }
+}
+
 impl fmt::Display for RuleDiagnostic {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}: {}", self.key_path, self.message)

@@ -962,10 +962,16 @@ fn help_with_extensions_matches_ts_golden() {
             extension_path: "builtin:teams".to_string(),
         },
     ];
-    assert_eq!(
-        help_text_with_style(Some(&flags), Style::plain()),
-        include_str!("golden/help_with_extensions.txt")
+    let ask_line = include_str!("golden/help.txt")
+        .lines()
+        .find(|line| line.starts_with("  --ask <rule>"))
+        .expect("--ask help line");
+    let expected = include_str!("golden/help_with_extensions.txt").replacen(
+        "  --yes, -y",
+        &format!("{ask_line}\n  --yes, -y"),
+        1,
     );
+    assert_eq!(help_text_with_style(Some(&flags), Style::plain()), expected);
 }
 
 #[test]
@@ -1190,6 +1196,33 @@ fn invalid_permission_rule_is_an_error() {
         parsed.diagnostics,
         vec![error("Invalid --allow rule \"   \"")]
     );
+
+    for (option, rule, code) in [
+        ("--deny", "Bash(git *", "unbalanced-bracket"),
+        ("--ask", "Bash(git *", "unbalanced-bracket"),
+        ("--deny", "Read(**/[)", "invalid-glob"),
+        ("--ask", "Read(**/[)", "invalid-glob"),
+        ("--allow", "Read(**/[)", "invalid-glob"),
+    ] {
+        let parsed = parse(&[option, rule]);
+        assert_eq!(parsed.diagnostics.len(), 1, "{option} {rule}");
+        let diagnostic = &parsed.diagnostics[0];
+        assert_eq!(diagnostic.kind, DiagnosticKind::Error);
+        assert!(diagnostic.message.contains(rule), "{diagnostic:?}");
+        assert!(diagnostic.message.contains(code), "{diagnostic:?}");
+    }
+
+    let parsed = parse(&["--ask", "Read(./src/**)"]);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.permission_ask, ["Read(./src/**)"]);
+
+    let parsed = parse(&["--ask", "--print"]);
+    assert_eq!(
+        parsed.diagnostics,
+        vec![error("--ask requires a rule value")]
+    );
+    assert!(parsed.permission_ask.is_empty());
+    assert!(parsed.print);
 }
 
 /// 权限 flag 不能把后面的选项当成自己的值：`--deny --permission-mode read-only`
@@ -1236,7 +1269,13 @@ fn permission_flags_reject_a_following_option_as_value() {
 /// 每个权限 flag 位于末尾时都必须报缺值，而不是落入未知长选项分支。
 #[test]
 fn permission_flags_report_missing_values_at_end_of_args() {
-    for flag in ["--permission-mode", "--allow", "--deny", "--add-dir"] {
+    for flag in [
+        "--permission-mode",
+        "--allow",
+        "--deny",
+        "--ask",
+        "--add-dir",
+    ] {
         let parsed = parse(&[flag]);
         assert_eq!(
             parsed.diagnostics.len(),
@@ -1258,12 +1297,14 @@ fn permission_flags_accept_equals_values() {
         "--permission-mode=accept-edits",
         "--allow=tool:read",
         "--deny=tool:mcp__*",
+        "--ask=Read(./src/**)",
         "--add-dir=/tmp/extra",
     ]);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert_eq!(parsed.permission_mode, Some(PermissionMode::AcceptEdits));
     assert_eq!(parsed.permission_allow, vec!["tool:read".to_string()]);
     assert_eq!(parsed.permission_deny, vec!["tool:mcp__*".to_string()]);
+    assert_eq!(parsed.permission_ask, ["Read(./src/**)"]);
     assert_eq!(parsed.add_dirs, vec!["/tmp/extra".to_string()]);
 }
 

@@ -277,6 +277,13 @@ impl Core {
             )
             .chain(config_diagnostics_tail.iter().cloned())
             .collect();
+        if let Some(engine) = permissions.as_deref() {
+            setup::append_permission_rule_diagnostics(
+                &mut config_diagnostics,
+                engine,
+                effective_config.diagnostics(),
+            );
+        }
 
         // Hooks：逐层注册以保留 local > project > user 的来源优先级。初始化失败只记
         // 诊断，不阻断会话启动。

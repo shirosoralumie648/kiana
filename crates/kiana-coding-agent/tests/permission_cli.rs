@@ -1,6 +1,6 @@
 //! CLI 权限 flag 的行为测试（第 1 周）。
 //!
-//! `--permission-mode` / `--allow` / `--deny` / `--add-dir` 的解析结果直接决定
+//! `--permission-mode` / `--allow` / `--deny` / `--ask` / `--add-dir` 的解析结果直接决定
 //! 启动时交给 `PermissionEngine` 的 flags。这里把「解析 → 构造引擎 → 评估请求」串起来，
 //! 锁定三件事：
 //!
@@ -8,6 +8,11 @@
 //! - `--deny` 永远优先于 `--allow`；
 //! - `--add-dir` 扩大工作区，但 headless 下 `Ask` 仍是 `Ask`（调用方必须 fail-closed，
 //!   不能静默允许）。
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use kiana_coding_agent::cli::args::parse_args;
 use kiana_permissions::{
@@ -27,6 +32,7 @@ fn flags_from_args(args: &[&str]) -> PermissionFlags {
         mode: parsed.permission_mode,
         allow: parsed.permission_allow,
         deny: parsed.permission_deny,
+        ask: parsed.permission_ask,
         add_dirs: parsed
             .add_dirs
             .into_iter()
@@ -46,13 +52,28 @@ fn parses_all_permission_flags() {
         "command:git status",
         "--deny",
         "tool:mcp__*",
+        "--ask",
+        "Read(./src/**)",
         "--add-dir",
         "/tmp/extra",
     ]);
     assert_eq!(flags.mode, Some(PermissionMode::AcceptEdits));
     assert_eq!(flags.allow, vec!["tool:read", "command:git status"]);
     assert_eq!(flags.deny, vec!["tool:mcp__*"]);
+    assert_eq!(flags.ask, vec!["Read(./src/**)"]);
     assert_eq!(flags.add_dirs, vec![std::path::PathBuf::from("/tmp/extra")]);
+
+    let cwd = tempfile::tempdir().expect("cwd");
+    let cwd = cwd.path().canonicalize().expect("absolute cwd");
+    let ask_only = flags_from_args(&["--ask", "Read(./src/**)"]);
+    let engine =
+        PermissionEngine::from_settings_and_flags(&cwd, None, &ask_only).expect("ask engine");
+    let request =
+        PermissionRequest::from_tool_call("read", &json!({"path": cwd.join("src/main.rs")}), &cwd);
+    assert!(matches!(
+        engine.evaluate(&request),
+        PermissionDecision::Ask { .. }
+    ));
 }
 
 #[test]
@@ -166,4 +187,55 @@ fn runtime_rule_decisions_still_respect_deny() {
     ]);
     let request = PermissionRequest::from_tool_call("bash", &json!({"command": "echo hi"}), &cwd);
     assert!(engine.evaluate(&request).is_deny());
+}
+
+fn run_cli_with_timeout(args: &[&str]) -> (ExitStatus, String) {
+    let root = tempfile::tempdir().expect("temp dir");
+    let agent_dir = root.path().join("agent");
+    let project_dir = root.path().join("project");
+    fs::create_dir(&agent_dir).expect("agent dir");
+    fs::create_dir(&project_dir).expect("project dir");
+    let package_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package_root");
+    let stderr_path = root.path().join("stderr.txt");
+    let stderr = fs::File::create(&stderr_path).expect("stderr file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kiana"))
+        .args(args)
+        .current_dir(project_dir)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", root.path())
+        .env("KIANA_CODING_AGENT_DIR", agent_dir)
+        .env("KIANA_PACKAGE_DIR", package_root)
+        .env("KIANA_SKIP_VERSION_CHECK", "1")
+        .env("KIANA_OFFLINE", "1")
+        .env("FORCE_COLOR", "0")
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn kiana");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for kiana") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("kiana did not exit within 10s");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stderr = fs::read_to_string(stderr_path).expect("read stderr");
+    (status, stderr)
+}
+
+#[test]
+fn invalid_permission_rule_exits_1_in_print_mode() {
+    let rule = "Bash(git *";
+    let (status, stderr) = run_cli_with_timeout(&["--print", "--deny", rule, "hello"]);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(rule), "{stderr}");
+    assert!(stderr.contains("unbalanced-bracket"), "{stderr}");
 }

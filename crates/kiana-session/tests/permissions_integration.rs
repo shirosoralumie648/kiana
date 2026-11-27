@@ -22,6 +22,7 @@ use kiana_permissions::{
 };
 use kiana_session::agent_session::{
     AgentSessionEvent, ExecuteBashOptions, ExtensionBindings, PromptOptions,
+    session_config_diagnostics,
 };
 use serde_json::json;
 
@@ -1239,6 +1240,29 @@ async fn auto_approval_flag_never_bypasses_a_bound_ui() {
             "unexpected event: {:?}",
             decided[0]
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_permission_rule_is_reported() {
+    run(async {
+        let (harness, _project) =
+            create_local_approval_harness(json!({"deny": ["Bash(git *"]})).await;
+        let startup_diagnostics = session_config_diagnostics(
+            &harness.settings_manager,
+            &harness.temp_dir.path().to_string_lossy(),
+        );
+        let session_diagnostics = harness.session.settings_config_diagnostics();
+        for diagnostics in [startup_diagnostics, session_diagnostics] {
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.starts_with("permissions.deny.0: unbalanced-bracket: ")
+                }),
+                "{diagnostics:?}"
+            );
+        }
         harness.cleanup();
     })
     .await;

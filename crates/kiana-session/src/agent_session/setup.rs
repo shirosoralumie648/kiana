@@ -5,7 +5,7 @@ use super::*;
 use kiana_ai::auth::context::default_provider_auth_context;
 use kiana_ai::auth::resolve::overlay_env_auth_context;
 use kiana_ai::auth::types::AuthContext;
-use kiana_config::settings::strict::StrictDiagnosticKind;
+use kiana_config::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
 
 // ============================================================================
 // 配置层与执行策略接线
@@ -43,21 +43,48 @@ pub(super) fn workspace_paths(cwd: &Path, permissions: &JsonValue) -> impl Itera
         .map(|path| kiana_permissions::resolve_permission_path(cwd, path))
 }
 
-/// 从设置管理器读取文件加载和合并诊断，供 CLI 在构建会话前展示。
-pub fn session_config_diagnostics(settings_manager: &SettingsManager, _cwd: &str) -> Vec<String> {
+/// 从设置管理器读取文件加载、合并和权限规则诊断，供 CLI 在构建会话前展示。
+pub fn session_config_diagnostics(settings_manager: &SettingsManager, cwd: &str) -> Vec<String> {
     let (_, resolved, _) = settings_manager.resolved_with_layers();
-    settings_manager
+    let strict = resolved.diagnostics();
+    let mut diagnostics: Vec<String> = settings_manager
         .layer_load_diagnostics()
         .into_iter()
         .chain(
-            resolved
-                .diagnostics()
+            strict
                 .iter()
                 // CLI 已通过 `profile_warning` 单独显示未知环境 profile 的警告。
                 .filter(|diagnostic| diagnostic.kind != StrictDiagnosticKind::UnknownProfile)
                 .map(ToString::to_string),
         )
-        .collect()
+        .collect();
+    if let Some(engine) = PermissionEngine::from_settings_and_flags(
+        cwd,
+        resolved.value().get("permissions"),
+        &PermissionFlags::default(),
+    ) {
+        append_permission_rule_diagnostics(&mut diagnostics, &engine, strict);
+    }
+    diagnostics
+}
+
+pub(super) fn append_permission_rule_diagnostics(
+    diagnostics: &mut Vec<String>,
+    engine: &PermissionEngine,
+    strict: &[StrictDiagnostic],
+) {
+    let strict_keys: HashSet<&str> = strict
+        .iter()
+        .map(|diagnostic| diagnostic.key_path.as_str())
+        .filter(|key| !key.is_empty())
+        .collect();
+    diagnostics.extend(
+        engine
+            .rule_diagnostics()
+            .into_iter()
+            .filter(|diagnostic| !strict_keys.contains(diagnostic.key_path.as_str()))
+            .map(|diagnostic| diagnostic.summary()),
+    );
 }
 
 /// 权限模式 → 执行策略 + 沙箱 manager。

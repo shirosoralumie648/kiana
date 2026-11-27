@@ -43,6 +43,9 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
+/// 按 JavaScript JSON 语义序列化单个值。
+pub use kiana_json::js_object::stringify as stringify_js_value;
+
 /// JS `\s` 的精确字符集（ECMA-262 WhiteSpace + LineTerminator）。
 const JS_WHITESPACE_CLASS: &str = r"[ \t\n\x0B\f\r\u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
 

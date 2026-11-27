@@ -309,7 +309,7 @@ impl AgentSession {
         self.core.config_origin(key_path)
     }
 
-    /// 配置层加载/严格诊断（文件、行列、key path）。
+    /// 配置层加载、严格校验和权限规则诊断，含适用的文件位置与配置键路径。
     pub fn settings_config_diagnostics(&self) -> Vec<String> {
         self.core.config_diagnostics()
     }

@@ -103,7 +103,8 @@ use kiana_core::timings::{TimingLabel, print_timings, reset_timings, time};
 use kiana_ext_api::types::{ExtensionFlag, InlineExtension};
 use kiana_interactive::{InteractiveMode, InteractiveModeOptions};
 use kiana_permissions::{
-    PermissionEngine, PermissionFlags, PermissionMode, RuleDecision, parse_cli_rule,
+    PermissionEngine, PermissionFlags, PermissionMode, PermissionRule, RuleDecision,
+    RuleDiagnostic, RuleDisposition, RuleSeverity, parse_rule_spec,
 };
 use kiana_resources::loader::{DefaultResourceLoaderOptions, ResourceLoaderReloadOptions};
 use kiana_rpc_print::{
@@ -2649,8 +2650,11 @@ async fn create_runtime_factory(
 
     // 命令行权限覆盖：`/new`、`/fork`、会话切换/导入都会经过这里重建会话，
     // 必须在工厂内应用，否则首次会话之外的会话会丢失 `--permission-mode` /
-    // `--allow` / `--deny` / `--add-dir`。
-    apply_cli_permission_overrides(&created.session, &captures.parsed);
+    // `--allow` / `--deny` / `--ask` / `--add-dir`。
+    diagnostics.extend(apply_cli_permission_overrides(
+        &created.session,
+        &captures.parsed,
+    ));
 
     Ok(CreateAgentSessionRuntimeResult {
         session: created.session,
@@ -2663,13 +2667,11 @@ async fn create_runtime_factory(
 
 /// 把 CLI 权限覆盖叠加到刚创建的会话上。
 ///
-/// settings/env 显式关闭权限时，单独的 `--allow`/`--deny`/`--add-dir` 不能把引擎
-/// 重新建出来（只有 `--permission-mode` 可以），否则 `permissions.off` 会被无提示地
-/// 改回 Default 模式。
+/// settings/env 显式关闭权限时，只有 `--permission-mode` 可以重新启用引擎。
 fn apply_cli_permission_overrides(
     session: &kiana_session::agent_session::AgentSession,
     args: &Args,
-) {
+) -> Vec<AgentSessionRuntimeDiagnostic> {
     if let Some(mode) = args.permission_mode {
         session.set_permission_mode(mode);
     }
@@ -2679,21 +2681,47 @@ fn apply_cli_permission_overrides(
         session.add_permission_directories(args.add_dirs.iter().map(PathBuf::from));
     }
     if session.permissions_disabled() && args.permission_mode.is_none() {
-        return;
+        return Vec::new();
     }
-    let rules = args
-        .permission_allow
-        .iter()
-        .filter_map(|spec| parse_cli_rule(spec, RuleDecision::Allow))
-        .chain(
-            args.permission_deny
-                .iter()
-                .filter_map(|spec| parse_cli_rule(spec, RuleDecision::Deny)),
-        )
-        .collect::<Vec<_>>();
+    let mut rules = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (decision, specs) in [
+        (RuleDecision::Allow, &args.permission_allow),
+        (RuleDecision::Deny, &args.permission_deny),
+        (RuleDecision::Ask, &args.permission_ask),
+    ] {
+        for spec in specs {
+            let mut outcome = parse_rule_spec(spec, decision);
+            if outcome.rule.is_none() && outcome.diagnostics.is_empty() {
+                let (severity, disposition) = if decision == RuleDecision::Allow {
+                    (RuleSeverity::Warning, RuleDisposition::Dropped)
+                } else {
+                    outcome.rule = Some(PermissionRule::tool("*", decision));
+                    (RuleSeverity::Error, RuleDisposition::DowngradedToGlobal)
+                };
+                outcome.diagnostics.push(RuleDiagnostic {
+                    key_path: String::new(),
+                    raw: spec.chars().take(200).collect(),
+                    code: "invalid-entry-type".to_owned(),
+                    message: "规则文本需要有效的值".to_owned(),
+                    severity,
+                    disposition,
+                });
+            }
+            diagnostics.extend(outcome.diagnostics.into_iter().map(|diagnostic| {
+                let kind = match diagnostic.severity {
+                    RuleSeverity::Warning => DiagnosticKind::Warning,
+                    RuleSeverity::Error => DiagnosticKind::Error,
+                };
+                AgentSessionRuntimeDiagnostic::new(kind, diagnostic.summary())
+            }));
+            rules.extend(outcome.rule);
+        }
+    }
     if !rules.is_empty() {
         session.add_permission_rules(rules);
     }
+    diagnostics
 }
 
 /// 权限模式 → MCP stdio 子进程的沙箱策略。
@@ -2755,6 +2783,7 @@ fn permission_flags_from_args(args: &Args) -> PermissionFlags {
         mode: args.permission_mode,
         allow: args.permission_allow.clone(),
         deny: args.permission_deny.clone(),
+        ask: args.permission_ask.clone(),
         add_dirs: args.add_dirs.iter().map(PathBuf::from).collect(),
     }
 }

@@ -78,6 +78,10 @@ impl PathGlobPattern {
             .is_some_and(|compiled| !compiled.invalid)
     }
 
+    pub(crate) fn is_unparsed(&self) -> bool {
+        self.compiled.is_none()
+    }
+
     pub(crate) fn set_compiled(&mut self, compiled: CompiledGlob) {
         self.compiled = Some(Arc::new(compiled));
     }
