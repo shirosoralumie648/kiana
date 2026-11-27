@@ -1009,6 +1009,7 @@ impl kiana_ext_api::tool_result::BashOperations for TestBashOperations {
             Ok(kiana_ext_api::tool_result::BashExecResult {
                 exit_code: Some(0),
                 execution_status: None,
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -2506,6 +2507,7 @@ export default function(kiana) {
                     signal: None,
                     timeout: None,
                     env: None,
+                    login: false,
                 },
             )
             .await

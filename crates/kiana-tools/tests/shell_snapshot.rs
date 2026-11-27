@@ -1,0 +1,405 @@
+//! WP05-S3：通过真实 Bash 验证快照生成、复用与重建。
+
+mod search_shell_test_support;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use indexmap::IndexMap;
+use kiana_config::settings::ShellSnapshotSettings;
+use kiana_core::shell::{ComposeShellScriptOptions, compose_shell_script};
+use kiana_ext_api::tool_types::ToolDefinition;
+use kiana_tools::bash::{
+    BashToolOptions, create_bash_tool_definition, create_local_bash_operations_with_snapshot,
+};
+use kiana_tools::shell_snapshot::ShellSnapshot;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use search_shell_test_support::{TestContext, execute, text_output};
+
+const MINIMAL_SNAPSHOT: &str = "# Kiana shell snapshot\n# version=1\n";
+const RECREATING: &str = "shell snapshot file missing, recreating";
+const LOGIN_CHECK: &str = "shopt -q login_shell && echo LOGIN || echo NOLOGIN";
+
+struct Fixture {
+    _temp: TempDir,
+    cwd: PathBuf,
+    home: PathBuf,
+    snapshots: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = TempDir::new().expect("temp dir");
+        let cwd = temp.path().join("project");
+        let home = temp.path().join("home");
+        let snapshots = temp.path().join("snapshots");
+        std::fs::create_dir(&cwd).expect("project dir");
+        std::fs::create_dir(&home).expect("home dir");
+        Self {
+            _temp: temp,
+            cwd,
+            home,
+            snapshots,
+        }
+    }
+
+    fn write_rc(&self, text: &str) -> PathBuf {
+        let path = self.home.join(".bashrc");
+        std::fs::write(&path, text).expect("write bashrc");
+        path
+    }
+
+    fn settings(&self, enabled: bool, timeout_ms: u64) -> ShellSnapshotSettings {
+        ShellSnapshotSettings {
+            enabled,
+            dir: self.snapshots.clone(),
+            timeout_ms,
+        }
+    }
+
+    fn provider(&self) -> ShellSnapshot {
+        ShellSnapshot::from_settings(&self.settings(true, 10_000)).expect("enabled")
+    }
+
+    fn definition(&self, snapshot: Option<ShellSnapshot>, login: bool) -> ToolDefinition {
+        create_bash_tool_definition(
+            self.cwd.to_str().expect("utf-8 cwd"),
+            Some(BashToolOptions {
+                operations: Some(create_local_bash_operations_with_snapshot(
+                    None,
+                    snapshot.map(Arc::new),
+                )),
+                login,
+                settings_env: IndexMap::from([
+                    (
+                        "HOME".into(),
+                        self.home.to_str().expect("utf-8 HOME").to_owned(),
+                    ),
+                    ("LC_ALL".into(), "C".into()),
+                ]),
+                expose_session_environment: false,
+                ..BashToolOptions::default()
+            }),
+        )
+    }
+
+    fn only_snapshot(&self) -> PathBuf {
+        let paths = snapshot_files(&self.snapshots);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        paths.into_iter().next().expect("snapshot file")
+    }
+}
+
+fn snapshot_files(dir: &Path) -> Vec<PathBuf> {
+    if !dir.exists() {
+        return Vec::new();
+    }
+    std::fs::read_dir(dir)
+        .expect("snapshot dir")
+        .map(|entry| entry.expect("dir entry"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("snapshot-bash-") && name.ends_with(".sh"))
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn assert_warning(details: &Value, message: &str) {
+    let diagnostics = details["shellDiagnostics"].as_array().expect("diagnostics");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["type"], "warning");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .expect("diagnostic message")
+            .contains(message),
+        "{diagnostics:?}"
+    );
+}
+
+#[cfg(unix)]
+fn assert_permissions(snapshot: &Path, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(snapshot), 0o600);
+    assert_eq!(mode(dir), 0o700);
+}
+
+#[tokio::test]
+async fn snapshot_contents() {
+    let fixture = Fixture::new();
+    let bashrc = fixture.write_rc("alias kk='echo snapshot-alias'\n");
+    let definition = fixture.definition(Some(fixture.provider()), false);
+    let ctx = TestContext::new(&fixture.cwd);
+
+    let result = execute(&definition, json!({"command": "echo hi"}), &ctx)
+        .await
+        .expect("echo succeeds");
+    assert_eq!(text_output(&result).trim_end(), "hi");
+
+    let path = fixture.only_snapshot();
+    let contents = std::fs::read_to_string(&path).expect("read snapshot");
+    let mut lines = contents.lines();
+    assert_eq!(lines.next(), Some("# Kiana shell snapshot"));
+    assert!(lines.next().expect("version line").contains("version=1"));
+    let rc_line = format!("source \"{}\" < /dev/null", bashrc.display());
+    for fragment in [
+        rc_line.as_str(),
+        "unalias -a",
+        "shopt -s expand_aliases",
+        "shopt -p",
+        "set -o",
+        "declare -f",
+        "alias --",
+    ] {
+        assert!(contents.contains(fragment), "missing {fragment:?}");
+    }
+    assert!(!contents.contains("export -p"));
+    #[cfg(unix)]
+    assert_permissions(&path, &fixture.snapshots);
+}
+
+#[tokio::test]
+async fn snapshot_alias_from_rc() {
+    let fixture = Fixture::new();
+    fixture.write_rc("alias kk='echo snapshot-alias'\n");
+    let definition = fixture.definition(Some(fixture.provider()), false);
+    let ctx = TestContext::new(&fixture.cwd);
+    let command =
+        "unset kiana_snapshot_test_missing\nkk\nprintf '[%s]\\n' \"$kiana_snapshot_test_missing\"";
+
+    let result = execute(&definition, json!({"command": command}), &ctx)
+        .await
+        .expect("alias and unset expansion succeed");
+    assert_eq!(text_output(&result).trim_end(), "snapshot-alias\n[]");
+}
+
+#[tokio::test]
+async fn snapshot_permissions() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition(Some(fixture.provider()), false);
+    let ctx = TestContext::new(&fixture.cwd);
+
+    execute(&definition, json!({"command": "true"}), &ctx)
+        .await
+        .expect("command succeeds");
+    #[cfg(unix)]
+    assert_permissions(&fixture.only_snapshot(), &fixture.snapshots);
+}
+
+#[tokio::test]
+async fn snapshot_creation_timeout_falls_back() {
+    let fixture = Fixture::new();
+    let runner_calls = Arc::new(AtomicUsize::new(0));
+    let snapshot = ShellSnapshot::from_settings(&fixture.settings(true, 200))
+        .expect("enabled")
+        .with_command_runner({
+            let runner_calls = Arc::clone(&runner_calls);
+            move |request| {
+                runner_calls.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(request.path, "incomplete").expect("write partial snapshot");
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(())
+                })
+            }
+        });
+    let definition = fixture.definition(Some(snapshot), false);
+    let ctx = TestContext::new(&fixture.cwd);
+    let start = Instant::now();
+
+    let result = execute(&definition, json!({"command": "echo hi"}), &ctx)
+        .await
+        .expect("first command succeeds");
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(snapshot_files(&fixture.snapshots).len(), 0);
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+    let diagnostic = "shell snapshot creation timed out after 200ms";
+    assert_warning(&result.details, diagnostic);
+    let content = text_output(&result);
+    assert_eq!(content.trim_end(), "hi");
+    assert!(!content.contains(diagnostic));
+}
+
+#[tokio::test]
+async fn snapshot_disabled_writes_nothing() {
+    let fixture = Fixture::new();
+    let snapshot = ShellSnapshot::from_settings(&fixture.settings(false, 10_000));
+    assert!(snapshot.is_none());
+    let definition = fixture.definition(snapshot, false);
+    let ctx = TestContext::new(&fixture.cwd);
+
+    let result = execute(&definition, json!({"command": "echo hi"}), &ctx)
+        .await
+        .expect("echo succeeds");
+    assert_eq!(text_output(&result).trim_end(), "hi");
+    if fixture.snapshots.exists() {
+        assert_eq!(
+            std::fs::read_dir(&fixture.snapshots).expect("dir").count(),
+            0
+        );
+    }
+
+    let script = compose_shell_script(
+        "echo hi",
+        &ComposeShellScriptOptions {
+            snapshot_path: None,
+            extglob_guard: true,
+        },
+    );
+    assert!(!script.contains("source"));
+}
+
+#[tokio::test]
+async fn snapshot_cached_across_commands() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(&fixture.snapshots).expect("snapshot dir");
+    let stale = fixture.snapshots.join("snapshot-bash-old.sh");
+    let retained = fixture.snapshots.join("keep.txt");
+    std::fs::write(&stale, MINIMAL_SNAPSHOT).expect("old snapshot");
+    std::fs::write(&retained, "keep").expect("unrelated file");
+    let runner_calls = Arc::new(AtomicUsize::new(0));
+    let snapshot = fixture.provider().with_command_runner({
+        let runner_calls = Arc::clone(&runner_calls);
+        move |request| {
+            runner_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                tokio::fs::write(request.path, MINIMAL_SNAPSHOT)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }
+    });
+    let definition = fixture.definition(Some(snapshot), false);
+    let ctx = TestContext::new(&fixture.cwd);
+
+    for _ in 0..3 {
+        execute(&definition, json!({"command": "true"}), &ctx)
+            .await
+            .expect("command succeeds");
+    }
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+    let first = fixture.only_snapshot();
+    assert!(!stale.exists());
+    assert!(retained.exists());
+
+    let second_definition = fixture.definition(Some(fixture.provider()), false);
+    execute(&second_definition, json!({"command": "true"}), &ctx)
+        .await
+        .expect("other session command succeeds");
+    assert_eq!(snapshot_files(&fixture.snapshots).len(), 2);
+    assert!(first.is_file());
+    execute(&definition, json!({"command": "true"}), &ctx)
+        .await
+        .expect("original session command succeeds");
+    assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn missing_snapshot_recreates_once() {
+    let fixture = Fixture::new();
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let snapshot = fixture.provider().with_command_runner({
+        let attempts = Arc::clone(&attempts);
+        move |request| {
+            let mut attempts = attempts.lock().expect("attempts");
+            attempts.push(request.path.clone());
+            let succeeds = attempts.len() <= 2;
+            Box::pin(async move {
+                if !succeeds {
+                    return Err("snapshot runner failed".into());
+                }
+                tokio::fs::write(request.path, MINIMAL_SNAPSHOT)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }
+    });
+    let definition = fixture.definition(Some(snapshot), false);
+    let ctx = TestContext::new(&fixture.cwd);
+
+    execute(&definition, json!({"command": "true"}), &ctx)
+        .await
+        .expect("first command succeeds");
+    let first = fixture.only_snapshot();
+    assert_eq!(
+        attempts.lock().expect("attempts").as_slice(),
+        std::slice::from_ref(&first)
+    );
+    std::fs::remove_file(&first).expect("remove cached snapshot");
+
+    let result = execute(&definition, json!({"command": "echo hi"}), &ctx)
+        .await
+        .expect("command succeeds after rebuild");
+    assert_warning(&result.details, RECREATING);
+    let content = text_output(&result);
+    assert_eq!(content.trim_end(), "hi");
+    assert!(!content.contains(RECREATING));
+    let second = fixture.only_snapshot();
+    assert_ne!(first, second);
+    {
+        let attempts = attempts.lock().expect("attempts");
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], first);
+        assert_eq!(attempts[1], second);
+    }
+
+    std::fs::remove_file(&second).expect("remove rebuilt snapshot");
+    let failed = execute(&definition, json!({"command": LOGIN_CHECK}), &ctx)
+        .await
+        .expect("command succeeds after rebuild failure");
+    assert_warning(&failed.details, RECREATING);
+    let content = text_output(&failed);
+    assert_eq!(content.trim_end(), "LOGIN");
+    assert!(!content.contains(RECREATING));
+    assert_eq!(attempts.lock().expect("attempts").len(), 3);
+    assert_eq!(snapshot_files(&fixture.snapshots).len(), 0);
+}
+
+#[tokio::test]
+async fn snapshot_alias_visible() {
+    let fixture = Fixture::new();
+    fixture.write_rc("alias ll='ls -l'\n");
+    let definition = fixture.definition(Some(fixture.provider()), false);
+    let ctx = TestContext::new(&fixture.cwd);
+
+    let result = execute(&definition, json!({"command": "type ll"}), &ctx)
+        .await
+        .expect("alias is visible");
+    assert!(text_output(&result).contains("ll is aliased"));
+}
+
+#[tokio::test]
+async fn login_keeps_source_line() {
+    let fixture = Fixture::new();
+    fixture.write_rc("alias ll='ls -l'\n");
+    let definition = fixture.definition(Some(fixture.provider()), true);
+    let ctx = TestContext::new(&fixture.cwd);
+
+    let result = execute(
+        &definition,
+        json!({"command": "shopt -q login_shell && echo LOGIN; type ll"}),
+        &ctx,
+    )
+    .await
+    .expect("login and loaded snapshot are both active");
+    let content = text_output(&result);
+    assert_eq!(content.lines().next(), Some("LOGIN"));
+    assert!(content.contains("ll is aliased"));
+    fixture.only_snapshot();
+}

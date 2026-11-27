@@ -5080,6 +5080,7 @@ impl BashOperations for JsBashOperations {
             Ok(BashExecResult {
                 exit_code,
                 execution_status: None,
+                diagnostics: Vec::new(),
             })
         })
     }

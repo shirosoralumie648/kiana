@@ -71,14 +71,17 @@ use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
 use kiana_config::settings::ShellSettings;
 use kiana_core::child_process::{SpawnOptions, StdioMode, spawn_process};
 use kiana_core::shell::{
-    CommandTransport, ShellConfig, ShellConfigError, get_shell_config, get_shell_env,
-    kill_process_tree, track_detached_child_pid, untrack_detached_child_pid,
+    CommandTransport, ComposeShellScriptOptions, ShellConfig, ShellConfigError,
+    compose_shell_script, get_shell_config, get_shell_env, kill_process_tree, shell_argv,
+    track_detached_child_pid, untrack_detached_child_pid,
 };
 pub use kiana_ext_api::tool_result::{
     BashExecOptions, BashExecResult, BashExecutionStatus, BashOperations,
 };
 pub use kiana_ext_api::tool_types::{BashToolDetails, BashToolInput};
-use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, ToolRenderers};
+use kiana_ext_api::tool_types::{
+    ShellToolDiagnostic, ToolDefinition, ToolDefinitionExecute, ToolRenderers,
+};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_sandbox::{
     ExecutionPolicy, ExecutionStatus, RelayedChild, SandboxDecision, SandboxManager, SandboxPolicy,
@@ -94,6 +97,7 @@ use crate::output_accumulator::{
 };
 use crate::read::effective_cwd;
 use crate::renderers::bash::{BASH_UPDATE_THROTTLE_MS, create_shell_renderers};
+use crate::shell_snapshot::{ShellSnapshot, SnapshotCommandRequest};
 use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, format_size};
 
 /// `MAX_TIMEOUT_MS = 2_147_483_647`（2^31-1，Node 定时器上限）。
@@ -418,6 +422,10 @@ pub struct BashToolOptions {
     pub trace_context: Option<TraceContextProvider>,
     /// 工具超时策略。`None` 时使用内置策略。
     pub timeout_policy: Option<TimeoutPolicy>,
+    /// 是否以 login shell 启动（`shell.login`）。仅 Bash 使用。
+    pub login: bool,
+    /// 会话级快照提供者。仅本地 Bash 执行使用，`None` 表示禁用快照。
+    pub snapshot: Option<Arc<ShellSnapshot>>,
 }
 
 impl Default for BashToolOptions {
@@ -432,6 +440,8 @@ impl Default for BashToolOptions {
             sandbox: None,
             trace_context: None,
             timeout_policy: None,
+            login: false,
+            snapshot: None,
         }
     }
 }
@@ -454,6 +464,8 @@ impl std::fmt::Debug for BashToolOptions {
             .field("sandbox", &self.sandbox.is_some())
             .field("trace_context", &self.trace_context.is_some())
             .field("timeout_policy", &self.timeout_policy)
+            .field("login", &self.login)
+            .field("snapshot", &self.snapshot.is_some())
             .finish()
     }
 }
@@ -599,6 +611,7 @@ struct LocalShellOperations {
     shell_name: String,
     resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
     sandbox: SandboxSource,
+    snapshot: Option<Arc<ShellSnapshot>>,
 }
 
 /// 沙箱来源。
@@ -667,6 +680,7 @@ impl std::fmt::Debug for LocalShellOperations {
             .debug_struct("LocalShellOperations")
             .field("shell_name", &self.shell_name)
             .field("sandbox", &self.sandbox.is_configured())
+            .field("snapshot", &self.snapshot.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -810,13 +824,9 @@ impl BashOperations for LocalShellOperations {
                 ))));
             }
 
-            // 阶段 5：组装 argv/env。Stdin 传输时命令走 stdin，否则追加为 argv 的最后一项。
+            // 阶段 5：解析传输方式、环境和执行策略，再准备快照和子进程参数。
             let command_from_stdin =
                 shell_config.command_transport == Some(CommandTransport::Stdin);
-            let mut args = shell_config.args.clone();
-            if !command_from_stdin {
-                args.push(command.to_string());
-            }
             // 调用方（ShellExecute）总是传 Some；trait 的其他调用者传 None 时沿用
             // getShellEnv()（含把 binDir 前置到 PATH 的处理）。
             let env: Vec<(OsString, OsString)> = match &options.env {
@@ -825,21 +835,6 @@ impl BashOperations for LocalShellOperations {
                     .map(|(key, value)| (OsString::from(key), OsString::from(value)))
                     .collect(),
                 None => get_shell_env(),
-            };
-            // Unix 上 detached 让子进程成为新进程组的组长，kill_process_tree 的 -pid 才能
-            // 覆盖整棵进程树；Windows 用 taskkill /T，不依赖这个标志，但仍隐藏窗口。
-            let spawn_options = SpawnOptions {
-                cwd: Some(std::path::PathBuf::from(cwd)),
-                stdin: if command_from_stdin {
-                    StdioMode::Pipe
-                } else {
-                    StdioMode::Ignore
-                },
-                stdout: StdioMode::Pipe,
-                stderr: StdioMode::Pipe,
-                detached: !cfg!(windows),
-                windows_hide: true,
-                env: Some(env),
             };
             // 环境驱动的沙箱在这里才解析（blocking 线程），不在工具构造时探测。
             // 解析失败必须 fail-closed：绝不能退化成无沙箱启动。
@@ -872,6 +867,64 @@ impl BashOperations for LocalShellOperations {
                 return Err(boxed(BashOperationError::new(denial.message())));
             }
 
+            let mut diagnostics = Vec::new();
+            let mut effective_login = options.login;
+            let mut snapshot_path = None;
+            if let Some(snapshot) = &self.snapshot
+                && !command_from_stdin
+            {
+                let request = SnapshotCommandRequest {
+                    path: std::path::PathBuf::new(),
+                    shell: shell_config.shell.clone(),
+                    args: vec!["-lc".to_string()],
+                    script: String::new(),
+                    cwd: cwd.to_string(),
+                    env: env.clone(),
+                };
+                let prepare = snapshot.prepare(options.login, request);
+                let outcome = match &options.signal {
+                    Some(signal) => {
+                        tokio::select! {
+                            biased;
+                            _ = signal.cancelled() => {
+                                return Err(boxed(BashOperationError::new("aborted")));
+                            }
+                            outcome = prepare => outcome,
+                        }
+                    }
+                    None => prepare.await,
+                };
+                snapshot_path = outcome.path;
+                effective_login |= outcome.fallback_login;
+                diagnostics.extend(outcome.diagnostics);
+            }
+            let (mut args, argv_diagnostics) = shell_argv(&shell_config, effective_login);
+            diagnostics.extend(argv_diagnostics);
+            if !command_from_stdin {
+                args.push(compose_shell_script(
+                    command,
+                    &ComposeShellScriptOptions {
+                        snapshot_path: snapshot_path.as_deref(),
+                        extglob_guard: self.shell_name == "bash",
+                    },
+                ));
+            }
+
+            // Unix 上 detached 让子进程成为新进程组的组长，kill_process_tree 的 -pid 才能
+            // 覆盖整棵进程树；Windows 用 taskkill /T，不依赖这个标志，但仍隐藏窗口。
+            let spawn_options = SpawnOptions {
+                cwd: Some(std::path::PathBuf::from(cwd)),
+                stdin: if command_from_stdin {
+                    StdioMode::Pipe
+                } else {
+                    StdioMode::Ignore
+                },
+                stdout: StdioMode::Pipe,
+                stderr: StdioMode::Pipe,
+                detached: !cfg!(windows),
+                windows_hide: true,
+                env: Some(env),
+            };
             let mut child = if let Some(sandbox) = &sandbox {
                 let sandbox_options = SandboxSpawnOptions {
                     cwd: spawn_options.cwd.clone(),
@@ -1005,6 +1058,7 @@ impl BashOperations for LocalShellOperations {
                         return Ok(BashExecResult {
                             exit_code: Some(code),
                             execution_status: Some(BashExecutionStatus::ConfirmedExit { code }),
+                            diagnostics,
                         });
                     }
                     // `Unconfirmed`：命令可能已经执行，工具不得自动重试；
@@ -1026,6 +1080,7 @@ impl BashOperations for LocalShellOperations {
                     code: exit.exit_code,
                     signal: exit.signal,
                 }),
+                diagnostics,
             })
         })
     }
@@ -1047,12 +1102,24 @@ fn sandbox_stdio(mode: StdioMode) -> SandboxStdioMode {
     }
 }
 
+fn local_shell_operations(
+    shell_name: String,
+    resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
+    sandbox: SandboxSource,
+    snapshot: Option<Arc<ShellSnapshot>>,
+) -> Arc<dyn BashOperations> {
+    Arc::new(LocalShellOperations {
+        shell_name,
+        resolve_shell_config,
+        sandbox,
+        snapshot,
+    })
+}
+
 /// `createLocalShellOperations(shellName, resolveShellConfig)`。
 ///
-/// `shell_name` 只用于
-/// `Working directory does not exist: <cwd>\nCannot execute <shell_name> commands.`
-/// 这条错误文本；`resolve_shell_config` 在**每次 exec** 时调用一次（而不是构造
-/// 时），因此 shell 路径配置的变化会在下一次调用生效。
+/// `shell_name` 用于执行策略、错误文本和 Bash 的脚本前置；`resolve_shell_config`
+/// 在每次 exec 时调用，因此 shell 路径配置的变化会在下一次调用生效。
 pub fn create_local_shell_operations(
     shell_name: impl Into<String>,
     resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
@@ -1072,11 +1139,12 @@ pub fn create_local_shell_operations_with_sandbox(
     resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
     sandbox: Option<Arc<SandboxManager>>,
 ) -> Arc<dyn BashOperations> {
-    Arc::new(LocalShellOperations {
-        shell_name: shell_name.into(),
+    local_shell_operations(
+        shell_name.into(),
         resolve_shell_config,
-        sandbox: SandboxSource::fixed(sandbox),
-    })
+        SandboxSource::fixed(sandbox),
+        None,
+    )
 }
 
 /// [`create_local_shell_operations_with_sandbox`] 的环境驱动版本，但把
@@ -1089,11 +1157,26 @@ pub fn create_local_shell_operations_from_env(
     resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
     cwd: impl Into<String>,
 ) -> Arc<dyn BashOperations> {
-    Arc::new(LocalShellOperations {
-        shell_name: shell_name.into(),
+    local_shell_operations(
+        shell_name.into(),
         resolve_shell_config,
-        sandbox: SandboxSource::from_env(cwd),
-    })
+        SandboxSource::from_env(cwd),
+        None,
+    )
+}
+
+/// 创建显式无沙箱的本地 shell 操作，Bash 可复用传入的会话级快照。
+pub fn create_local_shell_operations_with_snapshot(
+    shell_name: impl Into<String>,
+    resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
+    snapshot: Option<Arc<ShellSnapshot>>,
+) -> Arc<dyn BashOperations> {
+    local_shell_operations(
+        shell_name.into(),
+        resolve_shell_config,
+        SandboxSource::fixed(None),
+        snapshot,
+    )
 }
 
 /// `createLocalBashOperations({ shellPath }?)`。
@@ -1101,10 +1184,19 @@ pub fn create_local_shell_operations_from_env(
 /// 返回的 [`BashOperations`] 每次 exec 都用 `get_shell_config(shell_path)` 解析 shell；
 /// `shell_path` 为 `None` 时走平台默认搜索顺序。
 pub fn create_local_bash_operations(shell_path: Option<&str>) -> Arc<dyn BashOperations> {
+    create_local_bash_operations_with_snapshot(shell_path, None)
+}
+
+/// 创建显式无沙箱的本地 Bash 操作，使用传入的会话级快照。
+pub fn create_local_bash_operations_with_snapshot(
+    shell_path: Option<&str>,
+    snapshot: Option<Arc<ShellSnapshot>>,
+) -> Arc<dyn BashOperations> {
     let shell_path = shell_path.map(str::to_string);
-    create_local_shell_operations(
+    create_local_shell_operations_with_snapshot(
         "bash",
         Arc::new(move || get_shell_config(shell_path.as_deref())),
+        snapshot,
     )
 }
 
@@ -1463,6 +1555,7 @@ fn format_output(
         details = Some(BashToolDetails {
             truncation: Some(truncation.clone()),
             full_output_path: snapshot.full_output_path.clone(),
+            shell_diagnostics: Vec::new(),
         });
         let start_line = truncation.total_lines - truncation.output_lines + 1;
         let end_line = truncation.total_lines;
@@ -1525,6 +1618,7 @@ struct ShellExecute {
     trace_context: Option<TraceContextProvider>,
     temp_file_prefix: String,
     timeout_policy: TimeoutPolicy,
+    login: bool,
 }
 
 impl ToolDefinitionExecute for ShellExecute {
@@ -1666,6 +1760,7 @@ impl ToolDefinitionExecute for ShellExecute {
                     signal: signal.cloned(),
                     timeout,
                     env: Some(exec_env),
+                    login: self.login,
                 },
             );
 
@@ -1684,8 +1779,8 @@ impl ToolDefinitionExecute for ShellExecute {
                 None => exec.await,
             };
 
-            let exit_code = match exec_result {
-                Ok(result) => result.exit_code,
+            let result = match exec_result {
+                Ok(result) => result,
                 // 阶段 4a：exec 失败。先收尾输出（把已产生的部分内容放进错误文本），
                 // 再按 TS 的字符串协议区分 aborted / timeout / 其他错误。
                 Err(error) => {
@@ -1726,14 +1821,23 @@ impl ToolDefinitionExecute for ShellExecute {
             let (snapshot, accumulator) = finish_output(&output, on_update.as_ref())
                 .await
                 .map_err(accumulator_tool_error)?;
-            let (output_text, details) =
+            let (output_text, mut details) =
                 format_output(&snapshot, accumulator.get_last_line_bytes(), "(no output)");
-            let Some(exit_code) = exit_code else {
+            let Some(exit_code) = result.exit_code else {
                 return Err(tool_error(append_status(
                     &output_text,
                     "Command terminated without an exit code",
                 )));
             };
+            if !result.diagnostics.is_empty() {
+                details
+                    .get_or_insert_with(BashToolDetails::default)
+                    .shell_diagnostics = result
+                    .diagnostics
+                    .into_iter()
+                    .map(ShellToolDiagnostic::warning)
+                    .collect();
+            }
 
             // 阶段 5：structuredContent。`read_full_output` 最多读 1 MiB，超出时保留首尾；
             // `full_output_path` 只在真的截断时暴露（即使临时文件存在，未截断也不给出）。
@@ -1799,8 +1903,8 @@ fn tool_error(message: impl Into<String>) -> AgentToolError {
 /// `createShellToolDefinition(cwd, config, options?)`。
 ///
 /// 组装 bash/powershell 的 `ToolDefinition`：
-/// - `operations` 缺省时用 `create_local_bash_operations(options.shell_path)`（powershell 由
-///   调用方传入自己的 operations）；
+/// - `operations` 缺省时用本地 Bash 操作，读取 `shell_path`、`sandbox` 和 `snapshot`
+///   （PowerShell 由调用方传入自己的 operations）；
 /// - `description` 由 `config.shell_name`、[`DEFAULT_MAX_LINES`]/[`DEFAULT_MAX_BYTES`] 与
 ///   生效超时策略生成，`parameters` 的超时描述也用同一策略；
 /// - `output_schema` 固定为 `bash_output_schema`，`constrained_sampling` 为
@@ -1821,18 +1925,16 @@ pub fn create_shell_tool_definition(
         let shell_path = options.shell_path.clone();
         let resolve_shell_config = Arc::new(move || get_shell_config(shell_path.as_deref()))
             as Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>;
-        match options.sandbox.clone() {
-            Some(sandbox) => create_local_shell_operations_with_sandbox(
-                config.shell_name.clone(),
-                resolve_shell_config,
-                Some(sandbox),
-            ),
-            None => create_local_shell_operations_from_env(
-                config.shell_name.clone(),
-                resolve_shell_config,
-                cwd.clone(),
-            ),
-        }
+        let sandbox = match options.sandbox.clone() {
+            Some(sandbox) => SandboxSource::fixed(Some(sandbox)),
+            None => SandboxSource::from_env(cwd.clone()),
+        };
+        local_shell_operations(
+            config.shell_name.clone(),
+            resolve_shell_config,
+            sandbox,
+            options.snapshot.clone(),
+        )
     });
     let expose_session_environment = options.expose_session_environment;
     let prompt_guidelines = if expose_session_environment {
@@ -1876,6 +1978,7 @@ pub fn create_shell_tool_definition(
             trace_context: options.trace_context,
             temp_file_prefix: config.temp_file_prefix,
             timeout_policy,
+            login: options.login,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,
@@ -2070,6 +2173,7 @@ mod tests {
                 Ok(BashExecResult {
                     exit_code: Some(0),
                     execution_status: None,
+                    diagnostics: Vec::new(),
                 })
             })
         }

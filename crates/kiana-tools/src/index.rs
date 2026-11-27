@@ -79,7 +79,8 @@ pub use crate::bash::{
     BashOperations, BashRenderState, BashSpawnContext, BashSpawnHook, BashToolDetails,
     BashToolInput, BashToolOptions, BashToolOutput, ShellToolConfig, TimeoutPolicy,
     create_bash_tool, create_bash_tool_definition, create_local_bash_operations,
-    create_local_shell_operations, create_local_shell_operations_with_sandbox,
+    create_local_bash_operations_with_snapshot, create_local_shell_operations,
+    create_local_shell_operations_with_sandbox, create_local_shell_operations_with_snapshot,
     create_shell_tool_definition,
 };
 pub use crate::edit::{
@@ -113,6 +114,7 @@ pub use crate::read::{
     ReadOperations, ReadToolDetails, ReadToolInput, ReadToolOptions, RestoreOutcome,
     create_read_tool, create_read_tool_definition,
 };
+pub use crate::shell_snapshot::{ShellSnapshot, SnapshotCommandRequest, SnapshotPrepareOutcome};
 pub use crate::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationOptions, TruncationResult, format_size,
     truncate_head, truncate_line, truncate_tail,

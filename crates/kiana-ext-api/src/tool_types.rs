@@ -568,6 +568,35 @@ pub struct BashToolInput {
 /// PowerShell 工具的输入：TS 的 `PowerShellToolInput` 是 `BashToolInput` 的别名。
 pub type PowerShellToolInput = BashToolInput;
 
+/// Shell 工具诊断的类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellToolDiagnosticKind {
+    /// 执行过程中产生的警告。
+    Warning,
+}
+
+/// 记录在工具结果详情中的 shell 执行诊断。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellToolDiagnostic {
+    /// 诊断类别。
+    #[serde(rename = "type")]
+    pub kind: ShellToolDiagnosticKind,
+    /// 诊断消息。
+    pub message: String,
+}
+
+impl ShellToolDiagnostic {
+    /// 使用给定消息构造一条警告。
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self {
+            kind: ShellToolDiagnosticKind::Warning,
+            message: message.into(),
+        }
+    }
+}
+
 /// `bash` 工具的结果详情。
 ///
 /// TS: `core/tools/bash.ts#BashToolDetails`。`truncation` 与 `fullOutputPath` 均可选。
@@ -580,6 +609,9 @@ pub struct BashToolDetails {
     /// 完整输出所在的临时文件。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_output_path: Option<String>,
+    /// Shell 执行诊断，留在详情中供客户端查看。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_diagnostics: Vec<ShellToolDiagnostic>,
 }
 
 /// PowerShell 工具的结果详情：TS 的 `PowerShellToolDetails` 是 `BashToolDetails` 的别名。

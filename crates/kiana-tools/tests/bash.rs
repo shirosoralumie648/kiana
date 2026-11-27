@@ -68,6 +68,7 @@ impl BashOperations for ScriptedOps {
                 .map(|exit_code| BashExecResult {
                     exit_code,
                     execution_status: None,
+                    diagnostics: Vec::new(),
                 })
                 .map_err(|message| -> Box<dyn std::error::Error + Send + Sync> {
                     Box::new(ScriptError(message))
@@ -300,6 +301,7 @@ async fn should_map_signal_killed_commands_to_128_plus_the_signal_number() {
                     signal: None,
                     timeout: None,
                     env: None,
+                    login: false,
                 },
             )
             .await
@@ -480,6 +482,7 @@ async fn should_pass_shell_path_through_to_shell_resolution() {
                 signal: None,
                 timeout: None,
                 env: None,
+                login: false,
             },
         )
         .await
@@ -537,6 +540,7 @@ async fn should_send_commands_over_stdin_when_shell_resolution_requires_it() {
                 signal: None,
                 timeout: None,
                 env: None,
+                login: false,
             },
         )
         .await
@@ -976,6 +980,7 @@ async fn should_expose_local_bash_operations_for_extension_reuse() {
                 signal: None,
                 timeout: None,
                 env: Some(env),
+                login: false,
             },
         )
         .await
@@ -1294,6 +1299,7 @@ async fn local_operations_report_aborted_before_spawn() {
                 signal: Some(token),
                 timeout: None,
                 env: None,
+                login: false,
             },
         )
         .await
@@ -1314,6 +1320,7 @@ async fn local_operations_validate_timeout_before_any_other_check() {
                 signal: None,
                 timeout: Some(0.0),
                 env: None,
+                login: false,
             },
         )
         .await
@@ -1331,6 +1338,7 @@ async fn local_operations_validate_timeout_before_any_other_check() {
                 signal: None,
                 timeout: Some(2_147_483.648),
                 env: None,
+                login: false,
             },
         )
         .await

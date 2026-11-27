@@ -48,6 +48,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -94,6 +95,54 @@ pub struct ShellConfig {
     pub args: Vec<String>,
     /// 命令传输方式；`None` 与 `Some(Argv)` 在现有调用方中等价。
     pub command_transport: Option<CommandTransport>,
+}
+
+/// 用 POSIX shell 单引号包裹字面值，并将内嵌的单引号转义。
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// 返回应用登录模式后的参数和诊断。调用方负责传入命令文本。
+pub fn shell_argv(config: &ShellConfig, login: bool) -> (Vec<String>, Vec<String>) {
+    let mut args = config.args.clone();
+    if !login {
+        return (args, Vec::new());
+    }
+    if config.command_transport == Some(CommandTransport::Stdin) {
+        return (
+            args,
+            vec!["shell.login is not supported on the legacy WSL stdin transport".to_string()],
+        );
+    }
+    if let Some(flag) = args.iter_mut().find(|arg| arg.as_str() == "-c") {
+        *flag = "-lc".to_string();
+    } else {
+        args.insert(0, "-l".to_string());
+    }
+    (args, Vec::new())
+}
+
+/// 控制命令脚本前置的快照加载和 Bash 选项调整。
+pub struct ComposeShellScriptOptions<'a> {
+    /// 要在命令前加载的快照路径。
+    pub snapshot_path: Option<&'a Path>,
+    /// 是否在运行命令前关闭 Bash 的 `extglob`。
+    pub extglob_guard: bool,
+}
+
+/// 将快照加载和 `extglob` 调整依次放在命令前，调用方可预先将命令前缀折入 `command`。
+pub fn compose_shell_script(command: &str, options: &ComposeShellScriptOptions<'_>) -> String {
+    let mut script = String::new();
+    if let Some(path) = options.snapshot_path {
+        script.push_str("source ");
+        script.push_str(&shell_quote(&path.to_string_lossy()));
+        script.push_str(" 2>/dev/null || true\n");
+    }
+    if options.extglob_guard {
+        script.push_str("shopt -u extglob 2>/dev/null || true\n");
+    }
+    script.push_str(command);
+    script
 }
 
 /// `ShellConfigError`：`getShellConfig` / `getPowerShellConfig` 抛出的错误，`Display`

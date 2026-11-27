@@ -226,6 +226,7 @@ use kiana_tools::index::{
 };
 use kiana_core::file_read_cache::FileReadSnapshot;
 use kiana_tools::read::ReadStateRegistry;
+use kiana_tools::shell_snapshot::ShellSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
@@ -446,6 +447,8 @@ pub(crate) struct Core {
     /// `with_session*` 先检查它。
     session_override: Mutex<Option<Arc<Mutex<SessionManager>>>>,
     snapshot: Arc<SessionSnapshot>,
+    /// 内置 Bash 工具重建时复用同一个会话级快照提供者。
+    shell_snapshot: OnceLock<Option<Arc<ShellSnapshot>>>,
     settings_manager: SettingsManager,
     model_runtime: ModelRuntime,
     cache_warmer: Option<CacheWarmer>,

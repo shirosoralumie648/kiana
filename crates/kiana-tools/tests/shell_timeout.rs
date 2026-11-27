@@ -253,6 +253,7 @@ async fn direct_exec_keeps_no_default() {
             signal: None,
             timeout: None,
             env: None,
+            login: false,
         },
     );
     tokio::pin!(exec);

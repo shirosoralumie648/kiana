@@ -321,6 +321,7 @@ async fn run_shell(
                 signal: None,
                 timeout: None,
                 env: Some(env),
+                login: false,
             },
         )
         .await;

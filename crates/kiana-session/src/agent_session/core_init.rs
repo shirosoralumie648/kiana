@@ -307,6 +307,7 @@ impl Core {
             session_manager: Mutex::new(session_manager),
             session_override: Mutex::new(None),
             snapshot,
+            shell_snapshot: OnceLock::new(),
             settings_manager,
             model_runtime,
             cache_warmer,

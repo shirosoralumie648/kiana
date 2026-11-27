@@ -66,6 +66,7 @@ async fn local_shell_operations_use_the_sandbox() {
                 signal: None,
                 timeout: None,
                 env: Some(env),
+                login: false,
             },
         )
         .await
@@ -111,6 +112,7 @@ async fn sandbox_relay_reports_confirmed_exit_status() {
                 signal: None,
                 timeout: None,
                 env: None,
+                login: false,
             },
         )
         .await
@@ -142,6 +144,7 @@ async fn unsandboxed_execution_reports_unsandboxed_status() {
                 signal: None,
                 timeout: None,
                 env: None,
+                login: false,
             },
         )
         .await

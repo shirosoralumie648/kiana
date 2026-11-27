@@ -146,6 +146,7 @@ pub mod powershell;
 pub mod read;
 pub mod render_utils;
 pub mod renderers;
+pub mod shell_snapshot;
 pub mod truncate;
 pub mod write;
 

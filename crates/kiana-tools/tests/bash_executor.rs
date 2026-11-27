@@ -50,6 +50,7 @@ impl BashOperations for ScriptedOps {
                 None => Ok(BashExecResult {
                     exit_code,
                     execution_status: None,
+                    diagnostics: Vec::new(),
                 }),
             }
         })
@@ -366,6 +367,7 @@ async fn execution_status_is_copied_to_the_bash_result() {
                 Ok(BashExecResult {
                     exit_code: Some(9),
                     execution_status: Some(BashExecutionStatus::ConfirmedExit { code: 9 }),
+                    diagnostics: Vec::new(),
                 })
             })
         }

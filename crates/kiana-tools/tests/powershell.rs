@@ -42,6 +42,7 @@ impl BashOperations for RecordingOps {
             Ok(BashExecResult {
                 exit_code: Some(0),
                 execution_status: None,
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -80,6 +81,7 @@ async fn local_operations_parse_to_the_execution_policy_args() {
                 signal: None,
                 timeout: None,
                 env: None,
+                login: false,
             },
         )
         .await

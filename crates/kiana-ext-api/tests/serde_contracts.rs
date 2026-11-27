@@ -56,8 +56,9 @@ use kiana_ext_api::tool_types::{
     BashToolDetails, BashToolInput, BashToolName, EditToolDetails, EditToolInput, EditToolName,
     FindToolDetails, FindToolInput, FindToolName, GrepToolDetails, GrepToolInput, GrepToolName,
     LsToolDetails, LsToolInput, LsToolName, PowerShellToolDetails, PowerShellToolInput,
-    PowerShellToolName, ReadToolDetails, ReadToolInput, ReadToolName, ReplaceEdit, ToolExposure,
-    TruncatedBy, TruncationResult, WriteToolInput, WriteToolName,
+    PowerShellToolName, ReadToolDetails, ReadToolInput, ReadToolName, ReplaceEdit,
+    ShellToolDiagnostic, ToolExposure, TruncatedBy, TruncationResult, WriteToolInput,
+    WriteToolName,
 };
 use kiana_ext_api::types::{
     ContextUsage, CustomMessagePayload, DeliverAs, ExtensionError, ExtensionFlag, FlagType,
@@ -489,6 +490,7 @@ fn bash_results_shapes() {
     let exec = BashExecResult {
         exit_code: None,
         execution_status: None,
+        diagnostics: Vec::new(),
     };
     assert_eq!(
         serde_json::to_string(&exec).unwrap(),
@@ -497,8 +499,40 @@ fn bash_results_shapes() {
     let exec = BashExecResult {
         exit_code: Some(1),
         execution_status: None,
+        diagnostics: Vec::new(),
     };
     assert_eq!(serde_json::to_string(&exec).unwrap(), r#"{"exitCode":1}"#);
+}
+
+#[test]
+fn bash_diagnostics_serde_is_backward_compatible() {
+    let exec = BashExecResult {
+        exit_code: Some(0),
+        execution_status: None,
+        diagnostics: vec!["a".into()],
+    };
+    assert_eq!(
+        serde_json::to_string(&exec).unwrap(),
+        r#"{"exitCode":0,"diagnostics":["a"]}"#
+    );
+
+    let legacy = r#"{"exitCode":0}"#;
+    let decoded: BashExecResult = serde_json::from_str(legacy).unwrap();
+    assert!(decoded.diagnostics.is_empty());
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), legacy);
+
+    let details = BashToolDetails {
+        shell_diagnostics: vec![ShellToolDiagnostic::warning("boom")],
+        ..BashToolDetails::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&details).unwrap(),
+        r#"{"shellDiagnostics":[{"type":"warning","message":"boom"}]}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&BashToolDetails::default()).unwrap(),
+        "{}"
+    );
 }
 
 #[test]
@@ -573,6 +607,7 @@ fn bash_execution_status_is_backward_compatible_and_round_trips() {
             code: Some(0),
             signal: None,
         }),
+        diagnostics: Vec::new(),
     };
     let encoded = serde_json::to_string(&exec).unwrap();
     assert_eq!(
@@ -680,6 +715,7 @@ fn tool_input_and_details_serde() {
     let bash_details = BashToolDetails {
         truncation: Some(TruncationResult::default()),
         full_output_path: Some("/tmp/x".into()),
+        shell_diagnostics: Vec::new(),
     };
     let text = serde_json::to_string(&bash_details).unwrap();
     assert!(text.starts_with(r#"{"truncation":{"content":""#));

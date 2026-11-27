@@ -178,6 +178,8 @@ pub struct BashExecOptions<'a> {
     pub timeout: Option<f64>,
     /// 覆盖进程环境变量（TS `NodeJS.ProcessEnv`）；`None` 表示沿用宿主环境。
     pub env: Option<IndexMap<String, String>>,
+    /// 是否以登录 shell 启动。仅 Bash 有意义，PowerShell 始终传入 `false`。
+    pub login: bool,
 }
 
 // 手写 Debug：`on_data` 是 `&dyn Fn`，无法 Debug；其余字段照常打印，
@@ -189,6 +191,7 @@ impl std::fmt::Debug for BashExecOptions<'_> {
             .field("signal", &self.signal)
             .field("timeout", &self.timeout)
             .field("env", &self.env)
+            .field("login", &self.login)
             .finish_non_exhaustive()
     }
 }
@@ -208,6 +211,9 @@ pub struct BashExecResult {
     /// 结构化执行状态（可选，向后兼容）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_status: Option<BashExecutionStatus>,
+    /// 执行通道诊断，仅用于工具结果详情，模型不可见。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
 }
 
 /// 可插拔的 bash 执行操作。

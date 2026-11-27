@@ -248,6 +248,8 @@ pub fn create_power_shell_tool_definition(
         sandbox: None,
         trace_context: None,
         timeout_policy: options.timeout_policy,
+        login: false,
+        snapshot: None,
     };
     create_shell_tool_definition(cwd, powershell_tool_config(), Some(bash_options))
 }

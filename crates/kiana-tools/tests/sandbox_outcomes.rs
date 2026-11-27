@@ -182,6 +182,7 @@ async fn invalid_sandbox_policy_fails_closed_without_running_the_command() {
                 signal: None,
                 timeout: None,
                 env: Some(shell_env()),
+                login: false,
             },
         )
         .await;

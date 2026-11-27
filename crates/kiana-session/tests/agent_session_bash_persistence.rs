@@ -62,6 +62,7 @@ impl BashOperations for ControlledBash {
             Ok(BashExecResult {
                 exit_code: Some(0),
                 execution_status: None,
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -632,6 +633,7 @@ async fn records_bash_output_through_custom_operations() {
                     Ok(BashExecResult {
                         exit_code: Some(0),
                         execution_status: None,
+                        diagnostics: Vec::new(),
                     })
                 })
             }
@@ -691,6 +693,7 @@ async fn streams_bash_output_to_callback_and_session_events() {
                     Ok(BashExecResult {
                         exit_code: Some(0),
                         execution_status: None,
+                        diagnostics: Vec::new(),
                     })
                 })
             }
@@ -741,6 +744,7 @@ async fn run_chunks(chunks: Vec<Vec<u8>>) -> (String, String, Option<String>) {
                 Ok(BashExecResult {
                     exit_code: Some(0),
                     execution_status: None,
+                    diagnostics: Vec::new(),
                 })
             })
         }

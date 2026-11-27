@@ -43,13 +43,20 @@ impl Core {
         let shell_settings = self.settings_manager.get_shell_settings();
         let shell_path = shell_settings.path.clone();
         let timeout_policy = kiana_tools::bash::TimeoutPolicy::from_shell_settings(&shell_settings);
+        let shell_snapshot = self
+            .shell_snapshot
+            .get_or_init(|| ShellSnapshot::from_settings(&shell_settings.snapshot).map(Arc::new))
+            .clone();
         // `BashToolOptions::sandbox = None` 的含义是“由 KIANA_SANDBOX_POLICY 决定”，
         // 不是“明确不隔离”。会话策略若已经是 DangerFullAccess（例如 bypass 模式），
         // 必须显式给一个不带沙箱的执行器，否则工具会绕过会话策略重新读环境变量。
         let bash_operations = if sandbox.is_none() {
-            Some(kiana_tools::bash::create_local_bash_operations(
-                shell_path.as_deref(),
-            ))
+            Some(
+                kiana_tools::bash::create_local_bash_operations_with_snapshot(
+                    shell_path.as_deref(),
+                    shell_snapshot.clone(),
+                ),
+            )
         } else {
             None
         };
@@ -90,6 +97,8 @@ impl Core {
                 trace_context: Some(trace_context_provider),
                 settings_env: self.effective_env.child_env(),
                 timeout_policy: Some(timeout_policy),
+                login: shell_settings.login,
+                snapshot: shell_snapshot,
                 ..Default::default()
             }),
             powershell: Some(PowerShellToolOptions {
@@ -254,5 +263,79 @@ mod tests {
             );
         }
         session.dispose();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_snapshot_survives_builtin_tool_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        let home = temp.path().join("home");
+        let snapshots = temp.path().join("snapshots");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join(".bashrc"), "alias ll='ls -l'\n").unwrap();
+        let settings = SettingsManager::in_memory(Settings {
+            env: Some(IndexMap::from([
+                ("HOME".to_owned(), serde_json::json!(home)),
+                ("LC_ALL".to_owned(), serde_json::json!("C")),
+            ])),
+            extra: IndexMap::from([(
+                "shell".to_owned(),
+                serde_json::json!({"login": true, "snapshot": {"dir": snapshots}}),
+            )]),
+            ..Default::default()
+        });
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.to_owned()),
+                    agent_dir: Some(cwd.to_owned()),
+                    session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                    settings_manager: Some(settings),
+                    tools: Some(vec!["bash".to_owned()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+
+                session.set_permission_mode(PermissionMode::BypassPermissions);
+                let options = session.core.builtin_tool_options().bash.unwrap();
+                assert!(options.login);
+                assert!(options.operations.is_some());
+                let provider = options.snapshot.unwrap();
+                assert!(!snapshots.exists());
+
+                let bash = session
+                    .core
+                    .get_callable_tools()
+                    .into_iter()
+                    .find(|tool| tool.name == "bash")
+                    .unwrap();
+                let result = bash
+                    .execute
+                    .execute(
+                        "login-snapshot",
+                        serde_json::json!({"command": "shopt -q login_shell && echo LOGIN; type ll"}),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let [UserContentBlock::Text(text)] = result.content.as_slice() else {
+                    panic!("expected one text output");
+                };
+                assert!(text.text.contains("LOGIN"));
+                assert!(text.text.contains("ll is aliased"));
+                assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 1);
+
+                session.set_permission_mode(PermissionMode::ReadOnly);
+                let options = session.core.builtin_tool_options().bash.unwrap();
+                assert!(options.sandbox.is_some());
+                assert!(options.operations.is_none());
+                assert!(Arc::ptr_eq(&provider, &options.snapshot.unwrap()));
+                session.dispose();
+            })
+            .await;
     }
 }

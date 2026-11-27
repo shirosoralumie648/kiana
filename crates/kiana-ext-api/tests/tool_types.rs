@@ -370,6 +370,7 @@ fn tool_inputs_and_details_round_trip() {
         serde_json::to_string(&BashToolDetails {
             truncation: None,
             full_output_path: Some("/tmp/out".into()),
+            shell_diagnostics: Vec::new(),
         })
         .unwrap(),
         r#"{"fullOutputPath":"/tmp/out"}"#
@@ -547,6 +548,7 @@ fn bash_result_and_exec_result_shapes() {
         serde_json::to_string(&BashExecResult {
             exit_code: Some(0),
             execution_status: None,
+            diagnostics: Vec::new(),
         })
         .unwrap(),
         r#"{"exitCode":0}"#
@@ -555,6 +557,7 @@ fn bash_result_and_exec_result_shapes() {
         serde_json::to_string(&BashExecResult {
             exit_code: None,
             execution_status: None,
+            diagnostics: Vec::new(),
         })
         .unwrap(),
         r#"{"exitCode":null}"#
@@ -575,6 +578,7 @@ impl BashOperations for EchoBash {
             Ok(BashExecResult {
                 exit_code: Some(0),
                 execution_status: None,
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -591,6 +595,7 @@ async fn bash_operations_is_object_safe_and_dispatches() {
         signal: None,
         timeout: Some(1.5),
         env: None,
+        login: false,
     };
     let result = boxed
         .exec("echo hi", "/w", options)
@@ -601,6 +606,7 @@ async fn bash_operations_is_object_safe_and_dispatches() {
         BashExecResult {
             exit_code: Some(0),
             execution_status: None,
+            diagnostics: Vec::new(),
         }
     );
     assert_eq!(&*seen.lock().unwrap(), b"echo hi");
@@ -620,6 +626,7 @@ async fn bash_operations_is_object_safe_and_dispatches() {
                     "A".to_string(),
                     "1".to_string(),
                 )])),
+                login: false,
             },
         )
         .await
