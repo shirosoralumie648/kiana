@@ -199,12 +199,16 @@ impl AgentToolExecute for WrappedDefinitionExecute {
 pub struct OutputBudgetOptions {
     /// 会话级 artifact 存储；同一会话应复用同一个 `Arc`。
     pub store: Arc<kiana_core::artifact_store::ArtifactStore>,
+    /// 仅覆盖 `bash`、`powershell` 和 `shell` 的字符上限；`grep`、`read`、`edit` 等
+    /// 工具继续使用各自的策略。`None` 表示沿用 `ToolOutputPolicy::for_tool` 的默认值。
+    pub shell_max_output_chars: Option<usize>,
 }
 
 impl std::fmt::Debug for OutputBudgetOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OutputBudgetOptions")
             .field("store", &self.store.root())
+            .field("shell_max_output_chars", &self.shell_max_output_chars)
             .finish()
     }
 }
@@ -218,6 +222,7 @@ struct BudgetedExecute {
     inner: Arc<dyn AgentToolExecute>,
     tool_name: String,
     store: Arc<kiana_core::artifact_store::ArtifactStore>,
+    shell_max_output_chars: Option<usize>,
 }
 
 impl AgentToolExecute for BudgetedExecute {
@@ -249,10 +254,17 @@ impl AgentToolExecute for BudgetedExecute {
                     UserContentBlock::Image(_) => None,
                 })
                 .collect();
-            let budgeted = kiana_core::output_budget::apply_output_budget(
+            let mut policy = kiana_core::output_budget::ToolOutputPolicy::for_tool(&self.tool_name);
+            if let Some(max_chars) = self.shell_max_output_chars
+                && matches!(self.tool_name.as_str(), "bash" | "powershell" | "shell")
+            {
+                policy.max_chars = max_chars;
+            }
+            let budgeted = kiana_core::output_budget::apply_output_budget_with_policy(
                 &self.tool_name,
                 &joined,
                 Some(&self.store),
+                policy,
             );
             if !budgeted.truncated {
                 return Ok(result);
@@ -309,6 +321,7 @@ pub fn wrap_agent_tool_with_output_budget(
         inner,
         tool_name,
         store: budget.store,
+        shell_max_output_chars: budget.shell_max_output_chars,
     });
     tool
 }

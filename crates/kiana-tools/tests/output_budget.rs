@@ -10,6 +10,7 @@ use kiana_agent_core::types::AgentToolResult;
 use kiana_agent_core::{AgentToolError, AgentToolUpdateCallback};
 use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
 use kiana_core::artifact_store::ArtifactStore;
+use kiana_core::output_budget::ToolOutputPolicy;
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
@@ -68,6 +69,7 @@ async fn ten_megabyte_output_is_wrapped_under_50k_and_artifact_is_byte_exact() {
         None,
         OutputBudgetOptions {
             store: Arc::clone(&store),
+            shell_max_output_chars: None,
         },
     );
     let result = tool
@@ -105,7 +107,10 @@ async fn small_output_is_returned_unchanged() {
     let tool = wrap_tool_definition_with_output_budget(
         definition_with_text(temp.path(), "bash", "hello\n".to_string()),
         None,
-        OutputBudgetOptions { store },
+        OutputBudgetOptions {
+            store,
+            shell_max_output_chars: None,
+        },
     );
     let result = tool
         .execute
@@ -139,7 +144,10 @@ async fn edit_output_cap_is_one_hundred_thousand() {
     let tool = wrap_tool_definition_with_output_budget(
         definition_with_text(temp.path(), "edit", content),
         None,
-        OutputBudgetOptions { store },
+        OutputBudgetOptions {
+            store,
+            shell_max_output_chars: None,
+        },
     );
     let result = tool
         .execute
@@ -156,4 +164,55 @@ async fn edit_output_cap_is_one_hundred_thousand() {
         .collect::<String>();
     assert!(text.chars().count() < 50_000);
     assert!(text.contains("Full output saved to"));
+}
+
+#[tokio::test]
+async fn override_caps_shell_tool_via_wrapper() {
+    let temp = TempDir::new().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path(), "session").unwrap());
+    let tool = wrap_tool_definition_with_output_budget(
+        definition_with_text(temp.path(), "bash", "x".repeat(5_000)),
+        None,
+        OutputBudgetOptions {
+            store,
+            shell_max_output_chars: Some(1_000),
+        },
+    );
+    let result = tool
+        .execute
+        .execute("call-1", json!({}), None, None)
+        .await
+        .expect("execute");
+    let [UserContentBlock::Text(text)] = result.content.as_slice() else {
+        panic!("expected one text block");
+    };
+    assert!(text.text.contains("<persisted-output>"));
+    assert!(result.details.is_object());
+    assert!(text.text.chars().count() <= 1_000 + 512);
+}
+
+#[tokio::test]
+async fn override_does_not_affect_grep() {
+    let temp = TempDir::new().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path(), "session").unwrap());
+    let content = "x".repeat(5_000);
+    let tool = wrap_tool_definition_with_output_budget(
+        definition_with_text(temp.path(), "grep", content.clone()),
+        None,
+        OutputBudgetOptions {
+            store,
+            shell_max_output_chars: Some(1_000),
+        },
+    );
+    let result = tool
+        .execute
+        .execute("call-1", json!({}), None, None)
+        .await
+        .expect("execute");
+    let [UserContentBlock::Text(text)] = result.content.as_slice() else {
+        panic!("expected one text block");
+    };
+    assert_eq!(text.text, content);
+    assert!(result.details.get("artifact").is_none());
+    assert_eq!(ToolOutputPolicy::for_tool("grep").max_chars, 30_000);
 }

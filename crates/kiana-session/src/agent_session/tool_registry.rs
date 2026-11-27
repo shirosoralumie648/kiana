@@ -163,9 +163,17 @@ impl Core {
         let Some(runner) = self.runner() else {
             return;
         };
-        let budget = self
-            .artifact_store()
-            .map(|store| OutputBudgetOptions { store });
+        // 重建注册表时读取 shell 输出上限，转换溢出时使用工具的默认预算。
+        let shell_max_output_chars = self
+            .settings_manager
+            .get_shell_settings()
+            .max_output_chars
+            .try_into()
+            .ok();
+        let budget = self.artifact_store().map(|store| OutputBudgetOptions {
+            store,
+            shell_max_output_chars,
+        });
         let apply_output_budget = |tool: AgentTool| match &budget {
             Some(budget) => wrap_agent_tool_with_output_budget(tool, budget.clone()),
             None => tool,

@@ -116,7 +116,21 @@ pub fn apply_output_budget(
     content: &str,
     store: Option<&ArtifactStore>,
 ) -> BudgetedOutput {
-    let policy = ToolOutputPolicy::for_tool(tool_name);
+    apply_output_budget_with_policy(
+        tool_name,
+        content,
+        store,
+        ToolOutputPolicy::for_tool(tool_name),
+    )
+}
+
+/// 在调用方需要绕过工具名的默认映射时使用指定策略，例如应用 shell 设置的覆盖值。
+pub fn apply_output_budget_with_policy(
+    tool_name: &str,
+    content: &str,
+    store: Option<&ArtifactStore>,
+    policy: ToolOutputPolicy,
+) -> BudgetedOutput {
     let original_chars = content.chars().count();
     let needs_spill = original_chars > policy.spill_threshold_chars;
     let needs_cap = original_chars > policy.max_chars;
@@ -431,5 +445,39 @@ mod tests {
             assert!(entry.is_valid_json(&content), "{} is invalid", entry.path);
         }
         assert!(result.content.contains("JSON outline"));
+    }
+
+    #[test]
+    fn default_shell_cap_remains_thirty_thousand() {
+        let temp = TempDir::new().unwrap();
+        let store = ArtifactStore::new(temp.path(), "s").unwrap();
+        let content = "x".repeat(30_001);
+        assert_eq!(ToolOutputPolicy::for_tool("bash").max_chars, 30_000);
+
+        let result = apply_output_budget("bash", &content, Some(&store));
+        assert!(result.truncated);
+        assert!(result.artifact.is_some());
+        assert!(result.spilled);
+    }
+
+    #[test]
+    fn shell_override_caps_shell_tools_but_not_read() {
+        let temp = TempDir::new().unwrap();
+        let store = ArtifactStore::new(temp.path(), "s").unwrap();
+        let content = "x".repeat(5_000);
+        for tool_name in ["bash", "powershell", "shell"] {
+            let policy = ToolOutputPolicy {
+                max_chars: 1_000,
+                ..ToolOutputPolicy::for_tool(tool_name)
+            };
+            let result = apply_output_budget_with_policy(tool_name, &content, Some(&store), policy);
+            assert!(result.truncated);
+            assert!(result.content.contains("<persisted-output>"));
+        }
+
+        let result = apply_output_budget("read", &content, Some(&store));
+        assert_eq!(result.content, content);
+        assert!(!result.truncated);
+        assert!(result.artifact.is_none());
     }
 }

@@ -366,7 +366,10 @@ async fn output_cap_does_not_change_exit_code() {
     let tool = wrap_tool_definition_with_output_budget(
         fixture.definition(),
         None,
-        OutputBudgetOptions { store },
+        OutputBudgetOptions {
+            store,
+            shell_max_output_chars: None,
+        },
     );
     // 单行 60000 字节先触发 bash 截断，剩余文本再触发输出预算落盘。
     let result = tool
