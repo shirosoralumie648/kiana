@@ -38,6 +38,7 @@ async fn preserves_initial_settings_after_direct_reload() {
     assert_eq!(
         settings_manager.get_global_settings(),
         expected(json!({
+            "settingsVersion": 1,
             "defaultThinkingLevel": "high",
             "images": { "autoResize": false },
             "compaction": { "enabled": false },
@@ -63,6 +64,7 @@ async fn preserves_initial_settings_after_an_unrelated_setter_flush_and_reload()
     assert_eq!(
         settings_manager.get_global_settings(),
         expected(json!({
+            "settingsVersion": 1,
             "images": { "autoResize": false },
             "compaction": { "enabled": false },
             "theme": "dark",

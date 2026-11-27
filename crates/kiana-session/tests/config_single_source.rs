@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, LayerLoadMode};
 use kiana_config::settings::{
-    ConfigPaths, Settings, SettingsManager, SettingsManagerCreateOptions,
+    ConfigLayersError, ConfigPaths, Settings, SettingsManager, SettingsManagerCreateOptions,
 };
 use kiana_permissions::PermissionMode;
 use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
@@ -177,4 +177,41 @@ async fn session_diagnostics_keep_manager_layer_load_errors() {
     manager.reload().await;
     assert!(!session_config_diagnostics(&manager, &cwd).contains(&expected));
     assert_eq!(manager.resolved().value()["defaultModel"], "m");
+}
+
+#[tokio::test]
+async fn policy_version_too_new_fails_session_creation() {
+    run(async {
+        let _engine = install_engine();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let cwd = temp.path().to_string_lossy();
+        let paths = config_paths(temp.path());
+        let policy = br#"{"settingsVersion":2,"unknownPolicySetting":true}"#;
+        fs::write(&paths.managed_settings, policy).expect("managed settings");
+        let manager =
+            SettingsManager::create_with_config_paths(&cwd, &cwd, Default::default(), &paths);
+        let expected = ConfigLayersError::PolicyVersionTooNew {
+            path: paths.managed_settings.clone(),
+            found: 2,
+            supported: 1,
+        };
+        assert_eq!(manager.resolve_error(), Some(expected.clone()));
+
+        manager.set_cli_overrides(json!({"theme":"light"}));
+        let Err(error) = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.into_owned()),
+            settings_manager: Some(manager),
+            ..Default::default()
+        })
+        .await
+        else {
+            panic!("session creation must reject a newer policy version");
+        };
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(
+            fs::read(&paths.managed_settings).expect("read managed settings"),
+            policy
+        );
+    })
+    .await;
 }

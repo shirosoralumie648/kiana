@@ -2,14 +2,24 @@
 //! 会话内部通过这些方法读取状态、维护上下文证明并派发会话事件。
 
 use super::*;
+use kiana_config::settings::ConfigLayersError;
 
 impl Core {
+    pub(crate) fn check_policy_version(
+        settings_manager: &SettingsManager,
+    ) -> Result<(), ConfigLayersError> {
+        match settings_manager.resolve_error() {
+            Some(error @ ConfigLayersError::PolicyVersionTooNew { .. }) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn new(
         config: AgentSessionConfig,
         resource_loader_id: usize,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
-    ) -> Self {
+    ) -> Result<Self, ConfigLayersError> {
         let AgentSessionConfig {
             agent,
             mut session_manager,
@@ -34,9 +44,10 @@ impl Core {
             continuity_disabled,
             telemetry: telemetry_override,
         } = config;
-        let memory_options = memory_options.unwrap_or_else(MemoryWiringOptions::from_env);
         let (config_layers, effective_config, config_profile) =
             settings_manager.resolved_with_layers();
+        Self::check_policy_version(&settings_manager)?;
+        let memory_options = memory_options.unwrap_or_else(MemoryWiringOptions::from_env);
         let output_language = output_language_from(output_language, &effective_config);
         // 连续性接线默认关闭；KIANA_CONTINUITY=1 时才创建状态目录与执行 claim。
         let continuity_options = if continuity_disabled {
@@ -281,7 +292,7 @@ impl Core {
             })
         });
 
-        Core {
+        Ok(Core {
             agent,
             session_manager: Mutex::new(session_manager),
             session_override: Mutex::new(None),
@@ -419,7 +430,7 @@ impl Core {
             work_scope: Mutex::new(WorkScopeSnapshot::default()),
             allow_degraded_scope: std::sync::atomic::AtomicBool::new(false),
             persistence_error: Mutex::new(None),
-        }
+        })
     }
 
     /// 记录一次会话持久化失败（保留第一个错误，与 TS 的“异常立即中断”一致）。

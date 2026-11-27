@@ -196,39 +196,14 @@ impl SettingsStorage for FileSettingsStorage {
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
         let path = Path::new(self.path_for(scope));
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)
-            .map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
-        let _guard = acquire_lock_sync_with_retry(path)?;
-        // The user can manage global settings through a symlink. Replace its target
-        // while holding the same lock as the regular settings writer.
-        let target = if scope == SettingsScope::Global && path.is_symlink() {
-            Some(
-                fs::canonicalize(path)
-                    .map_err(|error| node_fs_error_with_path(&error, "stat", path))?,
-            )
-        } else {
-            None
-        };
-        let path = target.as_deref().unwrap_or(path);
-        let current = match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => Some(read_utf8_lossy(path)?),
-            Ok(_) => {
-                return Err(Box::new(FsStorageError {
-                    message: format!("{} must be a regular settings file", path.display()),
-                }));
+        with_lock_atomic_file(path, scope == SettingsScope::Global, |target, current| {
+            let current = current.as_deref().map(String::from_utf8_lossy);
+            if let Some(next) = f(current.as_deref())? {
+                write_settings_atomic(target, next.as_bytes())
+                    .map_err(|error| node_fs_error_with_path(&error, "write", target))?;
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(node_fs_error_with_path(&error, "stat", path)),
-        };
-        if let Some(next) = f(current.as_deref())? {
-            write_settings_atomic(path, next.as_bytes())
-                .map_err(|error| node_fs_error_with_path(&error, "write", path))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn backup_before_shell_migration(&self, scope: SettingsScope) -> io::Result<()> {
@@ -307,6 +282,158 @@ pub(crate) fn join_path(base: &str, parts: &[&str]) -> String {
 // 文件 I/O
 // ---------------------------------------------------------------------------
 
+/// 在原子写所用的锁内读取原始字节，并执行包括写后操作在内的回调。
+pub(super) fn with_lock_atomic_file<T>(
+    path: &Path,
+    follow_symlink: bool,
+    f: impl FnOnce(&Path, Option<Vec<u8>>) -> Result<T, SettingsStorageError>,
+) -> Result<T, SettingsStorageError> {
+    let parent = settings_parent(path);
+    fs::create_dir_all(parent).map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
+    let _guard = acquire_lock_sync_with_retry(path)?;
+    // 全局配置可以通过符号链接管理，替换目标时仍使用配置路径的锁。
+    let target = if follow_symlink && path.is_symlink() {
+        Some(
+            fs::canonicalize(path)
+                .map_err(|error| node_fs_error_with_path(&error, "stat", path))?,
+        )
+    } else {
+        None
+    };
+    let target = target.as_deref().unwrap_or(path);
+    let current = match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_file() => Some(read_settings_bytes(target)?),
+        Ok(_) => {
+            return Err(Box::new(FsStorageError {
+                message: format!("{} must be a regular settings file", target.display()),
+            }));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(node_fs_error_with_path(&error, "stat", target)),
+    };
+    f(target, current)
+}
+
+fn settings_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(super) fn backup_settings_version(
+    path: &Path,
+    version: u64,
+    ts: chrono::DateTime<chrono::Utc>,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
+    let mut prefix = path.as_os_str().to_os_string();
+    prefix.push(format!(
+        ".bak.v{version}.{}",
+        ts.format("%Y%m%dT%H%M%S%3fZ")
+    ));
+    let mut temp = tempfile::NamedTempFile::new_in(settings_parent(path))?;
+    set_private_permissions(temp.as_file())?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    let mut index = 0u64;
+    loop {
+        let mut candidate = prefix.clone();
+        if index != 0 {
+            candidate.push(format!("-{index}"));
+        }
+        let backup = PathBuf::from(candidate);
+        match temp.persist_noclobber(&backup) {
+            Ok(_) => return Ok(backup),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temp = error.file;
+                index += 1;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+}
+
+pub(super) fn retain_settings_version_backups(path: &Path) -> io::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Ok(());
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".bak.v");
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(settings_parent(path))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((version, suffix)) = name
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|name| name.split_once('.'))
+        else {
+            continue;
+        };
+        let (ts, index) = suffix.split_once('-').unwrap_or((suffix, "0"));
+        if let (Ok(version), Ok(ts), Ok(index)) = (
+            version.parse::<u64>(),
+            chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%dT%H%M%S%3fZ"),
+            index.parse::<u64>(),
+        ) && entry.file_type()?.is_file()
+        {
+            backups.push((ts, index, version, entry.path()));
+        }
+    }
+    backups.sort_unstable();
+    let excess = backups.len().saturating_sub(3);
+    for (_, _, _, backup) in backups.into_iter().take(excess) {
+        fs::remove_file(backup)?;
+    }
+    Ok(())
+}
+
+pub(super) fn append_migration_audit(
+    path: &Path,
+    mut line: String,
+) -> Result<(), SettingsStorageError> {
+    fs::create_dir_all(settings_parent(path))?;
+    let _guard = acquire_lock_sync_with_retry(path)?;
+    if path.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "migration audit file must not be a symlink",
+        )
+        .into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    set_private_permissions(&file)?;
+    line.push('\n');
+    let length = file.metadata()?.len();
+    if let Err(error) = file.write_all(line.as_bytes()) {
+        let _ = file.set_len(length);
+        return Err(error.into());
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_permissions(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn set_private_permissions(_file: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
 pub(super) fn backup_settings_before_shell_migration(path: &Path) -> io::Result<()> {
     if !path.try_exists()? {
         return Ok(());
@@ -340,12 +467,17 @@ pub(super) fn backup_settings_before_shell_migration(path: &Path) -> io::Result<
 /// Node 先 `open` 再 `read`：`open` 失败时错误带路径（`syscall: "open"`），`read` 失败时
 /// 不带路径（例如读目录：`EISDIR: illegal operation on a directory, read`）。
 fn read_utf8_lossy(path: &Path) -> Result<String, SettingsStorageError> {
+    let bytes = read_settings_bytes(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_settings_bytes(path: &Path) -> Result<Vec<u8>, SettingsStorageError> {
     let mut file =
         fs::File::open(path).map_err(|error| node_fs_error_with_path(&error, "open", path))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| node_fs_error_without_path(&error, "read"))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 /// `writeFileSync(path, contents, "utf-8")`：UTF-8，无 BOM，不追加换行。
@@ -427,6 +559,32 @@ impl std::error::Error for FsStorageError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_backups_use_numeric_suffixes_and_keep_the_newest_three() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let ts = "2026-11-27T12:00:00.123Z".parse().unwrap();
+        let backup = |bytes: &[u8]| backup_settings_version(&path, 0, ts, bytes).unwrap();
+        let backups = [
+            backup(b"first"),
+            backup(b"second"),
+            backup(b"third"),
+            backup(b"fourth"),
+        ];
+        let base = "settings.json.bak.v0.20261127T120000123Z";
+        assert_eq!(backups[0], temp.path().join(base));
+        assert_eq!(backups[1], temp.path().join(format!("{base}-1")));
+        assert_eq!(backups[2], temp.path().join(format!("{base}-2")));
+        assert_eq!(backups[3], temp.path().join(format!("{base}-3")));
+
+        retain_settings_version_backups(&path).unwrap();
+
+        assert!(!backups[0].exists());
+        assert_eq!(fs::read(&backups[1]).unwrap(), b"second");
+        assert_eq!(fs::read(&backups[2]).unwrap(), b"third");
+        assert_eq!(fs::read(&backups[3]).unwrap(), b"fourth");
+    }
 
     #[cfg(unix)]
     #[test]

@@ -117,6 +117,7 @@ pub mod storage;
 pub mod strict;
 pub mod tools;
 mod validation_tips;
+pub mod versioning;
 
 pub use background::BackgroundSettings;
 pub use compaction::{CompactionModelRef, ResolvedCompactionSettings};
@@ -129,6 +130,10 @@ pub use storage::{
     FileSettingsStorage, InMemorySettingsStorage, SettingsLockCallback, SettingsStorage,
     SettingsStorageError,
 };
+pub use versioning::{
+    CURRENT_SETTINGS_VERSION, MigrationError, MigrationFileOutcome, MigrationOutcome,
+    MigrationReport, VersioningError, migrate_to_current,
+};
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -139,6 +144,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard}
 
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::settings::defaults::SETTINGS_DEFAULTS;
 use crate::settings::env::EnvSnapshot;
@@ -147,9 +154,7 @@ use crate::settings::layers::{
 };
 pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
 use crate::settings::load_policy::{READ_ONLY_SETTINGS_MESSAGE, SettingsLoadPolicy};
-use crate::settings::migrations::{
-    SettingsMigrationError, migrate_settings, migrate_settings_for_load, migrate_shell,
-};
+use crate::settings::migrations::{migrate_settings, migrate_settings_for_load, migrate_shell};
 use crate::settings::profiles::{ProfileCatalog, ProfileError};
 pub use crate::settings::profiles::{ProfileSelector, ProfileSelectorOrigin};
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
@@ -164,6 +169,7 @@ pub use crate::settings::schema::{
     TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
 };
 use crate::settings::tools::{apply_tool_modifiers, is_tool_modifier, resolve_default_tools};
+use crate::settings::versioning::{ensure_supported_version, settings_version};
 use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, parse_http_idle_timeout_ms};
 use kiana_core::paths::{PathInputOptions, normalize_path};
 use kiana_core::text::strip_bom;
@@ -884,6 +890,24 @@ impl Default for ScopeSnapshot {
 }
 
 impl ScopeSnapshot {
+    fn from_raw(raw: Value, original_bytes: Vec<u8>) -> Result<Self, SettingsValueError> {
+        let version =
+            settings_version(&raw).map_err(|error| SettingsValueError::new(error.to_string()))?;
+        let typed = serde_json::from_value(raw.clone())
+            .map_err(|error| SettingsValueError::new(error.to_string()))?;
+        Ok(Self {
+            raw,
+            typed,
+            original_bytes: Some(original_bytes.into()),
+            version,
+        })
+    }
+
+    fn check_version(&self) -> Result<(), SettingsValueError> {
+        ensure_supported_version(self.version)
+            .map_err(|error| SettingsValueError::new(error.to_string()))
+    }
+
     fn with_edited_settings<'a>(
         &self,
         typed: Settings,
@@ -925,6 +949,8 @@ struct ManagerState {
     global_settings: ScopeSnapshot,
     project_settings: ScopeSnapshot,
     layers: ConfigLayers,
+    /// 保留解析失败的层栈，使运行时覆盖不能绕过仍在生效的策略版本错误。
+    unresolved_layers: Option<ConfigLayers>,
     resolved: Arc<MergedConfig>,
     resolve_error: Option<ConfigLayersError>,
     profile_selector: Option<ProfileSelector>,
@@ -1004,11 +1030,20 @@ impl ManagerState {
                 Err(error) => profile_error = Some(ConfigLayersError::from(error)),
             }
         }
-        let mut resolved = layers.resolve().map_err(|error| {
-            let message = SettingsValueError::new(error.to_string());
-            self.resolve_error = Some(error);
-            message
-        })?;
+        let mut resolved = match layers.resolve() {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let message = SettingsValueError::new(error.to_string());
+                if matches!(error, ConfigLayersError::PolicyVersionTooNew { .. }) {
+                    if active_profile.is_some() {
+                        layers.remove_source(ConfigLayerSource::Profile);
+                    }
+                    self.unresolved_layers = Some(layers);
+                }
+                self.resolve_error = Some(error);
+                return Err(message);
+            }
+        };
         if let Some(warning) = profile_warning {
             resolved.push_diagnostic(warning);
         }
@@ -1016,6 +1051,7 @@ impl ManagerState {
         self.settings = OnceLock::new();
         self.resolved = Arc::new(resolved);
         self.layers = layers;
+        self.unresolved_layers = None;
         self.active_profile = active_profile;
         self.resolve_error = profile_error;
         Ok(())
@@ -1026,6 +1062,14 @@ impl ManagerState {
             Some(error) => Err(SettingsValueError::new(error.to_string())),
             None => Ok(()),
         }
+    }
+
+    fn layers_for_update(&self) -> ConfigLayers {
+        self.current_layers().clone()
+    }
+
+    fn current_layers(&self) -> &ConfigLayers {
+        self.unresolved_layers.as_ref().unwrap_or(&self.layers)
     }
 
     fn set_scope_layer(
@@ -1057,7 +1101,7 @@ impl ManagerState {
         project: ProjectLayersLoad,
         clear_legacy: bool,
     ) {
-        let mut layers = self.layers.clone();
+        let mut layers = self.layers_for_update();
         for (source, load) in global.policy {
             self.apply_read_only_layer(&mut layers, source, SettingsScope::Global, load);
         }
@@ -1120,7 +1164,7 @@ impl ManagerState {
         self.project_trusted = trusted;
         self.modified_project_fields.clear();
         self.modified_project_nested_fields.clear();
-        let mut layers = self.layers.clone();
+        let mut layers = self.layers_for_update();
         self.apply_project_layers(&mut layers, project);
         self.publish_refreshed_layers(layers, true);
     }
@@ -1169,7 +1213,7 @@ impl ManagerState {
         clear_legacy: bool,
         before_publish: impl FnOnce() -> Result<(), SettingsValueError>,
     ) -> Result<(), SettingsValueError> {
-        let mut layers = self.layers.clone();
+        let mut layers = self.layers_for_update();
         self.set_scope_layer(&mut layers, scope, &snapshot);
         if clear_legacy && self.legacy_overrides {
             layers.remove_source(ConfigLayerSource::CliFlag);
@@ -1412,6 +1456,7 @@ impl Shared {
             SettingsScope::Global => (&state.global_settings, &state.global_settings_load_error),
             SettingsScope::Project => (&state.project_settings, &state.project_settings_load_error),
         };
+        settings.check_version()?;
         if let Some(error) = load_error {
             return Err(SettingsValueError::new(format!(
                 "Settings file failed to load: {error}"
@@ -1431,17 +1476,18 @@ impl Shared {
                 .with_lock_atomic(scope, &mut |current| {
                     let (mut root, backup) = match current {
                         Some(content) if !content.trim().is_empty() => {
-                            let mut value = kiana_json::js_parse::parse(&strip_bom(content))?;
-                            let backup = has_shell_aliases(&value);
-                            migrate_settings(&mut value)?;
-                            (value, backup)
+                            prepare_settings_for_write(content)?
                         }
                         _ => (Value::Object(serde_json::Map::new()), false),
                     };
+                    let version = settings_version(&root)?;
                     let object = root.as_object_mut().ok_or_else(|| {
                         SettingsValueError::new("Settings file must contain a JSON object")
                     })?;
-                    if object.get("permissions") != expected.as_ref() {
+                    let permissions = object
+                        .get("permissions")
+                        .filter(|value| version != 0 || !value.is_null());
+                    if permissions != expected.as_ref() {
                         return Err(Box::new(conflict()));
                     }
                     object.insert("permissions".to_string(), next.clone());
@@ -1496,7 +1542,7 @@ impl Shared {
     ///
     /// 输入 `pending` 是**入队时**的快照，不是当前内存状态：worker 执行时内存可能已被
     /// 后续 setter 改过，但本次任务落盘的仍是提交顺序对应的那份快照。磁盘内容会先经过
-    /// `migrate_settings`，所以保存会顺带把旧格式迁移成新格式写回。
+    /// 既有的 legacy 兼容处理，v0 文件保存时仍保留其格式版本。
     ///
     /// 失败返回可直接展示的错误文案：序列化失败、读文件失败、`JSON.parse`/迁移失败、
     /// 写文件失败都会变成队列里的 `SettingsError`，不会 panic。
@@ -1507,14 +1553,7 @@ impl Shared {
         self.storage
             .with_lock(pending.scope, &mut |current| {
                 let (current_value, backup) = match current {
-                    Some(content) if !content.is_empty() => {
-                        let mut value = kiana_json::js_parse::parse(&strip_bom(content))
-                            .map_err(|error| -> SettingsStorageError { Box::new(error) })?;
-                        let backup = has_shell_aliases(&value);
-                        migrate_settings(&mut value)
-                            .map_err(|error| -> SettingsStorageError { Box::new(error) })?;
-                        (value, backup)
-                    }
+                    Some(content) if !content.is_empty() => prepare_settings_for_write(content)?,
                     _ => (Value::Object(serde_json::Map::new()), false),
                 };
                 let current_map = spread_object(current_value);
@@ -1698,6 +1737,14 @@ fn record_resolve_error_locked(state: &mut ManagerState, message: &str) {
         path,
         error: message.to_string(),
     });
+}
+
+fn record_global_edit_error_locked(state: &mut ManagerState, error: &SettingsValueError) {
+    if state.global_settings.check_version().is_err() {
+        record_error_locked(state, SettingsScope::Global, error.message());
+    } else {
+        record_resolve_error_locked(state, error.message());
+    }
 }
 
 /// 记录「本会话改过这个全局字段」；嵌套 setter 额外记录具体子键。
@@ -1961,6 +2008,7 @@ impl SettingsManager {
             global_settings: ScopeSnapshot::default(),
             project_settings: ScopeSnapshot::default(),
             layers,
+            unresolved_layers: None,
             resolved: Arc::new(empty),
             resolve_error: None,
             profile_selector: None,
@@ -2192,6 +2240,103 @@ impl SettingsManager {
         }
     }
 
+    /// 显式迁移 User 和受信项目的 Local 设置文件，生成备份与审计记录。
+    ///
+    /// Project 设置文件通常随仓库提交，留待后续的显式命令处理，避免启动时产生无关改动。
+    /// 每个文件开始前检查取消。缺失或已是当前版本的文件不产生报告。
+    pub fn migrate_files(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<MigrationReport>, MigrationError> {
+        let paths = self.read_state().settings_paths.clone();
+        let mut reports = Vec::new();
+        for (scope, path) in [
+            (ConfigLayerSource::User, paths.global),
+            (ConfigLayerSource::Local, paths.local),
+        ] {
+            if cancel.is_cancelled() {
+                return Err(MigrationError::Cancelled);
+            }
+            if self.load_policy().skip_user_project_local
+                || (scope == ConfigLayerSource::Local && !self.is_project_trusted())
+            {
+                continue;
+            }
+            let Some(path) = path else {
+                continue;
+            };
+            self.shared.check_writable()?;
+            let report =
+                self.migrate_file(scope, &path)
+                    .map_err(|source| MigrationError::File {
+                        path: path.clone(),
+                        source,
+                    })?;
+            if let Some(report) = report {
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
+    fn migrate_file(
+        &self,
+        scope: ConfigLayerSource,
+        path: &Path,
+    ) -> Result<Option<MigrationReport>, SettingsStorageError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let audit = self.shared.agent_dir.join("audit/config.jsonl");
+        if scope == ConfigLayerSource::User {
+            // 与权限提交保持相同的锁顺序，并保留已入队的内存编辑。
+            let mut state = self.write_state();
+            storage::with_lock_atomic_file(path, true, |target, current| {
+                migrate_file_contents(path, target, current, scope, &audit, |mut raw, bytes| {
+                    if settings_version(&raw)
+                        .is_ok_and(|version| version <= CURRENT_SETTINGS_VERSION)
+                        && let Some(object) = raw.as_object_mut()
+                    {
+                        for field in &state.modified_fields {
+                            if let Some(value) = state.global_settings.typed.raw(field) {
+                                object.insert(field.clone(), value);
+                            } else {
+                                object.shift_remove(field);
+                            }
+                        }
+                    }
+                    let load = ScopeSnapshot::from_raw(raw, bytes).map(Some);
+                    let mut layers = state.layers_for_update();
+                    state.apply_storage_layer(&mut layers, SettingsScope::Global, load);
+                    state.publish_refreshed_layers(layers, false);
+                })
+            })
+        } else {
+            reject_local_migration_symlink(path)?;
+            storage::with_lock_atomic_file(path, false, |target, current| {
+                // Local 权限编辑也会先取得文件锁，再取得状态锁。
+                let mut state = self.write_state();
+                if !state.project_trusted {
+                    return Ok(None);
+                }
+                reject_local_migration_symlink(path)?;
+                migrate_file_contents(path, target, current, scope, &audit, |_, _| {
+                    let local = ConfigLayer::load_settings_file(ConfigLayerSource::Local, path);
+                    let mut layers = state.layers_for_update();
+                    state.apply_read_only_layer(
+                        &mut layers,
+                        ConfigLayerSource::Local,
+                        SettingsScope::Project,
+                        local,
+                    );
+                    state.publish_refreshed_layers(layers, false);
+                })
+            })
+        }
+    }
+
     /// 替换命令行层的旧式覆盖。随下一次作用域变更或重载清除。
     pub fn apply_overrides(&self, overrides: Settings) {
         Self::update_override_locked(
@@ -2216,7 +2361,7 @@ impl SettingsManager {
     pub fn set_profile_selector(&self, selector: Option<ProfileSelector>) {
         let mut state = self.write_state();
         state.profile_selector = selector;
-        let layers = state.layers.clone();
+        let layers = state.layers_for_update();
         if let Err(error) = state.rebuild_effective(layers, || Ok(())) {
             record_resolve_error_locked(&mut state, error.message());
         }
@@ -2258,7 +2403,7 @@ impl SettingsManager {
         value: Option<Value>,
         legacy: bool,
     ) {
-        let mut layers = state.layers.clone();
+        let mut layers = state.layers_for_update();
         if let Some(value) = value {
             layers.replace_layer(ConfigLayer::new(source, value));
         } else {
@@ -2301,6 +2446,15 @@ impl SettingsManager {
             if !state.project_trusted {
                 return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
             }
+            if let Some(layer) = state
+                .current_layers()
+                .layers()
+                .iter()
+                .find(|layer| layer.source == ConfigLayerSource::Local)
+            {
+                check_writable_version(&layer.value)?;
+            }
+            state.check_resolve_error()?;
             state.settings_paths.local.clone().ok_or_else(|| {
                 SettingsValueError::new("Local settings require a file-backed settings manager")
             })?
@@ -2308,6 +2462,17 @@ impl SettingsManager {
 
         let mut changed_state = None;
         permissions::update_permissions_file(&path, |permissions| {
+            // 此时 Local 文件已持锁，重新检查外部写入的新版本。
+            match fs::read_to_string(&path) {
+                Ok(text) if !text.trim().is_empty() => {
+                    let value = kiana_json::js_parse::parse(&strip_bom(&text))
+                        .map_err(|error| SettingsValueError::new(error.message))?;
+                    check_writable_version(&value)?;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(SettingsValueError::new(error.to_string())),
+            }
             // Validation can read this manager. Take the write lock afterward and keep it
             // through the file commit and cache refresh so trust cannot change between them.
             if !update(permissions)? {
@@ -2317,6 +2482,7 @@ impl SettingsManager {
             if !state.project_trusted {
                 return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
             }
+            state.check_resolve_error()?;
             changed_state = Some(state);
             Ok(true)
         })?;
@@ -2324,7 +2490,7 @@ impl SettingsManager {
             && !self.load_policy().skip_user_project_local
         {
             let local = ConfigLayer::load_settings_file(ConfigLayerSource::Local, &path);
-            let mut layers = state.layers.clone();
+            let mut layers = state.layers_for_update();
             state.apply_read_only_layer(
                 &mut layers,
                 ConfigLayerSource::Local,
@@ -2353,6 +2519,7 @@ impl SettingsManager {
         self.shared.check_writable()?;
         {
             let mut state = self.write_state();
+            state.global_settings.check_version()?;
             if let Some(error) = &state.global_settings_load_error {
                 return Err(SettingsValueError::new(format!(
                     "Cannot save global settings because the global settings file failed to load: {error}"
@@ -2453,7 +2620,7 @@ impl SettingsManager {
             match self.mutate_global_locked(&mut state, apply) {
                 Ok(should_write) => should_write,
                 Err(error) => {
-                    record_resolve_error_locked(&mut state, error.message());
+                    record_global_edit_error_locked(&mut state, &error);
                     false
                 }
             }
@@ -2469,6 +2636,7 @@ impl SettingsManager {
         apply: impl FnOnce(&mut ManagerState) -> bool,
     ) -> Result<bool, SettingsValueError> {
         self.shared.check_writable()?;
+        state.global_settings.check_version()?;
         state.check_resolve_error()?;
         let previous = state.global_settings.typed.clone();
         let previous_fields = state.modified_fields.clone();
@@ -2510,6 +2678,7 @@ impl SettingsManager {
         self.shared.check_writable()?;
         let result = {
             let mut state = self.write_state();
+            state.global_settings.check_version()?;
             if let Some(error) = nested_parent_assignment_error(
                 &state.global_settings.typed,
                 parent_key,
@@ -2555,6 +2724,7 @@ impl SettingsManager {
             if !state.project_trusted {
                 return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
             }
+            state.project_settings.check_version()?;
             state.check_resolve_error()?;
             if let Some(error) = &state.project_settings_load_error {
                 return Err(SettingsValueError::new(format!(
@@ -2723,6 +2893,7 @@ impl SettingsManager {
             } else {
                 (&state.global_settings, &state.global_settings_load_error)
             };
+            settings.check_version()?;
             if let Some(error) = load_error {
                 return Err(SettingsValueError::new(format!(
                     "Cannot save model defaults because the settings file failed to load: {error}"
@@ -3352,13 +3523,15 @@ impl SettingsManager {
     /// `timeoutMs` 非有限或为负时返回 `Invalid httpIdleTimeoutMs setting: ${String(ms)}`。
     pub fn set_http_idle_timeout_ms(&self, timeout_ms: f64) -> Result<(), SettingsValueError> {
         self.shared.check_writable()?;
+        let mut state = self.write_state();
+        state.global_settings.check_version()?;
         if !timeout_ms.is_finite() || timeout_ms < 0.0 {
             return Err(invalid_setting_error(
                 "httpIdleTimeoutMs",
                 &js_string_number(timeout_ms),
             ));
         }
-        self.mutate_global_and_save(|state| {
+        self.mutate_global_locked(&mut state, |state| {
             state.global_settings.typed.http_idle_timeout_ms =
                 Some(TimeoutSetting::Millis(js_floor(timeout_ms)));
             state
@@ -3367,7 +3540,10 @@ impl SettingsManager {
                 .extra
                 .shift_remove("httpIdleTimeoutMs");
             mark_modified(state, "httpIdleTimeoutMs", None);
-        });
+            true
+        })?;
+        drop(state);
+        self.shared.ensure_worker();
         Ok(())
     }
 
@@ -3791,7 +3967,7 @@ impl SettingsManager {
                 mark_modified(state, "deviceId", None);
                 true
             }) {
-                record_resolve_error_locked(&mut state, error.message());
+                record_global_edit_error_locked(&mut state, &error);
             }
             device_id
         };
@@ -4688,12 +4864,118 @@ pub struct ResolvedProviderRetrySettings {
 // 加载
 // ---------------------------------------------------------------------------
 
+/// 在设置文件的锁内完成迁移，并刷新已替换或版本过新的快照。
+fn migrate_file_contents(
+    path: &Path,
+    target: &Path,
+    current: Option<Vec<u8>>,
+    scope: ConfigLayerSource,
+    audit: &Path,
+    refresh: impl FnOnce(Value, Vec<u8>),
+) -> Result<Option<MigrationReport>, SettingsStorageError> {
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let mut value = kiana_json::js_parse::parse(&strip_bom(std::str::from_utf8(&current)?))?;
+    if !value.is_object() {
+        migrate_settings_for_load(&mut value)?;
+    }
+    let (from, to) = match migrate_to_current(&mut value) {
+        Ok(MigrationOutcome::Unchanged) => return Ok(None),
+        Ok(MigrationOutcome::Migrated { from, to }) => (from, to),
+        Err(VersioningError::TooNew { found, supported }) => {
+            refresh(value, current);
+            return Ok(Some(MigrationReport {
+                scope,
+                path: path.to_path_buf(),
+                outcome: MigrationFileOutcome::SkippedTooNew { found, supported },
+            }));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Ok(audit_target) = fs::canonicalize(audit)
+        && fs::canonicalize(target)? == audit_target
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "settings and migration audit must use distinct files",
+        )
+        .into());
+    }
+    let mut text = kiana_json::stringify_pretty(&value, 2);
+    text.push('\n');
+    let ts = chrono::Utc::now();
+    let backup = storage::backup_settings_version(path, from, ts, &current)?;
+    if let Err(error) = storage::write_settings_atomic(target, text.as_bytes()) {
+        let _ = fs::remove_file(&backup);
+        return Err(error.into());
+    }
+    let entry = serde_json::json!({
+        "ts": ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "action": "migrate",
+        "scope": scope.as_str(),
+        "path": path.to_string_lossy(),
+        "fromVersion": from,
+        "toVersion": to,
+        "backup": backup.to_string_lossy(),
+        "sha256Before": settings_bytes_sha256(&current),
+        "sha256After": settings_bytes_sha256(text.as_bytes()),
+    });
+    refresh(value, text.into_bytes());
+    let audit_result = storage::append_migration_audit(audit, kiana_json::stringify(&entry))
+        .map_err(|error| std::io::Error::other(format!("{}: {error}", audit.display())));
+    let retention_result = storage::retain_settings_version_backups(path);
+    audit_result?;
+    retention_result?;
+    Ok(Some(MigrationReport {
+        scope,
+        path: path.to_path_buf(),
+        outcome: MigrationFileOutcome::Migrated { from, to, backup },
+    }))
+}
+
+fn settings_bytes_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn reject_local_migration_symlink(path: &Path) -> std::io::Result<()> {
+    if path.parent().is_some_and(Path::is_symlink) {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "Local settings directory must not be a symlink",
+        ));
+    }
+    Ok(())
+}
+
+fn check_writable_version(value: &Value) -> Result<(), SettingsValueError> {
+    settings_version(value)
+        .and_then(ensure_supported_version)
+        .map_err(|error| SettingsValueError::new(error.to_string()))
+}
+
+fn prepare_settings_for_write(content: &str) -> Result<(Value, bool), SettingsStorageError> {
+    let mut value = kiana_json::js_parse::parse(&strip_bom(content))?;
+    let version = settings_version(&value)?;
+    ensure_supported_version(version)?;
+    let backup = has_shell_aliases(&value);
+    if version == 0 {
+        migrate_settings(&mut value)?;
+    } else if let Some(object) = value.as_object_mut() {
+        migrate_shell(object);
+    }
+    Ok((value, backup))
+}
+
 /// `loadFromStorage` / `tryLoadFromStorage`：读取并迁移一个作用域。
 ///
 /// 阶段：
 /// 1. 借 `storage.with_lock` 以只读方式取当前内容（回调返回 `Ok(None)`，不会写回）；
 ///    文件不存在 → `Ok(None)`；文件内容为空串 → 空设置；加锁或读文件失败 → `Err`；
-/// 2. 去 BOM、`JSON.parse`、`migrate_settings`；任一步失败 → `Err`，错误处理（记录还是
+/// 2. 去 BOM、解析 JSON、在内存迁移到当前版本；任一步失败 → `Err`，错误处理（记录还是
 ///    保留旧值）由调用方决定；
 /// 3. 顶层是 JSON 数组时先展开成下标键对象，再宽松反序列化成 [`Settings`]：TS 的
 ///    `deepMergeSettings` 对顶层值做 `{...base}`，数组会变成 `{"0":…}` 这样的对象。
@@ -4731,29 +5013,20 @@ fn try_load_from_storage(
     let content = String::from_utf8_lossy(&original_bytes);
     let value = kiana_json::js_parse::parse(&strip_bom(&content))
         .map_err(|error| SettingsValueError::new(error.message))?;
-    let raw = migrate_scope_value(value).map_err(|error| SettingsValueError::new(error.message))?;
-    let typed = serde_json::from_value(raw.clone())
-        .map_err(|error| SettingsValueError::new(error.to_string()))?;
-    let version = raw
-        .get("settingsVersion")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    Ok(Some(ScopeSnapshot {
-        raw,
-        typed,
-        original_bytes: Some(original_bytes.into()),
-        version,
-    }))
+    ScopeSnapshot::from_raw(migrate_scope_value(value)?, original_bytes).map(Some)
 }
 
-fn migrate_scope_value(mut value: Value) -> Result<Value, SettingsMigrationError> {
-    migrate_settings_for_load(&mut value)?;
-    // 顶层数组沿用旧作用域合并的对象展开规则，保留下标对应的未知键。
-    Ok(if value.is_array() {
-        Value::Object(spread_object(value))
-    } else {
-        value
-    })
+fn migrate_scope_value(mut value: Value) -> Result<Value, SettingsValueError> {
+    if !value.is_object() {
+        // 标量沿用原有错误文案，数组沿用旧作用域合并的下标展开规则。
+        migrate_settings_for_load(&mut value)
+            .map_err(|error| SettingsValueError::new(error.message))?;
+        return Ok(Value::Object(spread_object(value)));
+    }
+    match migrate_to_current(&mut value) {
+        Ok(_) | Err(VersioningError::TooNew { .. }) => Ok(value),
+        Err(error) => Err(SettingsValueError::new(error.to_string())),
+    }
 }
 
 // ---------------------------------------------------------------------------

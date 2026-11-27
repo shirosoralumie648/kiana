@@ -84,12 +84,12 @@ use kiana_config::client_identity::get_client_identity;
 use kiana_config::defaults::DEFAULT_THINKING_LEVEL;
 use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
-use kiana_config::settings::SettingsManager;
 use kiana_config::settings::env::EffectiveEnv;
 use kiana_config::settings::schema::{SteeringMode, TransportSetting};
 use kiana_config::settings::tools::{
     DEFAULT_TOOL_NAMES, apply_tool_modifiers, get_tool_list_error, is_tool_modifier,
 };
+use kiana_config::settings::{ConfigLayersError, SettingsManager};
 use kiana_core::mcp_servers::create_tool_name_matcher;
 use kiana_core::timings::{TimingLabel, time};
 use kiana_ext_api::events::{
@@ -106,7 +106,8 @@ use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use kiana_session_core::virtual_models::get_branch_selection;
 
 use crate::agent_session::{
-    AgentSession, AgentSessionConfig, ScopedModel, load_session_effective_env, session_auth_context,
+    AgentSession, AgentSessionConfig, Core, ScopedModel, load_session_effective_env,
+    session_auth_context,
 };
 use crate::continuity::ContinuityOptions;
 
@@ -269,6 +270,12 @@ impl From<kiana_ai::AiError> for CreateAgentSessionError {
     }
 }
 
+impl From<ConfigLayersError> for CreateAgentSessionError {
+    fn from(error: ConfigLayersError) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
 impl From<kiana_session_core::session_manager::SessionManagerError> for CreateAgentSessionError {
     fn from(error: kiana_session_core::session_manager::SessionManagerError) -> Self {
         CreateAgentSessionError::SessionManager(error.to_string())
@@ -353,6 +360,7 @@ pub(crate) async fn create_agent_session_with_env(
     };
     let settings_manager =
         settings_manager_option.unwrap_or_else(|| SettingsManager::create(&cwd, &agent_dir));
+    Core::check_policy_version(&settings_manager)?;
     let session_manager = match session_manager_option {
         Some(session_manager) => session_manager,
         None => {
@@ -375,7 +383,9 @@ pub(crate) async fn create_agent_session_with_env(
                     settings_manager: Some(settings_manager.clone()),
                     ..Default::default()
                 }));
-            if let Err(error) = loader.reload(None).await {
+            let reload_result = loader.reload(None).await;
+            Core::check_policy_version(&settings_manager)?;
+            if let Err(error) = reload_result {
                 return Err(CreateAgentSessionError::Other(error.to_string()));
             }
             time("resourceLoader.reload", TimingLabel::Main);
@@ -831,7 +841,7 @@ pub(crate) async fn create_agent_session_with_env(
         telemetry: None,
     };
     let session =
-        AgentSession::new_with_env(session_config, Some(effective_env), warn_prebuilt_runtime);
+        AgentSession::new_with_env(session_config, Some(effective_env), warn_prebuilt_runtime)?;
 
     // I02：会话元数据落盘后移到 AgentSession 构造之后。AgentSession::new 先取 writer
     // lease + execution claim，再做恢复修复；元数据写入不能在 claim 之前发生，否则被

@@ -65,7 +65,7 @@ use kiana_session_core::session_manager::SessionManager;
 use serde::{Deserialize, Serialize};
 
 use crate::agent_session::{
-    PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
+    Core, PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
 };
 use crate::sdk::{
     CreateAgentSessionOptions, CreateAgentSessionResult, NoTools, create_agent_session_with_env,
@@ -355,6 +355,10 @@ pub async fn create_agent_session_services(
     let settings_manager = options
         .settings_manager
         .unwrap_or_else(|| SettingsManager::create(&cwd, &agent_dir));
+    let policy_error = |error: kiana_config::settings::ConfigLayersError| {
+        kiana_ai::AiError::new(kiana_ai::AiErrorKind::Other, error.to_string())
+    };
+    Core::check_policy_version(&settings_manager).map_err(policy_error)?;
     let mut loader_options = options.resource_loader_options.unwrap_or_default();
     loader_options.cwd = cwd.clone();
     loader_options.agent_dir = agent_dir.clone();
@@ -363,10 +367,11 @@ pub async fn create_agent_session_services(
     #[allow(clippy::arc_with_non_send_sync)]
     let resource_loader: Arc<dyn ResourceLoader> =
         Arc::new(DefaultResourceLoader::new(loader_options));
-    if let Err(error) = resource_loader
+    let reload_result = resource_loader
         .reload(options.resource_loader_reload_options)
-        .await
-    {
+        .await;
+    Core::check_policy_version(&settings_manager).map_err(policy_error)?;
+    if let Err(error) = reload_result {
         // TS 的 `reload()` 失败会抛出；Rust 的 ResourceLoaderError 只携带 message。
         return Err(kiana_ai::AiError::new(
             kiana_ai::AiErrorKind::Other,

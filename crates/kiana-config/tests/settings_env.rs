@@ -337,7 +337,9 @@ fn scoped_session_layer_projection_preserves_raw_records() {
     assert_eq!(typed.raw("profiles"), Some(json!({"ci": {"future": null}})));
 
     let projected = manager.scoped_config_layer_value(SettingsScope::Global);
-    assert_eq!(stringify(&projected), stringify(&raw));
+    let mut expected = raw;
+    expected["settingsVersion"] = json!(1);
+    assert_eq!(stringify(&projected), stringify(&expected));
     let layer = ConfigLayer::new(ConfigLayerSource::User, projected);
     assert_eq!(layer.diagnostics.len(), 2);
     assert_warning(&layer.diagnostics, "env.INVALID", "invalid-type");

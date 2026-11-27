@@ -2,6 +2,7 @@
 //! 会话构造入口与扩展绑定、重载流程使用这里的装配方法。
 
 use super::*;
+use kiana_config::settings::ConfigLayersError;
 use kiana_core::slash_commands::{SlashCommandInfo, SlashCommandSource};
 use kiana_tools::definition::create_tool_definition_from_agent_tool;
 use nested_host::{
@@ -9,31 +10,41 @@ use nested_host::{
     RegisterNativeProviderAction,
 };
 use provider_config::provider_config_to_input;
-use session_thread::{bridge_local, register_loader};
+use session_thread::{bridge_local, register_loader, unregister_loader};
 use tool_bridge::SessionTaskDelegator;
 
 impl AgentSession {
     /// `new AgentSession(config)`。
+    ///
+    /// # Panics
+    ///
+    /// 管理员策略使用更高版本的设置格式时终止构造。
     pub fn new(config: AgentSessionConfig) -> Self {
-        Self::new_with_env(config, None, false)
+        Self::new_with_env(config, None, false).unwrap_or_else(|error| panic!("{error}"))
     }
 
     pub(crate) fn new_with_env(
         config: AgentSessionConfig,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
-    ) -> Self {
+    ) -> Result<Self, ConfigLayersError> {
         // 在宿主线程的 `LocalSet` 上下文里安装扩展派发桥（ARCHITECTURE §4.2）。构造期
         // 安装失败（调用方没有 `LocalSet`）时桥退化为同步轮询。
         let _ = bridge_local();
         let resource_loader = Arc::clone(&config.resource_loader);
         let resource_loader_id = register_loader(&resource_loader);
-        let core = Arc::new(Core::new(
+        let core = match Core::new(
             config,
             resource_loader_id,
             effective_env,
             warn_prebuilt_runtime,
-        ));
+        ) {
+            Ok(core) => Arc::new(core),
+            Err(error) => {
+                unregister_loader(resource_loader_id);
+                return Err(error);
+            }
+        };
         core.install_agent_hooks();
         core.initialize_memory_runtime();
         // 子代理工作区回收统一延迟到 `recover_work` 之后由 sdk 带着完整 keep-set
@@ -70,7 +81,7 @@ impl AgentSession {
         if core.uses_default_tools {
             session.restore_tools_from_transcript(&core.default_tool_modifiers);
         }
-        session
+        Ok(session)
     }
 
     pub(super) fn loader(&self) -> Arc<dyn ResourceLoader> {

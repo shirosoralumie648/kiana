@@ -83,7 +83,10 @@ use kiana_config::settings::diagnostics::{
 };
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource};
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
-use kiana_config::settings::{ProfileSelector, SettingsManager, SettingsManagerCreateOptions};
+use kiana_config::settings::versioning::migrate_to_current;
+use kiana_config::settings::{
+    MigrationFileOutcome, ProfileSelector, SettingsManager, SettingsManagerCreateOptions,
+};
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_config::trust::project_trust::{
     AppMode, ProjectTrustContext as ConfigProjectTrustContext, ResolveProjectTrustedOptions,
@@ -531,8 +534,8 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // 迁移在设置与会话创建之前运行，可能重命名或改写旧文件。返回的两部分结果分别在
     // 后面使用：`migrated_auth_providers` 交给 InteractiveMode 做启动告警，
     // `deprecation_warnings` 由本函数在交互模式启动前展示。
-    let migrations = if no_config {
-        // Legacy auth migration reads and rewrites the User settings file directly.
+    let migrations = if no_config || !allows_legacy_auth_migration(&get_agent_dir()) {
+        // 旧凭据迁移会直接删除 User 文件的 apiKeys，跳过只读设置文件。
         migrate_sessions_from_agent_root();
         migrate_tools_to_bin();
         migrate_keybindings_config_file();
@@ -1235,6 +1238,26 @@ fn select_http_proxy_settings<'a>(
                 .filter(|proxy| !proxy.is_empty())
                 .map(|proxy| (proxy, false))
         })
+}
+
+fn allows_legacy_auth_migration(agent_dir: &Path) -> bool {
+    if agent_dir.join("auth.json").exists() {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(agent_dir.join("settings.json")) else {
+        return true;
+    };
+    let text = kiana_core::text::strip_bom(&String::from_utf8_lossy(&bytes));
+    let Ok(mut value) = kiana_json::parse(&text) else {
+        return true;
+    };
+    // apiKeys 是对象或数组时，旧凭据迁移才可能改写设置文件。
+    let can_rewrite_settings = value
+        .get("apiKeys")
+        .is_some_and(|keys| keys.is_object() || keys.is_array());
+    !can_rewrite_settings
+        || value.get("settingsVersion").is_none()
+        || migrate_to_current(&mut value).is_ok()
 }
 
 /// `resolveAppMode(parsed, stdinIsTTY, stdoutIsTTY)`。
@@ -2413,6 +2436,28 @@ async fn create_runtime_factory(
     let services = services.map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
 
     let settings_manager = services.settings_manager.clone();
+    // 只在 CLI 首次进入交互会话时写回迁移。此时项目信任已确定，只有受信项目的 Local
+    // 设置可写。doctor、SDK、非交互模式、元数据命令和会话替换沿用内存迁移结果。
+    if is_initial_runtime
+        && captures.trust_prompt_mode == AppMode::Interactive
+        && !captures.parsed.serve
+        && !captures.settings_policy.read_only
+    {
+        match settings_manager.migrate_files(&AbortScope::new().token()) {
+            Ok(reports) => {
+                for report in reports {
+                    if let MigrationFileOutcome::SkippedTooNew { found, supported } = report.outcome
+                    {
+                        eprintln!(
+                            "Warning: skipped settings migration for {} (settingsVersion {found}, supported {supported})",
+                            report.path.display(),
+                        );
+                    }
+                }
+            }
+            Err(error) => eprintln!("Warning: settings migration failed: {error}"),
+        }
+    }
     if let Some(error) = settings_manager.profile_error() {
         return Err(AgentSessionRuntimeError::Other(error.to_string()));
     }

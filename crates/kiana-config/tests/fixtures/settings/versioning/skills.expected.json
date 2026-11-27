@@ -1,0 +1,8 @@
+{
+  "settingsVersion": 1,
+  "theme": "dark",
+  "skills": [
+    "./skills"
+  ],
+  "enableSkillCommands": false
+}

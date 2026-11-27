@@ -72,6 +72,7 @@ use crate::settings::strict::{
     validate_settings_records, validate_strict_settings,
 };
 use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
+use crate::settings::versioning::{CURRENT_SETTINGS_VERSION, settings_version};
 use crate::settings::{SettingsManager, SettingsScope};
 
 /// 可注入的主机与用户配置路径。项目文件从调用方提供的 cwd 解析。
@@ -483,7 +484,7 @@ impl ConfigLayer {
         }
         if migrate && (mode == LayerLoadMode::Lenient || value.is_object()) {
             value = migrate_scope_value(value)
-                .map_err(|error| layer_parse_error(source, path, 1, 1, error.message))?;
+                .map_err(|error| layer_parse_error(source, path, 1, 1, error.to_string()))?;
         }
         let (value, _) = normalize_root(Some(path), value, false);
         Ok(Some(Self {
@@ -907,6 +908,19 @@ impl ConfigLayers {
         let mut restrictions = Vec::with_capacity(ordered.len());
         let mut applied = Vec::with_capacity(ordered.len());
         for layer in ordered {
+            if layer.source.is_policy_source()
+                && let Ok(found) = settings_version(&layer.value)
+                && found > CURRENT_SETTINGS_VERSION
+            {
+                return Err(ConfigLayersError::PolicyVersionTooNew {
+                    path: layer
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("<memory>")),
+                    found,
+                    supported: CURRENT_SETTINGS_VERSION,
+                });
+            }
             diagnostics.extend(layer.diagnostics.iter().cloned());
             diagnostics.extend(invalid_permission_deny(layer));
             let errors = layer.field_error_count();

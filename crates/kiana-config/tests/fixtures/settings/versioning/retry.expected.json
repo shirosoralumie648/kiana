@@ -1,0 +1,9 @@
+{
+  "settingsVersion": 1,
+  "retry": {
+    "provider": {
+      "maxRetryDelayMs": 4000,
+      "maxRetries": 2
+    }
+  }
+}

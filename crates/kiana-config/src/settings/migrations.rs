@@ -17,7 +17,7 @@
 //! # 调用点
 //!
 //! - 加载：`settings::mod::try_load_from_storage` 在 `JSON.parse` 之后、反序列化成
-//!   [`crate::settings::Settings`] 之前运行原有迁移，并保留 shell 别名以供 getter 诊断；
+//!   [`crate::settings::Settings`] 之前运行版本迁移，并保留 shell 别名以供 getter 诊断；
 //! - 写盘：`Shared::persist_scoped_settings` 在重读磁盘当前内容之后、覆盖本会话修改字段
 //!   之前调用，因此一次保存会把旧格式一并升级后写回（`tests/settings_migrations.rs` 的
 //!   黄金用例锁定逐字节结果与键序）。
@@ -90,13 +90,16 @@ pub(super) fn migrate_settings_for_load(
         other => return Err(SettingsMigrationError::not_an_object(other)),
     };
 
-    // 顺序固定（§2.9.7）：新增键的追加顺序由这个调用顺序决定，测试
-    // `runs_migrations_in_fixed_order_and_is_idempotent` 逐键锁定。
+    migrate_legacy_fields(object);
+    Ok(())
+}
+
+pub(super) fn migrate_legacy_fields(object: &mut Map<String, Value>) {
+    // 调用顺序决定新增键的追加顺序。
     migrate_queue_mode(object);
     migrate_websockets(object);
     migrate_skills(object);
     migrate_retry_max_delay(object);
-    Ok(())
 }
 
 /// 1. `queueMode -> steeringMode`。

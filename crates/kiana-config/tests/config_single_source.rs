@@ -712,7 +712,7 @@ async fn local_scope_typed_keys_are_effective() {
         .iter()
         .find(|layer| layer.source == ConfigLayerSource::Local)
         .expect("Local layer fingerprint");
-    kiana_config::settings::migrations::migrate_settings(&mut local).unwrap();
+    kiana_config::settings::versioning::migrate_to_current(&mut local).unwrap();
     assert_eq!(
         local_fingerprint.path.as_deref(),
         Some(local_path.as_path())

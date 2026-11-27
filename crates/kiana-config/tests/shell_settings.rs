@@ -143,7 +143,7 @@ fn shell_settings_type_error_diagnostic() {
 fn shell_settings_non_object_diagnostic() {
     let files = TestSettings::new();
     for shell in [json!(true), Value::Null] {
-        files.write_global(json!({"theme": "dark", "shell": shell}));
+        files.write_global(json!({"settingsVersion": 1, "theme": "dark", "shell": shell}));
         let manager = files.manager();
         assert_eq!(manager.get_theme_setting().as_deref(), Some("dark"));
         assert!(manager.drain_errors().is_empty());
@@ -153,6 +153,10 @@ fn shell_settings_non_object_diagnostic() {
             "shell must be an object",
         );
     }
+    files.write_global(json!({"shell": null}));
+    let manager = files.manager();
+    assert_eq!(manager.get_shell_settings(), files.shell_defaults());
+    assert!(manager.shell_settings_diagnostics().is_empty());
 }
 
 #[tokio::test]

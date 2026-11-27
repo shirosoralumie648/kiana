@@ -1,0 +1,1 @@
+{ "queueMode": "all", "steeringMode": "one-at-a-time", "websockets": false, "transport": "websocket", "retry": { "maxDelayMs": "invalid", "provider": { "maxRetryDelayMs": 5000 } } }
