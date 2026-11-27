@@ -16,7 +16,7 @@
 - 关键路径（v1 口径）约 218.5 codex 日；加入 D0–D6 与 v2 重拆后，真实工期会显著更长。
   所有数字都是规划估算，不是承诺；D0 完成后用 pilot 重新校准。
 
-**当前下一刀**：WP05-S4a（`ShellCwdState`、bash 内 persistCwd 与 `session_cwd()`）；
+**当前下一刀**：WP05-S4b（`RunnerCore` 动态 cwd，内建工具跨工具跟随）；
 随后按第 2 节的 A2–A12 顺序推进。
 
 ## 1. 主线图
@@ -56,7 +56,7 @@ D  Desktop
 | 序 | WP | 内容 | 规格 | 规模（v1 口径） | 当前状态 |
 |---|---|---|---|---|---|
 | A1 | WP03 | 配置诊断与热加载 | `plan/WP03-*.md` | 8 切片 / 15d / 28 AC | 完成（S1–S8b） |
-| A2 | WP05 | shell 运行时 | `plan/WP05-*.md` | 9 / 11.5d / 19 AC | S1–S3 完成；S4a–S8 待做 |
+| A2 | WP05 | shell 运行时 | `plan/WP05-*.md` | 9 / 11.5d / 19 AC | S1–S4a 完成；S4b–S8 待做 |
 | A3 | WP04 | 权限规则统一解析 | `plan/WP04-*.md` | 7 / 11d / 28 AC | S1–S3 完成；S4–S7 待做 |
 | A4 | WP07 | 项目信任门 | `plan/WP07-*.md` | 8 / 9.5d / 27 AC | S1 完成；S2–S8 待做 |
 | A5 | WP06 | hooks 全链路 | `plan/WP06-*.md` | 12 / 23d / 37 AC | 未开工 |
