@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kiana_coding_agent::cli::Output;
 use kiana_coding_agent::cli::config_cli::{ConfigCommandOutcome, handle_settings_config_command};
 use kiana_coding_agent::package_manager_cli::PackageCommandRuntimeOptions;
+use kiana_config::settings::audit::hash_bytes;
 use kiana_config::settings::layers::ConfigLayerSource;
 use kiana_config::settings::versioning::{MigrationFileOutcome, RollbackError, rollback_file};
 use kiana_config::settings::{ConfigPaths, SettingsManager, SettingsManagerCreateOptions};
@@ -147,7 +148,26 @@ fn rollback_restores_exact_bytes_and_appends_audit() {
     let workspace = Workspace::new();
     let backup = workspace.migrate_user(ORIGINAL);
     let migrated = workspace.audit_rows().pop().unwrap();
-    assert_eq!(migrated["sha256Before"], ORIGINAL_SHA256);
+    let original_hash = format!("sha256:{ORIGINAL_SHA256}");
+    let migrated_hash = hash_bytes(&fs::read(workspace.user()).unwrap());
+    assert!(migrated["ts"].as_str().is_some_and(|ts| !ts.is_empty()));
+    assert_eq!(
+        migrated,
+        json!({
+            "version": 1,
+            "ts": migrated["ts"],
+            "actor": "cli",
+            "action": "migrate",
+            "scope": "user",
+            "file": workspace.user(),
+            "key": null,
+            "oldHash": original_hash,
+            "newHash": migrated_hash,
+            "fingerprint": migrated_hash,
+            "result": "ok",
+            "detail": { "fromVersion": 0, "toVersion": 1, "backup": backup },
+        })
+    );
 
     let (stdout, stderr) = workspace.run(&["config", "rollback", "--scope", "user"], 0);
     assert!(stderr.is_empty(), "{stderr}");
@@ -166,16 +186,24 @@ fn rollback_restores_exact_bytes_and_appends_audit() {
     assert_eq!(
         rollback,
         &json!({
+            "version": 1,
             "ts": rollback["ts"],
-            "action": "rollback",
+            "actor": "cli",
+            "action": "migrate",
             "scope": "user",
-            "path": workspace.user(),
-            "fromVersion": 1,
-            "toVersion": 0,
-            "backup": backup,
-            "sha256Before": migrated["sha256After"],
-            "sha256After": ORIGINAL_SHA256,
-            "forced": false,
+            "file": workspace.user(),
+            "key": null,
+            "oldHash": migrated["newHash"],
+            "newHash": original_hash,
+            "fingerprint": original_hash,
+            "result": "ok",
+            "detail": {
+                "operation": "rollback",
+                "fromVersion": 1,
+                "toVersion": 0,
+                "backup": backup,
+                "forced": false,
+            },
         })
     );
 }
@@ -190,11 +218,17 @@ fn rollback_rejects_edits_with_both_hashes() {
     let (stdout, stderr) = workspace.run(&["config", "rollback", "--scope", "user"], 2);
     let output = format!("{stdout}{stderr}");
     assert!(output.contains("changed since migration"), "{output}");
+    let migrated_hash = audit[0]["newHash"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
     assert!(
-        output.contains(audit[0]["sha256After"].as_str().unwrap()),
+        output.contains(&format!(
+            "expected sha256: {migrated_hash}, actual sha256: {EDITED_SHA256}"
+        )),
         "{output}"
     );
-    assert!(output.contains(EDITED_SHA256), "{output}");
     assert_eq!(fs::read(workspace.user()).unwrap(), EDITED);
     assert_eq!(workspace.audit_rows(), audit);
     assert_eq!(workspace.backups("user").len(), 1);
@@ -220,10 +254,12 @@ fn rollback_force_restores_and_saves_overwritten_bytes() {
     let saved_path = Path::new(saved["path"].as_str().unwrap());
     assert_eq!(fs::read(saved_path).unwrap(), EDITED);
     let rollback = workspace.audit_rows().pop().unwrap();
-    assert_eq!(rollback["backup"], json!(selected));
-    assert_eq!(rollback["forced"], true);
-    assert_eq!(rollback["sha256Before"], EDITED_SHA256);
-    assert_eq!(rollback["sha256After"], ORIGINAL_SHA256);
+    assert_eq!(rollback["action"], "migrate");
+    assert_eq!(rollback["detail"]["operation"], "rollback");
+    assert_eq!(rollback["detail"]["backup"], json!(selected));
+    assert_eq!(rollback["detail"]["forced"], true);
+    assert_eq!(rollback["oldHash"], format!("sha256:{EDITED_SHA256}"));
+    assert_eq!(rollback["newHash"], format!("sha256:{ORIGINAL_SHA256}"));
 }
 
 #[test]
@@ -243,9 +279,10 @@ fn rollback_force_appends_audit_after_corrupt_tail() {
     assert!(row.ends_with(b"\n"));
     let rows = json_lines(std::str::from_utf8(row).unwrap());
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["action"], "rollback");
-    assert_eq!(rows[0]["backup"], json!(backup));
-    assert_eq!(rows[0]["forced"], true);
+    assert_eq!(rows[0]["action"], "migrate");
+    assert_eq!(rows[0]["detail"]["operation"], "rollback");
+    assert_eq!(rows[0]["detail"]["backup"], json!(backup));
+    assert_eq!(rows[0]["detail"]["forced"], true);
 }
 
 #[test]
@@ -295,7 +332,7 @@ fn rollback_to_zero_selects_latest_matching_backup() {
     );
     assert_eq!(fs::read(workspace.user()).unwrap(), ORIGINAL);
     assert_eq!(
-        workspace.audit_rows().last().unwrap()["backup"],
+        workspace.audit_rows().last().unwrap()["detail"]["backup"],
         json!(latest)
     );
 }
@@ -341,13 +378,18 @@ fn rollback_backups_lists_json_lines_newest_first() {
     assert_eq!(rows.len(), 2);
     let audit = workspace.audit_rows();
     for (row, (backup, migration)) in rows.iter().zip([(&newest, &audit[1]), (&older, &audit[0])]) {
+        let sha256 = migration["oldHash"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
         assert_eq!(
             row,
             &json!({
                 "version": 0,
                 "path": backup,
                 "createdAt": migration["ts"],
-                "sha256": migration["sha256Before"],
+                "sha256": sha256,
             })
         );
     }
@@ -362,10 +404,12 @@ fn rollback_requires_matching_migration_audit() {
     let earlier_audit = fs::read(workspace.audit()).unwrap();
     workspace.migrate_user(ORIGINAL);
     let current = fs::read(workspace.user()).unwrap();
-    let expected_hash = workspace.audit_rows()[1]["sha256After"]
+    let audit = workspace.audit_rows();
+    let expected_hash = audit[1]["newHash"]
         .as_str()
         .unwrap()
-        .to_owned();
+        .strip_prefix("sha256:")
+        .unwrap();
 
     for audit in [Some(earlier_audit), None] {
         match &audit {
@@ -375,7 +419,7 @@ fn rollback_requires_matching_migration_audit() {
         let (stdout, stderr) = workspace.run(&["config", "rollback", "--scope", "user"], 2);
         let output = format!("{stdout}{stderr}");
         assert!(output.contains("changed since migration"), "{output}");
-        assert!(output.contains(&expected_hash), "{output}");
+        assert!(output.contains(expected_hash), "{output}");
         assert_eq!(fs::read(workspace.user()).unwrap(), current);
         assert_eq!(fs::read(workspace.audit()).ok(), audit);
     }

@@ -238,20 +238,26 @@ fn assert_audit(
 ) {
     let row = parse(line).unwrap();
     assert_eq!(line, stringify(&row));
-    assert_eq!(
-        row,
-        json!({
-            "ts": row["ts"],
-            "action": "migrate",
-            "scope": scope.as_str(),
-            "path": path,
+    let expected = json!({
+        "version": 1,
+        "ts": row["ts"],
+        "actor": "cli",
+        "action": "migrate",
+        "scope": scope.as_str(),
+        "file": path,
+        "key": null,
+        "oldHash": format!("sha256:{}", sha256(original)),
+        "newHash": format!("sha256:{}", sha256(written)),
+        "fingerprint": format!("sha256:{}", sha256(written)),
+        "result": "ok",
+        "detail": {
             "fromVersion": 0,
             "toVersion": CURRENT_SETTINGS_VERSION,
             "backup": backup,
-            "sha256Before": sha256(original),
-            "sha256After": sha256(written),
-        })
-    );
+        },
+    });
+    assert_eq!(row, expected);
+    assert_eq!(line, stringify(&expected));
     assert!(row["ts"].as_str().is_some_and(|ts| !ts.is_empty()));
 }
 

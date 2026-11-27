@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kiana_coding_agent::doctor::{CheckStatus, collect_checks, exit_code, render_json_report};
+
 /// 一次子进程运行的结果。
 struct ChildResult {
     code: i32,
@@ -243,4 +245,83 @@ fn doctor_rejects_unknown_arguments() {
         result.stderr
     );
     assert!(result.stderr.contains("Usage: kiana doctor [--help]"));
+}
+
+#[tokio::test]
+async fn doctor_reports_config_audit_warn() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let cwd = root.path().join("project");
+    fs::create_dir(&agent).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(agent.join("settings.json"), r#"{"sessionDir":"sessions"}"#).unwrap();
+    let audit = agent.join("audit");
+    fs::write(&audit, "audit directory blocked").unwrap();
+
+    let checks = collect_checks(&agent, &cwd).await;
+    let check = checks
+        .iter()
+        .find(|check| check.name == "config.audit")
+        .unwrap();
+    assert_eq!(check.status, CheckStatus::Warn);
+    assert_eq!(exit_code(&checks), 0, "{checks:?}");
+    let report = kiana_json::parse(&render_json_report(&checks)).unwrap();
+    assert_eq!(report["config"]["audit"]["status"], "warn");
+    assert_eq!(
+        fs::read_to_string(audit).unwrap(),
+        "audit directory blocked"
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_missing_config_audit_as_ok() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let cwd = root.path().join("project");
+    fs::create_dir(&agent).unwrap();
+    fs::create_dir(&cwd).unwrap();
+
+    let checks = collect_checks(&agent, &cwd).await;
+    let check = checks
+        .iter()
+        .find(|check| check.name == "config.audit")
+        .unwrap();
+    assert_eq!(check.status, CheckStatus::Ok);
+    let report = kiana_json::parse(&render_json_report(&checks)).unwrap();
+    assert_eq!(report["config"]["audit"]["status"], "ok");
+    assert_eq!(report["config"]["audit"]["detail"], "no audit records yet");
+    assert!(!agent.join("audit").exists());
+}
+
+#[test]
+fn doctor_json_reports_checks_and_respects_mode_priority() {
+    let root = create_workspace();
+    let audit = root.join("agent/audit");
+    fs::write(&audit, "audit directory blocked").unwrap();
+
+    let json = run_doctor(&root, &["doctor", "--json"], "json");
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    assert!(json.stderr.is_empty());
+    assert_eq!(json.stdout.lines().count(), 1);
+    let report = kiana_json::parse(&json.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 12);
+    assert_eq!(checks[11]["name"], "config.audit");
+    assert_eq!(checks[11]["status"], "warn");
+    assert_eq!(report["config"]["audit"]["status"], "warn");
+    assert_eq!(report["config"]["audit"]["detail"], checks[11]["detail"]);
+
+    let env = run_doctor(&root, &["doctor", "--json", "--env"], "env-before-json");
+    assert_eq!(env.code, 0, "{}", env.stderr);
+    assert!(env.stdout.starts_with("NAME CLASS ORIGIN VALUE\n"));
+
+    let help = run_doctor(
+        &root,
+        &["doctor", "--env", "--json", "--help"],
+        "help-before-env",
+    );
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    assert!(help.stdout.contains("kiana doctor --json"));
+    assert!(help.stdout.contains("Usage:"));
 }

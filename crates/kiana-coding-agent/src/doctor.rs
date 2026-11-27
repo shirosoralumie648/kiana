@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 use kiana_config::logging;
 use kiana_config::models::config_file::ModelConfig;
 use kiana_config::settings::SettingsScope;
+use kiana_config::settings::audit::{self, AuditStatus};
 use kiana_config::settings::env::EnvSnapshot;
 use kiana_config::settings::env_registry::{EnvClass, env_internal_family, env_registry};
 use kiana_config::settings::storage::{
@@ -58,7 +59,7 @@ use kiana_core::config::{ENV_SESSION_DIR, expand_tilde_path, get_agent_dir};
 use kiana_core::text::strip_bom;
 use kiana_resources::crash_log::crash_log_path;
 use kiana_sandbox::{SandboxManager, SandboxPolicy, SandboxType};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::cli::{CliResult, Output};
 
@@ -67,6 +68,8 @@ pub const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// `bwrap --version` 的等待上限。
 const BWRAP_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
+
+const CONFIG_AUDIT_CHECK: &str = "config.audit";
 
 /// 检查结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +89,14 @@ impl CheckStatus {
             CheckStatus::Ok => "OK",
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
+        }
+    }
+
+    fn json_label(self) -> &'static str {
+        match self {
+            CheckStatus::Ok => "ok",
+            CheckStatus::Warn => "warn",
+            CheckStatus::Fail => "fail",
         }
     }
 
@@ -198,6 +209,33 @@ pub fn render_report(checks: &[Check]) -> String {
         summary.ok, summary.warn, summary.fail
     ));
     report
+}
+
+/// 渲染单行 JSON 报告，末尾不带换行。
+pub fn render_json_report(checks: &[Check]) -> String {
+    let audit = checks
+        .iter()
+        .find(|check| check.name == CONFIG_AUDIT_CHECK)
+        .map_or_else(
+            || json!({ "status": "warn", "detail": "config audit check was not collected" }),
+            |check| json!({ "status": check.status.json_label(), "detail": check.detail }),
+        );
+    let rows: Vec<_> = checks
+        .iter()
+        .map(|check| {
+            json!({
+                "name": check.name,
+                "status": check.status.json_label(),
+                "detail": check.detail,
+                "hint": check.hint,
+            })
+        })
+        .collect();
+    kiana_json::stringify(&json!({
+        "ok": !summary_has_failure(checks),
+        "checks": rows,
+        "config": { "audit": audit },
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,6 +1300,19 @@ pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
     let log_info = PathInfo::probe(&log_dir);
     checks.push(evaluate_logging(&log_info, level, invalid_level));
 
+    let audit = audit::inspect(agent_dir);
+    checks.push(match audit.status {
+        AuditStatus::Ok => Check::ok(CONFIG_AUDIT_CHECK, audit.detail),
+        AuditStatus::Warn => Check::warn(
+            CONFIG_AUDIT_CHECK,
+            audit.detail,
+            format!(
+                "inspect the audit log at {}",
+                audit::audit_path(agent_dir).display()
+            ),
+        ),
+    });
+
     checks
 }
 
@@ -1384,7 +1435,7 @@ fn escape_control_characters(value: &str) -> String {
 // 命令入口
 // ---------------------------------------------------------------------------
 
-const DOCTOR_USAGE: &str = "Usage: kiana doctor [--help] [--env]";
+const DOCTOR_USAGE: &str = "Usage: kiana doctor [--help] [--env] [--json]";
 
 /// 帮助文本。
 const DOCTOR_HELP: &str = "\
@@ -1393,16 +1444,18 @@ kiana doctor - read-only environment diagnostics
 Usage:
   kiana doctor [--help]
   kiana doctor --env
+  kiana doctor --json
 
 Checks version/platform, terminal capabilities, settings/models/auth files, the
 session directory, free disk space, the sandbox backend, recent crash records,
-and the rolling log setup. Secrets are never printed.
+the rolling log setup, and the configuration audit log. Secrets are never printed.
 
 --env lists registered environment variables, their origins, and masked values.
+--json prints the check results as a single JSON object.
 
 Exit code: 0 for --env or when every check is OK or WARN, 1 when any check FAILs.";
 
-/// Match both doctor modes before the application parses its global flags.
+/// 在应用解析全局参数之前识别 doctor 命令。
 pub fn is_doctor_command(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("doctor")
 }
@@ -1415,7 +1468,7 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
     if (!help || show_environment)
         && let Some(unknown) = rest
             .iter()
-            .find(|arg| !matches!(arg.as_str(), "" | "--env" | "--help" | "-h"))
+            .find(|arg| !matches!(arg.as_str(), "" | "--env" | "--json" | "--help" | "-h"))
     {
         output.write_line_stderr(&format!("Error: unknown doctor argument: {unknown}"));
         output.write_line_stderr(DOCTOR_USAGE);
@@ -1433,7 +1486,12 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
     let agent_dir = get_agent_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let checks = collect_checks(&agent_dir, &cwd).await;
-    output.write_line_stdout(&render_report(&checks));
+    let report = if rest.iter().any(|arg| arg == "--json") {
+        render_json_report(&checks)
+    } else {
+        render_report(&checks)
+    };
+    output.write_line_stdout(&report);
     Ok(exit_code(&checks))
 }
 
@@ -1942,6 +2000,56 @@ mod tests {
         assert!(report.contains("       hint: set an API key"));
         assert!(report.contains("[FAIL] settings.global: invalid"));
         assert!(report.ends_with("Summary: 1 OK, 1 WARN, 1 FAIL"));
+    }
+
+    #[test]
+    fn json_report_marks_missing_audit_check_as_warn() {
+        let report = render_json_report(&[]);
+        assert!(!report.contains('\n'));
+        let report = kiana_json::parse(&report).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "ok": true,
+                "checks": [],
+                "config": {
+                    "audit": {
+                        "status": "warn",
+                        "detail": "config audit check was not collected",
+                    },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn json_report_serializes_status_and_null_hint() {
+        let checks = [
+            Check::warn(CONFIG_AUDIT_CHECK, "unreadable", "check permissions"),
+            Check::ok("version", "available"),
+        ];
+        let report = kiana_json::parse(&render_json_report(&checks)).unwrap();
+        assert_eq!(
+            report["checks"],
+            json!([
+                {
+                    "name": "config.audit",
+                    "status": "warn",
+                    "detail": "unreadable",
+                    "hint": "check permissions",
+                },
+                {
+                    "name": "version",
+                    "status": "ok",
+                    "detail": "available",
+                    "hint": null,
+                },
+            ])
+        );
+        assert_eq!(
+            report["config"]["audit"],
+            json!({ "status": "warn", "detail": "unreadable" })
+        );
     }
 
     #[test]

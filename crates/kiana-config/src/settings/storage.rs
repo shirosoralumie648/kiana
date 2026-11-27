@@ -34,14 +34,14 @@
 //!   `Mutex`。
 
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::paths::{PathInputOptions, resolve_path};
 
-use crate::auth::lock::{LockGuard, acquire_lock_sync_with_retry, node_io_error_parts};
+use crate::auth::lock::{acquire_lock_sync_with_retry, node_io_error_parts};
 use crate::settings::SettingsScope;
 
 /// 存储层的错误（任意 `Error`；`Display` 是 Node 风格的错误文案）。
@@ -404,63 +404,15 @@ pub(super) fn retain_settings_version_backups_protecting(
     Ok(())
 }
 
-pub(super) fn lock_migration_audit(path: &Path) -> Result<LockGuard, SettingsStorageError> {
-    fs::create_dir_all(settings_parent(path))?;
-    Ok(acquire_lock_sync_with_retry(path)?)
-}
-
-/// 调用方须持有审计锁，确保读取行尾和追加记录期间没有其他写入者。
-pub(super) fn append_locked_migration_audit(
-    path: &Path,
-    mut line: String,
-) -> Result<(), SettingsStorageError> {
-    if path.is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "migration audit file must not be a symlink",
-        )
-        .into());
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true).append(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(path)?;
-    set_private_permissions(&file)?;
-    let length = file.metadata()?.len();
-    if length != 0 {
-        let mut last = [0];
-        file.seek(SeekFrom::End(-1))?;
-        file.read_exact(&mut last)?;
-        // 截断的旧记录保留在原处，新记录仍从独立的 JSON 行开始。
-        if last[0] != b'\n' {
-            line.insert(0, '\n');
-        }
-    }
-    line.push('\n');
-    if let Err(error) = file
-        .write_all(line.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        let _ = file.set_len(length);
-        return Err(error.into());
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
-fn set_private_permissions(file: &fs::File) -> io::Result<()> {
+pub(super) fn set_private_permissions(file: &fs::File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     file.set_permissions(fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn set_private_permissions(_file: &fs::File) -> io::Result<()> {
+pub(super) fn set_private_permissions(_file: &fs::File) -> io::Result<()> {
     Ok(())
 }
 

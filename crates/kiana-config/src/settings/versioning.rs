@@ -4,14 +4,17 @@ use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use kiana_core::text::strip_bom;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    SettingsStorageError, layers::ConfigLayerSource, migrations::migrate_legacy_fields,
+    SettingsStorageError,
+    audit::{self, ACTOR_CLI, AuditAction, AuditLock, AuditResult, ConfigAuditEntry},
+    layers::ConfigLayerSource,
+    migrations::migrate_legacy_fields,
     reject_local_migration_symlink, storage,
 };
 
@@ -175,7 +178,7 @@ pub fn rollback_file(
     // 无匹配备份时无需创建锁目录或读取当前设置，持锁后再确认选择。
     select_backup(&path, version)?;
     let agent_dir = storage::resolve_from_cwd(&agent_dir.to_string_lossy());
-    let audit = Path::new(&agent_dir).join("audit/config.jsonl");
+    let audit = audit::audit_path(Path::new(&agent_dir));
     if scope == ConfigLayerSource::Local {
         reject_local_migration_symlink(&path)?;
     }
@@ -204,7 +207,12 @@ pub fn rollback_file(
             .into());
         }
 
-        let ts = Utc::now();
+        let entry = ConfigAuditEntry::new(
+            ACTOR_CLI,
+            AuditAction::Migrate,
+            Some(scope.as_str().to_owned()),
+            AuditResult::Ok,
+        );
         let from = current.as_deref().and_then(read_settings_version);
         check_rollback_cancelled(cancel)?;
         let replaced_backup = if let (true, Some(bytes)) = (force, current.as_deref()) {
@@ -212,31 +220,34 @@ pub fn rollback_file(
             Some(storage::backup_settings_version(
                 &path,
                 from.unwrap_or(0),
-                ts,
+                entry.ts.parse().map_err(SettingsStorageError::from)?,
                 bytes,
             )?)
         } else {
             None
         };
-        let entry = serde_json::json!({
-            "ts": ts.to_rfc3339_opts(SecondsFormat::Millis, true),
-            "action": "rollback",
-            "scope": scope.as_str(),
-            "path": path.to_string_lossy(),
-            "fromVersion": from,
-            "toVersion": backup.version,
-            "backup": backup.path.to_string_lossy(),
-            "sha256Before": actual,
-            "sha256After": backup.sha256,
-            "forced": force,
-        });
+        let new_hash = audit::format_hash(&backup.sha256);
+        let entry = entry
+            .with_file(Some(path.display().to_string()))
+            .with_hashes(
+                actual.as_deref().map(audit::format_hash),
+                Some(new_hash.clone()),
+            )
+            .with_fingerprint(Some(new_hash))
+            .with_detail(serde_json::json!({
+                "operation": "rollback",
+                "fromVersion": from,
+                "toVersion": backup.version,
+                "backup": backup.path.to_string_lossy(),
+                "forced": force,
+            }));
         commit_settings_change(
             target,
             current.as_deref(),
             &restored,
             replaced_backup.as_deref(),
             &audit,
-            kiana_json::stringify(&entry),
+            Some(&entry),
             cancel,
         )
         .map_err(|error| {
@@ -264,15 +275,17 @@ pub(super) fn commit_settings_change(
     next: &[u8],
     created_backup: Option<&Path>,
     audit: &Path,
-    entry: String,
+    entry: Option<&ConfigAuditEntry>,
     cancel: &CancellationToken,
 ) -> Result<(), SettingsStorageError> {
     let check_cancelled = || check_migration_cancelled(cancel).map_err(SettingsStorageError::from);
-    let audit_error = |error| io::Error::other(format!("{}: {error}", audit.display())).into();
     // 先取得审计锁，避免设置已替换时还要等待另一次审计写入。
-    let _audit_lock = match check_cancelled()
-        .and_then(|()| storage::lock_migration_audit(audit).map_err(audit_error))
-    {
+    let locked_entry = match check_cancelled().and_then(|()| {
+        entry
+            .map(|entry| AuditLock::acquire(audit).map(|lock| (lock, entry)))
+            .transpose()
+            .map_err(SettingsStorageError::from)
+    }) {
         Ok(lock) => lock,
         Err(error) => return Err(discard_backup(created_backup, error)),
     };
@@ -282,8 +295,12 @@ pub(super) fn commit_settings_change(
         return Err(discard_backup(created_backup, error));
     }
 
-    let audit_result = check_cancelled()
-        .and_then(|()| storage::append_locked_migration_audit(audit, entry).map_err(audit_error));
+    let audit_result = check_cancelled().and_then(|()| {
+        if let Some((lock, entry)) = &locked_entry {
+            lock.append(entry)?;
+        }
+        Ok(())
+    });
     if let Err(error) = audit_result {
         // 取消若发生在重命名之后，释放设置文件锁前须恢复原字节或文件缺失的状态。
         let undo = match current {
@@ -370,13 +387,27 @@ fn migration_sha256(
             continue;
         };
         let field = |key| record.get(key).and_then(Value::as_str);
+        let detail = |key| record.get("detail").and_then(|detail| detail.get(key));
+        let settings_path = record.get("path").or_else(|| record.get("file"));
+        let backup_path = record.get("backup").or_else(|| detail("backup"));
+        let before = record
+            .get("sha256Before")
+            .or_else(|| record.get("oldHash"))
+            .and_then(Value::as_str)
+            .map(audit::strip_hash_prefix);
         if field("action") == Some("migrate")
+            && detail("operation").and_then(Value::as_str) != Some("rollback")
             && field("scope") == Some(scope.as_str())
-            && field("path").map(Path::new) == Some(path)
-            && field("backup").map(Path::new) == Some(backup.path.as_path())
-            && field("sha256Before") == Some(backup.sha256.as_str())
+            && settings_path.and_then(Value::as_str).map(Path::new) == Some(path)
+            && backup_path.and_then(Value::as_str).map(Path::new) == Some(backup.path.as_path())
+            && before == Some(backup.sha256.as_str())
         {
-            expected = field("sha256After").map(str::to_owned);
+            expected = record
+                .get("sha256After")
+                .or_else(|| record.get("newHash"))
+                .and_then(Value::as_str)
+                .map(audit::strip_hash_prefix)
+                .map(str::to_owned);
         }
     }
     Ok(expected)
@@ -484,7 +515,7 @@ mod tests {
                 next,
                 Some(&backup),
                 &audit,
-                "{}".into(),
+                None,
                 &cancel,
             )
         });

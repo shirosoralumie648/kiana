@@ -71,6 +71,7 @@
 //! `settings.json` 的键序与「无结尾换行」被 `settings_manager_bug.rs` 的逐字节黄金用例
 //! 覆盖。
 
+pub mod audit;
 mod background;
 pub mod cli_overrides;
 pub mod compaction;
@@ -120,6 +121,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::settings::audit::{ACTOR_CLI, AuditAction, AuditResult, ConfigAuditEntry};
 use crate::settings::defaults::SETTINGS_DEFAULTS;
 use crate::settings::env::EnvSnapshot;
 use crate::settings::layers::{
@@ -250,6 +252,8 @@ pub struct KeyValueInfo {
 pub struct SetOutcome {
     pub modified: bool,
     pub fingerprint: Option<String>,
+    /// 单键操作成功后，审计记录追加失败时的告警。
+    pub audit_warning: Option<String>,
 }
 
 /// `SettingsManagerCreateOptions`。
@@ -1371,6 +1375,7 @@ fn file_layer_settings_error(scope: SettingsScope, load_error: LayerLoadError) -
 struct Shared {
     storage: Arc<dyn SettingsStorage>,
     agent_dir: PathBuf,
+    audit_actor: Option<&'static str>,
     state: RwLock<ManagerState>,
     load_policy: SettingsLoadPolicy,
 }
@@ -1828,7 +1833,14 @@ impl SettingsManager {
             PathBuf::from(storage.project_settings_path()),
             &ConfigPaths::default(),
         );
-        Self::from_storage_with_paths(storage, options, paths, policy, resolved_agent_dir.into())
+        Self::from_storage_with_paths(
+            storage,
+            options,
+            paths,
+            policy,
+            resolved_agent_dir.into(),
+            Some(ACTOR_CLI),
+        )
     }
 
     /// 从注入的 User、管理员文件和 cwd 下的可信项目文件加载设置。
@@ -1880,6 +1892,7 @@ impl SettingsManager {
             settings_paths,
             policy,
             resolved_agent_dir.into(),
+            Some(ACTOR_CLI),
         )
     }
 
@@ -1902,6 +1915,7 @@ impl SettingsManager {
             SettingsPaths::default(),
             SettingsLoadPolicy::default(),
             kiana_core::config::get_agent_dir(),
+            None,
         )
     }
 
@@ -1912,6 +1926,7 @@ impl SettingsManager {
         settings_paths: SettingsPaths,
         policy: SettingsLoadPolicy,
         agent_dir: PathBuf,
+        audit_actor: Option<&'static str>,
     ) -> Self {
         let project_trusted = options.project_trusted.unwrap_or(true);
         let global = GlobalLayersLoad::read(&*storage, &settings_paths, policy);
@@ -1958,6 +1973,7 @@ impl SettingsManager {
         let shared = Arc::new(Shared {
             storage,
             agent_dir,
+            audit_actor,
             state: RwLock::new(state),
             load_policy: policy,
         });
@@ -2202,6 +2218,82 @@ impl SettingsManager {
         value: Option<Value>,
         expected: &FingerprintExpectation,
     ) -> Result<SetOutcome, SettingsValueError> {
+        let mut result = self.edit_value_inner(scope, key_path, value.as_ref(), expected);
+        let Some(actor) = self.shared.audit_actor else {
+            return result.map(|edit| edit.outcome);
+        };
+        let scope_name = Some(scope.as_str().to_owned());
+        let entry = match &result {
+            Ok(edit) => {
+                let (action, status) = match (edit.outcome.modified, value.is_some()) {
+                    (false, _) => (AuditAction::Noop, AuditResult::Noop),
+                    (true, true) => (AuditAction::Write, AuditResult::Ok),
+                    (true, false) => (AuditAction::Unset, AuditResult::Ok),
+                };
+                let entry = ConfigAuditEntry::new(actor, action, scope_name, status)
+                    .with_hashes(edit.old_hash.clone(), edit.new_hash.clone())
+                    .with_fingerprint(edit.outcome.fingerprint.as_deref().map(audit::format_hash));
+                if let Some(value) = value.as_ref().filter(|_| edit.outcome.modified) {
+                    let (kind, length) = match value {
+                        Value::String(string) => ("string", string.chars().count()),
+                        Value::Number(_) => ("number", 0),
+                        Value::Bool(_) => ("boolean", 0),
+                        Value::Array(array) => ("array", array.len()),
+                        Value::Object(object) => ("object", object.len()),
+                        Value::Null => ("null", 0),
+                    };
+                    entry.with_detail(serde_json::json!({"valueType": kind, "valueLength": length}))
+                } else {
+                    entry
+                }
+            }
+            Err(error) => {
+                if let Some(actual) = error.conflict_actual_fingerprint() {
+                    let expected = match expected {
+                        FingerprintExpectation::Sha256(hash) => Some(audit::format_hash(hash)),
+                        FingerprintExpectation::Any | FingerprintExpectation::Absent => None,
+                    };
+                    let actual = actual.map(audit::format_hash);
+                    ConfigAuditEntry::new(
+                        actor,
+                        AuditAction::Conflict,
+                        scope_name,
+                        AuditResult::Conflict,
+                    )
+                    .with_hashes(None, value.as_ref().map(audit::hash_value))
+                    .with_detail(serde_json::json!({"expected": expected, "actual": actual}))
+                    .with_fingerprint(actual)
+                } else if let Some(reason) = audit_rejection_reason(error.message()) {
+                    ConfigAuditEntry::new(
+                        actor,
+                        AuditAction::Rejected,
+                        scope_name,
+                        AuditResult::Rejected,
+                    )
+                    .with_detail(serde_json::json!({"reason": reason}))
+                } else {
+                    return result.map(|edit| edit.outcome);
+                }
+            }
+        }
+        .with_file(self.read_state().settings_paths.diagnostic_path(scope))
+        .with_key(Some(key_path.to_owned()));
+        if let Err(error) = audit::append(&self.shared.agent_dir, &entry)
+            && let Ok(edit) = &mut result
+        {
+            edit.outcome.audit_warning =
+                Some(format!("配置审计记录未写入（{error}），设置已保存。"));
+        }
+        result.map(|edit| edit.outcome)
+    }
+
+    fn edit_value_inner(
+        &self,
+        scope: SettingsScope,
+        key_path: &str,
+        value: Option<&Value>,
+        expected: &FingerprintExpectation,
+    ) -> Result<EditOutcome, SettingsValueError> {
         self.shared.check_writable()?;
         if !matches!(
             scope,
@@ -2219,13 +2311,13 @@ impl SettingsManager {
                 "read-only：settingsVersion 由设置迁移机制维护。",
             ));
         }
-        if let Some(value) = &value {
+        if let Some(value) = value {
             validate_settings_key(&path, value)?;
         }
         let edit = KeyEdit {
             scope,
             path: &path,
-            value: value.as_ref(),
+            value,
             expected,
         };
         if scope == SettingsScope::Local {
@@ -2236,9 +2328,14 @@ impl SettingsManager {
         state.check_project_write(scope)?;
         state.check_resolve_error()?;
         let file = state.settings_paths.for_scope(scope);
-        let mut outcome = SetOutcome {
-            modified: false,
-            fingerprint: None,
+        let mut outcome = EditOutcome {
+            outcome: SetOutcome {
+                modified: false,
+                fingerprint: None,
+                audit_warning: None,
+            },
+            old_hash: None,
+            new_hash: None,
         };
         let mut prepared = None;
         self.shared
@@ -2267,7 +2364,7 @@ impl SettingsManager {
         Ok(outcome)
     }
 
-    fn edit_local_value(&self, edit: &KeyEdit<'_>) -> Result<SetOutcome, SettingsValueError> {
+    fn edit_local_value(&self, edit: &KeyEdit<'_>) -> Result<EditOutcome, SettingsValueError> {
         let path = {
             let state = self.read_state();
             state.check_project_write(SettingsScope::Local)?;
@@ -2452,7 +2549,8 @@ impl SettingsManager {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         }
-        let audit = self.shared.agent_dir.join("audit/config.jsonl");
+        let audit = audit::audit_path(&self.shared.agent_dir);
+        let actor = self.shared.audit_actor;
         if scope == ConfigLayerSource::User {
             // 与权限提交保持相同的锁顺序，并保留已入队的内存编辑。
             let mut state = self.write_state();
@@ -2465,6 +2563,7 @@ impl SettingsManager {
                     current,
                     scope,
                     &audit,
+                    actor,
                     cancel,
                     |mut raw, bytes| {
                         if settings_version(&raw)
@@ -2497,17 +2596,26 @@ impl SettingsManager {
                     return Ok(None);
                 }
                 reject_local_migration_symlink(path)?;
-                migrate_file_contents(path, target, current, scope, &audit, cancel, |_, _| {
-                    let local = ConfigLayer::load_settings_file(ConfigLayerSource::Local, path);
-                    let mut layers = state.layers_for_update();
-                    state.apply_read_only_layer(
-                        &mut layers,
-                        ConfigLayerSource::Local,
-                        SettingsScope::Project,
-                        local,
-                    );
-                    state.publish_refreshed_layers(layers, false);
-                })
+                migrate_file_contents(
+                    path,
+                    target,
+                    current,
+                    scope,
+                    &audit,
+                    actor,
+                    cancel,
+                    |_, _| {
+                        let local = ConfigLayer::load_settings_file(ConfigLayerSource::Local, path);
+                        let mut layers = state.layers_for_update();
+                        state.apply_read_only_layer(
+                            &mut layers,
+                            ConfigLayerSource::Local,
+                            SettingsScope::Project,
+                            local,
+                        );
+                        state.publish_refreshed_layers(layers, false);
+                    },
+                )
             })
         }
     }
@@ -4980,12 +5088,14 @@ pub struct ResolvedProviderRetrySettings {
 // ---------------------------------------------------------------------------
 
 /// 在设置文件的锁内完成迁移，并刷新已替换或版本过新的快照。
+#[allow(clippy::too_many_arguments)]
 fn migrate_file_contents(
     path: &Path,
     target: &Path,
     current: Option<Vec<u8>>,
     scope: ConfigLayerSource,
     audit: &Path,
+    actor: Option<&'static str>,
     cancel: &CancellationToken,
     refresh: impl FnOnce(Value, Vec<u8>),
 ) -> Result<Option<MigrationReport>, SettingsStorageError> {
@@ -5023,7 +5133,8 @@ fn migrate_file_contents(
         }
         Err(error) => return Err(error.into()),
     };
-    if let Ok(audit_target) = fs::canonicalize(audit)
+    if actor.is_some()
+        && let Ok(audit_target) = fs::canonicalize(audit)
         && fs::canonicalize(target)? == audit_target
     {
         return Err(std::io::Error::new(
@@ -5034,19 +5145,32 @@ fn migrate_file_contents(
     }
     let mut text = stringify_settings_for_write(value.clone(), from, None);
     text.push('\n');
-    let ts = chrono::Utc::now();
+    let entry = actor.map(|actor| {
+        ConfigAuditEntry::new(
+            actor,
+            AuditAction::Migrate,
+            Some(scope.as_str().to_owned()),
+            AuditResult::Ok,
+        )
+    });
+    // 备份名与审计沿用同一个时间戳，避免写备份跨过毫秒边界时出现差异。
+    let ts = match &entry {
+        Some(entry) => entry.ts.parse()?,
+        None => chrono::Utc::now(),
+    };
     versioning::check_migration_cancelled(cancel)?;
     let backup = storage::backup_settings_version(path, from, ts, &current)?;
-    let entry = serde_json::json!({
-        "ts": ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "action": "migrate",
-        "scope": scope.as_str(),
-        "path": path.to_string_lossy(),
-        "fromVersion": from,
-        "toVersion": to,
-        "backup": backup.to_string_lossy(),
-        "sha256Before": settings_bytes_sha256(&current),
-        "sha256After": settings_bytes_sha256(text.as_bytes()),
+    let entry = entry.map(|entry| {
+        let new_hash = audit::hash_bytes(text.as_bytes());
+        entry
+            .with_file(Some(path.display().to_string()))
+            .with_hashes(Some(audit::hash_bytes(&current)), Some(new_hash.clone()))
+            .with_fingerprint(Some(new_hash))
+            .with_detail(serde_json::json!({
+                "fromVersion": from,
+                "toVersion": to,
+                "backup": backup.to_string_lossy(),
+            }))
     });
     versioning::commit_settings_change(
         target,
@@ -5054,7 +5178,7 @@ fn migrate_file_contents(
         text.as_bytes(),
         Some(&backup),
         audit,
-        kiana_json::stringify(&entry),
+        entry.as_ref(),
         cancel,
     )?;
     refresh(value, text.into_bytes());
@@ -5089,6 +5213,12 @@ struct KeyEdit<'a> {
     expected: &'a FingerprintExpectation,
 }
 
+struct EditOutcome {
+    outcome: SetOutcome,
+    old_hash: Option<String>,
+    new_hash: Option<String>,
+}
+
 struct PreparedKeyEdit {
     text: String,
     snapshot: ScopeSnapshot,
@@ -5102,7 +5232,7 @@ impl KeyEdit<'_> {
         &self,
         state: &ManagerState,
         current: Option<&[u8]>,
-    ) -> Result<(SetOutcome, Option<PreparedKeyEdit>), SettingsStorageError> {
+    ) -> Result<(EditOutcome, Option<PreparedKeyEdit>), SettingsStorageError> {
         let fingerprint = current.map(settings_bytes_sha256);
         match self.expected {
             FingerprintExpectation::Any => {}
@@ -5145,11 +5275,17 @@ impl KeyEdit<'_> {
             (None, None) => true,
             _ => false,
         };
+        let old_hash = previous.map(audit::hash_value);
         if unchanged {
             return Ok((
-                SetOutcome {
-                    modified: false,
-                    fingerprint,
+                EditOutcome {
+                    outcome: SetOutcome {
+                        modified: false,
+                        fingerprint,
+                        audit_warning: None,
+                    },
+                    old_hash: old_hash.clone(),
+                    new_hash: old_hash,
                 },
                 None,
             ));
@@ -5176,9 +5312,14 @@ impl KeyEdit<'_> {
             .prepare_effective(layers)
             .map_err(|(_, error)| SettingsValueError::new(error.to_string()))?;
         Ok((
-            SetOutcome {
-                modified: true,
-                fingerprint,
+            EditOutcome {
+                outcome: SetOutcome {
+                    modified: true,
+                    fingerprint,
+                    audit_warning: None,
+                },
+                old_hash,
+                new_hash: self.value.map(audit::hash_value),
             },
             Some(PreparedKeyEdit {
                 text,
@@ -5282,6 +5423,21 @@ fn edit_settings_key(
 
 fn invalid_settings_parent() -> SettingsValueError {
     SettingsValueError::new("invalid-type：设置键的上级不是 JSON 对象。建议先修正上级设置。")
+}
+
+fn audit_rejection_reason(message: &str) -> Option<&'static str> {
+    match message {
+        READ_ONLY_SETTINGS_MESSAGE => Some("read-only"),
+        PROJECT_NOT_TRUSTED_WRITE_MESSAGE => Some("project-not-trusted"),
+        _ => match message.split_once('：')?.0 {
+            "unknown-field" => Some("unknown-field"),
+            "invalid-type" => Some("invalid-type"),
+            "invalid-value" => Some("invalid-value"),
+            "deprecated-key" => Some("deprecated-key"),
+            "read-only" => Some("read-only"),
+            _ => None,
+        },
+    }
 }
 
 fn validate_settings_key(path: &[String], value: &Value) -> Result<(), SettingsValueError> {

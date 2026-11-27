@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
+use kiana_config::settings::audit::{self, ACTOR_CLI, AuditAction, AuditResult, ConfigAuditEntry};
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers, LayerLoadError};
 use kiana_config::settings::schema_meta::{generate_settings_schema, settings_schema_json};
 use kiana_config::settings::strict::{
@@ -270,10 +271,38 @@ pub fn handle_settings_subcommand(
     let result = if matches!(command, Command::Schema) {
         run_schema(args, options)
     } else {
-        parse_args(command, args).and_then(|args| run_command(args, options, json_output))
+        match parse_args(command, args) {
+            Ok(args) => run_command(args, options, json_output),
+            Err(error) => {
+                if command.is_write() {
+                    let entry = ConfigAuditEntry::new(
+                        ACTOR_CLI,
+                        AuditAction::Rejected,
+                        Some(rejected_scope(args).to_owned()),
+                        AuditResult::Rejected,
+                    )
+                    .with_detail(json!({ "reason": error.code }));
+                    let _ = audit::append(Path::new(&options.agent_dir), &entry);
+                }
+                Err(error)
+            }
+        }
     };
     let exit_code = result.unwrap_or_else(|error| error.report(command, json_output, output));
     SettingsCommandOutcome::Handled { exit_code }
+}
+
+fn rejected_scope(args: &[String]) -> &str {
+    let mut scope = SettingsScope::Global.as_str();
+    for pair in args.windows(2).take_while(|pair| pair[0] != "--") {
+        if pair[0] == "--scope" && !pair[1].starts_with("--") {
+            let Ok(parsed) = parse_scope(&pair[1]) else {
+                return &pair[1];
+            };
+            scope = parsed.as_str();
+        }
+    }
+    scope
 }
 
 fn run_schema(
@@ -390,14 +419,14 @@ fn run_command(
             (info, 0)
         }
         Operation::Set(key, value) => {
-            let result = edit(&settings, scope, key, Some(value), &args.expected)?;
+            let result = edit(&settings, scope, key, Some(value), &args.expected, output)?;
             if !json_output {
                 print_edit(&result, false, output);
             }
             (result, 0)
         }
         Operation::Unset(key) => {
-            let result = edit(&settings, scope, key, None, &args.expected)?;
+            let result = edit(&settings, scope, key, None, &args.expected, output)?;
             if !json_output {
                 print_edit(&result, true, output);
             }
@@ -431,6 +460,7 @@ fn edit(
     key: &str,
     value: Option<Value>,
     expected: &FingerprintExpectation,
+    output: &Output,
 ) -> Result<Value, CommandError> {
     let scope = scope.unwrap_or(SettingsScope::Global);
     let result = match &value {
@@ -438,6 +468,9 @@ fn edit(
         None => settings.unset_value(scope, key, expected),
     }
     .map_err(|error| edit_error(error, expected))?;
+    if let Some(warning) = result.audit_warning {
+        output.write_line_stderr(&warning);
+    }
     Ok(json!({
         "key": key,
         "value": value,
