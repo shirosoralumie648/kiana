@@ -967,6 +967,12 @@ pub struct PermissionEngine {
     /// managed policy 的 `disableBypassPermissionsMode`：为真时任何路径都不能进入
     /// `bypass`（settings、`--permission-mode bypass`、运行期 `set_mode`）。
     bypass_disabled: bool,
+    /// `permissions.blockReadsOutsideWorkingDirectories`：读越界直接 Deny。
+    block_reads_outside_workspace: bool,
+    /// `permissions.blockWritesOutsideWorkingDirectories`：写越界直接 Deny。
+    block_writes_outside_workspace: bool,
+    /// `permissions.denyInsteadOfPrompting`：所有 Ask 改写为 Deny。
+    deny_instead_of_prompting: bool,
 }
 
 impl PermissionEngine {
@@ -999,6 +1005,9 @@ impl PermissionEngine {
             parse_diagnostics: Mutex::new(parse_diagnostics),
             rule_keys: Mutex::new(rule_keys),
             bypass_disabled: false,
+            block_reads_outside_workspace: false,
+            block_writes_outside_workspace: false,
+            deny_instead_of_prompting: false,
         }
     }
 
@@ -1318,6 +1327,7 @@ impl PermissionEngine {
             }
         }
 
+        let boundary = boundary_settings(object, &mut parse_diagnostics);
         let off = mode_value.is_some_and(|raw| {
             matches!(
                 raw.trim().to_ascii_lowercase().as_str(),
@@ -1345,8 +1355,11 @@ impl PermissionEngine {
             .any(|key| object.contains_key(*key));
         let has_boundary_keys = [
             "blockReadsOutsideWorkingDirectories",
+            "block_reads_outside_working_directories",
             "blockWritesOutsideWorkingDirectories",
+            "block_writes_outside_working_directories",
             "denyInsteadOfPrompting",
+            "deny_instead_of_prompting",
         ]
         .iter()
         .any(|key| object.contains_key(*key));
@@ -1366,7 +1379,11 @@ impl PermissionEngine {
             workspace_roots: roots,
             rules,
         };
-        Some(Some(Self::build(policy, parse_diagnostics, rule_keys)))
+        let mut engine = Self::build(policy, parse_diagnostics, rule_keys);
+        engine.block_reads_outside_workspace = boundary.block_reads_outside_workspace;
+        engine.block_writes_outside_workspace = boundary.block_writes_outside_workspace;
+        engine.deny_instead_of_prompting = boundary.deny_instead_of_prompting;
+        Some(Some(engine))
     }
 
     fn with_flags_and_bypass(mut self, flags: &PermissionFlags, bypass_disabled: bool) -> Self {
@@ -1629,7 +1646,25 @@ impl PermissionEngine {
     }
 
     /// 评估一次请求。
+    ///
+    /// `permissions.denyInsteadOfPrompting` 开启时，任何 `Ask` 都会在返回前改写成
+    /// `Deny`：调用方没有可弹出的审批，`approval_can_persist` 也一并拒绝持久化。
     pub fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+        let decision = self.evaluate_with_boundaries(request);
+        if !self.deny_instead_of_prompting {
+            return decision;
+        }
+        match decision {
+            PermissionDecision::Ask { reason, .. } => PermissionDecision::Deny {
+                reason: format!(
+                    "Permission denied: permissions.denyInsteadOfPrompting converts prompts into denials (the request would have asked: {reason})."
+                ),
+            },
+            decision => decision,
+        }
+    }
+
+    fn evaluate_with_boundaries(&self, request: &PermissionRequest) -> PermissionDecision {
         let policy = self
             .policy
             .read()
@@ -1673,6 +1708,12 @@ impl PermissionEngine {
         // list_directory / web_fetch / write_file。Deny/Ask 型 Tool 规则因此也能约束
         // shell 的等价操作；Allow 不参与（避免用读规则扩大 shell 权限）。
         if let Some(reason) = virtual_operation_rule(&policy, request, RuleDecision::Deny) {
+            return PermissionDecision::Deny { reason };
+        }
+
+        // 边界键：显式拒绝与 Deny 规则同级，bypass 下也生效；先于会话批准与
+        // `.git`/`.kiana` Ask，因此「总是允许」不能把它改回 Ask/Allow。
+        if let Some(reason) = self.boundary_denial(&policy, request) {
             return PermissionDecision::Deny { reason };
         }
 
@@ -1801,6 +1842,48 @@ impl PermissionEngine {
         base_decision(&policy, mode, request)
     }
 
+    fn boundary_denial(
+        &self,
+        policy: &PermissionPolicy,
+        request: &PermissionRequest,
+    ) -> Option<String> {
+        let roots = &policy.workspace_roots;
+        let incomplete = request.analysis_incomplete;
+        let block_reads = self.block_reads_outside_workspace
+            && match request.action {
+                ActionKind::Read => {
+                    incomplete || !paths_strictly_within_workspace(&request.paths, roots)
+                }
+                ActionKind::Execute => {
+                    incomplete || !paths_within_workspace(&request.read_paths, roots)
+                }
+                _ => false,
+            };
+        let block_writes = self.block_writes_outside_workspace
+            && match request.action {
+                ActionKind::Write => incomplete || !request.paths_inside(roots),
+                ActionKind::Execute => incomplete || !paths_within_workspace(&request.paths, roots),
+                _ => false,
+            };
+        let (names, verb) = match (block_reads, block_writes) {
+            (true, true) => (
+                "permissions.blockReadsOutsideWorkingDirectories and permissions.blockWritesOutsideWorkingDirectories",
+                "are",
+            ),
+            (true, false) => ("permissions.blockReadsOutsideWorkingDirectories", "is"),
+            (false, true) => ("permissions.blockWritesOutsideWorkingDirectories", "is"),
+            (false, false) => return None,
+        };
+        let detail = if incomplete {
+            "the request analysis is incomplete, so its paths cannot be proven to stay inside the workspace"
+        } else {
+            "the request touches paths outside the workspace"
+        };
+        Some(format!(
+            "Permission denied: {names} {verb} enabled and {detail}."
+        ))
+    }
+
     /// 记住“本会话允许”。
     pub fn record_session_allow(&self, request: &PermissionRequest) {
         self.session_allow
@@ -1832,6 +1915,10 @@ impl PermissionEngine {
     /// 允许」，持久化入口也必须拒绝。其它 `Ask`（模式默认、显式 `Ask` 规则）可以由
     /// 用户显式批准覆盖。
     pub fn approval_can_persist(&self, request: &PermissionRequest) -> bool {
+        // 所有 Ask 都已变成 Deny，没有可持久化的批准入口。
+        if self.deny_instead_of_prompting {
+            return false;
+        }
         let policy = self
             .policy
             .read()
@@ -1850,6 +1937,70 @@ impl PermissionEngine {
                 .paths
                 .iter()
                 .any(|path| is_protected_subpath(path, &policy.workspace_roots)))
+    }
+}
+
+/// `permissions` 里的三个边界键。用命中的拼写定位诊断，并保持 camelCase 优先。
+struct BoundarySettings {
+    block_reads_outside_workspace: bool,
+    block_writes_outside_workspace: bool,
+    deny_instead_of_prompting: bool,
+}
+
+fn boundary_settings(
+    object: &Map<String, Value>,
+    diagnostics: &mut Vec<RuleDiagnostic>,
+) -> BoundarySettings {
+    BoundarySettings {
+        block_reads_outside_workspace: boundary_flag(
+            object,
+            "blockReadsOutsideWorkingDirectories",
+            "block_reads_outside_working_directories",
+            diagnostics,
+        ),
+        block_writes_outside_workspace: boundary_flag(
+            object,
+            "blockWritesOutsideWorkingDirectories",
+            "block_writes_outside_working_directories",
+            diagnostics,
+        ),
+        deny_instead_of_prompting: boundary_flag(
+            object,
+            "denyInsteadOfPrompting",
+            "deny_instead_of_prompting",
+            diagnostics,
+        ),
+    }
+}
+
+fn boundary_flag(
+    object: &Map<String, Value>,
+    camel: &str,
+    snake: &str,
+    diagnostics: &mut Vec<RuleDiagnostic>,
+) -> bool {
+    let Some((key, value)) = [camel, snake]
+        .into_iter()
+        .find_map(|key| object.get(key).map(|value| (key, value)))
+    else {
+        return false;
+    };
+    match value {
+        Value::Bool(value) => *value,
+        Value::String(text) if text.eq_ignore_ascii_case("true") => true,
+        Value::String(text) if text.eq_ignore_ascii_case("false") => false,
+        _ => {
+            // 按开启处理，避免配置错误静默放宽权限。
+            diagnostics.push(synthesized_diagnostic(
+                "invalid-boundary-value",
+                "边界键必须是布尔值 true/false；非法值按开启处理（fail-closed）",
+                RuleSeverity::Error,
+                RuleDisposition::Dropped,
+                &stringify_js_value(value),
+                &format!("permissions.{key}"),
+            ));
+            true
+        }
     }
 }
 
