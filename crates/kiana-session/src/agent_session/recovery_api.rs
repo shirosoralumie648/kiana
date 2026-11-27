@@ -2,6 +2,7 @@
 //! 会话调用方在这里查询恢复状态、后台任务和 Work 账本视图。
 
 use super::*;
+use crate::background::DEFAULT_BACKGROUND_RETENTION_MS;
 
 impl AgentSession {
     // -- 第 11 周后半：恢复 / 连续性 ----------------------------------------
@@ -172,16 +173,24 @@ impl AgentSession {
             .unwrap_or(0)
     }
 
-    /// 启动时 sweep 后台任务（恢复或 terminalize 崩溃遗留记录）。
+    /// 启动时先恢复后台任务，再清理已投递且超过保留期的终态输出。
     pub async fn sweep_background_tasks(
         &self,
     ) -> Result<Option<crate::background::SweepReport>, crate::background::BackgroundTaskError>
     {
         match self.background_task_manager() {
-            Some(manager) => manager
-                .sweep_for_session(Some(self.session_id().as_str()))
-                .await
-                .map(Some),
+            Some(manager) => {
+                let retention_ms = self
+                    .core
+                    .continuity
+                    .as_ref()
+                    .and_then(|continuity| continuity.options().background_retention_ms)
+                    .unwrap_or(DEFAULT_BACKGROUND_RETENTION_MS);
+                manager
+                    .sweep_and_prune(Some(self.session_id().as_str()), retention_ms)
+                    .await
+                    .map(|(sweep, _prune)| Some(sweep))
+            }
             None => Ok(None),
         }
     }

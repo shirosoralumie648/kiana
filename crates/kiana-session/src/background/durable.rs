@@ -568,6 +568,27 @@ impl BackgroundTaskJournal for DurableTaskJournal {
         Ok(recoverable)
     }
 
+    /// `all_sessions` 跳过其他存活进程持锁的会话目录，由持有者在启动时清理。
+    async fn list_delivered(&self) -> Result<Vec<BackgroundTaskRecord>, BackgroundTaskError> {
+        let mut delivered = Vec::new();
+        for (_, slot) in self.all_sessions().await? {
+            let snapshot = slot
+                .snapshot(&journal_target())
+                .await
+                .map_err(BackgroundTaskError::Journal)?;
+            let Some(records) = snapshot.as_ref().and_then(|value| records_of(value)) else {
+                continue;
+            };
+            for stored in records.values() {
+                let record = decode_record(stored)?;
+                if record.is_terminal() && record.notified {
+                    delivered.push(record);
+                }
+            }
+        }
+        Ok(delivered)
+    }
+
     async fn finish(
         &self,
         task_id: &str,

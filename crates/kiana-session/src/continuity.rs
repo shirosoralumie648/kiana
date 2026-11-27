@@ -81,6 +81,9 @@ pub struct ContinuityOptions {
     /// `background.maxConcurrency` 的已解析值，`None` 表示未配置（默认 8）。
     /// 仅在 [`Self::background`] 开启时生效。
     pub background_max_concurrency: Option<u32>,
+    /// `background.retentionMs` 的已解析值（毫秒，`0` 表示永不清理）。
+    /// `None` 使用默认 7 天。仅在 [`Self::background`] 开启时生效。
+    pub background_retention_ms: Option<u64>,
     /// 启用 Work 账本（只在宿主注入 `WorkStore` 时生效）。
     pub work: bool,
     /// 采集验收执行记录。
@@ -98,6 +101,7 @@ impl ContinuityOptions {
             checkpoints: true,
             background: true,
             background_max_concurrency: None,
+            background_retention_ms: None,
             work: true,
             acceptance: true,
             max_execution_attempts: crate::execution::DEFAULT_MAX_EXECUTION_ATTEMPTS,
@@ -153,6 +157,7 @@ impl ContinuityOptions {
             checkpoints: features.checkpoints,
             background: features.background,
             background_max_concurrency: None,
+            background_retention_ms: None,
             work: features.work,
             acceptance: features.acceptance,
             max_execution_attempts: crate::execution::DEFAULT_MAX_EXECUTION_ATTEMPTS,

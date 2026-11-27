@@ -34,9 +34,11 @@ pub mod durable;
 pub mod journal;
 pub mod limits;
 pub mod output;
+pub mod retention;
 pub mod tool;
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -54,6 +56,7 @@ pub use journal::{
 };
 pub use limits::{BackgroundDiagnostic, resolve_background_limits};
 pub use output::{AppendOutcome, BackgroundTaskOutput, DEFAULT_MAX_OUTPUT_BYTES};
+pub use retention::{DEFAULT_BACKGROUND_RETENTION_MS, PruneReport, prune_expired};
 pub use tool::wrap_bash_background;
 
 /// 默认恢复尝试上限。
@@ -961,6 +964,51 @@ impl BackgroundTaskManager {
             .await
     }
 
+    /// 按保留期删除已终态且已通知的后台任务输出。
+    ///
+    /// `retention_ms == 0` 时直接返回空报告，跳过记录枚举。清理仅删除
+    /// `output_path` 指向的文件，保留任务记录、状态、终态详情和 `output_bytes`。
+    /// 之后读取该路径会得到 `NotFound`。
+    pub async fn prune_expired(
+        &self,
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<PruneReport, BackgroundTaskError> {
+        let mut report = PruneReport::default();
+        if retention_ms == 0 {
+            return Ok(report);
+        }
+
+        let records = self.inner.options.journal.list_delivered().await?;
+        let mut expired = retention::prune_expired(&records, now_ms, retention_ms);
+        expired.sort_by(|left, right| {
+            left.created_at_ms
+                .cmp(&right.created_at_ms)
+                .then_with(|| left.task_id.cmp(&right.task_id))
+        });
+
+        for record in expired {
+            // 对符号链接只读取链接自身的元数据并删除链接本身。
+            let removed = match tokio::fs::symlink_metadata(&record.output_path).await {
+                Ok(metadata) => tokio::fs::remove_file(&record.output_path)
+                    .await
+                    .map(|()| metadata.len()),
+                Err(error) => Err(error),
+            };
+            match removed {
+                Ok(bytes) => {
+                    report.removed.push(record.task_id.clone());
+                    report.removed_bytes = report.removed_bytes.saturating_add(bytes);
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    report.missing.push(record.task_id.clone());
+                }
+                Err(error) => return Err(BackgroundTaskError::Io(error)),
+            }
+        }
+        Ok(report)
+    }
+
     /// 父会话的累计任务 usage。
     pub fn usage_for_parent(&self, parent_session_id: &str) -> TaskUsage {
         self.inner
@@ -986,6 +1034,19 @@ impl BackgroundTaskManager {
     /// 崩溃后的启动 sweep（扫描所有会话的遗留记录；测试/嵌入用）。
     pub async fn sweep(self: &Arc<Self>) -> Result<SweepReport, BackgroundTaskError> {
         self.sweep_for_session(None).await
+    }
+
+    /// 启动时先恢复任务并投递终态通知，再读取当前时间执行保留期清理。
+    ///
+    /// 清理以恢复后的终态和投递状态为准，刚终态化的崩溃遗留任务从新的终态时间开始保留。
+    pub async fn sweep_and_prune(
+        self: &Arc<Self>,
+        session_id: Option<&str>,
+        retention_ms: u64,
+    ) -> Result<(SweepReport, PruneReport), BackgroundTaskError> {
+        let sweep = self.sweep_for_session(session_id).await?;
+        let prune = self.prune_expired(now_millis(), retention_ms).await?;
+        Ok((sweep, prune))
     }
 
     /// 启动 sweep：`session_id` 限定**通知重放**的范围。

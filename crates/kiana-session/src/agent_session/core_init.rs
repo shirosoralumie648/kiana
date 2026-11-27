@@ -60,10 +60,11 @@ impl Core {
                 None => ContinuityOptions::from_env(),
             }
         };
-        // 使用 settings 校验后的后台并发上限，在创建后台管理器前落定。
+        // 在创建连续性运行时前注入 settings 校验后的后台并发上限与输出保留期。
         if let Some(options) = continuity_options.as_mut() {
-            options.background_max_concurrency =
-                Some(settings_manager.get_background_settings().max_concurrency);
+            let background = settings_manager.get_background_settings();
+            options.background_max_concurrency = Some(background.max_concurrency);
+            options.background_retention_ms = Some(background.retention_ms);
         }
         let continuity = continuity_options.map(ContinuityRuntime::new);
         // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical

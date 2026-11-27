@@ -368,6 +368,12 @@ pub trait BackgroundTaskJournal: Send + Sync {
         parent_session_id: &str,
     ) -> Result<Vec<BackgroundTaskRecord>, BackgroundTaskError>;
 
+    /// 跨会话枚举已终态且通知已投递的记录，供保留期清理使用。
+    ///
+    /// 结果与 [`Self::list_recoverable`] 互补，包含 `work_backed` 记录，由清理侧筛选。
+    /// 顺序未定义，由调用方排序。此查询只读取记录，通知投递与输出清理由调用方处理。
+    async fn list_delivered(&self) -> Result<Vec<BackgroundTaskRecord>, BackgroundTaskError>;
+
     /// 原子地把 Running 转成 terminal。
     ///
     /// 返回 `Some(record)` 表示本次调用赢下转换（调用方负责发通知）；`None` 表示
@@ -555,6 +561,18 @@ impl BackgroundTaskJournal for MemoryTaskJournal {
                 .then_with(|| left.task_id.cmp(&right.task_id))
         });
         Ok(records)
+    }
+
+    async fn list_delivered(&self) -> Result<Vec<BackgroundTaskRecord>, BackgroundTaskError> {
+        let records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(records
+            .values()
+            .filter(|record| record.is_terminal() && record.notified)
+            .cloned()
+            .collect())
     }
 
     async fn finish(
