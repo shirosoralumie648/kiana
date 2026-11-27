@@ -2207,6 +2207,7 @@ impl RecordingStorage {
         match scope {
             SettingsScope::Global => &self.global,
             SettingsScope::Project => &self.project,
+            _ => panic!("unexpected storage scope: {scope}"),
         }
     }
 
@@ -2710,9 +2711,7 @@ async fn persist_spreads_a_string_base_value_like_js_object_spread() {
     );
 }
 
-// 存储错误文案走 Node/libuv 的 `CODE: message, syscall`（审计回归）：`settings.json` 是
-// 目录时，Node 的 `readFileSync` 报 `EISDIR: illegal operation on a directory, read`
-//（read 阶段、不带路径）。
+// 路径守卫在打开前拒绝目录，并保留 Node/libuv 格式的操作名和路径。
 #[test]
 fn reports_directory_read_errors_with_node_messages() {
     let dirs = TestDirs::new();
@@ -2729,6 +2728,9 @@ fn reports_directory_read_errors_with_node_messages() {
     );
     assert_eq!(
         errors[0].error,
-        "EISDIR: illegal operation on a directory, read"
+        format!(
+            "EACCES: settings file is read-only or not a regular file, stat '{}'",
+            settings_path.display()
+        )
     );
 }

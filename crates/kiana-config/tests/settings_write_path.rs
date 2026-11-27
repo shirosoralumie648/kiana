@@ -119,6 +119,7 @@ impl SettingsStorage for RecordingStorage {
                 let file = match scope {
                     SettingsScope::Global => self.file.global_settings_path(),
                     SettingsScope::Project => self.file.project_settings_path(),
+                    _ => panic!("unexpected storage scope: {scope}"),
                 };
                 let mut temp = tempfile::NamedTempFile::new_in(Path::new(file).parent().unwrap())?;
                 temp.write_all(next.as_bytes())?;

@@ -115,10 +115,11 @@ impl FileSettingsStorage {
         &self.project_settings_path
     }
 
-    fn path_for(&self, scope: SettingsScope) -> &str {
+    fn path_for(&self, scope: SettingsScope) -> io::Result<&str> {
         match scope {
-            SettingsScope::Global => &self.global_settings_path,
-            SettingsScope::Project => &self.project_settings_path,
+            SettingsScope::Global => Ok(&self.global_settings_path),
+            SettingsScope::Project => Ok(&self.project_settings_path),
+            _ => Err(unsupported_storage_scope()),
         }
     }
 }
@@ -129,7 +130,7 @@ impl SettingsStorage for FileSettingsStorage {
         scope: SettingsScope,
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
-        with_lock_file_read(Path::new(self.path_for(scope)), f)
+        with_lock_file_read(Path::new(self.path_for(scope)?), f)
     }
 
     fn with_lock_atomic(
@@ -138,14 +139,14 @@ impl SettingsStorage for FileSettingsStorage {
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
         with_lock_file_write(
-            Path::new(self.path_for(scope)),
+            Path::new(self.path_for(scope)?),
             scope == SettingsScope::Global,
             f,
         )
     }
 
     fn backup_before_shell_migration(&self, scope: SettingsScope) -> io::Result<()> {
-        backup_settings_before_shell_migration(Path::new(self.path_for(scope)))
+        backup_settings_before_shell_migration(Path::new(self.path_for(scope)?))
     }
 }
 
@@ -165,10 +166,11 @@ impl InMemorySettingsStorage {
         Self::default()
     }
 
-    fn slot(&self, scope: SettingsScope) -> &Mutex<Option<String>> {
+    fn slot(&self, scope: SettingsScope) -> io::Result<&Mutex<Option<String>>> {
         match scope {
-            SettingsScope::Global => &self.global,
-            SettingsScope::Project => &self.project,
+            SettingsScope::Global => Ok(&self.global),
+            SettingsScope::Project => Ok(&self.project),
+            _ => Err(unsupported_storage_scope()),
         }
     }
 }
@@ -180,7 +182,7 @@ impl SettingsStorage for InMemorySettingsStorage {
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
         let mut slot = self
-            .slot(scope)
+            .slot(scope)?
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 回调在持锁期间执行；`?` 让错误原样返回，且不会修改已存的内容。
@@ -190,6 +192,13 @@ impl SettingsStorage for InMemorySettingsStorage {
         }
         Ok(())
     }
+}
+
+fn unsupported_storage_scope() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "设置存储后端仅支持全局和项目作用域",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -224,9 +233,9 @@ pub(super) fn with_lock_file_read(
     path: &Path,
     f: &mut SettingsLockCallback<'_>,
 ) -> Result<(), SettingsStorageError> {
-    let file_exists = path
-        .try_exists()
-        .map_err(|error| node_fs_error_with_path(&error, "stat", path))?;
+    let file_exists = guard_settings_path(path, true)
+        .map_err(|error| node_fs_error_with_path(&error, "stat", path))?
+        .is_some();
     // 读取不存在的文件时不创建目录，也不获取目录锁。
     let _guard = file_exists
         .then(|| acquire_lock_sync_with_retry(path))
@@ -259,11 +268,16 @@ pub(super) fn with_lock_atomic_file<T, E: From<SettingsStorageError>>(
     follow_symlink: bool,
     f: impl FnOnce(&Path, Option<Vec<u8>>) -> Result<T, E>,
 ) -> Result<T, E> {
+    reject_verbatim_unc_path(path)
+        .map_err(|error| node_fs_error_with_path(&error, "stat", path))?;
     let parent = settings_parent(path);
     fs::create_dir_all(parent).map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
     let _guard = acquire_lock_sync_with_retry(path).map_err(SettingsStorageError::from)?;
+    let file_exists = guard_settings_path(path, follow_symlink)
+        .map_err(|error| node_fs_error_with_path(&error, "stat", path))?
+        .is_some();
     // 全局配置可以通过符号链接管理，替换目标时仍使用配置路径的锁。
-    let target = if follow_symlink && path.is_symlink() {
+    let target = if file_exists && follow_symlink && path.is_symlink() {
         Some(
             fs::canonicalize(path)
                 .map_err(|error| node_fs_error_with_path(&error, "stat", path))?,
@@ -272,17 +286,9 @@ pub(super) fn with_lock_atomic_file<T, E: From<SettingsStorageError>>(
         None
     };
     let target = target.as_deref().unwrap_or(path);
-    let current = match fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.is_file() => Some(read_settings_bytes(target)?),
-        Ok(_) => {
-            let error: SettingsStorageError = Box::new(FsStorageError {
-                message: format!("{} must be a regular settings file", target.display()),
-            });
-            return Err(error.into());
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(node_fs_error_with_path(&error, "stat", target).into()),
-    };
+    let current = file_exists
+        .then(|| read_settings_bytes(target))
+        .transpose()?;
     f(target, current)
 }
 
@@ -488,20 +494,100 @@ pub(super) fn backup_settings_before_shell_migration(path: &Path) -> io::Result<
 
 /// `readFileSync(path, "utf-8")`：Node 用 UTF-8 解码，非法字节替换为 U+FFFD。
 ///
-/// Node 先 `open` 再 `read`：`open` 失败时错误带路径（`syscall: "open"`），`read` 失败时
-/// 不带路径（例如读目录：`EISDIR: illegal operation on a directory, read`）。
+/// `open` 失败时错误带路径，`read` 失败时不带路径。打开前先拒绝非常规文件。
 fn read_utf8_lossy(path: &Path) -> Result<String, SettingsStorageError> {
     let bytes = read_settings_bytes(path)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn read_settings_bytes(path: &Path) -> Result<Vec<u8>, SettingsStorageError> {
-    let mut file =
-        fs::File::open(path).map_err(|error| node_fs_error_with_path(&error, "open", path))?;
+pub(super) fn read_settings_bytes(path: &Path) -> Result<Vec<u8>, SettingsStorageError> {
+    let mut file = open_settings_file(path)
+        .and_then(|file| file.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
+        .map_err(|error| node_fs_error_with_path(&error, "open", path))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| node_fs_error_without_path(&error, "read"))?;
     Ok(bytes)
+}
+
+/// 只打开常规设置文件，路径不存在时返回 `None`。
+pub(super) fn open_settings_file(path: &Path) -> io::Result<Option<fs::File>> {
+    if guard_settings_path(path, true)?.is_none() {
+        return Ok(None);
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // 路径可能在检查后变成 FIFO。以非阻塞方式打开，再检查已打开的文件。
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(disallowed_settings_file());
+    }
+    Ok(Some(file))
+}
+
+fn guard_settings_path(path: &Path, follow_symlink: bool) -> io::Result<Option<fs::Metadata>> {
+    reject_verbatim_unc_path(path)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = if follow_symlink && metadata.is_symlink() {
+        match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(disallowed_settings_file());
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        metadata
+    };
+    if !metadata.is_file() {
+        return Err(disallowed_settings_file());
+    }
+    Ok(Some(metadata))
+}
+
+fn reject_verbatim_unc_path(_path: &Path) -> io::Result<()> {
+    // UNC 是 Windows 的路径命名空间。在 Linux 等平台上不按 UNC 解释路径。
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = _path.components().next()
+        && matches!(prefix.kind(), std::path::Prefix::VerbatimUNC(..))
+    {
+        return Err(disallowed_settings_file());
+    }
+    Ok(())
+}
+
+fn disallowed_settings_file() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "settings file is read-only or not a regular file",
+    )
+}
+
+pub(super) fn settings_write_permissions(
+    path: &Path,
+    follow_symlink: bool,
+) -> io::Result<Option<fs::Permissions>> {
+    let permissions =
+        guard_settings_path(path, follow_symlink)?.map(|metadata| metadata.permissions());
+    if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(disallowed_settings_file());
+    }
+    Ok(permissions)
 }
 
 /// 将完整内容保存到同目录的临时文件，再原子替换现有设置文件。
@@ -515,20 +601,7 @@ pub(super) fn write_settings_atomic_before_rename<E: From<io::Error>>(
     contents: &[u8],
     before_rename: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
-    let permissions = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.permissions().readonly() => {
-            Some(metadata.permissions())
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "settings file is read-only or not a regular file",
-            )
-            .into());
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let permissions = settings_write_permissions(path, false)?;
     let mut temp = tempfile::NamedTempFile::new_in(settings_parent(path))?;
     if let Some(permissions) = permissions {
         temp.as_file().set_permissions(permissions)?;
@@ -672,13 +745,48 @@ mod tests {
         let error = read_utf8_lossy(directory.path()).expect_err("reading a directory fails");
         assert_eq!(
             error.to_string(),
-            "EISDIR: illegal operation on a directory, read"
+            format!(
+                "EACCES: settings file is read-only or not a regular file, open '{}'",
+                directory.path().display()
+            )
         );
 
         let error =
             write_settings_atomic(directory.path(), b"x").expect_err("replacing a directory fails");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(directory.path().is_dir());
+    }
+
+    #[test]
+    fn persist_failure_keeps_original_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = br#"{"settingsVersion":1,"theme":"light"}"#;
+        fs::write(&path, original).unwrap();
+        let entries = || {
+            fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = entries();
+
+        let error = write_settings_atomic_before_rename(
+            &path,
+            br#"{"settingsVersion":1,"theme":"dark"}"#,
+            || {
+                assert_eq!(entries().len(), before.len() + 1);
+                Err(io::Error::other("注入重命名前的失败"))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "注入重命名前的失败");
+        let after = fs::read(&path).unwrap();
+        assert_eq!(after, original);
+        let parsed = kiana_json::parse(std::str::from_utf8(&after).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "light");
+        assert_eq!(entries(), before);
     }
 
     #[cfg(unix)]

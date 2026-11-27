@@ -52,6 +52,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -430,24 +431,50 @@ impl ConfigLayer {
         migrate: bool,
         warn: bool,
     ) -> Result<Option<Self>, LayerLoadError> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(LayerLoadError::Io {
-                    path: path.to_path_buf(),
-                    error,
-                });
-            }
+        let io_error = |error| LayerLoadError::Io {
+            path: path.to_path_buf(),
+            error,
         };
+        let Some(mut file) = super::storage::open_settings_file(path).map_err(io_error)? else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(io_error)?;
+        Self::parse_file_text(source, path, &text, mode, migrate, warn).map(Some)
+    }
+
+    /// 用已读出的设置文本加载该层，使单键查询的值和指纹来自同一次读取。
+    pub(super) fn parse_settings_file(
+        source: ConfigLayerSource,
+        path: &Path,
+        text: &str,
+    ) -> Result<Self, LayerLoadError> {
+        Self::parse_file_text(
+            source,
+            path,
+            text,
+            LayerLoadMode::default_for(source),
+            true,
+            true,
+        )
+    }
+
+    fn parse_file_text(
+        source: ConfigLayerSource,
+        path: &Path,
+        text: &str,
+        mode: LayerLoadMode,
+        migrate: bool,
+        warn: bool,
+    ) -> Result<Self, LayerLoadError> {
         let (mut value, mut diagnostics) = match (migrate, mode) {
             _ if text.trim().is_empty() => (Value::Object(Map::new()), Vec::new()),
             (true, LayerLoadMode::Lenient) => {
-                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                let text = text.strip_prefix('\u{feff}').unwrap_or(text);
                 (parse_manager_layer(source, path, text)?, Vec::new())
             }
             (false, LayerLoadMode::Lenient) => {
-                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                let text = text.strip_prefix('\u{feff}').unwrap_or(text);
                 let value = serde_json::from_str(text).map_err(|error| {
                     layer_parse_error(
                         source,
@@ -460,7 +487,7 @@ impl ConfigLayer {
                 (value, Vec::new())
             }
             (_, LayerLoadMode::Strict) => {
-                parse_strict_settings(path, &text, resolved_layer_schema()).map_err(
+                parse_strict_settings(path, text, resolved_layer_schema()).map_err(
                     |mut diagnostic| {
                         diagnostic.severity = severity_for_source(source, diagnostic.kind);
                         LayerLoadError::Parse(diagnostic)
@@ -469,7 +496,7 @@ impl ConfigLayer {
             }
         };
         if mode == LayerLoadMode::Lenient && !text.trim().is_empty() {
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             diagnostics = if warn {
                 validate_strict_settings(path, text, &value, resolved_layer_schema())
             } else {
@@ -487,7 +514,7 @@ impl ConfigLayer {
                 .map_err(|error| layer_parse_error(source, path, 1, 1, error.to_string()))?;
         }
         let (value, _) = normalize_root(Some(path), value, false);
-        Ok(Some(Self {
+        Ok(Self {
             source,
             label: None,
             path: Some(path.to_path_buf()),
@@ -495,7 +522,7 @@ impl ConfigLayer {
             diagnostics,
             profile_env_defined_in: HashMap::new(),
             default_tools_start_from_empty: false,
-        }))
+        })
     }
 
     pub(super) fn field_error_count(&self) -> usize {
@@ -588,6 +615,15 @@ impl SettingsManager {
         let snapshot = match scope {
             SettingsScope::Global => &state.global_settings,
             SettingsScope::Project => &state.project_settings,
+            scope => {
+                return state
+                    .layers
+                    .layers()
+                    .iter()
+                    .rev()
+                    .find(|layer| layer.source == scope.layer_source())
+                    .map_or_else(|| Value::Object(Map::new()), |layer| layer.value.clone());
+            }
         };
         let mut value = serde_json::to_value(&snapshot.typed).unwrap_or(Value::Null);
         if let Some(object) = value.as_object_mut() {

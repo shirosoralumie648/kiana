@@ -112,7 +112,7 @@ pub use versioning::{
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -123,7 +123,8 @@ use tokio_util::sync::CancellationToken;
 use crate::settings::defaults::SETTINGS_DEFAULTS;
 use crate::settings::env::EnvSnapshot;
 use crate::settings::layers::{
-    ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig, ordered_layers,
+    ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, MergedConfig, canonical_json,
+    ordered_layers,
 };
 pub use crate::settings::layers::{ConfigLayersError, ConfigPaths};
 use crate::settings::load_policy::{READ_ONLY_SETTINGS_MESSAGE, SettingsLoadPolicy};
@@ -164,13 +165,23 @@ pub const PROJECT_NOT_TRUSTED_WRITE_MESSAGE: &str =
 // 基础类型
 // ---------------------------------------------------------------------------
 
-/// `SettingsScope`：`"global" | "project"`。
+/// 单键设置 API 可查询的作用域。Global、Project 和 Local 可写。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SettingsScope {
     /// `<agent-dir>/settings.json`。
     Global,
     /// `<cwd>/.kiana/settings.json`。
     Project,
+    /// `<cwd>/.kiana/settings.local.json`。
+    Local,
+    System,
+    Managed,
+    Enterprise,
+    Builtin,
+    EnvDefault,
+    Profile,
+    CliFlag,
+    Session,
 }
 
 impl SettingsScope {
@@ -179,7 +190,31 @@ impl SettingsScope {
         match self {
             SettingsScope::Global => "global",
             SettingsScope::Project => "project",
+            scope => scope.layer_source().as_str(),
         }
+    }
+
+    fn layer_source(self) -> ConfigLayerSource {
+        match self {
+            Self::Global => ConfigLayerSource::User,
+            Self::Project => ConfigLayerSource::Project,
+            Self::Local => ConfigLayerSource::Local,
+            Self::System => ConfigLayerSource::System,
+            Self::Managed => ConfigLayerSource::Managed,
+            Self::Enterprise => ConfigLayerSource::Enterprise,
+            Self::Builtin => ConfigLayerSource::Builtin,
+            Self::EnvDefault => ConfigLayerSource::EnvDefault,
+            Self::Profile => ConfigLayerSource::Profile,
+            Self::CliFlag => ConfigLayerSource::CliFlag,
+            Self::Session => ConfigLayerSource::Session,
+        }
+    }
+
+    fn read_only_error(self) -> SettingsValueError {
+        SettingsValueError::new(format!(
+            "read-only：{} 作用域不支持此写入操作。",
+            self.as_str()
+        ))
     }
 }
 
@@ -187,6 +222,34 @@ impl std::fmt::Display for SettingsScope {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
     }
+}
+
+/// 原子编辑对当前文件原始字节的要求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FingerprintExpectation {
+    Any,
+    Absent,
+    /// 不带 `sha256:` 前缀的摘要，由 64 个十六进制字符组成。
+    Sha256(String),
+}
+
+/// 单键的运行期值及来源。指纹是不带前缀的文件原始字节摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyValueInfo {
+    pub key: String,
+    pub value: Option<Value>,
+    pub origin: Option<ConfigLayerSource>,
+    /// 查询所用的作用域过滤条件，合并查询时为 `None`。
+    pub scope: Option<SettingsScope>,
+    pub file: Option<PathBuf>,
+    pub fingerprint: Option<String>,
+}
+
+/// 单键编辑结果。指纹是不带前缀的文件原始字节摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetOutcome {
+    pub modified: bool,
+    pub fingerprint: Option<String>,
 }
 
 /// `SettingsManagerCreateOptions`。
@@ -747,6 +810,12 @@ impl SettingsPaths {
         match scope {
             SettingsScope::Global => self.global.as_deref(),
             SettingsScope::Project => self.project.as_deref(),
+            SettingsScope::Local => self.local.as_deref(),
+            scope => self
+                .policy
+                .iter()
+                .find(|(source, _)| *source == scope.layer_source())
+                .map(|(_, path)| path.as_path()),
         }
     }
 
@@ -769,7 +838,7 @@ impl SettingsStorage for ConfigPathSettingsStorage {
     ) -> Result<(), SettingsStorageError> {
         match scope {
             SettingsScope::Global => storage::with_lock_file_read(&self.user_path, f),
-            SettingsScope::Project => self.project.with_lock(scope, f),
+            _ => self.project.with_lock(scope, f),
         }
     }
 
@@ -780,7 +849,7 @@ impl SettingsStorage for ConfigPathSettingsStorage {
     ) -> Result<(), SettingsStorageError> {
         match scope {
             SettingsScope::Global => storage::with_lock_file_write(&self.user_path, true, f),
-            SettingsScope::Project => self.project.with_lock_atomic(scope, f),
+            _ => self.project.with_lock_atomic(scope, f),
         }
     }
 
@@ -789,7 +858,7 @@ impl SettingsStorage for ConfigPathSettingsStorage {
             SettingsScope::Global => {
                 storage::backup_settings_before_shell_migration(&self.user_path)
             }
-            SettingsScope::Project => self.project.backup_before_shell_migration(scope),
+            _ => self.project.backup_before_shell_migration(scope),
         }
     }
 }
@@ -897,6 +966,13 @@ struct ManagerState {
     settings_paths: SettingsPaths,
 }
 
+struct EffectiveSettings {
+    layers: ConfigLayers,
+    resolved: MergedConfig,
+    active_profile: Option<(String, ConfigLayerSource)>,
+    profile_error: Option<ConfigLayersError>,
+}
+
 impl ManagerState {
     fn settings(&self) -> &Settings {
         self.settings.get_or_init(|| self.resolved.to_settings())
@@ -917,9 +993,29 @@ impl ManagerState {
 
     fn rebuild_effective(
         &mut self,
-        mut layers: ConfigLayers,
+        layers: ConfigLayers,
         before_publish: impl FnOnce() -> Result<(), SettingsValueError>,
     ) -> Result<(), SettingsValueError> {
+        let effective = match self.prepare_effective(layers) {
+            Ok(effective) => effective,
+            Err((layers, error)) => {
+                let message = SettingsValueError::new(error.to_string());
+                if matches!(error, ConfigLayersError::PolicyVersionTooNew { .. }) {
+                    self.unresolved_layers = Some(layers);
+                }
+                self.resolve_error = Some(error);
+                return Err(message);
+            }
+        };
+        before_publish()?;
+        self.publish_effective(effective);
+        Ok(())
+    }
+
+    fn prepare_effective(
+        &self,
+        mut layers: ConfigLayers,
+    ) -> Result<EffectiveSettings, (ConfigLayers, ConfigLayersError)> {
         if self.active_profile.is_some() {
             layers.remove_source(ConfigLayerSource::Profile);
         }
@@ -955,27 +1051,36 @@ impl ManagerState {
         let mut resolved = match layers.resolve() {
             Ok(resolved) => resolved,
             Err(error) => {
-                let message = SettingsValueError::new(error.to_string());
-                if matches!(error, ConfigLayersError::PolicyVersionTooNew { .. }) {
-                    if active_profile.is_some() {
-                        layers.remove_source(ConfigLayerSource::Profile);
-                    }
-                    self.unresolved_layers = Some(layers);
+                if active_profile.is_some() {
+                    layers.remove_source(ConfigLayerSource::Profile);
                 }
-                self.resolve_error = Some(error);
-                return Err(message);
+                return Err((layers, error));
             }
         };
         if let Some(warning) = profile_warning {
             resolved.push_diagnostic(warning);
         }
-        before_publish()?;
+        Ok(EffectiveSettings {
+            layers,
+            resolved,
+            active_profile,
+            profile_error,
+        })
+    }
+
+    fn publish_effective(&mut self, effective: EffectiveSettings) {
         self.settings = OnceLock::new();
-        self.resolved = Arc::new(resolved);
-        self.layers = layers;
+        self.resolved = Arc::new(effective.resolved);
+        self.layers = effective.layers;
         self.unresolved_layers = None;
-        self.active_profile = active_profile;
-        self.resolve_error = profile_error;
+        self.active_profile = effective.active_profile;
+        self.resolve_error = effective.profile_error;
+    }
+
+    fn check_project_write(&self, scope: SettingsScope) -> Result<(), SettingsValueError> {
+        if matches!(scope, SettingsScope::Project | SettingsScope::Local) && !self.project_trusted {
+            return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
+        }
         Ok(())
     }
 
@@ -1009,6 +1114,7 @@ impl ManagerState {
                 layers.remove_source(ConfigLayerSource::Project);
                 return;
             }
+            _ => unreachable!("scope snapshots are only used for Global and Project"),
         };
         let mut layer = ConfigLayer::new(source, snapshot.raw.clone());
         if let Some(path) = path {
@@ -1049,6 +1155,7 @@ impl ManagerState {
                 &mut self.project_settings,
                 &mut self.project_settings_load_error,
             ),
+            _ => unreachable!("storage snapshots are only used for Global and Project"),
         };
         match load {
             Ok(Some(settings)) => {
@@ -1056,7 +1163,7 @@ impl ManagerState {
                 *load_error = None;
                 let snapshot = match scope {
                     SettingsScope::Global => &self.global_settings,
-                    SettingsScope::Project => &self.project_settings,
+                    _ => &self.project_settings,
                 };
                 self.set_scope_layer(layers, scope, snapshot);
             }
@@ -1152,6 +1259,7 @@ impl ManagerState {
         match scope {
             SettingsScope::Global => self.global_settings = snapshot,
             SettingsScope::Project => self.project_settings = snapshot,
+            _ => unreachable!("scope snapshots are only used for Global and Project"),
         }
         self.file_layers_revision += 1;
         Ok(())
@@ -1256,13 +1364,12 @@ impl Shared {
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if scope == SettingsScope::Project && !state.project_trusted {
-            return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
-        }
+        state.check_project_write(scope)?;
         state.check_resolve_error()?;
         let (settings, load_error) = match scope {
             SettingsScope::Global => (&state.global_settings, &state.global_settings_load_error),
             SettingsScope::Project => (&state.project_settings, &state.project_settings_load_error),
+            _ => return Err(scope.read_only_error()),
         };
         settings.check_version()?;
         if let Some(error) = load_error {
@@ -1332,6 +1439,7 @@ impl Shared {
                 &state.modified_project_fields,
                 &state.modified_project_nested_fields,
             ),
+            _ => return Err(scope.read_only_error()),
         };
         let can_write = load_error.is_none();
         let fields = fields.clone();
@@ -1910,6 +2018,255 @@ impl SettingsManager {
             Arc::clone(&state.resolved),
             state.active_profile.clone(),
         )
+    }
+
+    /// 查询运行期合并值，或只读取显式指定的作用域。单层文件读取失败时返回空值。
+    pub fn get_key_info(&self, key_path: &str, scope: Option<SettingsScope>) -> KeyValueInfo {
+        let mut info = KeyValueInfo {
+            key: key_path.to_owned(),
+            value: None,
+            origin: None,
+            scope,
+            file: None,
+            fingerprint: None,
+        };
+        let Some(path) = split_settings_key_path(key_path) else {
+            return info;
+        };
+        if let Some(scope) = scope {
+            self.read_scoped_key(&mut info, scope, &path);
+            return info;
+        }
+
+        let (layers, resolved, _) = self.resolved_with_layers();
+        info.value = settings_value_at(resolved.value(), &path).cloned();
+        if info.value.is_some() {
+            info.origin = resolved.origin(key_path);
+            info.file = layers
+                .layers()
+                .iter()
+                .rev()
+                .find(|layer| Some(layer.source) == info.origin)
+                .and_then(|layer| layer.path.clone());
+            info.fingerprint = info
+                .file
+                .as_deref()
+                .and_then(|path| read_settings_file_bytes(path).ok().flatten())
+                .map(|bytes| settings_bytes_sha256(&bytes));
+        }
+        info
+    }
+
+    fn read_scoped_key(&self, info: &mut KeyValueInfo, scope: SettingsScope, path: &[String]) {
+        let source = scope.layer_source();
+        let state = self.read_state();
+        let file = state.settings_paths.for_scope(scope).map(Path::to_path_buf);
+        if file.is_none() && !matches!(scope, SettingsScope::Global | SettingsScope::Project) {
+            if let Some(value) = state
+                .layers
+                .layers()
+                .iter()
+                .rev()
+                .find(|layer| layer.source == source)
+                .and_then(|layer| settings_value_at(&layer.value, path))
+            {
+                info.value = Some(value.clone());
+                info.origin = Some(source);
+            }
+            return;
+        }
+        drop(state);
+
+        let (raw, fingerprint) = if matches!(scope, SettingsScope::Global | SettingsScope::Project)
+        {
+            let Ok(Some(snapshot)) =
+                try_load_from_storage(&*self.shared.storage, scope, file.as_deref())
+            else {
+                return;
+            };
+            let fingerprint = file.as_ref().and_then(|_| {
+                snapshot
+                    .original_bytes
+                    .as_deref()
+                    .map(settings_bytes_sha256)
+            });
+            (snapshot.raw, fingerprint)
+        } else {
+            let Some(file) = file.as_deref() else {
+                return;
+            };
+            let Ok(Some(bytes)) = read_settings_file_bytes(file) else {
+                return;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return;
+            };
+            let Ok(layer) = ConfigLayer::parse_settings_file(source, file, text) else {
+                return;
+            };
+            (layer.value, Some(settings_bytes_sha256(&bytes)))
+        };
+        if let Some(value) = settings_value_at(&raw, path) {
+            info.value = Some(value.clone());
+            info.origin = Some(source);
+            info.file = file;
+            info.fingerprint = fingerprint;
+        }
+    }
+
+    /// 查询当前文件原始字节的 SHA-256 摘要。文件缺失时返回 `None`。
+    ///
+    /// 没有文件路径的 Global 或 Project 后端返回其当前存储内容的摘要。
+    pub fn fingerprint_of_file(
+        &self,
+        scope: SettingsScope,
+    ) -> Result<Option<String>, SettingsValueError> {
+        let file = self
+            .read_state()
+            .settings_paths
+            .for_scope(scope)
+            .map(Path::to_path_buf);
+        if let Some(file) = file {
+            return read_settings_file_bytes(&file)
+                .map(|bytes| bytes.map(|bytes| settings_bytes_sha256(&bytes)))
+                .map_err(|error| SettingsValueError::new(error.to_string()));
+        }
+        if !matches!(scope, SettingsScope::Global | SettingsScope::Project) {
+            return Ok(None);
+        }
+        let mut fingerprint = None;
+        self.shared
+            .storage
+            .with_lock(scope, &mut |current| {
+                fingerprint = current.map(|text| settings_bytes_sha256(text.as_bytes()));
+                Ok(None)
+            })
+            .map_err(|error| SettingsValueError::new(error.to_string()))?;
+        Ok(fingerprint)
+    }
+
+    /// 校验并原子设置对象成员，已有相同值时保留文件字节及修改时间。
+    pub fn set_value(
+        &self,
+        scope: SettingsScope,
+        key_path: &str,
+        value: Value,
+        expected: &FingerprintExpectation,
+    ) -> Result<SetOutcome, SettingsValueError> {
+        self.edit_value(scope, key_path, Some(value), expected)
+    }
+
+    /// 原子移除对象成员。键缺失时返回原指纹，文件缺失时也不会创建设置文件。
+    pub fn unset_value(
+        &self,
+        scope: SettingsScope,
+        key_path: &str,
+        expected: &FingerprintExpectation,
+    ) -> Result<SetOutcome, SettingsValueError> {
+        self.edit_value(scope, key_path, None, expected)
+    }
+
+    fn edit_value(
+        &self,
+        scope: SettingsScope,
+        key_path: &str,
+        value: Option<Value>,
+        expected: &FingerprintExpectation,
+    ) -> Result<SetOutcome, SettingsValueError> {
+        self.shared.check_writable()?;
+        if !matches!(
+            scope,
+            SettingsScope::Global | SettingsScope::Project | SettingsScope::Local
+        ) {
+            return Err(scope.read_only_error());
+        }
+        let path = split_settings_key_path(key_path).ok_or_else(|| {
+            SettingsValueError::new(format!(
+                "unknown-field：设置键 `{key_path}` 的路径无效。建议检查键名和转义。"
+            ))
+        })?;
+        if path[0] == "settingsVersion" {
+            return Err(SettingsValueError::new(
+                "read-only：settingsVersion 由设置迁移机制维护。",
+            ));
+        }
+        if let Some(value) = &value {
+            validate_settings_key(&path, value)?;
+        }
+        let edit = KeyEdit {
+            scope,
+            path: &path,
+            value: value.as_ref(),
+            expected,
+        };
+        if scope == SettingsScope::Local {
+            return self.edit_local_value(&edit);
+        }
+
+        let mut state = self.write_state();
+        state.check_project_write(scope)?;
+        state.check_resolve_error()?;
+        let file = state.settings_paths.for_scope(scope);
+        let mut outcome = SetOutcome {
+            modified: false,
+            fingerprint: None,
+        };
+        let mut prepared = None;
+        self.shared
+            .storage
+            .with_lock_atomic(scope, &mut |current| {
+                let bytes = current
+                    .map(|text| observed_settings_bytes(text, file))
+                    .transpose()?;
+                let (result, next) = edit.prepare(&state, bytes.as_deref())?;
+                outcome = result;
+                if let Some(next) = next {
+                    if next.backup {
+                        self.shared.backup_before_shell_migration(scope);
+                    }
+                    let text = next.text.clone();
+                    prepared = Some(next);
+                    Ok(Some(text))
+                } else {
+                    Ok(None)
+                }
+            })
+            .map_err(|error| SettingsValueError::new(error.to_string()))?;
+        if let Some(next) = prepared {
+            next.publish(&mut state, scope);
+        }
+        Ok(outcome)
+    }
+
+    fn edit_local_value(&self, edit: &KeyEdit<'_>) -> Result<SetOutcome, SettingsValueError> {
+        let path = {
+            let state = self.read_state();
+            state.check_project_write(SettingsScope::Local)?;
+            state
+                .settings_paths
+                .local
+                .clone()
+                .ok_or_else(|| SettingsValueError::new("Local 作用域需要文件存储后端。"))?
+        };
+        reject_local_migration_symlink(&path)
+            .map_err(|error| SettingsValueError::new(error.to_string()))?;
+        // Local 权限更新先持文件锁，再取状态锁；这里沿用同一顺序，避免锁互相等待。
+        storage::with_lock_atomic_file(&path, false, |target, current| {
+            let mut state = self.write_state();
+            state.check_project_write(SettingsScope::Local)?;
+            state.check_resolve_error()?;
+            reject_local_migration_symlink(&path)?;
+            let (outcome, next) = edit.prepare(&state, current.as_deref())?;
+            if let Some(next) = next {
+                if next.backup {
+                    storage::backup_settings_before_shell_migration(target)?;
+                }
+                storage::write_settings_atomic(target, next.text.as_bytes())?;
+                next.publish(&mut state, SettingsScope::Local);
+            }
+            Ok(outcome)
+        })
+        .map_err(|error: SettingsStorageError| SettingsValueError::new(error.to_string()))
     }
 
     /// 按层优先级返回管理员和 Local 文件的当前加载诊断，保留错误队列供其他消费者读取。
@@ -4696,7 +5053,254 @@ fn check_writable_version(value: &Value) -> Result<(), SettingsValueError> {
         .map_err(|error| SettingsValueError::new(error.to_string()))
 }
 
-fn stringify_settings_for_write(mut value: Value, version: u64, current: Option<&str>) -> String {
+struct KeyEdit<'a> {
+    scope: SettingsScope,
+    path: &'a [String],
+    value: Option<&'a Value>,
+    expected: &'a FingerprintExpectation,
+}
+
+struct PreparedKeyEdit {
+    text: String,
+    snapshot: ScopeSnapshot,
+    effective: EffectiveSettings,
+    backup: bool,
+}
+
+impl KeyEdit<'_> {
+    /// 在存储锁内核对期望指纹，从当前磁盘内容构建候选快照。
+    fn prepare(
+        &self,
+        state: &ManagerState,
+        current: Option<&[u8]>,
+    ) -> Result<(SetOutcome, Option<PreparedKeyEdit>), SettingsStorageError> {
+        let fingerprint = current.map(settings_bytes_sha256);
+        match self.expected {
+            FingerprintExpectation::Any => {}
+            FingerprintExpectation::Absent if fingerprint.is_none() => {}
+            FingerprintExpectation::Sha256(expected)
+                if fingerprint
+                    .as_deref()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected)) => {}
+            expected => {
+                let expected = match expected {
+                    FingerprintExpectation::Any | FingerprintExpectation::Absent => "无文件",
+                    FingerprintExpectation::Sha256(hash) => hash,
+                };
+                let actual = fingerprint.as_deref().unwrap_or("无文件");
+                return Err(SettingsValueError::new(format!(
+                    "config_conflict：设置文件指纹不匹配（期望 {expected}，实际 {actual}）。"
+                ))
+                .into());
+            }
+        }
+        let file = state.settings_paths.for_scope(self.scope);
+        if let Some(file) = file {
+            storage::settings_write_permissions(file, self.scope == SettingsScope::Global)?;
+        }
+
+        let current = current.map(String::from_utf8_lossy);
+        let (raw, backup) = match current.as_deref() {
+            Some(text) if !text.trim().is_empty() => prepare_settings_for_write(text)?,
+            _ => (Value::Object(serde_json::Map::new()), false),
+        };
+        let mut root = Value::Object(spread_object(raw));
+        let previous = settings_value_at(&root, self.path);
+        let unchanged = match (previous, self.value) {
+            (Some(previous), Some(value)) => canonical_json(previous) == canonical_json(value),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return Ok((
+                SetOutcome {
+                    modified: false,
+                    fingerprint,
+                },
+                None,
+            ));
+        }
+        edit_settings_key(&mut root, self.path, self.value)?;
+        if backup {
+            migrate_shell(root.as_object_mut().expect("settings root is an object"));
+        }
+        // 单键 API 写回时总是将版本字段置于首位。
+        let text = stringify_settings_with_version_first(root);
+        let bytes = text.as_bytes().to_vec();
+        let fingerprint = Some(settings_bytes_sha256(&bytes));
+        let snapshot = ScopeSnapshot::from_raw(kiana_json::parse(&text)?, bytes)?;
+        let mut layers = state.layers_for_update();
+        let mut layer = ConfigLayer::new(self.scope.layer_source(), snapshot.raw.clone());
+        if let Some(path) = file {
+            layer = layer.with_path(path);
+        }
+        layers.replace_layer(layer);
+        if state.legacy_overrides {
+            layers.remove_source(ConfigLayerSource::CliFlag);
+        }
+        let effective = state
+            .prepare_effective(layers)
+            .map_err(|(_, error)| SettingsValueError::new(error.to_string()))?;
+        Ok((
+            SetOutcome {
+                modified: true,
+                fingerprint,
+            },
+            Some(PreparedKeyEdit {
+                text,
+                snapshot,
+                effective,
+                backup,
+            }),
+        ))
+    }
+}
+
+impl PreparedKeyEdit {
+    fn publish(self, state: &mut ManagerState, scope: SettingsScope) {
+        state.publish_effective(self.effective);
+        state.legacy_overrides = false;
+        match scope {
+            SettingsScope::Global => {
+                state.global_settings = self.snapshot;
+                state.global_settings_load_error = None;
+                state.modified_fields.clear();
+                state.modified_nested_fields.clear();
+            }
+            SettingsScope::Project => {
+                state.project_settings = self.snapshot;
+                state.project_settings_load_error = None;
+                state.modified_project_fields.clear();
+                state.modified_project_nested_fields.clear();
+            }
+            SettingsScope::Local => {
+                state
+                    .layer_load_diagnostics
+                    .remove(&ConfigLayerSource::Local);
+            }
+            _ => unreachable!("only writable scopes can publish a key edit"),
+        }
+        state.file_layers_revision += 1;
+    }
+}
+
+fn split_settings_key_path(path: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut segment = String::new();
+    let mut chars = path.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '.' if segment.is_empty() => return None,
+            '.' => segments.push(std::mem::take(&mut segment)),
+            '\\' => match chars.next()? {
+                escaped @ ('.' | '\\') => segment.push(escaped),
+                _ => return None,
+            },
+            _ => segment.push(character),
+        }
+    }
+    if segment.is_empty() {
+        return None;
+    }
+    segments.push(segment);
+    Some(segments)
+}
+
+fn settings_value_at<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(value, |value, key| match value {
+        Value::Array(items) => {
+            let index = key.parse::<usize>().ok()?;
+            if key != &index.to_string() {
+                return None;
+            }
+            items.get(index)
+        }
+        _ => value.get(key),
+    })
+}
+
+fn edit_settings_key(
+    root: &mut Value,
+    path: &[String],
+    value: Option<&Value>,
+) -> Result<(), SettingsValueError> {
+    let (key, parents) = path.split_last().expect("settings key path is not empty");
+    let mut current = root;
+    for parent in parents {
+        let object = current
+            .as_object_mut()
+            .ok_or_else(invalid_settings_parent)?;
+        current = object
+            .entry(parent.clone())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    }
+    let object = current
+        .as_object_mut()
+        .ok_or_else(invalid_settings_parent)?;
+    if let Some(value) = value {
+        object.insert(key.clone(), value.clone());
+    } else {
+        object.shift_remove(key);
+    }
+    Ok(())
+}
+
+fn invalid_settings_parent() -> SettingsValueError {
+    SettingsValueError::new("invalid-type：设置键的上级不是 JSON 对象。建议先修正上级设置。")
+}
+
+fn validate_settings_key(path: &[String], value: &Value) -> Result<(), SettingsValueError> {
+    let schema = strict::strict_settings_schema();
+    let input = path.iter().rev().fold(value.clone(), |value, key| {
+        Value::Object(serde_json::Map::from_iter([(key.clone(), value)]))
+    });
+    let text = kiana_json::stringify(&input);
+    let diagnostics =
+        strict::validate_strict_settings(Path::new("<input>"), &text, &input, &schema);
+    let Some(diagnostic) = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind != strict::StrictDiagnosticKind::DeprecatedKey)
+        .or_else(|| diagnostics.first())
+    else {
+        return Ok(());
+    };
+
+    use strict::StrictDiagnosticKind::{DeprecatedKey, InvalidType, InvalidValue, UnknownField};
+    let suggestion = diagnostic.suggestion.as_deref();
+    let reason = match diagnostic.kind {
+        UnknownField => "未知设置键",
+        DeprecatedKey => "设置键或值已弃用",
+        InvalidType => "设置值的 JSON 类型无效",
+        _ => "设置值不符合约束",
+    };
+    let suggestion = match (diagnostic.kind, suggestion) {
+        (UnknownField | DeprecatedKey, Some(key)) => format!("建议使用 `{key}`。"),
+        (UnknownField, None) => "建议核对设置键的拼写。".to_owned(),
+        (InvalidType, _) if diagnostic.key_path == "theme" => {
+            r#"建议使用 JSON 字符串，例如 "dark"。"#.to_owned()
+        }
+        (InvalidType, _) => "建议按设置架构要求的 JSON 类型填写。".to_owned(),
+        (InvalidValue, Some(tip)) if tip.starts_with("expected one of ") => {
+            format!("建议从以下值中选择：{}。", &tip["expected one of ".len()..])
+        }
+        _ => "建议核对设置架构中此项的取值要求。".to_owned(),
+    };
+    Err(SettingsValueError::new(format!(
+        "{}：{reason} `{}`。{suggestion}",
+        diagnostic.code, diagnostic.key_path
+    )))
+}
+
+fn read_settings_file_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let Some(mut file) = storage::open_settings_file(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn stringify_settings_for_write(value: Value, version: u64, current: Option<&str>) -> String {
     let version_was_first = current.is_some_and(|text| {
         strip_bom(text)
             .trim_start()
@@ -4706,7 +5310,10 @@ fn stringify_settings_for_write(mut value: Value, version: u64, current: Option<
     if version == CURRENT_SETTINGS_VERSION && !version_was_first {
         return kiana_json::stringify_pretty(&value, 2);
     }
+    stringify_settings_with_version_first(value)
+}
 
+fn stringify_settings_with_version_first(mut value: Value) -> String {
     // JSON 序列化会把整数键提前，因此将首位版本字段单独序列化。
     value
         .as_object_mut()
@@ -4728,10 +5335,12 @@ fn stringify_settings_for_write(mut value: Value, version: u64, current: Option<
 fn observed_settings_bytes<'a>(
     current: &'a str,
     path: Option<&Path>,
-) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
+) -> Result<std::borrow::Cow<'a, [u8]>, SettingsStorageError> {
     // 存储回调提供 UTF-8 文本。可能发生有损解码时，持锁取回已知路径的源字节。
     match path {
-        Some(path) if current.contains('\u{fffd}') => fs::read(path).map(std::borrow::Cow::Owned),
+        Some(path) if current.contains('\u{fffd}') => {
+            storage::read_settings_bytes(path).map(std::borrow::Cow::Owned)
+        }
         _ => Ok(std::borrow::Cow::Borrowed(current.as_bytes())),
     }
 }
