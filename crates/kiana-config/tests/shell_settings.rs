@@ -168,6 +168,14 @@ async fn shell_settings_write_is_canonical() {
         "shell": {"login": false, "snapshot": {"enabled": false}, "path": "/external/bash"}
     }));
     manager.set_shell_login(true);
+    manager.flush().await;
+    let errors = manager.drain_errors();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].error.contains("settings_conflict"));
+    assert_eq!(files.read_global()["shell"]["login"], false);
+
+    manager.reload().await;
+    manager.set_shell_login(true);
     manager.set_shell_persist_cwd(false);
     manager.flush().await;
     assert!(manager.drain_errors().is_empty());

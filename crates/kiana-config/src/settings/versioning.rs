@@ -55,13 +55,46 @@ pub enum MigrationError {
     #[error("settings migration cancelled")]
     Cancelled,
     #[error("settings migration failed for {path}: {source}")]
-    File {
+    Io {
         path: PathBuf,
         #[source]
         source: SettingsStorageError,
     },
+    #[error("could not parse settings file {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: SettingsStorageError,
+    },
+    #[error(
+        "settings_version_too_new in {path}: found version {found}, supported version {supported}"
+    )]
+    VersionTooNew {
+        path: PathBuf,
+        found: u64,
+        supported: u64,
+    },
     #[error(transparent)]
     ReadOnly(#[from] super::SettingsValueError),
+}
+
+impl MigrationError {
+    pub(super) fn from_storage(path: &Path, source: SettingsStorageError) -> Self {
+        match source.downcast::<Self>() {
+            Ok(error) => *error,
+            Err(source) => Self::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        }
+    }
+
+    pub(super) fn parse(path: &Path, source: impl Into<SettingsStorageError>) -> Self {
+        Self::Parse {
+            path: path.to_path_buf(),
+            source: source.into(),
+        }
+    }
 }
 
 /// 一份版本备份的路径、创建时间与原始字节摘要。
@@ -173,6 +206,7 @@ pub fn rollback_file(
 
         let ts = Utc::now();
         let from = current.as_deref().and_then(read_settings_version);
+        check_rollback_cancelled(cancel)?;
         let replaced_backup = if let (true, Some(bytes)) = (force, current.as_deref()) {
             // 无法解析的文件也要按原字节保留，审计用 null 表示版本未知。
             Some(storage::backup_settings_version(
@@ -184,15 +218,6 @@ pub fn rollback_file(
         } else {
             None
         };
-        if let Err(error) = check_rollback_cancelled(cancel).and_then(|()| {
-            storage::write_settings_atomic(target, &restored).map_err(RollbackError::from)
-        }) {
-            if let Some(backup) = replaced_backup {
-                let _ = fs::remove_file(backup);
-            }
-            return Err(error);
-        }
-
         let entry = serde_json::json!({
             "ts": ts.to_rfc3339_opts(SecondsFormat::Millis, true),
             "action": "rollback",
@@ -205,33 +230,89 @@ pub fn rollback_file(
             "sha256After": backup.sha256,
             "forced": force,
         });
-        let audit_result = check_rollback_cancelled(cancel).and_then(|()| {
-            storage::append_migration_audit(&audit, kiana_json::stringify(&entry))
-                .map_err(|error| io::Error::other(format!("{}: {error}", audit.display())).into())
-        });
-        if let Err(error) = audit_result {
-            // 在释放设置锁前恢复原状态，避免把审计失败留成一次无记录的回滚。
-            let undo = match current {
-                Some(bytes) => storage::write_settings_atomic(target, &bytes),
-                None => fs::remove_file(target),
-            };
-            if let Err(undo_error) = undo {
-                return Err(io::Error::other(format!(
-                    "{error}; could not undo rollback: {undo_error}"
-                ))
-                .into());
+        commit_settings_change(
+            target,
+            current.as_deref(),
+            &restored,
+            replaced_backup.as_deref(),
+            &audit,
+            kiana_json::stringify(&entry),
+            cancel,
+        )
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<MigrationError>(),
+                Some(MigrationError::Cancelled)
+            ) {
+                RollbackError::Cancelled
+            } else {
+                RollbackError::File(error)
             }
-            if let Some(backup) = replaced_backup {
-                let _ = fs::remove_file(backup);
-            }
-            return Err(error);
-        }
+        })?;
         if let Some(backup) = replaced_backup {
             storage::retain_settings_version_backups_protecting(&path, Some(&backup))
                 .map_err(RollbackError::Retention)?;
         }
         Ok(backup)
     })
+}
+
+/// 在设置文件锁内替换字节并追加审计。备份在取消或修改失败后清理，仅在无法恢复原字节时保留。
+pub(super) fn commit_settings_change(
+    target: &Path,
+    current: Option<&[u8]>,
+    next: &[u8],
+    created_backup: Option<&Path>,
+    audit: &Path,
+    entry: String,
+    cancel: &CancellationToken,
+) -> Result<(), SettingsStorageError> {
+    let check_cancelled = || check_migration_cancelled(cancel).map_err(SettingsStorageError::from);
+    let audit_error = |error| io::Error::other(format!("{}: {error}", audit.display())).into();
+    // 先取得审计锁，避免设置已替换时还要等待另一次审计写入。
+    let _audit_lock = match check_cancelled()
+        .and_then(|()| storage::lock_migration_audit(audit).map_err(audit_error))
+    {
+        Ok(lock) => lock,
+        Err(error) => return Err(discard_backup(created_backup, error)),
+    };
+    if let Err(error) = check_cancelled()
+        .and_then(|()| storage::write_settings_atomic_before_rename(target, next, check_cancelled))
+    {
+        return Err(discard_backup(created_backup, error));
+    }
+
+    let audit_result = check_cancelled()
+        .and_then(|()| storage::append_locked_migration_audit(audit, entry).map_err(audit_error));
+    if let Err(error) = audit_result {
+        // 取消若发生在重命名之后，释放设置文件锁前须恢复原字节或文件缺失的状态。
+        let undo = match current {
+            Some(bytes) => storage::write_settings_atomic(target, bytes),
+            None => fs::remove_file(target),
+        };
+        if let Err(undo_error) = undo {
+            return Err(io::Error::other(format!(
+                "{error}; could not restore previous settings: {undo_error}"
+            ))
+            .into());
+        }
+        return Err(discard_backup(created_backup, error));
+    }
+    Ok(())
+}
+
+fn discard_backup(backup: Option<&Path>, error: SettingsStorageError) -> SettingsStorageError {
+    if let Some(backup) = backup
+        && let Err(cleanup) = fs::remove_file(backup)
+        && cleanup.kind() != io::ErrorKind::NotFound
+    {
+        return io::Error::other(format!(
+            "{error}; could not remove unused settings backup {}: {cleanup}",
+            backup.display()
+        ))
+        .into();
+    }
+    error
 }
 
 fn select_backup(
@@ -302,8 +383,12 @@ fn migration_sha256(
 }
 
 fn check_rollback_cancelled(cancel: &CancellationToken) -> Result<(), RollbackError> {
+    check_migration_cancelled(cancel).map_err(|_| RollbackError::Cancelled)
+}
+
+pub(super) fn check_migration_cancelled(cancel: &CancellationToken) -> Result<(), MigrationError> {
     if cancel.is_cancelled() {
-        return Err(RollbackError::Cancelled);
+        return Err(MigrationError::Cancelled);
     }
     Ok(())
 }
@@ -371,4 +456,47 @@ pub fn migrate_to_current(value: &mut Value) -> Result<MigrationOutcome, Version
         from,
         to: CURRENT_SETTINGS_VERSION,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_and_cancel_after_version_backup_removes_only_new_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let audit = dir.path().join("audit/config.jsonl");
+        let original = br#"{"theme":"dark"}"#;
+        let next = br#"{"settingsVersion":1,"theme":"dark"}"#;
+        fs::write(&path, original).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let ts = Utc::now();
+        let older = storage::backup_settings_version(&path, 0, ts, b"earlier bytes").unwrap();
+        let cancel = CancellationToken::new();
+
+        let result = storage::with_lock_atomic_file(&path, false, |target, current| {
+            let backup = storage::backup_settings_version(&path, 0, ts, original)?;
+            cancel.cancel();
+            commit_settings_change(
+                target,
+                current.as_deref(),
+                next,
+                Some(&backup),
+                &audit,
+                "{}".into(),
+                &cancel,
+            )
+        });
+
+        assert!(matches!(
+            MigrationError::from_storage(&path, result.unwrap_err()),
+            MigrationError::Cancelled
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read(&older).unwrap(), b"earlier bytes");
+        assert!(!audit.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }

@@ -1,4 +1,5 @@
 {
+  "settingsVersion": 1,
   "theme": "dark",
   "shell": {
     "path": "/opt/bash",

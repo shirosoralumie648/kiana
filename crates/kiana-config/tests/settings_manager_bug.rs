@@ -1,13 +1,13 @@
 //! `packages/coding-agent/test/settings-manager-bug.test.ts` 的移植（4 个用例）
 //! 以及选择性持久化的逐字节黄金测试。
 //!
-//! 4 个用例来自外部编辑保留的修复：`save()` 只覆盖本会话修改过的字段，因此外部对其它
-//! 字段（含数组）的编辑不会被内存里的旧快照覆盖。
+//! 4 个用例覆盖外部编辑后的冲突拒绝和重载重试。重试只覆盖本次编辑的字段，保留外部
+//! 对其它字段（含数组）的编辑。
 //!
 //! 黄金测试读取 [`fixtures/settings/persist_golden.json`]：用例由 TS 参考实现
 //! （`/home/ctyun/kiana-work/upstream-reference` 的 `settings-manager.ts`）生成，逐字节记录
-//! `JSON.stringify(v, null, 2)` 的输出（键序与“无结尾换行”）。Rust 侧执行同样的动作序列，
-//! 断言落盘字节完全一致。
+//! `JSON.stringify(v, null, 2)` 的输出（键序与“无结尾换行”）。已写回作用域的期望输出
+//! 包含格式版本。Rust 侧执行同样的动作序列，断言落盘字节完全一致。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -90,12 +90,19 @@ async fn should_preserve_file_changes_to_packages_array_when_changing_unrelated_
 
     let mut current = read_json(&settings_path);
     current["packages"] = serde_json::json!([]);
-    write_file(
-        &settings_path,
-        &serde_json::to_string_pretty(&current).expect("pretty"),
-    );
+    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    write_file(&settings_path, &external);
     assert_eq!(read_json(&settings_path)["packages"], serde_json::json!([]));
 
+    manager.set_theme("light".to_string());
+    manager.flush().await;
+    let errors = manager.drain_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message().contains("settings_conflict"));
+    assert_eq!(read_text(&settings_path), external);
+    assert_eq!(manager.get_theme().as_deref(), Some("dark"));
+
+    manager.reload().await;
     manager.set_theme("light".to_string());
     manager.flush().await;
 
@@ -122,18 +129,25 @@ async fn should_preserve_file_changes_to_extensions_array_when_changing_unrelate
 
     let mut current = read_json(&settings_path);
     current["extensions"] = serde_json::json!(["/new/extension.ts"]);
-    write_file(
-        &settings_path,
-        &serde_json::to_string_pretty(&current).expect("pretty"),
-    );
+    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    write_file(&settings_path, &external);
 
     manager.set_default_thinking_level(ModelThinkingLevel::High);
     manager.flush().await;
+    let errors = manager.drain_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message().contains("settings_conflict"));
+    assert_eq!(read_text(&settings_path), external);
 
+    manager.reload().await;
+    manager.set_default_thinking_level(ModelThinkingLevel::High);
+    manager.flush().await;
+    let saved = read_json(&settings_path);
     assert_eq!(
-        read_json(&settings_path)["extensions"],
+        saved["extensions"],
         serde_json::json!(["/new/extension.ts"])
     );
+    assert_eq!(saved["defaultThinkingLevel"], "high");
 }
 
 // TS: "should preserve external project settings changes when updating unrelated project field"
@@ -154,11 +168,16 @@ async fn should_preserve_external_project_settings_changes_when_updating_unrelat
 
     let mut current = read_json(&project_settings_path);
     current["prompts"] = serde_json::json!(["./new-prompt.md"]);
-    write_file(
-        &project_settings_path,
-        &serde_json::to_string_pretty(&current).expect("pretty"),
-    );
+    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    write_file(&project_settings_path, &external);
 
+    let error = manager
+        .set_project_extension_paths(vec!["./updated-extension.ts".to_string()])
+        .expect_err("stale project settings");
+    assert!(error.to_string().contains("settings_conflict"));
+    assert_eq!(read_text(&project_settings_path), external);
+
+    manager.reload().await;
     manager
         .set_project_extension_paths(vec!["./updated-extension.ts".to_string()])
         .expect("project trusted");
@@ -190,11 +209,16 @@ async fn should_let_in_memory_project_changes_override_external_changes_for_the_
 
     let mut current = read_json(&project_settings_path);
     current["extensions"] = serde_json::json!(["./external-extension.ts"]);
-    write_file(
-        &project_settings_path,
-        &serde_json::to_string_pretty(&current).expect("pretty"),
-    );
+    let external = serde_json::to_string_pretty(&current).expect("pretty");
+    write_file(&project_settings_path, &external);
 
+    let error = manager
+        .set_project_extension_paths(vec!["./in-memory-extension.ts".to_string()])
+        .expect_err("stale project settings");
+    assert!(error.to_string().contains("settings_conflict"));
+    assert_eq!(read_text(&project_settings_path), external);
+
+    manager.reload().await;
     manager
         .set_project_extension_paths(vec!["./in-memory-extension.ts".to_string()])
         .expect("project trusted");

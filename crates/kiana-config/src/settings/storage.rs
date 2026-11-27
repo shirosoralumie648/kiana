@@ -3,15 +3,14 @@
 //! TS: `packages/coding-agent/src/core/settings-manager.ts` 的
 //! `SettingsStorage` / `FileSettingsStorage` / `InMemorySettingsStorage`。
 //!
-//! 与 TS 一样，存储层是**同步**的：`with_lock(scope, fn)` 读出当前文件内容（文件不存在
-//! 时为 `None`；存在但 `open`/`read` 失败则返回错误而不是 `None`），交给 `fn`，`fn` 返回
-//! `Some(next)` 时写回。TS 的 `fn` 可能抛错（`JSON.parse` 失败等），Rust 侧对应闭包返回
-//! `Result`。
+//! 存储层同步执行回调。文件不存在时回调收到 `None`，打开或读取失败时返回错误。
+//! 文件后端只用 `with_lock` 读取。写回时用 `with_lock_atomic`，回调返回
+//! `Some(next)` 后才会原子替换文件。
 //!
 //! `FileSettingsStorage` 的加锁语义（`ca-config-models.md` §2.9.3）：
 //!
-//! 1. 只有文件**已存在**时才在读取前加锁（不存在时不创建锁文件）；
-//! 2. 需要写时先 `mkdir -p` 父目录，再（若尚未加锁）加锁，最后写入；
+//! 1. 只读调用仅在文件已存在时加锁；
+//! 2. 原子写入先创建父目录并加锁，再读取当前文件并执行回调；
 //! 3. 锁是 `proper-lockfile` 的目录锁（`<path>.lock`，`realpath: false`，10×20 ms 重试，
 //!    只重试 ELOCKED）——复用 [`crate::auth::lock`] 的实现；
 //! 4. 写入 UTF-8、无 BOM、不追加结尾换行（由调用方给出的字符串决定）。
@@ -22,20 +21,17 @@
 //! `Arc<dyn SettingsStorage>` 持有一个后端实例：
 //!
 //! - 加载走只读回调：`with_lock(scope, |current| { ...; Ok(None) })`；
-//! - 写盘走读写回调：`with_lock(scope, |current| { ...; Ok(Some(next)) })`，回调在锁内
-//!   完成「读当前文件 → 迁移 → 覆盖 modified 字段」的全部计算（见
+//! - 写盘走读写回调：`with_lock_atomic(scope, |current| { ...; Ok(Some(next)) })`，
+//!   回调在锁内完成指纹校验、迁移和选择性合并（见
 //!   `SettingsManager::persist_scoped_settings`）。
 //!
 //! 测试用 [`InMemorySettingsStorage`] 预置 JSON 字符串来跳过真实文件系统。
 //!
 //! # 注意
 //!
-//! - `with_lock` 是**同步** API，会在调用线程上做文件 I/O；`SettingsManager` 的写 worker
-//!   在 tokio 任务里直接调用它，因此写设置的 I/O 会阻塞该 worker；getter 只读内存快照，
-//!   不参与这条 I/O 路径。
-//! - 存储层不负责 JSON 解析/校验，也不保证并发调用之间的顺序；互斥只来自
-//!   [`FileSettingsStorage`] 在文件已存在时取得的目录锁与 [`InMemorySettingsStorage`]
-//!   的 `Mutex`（文件不存在的只读调用不取锁）。
+//! - 文件 I/O 在调用线程同步执行。getter 直接访问内存快照。
+//! - 存储层将 JSON 解析和校验交给回调。文件后端通过目录锁互斥，内存后端使用
+//!   `Mutex`。
 
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -45,7 +41,7 @@ use std::sync::Mutex;
 use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::paths::{PathInputOptions, resolve_path};
 
-use crate::auth::lock::{acquire_lock_sync_with_retry, node_io_error_parts};
+use crate::auth::lock::{LockGuard, acquire_lock_sync_with_retry, node_io_error_parts};
 use crate::settings::SettingsScope;
 
 /// 存储层的错误（任意 `Error`；`Display` 是 Node 风格的错误文案）。
@@ -54,32 +50,25 @@ use crate::settings::SettingsScope;
 /// `error.message`。
 pub type SettingsStorageError = Box<dyn std::error::Error + Send + Sync>;
 
-/// `withLock` 的回调：`current` 是文件的当前内容（文件不存在时为 `None`），
-/// 返回 `Some(next)` 表示写回。若原文件不存在而另一个写入者先创建了文件，
-/// 回调会基于锁内的新内容重新计算，避免在回调里产生不可重复的副作用。
+/// `current` 是当前内容（文件不存在时为 `None`）。写回回调可以返回
+/// `Some(next)` 替换内容，只读回调返回 `None`。
 pub type SettingsLockCallback<'a> =
     dyn FnMut(Option<&str>) -> Result<Option<String>, SettingsStorageError> + 'a;
 
-/// `SettingsStorage`：`withLock(scope, fn)`。
-///
-/// `fn(current)` 的 `current` 是文件的当前内容（文件不存在时为 `None`）；返回
-/// `Some(next)` 表示写回。闭包返回 `Err` 时错误原样抛给调用方（TS 的 `JSON.parse` 抛错），
-/// 且后端必须保持原内容不变。
+/// 设置存储后端。回调返回 `Err` 时，后端须保留原内容并向调用方返回该错误。
 ///
 /// 约束 `Send + Sync + 'static` 是因为实例以 `Arc<dyn SettingsStorage>` 的形式被
 /// `SettingsManager` 的所有克隆共享（包括写 worker 任务），需要能跨线程使用并在 `Arc`
 /// 里长期存活。
 pub trait SettingsStorage: Send + Sync + 'static {
-    /// 在 `scope` 对应的存储上持锁执行 `f`。
-    ///
-    /// 文件原本不存在、又在尝试首次写入前被创建时，对新内容重新执行 `f`。
+    /// 在 `scope` 对应的存储上执行读取回调。内存后端也允许借此预置内容。
     fn with_lock(
         &self,
         scope: SettingsScope,
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError>;
 
-    /// Hold the settings lock while committing a replacement.
+    /// 持锁读取当前内容，回调返回新内容时原子替换。
     fn with_lock_atomic(
         &self,
         scope: SettingsScope,
@@ -140,54 +129,7 @@ impl SettingsStorage for FileSettingsStorage {
         scope: SettingsScope,
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
-        let path = PathBuf::from(self.path_for(scope));
-        let file_exists = path.exists();
-
-        // 只有文件存在时才加锁：读取一个不存在的文件不需要锁，也不创建 `.kiana` 目录。
-        let mut guard = if file_exists {
-            Some(
-                acquire_lock_sync_with_retry(&path)
-                    .map_err(|error| -> SettingsStorageError { Box::new(error) })?,
-            )
-        } else {
-            None
-        };
-
-        let current = if file_exists {
-            Some(read_utf8_lossy(&path)?)
-        } else {
-            None
-        };
-
-        // 回调在锁内执行（文件存在时已经持锁）；返回 `Some(next)` 才写回，返回 `None` 的
-        // 只读调用不会创建目录、也不加锁。
-        let next = f(current.as_deref())?;
-        if let Some(mut next) = next {
-            // 只有真正要写时才创建目录。
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.exists()
-            {
-                fs::create_dir_all(parent)
-                    .map_err(|error| node_fs_error_with_path(&error, "mkdir", parent))?;
-            }
-            if guard.is_none() {
-                guard = Some(acquire_lock_sync_with_retry(&path)?);
-                // An atomic settings edit may have created the file since the first read.
-                if path.exists() {
-                    let current = read_utf8_lossy(&path)?;
-                    let Some(updated) = f(Some(&current))? else {
-                        return Ok(());
-                    };
-                    next = updated;
-                }
-            }
-            write_utf8(&path, &next)?;
-        }
-
-        // `LockGuard` 的 `Drop` 会释放锁；显式 drop 让释放发生在返回之前。
-        drop(guard);
-        Ok(())
+        with_lock_file_read(Path::new(self.path_for(scope)), f)
     }
 
     fn with_lock_atomic(
@@ -195,15 +137,11 @@ impl SettingsStorage for FileSettingsStorage {
         scope: SettingsScope,
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
-        let path = Path::new(self.path_for(scope));
-        with_lock_atomic_file(path, scope == SettingsScope::Global, |target, current| {
-            let current = current.as_deref().map(String::from_utf8_lossy);
-            if let Some(next) = f(current.as_deref())? {
-                write_settings_atomic(target, next.as_bytes())
-                    .map_err(|error| node_fs_error_with_path(&error, "write", target))?;
-            }
-            Ok(())
-        })
+        with_lock_file_write(
+            Path::new(self.path_for(scope)),
+            scope == SettingsScope::Global,
+            f,
+        )
     }
 
     fn backup_before_shell_migration(&self, scope: SettingsScope) -> io::Result<()> {
@@ -281,6 +219,39 @@ pub(crate) fn join_path(base: &str, parts: &[&str]) -> String {
 // ---------------------------------------------------------------------------
 // 文件 I/O
 // ---------------------------------------------------------------------------
+
+pub(super) fn with_lock_file_read(
+    path: &Path,
+    f: &mut SettingsLockCallback<'_>,
+) -> Result<(), SettingsStorageError> {
+    let file_exists = path
+        .try_exists()
+        .map_err(|error| node_fs_error_with_path(&error, "stat", path))?;
+    // 读取不存在的文件时不创建目录，也不获取目录锁。
+    let _guard = file_exists
+        .then(|| acquire_lock_sync_with_retry(path))
+        .transpose()?;
+    let current = file_exists.then(|| read_utf8_lossy(path)).transpose()?;
+    if f(current.as_deref())?.is_some() {
+        return Err(io::Error::other("with_lock is read-only for settings files").into());
+    }
+    Ok(())
+}
+
+pub(super) fn with_lock_file_write(
+    path: &Path,
+    follow_symlink: bool,
+    f: &mut SettingsLockCallback<'_>,
+) -> Result<(), SettingsStorageError> {
+    with_lock_atomic_file(path, follow_symlink, |target, current| {
+        let current = current.as_deref().map(String::from_utf8_lossy);
+        if let Some(next) = f(current.as_deref())? {
+            write_settings_atomic(target, next.as_bytes())
+                .map_err(|error| node_fs_error_with_path(&error, "write", target))?;
+        }
+        Ok(())
+    })
+}
 
 /// 在原子写所用的锁内读取原始字节，并执行包括写后操作在内的回调。
 pub(super) fn with_lock_atomic_file<T, E: From<SettingsStorageError>>(
@@ -427,12 +398,16 @@ pub(super) fn retain_settings_version_backups_protecting(
     Ok(())
 }
 
-pub(super) fn append_migration_audit(
+pub(super) fn lock_migration_audit(path: &Path) -> Result<LockGuard, SettingsStorageError> {
+    fs::create_dir_all(settings_parent(path))?;
+    Ok(acquire_lock_sync_with_retry(path)?)
+}
+
+/// 调用方须持有审计锁，确保读取行尾和追加记录期间没有其他写入者。
+pub(super) fn append_locked_migration_audit(
     path: &Path,
     mut line: String,
 ) -> Result<(), SettingsStorageError> {
-    fs::create_dir_all(settings_parent(path))?;
-    let _guard = acquire_lock_sync_with_retry(path)?;
     if path.is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -529,26 +504,17 @@ fn read_settings_bytes(path: &Path) -> Result<Vec<u8>, SettingsStorageError> {
     Ok(bytes)
 }
 
-/// `writeFileSync(path, contents, "utf-8")`：UTF-8，无 BOM，不追加换行。
-///
-/// `open` 失败带路径；`write` 失败不带路径（Node/libuv 的
-/// `ENOSPC: no space left on device, write`）。
-///
-/// 不是原子写：`File::create` 先截断已有内容，`write_all` 中途失败时磁盘上可能留下
-/// 空文件或半截内容（没有临时文件 + rename 的兜底）。
-fn write_utf8(path: &Path, contents: &str) -> Result<(), SettingsStorageError> {
-    let mut file =
-        fs::File::create(path).map_err(|error| node_fs_error_with_path(&error, "open", path))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|error| node_fs_error_without_path(&error, "write"))
+/// 将完整内容保存到同目录的临时文件，再原子替换现有设置文件。
+pub(super) fn write_settings_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_settings_atomic_before_rename(path, contents, || Ok(()))
 }
 
-/// Write settings without truncating the existing file on failure.
-pub(super) fn write_settings_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+/// 在提交已同步的临时文件前执行检查，检查失败时临时文件随即清理。
+pub(super) fn write_settings_atomic_before_rename<E: From<io::Error>>(
+    path: &Path,
+    contents: &[u8],
+    before_rename: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
     let permissions = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.permissions().readonly() => {
             Some(metadata.permissions())
@@ -557,18 +523,20 @@ pub(super) fn write_settings_atomic(path: &Path, contents: &[u8]) -> io::Result<
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "settings file is read-only or not a regular file",
-            ));
+            )
+            .into());
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(settings_parent(path))?;
     if let Some(permissions) = permissions {
         temp.as_file().set_permissions(permissions)?;
     }
     temp.write_all(contents)?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    before_rename()?;
+    temp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -707,14 +675,10 @@ mod tests {
             "EISDIR: illegal operation on a directory, read"
         );
 
-        write_utf8(directory.path(), "x").expect_err("writing a directory fails");
-        let error = write_utf8(directory.path(), "x").expect_err("writing a directory fails");
-        assert!(
-            error
-                .to_string()
-                .starts_with("EISDIR: illegal operation on a directory"),
-            "unexpected message: {error}"
-        );
+        let error =
+            write_settings_atomic(directory.path(), b"x").expect_err("replacing a directory fails");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(directory.path().is_dir());
     }
 
     #[cfg(unix)]
@@ -724,7 +688,37 @@ mod tests {
         if !dev_full.exists() {
             return;
         }
-        let error = write_utf8(dev_full, "x").expect_err("writing /dev/full fails");
-        assert_eq!(error.to_string(), "ENOSPC: no space left on device, write");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = b"{\"theme\":\"dark\"}";
+        fs::write(&path, original).unwrap();
+        let error = write_settings_atomic_before_rename(&path, b"{}", || {
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(dev_full)?
+                .write_all(b"x")
+        })
+        .expect_err("writing /dev/full fails");
+        let error = node_fs_error_with_path(&error, "write", &path);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "ENOSPC: no space left on device, write '{}'",
+                path.display()
+            )
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn crash_and_cancel_rename_failure_cleans_up_temporary_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        write_settings_atomic_before_rename(&path, b"{}", || fs::create_dir(&path))
+            .expect_err("replacing a directory fails");
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

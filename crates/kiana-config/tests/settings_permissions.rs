@@ -271,34 +271,36 @@ async fn committed_permissions_track_the_actual_file_write() {
     );
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(persisted, json!({"permissions": next, "theme": "dark"}));
+    assert_eq!(
+        persisted,
+        json!({"settingsVersion": 1, "permissions": next, "theme": "dark"})
+    );
 }
 
-#[test]
-fn first_settings_writer_merges_a_file_created_before_it_acquires_the_lock() {
+#[tokio::test]
+async fn first_settings_writer_merges_a_file_created_before_it_acquires_the_lock() {
     let dir = tempfile::tempdir().unwrap();
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(&agent).unwrap();
     let file = agent.join("settings.json");
-    let storage = FileSettingsStorage::new(&dir.path().to_string_lossy(), &agent.to_string_lossy());
-    let independent = json!({"permissions": {"addDirs": ["/outside"]}});
-    storage
-        .with_lock(SettingsScope::Global, &mut |current| {
-            let mut root = if let Some(current) = current {
-                serde_json::from_str::<serde_json::Value>(current).unwrap()
-            } else {
-                // Simulate another process completing its first write before this writer locks.
-                std::fs::write(&file, independent.to_string()).unwrap();
-                json!({})
-            };
-            root["theme"] = json!("dark");
-            Ok(Some(root.to_string()))
-        })
-        .unwrap();
+    let manager = SettingsManager::create(&dir.path().to_string_lossy(), &agent.to_string_lossy());
+    let independent = r#"{"permissions":{"addDirs":["/outside"]}}"#;
+    std::fs::write(&file, independent).unwrap();
+
+    manager.set_theme("dark".to_string());
+    assert!(
+        manager.drain_errors()[0]
+            .message()
+            .contains("settings_conflict")
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), independent);
+
+    manager.reload().await;
+    manager.set_theme("dark".to_string());
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(persisted["theme"], "dark");
-    assert_eq!(persisted["permissions"], independent["permissions"]);
+    assert_eq!(persisted["permissions"], json!({"addDirs": ["/outside"]}));
 }
 
 #[cfg(unix)]
@@ -320,5 +322,8 @@ async fn committed_global_permissions_preserve_existing_settings_symlink() {
     assert_eq!(std::fs::read_link(link).unwrap(), target);
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(target).unwrap()).unwrap();
-    assert_eq!(persisted, json!({"theme": "dark", "permissions": next}));
+    assert_eq!(
+        persisted,
+        json!({"settingsVersion": 1, "theme": "dark", "permissions": next})
+    );
 }

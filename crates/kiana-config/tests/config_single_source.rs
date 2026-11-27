@@ -454,9 +454,10 @@ fn metadata_keys_never_enter_effective_config() {
 
     manager.set_theme("light".to_string());
     let saved = parse(&fs::read_to_string(&paths.user_settings).unwrap()).unwrap();
-    for key in ["$schema", "settingsVersion", "profiles"] {
+    for key in ["$schema", "profiles"] {
         assert_eq!(saved[key], user[key], "{key}");
     }
+    assert_eq!(saved["settingsVersion"], 1);
     assert_eq!(saved["theme"], "light");
     assert!(!temp.path().join("agent/settings.json").exists());
     assert_no_metadata(&manager.resolved());
@@ -524,7 +525,10 @@ async fn explicit_overrides_replace_and_clear_one_layer_per_source() {
     manager.clear_cli_overrides();
     assert_eq!(manager.get_theme().as_deref(), Some("user"));
     let saved = parse(&fs::read_to_string(&paths.user_settings).unwrap()).unwrap();
-    assert_eq!(saved, json!({"theme": "user", "defaultModel": "written"}));
+    assert_eq!(
+        saved,
+        json!({"settingsVersion": 1, "theme": "user", "defaultModel": "written"})
+    );
     let device_id = manager.get_or_create_device_id();
     assert_eq!(manager.resolved().value()["deviceId"], device_id);
     let permissions = json!({"mode": "read-only"});

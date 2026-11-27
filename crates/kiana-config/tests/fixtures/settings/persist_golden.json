@@ -10,7 +10,7 @@
           "value": "high"
         }
       ],
-      "expectedGlobal": "{\n  \"theme\": \"dark\",\n  \"defaultModel\": \"claude-sonnet\",\n  \"enabledModels\": [\n    \"claude-opus-4-5\"\n  ],\n  \"defaultThinkingLevel\": \"high\"\n}",
+      "expectedGlobal": "{\n  \"settingsVersion\": 1,\n  \"theme\": \"dark\",\n  \"defaultModel\": \"claude-sonnet\",\n  \"enabledModels\": [\n    \"claude-opus-4-5\"\n  ],\n  \"defaultThinkingLevel\": \"high\"\n}",
       "expectedProject": null
     },
     {
@@ -23,7 +23,7 @@
           "value": false
         }
       ],
-      "expectedGlobal": "{\n  \"theme\": \"dark\",\n  \"compaction\": {\n    \"reserveTokens\": 8192,\n    \"custom\": true,\n    \"modelOverrides\": {\n      \"provider/family/model\": {\n        \"reserveTokens\": 400000,\n        \"keepRecentTokens\": 30000\n      }\n    },\n    \"enabled\": false\n  },\n  \"zeta\": {\n    \"nested\": [\n      1,\n      2,\n      3\n    ]\n  }\n}",
+      "expectedGlobal": "{\n  \"settingsVersion\": 1,\n  \"theme\": \"dark\",\n  \"compaction\": {\n    \"reserveTokens\": 8192,\n    \"custom\": true,\n    \"modelOverrides\": {\n      \"provider/family/model\": {\n        \"reserveTokens\": 400000,\n        \"keepRecentTokens\": 30000\n      }\n    },\n    \"enabled\": false\n  },\n  \"zeta\": {\n    \"nested\": [\n      1,\n      2,\n      3\n    ]\n  }\n}",
       "expectedProject": null
     },
     {
@@ -36,7 +36,7 @@
           "value": "light"
         }
       ],
-      "expectedGlobal": "{\n  \"retry\": {\n    \"enabled\": false,\n    \"provider\": {\n      \"maxRetries\": 2,\n      \"maxRetryDelayMs\": 5000\n    }\n  },\n  \"skills\": [\n    \"/skills/a\",\n    \"/skills/b\"\n  ],\n  \"theme\": \"light\",\n  \"steeringMode\": \"all\",\n  \"transport\": \"websocket\",\n  \"enableSkillCommands\": false\n}",
+      "expectedGlobal": "{\n  \"settingsVersion\": 1,\n  \"retry\": {\n    \"enabled\": false,\n    \"provider\": {\n      \"maxRetries\": 2,\n      \"maxRetryDelayMs\": 5000\n    }\n  },\n  \"skills\": [\n    \"/skills/a\",\n    \"/skills/b\"\n  ],\n  \"theme\": \"light\",\n  \"steeringMode\": \"all\",\n  \"transport\": \"websocket\",\n  \"enableSkillCommands\": false\n}",
       "expectedProject": null
     },
     {
@@ -52,7 +52,7 @@
         }
       ],
       "expectedGlobal": "{\"theme\":\"global\"}",
-      "expectedProject": "{\n  \"extensions\": [\n    \"./updated-extension.ts\"\n  ],\n  \"prompts\": [\n    \"./old-prompt.md\"\n  ],\n  \"zeta\": 1\n}"
+      "expectedProject": "{\n  \"settingsVersion\": 1,\n  \"extensions\": [\n    \"./updated-extension.ts\"\n  ],\n  \"prompts\": [\n    \"./old-prompt.md\"\n  ],\n  \"zeta\": 1\n}"
     },
     {
       "name": "multiple modified fields append in insertion order",
@@ -82,7 +82,7 @@
           "value": "high"
         }
       ],
-      "expectedGlobal": "{\n  \"theme\": \"dark\",\n  \"extra\": {\n    \"a\": 1\n  },\n  \"compaction\": {\n    \"enabled\": false\n  },\n  \"terminal\": {\n    \"showImages\": false\n  },\n  \"markdown\": {\n    \"mermaid\": \"final\"\n  },\n  \"httpIdleTimeoutMs\": 45000,\n  \"modelThinkingLevels\": {\n    \"anthropic/claude\": \"high\"\n  }\n}",
+      "expectedGlobal": "{\n  \"settingsVersion\": 1,\n  \"theme\": \"dark\",\n  \"extra\": {\n    \"a\": 1\n  },\n  \"compaction\": {\n    \"enabled\": false\n  },\n  \"terminal\": {\n    \"showImages\": false\n  },\n  \"markdown\": {\n    \"mermaid\": \"final\"\n  },\n  \"httpIdleTimeoutMs\": 45000,\n  \"modelThinkingLevels\": {\n    \"anthropic/claude\": \"high\"\n  }\n}",
       "expectedProject": null
     },
     {
@@ -95,7 +95,7 @@
           "value": false
         }
       ],
-      "expectedGlobal": "{\n  \"compaction\": {\n    \"reserveTokens\": 8192,\n    \"modelOverrides\": {\n      \"provider/family/model\": {\n        \"reserveTokens\": 400000,\n        \"keepRecentTokens\": 30000\n      },\n      \"provider/other\": {\n        \"keepRecentTokens\": 4096\n      }\n    }\n  },\n  \"retry\": {\n    \"enabled\": false\n  }\n}",
+      "expectedGlobal": "{\n  \"settingsVersion\": 1,\n  \"compaction\": {\n    \"reserveTokens\": 8192,\n    \"modelOverrides\": {\n      \"provider/family/model\": {\n        \"reserveTokens\": 400000,\n        \"keepRecentTokens\": 30000\n      },\n      \"provider/other\": {\n        \"keepRecentTokens\": 4096\n      }\n    }\n  },\n  \"retry\": {\n    \"enabled\": false\n  }\n}",
       "expectedProject": null
     }
   ]

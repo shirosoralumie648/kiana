@@ -332,8 +332,8 @@ fn applies_migrations_when_loading_settings() {
 // 迁移在 persistScopedSettings 重读当前文件时执行（逐字节）
 // ---------------------------------------------------------------------------
 
-// 期望字节由 TS 参考实现生成（`fixtures/settings/persist_golden.json` 的
-// "migrates legacy keys when persisting" 用例）。
+// 期望字节来自 `fixtures/settings/persist_golden.json` 的
+// "migrates legacy keys when persisting" 用例，包含首键 `settingsVersion`。
 #[tokio::test]
 async fn applies_migrations_when_persisting_and_keeps_key_order() {
     let fixture: Value =
@@ -373,6 +373,7 @@ async fn applies_migrations_when_persisting_and_keeps_key_order() {
     assert_eq!(
         keys(&serde_json::from_str::<Value>(&written).expect("json")),
         [
+            "settingsVersion",
             "retry",
             "skills",
             "theme",
@@ -427,8 +428,19 @@ async fn shell_migration_backup_and_rollback() {
     );
     assert_eq!(open().get_shell_path().as_deref(), Some("/opt/bash"));
 
-    // An external edit can introduce an alias again, with distinct bytes.
-    fs::write(&settings_path, r#"{"shellPath":"/other/bash"}"#).expect("write new legacy settings");
+    // 外部编辑重新引入别名，重载后才能迁移这份文件。
+    let external = br#"{"shellPath":"/other/bash"}"#;
+    fs::write(&settings_path, external).expect("write new legacy settings");
+    manager.set_theme("dark".to_string());
+    manager.flush().await;
+    let errors = manager.drain_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message().contains("settings_conflict"));
+    assert_eq!(
+        fs::read(&settings_path).expect("read external settings"),
+        external
+    );
+    manager.reload().await;
     manager.set_theme("dark".to_string());
     manager.flush().await;
     assert!(manager.drain_errors().is_empty());

@@ -2,16 +2,9 @@
 //!
 //! TS: `packages/coding-agent/src/core/settings-manager.ts`（1,443 行）。
 //!
-//! `SettingsManager` 是单实例、同步 getter、异步写队列（`ca-config-models.md` §8.2）：
-//!
-//! - getter 直接读内存快照（`RwLock` 读锁）；
-//! - setter 同步改全局内存、标记本会话修改过的字段，然后 enqueue 一个写任务；
-//! - 写队列按 FIFO 串行执行，写失败只记录到 [`SettingsManager::drain_errors`]（与 TS 的
-//!   `writeQueue.catch(recordError)` 一致），不向调用方抛出；
-//! - [`SettingsManager::flush`] 等待此前入队的写任务全部完成；
-//! - [`SettingsManager::reload`] 先 flush，再重新读文件层。加载失败保留该层上一次的值并记录错误；
-//! - 写队列的生命周期与 TS 的 Promise 链一致：已入队的任务不再依赖调用方的句柄，最后一个
-//!   `SettingsManager` 被 drop 后 worker 会先排空队列再退出。
+//! `SettingsManager` 提供同步读取和写回。setter 在状态锁内构造候选设置，比较磁盘
+//! 指纹并完成原子替换后发布快照。返回 `Result` 的 setter 直接报告写入错误，其余
+//! setter 通过 [`SettingsManager::drain_errors`] 报告。
 //!
 //! **类型不符的已知设置**：TS 的 getter 直接读 `JSON.parse` 的原始对象，字段类型与 schema
 //! 不符时仍返回原值（`??` 只在 `null`/`undefined` 时回落）。Rust 的类型化字段容纳不了的
@@ -25,11 +18,8 @@
 //! 这些是类型化 API 的固有偏差，无法在不破坏跨 crate 冻结签名的前提下复刻；消费方做
 //! 真假判断/算术时按解析后的值计算，结果与原始 JSON 值等价。
 //!
-//! 写盘是**选择性持久化**：只把本会话修改过的字段（`modifiedFields` /
-//! `modifiedNestedFields`，及其 project 变体）覆盖到磁盘当前内容上，因此外部对其它字段的
-//! 编辑会被保留（`settings-manager-bug.test.ts`）。写出的字节是
-//! `JSON.stringify(value, null, 2)`：键序 = 当前文件键序（JS 整数索引键规则）+ 修改字段的
-//! Set 插入序，无结尾换行（[`kiana_json::js_object::stringify_pretty`]）。
+//! 写盘只覆盖本次修改的顶层字段或嵌套字段，保留其它键及其相对顺序。写回使用
+//! [`kiana_json::stringify_pretty`]，新加的版本字段排在首位，文件末尾无换行。
 //!
 //! 字段身份用 JSON 属性名（`&str`）表示，与 TS 的 `keyof Settings` 一一对应。
 //!
@@ -44,7 +34,7 @@
 //! 编排成一个可克隆、可从任意线程同步读取的对象。字段类型与宽松解析在 `schema`，
 //! 文件锁与 I/O 在 `storage`，默认值在 `defaults`，旧格式迁移在 `migrations`；本文件
 //! 自己不做这些。所以「字段为什么是这个类型」查 `schema`，「文件为什么没写成」先看本
-//! 文件的写队列与 `global_settings_load_error` 抑制逻辑，再看 `storage`。
+//! 文件的持久化入口与 `global_settings_load_error` 抑制逻辑，再看 `storage`。
 //!
 //! # 一次典型调用
 //!
@@ -53,41 +43,25 @@
 //!    各层独立加载，失败进入 `errors`，最后解析层栈生成有效设置快照。
 //! 2. getter 走 `with_settings`（读锁内执行闭包，不克隆整份设置）或 `get_settings`
 //!    （克隆）；类型化字段缺失时回落到 `extra` 里的原始 JSON（见上文「类型不符」）。
-//! 3. setter 走 `mutate_global_and_save` / `mutate_global_nested_and_save` /
-//!    `mutate_project_and_save`：在**同一把写锁**内完成改内存、标记 modified、重算合并
-//!    快照、入队；出锁后才 `ensure_worker`，因为同步上下文的就地排空会在持锁时自锁。
-//! 4. worker 串行执行 `Persist`：读磁盘当前内容并迁移 → 只覆盖 modified 字段 →
-//!    `JSON.stringify(..., null, 2)` 写回；失败只记录到 `errors`。
-//! 5. `flush` 入队 `Barrier`，等此前入队的写任务全部结束。`reload` 先 `flush` 再重新加载文件层。
+//! 3. setter 标记修改字段、解析候选层栈，在文件锁内核对指纹并写回这些字段。
+//! 4. `reload` 重新加载文件层，加载失败时保留该层上一次的值并记录错误。
 //!
 //! # 并发与锁
 //!
-//! - `ManagerState` 由 `std::sync::RwLock` 保护：getter 持读锁，setter/写路径持写锁。
-//! - 锁中毒（持锁线程 panic）后统一 `into_inner()` 继续使用，不把 panic 传播给调用方。
-//! - 写队列是无界 `tokio::sync::mpsc`，`send` 不阻塞，因此可以在写锁内发送；这也保证
-//!   「修改顺序 == 快照顺序 == 入队顺序」。若把发送挪到锁外，后创建的旧快照可能后入队
-//!   并覆盖新值。
-//! - worker 惰性启动：tokio 运行时内 `spawn`；没有运行时的同步上下文就地 `try_recv`
-//!   排空队列。`worker_started` 只防重复 spawn，不保护 `ManagerState`。
-//! - 每个 `SettingsManager` 句柄各持一份 `write_tx`；最后一个句柄销毁后 `recv()` 返回
-//!   `None`，worker 排空队列后退出。
+//! - `ManagerState` 由 `std::sync::RwLock` 保护。getter 持读锁，写路径在状态写锁内
+//!   完成文件写入和快照提交，因此各克隆看到一致的写入顺序。
+//! - 重载在状态写锁之外读取文件，提交前核对修订号，避免旧读取结果覆盖新的编辑。
+//! - 锁中毒后用 `into_inner()` 继续使用内部值。
 //!
 //! # 错误模型
 //!
-//! - **同步返回**：嵌套 setter 在父值不可赋值时返回 [`SettingsValueError`]（逐字 TS
-//!   `TypeError` 文案）；项目未受信时项目写 setter 返回
-//!   [`PROJECT_NOT_TRUSTED_WRITE_MESSAGE`]。这两种情况内存与磁盘都不变。
-//! - **记录型**：加载/写盘失败不抛给调用方，而是进入 `errors`，由
-//!   [`SettingsManager::drain_errors`] 取走。失败的任务本身不清除 modified 标记；但任何
-//!   同作用域的成功写都会清空该作用域的**全部**标记（见 `clear_modified_scope`），因此若
-//!   失败之前或之后出现了其它成功写，失败字段不保证被后续写重试。某作用域加载失败期间，
-//!   写盘路径跳过该文件，避免覆盖读不到或损坏的内容。
-//! - `reload` 失败只更新错误字段，**保留**该作用域此前的内存值。
+//! - 指纹冲突和写入失败保留已有内存快照。项目未受信时拒绝编辑。
+//! - 作用域加载失败时抑制该文件的写回，避免覆盖读不到或损坏的内容。
 //!
 //! # 阅读顺序
 //!
 //! [`SettingsScope`] / [`SettingsError`] → 深度合并宏（`impl_settings_merge!`）→
-//! `ManagerState` 与 `Shared`（锁与队列）→ `SettingsManager` 的构造 → `mutate_*` 写路径
+//! `ManagerState` 与 `Shared`（状态与锁）→ `SettingsManager` 的构造 → `mutate_*` 写路径
 //! → `persist_scoped_settings` → 文件末尾的原始值回落 helper。
 //!
 //! # 修改这里会影响谁
@@ -95,7 +69,7 @@
 //! `kiana-session`、`kiana-interactive`、`kiana-coding-agent` 等 crate 持有
 //! [`SettingsManager`]，通过公开 API（构造、getter/setter、`reload`/`flush`）使用它；
 //! `settings.json` 的键序与「无结尾换行」被 `settings_manager_bug.rs` 的逐字节黄金用例
-//! 锁定，改「选择性持久化」会破坏外部编辑保留测试。
+//! 覆盖。
 
 mod background;
 pub mod cli_overrides;
@@ -139,8 +113,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
@@ -735,7 +708,7 @@ pub fn deep_merge_settings(base: &Settings, overrides: &Settings) -> Settings {
 }
 
 // ---------------------------------------------------------------------------
-// 内部状态与写队列
+// 内部状态与持久化
 // ---------------------------------------------------------------------------
 
 /// 各作用域的文件与诊断路径。
@@ -781,61 +754,10 @@ impl SettingsPaths {
     }
 }
 
-/// 为显式注入且文件名不固定的 User 路径适配现有写队列。Project 复用标准后端。
+/// 支持显式注入的 User 文件路径。Project 复用标准后端。
 struct ConfigPathSettingsStorage {
     user_path: PathBuf,
     project: FileSettingsStorage,
-}
-
-impl ConfigPathSettingsStorage {
-    fn with_user_lock(
-        &self,
-        f: &mut SettingsLockCallback<'_>,
-        atomic: bool,
-    ) -> Result<(), SettingsStorageError> {
-        use crate::auth::lock::acquire_lock_sync_with_retry;
-
-        let path = &self.user_path;
-        let parent = path.parent().unwrap_or(Path::new("."));
-        if atomic {
-            fs::create_dir_all(parent)?;
-        }
-        let mut guard = (atomic || path.exists())
-            .then(|| acquire_lock_sync_with_retry(path))
-            .transpose()?;
-        let target = if atomic && path.is_symlink() {
-            Some(fs::canonicalize(path)?)
-        } else {
-            None
-        };
-        let target = target.as_deref().unwrap_or(path);
-        let read = || match fs::read(target) {
-            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        };
-        let current = if guard.is_some() { read()? } else { None };
-        let Some(mut next) = f(current.as_deref())? else {
-            return Ok(());
-        };
-        if guard.is_none() {
-            fs::create_dir_all(parent)?;
-            guard = Some(acquire_lock_sync_with_retry(path)?);
-            if let Some(current) = read()? {
-                let Some(updated) = f(Some(&current))? else {
-                    return Ok(());
-                };
-                next = updated;
-            }
-        }
-        if atomic {
-            storage::write_settings_atomic(target, next.as_bytes())?;
-        } else {
-            fs::write(path, next)?;
-        }
-        drop(guard);
-        Ok(())
-    }
 }
 
 impl SettingsStorage for ConfigPathSettingsStorage {
@@ -845,7 +767,7 @@ impl SettingsStorage for ConfigPathSettingsStorage {
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
         match scope {
-            SettingsScope::Global => self.with_user_lock(f, false),
+            SettingsScope::Global => storage::with_lock_file_read(&self.user_path, f),
             SettingsScope::Project => self.project.with_lock(scope, f),
         }
     }
@@ -856,7 +778,7 @@ impl SettingsStorage for ConfigPathSettingsStorage {
         f: &mut SettingsLockCallback<'_>,
     ) -> Result<(), SettingsStorageError> {
         match scope {
-            SettingsScope::Global => self.with_user_lock(f, true),
+            SettingsScope::Global => storage::with_lock_file_write(&self.user_path, true, f),
             SettingsScope::Project => self.project.with_lock_atomic(scope, f),
         }
     }
@@ -941,12 +863,10 @@ impl ScopeSnapshot {
 /// - `resolved` 来自最近一次成功解析的层栈，类型化视图在首次读取时缓存；
 /// - `*_load_error` 非 `None` 表示该作用域最近一次加载失败（读文件、锁、解析或迁移），
 ///   写盘路径必须跳过它，避免把读不到/损坏的文件覆盖成内存里的空设置；
-/// - 四个 modified 集合记录**本会话**改过的 JSON 属性名：顶层集合给出写盘时的字段顺序
+/// - 四个 modified 集合记录当前编辑修改的 JSON 属性名：顶层集合给出写盘时的字段顺序
 ///   （TS `Set` 的插入序），嵌套集合给出该字段下要逐键合并的子键。
 struct ManagerState {
     file_layers_revision: u64,
-    global_permissions_commit_version: u64,
-    project_permissions_commit_version: u64,
     global_settings: ScopeSnapshot,
     project_settings: ScopeSnapshot,
     layers: ConfigLayers,
@@ -960,13 +880,13 @@ struct ManagerState {
     settings: OnceLock<Settings>,
     project_trusted: bool,
     pending_project_trust: Option<Arc<()>>,
-    /// 本会话修改过的全局顶层字段（JS `Set` 顺序）。
+    /// 本次编辑修改的全局顶层字段（JS `Set` 顺序）。
     modified_fields: IndexSet<String>,
-    /// 本会话修改过的全局嵌套字段。
+    /// 本次编辑修改的全局嵌套字段。
     modified_nested_fields: IndexMap<String, IndexSet<String>>,
-    /// 本会话修改过的项目顶层字段。
+    /// 本次编辑修改的项目顶层字段。
     modified_project_fields: IndexSet<String>,
-    /// 本会话修改过的项目嵌套字段。
+    /// 本次编辑修改的项目嵌套字段。
     modified_project_nested_fields: IndexMap<String, IndexSet<String>>,
     global_settings_load_error: Option<String>,
     project_settings_load_error: Option<String>,
@@ -1210,19 +1130,24 @@ impl ManagerState {
     fn publish_scope_edit(
         &mut self,
         scope: SettingsScope,
-        snapshot: ScopeSnapshot,
-        clear_legacy: bool,
-        before_publish: impl FnOnce() -> Result<(), SettingsValueError>,
+        mut snapshot: ScopeSnapshot,
+        before_publish: impl FnOnce(&ScopeSnapshot) -> Result<Option<Vec<u8>>, SettingsValueError>,
     ) -> Result<(), SettingsValueError> {
         let mut layers = self.layers_for_update();
         self.set_scope_layer(&mut layers, scope, &snapshot);
-        if clear_legacy && self.legacy_overrides {
+        if self.legacy_overrides {
             layers.remove_source(ConfigLayerSource::CliFlag);
         }
-        self.rebuild_effective(layers, before_publish)?;
-        if clear_legacy {
-            self.legacy_overrides = false;
+        let mut written = None;
+        self.rebuild_effective(layers, || {
+            written = before_publish(&snapshot)?;
+            Ok(())
+        })?;
+        if let Some(bytes) = written {
+            snapshot.original_bytes = Some(bytes.into());
+            snapshot.version = CURRENT_SETTINGS_VERSION;
         }
+        self.legacy_overrides = false;
         match scope {
             SettingsScope::Global => self.global_settings = snapshot,
             SettingsScope::Project => self.project_settings = snapshot,
@@ -1304,71 +1229,12 @@ fn file_layer_settings_error(scope: SettingsScope, load_error: LayerLoadError) -
     }
 }
 
-/// 一次待写的持久化任务（TS 的 `persistScopedSettings` 参数快照）。
-struct PendingPersist {
-    permissions_commit_version: u64,
-    scope: SettingsScope,
-    snapshot: Settings,
-    modified_fields: IndexSet<String>,
-    modified_nested_fields: IndexMap<String, IndexSet<String>>,
-}
-
-/// 组装 global 的写快照。
-///
-/// 文件加载失败时返回 `None`（TS 直接 `return`，不覆盖损坏的文件）。
-fn snapshot_global_locked(state: &ManagerState) -> Option<PendingPersist> {
-    if state.global_settings_load_error.is_some() {
-        return None;
-    }
-    Some(PendingPersist {
-        permissions_commit_version: state.global_permissions_commit_version,
-        scope: SettingsScope::Global,
-        snapshot: state.global_settings.typed.clone(),
-        modified_fields: state.modified_fields.clone(),
-        modified_nested_fields: state.modified_nested_fields.clone(),
-    })
-}
-
-/// `saveProjectSettings(settings)` 的锁内部分：返回 project 的写快照。
-fn snapshot_project_locked(state: &ManagerState) -> Option<PendingPersist> {
-    if state.project_settings_load_error.is_some() {
-        return None;
-    }
-    Some(PendingPersist {
-        permissions_commit_version: state.project_permissions_commit_version,
-        scope: SettingsScope::Project,
-        snapshot: state.project_settings.typed.clone(),
-        modified_fields: state.modified_project_fields.clone(),
-        modified_nested_fields: state.modified_project_nested_fields.clone(),
-    })
-}
-
-/// 写队列上的持久化任务与 `flush()` 的完成屏障。
-enum WriteMessage {
-    Persist(Box<PendingPersist>),
-    CommitPermissions {
-        scope: SettingsScope,
-        expected: Option<Value>,
-        next: Value,
-        result: tokio::sync::oneshot::Sender<Result<(), SettingsValueError>>,
-    },
-    /// `flush()` 的屏障：在它之前入队的任务都执行完后回信。
-    Barrier(tokio::sync::oneshot::Sender<()>),
-}
-
-/// 所有 `SettingsManager` 克隆共享的内部状态。
-///
-/// `write_rx` 只被 worker 取走一次；`worker_started` 是启动标记而不是状态锁。
+/// 所有 `SettingsManager` 克隆共享的存储和设置状态。
 struct Shared {
     storage: Arc<dyn SettingsStorage>,
     agent_dir: PathBuf,
     state: RwLock<ManagerState>,
     load_policy: SettingsLoadPolicy,
-    // 发送端**不**放在 `Shared` 里：每个 [`SettingsManager`] 句柄各持一份。最后一个句柄
-    // 销毁时所有 sender 一起 drop，worker 的 `recv()` 返回 `None` 后退出（此时它仍会在退出
-    // 前排空队列里的写任务，对应 TS 的写队列在调用方丢失引用后继续执行）。
-    write_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<WriteMessage>>>,
-    worker_started: AtomicBool,
 }
 
 impl Shared {
@@ -1377,66 +1243,6 @@ impl Shared {
             return Err(SettingsValueError::new(READ_ONLY_SETTINGS_MESSAGE));
         }
         Ok(())
-    }
-
-    /// 惰性启动写 worker；没有 tokio 运行时的同步上下文改为就地排空队列。
-    ///
-    /// 调用点通常在 `send` 之后调用；条件写路径（闭包返回 `false` 或加载失败抑制入队，
-    /// 见 `mutate_global_and_save_if` 与 `mutate_project_and_save`）也会在队列为空时调用，
-    /// 本函数对此是安全的：同步分支发现队列里没有消息就直接返回，tokio 分支只确保 worker
-    /// 已启动。同步分支持有 `write_rx` 互斥锁，
-    /// 而 `handle_message` → `run_persist` 会再取 `ManagerState` 的写锁，所以本函数
-    /// **不能**在持有 `state` 写锁时调用（std `RwLock` 不可重入，会自锁）。
-    fn ensure_worker(self: &Arc<Self>) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if self.worker_started.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            let receiver = self
-                .write_rx
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(mut receiver) = receiver {
-                // worker 持有强引用：即使所有 manager 句柄都已销毁，已入队的写任务仍会执行。
-                // 最后一个 sender 销毁后 `recv()` 返回 `None`，任务退出并释放 `Shared`。
-                let shared = Arc::clone(self);
-                handle.spawn(async move {
-                    while let Some(message) = receiver.recv().await {
-                        shared.handle_message(message);
-                    }
-                });
-            }
-            return;
-        }
-
-        // 同步上下文（没有 tokio 运行时）：就地按 FIFO 执行。
-        let mut guard = self
-            .write_rx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(receiver) = guard.as_mut() {
-            while let Ok(message) = receiver.try_recv() {
-                self.handle_message(message);
-            }
-        }
-    }
-
-    fn handle_message(&self, message: WriteMessage) {
-        match message {
-            WriteMessage::Persist(pending) => self.run_persist(*pending),
-            WriteMessage::CommitPermissions {
-                scope,
-                expected,
-                next,
-                result,
-            } => {
-                let _ = result.send(self.commit_permissions(scope, expected, next));
-            }
-            WriteMessage::Barrier(sender) => {
-                let _ = sender.send(());
-            }
-        }
     }
 
     fn commit_permissions(
@@ -1472,7 +1278,8 @@ impl Shared {
         let mut typed = settings.typed.clone();
         typed.extra.insert("permissions".to_string(), next.clone());
         let snapshot = settings.with_edited_settings(typed, ["permissions"]);
-        state.publish_scope_edit(scope, snapshot, true, || {
+        state.publish_scope_edit(scope, snapshot, |_| {
+            let mut written = Vec::new();
             self.storage
                 .with_lock_atomic(scope, &mut |current| {
                     let (mut root, backup) = match current {
@@ -1495,68 +1302,90 @@ impl Shared {
                     if backup {
                         self.backup_before_shell_migration(scope);
                     }
-                    Ok(Some(kiana_json::js_object::stringify_pretty(&root, 2)))
+                    let text = stringify_settings_for_write(root, version, current);
+                    written = text.as_bytes().to_vec();
+                    Ok(Some(text))
                 })
-                .map_err(|error| SettingsValueError::new(error.to_string()))
-        })?;
-        match scope {
-            SettingsScope::Global => state.global_permissions_commit_version += 1,
-            SettingsScope::Project => state.project_permissions_commit_version += 1,
-        }
-        Ok(())
+                .map_err(|error| SettingsValueError::new(error.to_string()))?;
+            Ok(Some(written))
+        })
     }
 
-    /// 执行一个持久化任务。
-    ///
-    /// 信任检查放在 worker 里（而不是入队时）：任务按 FIFO 执行，检查看到的是执行时刻的
-    /// `project_trusted`。失败的任务本身不清除 modified 标记；但任何同作用域的成功写都会
-    /// 清空该作用域的全部标记，因此若期间出现其它成功写，失败字段不保证被后续写重试
-    /// （对应 TS `writeQueue.catch(recordError)`）。
-    fn run_persist(&self, mut pending: PendingPersist) {
-        let scope = pending.scope;
-        if scope == SettingsScope::Project && !self.is_project_trusted() {
-            // TS: `enqueueWrite` 的 `.then` 里同步抛 → `.catch` 记录错误；modified 标记不清除。
-            self.record_error(SettingsScope::Project, PROJECT_NOT_TRUSTED_WRITE_MESSAGE);
-            return;
-        }
-        let version = {
-            let state = self
-                .state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match scope {
-                SettingsScope::Global => state.global_permissions_commit_version,
-                SettingsScope::Project => state.project_permissions_commit_version,
-            }
+    /// 解析候选层栈后再写文件，写成功才能发布新的设置快照。
+    fn persist_scope_edit(
+        &self,
+        state: &mut ManagerState,
+        scope: SettingsScope,
+        snapshot: ScopeSnapshot,
+    ) -> Result<(), SettingsValueError> {
+        let (load_error, path, fields, nested_fields) = match scope {
+            SettingsScope::Global => (
+                &state.global_settings_load_error,
+                state.settings_paths.global.clone(),
+                &state.modified_fields,
+                &state.modified_nested_fields,
+            ),
+            SettingsScope::Project => (
+                &state.project_settings_load_error,
+                state.settings_paths.project.clone(),
+                &state.modified_project_fields,
+                &state.modified_project_nested_fields,
+            ),
         };
-        // A setter queued behind a committed permissions edit may carry an older snapshot.
-        if pending.permissions_commit_version != version {
-            pending.modified_fields.shift_remove("permissions");
-        }
-        match self.persist_scoped_settings(&pending) {
-            Ok(()) => self.clear_modified_scope(scope),
-            Err(message) => self.record_error(scope, &message),
-        }
+        let can_write = load_error.is_none();
+        let fields = fields.clone();
+        let nested_fields = nested_fields.clone();
+        state.publish_scope_edit(scope, snapshot, |snapshot| {
+            if can_write {
+                self.persist_scoped_settings(
+                    scope,
+                    snapshot,
+                    path.as_deref(),
+                    &fields,
+                    &nested_fields,
+                )
+                .map(Some)
+            } else {
+                Ok(None)
+            }
+        })
     }
 
-    /// 选择性持久化的核心：在存储锁内读当前文件 → 迁移 → 只覆盖 modified 字段 → 写回。
-    ///
-    /// 输入 `pending` 是**入队时**的快照，不是当前内存状态：worker 执行时内存可能已被
-    /// 后续 setter 改过，但本次任务落盘的仍是提交顺序对应的那份快照。磁盘内容会先经过
-    /// 既有的 legacy 兼容处理，v0 文件保存时仍保留其格式版本。
-    ///
-    /// 失败返回可直接展示的错误文案：序列化失败、读文件失败、`JSON.parse`/迁移失败、
-    /// 写文件失败都会变成队列里的 `SettingsError`，不会 panic。
-    fn persist_scoped_settings(&self, pending: &PendingPersist) -> Result<(), String> {
-        self.check_writable().map_err(|error| error.to_string())?;
-        let snapshot = serde_json::to_value(&pending.snapshot)
-            .map_err(|error| format!("Failed to serialize settings: {error}"))?;
+    /// 在存储锁内核对原始字节，只覆盖当前编辑修改的字段，再原子写回。
+    fn persist_scoped_settings(
+        &self,
+        scope: SettingsScope,
+        snapshot: &ScopeSnapshot,
+        path: Option<&Path>,
+        modified_fields: &IndexSet<String>,
+        modified_nested_fields: &IndexMap<String, IndexSet<String>>,
+    ) -> Result<Vec<u8>, SettingsValueError> {
+        let expected = snapshot
+            .original_bytes
+            .as_deref()
+            .map(settings_bytes_sha256);
+        let snapshot = serde_json::to_value(&snapshot.typed).map_err(|error| {
+            SettingsValueError::new(format!("Failed to serialize settings: {error}"))
+        })?;
+        let mut written = Vec::new();
         self.storage
-            .with_lock(pending.scope, &mut |current| {
+            .with_lock_atomic(scope, &mut |current| {
+                let current_hash = current
+                    .map(|text| {
+                        observed_settings_bytes(text, path)
+                            .map(|bytes| settings_bytes_sha256(&bytes))
+                    })
+                    .transpose()?;
+                if current_hash != expected {
+                    return Err(Box::new(SettingsValueError::new(
+                        "settings_conflict: Settings file changed. Reload settings and try again.",
+                    )));
+                }
                 let (current_value, backup) = match current {
                     Some(content) if !content.is_empty() => prepare_settings_for_write(content)?,
                     _ => (Value::Object(serde_json::Map::new()), false),
                 };
+                let version = settings_version(&current_value)?;
                 let current_map = spread_object(current_value);
                 let mut merged = current_map.clone();
 
@@ -1565,14 +1394,13 @@ impl Shared {
                     _ => serde_json::Map::new(),
                 };
 
-                for field in &pending.modified_fields {
+                for field in modified_fields {
                     let value = snapshot_object.get(field);
-                    let nested_modified = pending.modified_nested_fields.get(field);
+                    let nested_modified = modified_nested_fields.get(field);
                     if field == "shell"
                         && let Some(nested_modified) = nested_modified
                     {
-                        // 清除 shell 成员后快照里可能已没有 shell 对象，此时仍要保留磁盘上的
-                        // 其它成员，包括外部并发写入的修改。
+                        // 清除成员后快照可能已省略整个 shell 对象，仍需保留磁盘上的其它成员。
                         let mut shell = current_map
                             .get(field)
                             .and_then(Value::as_object)
@@ -1634,14 +1462,14 @@ impl Shared {
                 if backup {
                     // shell setter 可能已把阻止迁移的非对象值替换掉，这里补做迁移。
                     migrate_shell(&mut merged);
-                    self.backup_before_shell_migration(pending.scope);
+                    self.backup_before_shell_migration(scope);
                 }
-                Ok(Some(kiana_json::js_object::stringify_pretty(
-                    &Value::Object(merged),
-                    2,
-                )))
+                let text = stringify_settings_for_write(Value::Object(merged), version, current);
+                written = text.as_bytes().to_vec();
+                Ok(Some(text))
             })
-            .map_err(|error| error.to_string())
+            .map_err(|error| SettingsValueError::new(error.to_string()))?;
+        Ok(written)
     }
 
     fn backup_before_shell_migration(&self, scope: SettingsScope) {
@@ -1651,41 +1479,6 @@ impl Shared {
                 "settings",
                 &format!("Failed to back up {scope} settings before shell migration: {error}"),
             );
-        }
-    }
-
-    fn is_project_trusted(&self) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .project_trusted
-    }
-
-    fn record_error(&self, scope: SettingsScope, message: &str) {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        record_error_locked(&mut state, scope, message);
-    }
-
-    /// 一次写成功后清空该作用域的**全部** modified 标记——包括其它在途任务覆盖的字段；
-    /// 失败的任务本身不清除标记。因此若一个失败任务期间出现了同作用域的其它成功写，
-    /// 失败字段不保证被后续写重试。
-    fn clear_modified_scope(&self, scope: SettingsScope) {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match scope {
-            SettingsScope::Global => {
-                state.modified_fields.clear();
-                state.modified_nested_fields.clear();
-            }
-            SettingsScope::Project => {
-                state.modified_project_fields.clear();
-                state.modified_project_nested_fields.clear();
-            }
         }
     }
 }
@@ -1741,10 +1534,10 @@ fn record_resolve_error_locked(state: &mut ManagerState, message: &str) {
 }
 
 fn record_global_edit_error_locked(state: &mut ManagerState, error: &SettingsValueError) {
-    if state.global_settings.check_version().is_err() {
-        record_error_locked(state, SettingsScope::Global, error.message());
-    } else {
+    if state.global_settings.check_version().is_ok() && state.resolve_error.is_some() {
         record_resolve_error_locked(state, error.message());
+    } else {
+        record_error_locked(state, SettingsScope::Global, error.message());
     }
 }
 
@@ -1830,18 +1623,12 @@ fn legacy_overrides_value(overrides: &Settings) -> Value {
 // SettingsManager
 // ---------------------------------------------------------------------------
 
-/// `SettingsManager`：单实例、同步 getter、异步写队列。
+/// `SettingsManager` 的克隆共享存储和内存快照。写入在发布新快照前完成。
 ///
-/// 所有方法只借用 `&self`（内部 `RwLock` + 写队列），可以放进 `Arc` 共享。
-///
-/// `Clone` 是**浅克隆**：克隆出的句柄与原来共享同一份 `Shared`（同一份设置、同一个写
-/// 队列），只是各自持有一个发送端；不会复制设置快照，也不会新建 worker。
 /// 只读策略下，返回 `Result` 的持久化方法会报错，其余持久化方法保留当前设置。
 #[derive(Clone)]
 pub struct SettingsManager {
     shared: Arc<Shared>,
-    /// 写队列的发送端（每个句柄一份；最后一个句柄销毁时队列关闭）。
-    write_tx: tokio::sync::mpsc::UnboundedSender<WriteMessage>,
 }
 
 impl std::fmt::Debug for SettingsManager {
@@ -1980,7 +1767,7 @@ impl SettingsManager {
         )
     }
 
-    /// 所有构造函数的公共路径，按优先级加载层、记录初始错误、合并并建立写队列。
+    /// 所有构造函数的公共路径，按优先级加载并合并设置层，记录初始错误。
     fn from_storage_with_paths(
         storage: Arc<dyn SettingsStorage>,
         options: SettingsManagerCreateOptions,
@@ -2019,8 +1806,6 @@ impl SettingsManager {
             project_trusted,
             pending_project_trust: None,
             file_layers_revision: 0,
-            global_permissions_commit_version: 0,
-            project_permissions_commit_version: 0,
             modified_fields: IndexSet::new(),
             modified_nested_fields: IndexMap::new(),
             modified_project_fields: IndexSet::new(),
@@ -2032,16 +1817,13 @@ impl SettingsManager {
             settings_paths,
         };
         state.apply_file_layers(global, project, false);
-        let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             storage,
             agent_dir,
             state: RwLock::new(state),
             load_policy: policy,
-            write_rx: Mutex::new(Some(write_rx)),
-            worker_started: AtomicBool::new(false),
         });
-        Self { shared, write_tx }
+        Self { shared }
     }
 
     /// `SettingsManager.inMemory(settings)`（无文件 I/O）。
@@ -2202,16 +1984,13 @@ impl SettingsManager {
 
     // -- 重载 / 覆盖 / 错误 -------------------------------------------------
 
-    /// `async reload()`：先等写队列，再按优先级重新读取文件层。
-    ///
-    /// 加载失败保留该层上一次的值并记录错误。重载会清空修改标记，包括写入失败的标记。
+    /// 按优先级重新读取文件层。加载失败时保留该层上一次的值并记录错误。
     pub async fn reload(&self) {
         let paths = self.read_state().settings_paths.clone();
         let policy = self.load_policy();
         loop {
-            // Start before the barrier so edits made during I/O are never replaced by older reads.
+            // 发布前检查修订号，避免读取过程中出现的编辑被较早的结果覆盖。
             let revision = self.read_state().file_layers_revision;
-            self.flush().await;
 
             let global = GlobalLayersLoad::read(&*self.shared.storage, &paths, policy);
             let project_trusted = {
@@ -2244,7 +2023,7 @@ impl SettingsManager {
     /// 显式迁移 User 和受信项目的 Local 设置文件，生成备份与审计记录。
     ///
     /// Project 设置文件通常随仓库提交，留待后续的显式命令处理，避免启动时产生无关改动。
-    /// 每个文件开始前检查取消。缺失或已是当前版本的文件不产生报告。
+    /// 每个文件独立提交。缺失或已是当前版本的文件不产生报告。
     pub fn migrate_files(
         &self,
         cancel: &CancellationToken,
@@ -2255,9 +2034,7 @@ impl SettingsManager {
             (ConfigLayerSource::User, paths.global),
             (ConfigLayerSource::Local, paths.local),
         ] {
-            if cancel.is_cancelled() {
-                return Err(MigrationError::Cancelled);
-            }
+            versioning::check_migration_cancelled(cancel)?;
             if self.load_policy().skip_user_project_local
                 || (scope == ConfigLayerSource::Local && !self.is_project_trusted())
             {
@@ -2267,12 +2044,9 @@ impl SettingsManager {
                 continue;
             };
             self.shared.check_writable()?;
-            let report =
-                self.migrate_file(scope, &path)
-                    .map_err(|source| MigrationError::File {
-                        path: path.clone(),
-                        source,
-                    })?;
+            let report = self
+                .migrate_file(scope, &path, cancel)
+                .map_err(|source| MigrationError::from_storage(&path, source))?;
             if let Some(report) = report {
                 reports.push(report);
             }
@@ -2284,6 +2058,7 @@ impl SettingsManager {
         &self,
         scope: ConfigLayerSource,
         path: &Path,
+        cancel: &CancellationToken,
     ) -> Result<Option<MigrationReport>, SettingsStorageError> {
         match fs::symlink_metadata(path) {
             Ok(_) => {}
@@ -2294,36 +2069,48 @@ impl SettingsManager {
         if scope == ConfigLayerSource::User {
             // 与权限提交保持相同的锁顺序，并保留已入队的内存编辑。
             let mut state = self.write_state();
+            versioning::check_migration_cancelled(cancel)?;
             storage::with_lock_atomic_file(path, true, |target, current| {
-                migrate_file_contents(path, target, current, scope, &audit, |mut raw, bytes| {
-                    if settings_version(&raw)
-                        .is_ok_and(|version| version <= CURRENT_SETTINGS_VERSION)
-                        && let Some(object) = raw.as_object_mut()
-                    {
-                        for field in &state.modified_fields {
-                            if let Some(value) = state.global_settings.typed.raw(field) {
-                                object.insert(field.clone(), value);
-                            } else {
-                                object.shift_remove(field);
+                versioning::check_migration_cancelled(cancel)?;
+                migrate_file_contents(
+                    path,
+                    target,
+                    current,
+                    scope,
+                    &audit,
+                    cancel,
+                    |mut raw, bytes| {
+                        if settings_version(&raw)
+                            .is_ok_and(|version| version <= CURRENT_SETTINGS_VERSION)
+                            && let Some(object) = raw.as_object_mut()
+                        {
+                            for field in &state.modified_fields {
+                                if let Some(value) = state.global_settings.typed.raw(field) {
+                                    object.insert(field.clone(), value);
+                                } else {
+                                    object.shift_remove(field);
+                                }
                             }
                         }
-                    }
-                    let load = ScopeSnapshot::from_raw(raw, bytes).map(Some);
-                    let mut layers = state.layers_for_update();
-                    state.apply_storage_layer(&mut layers, SettingsScope::Global, load);
-                    state.publish_refreshed_layers(layers, false);
-                })
+                        let load = ScopeSnapshot::from_raw(raw, bytes).map(Some);
+                        let mut layers = state.layers_for_update();
+                        state.apply_storage_layer(&mut layers, SettingsScope::Global, load);
+                        state.publish_refreshed_layers(layers, false);
+                    },
+                )
             })
         } else {
             reject_local_migration_symlink(path)?;
+            versioning::check_migration_cancelled(cancel)?;
             storage::with_lock_atomic_file(path, false, |target, current| {
                 // Local 权限编辑也会先取得文件锁，再取得状态锁。
                 let mut state = self.write_state();
+                versioning::check_migration_cancelled(cancel)?;
                 if !state.project_trusted {
                     return Ok(None);
                 }
                 reject_local_migration_symlink(path)?;
-                migrate_file_contents(path, target, current, scope, &audit, |_, _| {
+                migrate_file_contents(path, target, current, scope, &audit, cancel, |_, _| {
                     let local = ConfigLayer::load_settings_file(ConfigLayerSource::Local, path);
                     let mut layers = state.layers_for_update();
                     state.apply_read_only_layer(
@@ -2538,11 +2325,10 @@ impl SettingsManager {
                 true
             })?;
         }
-        self.shared.ensure_worker();
         Ok(())
     }
 
-    /// Commit a permissions edit on the settings queue, updating memory only after the write.
+    /// 比较权限对象并提交修改，写盘成功后才更新内存。
     pub async fn commit_permissions(
         &self,
         scope: SettingsScope,
@@ -2550,30 +2336,12 @@ impl SettingsManager {
         next: Value,
     ) -> Result<(), SettingsValueError> {
         self.shared.check_writable()?;
-        let (result, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_message(WriteMessage::CommitPermissions {
-            scope,
-            expected,
-            next,
-            result,
-        });
-        receiver
-            .await
-            .map_err(|_| SettingsValueError::new("Settings writer is unavailable"))?
+        self.shared.commit_permissions(scope, expected, next)
     }
 
-    /// `async flush()`：等待此前入队的写任务全部完成。
-    ///
-    /// 屏障本身也走写队列，因此天然排在已入队任务之后；屏障之后再入队的任务不在本次
-    /// 等待范围内。同步上下文里 `ensure_worker` 会在 `receiver.await` 之前就地执行屏障，
-    /// 所以返回时队列已排空。只读实例没有待写任务，直接返回。
+    /// 等待正在执行的设置写入完成。
     pub async fn flush(&self) {
-        if self.load_policy().read_only {
-            return;
-        }
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.enqueue_message(WriteMessage::Barrier(sender));
-        let _ = receiver.await;
+        drop(self.read_state());
     }
 
     /// `drainErrors()`：返回并清空错误列表（保持顺序）。
@@ -2584,25 +2352,7 @@ impl SettingsManager {
 
     // -- 写盘内部 -----------------------------------------------------------
 
-    /// 先入队，再确保 worker 在消费。
-    ///
-    /// `send` 失败说明接收端已 drop（例如 worker 所在运行时已关闭），此时没有可写的
-    /// 消费者，静默丢弃——调用方无法从同步 setter 返回这个错误，它也不该阻止内存更新。
-    fn enqueue_message(&self, message: WriteMessage) {
-        if self.write_tx.send(message).is_err() {
-            // 接收端只在 worker 与 `Shared` 都已销毁后关闭；此时没有可写的目标。
-            return;
-        }
-        self.shared.ensure_worker();
-    }
-
-    /// 在**同一把写锁**内完成「改内存 + 标记 modified + 快照 + 入队」，对应 TS 里
-    /// 同一个同步 turn 内完成的 `markModified(...)` + `save()`。
-    ///
-    /// 若把标记与快照拆成两段临界区，写 worker 的 `clearModifiedScope` 可能恰好落在中间：
-    /// 这次修改会以空的 `modified_fields` 入队，只把磁盘上的当前内容重新序列化一遍，
-    /// 修改永远不落盘。入队也放在锁内，使队列顺序与快照顺序一致（后创建的快照不会被
-    /// 先创建、后入队的旧快照覆盖）。
+    /// 在同一次状态更新中修改候选值、写回已变更字段并发布快照。
     fn mutate_global_and_save(&self, apply: impl FnOnce(&mut ManagerState)) {
         self.mutate_global_and_save_if(|state| {
             apply(state);
@@ -2616,19 +2366,14 @@ impl SettingsManager {
         if self.load_policy().read_only {
             return false;
         }
-        let should_write = {
-            let mut state = self.write_state();
-            match self.mutate_global_locked(&mut state, apply) {
-                Ok(should_write) => should_write,
-                Err(error) => {
-                    record_global_edit_error_locked(&mut state, &error);
-                    false
-                }
+        let mut state = self.write_state();
+        match self.mutate_global_locked(&mut state, apply) {
+            Ok(should_write) => should_write,
+            Err(error) => {
+                record_global_edit_error_locked(&mut state, &error);
+                false
             }
-        };
-        // 同步上下文（没有 tokio 运行时）在这里就地排空队列；不能在持锁时调用（会自锁）。
-        self.shared.ensure_worker();
-        should_write
+        }
     }
 
     fn mutate_global_locked(
@@ -2649,22 +2394,23 @@ impl SettingsManager {
         let snapshot = state
             .global_settings
             .with_edited_settings(next, state.modified_fields.iter().map(String::as_str));
-        if let Err(error) =
-            state.publish_scope_edit(SettingsScope::Global, snapshot, true, || Ok(()))
+        if let Err(error) = self
+            .shared
+            .persist_scope_edit(state, SettingsScope::Global, snapshot)
         {
             state.modified_fields = previous_fields;
             state.modified_nested_fields = previous_nested;
             return Err(error);
         }
-        if let Some(pending) = snapshot_global_locked(state) {
-            // 在锁内发送保证 FIFO 顺序等于快照顺序。
-            let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
+        if state.global_settings_load_error.is_none() {
+            state.modified_fields.clear();
+            state.modified_nested_fields.clear();
         }
         Ok(true)
     }
 
     /// 嵌套 setter 的原子版本：在写锁内先按 JS 严格模式检查父值是否可赋值，再改内存、
-    /// 标记 modified、快照并入队。
+    /// 标记修改，写盘成功后发布快照。
     ///
     /// TS 里父值是 数字/字符串/布尔 时，`settings[parent][property] = …` 会同步抛
     /// `TypeError`，因此 setter 在调用方观察到的结果是一条错误（这里用
@@ -2677,36 +2423,27 @@ impl SettingsManager {
         apply: impl FnOnce(&mut ManagerState),
     ) -> Result<(), SettingsValueError> {
         self.shared.check_writable()?;
-        let result = {
-            let mut state = self.write_state();
-            state.global_settings.check_version()?;
-            if let Some(error) = nested_parent_assignment_error(
-                &state.global_settings.typed,
-                parent_key,
-                property_key,
-                nullish_replace,
-            ) {
-                Err(error)
-            } else {
-                self.mutate_global_locked(&mut state, |state| {
-                    apply(state);
-                    true
-                })
-                .map(|_| ())
-            }
-        };
-        if result.is_ok() {
-            // 同步上下文（没有 tokio 运行时）在这里就地排空队列；不能在持锁时调用（会自锁）。
-            self.shared.ensure_worker();
+        let mut state = self.write_state();
+        state.global_settings.check_version()?;
+        if let Some(error) = nested_parent_assignment_error(
+            &state.global_settings.typed,
+            parent_key,
+            property_key,
+            nullish_replace,
+        ) {
+            return Err(error);
         }
-        result
+
+        self.mutate_global_locked(&mut state, |state| {
+            apply(state);
+            true
+        })
+        .map(|_| ())
     }
 
     /// `saveProjectSettings(settings)` + `updateProjectSettings(field, update)` 的原子版本。
     ///
-    /// 在写锁内完成信任检查、在 `project_settings` 的克隆上执行 `update`、替换、标记
-    /// modified、重算有效设置并入队；因此调用方看到的项目快照要么完全没变，要么包含本次
-    /// 修改。这里只标记顶层字段（`update` 是整字段替换，没有嵌套合并）。
+    /// 写锁保护信任检查与候选快照的提交。这里只标记顶层字段，因为 `update` 会替换整个字段。
     ///
     /// 以下情况返回 `Err`：
     /// - 设置为只读；
@@ -2720,31 +2457,29 @@ impl SettingsManager {
         update: impl FnOnce(&mut Settings),
     ) -> Result<(), SettingsValueError> {
         self.shared.check_writable()?;
-        {
-            let mut state = self.write_state();
-            if !state.project_trusted {
-                return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
-            }
-            state.project_settings.check_version()?;
-            state.check_resolve_error()?;
-            if let Some(error) = &state.project_settings_load_error {
-                return Err(SettingsValueError::new(format!(
-                    "Cannot save project settings because the project settings file failed to load: {error}"
-                )));
-            }
-            let mut project_settings = state.project_settings.typed.clone();
-            update(&mut project_settings);
-            let snapshot = state
-                .project_settings
-                .with_edited_settings(project_settings, [field]);
-            state.publish_scope_edit(SettingsScope::Project, snapshot, true, || Ok(()))?;
-            mark_project_modified(&mut state, field, None);
-            if let Some(pending) = snapshot_project_locked(&state) {
-                let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
-            }
+        let mut state = self.write_state();
+        if !state.project_trusted {
+            return Err(SettingsValueError::new(PROJECT_NOT_TRUSTED_WRITE_MESSAGE));
         }
-        self.shared.ensure_worker();
-        Ok(())
+        state.project_settings.check_version()?;
+        state.check_resolve_error()?;
+        if let Some(error) = &state.project_settings_load_error {
+            return Err(SettingsValueError::new(format!(
+                "Cannot save project settings because the project settings file failed to load: {error}"
+            )));
+        }
+        let mut project_settings = state.project_settings.typed.clone();
+        update(&mut project_settings);
+        let snapshot = state
+            .project_settings
+            .with_edited_settings(project_settings, [field]);
+        mark_project_modified(&mut state, field, None);
+        let result = self
+            .shared
+            .persist_scope_edit(&mut state, SettingsScope::Project, snapshot);
+        state.modified_project_fields.clear();
+        state.modified_project_nested_fields.clear();
+        result
     }
 
     /// `setProjectTrusted(trusted)`：切换项目信任状态并同步 Project 与 Local。
@@ -2926,24 +2661,25 @@ impl SettingsManager {
             } else {
                 SettingsScope::Global
             };
-            state.publish_scope_edit(scope, snapshot, true, || Ok(()))?;
-            let pending = if project_overrides {
+            if project_overrides {
                 mark_project_modified(&mut state, "defaultProvider", None);
                 mark_project_modified(&mut state, "defaultModel", None);
                 mark_project_modified(&mut state, "modelThinkingLevels", Some(&key));
-                snapshot_project_locked(&state)
             } else {
                 mark_modified(&mut state, "defaultProvider", None);
                 mark_modified(&mut state, "defaultModel", None);
                 mark_modified(&mut state, "modelThinkingLevels", Some(&key));
-                snapshot_global_locked(&state)
-            };
-            if let Some(pending) = pending {
-                let _ = self.write_tx.send(WriteMessage::Persist(Box::new(pending)));
             }
+            let result = self.shared.persist_scope_edit(&mut state, scope, snapshot);
+            if project_overrides {
+                state.modified_project_fields.clear();
+                state.modified_project_nested_fields.clear();
+            } else {
+                state.modified_fields.clear();
+                state.modified_nested_fields.clear();
+            }
+            result
         }
-        self.shared.ensure_worker();
-        Ok(())
     }
 
     fn assign_default_model_and_provider(
@@ -3085,15 +2821,12 @@ impl SettingsManager {
                 Self::assign_ui_locale(settings, locale);
             })
         } else {
-            {
-                let mut state = self.write_state();
-                self.mutate_global_locked(&mut state, |state| {
-                    Self::assign_ui_locale(&mut state.global_settings.typed, locale);
-                    mark_modified(state, "ui", None);
-                    true
-                })?;
-            }
-            self.shared.ensure_worker();
+            let mut state = self.write_state();
+            self.mutate_global_locked(&mut state, |state| {
+                Self::assign_ui_locale(&mut state.global_settings.typed, locale);
+                mark_modified(state, "ui", None);
+                true
+            })?;
             Ok(())
         }
     }
@@ -3544,7 +3277,6 @@ impl SettingsManager {
             true
         })?;
         drop(state);
-        self.shared.ensure_worker();
         Ok(())
     }
 
@@ -3945,34 +3677,29 @@ impl SettingsManager {
     /// `getOrCreateDeviceId()`：**只用全局设置**，首次调用生成并写盘。
     ///
     /// TS 的判定是 `if (!this.globalSettings.deviceId)`：空串是 falsy，会被替换成新 UUID。
-    /// 这里用写锁把「检查 → 生成 → 标记 → 入队」做成一个原子步骤，两个并发调用不会各自
-    /// 生成一个 UUID；`ensure_worker` 放在锁外，避免同步上下文就地排空时自锁。
+    /// 检查和提交由同一把写锁保护，并发调用会复用已生成并提交的 UUID。
     /// 只读实例缺少 ID 时返回临时 UUID。
     pub fn get_or_create_device_id(&self) -> String {
-        let device_id = {
-            let mut state = self.write_state();
-            if let Some(device_id) = truthy_string_setting(
-                &state.global_settings.typed,
-                "deviceId",
-                &state.global_settings.typed.device_id,
-            ) {
-                return device_id;
-            }
-            let device_id = uuid::Uuid::new_v4().to_string();
-            if self.load_policy().read_only {
-                return device_id;
-            }
-            if let Err(error) = self.mutate_global_locked(&mut state, |state| {
-                state.global_settings.typed.device_id = Some(device_id.clone());
-                state.global_settings.typed.extra.shift_remove("deviceId");
-                mark_modified(state, "deviceId", None);
-                true
-            }) {
-                record_global_edit_error_locked(&mut state, &error);
-            }
-            device_id
-        };
-        self.shared.ensure_worker();
+        let mut state = self.write_state();
+        if let Some(device_id) = truthy_string_setting(
+            &state.global_settings.typed,
+            "deviceId",
+            &state.global_settings.typed.device_id,
+        ) {
+            return device_id;
+        }
+        let device_id = uuid::Uuid::new_v4().to_string();
+        if self.load_policy().read_only {
+            return device_id;
+        }
+        if let Err(error) = self.mutate_global_locked(&mut state, |state| {
+            state.global_settings.typed.device_id = Some(device_id.clone());
+            state.global_settings.typed.extra.shift_remove("deviceId");
+            mark_modified(state, "deviceId", None);
+            true
+        }) {
+            record_global_edit_error_locked(&mut state, &error);
+        }
         device_id
     }
 
@@ -4872,19 +4599,34 @@ fn migrate_file_contents(
     current: Option<Vec<u8>>,
     scope: ConfigLayerSource,
     audit: &Path,
+    cancel: &CancellationToken,
     refresh: impl FnOnce(Value, Vec<u8>),
 ) -> Result<Option<MigrationReport>, SettingsStorageError> {
     let Some(current) = current else {
         return Ok(None);
     };
-    let mut value = kiana_json::js_parse::parse(&strip_bom(std::str::from_utf8(&current)?))?;
+    let content =
+        std::str::from_utf8(&current).map_err(|error| MigrationError::parse(path, error))?;
+    let mut value = kiana_json::js_parse::parse(&strip_bom(content))
+        .map_err(|error| MigrationError::parse(path, error))?;
     if !value.is_object() {
-        migrate_settings_for_load(&mut value)?;
+        migrate_settings_for_load(&mut value)
+            .map_err(|error| MigrationError::parse(path, error))?;
     }
-    let (from, to) = match migrate_to_current(&mut value) {
+    let outcome = migrate_to_current(&mut value).map_err(|error| match error {
+        VersioningError::TooNew { found, supported } => MigrationError::VersionTooNew {
+            path: path.to_path_buf(),
+            found,
+            supported,
+        },
+        error => MigrationError::parse(path, error),
+    });
+    let (from, to) = match outcome {
         Ok(MigrationOutcome::Unchanged) => return Ok(None),
         Ok(MigrationOutcome::Migrated { from, to }) => (from, to),
-        Err(VersioningError::TooNew { found, supported }) => {
+        Err(MigrationError::VersionTooNew {
+            found, supported, ..
+        }) => {
             refresh(value, current);
             return Ok(Some(MigrationReport {
                 scope,
@@ -4903,14 +4645,11 @@ fn migrate_file_contents(
         )
         .into());
     }
-    let mut text = kiana_json::stringify_pretty(&value, 2);
+    let mut text = stringify_settings_for_write(value.clone(), from, None);
     text.push('\n');
     let ts = chrono::Utc::now();
+    versioning::check_migration_cancelled(cancel)?;
     let backup = storage::backup_settings_version(path, from, ts, &current)?;
-    if let Err(error) = storage::write_settings_atomic(target, text.as_bytes()) {
-        let _ = fs::remove_file(&backup);
-        return Err(error.into());
-    }
     let entry = serde_json::json!({
         "ts": ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "action": "migrate",
@@ -4922,12 +4661,17 @@ fn migrate_file_contents(
         "sha256Before": settings_bytes_sha256(&current),
         "sha256After": settings_bytes_sha256(text.as_bytes()),
     });
+    versioning::commit_settings_change(
+        target,
+        Some(&current),
+        text.as_bytes(),
+        Some(&backup),
+        audit,
+        kiana_json::stringify(&entry),
+        cancel,
+    )?;
     refresh(value, text.into_bytes());
-    let audit_result = storage::append_migration_audit(audit, kiana_json::stringify(&entry))
-        .map_err(|error| std::io::Error::other(format!("{}: {error}", audit.display())));
-    let retention_result = storage::retain_settings_version_backups(path);
-    audit_result?;
-    retention_result?;
+    storage::retain_settings_version_backups(path)?;
     Ok(Some(MigrationReport {
         scope,
         path: path.to_path_buf(),
@@ -4949,6 +4693,46 @@ fn check_writable_version(value: &Value) -> Result<(), SettingsValueError> {
     settings_version(value)
         .and_then(ensure_supported_version)
         .map_err(|error| SettingsValueError::new(error.to_string()))
+}
+
+fn stringify_settings_for_write(mut value: Value, version: u64, current: Option<&str>) -> String {
+    let version_was_first = current.is_some_and(|text| {
+        strip_bom(text)
+            .trim_start()
+            .strip_prefix('{')
+            .is_some_and(|body| body.trim_start().starts_with(r#""settingsVersion""#))
+    });
+    if version == CURRENT_SETTINGS_VERSION && !version_was_first {
+        return kiana_json::stringify_pretty(&value, 2);
+    }
+
+    // JSON 序列化会把整数键提前，因此将首位版本字段单独序列化。
+    value
+        .as_object_mut()
+        .expect("settings write requires an object")
+        .shift_remove("settingsVersion");
+    let body = kiana_json::stringify_pretty(&value, 2);
+    let mut text = kiana_json::stringify_pretty(
+        &serde_json::json!({ "settingsVersion": CURRENT_SETTINGS_VERSION }),
+        2,
+    );
+    if body != "{}" {
+        text.truncate(text.len() - "\n}".len());
+        text.push(',');
+        text.push_str(&body[1..]);
+    }
+    text
+}
+
+fn observed_settings_bytes<'a>(
+    current: &'a str,
+    path: Option<&Path>,
+) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
+    // 存储回调提供 UTF-8 文本。可能发生有损解码时，持锁取回已知路径的源字节。
+    match path {
+        Some(path) if current.contains('\u{fffd}') => fs::read(path).map(std::borrow::Cow::Owned),
+        _ => Ok(std::borrow::Cow::Borrowed(current.as_bytes())),
+    }
 }
 
 fn prepare_settings_for_write(content: &str) -> Result<(Value, bool), SettingsStorageError> {
@@ -4984,11 +4768,7 @@ fn try_load_from_storage(
     storage
         .with_lock(scope, &mut |current| {
             if let Some(current) = current {
-                // 存储回调给出 UTF-8 文本。仅在可能发生有损解码时持锁取回源字节。
-                original_bytes = Some(match path {
-                    Some(path) if current.contains('\u{fffd}') => fs::read(path)?,
-                    _ => current.as_bytes().to_vec(),
-                });
+                original_bytes = Some(observed_settings_bytes(current, path)?.into_owned());
             }
             Ok(None)
         })
@@ -5355,7 +5135,7 @@ fn timeout_setting(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::thread;
 
     use super::*;

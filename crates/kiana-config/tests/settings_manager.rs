@@ -245,6 +245,16 @@ async fn should_preserve_enabled_models_when_changing_thinking_level() {
         &serde_json::to_string_pretty(&current).expect("pretty"),
     );
 
+    let bytes = fs::read(&settings_path).expect("read external settings");
+    manager.set_default_thinking_level(ModelThinkingLevel::High);
+    assert!(
+        manager.drain_errors()[0]
+            .message()
+            .contains("settings_conflict")
+    );
+    assert_eq!(fs::read(&settings_path).expect("read settings"), bytes);
+
+    manager.reload().await;
     manager.set_default_thinking_level(ModelThinkingLevel::High);
     manager.flush().await;
 
@@ -275,6 +285,16 @@ async fn should_preserve_custom_settings_when_changing_theme() {
         &serde_json::to_string_pretty(&current).expect("pretty"),
     );
 
+    let bytes = fs::read(&settings_path).expect("read external settings");
+    manager.set_theme("light".to_string());
+    assert!(
+        manager.drain_errors()[0]
+            .message()
+            .contains("settings_conflict")
+    );
+    assert_eq!(fs::read(&settings_path).expect("read settings"), bytes);
+
+    manager.reload().await;
     manager.set_theme("light".to_string());
     manager.flush().await;
 
@@ -301,6 +321,16 @@ async fn should_let_in_memory_changes_override_file_changes_for_same_key() {
         &serde_json::to_string_pretty(&current).expect("pretty"),
     );
 
+    let bytes = fs::read(&settings_path).expect("read external settings");
+    manager.set_default_thinking_level(ModelThinkingLevel::High);
+    assert!(
+        manager.drain_errors()[0]
+            .message()
+            .contains("settings_conflict")
+    );
+    assert_eq!(fs::read(&settings_path).expect("read settings"), bytes);
+
+    manager.reload().await;
     manager.set_default_thinking_level(ModelThinkingLevel::High);
     manager.flush().await;
 
@@ -342,7 +372,7 @@ async fn creates_one_global_device_id_and_reuses_it_in_later_processes() {
     assert_eq!(dirs.manager().get_or_create_device_id(), device_id);
     assert_eq!(
         read_json(&settings_path),
-        json!({ "theme": "dark", "deviceId": device_id })
+        json!({ "settingsVersion": 1, "theme": "dark", "deviceId": device_id })
     );
 }
 
@@ -870,7 +900,7 @@ async fn persists_the_mode_globally() {
     );
     assert_eq!(
         read_json(&dirs.global_settings_path()),
-        json!({ "cacheWarming": "off" })
+        json!({ "settingsVersion": 1, "cacheWarming": "off" })
     );
 }
 
@@ -1555,7 +1585,10 @@ async fn clearing_shell_path_removes_the_key_from_the_settings_file() {
     manager.set_shell_path(None);
     manager.flush().await;
 
-    assert_eq!(read_json(&settings_path), json!({ "theme": "dark" }));
+    assert_eq!(
+        read_json(&settings_path),
+        json!({ "settingsVersion": 1, "theme": "dark" })
+    );
     assert_eq!(manager.get_shell_path(), None);
 }
 
@@ -1847,11 +1880,17 @@ async fn replaces_an_empty_device_id_with_a_new_uuid() {
     assert_ne!(device_id, "");
     manager.flush().await;
 
-    assert_eq!(read_json(&settings_path), json!({ "deviceId": device_id }));
+    assert_eq!(
+        read_json(&settings_path),
+        json!({ "settingsVersion": 1, "deviceId": device_id })
+    );
 
     // 第二次调用直接返回已持久化的值，不再改写文件。
     assert_eq!(manager.get_or_create_device_id(), device_id);
-    assert_eq!(read_json(&settings_path), json!({ "deviceId": device_id }));
+    assert_eq!(
+        read_json(&settings_path),
+        json!({ "settingsVersion": 1, "deviceId": device_id })
+    );
 }
 
 // TS: `setEnableAnalytics(true)` 的 `if (enabled && !this.globalSettings.trackingId)`：
@@ -1876,7 +1915,9 @@ async fn replaces_an_empty_tracking_id_when_analytics_is_enabled() {
     // 已存在的键保持原位置（`trackingId` 在文件里排在 `enableAnalytics` 前面）。
     assert_eq!(
         read_text(&settings_path),
-        format!("{{\n  \"trackingId\": \"{tracking_id}\",\n  \"enableAnalytics\": true\n}}")
+        format!(
+            "{{\n  \"settingsVersion\": 1,\n  \"trackingId\": \"{tracking_id}\",\n  \"enableAnalytics\": true\n}}"
+        )
     );
 }
 
@@ -2056,7 +2097,10 @@ async fn mismatched_model_thinking_levels_keep_the_valid_entries() {
     manager.flush().await;
     assert_eq!(
         read_json(&dirs.global_settings_path()),
-        json!({ "modelThinkingLevels": { "p/a": "high", "p/b": "bogus", "p/c": "low" } })
+        json!({
+            "settingsVersion": 1,
+            "modelThinkingLevels": { "p/a": "high", "p/b": "bogus", "p/c": "low" },
+        })
     );
     assert_eq!(
         manager.get_model_thinking_level("p", "c"),
@@ -2067,7 +2111,10 @@ async fn mismatched_model_thinking_levels_keep_the_valid_entries() {
     manager.flush().await;
     assert_eq!(
         read_json(&dirs.global_settings_path()),
-        json!({ "modelThinkingLevels": { "p/b": "bogus", "p/c": "low" } })
+        json!({
+            "settingsVersion": 1,
+            "modelThinkingLevels": { "p/b": "bogus", "p/c": "low" },
+        })
     );
 }
 
@@ -2093,6 +2140,7 @@ async fn saving_model_defaults_updates_an_existing_project_override() {
     assert_eq!(
         read_json(&dirs.project_settings_path()),
         json!({
+            "settingsVersion": 1,
             "defaultProvider": "p",
             "defaultModel": "selected",
             "modelThinkingLevels": { "p/another": "high", "p/selected": "xhigh" }
@@ -2127,8 +2175,7 @@ fn spreads_a_top_level_array_into_index_keys() {
     assert!(manager.drain_errors().is_empty());
 }
 
-// 写队列不依赖调用方的句柄：最后一个 `SettingsManager` 被 drop 后，已入队的写任务仍会写盘
-// （TS 的 Promise 闭包捕获 `this`，GC 不会在任务完成前回收）。
+// 丢弃最后一个 `SettingsManager` 句柄后，已提交的设置仍可读回。
 #[tokio::test]
 async fn queued_writes_run_after_the_last_manager_is_dropped() {
     let dirs = TestDirs::new();
@@ -2139,7 +2186,7 @@ async fn queued_writes_run_after_the_last_manager_is_dropped() {
 
     assert_eq!(
         read_text(&dirs.global_settings_path()),
-        "{\n  \"theme\": \"light\"\n}"
+        "{\n  \"settingsVersion\": 1,\n  \"theme\": \"light\"\n}"
     );
 }
 
@@ -2549,6 +2596,7 @@ async fn nested_setters_replace_falsy_primitive_parents_with_an_object() {
     assert_eq!(
         read_json(&settings_path),
         json!({
+            "settingsVersion": 1,
             "terminal": { "showImages": false },
             "images": { "autoResize": false },
             "modelThinkingLevels": { "p/m": "low" },
@@ -2577,7 +2625,10 @@ async fn mermaid_rendering_mode_replaces_only_nullish_parents() {
             .expect("nullish/object/array parent is assignable");
         manager.flush().await;
 
-        assert_eq!(read_json(&settings_path), json!({ "markdown": expected }));
+        assert_eq!(
+            read_json(&settings_path),
+            json!({ "settingsVersion": 1, "markdown": expected })
+        );
     }
 }
 
@@ -2597,7 +2648,7 @@ async fn setting_a_model_thinking_level_keeps_an_array_container_unchanged() {
 
     assert_eq!(
         read_json(&settings_path),
-        json!({ "modelThinkingLevels": [] })
+        json!({ "settingsVersion": 1, "modelThinkingLevels": [] })
     );
 }
 
@@ -2617,7 +2668,7 @@ async fn compaction_array_is_rebuilt_into_an_object_on_write() {
 
     assert_eq!(
         read_json(&settings_path),
-        json!({ "compaction": { "enabled": false } })
+        json!({ "settingsVersion": 1, "compaction": { "enabled": false } })
     );
 }
 
@@ -2633,17 +2684,29 @@ async fn persist_spreads_a_string_base_value_like_js_object_spread() {
     );
 
     let manager = dirs.manager();
+    write_json(&settings_path, &json!({ "terminal": "abc" }));
+    let error = manager
+        .set_show_images(false)
+        .expect_err("stale settings must conflict");
+    assert!(error.message().contains("settings_conflict"));
+    assert_eq!(read_json(&settings_path), json!({ "terminal": "abc" }));
+
+    // 权限比较只检查权限对象，提交后保留磁盘上的 terminal 字符串。
+    manager
+        .commit_permissions(SettingsScope::Global, None, json!({}))
+        .await
+        .expect("unchanged permissions");
     manager
         .set_show_images(false)
-        .expect("object parent is assignable");
-    // 写任务尚未执行（current-thread runtime 只在 await 点推进 worker），模拟外部编辑
-    // 把同一字段改成字符串。
-    write_json(&settings_path, &json!({ "terminal": "abc" }));
-    manager.flush().await;
+        .expect("the in-memory parent is assignable");
 
     assert_eq!(
         read_json(&settings_path),
-        json!({ "terminal": { "0": "a", "1": "b", "2": "c", "showImages": false } })
+        json!({
+            "settingsVersion": 1,
+            "terminal": { "0": "a", "1": "b", "2": "c", "showImages": false },
+            "permissions": {},
+        })
     );
 }
 
