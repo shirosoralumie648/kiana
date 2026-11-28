@@ -46,6 +46,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use kiana_config::trust::manager::ProjectTrustStore;
+use kiana_config::{
+    ConfigLayers, ManagedPolicy, McpGovernance, McpGovernancePaths, McpServerDecision,
+};
 use kiana_core::artifact_store::redact_secrets;
 use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME};
 use kiana_core::mcp_servers::{McpServerConfig, get_mcp_tool_exposure};
@@ -59,6 +62,7 @@ use crate::mcp::config::{
     LoadMcpConfigOptions, LoadedMcpConfig, McpServerEntry, McpServerScope, add_mcp_server_config,
     config_to_value, load_mcp_config, remove_mcp_server_config,
 };
+use crate::mcp::index::{blocked_by_policy, governance_decision, policy_reason_label};
 use crate::mcp::oauth::{
     McpOAuthCredentialStore, McpSignInError, McpSignInOptions, McpSignInPrompt, sign_in_mcp_server,
 };
@@ -236,6 +240,10 @@ struct ServerReport {
     #[serde(skip_serializing_if = "Map::is_empty")]
     config: Map<String, Value>,
     state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<&'static str>,
+    #[serde(rename = "blockedBy", skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<String>,
     tools: Vec<String>,
     #[serde(rename = "toolExposure", skip_serializing_if = "Option::is_none")]
     tool_exposure: Option<IndexMap<String, String>>,
@@ -767,6 +775,19 @@ fn parse_pairs(
 /// `add`/`remove` 创建或重写 `mcp.json`（保留其它内容）；`login` 把凭据写入凭据存储；
 /// `list`/`login` 会真实连接服务器。`login` 结束后（无论成败）都会 `close()` 连接。
 pub async fn run_mcp_command(args: Vec<String>, options: McpCommandOptions) -> i32 {
+    let paths = McpGovernancePaths {
+        user_settings: options.agent_dir.join("settings.json"),
+        ..McpGovernancePaths::default()
+    };
+    run_mcp_command_with_governance_paths(args, options, &paths).await
+}
+
+/// Run the MCP CLI with explicit settings layer paths.
+pub async fn run_mcp_command_with_governance_paths(
+    args: Vec<String>,
+    options: McpCommandOptions,
+    paths: &McpGovernancePaths,
+) -> i32 {
     let log: McpCommandCallback = match &options.log {
         Some(log) => Arc::clone(log),
         None => Arc::new(|line: &str| println!("{line}")),
@@ -818,11 +839,11 @@ pub async fn run_mcp_command(args: Vec<String>, options: McpCommandOptions) -> i
             project_config.to_string_lossy()
         )
     });
-    let credentials = match &options.credentials {
-        Some(credentials) => Arc::clone(credentials),
-        None => Arc::new(McpOAuthCredentialStore::new(None, None)),
+    let governance = || {
+        McpGovernance::load_with_paths(&options.cwd, paths).map_err(|load_error| {
+            error(&format!("Could not load MCP governance: {load_error}"));
+        })
     };
-
     match command.as_str() {
         "list" => {
             let Some(parsed) =
@@ -839,11 +860,12 @@ pub async fn run_mcp_command(args: Vec<String>, options: McpCommandOptions) -> i
             }
             list(
                 &loaded,
+                paths,
                 parsed.has("json"),
                 untrusted_note.as_deref(),
                 &options,
-                &credentials,
                 &log,
+                &error,
             )
             .await
         }
@@ -898,6 +920,18 @@ pub async fn run_mcp_command(args: Vec<String>, options: McpCommandOptions) -> i
                 ));
                 return 1;
             };
+            if command == "login" {
+                let Ok(governance) = governance() else {
+                    return 1;
+                };
+                let decision = governance_decision(&governance, entry);
+                if decision.policy == McpServerDecision::Denied {
+                    let message = blocked_by_policy(policy_reason_label(decision.reason.as_ref()));
+                    error(&format!("MCP server \"{name}\": {message}"));
+                    return 1;
+                }
+            }
+            let credentials = command_credentials(&options);
             let entry = entry.clone();
             let connection = create_connection(&entry, &options, &credentials);
             let Some(url) = connection.oauth_url().map(str::to_string) else {
@@ -1283,28 +1317,53 @@ fn remove(
     1
 }
 
+fn command_credentials(options: &McpCommandOptions) -> Arc<McpOAuthCredentialStore> {
+    options
+        .credentials
+        .clone()
+        .unwrap_or_else(|| Arc::new(McpOAuthCredentialStore::new(None, None)))
+}
+
 /// `kiana mcp list`：为每个条目生成报告并输出（人类可读或 `--json`）。
 ///
-/// 每个**启用**的条目都会建立一次真实连接；禁用的条目直接报告 `disabled`，不连接。所有条目
+/// 启用且未被策略阻断的条目会建立真实连接。所有条目
 /// 的 future 由 `join_all` 同时推进（在同一任务内交替执行，不额外限制并发数），全部结束后
 /// 才输出，因此报告顺序始终等于 `loaded.servers` 的顺序。
 ///
-/// 失败判定：`loaded.errors` 非空，或任一启用条目的最终状态不是 `connected`（`needs-auth`、
-/// `failed`、`disconnected` 都算失败）→ 返回 1；否则返回 0。即使返回 1，报告仍完整输出，
-/// 方便脚本据此诊断。
+/// 遇到策略拒绝、配置错误或连接失败时，输出完整报告并返回 1。
 async fn list(
     loaded: &LoadedMcpConfig,
+    paths: &McpGovernancePaths,
     json: bool,
     untrusted_note: Option<&str>,
     options: &McpCommandOptions,
-    credentials: &Arc<McpOAuthCredentialStore>,
     log: &McpCommandCallback,
+    error: &McpCommandCallback,
 ) -> i32 {
+    let (layers, _) = ConfigLayers::with_paths(&options.cwd, paths);
+    let governance = match McpGovernance::from_layers(&layers) {
+        Ok(governance) => governance,
+        Err(load_error) => {
+            error(&format!("Could not load MCP governance: {load_error}"));
+            return 1;
+        }
+    };
+    // Preserve the legacy JSON shape when no MCP policy is configured. Read the same
+    // loaded layers to detect configured rules even if every listed server is unspecified.
+    let show_policy = json
+        && layers.layers().iter().any(|layer| {
+            let policy = ManagedPolicy::from_value(&layer.value);
+            policy.deny_all_mcp_servers
+                || !policy.denied_mcp_servers.is_empty()
+                || (layer.source.is_policy_source() && policy.allowed_mcp_servers.is_some())
+        });
     // 每个条目一个独立连接；future 之间不共享状态，结束后按原顺序汇总。连接失败不会中断
     // 其它条目：错误由连接自身的 state/error 字段记录，下面照常采集。
+    let credentials = command_credentials(options);
     let reports = futures::future::join_all(loaded.servers.iter().cloned().map(|entry| {
         let options = options.clone();
-        let credentials = Arc::clone(credentials);
+        let credentials = Arc::clone(&credentials);
+        let decision = governance_decision(&governance, &entry);
         async move {
             let config = config_to_value(&entry.config);
             let mut report = ServerReport {
@@ -1323,11 +1382,23 @@ async fn list(
                 transport: describe_transport(&entry, &config),
                 config: display_config(&config),
                 state: "disabled".to_string(),
+                policy: (show_policy || decision.policy != McpServerDecision::Unspecified)
+                    .then_some(match decision.policy {
+                        McpServerDecision::Allowed => "allowed",
+                        McpServerDecision::Denied => "denied",
+                        McpServerDecision::Unspecified => "unspecified",
+                    }),
+                blocked_by: None,
                 tools: Vec::new(),
                 tool_exposure: None,
                 resources: None,
                 error: None,
             };
+            if decision.policy == McpServerDecision::Denied {
+                report.state = "blocked".to_string();
+                report.blocked_by = Some(policy_reason_label(decision.reason.as_ref()).to_owned());
+                return report;
+            }
             if !report.enabled {
                 return report;
             }
@@ -1374,12 +1445,20 @@ async fn list(
         }
     }))
     .await;
-    // 失败有两类来源：配置本身读不出来/校验不过（`loaded.errors`），以及启用的服务器
-    // 最终没能连上。禁用的条目不算失败。
+    // 策略拒绝、配置错误或启用的服务器连接失败都会令命令返回 1。
     let failed = !loaded.errors.is_empty()
-        || reports
+        || reports.iter().any(|report| {
+            report.blocked_by.is_some() || (report.enabled && report.state != "connected")
+        });
+    let diagnostics = if governance.conflicts().is_empty() {
+        Vec::new()
+    } else {
+        governance
+            .diagnostics()
             .iter()
-            .any(|report| report.enabled && report.state != "connected");
+            .map(|line| redact_secrets(line).0)
+            .collect::<Vec<_>>()
+    };
 
     let errors: Vec<String> = loaded
         .errors
@@ -1400,6 +1479,12 @@ async fn list(
         if let Some(note) = untrusted_note {
             output.insert("note".to_string(), Value::String(note.to_string()));
         }
+        if !diagnostics.is_empty() {
+            output.insert(
+                "diagnostics".to_string(),
+                Value::Array(diagnostics.into_iter().map(Value::String).collect()),
+            );
+        }
         log(&kiana_json::stringify_pretty(&Value::Object(output), 2));
         return if failed { 1 } else { 0 };
     }
@@ -1412,7 +1497,9 @@ async fn list(
     // 人类可读格式：标题行后每条附加信息缩进两格；多行错误逐行加缩进；配置错误与未受
     // 信任提示放在所有服务器之后。
     for report in &reports {
-        let state = if report.state == "connected" {
+        let state = if let Some(reason) = &report.blocked_by {
+            blocked_by_policy(reason)
+        } else if report.state == "connected" {
             format!(
                 "connected, {} tool{}",
                 report.tools.len(),
@@ -1463,6 +1550,9 @@ async fn list(
         if let Some(error) = &report.error {
             log(&format!("  {}", error.replace('\n', "\n  ")));
         }
+    }
+    for diagnostic in &diagnostics {
+        log(diagnostic);
     }
     for config_error in &errors {
         log(&format!("config error: {config_error}"));

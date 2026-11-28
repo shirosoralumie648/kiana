@@ -72,9 +72,10 @@ use futures::FutureExt;
 use futures::future::{Shared, join_all};
 use indexmap::{IndexMap, indexmap};
 use kiana_ai::types::UserContent;
-use kiana_config::{McpGovernance, McpGovernancePaths};
+use kiana_config::mcp_governance::McpGovernanceDecision;
+use kiana_config::{McpGovernance, McpGovernancePaths, McpServerDecision, McpServerDecisionReason};
 use kiana_core::config::get_agent_dir;
-use kiana_core::mcp_servers::{RegisteredMcpServer, mcp_namespace};
+use kiana_core::mcp_servers::{McpServerConfig, RegisteredMcpServer, mcp_namespace};
 use kiana_core::paths::resolve_path;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::events::{
@@ -165,6 +166,9 @@ pub type McpUpdateConfigFn =
 /// 打开 URL 的回调（TS `openUrl`）。
 pub type OpenUrlFn = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Supplies the current session governance snapshot.
+pub type McpPolicyProvider = Arc<dyn Fn() -> Arc<McpGovernance> + Send + Sync>;
+
 /// 扩展选项。TS: `McpExtensionOptions`。
 #[derive(Clone, Default)]
 pub struct McpExtensionOptions {
@@ -182,6 +186,10 @@ pub struct McpExtensionOptions {
     pub update_config: Option<McpUpdateConfigFn>,
     /// 首个 prompt 等待 direct 服务器的毫秒数。缺省 10000。
     pub startup_wait_ms: Option<u64>,
+    /// 注入会话策略快照；缺省在会话启动时读取标准设置层。
+    pub policy: Option<Arc<McpGovernance>>,
+    /// 提供当前策略快照，优先于 `policy`，在启动及每次工具调用时查询。
+    pub policy_provider: Option<McpPolicyProvider>,
     /// stdio 子进程沙箱。`None` 时依次回退到进程级默认 manager（宿主通过
     /// [`crate::install_default_mcp_sandbox`] 安装）与 `KIANA_SANDBOX_POLICY`
     /// （与 bash/powershell 的 env 入口一致；两者都没有则直接 spawn）。
@@ -190,6 +198,43 @@ pub struct McpExtensionOptions {
     /// 先做 `ExecutionPolicy::resolve("mcp", McpProcess)`，再在沙箱中 spawn；后端不可用
     /// 时连接失败，不会静默回退到无沙箱。
     pub sandbox: Option<Arc<kiana_sandbox::SandboxManager>>,
+}
+
+pub(super) fn governance_decision(
+    governance: &McpGovernance,
+    entry: &McpServerEntry,
+) -> McpGovernanceDecision {
+    match &entry.config {
+        McpServerConfig::Stdio(config) => {
+            let command: Vec<_> = std::iter::once(config.command.clone())
+                .chain(config.args.iter().flatten().cloned())
+                .collect();
+            governance.decision(&entry.name, Some(&command), None)
+        }
+        McpServerConfig::Http(config) => governance.decision(&entry.name, None, Some(&config.url)),
+    }
+}
+
+pub(super) fn blocked_by_policy(reason: &str) -> String {
+    format!("blocked by policy: {reason}")
+}
+
+type PolicySnapshot = Result<Option<Arc<McpGovernance>>, String>;
+
+fn policy_block_reason(policy: &PolicySnapshot, entry: &McpServerEntry) -> Option<String> {
+    match policy {
+        Ok(Some(governance)) => {
+            let decision = governance_decision(governance, entry);
+            (decision.policy == McpServerDecision::Denied)
+                .then(|| policy_reason_label(decision.reason.as_ref()).to_owned())
+        }
+        Ok(None) => None,
+        Err(_) => Some("governance settings unavailable".to_string()),
+    }
+}
+
+pub(super) fn policy_reason_label(reason: Option<&McpServerDecisionReason>) -> &str {
+    reason.map_or("denied", McpServerDecisionReason::as_blocked_by)
 }
 
 /// `mcp_servers` section 需要的一个服务器。TS: `McpServerListing`。
@@ -224,6 +269,7 @@ pub struct McpServerConnectionInfo {
 struct McpServer {
     entry: McpServerEntry,
     project_approval: Option<ProjectApprovalStatus>,
+    blocked_by: Option<String>,
     connection: Option<Arc<McpServerConnection>>,
     /// 扩展注册的服务器：注册时的配置 JSON，用于检测重新注册。
     registered_config: Option<String>,
@@ -243,6 +289,7 @@ impl McpServer {
             project_approval: (entry.scope == Some(McpServerScope::Project))
                 .then_some(ProjectApprovalStatus::GovernanceUnavailable),
             entry,
+            blocked_by: None,
             connection: None,
             registered_config: None,
             message: None,
@@ -252,15 +299,23 @@ impl McpServer {
         }
     }
 
-    fn approval_status_text(&self) -> Option<&'static str> {
-        self.project_approval.as_ref()?.describe_state()
+    fn governance_status_text(&self) -> Option<String> {
+        if let Some(reason) = &self.blocked_by {
+            return Some(blocked_by_policy(reason));
+        }
+        self.project_approval
+            .as_ref()?
+            .describe_state()
+            .map(str::to_owned)
     }
 
     fn is_available(&self) -> bool {
-        matches!(
-            self.project_approval,
-            None | Some(ProjectApprovalStatus::Approved)
-        ) && is_enabled_entry(&self.entry)
+        self.blocked_by.is_none()
+            && matches!(
+                self.project_approval,
+                None | Some(ProjectApprovalStatus::Approved)
+            )
+            && is_enabled_entry(&self.entry)
     }
 }
 
@@ -268,6 +323,8 @@ impl McpServer {
 struct State {
     /// 当前会话的服务器：配置文件条目在前、扩展注册的在后（`session_start` 决定顺序）。
     servers: Vec<McpServer>,
+    policy: PolicySnapshot,
+    policy_provider: Option<McpPolicyProvider>,
     /// `mcp.json` 读到的条目快照；`registered_servers` 用它判断扩展注册是否被配置覆盖。
     configured_entries: Vec<McpServerEntry>,
     /// 配置读取/校验错误（逐字），由 `/mcp` 与 `report_problems` 展示。
@@ -318,6 +375,8 @@ impl State {
         session.cancel();
         State {
             servers: Vec::new(),
+            policy: Ok(None),
+            policy_provider: None,
             configured_entries: Vec::new(),
             config_errors: Vec::new(),
             project_config: None,
@@ -347,6 +406,7 @@ impl State {
     fn from_options(options: &McpExtensionOptions) -> Self {
         State {
             credentials: options.credentials.clone(),
+            policy_provider: options.policy_provider.clone(),
             log_path: options.log_path.clone(),
             ..State::new()
         }
@@ -355,6 +415,17 @@ impl State {
 
 /// 共享状态的类型别名。
 type SharedState = Arc<Mutex<State>>;
+
+fn current_policy(state: &SharedState) -> PolicySnapshot {
+    let (provider, snapshot) = {
+        let guard = lock(state);
+        (guard.policy_provider.clone(), guard.policy.clone())
+    };
+    match provider {
+        Some(provider) => Ok(Some(provider())),
+        None => snapshot,
+    }
+}
 
 /// `Shared` 的非 `Send` future 别名（本地任务用）。
 type SharedLocal<T> = Shared<LocalBoxFuture<'static, T>>;
@@ -706,8 +777,8 @@ fn reaches_server(reach: &ReachesToolsResult, server: &str) -> bool {
 /// `with_error` 只影响 `failed`：列表项用 `true` 直接显示原因，详情用 `false` 以免与单独的
 /// `error` 文本重复。没有连接时一律是 `starting`（禁用的服务器优先显示 `disabled`）。
 fn describe_state(server: &McpServer, with_error: bool) -> String {
-    if let Some(status) = server.approval_status_text() {
-        return status.to_string();
+    if let Some(status) = server.governance_status_text() {
+        return status;
     }
     if !server.is_available() {
         return "disabled".to_string();
@@ -1126,6 +1197,11 @@ fn register_tools(
                             "MCP server \"{server}\" is disabled."
                         )));
                     };
+                    if let Some(reason) =
+                        policy_block_reason(&current_policy(&state), &current.entry)
+                    {
+                        return Err(McpTransportError::new(blocked_by_policy(&reason)));
+                    }
                     if !current.is_available() {
                         return Err(McpTransportError::new(format!(
                             "MCP server \"{server}\" is disabled."
@@ -1925,6 +2001,22 @@ fn start_connection(
             let _ = ready_sender.send(true);
             return;
         }
+        let policy = current_policy(&state);
+        let blocked = {
+            let mut guard = lock(&state);
+            guard.servers.iter_mut().any(|server| {
+                if server.entry.name != server_name || server.attempt != Some(attempt) {
+                    return false;
+                }
+                server.blocked_by = policy_block_reason(&policy, &server.entry);
+                server.blocked_by.is_some()
+            })
+        };
+        if blocked {
+            let _ = ready_sender.send(true);
+            emit_change(&local);
+            return;
+        }
         let connection = create_connection(&local, &state, &options, &server_name, attempt);
         let Some(connection) = connection else {
             let _ = ready_sender.send(true);
@@ -2613,12 +2705,14 @@ fn server_menu(state: &SharedState, name: &str) -> McpMenu {
         .as_ref()
         .map(|connection| connection.state());
     let mut items: Vec<SelectItem> = Vec::new();
-    if server.project_approval == Some(ProjectApprovalStatus::Pending) {
+    if server.blocked_by.is_none()
+        && server.project_approval == Some(ProjectApprovalStatus::Pending)
+    {
         items.push(
             SelectItem::with_label("approve", "Approve")
                 .with_description("saved to local settings"),
         );
-    } else if server.approval_status_text().is_some() {
+    } else if server.governance_status_text().is_some() {
         // Rejection or policy restrictions leave no connection actions available.
     } else if !is_enabled_entry(entry) {
         items.push(SelectItem::with_label("enable", "Enable").with_description(saved.clone()));
@@ -3489,8 +3583,8 @@ fn format_status(state: &SharedState) -> String {
                 .filter(|connection| connection.state() == ServerState::Connected)
                 .map(|connection| format!(", {} tools", connection.tools().len()))
                 .unwrap_or_default();
-            let state_text = if let Some(status) = server.approval_status_text() {
-                status.to_string()
+            let state_text = if let Some(status) = server.governance_status_text() {
+                status
             } else if !server.is_available() {
                 "disabled".to_string()
             } else {
@@ -3666,6 +3760,7 @@ fn registered_servers(
                 override_: None,
             },
             project_approval: None,
+            blocked_by: None,
             connection: None,
             registered_config: Some(registered_config),
             message: None,
@@ -3709,27 +3804,9 @@ async fn session_start(
     };
     let settings_env = ctx.mcp_settings_env();
     let mut servers: Vec<McpServer> = loaded.servers.iter().cloned().map(McpServer::new).collect();
-    let governance = servers
-        .iter()
-        .any(|server| server.project_approval.is_some())
-        .then(|| McpGovernance::load_standard(ctx.cwd()));
-    let snapshot = governance.as_ref().and_then(|result| result.as_ref().ok());
-    for server in &mut servers {
-        if server.project_approval.is_some() {
-            server.project_approval = Some(ProjectApprovalStatus::from_governance(
-                &server.entry,
-                snapshot,
-            ));
-        }
-    }
     {
         let mut guard = lock(state);
         guard.config_errors = loaded.errors.clone();
-        if let Some(Err(error)) = &governance {
-            guard
-                .config_errors
-                .push(format!("Could not load MCP governance: {error}"));
-        }
         guard.project_config = loaded.project_config.clone();
         guard.auto_enable_codemode = loaded.auto_enable_codemode.unwrap_or(true);
         guard.warned_unreachable = false;
@@ -3742,10 +3819,35 @@ async fn session_start(
         guard.configured_entries = loaded.servers.clone();
     }
     let (registered, overridden_notes) = registered_servers(&local.kiana, state);
+    servers.extend(registered);
+    let policy = match (&options.policy_provider, &options.policy) {
+        (Some(provider), _) => Ok(Some(provider())),
+        (None, Some(policy)) => Ok(Some(Arc::clone(policy))),
+        (None, None) => McpGovernance::load_standard(ctx.cwd())
+            .map(|governance| Some(Arc::new(governance)))
+            .map_err(|error| format!("Could not load MCP governance: {error}")),
+    };
+    let snapshot = policy.as_ref().ok().and_then(|policy| policy.as_deref());
+    for server in &mut servers {
+        server.blocked_by = policy_block_reason(&policy, &server.entry);
+        if server.project_approval.is_some() {
+            server.project_approval = Some(ProjectApprovalStatus::from_governance(
+                &server.entry,
+                snapshot,
+            ));
+        }
+    }
     {
         let mut guard = lock(state);
+        match &policy {
+            Err(error) => guard.config_errors.push(error.clone()),
+            Ok(Some(governance)) if !governance.conflicts().is_empty() => guard
+                .config_errors
+                .extend(governance.diagnostics().iter().cloned()),
+            _ => {}
+        }
+        guard.policy = policy.clone();
         guard.overridden = overridden_notes;
-        servers.extend(registered);
         guard.servers = servers;
     }
     let signal = lock(state).session.clone();
@@ -3786,12 +3888,12 @@ async fn session_start(
                     }
                 }),
             ));
-        } else if let Some(Ok(mut governance)) = governance
+        } else if let Ok(Some(governance)) = policy
             && let Err(error) = run_project_approvals(
                 &mut prompt,
                 ctx.cwd(),
                 &McpGovernancePaths::default(),
-                &mut governance,
+                &mut Arc::unwrap_or_clone(governance),
                 &loaded.servers,
                 |line| eprintln!("{line}"),
             )
@@ -3972,6 +4074,7 @@ async fn mcp_servers_change(
         return;
     }
     let (registered, overridden_notes) = registered_servers(&local.kiana, state);
+    let policy = current_policy(state);
     let mut removed: Vec<McpServer> = Vec::new();
     let mut added_names: Vec<String> = Vec::new();
     {
@@ -3994,7 +4097,8 @@ async fn mcp_servers_change(
             }
         }
         guard.servers = kept;
-        for server in registered {
+        for mut server in registered {
+            server.blocked_by = policy_block_reason(&policy, &server.entry);
             if !guard
                 .servers
                 .iter()
@@ -4585,6 +4689,7 @@ mod tests {
         McpServer {
             entry: entry(name, config),
             project_approval: None,
+            blocked_by: None,
             connection,
             registered_config: None,
             message: None,
