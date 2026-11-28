@@ -1,6 +1,6 @@
 # MCP 服务器
 
-本页讲什么：如何用 `kiana mcp` 配置和管理 MCP 服务器、`mcp.json` 写在哪里、stdio 与 Streamable HTTP 两种传输怎么填、OAuth 登录怎么走，以及 MCP 子进程的沙箱与环境变量规则。
+本页介绍 MCP 的配置作用域、项目批准与管理员策略、stdio 和 Streamable HTTP 传输、OAuth 登录，以及子进程的沙箱和环境变量规则。
 
 ## 快速开始
 
@@ -18,16 +18,17 @@ kiana mcp list
 kiana mcp login example
 ```
 
-`kiana mcp` 是不启动会话的管理入口：`add`/`remove` 直接改配置文件，`list`/`login` 会真实连接服务器，`logout` 删除已保存的凭据。命令退出码只有 `0` 与 `1`。
+`kiana mcp` 无需启动会话。`add` 和 `remove` 编辑配置，`list` 和 `login` 可连接服务器，`get` 查看生效配置，`logout` 删除已保存的 OAuth 凭据。退出码 `0` 表示成功或显示帮助，`2` 表示作用域或传输选项错误，`1` 表示其他失败。
 
 ## 配置文件与作用域
 
-MCP 服务器从两个 `mcp.json` 读取：
+MCP 配置按 `user` → `project` → `local` 的顺序合并。
 
 | 作用域 | 路径 | 何时读取 | 写入方式 |
 | --- | --- | --- | --- |
-| 全局 | `<agentDir>/mcp.json`，默认 `~/.kiana/agent/mcp.json` | 总是 | `kiana mcp add/remove`（默认） |
-| 项目 | `<cwd>/.kiana/mcp.json` | 只有项目受信任时 | `kiana mcp add/remove -l` |
+| `user`（用户全局） | `<agentDir>/mcp.json`，默认 `~/.kiana/agent/mcp.json` | 总是 | `--scope user`（默认） |
+| `project`（项目共享） | `<cwd>/.kiana/mcp.json` | 项目受信任时 | `--scope project` |
+| `local`（当前项目的本机私有配置） | `<agentDir>/mcp.local.json` | 总是，仅加载当前项目键 | `--scope local` |
 
 `<agentDir>` 可用 `KIANA_CODING_AGENT_DIR` 覆盖；项目配置目录名固定为 `.kiana`。
 
@@ -35,12 +36,12 @@ MCP 服务器从两个 `mcp.json` 读取：
 
 - `--approve` / `-a` 在本次运行中信任项目本地文件；`--no-approve` / `-na` 忽略它们。
 - 交互会话中的 `/trust` 可以保存信任决定，供后续会话使用。
-- `kiana mcp add -l` 会先写文件、再检查信任状态。项目未受信任时会提示该文件“在信任项目前会被忽略”，但命令仍返回 0。
-- `kiana mcp list/login/logout` 只把 `trust.json` 中明确的 `true` 当作受信任；读取 `trust.json` 失败会让命令返回 1。
+- `kiana mcp add --scope project` 写入后会检查信任状态。项目未受信任时会提示当前文件暂不生效，命令仍返回 `0`。
+- `kiana mcp list/get/login/logout` 依据 `trust.json` 中的信任决定读取项目共享配置。读取出错时返回 `1`。
 
 合并规则：
 
-- 先读全局，再读项目；同名项目条目替换全局条目。
+- 项目作用域中的完整条目替换同名用户条目。
 - 项目条目如果**没有** `command`、`url`、`type`，只作为覆盖条目，只能设置 `enabled`、`exposure`、`toolExposure`。例如在某个项目里关闭全局服务器：
   ```json
   {
@@ -49,9 +50,26 @@ MCP 服务器从两个 `mcp.json` 读取：
     }
   }
   ```
-- 项目文件里不允许设置 `auth`；带 `auth` 的服务器只能写在全局 `mcp.json`。
+- `mcp.local.json` 以规范化的项目绝对路径为顶层键，每个项目对象包含自己的 `mcpServers`。本机条目必须是完整定义，整条替换低优先级的同名条目。可把含 `env`、`headers` 或 `oauth.clientSecret` 的项目专用配置放在这里。
+- `auth.provider` 可用于用户和本机私有配置。项目共享文件中的 `auth` 会被拒绝。
 - 服务器名经 `-`/`_` 归一后不能与已有服务器命名空间冲突。
 - 扩展也可以通过 `kiana.registerMcpServer()` 注册服务器；这类条目的 `scope` 为 `extension`，改动不会写回文件。
+
+### 项目服务器批准
+
+受信任项目的共享服务器还需单独批准。交互会话启动时会提示处理待批准的服务器，可选择 **Approve**、**Approve all** 或 **Reject**。也可以在 `/mcp` 中处理待批准服务器。选择会保存到当前项目的 `.kiana/settings.local.json`。
+
+批准只读取 User 层的 `<agentDir>/settings.json` 与 Local 层的 `.kiana/settings.local.json`。仓库提供的 `.kiana/settings.json` 无权批准自身的 MCP 服务器。三项批准设置都位于 `permissions` 下。
+
+- `disabledMcpjsonServers` 中的拒绝优先于所有批准。
+- `enabledMcpjsonServers` 批准列出的服务器。`enableAllProjectMcpServers: true` 批准当前项目的全部共享服务器，仍受显式拒绝与管理员策略约束。`Approve all` 将此设置写入当前项目的 Local 层。
+- 其余服务器保持 `pending approval`。非交互会话继续运行并跳过这些服务器，`mcp list` 也只报告待批准状态。
+
+### 管理员策略
+
+`allowedMcpServers` 只从 System、Managed 或 Enterprise 层读取。`deniedMcpServers` 跨设置层合并。规则可写服务器名，或使用 `serverName`、`serverCommand`（匹配完整启动命令及参数）、`serverUrl`（支持 `*`）对象。配置了允许列表时，未命中的服务器会被阻止，空列表会阻止全部服务器。
+
+拒绝优先于允许。相互重叠的 allow 和 deny 规则会产生冲突诊断，`mcp list` 与 `/mcp` 会显示 `blocked by policy: <规则或原因>`。`mcp login` 在连接前检查策略，会话在启动时读取策略并在每次工具调用前用会话快照复核。
 
 ## `kiana mcp` 命令
 
@@ -66,7 +84,9 @@ kiana mcp add <server> [options] --url <url>
 
 | 选项 | 适用传输 | 说明 |
 | --- | --- | --- |
-| `-l`, `--local` | 两者 | 写入当前项目的 `.kiana/mcp.json`，而不是全局文件 |
+| `--scope <scope>` | 两者 | `user`（默认）、`project` 或 `local` |
+| `-l`, `--local` | 两者 | 已弃用，仍指向项目共享文件。共享配置用 `--scope project`，本机私有配置用 `--scope local` |
+| `--transport <type>` | 两者 | `stdio` 或 `http`。省略时根据启动命令或 URL 推断 |
 | `--url <url>` | HTTP | Streamable HTTP 服务器 URL；与 `--` 后的命令二选一 |
 | `--env <KEY=VALUE>` | stdio | 为子进程设置环境变量；可重复，同名后写覆盖先写 |
 | `--cwd <dir>` | stdio | 子进程工作目录；相对路径按会话工作目录解析 |
@@ -77,7 +97,7 @@ kiana mcp add <server> [options] --url <url>
 | `--oauth-callback-port <port>` | HTTP | 固定 OAuth 回调端口 |
 | `--oauth-client-name <name>` | HTTP | 动态注册时发送的 client name |
 | `--exposure <mode>` | 两者 | `codemode`（默认）/ `deferred` / `direct` / `hidden` |
-| `--description <text>` | 两者 | 服务器能力说明；出现在系统提示的 MCP 段（该段只列 `codemode`/`deferred` 服务器） |
+| `--description <text>` | 两者 | 服务器能力说明，符合条件时用作[系统提示中的服务器摘要](#系统提示中的服务器摘要) |
 
 示例：
 
@@ -98,26 +118,30 @@ kiana mcp add api \
   --url https://example.com/mcp \
   --bearer-token-env-var API_TOKEN
 
-# 只写项目配置
-kiana mcp add files -l -- npx -y @modelcontextprotocol/server-filesystem .
+# 写入项目共享配置
+kiana mcp add files --scope project -- npx -y @modelcontextprotocol/server-filesystem .
+
+# 写入当前项目的本机私有配置
+kiana mcp add private-api --scope local --transport http https://example.com/mcp
 ```
 
 约束与行为：
 
 - `--url` 与 `--` 后的命令必须二选一；同时提供会报错。
+- `--transport http` 也接受服务器名后的 URL。`--scope` 和 `--transport` 支持 `--flag value` 与 `--flag=value`。`sse` 会报错。
 - HTTP 专属选项（`--header`、`--bearer-token-env-var`、`--oauth-client-id`、`--oauth-client-secret`、`--oauth-callback-port`、`--oauth-client-name`）不能用于 stdio；stdio 专属选项（`--env`、`--cwd`）不能用于 `--url`。错误文本如 `--env only applies to stdio servers.`。
 - 参数与配置校验都在写文件之前完成；非法输入不会留下半个条目。
-- 写入是“读—改—写”：保留文件中的其它服务器、未知键、键序与缩进，文件末尾补一个换行。
+- 写入在文件锁内执行读、改、原子替换。其他服务器和项目的配置内容会保留，文件格式可能随写入调整。
 - `add` 成功后输出 `Added` 或 `Replaced`，并提示用 `kiana mcp list` 检查；没有 `Authorization` 头的 HTTP 服务器还会提示 `kiana mcp login <server>`。这条提示不看 `auth` 字段，配置了 `auth.provider` 的服务器应改用 `/login <provider>`。
-- **任何位置**出现 `--help` / `-h` 都会打印 `kiana mcp` 帮助并返回 0，不会写文件；即使它出现在 `--` 之后也一样。给 MCP 服务器传 `--help` 参数时要避开这一点。`kiana mcp`（无参数）和 `kiana mcp help` 也会打印帮助。
+- 第一个 `--` 之前的 `--help` 或 `-h` 会显示 MCP 帮助并退出。`--` 之后的参数原样传给服务器启动命令。`kiana mcp` 和 `kiana mcp help` 也会显示帮助。
 
 ### `remove`
 
 ```bash
-kiana mcp remove <server> [-l]
+kiana mcp remove <server> [--scope <scope>]
 ```
 
-`-l` 指定项目文件，否则操作全局文件。目标文件里没有该条目时，命令会重新加载配置，判断服务器是否定义在另一个作用域，并在错误信息里提示该加还是去掉 `--local`。
+`--scope` 与 `add` 的取值相同，默认 `user`。`-l` 和 `--local` 仍可指定项目共享文件，并会发出弃用警告。目标文件里没有条目时，若命令能在其他作用域找到它，错误会指出其来源文件。
 
 ### `list`
 
@@ -126,46 +150,66 @@ kiana mcp list
 kiana mcp list --json
 ```
 
-`list` 会为每个**启用**的服务器建立一次真实连接；`enabled: false` 的条目只报告 `disabled`，不连接。所有服务器并发推进，报告顺序与配置顺序一致。
+`list` 并发连接启用且通过治理检查的服务器，按生效配置顺序输出报告。禁用、待批准、被拒绝或被策略阻止的条目只报告状态。
 
 人类可读输出包含：服务器名、状态、exposure、作用域、传输描述、工具列表、错误。失败判定：
 
-- 配置文件读取/校验错误，或任一启用服务器最终状态不是 `connected`，退出码为 1。
-- 即使退出码为 1，完整报告仍会输出。
+- 配置读取或校验出错、服务器被拒绝或阻止、可连接的服务器未连通时，返回 `1` 并仍输出完整报告。
+- 只有 `connected`、`disabled` 或 `pending approval` 状态且配置有效时，返回 `0`。
 
 `--json` 输出顶层 `servers`、`errors`，以及项目未受信任且存在项目配置时的 `note`。`servers[]` 的关键字段：
 
 | 字段 | 说明 |
 | --- | --- |
-| `name` / `scope` / `source` | 服务器名、`global`/`project`/`extension`、定义文件路径或注册它的扩展 |
+| `name` / `scope` / `source` | 服务器名、`global`（对应 `--scope user`）/ `project` / `local` / `extension`、来源 |
 | `enabled` | 是否启用 |
 | `exposure` | 默认 exposure |
-| `transport` | stdio 显示命令与参数，HTTP 显示 URL |
-| `state` | `connecting`、`connected`、`disconnected`、`needs-auth`、`failed`、`closed`，或禁用的 `disabled` |
+| `transport` / `config` | 脱敏后的传输描述、环境变量、请求头和 OAuth 凭据字段 |
+| `state` | 连接状态，或 `disabled`、`pending approval`、`rejected`、`blocked` |
+| `approval` | 项目共享条目的批准状态，取值为 `allowed`、`denied` 或 `pending` |
+| `policy` | 策略状态，取值为 `allowed`、`denied` 或 `unspecified`。仅有旧式用户全局配置且无策略时可省略 |
+| `blockedBy` | 管理员策略或项目拒绝的原因 |
 | `tools` | 服务器返回的工具名 |
 | `toolExposure` | 与默认 exposure 不同的工具覆盖 |
 | `resources` | 服务器提供 resources 时为 `true` |
 | `error` | 未连接时的最近错误 |
 
+治理诊断可通过 JSON 顶层的 `diagnostics` 查看。同一配置和连接结果的 JSON 按稳定顺序输出。
+
+### `get`
+
+```bash
+kiana mcp get <server> [--json]
+```
+
+`get` 显示合并后生效的单台服务器配置和治理状态，无需建立连接。`--json` 返回一个与 `list` 条目同形的对象。无连接检查且通过治理时，`state` 为 `configured`。指定服务器不存在时返回 `1`。
+
+`list` 和 `get` 的文本及 JSON 输出将敏感环境变量、敏感请求头、`!command` 配置值和 `oauth.clientSecret` 显示为 `***`，同时遮盖能识别的敏感启动参数。显示的服务器 URL 移除用户信息、查询串和片段。脱敏只影响显示内容。
+
 ### `login` / `logout`
 
 ```text
-kiana mcp login <server> [--timeout <seconds>]
+kiana mcp login <server> [options]
 kiana mcp logout <server>
 ```
 
 - `login` 只适用于“使用 OAuth”的 HTTP 服务器：配置里有 `url`、没有 `auth`、且 `headers` 中没有名为 `Authorization` 的键（大小写不敏感）。
 - `--timeout` 是整次登录的秒数上限，默认 `300`，必须是正数。
+- `--oauth-scope <scope>` 覆盖配置中的请求 scope。多个 scope 用空格分隔并用引号包住整个值，服务器挑战要求的 scope 仍会合并进去。
+- `--oauth-callback-url <url>` 覆盖本次 OAuth 回调地址。可用回环地址，例如 `http://127.0.0.1:43210/callback`。
+- `--oauth-auth-server-metadata-url <url>` 覆盖本次授权服务器元数据文档地址，使用 HTTPS 或回环 HTTP。
 - `login` 会先连接：已经登录成功时直接输出 `Already signed in to MCP server "<name>" (<N> tools).` 并返回 0；连接失败但不是 `needs-auth` 时输出失败原因并返回 1。
 - 进入登录流程后，默认监听 `127.0.0.1` 的回环回调地址，打开浏览器完成授权码 + PKCE 流程。stdin 是终端时，也允许粘贴回调 URL；非交互环境只能等浏览器回调或超时。
 - 登录成功后重新连接并输出工具数；超时或未完成时报 `Sign-in to MCP server "<name>" was cancelled or not completed within <N> seconds.`。
 - `logout` 删除该服务器保存的 OAuth 凭据；没有凭据时输出 `No stored credentials for MCP server "<name>".` 并返回 0。对非 OAuth 服务器执行 `login`/`logout` 会报：`MCP server "<name>" does not use OAuth. Only HTTP servers without an Authorization header do.`
 
+三个 OAuth 选项都支持 `--flag value` 和 `--flag=value`，仅覆写本次登录的内存设置。`mcp.json` 与 `mcp.local.json` 保持原样。URL 必须是合法的 HTTP(S) 地址，空值或无效地址会在连接之前返回非零退出码，且不会写盘。
+
 ## `mcp.json` 参考
 
 顶层是 `mcpServers` 对象，键为服务器名。服务器名只允许字母、数字、`_`、`-`（`^[A-Za-z0-9_-]+$`）。
 
-顶层还可以有 `autoEnableCodemode`（boolean，默认 `true`）：任一启用的服务器使用 `codemode` exposure 时，MCP 扩展会在会话开始时自动激活 `codemode` 工具；设为 `false` 可关闭这一自动激活。项目文件里的同名键覆盖全局值。该键需要直接编辑 `mcp.json`，`kiana mcp add` 没有对应选项。
+配置对象还可以有 `autoEnableCodemode`（boolean，默认 `true`）：任一可用服务器使用 `codemode` exposure 时，MCP 扩展会在会话开始时自动激活 `codemode` 工具。`false` 会关闭自动激活。高优先级作用域中的同名键覆盖低优先级值。可直接编辑 `mcp.json` 或 `mcp.local.json` 中的当前项目对象。
 
 ```json
 {
@@ -207,7 +251,7 @@ kiana mcp logout <server>
 | `url` | string，必填 | 只接受 http/https |
 | `headers` | object<string,string> | 请求头；值可写 `${NAME}` 或 `!command` |
 | `oauth` | object | OAuth client 设置，见下文 |
-| `auth` | object | `{ "provider": "<name>" }`，用 Kiana provider 的 token 代替 OAuth；只允许写在全局文件 |
+| `auth` | object | `{ "provider": "<name>" }`，用 Kiana provider 的 token 代替 OAuth；可写在用户或本机私有配置 |
 | `type` | string | 可省略；`"http"` 或 `"streamable-http"` |
 
 `type: "sse"` 会被拒绝：`legacy SSE transport is not supported; use the streamable HTTP URL`。当前只支持 stdio 与 Streamable HTTP 两种传输。
@@ -219,7 +263,7 @@ kiana mcp logout <server>
 | `exposure` | `codemode` / `deferred` / `direct` / `hidden` | `codemode` | 默认工具暴露方式 |
 | `toolExposure` | object<tool, exposure> | — | 单个工具的 exposure 覆盖；精确名优先，其次按插入顺序匹配含 `*` 的模式 |
 | `enabled` | boolean | `true` | `false` 时保留条目但不连接 |
-| `description` | string | — | 服务器能力说明；系统提示的 MCP 段取它的第一行，单台上限 250 个字符；未配置时回退到服务器 `initialize` 返回的 instructions |
+| `description` | string | — | 服务器能力说明，见[系统提示中的服务器摘要](#系统提示中的服务器摘要) |
 | `timeout` | number | `60` | 每次请求的超时秒数，必须为正数 |
 | `enabledTools` / `enabled_tools` | string[] | — | 只启用匹配 glob 的工具（支持 `*`、`?`、`[]`、`**`；非法模式按字面量匹配） |
 | `disabledTools` / `disabled_tools` | string[] | — | 禁用匹配 glob 的工具；exclude 优先于 include |
@@ -260,7 +304,7 @@ kiana mcp logout <server>
 - 子进程环境不是“全量继承”，而是白名单 + 配置里的 `env`，见[沙箱与环境变量](#沙箱与环境变量)。
 - 单行 JSON-RPC 消息上限为 8 MiB；stdout 不是合法协议消息时按协议错误处理。
 - stderr 被捕获。连接失败时，错误信息会附带 stderr 尾部（最多 2,000 个 UTF-16 码元），`kiana mcp list` 会把它打印出来。
-- 服务器通过 MCP logging 发送的日志通知会追加到 `<agentDir>/mcp.log`；文件超过 5 MiB 时轮转到 `mcp.log.1`。
+- 服务器通过 MCP logging 发送的通知在脱敏后追加到 `<agentDir>/mcp.log`。落盘前会遮盖能识别的凭据，包括 token、私钥及 `*_SECRET=`、`*_TOKEN=`、`*_PASSWORD=` 赋值。日志仍按 5 MiB 阈值轮转到 `mcp.log.1`。
 - 进程关闭有分级超时：先尝试正常关闭，再强制终止；宿主正常退出时会清理登记的子进程组。
 
 ### Streamable HTTP
@@ -287,6 +331,12 @@ kiana mcp logout <server>
 - 只要有启用的服务器使用 `deferred`，MCP 扩展就会自动激活 `tool_search`；这个自动激活没有对应的关闭开关。
 - 因此默认的 `codemode` 服务器无需额外参数即可从 codemode 脚本调用；想让 MCP 工具直接出现在模型工具表中，才需要 `--exposure direct`（或 `toolExposure` 单独设置）。
 - 旧别名 `codemode-deferred` 在配置校验时按 `codemode` 处理。
+
+### 系统提示中的服务器摘要
+
+内置 MCP 扩展在 `BeforeAgentStart` 通过 `systemPromptSections` 写入 `mcp_servers`。该段列出已启用、通过治理检查且配置了 `codemode` 或 `deferred` 暴露方式的服务器，包括经 `toolExposure` 配置的方式。每台取非空 `description` 的首行，缺省时取已收到的 `initialize` 响应中 instructions 的首行。每台摘要最多 250 个 UTF-16 码元，整段最多 4096 个码元。纯 `direct` 或 `hidden` 服务器不出现在此段。
+
+扩展可以通过 `systemPromptSections` 设置命名段落。值为 `null` 时删除对应段落。没有符合条件的 MCP 服务器时，扩展会删除 `mcp_servers` 段落。
 
 ## OAuth
 
@@ -358,7 +408,7 @@ stdio 子进程默认只继承以下变量（`LC_*` 按前缀）：
 - 需要额外变量时，用 `--env KEY=VALUE` 或 `mcp.json` 的 `env` 显式列出。
 - 如果命令在子进程里找不到（`spawn ... ENOENT`），先检查它依赖的变量或可执行文件路径是否在 `PATH` 内。
 
-`env`、`headers`、`oauth.clientSecret` 的值支持 `${NAME}`（也支持 `$NAME`）与 `!command` 占位。环境变量模板每次读取；`!command` 的 stdout 会去掉首尾空白，空输出视为解析失败。模板中任一变量未设置或为空串都会让整个值解析失败。
+`env`、`headers`、`oauth.clientSecret` 的值支持 `${NAME}`（也支持 `$NAME`）与 `!command` 占位。环境变量模板每次读取，变量缺失或为空时解析失败。`!command` 子进程也先清空继承环境，再填入同一白名单。其 stdout 去掉首尾空白后作为值，空输出视为失败。解析失败时错误中的命令显示为 `<command>`。
 
 ## 会话内使用
 
@@ -404,15 +454,17 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 | `login` 报 `does not use OAuth` | 该服务器有 `auth` 或 `Authorization` 头；`auth` 用 `/login <provider>`，`Authorization` 服务器不需要 OAuth 登录 |
 | 登录超时 | 默认 300 秒；浏览器无法访问回环回调地址、回调端口被占用或授权未完成都会超时 |
 | 回调端口报 `EADDRINUSE` | 换 `oauth.callbackPort`，或去掉固定端口让系统分配 |
-| 项目服务器被忽略 | 项目未受信任；用 `--approve` 启动，或在会话中 `/trust`；`add -l` 的提示不代表已生效 |
+| 项目服务器被忽略 | 项目未受信任。用 `--approve` 启动会话，或通过 `/trust` 保存信任决定 |
+| 项目服务器显示 `pending approval` | 在交互会话中完成批准，或在用户及本机设置中检查 `permissions` 批准键 |
+| 服务器显示 `blocked by policy` | 查看 `mcp list` 中的规则标签和冲突诊断 |
 | `config error: server "..." ...` | JSON 形状或字段校验失败；按本页“校验规则”修正 |
 | MCP 工具不出现在模型工具表 | `codemode` 服务器的工具本来就不直接声明，要经 codemode 脚本调用；`autoEnableCodemode: false` 时还要手动启用 `codemode`。要直接声明给模型，改用 `--exposure direct`；`deferred` 工具由 `tool_search` 按需加载 |
 | MCP 工具被过滤 | 检查 `--exclude-tools`、`--no-tools`；使用普通 `--tools` 名单时确认 `codemode`/`tool_search` 也在名单里，并检查名单中是否出现了 `mcp__` 条目 |
 | 服务器连接被沙箱拒绝 | 后端不可用会 fail-closed；安装 bubblewrap，或显式设置 `KIANA_SANDBOX=none`（仅在你接受无沙箱时） |
 | `mcp.log` 很大 | 服务器 logging 通知持续写入；超过 5 MiB 会轮转到 `mcp.log.1`，可定期清理 |
 | `mcp-auth.json` 解析失败 | 凭据文件损坏时不会当作空表；修复/删除该文件后重新登录 |
-| `add` 只打印帮助、不写文件 | 任意位置的 `--help`/`-h` 都会触发帮助；从命令参数中移除 |
-| `list` 很慢 | 每个启用服务器都会真实连接；不可达服务器会等到超时。可先用 `--json` 或临时禁用条目定位 |
+| `add` 只打印帮助、不写文件 | 给服务器传的 `--help` 或 `-h` 应放在 `--` 之后 |
+| `list` 很慢 | 已启用且通过治理检查的服务器会真实连接，不可达服务器可能等到超时。可用 `get` 查看单台服务器的配置和治理状态 |
 
 当前实现边界：
 
@@ -420,7 +472,7 @@ MCP 工具注册为 `mcp__<server>__<tool>`：
 - 旧版 SSE 传输不支持；只支持 stdio 与 Streamable HTTP。
 - `kiana mcp list/login/logout` 不安装会话级默认沙箱，只认 `KIANA_SANDBOX_POLICY`（见上文）。
 - `mcp-auth.json` 是本地明文 JSON，没有系统密钥链集成。
-- 项目 `mcp.json` 不能设置 `auth`；需要 provider token 的服务器必须写在全局文件。
+- 需要 provider token 的服务器应写在用户或本机私有配置中。
 - 沙箱错误路径（如 `backendUnavailable`）在 MCP 侧表现为连接失败文本，没有独立的错误码字段。
 
 ## 相关页面

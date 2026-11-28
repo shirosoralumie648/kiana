@@ -66,7 +66,8 @@ use crate::mcp::config::{
 };
 use crate::mcp::index::{blocked_by_policy, governance_decision, policy_reason_label};
 use crate::mcp::oauth::{
-    McpOAuthCredentialStore, McpSignInError, McpSignInOptions, McpSignInPrompt, sign_in_mcp_server,
+    LoginOAuthOverrides, McpOAuthCredentialStore, McpOAuthSettings, McpSignInError,
+    McpSignInOptions, McpSignInPrompt, apply_login_oauth_overrides, sign_in_mcp_server,
 };
 use crate::mcp::runtime::{
     McpServerConnection, McpServerConnectionOptions, McpServerLog, create_default_transport,
@@ -80,6 +81,11 @@ const DEPRECATED_LOCAL_WARNING: &str =
 const VALID_SCOPES: &str = "user, project, local";
 const SCOPE_OPTIONS: &[(&str, OptionKind)] =
     &[("scope", OptionKind::Value), ("local", OptionKind::Flag)];
+const LOGIN_OAUTH_OPTIONS: &[&str] = &[
+    "oauth-scope",
+    "oauth-callback-url",
+    "oauth-auth-server-metadata-url",
+];
 
 /// `chalk.bold` / `chalk.dim` 是否生效（非 TTY 时是纯文本）。
 ///
@@ -119,8 +125,7 @@ fn dim(text: &str) -> String {
 /// `HELP`（逐字；chalk 着色只作用于 `Usage:`）。
 ///
 /// 文本是当前稳定契约：本文件的单元测试 `the_help_banner_matches_the_ts_text`
-/// 断言了首行、说明段、`-l` 行、bearer/OAuth 两行与末尾的 `--timeout` 行，改动换行或对齐
-/// 会破坏输出契约。
+/// 断言了首行、说明段、`-l` 行、bearer/OAuth 选项与末尾的 `--timeout` 行。
 /// `APP_NAME`/`CONFIG_DIR_NAME` 在运行时插值，因此帮助文本随应用名与配置目录名变化。
 fn help_text() -> String {
     format!(
@@ -130,7 +135,7 @@ fn help_text() -> String {
   {app} mcp remove <server> [--scope <scope>]
   {app} mcp list [--json]
   {app} mcp get <server> [--json]
-  {app} mcp login <server> [--timeout <seconds>]
+  {app} mcp login <server> [options]
   {app} mcp logout <server>
 
 Configure and check MCP servers and sign in to OAuth servers without starting a session.
@@ -169,6 +174,13 @@ Options for add:
 
 Other options:
   --json                  Print list or get output as JSON
+
+Options for login:
+  --oauth-scope <scope>   Override the requested OAuth scope for this sign-in
+  --oauth-callback-url <url>
+                          Override the OAuth callback URL for this sign-in
+  --oauth-auth-server-metadata-url <url>
+                          Override the authorization server metadata URL for this sign-in
   --timeout <seconds>     Time limit for the whole sign-in (default: 300)",
         usage = bold("Usage:"),
         app = APP_NAME,
@@ -526,7 +538,7 @@ impl ParsedOptions {
     }
 }
 
-/// 解析 `--name value` 选项。`scope` 和 `transport` 也支持 `--name=value`。
+/// 解析 `--name value` 选项。作用域、传输和登录的 OAuth 覆盖项也支持 `--name=value`。
 ///
 /// `max_positionals` 到达后其余全部是位置参数（`add <server> <command> --flag` 因此把
 /// `--flag` 交给子命令）。
@@ -563,6 +575,7 @@ fn parse_options(
         let name = &arg[2..];
         let (name, inline) = match name.split_once('=') {
             Some((name @ ("scope" | "transport"), value)) => (name, Some(value)),
+            Some((name, value)) if LOGIN_OAUTH_OPTIONS.contains(&name) => (name, Some(value)),
             _ => (name, None),
         };
         let kind = known
@@ -582,7 +595,10 @@ fn parse_options(
             value
         } else {
             index += 1;
-            match args.get(index).filter(|value| value.as_str() != "--") {
+            match args.get(index).filter(|value| {
+                value.as_str() != "--"
+                    && !(LOGIN_OAUTH_OPTIONS.contains(&name) && value.starts_with("--"))
+            }) {
                 Some(value) => value,
                 None if name == "scope" => {
                     error(&format!(
@@ -946,7 +962,12 @@ pub async fn run_mcp_command_with_governance_paths(
         "get" | "login" | "logout" => {
             let known: &[(&str, OptionKind)] = match command.as_str() {
                 "get" => &[("json", OptionKind::Flag)],
-                "login" => &[("timeout", OptionKind::Value)],
+                "login" => &[
+                    ("timeout", OptionKind::Value),
+                    ("oauth-scope", OptionKind::Value),
+                    ("oauth-callback-url", OptionKind::Value),
+                    ("oauth-auth-server-metadata-url", OptionKind::Value),
+                ],
                 _ => &[],
             };
             let parsed = match parse_options(rest, known, error.as_ref(), None) {
@@ -964,6 +985,20 @@ pub async fn run_mcp_command_with_governance_paths(
                     return 1;
                 }
             };
+            let oauth_overrides = LoginOAuthOverrides {
+                scope: parsed.value("oauth-scope"),
+                callback_url: parsed.value("oauth-callback-url"),
+                auth_server_metadata_url: parsed.value("oauth-auth-server-metadata-url"),
+            };
+            // Validate before the initial connection. Resolve configured secrets only if
+            // the server needs sign-in, just as when login has no overrides.
+            if command == "login"
+                && let Err(message) =
+                    apply_login_oauth_overrides(McpOAuthSettings::default(), &oauth_overrides)
+            {
+                error(&message);
+                return 1;
+            }
             let entry = loaded.servers.iter().find(|server| server.name == *name);
             let Some(entry) = entry else {
                 error(&format!(
@@ -1045,6 +1080,7 @@ pub async fn run_mcp_command_with_governance_paths(
                 &entry,
                 &connection,
                 &url,
+                &oauth_overrides,
                 timeout * 1000.0,
                 &options,
                 &credentials,
@@ -1885,6 +1921,7 @@ async fn login(
     entry: &McpServerEntry,
     connection: &McpServerConnection,
     url: &str,
+    oauth_overrides: &LoginOAuthOverrides<'_>,
     timeout_ms: f64,
     options: &McpCommandOptions,
     credentials: &Arc<McpOAuthCredentialStore>,
@@ -1921,7 +1958,10 @@ async fn login(
     // “粘贴回调 URL”的交互回填仅在 stdin 是终端、且调用方没有注入 `open_url` 时开启
     // （与 TS 的 `interactive = process.stdin.isTTY && options.openUrl === undefined` 一致）。
     let interactive = std::io::stdin().is_terminal() && options.open_url.is_none();
-    let settings = match connection.oauth_settings() {
+    let settings = match connection
+        .oauth_settings()
+        .and_then(|base| apply_login_oauth_overrides(base, oauth_overrides))
+    {
         Ok(settings) => settings,
         Err(message) => {
             error(&format!(
@@ -2054,6 +2094,11 @@ mod tests {
         assert!(help.contains("  -l, --local             Use .kiana/mcp.json in the current project instead of the global file"));
         assert!(help.contains("Send \"Authorization: Bearer ${NAME}\""));
         assert!(help.contains("OAuth client secret (may be ${NAME} or !command)"));
+        assert!(help.contains(
+            "Options for login:\n  --oauth-scope <scope>   Override the requested OAuth scope for this sign-in"
+        ));
+        assert!(help.contains("  --oauth-callback-url <url>\n"));
+        assert!(help.contains("  --oauth-auth-server-metadata-url <url>\n"));
         assert!(help.ends_with(
             "  --timeout <seconds>     Time limit for the whole sign-in (default: 300)"
         ));

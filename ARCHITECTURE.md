@@ -2120,6 +2120,7 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 全部精确 pin（`=x.y.z`），2026-10-26 用 `cargo info` 校验并由 `cargo check --workspace` 实际解析。
 未被任何 crate 引用的条目是惰性的（Cargo 不解析），保留它们是为了后续阶段不必临时选版本。
 - WP05（shell runtime）无新增依赖；下方 pin 表无变化。
+- WP17 MCP 治理复用 `kiana-sandbox` 的环境白名单。§2.2 列有 `kiana-mcp` 和 `kiana-config` 到 `kiana-sandbox` 的内部依赖边，第三方 pin 表无变化。
 
 | crate | 版本 | 特性 |
 |---|---|---|

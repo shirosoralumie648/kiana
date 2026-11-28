@@ -70,3 +70,13 @@
 2. 数据回滚：Work 账本备份 + session 文件不需要回滚（v3 不变）。
 3. 迁移失败：fail-closed，不启动写入；保留旧文档与备份。
 4. 若新版本写入了 v2 专属 Run，回滚旧版本前必须导出这些 Run 供人工审计。
+
+## 8. WP17 MCP 治理兼容与回滚
+
+WP17 无需迁移数据。原有用户与项目 `mcp.json` 保持可读，加载旧配置时不会重写文件。
+新增的配置存储只有 `<agentDir>/mcp.local.json`，新增的 settings 键只有
+`permissions.enableAllProjectMcpServers`。后者与已有的服务器批准和拒绝列表一起读取。
+受信任项目的共享服务器现按 User 和 Local 层的批准结果启用，未批准的服务器在非交互会话中保持待批准。
+
+删除 `<agentDir>/mcp.local.json` 即可回滚本机私有作用域，下一次加载恢复为用户和项目两层。
+如需保留本机条目以便恢复，可先备份该文件。保留 `.kiana/settings.local.json` 后，项目共享服务器继续按现有批准记录生效。恢复备份文件后，重新加载即可恢复本机条目。

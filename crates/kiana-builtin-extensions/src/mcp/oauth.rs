@@ -154,6 +154,56 @@ pub struct McpOAuthSettings {
     pub auth_server_metadata_url: Option<Url>,
 }
 
+/// OAuth flags that apply to a single CLI sign-in.
+#[derive(Debug, Default)]
+pub struct LoginOAuthOverrides<'a> {
+    pub scope: Option<&'a str>,
+    pub callback_url: Option<&'a str>,
+    pub auth_server_metadata_url: Option<&'a str>,
+}
+
+/// Validate and overlay CLI flags on the sign-in settings in memory.
+pub fn apply_login_oauth_overrides(
+    mut base: McpOAuthSettings,
+    overrides: &LoginOAuthOverrides<'_>,
+) -> Result<McpOAuthSettings, String> {
+    if let Some(scope) = overrides.scope {
+        if kiana_json::js_string::js_trim(scope).is_empty() {
+            return Err("--oauth-scope must not be empty.".to_string());
+        }
+        base.scope = Some(scope.to_owned());
+    }
+    if let Some(value) = overrides.callback_url {
+        parse_login_oauth_url("--oauth-callback-url", value)?;
+        base.callback_url = Some(value.to_owned());
+    }
+    if let Some(value) = overrides.auth_server_metadata_url {
+        let url = parse_login_oauth_url("--oauth-auth-server-metadata-url", value)?;
+        base.auth_server_metadata_url = Some(
+            kiana_mcp::oauth::flow::secure_endpoint(url.as_str()).map_err(|_| {
+                "--oauth-auth-server-metadata-url must use HTTPS or loopback HTTP.".to_string()
+            })?,
+        );
+    }
+    Ok(base)
+}
+
+fn parse_login_oauth_url(flag: &str, value: &str) -> Result<Url, String> {
+    if value
+        .split_once("://")
+        .is_some_and(|(_, authority)| !authority.starts_with('/') && !authority.is_empty())
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control() || byte == b'\\')
+        && let Ok(url) = Url::parse(value)
+        && matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+    {
+        return Ok(url);
+    }
+    Err(format!("{flag} must be a valid HTTP or HTTPS URL."))
+}
+
 /// 回环回调服务器的监听参数。TS: `oauth.ts#CallbackSettings`（不导出）。
 #[derive(Debug, Clone)]
 struct CallbackSettings {

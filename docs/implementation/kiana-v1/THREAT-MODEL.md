@@ -75,3 +75,28 @@
 - 安全负例不得使用 `--permission-mode bypass` 证明默认安全。
 - E2E 必须包含“凭据不存在/不可读”的 fixture，不得使用真实凭据。
 - 引擎/安全地板/无 UI/用户 Reject 写审计（JSONL）；子代理拒绝只进入子代理转录（无父会话 JSONL），审计失败不得阻断安全拒绝。
+
+## 7. 仓库不得自我批准项目 MCP server
+
+项目共享的 `.kiana/mcp.json` 可以声明 stdio 命令或远程端点。读取这份文件以项目信任为前提，
+会话启动该服务器还须用户批准。批准只采信 User 层和 Local 层，项目共享的
+`.kiana/settings.json` 无法通过 `enabledMcpjsonServers` 或
+`enableAllProjectMcpServers` 授予批准。显式拒绝优先于批准，管理员策略仍可阻止已批准条目。
+这条边界以 `.kiana/settings.local.json` 由用户在本机维护为前提，加载器按路径识别 Local 层。
+
+交互选择保存到 `.kiana/settings.local.json`。非交互会话跳过待批准服务器并继续运行。
+`mcp_approval` 覆盖共享设置自批失败、用户批准和无 UI 时维持待批准的行为。
+
+## 8. MCP 凭据与子进程环境防外泄
+
+- stdio 和 `!command` 子进程清空继承环境，并由 `kiana-sandbox` 的同一白名单重建环境。
+  stdio 可通过服务器 `env` 显式传值。配置命令的错误以 `<command>` 代替原命令文本。
+- `mcp list` 和 `mcp get` 的文本及 JSON 输出将敏感环境变量、请求头、
+  `oauth.clientSecret` 和 `!command` 配置值显示为 `***`，并移除服务器 URL 中的用户信息、
+  查询串和片段。`mcp.log` 在追加前对可识别凭据脱敏，包括常见 token、私钥及
+  `*_SECRET=`、`*_TOKEN=`、`*_PASSWORD=` 赋值。
+- 配置写入在文件锁下原子替换并拒绝符号链接。Unix 上 `mcp.local.json` 写入后为
+  `0600`，用户 `mcp.json` 与 MCP 批准写入的 `settings.local.json` 新建时为
+  `0600`，已有文件保留原权限。项目共享的 `mcp.json` 新建时为 `0644`，适合共享服务器定义。
+- `mcp_redaction`、`mcp_log`、`mcp_local_scope` 和 `resolve_config_value` 覆盖脱敏、
+  私有配置文件权限与配置命令的环境隔离。
