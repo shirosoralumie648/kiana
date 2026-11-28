@@ -8,7 +8,13 @@ impl Core {
 
     pub(super) fn prompt_templates_snapshot(&self) -> Vec<PromptTemplate> {
         self.refresh_command_sources_from_loader();
-        lock(&self.commands).prompts.clone()
+        let mut prompts = lock(&self.commands).prompts.clone();
+        for builtin in kiana_resources::prompts::builtin_prompt_templates() {
+            if !prompts.iter().any(|prompt| prompt.name == builtin.name) {
+                prompts.push(builtin);
+            }
+        }
+        prompts
     }
 
     /// `_expandSkillCommand`（技能来自命令快照）：`/skill:<name> [args]` → `<skill>` 块。

@@ -91,6 +91,8 @@ pub struct SubagentParentContext {
     /// 父会话的 `shellCommandPrefix`：`bash` 实际执行 `prefix + "\n" + command`，
     /// 权限检查必须看到同一份文本。
     pub shell_command_prefix: Option<String>,
+    /// 父会话已渲染的项目指令，没有指令文件时为 `None`。
+    pub project_context: Option<String>,
     /// MCP 工具名 → annotations 快照。子代理权限引擎据此执行
     /// destructive/openWorld 的强制确认与 read-only 模式的 readOnlyHint 放宽。
     pub mcp_annotations:
@@ -120,6 +122,7 @@ impl std::fmt::Debug for SubagentParentContext {
             .field("provider_capabilities", &self.provider_capabilities)
             .field("custom_tools", &self.custom_tools)
             .field("shell_command_prefix", &self.shell_command_prefix)
+            .field("project_context", &self.project_context.is_some())
             .field("mcp_annotations", &self.mcp_annotations)
             .finish()
     }
@@ -144,6 +147,7 @@ impl SubagentParentContext {
             provider_capabilities: ProviderCapabilities::default(),
             custom_tools: Vec::new(),
             shell_command_prefix: None,
+            project_context: None,
             mcp_annotations: std::collections::BTreeMap::new(),
             run_hook: None,
             hook_transcript_path: None,
@@ -180,6 +184,12 @@ impl SubagentParentContext {
     pub fn with_shell_command_prefix(mut self, prefix: impl Into<String>) -> Self {
         let prefix = prefix.into();
         self.shell_command_prefix = (!prefix.is_empty()).then_some(prefix);
+        self
+    }
+
+    /// 设置父会话已渲染的项目指令快照。
+    pub fn with_project_context(mut self, context: Option<String>) -> Self {
+        self.project_context = context;
         self
     }
 }
@@ -745,7 +755,7 @@ impl SubagentRuntime {
         self.options.approval.is_headless()
     }
 
-    /// system prompt：定义 prompt + 预加载技能声明。
+    /// 依次拼接定义提示词、预加载技能和允许继承的项目指令。
     pub fn system_prompt(&self) -> String {
         let mut prompt = self.definition.prompt.clone();
         if !self.definition.skills.is_empty() {
@@ -756,10 +766,16 @@ impl SubagentRuntime {
                 prompt.push('\n');
             }
         }
+        if !self.omit_claude_md()
+            && let Some(context) = &self.parent.project_context
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(context);
+        }
         prompt
     }
 
-    /// 是否应省略父会话的 CLAUDE.md 上下文。
+    /// 是否应省略父会话的项目指令。
     pub fn omit_claude_md(&self) -> bool {
         self.definition.omit_claude_md
     }

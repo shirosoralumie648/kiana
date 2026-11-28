@@ -49,8 +49,12 @@ impl AgentSession {
             .as_ref()
             .map(|policy| policy.mode)
             .unwrap_or(PermissionMode::Default);
+        let files = self.resource_loader().get_agents_files().agents_files;
+        let project_context = (!files.is_empty())
+            .then(|| kiana_resources::system_prompt::render_project_context(&files));
         let mut context =
-            crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools);
+            crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools)
+                .with_project_context(project_context);
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
         let notify_warning = Arc::new(move |event: HookEvent, message| {

@@ -35,8 +35,11 @@
 //! `read_dir` 失败）被静默跳过，不产生诊断。
 
 pub mod args;
+pub mod builtin;
 pub mod expand;
 pub mod substitute;
+
+pub use builtin::builtin_prompt_templates;
 
 use kiana_core::diagnostics::ResourceDiagnostic;
 use kiana_core::frontmatter::parse_frontmatter;
@@ -49,9 +52,9 @@ use crate::skills::{
     resolve_path_default, resolve_path_trimmed, warning,
 };
 
-/// 一个从 Markdown 文件加载的提示模板。TS: `prompt-templates.ts#PromptTemplate`。
+/// 一个提示模板。TS: `prompt-templates.ts#PromptTemplate`。
 ///
-/// 不变量：
+/// 从 Markdown 文件加载时遵循以下约定：
 /// - `name` 只由文件名决定（去掉末尾 `.md`），与 frontmatter 内容无关；
 /// - `content` 是 frontmatter 之后的正文原文，尚未代入参数；
 /// - `description` 在 frontmatter 没有非空 `description` 时回退到正文第一条非空行，
@@ -69,7 +72,7 @@ pub struct PromptTemplate {
     pub content: String,
     /// 来源信息。
     pub source_info: SourceInfo,
-    /// 模板文件的绝对路径。
+    /// 模板文件的绝对路径，内置模板使用 `builtin:` 合成路径。
     pub file_path: String,
 }
 

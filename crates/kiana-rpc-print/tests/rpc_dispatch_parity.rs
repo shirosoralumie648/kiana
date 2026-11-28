@@ -27,7 +27,9 @@ use kiana_ai::types::{
     ModelInputModality, ModelThinkingLevel, UserContent, UserMessage, UserRole,
 };
 use kiana_compaction::compaction::CompactionResult;
-use kiana_core::source_info::{SourceInfo, SourceOrigin, SourceScope};
+use kiana_core::source_info::{
+    SourceInfo, SourceOrigin, SourceScope, SyntheticSourceInfoOptions, create_synthetic_source_info,
+};
 use kiana_ext_api::events::{ForkPosition, InputSource, UserBashEvent, UserBashEventResult};
 use kiana_ext_api::tool_result::BashResult;
 use kiana_ext_api::types::{
@@ -2260,17 +2262,34 @@ async fn get_commands_orders_extension_prompt_skill() {
     local
         .run_until(async {
             let harness = harness();
+            let path = "builtin:init";
+            let init = PromptTemplate {
+                file_path: path.to_string(),
+                source_info: create_synthetic_source_info(
+                    path,
+                    SyntheticSourceInfoOptions {
+                        source: "builtin".to_string(),
+                        ..Default::default()
+                    },
+                ),
+                ..prompt_template("init")
+            };
+            harness.facade.state().prompt_templates.push(init);
             start(&harness).await;
             send(&harness.server, r#"{"id":"c","type":"get_commands"}"#).await;
             let record = harness.stdout.response_for("c").expect("response");
             let commands = record["data"]["commands"].as_array().expect("commands");
-            assert_eq!(commands.len(), 3);
+            assert_eq!(commands.len(), 4);
             assert_eq!(commands[0]["name"], json!("cmd"));
             assert_eq!(commands[0]["source"], json!("extension"));
             assert_eq!(commands[1]["name"], json!("template"));
             assert_eq!(commands[1]["source"], json!("prompt"));
-            assert_eq!(commands[2]["name"], json!("skill:myskill"));
-            assert_eq!(commands[2]["source"], json!("skill"));
+            assert_eq!(commands[2]["name"], json!("init"));
+            assert_eq!(commands[2]["source"], json!("prompt"));
+            assert_eq!(commands[2]["sourceInfo"]["path"], json!("builtin:init"));
+            assert_eq!(commands[2]["sourceInfo"]["source"], json!("builtin"));
+            assert_eq!(commands[3]["name"], json!("skill:myskill"));
+            assert_eq!(commands[3]["source"], json!("skill"));
             let keys: Vec<&str> = commands[0]
                 .as_object()
                 .unwrap()
