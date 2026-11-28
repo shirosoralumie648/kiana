@@ -202,6 +202,16 @@ impl Core {
             return level;
         }
         let settings = self.settings_manager.get_settings();
+        let has_explicit_always_thinking = self
+            .settings_manager
+            .resolved()
+            .origin("alwaysThinkingEnabled")
+            .is_some_and(|source| {
+                source != kiana_config::settings::layers::ConfigLayerSource::Builtin
+            });
+        if settings.default_thinking_level.is_none() && !has_explicit_always_thinking {
+            return self.agent.thinking_level();
+        }
         let (level, warning) = effective_default_thinking_level(&settings, target);
         if let Some(warning) = warning {
             let mut snapshot = lock(&self.config_snapshot);

@@ -317,7 +317,7 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             provider: Some("mock-provider".to_string()),
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "mock-1".to_string(),
-                context_window: Some(4_000),
+                context_window: Some(6_000),
                 max_tokens: Some(100),
                 ..Default::default()
             }]),
@@ -387,11 +387,11 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
             "A、B 两个小 prompt 必须真正派发到 faux provider，不能在 precheck 阶段被重复工具声明挡掉"
         );
         harness.session.set_active_work(Some(WorkId(1)));
-        // 超过 4000 token 窗口，触发 ensure_request_fits_context 的 overflow 压缩。
+        // 超过 6000 token 窗口，触发 ensure_request_fits_context 的 overflow 压缩。
         harness
             .session
             .prompt(
-                format!("{}current-token-999", "filler ".repeat(3000)),
+                format!("{}current-token-999", "filler ".repeat(4000)),
                 PromptOptions::default(),
             )
             .await
@@ -444,7 +444,7 @@ async fn overflow_compaction_keeps_the_work_scope_and_revision_honest() {
         assert!(revision.focus_applied, "{revision:?}");
         assert!(
             harness.get_pending_response_count() < 6,
-            "overflow 后的压缩摘要必须真正派发到 faux provider；最终的大请求仍受 4000-token 窗口限制"
+            "overflow 后的压缩摘要必须真正派发到 faux provider；最终的大请求仍受 6000-token 窗口限制"
         );
         let llm = (harness.agent.convert_to_llm())(requests.last().expect("request").clone());
         assert_eq!(
