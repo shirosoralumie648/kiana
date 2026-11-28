@@ -8,8 +8,8 @@
 //!
 //! `web_fetch` 只依赖网络与 SSRF 校验，默认激活。
 //!
-//! `web_search` 需要 `BRAVE_API_KEY`/`GOOGLE_CSE_API_KEY`+`GOOGLE_CSE_CX`/
-//! `BING_API_KEY` 之一：**注册时**按环境变量决定 `default_active`，有 key 才默认激活，
+//! `web_search` 从 `web.search` 读取凭据，并回退到 `BRAVE_API_KEY`、
+//! `GOOGLE_CSE_API_KEY` + `GOOGLE_CSE_CX` 或 `BING_API_KEY`。有凭据才默认激活，
 //! 避免没有 key 的会话多出永远失败的工具。需要强制启用/禁用时仍可用
 //! `--tools web_search` / `--exclude-tools web_search` 覆盖。
 //!
@@ -18,17 +18,23 @@
 //! WebFetch 的每个 URL 都经过 `fetch::fetch_urls` 的三层 SSRF 校验；本模块不直接
 //! 调用传输层。WebSearch 的端点来自引擎常量/配置，不做 DNS 预解析。
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kiana_agent_core::types::{AgentToolError, AgentToolResult, AgentToolUpdateCallback};
 use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
+use kiana_config::settings::schema::WebSearchSettings;
+use kiana_core::event_bus::Unsubscribe;
+use kiana_ext_api::events::{ExtensionEventKind, ExtensionHandler};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::{ExtensionApi, ExtensionFactory, InlineExtension};
 use serde::Serialize;
@@ -42,10 +48,12 @@ use crate::web::fetch::{
 use crate::web::http::{RedirectUrlCheck, ReqwestWebTransport, WebTransport, is_redirect};
 use crate::web::search::{
     BingSearchEngine, BraveSearchEngine, GoogleCseEngine, SearchChain, SearchEngine, SearchQuery,
+    SearchRecency,
 };
 
 const EXTRACTION_FALLBACK_CHARS: usize = 200;
 const MAX_QUOTE_CHARS: usize = 125;
+const DEFAULT_SEARCH_MAX_USES: usize = 8;
 
 /// Model backend for prompt-guided extraction from fetched Markdown.
 #[async_trait]
@@ -59,10 +67,71 @@ pub trait ExtractionModel: Send + Sync {
     ) -> Result<String, String>;
 }
 
-/// Dependencies and limits used by `web_fetch`.
+/// Credentials and per-turn quota for `web_search`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebSearchConfig {
+    pub brave_api_key: Option<String>,
+    pub google_cse_api_key: Option<String>,
+    pub google_cse_cx: Option<String>,
+    pub bing_api_key: Option<String>,
+    pub max_uses: usize,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            brave_api_key: None,
+            google_cse_api_key: None,
+            google_cse_cx: None,
+            bing_api_key: None,
+            max_uses: DEFAULT_SEARCH_MAX_USES,
+        }
+    }
+}
+
+impl From<WebSearchSettings> for WebSearchConfig {
+    fn from(settings: WebSearchSettings) -> Self {
+        Self::default().with_settings(settings)
+    }
+}
+
+impl WebSearchConfig {
+    fn with_settings(self, settings: WebSearchSettings) -> Self {
+        Self {
+            brave_api_key: settings.brave_api_key.or(self.brave_api_key),
+            google_cse_api_key: settings.google_cse_api_key.or(self.google_cse_api_key),
+            google_cse_cx: settings.google_cse_cx.or(self.google_cse_cx),
+            bing_api_key: settings.bing_api_key.or(self.bing_api_key),
+            max_uses: settings
+                .max_uses
+                .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+                .unwrap_or(self.max_uses),
+        }
+    }
+
+    fn with_env(&self, read_env: impl Fn(&str) -> Option<String>) -> Self {
+        let resolve = |configured: &Option<String>, env_name| {
+            configured
+                .as_ref()
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+                .or_else(|| read_env(env_name).filter(|value| !value.trim().is_empty()))
+        };
+        Self {
+            brave_api_key: resolve(&self.brave_api_key, "BRAVE_API_KEY"),
+            google_cse_api_key: resolve(&self.google_cse_api_key, "GOOGLE_CSE_API_KEY"),
+            google_cse_cx: resolve(&self.google_cse_cx, "GOOGLE_CSE_CX"),
+            bing_api_key: resolve(&self.bing_api_key, "BING_API_KEY"),
+            max_uses: self.max_uses,
+        }
+    }
+}
+
+/// Dependencies and limits used by the Web tools.
 #[derive(Clone)]
 pub struct WebToolRuntime {
     pub transport: Arc<dyn WebTransport>,
+    pub search_config: WebSearchConfig,
     pub extraction: Option<Arc<dyn ExtractionModel>>,
     pub binary_dir: Option<PathBuf>,
     /// Extract only when the Markdown exceeds this many Unicode characters.
@@ -84,6 +153,7 @@ impl WebToolRuntime {
         static TRANSPORT: OnceLock<Arc<dyn WebTransport>> = OnceLock::new();
         Self {
             transport: Arc::clone(TRANSPORT.get_or_init(|| Arc::new(ReqwestWebTransport::new()))),
+            search_config: WebSearchConfig::default(),
             extraction: None,
             binary_dir: None,
             extract_threshold_chars: 200,
@@ -107,12 +177,57 @@ pub fn web_tools_extension_with_redirect_url_check(
     ))
 }
 
-/// Register the Web tools with injected `web_fetch` dependencies.
+/// Register the Web tools with injected dependencies.
 pub fn web_tools_extension_with_runtime(runtime: WebToolRuntime) -> InlineExtension {
     let factory: ExtensionFactory = Arc::new(move |kiana: Arc<dyn ExtensionApi>| {
         let runtime = runtime.clone();
         Box::pin(async move {
-            kiana.register_tool(web_search_tool_definition());
+            let turn_usage = Arc::new(AtomicUsize::new(0));
+            kiana.register_tool(web_search_tool_definition_with_runtime(
+                &runtime.search_config,
+                Arc::clone(&runtime.transport),
+                Arc::clone(&turn_usage),
+            ));
+            let _ = kiana.on(
+                ExtensionEventKind::TurnStart,
+                ExtensionHandler::Standard(Arc::new({
+                    let turn_usage = Arc::clone(&turn_usage);
+                    move |_, _| {
+                        turn_usage.store(0, Ordering::Relaxed);
+                        Box::pin(async { Ok(None) })
+                    }
+                })),
+            );
+            // Read merged settings once the session API is bound.
+            let session_start = Rc::new(Cell::<Option<Unsubscribe>>::new(None));
+            session_start.set(Some(kiana.on(
+                ExtensionEventKind::SessionStart,
+                ExtensionHandler::Standard(Arc::new({
+                    let kiana = Arc::clone(&kiana);
+                    let config = runtime.search_config.clone();
+                    let transport = Arc::clone(&runtime.transport);
+                    let session_start = Rc::clone(&session_start);
+                    move |_, _| {
+                        if let Some(settings) = kiana.get_settings().web.and_then(|web| web.search)
+                        {
+                            let session_config = config.clone().with_settings(settings);
+                            if session_config != config {
+                                kiana.register_tool(web_search_tool_definition_with_runtime(
+                                    &session_config,
+                                    Arc::clone(&transport),
+                                    Arc::clone(&turn_usage),
+                                ));
+                                // Sync the new definition while the API handle is still live.
+                                kiana.get_all_tools();
+                            }
+                        }
+                        if let Some(unsubscribe) = session_start.take() {
+                            unsubscribe();
+                        }
+                        Box::pin(async { Ok(None) })
+                    }
+                })),
+            )));
             kiana.register_tool(web_fetch_tool_definition_with_runtime(runtime));
         })
     });
@@ -131,14 +246,15 @@ pub fn web_tools_extension_with_runtime(runtime: WebToolRuntime) -> InlineExtens
 /// Brave 只需 `BRAVE_API_KEY`；Google CSE 需要 `GOOGLE_CSE_API_KEY` +
 /// `GOOGLE_CSE_CX` 成对出现；Bing 只需 `BING_API_KEY`。
 pub fn search_api_key_configured() -> bool {
-    fn present(name: &str) -> bool {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty())
-    }
-    present("BRAVE_API_KEY")
-        || present("BING_API_KEY")
-        || (present("GOOGLE_CSE_API_KEY") && present("GOOGLE_CSE_CX"))
+    search_api_key_configured_with(&WebSearchConfig::default())
+}
+
+/// Whether settings and environment variables enable any search engine.
+pub fn search_api_key_configured_with(config: &WebSearchConfig) -> bool {
+    let resolved = config.with_env(|name| std::env::var(name).ok());
+    resolved.brave_api_key.is_some()
+        || resolved.bing_api_key.is_some()
+        || (resolved.google_cse_api_key.is_some() && resolved.google_cse_cx.is_some())
 }
 
 fn tool_error(message: impl Into<String>) -> AgentToolError {
@@ -175,6 +291,26 @@ fn object_schema(properties: Value, required: Vec<&str>) -> Value {
 
 /// `web_search` 工具定义。
 pub fn web_search_tool_definition() -> ToolDefinition {
+    web_search_tool_definition_with_executor(WebSearchExecutor {
+        chain: build_search_chain(),
+        max_uses: DEFAULT_SEARCH_MAX_USES,
+        turn_usage: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+fn web_search_tool_definition_with_runtime(
+    config: &WebSearchConfig,
+    transport: Arc<dyn WebTransport>,
+    turn_usage: Arc<AtomicUsize>,
+) -> ToolDefinition {
+    web_search_tool_definition_with_executor(WebSearchExecutor {
+        chain: build_search_chain_with(config, transport),
+        max_uses: config.max_uses,
+        turn_usage,
+    })
+}
+
+fn web_search_tool_definition_with_executor(executor: WebSearchExecutor) -> ToolDefinition {
     ToolDefinition {
         name: "web_search".to_string(),
         label: "Web Search".to_string(),
@@ -187,6 +323,17 @@ pub fn web_search_tool_definition() -> ToolDefinition {
             serde_json::json!({
                 "query": {"type": "string", "description": "Search query"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "allowed_domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Only include results from these domains and their subdomains"
+                },
+                "blocked_domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exclude results from these domains and their subdomains"
+                },
+                "recency": {"type": "string", "enum": ["day", "week", "month", "year"]},
             }),
             vec!["query"],
         ),
@@ -198,11 +345,10 @@ pub fn web_search_tool_definition() -> ToolDefinition {
         namespace: None,
         reaches_tools: None,
         annotations: None,
-        // 注册时按环境变量决定：至少配置一个官方搜索 API key 才默认激活。
-        default_active: Some(search_api_key_configured()),
+        default_active: Some(!executor.chain.ordered_ids().is_empty()),
         prepare_loadout: None,
         execution_mode: None,
-        execute: Arc::new(WebSearchExecutor),
+        execute: Arc::new(executor),
         render_call: None,
         render_result: None,
     }
@@ -254,7 +400,93 @@ fn web_fetch_tool_definition_with_runtime(runtime: WebToolRuntime) -> ToolDefini
     }
 }
 
-struct WebSearchExecutor;
+struct WebSearchExecutor {
+    chain: SearchChain,
+    max_uses: usize,
+    turn_usage: Arc<AtomicUsize>,
+}
+
+impl WebSearchExecutor {
+    async fn search(&self, params: Value) -> Result<AgentToolResult<Value>, AgentToolError> {
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .ok_or_else(|| tool_error("web_search requires a non-empty `query`"))?;
+        let mut query = SearchQuery::new(query);
+        if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
+            query.limit = limit.clamp(1, 20) as usize;
+        }
+        query.allowed_domains = search_domains_from_params(&params, "allowed_domains")?;
+        query.blocked_domains = search_domains_from_params(&params, "blocked_domains")?;
+        query.validate_domain_filters().map_err(tool_error)?;
+        if let Some(recency) = params.get("recency") {
+            query.recency = Some(
+                SearchRecency::parse(recency.as_str().unwrap_or_default()).map_err(tool_error)?,
+            );
+        }
+
+        if self
+            .turn_usage
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < self.max_uses).then(|| used + 1)
+            })
+            .is_err()
+        {
+            let code = "web_search_max_uses_exceeded";
+            let mut result = text_result(
+                format!(
+                    "{code}: web_search reached max_uses = {} for this turn",
+                    self.max_uses
+                ),
+                serde_json::json!({"code": code, "max_uses": self.max_uses}),
+            );
+            result.is_error = Some(true);
+            return Ok(result);
+        }
+
+        let response = self
+            .chain
+            .run(&query)
+            .await
+            .map_err(|error| tool_error(error.to_string()))?;
+        let mut text = String::new();
+        for (index, result) in response.results.iter().enumerate() {
+            text.push_str(&format!(
+                "{}. {}\n   {}\n   {}\n",
+                index + 1,
+                result.title,
+                result.url,
+                result.snippet
+            ));
+        }
+        if text.is_empty() {
+            text.push_str("(no results)");
+        }
+        Ok(text_result(
+            text,
+            serde_json::to_value(&response).unwrap_or(Value::Null),
+        ))
+    }
+}
+
+fn search_domains_from_params(params: &Value, name: &str) -> Result<Vec<String>, AgentToolError> {
+    let Some(domains) = params.get(name) else {
+        return Ok(Vec::new());
+    };
+    domains
+        .as_array()
+        .ok_or_else(|| tool_error(format!("`{name}` must be an array of strings")))?
+        .iter()
+        .map(|domain| {
+            domain
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| tool_error(format!("`{name}` must contain strings")))
+        })
+        .collect()
+}
 
 #[async_trait]
 impl ToolDefinitionExecute for WebSearchExecutor {
@@ -266,75 +498,39 @@ impl ToolDefinitionExecute for WebSearchExecutor {
         _on_update: Option<AgentToolUpdateCallback>,
         _ctx: Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
     ) -> kiana_ext_api::BoxFuture<'a, Result<AgentToolResult<Value>, AgentToolError>> {
-        Box::pin(async move {
-            let work = async {
-                let query = params
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|query| !query.is_empty())
-                    .ok_or_else(|| tool_error("web_search requires a non-empty `query`"))?;
-                let limit = params
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .map(|limit| (limit as usize).clamp(1, 20))
-                    .unwrap_or(10);
-                let chain = build_search_chain();
-                let response = chain
-                    .run(&SearchQuery {
-                        query: query.to_string(),
-                        limit,
-                        recency: None,
-                    })
-                    .await
-                    .map_err(|error| tool_error(error.to_string()))?;
-                let mut text = String::new();
-                for (index, result) in response.results.iter().enumerate() {
-                    text.push_str(&format!(
-                        "{}. {}\n   {}\n   {}\n",
-                        index + 1,
-                        result.title,
-                        result.url,
-                        result.snippet
-                    ));
-                }
-                if text.is_empty() {
-                    text.push_str("(no results)");
-                }
-                Ok(text_result(
-                    text,
-                    serde_json::to_value(&response).unwrap_or(Value::Null),
-                ))
-            };
-            cancellable(signal, work).await
-        })
+        Box::pin(cancellable(signal, self.search(params)))
     }
 }
 
 fn build_search_chain() -> SearchChain {
-    let transport: Arc<dyn WebTransport> = Arc::new(ReqwestWebTransport::new());
-    let brave = std::env::var("BRAVE_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            Arc::new(BraveSearchEngine::new(Arc::clone(&transport), key)) as Arc<dyn SearchEngine>
+    let runtime = WebToolRuntime::default();
+    build_search_chain_with(&runtime.search_config, runtime.transport)
+}
+
+/// Build the search chain using settings first and environment variables as fallback.
+pub fn build_search_chain_with(
+    config: &WebSearchConfig,
+    transport: Arc<dyn WebTransport>,
+) -> SearchChain {
+    build_search_chain_from_resolved(config.with_env(|name| std::env::var(name).ok()), transport)
+}
+
+fn build_search_chain_from_resolved(
+    config: WebSearchConfig,
+    transport: Arc<dyn WebTransport>,
+) -> SearchChain {
+    let brave = config.brave_api_key.map(|key| {
+        Arc::new(BraveSearchEngine::new(Arc::clone(&transport), key)) as Arc<dyn SearchEngine>
+    });
+    let google = config
+        .google_cse_api_key
+        .zip(config.google_cse_cx)
+        .map(|(key, cx)| {
+            Arc::new(GoogleCseEngine::new(Arc::clone(&transport), key, cx)) as Arc<dyn SearchEngine>
         });
-    let google = match (
-        std::env::var("GOOGLE_CSE_API_KEY"),
-        std::env::var("GOOGLE_CSE_CX"),
-    ) {
-        (Ok(key), Ok(cx)) if !key.is_empty() && !cx.is_empty() => Some(Arc::new(
-            GoogleCseEngine::new(Arc::clone(&transport), key, cx),
-        )
-            as Arc<dyn SearchEngine>),
-        _ => None,
-    };
-    let bing = std::env::var("BING_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            Arc::new(BingSearchEngine::new(Arc::clone(&transport), key)) as Arc<dyn SearchEngine>
-        });
+    let bing = config
+        .bing_api_key
+        .map(|key| Arc::new(BingSearchEngine::new(transport, key)) as Arc<dyn SearchEngine>);
     SearchChain::new(
         brave,
         google.into_iter().collect(),
@@ -932,6 +1128,236 @@ mod tests {
         assert_eq!(
             web_search_tool_definition().default_active,
             Some(search_api_key_configured())
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_filters_and_max_uses_reset_across_turns() {
+        use kiana_config::settings::SettingsManager;
+        use kiana_ext_api::events::{ExtensionEvent, TurnStartEvent, TurnStartEventType};
+        use kiana_extensions::{engine, runner};
+        use kiana_resources::loader::{DefaultResourceLoader, DefaultResourceLoaderOptions};
+        use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
+        use kiana_session_core::session_manager::SessionManager;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let js = std::rc::Rc::new(engine::JsEngine::new().expect("JS engine"));
+                engine::install(&js).expect("engine prelude");
+                runner::context::install(&js).expect("extension context");
+                runner::dispatch::install(js.clone()).expect("extension dispatcher");
+
+                for (settings_limit, max_uses) in [(None, 8), (Some(2), 2)] {
+                    let mut settings = serde_json::json!({
+                        "web": {"search": {"braveApiKey": "settings-key"}}
+                    });
+                    if let Some(limit) = settings_limit {
+                        settings["web"]["search"]["maxUses"] = serde_json::json!(limit);
+                    }
+                    let settings_manager =
+                        SettingsManager::in_memory(serde_json::from_value(settings).unwrap());
+                    let root = tempfile::tempdir().expect("temporary session directory");
+                    let cwd = root.path().to_string_lossy().into_owned();
+                    let body = r#"{"web":{"results":[
+                        {"title":"exact","url":"https://example.com/"},
+                        {"title":"subdomain","url":"https://sub.example.com/"},
+                        {"title":"suffix lookalike","url":"https://badexample.com/"}
+                    ]}}"#;
+                    let scripted_response = Ok(response("", "application/json", body));
+                    let transport = ScriptedTransport::new(vec![scripted_response; max_uses + 1]);
+                    let runtime = WebToolRuntime {
+                        transport: transport.clone(),
+                        ..WebToolRuntime::default()
+                    };
+                    let loader =
+                        Arc::new(DefaultResourceLoader::new(DefaultResourceLoaderOptions {
+                            cwd: cwd.clone(),
+                            agent_dir: cwd.clone(),
+                            settings_manager: Some(settings_manager.clone()),
+                            extension_factories: vec![web_tools_extension_with_runtime(runtime)],
+                            ..Default::default()
+                        }));
+                    loader.reload(None).await.expect("load extensions");
+                    let session = create_agent_session(CreateAgentSessionOptions {
+                        cwd: Some(cwd.clone()),
+                        agent_dir: Some(cwd.clone()),
+                        settings_manager: Some(settings_manager),
+                        resource_loader: Some(loader),
+                        session_manager: Some(
+                            SessionManager::in_memory(&cwd, None, None).expect("session storage"),
+                        ),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("create session")
+                    .session;
+                    session.bind_extensions(Default::default()).await;
+                    assert!(
+                        session
+                            .get_active_tool_names()
+                            .iter()
+                            .any(|name| name == "web_search")
+                    );
+                    let tool = session
+                        .get_tool_definition("web_search")
+                        .expect("registered search");
+                    assert_eq!(tool.default_active, Some(true));
+                    let runner = session.extension_runner();
+                    let execute = |params| {
+                        tool.execute.execute(
+                            "search",
+                            params,
+                            None,
+                            None,
+                            runner.create_tool_context("search", None),
+                        )
+                    };
+                    let turn_start = |turn_index| {
+                        runner.emit(ExtensionEvent::TurnStart(TurnStartEvent {
+                            event_type: TurnStartEventType::TurnStart,
+                            turn_index,
+                            timestamp: 0,
+                        }))
+                    };
+                    turn_start(0).await.expect("first turn starts");
+                    let error = execute(serde_json::json!({
+                        "query": "query",
+                        "allowed_domains": ["example.com"],
+                        "blocked_domains": ["badexample.com"],
+                    }))
+                    .await
+                    .expect_err("conflicting domains");
+                    assert_eq!(
+                        error.message,
+                        "allowed_domains and blocked_domains cannot both be specified"
+                    );
+                    assert!(transport.requests().is_empty());
+
+                    let params = serde_json::json!({
+                        "query": "query",
+                        "allowed_domains": ["EXAMPLE.COM"],
+                        "blocked_domains": [],
+                    });
+                    for _ in 0..max_uses {
+                        let result = execute(params.clone()).await.expect("search within quota");
+                        assert_eq!(result.is_error, None);
+                        assert_eq!(result.details["results"].as_array().unwrap().len(), 2);
+                        assert!(!result_text(&result).contains("badexample.com"));
+                    }
+                    let result = execute(params.clone())
+                        .await
+                        .expect("structured quota error");
+                    assert_eq!(result.is_error, Some(true));
+                    assert_eq!(result.details["code"], "web_search_max_uses_exceeded");
+                    assert_eq!(result.details["max_uses"], max_uses);
+                    assert_eq!(transport.requests().len(), max_uses);
+
+                    turn_start(1).await.expect("next turn starts");
+                    let result = execute(params).await.expect("search in new turn");
+                    assert_eq!(result.is_error, None);
+                    let requests = transport.requests();
+                    assert_eq!(requests.len(), max_uses + 1);
+                    assert!(requests[0].headers.iter().any(|(name, value)| {
+                        name == "x-subscription-token" && value == "settings-key"
+                    }));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn web_search_keys_settings_override_env_and_control_default_active() {
+        let config = WebSearchConfig::from(WebSearchSettings {
+            brave_api_key: Some("settings-key".into()),
+            google_cse_api_key: Some(" ".into()),
+            google_cse_cx: Some("settings-cx".into()),
+            ..Default::default()
+        });
+        let resolved = config.with_env(|name| match name {
+            "BRAVE_API_KEY" => Some("env-brave".into()),
+            "GOOGLE_CSE_API_KEY" => Some("env-google".into()),
+            "GOOGLE_CSE_CX" => Some("env-cx".into()),
+            _ => None,
+        });
+        assert_eq!(resolved.google_cse_api_key.as_deref(), Some("env-google"));
+        assert_eq!(resolved.google_cse_cx.as_deref(), Some("settings-cx"));
+        assert!(search_api_key_configured_with(&config));
+
+        let transport = ScriptedTransport::new(vec![Ok(response("", "application/json", "{}"))]);
+        let chain = build_search_chain_from_resolved(resolved, transport.clone());
+        assert_eq!(chain.ordered_ids(), ["brave", "google-cse"]);
+        chain.run(&SearchQuery::new("query")).await.expect("search");
+        assert!(
+            transport.requests()[0]
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "x-subscription-token" && value == "settings-key" })
+        );
+
+        for (config, expected_active) in [(WebSearchConfig::default(), false), (config, true)] {
+            let executor = WebSearchExecutor {
+                chain: build_search_chain_from_resolved(
+                    config.with_env(|_| None),
+                    transport.clone(),
+                ),
+                max_uses: config.max_uses,
+                turn_usage: Arc::new(AtomicUsize::new(0)),
+            };
+            assert_eq!(
+                web_search_tool_definition_with_executor(executor).default_active,
+                Some(expected_active)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_recency_reaches_engine_urls() {
+        let mut auth_error = response("", "application/json", "{}");
+        auth_error.status = 401;
+        let transport = ScriptedTransport::new(vec![
+            Ok(auth_error.clone()),
+            Ok(auth_error),
+            Ok(response("", "application/json", "{}")),
+        ]);
+        let config = WebSearchConfig {
+            brave_api_key: Some("test-brave".into()),
+            google_cse_api_key: Some("test-google".into()),
+            google_cse_cx: Some("test-cx".into()),
+            bing_api_key: Some("test-bing".into()),
+            ..Default::default()
+        };
+        let executor = WebSearchExecutor {
+            chain: build_search_chain_with(&config, transport.clone()),
+            max_uses: config.max_uses,
+            turn_usage: Arc::new(AtomicUsize::new(0)),
+        };
+        let error = executor
+            .search(serde_json::json!({"query": "query", "recency": "hour"}))
+            .await
+            .expect_err("invalid recency");
+        assert_eq!(
+            error.message,
+            "recency must be one of: day, week, month, year"
+        );
+        assert!(transport.requests().is_empty());
+
+        let result = executor
+            .search(serde_json::json!({"query": "query", "recency": "week"}))
+            .await
+            .expect("Bing fallback succeeds");
+        assert_eq!(result.details["engine"], "bing");
+        let queries: Vec<_> = transport
+            .requests()
+            .into_iter()
+            .map(|request| request.url.split_once('?').unwrap().1.to_owned())
+            .collect();
+        assert_eq!(
+            queries,
+            [
+                "q=query&count=10&freshness=pw",
+                "key=test-google&cx=test-cx&q=query&num=10&dateRestrict=w1",
+                "q=query&count=10&freshness=Week",
+            ]
         );
     }
 

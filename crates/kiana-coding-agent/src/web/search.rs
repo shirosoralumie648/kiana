@@ -48,7 +48,7 @@ pub const DEFAULT_BACKOFF_MAX_MS: u64 = 2_000;
 /// 时间范围过滤。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Recency {
+pub enum SearchRecency {
     /// 最近一天。
     Day,
     /// 最近一周。
@@ -59,6 +59,22 @@ pub enum Recency {
     Year,
 }
 
+/// Compatibility name for the search time range.
+pub use SearchRecency as Recency;
+
+impl SearchRecency {
+    /// Parse a time range from a tool argument.
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "day" => Ok(Self::Day),
+            "week" => Ok(Self::Week),
+            "month" => Ok(Self::Month),
+            "year" => Ok(Self::Year),
+            _ => Err("recency must be one of: day, week, month, year"),
+        }
+    }
+}
+
 /// 一次搜索请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
@@ -67,7 +83,11 @@ pub struct SearchQuery {
     /// 期望结果数（引擎链最终还会按 `max_results` 截断）。
     pub limit: usize,
     /// 可选时间范围。
-    pub recency: Option<Recency>,
+    pub recency: Option<SearchRecency>,
+    /// Keep only results from these domains and their subdomains.
+    pub allowed_domains: Vec<String>,
+    /// Exclude results from these domains and their subdomains.
+    pub blocked_domains: Vec<String>,
 }
 
 impl SearchQuery {
@@ -77,8 +97,53 @@ impl SearchQuery {
             query: query.into(),
             limit: DEFAULT_MAX_RESULTS,
             recency: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
         }
     }
+
+    pub(crate) fn validate_domain_filters(&self) -> Result<(), &'static str> {
+        if !self.allowed_domains.is_empty() && !self.blocked_domains.is_empty() {
+            return Err("allowed_domains and blocked_domains cannot both be specified");
+        }
+        Ok(())
+    }
+
+    fn filter_results(&self, results: &mut Vec<SearchResult>) {
+        let (domains, keep_matches) = if !self.allowed_domains.is_empty() {
+            (&self.allowed_domains, true)
+        } else if !self.blocked_domains.is_empty() {
+            (&self.blocked_domains, false)
+        } else {
+            return;
+        };
+        results.retain(|result| {
+            let matches = url::Url::parse(&result.url).ok().is_some_and(|url| {
+                url.host_str().is_some_and(|host| {
+                    domains
+                        .iter()
+                        .any(|domain| host_matches_domain(host, domain))
+                })
+            });
+            matches == keep_matches
+        });
+    }
+}
+
+/// Match a domain or any of its subdomains by complete DNS labels.
+pub fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let domain = domain.trim();
+    let domain = domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .to_ascii_lowercase();
+    host.split('.').all(|label| !label.is_empty())
+        && domain.split('.').all(|label| !label.is_empty())
+        && (host == domain
+            || host
+                .strip_suffix(&domain)
+                .is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 /// 归一化后的单条搜索结果。
@@ -222,15 +287,19 @@ impl SearchChainConfig {
     }
 }
 
-/// 全部引擎失败。
+/// Invalid search parameters or failure of all configured engines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchChainError {
     /// 按链顺序记录的失败。
     pub failures: Vec<EngineFailure>,
+    parameter_error: Option<&'static str>,
 }
 
 impl std::fmt::Display for SearchChainError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(error) = self.parameter_error {
+            return formatter.write_str(error);
+        }
         write!(
             formatter,
             "All web search engines failed: {}",
@@ -312,6 +381,12 @@ impl SearchChain {
 
     /// 依次尝试引擎；第一个成功的结果立即返回。
     pub async fn run(&self, query: &SearchQuery) -> Result<SearchResponse, SearchChainError> {
+        query
+            .validate_domain_filters()
+            .map_err(|error| SearchChainError {
+                failures: Vec::new(),
+                parameter_error: Some(error),
+            })?;
         let mut failures = Vec::new();
         let mut retries_used = 0usize;
 
@@ -332,6 +407,7 @@ impl SearchChain {
                 attempts += 1;
                 match engine.search(query).await {
                     Ok(mut results) => {
+                        query.filter_results(&mut results);
                         let limit = self.config.max_results.min(query.limit.max(1));
                         results.truncate(limit);
                         for result in &mut results {
@@ -370,7 +446,10 @@ impl SearchChain {
             }
         }
 
-        Err(SearchChainError { failures })
+        Err(SearchChainError {
+            failures,
+            parameter_error: None,
+        })
     }
 }
 
@@ -431,10 +510,10 @@ impl SearchEngine for BraveSearchEngine {
         if let Some(recency) = query.recency {
             url.push_str("&freshness=");
             url.push_str(match recency {
-                Recency::Day => "pd",
-                Recency::Week => "pw",
-                Recency::Month => "pm",
-                Recency::Year => "py",
+                SearchRecency::Day => "pd",
+                SearchRecency::Week => "pw",
+                SearchRecency::Month => "pm",
+                SearchRecency::Year => "py",
             });
         }
         let headers = vec![
@@ -532,10 +611,10 @@ impl SearchEngine for GoogleCseEngine {
         if let Some(recency) = query.recency {
             url.push_str("&dateRestrict=");
             url.push_str(match recency {
-                Recency::Day => "d1",
-                Recency::Week => "w1",
-                Recency::Month => "m1",
-                Recency::Year => "y1",
+                SearchRecency::Day => "d1",
+                SearchRecency::Week => "w1",
+                SearchRecency::Month => "m1",
+                SearchRecency::Year => "y1",
             });
         }
         let headers = vec![("accept".to_string(), "application/json".to_string())];
@@ -617,10 +696,10 @@ impl SearchEngine for BingSearchEngine {
         if let Some(recency) = query.recency {
             url.push_str("&freshness=");
             url.push_str(match recency {
-                Recency::Day => "Day",
-                Recency::Week => "Week",
-                Recency::Month => "Month",
-                Recency::Year => "Year",
+                SearchRecency::Day => "Day",
+                SearchRecency::Week => "Week",
+                // Month is Bing's longest named freshness window.
+                SearchRecency::Month | SearchRecency::Year => "Month",
             });
         }
         let headers = vec![
@@ -762,6 +841,121 @@ fn encode_component(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::web::test_support::{ScriptedTransport, response};
+
+    #[tokio::test]
+    async fn web_search_recency_snapshots_for_all_engines() {
+        let transport =
+            ScriptedTransport::new(vec![Ok(response("", "application/json", "{}")); 12]);
+        let brave = BraveSearchEngine::new(transport.clone(), "test-key");
+        let google = GoogleCseEngine::new(transport.clone(), "test-key", "test-cx");
+        let bing = BingSearchEngine::new(transport.clone(), "test-key");
+
+        for (value, brave_value, google_value, bing_value) in [
+            ("day", "pd", "d1", "Day"),
+            ("week", "pw", "w1", "Week"),
+            ("month", "pm", "m1", "Month"),
+            ("year", "py", "y1", "Month"),
+        ] {
+            let query = SearchQuery {
+                recency: Some(SearchRecency::parse(value).expect("valid recency")),
+                ..SearchQuery::new("test query")
+            };
+            brave.search(&query).await.expect("Brave");
+            google.search(&query).await.expect("Google CSE");
+            bing.search(&query).await.expect("Bing");
+            let requests = transport.requests();
+            let urls: Vec<_> = requests[requests.len() - 3..]
+                .iter()
+                .map(|request| request.url.as_str())
+                .collect();
+            assert_eq!(
+                urls,
+                [
+                    format!(
+                        "https://api.search.brave.com/res/v1/web/search?q=test%20query&count=10&freshness={brave_value}"
+                    ),
+                    format!(
+                        "https://www.googleapis.com/customsearch/v1?key=test-key&cx=test-cx&q=test%20query&num=10&dateRestrict={google_value}"
+                    ),
+                    format!(
+                        "https://api.bing.microsoft.com/v7.0/search?q=test%20query&count=10&freshness={bing_value}"
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_filters_domains_by_dns_labels() {
+        let body = r#"{"web":{"results":[
+            {"title":"suffix lookalike","url":"https://badexample.com/"},
+            {"title":"exact","url":"https://example.com/"},
+            {"title":"subdomain","url":"https://sub.example.com/"},
+            {"title":"another suffix","url":"https://example.com.invalid/"}
+        ]}}"#;
+        let transport = ScriptedTransport::new(vec![Ok(response("", "application/json", body)); 2]);
+        let chain = SearchChain::new(
+            Some(Arc::new(BraveSearchEngine::new(transport, "test-key"))),
+            vec![],
+            vec![],
+        );
+        for (allowed_domains, blocked_domains, expected) in [
+            (vec!["EXAMPLE.COM".into()], vec![], ["exact", "subdomain"]),
+            (
+                vec![],
+                vec!["EXAMPLE.COM".into()],
+                ["suffix lookalike", "another suffix"],
+            ),
+        ] {
+            let response = chain
+                .run(&SearchQuery {
+                    limit: 2,
+                    allowed_domains,
+                    blocked_domains,
+                    ..SearchQuery::new("query")
+                })
+                .await
+                .expect("search result");
+            let titles: Vec<_> = response
+                .results
+                .iter()
+                .map(|hit| hit.title.as_str())
+                .collect();
+            assert_eq!(titles, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_filters_reject_conflicts_before_requests() {
+        let transport = ScriptedTransport::new(vec![]);
+        let chain = SearchChain::new(
+            Some(Arc::new(BraveSearchEngine::new(
+                transport.clone(),
+                "test-key",
+            ))),
+            vec![],
+            vec![],
+        );
+        let error = chain
+            .run(&SearchQuery {
+                allowed_domains: vec!["example.com".into()],
+                blocked_domains: vec!["other.example".into()],
+                ..SearchQuery::new("query")
+            })
+            .await
+            .expect_err("mutually exclusive filters");
+        assert_eq!(
+            error.to_string(),
+            "allowed_domains and blocked_domains cannot both be specified"
+        );
+        assert!(transport.requests().is_empty());
+    }
 }
 
 #[cfg(test)]
