@@ -6,7 +6,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kiana_builtin_extensions::mcp::cli::{McpCommandOptions, run_mcp_command};
+use kiana_builtin_extensions::mcp::cli::{
+    McpCommandOptions, run_mcp_command, run_mcp_command_with_governance_paths,
+};
+use kiana_config::McpGovernancePaths;
+use kiana_config::trust::manager::ProjectTrustStore;
 use serde_json::{Value, json};
 
 fn fixture() -> String {
@@ -44,37 +48,57 @@ fn servers() -> Value {
 struct RunResult {
     exit_code: i32,
     output: String,
+    stderr: String,
 }
 
 async fn run_in(dir: &Path, args: &[&str], servers: Option<Value>) -> RunResult {
     if let Some(servers) = servers {
-        std::fs::write(
-            dir.join("mcp.json"),
-            serde_json::to_string(&json!({"mcpServers": servers})).unwrap(),
-        )
-        .unwrap();
+        write_config(&dir.join("mcp.json"), json!({"mcpServers": servers}));
     }
+    run_cli(dir, dir, args).await
+}
+
+async fn run_cli(cwd: &Path, agent_dir: &Path, args: &[&str]) -> RunResult {
     let output: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log_sink = Arc::clone(&output);
     let log: Arc<dyn Fn(&str) + Send + Sync> =
         Arc::new(move |line: &str| log_sink.lock().unwrap().push(line.to_string()));
-    let error_sink = Arc::clone(&output);
-    let error: Arc<dyn Fn(&str) + Send + Sync> =
-        Arc::new(move |line: &str| error_sink.lock().unwrap().push(line.to_string()));
-    let exit_code = run_mcp_command(
+    let combined_sink = Arc::clone(&output);
+    let error_sink = Arc::clone(&stderr);
+    let error: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
+        error_sink.lock().unwrap().push(line.to_string());
+        combined_sink.lock().unwrap().push(line.to_string());
+    });
+    let exit_code = run_mcp_command_with_governance_paths(
         args.iter().map(|arg| (*arg).to_string()).collect(),
         McpCommandOptions {
-            cwd: dir.to_path_buf(),
-            agent_dir: dir.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            agent_dir: agent_dir.to_path_buf(),
             credentials: None,
             open_url: None,
             log: Some(log),
             error: Some(error),
         },
+        &McpGovernancePaths {
+            user_settings: agent_dir.join("settings.json"),
+            system_dir: agent_dir.join("system"),
+            managed_settings: agent_dir.join("managed-settings.json"),
+            enterprise_settings: agent_dir.join("enterprise-settings.json"),
+        },
     )
     .await;
     let output = output.lock().unwrap().join("\n");
-    RunResult { exit_code, output }
+    let stderr = stderr.lock().unwrap().join("\n");
+    RunResult {
+        exit_code,
+        output,
+        stderr,
+    }
+}
+
+fn write_config(path: &Path, config: Value) {
+    std::fs::write(path, kiana_json::stringify(&config)).unwrap();
 }
 
 fn read_config(path: &Path) -> Value {
@@ -215,6 +239,158 @@ async fn prints_json_for_scripts() {
             ("parked".to_string(), "disabled".to_string(), Vec::new())
         ]
     );
+}
+
+#[tokio::test]
+async fn list_json_is_byte_stable() {
+    require_node();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join(".kiana");
+    std::fs::create_dir(&project).unwrap();
+    ProjectTrustStore::new(dir.path().to_str().unwrap())
+        .set(dir.path().to_str().unwrap(), Some(true))
+        .unwrap();
+    write_config(
+        &project.join("mcp.json"),
+        json!({"mcpServers": {"pending": fixture_server()}}),
+    );
+    let settings = dir.path().join("managed-settings.json");
+    write_config(
+        &settings,
+        json!({"deniedMcpServers": [{"serverName": "blocked"}]}),
+    );
+    let with_denied = run_in(
+        dir.path(),
+        &["list", "--json"],
+        Some(json!({
+            "global": fixture_server(),
+            "blocked": {"command": "node", "args": ["--token=secret-value"]},
+        })),
+    )
+    .await;
+    let repeated = run_in(dir.path(), &["list", "--json"], None).await;
+    assert_eq!(with_denied.exit_code, 1);
+    assert_eq!(repeated.exit_code, 1);
+    assert_eq!(with_denied.stderr, "");
+    assert_eq!(repeated.stderr, "");
+    let first = with_denied.output;
+    let second = repeated.output;
+    assert_eq!(first, second);
+    let report: Value = serde_json::from_str(&first).unwrap();
+    let servers = report["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 3);
+    assert_eq!(servers[0]["policy"], "unspecified");
+    assert_eq!(servers[1]["policy"], "denied");
+    assert_eq!(servers[1]["blockedBy"], "blocked");
+    assert_eq!(servers[2]["approval"], "pending");
+    assert_eq!(servers[2]["policy"], "unspecified");
+    assert_eq!(servers[2]["state"], "pending approval");
+    assert!(!first.contains("secret-value"));
+    insta::assert_snapshot!(
+        "mcp_list_json",
+        first
+            .replace(dir.path().to_str().unwrap(), "<test-dir>")
+            .replace(&fixture(), "<fixture-dir>/stdio-server.mjs")
+    );
+
+    let global = json!({"global": fixture_server()});
+    std::fs::remove_file(&settings).unwrap();
+    let pending = run_in(dir.path(), &["list", "--json"], Some(global)).await;
+    assert_eq!(pending.exit_code, 0, "{}", pending.output);
+    let report: Value = serde_json::from_str(&pending.output).unwrap();
+    assert_eq!(report["servers"][1]["approval"], "pending");
+    assert_eq!(report["servers"][1]["state"], "pending approval");
+
+    let approvals = project.join("settings.local.json");
+    write_config(
+        &approvals,
+        json!({"permissions": {"enabledMcpjsonServers": ["pending"]}}),
+    );
+    let allowed = run_in(dir.path(), &["list", "--json"], None).await;
+    assert_eq!(allowed.exit_code, 0, "{}", allowed.output);
+    let report: Value = serde_json::from_str(&allowed.output).unwrap();
+    assert_eq!(report["servers"][1]["approval"], "allowed");
+    assert_eq!(report["servers"][1]["state"], "connected");
+
+    write_config(
+        &approvals,
+        json!({"permissions": {"disabledMcpjsonServers": ["pending"]}}),
+    );
+    let rejected = run_in(dir.path(), &["list", "--json"], None).await;
+    assert_eq!(rejected.exit_code, 1, "{}", rejected.output);
+    let report: Value = serde_json::from_str(&rejected.output).unwrap();
+    assert_eq!(report["servers"][1]["approval"], "denied");
+    assert_eq!(report["servers"][1]["blockedBy"], "project approval");
+}
+
+#[tokio::test]
+async fn get_json_matches_the_redacted_effective_list_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(
+        &dir.path().join("mcp.json"),
+        json!({"mcpServers": {"x": {"command": "global-command"}, "other": {"command": "node", "enabled": false}}}),
+    );
+    let key = dir.path().canonicalize().unwrap();
+    write_config(
+        &dir.path().join("mcp.local.json"),
+        json!({(key.to_str().unwrap()): {"mcpServers": {"x": {
+            "url": "https://user:password@mcp.example.test/mcp?key=hidden-query#fragment",
+            "headers": {"10": "ten", "2": "two", "Authorization": "Bearer hidden-header"},
+            "oauth": {"clientSecret": "hidden-oauth"},
+            "enabled": false,
+        }}}}),
+    );
+    let get = run_in(dir.path(), &["get", "x", "--json"], None).await;
+    let list = run_in(dir.path(), &["list", "--json"], None).await;
+    assert_eq!(get.exit_code, 0, "{}", get.output);
+    assert_eq!(list.exit_code, 0, "{}", list.output);
+    let list: Value = serde_json::from_str(&list.output).unwrap();
+    let entry = list["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "x")
+        .unwrap();
+    assert_eq!(get.output, kiana_json::stringify_pretty(entry, 2));
+    assert_eq!(entry["scope"], "local");
+    assert_eq!(entry["transport"], "https://mcp.example.test/mcp");
+    assert_eq!(entry["config"]["headers"]["Authorization"], "***");
+    assert_eq!(entry["config"]["oauth"]["clientSecret"], "***");
+    let headers = entry["config"]["headers"].as_object().unwrap();
+    assert_eq!(
+        headers.keys().collect::<Vec<_>>(),
+        ["2", "10", "Authorization"]
+    );
+    let human = run_in(dir.path(), &["get", "x"], None).await;
+    assert_eq!(human.exit_code, 0, "{}", human.output);
+    assert!(human.output.contains("x: disabled (codemode, local)"));
+    for text in [&get.output, &human.output] {
+        for secret in ["password", "hidden-query", "hidden-header", "hidden-oauth"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+    let missing = run_in(dir.path(), &["get", "missing", "--json"], None).await;
+    assert_eq!(missing.exit_code, 1);
+    assert!(missing.stderr.contains("No MCP server named \"missing\""));
+}
+
+#[tokio::test]
+async fn get_inspects_enabled_servers_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = run_in(
+        dir.path(),
+        &["get", "x", "--json"],
+        Some(json!({"x": {"command": "kiana-test-missing-mcp-server", "args": ["--api-key", "hidden-arg"]}})),
+    )
+    .await;
+    assert_eq!(result.exit_code, 0, "{}", result.output);
+    let report: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(report["state"], "configured");
+    assert_eq!(
+        report["transport"],
+        "kiana-test-missing-mcp-server --api-key ***"
+    );
+    assert!(!dir.path().join("mcp.log").exists());
 }
 
 #[tokio::test]
@@ -414,6 +590,187 @@ async fn adds_and_removes_project_servers() {
 }
 
 #[tokio::test]
+async fn scope_flags_add_and_remove_in_each_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    let agent = root.path().join("agent");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&agent).unwrap();
+    let key = cwd.canonicalize().unwrap();
+    let local = agent.join("mcp.local.json");
+    let project = cwd.join(".kiana/mcp.json");
+    let global = agent.join("mcp.json");
+    let server = json!({"command": "node", "args": ["s.mjs"]});
+
+    let added = run_cli(
+        &cwd,
+        &agent,
+        &["add", "--scope", "local", "x", "--", "node", "s.mjs"],
+    )
+    .await;
+    assert_eq!(added.exit_code, 0, "{}", added.output);
+    assert_eq!(added.stderr, "");
+    assert!(!project.exists());
+    assert!(!global.exists());
+    assert_eq!(
+        read_config(&local),
+        json!({(key.to_str().unwrap()): {"mcpServers": {"x": server}}})
+    );
+
+    for (scope, path) in [("--scope=user", &global), ("--scope=project", &project)] {
+        let added = run_cli(&cwd, &agent, &["add", scope, "x", "--", "node", "s.mjs"]).await;
+        assert_eq!(added.exit_code, 0, "{}", added.output);
+        assert_eq!(added.stderr, "");
+        assert_eq!(read_config(path), json!({"mcpServers": {"x": server}}));
+    }
+
+    let removed = run_cli(&cwd, &agent, &["remove", "x", "--scope=local"]).await;
+    assert_eq!(removed.exit_code, 0, "{}", removed.output);
+    assert_eq!(
+        read_config(&local)[key.to_str().unwrap()]["mcpServers"],
+        json!({})
+    );
+    assert_eq!(read_config(&global)["mcpServers"]["x"], server);
+    assert_eq!(read_config(&project)["mcpServers"]["x"], server);
+
+    for (scope, path) in [("user", global), ("project", project)] {
+        let removed = run_cli(&cwd, &agent, &["remove", "--scope", scope, "x"]).await;
+        assert_eq!(removed.exit_code, 0, "{}", removed.output);
+        assert_eq!(read_config(&path), json!({"mcpServers": {}}));
+    }
+}
+
+#[tokio::test]
+async fn scope_flags_invalid_values_fail_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["add", "--scope", "bogus", "x", "--", "node", "s.mjs"][..],
+        &["add", "--scope=bogus", "x", "--", "node", "s.mjs"],
+        &["remove", "--scope", "bogus", "x"],
+        &["remove", "x", "--scope"],
+    ] {
+        let result = run_in(dir.path(), args, None).await;
+        assert_eq!(result.exit_code, 2, "{}", result.output);
+        assert!(
+            result.stderr.contains("user, project, local"),
+            "{}",
+            result.stderr
+        );
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn scope_flags_transport_supports_stdio_and_http_but_rejects_sse() {
+    let dir = tempfile::tempdir().unwrap();
+    for transport in [&["--transport", "sse"][..], &["--transport=sse"]] {
+        let mut args = vec!["add"];
+        args.extend_from_slice(transport);
+        args.extend(["x", "--", "node", "s.mjs"]);
+        let rejected = run_in(dir.path(), &args, None).await;
+        assert_eq!(rejected.exit_code, 2, "{}", rejected.output);
+        assert!(rejected.stderr.contains("sse is not supported"));
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+    for args in [
+        &["add", "--transport=stdio", "stdio", "--", "node", "s.mjs"][..],
+        &[
+            "add",
+            "--transport",
+            "http",
+            "http",
+            "--url",
+            "https://example.test/mcp",
+        ],
+        &[
+            "add",
+            "--transport=http",
+            "positional",
+            "https://example.test/mcp",
+        ],
+    ] {
+        let added = run_in(dir.path(), args, None).await;
+        assert_eq!(added.exit_code, 0, "{}", added.output);
+    }
+    let config = read_config(&dir.path().join("mcp.json"));
+    assert_eq!(config["mcpServers"]["stdio"]["command"], "node");
+    for name in ["http", "positional"] {
+        assert_eq!(
+            config["mcpServers"][name]["url"],
+            "https://example.test/mcp"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deprecated_local_flag_keeps_the_shared_project_file_and_warns_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let warning = "warning: -l is deprecated; use --scope local for a private per-project config";
+    for flag in ["-l", "--local"] {
+        let added = run_in(dir.path(), &["add", flag, "y", "--", "node", "s.mjs"], None).await;
+        assert_eq!(added.exit_code, 0, "{}", added.output);
+        assert_eq!(added.stderr, warning);
+        assert!(!dir.path().join("mcp.json").exists());
+        assert!(!dir.path().join("mcp.local.json").exists());
+        let project = dir.path().join(".kiana/mcp.json");
+        assert_eq!(
+            read_config(&project),
+            json!({"mcpServers": {"y": {"command": "node", "args": ["s.mjs"]}}})
+        );
+        let removed = run_in(dir.path(), &["remove", flag, "y"], None).await;
+        assert_eq!(removed.exit_code, 0, "{}", removed.output);
+        assert_eq!(removed.stderr, warning);
+        assert_eq!(read_config(&project), json!({"mcpServers": {}}));
+    }
+}
+
+#[tokio::test]
+async fn help_after_double_dash_is_passed_as_a_server_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["--help", "-h"] {
+        let help = run_in(dir.path(), &["add", flag, "x", "--", "node", "s.mjs"], None).await;
+        assert_eq!(help.exit_code, 0, "{}", help.output);
+        assert!(help.output.contains("Usage:"));
+        assert!(!dir.path().join("mcp.json").exists());
+    }
+    let added = run_in(
+        dir.path(),
+        &["add", "x", "--", "node", "s.mjs", "--help"],
+        None,
+    )
+    .await;
+    assert_eq!(added.exit_code, 0, "{}", added.output);
+    let config = read_config(&dir.path().join("mcp.json"));
+    assert_eq!(
+        config["mcpServers"]["x"]["args"],
+        json!(["s.mjs", "--help"])
+    );
+    let added = run_in(
+        dir.path(),
+        &[
+            "add",
+            "x",
+            "--",
+            "node",
+            "s.mjs",
+            "--",
+            "-h",
+            "-l",
+            "--scope=bogus",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(added.exit_code, 0, "{}", added.output);
+    assert_eq!(added.stderr, "");
+    let config = read_config(&dir.path().join("mcp.json"));
+    assert_eq!(
+        config["mcpServers"]["x"]["args"],
+        json!(["s.mjs", "--", "-h", "-l", "--scope=bogus"])
+    );
+}
+
+#[tokio::test]
 async fn removes_global_servers() {
     require_node();
     let dir = tempfile::tempdir().unwrap();
@@ -453,10 +810,9 @@ async fn logout_fails_loudly_when_the_credentials_file_is_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("mcp.json"),
-        serde_json::to_string(&json!({
+        kiana_json::stringify(&json!({
             "mcpServers": {"remote": {"url": "https://mcp.example.com/mcp"}}
-        }))
-        .unwrap(),
+        })),
     )
     .unwrap();
     let auth_path = dir.path().join("mcp-auth.json");
@@ -569,7 +925,20 @@ async fn login_rejects_timeouts_that_abort_signal_timeout_rejects() {
     use kiana_builtin_extensions::mcp::oauth::McpOAuthCredentialStore;
     use kiana_config::auth::storage::InMemoryAuthStorageBackend;
 
-    let mock_server = wiremock::MockServer::start().await;
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "Skipping the OAuth HTTP round trip because loopback TCP is unavailable: {error}"
+            );
+            return;
+        }
+        Err(error) => panic!("Could not bind the OAuth mock server: {error}"),
+    };
+    let mock_server = wiremock::MockServer::builder()
+        .listener(listener)
+        .start()
+        .await;
     wiremock::Mock::given(wiremock::matchers::any())
         .respond_with(wiremock::ResponseTemplate::new(401))
         .mount(&mock_server)
@@ -577,10 +946,9 @@ async fn login_rejects_timeouts_that_abort_signal_timeout_rejects() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("mcp.json"),
-        serde_json::to_string(&json!({
+        kiana_json::stringify(&json!({
             "mcpServers": {"remote": {"url": format!("{}/mcp", mock_server.uri())}}
-        }))
-        .unwrap(),
+        })),
     )
     .unwrap();
 

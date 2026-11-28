@@ -14,17 +14,17 @@
 //! 注意 `list`/`login` 仍会真实连接服务器，测试用本地进程或 mock HTTP 服务器提供它们。
 //!
 //! # 执行流程
-//! 1. 先判断帮助：无参数、`help`、或任意位置出现 `--help`/`-h` 都打印帮助并返回 0；
-//! 2. `add`/`remove` 直接编辑 `mcp.json`（`-l`/`--local` 选项目文件），加载流程不预先读
+//! 1. 先判断帮助：无参数、`help`、或首个 `--` 之前出现 `--help`/`-h`；
+//! 2. `add`/`remove` 编辑选定作用域的配置文件，加载流程不预先读
 //!    `trust.json`（`add -l` 在写完之后才检查，见注意事项）；
 //! 3. 其它命令先读 `trust.json`：读取失败即打印错误并返回 1；只有 `Some(true)` 算受信任，
 //!    `None` 与 `Some(false)` 都按未受信任处理（决定可继承自父目录，见 `ProjectTrustStore::get`）；
-//! 4. 用 `load_mcp_config` 合并全局与（受信任时的）项目配置，再分派 `list`/`login`/`logout`。
+//! 4. 用 `load_mcp_config` 合并配置，再分派 `list`/`get`/`login`/`logout`。
 //!
 //! # 输出与失败模式
-//! 人类可读消息走 `log`（默认 stdout），诊断走 `error`（默认 stderr）；只有 `list --json`
-//! 输出 JSON。退出码只有 0/1：参数错误与 trust 读取失败对任何命令都返回 1；配置读取错误
-//! 与任一启用的服务器未连接只计入 `list` 的失败判定（`login`/`logout` 不读 `loaded.errors`，
+//! 人类可读消息走 `log`（默认 stdout），诊断走 `error`（默认 stderr）；`list` 和 `get`
+//! 支持 JSON。无效的作用域或传输选项返回 2，其他失败返回 1；配置读取错误
+//! 与启用的服务器连接失败计入 `list` 的失败判定（`login`/`logout` 不读 `loaded.errors`，
 //! 即使全局 `mcp.json` 损坏，只要受信任项目里存在目标服务器仍可能返回 0）；登录失败返回 1。
 //! 颜色仅在 stdout 是终端（或被 `FORCE_COLOR` 强制）
 //! 时启用；管道因此看到纯文本，但测试注入回调不影响颜色判断，在终端下运行的测试仍可能
@@ -47,7 +47,8 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_config::{
-    ConfigLayers, ManagedPolicy, McpGovernance, McpGovernancePaths, McpServerDecision,
+    ConfigLayers, ManagedPolicy, McpApprovalState, McpGovernance, McpGovernancePaths,
+    McpServerDecision,
 };
 use kiana_core::artifact_store::redact_secrets;
 use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME};
@@ -60,7 +61,8 @@ use url::Url;
 
 use crate::mcp::config::{
     LoadMcpConfigOptions, LoadedMcpConfig, McpServerEntry, McpServerScope, add_mcp_server_config,
-    config_to_value, load_mcp_config, remove_mcp_server_config,
+    config_to_value, load_mcp_config, remove_local_server, remove_mcp_server_config,
+    upsert_local_server,
 };
 use crate::mcp::index::{blocked_by_policy, governance_decision, policy_reason_label};
 use crate::mcp::oauth::{
@@ -73,6 +75,11 @@ use crate::mcp::runtime::{
 /// `--timeout` 的默认值（秒）。帮助文本末尾的 `default: 300` 是本常量的手工副本，
 /// 改这里要同步改 [`help_text`]。
 const DEFAULT_LOGIN_TIMEOUT_SECONDS: f64 = 300.0;
+const DEPRECATED_LOCAL_WARNING: &str =
+    "warning: -l is deprecated; use --scope local for a private per-project config";
+const VALID_SCOPES: &str = "user, project, local";
+const SCOPE_OPTIONS: &[(&str, OptionKind)] =
+    &[("scope", OptionKind::Value), ("local", OptionKind::Flag)];
 
 /// `chalk.bold` / `chalk.dim` 是否生效（非 TTY 时是纯文本）。
 ///
@@ -120,8 +127,9 @@ fn help_text() -> String {
         "{usage}
   {app} mcp add <server> [options] -- <command> [args...]
   {app} mcp add <server> [options] --url <url>
-  {app} mcp remove <server> [-l]
+  {app} mcp remove <server> [--scope <scope>]
   {app} mcp list [--json]
+  {app} mcp get <server> [--json]
   {app} mcp login <server> [--timeout <seconds>]
   {app} mcp logout <server>
 
@@ -132,13 +140,17 @@ Commands:
   add <server>            Add or replace a server in mcp.json
   remove <server>         Remove a server from mcp.json
   list                    Show state, tools, and errors (exits 1 on failure)
+  get <server>            Show the effective server configuration
   login <server>          Sign in through the browser
   logout <server>         Delete the stored OAuth credentials
 
 Options for add and remove:
+  --scope <scope>         user (default), project (shared), or local (private to this project)
   -l, --local             Use {dir}/mcp.json in the current project instead of the global file
+                          Deprecated. Use --scope project for the shared file.
 
 Options for add:
+  --transport <type>      stdio or http (inferred from the command or URL by default)
   --url <url>             Streamable HTTP server URL (instead of a command)
   --env <KEY=VALUE>       Environment variable for a stdio server (repeatable)
   --cwd <dir>             Working directory for a stdio server
@@ -156,7 +168,7 @@ Options for add:
   --description <text>    What the server offers, shown in the system prompt
 
 Other options:
-  --json                  Print the list as JSON
+  --json                  Print list or get output as JSON
   --timeout <seconds>     Time limit for the whole sign-in (default: 300)",
         usage = bold("Usage:"),
         app = APP_NAME,
@@ -223,7 +235,7 @@ impl McpCommandOptions {
 /// `ServerReport`（键顺序即 JSON 输出顺序）。
 ///
 /// 同一份结构同时驱动 `--json` 与人类可读输出，两个通道因此不会出现状态差异。可选字段在
-/// `--json` 里通过 `skip_serializing_if` 省略：`override` 只在项目覆盖全局条目时出现，
+/// `--json` 里通过 `skip_serializing_if` 省略：`override` 只在存在覆盖时出现，
 /// `toolExposure` 只列出与服务器默认 `exposure` 不同的工具，`resources` 只在服务器提供资源时
 /// 为 `true`，`error` 只在启用的服务器未连接且记录过错误时出现。
 #[derive(Debug, Clone, Serialize)]
@@ -239,7 +251,9 @@ struct ServerReport {
     transport: Value,
     #[serde(skip_serializing_if = "Map::is_empty")]
     config: Map<String, Value>,
-    state: String,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<&'static str>,
     #[serde(rename = "blockedBy", skip_serializing_if = "Option::is_none")]
@@ -512,7 +526,7 @@ impl ParsedOptions {
     }
 }
 
-/// 解析 `--name value` 选项；未知选项报错并返回 `None`。
+/// 解析 `--name value` 选项。`scope` 和 `transport` 也支持 `--name=value`。
 ///
 /// `max_positionals` 到达后其余全部是位置参数（`add <server> <command> --flag` 因此把
 /// `--flag` 交给子命令）。
@@ -521,8 +535,7 @@ impl ParsedOptions {
 /// - 只有以 `--` 开头的参数会被当作选项；`-l` 先经 [`option_alias`] 归一，其它单横线参数
 ///   （如 `-x`）不匹配任何选项，会原样成为位置参数；
 /// - 单独的 `--` 结束选项解析，其后的参数即使以 `--` 开头也都进入 `positional`；
-/// - 未知选项、或带值选项后面没有参数时，调用 `error` 回调并返回 `None`（调用方据此返回
-///   退出码 1），已解析的部分被丢弃；
+/// - 未知选项或缺少参数时，调用 `error` 回调并返回退出码；
 /// - `max_positionals` 为 `Some(n)` 时，一旦已有 n 个位置参数，剩余参数原样成为位置参数
 ///   （包括看起来像选项的参数），这正是 `add` 把服务器自身参数透传下去的方式。
 fn parse_options(
@@ -530,7 +543,7 @@ fn parse_options(
     known: &[(&str, OptionKind)],
     error: &dyn Fn(&str),
     max_positionals: Option<usize>,
-) -> Option<ParsedOptions> {
+) -> Result<ParsedOptions, i32> {
     let mut parsed = ParsedOptions::default();
     let mut index = 0usize;
     while index < args.len() {
@@ -548,38 +561,92 @@ fn parse_options(
             continue;
         }
         let name = &arg[2..];
+        let (name, inline) = match name.split_once('=') {
+            Some((name @ ("scope" | "transport"), value)) => (name, Some(value)),
+            _ => (name, None),
+        };
         let kind = known
             .iter()
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, kind)| *kind);
         let Some(kind) = kind else {
             error(&format!("Unknown option {arg}.\n{}", help_hint()));
-            return None;
+            return Err(1);
         };
         if kind == OptionKind::Flag {
             parsed.values.insert(name.to_string(), StoredValue::Flag);
             index += 1;
             continue;
         }
-        index += 1;
-        let Some(value) = args.get(index) else {
-            error(&format!("{arg} needs a value."));
-            return None;
+        let value = if let Some(value) = inline {
+            value
+        } else {
+            index += 1;
+            match args.get(index).filter(|value| value.as_str() != "--") {
+                Some(value) => value,
+                None if name == "scope" => {
+                    error(&format!(
+                        "--scope needs a value. Expected one of {VALID_SCOPES}."
+                    ));
+                    return Err(2);
+                }
+                None => {
+                    error(&format!("{arg} needs a value."));
+                    return Err(if name == "transport" { 2 } else { 1 });
+                }
+            }
         };
         if kind == OptionKind::List {
             parsed
                 .lists
                 .entry(name.to_string())
                 .or_default()
-                .push(value.clone());
+                .push(value.to_string());
         } else {
             parsed
                 .values
-                .insert(name.to_string(), StoredValue::Value(value.clone()));
+                .insert(name.to_string(), StoredValue::Value(value.to_string()));
         }
         index += 1;
     }
-    Some(parsed)
+    Ok(parsed)
+}
+
+fn edit_scope(parsed: &ParsedOptions, error: &dyn Fn(&str)) -> Option<McpServerScope> {
+    let legacy = parsed.has("local");
+    if legacy {
+        error(DEPRECATED_LOCAL_WARNING);
+    }
+    let scope = match parsed.value("scope") {
+        None if legacy => McpServerScope::Project,
+        None | Some("user") => McpServerScope::Global,
+        Some("project") => McpServerScope::Project,
+        Some("local") => McpServerScope::Local,
+        Some(scope) => {
+            error(&format!(
+                "Invalid scope {scope:?}. Expected one of {VALID_SCOPES}."
+            ));
+            return None;
+        }
+    };
+    if legacy && scope != McpServerScope::Project {
+        error("-l/--local can only be combined with --scope project.");
+        return None;
+    }
+    Some(scope)
+}
+
+fn edit_target(
+    scope: McpServerScope,
+    project_config: &Path,
+    agent_dir: &Path,
+) -> (&'static str, PathBuf) {
+    match scope {
+        McpServerScope::Global => ("global", agent_dir.join("mcp.json")),
+        McpServerScope::Project => ("project", project_config.to_path_buf()),
+        McpServerScope::Local => ("local", agent_dir.join("mcp.local.json")),
+        McpServerScope::Extension => unreachable!("extension scope is not editable by the CLI"),
+    }
 }
 
 /// JS 的 `Number(string)`。
@@ -759,17 +826,16 @@ fn parse_pairs(
 ///
 /// # 分派顺序
 /// 1. 无参数：打印帮助，返回 0；
-/// 2. `command == "help"`，或**任意位置**出现 `--help`/`-h`：打印帮助，返回 0。帮助检查在
-///    子命令解析之前，所以 `add x -- cmd --help` 也只打印帮助、不写文件；
-/// 3. `add`/`remove`：直接编辑 `mcp.json`；`add` 仅在 `-l` 写完之后才检查信任状态，`remove`
+/// 2. `command == "help"`，或首个 `--` 之前出现 `--help`/`-h`：打印帮助，返回 0；
+/// 3. `add`/`remove`：直接编辑目标配置；`add` 仅在项目共享配置写完之后才检查信任状态，`remove`
 ///    仅在目标文件未命中条目时重新加载配置、定位另一作用域；二者都不经过后续统一的信任
 ///    检查与 `load_mcp_config` 合并流程；
 /// 4. 其余命令（包括未知子命令）：先读 `trust.json`，失败即把消息交给 `error` 并返回 1；
 ///    再 `load_mcp_config` 合并全局与（受信任时的）项目配置，最后分派。
 ///
 /// # 退出码与输出
-/// 只有 0（成功，或帮助）与 1（任何失败）。人类可读消息走 `options.log`（默认 stdout），
-/// 诊断走 `options.error`（默认 stderr）；`list --json` 的 JSON 也经 `log` 输出。
+/// 0 表示成功或帮助，2 表示作用域或传输选项无效，1 表示其他失败。
+/// 文本和 JSON 走 `options.log`（默认 stdout），诊断走 `options.error`（默认 stderr）。
 ///
 /// # 副作用
 /// `add`/`remove` 创建或重写 `mcp.json`（保留其它内容）；`login` 把凭据写入凭据存储；
@@ -800,7 +866,12 @@ pub async fn run_mcp_command_with_governance_paths(
         log(&help_text());
         return 0;
     };
-    if command == "help" || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if command == "help"
+        || args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "--help" || arg == "-h")
+    {
         log(&help_text());
         return 0;
     }
@@ -846,11 +917,11 @@ pub async fn run_mcp_command_with_governance_paths(
     };
     match command.as_str() {
         "list" => {
-            let Some(parsed) =
-                parse_options(rest, &[("json", OptionKind::Flag)], error.as_ref(), None)
-            else {
-                return 1;
-            };
+            let parsed =
+                match parse_options(rest, &[("json", OptionKind::Flag)], error.as_ref(), None) {
+                    Ok(parsed) => parsed,
+                    Err(exit_code) => return exit_code,
+                };
             if !parsed.positional.is_empty() {
                 error(&format!(
                     "Usage: {APP_NAME} mcp list [--json]\n{}",
@@ -858,48 +929,42 @@ pub async fn run_mcp_command_with_governance_paths(
                 ));
                 return 1;
             }
+            let Some(governance) = ReportGovernance::load(&loaded, &options.cwd, paths, &error)
+            else {
+                return 1;
+            };
             list(
                 &loaded,
-                paths,
+                &governance,
                 parsed.has("json"),
                 untrusted_note.as_deref(),
                 &options,
                 &log,
-                &error,
             )
             .await
         }
-        "login" | "logout" => {
-            // `login` 只接受 `--timeout`；`logout` 的已知选项表为空（除全局提前处理的
-            // `--help`/`-h` 外，任何 `--xxx` 都会由 `parse_options` 报 Unknown option）。
-            // 两者都要求恰好一个服务器名位置参数。
-            const LOGIN_OPTIONS: [(&str, OptionKind); 1] = [("timeout", OptionKind::Value)];
-            let known: &[(&str, OptionKind)] = if command == "login" {
-                &LOGIN_OPTIONS
-            } else {
-                &[]
+        "get" | "login" | "logout" => {
+            let known: &[(&str, OptionKind)] = match command.as_str() {
+                "get" => &[("json", OptionKind::Flag)],
+                "login" => &[("timeout", OptionKind::Value)],
+                _ => &[],
             };
-            let Some(parsed) = parse_options(rest, known, error.as_ref(), None) else {
-                return 1;
+            let parsed = match parse_options(rest, known, error.as_ref(), None) {
+                Ok(parsed) => parsed,
+                Err(exit_code) => return exit_code,
             };
-            let mut positional = parsed.positional.iter();
-            let name = positional.next().cloned();
-            let extra: Vec<&String> = positional.collect();
-            let Some(name) = name.filter(|name| !name.is_empty()) else {
-                error(&format!(
-                    "Usage: {APP_NAME} mcp {command} <server>\n{}",
-                    help_hint()
-                ));
-                return 1;
+            let name = match parsed.positional.as_slice() {
+                [name] if !name.is_empty() => name,
+                _ => {
+                    let json = if command == "get" { " [--json]" } else { "" };
+                    error(&format!(
+                        "Usage: {APP_NAME} mcp {command} <server>{json}\n{}",
+                        help_hint()
+                    ));
+                    return 1;
+                }
             };
-            if !extra.is_empty() {
-                error(&format!(
-                    "Usage: {APP_NAME} mcp {command} <server>\n{}",
-                    help_hint()
-                ));
-                return 1;
-            }
-            let entry = loaded.servers.iter().find(|server| server.name == name);
+            let entry = loaded.servers.iter().find(|server| server.name == *name);
             let Some(entry) = entry else {
                 error(&format!(
                     "No MCP server named \"{name}\".{} Configured: {}.",
@@ -920,6 +985,20 @@ pub async fn run_mcp_command_with_governance_paths(
                 ));
                 return 1;
             };
+            if command == "get" {
+                let Some(governance) = ReportGovernance::load(&loaded, &options.cwd, paths, &error)
+                else {
+                    return 1;
+                };
+                let report = governance.report(entry, &config_to_value(&entry.config));
+                if parsed.has("json") {
+                    let value = serde_json::to_value(&report).expect("server report is JSON");
+                    log(&kiana_json::stringify_pretty(&value, 2));
+                } else {
+                    render_server_report(&report, &log);
+                }
+                return 0;
+            }
             if command == "login" {
                 let Ok(governance) = governance() else {
                     return 1;
@@ -942,7 +1021,7 @@ pub async fn run_mcp_command_with_governance_paths(
             };
             if command == "logout" {
                 // TS 里 `withLock`（以及 JSON 解析/写回）的错误直接抛出，命令不会静默成功。
-                match credentials.remove(&name, &url) {
+                match credentials.remove(name, &url) {
                     Ok(true) => log(&format!("Signed out of MCP server \"{name}\".")),
                     Ok(false) => log(&format!("No stored credentials for MCP server \"{name}\".")),
                     Err(remove_error) => {
@@ -997,7 +1076,7 @@ pub async fn run_mcp_command_with_governance_paths(
 ///
 /// 参数与校验失败都在写文件之前返回：参数错误、选项混用、名字/URL/oauth 校验失败都不会创建
 /// 或修改文件（`tests/mcp_command.rs::rejects_invalid_add_invocations_without_writing`）。
-/// 写入成功后先 log `Added`/`Replaced`；只有 `--local` 才再检查信任状态（见函数内注释）。
+/// 写入成功后先 log `Added`/`Replaced`；写入项目共享文件时再检查信任状态。
 fn add(
     args: &[String],
     project_config: &Path,
@@ -1011,6 +1090,8 @@ fn add(
     );
     let known: &[(&str, OptionKind)] = &[
         ("local", OptionKind::Flag),
+        ("scope", OptionKind::Value),
+        ("transport", OptionKind::Value),
         ("url", OptionKind::Value),
         ("env", OptionKind::List),
         ("cwd", OptionKind::Value),
@@ -1025,13 +1106,42 @@ fn add(
     ];
     // 位置参数达到 2 个后停止识别选项：后续 `--root` 之类的参数原样进入位置参数列表，
     // 交给 stdio 子命令（见 `parse_options` 的 `max_positionals`）。
-    let Some(parsed) = parse_options(args, known, error.as_ref(), Some(2)) else {
-        return 1;
+    let parsed = match parse_options(args, known, error.as_ref(), Some(2)) {
+        Ok(parsed) => parsed,
+        Err(exit_code) => return exit_code,
+    };
+    let Some(scope) = edit_scope(&parsed, error.as_ref()) else {
+        return 2;
+    };
+    let transport = parsed.value("transport");
+    match transport {
+        Some("sse") => {
+            error("MCP transport sse is not supported. Use stdio or http.");
+            return 2;
+        }
+        Some("stdio" | "http") | None => {}
+        Some(transport) => {
+            error(&format!(
+                "Invalid transport {transport:?}. Expected stdio or http."
+            ));
+            return 2;
+        }
     };
     let mut positional = parsed.positional.iter();
     let name = positional.next().cloned();
-    let command: Vec<String> = positional.cloned().collect();
-    let url = parsed.value("url").map(str::to_string);
+    let mut command: Vec<String> = positional.cloned().collect();
+    let mut url = parsed.value("url").map(str::to_string);
+    if transport == Some("http") && url.is_none() && command.len() == 1 {
+        url = command.pop();
+    }
+    if transport == Some("stdio") && url.is_some() {
+        error("--transport stdio requires a command and cannot be used with --url.");
+        return 2;
+    }
+    if transport == Some("http") && (url.is_none() || !command.is_empty()) {
+        error("--transport http requires a URL and cannot be used with a command.");
+        return 2;
+    }
     // 必须恰好提供一种传输：有 url 时不能带命令，没有 url 时命令不能为空。
     if !name.as_deref().is_some_and(|name| !name.is_empty())
         || (url.is_none()) == command.is_empty()
@@ -1158,14 +1268,13 @@ fn add(
             }
         };
 
-    let project = parsed.has("local");
-    let path = if project {
-        project_config.to_path_buf()
+    let (scope_name, path) = edit_target(scope, project_config, &options.agent_dir);
+    let result = if scope == McpServerScope::Local {
+        upsert_local_server(&options.agent_dir, &options.cwd, &name, &validated)
     } else {
-        options.agent_dir.join("mcp.json")
+        add_mcp_server_config(&path, &name, &validated)
     };
-    let scope = if project { "project" } else { "global" };
-    let replaced = match add_mcp_server_config(&path, &name, &validated) {
+    let replaced = match result {
         Ok(replaced) => replaced,
         Err(update_error) => {
             error(&format!(
@@ -1176,11 +1285,11 @@ fn add(
         }
     };
     log(&format!(
-        "{} {scope} MCP server \"{name}\" in {}.",
+        "{} {scope_name} MCP server \"{name}\" in {}.",
         if replaced { "Replaced" } else { "Added" },
         path.to_string_lossy()
     ));
-    if project {
+    if scope == McpServerScope::Project {
         // TS 在写出并 log "Added/Replaced" 之后才读 trust 文件：读失败时文件已更新，
         // 命令以错误结束（不再输出 not-trusted 提示与 "Check it with"）。
         match ProjectTrustStore::new(&options.agent_dir.to_string_lossy())
@@ -1227,9 +1336,7 @@ fn add(
 
 /// `kiana mcp remove`：从选定的 `mcp.json` 删除一个条目。
 ///
-/// `-l`/`--local` 选择项目文件，否则是全局文件。文件缺失或条目不存在时 `remove_mcp_server_config`
-/// 返回 `false`；此时会重新加载配置（强制包含项目文件）以判断该名字是否定义在另一个作用域，
-/// 在错误消息里提示应该加还是去掉 `--local`。
+/// 文件缺失或条目不存在时重新加载配置（包含项目文件），以提示定义该条目的作用域。
 fn remove(
     args: &[String],
     project_config: &Path,
@@ -1237,36 +1344,30 @@ fn remove(
     log: &McpCommandCallback,
     error: &McpCommandCallback,
 ) -> i32 {
-    let Some(parsed) = parse_options(args, &[("local", OptionKind::Flag)], error.as_ref(), None)
-    else {
-        return 1;
+    let parsed = match parse_options(args, SCOPE_OPTIONS, error.as_ref(), None) {
+        Ok(parsed) => parsed,
+        Err(exit_code) => return exit_code,
     };
-    let mut positional = parsed.positional.iter();
-    let name = positional.next().cloned();
-    let extra: Vec<&String> = positional.collect();
-    let Some(name) = name.filter(|name| !name.is_empty()) else {
-        error(&format!(
-            "Usage: {APP_NAME} mcp remove <server> [-l]\n{}",
-            help_hint()
-        ));
-        return 1;
+    let Some(scope) = edit_scope(&parsed, error.as_ref()) else {
+        return 2;
     };
-    if !extra.is_empty() {
-        error(&format!(
-            "Usage: {APP_NAME} mcp remove <server> [-l]\n{}",
-            help_hint()
-        ));
-        return 1;
-    }
-    let project = parsed.has("local");
-    let global_config = options.agent_dir.join("mcp.json");
-    let path = if project {
-        project_config.to_path_buf()
+    let name = match parsed.positional.as_slice() {
+        [name] if !name.is_empty() => name,
+        _ => {
+            error(&format!(
+                "Usage: {APP_NAME} mcp remove <server> [--scope <scope>]\n{}",
+                help_hint()
+            ));
+            return 1;
+        }
+    };
+    let (scope_name, path) = edit_target(scope, project_config, &options.agent_dir);
+    let result = if scope == McpServerScope::Local {
+        remove_local_server(&options.agent_dir, &options.cwd, name)
     } else {
-        global_config
+        remove_mcp_server_config(&path, name)
     };
-    let scope = if project { "project" } else { "global" };
-    let removed = match remove_mcp_server_config(&path, &name) {
+    let removed = match result {
         Ok(removed) => removed,
         Err(remove_error) => {
             error(&format!(
@@ -1278,16 +1379,11 @@ fn remove(
     };
     if removed {
         log(&format!(
-            "Removed {scope} MCP server \"{name}\" from {}.",
+            "Removed {scope_name} MCP server \"{name}\" from {}.",
             path.to_string_lossy()
         ));
         return 0;
     }
-    let removed_scope = if project {
-        McpServerScope::Project
-    } else {
-        McpServerScope::Global
-    };
     // 这里用 `project_trusted: true` 只是为了在错误消息里指出条目实际所在文件：即使项目
     // 未受信任，也能说明“它定义在项目配置里；用 --local”。此调用不写任何文件。
     let other = load_mcp_config(LoadMcpConfigOptions {
@@ -1297,21 +1393,23 @@ fn remove(
     })
     .servers
     .into_iter()
-    .find(|server| server.name == name && server.scope != Some(removed_scope));
+    .find(|server| server.name == *name && server.scope != Some(scope));
     let extra = match other {
         Some(other) => format!(
             " It is defined in {}{}.",
             other.source,
-            if other.scope == Some(McpServerScope::Project) {
-                "; use --local"
-            } else {
-                "; omit --local"
+            match other.scope {
+                Some(McpServerScope::Local) => "; use --scope local",
+                Some(McpServerScope::Project) if parsed.has("scope") => "; use --scope project",
+                Some(McpServerScope::Project) => "; use --local",
+                _ if parsed.has("scope") => "; use --scope user",
+                _ => "; omit --local",
             }
         ),
         None => String::new(),
     };
     error(&format!(
-        "No {scope} MCP server named \"{name}\" in {}.{extra}",
+        "No {scope_name} MCP server named \"{name}\" in {}.{extra}",
         path.to_string_lossy()
     ));
     1
@@ -1324,89 +1422,137 @@ fn command_credentials(options: &McpCommandOptions) -> Arc<McpOAuthCredentialSto
         .unwrap_or_else(|| Arc::new(McpOAuthCredentialStore::new(None, None)))
 }
 
-/// `kiana mcp list`：为每个条目生成报告并输出（人类可读或 `--json`）。
-///
-/// 启用且未被策略阻断的条目会建立真实连接。所有条目
-/// 的 future 由 `join_all` 同时推进（在同一任务内交替执行，不额外限制并发数），全部结束后
-/// 才输出，因此报告顺序始终等于 `loaded.servers` 的顺序。
-///
-/// 遇到策略拒绝、配置错误或连接失败时，输出完整报告并返回 1。
-async fn list(
-    loaded: &LoadedMcpConfig,
-    paths: &McpGovernancePaths,
-    json: bool,
-    untrusted_note: Option<&str>,
-    options: &McpCommandOptions,
-    log: &McpCommandCallback,
-    error: &McpCommandCallback,
-) -> i32 {
-    let (layers, _) = ConfigLayers::with_paths(&options.cwd, paths);
-    let governance = match McpGovernance::from_layers(&layers) {
-        Ok(governance) => governance,
-        Err(load_error) => {
-            error(&format!("Could not load MCP governance: {load_error}"));
-            return 1;
-        }
-    };
-    // Preserve the legacy JSON shape when no MCP policy is configured. Read the same
-    // loaded layers to detect configured rules even if every listed server is unspecified.
-    let show_policy = json
-        && layers.layers().iter().any(|layer| {
+struct ReportGovernance {
+    governance: McpGovernance,
+    show_policy: bool,
+    diagnostics: Vec<String>,
+}
+
+impl ReportGovernance {
+    fn load(
+        loaded: &LoadedMcpConfig,
+        cwd: &Path,
+        paths: &McpGovernancePaths,
+        error: &McpCommandCallback,
+    ) -> Option<Self> {
+        let (layers, load_errors) = ConfigLayers::with_paths(cwd, paths);
+        let governance = match McpGovernance::from_layers(&layers) {
+            Ok(governance) => governance,
+            Err(load_error) => {
+                error(&format!("Could not load MCP governance: {load_error}"));
+                return None;
+            }
+        };
+        // Preserve the JSON shape of legacy global-only configurations without governance rules.
+        let show_policy = loaded.servers.iter().any(|entry| {
+            entry.override_.is_some()
+                || matches!(
+                    entry.scope,
+                    Some(McpServerScope::Project | McpServerScope::Local)
+                )
+        }) || layers.layers().iter().any(|layer| {
             let policy = ManagedPolicy::from_value(&layer.value);
             policy.deny_all_mcp_servers
                 || !policy.denied_mcp_servers.is_empty()
                 || (layer.source.is_policy_source() && policy.allowed_mcp_servers.is_some())
         });
-    // 每个条目一个独立连接；future 之间不共享状态，结束后按原顺序汇总。连接失败不会中断
-    // 其它条目：错误由连接自身的 state/error 字段记录，下面照常采集。
+        let diagnostics = governance
+            .diagnostics()
+            .iter()
+            .map(|line| redact_secrets(line).0)
+            .chain(
+                load_errors
+                    .iter()
+                    .map(|error| redact_secrets(&error.to_string()).0),
+            )
+            .collect();
+        Some(Self {
+            governance,
+            show_policy,
+            diagnostics,
+        })
+    }
+
+    fn report(&self, entry: &McpServerEntry, config: &Map<String, Value>) -> ServerReport {
+        let decision = governance_decision(&self.governance, entry);
+        let approval =
+            (entry.scope == Some(McpServerScope::Project)).then_some(match decision.approval {
+                McpApprovalState::Approved => "allowed",
+                McpApprovalState::Rejected => "denied",
+                McpApprovalState::Pending => "pending",
+            });
+        let display = display_config(config);
+        let enabled = entry.config.base().enabled != Some(false);
+        let (state, blocked_by) = match (decision.policy, approval, enabled) {
+            (McpServerDecision::Denied, _, _) => (
+                "blocked",
+                Some(redact_connection_error(
+                    policy_reason_label(decision.reason.as_ref()).to_owned(),
+                    entry,
+                    config,
+                    &display,
+                )),
+            ),
+            (_, Some("denied"), _) => ("rejected", Some("project approval".to_string())),
+            (_, _, false) => ("disabled", None),
+            (_, Some("pending"), true) => ("pending approval", None),
+            _ => ("configured", None),
+        };
+        ServerReport {
+            name: entry.name.clone(),
+            scope: scope_string(entry),
+            source: entry.source.clone(),
+            override_: entry.override_.clone(),
+            enabled,
+            exposure: entry
+                .config
+                .base()
+                .exposure
+                .unwrap_or(kiana_core::mcp_servers::McpExposure::Codemode)
+                .as_str()
+                .to_string(),
+            transport: describe_transport(entry, config),
+            config: display,
+            state,
+            approval,
+            policy: (self.show_policy || decision.policy != McpServerDecision::Unspecified)
+                .then_some(match decision.policy {
+                    McpServerDecision::Allowed => "allowed",
+                    McpServerDecision::Denied => "denied",
+                    McpServerDecision::Unspecified => "unspecified",
+                }),
+            blocked_by,
+            tools: Vec::new(),
+            tool_exposure: None,
+            resources: None,
+            error: None,
+        }
+    }
+}
+
+/// 并发检查启用且通过治理检查的条目，按有效配置顺序输出报告。
+async fn list(
+    loaded: &LoadedMcpConfig,
+    governance: &ReportGovernance,
+    json: bool,
+    untrusted_note: Option<&str>,
+    options: &McpCommandOptions,
+    log: &McpCommandCallback,
+) -> i32 {
     let credentials = command_credentials(options);
-    let reports = futures::future::join_all(loaded.servers.iter().cloned().map(|entry| {
-        let options = options.clone();
+    let reports = futures::future::join_all(loaded.servers.iter().map(|entry| {
         let credentials = Arc::clone(&credentials);
-        let decision = governance_decision(&governance, &entry);
         async move {
             let config = config_to_value(&entry.config);
-            let mut report = ServerReport {
-                name: entry.name.clone(),
-                scope: scope_string(&entry),
-                source: entry.source.clone(),
-                override_: entry.override_.clone(),
-                enabled: entry.config.base().enabled != Some(false),
-                exposure: entry
-                    .config
-                    .base()
-                    .exposure
-                    .unwrap_or(kiana_core::mcp_servers::McpExposure::Codemode)
-                    .as_str()
-                    .to_string(),
-                transport: describe_transport(&entry, &config),
-                config: display_config(&config),
-                state: "disabled".to_string(),
-                policy: (show_policy || decision.policy != McpServerDecision::Unspecified)
-                    .then_some(match decision.policy {
-                        McpServerDecision::Allowed => "allowed",
-                        McpServerDecision::Denied => "denied",
-                        McpServerDecision::Unspecified => "unspecified",
-                    }),
-                blocked_by: None,
-                tools: Vec::new(),
-                tool_exposure: None,
-                resources: None,
-                error: None,
-            };
-            if decision.policy == McpServerDecision::Denied {
-                report.state = "blocked".to_string();
-                report.blocked_by = Some(policy_reason_label(decision.reason.as_ref()).to_owned());
+            let mut report = governance.report(entry, &config);
+            if report.state != "configured" {
                 return report;
             }
-            if !report.enabled {
-                return report;
-            }
-            let connection = create_connection(&entry, &options, &credentials);
+            let connection = create_connection(entry, options, &credentials);
             // 忽略 `get_client` 的错误是有意的：单个服务器连不上不应中断整张列表；失败原因
             // 已经写入连接的 state/error，下面照常采集。返回的客户端不被使用。
             let _ = connection.get_client().await;
-            report.state = connection.state().as_str().to_string();
+            report.state = connection.state().as_str();
             report.tools = connection
                 .tools()
                 .iter()
@@ -1435,7 +1581,7 @@ async fn list(
             {
                 report.error = Some(redact_connection_error(
                     error,
-                    &entry,
+                    entry,
                     &config,
                     &report.config,
                 ));
@@ -1445,21 +1591,11 @@ async fn list(
         }
     }))
     .await;
-    // 策略拒绝、配置错误或启用的服务器连接失败都会令命令返回 1。
     let failed = !loaded.errors.is_empty()
-        || reports.iter().any(|report| {
-            report.blocked_by.is_some() || (report.enabled && report.state != "connected")
-        });
-    let diagnostics = if governance.conflicts().is_empty() {
-        Vec::new()
-    } else {
-        governance
-            .diagnostics()
+        || reports
             .iter()
-            .map(|line| redact_secrets(line).0)
-            .collect::<Vec<_>>()
-    };
-
+            .any(|report| !matches!(report.state, "connected" | "disabled" | "pending approval"));
+    let diagnostics = &governance.diagnostics;
     let errors: Vec<String> = loaded
         .errors
         .iter()
@@ -1470,7 +1606,7 @@ async fn list(
         let mut output = Map::new();
         output.insert(
             "servers".to_string(),
-            serde_json::to_value(&reports).unwrap_or(Value::Array(Vec::new())),
+            serde_json::to_value(&reports).expect("server reports are JSON"),
         );
         output.insert(
             "errors".to_string(),
@@ -1479,10 +1615,10 @@ async fn list(
         if let Some(note) = untrusted_note {
             output.insert("note".to_string(), Value::String(note.to_string()));
         }
-        if !diagnostics.is_empty() {
+        if governance.show_policy || !diagnostics.is_empty() {
             output.insert(
                 "diagnostics".to_string(),
-                Value::Array(diagnostics.into_iter().map(Value::String).collect()),
+                Value::Array(diagnostics.iter().cloned().map(Value::String).collect()),
             );
         }
         log(&kiana_json::stringify_pretty(&Value::Object(output), 2));
@@ -1494,64 +1630,10 @@ async fn list(
             options.agent_dir.join("mcp.json").to_string_lossy()
         ));
     }
-    // 人类可读格式：标题行后每条附加信息缩进两格；多行错误逐行加缩进；配置错误与未受
-    // 信任提示放在所有服务器之后。
     for report in &reports {
-        let state = if let Some(reason) = &report.blocked_by {
-            blocked_by_policy(reason)
-        } else if report.state == "connected" {
-            format!(
-                "connected, {} tool{}",
-                report.tools.len(),
-                if report.tools.len() == 1 { "" } else { "s" }
-            )
-        } else if report.state == "needs-auth" {
-            "needs sign-in".to_string()
-        } else {
-            report.state.clone()
-        };
-        log(&format!(
-            "{}: {state} ({}, {})",
-            report.name, report.exposure, report.scope
-        ));
-        log(&format!(
-            "  {}",
-            kiana_json::js_string::js_string(Some(&report.transport))
-        ));
-        for (field, value) in &report.config {
-            log(&format!("  {field}: {}", kiana_json::stringify(value)));
-        }
-        if let Some(override_) = &report.override_ {
-            log(&format!("  project override: {override_}"));
-        }
-        if report.state == "needs-auth" {
-            log(&format!(
-                "  sign in with: {APP_NAME} mcp login {}",
-                report.name
-            ));
-        }
-        if !report.tools.is_empty() {
-            let tools = report
-                .tools
-                .iter()
-                .map(
-                    |tool| match report.tool_exposure.as_ref().and_then(|map| map.get(tool)) {
-                        Some(exposure) => format!("{tool} [{exposure}]"),
-                        None => tool.clone(),
-                    },
-                )
-                .collect::<Vec<_>>()
-                .join(", ");
-            log(&format!("  tools: {tools}"));
-        }
-        if report.resources.is_some() {
-            log("  offers resources");
-        }
-        if let Some(error) = &report.error {
-            log(&format!("  {}", error.replace('\n', "\n  ")));
-        }
+        render_server_report(report, log);
     }
-    for diagnostic in &diagnostics {
+    for diagnostic in diagnostics {
         log(diagnostic);
     }
     for config_error in &errors {
@@ -1561,6 +1643,62 @@ async fn list(
         log(note);
     }
     if failed { 1 } else { 0 }
+}
+
+fn render_server_report(report: &ServerReport, log: &McpCommandCallback) {
+    let state = if report.state == "blocked" {
+        blocked_by_policy(report.blocked_by.as_deref().unwrap_or("denied"))
+    } else if report.state == "connected" {
+        format!(
+            "connected, {} tool{}",
+            report.tools.len(),
+            if report.tools.len() == 1 { "" } else { "s" }
+        )
+    } else if report.state == "needs-auth" {
+        "needs sign-in".to_string()
+    } else {
+        report.state.to_string()
+    };
+    log(&format!(
+        "{}: {state} ({}, {})",
+        report.name, report.exposure, report.scope
+    ));
+    log(&format!(
+        "  {}",
+        kiana_json::js_string::js_string(Some(&report.transport))
+    ));
+    for (field, value) in &report.config {
+        log(&format!("  {field}: {}", kiana_json::stringify(value)));
+    }
+    if let Some(override_) = &report.override_ {
+        log(&format!("  project override: {override_}"));
+    }
+    if report.state == "needs-auth" {
+        log(&format!(
+            "  sign in with: {APP_NAME} mcp login {}",
+            report.name
+        ));
+    }
+    if !report.tools.is_empty() {
+        let tools = report
+            .tools
+            .iter()
+            .map(
+                |tool| match report.tool_exposure.as_ref().and_then(|map| map.get(tool)) {
+                    Some(exposure) => format!("{tool} [{exposure}]"),
+                    None => tool.clone(),
+                },
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+        log(&format!("  tools: {tools}"));
+    }
+    if report.resources.is_some() {
+        log("  offers resources");
+    }
+    if let Some(error) = &report.error {
+        log(&format!("  {}", error.replace('\n', "\n  ")));
+    }
 }
 
 /// `AbortSignal.timeout(delay)` 的 Node 语义。
@@ -2094,14 +2232,14 @@ mod tests {
         let sink = Arc::clone(&errors);
         let error = move |line: &str| sink.lock().unwrap().push(line.to_string());
         let args: Vec<String> = ["-l", "x"].iter().map(|arg| arg.to_string()).collect();
-        assert!(parse_options(&args, &[], &error, None).is_none());
+        assert!(parse_options(&args, &[], &error, None).is_err());
         assert_eq!(
             plain(&errors.lock().unwrap()[0]),
             "Unknown option --local.\nUse \"kiana mcp --help\" for usage."
         );
         errors.lock().unwrap().clear();
         let args: Vec<String> = ["--timeout"].iter().map(|arg| arg.to_string()).collect();
-        assert!(parse_options(&args, &[("timeout", OptionKind::Value)], &error, None).is_none());
+        assert!(parse_options(&args, &[("timeout", OptionKind::Value)], &error, None).is_err());
         assert_eq!(
             errors.lock().unwrap().as_slice(),
             ["--timeout needs a value."]
