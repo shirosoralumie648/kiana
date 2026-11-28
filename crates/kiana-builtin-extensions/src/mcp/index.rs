@@ -17,10 +17,6 @@
 //!   工具注册与状态变化的实际处理通过 `mpsc` 转发到 `LocalSet` 上的桥任务。
 //! - `runtime.lazy.ts` 的动态加载在 Rust 中是静态链接：`MCP failed to load: …` 这条错误路径
 //!   不再可达（`createConnection` 不会失败）。其余错误文案保持逐字。
-//! - `before_agent_start` 无法把 section 写回事件（`ExtensionEvent` 按值传入，`kiana_ext_api`
-//!   的冻结契约没有可变的 `systemPromptOptions`，原生 handler 也没有 JS 适配器的“读回事件
-//!   对象”通道）：[`render_servers_section`] 与 [`McpServerListing`] 已按 spec §5.2 导出，
-//!   但 section 的注入必须由下游 `kiana-session` 完成（已作为契约缺口上报）。
 //! - `signInMcpServer` 的 prompt 是 `Send + Sync`，因此 UI 交互通过通道转发到 `LocalSet` 上
 //!   的本地任务（TUI 用 `McpManagerView`，非 TUI 用 `ctx.ui()`）。
 //!
@@ -37,7 +33,8 @@
 //!    MCP 工具渲染器、六个事件处理器与 `/mcp` 命令，并启动 `ConnectionEvent` 桥任务。
 //! 2. `session_start`：读 `mcp.json` → 合并扩展注册的服务器（同名以配置为准）→ 激活
 //!    codemode/tool_search → 为每个启用服务器登记 `attempt`/`ready` 并后台连接。
-//! 3. `before_agent_start`：每个会话只等一次 direct 服务器（默认 10 秒），超时只提示。
+//! 3. `before_agent_start`：每个会话只等一次 direct 服务器（默认 10 秒），超时只提示；
+//!    每轮更新系统提示的 `mcp_servers` section，无间接工具服务器时删除该 section。
 //! 4. `tool_call`：按工具定义的 `reaches_tools`、资源工具或 `tool_owners` 决定等哪些服务器。
 //! 5. `turn_start`：等待登录的服务器凭据若被其它进程写入，就重连它们。
 //! 6. `mcp_servers_change`：扩展在会话中途注册/注销服务器时增量增删；`session_shutdown`
@@ -73,14 +70,15 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use futures::FutureExt;
 use futures::future::{Shared, join_all};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, indexmap};
 use kiana_ai::types::UserContent;
 use kiana_core::config::get_agent_dir;
 use kiana_core::mcp_servers::{RegisteredMcpServer, mcp_namespace};
 use kiana_core::paths::resolve_path;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::events::{
-    ExtensionEvent, ExtensionEventKind, ExtensionEventResult, ExtensionHandler, ToolCallEvent,
+    BeforeAgentStartEventResult, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
+    ExtensionHandler, ToolCallEvent,
 };
 use kiana_ext_api::tool_types::{
     NextToolRenderersFn, ReachesToolsResult, ToolDefinition, ToolExposure, ToolNamespace,
@@ -608,8 +606,7 @@ fn servers_section_size(intro: &str, heads: &[String], total: usize, kept: usize
 /// 字符，封顶 `MAX_SERVER_DESCRIPTION_CHARS`）作为描述预算。描述按 UTF-16 截断、`trimEnd`
 /// 后补 `…`，因此整个 section 的长度不会超过上限（测试有断言）。
 ///
-/// 只有 `codemode`/`deferred` 服务器会出现；纯 `direct` 或空列表返回 `None`。是否把结果
-/// 写进系统提示由调用方决定（本 crate 不直接注入，见文件级文档的契约缺口说明）。
+/// 只有 `codemode`/`deferred` 服务器会出现；纯 `direct` 或空列表返回 `None`。
 pub fn render_servers_section(servers: &[McpServerListing]) -> Option<String> {
     let mut listed: Vec<&McpServerListing> = servers
         .iter()
@@ -4123,16 +4120,30 @@ fn install_mcp_extension(kiana: Arc<dyn ExtensionApi>, options: McpExtensionOpti
                 let state = Arc::clone(&state);
                 async move {
                     wait_for_direct_servers(&state, ctx.as_ref(), startup_wait_ms).await;
-                    // 契约缺口（评审确认）：TS 在这里原地写
-                    // `event.systemPromptOptions.sections["mcp_servers"]`（或删除该键）。
-                    // `ExtensionHandlerFn` 按值接收 `ExtensionEvent`，且
-                    // `ExtensionEventResult::BeforeAgentStart` 只有 `message`/`systemPrompt`；
-                    // 事件读回写回（`take_handler_event_mutation`）只由 `kiana-extensions` 的
-                    // `js_standard_handler_adapter` 为 JS handler 设置，原生 handler 没有通道。
-                    // 要恢复该行为必须扩展 `kiana-ext-api`/`kiana-extensions` 的冻结契约；section
-                    // 的渲染函数 [`render_servers_section`] 与数据形状已按 spec §5.2 导出，
-                    // 供下游（`kiana-session`）使用。
-                    no_result()
+                    let listings: Vec<McpServerListing> = lock(&state)
+                        .servers
+                        .iter()
+                        .filter(|server| {
+                            is_enabled_entry(&server.entry) && has_indirect_tools(&server.entry)
+                        })
+                        .map(|server| McpServerListing {
+                            entry: server.entry.clone(),
+                            connection: server.connection.as_ref().map(|connection| {
+                                McpServerConnectionInfo {
+                                    instructions: connection.instructions(),
+                                }
+                            }),
+                        })
+                        .collect();
+                    Ok(Some(ExtensionEventResult::BeforeAgentStart(
+                        BeforeAgentStartEventResult {
+                            message: None,
+                            system_prompt: None,
+                            system_prompt_sections: Some(indexmap! {
+                                MCP_SERVERS_SECTION.to_string() => render_servers_section(&listings),
+                            }),
+                        },
+                    )))
                 }
             }
         }),
