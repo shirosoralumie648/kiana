@@ -1,6 +1,6 @@
 //! core/tools/read.ts。
 //!
-//! `read` 工具：文本按行/字节双重截断，图片按魔数识别后交给
+//! `read` 工具：文本校验文件大小、编码和输出预算，图片按魔数识别后交给
 //! [`kiana_core::image_process::process_image`]；返回值同时给出面向模型的 content 与
 //! 面向程序调用者的 `structuredContent`。
 //!
@@ -20,8 +20,6 @@
 //! - `offset ? Math.max(0, offset - 1) : 0`：`0`/`-0`/`NaN` 走 0 分支；负数经 `Math.max` 变 0。
 //! - `Array.prototype.slice` 接受小数与负索引：实现见 `js_slice`（`ToIntegerOrInfinity`）。
 //! - 行号与剩余行数在输出里用 JS `Number::toString` 格式化（小数 offset 会原样出现）。
-//! - `Buffer.toString("utf-8")` 用 WHATWG maximal-subpart 规则：`encoding_rs` 的
-//!   `UTF_8.decode_without_bom_handling`，不做 BOM 剥离（BOM 是文本的一部分）。
 //! - 每个 `await` 之后检查中止（read/ls 用 `select!` 立即中止，对应 TS 在 abort
 //!   监听里直接 reject 的行为）。
 //!
@@ -33,8 +31,8 @@
 //! - 上游：`crate::index` 的按名创建函数/工具集合用 `ToolName::Read` 构造本工具；
 //!   `kiana-session` 与扩展桥再把它注册进 agent loop。
 //! - 下游：路径解析交给 [`crate::path_utils::resolve_read_path_async`]（含 macOS 命名变体
-//!   回退），文本截断交给 [`crate::truncate::truncate_head`]，UTF-8 解码交给
-//!   `crate::edit_diff::decode_utf8`，图片规范化/缩放交给
+//!   回退），文本截断交给 [`crate::truncate::truncate_head`]，严格解码使用
+//!   `encoding_rs`，图片规范化/缩放交给
 //!   [`kiana_core::image_process::process_image`]。
 //! - 输入/详情类型 [`ReadToolInput`] / [`ReadToolDetails`] 定义在 `kiana-ext-api` 的
 //!   `tool_types`（扩展 API 的共享类型模块），本模块只 re-export。
@@ -47,29 +45,28 @@
 //!    [`ReadToolInput`]，并保留原始 JSON（`offset`/`limit` 需要区分缺省与 null）。
 //! 2. 解析 cwd 与路径，再做可读性预检（默认实现 unix 上是 `access(2)`）。
 //! 3. 用魔数嗅探决定分支：命中受支持的图片 → 整文件读取后交给 `process_image`；
-//!    否则整文件读取、按 WHATWG UTF-8 解码、以 `\n` 切行。
-//! 4. 文本分支按 offset/limit 的 JS 语义选行，再交给 `truncate_head`（默认 2000 行 /
-//!    50 KiB）截断，并拼接当前稳定格式的脚注（改动需同步测试）。
+//!    否则在文件大小上限内读取，再按 BOM 或配置的编码严格解码。
+//! 4. 文本分支按 offset/limit 的 JS 语义选行，可加行号，检查选中内容的 token 预算后截断。
 //! 5. 组装 [`AgentToolResult`]：`content` 给模型；`structuredContent` 由
 //!    [`to_read_output`] 从 content 投影；`details` 只在发生截断时携带
 //!    [`ReadToolDetails`]。
 //!
 //! # 注意事项
 //!
-//! - 文本分支是“整文件读入内存 + 整体解码 + 收集全部行”，`offset`/`limit` 只减少输出，
-//!   不减少读取与解码量。
+//! - `offset`/`limit` 只缩小输出范围，文件大小上限始终针对整文件。
 //! - 所有文件系统错误最终只保留 `message`（[`AgentToolError`] 的 `name`/`stack` 为
 //!   `None`）；唯一的例外是小数 offset 命中超长首行时模拟的 `TypeError`。
 //! - 取消通过 `tokio::select!` 丢弃 `run` 的 future 实现，后端方法拿不到取消令牌。
-//! - 魔数嗅探默认走同步 `std::fs`（只读文件前 4100 字节），没有 await 点；取消只能在
-//!   该同步调用返回后才被观察到。
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
 use kiana_ai::types::{
     ConstrainedSampling, ImageContent, ImageKind, JsonValue, Model, ModelImageResizeOptions,
@@ -84,12 +81,16 @@ use kiana_core::image_process::{
 pub use kiana_ext_api::tool_types::{ReadToolDetails, ReadToolInput};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute, ToolRenderers};
 use kiana_ext_api::types::ExtensionToolContextApi;
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::{is_missing_tool_context, wrap_tool_definition};
 use crate::path_utils::resolve_read_path_async;
 use crate::renderers::read::read_renderers;
-use crate::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, format_size, truncate_head};
+use crate::truncate::{
+    DEFAULT_MAX_BYTES, TruncatedBy, TruncationOptions, format_size, truncate_head,
+    truncate_head_with_partial_first_line,
+};
 
 /// `readToolSystemPromptContribution` 的 Rust 形状。
 ///
@@ -1227,6 +1228,14 @@ fn invalid_input_error(error: impl std::fmt::Display) -> AgentToolError {
 pub trait ReadOperations: Send + Sync {
     /// 读取文件内容。
     async fn read_file(&self, absolute_path: &Path) -> Result<Vec<u8>, ToolOperationError>;
+    /// 读取文本文件。可提供有界读取，调用方也会检查返回的字节数。
+    async fn read_text_file(
+        &self,
+        absolute_path: &Path,
+        _max_bytes: u64,
+    ) -> Result<Vec<u8>, ToolOperationError> {
+        self.read_file(absolute_path).await
+    }
     /// 检查文件可读（不可读时返回错误）。
     async fn access(&self, absolute_path: &Path) -> Result<(), ToolOperationError>;
     /// 按魔数检测图片 MIME 类型；非图片返回 `None`。
@@ -1245,15 +1254,47 @@ pub trait ReadOperations: Send + Sync {
 
 /// 默认操作：本地文件系统（`fs.readFile` / `fs.access(R_OK)` / 魔数嗅探）。
 ///
-/// `detect_image_mime_type` 使用 `kiana_core::mime` 的同步文件嗅探（前 4100 字节），
-/// 错误经 [`ToolOperationError::from_file_handle_io`] 映射成 Node 的 `open`/`read` 文案。
+/// 图片嗅探只读前 4100 字节，文本读取按文件大小上限限制实际读取量。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalReadOperations;
 
 #[async_trait]
 impl ReadOperations for LocalReadOperations {
     async fn read_file(&self, absolute_path: &Path) -> Result<Vec<u8>, ToolOperationError> {
-        read_file_bytes(absolute_path).await
+        let (mut file, _) = open_local_read(absolute_path).await?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .await
+            .map_err(|error| ToolOperationError::from_io("read", absolute_path, error))?;
+        Ok(bytes)
+    }
+
+    async fn read_text_file(
+        &self,
+        absolute_path: &Path,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ToolOperationError> {
+        let (file, size) = open_local_read(absolute_path).await?;
+        if size > max_bytes {
+            return Err(file_size_error(size, max_bytes));
+        }
+        // 文件可能在 stat 后变长，虚拟文件也可能报告 0 字节。
+        let mut reader = file.take(max_bytes.saturating_add(1));
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| ToolOperationError::from_io("read", absolute_path, error))?;
+        let observed = bytes.len() as u64;
+        if observed > max_bytes {
+            let size = reader
+                .get_ref()
+                .metadata()
+                .await
+                .map_or(observed, |metadata| metadata.len().max(observed));
+            return Err(file_size_error(size, max_bytes));
+        }
+        Ok(bytes)
     }
 
     async fn access(&self, absolute_path: &Path) -> Result<(), ToolOperationError> {
@@ -1264,10 +1305,191 @@ impl ReadOperations for LocalReadOperations {
         &self,
         absolute_path: &Path,
     ) -> Result<Option<String>, ToolOperationError> {
-        // `detectSupportedImageMimeTypeFromFile` 用 `FileHandle.read`：目录在 read 阶段
-        // 失败，Node 的这条错误不带 path。
-        kiana_core::mime::detect_supported_image_mime_type_from_file(absolute_path)
-            .map_err(|error| ToolOperationError::from_file_handle_io(absolute_path, error))
+        let (file, _) = open_local_read(absolute_path).await?;
+        let mut prefix = Vec::new();
+        file.take(4100)
+            .read_to_end(&mut prefix)
+            .await
+            .map_err(|error| ToolOperationError::from_file_handle_io(absolute_path, error))?;
+        Ok(kiana_core::mime::detect_supported_image_mime_type(&prefix))
+    }
+}
+
+fn blocked_device_path(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some(
+            "/dev/zero"
+                | "/dev/random"
+                | "/dev/urandom"
+                | "/dev/full"
+                | "/dev/stdin"
+                | "/dev/stdout"
+                | "/dev/stderr"
+                | "/dev/tty"
+                | "/dev/console"
+        )
+    ) || path.starts_with("/dev/fd")
+}
+
+fn blocked_device_error(path: &Path) -> ToolOperationError {
+    ToolOperationError::with_code(
+        "blocked_device",
+        format!(
+            "Cannot read '{}': blocked device or special file.",
+            path.display()
+        ),
+    )
+}
+
+async fn open_local_read(path: &Path) -> Result<(tokio::fs::File, u64), ToolOperationError> {
+    if blocked_device_path(path) {
+        return Err(blocked_device_error(path));
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    // 即便路径在预检后被换成 FIFO，open 也不会等待写端。
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .await
+        .map_err(|error| ToolOperationError::from_io("open", path, error))?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|error| ToolOperationError::from_io("stat", path, error))?;
+    if !(metadata.is_file() || metadata.is_dir() || path == Path::new("/dev/null")) {
+        return Err(blocked_device_error(path));
+    }
+    Ok((file, metadata.len()))
+}
+
+const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024;
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 25_000;
+const MAX_OUTPUT_TOKENS_ENV: &str = "KIANA_FILE_READ_MAX_OUTPUT_TOKENS";
+
+/// 文本编码。自动模式仅识别 BOM，并在没有 BOM 时使用 UTF-8。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadEncoding {
+    #[default]
+    Auto,
+    Explicit(&'static Encoding),
+}
+
+impl ReadEncoding {
+    fn parse(label: &str, report: impl FnOnce(String)) -> Self {
+        let label = label.trim();
+        if label.eq_ignore_ascii_case("auto") {
+            return Self::Auto;
+        }
+        if let Some(encoding) = Encoding::for_label_no_replacement(label.as_bytes()) {
+            return Self::Explicit(encoding);
+        }
+
+        static REPORTED_LABELS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+        let first = REPORTED_LABELS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(label.to_ascii_lowercase());
+        if first {
+            report(format!(
+                "Unknown tools.read.encoding {label:?}; falling back to UTF-8."
+            ));
+        }
+        Self::Explicit(UTF_8)
+    }
+
+    fn decode(self, bytes: &[u8]) -> Result<(Cow<'_, str>, &'static Encoding), ToolOperationError> {
+        let encoding = match self {
+            Self::Auto => Encoding::for_bom(bytes).map_or(UTF_8, |(encoding, _)| encoding),
+            Self::Explicit(encoding) => encoding,
+        };
+        if encoding != UTF_16LE
+            && encoding != UTF_16BE
+            && bytes.contains(&0)
+            && std::str::from_utf8(bytes).is_err()
+        {
+            return Err(ToolOperationError::with_code(
+                "binary",
+                "binary: Cannot read a binary file as text.",
+            ));
+        }
+        crate::edit_diff::decode_text_strict(bytes, encoding)
+            .map(|decoded| (decoded, encoding))
+            .ok_or_else(|| {
+                if encoding == UTF_8 {
+                    ToolOperationError::with_code(
+                        "invalid_utf8",
+                        "invalid_utf8: File content is not valid UTF-8. Set tools.read.encoding to the file's encoding.",
+                    )
+                } else {
+                    ToolOperationError::with_code(
+                        "invalid_encoding",
+                        "invalid_encoding: File content is invalid for the selected encoding. Check tools.read.encoding.",
+                    )
+                }
+            })
+    }
+}
+
+/// 文本读取配置，可从原始 `tools.read` JSON 或 [`ReadToolOptions`] 提供。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadTextSettings {
+    pub line_numbers: bool,
+    pub max_file_bytes: u64,
+    pub max_output_bytes: usize,
+    /// 显式上限。缺省时使用环境变量或 25000。
+    pub max_output_tokens: Option<usize>,
+    pub encoding: ReadEncoding,
+}
+
+impl Default for ReadTextSettings {
+    fn default() -> Self {
+        Self {
+            line_numbers: true,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_output_bytes: DEFAULT_MAX_BYTES,
+            max_output_tokens: None,
+            encoding: ReadEncoding::Auto,
+        }
+    }
+}
+
+impl ReadTextSettings {
+    /// 解析 `tools.read` 对象。未知编码通过调用方的诊断通道报告。
+    pub fn from_json(raw: &JsonValue, report: impl FnOnce(String)) -> Self {
+        let defaults = Self::default();
+        let positive = |key: &str| raw.get(key).and_then(JsonValue::as_u64).filter(|n| *n > 0);
+        let count = |key| positive(key).and_then(|n| usize::try_from(n).ok());
+        Self {
+            line_numbers: raw
+                .get("lineNumbers")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(defaults.line_numbers),
+            max_file_bytes: positive("maxFileBytes").unwrap_or(defaults.max_file_bytes),
+            max_output_bytes: count("maxOutputBytes").unwrap_or(defaults.max_output_bytes),
+            max_output_tokens: count("maxOutputTokens"),
+            encoding: raw
+                .get("encoding")
+                .and_then(JsonValue::as_str)
+                .map_or(defaults.encoding, |label| {
+                    ReadEncoding::parse(label, report)
+                }),
+        }
+    }
+
+    fn output_token_limit(self) -> usize {
+        self.max_output_tokens
+            .or_else(|| {
+                std::env::var(MAX_OUTPUT_TOKENS_ENV)
+                    .ok()?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+            })
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
     }
 }
 
@@ -1277,6 +1499,8 @@ impl ReadOperations for LocalReadOperations {
 /// [`ReadToolOptions::default`]。
 #[derive(Clone)]
 pub struct ReadToolOptions {
+    /// 文本读取配置。旧构造入口默认保留无行号呈现。
+    pub text: ReadTextSettings,
     /// 是否自动缩放图片。默认 `true`。
     ///
     /// 为 `false` 时 `process_image` 跳过缩放，但仍会做格式规范化，并按（规范化后的）
@@ -1300,6 +1524,10 @@ pub struct ReadToolOptions {
 impl Default for ReadToolOptions {
     fn default() -> Self {
         Self {
+            text: ReadTextSettings {
+                line_numbers: false,
+                ..ReadTextSettings::default()
+            },
             auto_resize_images: true,
             resize_options: None,
             operations: None,
@@ -1312,6 +1540,7 @@ impl std::fmt::Debug for ReadToolOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ReadToolOptions")
+            .field("text", &self.text)
             .field("auto_resize_images", &self.auto_resize_images)
             .field("resize_options", &self.resize_options)
             .field("operations", &self.operations.is_some())
@@ -1481,10 +1710,33 @@ pub(crate) fn effective_cwd(ctx: &Arc<dyn ExtensionToolContextApi>, fallback: &s
 /// 后端 trait 本身要求 `Send + Sync`。
 struct ReadExecute {
     cwd: String,
+    text: ReadTextSettings,
     auto_resize_images: bool,
     resize_options: Option<ModelImageResizeOptions>,
     operations: Arc<dyn ReadOperations>,
     read_state: Arc<ReadStateRegistry>,
+}
+
+fn file_size_error(size: u64, limit: u64) -> ToolOperationError {
+    ToolOperationError::with_code(
+        "file_too_large",
+        format!("File content ({size} bytes) exceeds maximum of {limit} bytes."),
+    )
+}
+
+fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
+    AgentToolResult {
+        content: vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: error.message,
+            text_signature: None,
+        })],
+        details: serde_json::json!({ "code": error.code }),
+        structured_content: Some(JsonValue::Null),
+        usage: None,
+        is_error: Some(true),
+        terminate: None,
+    }
 }
 
 impl ToolDefinitionExecute for ReadExecute {
@@ -1638,6 +1890,9 @@ impl ReadExecute {
         // 阶段 1：解析路径。解析器不会因不存在而报错——它返回原路径（或 macOS 命名变体）；
         // 文件不存在/不可读由下一步的 access 报出（默认后端给出 Node 风格的 ENOENT/EACCES）。
         let absolute_path = resolve_read_path_async(path, &cwd).await;
+        if blocked_device_path(&absolute_path) {
+            return Ok(read_failure(blocked_device_error(&absolute_path)));
+        }
         // 阶段 2：可读性预检。默认实现是 access(2)（R_OK），对目录会成功；目录要到魔数
         // 嗅探的 FileHandle.read 才以 EISDIR 失败（测试
         // `reading_a_directory_reports_the_file_handle_read_error_without_a_path` 锁定该文案）。
@@ -1648,11 +1903,13 @@ impl ReadExecute {
 
         // 阶段 3：魔数决定分支。只看内容前缀、不看扩展名：改名的图片仍走图片分支，
         // 扩展名像图片的文本文件仍走文本分支。
-        let mime_type = self
-            .operations
-            .detect_image_mime_type(&absolute_path)
-            .await
-            .map_err(operation_error)?;
+        let mime_type = match self.operations.detect_image_mime_type(&absolute_path).await {
+            Ok(mime_type) => mime_type,
+            Err(error) if error.code.as_deref() == Some("blocked_device") => {
+                return Ok(read_failure(error));
+            }
+            Err(error) => return Err(operation_error(error)),
+        };
         let model = ctx.model();
         let non_vision_image_note = get_non_vision_image_note(model.as_ref());
 
@@ -1731,15 +1988,40 @@ impl ReadExecute {
             self.read_state
                 .record_read(&absolute_path, &buffer, Vec::new(), false);
         } else {
-            // 文本分支：整文件读入 → WHATWG UTF-8 解码（不剥 BOM）→ 按 '\n' 切行。
-            // Rust 的 split 对空文件返回一个空元素，所以空文件的 total_file_lines 是 1。
-            let buffer = self
+            let max_file_bytes = self.text.max_file_bytes;
+            let max_output_bytes = self.text.max_output_bytes;
+            let line_numbers = self.text.line_numbers;
+            let buffer = match self
                 .operations
-                .read_file(&absolute_path)
+                .read_text_file(&absolute_path, max_file_bytes)
                 .await
-                .map_err(operation_error)?;
-            let text_content = crate::edit_diff::decode_utf8(&buffer);
-            let all_lines: Vec<&str> = text_content.split('\n').collect();
+            {
+                Ok(buffer) => buffer,
+                Err(error)
+                    if matches!(
+                        error.code.as_deref(),
+                        Some("file_too_large" | "blocked_device")
+                    ) =>
+                {
+                    return Ok(read_failure(error));
+                }
+                Err(error) => return Err(operation_error(error)),
+            };
+            if buffer.len() as u64 > max_file_bytes {
+                return Ok(read_failure(file_size_error(
+                    buffer.len() as u64,
+                    max_file_bytes,
+                )));
+            }
+            let (text_content, encoding) = match self.text.encoding.decode(&buffer) {
+                Ok(decoded) => decoded,
+                Err(error) => return Ok(read_failure(error)),
+            };
+            let mut all_lines: Vec<&str> = text_content.split('\n').collect();
+            let has_implicit_last_line = line_numbers && text_content.ends_with('\n');
+            if has_implicit_last_line {
+                all_lines.pop();
+            }
             let total_file_lines = all_lines.len();
 
             // `offset`/`limit` 需要区分 undefined 与 null（`limit !== undefined`）。
@@ -1792,21 +2074,48 @@ impl ReadExecute {
                 js_slice_bounds(all_lines.len(), start_line, limit_end);
             let selected_content = if selected_end <= selected_start {
                 String::new()
+            } else if line_numbers && !text_content.is_empty() {
+                let mut numbered = String::new();
+                for (index, line) in all_lines[selected_start..selected_end].iter().enumerate() {
+                    if index > 0 {
+                        numbered.push('\n');
+                    }
+                    let number = selected_start + index + 1;
+                    let line = if number < total_file_lines || has_implicit_last_line {
+                        line.strip_suffix('\r').unwrap_or(line)
+                    } else {
+                        line
+                    };
+                    write!(numbered, "{number}\t{line}").expect("writing to String cannot fail");
+                }
+                numbered
             } else {
                 all_lines[selected_start..selected_end].join("\n")
             };
 
+            let estimated_tokens = selected_content.len().div_ceil(4);
+            let max_output_tokens = self.text.output_token_limit();
+            if estimated_tokens > max_output_tokens {
+                return Ok(read_failure(ToolOperationError::with_code(
+                    "token_limit_exceeded",
+                    format!(
+                        "File selection (estimated {estimated_tokens} tokens) exceeds maximum of {max_output_tokens} tokens. Use offset and limit to read a smaller range."
+                    ),
+                )));
+            }
+
             // 截断只针对“选中内容”。因此 details.truncation 的 totalLines/totalBytes 是
             // 选中内容的统计，而脚注里的 “of N” 是整文件行数。
-            let truncation = truncate_head(&selected_content, &TruncationOptions::default());
-            // 模型实际看到的行范围（truncate_head 只保留完整行，不会出现半行）：
-            // - 首行超限：没有任何内容返回，范围为空；
-            // - 触顶截断：只看到选中区间的前 `output_lines` 行；
-            // - 未截断：就是本次选中的全部行。
-            let shown_lines = if truncation.first_line_exceeds_limit {
-                0
-            } else if truncation.truncated {
-                truncation.output_lines as usize
+            let options = TruncationOptions::new().with_max_bytes(max_output_bytes);
+            let legacy_output = !line_numbers && max_output_bytes == DEFAULT_MAX_BYTES;
+            let truncation = if legacy_output {
+                truncate_head(&selected_content, &options)
+            } else {
+                truncate_head_with_partial_first_line(&selected_content, &options)
+            };
+            // 部分显示的行不能作为整行编辑的依据。
+            let shown_lines = if truncation.truncated {
+                truncation.output_lines as usize - usize::from(truncation.last_line_partial)
             } else {
                 selected_end.saturating_sub(selected_start)
             };
@@ -1814,10 +2123,21 @@ impl ReadExecute {
                 Vec::new()
             } else {
                 let end = (selected_start + shown_lines).min(all_lines.len());
+                // 读记录按原始字节把末尾换行记为一个空行。
+                let end = end + usize::from(has_implicit_last_line && end == total_file_lines);
                 vec![LineRange::new(selected_start as u64 + 1, end as u64)]
             };
             let mut output_text: String;
-            if truncation.first_line_exceeds_limit {
+            if !legacy_output && truncation.truncated_by == Some(TruncatedBy::Bytes) {
+                output_text = truncation.content.clone();
+                if !output_text.is_empty() {
+                    output_text.push_str("\n\n");
+                }
+                output_text.push_str("[... truncated ...]");
+                details = Some(ReadToolDetails {
+                    truncation: Some(truncation),
+                });
+            } else if truncation.first_line_exceeds_limit {
                 // TS: `Buffer.byteLength(allLines[startLine], "utf-8")`。小数索引不是数组
                 // 元素（`allLines[2.5] === undefined`），`Buffer.byteLength(undefined)`
                 // 抛 TypeError，整个调用 reject。
@@ -1846,7 +2166,7 @@ impl ReadExecute {
                 let next_offset = end_line_display + 1.0;
                 output_text = truncation.content.clone();
                 match truncation.truncated_by {
-                    Some(kiana_ext_api::tool_types::TruncatedBy::Lines) => {
+                    Some(TruncatedBy::Lines) => {
                         output_text.push_str(&format!(
                             "\n\n[Showing lines {}-{} of {total_file_lines}. Use offset={} to continue.]",
                             js_number_text(start_line_display),
@@ -1867,7 +2187,8 @@ impl ReadExecute {
                 details = Some(ReadToolDetails {
                     truncation: Some(truncation),
                 });
-            } else if let Some(user_limited_lines) = user_limited_lines
+            } else if !line_numbers
+                && let Some(user_limited_lines) = user_limited_lines
                 && start_line + user_limited_lines < total_file_lines as f64
             {
                 // 没有截断但用户 limit 没覆盖到文件末尾：脚注给出剩余行数与下一 offset。
@@ -1891,8 +2212,9 @@ impl ReadExecute {
                 text_signature: None,
             })];
             // 记录读到的原始字节与可见行范围；write/edit 的写入门禁以此为准。
+            // Edit/Write 的读记录校验按 UTF-8 字节解释行号，其他编码只支持读取。
             self.read_state
-                .record_read(&absolute_path, &buffer, seen_ranges, true);
+                .record_read(&absolute_path, &buffer, seen_ranges, encoding == UTF_8);
         }
 
         // structuredContent 从 content 投影：文本分支就是文本本身，图片分支是
@@ -2029,6 +2351,7 @@ pub fn create_read_tool_definition(
         execution_mode: None,
         execute: Arc::new(ReadExecute {
             cwd: cwd.into(),
+            text: options.text,
             auto_resize_images: options.auto_resize_images,
             resize_options: options.resize_options,
             operations: options

@@ -1,7 +1,7 @@
 //! `read.ts` 的移植测试。
 //!
 //! 主体是 `tests/fixtures/file-tools/read_ls.golden.json` 里的黄金用例（由 TS 参考实现
-//! 生成）：文本截断、offset/limit 的 JS 数值语义、WHATWG 无效 UTF-8 替换、图片魔数识别、
+//! 生成）：文本截断、offset/limit 的 JS 数值语义、图片魔数识别、
 //! BMP→PNG、逐字的截断脚注与 `details`/`structuredContent`。另覆盖 `tools.test.ts` 的
 //! cwd 解析、`block-images`、`image-resize-callers` 的语义与中止行为。
 
@@ -17,7 +17,7 @@ use file_tools_test_support::{
 };
 use kiana_ai::types::JsonValue;
 use kiana_tools::read::{
-    LocalReadOperations, ReadOperations, ReadToolOptions, create_read_tool,
+    LocalReadOperations, ReadOperations, ReadTextSettings, ReadToolOptions, create_read_tool,
     create_read_tool_definition, to_read_output,
 };
 use serde_json::json;
@@ -46,7 +46,18 @@ async fn read_matches_the_reference_goldens() {
     let cases = golden["read"].as_array().expect("read cases");
     assert!(!cases.is_empty());
     let temp = TempDir::new().expect("temp");
-    let definition = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let options = ReadToolOptions::default();
+    let definition = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            // Keep exercising legacy byte truncation on the >100000-byte fixture.
+            text: ReadTextSettings {
+                max_output_tokens: Some(50_000),
+                ..options.text
+            },
+            ..options
+        }),
+    );
     let ctx = TestContext::new(temp.path());
 
     for (index, case) in cases.iter().enumerate() {
@@ -68,10 +79,21 @@ async fn read_matches_the_reference_goldens() {
 
         let result =
             result.unwrap_or_else(|error| panic!("{name}: unexpected error {}", error.message));
+        if name.starts_with("invalid-") {
+            assert_eq!(result.is_error, Some(true), "{name}");
+            assert_eq!(result.structured_content, Some(JsonValue::Null), "{name}");
+            assert!(text_output(&result).starts_with("invalid_utf8:"), "{name}");
+            continue;
+        }
         let expected_text = case["text"]
             .as_str()
             .expect("text")
             .replace(original_path, &file_path.to_string_lossy());
+        let expected_text = if name == "bom" {
+            expected_text.strip_prefix('\u{feff}').expect("fixture BOM")
+        } else {
+            &expected_text
+        };
         assert_eq!(
             text_output(&result),
             expected_text,

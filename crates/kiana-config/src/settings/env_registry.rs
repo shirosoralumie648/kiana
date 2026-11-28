@@ -190,6 +190,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_DISABLE_HOOKS", EnvClass::B).defer(),
     EnvVarSpec::new("KIANA_EXPERIMENTAL", EnvClass::B),
     EnvVarSpec::new("KIANA_EXT_STRICT_NOCACHE", EnvClass::Internal),
+    EnvVarSpec::new("KIANA_FILE_READ_MAX_OUTPUT_TOKENS", EnvClass::B).with_default("25000"),
     fallback("KIANA_FIRST_RUN", None),
     fallback("KIANA_HARDWARE_CURSOR", Some("showHardwareCursor")),
     EnvVarSpec::new("KIANA_HOOK_DEPTH", EnvClass::Internal),

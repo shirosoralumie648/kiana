@@ -1,0 +1,275 @@
+mod file_tools_test_support;
+
+use std::cell::RefCell;
+use std::fs;
+#[cfg(unix)]
+use std::time::Duration;
+
+use file_tools_test_support::{TestContext, execute, image_blocks, text_output};
+use kiana_agent_core::AgentToolResult;
+use kiana_ext_api::tool_types::ToolDefinition;
+use kiana_tools::read::{
+    PriorReadStatus, ReadStateRegistry, ReadTextSettings, ReadToolOptions,
+    create_read_tool_definition,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn definition(temp: &TempDir, text: ReadTextSettings) -> ToolDefinition {
+    create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            text,
+            ..ReadToolOptions::default()
+        }),
+    )
+}
+
+fn settings(raw: Value) -> ReadTextSettings {
+    ReadTextSettings::from_json(&raw, |diagnostic| panic!("{diagnostic}"))
+}
+
+async fn read(tool: &ToolDefinition, temp: &TempDir, params: Value) -> AgentToolResult {
+    execute(tool, params, &TestContext::new(temp.path()))
+        .await
+        .expect("read result")
+}
+
+fn assert_failure(result: &AgentToolResult) -> String {
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.structured_content, Some(Value::Null));
+    let wire = serde_json::to_value(result).unwrap();
+    assert_eq!(wire.get("structuredContent"), Some(&Value::Null));
+    assert_eq!(wire["isError"], true);
+    assert_eq!(result.content.len(), 1);
+    let message = text_output(result);
+    assert!(!message.contains('\u{fffd}'));
+    message
+}
+
+#[tokio::test]
+async fn read_line_numbers() {
+    let temp = TempDir::new().unwrap();
+    let source = "alpha\nbeta\ngamma\n";
+    fs::write(temp.path().join("lines.txt"), source).unwrap();
+    let numbered = definition(&temp, ReadTextSettings::default());
+    let plain = definition(&temp, settings(json!({"lineNumbers": false})));
+    let legacy = create_read_tool_definition(temp.path().to_string_lossy(), None);
+    let params = json!({"path": "lines.txt"});
+
+    let all = read(&numbered, &temp, params.clone()).await;
+    assert_eq!(text_output(&all), "1\talpha\n2\tbeta\n3\tgamma");
+    insta::assert_snapshot!("read_line_numbers", text_output(&all));
+    let status = ReadStateRegistry::global().check_prior_read(&temp.path().join("lines.txt"));
+    assert!(matches!(status, PriorReadStatus::Fresh(record) if record.covers_all_lines()));
+    assert_eq!(
+        text_output(&read(&plain, &temp, params.clone()).await).as_bytes(),
+        source.as_bytes()
+    );
+
+    let range = json!({"path": "lines.txt", "offset": 2, "limit": 1});
+    let one = read(&numbered, &temp, range.clone()).await;
+    assert_eq!(text_output(&one), "2\tbeta");
+    assert_eq!(one.structured_content, Some(json!("2\tbeta")));
+    assert_eq!(
+        text_output(&read(&plain, &temp, range.clone()).await).as_bytes(),
+        text_output(&read(&legacy, &temp, range).await).as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn read_size_limits() {
+    let temp = TempDir::new().unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+    let path = temp.path().join("size.txt");
+    let range = json!({"path": "size.txt", "offset": 2, "limit": 1});
+    let prefix = "first\nvisible\n";
+    let exact = format!("{prefix}{}", "x".repeat(262_144 - prefix.len()));
+    fs::write(&path, &exact).unwrap();
+    let result = read(&tool, &temp, range.clone()).await;
+    assert_eq!(result.is_error, None);
+    assert_eq!(text_output(&result), "2\tvisible");
+    fs::write(&path, format!("{exact}x")).unwrap();
+    for params in [range, json!({"path": "size.txt"})] {
+        let result = read(&tool, &temp, params).await;
+        assert_eq!(
+            assert_failure(&result),
+            "File content (262145 bytes) exceeds maximum of 262144 bytes."
+        );
+    }
+
+    // 341 CJK code points fit in 1024 bytes. The next one must stay intact.
+    fs::write(&path, "中".repeat(400)).unwrap();
+    let bytes = definition(
+        &temp,
+        settings(json!({"lineNumbers": false, "maxOutputBytes": 1024})),
+    );
+    let result = read(&bytes, &temp, json!({"path": "size.txt"})).await;
+    assert_eq!(result.is_error, None);
+    assert_eq!(
+        text_output(&result),
+        format!("{}\n\n[... truncated ...]", "中".repeat(341))
+    );
+    assert_eq!(result.details["truncation"]["maxBytes"], 1024);
+    assert_eq!(result.details["truncation"]["outputBytes"], 1023);
+    assert_eq!(result.details["truncation"]["truncatedBy"], "bytes");
+
+    fs::write(&path, "1234\n中").unwrap();
+    let tokens = definition(
+        &temp,
+        settings(json!({"lineNumbers": false, "maxOutputBytes": 1, "maxOutputTokens": 1})),
+    );
+    let params = json!({"path": "size.txt"});
+    let message = assert_failure(&read(&tokens, &temp, params.clone()).await);
+    assert!(message.contains("estimated 2 tokens"));
+    assert!(message.contains("maximum of 1 tokens"));
+    let limit = json!({"path": "size.txt", "limit": 1});
+    assert_eq!(read(&tokens, &temp, limit).await.is_error, None);
+
+    let default_limits = definition(&temp, settings(json!({"lineNumbers": false})));
+    fs::write(&path, "x".repeat(100_000)).unwrap();
+    let at_limit = read(&default_limits, &temp, params.clone()).await;
+    assert_eq!(at_limit.is_error, None);
+    assert_eq!(at_limit.details["truncation"]["maxBytes"], 51_200);
+    fs::write(&path, "x".repeat(100_001)).unwrap();
+    let over_limit = assert_failure(&read(&default_limits, &temp, params).await);
+    assert!(over_limit.contains("estimated 25001 tokens"));
+    assert!(over_limit.contains("maximum of 25000 tokens"));
+}
+
+#[tokio::test]
+async fn read_binary_and_encoding() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("fake.png");
+    let params = json!({"path": "fake.png"});
+    let auto = definition(
+        &temp,
+        settings(json!({"lineNumbers": false, "encoding": "auto"})),
+    );
+
+    fs::write(&path, [0x00, 0xff, 0x61]).unwrap();
+    assert!(assert_failure(&read(&auto, &temp, params.clone()).await).contains("binary"));
+
+    let original = "原样 UTF-8\r\n";
+    for bom in [b"".as_slice(), b"\xef\xbb\xbf"] {
+        fs::write(&path, [bom, original.as_bytes()].concat()).unwrap();
+        let result = read(&auto, &temp, params.clone()).await;
+        assert_eq!(result.is_error, None);
+        assert_eq!(text_output(&result), original);
+        assert!(image_blocks(&result).is_empty());
+    }
+
+    let unicode = "中文 😀\n下一行";
+    for little_endian in [true, false] {
+        let mut bytes = if little_endian {
+            vec![0xff, 0xfe]
+        } else {
+            vec![0xfe, 0xff]
+        };
+        for unit in unicode.encode_utf16() {
+            bytes.extend(if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            text_output(&read(&auto, &temp, params.clone()).await),
+            unicode
+        );
+    }
+
+    let chinese = "中文𠮷";
+    let (gb_bytes, _, replaced) = encoding_rs::GB18030.encode(chinese);
+    assert!(!replaced);
+    fs::write(&path, gb_bytes.as_ref()).unwrap();
+    let result = read(&auto, &temp, params.clone()).await;
+    assert_eq!(result.details["code"], "invalid_utf8");
+    let invalid = assert_failure(&result);
+    assert!(invalid.starts_with("invalid_utf8:"));
+    assert!(invalid.contains("tools.read.encoding"));
+    let gb = definition(
+        &temp,
+        settings(json!({"lineNumbers": false, "encoding": "gb18030"})),
+    );
+    assert_eq!(
+        text_output(&read(&gb, &temp, params.clone()).await),
+        chinese
+    );
+
+    let diagnostics = RefCell::new(Vec::new());
+    let bad_config = json!({"lineNumbers": false, "encoding": "bogus"});
+    let fallback = || {
+        ReadTextSettings::from_json(&bad_config, |message| {
+            diagnostics.borrow_mut().push(message)
+        })
+    };
+    let utf8 = definition(&temp, fallback());
+    assert_eq!(
+        fallback().encoding,
+        kiana_tools::read::ReadEncoding::Explicit(encoding_rs::UTF_8)
+    );
+    assert_eq!(diagnostics.borrow().len(), 1);
+    assert!(diagnostics.borrow()[0].contains("bogus"));
+    assert!(assert_failure(&read(&utf8, &temp, params.clone()).await).starts_with("invalid_utf8:"));
+    fs::write(&path, original).unwrap();
+    assert_eq!(text_output(&read(&utf8, &temp, params).await), original);
+}
+
+#[tokio::test]
+async fn read_token_env_override() {
+    const CHILD: &str = "READ_TEXT_TOKEN_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "read_token_env_override", "--nocapture"])
+            .env(CHILD, "1")
+            .env("KIANA_FILE_READ_MAX_OUTPUT_TOKENS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("tokens.txt"), "12345").unwrap();
+    let params = json!({"path": "tokens.txt"});
+    let env_only = definition(&temp, settings(json!({"lineNumbers": false})));
+    let explicit = definition(
+        &temp,
+        settings(json!({"lineNumbers": false, "maxOutputTokens": 2})),
+    );
+    assert!(
+        assert_failure(&read(&env_only, &temp, params.clone()).await)
+            .contains("maximum of 1 tokens")
+    );
+    assert_eq!(text_output(&read(&explicit, &temp, params).await), "12345");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_blocks_devices_and_aliases() {
+    let temp = TempDir::new().unwrap();
+    let tool = definition(&temp, ReadTextSettings::default());
+    std::os::unix::fs::symlink("/dev/zero", temp.path().join("zero-alias")).unwrap();
+    for path in [
+        "/dev/zero",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/stdin",
+        "zero-alias",
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            read(&tool, &temp, json!({"path": path})),
+        )
+        .await
+        .expect("device read must complete promptly");
+        assert!(assert_failure(&result).contains("blocked device"), "{path}");
+    }
+}

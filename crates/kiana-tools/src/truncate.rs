@@ -262,6 +262,23 @@ pub fn truncate_head(content: &str, options: &TruncationOptions) -> TruncationRe
     }
 }
 
+/// Like `truncate_head`, with a UTF-8-safe preview when even the first line is too large.
+pub(crate) fn truncate_head_with_partial_first_line(
+    content: &str,
+    options: &TruncationOptions,
+) -> TruncationResult {
+    let mut result = truncate_head(content, options);
+    if result.first_line_exceeds_limit && result.max_lines > 0 {
+        let end = content.floor_char_boundary(result.max_bytes as usize);
+        result.content = content[..end].to_string();
+        result.output_bytes = end as u64;
+        result.output_lines = u64::from(end > 0);
+        result.last_line_partial = end > 0;
+        result.first_line_exceeds_limit = false;
+    }
+    result
+}
+
 /// 从尾部截断（保留最后 N 行/字节），适合 bash 输出（错误与最终结果在末尾）。
 ///
 /// TS: `truncateTail(content, options = {})`。最后一行本身超过字节上限时从行尾截取一部分

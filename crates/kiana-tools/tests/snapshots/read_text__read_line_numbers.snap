@@ -1,0 +1,7 @@
+---
+source: crates/kiana-tools/tests/read_text.rs
+expression: text_output(&all)
+---
+1	alpha
+2	beta
+3	gamma
