@@ -29,17 +29,27 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::web::fetch::{FetchOptions, MAX_FETCH_URLS, fetch_urls};
-use crate::web::http::{ReqwestWebTransport, WebTransport};
+use crate::web::http::{RedirectUrlCheck, ReqwestWebTransport, WebTransport};
 use crate::web::search::{
     BingSearchEngine, BraveSearchEngine, GoogleCseEngine, SearchChain, SearchEngine, SearchQuery,
 };
 
 /// 注册 `web_search`/`web_fetch` 的内联扩展工厂。
 pub fn web_tools_extension() -> InlineExtension {
-    let factory: ExtensionFactory = Arc::new(|kiana: Arc<dyn ExtensionApi>| {
+    web_tools_extension_with_redirect_url_check(None)
+}
+
+/// 注册 Web 工具，并为 `web_fetch` 的重定向目标安装会话权限检查。
+pub fn web_tools_extension_with_redirect_url_check(
+    redirect_url_check: Option<RedirectUrlCheck>,
+) -> InlineExtension {
+    let factory: ExtensionFactory = Arc::new(move |kiana: Arc<dyn ExtensionApi>| {
+        let redirect_url_check = redirect_url_check.clone();
         Box::pin(async move {
             kiana.register_tool(web_search_tool_definition());
-            kiana.register_tool(web_fetch_tool_definition());
+            kiana.register_tool(web_fetch_tool_definition_with_redirect_url_check(
+                redirect_url_check,
+            ));
         })
     });
     InlineExtension::Named {
@@ -136,6 +146,12 @@ pub fn web_search_tool_definition() -> ToolDefinition {
 
 /// `web_fetch` 工具定义。
 pub fn web_fetch_tool_definition() -> ToolDefinition {
+    web_fetch_tool_definition_with_redirect_url_check(None)
+}
+
+fn web_fetch_tool_definition_with_redirect_url_check(
+    redirect_url_check: Option<RedirectUrlCheck>,
+) -> ToolDefinition {
     ToolDefinition {
         name: "web_fetch".to_string(),
         label: "Web Fetch".to_string(),
@@ -168,7 +184,7 @@ pub fn web_fetch_tool_definition() -> ToolDefinition {
         default_active: Some(true),
         prepare_loadout: None,
         execution_mode: None,
-        execute: Arc::new(WebFetchExecutor),
+        execute: Arc::new(WebFetchExecutor { redirect_url_check }),
         render_call: None,
         render_result: None,
     }
@@ -262,7 +278,9 @@ fn build_search_chain() -> SearchChain {
     )
 }
 
-struct WebFetchExecutor;
+struct WebFetchExecutor {
+    redirect_url_check: Option<RedirectUrlCheck>,
+}
 
 #[async_trait]
 impl ToolDefinitionExecute for WebFetchExecutor {
@@ -285,7 +303,10 @@ impl ToolDefinitionExecute for WebFetchExecutor {
                         "web_fetch accepts at most {MAX_FETCH_URLS} URLs per call"
                     )));
                 }
-                let options = FetchOptions::new(Arc::new(ReqwestWebTransport::new()));
+                let options = FetchOptions {
+                    redirect_url_check: self.redirect_url_check.clone(),
+                    ..FetchOptions::new(Arc::new(ReqwestWebTransport::new()))
+                };
                 let batch = fetch_urls(&urls, &options).await;
                 let mut text = String::new();
                 for page in &batch.pages {

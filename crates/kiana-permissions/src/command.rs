@@ -1003,31 +1003,111 @@ fn path_like_operands(words: &[String]) -> Vec<String> {
 /// shell 分析只能看到 `-c` 之后的字符串，无法静态证明它不读写工作区外的路径；
 /// Workspace 默认模式因此把这类命令当作分析不完整，要求确认（headless 直接拒绝）。
 pub(crate) fn has_inline_interpreter_script(tokens: &[String]) -> bool {
-    let Some(program) = tokens.first().map(|word| basename(word)) else {
+    let words = analyze_words(tokens);
+    let Some(program) = words.first().and_then(|word| interpreter_program(word)) else {
         return false;
     };
-    if !matches!(
-        program,
-        "python"
-            | "python2"
-            | "python3"
-            | "node"
-            | "nodejs"
-            | "ruby"
-            | "php"
-            | "lua"
-            | "deno"
-            | "bun"
-    ) {
-        return false;
+    if program == "awk" {
+        return awk_has_inline_script(&words[1..]);
     }
-    tokens.iter().skip(1).any(|word| {
-        matches!(word.as_str(), "-c" | "-e" | "--eval" | "--print" | "-r")
-            || (word.starts_with('-')
-                && !word.starts_with("--")
-                && word.len() > 1
-                && !word.starts_with("-m")
-                && (word[1..].contains('c') || word[1..].contains('e')))
+    if program == "deno" && words.get(1).is_some_and(|word| word == "eval") {
+        return true;
+    }
+    let (short, modifiers, long): (&[char], &str, &[&str]) = match program {
+        "python" => (&['c'], "bBEiIOPqRsSuvx", &[]),
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => (&['c'], "eilnuvx", &[]),
+        "node" | "bun" => (&['e', 'p'], "", &["--eval", "--print"]),
+        "perl" => (&['e', 'E'], "acnpstwWXTU", &[]),
+        "ruby" => (&['e'], "adlnpsvw", &[]),
+        "lua" => (&['e'], "", &[]),
+        "php" => (&['r', 'B', 'R', 'E'], "", &[]),
+        "pwsh" | "powershell" => (
+            &[],
+            "",
+            &["-c", "-command", "-e", "-ec", "-enc", "-encodedcommand"],
+        ),
+        _ => return false,
+    };
+    words
+        .iter()
+        .skip(1)
+        .take_while(|word| word.starts_with('-') && word.as_str() != "--")
+        .any(|word| {
+            let option = word.split('=').next().unwrap_or(word);
+            let option = if matches!(program, "pwsh" | "powershell") {
+                option.to_ascii_lowercase()
+            } else {
+                option.to_owned()
+            };
+            long.contains(&option.as_str())
+                || option
+                    .strip_prefix('-')
+                    .and_then(|value| {
+                        value
+                            .trim_start_matches(|flag| modifiers.contains(flag))
+                            .chars()
+                            .next()
+                    })
+                    .is_some_and(|flag| short.contains(&flag))
+        })
+}
+
+fn awk_has_inline_script(arguments: &[String]) -> bool {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "-F" | "-v" | "--field-separator" | "--assign" => {
+                arguments.next();
+            }
+            "--" => return arguments.next().is_some(),
+            "-e" | "--source" => return true,
+            argument if argument.starts_with("-f") || argument.starts_with("--file") => {
+                return false;
+            }
+            argument if !argument.starts_with('-') || argument.starts_with("--source=") => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 将解释器的命令头归一为家族名，识别带数字版本的可执行文件。
+pub(crate) fn interpreter_program(program: &str) -> Option<&'static str> {
+    let name = basename(program).to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    const INTERPRETERS: &[(&str, &str)] = &[
+        ("bash", "bash"),
+        ("sh", "sh"),
+        ("zsh", "zsh"),
+        ("dash", "dash"),
+        ("ksh", "ksh"),
+        ("fish", "fish"),
+        ("python", "python"),
+        ("node", "node"),
+        ("nodejs", "node"),
+        ("ruby", "ruby"),
+        ("perl", "perl"),
+        ("php", "php"),
+        ("awk", "awk"),
+        ("gawk", "awk"),
+        ("mawk", "awk"),
+        ("nawk", "awk"),
+        ("deno", "deno"),
+        ("bun", "bun"),
+        ("lua", "lua"),
+        ("luajit", "lua"),
+        ("pwsh", "pwsh"),
+        ("powershell", "powershell"),
+    ];
+    INTERPRETERS.iter().find_map(|&(executable, family)| {
+        let suffix = name.strip_prefix(executable)?;
+        (suffix.is_empty()
+            || suffix
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+        .then_some(family)
     })
 }
 

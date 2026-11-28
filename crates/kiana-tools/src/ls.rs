@@ -58,6 +58,7 @@
 //! TS 的输出对齐。`details` 的键序由插入顺序决定（TS 的赋值顺序），不是
 //! `LsToolDetails` 的字段序。
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -72,6 +73,7 @@ use kiana_ext_api::types::ExtensionToolContextApi;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
+use crate::find::PathFilter;
 use crate::path_utils::{path_exists, resolve_to_cwd};
 use crate::read::{ToolOperationError, effective_cwd};
 use crate::renderers::ls::ls_renderers;
@@ -165,6 +167,16 @@ impl LsOperations for LocalLsOperations {
     }
 
     async fn readdir(&self, absolute_path: &Path) -> Result<Vec<String>, ToolOperationError> {
+        Ok(Self::read_names(absolute_path)
+            .await?
+            .into_iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect())
+    }
+}
+
+impl LocalLsOperations {
+    async fn read_names(absolute_path: &Path) -> Result<Vec<OsString>, ToolOperationError> {
         let mut reader = tokio::fs::read_dir(absolute_path)
             .await
             .map_err(|error| ToolOperationError::from_io("scandir", absolute_path, error))?;
@@ -184,10 +196,7 @@ impl LsOperations for LocalLsOperations {
         // （例如 `Apple` 与 `apple`），黄金用例证明了这一点。排序在 lossy 转换前
         // 按原始字节进行，与 C 侧一致。
         paths.sort();
-        Ok(paths
-            .into_iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect())
+        Ok(paths)
     }
 }
 
@@ -199,6 +208,8 @@ impl LsOperations for LocalLsOperations {
 pub struct LsToolOptions {
     /// 自定义目录枚举操作。默认本地文件系统。
     pub operations: Option<Arc<dyn LsOperations>>,
+    /// 检查目录与条目路径。
+    pub path_filter: Option<PathFilter>,
 }
 
 // 手写 Debug：`dyn LsOperations` 本身不实现 Debug，这里只报告是否配置了自定义操作。
@@ -207,6 +218,7 @@ impl std::fmt::Debug for LsToolOptions {
         formatter
             .debug_struct("LsToolOptions")
             .field("operations", &self.operations.is_some())
+            .field("path_filter", &self.path_filter.is_some())
             .finish()
     }
 }
@@ -265,9 +277,9 @@ struct LsExecute {
     /// 创建工具时绑定的工作目录；占位上下文（`wrap_tool_definition` 无工厂）或
     /// `ctx.cwd()` 为空时作为回退值。
     cwd: String,
-    /// 目录枚举实现；构造时已把 `None` 解析为 `LocalLsOperations`，所以这里不是
-    /// `Option`。
-    operations: Arc<dyn LsOperations>,
+    /// 目录枚举实现；缺省时使用 `LocalLsOperations`。
+    operations: Option<Arc<dyn LsOperations>>,
+    path_filter: Option<PathFilter>,
 }
 
 // `ToolDefinitionExecute::execute` 的通用契约见 kiana-ext-api：`params` 由 agent loop
@@ -324,11 +336,22 @@ impl LsExecute {
         let cwd = effective_cwd(ctx, &self.cwd);
         let dir_path: PathBuf = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
         let effective_limit = input.limit.unwrap_or(DEFAULT_LIMIT);
+        if self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(&dir_path))
+        {
+            return Err(AgentToolError {
+                message: "Permission denied: directory path is blocked.".to_owned(),
+                name: None,
+                stack: None,
+            });
+        }
+        let operations = self.operations.as_deref().unwrap_or(&LocalLsOperations);
 
         // 阶段 2：存在性与目录类型。只有 `Ok(false)` 会产生下面的固定文案；操作返回的
         // `Err` 走 `operation_error`，保留实现给的 message。
-        if !self
-            .operations
+        if !operations
             .exists(&dir_path)
             .await
             .map_err(operation_error)?
@@ -340,8 +363,7 @@ impl LsExecute {
             });
         }
 
-        if !self
-            .operations
+        if !operations
             .stat_is_directory(&dir_path)
             .await
             .map_err(operation_error)?
@@ -355,7 +377,18 @@ impl LsExecute {
 
         // 阶段 3：枚举文件名。`readdir` 返回的是目录内的名字（不含父路径），其顺序由
         // 实现决定；默认实现已按原始字节排序，这里再用 localeCompare 统一重排。
-        let mut entries = match self.operations.readdir(&dir_path).await {
+        let entries = if self.operations.is_none() && self.path_filter.is_some() {
+            // 过滤时不对文件名做有损替换，避免用另一个路径做权限检查。
+            LocalLsOperations::read_names(&dir_path).await.map(|names| {
+                names
+                    .into_iter()
+                    .filter_map(|name| name.into_string().ok())
+                    .collect()
+            })
+        } else {
+            operations.readdir(&dir_path).await
+        };
+        let mut entries = match entries {
             Ok(entries) => entries,
             Err(error) => {
                 return Err(AgentToolError {
@@ -377,14 +410,21 @@ impl LsExecute {
         let mut results: Vec<String> = Vec::new();
         let mut entry_limit_reached = false;
         for entry in entries {
+            let full_path = dir_path.join(&entry);
+            if self
+                .path_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(&full_path))
+            {
+                continue;
+            }
             if results.len() as f64 >= effective_limit {
                 entry_limit_reached = true;
                 break;
             }
 
-            let full_path = dir_path.join(&entry);
             let mut suffix = "";
-            match self.operations.stat_is_directory(&full_path).await {
+            match operations.stat_is_directory(&full_path).await {
                 Ok(is_directory) => {
                     if is_directory {
                         suffix = "/";
@@ -513,9 +553,8 @@ pub fn create_ls_tool_definition(
         execution_mode: None,
         execute: Arc::new(LsExecute {
             cwd: cwd.into(),
-            operations: options
-                .operations
-                .unwrap_or_else(|| Arc::new(LocalLsOperations)),
+            operations: options.operations,
+            path_filter: options.path_filter,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

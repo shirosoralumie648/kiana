@@ -46,6 +46,10 @@ case "$mode" in
     printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"match one\\n"},"line_number":2,"absolute_offset":0,"submatches":[]}}\n' "$path"
     printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"match two\\n"},"line_number":5,"absolute_offset":0,"submatches":[]}}\n' "$path"
     exit 0 ;;
+  filtered)
+    printf '{"type":"match","data":{"path":{"text":"%s/secrets/key"},"lines":{"text":"private match\\n"},"line_number":1}}\n' "$last"
+    printf '{"type":"match","data":{"path":{"text":"%s/public.txt"},"lines":{"text":"public match\\n"},"line_number":1}}\n' "$last"
+    exit 0 ;;
   long)
     long=$(printf 'x%.0s' $(seq 1 600))
     printf '{"type":"match","data":{"path":{"text":"%s"},"lines":{"text":"%s\\n"},"line_number":1,"absolute_offset":0,"submatches":[]}}\n' "$path" "$long"
@@ -94,11 +98,67 @@ fn grep_definition(
     cwd: impl Into<String>,
     operations: Option<Arc<dyn GrepOperations>>,
 ) -> ToolDefinition {
-    create_grep_tool_definition(cwd, Some(GrepToolOptions { operations }))
+    create_grep_tool_definition(
+        cwd,
+        Some(GrepToolOptions {
+            operations,
+            ..Default::default()
+        }),
+    )
 }
 
 fn details(result: &kiana_agent_core::AgentToolResult<JsonValue>) -> JsonValue {
     result.details.clone()
+}
+
+#[tokio::test]
+async fn grep_path_filter_hides_contents_and_preserves_the_match_limit() {
+    let temp = TempDir::new().unwrap();
+    let secrets = temp.path().join("secrets");
+    std::fs::create_dir(&secrets).unwrap();
+    std::fs::write(secrets.join("key"), "private match\nprivate context\n").unwrap();
+    std::fs::write(
+        temp.path().join("public.txt"),
+        "public match\npublic context\n",
+    )
+    .unwrap();
+    let definition = create_grep_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(GrepToolOptions {
+            path_filter: Some(Arc::new(move |path| !path.starts_with(&secrets))),
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+    with_fake_tool(
+        "rg",
+        FAKE_RG,
+        &[("FAKE_RG_MODE", "filtered".to_string())],
+        || async {
+            let result = execute(
+                &definition,
+                json!({ "pattern": "match", "path": ".", "limit": 1, "context": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            let text = text_output(&result);
+            assert!(text.contains("public.txt:1: public match"));
+            assert!(text.contains("public.txt-2- public context"));
+            assert!(!text.contains("secrets"));
+            assert!(!text.contains("private"));
+
+            let error = execute(
+                &definition,
+                json!({ "pattern": "match", "path": "secrets/key" }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, "Permission denied: search path is blocked.");
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

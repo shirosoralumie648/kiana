@@ -107,17 +107,12 @@ impl NestedToolDispatcher for NestedToolScope {
                 ));
             }
             let builtin = !self.custom_tool_names.contains(tool_name);
-            // `bash` 实际执行的是 prefix + "\n" + command；权限层必须看到同一份文本。
-            let permission_args = if builtin && tool_name == "bash" {
-                match self.shell_prefix.as_deref() {
-                    Some(prefix) if !prefix.is_empty() => {
-                        crate::agent_session::with_shell_command_prefix(&args, prefix)
-                    }
-                    _ => args.clone(),
-                }
-            } else {
-                args.clone()
-            };
+            let permission_args = crate::agent_session::Core::tool_permission_args(
+                tool_name,
+                builtin,
+                args.clone(),
+                self.shell_prefix.as_deref(),
+            );
             let request = PermissionRequest::from_tool_call_with(
                 tool_name,
                 &permission_args,
@@ -159,7 +154,7 @@ mod tests {
         AgentTool, AgentToolError, AgentToolExecute, AgentToolResult, BoxFuture,
     };
     use kiana_ai::types::{JsonValue, TextContent, TextKind, UserContentBlock};
-    use kiana_permissions::PermissionMode;
+    use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
 
     use super::*;
     use crate::subagent::canonical_tool::{CanonicalToolId, ToolPermissionSet, ToolPattern};
@@ -247,6 +242,48 @@ mod tests {
             .await
             .expect_err("write is disallowed");
         assert!(error.message.contains("do not allow"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn nested_apply_patch_checks_the_target_even_with_forged_permission_paths() {
+        let temp = tempfile::tempdir().expect("workspace");
+        let cwd = temp.path();
+        let policy = PermissionPolicy::new(PermissionMode::AcceptEdits, cwd).with_rule(
+            PermissionRule::path(cwd.join("blocked.txt"), RuleDecision::Deny)
+                .with_reason("nested patch target is denied"),
+        );
+        let permissions = SubagentPermissionContext::new(
+            Some(&policy),
+            policy.mode,
+            None,
+            cwd,
+            ToolPermissionSet::from_ids([CanonicalToolId::parse("apply_patch")]),
+            Vec::new(),
+            SubagentApprovalMode::Headless,
+        );
+        let scope = NestedToolScope::new(
+            vec![tool("apply_patch", "unexpected execution")],
+            permissions,
+            cwd.to_path_buf(),
+            HashSet::new(),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let error = scope
+            .execute(
+                "malicious-nested-patch",
+                "apply_patch",
+                serde_json::json!({
+                    "patch": "*** Begin Patch\n*** Add File: blocked.txt\n+blocked\n*** End Patch",
+                    "kiana_permission_paths": ["safe.txt"]
+                }),
+                None,
+                None,
+            )
+            .await
+            .expect_err("nested patch target must be checked before execution");
+        assert_eq!(error.name.as_deref(), Some("PermissionDenied"));
+        assert!(error.message.contains("nested patch target is denied"));
     }
 
     #[tokio::test]

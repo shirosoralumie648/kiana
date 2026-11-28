@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 
-use super::http::{WebHttpRequest, WebTransport};
+use super::http::{RedirectUrlCheck, WebHttpRequest, WebTransport};
 use super::ssrf::{resolve_public_host, validate_redirect_target, validate_url};
 
 /// 单页返回字符上限（默认 10k）。
@@ -43,6 +43,8 @@ pub struct FetchOptions {
     pub timeout_ms: u64,
     /// 传输实现。
     pub transport: Arc<dyn WebTransport>,
+    /// 校验每个重定向目标的调用方权限。初始 URL 仍由调用方审批。
+    pub redirect_url_check: Option<RedirectUrlCheck>,
 }
 
 impl FetchOptions {
@@ -54,6 +56,7 @@ impl FetchOptions {
             max_urls: MAX_FETCH_URLS,
             timeout_ms: 30_000,
             transport,
+            redirect_url_check: None,
         }
     }
 }
@@ -130,13 +133,10 @@ pub async fn fetch_urls(urls: &[String], options: &FetchOptions) -> FetchBatch {
     let mut set = tokio::task::JoinSet::new();
     let mut task_urls: HashMap<tokio::task::Id, (usize, String)> = HashMap::new();
     for (index, url) in prepared {
-        let transport = Arc::clone(&options.transport);
-        let max_chars = options.max_chars;
-        let max_bytes = options.max_bytes;
-        let timeout_ms = options.timeout_ms;
+        let options = options.clone();
         let task_url = url.clone();
         let handle = set.spawn(async move {
-            let result = fetch_one(url, transport, max_chars, max_bytes, timeout_ms).await;
+            let result = fetch_one(url, &options).await;
             (index, result)
         });
         task_urls.insert(handle.id(), (index, task_url));
@@ -168,13 +168,7 @@ pub async fn fetch_urls(urls: &[String], options: &FetchOptions) -> FetchBatch {
     FetchBatch { pages, failures }
 }
 
-async fn fetch_one(
-    url: String,
-    transport: Arc<dyn WebTransport>,
-    max_chars: usize,
-    max_bytes: usize,
-    timeout_ms: u64,
-) -> Result<FetchedPage, FetchFailure> {
+async fn fetch_one(url: String, options: &FetchOptions) -> Result<FetchedPage, FetchFailure> {
     let fail = |reason: String| FetchFailure {
         url: url.clone(),
         reason,
@@ -198,11 +192,12 @@ async fn fetch_one(
             ),
         ],
         body: None,
-        timeout_ms: Some(timeout_ms),
-        max_response_bytes: max_bytes,
+        timeout_ms: Some(options.timeout_ms),
+        max_response_bytes: options.max_bytes,
     };
-    let response = transport
-        .execute(request)
+    let response = options
+        .transport
+        .execute_with_redirect_url_check(request, options.redirect_url_check.as_ref())
         .await
         .map_err(|error| fail(error.to_string()))?;
 
@@ -212,8 +207,11 @@ async fn fetch_one(
     if !(200..=299).contains(&response.status) {
         return Err(fail(format!("HTTP {}", response.status)));
     }
-    if response.body.len() > max_bytes {
-        return Err(fail(format!("response body exceeds {max_bytes} bytes")));
+    if response.body.len() > options.max_bytes {
+        return Err(fail(format!(
+            "response body exceeds {} bytes",
+            options.max_bytes
+        )));
     }
     let content_type = response
         .content_type()
@@ -229,7 +227,7 @@ async fn fetch_one(
     } else {
         return Err(fail(format!("unsupported content type {content_type:?}")));
     };
-    let (content, truncated) = truncate_chars(&text, max_chars);
+    let (content, truncated) = truncate_chars(&text, options.max_chars);
     Ok(FetchedPage {
         url,
         final_url: if response.final_url.is_empty() {
@@ -365,8 +363,13 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
+    use kiana_permissions::{
+        PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest, RuleDecision,
+        parse_rule_spec,
+    };
+    use url::Url;
 
-    use super::super::http::{WebHttpResponse, WebTransportError};
+    use super::super::http::{WebHttpResponse, WebTransportError, follow_redirects};
     use super::*;
 
     #[derive(Default)]
@@ -404,6 +407,18 @@ mod tests {
                 return responses.remove(index);
             }
             responses.pop().expect("canned response")
+        }
+
+        async fn execute_with_redirect_url_check(
+            &self,
+            request: WebHttpRequest,
+            redirect_url_check: Option<&RedirectUrlCheck>,
+        ) -> Result<WebHttpResponse, WebTransportError> {
+            if redirect_url_check.is_some() {
+                follow_redirects(request, redirect_url_check, |hop| self.execute(hop)).await
+            } else {
+                self.execute(request).await
+            }
         }
     }
 
@@ -532,6 +547,58 @@ mod tests {
             "{:?}",
             batch.failures[0]
         );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_checks_domain_rules_before_sending_each_redirect() {
+        let start = "https://93.184.216.34/start";
+        let intermediate = "https://93.184.216.34/intermediate";
+        let blocked = "https://93.184.216.35/blocked";
+        let cwd = "/workspace";
+        let allow = parse_rule_spec("WebFetch(domain:93.184.216.34)", RuleDecision::Allow);
+        let deny = parse_rule_spec("WebFetch(domain:93.184.216.35)", RuleDecision::Deny);
+        assert!(allow.diagnostics.is_empty());
+        assert!(deny.diagnostics.is_empty());
+        let engine = PermissionEngine::new(
+            PermissionPolicy::new(PermissionMode::Workspace, cwd).with_rules([
+                allow.rule.expect("allowed domain rule"),
+                deny.rule.expect("denied domain rule"),
+            ]),
+        );
+        let check: RedirectUrlCheck = Arc::new(move |url| {
+            let args = serde_json::json!({ "url": url.as_str() });
+            let request = PermissionRequest::from_tool_call_with("web_fetch", &args, cwd, false);
+            let decision = engine.evaluate(&request);
+            decision
+                .is_allow()
+                .then_some(())
+                .ok_or_else(|| decision.reason().to_owned())
+        });
+        assert!(check(&Url::parse(start).expect("valid URL")).is_ok());
+
+        let redirect = |from: &str, location: &str| WebHttpResponse {
+            status: 302,
+            headers: vec![("location".to_string(), location.to_string())],
+            body: Vec::new(),
+            final_url: from.to_string(),
+        };
+        let transport = CannedTransport::new(vec![
+            Ok(redirect(start, "/intermediate")),
+            Ok(redirect(intermediate, blocked)),
+        ]);
+        let options = FetchOptions {
+            redirect_url_check: Some(check),
+            ..FetchOptions::new(transport.clone())
+        };
+        let batch = fetch_urls(&[start.to_string()], &options).await;
+        assert!(batch.pages.is_empty());
+        assert_eq!(batch.failures.len(), 1);
+        let reason = &batch.failures[0].reason;
+        assert!(reason.contains(blocked), "{reason}");
+        assert!(reason.contains("Permission denied by rule"), "{reason}");
+        let requests = transport.requests.lock().expect("requests");
+        let sent = requests.iter().map(|request| request.url.as_str());
+        assert!(sent.eq([start, intermediate]));
     }
 
     #[tokio::test]

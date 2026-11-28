@@ -29,6 +29,7 @@ use search_shell_test_support::{
 
 /// 假的 `fd`：`$last` 是工具传入的搜索目录。
 const FAKE_FD: &str = r#"#!/bin/sh
+for last; do :; done
 if [ -n "$FAKE_FD_ARGV_FILE" ]; then
   printf '%s\n' "$@" > "$FAKE_FD_ARGV_FILE"
 fi
@@ -36,6 +37,10 @@ mode="${FAKE_FD_MODE:-files}"
 case "$mode" in
   error) echo "fake fd failure" >&2; exit 2 ;;
   partial) echo "alpha.txt"; echo "fake fd failure" >&2; exit 2 ;;
+  filtered)
+    printf '%s\000' "$last/secrets/hidden
+fragment.txt" "$last/public.txt"
+    exit 0 ;;
   non-utf8)
     # 非 UTF-8 文件名（Linux 上合法）：fd 原样打印路径字节。后面跟足够多的输出，
     # 任何提前停止读取的实现都会让 fd 阻塞在写端（管道容量约 64 KiB）。
@@ -65,11 +70,59 @@ fn find_definition(
     cwd: impl Into<String>,
     operations: Option<Arc<dyn FindOperations>>,
 ) -> ToolDefinition {
-    create_find_tool_definition(cwd, Some(FindToolOptions { operations }))
+    create_find_tool_definition(
+        cwd,
+        Some(FindToolOptions {
+            operations,
+            ..Default::default()
+        }),
+    )
 }
 
 fn details(result: &kiana_agent_core::AgentToolResult<JsonValue>) -> JsonValue {
     result.details.clone()
+}
+
+#[tokio::test]
+async fn find_path_filter_hides_denied_paths_before_the_result_limit() {
+    let temp = TempDir::new().unwrap();
+    let secrets = temp.path().join("secrets");
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            path_filter: Some(Arc::new(move |path| !path.starts_with(&secrets))),
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+    with_fake_tool(
+        "fd",
+        FAKE_FD,
+        &[("FAKE_FD_MODE", "filtered".to_string())],
+        || async {
+            let result = execute(
+                &definition,
+                json!({ "pattern": "*", "path": ".", "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            let text = text_output(&result);
+            assert!(text.starts_with("public.txt\n"));
+            assert!(!text.contains("secrets"));
+            assert!(!text.contains("fragment.txt"));
+
+            let error = execute(
+                &definition,
+                json!({ "pattern": "*", "path": "secrets" }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, "Permission denied: search path is blocked.");
+        },
+    )
+    .await;
 }
 
 fn argv(path: &Path) -> Vec<String> {

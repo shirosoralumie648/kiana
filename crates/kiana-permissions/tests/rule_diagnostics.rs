@@ -46,6 +46,54 @@ fn assert_diagnostic(
 }
 
 #[test]
+fn path_glob_without_read_or_write_actions_reports_a_warning() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let spec = "glob:actions=execute,mcp,other:secrets/**";
+    let parsed = parse_rule_spec(spec, RuleDecision::Deny);
+    assert!(parsed.rule.is_some());
+    assert_eq!(parsed.diagnostics.len(), 1);
+    assert_diagnostic(
+        &parsed.diagnostics[0],
+        "",
+        "glob-without-path-actions",
+        RuleSeverity::Warning,
+        RuleDisposition::Accepted,
+    );
+
+    let engine = engine_with(
+        json!({
+            "deny": [
+                spec,
+                {"glob": "secrets/**", "actions": ["mcp"], "decision": "deny"}
+            ]
+        }),
+        workspace.path(),
+    );
+    let diagnostics = engine.rule_diagnostics();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for (diagnostic, key) in diagnostics
+        .iter()
+        .zip(["permissions.deny.0", "permissions.deny.1"])
+    {
+        assert_diagnostic(
+            diagnostic,
+            key,
+            "glob-without-path-actions",
+            RuleSeverity::Warning,
+            RuleDisposition::Accepted,
+        );
+    }
+
+    let request = PermissionRequest::from_tool_call(
+        "bash",
+        &json!({"command": "cat \"$FILE\""}),
+        workspace.path(),
+    );
+    assert!(request.analysis_incomplete);
+    assert!(engine.evaluate(&request).is_ask());
+}
+
+#[test]
 fn diagnostics_have_key_path_code_and_disposition() {
     let workspace = tempfile::tempdir().expect("workspace");
     let cwd = workspace

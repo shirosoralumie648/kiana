@@ -185,11 +185,20 @@ impl RuleParser<'_> {
         tool: Option<&str>,
     ) -> RuleParseOutcome {
         match parse_glob(source, actions.clone()) {
-            Ok(pattern) => RuleParseOutcome::parsed(PermissionRule::PathGlob {
-                pattern,
-                decision: self.decision,
-                reason: None,
-            }),
+            Ok(pattern) => {
+                let diagnostics = pattern
+                    .unsupported_actions_diagnostic()
+                    .into_iter()
+                    .collect();
+                RuleParseOutcome {
+                    rule: Some(PermissionRule::PathGlob {
+                        pattern,
+                        decision: self.decision,
+                        reason: None,
+                    }),
+                    diagnostics,
+                }
+            }
             Err(diagnostic) if let Some(tool) = tool => self.recover(
                 Some(tool),
                 &diagnostic.code,

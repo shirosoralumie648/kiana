@@ -69,6 +69,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
+use crate::find::{PathFilter, path_passes_filter};
 use crate::path_utils::resolve_to_cwd;
 use crate::read::ToolOperationError;
 use crate::renderers::grep::grep_renderers;
@@ -186,6 +187,8 @@ impl GrepOperations for LocalGrepOperations {
 pub struct GrepToolOptions {
     /// 自定义搜索操作。默认本地文件系统 + ripgrep。
     pub operations: Option<Arc<dyn GrepOperations>>,
+    /// 检查搜索根与结果路径。
+    pub path_filter: Option<PathFilter>,
 }
 
 // 手写 Debug：`dyn GrepOperations` 本身不实现 Debug，这里只报告是否配置了自定义操作。
@@ -194,6 +197,7 @@ impl std::fmt::Debug for GrepToolOptions {
         formatter
             .debug_struct("GrepToolOptions")
             .field("operations", &self.operations.is_some())
+            .field("path_filter", &self.path_filter.is_some())
             .finish()
     }
 }
@@ -430,6 +434,7 @@ struct GrepExecute {
     cwd: String,
     /// 自定义操作；`None` 时在 `run` 里构造 `LocalGrepOperations`。
     operations: Option<Arc<dyn GrepOperations>>,
+    path_filter: Option<PathFilter>,
 }
 
 // `ToolDefinitionExecute::execute` 的通用契约见 kiana-ext-api。这里不做 `select!`：
@@ -481,6 +486,13 @@ impl GrepExecute {
         // 时报的是 rg 不可用；`is_directory` 的任何错误都被归为 `Path not found`。
         let cwd = crate::read::effective_cwd(ctx, &self.cwd);
         let search_path = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
+        if self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(&search_path))
+        {
+            return Err(tool_error("Permission denied: search path is blocked."));
+        }
         let search_path_text = search_path.to_string_lossy().into_owned();
         let operations: Arc<dyn GrepOperations> = self
             .operations
@@ -491,6 +503,11 @@ impl GrepExecute {
             Err(_) => {
                 return Err(tool_error(format!("Path not found: {search_path_text}")));
             }
+        };
+        let result_root = if is_directory {
+            &search_path
+        } else {
+            search_path.parent().unwrap_or(&search_path)
         };
 
         let context_value = effective_context(input.context);
@@ -587,8 +604,15 @@ impl GrepExecute {
                                 continue;
                             }
                             // TS 先 `matchCount++`，再检查 path/lineNumber：`rg` 对非 UTF-8
-                            // 文件名只给 `path.bytes`，这类匹配仍占用 limit。
+                            // 文件名只给 `path.bytes`。无过滤器时这类匹配仍占用 limit。
                             if let RgEvent::Match(entry) = parse_event(&line) {
+                                if let Some(filter) = &self.path_filter
+                                    && !entry.as_ref().is_some_and(|entry| {
+                                        path_passes_filter(filter, result_root, Path::new(&entry.file_path))
+                                    })
+                                {
+                                    continue;
+                                }
                                 match_count += 1.0;
                                 if let Some(entry) = entry {
                                     matches.push(entry);
@@ -626,32 +650,30 @@ impl GrepExecute {
         }
         if !killed_due_to_limit && exit_code != Some(0) && exit_code != Some(1) {
             let stderr = kiana_json::js_string::js_trim(&stderr);
-            let error_message = if !stderr.is_empty() {
+            // rg 的 stderr 可能包含过滤后的文件名。
+            let error_message = if self.path_filter.is_none() && !stderr.is_empty() {
                 stderr.to_string()
             } else {
                 format!("ripgrep exited with code {}", js_exit_code(exit_code))
             };
             return Err(tool_error(error_message));
         }
-        // 阶段 8：0 条匹配是成功结果（rg 无匹配时以 1 退出，上面已放行），details 为 Null。
-        if match_count == 0.0 {
-            return Ok(AgentToolResult {
-                content: vec![text_block("No matches found")],
-                details: JsonValue::Null,
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            });
-        }
-
         // 阶段 9：格式化。context 为 0 且事件自带 `lines.text` 时走快路径（不读文件）；
         // 否则读文件展开匹配行与上下文行，逐行截到 500 字符。
         let mut output_lines: Vec<String> = Vec::new();
         let mut lines_truncated = false;
         let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
         for entry in &matches {
-            let file_path = PathBuf::from(&entry.file_path);
+            let file_path = if let Some(filter) = &self.path_filter {
+                let path = Path::new(&entry.file_path);
+                // 读取上下文前再次校验，避免使用扫描期间已经失效的权限结果。
+                if !path_passes_filter(filter, result_root, path) {
+                    continue;
+                }
+                result_root.join(path)
+            } else {
+                PathBuf::from(&entry.file_path)
+            };
             if context_value == 0.0
                 && let Some(line_text) = &entry.line_text
             {
@@ -681,6 +703,16 @@ impl GrepExecute {
                 .await;
                 output_lines.extend(block);
             }
+        }
+        if match_count == 0.0 || (self.path_filter.is_some() && output_lines.is_empty()) {
+            return Ok(AgentToolResult {
+                content: vec![text_block("No matches found")],
+                details: JsonValue::Null,
+                structured_content: None,
+                usage: None,
+                is_error: None,
+                terminate: None,
+            });
         }
 
         // 阶段 10：字节截断（行数上限用 MAX_SAFE_INTEGER，只为让
@@ -834,6 +866,7 @@ pub fn create_grep_tool_definition(
         execute: Arc::new(GrepExecute {
             cwd: cwd.into(),
             operations: options.operations,
+            path_filter: options.path_filter,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

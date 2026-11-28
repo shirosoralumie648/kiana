@@ -774,7 +774,43 @@ fn skip_backtick(characters: &[char], start: usize) -> bool {
 ///
 /// 这是保守启发式而不是完整 shell 解析：单引号内的 `$` 不展开，反斜杠转义跳过；
 /// 真正的隔离边界仍由 `kiana-sandbox` 负责。
-pub fn has_dynamic_expansion(command: &str) -> bool {
+pub(crate) fn has_dynamic_expansion(command: &str, analysis: &ShellAnalysis) -> bool {
+    if analysis.has_command_substitution || has_dynamic_shell_syntax(command, analysis.kind) {
+        return true;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if words.iter().any(|word| {
+        matches!(
+            word.trim_matches(|character: char| {
+                !character.is_ascii_alphanumeric() && character != '-' && character != '_'
+            }),
+            "xargs" | "eval" | "exec"
+        )
+    }) {
+        return true;
+    }
+    // 脚本内容、解释器选项和 stdin 都可能决定资源范围。仅检查剥除包装器后的命令位置。
+    for subcommand in &analysis.subcommands {
+        let words = command::analyze_words(&subcommand.words);
+        let Some(program) = words.first() else {
+            continue;
+        };
+        if command::interpreter_program(program).is_some() {
+            return true;
+        }
+        if basename(program) == "find"
+            && words.iter().skip(1).any(|argument| {
+                matches!(argument.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 检查可能改变字面 argv 的 shell 展开，不含解释器本身执行代码的情况。
+pub(crate) fn has_dynamic_shell_syntax(command: &str, kind: ShellKind) -> bool {
     let mut characters = command.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
@@ -788,6 +824,12 @@ pub fn has_dynamic_expansion(command: &str) -> bool {
             '\\' if !in_single => escaped = true,
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
+            '`' if !in_single && kind == ShellKind::Posix => return true,
+            '<' | '>'
+                if !in_single && kind == ShellKind::Posix && characters.peek() == Some(&'(') =>
+            {
+                return true;
+            }
             '$' if !in_single => {
                 let dynamic = characters.peek().is_some_and(|next| {
                     next.is_ascii_alphanumeric()
@@ -803,88 +845,7 @@ pub fn has_dynamic_expansion(command: &str) -> bool {
             _ => {}
         }
     }
-    let words: Vec<&str> = command.split_whitespace().collect();
-    if words.iter().any(|word| {
-        matches!(
-            word.trim_matches(|character: char| {
-                !character.is_ascii_alphanumeric() && character != '-' && character != '_'
-            }),
-            "xargs" | "eval" | "exec"
-        )
-    }) {
-        return true;
-    }
-    // SEC-02-02：`bash -c '...'`、`python -c/-e`、`perl -e`、解释器 + 脚本文件
-    // 以及 `find -exec` 的资源范围由脚本内容决定，权限判定时不可知。按不可信处理，
-    // 复用现有的 analysis_incomplete → Ask/Deny 路径。与 `split_whitespace` 不同，
-    // 这里按 shell 词法位置判断：只有每段命令头（剥掉包装器后）的解释器才生效。
-    const INTERPRETERS: &[&str] = &[
-        "bash", "sh", "zsh", "dash", "ksh", "fish", "python", "python3", "perl", "ruby", "node",
-        "awk",
-    ];
-    for subcommand in &ShellAnalysis::analyze(command).subcommands {
-        let words = command::analyze_words(&subcommand.words);
-        let Some(program) = words.first().map(|word| basename(word)) else {
-            continue;
-        };
-        let arguments = &words[1..];
-        if INTERPRETERS.contains(&program.as_str())
-            && interpreter_arguments_are_dynamic(&program, arguments)
-        {
-            return true;
-        }
-        if program == "find"
-            && arguments.iter().any(|argument| {
-                matches!(argument.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-            })
-        {
-            return true;
-        }
-    }
     false
-}
-
-/// 解释器的参数是否让它执行权限层看不到的内容（脚本文件、内联代码或 stdin 脚本）。
-fn interpreter_arguments_are_dynamic(program: &str, arguments: &[String]) -> bool {
-    if arguments.iter().any(|argument| {
-        matches!(
-            argument.as_str(),
-            "-c" | "-e" | "-E" | "--eval" | "-Command" | "-EncodedCommand"
-        )
-    }) {
-        return true;
-    }
-    let mut index = 0;
-    while index < arguments.len() {
-        let argument = arguments[index].as_str();
-        // `python3 -` / `bash -`：脚本从 stdin 读入，内容同样不可知。
-        if argument == "-" {
-            return true;
-        }
-        if !argument.starts_with('-') {
-            // 位置参数里出现非选项词：按脚本文件处理。
-            return true;
-        }
-        if interpreter_option_takes_value(program, argument) {
-            // `-m` / `--require` 等选项的值本身就是可执行模块或文件，不是
-            // 可静态忽略的选项参数；与位置脚本一样按不可分析处理。
-            return true;
-        }
-        index += 1;
-    }
-    false
-}
-
-/// 解释器的选项是否加载可执行模块或文件。被吃掉的词不是可静态忽略的选项值：
-/// 例如 `python3 -m pytest` 与 `node --require ./setup.js` 都直接执行模块代码。
-fn interpreter_option_takes_value(program: &str, option: &str) -> bool {
-    match program {
-        "python" | "python3" => matches!(option, "-m" | "-W" | "-X"),
-        "node" => matches!(option, "-r" | "--require" | "--loader" | "--import"),
-        "perl" => matches!(option, "-I" | "-M"),
-        "ruby" => matches!(option, "-I" | "-r"),
-        _ => false,
-    }
 }
 
 /// 跳过 `$(` / `<(` / `>(` 的配对括号；返回是否闭合。

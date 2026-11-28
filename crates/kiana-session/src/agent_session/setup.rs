@@ -91,8 +91,7 @@ pub(super) fn append_permission_rule_diagnostics(
 ///
 /// - `read-only`：显式 `SandboxPolicy::read_only()`，不依赖 `KIANA_SANDBOX_POLICY`；
 /// - `bypass`：显式 `danger_full_access`（权限层已放行，沙箱不再额外限制）；
-/// - 其它：从环境变量构造，并追加权限层的 `addDirs` / `workspaceRoots`（只在
-///   `workspace-write` 下生效，`danger-full-access` 忽略）。
+/// - 其它：默认用 `workspace-write`，并合并配置与会话的可写根。显式环境策略覆盖默认值。
 ///
 /// 环境变量非法时 `ExecutionPolicy::from_env` 会拒绝所有执行；对应的 manager 必须
 /// 保持 fail-closed，不能因为 `requires_sandbox() == false` 就退回无沙箱路径。
@@ -114,46 +113,54 @@ pub(super) fn execution_context_for(
             )),
             None,
         ),
-        Some(PermissionMode::Workspace) => {
-            // 默认安全基线：bash/powershell 在 workspace-write 沙箱里执行，
-            // 可写根来自权限策略（cwd + addDirs）；后端不可用时由
-            // SandboxManager 以 BackendUnavailable fail-closed。
-            let engine = permissions.expect("workspace mode is produced by an engine");
-            let mut roots = engine.policy().workspace_roots.clone();
-            roots.extend(additional_writable_roots.iter().cloned());
-            roots.sort();
-            roots.dedup();
+        _ => {
+            let mut roots = permissions
+                .map(|engine| engine.policy().workspace_roots)
+                .unwrap_or_default();
             if roots.is_empty() {
                 roots.push(PathBuf::from(cwd));
             }
-            let policy =
-                ExecutionPolicy::new(SandboxPolicy::workspace_write_with_roots(roots), cwd);
+            roots.extend(additional_writable_roots.iter().cloned());
+            roots.sort();
+            roots.dedup();
+            let env = std::env::var("KIANA_SANDBOX_POLICY")
+                .map(|value| value.trim().to_ascii_lowercase());
+            let policy = match env.as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("" | "workspace-write" | "workspace") => {
+                    SandboxPolicy::workspace_write_with_roots(roots)
+                }
+                Ok("read-only" | "readonly") => SandboxPolicy::read_only(),
+                Ok("danger-full-access" | "danger" | "none" | "off" | "disabled") => {
+                    SandboxPolicy::danger_full_access()
+                }
+                _ => {
+                    // 沿用沙箱对非法值的拒绝。旧后端关闭开关会屏蔽该解析，此时也必须拒绝写入和执行。
+                    let policy = ExecutionPolicy::from_env(cwd);
+                    if matches!(
+                        policy.resolve("bash", &ToolInput::Shell { command: "" }),
+                        SandboxDecision::Deny(_)
+                    ) && let Some(sandbox) = SandboxManager::from_env(cwd)
+                    {
+                        return (Arc::new(policy), Some(Arc::new(sandbox)));
+                    }
+                    SandboxPolicy::read_only()
+                }
+            };
+            let policy = ExecutionPolicy::new(policy, cwd);
             let sandbox = sandbox_manager_for(&policy, cwd);
             (Arc::new(policy), sandbox)
         }
-        _ => {
-            let mut policy = ExecutionPolicy::from_env(cwd);
-            let invalid_env = matches!(
-                policy.resolve("bash", &ToolInput::Shell { command: "" }),
-                SandboxDecision::Deny(_)
-            );
-            if let Some(engine) = permissions {
-                policy = policy.with_additional_writable_roots(engine.policy().workspace_roots);
-            }
-            // 权限层关闭（None）时引擎没有 roots；`--add-dir` 仍必须进入沙箱策略。
-            policy = policy.with_additional_writable_roots(additional_writable_roots.to_vec());
-            let policy = Arc::new(policy);
-            let sandbox = if invalid_env {
-                // `SandboxManager::from_env` 对非法/非 UTF-8 的策略值返回 fail-closed
-                // manager；保留它，让第一条命令以 BackendUnavailable 失败。
-                SandboxManager::from_env(cwd).map(Arc::new)
-            } else {
-                sandbox_manager_for(&policy, cwd)
-            };
-            (policy, sandbox)
-        }
     }
 }
+
+/// 会话策略要求隔离时，旧后端关闭开关只能导致拒绝执行。
+pub(super) fn shell_sandbox_is_disabled(sandbox: &SandboxManager) -> bool {
+    sandbox.policy().requires_sandbox()
+        && !sandbox.sandbox_type().is_sandboxed()
+        && sandbox.is_available()
+}
+
+pub(super) const SHELL_SANDBOX_DISABLED: &str = "Sandbox backend is disabled while the session policy requires isolation. Select a sandbox backend or set KIANA_SANDBOX_POLICY=danger-full-access explicitly.";
 
 /// 策略需要隔离时构造会话级 `SandboxManager`；`DangerFullAccess` 返回 `None`。
 ///
@@ -164,6 +171,119 @@ fn sandbox_manager_for(policy: &ExecutionPolicy, cwd: &str) -> Option<Arc<Sandbo
         .policy()
         .requires_sandbox()
         .then(|| Arc::new(SandboxManager::new(policy.policy().clone(), cwd)))
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn permission_execution_context_uses_the_workspace_sandbox_baseline() {
+        let executable = std::env::current_exe().expect("current test executable");
+        for (override_value, backend) in [
+            (None, None),
+            (Some(" "), None),
+            (Some("workspace-write"), None),
+            (Some("read-only"), None),
+            (Some("danger-full-access"), None),
+            (Some("invalid"), None),
+            (None, Some("none")),
+            (Some("danger-full-access"), Some("none")),
+            (Some("invalid"), Some("none")),
+        ] {
+            let mut worker = std::process::Command::new(&executable);
+            worker
+                .args([
+                    "--exact",
+                    "agent_session::setup::permission_tests::permission_execution_context_worker",
+                ])
+                .env("KIANA_TEST_PERMISSION_EXECUTION_CONTEXT", "1")
+                .env_remove("KIANA_PERMISSIONS")
+                .env_remove("KIANA_PERMISSION_MODE")
+                .env_remove("KIANA_SANDBOX")
+                .env_remove("KIANA_SANDBOX_POLICY");
+            if let Some(value) = override_value {
+                worker.env("KIANA_SANDBOX_POLICY", value);
+            }
+            if let Some(value) = backend {
+                worker.env("KIANA_SANDBOX", value);
+            }
+            let output = worker.output().expect("spawn permission context worker");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "sandbox override {override_value:?}, backend {backend:?}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn permission_execution_context_worker() {
+        if std::env::var_os("KIANA_TEST_PERMISSION_EXECUTION_CONTEXT").is_none() {
+            return;
+        }
+        let workspace = tempfile::tempdir().expect("workspace");
+        let cwd = workspace
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
+        let cwd_text = cwd.to_str().expect("workspace path");
+        let extra = cwd.join("extra");
+        let source = serde_json::json!({"permissions": {"deny": ["Bash(rm:*)"]}});
+        let config_engine = PermissionEngine::from_settings_and_flags(
+            cwd_text,
+            source.get("permissions"),
+            &PermissionFlags::default(),
+        )
+        .expect("rules enable the permission engine");
+        assert_eq!(config_engine.mode(), PermissionMode::Workspace);
+        let backend_disabled = std::env::var("KIANA_SANDBOX").as_deref() == Ok("none");
+        for engine in [
+            config_engine,
+            PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, &cwd)),
+            PermissionEngine::new(PermissionPolicy::new(PermissionMode::AcceptEdits, &cwd)),
+        ] {
+            let (policy, sandbox) =
+                execution_context_for(Some(&engine), cwd_text, std::slice::from_ref(&extra));
+            match std::env::var("KIANA_SANDBOX_POLICY").as_deref() {
+                Ok("read-only") => {
+                    assert_eq!(*policy.policy(), SandboxPolicy::read_only());
+                    assert!(sandbox.is_some());
+                }
+                Ok("danger-full-access") => {
+                    assert_eq!(*policy.policy(), SandboxPolicy::danger_full_access());
+                    assert!(sandbox.is_none());
+                }
+                Ok("invalid") if backend_disabled => {
+                    assert_eq!(*policy.policy(), SandboxPolicy::read_only());
+                    assert!(shell_sandbox_is_disabled(
+                        &sandbox.expect("required isolation")
+                    ));
+                }
+                Ok("invalid") => {
+                    assert!(matches!(
+                        policy.resolve(
+                            "bash",
+                            &ToolInput::Shell {
+                                command: "echo test"
+                            }
+                        ),
+                        SandboxDecision::Deny(_)
+                    ));
+                    assert!(!sandbox.expect("fail-closed manager").is_available());
+                }
+                _ => {
+                    let expected =
+                        SandboxPolicy::workspace_write_with_roots(vec![cwd.clone(), extra.clone()]);
+                    assert_eq!(*policy.policy(), expected);
+                    let sandbox = sandbox.expect("sandbox manager");
+                    assert_eq!(*sandbox.policy(), expected);
+                    assert_eq!(shell_sandbox_is_disabled(&sandbox), backend_disabled);
+                }
+            }
+        }
+    }
 }
 
 /// 待注入的压缩恢复附件及其 Work 归属（CTX-02）。

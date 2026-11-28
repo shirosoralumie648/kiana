@@ -176,9 +176,7 @@ fn allow_rule_blocked(request: &PermissionRequest) -> bool {
 /// [`PermissionRule::ExactArgv`] 的 Allow 规则不能覆盖的安全事实。
 ///
 /// 比 [`allow_rule_blocked`] 少了内联解释器脚本：用户批准的就是这段字面代码。只有明确来自
-/// 内联脚本的 `analysis_incomplete` 才可覆盖；变量展开、动态命令构造仍须询问。
-/// 是**字面 argv**。变量展开等动态内容仍须询问，不能因词法相同就放行不同的运行时代码。
-/// 因此扩大权限。其余三类（网络访问、危险命令、不可信 shell）仍然不可覆盖。
+/// 内联脚本的 `analysis_incomplete` 才可覆盖；变量展开、包装器与动态命令构造仍须询问。
 fn precise_allow_rule_blocked(request: &PermissionRequest) -> bool {
     request.network
         || request.is_dangerous()
@@ -187,7 +185,11 @@ fn precise_allow_rule_blocked(request: &PermissionRequest) -> bool {
             .as_ref()
             .is_some_and(|shell| !shell.is_trustworthy())
         || (request.analysis_incomplete
-            && !crate::command::has_inline_interpreter_script(&request.command_tokens))
+            && (!command::has_inline_interpreter_script(&request.command_tokens)
+                || command::analyze_words(&request.command_tokens) != request.command_tokens
+                || request.command.as_deref().is_some_and(|command| {
+                    crate::shell::has_dynamic_shell_syntax(command, request_shell_kind(request))
+                })))
 }
 
 impl PermissionRule {
@@ -618,12 +620,12 @@ impl PermissionRule {
                 let actions = pattern.actions();
                 let action_matches = actions.contains(&request.action);
                 let is_execute = request.action == ActionKind::Execute;
-                if !action_matches && !is_execute {
+                let read = actions.contains(&ActionKind::Read);
+                let write = actions.contains(&ActionKind::Write);
+                if (!action_matches && !is_execute) || (!read && !write) {
                     return false;
                 }
-                let read = actions.contains(&ActionKind::Read);
-                let use_paths = actions.contains(&ActionKind::Write)
-                    || (read && request.action == ActionKind::Read);
+                let use_paths = write || (read && request.action == ActionKind::Read);
                 let mut paths = request
                     .paths
                     .iter()
@@ -635,8 +637,8 @@ impl PermissionRule {
                             && pattern.is_compiled()
                             && !allow_rule_blocked(request)
                             && paths.next().is_some_and(|first| {
-                                pattern.matches_path(first)
-                                    && paths.all(|path| pattern.matches_path(path))
+                                pattern.matches_allowed_path(first)
+                                    && paths.all(|path| pattern.matches_allowed_path(path))
                             })
                     }
                     RuleDecision::Ask | RuleDecision::Deny => {
@@ -668,9 +670,11 @@ impl PermissionRule {
                     }
                 },
             },
-            Self::ExactCommand { command, .. } => {
+            Self::ExactCommand {
+                command, decision, ..
+            } => {
                 request.action == ActionKind::Execute
-                    && !allow_rule_blocked(request)
+                    && (*decision != RuleDecision::Allow || !allow_rule_blocked(request))
                     && request
                         .command
                         .as_deref()
@@ -1142,6 +1146,16 @@ impl PermissionEngine {
                             .any(|diagnostic| diagnostic.key_path == key && diagnostic.code == code)
                     })
                 };
+                if let Some(mut diagnostic) = pattern.unsupported_actions_diagnostic()
+                    && !already_reported(&diagnostic.code)
+                    && (key_path.is_some()
+                        || !parse_diagnostics.iter().any(|parsed| {
+                            parsed.code == diagnostic.code && parsed.raw == diagnostic.raw
+                        }))
+                {
+                    diagnostic.key_path = key_path.unwrap_or_default().to_owned();
+                    diagnostics.push(diagnostic);
+                }
                 if pattern.is_unparsed() && already_reported("invalid-glob") {
                     pattern.set_compiled(CompiledGlob::invalid());
                     continue;
@@ -1231,7 +1245,7 @@ impl PermissionEngine {
         settings: Option<&serde_json::Value>,
     ) -> bool {
         // 与 `from_settings_and_flags` 使用完全相同的判定：settings 里「有效配置」
-        // （mode / 非空规则 / 目录）优先；`{"rules": []}` 这类空对象应继续看环境变量。
+        // （模式、规则、边界或额外目录）优先；空对象继续看环境变量。
         match Self::settings_engine(cwd.as_ref(), settings) {
             Some(engine) => engine.is_none(),
             None => {
@@ -1369,15 +1383,17 @@ impl PermissionEngine {
             Some(raw) => Some(PermissionMode::parse(raw).unwrap_or(PermissionMode::Default)),
             None => None,
         };
-        // 只有规则/目录/策略标志而没有 mode 时，用 default 模式让它们生效。
-        let has_rules_config = object
-            .get("rules")
-            .and_then(Value::as_array)
-            .is_some_and(|rules| !rules.is_empty());
-        let has_array_config = ["allow", "deny", "ask"]
-            .iter()
-            .any(|key| object.contains_key(*key));
-        let has_boundary_keys = [
+        // 规则、边界与额外目录只改变各自的配置，省略模式时仍使用工作区基线。
+        let has_policy_settings = [
+            "rules",
+            "allow",
+            "deny",
+            "ask",
+            "addDirs",
+            "workspaceRoots",
+            "additionalDirectories",
+            "disableBypassPermissionsMode",
+            "disable_bypass_permissions_mode",
             "blockReadsOutsideWorkingDirectories",
             "block_reads_outside_working_directories",
             "blockWritesOutsideWorkingDirectories",
@@ -1387,17 +1403,10 @@ impl PermissionEngine {
         ]
         .iter()
         .any(|key| object.contains_key(*key));
-        if mode.is_none()
-            && !has_rules_config
-            && !has_array_config
-            && !has_boundary_keys
-            && roots.len() == 1
-            && !settings_disable_bypass(value)
-            && parse_diagnostics.is_empty()
-        {
+        if mode.is_none() && !has_policy_settings {
             return None;
         }
-        let mode = mode.unwrap_or_default();
+        let mode = mode.unwrap_or(PermissionMode::Workspace);
         let policy = PermissionPolicy {
             mode,
             workspace_roots: roots,
@@ -1674,7 +1683,11 @@ impl PermissionEngine {
     /// `permissions.denyInsteadOfPrompting` 开启时，任何 `Ask` 都会在返回前改写成
     /// `Deny`：调用方没有可弹出的审批，`approval_can_persist` 也一并拒绝持久化。
     pub fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
-        let decision = self.evaluate_with_boundaries(request);
+        self.enforce_prompt_policy(self.evaluate_with_boundaries(request))
+    }
+
+    /// 对调用方派生的决策应用 `denyInsteadOfPrompting`。
+    pub fn enforce_prompt_policy(&self, decision: PermissionDecision) -> PermissionDecision {
         if !self.deny_instead_of_prompting {
             return decision;
         }
@@ -3238,6 +3251,41 @@ mod tests {
     }
 
     #[test]
+    fn settings_without_mode_keep_workspace_baseline() {
+        let cwd = tempfile::tempdir().expect("workspace");
+        let settings = serde_json::json!({"permissions": {"deny": ["Bash(rm:*)"]}});
+        let engine = PermissionEngine::from_settings_and_flags(
+            cwd.path(),
+            settings.get("permissions"),
+            &PermissionFlags::default(),
+        )
+        .expect("permission rules enable the engine");
+        assert_eq!(engine.mode(), PermissionMode::Workspace);
+        let request = |command| {
+            PermissionRequest::from_tool_call(
+                "bash",
+                &serde_json::json!({"command": command}),
+                cwd.path(),
+            )
+        };
+        assert!(engine.evaluate(&request("echo hi")).is_allow());
+        assert!(engine.evaluate(&request("rm sample.txt")).is_deny());
+
+        let explicit_default = serde_json::json!({
+            "mode": "default",
+            "deny": ["Bash(rm:*)"],
+        });
+        let engine = PermissionEngine::from_settings_and_flags(
+            cwd.path(),
+            Some(&explicit_default),
+            &PermissionFlags::default(),
+        )
+        .expect("explicit default mode enables the engine");
+        assert_eq!(engine.mode(), PermissionMode::Default);
+        assert!(engine.evaluate(&request("echo hi")).is_ask());
+    }
+
+    #[test]
     fn settings_off_disables_the_engine_unless_a_flag_sets_a_mode() {
         let cwd = std::env::temp_dir();
         let settings = serde_json::json!({"mode": "off"});
@@ -3392,7 +3440,7 @@ mod tests {
             &PermissionFlags::default(),
         )
         .expect("policy flag alone must enable the engine");
-        assert_eq!(engine.mode(), PermissionMode::Default);
+        assert_eq!(engine.mode(), PermissionMode::Workspace);
         assert!(engine.bypass_permissions_disabled());
     }
 

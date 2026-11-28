@@ -164,6 +164,90 @@ fn glob_roots_resolution() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn path_glob_restrictions_match_both_lexical_and_resolved_paths() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace.path();
+    std::fs::create_dir_all(root.join("secrets/inner")).expect("secrets directory");
+    std::fs::create_dir_all(root.join("docs/inner/deeper")).expect("docs directory");
+    std::fs::write(root.join("secrets/key"), "fixture").expect("secret fixture");
+    symlink("secrets/key", root.join("link")).expect("link to secret");
+    symlink("bridge-target", root.join("bridge")).expect("first bridge link");
+    symlink("secrets/inner", root.join("bridge-target")).expect("second bridge link");
+    symlink("../docs/inner", root.join("secrets/link")).expect("link from secrets to docs");
+    symlink("/etc/passwd", root.join("docs/link")).expect("link outside workspace");
+    symlink("page", root.join("docs/local-link")).expect("link inside docs");
+    symlink("docs/inner", root.join("via-docs")).expect("link to docs");
+    symlink("secrets/key", root.join("lexical-link")).expect("lexical link to secret");
+    symlink("inner/deeper", root.join("docs/via-deeper")).expect("link to deeper directory");
+
+    for decision in [RuleDecision::Ask, RuleDecision::Deny] {
+        let engine = default_engine(
+            root,
+            parse_rule("Read(secrets/**)", decision).with_reason("glob restriction"),
+        );
+        for target in [
+            "link",
+            "bridge/../missing",
+            "secrets/link/../key",
+            "via-docs/../lexical-link",
+        ] {
+            let request = file_request("read", root, Path::new(target));
+            let result = engine.evaluate(&request);
+            assert_eq!(result.reason(), "glob restriction", "{target}: {result:?}");
+            assert_eq!(result.is_deny(), decision == RuleDecision::Deny, "{target}");
+        }
+        let host = default_engine(root, parse_rule("Read(//etc/passwd)", decision));
+        assert!(host.policy().rules[0].matches(&file_request(
+            "read",
+            root,
+            Path::new("docs/link"),
+        )));
+    }
+
+    let allow = PermissionEngine::new(
+        PermissionPolicy::new(PermissionMode::Workspace, root)
+            .with_rule(parse_rule("Read(docs/**)", RuleDecision::Allow)),
+    );
+    let external = file_request("read", root, Path::new("docs/link"));
+    assert!(!allow.policy().rules[0].matches(&external));
+    assert!(allow.evaluate(&external).is_ask());
+    let external = file_request("read", root, Path::new("docs/via-deeper/../link"));
+    assert!(!allow.policy().rules[0].matches(&external));
+    let internal = file_request("read", root, Path::new("docs/local-link"));
+    assert!(allow.policy().rules[0].matches(&internal));
+    assert!(allow.evaluate(&internal).is_allow());
+}
+
+#[cfg(unix)]
+#[test]
+fn path_glob_resolves_symlinked_rule_roots_and_fixed_prefixes() {
+    use std::os::unix::fs::symlink;
+
+    let parent = tempfile::tempdir().expect("workspace parent");
+    let root = parent.path().join("real");
+    std::fs::create_dir(&root).expect("workspace");
+    let alias = parent.path().join("alias");
+    symlink(&root, &alias).expect("symlinked workspace");
+    let read = file_request("read", &alias, &root.join("secrets/key"));
+    let engine = default_engine(&alias, parse_rule("Read(secrets/**)", RuleDecision::Deny));
+    assert!(engine.evaluate(&read).is_deny());
+    let engine = default_engine(&alias, parse_rule("Read(secrets/**)", RuleDecision::Allow));
+    assert!(engine.policy().rules[0].matches(&read));
+
+    let canonical_parent = parent.path().canonicalize().expect("real parent");
+    let mut spec = format!("Read(/{}/alias/secrets/**)", canonical_parent.display());
+    let engine = default_engine(&root, parse_rule(&spec, RuleDecision::Deny));
+    assert!(engine.evaluate(&read).is_deny(), "{spec}");
+
+    spec = format!("Read(/{}/alias/secrets/*)", canonical_parent.display());
+    let engine = default_engine(&root, parse_rule(&spec, RuleDecision::Deny));
+    assert!(engine.evaluate(&read).is_deny(), "{spec}");
+}
+
 #[test]
 fn invalid_glob_patterns_are_rejected() {
     let workspace = tempfile::tempdir().expect("workspace");
@@ -416,7 +500,7 @@ fn path_glob_is_bounded_and_never_panics() {
     assert!(compiled.matches_path(&root.join("src").join("a".repeat(32_768))));
     assert!(!compiled.matches_path(&root.join("x".repeat(32_768))));
     assert!(!compiled.matches_path(&other_root.path().join("src/a.rs")));
-    assert!(!compiled.matches_path(&root.join("src/../src/a.rs")));
+    assert!(compiled.matches_path(&root.join("src/../src/a.rs")));
     assert!(!compiled.matches_path(root));
     assert!(!compiled.matches_path(Path::new("")));
 }

@@ -143,7 +143,7 @@ impl PermissionRequest {
                 // SEC-02：变量展开 / 间接执行无法静态确定访问范围。把它们标记为
                 // incomplete，让任何 Allow 规则（含「总是允许」的 Approved 记忆）
                 // 都不能放行，只能走 Ask/Deny。真正的隔离仍由 kiana-sandbox 负责。
-                analysis_incomplete |= crate::shell::has_dynamic_expansion(text);
+                analysis_incomplete |= crate::shell::has_dynamic_expansion(text, &analysis);
                 network = command::looks_like_network(text);
                 simple_command = analysis.is_simple();
                 analysis_incomplete |= !analysis.is_trustworthy();
@@ -519,13 +519,25 @@ fn path_argument(args: &Value, cwd: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// 相对路径按 cwd 解析，再做词法归一化（`.`/`..`）。
+/// 相对路径按 cwd 解析；如 `..` 的词法与真实解析不同，保留两者判断所需的组件。
 ///
 /// 与工具侧（`kiana_tools::path_utils::resolve_to_cwd`）使用同一套 `kiana-core` 解析：
 /// 去掉 CLI 的 `@` 前缀、展开 `~`、处理 `file://`。否则审批看到的是
 /// `/workspace/@/etc/x`，工具却真的写到 `/etc/x`。
 pub(crate) fn resolve_path(cwd: &Path, value: &str) -> PathBuf {
-    resolve_path_with_base(Some(cwd), value)
+    let path = resolve_path_with_base(Some(cwd), value);
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        let lexical = normalize_path(&path);
+        if let Some(real) = canonical_with_missing(&path)
+            && canonical_with_missing(&lexical).as_ref() == Some(&real)
+        {
+            return lexical;
+        }
+    }
+    path
 }
 
 fn resolve_path_with_base(cwd: Option<&Path>, value: &str) -> PathBuf {
@@ -535,10 +547,33 @@ fn resolve_path_with_base(cwd: Option<&Path>, value: &str) -> PathBuf {
         strip_at_prefix: true,
         ..Default::default()
     };
-    // `~` 展开、`@` 前缀与 file:// 处理必须和工具侧一致；含 `..` 只是不能做**词法
-    // 折叠**，规范化本身仍要执行。否则 `~/../x` 里的 `~` 会被当成普通目录名，
-    // 权限层与工具解析出不同位置（工具写 `$HOME/x`，权限层以为在工作区内）。
-    let normalized = kiana_core::paths::normalize_path(&value, &options);
+    // 核心的 `~` 展开会折叠 `..`。先保留这些组件，仍由核心取得相同的主目录。
+    let normalized = if has_parent_component(&value) {
+        let unexpanded = kiana_core::paths::normalize_path(
+            &value,
+            &kiana_core::paths::PathInputOptions {
+                expand_tilde: false,
+                ..options.clone()
+            },
+        );
+        let tilde = unexpanded.strip_prefix("~/").or_else(|| {
+            cfg!(windows)
+                .then(|| unexpanded.strip_prefix("~\\"))
+                .flatten()
+        });
+        if let Some(rest) = tilde {
+            let home = kiana_core::paths::normalize_path("~", &options);
+            if home.is_empty() {
+                rest.to_owned()
+            } else {
+                format!("{home}/{rest}")
+            }
+        } else {
+            unexpanded
+        }
+    } else {
+        kiana_core::paths::normalize_path(&value, &options)
+    };
     // 规则没有绝对基准时，禁止底层解析器把相对路径解析到进程工作目录。
     if cwd.is_none() && !Path::new(&normalized).is_absolute() {
         return PathBuf::new();
@@ -549,14 +584,13 @@ fn resolve_path_with_base(cwd: Option<&Path>, value: &str) -> PathBuf {
     // `canonical_with_missing` 按真实语义解析。
     if has_parent_component(&normalized) && !normalized.starts_with("file://") {
         let raw = Path::new(&normalized);
-        let joined = if raw.is_absolute() {
+        return if raw.is_absolute() {
             raw.to_path_buf()
         } else {
-            cwd.join(raw)
+            let absolute_cwd =
+                kiana_core::paths::resolve_path("", &cwd.to_string_lossy(), &options);
+            Path::new(&absolute_cwd).join(raw)
         };
-        // 能解析时直接取真实路径（符号链接 + `..` 的内核语义）；解析不到时保留
-        // 词法形式，`path_is_inside` 会因含 `..` 而 fail-closed。
-        return canonical_with_missing(&joined).unwrap_or(joined);
     }
     let resolved = kiana_core::paths::resolve_path(&normalized, &cwd.to_string_lossy(), &options);
     // 无法解析的 `file://` URL 会原样返回；它既不是绝对路径也不在工作区内，
@@ -572,7 +606,7 @@ pub(crate) fn resolve_rule_path(base: Option<&Path>, path: &Path) -> PathBuf {
     if path.as_os_str().is_empty() {
         return path.to_path_buf();
     }
-    resolve_path_with_base(
+    resolve_explicit_path(
         base.filter(|base| base.is_absolute()),
         &path.to_string_lossy(),
     )
@@ -585,7 +619,19 @@ pub(crate) fn resolve_rule_path(base: Option<&Path>, path: &Path) -> PathBuf {
 /// 归一化 unicode 空格，并对含 `..` 的路径按符号链接的内核语义解析。两侧不一致
 /// 会出现“引擎认为合法、面板报目录不存在”或归因不到来源（规则不可删除）。
 pub fn resolve_permission_path(base: &Path, value: &str) -> PathBuf {
-    resolve_path(base, value)
+    resolve_explicit_path(Some(base), value)
+}
+
+fn resolve_explicit_path(base: Option<&Path>, value: &str) -> PathBuf {
+    let path = resolve_path_with_base(base, value);
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        canonical_with_missing(&path).unwrap_or(path)
+    } else {
+        path
+    }
 }
 
 /// 路径里是否有 `..` 组件。
@@ -692,7 +738,23 @@ fn path_component_eq(left: Component<'_>, right: Component<'_>) -> bool {
 /// 得出不同的「真实路径」（两份实现迟早会在悬挂链接、`..`、大小写等细节上分叉）。
 /// 解析失败（权限不足、链接环）返回 `None`，由调用方 fail-closed。
 pub(crate) fn canonical_with_missing(path: &Path) -> Option<PathBuf> {
-    kiana_sandbox::resolve_real_path(path).ok()
+    if !path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return kiana_sandbox::resolve_real_path(path).ok();
+    }
+    // 在消去每个 `..` 前解析前缀，避免不存在的尾部让多级符号链接被提前折叠。
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            prefix = kiana_sandbox::resolve_real_path(&prefix).ok()?;
+            prefix.pop();
+        } else {
+            prefix.push(component.as_os_str());
+        }
+    }
+    kiana_sandbox::resolve_real_path(&prefix).ok()
 }
 
 /// 单个子命令是否是已知的破坏性操作。
@@ -1210,7 +1272,8 @@ mod tests {
             .unwrap_or_else(|_| parent.to_path_buf())
             .join("x");
         let cwd = std::env::temp_dir();
-        assert_eq!(resolve_path(&cwd, "~/../x"), expected);
+        assert_eq!(resolve_permission_path(&cwd, "~/../x"), expected);
+        assert!(resolve_path_with_base(Some(&cwd), "~/../x").ends_with(Path::new("../x")));
     }
 
     #[test]

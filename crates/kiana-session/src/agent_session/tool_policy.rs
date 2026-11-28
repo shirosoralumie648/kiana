@@ -202,7 +202,10 @@ impl Core {
     /// 按实际工具启动目录解析权限请求中的相对路径。
     fn tool_permission_request(&self, tool_name: &str, args: JsonValue) -> PermissionRequest {
         let builtin = self.tool_is_builtin(tool_name);
-        let args = self.permission_args(tool_name, builtin, args);
+        let shell_prefix = (builtin && tool_name == "bash")
+            .then(|| self.settings_manager.get_shell_command_prefix())
+            .flatten();
+        let args = Self::tool_permission_args(tool_name, builtin, args, shell_prefix.as_deref());
         let cwd = if builtin {
             kiana_extensions::current_cwd_override().unwrap_or_else(|| self.bash_cwd_for_spawn())
         } else {
@@ -288,8 +291,7 @@ impl Core {
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
-        // 执行策略必须跟着模式走（read-only/bypass 显式映射；其它模式回到环境变量 +
-        // addDirs），工具定义里的写入门禁与 bash 的 SandboxManager 共用这份策略。
+        // 工具定义的写入门禁与 bash 沙箱共用执行策略，切换权限模式时一起刷新。
         self.refresh_execution_policy_and_tools();
     }
 
@@ -412,22 +414,24 @@ impl Core {
         self.refresh_execution_policy_and_tools();
     }
 
-    /// 权限检查用的参数：bash 工具实际执行的是 `prefix + "\n" + command`
-    /// （`ShellExecute`），权限层必须看到同一份文本，否则前缀里的危险命令不会被检查，
-    /// 审批 key 也与实际执行不一致。
-    fn permission_args(&self, tool_name: &str, builtin: bool, args: JsonValue) -> JsonValue {
+    /// 为父会话和子代理派生权限检查参数，执行器继续使用原始参数。
+    pub(crate) fn tool_permission_args(
+        tool_name: &str,
+        builtin: bool,
+        mut args: JsonValue,
+        shell_prefix: Option<&str>,
+    ) -> JsonValue {
         // 权限层只信任自己派生的路径：任何来自模型/客户端的
         // `kiana_permission_paths` 都先删除；apply_patch 分支会从补丁重新注入。
-        let mut args = args;
         if let Some(object) = args.as_object_mut() {
             object.remove(PERMISSION_PATHS_ARG);
         }
         if builtin
             && tool_name == "bash"
-            && let Some(prefix) = self.settings_manager.get_shell_command_prefix()
+            && let Some(prefix) = shell_prefix
             && !prefix.is_empty()
         {
-            return with_shell_command_prefix(&args, &prefix);
+            return with_shell_command_prefix(&args, prefix);
         }
         if builtin && tool_name == "apply_patch" {
             return with_apply_patch_permission_paths(args);
@@ -439,6 +443,13 @@ impl Core {
     ///
     /// 返回拒绝/未确认时的提示文本。
     pub(super) async fn bash_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
+        if self
+            .sandbox_manager()
+            .as_deref()
+            .is_some_and(super::setup::shell_sandbox_is_disabled)
+        {
+            return Some(super::setup::SHELL_SANDBOX_DISABLED.to_string());
+        }
         let args = JsonValue::Object(
             [(
                 "command".to_string(),
@@ -565,7 +576,12 @@ impl Core {
             let explicit_deny = engine.policy().rules.iter().any(|rule| {
                 rule.decision() == kiana_permissions::RuleDecision::Deny && rule.matches(request)
             });
-            apply_mcp_annotations(annotations.as_ref(), engine.mode(), decision, explicit_deny)
+            engine.enforce_prompt_policy(apply_mcp_annotations(
+                annotations.as_ref(),
+                engine.mode(),
+                decision,
+                explicit_deny,
+            ))
         } else {
             decision
         };

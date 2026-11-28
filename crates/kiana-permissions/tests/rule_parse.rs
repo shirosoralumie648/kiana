@@ -31,6 +31,35 @@ fn bash(command: &str) -> PermissionRequest {
 }
 
 #[test]
+fn exact_restrictions_match_network_dangerous_and_dynamic_commands() {
+    for (spec, command) in [
+        (
+            "Bash(curl https://evil.example)",
+            " curl https://evil.example ",
+        ),
+        ("Bash(rm -rf /tmp/x)", "rm -rf /tmp/x"),
+        ("exact:echo $(printf hello)", "echo $(printf hello)"),
+    ] {
+        let request = bash(command);
+        let deny = parse(spec, RuleDecision::Deny).with_reason("explicit exact deny");
+        assert!(deny.matches(&request), "{spec}");
+        let result = engine_with(deny).evaluate(&request);
+        assert!(result.is_deny(), "{spec}: {result:?}");
+        assert_eq!(result.reason(), "explicit exact deny", "{spec}");
+
+        let ask = parse(spec, RuleDecision::Ask).with_reason("explicit exact ask");
+        assert!(ask.matches(&request), "{spec}");
+        let result = engine_with(ask).evaluate(&request);
+        assert!(result.is_ask(), "{spec}: {result:?}");
+        assert_eq!(result.reason(), "explicit exact ask", "{spec}");
+        assert!(
+            !parse(spec, RuleDecision::Allow).matches(&request),
+            "{spec}"
+        );
+    }
+}
+
+#[test]
 fn bracket_syntax_and_escaping() {
     let allow = RuleDecision::Allow;
     for spec in ["Bash", "Bash()", "Bash(*)"] {

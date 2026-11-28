@@ -16,7 +16,7 @@
 //!   解析目标域名，绕过本进程的 DNS 校验。
 
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -113,6 +113,9 @@ pub enum WebTransportError {
     UnsupportedMethod(String),
 }
 
+/// 在重定向通过 SSRF 校验后，检查下一跳是否符合调用方的权限策略。
+pub type RedirectUrlCheck = Arc<dyn Fn(&Url) -> Result<(), String> + Send + Sync>;
+
 /// HTTP 传输契约。实现必须 `Send + Sync`，因为引擎链与并行 fetch 会共享句柄。
 // `async_trait` 展开的 Future 方法自带 `#[must_use]`，clippy 看不到宏内属性。
 #[allow(clippy::double_must_use)]
@@ -120,6 +123,20 @@ pub enum WebTransportError {
 pub trait WebTransport: Send + Sync {
     /// 执行一次请求；`Ok` 只表示响应头与 body 都成功取回（非 2xx 也是 `Ok`）。
     async fn execute(&self, request: WebHttpRequest) -> Result<WebHttpResponse, WebTransportError>;
+
+    /// 执行请求并在发送每次重定向前检查目标。传输实现需要显式支持此检查。
+    async fn execute_with_redirect_url_check(
+        &self,
+        request: WebHttpRequest,
+        redirect_url_check: Option<&RedirectUrlCheck>,
+    ) -> Result<WebHttpResponse, WebTransportError> {
+        if redirect_url_check.is_some() {
+            return Err(WebTransportError::Request(
+                "HTTP transport does not support redirect URL checks".to_string(),
+            ));
+        }
+        self.execute(request).await
+    }
 }
 
 /// 生产实现：逐跳跟随重定向，并在每次连接时重新做 DNS 校验。
@@ -155,11 +172,12 @@ impl ReqwestWebTransport {
 /// 手动重定向的最大跳数（与 `http_dispatcher::MAX_REDIRECTS` 一致）。
 pub const MAX_REDIRECTS: usize = 20;
 
-/// 逐跳跟随重定向，每一跳在发送前做 SSRF 校验。
+/// 逐跳跟随重定向，发送前依次执行 SSRF 校验和可选的权限检查。
 ///
 /// `send` 是实际发送一跳的闭包；测试注入记录型替身即可断言“被禁的下一跳从未发出”。
 pub async fn follow_redirects<F, Fut>(
     mut request: WebHttpRequest,
+    redirect_url_check: Option<&RedirectUrlCheck>,
     mut send: F,
 ) -> Result<WebHttpResponse, WebTransportError>
 where
@@ -198,6 +216,11 @@ where
         resolve_public_host(&parsed, false).await.map_err(|error| {
             WebTransportError::Request(format!("redirect to blocked URL {next_url:?}: {error}"))
         })?;
+        if let Some(check) = redirect_url_check {
+            check(&next).map_err(|error| {
+                WebTransportError::Request(format!("redirect to blocked URL {next_url:?}: {error}"))
+            })?;
+        }
         // 浏览器语义：303 一律改 GET；301/302 上的 POST 也改 GET；307/308 保留方法与 body。
         let mut method = request.method.clone();
         let mut body = request.body.clone();
@@ -225,10 +248,18 @@ where
 #[async_trait]
 impl WebTransport for ReqwestWebTransport {
     async fn execute(&self, request: WebHttpRequest) -> Result<WebHttpResponse, WebTransportError> {
+        self.execute_with_redirect_url_check(request, None).await
+    }
+
+    async fn execute_with_redirect_url_check(
+        &self,
+        request: WebHttpRequest,
+        redirect_url_check: Option<&RedirectUrlCheck>,
+    ) -> Result<WebHttpResponse, WebTransportError> {
         let client = guarded_web_client()?;
         let user_agent = self.user_agent.clone();
         let overall_timeout_ms = request.timeout_ms;
-        let fetch = follow_redirects(request, move |hop| {
+        let fetch = follow_redirects(request, redirect_url_check, move |hop| {
             let client = client.clone();
             let user_agent = user_agent.clone();
             async move {
@@ -402,8 +433,10 @@ mod tests {
     async fn redirect_to_metadata_is_rejected_before_the_next_hop_is_sent() {
         let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&sent);
+        let check: RedirectUrlCheck = Arc::new(|_| panic!("SSRF checks must run first"));
         let error = follow_redirects(
             request("https://93.184.216.34/redirect"),
+            Some(&check),
             move |hop: WebHttpRequest| {
                 let recorded = Arc::clone(&recorded);
                 async move {
@@ -432,6 +465,7 @@ mod tests {
         let recorded = Arc::clone(&sent);
         let response = follow_redirects(
             request("https://93.184.216.34/start"),
+            None,
             move |hop: WebHttpRequest| {
                 let recorded = Arc::clone(&recorded);
                 async move {
@@ -470,7 +504,7 @@ mod tests {
         initial.method = "POST".to_string();
         initial.headers = vec![("authorization".to_string(), "Bearer secret".to_string())];
         initial.body = Some(b"payload".to_vec());
-        follow_redirects(initial, move |hop: WebHttpRequest| {
+        follow_redirects(initial, None, move |hop: WebHttpRequest| {
             let recorded = Arc::clone(&recorded);
             async move {
                 recorded.lock().expect("seen").push(hop.clone());
@@ -510,6 +544,7 @@ mod tests {
     async fn redirect_loop_is_bounded() {
         let error = follow_redirects(
             request("https://93.184.216.34/loop"),
+            None,
             |hop: WebHttpRequest| async move { Ok(redirect(302, &hop.url)) },
         )
         .await

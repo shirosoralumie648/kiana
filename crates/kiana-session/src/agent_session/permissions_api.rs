@@ -15,6 +15,22 @@ impl AgentSession {
         self.core.permissions_disabled
     }
 
+    /// 返回绑定当前会话动态权限引擎的只读评估器（供 `web_fetch` 重定向复核等调用）。
+    pub fn permission_evaluator(
+        &self,
+    ) -> Arc<
+        dyn Fn(&kiana_permissions::PermissionRequest) -> Option<kiana_permissions::PermissionDecision>
+            + Send
+            + Sync,
+    > {
+        let core = lock(&self.core.self_ref).clone();
+        Arc::new(move |request| {
+            let core = core.upgrade()?;
+            let engine = lock(&core.permissions).clone()?;
+            Some(engine.evaluate(request))
+        })
+    }
+
     /// 设置是否把“没有交互式 UI 时的 `Ask`”按 `Allow once` 处理（CLI `--yes` / `-y`）。
     ///
     /// 只影响 `Ask` 的无 UI 回退路径：`Deny` 决策（规则、灾难性命令、只读模式）永远

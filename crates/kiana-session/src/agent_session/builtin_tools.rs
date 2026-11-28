@@ -1,7 +1,28 @@
 //! 维护执行策略、沙箱与会话内置工具定义，并提供配置诊断。
 //! 权限设置和工具表刷新流程使用这些方法更新执行环境。
 
+use kiana_agent_core::types::BoxFuture;
+use kiana_tools::bash::{BashExecOptions, BashExecResult, BashOperationError, BashOperations};
+use kiana_tools::find::PathFilter;
+use kiana_tools::index::{FindToolOptions, GrepToolOptions, LsToolOptions};
+
+use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
 use super::*;
+
+struct DisabledSandboxShellOperations;
+
+impl BashOperations for DisabledSandboxShellOperations {
+    fn exec<'a>(
+        &'a self,
+        _command: &'a str,
+        _cwd: &'a str,
+        _options: BashExecOptions<'a>,
+    ) -> BoxFuture<'a, Result<BashExecResult, Box<dyn std::error::Error + Send + Sync>>> {
+        let error: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(BashOperationError::new(SHELL_SANDBOX_DISABLED));
+        Box::pin(std::future::ready(Err(error)))
+    }
+}
 
 impl Core {
     /// 当前执行策略（会话级，已合并权限模式与 addDirs）。
@@ -69,6 +90,33 @@ impl Core {
         }
     }
 
+    /// 对枚举得到的实际路径应用当前会话的凭据地板与读取规则。
+    fn builtin_read_path_filter(&self) -> PathFilter {
+        let core = lock(&self.self_ref).clone();
+        Arc::new(move |path| {
+            let Some(core) = core.upgrade() else {
+                return false;
+            };
+            let engine = lock(&core.permissions).clone();
+            let allow_bypass = engine
+                .as_ref()
+                .is_some_and(|engine| engine.mode().is_bypass());
+            if !allow_bypass
+                && kiana_permissions::sensitive_path_reason(path, &core.bash_cwd_roots()).is_some()
+            {
+                return false;
+            }
+            let Some(engine) = engine else {
+                return true;
+            };
+            // 保留扫描器返回的路径，避免再次按模型输入的路径语法变换文件名。
+            let mut request =
+                PermissionRequest::from_tool_call("read", &JsonValue::Null, &core.cwd);
+            request.paths.push(path.to_owned());
+            !matches!(engine.evaluate(&request), PermissionDecision::Deny { .. })
+        })
+    }
+
     /// 内建工具的构造选项：read/write/edit 共用会话读记录表，write/edit/bash 共用
     /// 同一份执行策略。
     fn builtin_tool_options(&self) -> ToolsOptions {
@@ -85,7 +133,10 @@ impl Core {
         // `BashToolOptions::sandbox = None` 的含义是“由 KIANA_SANDBOX_POLICY 决定”，
         // 不是“明确不隔离”。会话策略若已经是 DangerFullAccess（例如 bypass 模式），
         // 必须显式给一个不带沙箱的执行器，否则工具会绕过会话策略重新读环境变量。
-        let bash_operations = if sandbox.is_none() {
+        let disabled_sandbox = sandbox.as_deref().is_some_and(shell_sandbox_is_disabled);
+        let bash_operations: Option<Arc<dyn BashOperations>> = if disabled_sandbox {
+            Some(Arc::new(DisabledSandboxShellOperations))
+        } else if sandbox.is_none() {
             Some(
                 kiana_tools::bash::create_local_bash_operations_with_snapshot(
                     shell_path.as_deref(),
@@ -98,9 +149,13 @@ impl Core {
         // PowerShell 与会话里的 bash 共用同一个沙箱 manager；策略明确
         // DangerFullAccess（`sandbox = None`）时显式给无沙箱执行器，避免工具自行读
         // `KIANA_SANDBOX_POLICY` 把会话的 bypass 结论覆盖掉。
-        let powershell_operations = sandbox
-            .is_none()
-            .then(kiana_tools::powershell::create_local_power_shell_operations);
+        let powershell_operations: Option<Arc<dyn BashOperations>> = if disabled_sandbox {
+            Some(Arc::new(DisabledSandboxShellOperations))
+        } else {
+            sandbox
+                .is_none()
+                .then(kiana_tools::powershell::create_local_power_shell_operations)
+        };
         // 当前 run 的 W3C trace context 注入 bash 子进程（`TRACEPARENT`/`TRACESTATE`）。
         let telemetry_for_bash = Arc::clone(&self.telemetry);
         let trace_context_provider: kiana_tools::bash::TraceContextProvider = Arc::new(move || {
@@ -108,6 +163,7 @@ impl Core {
                 .current_trace_context()
                 .map(|trace| (trace.traceparent.to_header(), trace.tracestate))
         });
+        let path_filter = self.builtin_read_path_filter();
         ToolsOptions {
             read: Some(ReadToolOptions {
                 auto_resize_images: self.settings_manager.get_image_auto_resize(),
@@ -148,7 +204,18 @@ impl Core {
                 timeout_policy: Some(timeout_policy),
                 ..Default::default()
             }),
-            ..Default::default()
+            grep: Some(GrepToolOptions {
+                path_filter: Some(Arc::clone(&path_filter)),
+                ..Default::default()
+            }),
+            find: Some(FindToolOptions {
+                path_filter: Some(Arc::clone(&path_filter)),
+                ..Default::default()
+            }),
+            ls: Some(LsToolOptions {
+                path_filter: Some(path_filter),
+                ..Default::default()
+            }),
         }
     }
 
@@ -304,6 +371,85 @@ mod tests {
             );
         }
         session.dispose();
+    }
+
+    #[tokio::test]
+    async fn session_permissions_filter_builtin_discovery_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let secrets = workspace.join("secrets");
+        let key = secrets.join("key");
+        let public = workspace.join("public.txt");
+        let outside_env = temp.path().join(".env");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(&key, "fixture private content").unwrap();
+        std::fs::write(&public, "fixture public content").unwrap();
+        std::fs::write(&outside_env, "fixture environment content").unwrap();
+        let cwd = workspace.to_str().unwrap();
+        let settings = SettingsManager::in_memory(Settings {
+            extra: IndexMap::from([(
+                "permissions".to_owned(),
+                serde_json::json!({"deny": ["Read(secrets/**)"]}),
+            )]),
+            ..Default::default()
+        });
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.to_owned()),
+                    agent_dir: Some(temp.path().to_string_lossy().into_owned()),
+                    session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                    settings_manager: Some(settings),
+                    tools: Some(vec!["grep".to_owned(), "find".to_owned(), "ls".to_owned()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                let options = session.core.builtin_tool_options();
+                let filters = [
+                    options.grep.unwrap().path_filter.unwrap(),
+                    options.find.unwrap().path_filter.unwrap(),
+                    options.ls.unwrap().path_filter.unwrap(),
+                ];
+                for filter in &filters {
+                    assert!(filter(&workspace));
+                    assert!(filter(&public));
+                    assert!(!filter(&secrets));
+                    assert!(!filter(&key));
+                    assert!(!filter(&outside_env));
+                }
+
+                let ls = session
+                    .core
+                    .get_callable_tools()
+                    .into_iter()
+                    .find(|tool| tool.name == "ls")
+                    .unwrap();
+                let result = ls
+                    .execute
+                    .execute(
+                        "list-workspace",
+                        serde_json::json!({"path": "."}),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let [UserContentBlock::Text(text)] = result.content.as_slice() else {
+                    panic!("expected one text output");
+                };
+                assert_eq!(text.text, "public.txt");
+
+                session.set_permission_rules(Vec::new());
+                for filter in &filters {
+                    assert!(filter(&key));
+                    assert!(!filter(&outside_env));
+                }
+                session.dispose();
+            })
+            .await;
     }
 
     #[cfg(unix)]

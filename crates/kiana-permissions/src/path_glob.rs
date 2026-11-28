@@ -1,4 +1,4 @@
-//! 路径权限规则的根分类、编译与词法匹配。
+//! 路径权限规则的根分类、编译与符号链接感知匹配。
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use crate::request::ActionKind;
+use crate::request::{ActionKind, canonical_with_missing, normalize_path};
 use crate::rule_parse::{
     ACTION_ORDER, RULE_DIAGNOSTIC_RAW_LIMIT, RuleDiagnostic, RuleDisposition, RuleSeverity,
 };
@@ -65,11 +65,36 @@ impl PathGlobPattern {
         &self.actions
     }
 
-    /// 用规则已编译的 matcher 匹配路径。
+    /// 匹配限制规则，词法路径或真实路径命中即可。
     pub fn matches_path(&self, path: &Path) -> bool {
         self.compiled
             .as_ref()
             .is_some_and(|compiled| compiled.matches_path(path))
+    }
+
+    pub(crate) fn matches_allowed_path(&self, path: &Path) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(|compiled| compiled.matches_allowed_path(path))
+    }
+
+    pub(crate) fn unsupported_actions_diagnostic(&self) -> Option<RuleDiagnostic> {
+        if self
+            .actions
+            .iter()
+            .any(|action| matches!(action, ActionKind::Read | ActionKind::Write))
+        {
+            return None;
+        }
+        Some(RuleDiagnostic {
+            severity: RuleSeverity::Warning,
+            disposition: RuleDisposition::Accepted,
+            ..diagnostic(
+                self.source(),
+                "glob-without-path-actions",
+                "Path glob rules need a read or write action to match file paths.",
+            )
+        })
     }
 
     pub(crate) fn is_compiled(&self) -> bool {
@@ -127,6 +152,8 @@ impl fmt::Debug for PathGlobPattern {
 #[derive(Debug)]
 pub struct CompiledGlob {
     root: PathBuf,
+    canonical_root: Option<PathBuf>,
+    canonical_prefix: Option<(PathBuf, PathBuf)>,
     matcher: Gitignore,
     invalid: bool,
     matches_root: bool,
@@ -136,31 +163,74 @@ impl CompiledGlob {
     pub(crate) fn invalid() -> Self {
         Self {
             root: PathBuf::new(),
+            canonical_root: None,
+            canonical_prefix: None,
             matcher: Gitignore::empty(),
             invalid: true,
             matches_root: false,
         }
     }
 
-    /// 按组件相对化请求路径，再匹配路径本身及其父目录。
+    /// 为限制规则匹配词法路径、真实路径或规则固定前缀的真实目标。
     pub fn matches_path(&self, path: &Path) -> bool {
-        if self.invalid {
+        if self.invalid || !path.is_absolute() {
             return false;
         }
-        let Ok(relative) = path.strip_prefix(&self.root) else {
+        let lexical = normalize_path(path);
+        // Shell 按内核语义处理父目录；文件工具先做词法折叠，再由内核打开结果。
+        self.matches_lexical_path(&lexical)
+            || self.matches_resolved_path(path)
+            || (path != lexical && self.matches_resolved_path(&lexical))
+    }
+
+    fn matches_allowed_path(&self, path: &Path) -> bool {
+        if self.invalid || !path.is_absolute() {
             return false;
+        }
+        let lexical = normalize_path(path);
+        let allowed = |path: &Path| {
+            let Some(root) = &self.canonical_root else {
+                return false;
+            };
+            canonical_with_missing(path).is_some_and(|real| {
+                real.strip_prefix(root)
+                    .is_ok_and(|relative| self.matches_relative(relative))
+            })
         };
-        // ignore 会剥掉前导 ./。先处理它，再验证交给 matcher 的路径。
-        let relative = relative.strip_prefix(".").unwrap_or(relative);
-        if relative.has_root()
-            || relative
-                .components()
-                .any(|component| matches!(component, Component::Prefix(_) | Component::ParentDir))
-        {
-            return false;
-        }
+        self.matches_lexical_path(&lexical)
+            && allowed(path)
+            && (path == lexical || allowed(&lexical))
+    }
+
+    fn matches_resolved_path(&self, path: &Path) -> bool {
+        canonical_with_missing(path).is_some_and(|real| {
+            self.matches_lexical_path(&real)
+                || self
+                    .canonical_prefix
+                    .as_ref()
+                    .is_some_and(|(prefix, real_prefix)| {
+                        real.strip_prefix(real_prefix)
+                            .is_ok_and(|suffix| self.matches_relative(&prefix.join(suffix)))
+                    })
+        })
+    }
+
+    fn matches_lexical_path(&self, path: &Path) -> bool {
+        [Some(&self.root), self.canonical_root.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|root| {
+                path.strip_prefix(root)
+                    .is_ok_and(|relative| self.matches_relative(relative))
+            })
+    }
+
+    fn matches_relative(&self, relative: &Path) -> bool {
         if relative.as_os_str().is_empty() {
             return self.matches_root;
+        }
+        if relative.has_root() {
+            return false;
         }
         self.matcher
             .matched_path_or_any_parents(relative, false)
@@ -273,8 +343,29 @@ pub fn compile(
     if matcher.is_empty() {
         return Err(error("invalid-glob", "路径 glob 模式为空"));
     }
+    let canonical_root = canonical_with_missing(root);
+    // 主机绝对规则如 //tmp/** 也要覆盖 /tmp 指向的真实目录。只有限制规则
+    // 使用这份映射，Allow 仍要求目标的真实路径留在原模式的范围内。
+    let canonical_prefix = canonical_root.as_ref().and_then(|real_root| {
+        if !pattern.anchored && !pattern.pattern.contains('/') {
+            return None;
+        }
+        let prefix: PathBuf = Path::new(&pattern.pattern)
+            .components()
+            .take_while(|component| {
+                matches!(component, Component::Normal(name) if !name.to_string_lossy().contains(['*', '?', '[', '{']))
+            })
+            .collect();
+        if prefix.as_os_str().is_empty() {
+            return None;
+        }
+        let real_prefix = canonical_with_missing(&root.join(&prefix))?;
+        (real_prefix != real_root.join(&prefix)).then_some((prefix, real_prefix))
+    });
     Ok(CompiledGlob {
-        root: root.to_path_buf(),
+        root: normalize_path(root),
+        canonical_root,
+        canonical_prefix,
         matcher,
         invalid: false,
         matches_root: pattern.anchored && pattern.pattern == "**",

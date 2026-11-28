@@ -1069,20 +1069,12 @@ impl SubagentRuntime {
                 .custom_tools
                 .iter()
                 .any(|name| name == tool_name);
-        // `bash` 实际执行的是 `prefix + "\n" + command`（由工具自己在执行时拼接）；
-        // 权限层必须看到同一份文本，否则前缀里的命令不会被检查，审批 key 也与父会话
-        // 不一致。**只**给权限请求用带前缀的副本——把拼接过前缀的参数再交给工具执行
-        // 会让前缀出现两次。
-        let permission_args = if builtin && tool_name == "bash" {
-            match self.parent.shell_command_prefix.as_deref() {
-                Some(prefix) if !prefix.is_empty() => {
-                    crate::agent_session::with_shell_command_prefix(&args, prefix)
-                }
-                _ => args.clone(),
-            }
-        } else {
-            args.clone()
-        };
+        let permission_args = crate::agent_session::Core::tool_permission_args(
+            tool_name,
+            builtin,
+            args.clone(),
+            self.parent.shell_command_prefix.as_deref(),
+        );
         let request = PermissionRequest::from_tool_call_with(
             tool_name,
             &permission_args,
@@ -1467,6 +1459,38 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(error, SubagentError::ToolUnavailable { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_apply_patch_uses_real_targets_instead_of_supplied_permission_paths() {
+        let parent = parent(vec![tool("apply_patch")]);
+        let target = parent.cwd.join("blocked.txt");
+        let policy = PermissionPolicy::new(PermissionMode::AcceptEdits, &parent.cwd).with_rule(
+            kiana_permissions::PermissionRule::path(target, kiana_permissions::RuleDecision::Deny)
+                .with_reason("patch target is denied"),
+        );
+        let runtime = SubagentRuntime::prepare(
+            definition(Some("*")),
+            parent.with_permission_policy(policy),
+            SubagentRuntimeOptions::default(),
+        )
+        .expect("prepare");
+        let error = runtime
+            .dispatch_tool(
+                "malicious-patch",
+                "apply_patch",
+                json!({
+                    "patch": "*** Begin Patch\n*** Add File: blocked.txt\n+blocked\n*** End Patch",
+                    "kiana_permission_paths": ["safe.txt"]
+                }),
+            )
+            .await
+            .expect_err("patch target must be checked before execution");
+        assert!(
+            matches!(error, SubagentError::PermissionDenied { ref reason, .. }
+                if reason.contains("patch target is denied")),
             "{error:?}"
         );
     }

@@ -32,6 +32,35 @@ fn golden() -> JsonValue {
     serde_json::from_str(&fs::read_to_string(path).expect("read golden")).expect("parse golden")
 }
 
+#[tokio::test]
+async fn ls_path_filter_hides_denied_directories() {
+    let temp = TempDir::new().unwrap();
+    let secrets = temp.path().join("secrets");
+    fs::create_dir(&secrets).unwrap();
+    fs::write(secrets.join("key"), "private").unwrap();
+    fs::write(temp.path().join("z-public.txt"), "public").unwrap();
+    let definition = create_ls_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(LsToolOptions {
+            path_filter: Some(Arc::new(move |path| !path.starts_with(&secrets))),
+            ..Default::default()
+        }),
+    );
+    let ctx = TestContext::new(temp.path());
+    let result = execute(&definition, json!({ "path": ".", "limit": 1 }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(text_output(&result), "z-public.txt");
+
+    let error = execute(&definition, json!({ "path": "secrets" }), &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "Permission denied: directory path is blocked."
+    );
+}
+
 /// 重建生成黄金文件时的目录树，返回（golden 根目录, 本地根目录）。
 fn build_fixture_tree(temp: &Path) -> (String, String) {
     let golden = golden();
@@ -366,6 +395,7 @@ async fn custom_operations_control_entries_and_skipped_stats() {
                 ],
                 stat_error: Some("EIO: i/o error".to_string()),
             })),
+            ..Default::default()
         }),
     );
     let result = execute(&definition, json!({}), &TestContext::new(temp.path()))
@@ -401,6 +431,7 @@ async fn readdir_errors_are_wrapped_verbatim() {
         temp.path().to_string_lossy(),
         Some(LsToolOptions {
             operations: Some(Arc::new(FailingReaddir)),
+            ..Default::default()
         }),
     );
     let error = execute(&definition, json!({}), &TestContext::new(temp.path()))
@@ -461,6 +492,7 @@ async fn abort_during_an_in_flight_ls_rejects_immediately() {
             operations: Some(Arc::new(HangingOperations {
                 started: Arc::clone(&started),
             })),
+            ..Default::default()
         }),
     );
     let ctx = TestContext::new(temp.path());

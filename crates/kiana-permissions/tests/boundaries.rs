@@ -216,7 +216,7 @@ fn boundary_keys_parsing() {
         for key in keys {
             for value in [json!(true), json!("TrUe")] {
                 let engine = engine_with(json!({key: value}), cwd);
-                assert_eq!(engine.policy().mode, PermissionMode::Default);
+                assert_eq!(engine.policy().mode, PermissionMode::Workspace);
                 assert!(engine.evaluate(request).is_deny(), "{key}");
                 assert!(engine.rule_diagnostics().is_empty(), "{key}");
             }
@@ -227,7 +227,7 @@ fn boundary_keys_parsing() {
         json!({"block_reads_outside_working_directories": false}),
         cwd,
     );
-    assert!(engine.evaluate(&read).is_allow());
+    assert!(engine.evaluate(&read).is_ask());
     let engine = engine_with(json!({"deny_instead_of_prompting": false}), cwd);
     assert!(engine.evaluate(&bash).is_ask());
 
@@ -252,7 +252,9 @@ fn boundary_keys_parsing() {
     for request in [&read, &write, &bash] {
         assert!(engine.evaluate(request).is_deny());
     }
-    let decision = engine.evaluate(&bash_request(cwd, "echo hi"));
+    let fetch =
+        PermissionRequest::from_tool_call("web_fetch", &json!({"url": "https://example.com"}), cwd);
+    let decision = engine.evaluate(&fetch);
     assert!(decision.is_deny() && decision.reason().contains(PROMPT_KEY));
 
     // 只诊断实际命中的拼写，避免低优先级别名改变判定或产生误报。
@@ -266,7 +268,8 @@ fn boundary_keys_parsing() {
         }),
         cwd,
     );
-    assert!(engine.evaluate(&read).is_allow());
+    let decision = engine.evaluate(&read);
+    assert!(decision.is_deny() && decision.reason().contains(PROMPT_KEY));
     assert!(engine.evaluate(&write).is_deny());
     let diagnostics = engine.rule_diagnostics();
     assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");

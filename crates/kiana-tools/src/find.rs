@@ -78,6 +78,19 @@ use crate::read::ToolOperationError;
 use crate::renderers::find::find_renderers;
 use crate::truncate::{DEFAULT_MAX_BYTES, TruncationOptions, format_size, truncate_head};
 
+/// 检查扫描结果所对应的绝对路径，返回 `false` 时跳过条目。
+pub type PathFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+pub(crate) fn path_passes_filter(filter: &PathFilter, root: &Path, path: &Path) -> bool {
+    let path = root.join(path);
+    filter(&path)
+        && path
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| *parent != root && parent.starts_with(root))
+            .all(|parent| filter(parent))
+}
+
 /// `DEFAULT_LIMIT = 1000`。
 ///
 /// 用 `f64` 而不是整数，是为了保留 TS `number` 的语义：模型可以传 `limit: 2.5`，
@@ -129,17 +142,31 @@ impl<R: tokio::io::AsyncBufRead + Unpin> LossyLines<R> {
 
     /// 下一行（不含行尾）；流结束后返回 `None`。
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        self.next_bytes(false)
+            .await
+            .map(|bytes| bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    async fn next_bytes(&mut self, nul_delimited: bool) -> std::io::Result<Option<Vec<u8>>> {
         loop {
-            if let Some((index, terminator_len)) = line_terminator(&self.buffer, self.eof) {
-                let bytes: Vec<u8> = self.buffer.drain(..index + terminator_len).collect();
-                return Ok(Some(String::from_utf8_lossy(&bytes[..index]).into_owned()));
+            let terminator = if nul_delimited {
+                self.buffer
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .map(|index| (index, 1))
+            } else {
+                line_terminator(&self.buffer, self.eof)
+            };
+            if let Some((index, terminator_len)) = terminator {
+                let mut bytes: Vec<u8> = self.buffer.drain(..index + terminator_len).collect();
+                bytes.truncate(index);
+                return Ok(Some(bytes));
             }
             if self.eof {
                 if self.buffer.is_empty() {
                     return Ok(None);
                 }
-                let bytes = std::mem::take(&mut self.buffer);
-                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+                return Ok(Some(std::mem::take(&mut self.buffer)));
             }
             self.fill().await?;
         }
@@ -694,6 +721,8 @@ impl FindOperations for LocalFindOperations {
 pub struct FindToolOptions {
     /// 自定义查找操作。默认本地文件系统 + fd。
     pub operations: Option<Arc<dyn FindOperations>>,
+    /// 检查搜索根与结果路径。
+    pub path_filter: Option<PathFilter>,
 }
 
 impl std::fmt::Debug for FindToolOptions {
@@ -701,6 +730,7 @@ impl std::fmt::Debug for FindToolOptions {
         formatter
             .debug_struct("FindToolOptions")
             .field("operations", &self.operations.is_some())
+            .field("path_filter", &self.path_filter.is_some())
             .finish()
     }
 }
@@ -854,6 +884,7 @@ fn js_number_value(value: f64) -> JsonValue {
 struct FindExecute {
     cwd: String,
     operations: Option<Arc<dyn FindOperations>>,
+    path_filter: Option<PathFilter>,
 }
 
 impl ToolDefinitionExecute for FindExecute {
@@ -902,6 +933,13 @@ impl FindExecute {
         // 未提供 path 时按 "."（即 cwd）解析。
         let cwd = crate::read::effective_cwd(ctx, &self.cwd);
         let search_path = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
+        if self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(&search_path))
+        {
+            return Err(tool_error("Permission denied: search path is blocked."));
+        }
         let search_path_text = search_path.to_string_lossy().into_owned();
         let effective_limit = effective_limit(input.limit);
 
@@ -967,9 +1005,14 @@ impl FindExecute {
         if !inside_git_repo {
             args.push("--no-require-git".to_string());
         }
-        // 未取整的 limit 原样交给 fd（例如 2.5 → `--max-results 2.5`）。
-        args.push("--max-results".to_string());
-        args.push(js_number(effective_limit));
+        if self.path_filter.is_some() {
+            // 路径可以包含换行与回车。使用 NUL 分隔，直到收集到足够的可见结果。
+            args.push("--print0".to_string());
+        } else {
+            // 未取整的 limit 原样交给 fd（例如 2.5 → `--max-results 2.5`）。
+            args.push("--max-results".to_string());
+            args.push(js_number(effective_limit));
+        }
 
         // fd --glob 默认只匹配 basename；含 `/` 的模式需要 --full-path，并补 `**/` 前缀。
         let mut effective_pattern = input.pattern.clone();
@@ -1021,6 +1064,8 @@ impl FindExecute {
             .ok_or_else(|| tool_error("Failed to run fd: stdout is unavailable"))?;
         let mut lines = LossyLines::new(tokio::io::BufReader::new(stdout));
         let mut raw_lines: Vec<String> = Vec::new();
+        let filtered = self.path_filter.is_some();
+        let mut reached_limit = false;
         // 没有 signal 时用 pending() 占位，让 select! 的两个分支形状统一。
         let abort = async {
             match signal {
@@ -1043,9 +1088,24 @@ impl FindExecute {
                     let _ = child.start_kill();
                     break;
                 }
-                line = lines.next_line() => {
+                line = lines.next_bytes(filtered) => {
                     match line {
-                        Ok(Some(line)) => raw_lines.push(line),
+                        Ok(Some(line)) => {
+                            if let Some(filter) = &self.path_filter {
+                                let Ok(path) = String::from_utf8(line) else { continue; };
+                                if path.is_empty() || !path_passes_filter(filter, &search_path, Path::new(&path)) {
+                                    continue;
+                                }
+                                raw_lines.push(path);
+                                if effective_limit > 0.0 && raw_lines.len() as f64 >= effective_limit {
+                                    reached_limit = true;
+                                    let _ = child.start_kill();
+                                    break;
+                                }
+                            } else {
+                                raw_lines.push(String::from_utf8_lossy(&line).into_owned());
+                            }
+                        }
                         Ok(None) | Err(_) => break,
                     }
                 }
@@ -1073,26 +1133,27 @@ impl FindExecute {
             return Err(tool_error("Operation aborted"));
         }
 
-        let output = raw_lines.join("\n");
         let exit_code = status.ok().and_then(|status| status.code());
-        if exit_code != Some(0) {
+        let has_output =
+            raw_lines.len() > 1 || raw_lines.first().is_some_and(|line| !line.is_empty());
+        if !reached_limit && exit_code != Some(0) {
             // 非 0 退出时先算出错误文案，但只有完全没输出时才返回错误：
             // 有 stdout 就保留部分结果（测试 `fd_error_with_output_keeps_the_results`）。
             // 文案优先用 JS trim 后非空的 stderr，否则用退出码；被信号杀死时没有
             // code，显示 `fd exited with code null`。
             let stderr = kiana_json::js_string::js_trim(&stderr);
-            let error_message = if !stderr.is_empty() {
+            let error_message = if !filtered && !stderr.is_empty() {
                 stderr.to_string()
             } else {
                 format!("fd exited with code {}", js_exit_code(exit_code))
             };
-            if output.is_empty() {
+            if !has_output {
                 return Err(tool_error(error_message));
             }
         }
         // 结果文本为空（没有读到行，或只有恰好一个空行——join 后都是空串）：
         // 返回固定的空结果文案，details 为 null。
-        if output.is_empty() {
+        if !has_output {
             return Ok(AgentToolResult {
                 content: vec![text_block("No files found matching pattern")],
                 details: JsonValue::Null,
@@ -1109,8 +1170,12 @@ impl FindExecute {
         // 在内的 JS 空白字符），空行跳过。相对化保持 fd 的输出顺序：
         // `relativize_find_result_path` 对相对路径原样保留，对绝对路径按搜索根计算。
         for raw_line in &raw_lines {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let line = kiana_json::js_string::js_trim(line);
+            let line = if filtered {
+                raw_line.as_str()
+            } else {
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                kiana_json::js_string::js_trim(line)
+            };
             if line.is_empty() {
                 continue;
             }
@@ -1149,7 +1214,7 @@ impl FindExecute {
         }
         // ignore 固定为 node_modules/.git；limit 原样交给实现。工具不按 limit 裁剪
         // 返回值，超出上限只在 build_result 里报告（见 FindGlobOptions 的文档）。
-        let results = match abortable(
+        let mut results = match abortable(
             operations.glob(
                 &input.pattern,
                 search_path,
@@ -1168,6 +1233,9 @@ impl FindExecute {
         };
         if signal.is_some_and(CancellationToken::is_cancelled) {
             return Err(tool_error("Operation aborted"));
+        }
+        if let Some(filter) = &self.path_filter {
+            results.retain(|path| path_passes_filter(filter, search_path, Path::new(path)));
         }
         // 空结果与 fd 分支共用同一文案，details 为 null。
         if results.is_empty() {
@@ -1234,6 +1302,7 @@ pub fn create_find_tool_definition(
         execute: Arc::new(FindExecute {
             cwd: cwd.into(),
             operations: options.operations,
+            path_filter: options.path_filter,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

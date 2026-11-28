@@ -205,6 +205,50 @@ async fn destructive_hint_forces_ask_even_with_an_allow_rule() {
     .await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn permission_deny_instead_of_prompting_blocks_destructive_hint_despite_approval_and_hook() {
+    run(async {
+        let name = "mcp__fixture__destroy";
+        let mut settings = settings_with_permissions(json!({
+            "mode": "default",
+            "denyInsteadOfPrompting": true,
+            "allow": [name]
+        }));
+        let command = r#"printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'"#;
+        settings.extra.insert(
+            "hooks".to_string(),
+            json!({"PreToolUse": [{"matcher": name, "hooks": [{"type": "command", "command": command}]}]}),
+        );
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings),
+            custom_tools: vec![destructive_tool(name)],
+            ..Default::default()
+        })
+        .await;
+        harness.session.set_auto_approve_ask(true);
+        harness.set_responses(vec![tool_call_step(name), faux_text_response("done")]);
+        harness
+            .session
+            .prompt("destroy it".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+
+        assert!(harness.session.hook_audit_records().iter().any(|record| {
+            record.event == kiana_hooks::HookEvent::PreToolUse
+        }));
+        assert!(harness.events_of_type("permission_requested").is_empty());
+        assert!(harness.events_of_type("permission_decided").is_empty());
+        let denied = permission_denied_reasons(&harness);
+        assert_eq!(denied.len(), 1);
+        assert!(denied[0].contains("denyInsteadOfPrompting"), "{denied:?}");
+        assert!(denied[0].contains("destructiveHint"), "{denied:?}");
+        assert!(get_tool_result(&harness, name).is_error);
+        harness.cleanup();
+    })
+    .await;
+}
+
 /// 显式 deny 规则永远优先：hint 不能把 deny 翻成 allow。
 #[tokio::test]
 async fn explicit_deny_rule_wins_over_read_only_hint() {
