@@ -98,8 +98,8 @@ use kiana_ext_api::ui::{
     CustomDoneFn, CustomFactory, CustomOptions, EditorFactory, ExtensionUIDialogOptions,
     ExtensionUiContext, ExtensionWidgetOptions, FooterFactory, HeaderFactory, NotifyKind,
     OverlayOptionsOrFn, PermissionCardChoice, PermissionCardRequest, PermissionScopeKind,
-    TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult, WidgetContent,
-    WorkingIndicatorOptions,
+    PlanApprovalChoice, PlanApprovalRequest, TerminalInputHandler, ThemeInfo, ThemeOrName,
+    ThemeResult, WidgetContent, WorkingIndicatorOptions,
 };
 use kiana_theme::theme::Theme;
 use kiana_theme::theme_tokens::ThemeColor;
@@ -120,6 +120,7 @@ use crate::render_core::modal::{
     AskUserAnswer, AskUserDialog, AskUserOption, AskUserQuestion, InputEvent, ModalArbiter,
     ModalKey, ModalResolution, Routed,
 };
+use crate::render_core::plan_approval::PlanApprovalDialog;
 use crate::tui_renderer::SharedComponentProxy;
 
 use self::widgets::{current_theme_arc, shared_from_boxed, tui_arc};
@@ -701,6 +702,70 @@ impl Component for AskUserQueueComponent {
     }
 }
 
+type PlanApprovalReply = tokio::sync::oneshot::Sender<PlanApprovalChoice>;
+
+struct PlanApprovalQueueComponent {
+    pending: indexmap::IndexMap<u64, (PlanApprovalDialog, PlanApprovalReply)>,
+    on_drained: Box<dyn Fn()>,
+}
+
+impl PlanApprovalQueueComponent {
+    fn from_component(component: &mut dyn Component) -> Option<&mut Self> {
+        component.as_any_mut()?.downcast_mut()
+    }
+
+    fn enqueue(&mut self, token: u64, request: PlanApprovalRequest, reply: PlanApprovalReply) {
+        self.pending
+            .insert(token, (PlanApprovalDialog::new(request), reply));
+    }
+}
+
+impl Component for PlanApprovalQueueComponent {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        self.pending
+            .first()
+            .map_or_else(Vec::new, |(_, (dialog, _))| dialog.render_lines(width))
+    }
+
+    fn handle_input(&mut self, data: &str) {
+        let key = match kiana_tui::keys::parse_key(data).as_deref() {
+            Some("up") => Some(ModalKey::Up),
+            Some("down") => Some(ModalKey::Down),
+            Some("enter") => Some(ModalKey::Enter),
+            Some("escape" | "ctrl+c") => Some(ModalKey::Escape),
+            _ => modal_key_from_input(data),
+        };
+        let Some((_, (dialog, reply))) = self.pending.first_mut() else {
+            return;
+        };
+        // A timeout or cancellation may close the receiver before its UI request is drained.
+        // Keep that keystroke from approving the next request in the queue.
+        let choice = if reply.is_closed() {
+            Some(PlanApprovalChoice::KeepPlanning)
+        } else {
+            key.and_then(|key| dialog.handle_key(key))
+        };
+        if let Some(choice) = choice {
+            let (_, (_, reply)) = self
+                .pending
+                .shift_remove_index(0)
+                .expect("queue head exists");
+            let _ = reply.send(choice);
+            if self.pending.is_empty() {
+                (self.on_drained)();
+            }
+        }
+    }
+
+    fn handles_input(&self) -> bool {
+        true
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+}
+
 /// 进程级自增 token 源。
 ///
 /// 每个请求（对话框、custom）都拿一个全新 token 作为 `responders` / `dialogs` / `custom`
@@ -790,6 +855,14 @@ enum UiRequest {
         reply: AskUserReply,
     },
     CancelAskUser {
+        token: u64,
+    },
+    PlanApproval {
+        token: u64,
+        request: PlanApprovalRequest,
+        reply: PlanApprovalReply,
+    },
+    CancelPlanApproval {
         token: u64,
     },
 }
@@ -920,18 +993,49 @@ async fn await_select(
     receiver.await.unwrap_or(None)
 }
 
-struct CancelAskUserOnDrop {
+struct CancelQueuedDialogOnDrop {
     sender: tokio::sync::mpsc::UnboundedSender<UiMessage>,
     token: u64,
+    plan_approval: bool,
 }
 
-impl Drop for CancelAskUserOnDrop {
+impl Drop for CancelQueuedDialogOnDrop {
     fn drop(&mut self) {
-        let _ = self
-            .sender
-            .send(UiMessage::Request(UiRequest::CancelAskUser {
-                token: self.token,
-            }));
+        let token = self.token;
+        let request = if self.plan_approval {
+            UiRequest::CancelPlanApproval { token }
+        } else {
+            UiRequest::CancelAskUser { token }
+        };
+        let _ = self.sender.send(UiMessage::Request(request));
+    }
+}
+
+async fn wait_for_queued_reply<T>(
+    response: tokio::sync::oneshot::Receiver<T>,
+    opts: ExtensionUIDialogOptions,
+) -> Option<T> {
+    let timeout = opts
+        .timeout
+        .filter(|millis| *millis > 0.0)
+        .and_then(|millis| std::time::Duration::try_from_secs_f64(millis / 1000.0).ok());
+    let cancelled = async move {
+        match opts.signal {
+            Some(signal) => signal.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let timed_out = async move {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => None,
+        () = timed_out => None,
+        result = response => result.ok(),
     }
 }
 
@@ -943,13 +1047,14 @@ impl ExtensionUiContext for InteractiveUiContext {
     ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
         let sender = self.envelope_sender();
         Box::pin(async move {
-            let ExtensionUIDialogOptions { signal, timeout } = opts.unwrap_or_default();
-            if signal.as_ref().is_some_and(|signal| signal.is_cancelled()) {
+            let opts = opts.unwrap_or_default();
+            if opts
+                .signal
+                .as_ref()
+                .is_some_and(|signal| signal.is_cancelled())
+            {
                 return Err(ASK_USER_DECLINED.into());
             }
-            let timeout = timeout
-                .filter(|millis| *millis > 0.0)
-                .and_then(|millis| std::time::Duration::try_from_secs_f64(millis / 1000.0).ok());
             let (reply, response) = tokio::sync::oneshot::channel();
             let token = next_token();
             sender
@@ -960,25 +1065,53 @@ impl ExtensionUiContext for InteractiveUiContext {
                 }))
                 .map_err(|_| ASK_USER_DECLINED.to_string())?;
             // 放弃等待也必须移除请求，包括仍在仲裁器中排队的请求。
-            let _close = CancelAskUserOnDrop { sender, token };
-            let cancelled = async move {
-                match signal {
-                    Some(signal) => signal.cancelled().await,
-                    None => std::future::pending().await,
-                }
+            let _close = CancelQueuedDialogOnDrop {
+                sender,
+                token,
+                plan_approval: false,
             };
-            let timed_out = async move {
-                match timeout {
-                    Some(timeout) => tokio::time::sleep(timeout).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                biased;
-                () = cancelled => Err(ASK_USER_DECLINED.into()),
-                () = timed_out => Err(ASK_USER_DECLINED.into()),
-                result = response => result.map_err(|_| ASK_USER_DECLINED.to_string()),
+            wait_for_queued_reply(response, opts)
+                .await
+                .ok_or_else(|| ASK_USER_DECLINED.into())
+        })
+    }
+
+    fn plan_approval(
+        &self,
+        request: PlanApprovalRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanApprovalChoice, String>> {
+        let sender = self.envelope_sender();
+        Box::pin(async move {
+            let opts = opts.unwrap_or_default();
+            let keep_planning = PlanApprovalChoice::KeepPlanning;
+            if opts
+                .signal
+                .as_ref()
+                .is_some_and(|signal| signal.is_cancelled())
+            {
+                return Ok(keep_planning);
             }
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let token = next_token();
+            if sender
+                .send(UiMessage::Request(UiRequest::PlanApproval {
+                    token,
+                    request,
+                    reply,
+                }))
+                .is_err()
+            {
+                return Ok(keep_planning);
+            }
+            let _close = CancelQueuedDialogOnDrop {
+                sender,
+                token,
+                plan_approval: true,
+            };
+            Ok(wait_for_queued_reply(response, opts)
+                .await
+                .unwrap_or(keep_planning))
         })
     }
 
@@ -1827,6 +1960,86 @@ impl InteractiveMode {
             };
             if let Some(token) = cancel_token {
                 queue.cancel(token);
+            }
+            queue.pending.is_empty()
+        };
+        if drained {
+            self.remove_extension_dialog(&component);
+        }
+        self.request_render();
+    }
+
+    fn plan_approval_queue(&self) -> Option<SharedComponent> {
+        self.inner
+            .borrow()
+            .extension_dialogs
+            .iter()
+            .map(|dialog| &dialog.component)
+            .find(|component| {
+                PlanApprovalQueueComponent::from_component(&mut *component.borrow_mut()).is_some()
+            })
+            .cloned()
+    }
+
+    fn begin_plan_approval(
+        &mut self,
+        token: u64,
+        request: PlanApprovalRequest,
+        reply: PlanApprovalReply,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        if let Some(component) = self.plan_approval_queue() {
+            if let Some(queue) =
+                PlanApprovalQueueComponent::from_component(&mut *component.borrow_mut())
+            {
+                queue.enqueue(token, request, reply);
+            }
+            self.request_render();
+            return;
+        }
+
+        let weak = self.downgrade();
+        let mut queue = PlanApprovalQueueComponent {
+            pending: indexmap::IndexMap::new(),
+            on_drained: Box::new(move || {
+                let weak = weak.clone();
+                tokio::task::spawn_local(async move {
+                    if let Some(inner) = weak.upgrade() {
+                        InteractiveMode { inner }.finish_plan_approval(None);
+                    }
+                });
+            }),
+        };
+        queue.enqueue(token, request, reply);
+        let component: SharedComponent = Rc::new(RefCell::new(queue));
+        let blocked = Some(BlockedStatus {
+            kind: kiana_tui::terminal_colors::ProgramStatusKind::Permission,
+            message: "Plan approval".to_string(),
+        });
+        if self.inner.borrow().extension_dialogs.is_empty() {
+            self.push_extension_dialog(component, blocked);
+        } else {
+            // Let existing modals finish before displaying the approval queue.
+            self.inner
+                .borrow_mut()
+                .extension_dialogs
+                .insert(0, ExtensionDialog { component, blocked });
+        }
+    }
+
+    fn finish_plan_approval(&mut self, cancel_token: Option<u64>) {
+        let Some(component) = self.plan_approval_queue() else {
+            return;
+        };
+        let drained = {
+            let mut component = component.borrow_mut();
+            let Some(queue) = PlanApprovalQueueComponent::from_component(&mut *component) else {
+                return;
+            };
+            if let Some(token) = cancel_token {
+                queue.pending.shift_remove(&token);
             }
             queue.pending.is_empty()
         };
@@ -3002,6 +3215,14 @@ fn process_request(
             mode.begin_ask_user(token, request, reply);
         }
         UiRequest::CancelAskUser { token } => mode.finish_ask_user(Some(token)),
+        UiRequest::PlanApproval {
+            token,
+            request,
+            reply,
+        } => {
+            mode.begin_plan_approval(token, request, reply);
+        }
+        UiRequest::CancelPlanApproval { token } => mode.finish_plan_approval(Some(token)),
     }
 }
 
@@ -3026,6 +3247,16 @@ impl InteractiveMode {
         self.ask_user_queue()
             .and_then(|component| {
                 AskUserQueueComponent::from_component(&mut *component.borrow_mut())
+                    .map(|queue| queue.pending.len())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Count active and queued plan approvals.
+    pub fn test_plan_approval_request_count(&self) -> usize {
+        self.plan_approval_queue()
+            .and_then(|component| {
+                PlanApprovalQueueComponent::from_component(&mut *component.borrow_mut())
                     .map(|queue| queue.pending.len())
             })
             .unwrap_or_default()

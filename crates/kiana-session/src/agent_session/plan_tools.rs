@@ -21,9 +21,13 @@ use super::{
     run_on_session_thread,
 };
 
+#[path = "plan_approval.rs"]
+mod plan_approval;
+
 pub(super) const UPDATE_PLAN_NAME: &str = "update_plan";
 pub(super) const TODO_WRITE_NAME: &str = "TodoWrite";
 const ENTER_PLAN_MODE_NAME: &str = "EnterPlanMode";
+const EXIT_PLAN_MODE_NAME: &str = "ExitPlanMode";
 const ENTER_SUCCESS: &str = "Entered plan mode. Explore the workspace and design a plan.";
 const TODO_SUCCESS: &str = "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable";
 
@@ -32,6 +36,7 @@ enum PlanTool {
     UpdatePlan,
     TodoWrite,
     Enter,
+    Exit,
 }
 
 impl PlanTool {
@@ -40,6 +45,7 @@ impl PlanTool {
             Self::UpdatePlan => UPDATE_PLAN_NAME,
             Self::TodoWrite => TODO_WRITE_NAME,
             Self::Enter => ENTER_PLAN_MODE_NAME,
+            Self::Exit => EXIT_PLAN_MODE_NAME,
         }
     }
 
@@ -68,7 +74,7 @@ impl PlanTool {
                     }
                 }
             }),
-            Self::Enter => json!({
+            Self::Enter | Self::Exit => json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
@@ -80,7 +86,7 @@ impl PlanTool {
         let (list, label, allowed) = match self {
             Self::UpdatePlan => ("plan", "step", &["plan", "explanation"][..]),
             Self::TodoWrite => ("todos", "content", &["todos"][..]),
-            Self::Enter => unreachable!("enter plan mode does not update plan steps"),
+            Self::Enter | Self::Exit => unreachable!("plan mode transitions have no steps"),
         };
         let args = strict_object(params, "arguments", allowed)?;
         let items = args
@@ -124,7 +130,7 @@ impl PlanTool {
                 Self::TodoWrite => {
                     tool_error("TodoWrite only supports pending, in_progress, completed")
                 }
-                Self::Enter => unreachable!("enter plan mode has no steps"),
+                Self::Enter | Self::Exit => unreachable!("plan mode transitions have no steps"),
             })?;
         let active_form = (matches!(self, Self::TodoWrite) || fields.contains_key("activeForm"))
             .then(|| nonempty_string(fields, "activeForm"))
@@ -239,6 +245,12 @@ impl ToolDefinitionExecute for PlanToolExecute {
         let core = self.core.clone();
         let signal = signal.cloned();
         Box::pin(async move {
+            if matches!(tool, PlanTool::Exit) {
+                strict_object(&params, "arguments", &[])?;
+                return plan_approval::exit_on_session_thread(core, signal.unwrap_or_default())
+                    .await
+                    .map(plan_tool_result);
+            }
             let update = match tool {
                 PlanTool::Enter => {
                     strict_object(&params, "arguments", &[])?;
@@ -279,11 +291,15 @@ impl Core {
             PlanTracking::TodoWrite => Some(PlanTool::TodoWrite),
             PlanTracking::TaskTools | PlanTracking::Off => None,
         };
-        let enter = (settings.plan_mode != PlanMode::Off).then_some(PlanTool::Enter);
-        [tracking, enter]
-            .into_iter()
-            .flatten()
-            .map(|tool| self.plan_tool_definition(tool))
+        let enabled = settings.plan_mode != PlanMode::Off;
+        [
+            tracking,
+            enabled.then_some(PlanTool::Enter),
+            enabled.then_some(PlanTool::Exit),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|tool| self.plan_tool_definition(tool))
     }
 
     fn plan_tool_definition(&self, tool: PlanTool) -> ToolDefinition {
@@ -296,6 +312,9 @@ impl Core {
                 "Replace the session todo list to track your progress. The list clears when all items are completed."
             }
             PlanTool::Enter => "Enter plan mode to explore the workspace without making edits.",
+            PlanTool::Exit => {
+                "Request approval for the current plan and exit plan mode when approved."
+            }
         };
         ToolDefinition {
             name: name.to_string(),
@@ -359,7 +378,7 @@ impl Core {
         Ok(plan_tool_result(match tool {
             PlanTool::UpdatePlan => "Plan updated",
             PlanTool::TodoWrite => TODO_SUCCESS,
-            PlanTool::Enter => unreachable!("enter plan mode does not update plan steps"),
+            PlanTool::Enter | PlanTool::Exit => unreachable!("plan mode transitions have no steps"),
         }))
     }
 

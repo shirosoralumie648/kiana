@@ -43,6 +43,7 @@ pub mod history;
 pub mod i18n;
 pub mod modal;
 pub mod pending_user;
+pub mod plan_approval;
 pub mod transcript;
 
 /// 乐观用户消息队列是否启用（生产默认开启）。

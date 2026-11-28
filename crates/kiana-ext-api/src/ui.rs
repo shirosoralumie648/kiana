@@ -71,6 +71,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::LocalBoxFuture;
+pub use kiana_config::settings::PlanApprovalChoice;
 
 /// 扩展 UI 对话框的选项。
 ///
@@ -129,6 +130,15 @@ pub struct AskUserPromptAnswer {
 
 /// 无交互式 UI 时的失败文案。
 pub const ASK_USER_REQUIRES_UI: &str = "AskUserQuestion requires an interactive UI";
+
+/// Choices offered when a session asks to leave plan mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlanApprovalRequest {
+    pub strict: bool,
+    pub default_choice: PlanApprovalChoice,
+}
+
+pub const PLAN_APPROVAL_REQUIRES_UI: &str = "Plan approval requires an interactive UI";
 
 /// 取消或超时的失败文案。
 pub const ASK_USER_DECLINED: &str = "User declined to answer questions";
@@ -588,6 +598,16 @@ impl std::fmt::Debug for OverlayOptionsOrFn {
 /// - 回调参数都带 `+ Send + Sync`，但返回值里的 `Box<dyn Component>` 是 `!Send`；
 ///   本仓库的交互式实现只在 TUI 线程调用这些工厂。
 pub trait ExtensionUiContext: Send + Sync {
+    /// Ask for plan approval. Cancellation, timeout, and dialog closure resolve to
+    /// [`PlanApprovalChoice::KeepPlanning`].
+    fn plan_approval(
+        &self,
+        _request: PlanApprovalRequest,
+        _opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<PlanApprovalChoice, String>> {
+        Box::pin(async { Err(PLAN_APPROVAL_REQUIRES_UI.into()) })
+    }
+
     /// 等待用户依次回答所有问题。取消或超时返回 [`ASK_USER_DECLINED`]。
     /// 默认实现立即返回 [`ASK_USER_REQUIRES_UI`]。
     fn ask_user(

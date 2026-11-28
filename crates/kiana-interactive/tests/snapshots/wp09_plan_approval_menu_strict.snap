@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/components_plan_approval.rs
+expression: "dialog.render_lines(80).join(\"\\n\")"
+---
+Approve this plan?
+  Yes, manually approve edits
+› No, keep planning
+↑/↓ Move · Enter Select · Esc Cancel

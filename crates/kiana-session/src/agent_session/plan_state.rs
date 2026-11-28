@@ -44,6 +44,14 @@ impl PlanStepStatus {
 }
 
 impl SessionPlanState {
+    pub(super) fn is_empty_plan(&self) -> bool {
+        self.steps.is_empty()
+            && self
+                .content
+                .as_deref()
+                .is_none_or(|content| content.trim().is_empty())
+    }
+
     /// 为新版本分配身份和时间，保留同一份计划的既有标识。
     pub(super) fn advance_revision(&mut self, updated_at: i64) -> Option<()> {
         self.revision = self
