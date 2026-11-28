@@ -3498,6 +3498,9 @@ pub struct BeforeAgentStartEventResult {
     /// 替换本 turn 的完整系统提示（后续 handler 看到这个覆盖值）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// 按键更新系统提示段落。字符串写入段落，`None`（JSON `null`）删除段落。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt_sections: Option<IndexMap<String, Option<String>>>,
 }
 
 /// `session_before_switch` 的结果。TS: `types.ts#SessionBeforeSwitchResult`。

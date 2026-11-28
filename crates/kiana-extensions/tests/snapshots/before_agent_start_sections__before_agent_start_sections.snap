@@ -1,0 +1,23 @@
+---
+source: crates/kiana-extensions/tests/before_agent_start_sections.rs
+expression: "kiana_json::stringify_pretty(&snapshot, 2)"
+---
+{
+  "sections": {
+    "extra": "E",
+    "mcp_servers": "N"
+  },
+  "forceSystemPrompt": "last prompt",
+  "messages": [
+    {
+      "customType": "js-note",
+      "content": "first",
+      "display": false
+    },
+    {
+      "customType": "native-note",
+      "content": "last",
+      "display": true
+    }
+  ]
+}

@@ -598,6 +598,7 @@ async fn routes_the_first_request_of_a_prompt_as_user_when_extension_messages_fo
                                             details: None,
                                         }),
                                         system_prompt: None,
+                                        system_prompt_sections: None,
                                     },
                                 )))
                             })

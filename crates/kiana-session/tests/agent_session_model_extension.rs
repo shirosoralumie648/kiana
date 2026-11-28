@@ -1146,6 +1146,7 @@ async fn allows_before_agent_start_handlers_to_inject_and_modify_prompt() {
                                     system_prompt: Some(format!(
                                         "{system_prompt}\n\nextra instructions"
                                     )),
+                                    system_prompt_sections: None,
                                 },
                             )))
                         })

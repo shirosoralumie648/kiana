@@ -842,6 +842,22 @@
           }
           if (handlerResult) {
             if (handlerResult.message) messages.push(handlerResult.message);
+            const sections = handlerResult.systemPromptSections;
+            if (sections != null) {
+              for (const [key, value] of Object.entries(sections)) {
+                if (value === null) {
+                  delete currentOptions.sections[key];
+                } else if (typeof value === "string") {
+                  // 段落键是普通数据，包括 JS 对象上的特殊属性名。
+                  Object.defineProperty(currentOptions.sections, key, {
+                    value,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                  });
+                }
+              }
+            }
             if (handlerResult.systemPrompt !== undefined) {
               currentOptions.forceSystemPrompt = handlerResult.systemPrompt;
               currentPrompt = handlerResult.systemPrompt;

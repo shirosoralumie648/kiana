@@ -1526,6 +1526,7 @@ async fn before_agent_start_chains_force_system_prompt_and_ctx_get_system_prompt
                                     details: None,
                                 }),
                                 system_prompt: Some("first".to_owned()),
+                                system_prompt_sections: None,
                             },
                         )))
                     })
@@ -1550,6 +1551,7 @@ async fn before_agent_start_chains_force_system_prompt_and_ctx_get_system_prompt
                                 kiana_ext_api::events::BeforeAgentStartEventResult {
                                     message: None,
                                     system_prompt: Some(format!("{seen}\nsecond")),
+                                    system_prompt_sections: None,
                                 },
                             )))
                         })

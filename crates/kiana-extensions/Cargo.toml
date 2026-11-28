@@ -111,6 +111,11 @@ webassembly = ["runtime", "dep:wasmtime"]
 
 # ---- 测试目标：全部需要 runtime（`cargo test --no-default-features` 为空构建）----
 [[test]]
+name = "before_agent_start_sections"
+path = "tests/before_agent_start_sections.rs"
+required-features = ["runtime"]
+
+[[test]]
 name = "boundary"
 path = "tests/boundary.rs"
 required-features = ["runtime"]

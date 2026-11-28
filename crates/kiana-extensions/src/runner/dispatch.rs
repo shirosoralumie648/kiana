@@ -881,6 +881,7 @@ fn extension_event_result_json(result: ExtensionEventResult) -> JsonValue {
         },
         ExtensionEventResult::BeforeProviderRequest(value) => value,
         ExtensionEventResult::BeforeAgentStart(value) => {
+            // 保留段落补丁中的显式 null，让共享派发循环按 handler 顺序删除对应的键。
             serde_json::to_value(value).unwrap_or(JsonValue::Null)
         }
         ExtensionEventResult::TurnEnd(value) | ExtensionEventResult::AgentBeforeSettle(value) => {
@@ -1700,9 +1701,10 @@ pub async fn emit_before_provider_headers(
 /// runner 当前提示），把覆盖压入 runner 的栈；派发期间 `event.systemPrompt` 是访问器、
 /// `ctx.getSystemPrompt()` 读同一渲染结果。派发结束后弹栈并归一化结果。
 ///
-/// 返回各 handler 追加的自定义消息与最终选项：`messages` 缺省或非数组时视为空；
-/// 结果缺少 `systemPromptOptions` 或选项无法反序列化时返回
-/// [`DispatchError::InvalidResult`]。
+/// 原生与 JS handler 的段落补丁都在 `emitBeforeAgentStart` 中按派发顺序合并。
+/// 共享 options 中的删除项会在下一次 handler 调用和最终反序列化前移除。
+/// 返回各 handler 追加的自定义消息与最终选项。`messages` 缺省或非数组时视为空。
+/// 结果缺少 `systemPromptOptions` 或选项无法反序列化时返回 [`DispatchError::InvalidResult`]。
 ///
 /// 注意：覆盖栈的 push/pop 不是 RAII；若本 future 在派发中途被丢弃，`pop` 不会执行，
 /// 覆盖值会留在 runner 上。

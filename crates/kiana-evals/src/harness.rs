@@ -2216,6 +2216,7 @@ async fn run_kiana_coding_agent(
                                 BeforeAgentStartEventResult {
                                     message: None,
                                     system_prompt: Some(forced),
+                                    system_prompt_sections: None,
                                 },
                             )))
                         })
