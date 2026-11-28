@@ -19,6 +19,7 @@ regex = { workspace = true }
 filetime = { workspace = true }
 libc = { workspace = true }
 url = { workspace = true }
+encoding_rs = { workspace = true }
 kiana-json = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
