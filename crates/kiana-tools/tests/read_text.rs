@@ -2,6 +2,7 @@ mod file_tools_test_support;
 
 use std::cell::RefCell;
 use std::fs;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use file_tools_test_support::{TestContext, execute, image_blocks, text_output};
 use kiana_agent_core::AgentToolResult;
 use kiana_ext_api::tool_types::ToolDefinition;
 use kiana_tools::read::{
-    PriorReadStatus, ReadStateRegistry, ReadTextSettings, ReadToolOptions,
+    FILE_UNCHANGED_STUB, PriorReadStatus, ReadStateRegistry, ReadTextSettings, ReadToolOptions,
     create_read_tool_definition,
 };
 use serde_json::{Value, json};
@@ -75,6 +76,96 @@ async fn read_line_numbers() {
         text_output(&read(&plain, &temp, range.clone()).await).as_bytes(),
         text_output(&read(&legacy, &temp, range).await).as_bytes()
     );
+}
+
+#[tokio::test]
+async fn read_unchanged_stub() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("repeat.txt");
+    let state = Arc::new(ReadStateRegistry::new());
+    let tool = create_read_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(ReadToolOptions {
+            text: ReadTextSettings::default(),
+            read_state: Some(Arc::clone(&state)),
+            ..ReadToolOptions::default()
+        }),
+    );
+    let source = "one\ntwo\nthree";
+    let original = "1\tone\n2\ttwo\n3\tthree";
+    let params = json!({"path": "repeat.txt"});
+    fs::write(&path, source).unwrap();
+    assert_eq!(
+        text_output(&read(&tool, &temp, params.clone()).await),
+        original
+    );
+    let repeat = read(&tool, &temp, json!({"path": "./repeat.txt"})).await;
+    assert_eq!(repeat.content.len(), 1);
+    assert_eq!(text_output(&repeat), FILE_UNCHANGED_STUB);
+    assert_eq!(repeat.structured_content, Some(json!(FILE_UNCHANGED_STUB)));
+
+    let mtime =
+        fs::metadata(&path).unwrap().modified().unwrap() - std::time::Duration::from_secs(60);
+    let set_mtime = || {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+    };
+    set_mtime();
+    assert_eq!(
+        text_output(&read(&tool, &temp, params.clone()).await),
+        original
+    );
+    assert_eq!(
+        text_output(&read(&tool, &temp, params.clone()).await),
+        FILE_UNCHANGED_STUB
+    );
+
+    // Preserve both size and mtime to exercise the content hash.
+    let new_source = "six\ntwo\nthree";
+    let updated = "1\tsix\n2\ttwo\n3\tthree";
+    fs::write(&path, new_source).unwrap();
+    set_mtime();
+    assert_eq!(
+        text_output(&read(&tool, &temp, params.clone()).await),
+        updated
+    );
+
+    for (offset, limit, expected) in [
+        (1, 1, "1\tsix"),
+        (2, 1, "2\ttwo"),
+        (2, 2, "2\ttwo\n3\tthree"),
+    ] {
+        let range = json!({"path": "repeat.txt", "offset": offset, "limit": limit});
+        assert_eq!(
+            text_output(&read(&tool, &temp, range.clone()).await),
+            expected
+        );
+        assert_eq!(
+            text_output(&read(&tool, &temp, range).await),
+            FILE_UNCHANGED_STUB
+        );
+    }
+    assert_eq!(
+        text_output(&read(&tool, &temp, params.clone()).await),
+        updated
+    );
+    state.clear();
+    assert_eq!(
+        text_output(&read(&tool, &temp, params.clone()).await),
+        updated
+    );
+
+    let disabled = definition(&temp, settings(json!({"unchangedStub": false})));
+    for _ in 0..2 {
+        assert_eq!(
+            text_output(&read(&disabled, &temp, params.clone()).await),
+            updated
+        );
+    }
 }
 
 #[tokio::test]

@@ -25,7 +25,7 @@
 //!
 //! # 职责与边界
 //!
-//! 本文件实现完整的 `read` 工具：参数 schema、输入/输出类型、图片与文本两条执行分支，
+//! 本文件实现完整的 `read` 工具：参数 schema、输入/输出类型、图片、Notebook 和文本分支，
 //! 以及一个可替换的文件系统后端 [`ReadOperations`]。工具本身不接触会话或 UI：
 //!
 //! - 上游：`crate::index` 的按名创建函数/工具集合用 `ToolName::Read` 构造本工具；
@@ -44,8 +44,8 @@
 //! 1. `execute`：已取消的请求直接以 `Operation aborted` 失败；其余反序列化为
 //!    [`ReadToolInput`]，并保留原始 JSON（`offset`/`limit` 需要区分缺省与 null）。
 //! 2. 解析 cwd 与路径，再做可读性预检（默认实现 unix 上是 `access(2)`）。
-//! 3. 用魔数嗅探决定分支：命中受支持的图片 → 整文件读取后交给 `process_image`；
-//!    否则在文件大小上限内读取，再按 BOM 或配置的编码严格解码。
+//! 3. 按扩展名识别 Notebook，在文件大小上限内读取并解析 JSON。其他文件先用魔数检测
+//!    图片，命中后交给 `process_image`；文本在文件大小上限内读取，再按 BOM 或配置的编码解码。
 //! 4. 文本分支按 offset/limit 的 JS 语义选行，可加行号，检查选中内容的 token 预算后截断。
 //! 5. 组装 [`AgentToolResult`]：`content` 给模型；`structuredContent` 由
 //!    [`to_read_output`] 从 content 投影；`details` 只在发生截断时携带
@@ -62,6 +62,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -122,6 +123,9 @@ pub const READ_TOOL_DESCRIPTION: &str = "Read the contents of a file. Supports t
 /// `[Current model does not support images. The image will be omitted from this request.]`
 pub const NON_VISION_IMAGE_NOTE: &str =
     "[Current model does not support images. The image will be omitted from this request.]";
+
+/// Model-visible response for a repeated read of the same file selection.
+pub const FILE_UNCHANGED_STUB: &str = "File unchanged since last read. The content from the earlier Read tool_result in this conversation is still current — refer to that instead of re-reading.";
 
 // ===========================================================================
 // 操作错误
@@ -516,9 +520,24 @@ struct FileIdentity {
     ino: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReadSelection {
+    // Standalone tool definitions share the read gate, but may serve different conversations.
+    tool_id: u64,
+    offset: JsOptionalNumber,
+    limit: JsOptionalNumber,
+    notebook: bool,
+}
+
+#[derive(Debug)]
+struct ReadStateEntry {
+    record: ReadRecord,
+    selection: Option<ReadSelection>,
+}
+
 #[derive(Debug, Default)]
 struct ReadStateMap {
-    by_identity: HashMap<FileIdentity, ReadRecord>,
+    by_identity: HashMap<FileIdentity, ReadStateEntry>,
     by_path: HashMap<PathBuf, FileIdentity>,
 }
 
@@ -563,7 +582,10 @@ impl ReadStateRegistry {
     pub fn snapshots(&self, limit: usize) -> Vec<FileReadSnapshot> {
         let records: Vec<ReadRecord> = {
             let map = self.lock_state();
-            map.by_identity.values().cloned().collect()
+            map.by_identity
+                .values()
+                .map(|entry| entry.record.clone())
+                .collect()
         };
         let mut records = records;
         records.sort_by_key(|left| std::cmp::Reverse(left.captured_at_ms));
@@ -622,6 +644,7 @@ impl ReadStateRegistry {
             line_count,
             ranges,
             snapshot.text,
+            None,
         ) {
             Some(_) => RestoreOutcome::Restored,
             None => RestoreOutcome::Unverifiable("read record was not storable".to_string()),
@@ -641,7 +664,8 @@ impl ReadStateRegistry {
         ranges: Vec<LineRange>,
         text: bool,
     ) -> Option<ReadRecord> {
-        self.store(absolute_path, contents, ranges, text)
+        self.store(absolute_path, contents, ranges, text, None)
+            .map(|(record, _)| record)
     }
 
     /// 便捷入口：按「整文件文本读取」记录（测试与工具辅助用）。
@@ -672,7 +696,7 @@ impl ReadStateRegistry {
         } else {
             Vec::new()
         };
-        self.store(absolute_path, contents, ranges, true)
+        self.record_read(absolute_path, contents, ranges, true)
     }
 
     /// 记录一次**部分覆盖**的写入。
@@ -687,7 +711,7 @@ impl ReadStateRegistry {
         contents: &[u8],
         ranges: Vec<LineRange>,
     ) -> Option<ReadRecord> {
-        self.store(absolute_path, contents, ranges, true)
+        self.record_read(absolute_path, contents, ranges, true)
     }
 
     fn store(
@@ -696,10 +720,18 @@ impl ReadStateRegistry {
         contents: &[u8],
         ranges: Vec<LineRange>,
         text: bool,
-    ) -> Option<ReadRecord> {
+        selection: Option<ReadSelection>,
+    ) -> Option<(ReadRecord, bool)> {
         let content_hash = fingerprint_bytes(contents);
         let line_count = if text { count_lines(contents) } else { 0 };
-        self.store_digest(absolute_path, content_hash, line_count, ranges, text)
+        self.store_digest(
+            absolute_path,
+            content_hash,
+            line_count,
+            ranges,
+            text,
+            selection,
+        )
     }
 
     /// 与 [`Self::store`] 相同，但使用调用方预先算好的内容指纹与行数。
@@ -713,7 +745,8 @@ impl ReadStateRegistry {
         line_count: u64,
         ranges: Vec<LineRange>,
         text: bool,
-    ) -> Option<ReadRecord> {
+        selection: Option<ReadSelection>,
+    ) -> Option<(ReadRecord, bool)> {
         let real_path = kiana_sandbox::resolve_real_path(absolute_path).ok()?;
         let metadata = std::fs::symlink_metadata(&real_path).ok()?;
         if !metadata.is_file() {
@@ -737,12 +770,17 @@ impl ReadStateRegistry {
             map.by_identity.remove(&previous);
         }
 
+        let mut unchanged = false;
         let record = match map.by_identity.get(&identity) {
-            Some(existing)
-                if existing.size == size
-                    && existing.mtime == mtime
-                    && existing.content_hash == content_hash =>
+            Some(entry)
+                if entry.record.size == size
+                    && entry.record.mtime == mtime
+                    && entry.record.content_hash == content_hash =>
             {
+                let existing = &entry.record;
+                unchanged = selection.is_some()
+                    && entry.selection == selection
+                    && existing.real_path == real_path;
                 // 同一份字节的再次读取：保留既有范围（sticky 语义），仅并集新范围。
                 let mut merged = existing.ranges.clone();
                 if text {
@@ -787,8 +825,14 @@ impl ReadStateRegistry {
             map.by_path.retain(|_, identity| *identity != oldest);
         }
         map.by_path.insert(real_path, identity);
-        map.by_identity.insert(identity, record.clone());
-        Some(record)
+        map.by_identity.insert(
+            identity,
+            ReadStateEntry {
+                record: record.clone(),
+                selection,
+            },
+        );
+        Some((record, unchanged))
     }
 
     /// 检查写入门禁。
@@ -839,7 +883,9 @@ impl ReadStateRegistry {
         let (record, path_known) = {
             let map = self.lock_state();
             (
-                map.by_identity.get(&identity).cloned(),
+                map.by_identity
+                    .get(&identity)
+                    .map(|entry| entry.record.clone()),
                 map.by_path.contains_key(&real_path),
             )
         };
@@ -894,7 +940,7 @@ impl ReadStateRegistry {
         identities.extend(
             map.by_identity
                 .iter()
-                .filter(|(_, record)| record.real_path == real_path)
+                .filter(|(_, entry)| entry.record.real_path == real_path)
                 .map(|(identity, _)| *identity),
         );
         for identity in identities {
@@ -1437,6 +1483,8 @@ impl ReadEncoding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadTextSettings {
     pub line_numbers: bool,
+    /// Replace repeated reads of an unchanged selection with a one-line response.
+    pub unchanged_stub: bool,
     pub max_file_bytes: u64,
     pub max_output_bytes: usize,
     /// 显式上限。缺省时使用环境变量或 25000。
@@ -1448,6 +1496,7 @@ impl Default for ReadTextSettings {
     fn default() -> Self {
         Self {
             line_numbers: true,
+            unchanged_stub: true,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_output_bytes: DEFAULT_MAX_BYTES,
             max_output_tokens: None,
@@ -1467,6 +1516,10 @@ impl ReadTextSettings {
                 .get("lineNumbers")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(defaults.line_numbers),
+            unchanged_stub: raw
+                .get("unchangedStub")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(defaults.unchanged_stub),
             max_file_bytes: positive("maxFileBytes").unwrap_or(defaults.max_file_bytes),
             max_output_bytes: count("maxOutputBytes").unwrap_or(defaults.max_output_bytes),
             max_output_tokens: count("maxOutputTokens"),
@@ -1715,7 +1768,10 @@ struct ReadExecute {
     resize_options: Option<ModelImageResizeOptions>,
     operations: Arc<dyn ReadOperations>,
     read_state: Arc<ReadStateRegistry>,
+    tool_id: u64,
 }
+
+static NEXT_READ_TOOL_ID: AtomicU64 = AtomicU64::new(0);
 
 fn file_size_error(size: u64, limit: u64) -> ToolOperationError {
     ToolOperationError::with_code(
@@ -1737,6 +1793,33 @@ fn read_failure(error: ToolOperationError) -> AgentToolResult<JsonValue> {
         is_error: Some(true),
         terminate: None,
     }
+}
+
+fn read_success(
+    content: Vec<UserContentBlock>,
+    details: Option<ReadToolDetails>,
+) -> AgentToolResult<JsonValue> {
+    AgentToolResult {
+        structured_content: Some(to_read_output(&content).to_json_value()),
+        content,
+        details: details
+            .and_then(|details| serde_json::to_value(details).ok())
+            .unwrap_or(JsonValue::Null),
+        usage: None,
+        is_error: None,
+        terminate: None,
+    }
+}
+
+fn unchanged_response() -> AgentToolResult<JsonValue> {
+    read_success(
+        vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: FILE_UNCHANGED_STUB.to_string(),
+            text_signature: None,
+        })],
+        None,
+    )
 }
 
 impl ToolDefinitionExecute for ReadExecute {
@@ -1776,7 +1859,7 @@ impl ToolDefinitionExecute for ReadExecute {
 }
 
 /// `offset` 的 JS 语义：`Option<f64>` + 显式 null 区分。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum JsOptionalNumber {
     Undefined,
     Null,
@@ -1901,14 +1984,20 @@ impl ReadExecute {
             .await
             .map_err(operation_error)?;
 
-        // 阶段 3：魔数决定分支。只看内容前缀、不看扩展名：改名的图片仍走图片分支，
-        // 扩展名像图片的文本文件仍走文本分支。
-        let mime_type = match self.operations.detect_image_mime_type(&absolute_path).await {
-            Ok(mime_type) => mime_type,
-            Err(error) if error.code.as_deref() == Some("blocked_device") => {
-                return Ok(read_failure(error));
+        // Notebook 按扩展名分流，其余文件用魔数区分图片与文本。
+        let notebook = absolute_path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"));
+        let mime_type = if notebook {
+            None
+        } else {
+            match self.operations.detect_image_mime_type(&absolute_path).await {
+                Ok(mime_type) => mime_type,
+                Err(error) if error.code.as_deref() == Some("blocked_device") => {
+                    return Ok(read_failure(error));
+                }
+                Err(error) => return Err(operation_error(error)),
             }
-            Err(error) => return Err(operation_error(error)),
         };
         let model = ctx.model();
         let non_vision_image_note = get_non_vision_image_note(model.as_ref());
@@ -2013,6 +2102,30 @@ impl ReadExecute {
                     max_file_bytes,
                 )));
             }
+            // `offset`/`limit` 需要区分 undefined 与 null（`limit !== undefined`）。
+            let offset = JsOptionalNumber::from_json(raw_params.get("offset"));
+            let limit = JsOptionalNumber::from_json(raw_params.get("limit"));
+            let selection = self.text.unchanged_stub.then_some(ReadSelection {
+                tool_id: self.tool_id,
+                offset,
+                limit,
+                notebook,
+            });
+            if notebook {
+                let content = match crate::notebook::read_notebook(&buffer) {
+                    Ok(content) => content,
+                    Err(error) => return Ok(read_failure(error)),
+                };
+                // NotebookEdit 校验原始文件指纹。渲染后的单元格没有对应的 JSON 行范围。
+                let record =
+                    self.read_state
+                        .store(&absolute_path, &buffer, Vec::new(), true, selection);
+                return Ok(if record.is_some_and(|(_, unchanged)| unchanged) {
+                    unchanged_response()
+                } else {
+                    read_success(content, None)
+                });
+            }
             let (text_content, encoding) = match self.text.encoding.decode(&buffer) {
                 Ok(decoded) => decoded,
                 Err(error) => return Ok(read_failure(error)),
@@ -2023,10 +2136,6 @@ impl ReadExecute {
                 all_lines.pop();
             }
             let total_file_lines = all_lines.len();
-
-            // `offset`/`limit` 需要区分 undefined 与 null（`limit !== undefined`）。
-            let offset = JsOptionalNumber::from_json(raw_params.get("offset"));
-            let limit = JsOptionalNumber::from_json(raw_params.get("limit"));
 
             // `offset ? Math.max(0, offset - 1) : 0`：0/null/NaN 走 0 分支；负数先减 1
             // 再被 max(0) 折回 0；小数 offset 保留小数，显示值与 slice 都按 JS 语义处理。
@@ -2213,25 +2322,19 @@ impl ReadExecute {
             })];
             // 记录读到的原始字节与可见行范围；write/edit 的写入门禁以此为准。
             // Edit/Write 的读记录校验按 UTF-8 字节解释行号，其他编码只支持读取。
-            self.read_state
-                .record_read(&absolute_path, &buffer, seen_ranges, encoding == UTF_8);
+            let record = self.read_state.store(
+                &absolute_path,
+                &buffer,
+                seen_ranges,
+                encoding == UTF_8,
+                selection,
+            );
+            if record.is_some_and(|(_, unchanged)| unchanged) {
+                return Ok(unchanged_response());
+            }
         }
 
-        // structuredContent 从 content 投影：文本分支就是文本本身，图片分支是
-        // {type,data,mimeType,note} 对象。details 只在截断分支有值，其余为 JSON null。
-        let structured_content = to_read_output(&content).to_json_value();
-        let details_value = match &details {
-            Some(details) => serde_json::to_value(details).unwrap_or(JsonValue::Null),
-            None => JsonValue::Null,
-        };
-        Ok(AgentToolResult {
-            content,
-            details: details_value,
-            structured_content: Some(structured_content),
-            usage: None,
-            is_error: None,
-            terminate: None,
-        })
+        Ok(read_success(content, details))
     }
 }
 
@@ -2358,6 +2461,7 @@ pub fn create_read_tool_definition(
                 .operations
                 .unwrap_or_else(|| Arc::new(LocalReadOperations)),
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
+            tool_id: NEXT_READ_TOOL_ID.fetch_add(1, Ordering::Relaxed),
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

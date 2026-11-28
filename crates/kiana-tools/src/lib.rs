@@ -140,6 +140,7 @@ pub mod find;
 pub mod grep;
 pub mod index;
 pub mod ls;
+pub mod notebook;
 pub mod output_accumulator;
 pub mod path_utils;
 pub mod powershell;

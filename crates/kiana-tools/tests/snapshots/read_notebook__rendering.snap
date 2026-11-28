@@ -1,0 +1,12 @@
+---
+source: crates/kiana-tools/tests/read_notebook.rs
+expression: rendering
+---
+<cell id="cell-0"><cell_type>markdown</cell_type># Results
+Notebook introduction.</cell>
+<cell id="greeting"><language>julia</language>println("hello")</cell>
+hello, notebook
+<cell id="cell-2"><language>julia</language>missing_name</cell>
+UndefVarError: missing_name
+Stacktrace:
+[1] top-level scope
