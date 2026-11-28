@@ -76,7 +76,7 @@ pub struct CalledSkill {
 }
 
 /// plan / plan mode 状态。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanRecovery {
     /// plan 文件路径。
     pub path: Option<String>,
@@ -86,6 +86,33 @@ pub struct PlanRecovery {
     pub plan_mode: bool,
     /// plan 是否已获批准。
     pub approved: bool,
+    /// 待恢复的结构化步骤，保持计划原有顺序。
+    pub steps: Vec<PlanRecoveryStep>,
+    /// 是否恢复已完成的步骤。
+    pub include_completed: bool,
+    /// 最多恢复的步骤数，过滤已完成项后计算。
+    pub max_steps: usize,
+}
+
+impl Default for PlanRecovery {
+    fn default() -> Self {
+        Self {
+            path: None,
+            content: None,
+            plan_mode: false,
+            approved: false,
+            steps: Vec::new(),
+            include_completed: false,
+            max_steps: 20,
+        }
+    }
+}
+
+/// 压缩恢复所需的计划步骤文案与状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRecoveryStep {
+    pub step: String,
+    pub status: String,
 }
 
 /// 工具 / agent / MCP 增量。
@@ -367,43 +394,7 @@ pub fn build_recovery_attachment(
         }
     }
 
-    // ---- plan ----
-    text.push_str("\n## Plan\n");
-    let mut plan_restored = false;
-    if input.plan.plan_mode || input.plan.path.is_some() || input.plan.content.is_some() {
-        text.push_str(&format!(
-            "- Plan mode: {}\n- Approved: {}\n",
-            if input.plan.plan_mode {
-                "active"
-            } else {
-                "inactive"
-            },
-            if input.plan.approved { "yes" } else { "no" }
-        ));
-        if let Some(path) = &input.plan.path {
-            text.push_str(&format!("- Plan file: {path}\n"));
-        }
-        match &input.plan.content {
-            Some(content) if !content.trim().is_empty() => {
-                plan_restored = true;
-                text.push_str("\n");
-                text.push_str(content);
-                if !content.ends_with('\n') {
-                    text.push('\n');
-                }
-            }
-            _ => {
-                if input.plan.path.is_some() {
-                    warnings.push(
-                        "plan content unavailable; plan file will need a fresh read".to_string(),
-                    );
-                }
-                text.push_str("- Plan content: unavailable\n");
-            }
-        }
-    } else {
-        text.push_str("- None\n");
-    }
+    let plan_restored = render_plan(&input.plan, &mut text, &mut warnings);
 
     // ---- 工具/agent/MCP 增量 ----
     text.push_str("\n## Context changes\n");
@@ -436,6 +427,55 @@ pub fn build_recovery_attachment(
         plan_restored,
         hidden: true,
     }
+}
+
+fn render_plan(plan: &PlanRecovery, text: &mut String, warnings: &mut Vec<String>) -> bool {
+    text.push_str("\n## Plan\n");
+    if !plan.plan_mode && plan.path.is_none() && plan.content.is_none() && plan.steps.is_empty() {
+        text.push_str("- None\n");
+        return false;
+    }
+    text.push_str(&format!(
+        "- Plan mode: {}\n- Approved: {}\n",
+        if plan.plan_mode { "active" } else { "inactive" },
+        if plan.approved { "yes" } else { "no" }
+    ));
+    if let Some(path) = &plan.path {
+        text.push_str(&format!("- Plan file: {path}\n"));
+    }
+
+    let mut steps = plan
+        .steps
+        .iter()
+        .filter(|step| plan.include_completed || step.status != "completed");
+    let mut restored = false;
+    for step in steps.by_ref().take(plan.max_steps) {
+        text.push_str(&format!("- [{}] {}\n", step.status, step.step));
+        restored = true;
+    }
+    let remaining = steps.count();
+    if remaining > 0 {
+        text.push_str(&format!("... ({remaining} more steps)\n"));
+    }
+
+    if let Some(content) = plan
+        .content
+        .as_deref()
+        .filter(|content| !content.trim().is_empty())
+    {
+        text.push('\n');
+        text.push_str(content);
+        if !content.ends_with('\n') {
+            text.push('\n');
+        }
+        restored = true;
+    } else if plan.path.is_some() {
+        warnings.push("plan content unavailable; plan file will need a fresh read".to_string());
+        text.push_str("- Plan content: unavailable\n");
+    } else if (plan.plan_mode && plan.steps.is_empty()) || plan.content.is_some() {
+        text.push_str("- Plan content: unavailable\n");
+    }
+    restored
 }
 
 fn select_files(
@@ -629,6 +669,7 @@ mod tests {
                     content: None,
                     plan_mode: true,
                     approved: false,
+                    ..PlanRecovery::default()
                 },
                 ..RecoveryInput::default()
             },
@@ -679,6 +720,7 @@ mod tests {
                     content: Some("- step 1\n- step 2\n".to_string()),
                     plan_mode: true,
                     approved: true,
+                    ..PlanRecovery::default()
                 },
                 deltas: ContextDeltas {
                     tools: vec!["read".to_string()],
@@ -694,6 +736,116 @@ mod tests {
         assert!(attachment.text.contains("Tools: read"));
         assert!(attachment.text.contains("Agents: explore"));
         assert!(attachment.text.contains("MCP servers: github"));
+    }
+
+    #[test]
+    fn compaction_plan_block_filters_completed_steps() {
+        let attachment = plan_attachment(sample_plan());
+        assert!(attachment.plan_restored);
+        assert!(attachment.warnings.is_empty());
+        assert!(attachment.text.contains(concat!(
+            "## Plan\n- Plan mode: active\n- Approved: no\n- Plan file: PLAN.md\n",
+            "- [in_progress] Build\n- [pending] Verify\n- [blocked] Ship\n",
+            "\n# Release plan\n"
+        )));
+        assert!(!attachment.text.contains("[completed]"));
+    }
+
+    #[test]
+    fn compaction_plan_block_includes_completed_when_configured() {
+        let attachment = plan_attachment(PlanRecovery {
+            include_completed: true,
+            ..sample_plan()
+        });
+        assert!(attachment.text.contains(concat!(
+            "- [completed] Research\n- [in_progress] Build\n- [completed] Review\n",
+            "- [pending] Verify\n- [blocked] Ship\n"
+        )));
+    }
+
+    #[test]
+    fn compaction_plan_block_limits_steps_after_filtering() {
+        let attachment = plan_attachment(PlanRecovery {
+            include_completed: true,
+            max_steps: 2,
+            ..sample_plan()
+        });
+        assert!(
+            attachment
+                .text
+                .contains("- [completed] Research\n- [in_progress] Build\n... (3 more steps)\n")
+        );
+        assert!(!attachment.text.contains("- [completed] Review"));
+
+        let filtered = plan_attachment(PlanRecovery {
+            max_steps: 2,
+            ..sample_plan()
+        });
+        assert!(
+            filtered
+                .text
+                .contains("- [in_progress] Build\n- [pending] Verify\n... (1 more steps)\n")
+        );
+    }
+
+    #[test]
+    fn compaction_plan_block_warns_for_missing_file_and_keeps_steps() {
+        let attachment = plan_attachment(PlanRecovery {
+            path: Some("missing.md".to_string()),
+            content: None,
+            ..sample_plan()
+        });
+        assert_eq!(
+            attachment.warnings,
+            ["plan content unavailable; plan file will need a fresh read"]
+        );
+        assert!(attachment.plan_restored);
+        assert!(attachment.text.contains("- Plan file: missing.md\n"));
+        assert!(attachment.text.contains("- [pending] Verify\n"));
+    }
+
+    #[test]
+    fn compaction_plan_block_restores_standalone_steps_outside_plan_mode() {
+        let attachment = plan_attachment(PlanRecovery {
+            steps: sample_plan().steps,
+            ..PlanRecovery::default()
+        });
+        assert!(attachment.plan_restored);
+        assert!(attachment.warnings.is_empty());
+        assert!(attachment.text.contains("- Plan mode: inactive\n"));
+        assert!(attachment.text.contains("- [blocked] Ship\n"));
+    }
+
+    fn sample_plan() -> PlanRecovery {
+        PlanRecovery {
+            path: Some("PLAN.md".to_string()),
+            content: Some("# Release plan".to_string()),
+            plan_mode: true,
+            steps: [
+                ("Research", "completed"),
+                ("Build", "in_progress"),
+                ("Review", "completed"),
+                ("Verify", "pending"),
+                ("Ship", "blocked"),
+            ]
+            .into_iter()
+            .map(|(step, status)| PlanRecoveryStep {
+                step: step.to_string(),
+                status: status.to_string(),
+            })
+            .collect(),
+            ..PlanRecovery::default()
+        }
+    }
+
+    fn plan_attachment(plan: PlanRecovery) -> RecoveryAttachment {
+        build_recovery_attachment(
+            &RecoveryInput {
+                plan,
+                ..RecoveryInput::default()
+            },
+            &RecoveryBudget::default(),
+        )
     }
 
     #[test]

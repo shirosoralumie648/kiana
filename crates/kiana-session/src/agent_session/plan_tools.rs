@@ -1,0 +1,366 @@
+//! 会话计划跟踪工具及其输入校验。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+use kiana_agent_core::types::{
+    AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
+};
+use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
+use kiana_config::settings::{PlanMode, PlanTracking, PlanningSettings};
+use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
+use kiana_ext_api::types::ExtensionToolContextApi;
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::plan_state::{MAX_PLAN_REVISION, PLAN_STATE_ENTRY, entry_data, observe_entry};
+use super::{
+    AgentSessionEvent, Core, PlanStep, PlanStepStatus, lock, now_ms, run_on_session_thread,
+};
+
+pub(super) const UPDATE_PLAN_NAME: &str = "update_plan";
+pub(super) const TODO_WRITE_NAME: &str = "TodoWrite";
+const TODO_SUCCESS: &str = "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable";
+
+#[derive(Clone, Copy)]
+enum PlanTool {
+    UpdatePlan,
+    TodoWrite,
+}
+
+impl PlanTool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::UpdatePlan => UPDATE_PLAN_NAME,
+            Self::TodoWrite => TODO_WRITE_NAME,
+        }
+    }
+
+    fn schema(self) -> Value {
+        // 通用工具校验器会强制转换类型并先于执行器报错。参数描述交给模型，严格校验
+        // 由执行器完成，确保不会隐式转换输入，并保留计划工具的固定错误文案。
+        match self {
+            Self::UpdatePlan => json!({
+                "type": "object",
+                "required": ["plan"],
+                "properties": {
+                    "plan": {
+                        "description": "Required array of steps, in order. Each item has a nonempty step string, a status (pending, in_progress, completed, or blocked), and optionally an activeForm string. Use [] to clear the plan.",
+                        "examples": [[{"step": "Review the requirements", "status": "in_progress"}]]
+                    },
+                    "explanation": {"description": "Optional string explaining the plan update."}
+                }
+            }),
+            Self::TodoWrite => json!({
+                "type": "object",
+                "required": ["todos"],
+                "properties": {
+                    "todos": {
+                        "description": "Required array of todos, in order. Each item has nonempty content and activeForm strings and a status (pending, in_progress, or completed). Use [] to clear the list.",
+                        "examples": [[{"content": "Review the requirements", "activeForm": "Reviewing the requirements", "status": "in_progress"}]]
+                    }
+                }
+            }),
+        }
+    }
+
+    fn parse(self, params: &Value) -> Result<PlanUpdate, AgentToolError> {
+        let (list, label, allowed) = match self {
+            Self::UpdatePlan => ("plan", "step", &["plan", "explanation"][..]),
+            Self::TodoWrite => ("todos", "content", &["todos"][..]),
+        };
+        let args = strict_object(params, "arguments", allowed)?;
+        let items = args
+            .get(list)
+            .and_then(Value::as_array)
+            .ok_or_else(|| tool_error(format!("{list} must be an array")))?;
+        let explanation = args
+            .get("explanation")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| tool_error("explanation must be a string"))
+            })
+            .transpose()?;
+        let steps = items
+            .iter()
+            .map(|item| self.parse_step(item, label))
+            .collect::<Result<_, _>>()?;
+        Ok(PlanUpdate { steps, explanation })
+    }
+
+    fn parse_step(self, item: &Value, label: &str) -> Result<PlanStep, AgentToolError> {
+        let fields = strict_object(item, label, &[label, "status", "activeForm"])?;
+        let step = nonempty_string(fields, label)?;
+        let status = fields
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| tool_error("status must be a string"))?;
+        let status = PlanStepStatus::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == status)
+            .filter(|candidate| {
+                !matches!(self, Self::TodoWrite) || *candidate != PlanStepStatus::Blocked
+            })
+            .ok_or_else(|| match self {
+                Self::UpdatePlan => tool_error(format!(
+                    "unknown status {}; expected pending, in_progress, completed, blocked",
+                    kiana_json::stringify(&Value::String(status.to_string()))
+                )),
+                Self::TodoWrite => {
+                    tool_error("TodoWrite only supports pending, in_progress, completed")
+                }
+            })?;
+        let active_form = (matches!(self, Self::TodoWrite) || fields.contains_key("activeForm"))
+            .then(|| nonempty_string(fields, "activeForm"))
+            .transpose()?;
+        Ok(PlanStep {
+            step,
+            status,
+            active_form,
+        })
+    }
+}
+
+fn strict_object<'a>(
+    value: &'a Value,
+    label: &str,
+    allowed: &[&str],
+) -> Result<&'a Map<String, Value>, AgentToolError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| tool_error(format!("{label} must be an object")))?;
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(tool_error(format!(
+            "unknown field {}",
+            kiana_json::stringify(&Value::String(key.clone()))
+        )));
+    }
+    Ok(object)
+}
+
+fn nonempty_string(fields: &Map<String, Value>, key: &str) -> Result<String, AgentToolError> {
+    let value = fields
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| tool_error(format!("{key} must be a string")))?;
+    if value.trim().is_empty() {
+        return Err(tool_error(format!("{key} must not be empty")));
+    }
+    Ok(value.to_string())
+}
+
+struct PlanUpdate {
+    steps: Vec<PlanStep>,
+    explanation: Option<String>,
+}
+
+impl PlanUpdate {
+    fn validate(
+        &self,
+        previous: &[PlanStep],
+        settings: &PlanningSettings,
+    ) -> Result<(), AgentToolError> {
+        let limit = settings.max_in_progress as usize;
+        let active = self
+            .steps
+            .iter()
+            .filter(|step| step.status == PlanStepStatus::InProgress)
+            .count();
+        if active > limit {
+            let noun = if limit == 1 { "step" } else { "steps" };
+            return Err(tool_error(format!(
+                "at most {limit} {noun} may be in_progress"
+            )));
+        }
+        if settings.require_reconcile {
+            let mut completed: HashMap<&str, usize> = HashMap::new();
+            for step in previous
+                .iter()
+                .filter(|step| step.status == PlanStepStatus::Completed)
+            {
+                *completed.entry(&step.step).or_default() += 1;
+            }
+            // 同名步骤可以并存。先抵扣仍然完成的项，再检查剩余的同名未完成项。
+            for step in self
+                .steps
+                .iter()
+                .filter(|step| step.status == PlanStepStatus::Completed)
+            {
+                if let Some(count) = completed.get_mut(step.step.as_str()) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            if self.steps.iter().any(|step| {
+                step.status != PlanStepStatus::Completed
+                    && completed
+                        .get(step.step.as_str())
+                        .is_some_and(|count| *count > 0)
+            }) {
+                return Err(tool_error(
+                    "completed steps cannot be reverted when requireReconcile is true",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PlanToolExecute {
+    core: Weak<Core>,
+    tool: PlanTool,
+}
+
+impl ToolDefinitionExecute for PlanToolExecute {
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        params: Value,
+        signal: Option<&'a CancellationToken>,
+        _on_update: Option<AgentToolUpdateCallback>,
+        _ctx: Arc<dyn ExtensionToolContextApi>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<Value>, AgentToolError>> {
+        let tool = self.tool;
+        let core = self.core.clone();
+        let signal = signal.cloned();
+        Box::pin(async move {
+            let update = tool.parse(&params)?;
+            run_on_session_thread(async move {
+                if signal.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return Err(tool_error("Plan update was cancelled"));
+                }
+                let core = core
+                    .upgrade()
+                    .ok_or_else(|| tool_error("The session has been dropped"))?;
+                core.update_plan(tool, update)
+            })
+            .await
+            .ok_or_else(|| tool_error("The session thread is unavailable"))?
+        })
+    }
+}
+
+impl Core {
+    pub(super) fn plan_tracking_tool_definition(&self) -> Option<ToolDefinition> {
+        let tool = match self.settings_manager.get_planning_settings().tracking {
+            PlanTracking::UpdatePlan => PlanTool::UpdatePlan,
+            PlanTracking::TodoWrite => PlanTool::TodoWrite,
+            PlanTracking::TaskTools | PlanTracking::Off => return None,
+        };
+        let name = tool.name();
+        let description = match tool {
+            PlanTool::UpdatePlan => {
+                "Replace the session plan with an ordered list of steps and their current statuses."
+            }
+            PlanTool::TodoWrite => {
+                "Replace the session todo list to track your progress. The list clears when all items are completed."
+            }
+        };
+        Some(ToolDefinition {
+            name: name.to_string(),
+            label: name.to_string(),
+            description: description.to_string(),
+            parameters: tool.schema(),
+            prompt_snippet: None,
+            prompt_guidelines: None,
+            constrained_sampling: None,
+            render_shell: None,
+            prepare_arguments: None,
+            output_schema: None,
+            exposure: None,
+            namespace: None,
+            reaches_tools: None,
+            annotations: None,
+            default_active: Some(true),
+            prepare_loadout: None,
+            execution_mode: Some(kiana_agent_core::types::ToolExecutionMode::Sequential),
+            execute: Arc::new(PlanToolExecute {
+                core: lock(&self.self_ref).clone(),
+                tool,
+            }),
+            render_call: None,
+            render_result: None,
+        })
+    }
+
+    fn update_plan(
+        &self,
+        tool: PlanTool,
+        mut update: PlanUpdate,
+    ) -> Result<AgentToolResult<Value>, AgentToolError> {
+        let settings = self.settings_manager.get_planning_settings();
+        let mut current = lock(&self.plan_state);
+        update.validate(&current.steps, &settings)?;
+        if matches!(tool, PlanTool::TodoWrite)
+            && update
+                .steps
+                .iter()
+                .all(|step| step.status == PlanStepStatus::Completed)
+        {
+            update.steps.clear();
+        }
+
+        let mut next = current.clone();
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .filter(|revision| *revision <= MAX_PLAN_REVISION)
+            .ok_or_else(|| tool_error("Plan revision limit reached"))?;
+        if next
+            .plan_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            next.plan_id = Some(uuid::Uuid::new_v4().to_string());
+        }
+        next.steps = update.steps;
+        next.explanation = update.explanation;
+        next.updated_at = Some(now_ms());
+        let mode = if next.plan_mode {
+            settings.plan_mode
+        } else {
+            PlanMode::Off
+        };
+        let data = entry_data(&next, mode).map_err(|error| tool_error(error.to_string()))?;
+        let entry = self.with_session_mut(|manager| {
+            let id = manager.append_custom_entry(PLAN_STATE_ENTRY, Some(data.clone()))?;
+            Ok::<_, kiana_session_core::session_manager::SessionManagerError>(
+                manager.get_entry(&id).cloned(),
+            )
+        });
+        let entry = entry.map_err(|error| {
+            self.record_persistence_error(&error);
+            tool_error(format!("Failed to persist plan state: {error}"))
+        })?;
+        observe_entry(&mut current, PLAN_STATE_ENTRY, Some(&data));
+        drop(current);
+        if let Some(entry) = entry {
+            self.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(AgentToolResult {
+            content: vec![UserContentBlock::Text(TextContent {
+                kind_text: TextKind::Text,
+                text: match tool {
+                    PlanTool::UpdatePlan => "Plan updated",
+                    PlanTool::TodoWrite => TODO_SUCCESS,
+                }
+                .to_string(),
+                text_signature: None,
+            })],
+            details: Value::Null,
+            structured_content: None,
+            usage: None,
+            is_error: None,
+            terminate: None,
+        })
+    }
+}
+
+fn tool_error(message: impl Into<String>) -> AgentToolError {
+    AgentToolError {
+        message: message.into(),
+        name: None,
+        stack: None,
+    }
+}

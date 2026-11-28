@@ -657,10 +657,9 @@ pub struct NavigateTreeOptions {
     pub label: Option<String>,
 }
 
-/// 会话的 plan / plan-mode 状态（第 6 周 pruning 保护与压缩恢复使用）。
+/// 会话的计划状态，供跟踪工具、pruning 保护与压缩恢复使用。
 ///
-/// 由 plan-mode 扩展通过 `appendEntry("plan-mode", ...)` 驱动：
-/// `{ "enabled": true, "planFilePath": "local://PLAN.md", "approved": false }`。
+/// 从 `kiana.plan.state` 或旧 `plan-mode` 条目恢复。
 /// 宿主也可以直接调用 [`AgentSession::set_plan_state`]。`content` 缺省时从 `path`
 /// 读取（相对路径按会话 cwd 解析）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -673,6 +672,18 @@ pub struct SessionPlanState {
     pub plan_mode: bool,
     /// plan 是否已获批准。
     pub approved: bool,
+    /// 模型给出的计划步骤，保持原始顺序。
+    pub steps: Vec<PlanStep>,
+    /// 首次写入版本化状态时分配的计划标识。
+    pub plan_id: Option<String>,
+    /// 计划状态版本，未写入版本化状态时为 0。
+    pub revision: u64,
+    /// 进入计划模式前的权限模式。
+    pub pre_plan_mode: Option<PermissionMode>,
+    /// 最近一次更新的 Unix 毫秒时间戳。
+    pub updated_at: Option<i64>,
+    /// 最近一次更新提供的说明。
+    pub explanation: Option<String>,
 }
 
 impl SessionPlanState {
@@ -683,6 +694,15 @@ impl SessionPlanState {
             content: self.content.clone(),
             plan_mode: self.plan_mode,
             approved: self.approved,
+            steps: self
+                .steps
+                .iter()
+                .map(|step| kiana_compaction::recovery::PlanRecoveryStep {
+                    step: step.step.clone(),
+                    status: step.status.as_str().to_string(),
+                })
+                .collect(),
+            ..PlanRecovery::default()
         }
     }
 

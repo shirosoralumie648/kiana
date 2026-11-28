@@ -238,9 +238,9 @@ impl Core {
 
     /// 按当前模型构造内建工具定义。
     ///
-    /// 键序仍是 8 个内建 `ToolName`；命中 `tools.apply_patch.models` 时 `edit` 槽的
-    /// `definition.name` 是 `apply_patch`，其余模型继续使用 `edit`（两者不会同时暴露）。
-    pub(super) fn builtin_tool_definitions(&self) -> ToolDefinitions {
+    /// 命中 `tools.apply_patch.models` 时，`edit` 槽的模型可见名称为 `apply_patch`。
+    /// 会话跟踪工具使用自己的名称，不扩展 `ToolName` 枚举。
+    pub(super) fn builtin_tool_definitions(&self) -> IndexMap<String, ToolDefinition> {
         let apply_patch_settings = self.apply_patch_settings();
         let model_id = self.current_model().map(|model| model.id);
         let expose_apply_patch =
@@ -263,6 +263,23 @@ impl Core {
         } else {
             "edit".to_string()
         };
+        let mut definitions: IndexMap<_, _> = definitions
+            .into_iter()
+            .map(|(name, definition)| (name.as_str().to_string(), definition))
+            .collect();
+        if let Some(definition) = self.plan_tracking_tool_definition() {
+            // 启动时工具表从基础工具名单激活；计划工具由 tracking 配置加入该名单。
+            if self.uses_default_tools && self.runner().is_none() {
+                let defaults = kiana_config::settings::tools::apply_tool_modifiers(
+                    std::slice::from_ref(&definition.name),
+                    &self.default_tool_modifiers,
+                );
+                if defaults.contains(&definition.name) && self.is_allowed_tool(&definition.name) {
+                    lock(&self.pending_tool_names).insert(definition.name.clone());
+                }
+            }
+            definitions.insert(definition.name.clone(), definition);
+        }
         definitions
     }
 
@@ -289,9 +306,7 @@ impl Core {
         {
             let mut base = lock(&self.base_tool_definitions);
             base.clear();
-            for (name, definition) in definitions {
-                base.insert(name.as_str().to_string(), definition);
-            }
+            base.extend(definitions);
             if let Some((name, definition)) = self.task_tool_definition() {
                 base.insert(name, definition);
             }

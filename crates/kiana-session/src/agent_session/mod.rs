@@ -221,8 +221,8 @@ use kiana_tools::bash::BashOperations;
 use kiana_tools::bash_executor::BashResult;
 use kiana_tools::index::{
     ApplyPatchSettings, ApplyPatchToolOptions, BashToolOptions, EditToolOptions,
-    OutputBudgetOptions, PowerShellToolOptions, ReadToolOptions, ToolDefinitions, ToolsOptions,
-    WriteToolOptions, create_all_tool_definitions_for_model, should_expose_apply_patch,
+    OutputBudgetOptions, PowerShellToolOptions, ReadToolOptions, ToolsOptions, WriteToolOptions,
+    create_all_tool_definitions_for_model, should_expose_apply_patch,
     wrap_agent_tool_with_output_budget,
 };
 use kiana_tools::read::ReadStateRegistry;
@@ -646,7 +646,7 @@ pub(crate) struct Core {
     // - `tool_definitions`：所有允许的工具定义（内建 + SDK + 扩展），带来源信息。
     /// 内建（或 base override）工具的原始定义；`build_runtime` 重建。
     ///
-    /// 键仍是 8 个内建 `ToolName`，但 `edit` 槽的 `definition.name` 可能按模型路由为
+    /// 内含基础工具和适用的会话级工具。`edit` 槽的 `definition.name` 可能按模型路由为
     /// `apply_patch`（见 week 7）。需要模型可见名字时读 `definition.name`。
     base_tool_definitions: Mutex<IndexMap<String, ToolDefinition>>,
     /// 模型可见 `task` 工具的委派桥；`Core::new` 时为 `None`，由
@@ -817,12 +817,15 @@ mod hooks;
 mod navigation;
 mod permissions_api;
 mod plan_artifacts;
+mod plan_state;
+mod plan_tools;
 #[cfg(test)]
 use plan_artifacts::provider_status_from_message;
 use plan_artifacts::{
     assistant_error_is_retryable, plan_state_from_entries, skill_reader_for_tools,
     stop_reason_label, transcript_for_context,
 };
+pub use plan_state::{PlanStep, PlanStepStatus};
 mod post_run;
 mod recovery_api;
 mod request;

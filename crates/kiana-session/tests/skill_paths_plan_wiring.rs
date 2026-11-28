@@ -171,6 +171,7 @@ async fn active_plan_reads_are_protected_from_the_aggregate_budget() {
                 content: Some("# Plan".to_string()),
                 plan_mode: true,
                 approved: false,
+                ..SessionPlanState::default()
             });
         }
         // assistant(tool_call read plan.md) + 巨大的 tool_result。

@@ -114,19 +114,31 @@ impl Core {
 
     /// 压缩恢复输入里的 plan 段。
     pub(super) fn plan_recovery(&self) -> PlanRecovery {
-        self.plan_state_snapshot().recovery()
+        let context = self.settings_manager.get_planning_settings().context;
+        let mut plan = self.plan_state_snapshot().recovery();
+        plan.include_completed = context.include_completed;
+        plan.max_steps = context.max_steps as usize;
+        // Work 作用域压缩只恢复会话计划的元数据，步骤与正文同属会话级内容。
+        if !plan.steps.is_empty()
+            && self
+                .resolve_scope_sync(&self.projection())
+                .is_ok_and(|scope| scope.status == crate::work_context::ScopeStatus::Applied)
+        {
+            plan.steps.clear();
+        }
+        plan
     }
 
-    /// 观察扩展追加的 `plan-mode` 自定义条目（生产入口：`appendEntry` 处理器）。
+    /// 观察扩展追加的新版或旧版计划条目。
     pub(super) fn observe_plan_custom_entry(
         &self,
         custom_type: &str,
         data: Option<&serde_json::Value>,
     ) {
-        if custom_type != "plan-mode" {
+        if !plan_state::is_plan_entry(custom_type) {
             return;
         }
-        apply_plan_entry_data(&mut lock(&self.plan_state), data);
+        plan_state::observe_entry(&mut lock(&self.plan_state), custom_type, data);
     }
 
     /// 本会话当前模型窗口（token）；未知时 `None`。
@@ -257,45 +269,9 @@ fn skill_definitions_match(definitions: &[SkillDefinition], skills: &[Skill]) ->
         })
 }
 
-/// 把会话的 `AgentContext` 归一化成请求策略使用的 `TranscriptContext`。
-/// 从会话条目恢复 plan / plan-mode 状态：最后一个 `plan-mode` 自定义条目生效。
+/// 从会话条目恢复计划快照。
 pub(super) fn plan_state_from_entries(entries: &[SessionEntry]) -> SessionPlanState {
-    let mut state = SessionPlanState::default();
-    for entry in entries {
-        if let SessionEntry::Custom(custom) = entry
-            && custom.custom_type == "plan-mode"
-        {
-            apply_plan_entry_data(&mut state, custom.data.as_ref());
-        }
-    }
-    state
-}
-
-/// 把 plan-mode 扩展的 `appendEntry` 数据合并进会话状态。
-///
-/// 已知键：`enabled`、`planFilePath`/`planPath`/`path`、`content`、`approved`。未知键忽略，
-/// 因此扩展可以继续在同一个条目里保存 todos 等私有状态。
-fn apply_plan_entry_data(state: &mut SessionPlanState, data: Option<&serde_json::Value>) {
-    let Some(serde_json::Value::Object(data)) = data else {
-        return;
-    };
-    if let Some(enabled) = data.get("enabled").and_then(serde_json::Value::as_bool) {
-        state.plan_mode = enabled;
-    }
-    if let Some(approved) = data.get("approved").and_then(serde_json::Value::as_bool) {
-        state.approved = approved;
-    }
-    if let Some(content) = data.get("content").and_then(serde_json::Value::as_str) {
-        state.content = Some(content.to_string());
-    }
-    for key in ["planFilePath", "planPath", "plan_path", "path"] {
-        if let Some(path) = data.get(key).and_then(serde_json::Value::as_str)
-            && !path.trim().is_empty()
-        {
-            state.path = Some(path.to_string());
-            break;
-        }
-    }
+    plan_state::fold(entries)
 }
 
 /// 读取 plan 文件（`local://` 前缀按会话 cwd 解析）；缺失/不可读时返回 `None`。
