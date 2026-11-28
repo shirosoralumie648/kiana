@@ -87,6 +87,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::definition::{is_missing_tool_context, wrap_tool_definition};
 use crate::path_utils::resolve_read_path_async;
+use crate::pdf::{PdfReadSettings, read_pdf_pages};
 use crate::renderers::read::read_renderers;
 use crate::truncate::{
     DEFAULT_MAX_BYTES, TruncatedBy, TruncationOptions, format_size, truncate_head,
@@ -987,7 +988,20 @@ pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
 /// 流式计算文件的 FNV-1a 哈希与行数，内存占用固定为 64 KiB。
 fn fingerprint_file(path: &Path) -> std::io::Result<FileDigest> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Read fingerprints require a regular file",
+        ));
+    }
     let mut reader = file.take(u64::MAX);
     let mut buffer = [0u8; 64 * 1024];
     let mut hash = FNV_OFFSET_BASIS;
@@ -1702,7 +1716,8 @@ pub fn read_parameters_schema() -> JsonValue {
         "properties": {
             "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
             "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
-            "limit": { "type": "number", "description": "Maximum number of lines to read" }
+            "limit": { "type": "number", "description": "Maximum number of lines to read" },
+            "pages": { "type": "string", "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read." }
         }
     })
 }
@@ -1849,10 +1864,11 @@ impl ToolDefinitionExecute for ReadExecute {
             // 后端实现必须能安全 drop。
             match signal {
                 Some(token) => tokio::select! {
+                    biased;
                     _ = token.cancelled() => Err(aborted_error()),
-                    result = self.run(input, raw_params, &ctx) => result,
+                    result = self.run(input, raw_params, &ctx, signal) => result,
                 },
-                None => self.run(input, raw_params, &ctx).await,
+                None => self.run(input, raw_params, &ctx, None).await,
             }
         })
     }
@@ -1966,6 +1982,7 @@ impl ReadExecute {
         input: ReadToolInput,
         raw_params: JsonValue,
         ctx: &Arc<dyn ExtensionToolContextApi>,
+        signal: Option<&CancellationToken>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
         let cwd = effective_cwd(ctx, &self.cwd);
         let path = input.path.as_str();
@@ -1976,6 +1993,27 @@ impl ReadExecute {
         if blocked_device_path(&absolute_path) {
             return Ok(read_failure(blocked_device_error(&absolute_path)));
         }
+        let pdf = absolute_path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+        let pages = match raw_params.get("pages") {
+            None => None,
+            Some(_) if !pdf => {
+                return Ok(read_failure(ToolOperationError::with_code(
+                    "invalid_pages",
+                    "pages is only supported for PDF files",
+                )));
+            }
+            Some(value) => match value.as_str() {
+                Some(pages) => Some(pages),
+                None => {
+                    return Ok(read_failure(ToolOperationError::with_code(
+                        "invalid_pages",
+                        "pages must be a string",
+                    )));
+                }
+            },
+        };
         // 阶段 2：可读性预检。默认实现是 access(2)（R_OK），对目录会成功；目录要到魔数
         // 嗅探的 FileHandle.read 才以 EISDIR 失败（测试
         // `reading_a_directory_reports_the_file_handle_read_error_without_a_path` 锁定该文案）。
@@ -1983,6 +2021,41 @@ impl ReadExecute {
             .access(&absolute_path)
             .await
             .map_err(operation_error)?;
+
+        if pdf {
+            let content = match read_pdf_pages(
+                &absolute_path,
+                pages,
+                &PdfReadSettings::default(),
+                signal,
+                None,
+            )
+            .await
+            {
+                Ok(content) => content,
+                Err(error) => {
+                    return Ok(read_failure(ToolOperationError::with_code(
+                        "pdf_read_failed",
+                        error,
+                    )));
+                }
+            };
+            // PDF pages are image attachments. Record a streaming digest with no editable lines.
+            let digest_path = absolute_path.clone();
+            if let Ok(Ok(digest)) =
+                tokio::task::spawn_blocking(move || fingerprint_file(&digest_path)).await
+            {
+                self.read_state.store_digest(
+                    &absolute_path,
+                    digest.hash,
+                    0,
+                    Vec::new(),
+                    false,
+                    None,
+                );
+            }
+            return Ok(read_success(content, None));
+        }
 
         // Notebook 按扩展名分流，其余文件用魔数区分图片与文本。
         let notebook = absolute_path

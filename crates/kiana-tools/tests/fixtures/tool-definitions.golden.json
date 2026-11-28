@@ -24,6 +24,10 @@
         "limit": {
           "type": "number",
           "description": "Maximum number of lines to read"
+        },
+        "pages": {
+          "type": "string",
+          "description": "Page range for PDF files only (e.g. \"5\", \"1-5\", or \"3-\"). Maximum 20 pages per read."
         }
       }
     },

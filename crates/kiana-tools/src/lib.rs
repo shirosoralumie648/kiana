@@ -143,6 +143,7 @@ pub mod ls;
 pub mod notebook;
 pub mod output_accumulator;
 pub mod path_utils;
+pub mod pdf;
 pub mod powershell;
 pub mod read;
 pub mod render_utils;
