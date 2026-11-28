@@ -350,6 +350,7 @@ impl Core {
     /// 引擎尚未启用时新建一个（默认使用会话 cwd 作为工作区根）；这样 CLI 的
     /// `--permission-mode` 不依赖 settings 必须存在。
     pub(super) fn set_permission_mode(&self, mode: PermissionMode) {
+        let _workspace_edit = lock(&self.workspace_edit_lock);
         // 先取额外根再锁 permissions，避免与 `add_permission_directory` 的锁顺序相反。
         let additional = lock(&self.additional_writable_roots).clone();
         let created = {
@@ -383,6 +384,7 @@ impl Core {
     pub(super) fn set_permission_rules(&self, rules: Vec<PermissionRule>) {
         // settings/env 明确关闭权限层时，只有 `set_permission_mode` 可以重新启用；
         // 规则注入不能顺手把引擎带回来。
+        let _workspace_edit = lock(&self.workspace_edit_lock);
         if self.permissions_disabled && lock(&self.permissions).is_none() {
             return;
         }
@@ -410,6 +412,7 @@ impl Core {
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
+        self.refresh_execution_policy_and_tools();
     }
 
     /// 追加权限规则（不覆盖 settings/env 已有的规则）。
@@ -418,6 +421,7 @@ impl Core {
         if rules.is_empty() {
             return;
         }
+        let _workspace_edit = lock(&self.workspace_edit_lock);
         if self.permissions_disabled && lock(&self.permissions).is_none() {
             return;
         }
@@ -443,6 +447,7 @@ impl Core {
         {
             memory.enable_permission_gate(engine, &self.cwd);
         }
+        self.refresh_execution_policy_and_tools();
     }
 
     /// 追加一个可写工作区根（CLI `--add-dir`）。

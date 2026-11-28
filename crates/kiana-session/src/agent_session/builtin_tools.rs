@@ -6,6 +6,7 @@ use std::sync::Weak;
 use kiana_agent_core::types::{
     AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
+use kiana_config::settings::schema::FindSortSetting;
 use kiana_config::settings::{PlanTracking, ReadOnlyShellSettings};
 use kiana_ext_api::tool_types::{ToolDefinitionExecute, ToolExposure};
 use kiana_ext_api::types::ExtensionToolContextApi;
@@ -14,9 +15,9 @@ use kiana_tools::bash::{
     BashExecOptions, BashExecResult, BashOperationError, BashOperations,
     create_bash_tool_definition,
 };
-use kiana_tools::find::PathFilter;
+use kiana_tools::find::{DEFAULT_MAX_SCAN_ENTRIES, FindSortOrder, PathFilter};
 use kiana_tools::index::{
-    FindToolOptions, GrepToolOptions, LsToolOptions, NotebookEditToolOptions,
+    FindToolOptions, GrepToolOptions, LsToolOptions, LspToolOptions, NotebookEditToolOptions,
 };
 
 use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
@@ -72,35 +73,66 @@ impl ToolDefinitionExecute for SessionBashExecute {
 }
 
 impl Core {
-    /// 当前执行策略（会话级，已合并权限模式与 addDirs）。
-    fn execution_policy(&self) -> Arc<ExecutionPolicy> {
+    pub(super) fn execution_policy(&self) -> Arc<ExecutionPolicy> {
+        let _snapshot = lock(&self.sandbox_resolution);
         lock(&self.execution_policy).clone()
     }
 
-    /// 与 [`Core::execution_policy`] 对应的沙箱 manager。
     pub(super) fn sandbox_manager(&self) -> Option<Arc<SandboxManager>> {
+        let _snapshot = lock(&self.sandbox_resolution);
         lock(&self.sandbox).clone()
     }
 
-    /// 按当前权限引擎重算执行策略与沙箱 manager。
-    fn refresh_execution_policy(&self) {
+    fn resolve_execution_policy(
+        &self,
+        session_override: &SandboxSessionOverride,
+    ) -> SandboxResolution {
+        let layers = lock(&self.workspace_config_layers).clone();
         let engine = lock(&self.permissions).clone();
         let additional = lock(&self.additional_writable_roots).clone();
-        let (policy, sandbox) = execution_context_for(engine.as_deref(), &self.cwd, &additional);
-        *lock(&self.execution_policy) = policy;
-        *lock(&self.sandbox) = sandbox;
+        sandbox_config::resolve_on_host(
+            &layers,
+            engine.as_deref(),
+            &self.cwd,
+            &additional,
+            session_override,
+        )
     }
 
-    /// 重算执行策略并重建内建工具定义。
-    ///
-    /// `write`/`edit` 在构造时捕获 `Arc<ExecutionPolicy>`，`bash` 捕获
-    /// `SandboxManager`，所以模式/addDirs 变化后必须重建定义，否则工具仍在用旧策略。
-    /// 正在跑 run 时只置 `pending_tool_refresh`，等安全读取点统一刷新，避免在扩展派发
-    /// 中途改动注册表。
+    fn refresh_execution_policy(&self, resolution: SandboxResolution) {
+        let policy = Arc::new(resolution.execution_policy.clone());
+        let sandbox = resolution.execution_manager();
+        let mut snapshot = lock(&self.sandbox_resolution);
+        *lock(&self.execution_policy) = policy;
+        *lock(&self.sandbox) = sandbox;
+        *snapshot = resolution;
+    }
+
+    /// 工具定义捕获执行策略与 manager，因此解析更新后须同步重建。
     pub(super) fn refresh_execution_policy_and_tools(&self) {
-        self.refresh_execution_policy();
+        let session_override = lock(&self.sandbox_override);
+        self.refresh_execution_policy(self.resolve_execution_policy(&session_override));
         self.refresh_runner_shell_cwd();
         self.rebuild_builtin_tool_definitions();
+    }
+
+    pub(super) fn update_sandbox_override(
+        &self,
+        change: impl FnOnce(&mut SandboxSessionOverride),
+        validate: impl FnOnce(&SandboxResolution) -> Result<(), String>,
+    ) -> Result<SandboxStatus, String> {
+        let _workspace_edit = lock(&self.workspace_edit_lock);
+        let mut session_override = lock(&self.sandbox_override);
+        let mut candidate = session_override.clone();
+        change(&mut candidate);
+        let resolution = self.resolve_execution_policy(&candidate);
+        validate(&resolution)?;
+        let status = resolution.status.clone();
+        *session_override = candidate;
+        self.refresh_execution_policy(resolution);
+        self.refresh_runner_shell_cwd();
+        self.rebuild_builtin_tool_definitions();
+        Ok(status)
     }
 
     /// 按当前 shell 设置与权限根刷新工具上下文的 cwd 绑定。
@@ -168,8 +200,13 @@ impl Core {
     /// 同一份执行策略。
     fn builtin_tool_options(&self) -> ToolsOptions {
         let read_state = Arc::clone(&self.read_state);
-        let execution_policy = self.execution_policy();
-        let sandbox = self.sandbox_manager();
+        let (execution_policy, sandbox) = {
+            let _snapshot = lock(&self.sandbox_resolution);
+            (
+                lock(&self.execution_policy).clone(),
+                lock(&self.sandbox).clone(),
+            )
+        };
         let shell_settings = self.settings_manager.get_shell_settings();
         let shell_path = shell_settings.path.clone();
         let timeout_policy = kiana_tools::bash::TimeoutPolicy::from_shell_settings(&shell_settings);
@@ -210,6 +247,29 @@ impl Core {
                 .current_trace_context()
                 .map(|trace| (trace.traceparent.to_header(), trace.tracestate))
         });
+        let settings = self.settings_manager.get_settings();
+        let find_settings = settings
+            .tools
+            .as_ref()
+            .and_then(|tools| tools.find.as_ref());
+        let find_sort = match find_settings.and_then(|find| find.sort) {
+            Some(FindSortSetting::Path) => FindSortOrder::Path,
+            Some(FindSortSetting::Mtime) | None => FindSortOrder::Mtime,
+        };
+        let find_max_scan_entries = find_settings
+            .and_then(|find| find.max_scan_entries)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(DEFAULT_MAX_SCAN_ENTRIES);
+        let ls_max_entries = settings
+            .tools
+            .as_ref()
+            .and_then(|tools| tools.ls.as_ref())
+            .and_then(|ls| ls.max_entries)
+            .and_then(|value| usize::try_from(value).ok());
+        let lsp_options = settings
+            .raw("tools")
+            .as_ref()
+            .and_then(LspToolOptions::from_tools_value);
         let path_filter = self.builtin_read_path_filter();
         ToolsOptions {
             read: Some(ReadToolOptions {
@@ -263,12 +323,16 @@ impl Core {
             }),
             find: Some(FindToolOptions {
                 path_filter: Some(Arc::clone(&path_filter)),
+                sort: find_sort,
+                max_scan_entries: find_max_scan_entries,
                 ..Default::default()
             }),
             ls: Some(LsToolOptions {
                 path_filter: Some(path_filter),
+                max_entries: ls_max_entries,
                 ..Default::default()
             }),
+            lsp: lsp_options,
         }
     }
 
@@ -302,7 +366,8 @@ impl Core {
             read_state: Some(Arc::clone(&self.read_state)),
             execution_policy: Some(self.execution_policy()),
             ..Default::default()
-        };
+        }
+        .with_settings(&apply_patch_settings);
         let definitions = create_all_tool_definitions_for_model(
             self.cwd.clone(),
             Some(self.builtin_tool_options()),
@@ -481,6 +546,12 @@ impl Core {
     /// 配置层加载/严格诊断。
     pub(super) fn config_diagnostics(&self) -> Vec<String> {
         let mut diagnostics = lock(&self.config_snapshot).diagnostics.clone();
+        diagnostics.extend(
+            lock(&self.sandbox_resolution)
+                .diagnostics
+                .iter()
+                .map(|diagnostic| format!("{}: {}", diagnostic.kind.as_str(), diagnostic.message)),
+        );
         if self.settings_manager.get_planning_settings().tracking == PlanTracking::TaskTools
             && !lock(&self.tool_definitions).contains_key(TASK_TOOL_NAME)
         {

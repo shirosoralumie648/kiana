@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers};
@@ -11,8 +12,10 @@ use kiana_config::settings::{
 };
 use kiana_permissions::PermissionMode;
 use kiana_sandbox::{
-    ExecutionPolicy, RelayedChild, SandboxCommand, SandboxDegradation, SandboxError,
-    SandboxManager, SandboxPolicy, SandboxType, SpawnOptions, default_protected_subpaths,
+    ExecutionPolicy, RelayedChild, SandboxBackend as NativeBackend, SandboxCommand,
+    SandboxDegradation, SandboxError, SandboxLaunchConfig, SandboxManager,
+    SandboxPlatform as NativePlatform, SandboxPolicy, SandboxProbe as NativeProbe, SandboxType,
+    SpawnOptions, default_protected_subpaths,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -250,109 +253,131 @@ pub struct SandboxResolution {
     pub policy_conflicts: Vec<SandboxPolicyConflict>,
     pub diagnostics: Vec<SettingsDiagnostic>,
     pub explicit_config: bool,
+    unavailable_backend_override: bool,
 }
 
-#[derive(Clone, Debug)]
-enum SelectedBackend {
-    Disabled { explicit: bool },
-    Bubblewrap(PathBuf),
-    Landlock { degraded: bool },
-    Seatbelt(PathBuf),
-    Unavailable(String),
-    Unsupported { name: &'static str, reason: String },
+impl SandboxResolution {
+    pub(super) fn execution_manager(&self) -> Option<Arc<SandboxManager>> {
+        (self.policy.requires_sandbox() || !self.manager.is_available())
+            .then(|| Arc::clone(&self.manager.native))
+    }
+
+    fn override_conflict(&self, key: &str) -> Result<(), String> {
+        if let Some(conflict) = self
+            .policy_conflicts
+            .iter()
+            .find(|conflict| conflict.key == key && conflict.loser == ConfigLayerSource::Session)
+        {
+            return Err(format!(
+                "{key} override is blocked by the {} policy layer",
+                conflict.winner.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_mode_override(&self, mode: SandboxMode) -> Result<(), String> {
+        self.override_conflict(MODE_KEY)?;
+        if mode != SandboxMode::Auto && self.status.mode != mode_name(mode) {
+            let reason = self
+                .diagnostics
+                .iter()
+                .find(|diagnostic| {
+                    diagnostic
+                        .message
+                        .contains("permission mode read-only caps")
+                })
+                .map(|diagnostic| diagnostic.message.clone())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{MODE_KEY}={} override is blocked by the effective {} policy",
+                        mode_name(mode),
+                        self.status.mode
+                    )
+                });
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_backend_override(&self, backend: SandboxBackend) -> Result<(), String> {
+        if self.unavailable_backend_override {
+            return Err(format!(
+                "sandbox backend '{}' is not available on {}",
+                backend_name(backend),
+                self.status.platform
+            ));
+        }
+        self.override_conflict(BACKEND_KEY)?;
+        if backend == SandboxBackend::None && self.policy.requires_sandbox() {
+            return Err(self
+                .diagnostics
+                .iter()
+                .find(|diagnostic| {
+                    diagnostic
+                        .message
+                        .starts_with("sandbox.backend=none is rejected")
+                })
+                .map(|diagnostic| diagnostic.message.clone())
+                .unwrap_or_else(|| "sandbox.backend=none requires danger-full-access".to_owned()));
+        }
+        Ok(())
+    }
 }
 
-/// A backend selection bound to the resolved policy. Launches use the native manager
-/// only when its current API can honor that selection.
+/// The native backend instance selected for this resolution.
 #[derive(Clone, Debug)]
 pub struct ResolvedSandboxManager {
-    policy: SandboxPolicy,
-    cwd: PathBuf,
-    backend: SelectedBackend,
-    degradation: Option<SandboxDegradation>,
+    native: Arc<SandboxManager>,
+    explicitly_disabled: bool,
+    rejection: Option<String>,
 }
 
 impl ResolvedSandboxManager {
     pub fn policy(&self) -> &SandboxPolicy {
-        &self.policy
+        self.native.policy()
     }
 
     pub fn cwd(&self) -> &Path {
-        &self.cwd
+        self.native.cwd()
     }
 
     pub fn sandbox_type(&self) -> SandboxType {
-        match self.backend {
-            SelectedBackend::Bubblewrap(_) => SandboxType::LinuxBubblewrap,
-            SelectedBackend::Landlock { .. } => SandboxType::LinuxLandlock,
-            SelectedBackend::Seatbelt(_) => SandboxType::MacosSeatbelt,
-            _ => SandboxType::None,
-        }
+        self.native.sandbox_type()
     }
 
-    /// Availability according to the supplied probe snapshot.
     pub fn is_available(&self) -> bool {
-        self.unavailable_reason().is_none()
+        self.native.is_available()
     }
 
     pub fn explicitly_disabled(&self) -> bool {
-        matches!(self.backend, SelectedBackend::Disabled { explicit: true })
+        self.explicitly_disabled
     }
 
     pub fn enforces_read_only_subpaths(&self) -> bool {
-        matches!(
-            self.backend,
-            SelectedBackend::Bubblewrap(_) | SelectedBackend::Seatbelt(_)
-        )
+        self.native.enforces_read_only_subpaths()
     }
 
     pub fn degradation(&self) -> Option<&SandboxDegradation> {
-        self.degradation.as_ref()
+        self.native.degradation()
     }
 
-    fn unavailable_reason(&self) -> Option<&str> {
-        match &self.backend {
-            SelectedBackend::Unavailable(reason) | SelectedBackend::Unsupported { reason, .. } => {
-                Some(reason)
-            }
-            _ => None,
+    fn launch_error(&self) -> Option<SandboxError> {
+        if let Some(reason) = &self.rejection {
+            return Some(SandboxError::Unavailable {
+                policy: self.policy().label(),
+                reason: reason.clone(),
+            });
         }
+        if self.is_available() {
+            return None;
+        }
+        self.native.wrap_command("sh", &[]).err()
     }
 
-    /// Construct an executable manager through the current sandbox crate API.
     pub fn native_manager(&self) -> Result<SandboxManager, SandboxError> {
-        let unavailable = |reason: String| SandboxError::Unavailable {
-            policy: self.policy.label(),
-            reason,
-        };
-        match &self.backend {
-            SelectedBackend::Unavailable(reason) => return Err(unavailable(reason.clone())),
-            SelectedBackend::Unsupported { name, .. } => {
-                return Err(SandboxError::Unsupported(name));
-            }
-            SelectedBackend::Seatbelt(path) => {
-                // S5 will supply the constructor for an already selected Seatbelt executable.
-                return Err(unavailable(format!(
-                    "Seatbelt at {} requires the Seatbelt runtime",
-                    path.display()
-                )));
-            }
-            _ => {}
-        }
-
-        let manager =
-            SandboxManager::with_type(self.sandbox_type(), self.policy.clone(), self.cwd.clone())?;
-        if let SelectedBackend::Bubblewrap(expected) = &self.backend {
-            // The current native constructor probes again without accepting a path.
-            let actual = manager.wrap_command("/bin/true", &[])?.program;
-            if Path::new(&actual) != expected {
-                return Err(unavailable(format!(
-                    "resolved bubblewrap path {} differs from native path {actual}",
-                    expected.display()
-                )));
-            }
-        }
-        Ok(manager)
+        self.launch_error()
+            .map_or_else(|| Ok(self.native.as_ref().clone()), Err)
     }
 
     pub fn wrap_command(
@@ -386,6 +411,43 @@ pub fn resolve_sandbox(
     layers: &ConfigLayers,
     permission: PermissionMode,
     inputs: &SandboxResolveInputs,
+) -> SandboxResolution {
+    resolve(layers, permission, inputs, false)
+}
+
+pub(super) fn resolve_on_host(
+    layers: &ConfigLayers,
+    permissions: Option<&kiana_permissions::PermissionEngine>,
+    cwd: &str,
+    additional_roots: &[PathBuf],
+    session_override: &SandboxSessionOverride,
+) -> SandboxResolution {
+    let policy = permissions.map(kiana_permissions::PermissionEngine::policy);
+    let permission = policy
+        .as_ref()
+        .map_or(PermissionMode::Default, |policy| policy.mode);
+    resolve(
+        layers,
+        permission,
+        &SandboxResolveInputs {
+            cwd: PathBuf::from(cwd),
+            workspace_roots: policy
+                .map_or_else(|| vec![PathBuf::from(cwd)], |policy| policy.workspace_roots),
+            additional_roots: additional_roots.to_vec(),
+            session_override: session_override.clone(),
+            env: SandboxEnvSnapshot::from_env(),
+            platform: SandboxPlatform::current(),
+            probe: SandboxProbe::default(),
+        },
+        true,
+    )
+}
+
+fn resolve(
+    layers: &ConfigLayers,
+    permission: PermissionMode,
+    inputs: &SandboxResolveInputs,
+    on_host: bool,
 ) -> SandboxResolution {
     let cwd = std::path::absolute(&inputs.cwd).unwrap_or_else(|_| inputs.cwd.clone());
     let mut diagnostics = Vec::new();
@@ -445,7 +507,15 @@ pub fn resolve_sandbox(
         &declarations,
         inputs.session_override.backend,
     );
-    let mut mode = effective_mode(requested_mode, permission, &mut diagnostics);
+    // The unconfigured session predates the typed auto matrix and uses workspace-write
+    // even when the permission engine is absent or explicitly in Default mode.
+    let legacy_session = on_host && !explicit_config;
+    let baseline_permission = if legacy_session && permission == PermissionMode::Default {
+        PermissionMode::Workspace
+    } else {
+        permission
+    };
+    let mut mode = effective_mode(requested_mode, baseline_permission, &mut diagnostics);
     let mut backend = requested_backend;
     if backend == SandboxBackend::None && mode != SandboxMode::DangerFullAccess {
         let requirement = if permission == PermissionMode::ReadOnly {
@@ -461,9 +531,17 @@ pub fn resolve_sandbox(
         backend = SandboxBackend::Auto;
     }
 
-    let legacy = read_legacy_env(&inputs.env, explicit_config, &mut diagnostics);
+    let legacy = read_legacy_env(
+        &inputs.env,
+        explicit_config,
+        on_host,
+        permission,
+        &mut diagnostics,
+    );
     let mut requested_mode = requested_mode;
-    if let Some(legacy_backend) = legacy.backend {
+    if let Some(legacy_backend) = legacy.backend
+        && !(legacy_session && permission == PermissionMode::BypassPermissions)
+    {
         requested_backend = legacy_backend;
         backend = legacy_backend;
         origins.insert(BACKEND_KEY.to_owned(), ConfigLayerSource::EnvDefault);
@@ -486,18 +564,10 @@ pub fn resolve_sandbox(
         origins.insert(MODE_KEY.to_owned(), ConfigLayerSource::EnvDefault);
     }
 
-    let selected = if let Some(reason) = merge_error.or(legacy.invalid_policy) {
+    let invalid_legacy_policy = legacy.invalid_policy.is_some();
+    let rejection = merge_error.or(legacy.invalid_policy);
+    if rejection.is_some() || legacy.policy_rejected_with_disabled_backend {
         mode = SandboxMode::ReadOnly;
-        SelectedBackend::Unavailable(reason)
-    } else {
-        select_backend(mode, backend, settings.bwrap_path.as_deref(), inputs)
-    };
-    if !explicit_config
-        && let SelectedBackend::Bubblewrap(path) = &selected
-        && let Some(override_path) = inputs.env.bwrap.as_deref()
-        && paths_match(Path::new(override_path), path)
-    {
-        origins.insert(BWRAP_KEY.to_owned(), ConfigLayerSource::EnvDefault);
     }
 
     if let Some(source) = explicit_bool(&declarations, &["filesystem", "protectDefaults"], true) {
@@ -509,20 +579,71 @@ pub fn resolve_sandbox(
         origins.insert(NETWORK_KEY.to_owned(), source);
     }
 
-    let policy = expand_policy(mode, settings, &cwd, inputs, &mut diagnostics);
-    let degradation = matches!(selected, SelectedBackend::Landlock { degraded: true }).then(|| {
-        SandboxDegradation {
-            policy: policy.label(),
-            expected: SandboxType::LinuxBubblewrap,
-            actual: SandboxType::LinuxLandlock,
-            unprotected_subpaths: policy.read_only_subpaths().to_vec(),
-        }
-    });
+    let bwrap_path = if explicit_config {
+        settings.bwrap_path.clone()
+    } else {
+        inputs.env.bwrap.as_deref().map(PathBuf::from)
+    };
+    let policy = expand_policy(
+        mode,
+        settings,
+        &cwd,
+        inputs,
+        legacy_session,
+        &mut diagnostics,
+    );
+    let probe =
+        (!on_host).then(|| native_probe(inputs, bwrap_path.as_deref().filter(|_| explicit_config)));
+    let launch = SandboxLaunchConfig {
+        requested_backend: native_backend(backend),
+        bwrap_path,
+        probe,
+    };
+    let native = if on_host && invalid_legacy_policy {
+        SandboxManager::from_env(&cwd)
+            .unwrap_or_else(|| fail_closed_manager(&policy, &cwd, &launch))
+    } else if rejection.is_some() {
+        fail_closed_manager(&policy, &cwd, &launch)
+    } else if backend == SandboxBackend::None && policy.requires_sandbox() {
+        // Only legacy KIANA_SANDBOX=none can reach this branch after typed validation.
+        SandboxManager::with_type(SandboxType::None, policy.clone(), cwd.clone())
+            .expect("explicitly disabled backend is always supported")
+    } else {
+        SandboxManager::from_config(policy.clone(), cwd.clone(), launch.clone())
+    };
+    let unavailable_backend_override = inputs
+        .session_override
+        .backend
+        .filter(|backend| {
+            on_host && !matches!(backend, SandboxBackend::Auto | SandboxBackend::None)
+        })
+        .is_some_and(|requested| {
+            if requested == backend && policy.requires_sandbox() {
+                return !native.is_available();
+            }
+            !SandboxManager::from_config(
+                SandboxPolicy::read_only(),
+                cwd.clone(),
+                SandboxLaunchConfig {
+                    requested_backend: native_backend(requested),
+                    ..launch.clone()
+                },
+            )
+            .is_available()
+        });
+    if !explicit_config
+        && native.sandbox_type() == SandboxType::LinuxBubblewrap
+        && let Some(override_path) = &launch.bwrap_path
+        && let Ok(command) = native.wrap_command("sh", &[])
+        && paths_match(override_path, Path::new(&command.program))
+    {
+        origins.insert(BWRAP_KEY.to_owned(), ConfigLayerSource::EnvDefault);
+    }
+
     let manager = ResolvedSandboxManager {
-        policy: policy.clone(),
-        cwd: cwd.clone(),
-        backend: selected,
-        degradation,
+        native: Arc::new(native),
+        explicitly_disabled: backend == SandboxBackend::None && rejection.is_none(),
+        rejection,
     };
     let available = manager.is_available();
     let status = SandboxStatus {
@@ -541,11 +662,24 @@ pub fn resolve_sandbox(
             }),
         mode: policy.label(),
         platform: inputs.platform.as_str(),
-        reason: manager.unavailable_reason().map(str::to_owned).or_else(|| {
-            manager
+        reason: match manager.launch_error() {
+            Some(SandboxError::Unavailable { reason, .. }) => Some(reason),
+            Some(SandboxError::Unsupported(_))
+                if matches!(
+                    inputs.platform,
+                    SandboxPlatform::Windows | SandboxPlatform::Other
+                ) =>
+            {
+                Some(format!(
+                    "OS sandboxing is not supported on {}; use WSL2 or explicitly select sandbox.mode=danger-full-access or --no-sandbox",
+                    inputs.platform.as_str()
+                ))
+            }
+            Some(error) => Some(error.to_string()),
+            None => manager
                 .explicitly_disabled()
-                .then(|| "sandbox explicitly disabled".to_owned())
-        }),
+                .then(|| "sandbox explicitly disabled".to_owned()),
+        },
         requested_backend: backend_name(requested_backend),
         requested_mode: mode_name(requested_mode),
     };
@@ -554,7 +688,11 @@ pub fn resolve_sandbox(
     let mut diagnostics = deduplicate_diagnostics(&diagnostics);
     diagnostics.sort_by(|left, right| diagnostic_order(left).cmp(&diagnostic_order(right)));
     SandboxResolution {
-        execution_policy: ExecutionPolicy::new(policy.clone(), cwd),
+        execution_policy: if on_host && invalid_legacy_policy {
+            ExecutionPolicy::from_env(cwd)
+        } else {
+            ExecutionPolicy::new(policy.clone(), cwd)
+        },
         policy,
         manager,
         status,
@@ -562,6 +700,7 @@ pub fn resolve_sandbox(
         policy_conflicts,
         diagnostics,
         explicit_config,
+        unavailable_backend_override,
     }
 }
 
@@ -775,11 +914,14 @@ struct LegacyEnv {
     mode: Option<SandboxMode>,
     backend: Option<SandboxBackend>,
     invalid_policy: Option<String>,
+    policy_rejected_with_disabled_backend: bool,
 }
 
 fn read_legacy_env(
     env: &SandboxEnvSnapshot,
     explicit_config: bool,
+    on_host: bool,
+    permission: PermissionMode,
     diagnostics: &mut Vec<SettingsDiagnostic>,
 ) -> LegacyEnv {
     let mut legacy = LegacyEnv::default();
@@ -819,7 +961,13 @@ fn read_legacy_env(
             _ => SandboxBackend::Auto,
         })
     });
-    if legacy.backend == Some(SandboxBackend::None) {
+    if (on_host
+        && matches!(
+            permission,
+            PermissionMode::ReadOnly | PermissionMode::BypassPermissions
+        ))
+        || (!on_host && legacy.backend == Some(SandboxBackend::None))
+    {
         return legacy;
     }
     if let Some(raw) = &env.policy {
@@ -845,72 +993,60 @@ fn read_legacy_env(
             Ok(mode) => legacy.mode = mode,
             Err(reason) => {
                 report(diagnostics, DiagnosticKind::Error, reason.clone());
-                legacy.invalid_policy = Some(reason);
+                if legacy.backend == Some(SandboxBackend::None) {
+                    legacy.policy_rejected_with_disabled_backend = true;
+                } else {
+                    legacy.invalid_policy = Some(reason);
+                }
             }
         }
     }
     legacy
 }
 
-fn select_backend(
-    mode: SandboxMode,
-    backend: SandboxBackend,
-    bwrap_override: Option<&Path>,
-    inputs: &SandboxResolveInputs,
-) -> SelectedBackend {
-    use SandboxBackend::{Auto, Bubblewrap, Landlock, Seatbelt};
-
-    if mode == SandboxMode::DangerFullAccess || backend == SandboxBackend::None {
-        return SelectedBackend::Disabled {
-            explicit: backend == SandboxBackend::None,
-        };
+fn native_backend(backend: SandboxBackend) -> NativeBackend {
+    match backend {
+        SandboxBackend::Auto => NativeBackend::Auto,
+        SandboxBackend::Bubblewrap => NativeBackend::Bubblewrap,
+        SandboxBackend::Landlock => NativeBackend::Landlock,
+        SandboxBackend::Seatbelt => NativeBackend::Seatbelt,
+        SandboxBackend::None => NativeBackend::None,
     }
-    let probe = &inputs.probe;
-    let bwrap = || {
-        probe
+}
+
+fn native_probe(inputs: &SandboxResolveInputs, bwrap_override: Option<&Path>) -> NativeProbe {
+    NativeProbe {
+        platform: match inputs.platform {
+            SandboxPlatform::Linux => NativePlatform::Linux,
+            SandboxPlatform::Macos => NativePlatform::Macos,
+            SandboxPlatform::Windows => NativePlatform::Windows,
+            SandboxPlatform::Other => NativePlatform::Other,
+        },
+        bwrap: inputs
+            .probe
             .bwrap
             .as_ref()
             .filter(|path| bwrap_override.is_none_or(|requested| paths_match(requested, path)))
-    };
-    let available_bwrap = || bwrap().cloned().map(SelectedBackend::Bubblewrap);
-    let available_seatbelt = || probe.seatbelt.clone().map(SelectedBackend::Seatbelt);
-    let unavailable = |message: &str| SelectedBackend::Unavailable(message.to_owned());
-    let unsupported = |reason: String| SelectedBackend::Unsupported {
-        name: match backend {
-            Bubblewrap => SandboxType::LinuxBubblewrap.as_str(),
-            Landlock => SandboxType::LinuxLandlock.as_str(),
-            Seatbelt => SandboxType::MacosSeatbelt.as_str(),
-            _ => backend_name(backend),
-        },
-        reason,
-    };
-
-    match (inputs.platform, backend) {
-        (SandboxPlatform::Linux, Auto) => available_bwrap()
-            .or_else(|| probe.landlock_supported.then_some(SelectedBackend::Landlock { degraded: true }))
-            .unwrap_or_else(|| unavailable("bubblewrap and Landlock are unavailable; install bubblewrap or explicitly select --no-sandbox")),
-        (SandboxPlatform::Linux, Bubblewrap) => available_bwrap()
-            .unwrap_or_else(|| unavailable("bubblewrap was not found or its user-namespace probe failed")),
-        (SandboxPlatform::Linux, Landlock) if probe.landlock_supported => {
-            SelectedBackend::Landlock { degraded: false }
-        }
-        (SandboxPlatform::Linux, Landlock) => unavailable("the running kernel does not support the requested Landlock isolation"),
-        (SandboxPlatform::Linux, Seatbelt) => unavailable("seatbelt is only available on macOS"),
-        (SandboxPlatform::Macos, Auto | Seatbelt) => available_seatbelt()
-            .unwrap_or_else(|| unavailable("Seatbelt is unavailable: /usr/bin/sandbox-exec was not found")),
-        (SandboxPlatform::Macos, _) => unsupported(format!("{} is not supported on macOS", backend_name(backend))),
-        (platform, backend) => {
-            let reason = format!(
-                "OS sandboxing is not supported on {}; use WSL2 or explicitly select sandbox.mode=danger-full-access or --no-sandbox",
-                platform.as_str()
-            );
-            if backend == Auto {
-                SelectedBackend::Unavailable(reason)
-            } else {
-                unsupported(reason)
-            }
-        }
+            .cloned(),
+        landlock_supported: inputs.probe.landlock_supported,
+        seatbelt: inputs.probe.seatbelt.clone(),
     }
+}
+
+fn fail_closed_manager(
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    launch: &SandboxLaunchConfig,
+) -> SandboxManager {
+    SandboxManager::from_config(
+        policy.clone(),
+        cwd.to_path_buf(),
+        SandboxLaunchConfig {
+            requested_backend: NativeBackend::None,
+            probe: launch.probe.clone(),
+            ..SandboxLaunchConfig::default()
+        },
+    )
 }
 
 fn paths_match(requested: &Path, probed: &Path) -> bool {
@@ -925,6 +1061,7 @@ fn expand_policy(
     settings: SandboxSettings,
     cwd: &Path,
     inputs: &SandboxResolveInputs,
+    legacy_session: bool,
     diagnostics: &mut Vec<SettingsDiagnostic>,
 ) -> SandboxPolicy {
     let network_access = settings.network.enabled;
@@ -945,8 +1082,14 @@ fn expand_policy(
                     }
                 })
                 .collect();
+            if legacy_session && inputs.workspace_roots.is_empty() {
+                writable_roots.push(cwd.to_path_buf());
+            }
             writable_roots.sort();
             writable_roots.dedup();
+            if legacy_session {
+                return SandboxPolicy::workspace_write_with_roots(writable_roots);
+            }
             writable_roots.retain(|root| {
                 if root.is_dir() {
                     return true;
@@ -1008,4 +1151,99 @@ fn diagnostic_order(diagnostic: &SettingsDiagnostic) -> (&str, &str, &str) {
         message.split([' ', '=']).next().unwrap_or("sandbox")
     };
     (key, diagnostic.kind.as_str(), message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_session::setup::execution_context_for;
+    use kiana_permissions::{PermissionEngine, PermissionPolicy};
+
+    #[test]
+    fn default_sessions_match_legacy_resolution() {
+        const WORKER: &str = "WP08_DEFAULT_PARITY_WORKER";
+        if std::env::var_os(WORKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent_session::sandbox_config::tests::default_sessions_match_legacy_resolution",
+                ])
+                .env(WORKER, "1")
+                .env_remove("KIANA_SANDBOX")
+                .env_remove("KIANA_SANDBOX_POLICY")
+                .env_remove("KIANA_BWRAP")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let additional = [Path::new(cwd).join("not-created-yet")];
+        let layers = ConfigLayers::new();
+        for mode in [
+            Some(PermissionMode::ReadOnly),
+            Some(PermissionMode::Workspace),
+            Some(PermissionMode::Default),
+            Some(PermissionMode::AcceptEdits),
+            Some(PermissionMode::BypassPermissions),
+            None,
+        ] {
+            let engine = mode.map(|mode| PermissionEngine::new(PermissionPolicy::new(mode, cwd)));
+            let (legacy_policy, legacy_manager) =
+                execution_context_for(engine.as_ref(), cwd, &additional);
+            let result = resolve_on_host(
+                &layers,
+                engine.as_ref(),
+                cwd,
+                &additional,
+                &SandboxSessionOverride::default(),
+            );
+            let policy = &result.execution_policy;
+            assert_eq!(policy.policy(), legacy_policy.policy(), "{mode:?}");
+            assert_eq!(policy.cwd(), legacy_policy.cwd(), "{mode:?}");
+            assert_eq!(
+                policy.policy().network_access(),
+                legacy_policy.policy().network_access()
+            );
+            assert_eq!(
+                policy.policy().writable_roots(),
+                legacy_policy.policy().writable_roots()
+            );
+            assert_eq!(
+                policy.policy().read_only_subpaths(),
+                legacy_policy.policy().read_only_subpaths()
+            );
+            assert_eq!(
+                result.manager.sandbox_type(),
+                legacy_manager
+                    .as_deref()
+                    .map_or(SandboxType::None, SandboxManager::sandbox_type),
+                "{mode:?}"
+            );
+            assert_eq!(
+                result.execution_manager().is_some(),
+                legacy_manager.is_some()
+            );
+            assert_eq!(
+                result.manager.is_available(),
+                legacy_manager
+                    .as_deref()
+                    .is_none_or(SandboxManager::is_available)
+            );
+            assert!(
+                result.diagnostics.is_empty(),
+                "{mode:?}: {:?}",
+                result.diagnostics
+            );
+            assert!(!result.explicit_config);
+        }
+    }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use kiana_config::settings::DiagnosticKind;
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource as Source, ConfigLayers};
 use kiana_permissions::PermissionMode;
-use kiana_sandbox::SandboxPolicy;
+use kiana_sandbox::{SandboxPolicy, SandboxType};
 use kiana_session::agent_session::sandbox_config::{
     SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs,
     SandboxSessionOverride, resolve_sandbox,
@@ -121,6 +121,20 @@ fn roots_union_and_protected_subpaths() {
             .is_ok()
     );
 
+    let mut macos = inputs.clone();
+    macos.platform = SandboxPlatform::Macos;
+    macos.probe.seatbelt = Some(temp.path().join("fake-sandbox-exec"));
+    let seatbelt = resolve_sandbox(&config, PermissionMode::Workspace, &macos);
+    assert_eq!(seatbelt.manager.sandbox_type(), SandboxType::MacosSeatbelt);
+    assert!(
+        seatbelt
+            .manager
+            .native_manager()
+            .unwrap()
+            .enforces_read_only_subpaths()
+    );
+    assert_eq!(seatbelt.policy, result.policy);
+
     inputs.probe.bwrap = None;
     let landlock = resolve_sandbox(&config, PermissionMode::Workspace, &inputs);
     assert!(!landlock.manager.enforces_read_only_subpaths());
@@ -145,7 +159,10 @@ fn protect_defaults_can_be_disabled() {
             json!({"filesystem":{"writableRoots":[cwd]}}),
         ),
     ]);
-    let result = resolve_sandbox(&config, PermissionMode::Workspace, &inputs(cwd));
+    let mut inputs = inputs(cwd);
+    inputs.platform = SandboxPlatform::Macos;
+    inputs.probe.seatbelt = Some(cwd.join("fake-sandbox-exec"));
+    let result = resolve_sandbox(&config, PermissionMode::Workspace, &inputs);
     assert_eq!(
         result.policy.read_only_subpaths(),
         std::slice::from_ref(&secrets)
@@ -160,6 +177,11 @@ fn protect_defaults_can_be_disabled() {
             .check_write_path(&secrets.join("key"))
             .is_err()
     );
+    let command = result.manager.wrap_command("/bin/true", &[]).unwrap();
+    let profile = &command.args[1];
+    assert!(profile.contains("/secrets"));
+    assert!(!profile.contains("/.git"));
+    assert!(!profile.contains("/.kiana"));
     assert!(result.diagnostics.is_empty());
 }
 

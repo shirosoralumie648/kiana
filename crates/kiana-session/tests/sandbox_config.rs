@@ -1,16 +1,23 @@
+mod session_support;
+
 use std::path::{Path, PathBuf};
 
 use kiana_config::settings::DiagnosticKind::{self, Error, Warning};
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource as Source, ConfigLayers};
+use kiana_config::settings::{ConfigPaths, SettingsManager, SettingsManagerCreateOptions};
 use kiana_permissions::PermissionMode::{
     self, AcceptEdits, BypassPermissions, Default, ReadOnly, Workspace,
 };
 use kiana_sandbox::{SandboxError, SandboxPolicy, SandboxType, SpawnOptions};
+use kiana_session::agent_session::AgentSession;
 use kiana_session::agent_session::sandbox_config::{
     SandboxBackend, SandboxEnvSnapshot, SandboxMode, SandboxPlatform, SandboxPolicyConflict,
     SandboxProbe, SandboxResolution, SandboxResolveInputs, SandboxSessionOverride, resolve_sandbox,
 };
+use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
+use kiana_session_core::session_manager::SessionManager;
 use serde_json::{Value, json};
+use session_support::{empty_loader, install_engine, run};
 
 fn inputs(cwd: &Path) -> SandboxResolveInputs {
     SandboxResolveInputs {
@@ -517,6 +524,9 @@ fn sandbox_status_json_golden() {
     inputs.platform = SandboxPlatform::Macos;
     inputs.probe.seatbelt = Some(PathBuf::from("/fake/sandbox-exec"));
     let macos = resolve_sandbox(&config, Workspace, &inputs);
+    let wrapped = macos.manager.wrap_command("/bin/true", &[]).unwrap();
+    assert_eq!(wrapped.program, "/fake/sandbox-exec");
+    assert_eq!(wrapped.args.last().unwrap(), "/bin/true");
     assert_eq!(
         macos.status.to_canonical_json(),
         include_str!("fixtures/sandbox_status_macos.json")
@@ -657,4 +667,286 @@ fn status_windows_guidance() {
         assert!(result.manager.is_available());
         assert!(result.manager.explicitly_disabled());
     }
+}
+
+async fn create_sandbox_session(root: &Path, user: Value, managed: Option<Value>) -> AgentSession {
+    let cwd = root.join("workspace");
+    let agent_dir = root.join("agent");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&agent_dir).unwrap();
+    let paths = ConfigPaths {
+        system_dir: root.join("system"),
+        managed_settings: root.join("managed.json"),
+        enterprise_settings: root.join("enterprise.json"),
+        user_settings: root.join("user.json"),
+    };
+    std::fs::write(&paths.user_settings, kiana_json::stringify(&user)).unwrap();
+    if let Some(managed) = managed {
+        std::fs::write(&paths.managed_settings, kiana_json::stringify(&managed)).unwrap();
+    }
+    let cwd = cwd.to_str().unwrap();
+    let agent_dir = agent_dir.to_str().unwrap();
+    let settings = SettingsManager::create_with_config_paths(
+        cwd,
+        agent_dir,
+        SettingsManagerCreateOptions::default(),
+        &paths,
+    );
+    let resources = empty_loader(cwd, agent_dir, &settings).await;
+    create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd.to_owned()),
+        agent_dir: Some(agent_dir.to_owned()),
+        model: Some(kiana_ai::compat::get_model("anthropic", "claude-sonnet-4-5").unwrap()),
+        settings_manager: Some(settings),
+        session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+        resource_loader: Some(resources),
+        ..CreateAgentSessionOptions::default()
+    })
+    .await
+    .unwrap()
+    .session
+}
+
+#[tokio::test]
+async fn refresh_on_permission_mode_change() {
+    run(async {
+        let _engine = install_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let session = create_sandbox_session(
+            dir.path(),
+            json!({"permissions":{"mode":"workspace"},"sandbox":{"mode":"auto","network":{"enabled":true}}}),
+            None,
+        )
+        .await;
+        assert_eq!(session.sandbox_status().mode, "workspace-write");
+        let before = session.execution_policy();
+        session.set_permission_mode(ReadOnly);
+        assert_eq!(
+            session.execution_policy().policy(),
+            &SandboxPolicy::read_only_with_network()
+        );
+        assert_eq!(session.sandbox_status().mode, "read-only");
+        assert!(before.policy().writable_roots().contains(&dir.path().join("workspace")));
+        let error = session
+            .set_sandbox_mode_override(Some(SandboxMode::WorkspaceWrite))
+            .unwrap_err();
+        assert!(error.contains("permission mode read-only caps the sandbox"));
+        assert_eq!(session.sandbox_status().requested_mode, "auto");
+        session.set_permission_mode(Workspace);
+        assert_eq!(session.sandbox_status().mode, "workspace-write");
+        let before = session.execution_policy();
+        session.set_permission_rules(Vec::new());
+        assert!(!std::sync::Arc::ptr_eq(&before, &session.execution_policy()));
+        assert_eq!(session.sandbox_status().mode, "workspace-write");
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refresh_on_add_dir() {
+    run(async {
+        let _engine = install_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("extra");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir(&extra).unwrap();
+        let session = create_sandbox_session(
+            dir.path(),
+            json!({"permissions":{"mode":"workspace"},"sandbox":{"mode":"auto"}}),
+            None,
+        )
+        .await;
+        assert_eq!(
+            session.execution_policy().policy().writable_roots(),
+            [cwd.clone()]
+        );
+        session.set_permission_mode(ReadOnly);
+        session.add_permission_directory(&extra);
+        assert_eq!(session.sandbox_status().mode, "read-only");
+        assert!(
+            session
+                .execution_policy()
+                .policy()
+                .writable_roots()
+                .is_empty()
+        );
+        session.set_permission_mode(Workspace);
+        assert_eq!(
+            session.execution_policy().policy().writable_roots(),
+            [extra.clone(), cwd]
+        );
+        assert!(
+            session
+                .execution_policy()
+                .check_write_path(&extra.join("new-file"))
+                .is_ok()
+        );
+        assert!(
+            session
+                .execution_policy()
+                .check_write_path(&extra.join(".kiana/settings.json"))
+                .is_err()
+        );
+        let another = dir.path().join("new-root");
+        std::fs::create_dir(&another).unwrap();
+        session.add_permission_directories([another.clone(), extra]);
+        assert!(
+            session
+                .execution_policy()
+                .policy()
+                .writable_roots()
+                .contains(&another)
+        );
+        let persisted = dir.path().join("persisted-root");
+        std::fs::create_dir(&persisted).unwrap();
+        session.apply_workspace_directory_edit(
+            Source::User,
+            &persisted,
+            &json!({"mode":"workspace","addDirs":[persisted]}),
+            true,
+        );
+        assert!(
+            session
+                .execution_policy()
+                .policy()
+                .writable_roots()
+                .contains(&persisted)
+        );
+        session.apply_workspace_directory_edit(
+            Source::User,
+            &persisted,
+            &json!({"mode":"workspace"}),
+            false,
+        );
+        assert!(
+            !session
+                .execution_policy()
+                .policy()
+                .writable_roots()
+                .contains(&persisted)
+        );
+        assert_eq!(
+            session.sandbox_resolution().policy,
+            *session.execution_policy().policy()
+        );
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn panel_mode_roundtrip() {
+    run(async {
+        let _engine = install_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let session = create_sandbox_session(
+            dir.path(),
+            json!({"permissions":{"mode":"workspace"},"sandbox":{"mode":"auto"}}),
+            None,
+        )
+        .await;
+        let status = session
+            .set_sandbox_mode_override(Some(SandboxMode::WorkspaceWrite))
+            .unwrap();
+        assert_eq!(status.requested_mode, "workspace-write");
+        assert_eq!(status.mode, "workspace-write");
+        let status = session
+            .set_sandbox_mode_override(Some(SandboxMode::ReadOnly))
+            .unwrap();
+        assert_eq!(status.mode, "read-only");
+        session.set_permission_mode(BypassPermissions);
+        session.set_permission_mode(Workspace);
+        assert_eq!(session.sandbox_status(), status);
+        assert_eq!(
+            session.execution_policy().policy(),
+            &SandboxPolicy::read_only()
+        );
+        let incompatible = if SandboxPlatform::current() == SandboxPlatform::Macos {
+            (SandboxBackend::Landlock, "landlock")
+        } else {
+            (SandboxBackend::Seatbelt, "seatbelt")
+        };
+        assert_eq!(
+            session.set_sandbox_backend_override(Some(incompatible.0)),
+            Err(format!(
+                "sandbox backend '{}' is not available on {}",
+                incompatible.1, status.platform
+            ))
+        );
+        assert_eq!(session.sandbox_status(), status);
+        assert!(
+            session
+                .set_sandbox_backend_override(Some(SandboxBackend::None))
+                .is_err()
+        );
+        assert_eq!(session.sandbox_status(), status);
+        let status = session
+            .set_sandbox_backend_override(Some(SandboxBackend::Auto))
+            .unwrap();
+        assert_eq!(status.backend, session.sandbox_status().backend);
+        assert_eq!(
+            session.sandbox_resolution().origins["sandbox.backend"],
+            Source::Session
+        );
+        session.reset_sandbox_override();
+        assert!(
+            !session
+                .sandbox_resolution()
+                .origins
+                .contains_key("sandbox.backend")
+        );
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reset_restores_config() {
+    run(async {
+        let _engine = install_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let session = create_sandbox_session(
+            dir.path(),
+            json!({
+                "permissions":{"mode":"workspace"},
+                "sandbox":{"mode":"danger-full-access"},
+            }),
+            Some(json!({"sandbox":{"mode":"workspace-write","backend":"auto"}})),
+        )
+        .await;
+        let configured = session.sandbox_status();
+        assert!(
+            session
+                .settings_config_diagnostics()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.contains("sandbox.mode from the user layer is ignored")
+                })
+        );
+        assert_eq!(configured.requested_mode, "workspace-write");
+        assert_eq!(configured.mode, "workspace-write");
+        let error = session
+            .set_sandbox_mode_override(Some(SandboxMode::DangerFullAccess))
+            .unwrap_err();
+        assert!(error.contains("managed policy layer"));
+        assert_eq!(session.sandbox_status(), configured);
+        let error = session
+            .set_sandbox_backend_override(Some(SandboxBackend::None))
+            .unwrap_err();
+        assert!(error.contains("managed policy layer"));
+        assert_eq!(session.sandbox_status(), configured);
+        session
+            .set_sandbox_mode_override(Some(SandboxMode::ReadOnly))
+            .unwrap();
+        assert_eq!(session.sandbox_status().requested_mode, "read-only");
+        assert_eq!(session.reset_sandbox_override(), configured);
+        assert_eq!(session.sandbox_status(), configured);
+        assert_eq!(
+            session.execution_policy().policy().label(),
+            "workspace-write"
+        );
+        session.dispose();
+    })
+    .await;
 }

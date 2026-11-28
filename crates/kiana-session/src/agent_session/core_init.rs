@@ -270,9 +270,16 @@ impl Core {
             )));
         }
 
-        // 执行策略与权限模式共用同一个投影：read-only/bypass 显式映射，其它模式由
-        // `KIANA_SANDBOX_POLICY` 决定；`workspace-write` 下追加权限层的 addDirs。
-        let (execution_policy, sandbox) = execution_context_for(permissions.as_deref(), &cwd, &[]);
+        let sandbox_override = SandboxSessionOverride::default();
+        let sandbox_resolution = sandbox_config::resolve_on_host(
+            &config_layers,
+            permissions.as_deref(),
+            &cwd,
+            &[],
+            &sandbox_override,
+        );
+        let execution_policy = Arc::new(sandbox_resolution.execution_policy.clone());
+        let sandbox = sandbox_resolution.execution_manager();
         let config_fingerprint = effective_config.fingerprint().to_string();
         let config_origins = effective_config.origins().clone();
         let mut config_diagnostics_tail: Vec<String> = effective_env
@@ -398,6 +405,8 @@ impl Core {
             read_state: Arc::new(ReadStateRegistry::new()),
             execution_policy: Mutex::new(execution_policy),
             sandbox: Mutex::new(sandbox),
+            sandbox_resolution: Mutex::new(sandbox_resolution),
+            sandbox_override: Mutex::new(sandbox_override),
             config_snapshot: Mutex::new(config_snapshot),
             config_profile,
             config_diagnostics_tail,

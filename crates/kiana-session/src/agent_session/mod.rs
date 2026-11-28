@@ -197,7 +197,7 @@ use kiana_resources::system_prompt::{
     build_system_prompt, build_system_prompt_sections, diff_system_prompt_sections,
     normalize_build_system_prompt_options,
 };
-use kiana_sandbox::{ExecutionPolicy, SandboxDecision, SandboxManager, SandboxPolicy, ToolInput};
+use kiana_sandbox::{ExecutionPolicy, SandboxManager};
 use kiana_session_core::compaction_support::{
     CommitTransaction, HistorySnapshot, append_compaction_transactional,
     append_work_checkpoint_transactional,
@@ -250,6 +250,9 @@ pub use provider_config::ExportThemeOptions;
 
 mod replaced_context;
 pub mod sandbox_config;
+use sandbox_config::{
+    SandboxBackend, SandboxMode, SandboxResolution, SandboxSessionOverride, SandboxStatus,
+};
 
 mod session_thread;
 use session_thread::{
@@ -551,6 +554,9 @@ pub(crate) struct Core {
     execution_policy: Mutex<Arc<ExecutionPolicy>>,
     /// 与 [`Core::execution_policy`] 对应的沙箱 manager；策略不需要隔离时为 `None`。
     sandbox: Mutex<Option<Arc<SandboxManager>>>,
+    // Also guards publication of the execution policy and manager to readers.
+    sandbox_resolution: Mutex<SandboxResolution>,
+    sandbox_override: Mutex<SandboxSessionOverride>,
     /// 会话当前的配置快照；外部配置变更后整体替换。
     config_snapshot: Mutex<ConfigSnapshot>,
     /// 会话创建时选中的 profile 名称和定义来源。
@@ -793,8 +799,8 @@ pub(crate) use setup::{
     PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
 };
 use setup::{
-    PendingRecoveryAttachment, SessionHookAudit, execution_context_for, output_language_from,
-    verify_dispatch_attestation, wrap_stream_with_session_policy,
+    PendingRecoveryAttachment, SessionHookAudit, output_language_from, verify_dispatch_attestation,
+    wrap_stream_with_session_policy,
 };
 
 mod accessors;

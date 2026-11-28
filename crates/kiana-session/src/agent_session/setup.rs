@@ -7,6 +7,8 @@ use kiana_ai::auth::resolve::overlay_env_auth_context;
 use kiana_ai::auth::types::AuthContext;
 use kiana_config::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
 use kiana_hooks::HookTrust;
+#[cfg(test)]
+use kiana_sandbox::{SandboxDecision, SandboxPolicy, ToolInput};
 
 // ============================================================================
 // 配置层与执行策略接线
@@ -99,6 +101,7 @@ pub(super) fn append_permission_rule_diagnostics(
 ///
 /// 环境变量非法时 `ExecutionPolicy::from_env` 会拒绝所有执行；对应的 manager 必须
 /// 保持 fail-closed，不能因为 `requires_sandbox() == false` 就退回无沙箱路径。
+#[cfg(test)]
 pub(super) fn execution_context_for(
     permissions: Option<&PermissionEngine>,
     cwd: &str,
@@ -170,6 +173,7 @@ pub(super) const SHELL_SANDBOX_DISABLED: &str = "Sandbox backend is disabled whi
 ///
 /// `None` 让 bash / `execute_bash` 保持原有的直接 spawn 路径（没有 relay 开销），同时
 /// 文件工具拿到的是同一份 `DangerFullAccess` 策略，两边结论一致。
+#[cfg(test)]
 fn sandbox_manager_for(policy: &ExecutionPolicy, cwd: &str) -> Option<Arc<SandboxManager>> {
     policy
         .policy()

@@ -28,6 +28,54 @@ impl AgentSession {
         self.core.settings_manager.clone()
     }
 
+    /// 当前会话的执行策略。
+    pub fn execution_policy(&self) -> Arc<ExecutionPolicy> {
+        self.core.execution_policy()
+    }
+
+    pub fn sandbox_status(&self) -> SandboxStatus {
+        lock(&self.core.sandbox_resolution).status.clone()
+    }
+
+    pub fn sandbox_resolution(&self) -> SandboxResolution {
+        lock(&self.core.sandbox_resolution).clone()
+    }
+
+    /// 设置会话级模式覆盖。传入 None 时恢复该字段的配置值。
+    pub fn set_sandbox_mode_override(
+        &self,
+        mode: Option<SandboxMode>,
+    ) -> Result<SandboxStatus, String> {
+        self.core.update_sandbox_override(
+            |candidate| candidate.mode = mode,
+            |resolution| mode.map_or(Ok(()), |mode| resolution.validate_mode_override(mode)),
+        )
+    }
+
+    /// 设置会话级后端覆盖。传入 None 时恢复该字段的配置值。
+    pub fn set_sandbox_backend_override(
+        &self,
+        backend: Option<SandboxBackend>,
+    ) -> Result<SandboxStatus, String> {
+        self.core.update_sandbox_override(
+            |candidate| candidate.backend = backend,
+            |resolution| {
+                backend.map_or(Ok(()), |backend| {
+                    resolution.validate_backend_override(backend)
+                })
+            },
+        )
+    }
+
+    pub fn reset_sandbox_override(&self) -> SandboxStatus {
+        self.core
+            .update_sandbox_override(
+                |candidate| *candidate = SandboxSessionOverride::default(),
+                |_| Ok(()),
+            )
+            .expect("sandbox reset does not validate overrides")
+    }
+
     /// `subscribe(listener)`。
     pub fn subscribe(&self, listener: AgentSessionEventListener) -> AgentSessionUnsubscribe {
         let id = self.core.next_listener_id.fetch_add(1, Ordering::SeqCst);
