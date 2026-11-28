@@ -9,6 +9,7 @@ description = "Hooks 配置到可执行 handler 的派发层：事件模型、ma
 
 [dependencies]
 kiana-json = { workspace = true }
+kiana-permissions = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

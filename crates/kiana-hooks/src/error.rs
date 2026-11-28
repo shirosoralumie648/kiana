@@ -24,3 +24,30 @@ pub enum HookError {
     #[error("invalid hook configuration: {0}")]
     Config(String),
 }
+
+/// hooks 配置条目的 typed 错误。
+///
+/// `path` 是 JSON 字段路径（形如 `hooks.PreToolUse.0.hooks.1.once`），`code` 是稳定
+/// 错误代码（进入诊断的 `code` 字段），`message` 是人类可读说明。宽松解析把它折成
+/// 一条诊断并跳过该条目；严格解析（`HooksConfig::from_value_strict`）把它返回调用方。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("hooks config error at {path}: {message}")]
+pub struct HookConfigError {
+    /// JSON 字段路径。
+    pub path: String,
+    /// 稳定错误代码（`hook_config_*`）。
+    pub code: &'static str,
+    /// 人类可读说明。
+    pub message: String,
+}
+
+impl HookConfigError {
+    /// 构造一条错误。
+    pub fn new(path: impl Into<String>, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            code,
+            message: message.into(),
+        }
+    }
+}

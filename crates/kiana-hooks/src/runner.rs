@@ -119,12 +119,13 @@ impl HookRegistry {
     ) -> Vec<HookConfigDiagnostic> {
         let mut diagnostics = load.diagnostics;
         if source.requires_trust() && !trusted {
-            diagnostics.push(HookConfigDiagnostic {
-                event: None,
-                message: format!(
-                    "{source} hooks were not loaded because the project is not trusted"
-                ),
-            });
+            diagnostics.push(
+                HookConfigDiagnostic::new(
+                    None,
+                    format!("{source} hooks were not loaded because the project is not trusted"),
+                )
+                .with_code("hook_config_untrusted_source"),
+            );
             return diagnostics;
         }
 
@@ -463,6 +464,12 @@ impl HookRunner {
                         &mut updated_input,
                     );
                     outcome.runs.push(record);
+                }
+                HookHandlerConfig::Prompt(_) => {
+                    // Prompt hook 只完成了解析（S2）；执行在 WP06-S9。
+                    outcome
+                        .warnings
+                        .push("prompt hooks are not executed yet; hook skipped".to_string());
                 }
             }
         }

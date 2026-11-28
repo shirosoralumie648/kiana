@@ -2966,6 +2966,7 @@ version = "0.1.0"
 dependencies = [
  "insta",
  "kiana-json",
+ "kiana-permissions",
  "libc",
  "regex",
  "reqwest",

@@ -59,6 +59,14 @@
 //!   `$VAR` / `${VAR}`，但只有列在 `allowedEnvVars` 里的变量才会被替换，其它引用
 //!   替换为空串。URL 与 header 值都会做注入清洗。
 //!
+//! `command` 和 `prompt` handler 可配置 `if`、`once` 和 `statusMessage`。`if` 仅用于
+//! `PreToolUse`、`PostToolUse`、`PostToolUseFailure` 和 `PermissionRequest`，语法为
+//! `ToolName` 或 `ToolName(content)`。内容中的括号用 `\(` / `\)` 转义，shell 命令
+//! 支持 `:*` 前缀匹配和 `*` 通配。`once` 表示只执行一次，`statusMessage` 提供执行中的
+//! 状态文案。command 的 `asyncRewake` 隐含 `async: true`。条件过滤、单次执行、状态展示和
+//! 异步唤醒将在后续切片接入。
+//! `prompt` handler 必须提供 `prompt`，`timeout` 默认 30 秒，`model` 可选，执行在 S9 接入。
+//!
 //! # 执行契约
 //!
 //! ## stdin
@@ -179,9 +187,11 @@ mod config;
 mod error;
 mod event;
 mod http;
+mod if_condition;
 mod input;
 mod matcher;
 mod output;
+mod prompt;
 mod runner;
 mod ssrf;
 
@@ -191,14 +201,16 @@ pub use config::{
     CommandHookConfig, DEFAULT_COMMAND_TIMEOUT, DEFAULT_HTTP_TIMEOUT, HookConfigDiagnostic,
     HookConfigLoad, HookHandlerConfig, HookMatcherGroup, HooksConfig, HttpHookConfig,
 };
-pub use error::HookError;
+pub use error::{HookConfigError, HookError};
 pub use event::{HookDecision, HookEvent, HookSource};
 pub use http::HttpHookPolicy;
+pub use if_condition::{IF_SUPPORTED_EVENTS, IfCondition, IfConditionError, event_supports_if};
 pub use input::{HookInput, POLICY_SETTINGS_SOURCE};
 pub use matcher::{HookMatcher, MatcherError};
 pub use output::{
     HookJsonOutput, HookSpecificOutput, ParsedStdout, escape_additional_context, parse_stdout,
 };
+pub use prompt::{DEFAULT_PROMPT_TIMEOUT, PromptHookConfig};
 pub use runner::{
     DEFAULT_MAX_DENIES_PER_TURN, DEFAULT_MAX_HOOK_DEPTH, HOOK_DEPTH_ENV, HookOutcome, HookRegistry,
     HookRunRecord, HookRunner, HookRunnerConfig, HookTurnState, current_hook_depth,

@@ -7,11 +7,14 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 
+use crate::error::HookConfigError;
 use crate::event::HookEvent;
+use crate::if_condition::{IfCondition, event_supports_if};
 use crate::matcher::HookMatcher;
+use crate::prompt::{DEFAULT_PROMPT_TIMEOUT, PromptHookConfig};
 use crate::ssrf;
 
 /// Command hook 默认超时（秒）。
@@ -20,6 +23,12 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// 配置允许的最大 timeout（秒），防止误写成毫秒（例如 30000 秒）把会话挂住。
 const MAX_HOOK_TIMEOUT: Duration = Duration::from_secs(3600);
+
+const INVALID_CONFIG: &str = "hook_config_invalid";
+const INVALID_TYPE: &str = "hook_config_invalid_type";
+const INVALID_IF: &str = "hook_config_invalid_if";
+const INVALID_PROMPT: &str = "hook_config_invalid_prompt";
+const INVALID_TIMEOUT: &str = "hook_config_invalid_timeout";
 
 /// Command handler 配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +39,15 @@ pub struct CommandHookConfig {
     pub timeout: Duration,
     /// `true` 时后台执行，结果只进审计，不参与本轮决策。
     pub is_async: bool,
+    /// 可选的 `if` 条件，只在 PreToolUse、PostToolUse、PostToolUseFailure 和
+    /// PermissionRequest 上合法。
+    pub if_condition: Option<IfCondition>,
+    /// 该 hook 只执行一次（生命周期在 S3 实现）。
+    pub once: bool,
+    /// 执行中的状态文案。
+    pub status_message: Option<String>,
+    /// 异步执行结束后若 hook 需要模型继续，唤醒本轮，隐含 `is_async = true`。
+    pub async_rewake: bool,
 }
 
 /// HTTP handler 配置。
@@ -52,6 +70,8 @@ pub enum HookHandlerConfig {
     Command(CommandHookConfig),
     /// HTTP POST。
     Http(HttpHookConfig),
+    /// Prompt 配置，目前只在解析层存在，执行在 S9 实现。
+    Prompt(PromptHookConfig),
 }
 
 /// 一个 `{ matcher, hooks }` 组。
@@ -75,41 +95,94 @@ impl HooksConfig {
         let mut load = HookConfigLoad::default();
         let Some(object) = value.as_object() else {
             if !value.is_null() {
-                load.diagnostics.push(HookConfigDiagnostic::new(
-                    None,
-                    "hooks must be an object keyed by event name",
-                ));
+                load.diagnostics.push(
+                    HookConfigDiagnostic::new(None, "hooks must be an object keyed by event name")
+                        .with_path("hooks"),
+                );
             }
             return load;
         };
 
         for (name, groups_value) in object {
             let Some(event) = HookEvent::from_name(name) else {
-                load.diagnostics.push(HookConfigDiagnostic::new(
-                    None,
-                    format!("unknown hook event {name:?}; entry ignored"),
-                ));
+                load.diagnostics.push(
+                    HookConfigDiagnostic::new(
+                        None,
+                        format!("unknown hook event {name:?}; entry ignored"),
+                    )
+                    .with_path(format!("hooks.{name}")),
+                );
                 continue;
             };
             let Some(groups) = groups_value.as_array() else {
-                load.diagnostics.push(HookConfigDiagnostic::new(
-                    Some(event),
-                    "event hooks must be an array; entry ignored",
-                ));
+                load.diagnostics.push(
+                    HookConfigDiagnostic::new(
+                        Some(event),
+                        "event hooks must be an array; entry ignored",
+                    )
+                    .with_path(format!("hooks.{}", event.as_str())),
+                );
                 continue;
             };
             for (index, group_value) in groups.iter().enumerate() {
-                if let Some(group) = parse_group(event, group_value, &mut load.diagnostics) {
+                let mut errors = Vec::new();
+                let group = parse_group_at(event, index, group_value, &mut errors);
+                load.diagnostics.extend(
+                    errors
+                        .iter()
+                        .map(|error| HookConfigDiagnostic::from_error(Some(event), error)),
+                );
+                if let Some(group) = group {
                     load.config.events.entry(event).or_default().push(group);
-                } else {
-                    load.diagnostics.push(HookConfigDiagnostic::new(
-                        Some(event),
-                        format!("hooks[{index}] is invalid; entry ignored"),
-                    ));
                 }
             }
         }
         load
+    }
+
+    /// 严格解析：任何非法条目都返回第一个 [`HookConfigError`]。
+    ///
+    /// `null` 视为空配置。其余语法与 [`Self::from_value`] 相同，遇到非法条目时返回错误。
+    pub fn from_value_strict(value: &Value) -> Result<Self, HookConfigError> {
+        let mut config = Self::default();
+        if value.is_null() {
+            return Ok(config);
+        }
+        let object = value.as_object().ok_or_else(|| {
+            HookConfigError::new(
+                "hooks",
+                INVALID_CONFIG,
+                "hooks must be an object keyed by event name",
+            )
+        })?;
+
+        for (name, groups_value) in object {
+            let event = HookEvent::from_name(name).ok_or_else(|| {
+                HookConfigError::new(
+                    format!("hooks.{name}"),
+                    INVALID_CONFIG,
+                    format!("unknown hook event {name:?}"),
+                )
+            })?;
+            let groups = groups_value.as_array().ok_or_else(|| {
+                HookConfigError::new(
+                    format!("hooks.{}", event.as_str()),
+                    INVALID_CONFIG,
+                    "event hooks must be an array",
+                )
+            })?;
+            for (index, group_value) in groups.iter().enumerate() {
+                let mut errors = Vec::new();
+                let group = parse_group_at(event, index, group_value, &mut errors);
+                if let Some(error) = errors.into_iter().next() {
+                    return Err(error);
+                }
+                if let Some(group) = group {
+                    config.events.entry(event).or_default().push(group);
+                }
+            }
+        }
+        Ok(config)
     }
 
     /// 从完整 settings 对象读取 `hooks` 字段。
@@ -159,41 +232,81 @@ impl HookConfigLoad {
 pub struct HookConfigDiagnostic {
     /// 关联事件（能定位时）。
     pub event: Option<HookEvent>,
+    /// 稳定诊断代码（`hook_config_*`）。
+    pub code: String,
+    /// JSON 字段路径，无法定位时为空串。
+    pub path: String,
     /// 人类可读原因。
     pub message: String,
 }
 
 impl HookConfigDiagnostic {
-    fn new(event: Option<HookEvent>, message: impl Into<String>) -> Self {
+    /// 构造诊断。默认代码为 `hook_config_invalid`，默认路径为空串。
+    pub(crate) fn new(event: Option<HookEvent>, message: impl Into<String>) -> Self {
         Self {
             event,
+            code: INVALID_CONFIG.to_string(),
+            path: String::new(),
             message: message.into(),
+        }
+    }
+
+    /// 覆盖代码。
+    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
+        self.code = code.to_string();
+        self
+    }
+
+    /// 覆盖路径。
+    pub(crate) fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = path.into();
+        self
+    }
+
+    /// 从配置错误构造诊断。
+    pub(crate) fn from_error(event: Option<HookEvent>, error: &HookConfigError) -> Self {
+        Self {
+            event,
+            code: error.code.to_string(),
+            path: error.path.clone(),
+            message: error.message.clone(),
         }
     }
 }
 
-fn parse_group(
+fn parse_group_at(
     event: HookEvent,
+    group_index: usize,
     value: &Value,
-    diagnostics: &mut Vec<HookConfigDiagnostic>,
+    errors: &mut Vec<HookConfigError>,
 ) -> Option<HookMatcherGroup> {
-    let object = value.as_object()?;
+    let base_path = format!("hooks.{}.{}", event.as_str(), group_index);
+    let Some(object) = value.as_object() else {
+        errors.push(HookConfigError::new(
+            base_path,
+            INVALID_CONFIG,
+            "matcher group must be an object",
+        ));
+        return None;
+    };
 
     let matcher = match object.get("matcher") {
         None | Some(Value::Null) => None,
         Some(Value::String(pattern)) => match HookMatcher::compile(Some(pattern)) {
             Ok(matcher) => Some(matcher),
             Err(error) => {
-                diagnostics.push(HookConfigDiagnostic::new(
-                    Some(event),
+                errors.push(HookConfigError::new(
+                    format!("{base_path}.matcher"),
+                    INVALID_CONFIG,
                     format!("invalid matcher: {error}"),
                 ));
                 return None;
             }
         },
         Some(_) => {
-            diagnostics.push(HookConfigDiagnostic::new(
-                Some(event),
+            errors.push(HookConfigError::new(
+                format!("{base_path}.matcher"),
+                INVALID_TYPE,
                 "matcher must be a string",
             ));
             return None;
@@ -201,15 +314,17 @@ fn parse_group(
     };
 
     let Some(hooks_value) = object.get("hooks") else {
-        diagnostics.push(HookConfigDiagnostic::new(
-            Some(event),
+        errors.push(HookConfigError::new(
+            format!("{base_path}.hooks"),
+            INVALID_CONFIG,
             "matcher group is missing `hooks`",
         ));
         return None;
     };
     let Some(hooks_array) = hooks_value.as_array() else {
-        diagnostics.push(HookConfigDiagnostic::new(
-            Some(event),
+        errors.push(HookConfigError::new(
+            format!("{base_path}.hooks"),
+            INVALID_CONFIG,
             "`hooks` must be an array",
         ));
         return None;
@@ -217,12 +332,9 @@ fn parse_group(
 
     let mut hooks = Vec::new();
     for (index, hook_value) in hooks_array.iter().enumerate() {
-        match parse_handler(hook_value) {
+        match parse_handler(hook_value, event, &format!("{base_path}.hooks.{index}")) {
             Ok(handler) => hooks.push(handler),
-            Err(message) => diagnostics.push(HookConfigDiagnostic::new(
-                Some(event),
-                format!("hooks[{index}]: {message}; hook ignored"),
-            )),
+            Err(error) => errors.push(error),
         }
     }
 
@@ -232,14 +344,24 @@ fn parse_group(
     Some(HookMatcherGroup { matcher, hooks })
 }
 
-fn parse_handler(value: &Value) -> Result<HookHandlerConfig, String> {
+fn parse_handler(
+    value: &Value,
+    event: HookEvent,
+    base_path: &str,
+) -> Result<HookHandlerConfig, HookConfigError> {
     let object = value
         .as_object()
-        .ok_or_else(|| "hook must be an object".to_string())?;
+        .ok_or_else(|| HookConfigError::new(base_path, INVALID_TYPE, "hook must be an object"))?;
     let kind = match object.get("type") {
         None => "command",
         Some(Value::String(kind)) => kind.as_str(),
-        Some(_) => return Err("`type` must be a string".to_string()),
+        Some(_) => {
+            return Err(HookConfigError::new(
+                format!("{base_path}.type"),
+                INVALID_TYPE,
+                "`type` must be a string",
+            ));
+        }
     };
     match kind {
         "command" => {
@@ -248,32 +370,67 @@ fn parse_handler(value: &Value) -> Result<HookHandlerConfig, String> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|command| !command.is_empty())
-                .ok_or_else(|| "command hook requires a non-empty `command`".to_string())?;
-            let timeout = parse_timeout(object.get("timeout"), DEFAULT_COMMAND_TIMEOUT)?;
-            let is_async = match object.get("async") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(value)) => *value,
-                Some(_) => return Err("`async` must be a boolean".to_string()),
-            };
+                .ok_or_else(|| {
+                    HookConfigError::new(
+                        format!("{base_path}.command"),
+                        INVALID_CONFIG,
+                        "command hook requires a non-empty `command`",
+                    )
+                })?;
+            let timeout = parse_timeout(
+                object.get("timeout"),
+                DEFAULT_COMMAND_TIMEOUT,
+                &format!("{base_path}.timeout"),
+            )?;
+            let is_async = parse_optional_bool(object, "async", base_path)?;
+            let if_condition = parse_if_condition(object, event, base_path)?;
+            let once = parse_optional_bool(object, "once", base_path)?;
+            let status_message =
+                parse_optional_string(object, "statusMessage", base_path)?.map(str::to_owned);
+            let async_rewake = parse_optional_bool(object, "asyncRewake", base_path)?;
             Ok(HookHandlerConfig::Command(CommandHookConfig {
                 command: command.to_string(),
                 timeout,
-                is_async,
+                is_async: is_async || async_rewake,
+                if_condition,
+                once,
+                status_message,
+                async_rewake,
             }))
         }
         "http" => {
+            // HTTP 暂不支持 `if`、`once` 和 `statusMessage`，遇到这些字段时直接忽略。
             let url = object
                 .get("url")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
-                .ok_or_else(|| "http hook requires a non-empty `url`".to_string())?;
-            let parsed: Url =
-                ssrf::validate_url(url).map_err(|error| format!("invalid http url: {error}"))?;
+                .ok_or_else(|| {
+                    HookConfigError::new(
+                        format!("{base_path}.url"),
+                        INVALID_CONFIG,
+                        "http hook requires a non-empty `url`",
+                    )
+                })?;
+            let parsed: Url = ssrf::validate_url(url).map_err(|error| {
+                HookConfigError::new(
+                    format!("{base_path}.url"),
+                    INVALID_CONFIG,
+                    format!("invalid http url: {error}"),
+                )
+            })?;
 
-            let headers = parse_headers(object.get("headers"))?;
-            let allowed_env_vars = parse_allowed_env_vars(object)?;
-            let timeout = parse_timeout(object.get("timeout"), DEFAULT_HTTP_TIMEOUT)?;
+            let headers = parse_headers(object.get("headers")).map_err(|message| {
+                HookConfigError::new(format!("{base_path}.headers"), INVALID_TYPE, message)
+            })?;
+            let allowed_env_vars = parse_allowed_env_vars(object).map_err(|message| {
+                HookConfigError::new(format!("{base_path}.allowedEnvVars"), INVALID_TYPE, message)
+            })?;
+            let timeout = parse_timeout(
+                object.get("timeout"),
+                DEFAULT_HTTP_TIMEOUT,
+                &format!("{base_path}.timeout"),
+            )?;
             Ok(HookHandlerConfig::Http(HttpHookConfig {
                 url: parsed.to_string(),
                 headers,
@@ -281,7 +438,94 @@ fn parse_handler(value: &Value) -> Result<HookHandlerConfig, String> {
                 timeout,
             }))
         }
-        other => Err(format!("unsupported hook type {other:?}")),
+        "prompt" => {
+            let prompt = object
+                .get("prompt")
+                .and_then(Value::as_str)
+                .filter(|prompt| !prompt.trim().is_empty())
+                .ok_or_else(|| {
+                    HookConfigError::new(
+                        format!("{base_path}.prompt"),
+                        INVALID_PROMPT,
+                        "prompt hook requires a non-empty `prompt` string",
+                    )
+                })?;
+            let timeout = parse_timeout(
+                object.get("timeout"),
+                DEFAULT_PROMPT_TIMEOUT,
+                &format!("{base_path}.timeout"),
+            )?;
+            let model = parse_optional_string(object, "model", base_path)?.map(str::to_owned);
+            let if_condition = parse_if_condition(object, event, base_path)?;
+            let once = parse_optional_bool(object, "once", base_path)?;
+            let status_message =
+                parse_optional_string(object, "statusMessage", base_path)?.map(str::to_owned);
+            Ok(HookHandlerConfig::Prompt(PromptHookConfig {
+                prompt: prompt.to_string(),
+                timeout,
+                model,
+                if_condition,
+                once,
+                status_message,
+            }))
+        }
+        other => Err(HookConfigError::new(
+            format!("{base_path}.type"),
+            INVALID_CONFIG,
+            format!("unsupported hook type {other:?}"),
+        )),
+    }
+}
+
+fn parse_if_condition(
+    object: &Map<String, Value>,
+    event: HookEvent,
+    base_path: &str,
+) -> Result<Option<IfCondition>, HookConfigError> {
+    let Some(text) = parse_optional_string(object, "if", base_path)? else {
+        return Ok(None);
+    };
+    if !event_supports_if(event) {
+        return Err(HookConfigError::new(
+            format!("{base_path}.if"),
+            INVALID_IF,
+            "`if` is only supported on PreToolUse, PostToolUse, PostToolUseFailure and PermissionRequest",
+        ));
+    }
+    IfCondition::parse(text).map(Some).map_err(|error| {
+        HookConfigError::new(format!("{base_path}.if"), INVALID_IF, error.to_string())
+    })
+}
+
+fn parse_optional_bool(
+    object: &Map<String, Value>,
+    field: &str,
+    base_path: &str,
+) -> Result<bool, HookConfigError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(HookConfigError::new(
+            format!("{base_path}.{field}"),
+            INVALID_TYPE,
+            format!("`{field}` must be a boolean"),
+        )),
+    }
+}
+
+fn parse_optional_string<'a>(
+    object: &'a Map<String, Value>,
+    field: &str,
+    base_path: &str,
+) -> Result<Option<&'a str>, HookConfigError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(HookConfigError::new(
+            format!("{base_path}.{field}"),
+            INVALID_TYPE,
+            format!("`{field}` must be a string"),
+        )),
     }
 }
 
@@ -328,7 +572,11 @@ fn parse_allowed_env_vars(object: &serde_json::Map<String, Value>) -> Result<Vec
     Ok(names)
 }
 
-fn parse_timeout(value: Option<&Value>, default: Duration) -> Result<Duration, String> {
+fn parse_timeout(
+    value: Option<&Value>,
+    default: Duration,
+    path: &str,
+) -> Result<Duration, HookConfigError> {
     let Some(value) = value else {
         return Ok(default);
     };
@@ -336,19 +584,30 @@ fn parse_timeout(value: Option<&Value>, default: Duration) -> Result<Duration, S
         return Ok(default);
     }
     let Some(seconds) = value.as_f64() else {
-        return Err("`timeout` must be a number of seconds".to_string());
+        return Err(HookConfigError::new(
+            path,
+            INVALID_TIMEOUT,
+            "`timeout` must be a number of seconds",
+        ));
     };
     if !seconds.is_finite() || seconds <= 0.0 {
-        return Err("`timeout` must be a positive number of seconds".to_string());
-    }
-    let timeout = Duration::from_secs_f64(seconds);
-    if timeout > MAX_HOOK_TIMEOUT {
-        return Err(format!(
-            "`timeout` must be at most {} seconds",
-            MAX_HOOK_TIMEOUT.as_secs()
+        return Err(HookConfigError::new(
+            path,
+            INVALID_TIMEOUT,
+            "`timeout` must be a positive number of seconds",
         ));
     }
-    Ok(timeout)
+    if seconds > MAX_HOOK_TIMEOUT.as_secs_f64() {
+        return Err(HookConfigError::new(
+            path,
+            INVALID_TIMEOUT,
+            format!(
+                "`timeout` must be at most {} seconds",
+                MAX_HOOK_TIMEOUT.as_secs()
+            ),
+        ));
+    }
+    Ok(Duration::from_secs_f64(seconds))
 }
 
 #[cfg(test)]
