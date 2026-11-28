@@ -3272,8 +3272,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "encoding_rs",
+ "filetime",
  "futures",
  "indexmap",
+ "insta",
  "kiana-agent-core",
  "kiana-ai",
  "kiana-config",
