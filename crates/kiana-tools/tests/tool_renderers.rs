@@ -415,7 +415,9 @@ fn create_all_tool_renderers_has_every_builtin_in_order() {
             "write",
             "grep",
             "find",
-            "ls"
+            "ls",
+            "notebook_edit",
+            "lsp",
         ]
     );
     for (name, entry) in &renderers {
@@ -429,6 +431,40 @@ fn create_all_tool_renderers_has_every_builtin_in_order() {
         ToolName::Find,
     ] {
         assert_eq!(renderers[&name].render_shell, None, "{name}");
+    }
+}
+
+#[test]
+fn notebook_edit_and_lsp_render_call_and_result_summaries() {
+    for (name, args, call, result) in [
+        (
+            "notebook_edit",
+            json!({"notebook_path": "sample.ipynb", "edit_mode": "delete"}),
+            "notebook_edit delete sample.ipynb",
+            "Updated notebook sample.ipynb.",
+        ),
+        (
+            "lsp",
+            json!({"operation": "hover", "filePath": "main.rs"}),
+            "lsp hover main.rs",
+            "LSP server not found: configure tools.lsp.servers",
+        ),
+    ] {
+        let renderers = with_built_in_renderers(name, None).unwrap();
+        let ctx = context(args.clone(), true, true, false);
+        assert!(render_call(&renderers, &args, &ctx).contains(call));
+        assert!(
+            render_result(
+                &renderers,
+                &result_with_text(result),
+                &ToolRenderResultOptions {
+                    expanded: false,
+                    is_partial: false,
+                },
+                &ctx
+            )
+            .contains(result)
+        );
     }
 }
 

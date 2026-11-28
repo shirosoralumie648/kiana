@@ -1,4 +1,4 @@
-//! 8 个内置工具定义的黄金测试（fixture 由 TS 参考实现 `createAllToolDefinitions("/workspace")`
+//! 内置工具定义的黄金测试（最初八项由 TS 参考实现 `createAllToolDefinitions("/workspace")`
 //! 的 `JSON.stringify(defs, null, 2)` 直接产出，见 `spec/ca-tools-compaction-export.md` §8.4：
 //! 「8 个工具的 schema 与黄金 fixture 逐字节一致」「description/promptSnippet/promptGuidelines 逐字一致」）。
 //!
@@ -6,7 +6,7 @@
 //! `serde_json::to_string_pretty`（与 `JSON.stringify(value, null, 2)` 同格式）输出，
 //! 因此键顺序、`undefined` 字段的缺省、数组顺序都被固定。
 //! 自 WP05（ADR-016）起，bash 和 PowerShell 的工具描述与 schema 中共有四处超时文案
-//! 按生效策略生成，fixture 的其余内容与 TS 参考实现逐字节一致。
+//! 按生效策略生成。WP16-S5 在末尾追加 NotebookEdit 和 LSP。
 
 use kiana_tools::index::{ToolName, create_all_tool_definitions};
 use serde_json::{Map, Value};
@@ -40,6 +40,9 @@ fn definition_json(definition: &kiana_ext_api::tool_types::ToolDefinition) -> Va
             serde_json::to_value(constrained_sampling).expect("constrained sampling serializes"),
         );
     }
+    if let Some(default_active) = definition.default_active {
+        object.insert("defaultActive".to_string(), Value::Bool(default_active));
+    }
     Value::Object(object)
 }
 
@@ -55,7 +58,7 @@ fn all_tool_definitions_match_the_ts_golden_byte_for_byte() {
     assert_eq!(
         actual,
         GOLDEN.trim_end(),
-        "tool definitions drifted from the TS reference"
+        "tool definitions drifted from the tool definition golden"
     );
 }
 
@@ -94,6 +97,14 @@ fn descriptions_match_the_expected_texts() {
         (
             ToolName::Ls,
             "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).",
+        ),
+        (
+            ToolName::NotebookEdit,
+            "Replace, insert, or delete a cell in a Jupyter notebook (.ipynb). Read the notebook before editing it.",
+        ),
+        (
+            ToolName::Lsp,
+            "Query language servers for code intelligence. Requires a configured language server.",
         ),
     ];
     for (name, description) in expected {
@@ -144,7 +155,7 @@ fn shell_description_reflects_timeout_settings() {
 }
 
 #[test]
-fn every_definition_has_an_object_parameter_schema_and_no_additional_properties() {
+fn every_definition_has_an_object_parameter_schema_with_expected_strictness() {
     // TypeBox `Type.Object` 不写 `additionalProperties`（strict 由 provider 侧转换），
     // 这与 `builtin-tool-strict-mode.test.ts` 的「执行 schema 不变」一致。
     for (name, definition) in create_all_tool_definitions("/workspace", None) {
@@ -153,9 +164,28 @@ fn every_definition_has_an_object_parameter_schema_and_no_additional_properties(
             Some("object"),
             "{name}"
         );
-        assert!(
-            definition.parameters.get("additionalProperties").is_none(),
-            "{name} must not declare additionalProperties"
+        // NotebookEdit mirrors the reference strict object and rejects unknown fields.
+        let strict = Value::Bool(false);
+        let expected = (name == ToolName::NotebookEdit).then_some(&strict);
+        assert_eq!(
+            definition.parameters.get("additionalProperties"),
+            expected,
+            "{name}"
         );
     }
+}
+
+#[tokio::test]
+async fn lsp_placeholder_returns_configuration_error() {
+    let tool = kiana_tools::create_tool("lsp", "/workspace", None).unwrap();
+    let error = tool
+        .execute
+        .execute("lsp-call", serde_json::json!({}), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.name.as_deref(), Some("LspServerNotFound"));
+    assert_eq!(
+        error.message,
+        "LSP server not found: configure tools.lsp.servers"
+    );
 }

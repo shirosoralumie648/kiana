@@ -347,5 +347,69 @@
         }
       }
     }
+  },
+  "notebook_edit": {
+    "name": "notebook_edit",
+    "label": "notebook_edit",
+    "description": "Replace, insert, or delete a cell in a Jupyter notebook (.ipynb). Read the notebook before editing it.",
+    "promptSnippet": "Edit cells in a Jupyter notebook",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "notebook_path": {
+          "type": "string",
+          "description": "Path to the Jupyter notebook."
+        },
+        "cell_id": {
+          "type": "string",
+          "description": "Cell ID or cell-N index. Insert after this cell, or at the beginning when omitted."
+        },
+        "new_source": {
+          "type": "string",
+          "description": "New cell source. Use an empty string for delete."
+        },
+        "cell_type": {
+          "type": "string",
+          "enum": [
+            "code",
+            "markdown"
+          ],
+          "description": "Required for insert. Defaults to the current type for replace."
+        },
+        "edit_mode": {
+          "type": "string",
+          "enum": [
+            "replace",
+            "insert",
+            "delete"
+          ],
+          "description": "Defaults to replace."
+        }
+      },
+      "required": [
+        "notebook_path",
+        "new_source"
+      ],
+      "additionalProperties": false
+    },
+    "defaultActive": true
+  },
+  "lsp": {
+    "name": "lsp",
+    "label": "lsp",
+    "description": "Query language servers for code intelligence. Requires a configured language server.",
+    "promptSnippet": "Query configured language servers",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": "string"
+        }
+      }
+    },
+    "defaultActive": false
   }
 }

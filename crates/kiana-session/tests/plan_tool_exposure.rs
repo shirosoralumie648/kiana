@@ -18,6 +18,7 @@ const TASK_UNAVAILABLE: &str = "planning.task_tools_unavailable";
 
 fn assert_names(mut actual: Vec<String>, planning: &[&str]) {
     let mut expected = DEFAULT_TOOL_NAMES.to_vec();
+    expected.push("notebook_edit");
     expected.extend_from_slice(planning);
     expected.sort_unstable();
     actual.sort_unstable();
@@ -163,7 +164,9 @@ fn canonical_names_preserve_the_builtin_tool_name_contract() {
             "write",
             "grep",
             "find",
-            "ls"
+            "ls",
+            "notebook_edit",
+            "lsp",
         ],
     );
     assert_eq!(

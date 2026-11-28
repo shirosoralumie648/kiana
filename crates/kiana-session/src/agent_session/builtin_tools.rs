@@ -15,7 +15,9 @@ use kiana_tools::bash::{
     create_bash_tool_definition,
 };
 use kiana_tools::find::PathFilter;
-use kiana_tools::index::{FindToolOptions, GrepToolOptions, LsToolOptions};
+use kiana_tools::index::{
+    FindToolOptions, GrepToolOptions, LsToolOptions, NotebookEditToolOptions,
+};
 
 use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
 use super::*;
@@ -225,6 +227,10 @@ impl Core {
                 execution_policy: Some(Arc::clone(&execution_policy)),
                 ..Default::default()
             }),
+            notebook_edit: Some(NotebookEditToolOptions {
+                read_state: Some(read_state),
+                execution_policy: Some(execution_policy),
+            }),
             bash: Some(BashToolOptions {
                 operations: bash_operations,
                 command_prefix: self.settings_manager.get_shell_command_prefix(),
@@ -314,6 +320,12 @@ impl Core {
             .into_iter()
             .map(|(name, definition)| (name.as_str().to_string(), definition))
             .collect();
+        if self.uses_default_tools
+            && self.settings_manager.get_default_tools().is_none()
+            && let Some(notebook_edit) = definitions.get("notebook_edit")
+        {
+            self.queue_default_tool(&notebook_edit.name);
+        }
         if let Some(bash) = definitions.get_mut("bash") {
             bash.execute = Arc::new(SessionBashExecute {
                 core: lock(&self.self_ref).clone(),

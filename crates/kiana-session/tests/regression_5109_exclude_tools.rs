@@ -71,6 +71,7 @@ async fn filters_builtin_and_extension_tools_from_available_and_active_tools() {
                 "find",
                 "grep",
                 "ls",
+                "notebook_edit",
                 "update_plan",
                 "write"
             ]

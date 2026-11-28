@@ -156,6 +156,8 @@ async fn uses_the_configured_list_as_the_initial_builtin_selection() {
                 "find",
                 "grep",
                 "ls",
+                "lsp",
+                "notebook_edit",
                 "powershell",
                 "read",
                 "task",
@@ -167,6 +169,45 @@ async fn uses_the_configured_list_as_the_initial_builtin_selection() {
         assert!(session.system_prompt().contains("- grep:"));
         assert!(!session.system_prompt().contains("- read:"));
         session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn notebook_edit_not_added_for_explicit_default_tools() {
+    run(async {
+        let _engine = install_engine();
+        let legacy = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+        let session = create_session(
+            legacy.map(str::to_owned).to_vec(),
+            ToolOptions::default(),
+            vec![],
+        )
+        .await;
+        assert_eq!(session.get_active_tool_names(), legacy);
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lsp_can_be_selected_explicitly() {
+    run(async {
+        let _engine = install_engine();
+        for (configured, options) in [
+            (vec!["lsp".to_owned()], ToolOptions::default()),
+            (
+                vec!["read".to_owned()],
+                ToolOptions {
+                    tools: Some(vec!["lsp".to_owned()]),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let session = create_session(configured, options, vec![]).await;
+            assert_eq!(session.get_active_tool_names(), ["lsp"]);
+            session.dispose();
+        }
     })
     .await;
 }
@@ -481,6 +522,8 @@ async fn applies_through_service_based_session_creation() {
                 "find",
                 "grep",
                 "ls",
+                "lsp",
+                "notebook_edit",
                 "powershell",
                 "read",
                 "task",
@@ -734,6 +777,7 @@ async fn resume_uses_default_tools_when_the_transcript_records_no_loadout() {
                 "find",
                 "grep",
                 "ls",
+                "notebook_edit",
                 "read",
                 "update_plan",
                 "write"
@@ -828,6 +872,7 @@ async fn reload_activates_only_tools_newly_added_to_default_tools() {
                 "find",
                 "grep",
                 "ls",
+                "notebook_edit",
                 "read",
                 "update_plan",
                 "write"
@@ -932,6 +977,7 @@ async fn reload_keeps_explicit_tool_options() {
                 "find",
                 "inactive_tool",
                 "ls",
+                "notebook_edit",
                 "read",
                 "update_plan",
                 "write"

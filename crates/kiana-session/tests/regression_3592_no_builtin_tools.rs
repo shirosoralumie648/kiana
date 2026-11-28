@@ -125,6 +125,8 @@ async fn keeps_extension_tools_active_when_builtin_defaults_are_disabled() {
                 "find",
                 "grep",
                 "ls",
+                "lsp",
+                "notebook_edit",
                 "powershell",
                 "read",
                 "task",

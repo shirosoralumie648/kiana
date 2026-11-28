@@ -216,7 +216,9 @@ fn tool_sets_and_key_order_match_ts() {
             "write",
             "grep",
             "find",
-            "ls"
+            "ls",
+            "notebook_edit",
+            "lsp"
         ]
     );
 

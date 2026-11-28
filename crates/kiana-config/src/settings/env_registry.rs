@@ -208,6 +208,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     fallback("KIANA_MEMORY_AUTO_EXTRACT", None),
     EnvVarSpec::new("KIANA_MODEL", EnvClass::Internal),
     EnvVarSpec::new("KIANA_NEXT_RENDER_CORE", EnvClass::Internal),
+    EnvVarSpec::new("KIANA_NOTEBOOK_CRASH_BEFORE_RENAME", EnvClass::Internal),
     fallback("KIANA_OAUTH_CALLBACK_HOST", None).with_default("127.0.0.1"),
     EnvVarSpec::new("KIANA_OFFLINE", EnvClass::B),
     fallback("KIANA_OUTPUT_LANGUAGE", Some("output_language")).with_wiring(),

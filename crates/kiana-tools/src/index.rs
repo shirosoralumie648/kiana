@@ -21,8 +21,8 @@
 //!   edit、write。
 //! - read-only：[`create_read_only_tool_definitions`] / [`create_read_only_tools`] →
 //!   read、grep、find、ls。
-//! - all：[`create_all_tool_definitions`] / [`create_all_tools`] → 全部 8 个工具，顺序
-//!   read、bash、powershell、edit、write、grep、find、ls。
+//! - all：[`create_all_tool_definitions`] / [`create_all_tools`] → 全部 10 个工具，顺序
+//!   read、bash、powershell、edit、write、grep、find、ls、notebook_edit、lsp。
 //!
 //! `all` 组用 `IndexMap`（别名 [`ToolDefinitions`] / [`Tools`]）而不是 `HashMap`，因为
 //! `Record<ToolName, …>` 的键序在 TS 里可观察：`create_all_*` 的插入顺序与
@@ -48,10 +48,17 @@
 //! 调整集合成员或顺序会同时改变 `ToolDefinitions` 的键序、黄金测试的 JSON 输出，以及
 //! 依赖这些集合的会话与扩展端；[`ToolName::as_str`] 的返回值是模型可见的工具名，不能改。
 
+use std::sync::Arc;
+
 use indexmap::IndexMap;
 
-use kiana_agent_core::AgentTool;
-use kiana_ext_api::tool_types::ToolDefinition;
+use kiana_agent_core::types::{
+    AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
+};
+use kiana_ai::types::JsonValue;
+use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
+use kiana_ext_api::types::ExtensionToolContextApi;
+use tokio_util::sync::CancellationToken;
 
 // 第 7 周的编辑体验模块。`lib.rs` 是跨周共享文件，本单元不直接修改；这里用
 // `#[path]` 让它们挂在注册面上（`lib.rs` 的 `pub use index::*;` 会把模块名一起
@@ -105,6 +112,9 @@ pub use crate::grep::{
 pub use crate::ls::{
     LsOperations, LsToolDetails, LsToolOptions, create_ls_tool, create_ls_tool_definition,
 };
+pub use crate::notebook_edit::{
+    NotebookEditToolOptions, create_notebook_edit_tool, create_notebook_edit_tool_definition,
+};
 pub use crate::powershell::{
     PowerShellOperations, PowerShellSpawnContext, PowerShellSpawnHook, PowerShellToolDetails,
     PowerShellToolInput, PowerShellToolOptions, create_local_power_shell_operations,
@@ -129,7 +139,7 @@ pub type Tool = AgentTool;
 /// `ToolDef = ToolDefinition<any, any>`。
 pub type ToolDef = ToolDefinition;
 
-/// `ToolName = "read" | "bash" | "powershell" | "edit" | "write" | "grep" | "find" | "ls"`。
+/// 内置工具的线格式名称。
 ///
 /// 线格式（serde）与 [`ToolName::as_str`] 都是小写形式；`ToolName::from_str` 只做
 /// 精确匹配，`"Bash"`、`"read "` 之类会被拒绝并经 [`ToolNameError`] 报出 TS 的
@@ -153,14 +163,19 @@ pub enum ToolName {
     Find,
     /// `ls`。
     Ls,
+    /// `notebook_edit`。
+    #[serde(rename = "notebook_edit")]
+    NotebookEdit,
+    /// `lsp`。
+    Lsp,
 }
 
 impl ToolName {
-    /// 全部工具名，顺序 `read, bash, powershell, edit, write, grep, find, ls`。
+    /// 全部工具名，保留 TS 的八项顺序，在末尾追加 `notebook_edit` 和 `lsp`。
     ///
-    /// 顺序即 TS `allToolNames` 的 Set 插入序，也与 `create_all_*` 的插入顺序一致；
+    /// 顺序与 `create_all_*` 的插入顺序一致；
     /// 单元测试 `all_tool_names_preserve_ts_order` 逐项断言。
-    pub const ALL: [ToolName; 8] = [
+    pub const ALL: [ToolName; 10] = [
         ToolName::Read,
         ToolName::Bash,
         ToolName::PowerShell,
@@ -169,6 +184,8 @@ impl ToolName {
         ToolName::Grep,
         ToolName::Find,
         ToolName::Ls,
+        ToolName::NotebookEdit,
+        ToolName::Lsp,
     ];
 
     /// 工具名的线格式字符串。
@@ -184,6 +201,8 @@ impl ToolName {
             ToolName::Grep => "grep",
             ToolName::Find => "find",
             ToolName::Ls => "ls",
+            ToolName::NotebookEdit => "notebook_edit",
+            ToolName::Lsp => "lsp",
         }
     }
 }
@@ -202,6 +221,8 @@ impl std::str::FromStr for ToolName {
             "grep" => Ok(ToolName::Grep),
             "find" => Ok(ToolName::Find),
             "ls" => Ok(ToolName::Ls),
+            "notebook_edit" => Ok(ToolName::NotebookEdit),
+            "lsp" => Ok(ToolName::Lsp),
             _ => Err(ToolNameError {
                 name: name.to_string(),
             }),
@@ -216,7 +237,7 @@ impl std::fmt::Display for ToolName {
 }
 
 /// `allToolNames`（`Set<ToolName>` 的插入序）。
-pub const ALL_TOOL_NAMES: [ToolName; 8] = ToolName::ALL;
+pub const ALL_TOOL_NAMES: [ToolName; 10] = ToolName::ALL;
 
 /// `Unknown tool name: {name}`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +278,8 @@ pub struct ToolsOptions {
     pub find: Option<FindToolOptions>,
     /// `ls` 选项。
     pub ls: Option<LsToolOptions>,
+    /// `notebook_edit` 选项。
+    pub notebook_edit: Option<NotebookEditToolOptions>,
 }
 
 // 手写 Debug：只输出每个字段是否配置（不展开内部选项），与各 `*ToolOptions` 的
@@ -273,11 +296,12 @@ impl std::fmt::Debug for ToolsOptions {
             .field("grep", &self.grep.is_some())
             .field("find", &self.find.is_some())
             .field("ls", &self.ls.is_some())
+            .field("notebook_edit", &self.notebook_edit.is_some())
             .finish()
     }
 }
 
-/// `Record<ToolName, ToolDef>`（键序 read/bash/powershell/edit/write/grep/find/ls）。
+/// `Record<ToolName, ToolDef>`（键序见 [`ToolName::ALL`]）。
 ///
 /// 用 `IndexMap` 保留插入顺序：键序在 TS 里可观察（对象键的枚举顺序）。下游
 /// （如 kiana-session 按迭代顺序重建注册表）依赖它；黄金测试不读取迭代顺序。
@@ -295,13 +319,20 @@ pub fn create_tool_definition(
     cwd: impl Into<String>,
     options: Option<ToolsOptions>,
 ) -> Result<ToolDefinition, ToolNameError> {
-    let name: ToolName = tool_name
-        .parse()
-        .map_err(|_: ToolNameError| ToolNameError {
-            name: tool_name.to_string(),
-        })?;
-    let mut options = options.unwrap_or_default();
-    Ok(match name {
+    let name = tool_name.parse()?;
+    Ok(builtin_tool_definition(
+        name,
+        cwd,
+        &mut options.unwrap_or_default(),
+    ))
+}
+
+fn builtin_tool_definition(
+    name: ToolName,
+    cwd: impl Into<String>,
+    options: &mut ToolsOptions,
+) -> ToolDefinition {
+    match name {
         ToolName::Read => create_read_tool_definition(cwd, options.read.take()),
         ToolName::Bash => create_bash_tool_definition(cwd, options.bash.take()),
         ToolName::PowerShell => create_power_shell_tool_definition(cwd, options.powershell.take()),
@@ -310,7 +341,11 @@ pub fn create_tool_definition(
         ToolName::Grep => create_grep_tool_definition(cwd, options.grep.take()),
         ToolName::Find => create_find_tool_definition(cwd, options.find.take()),
         ToolName::Ls => create_ls_tool_definition(cwd, options.ls.take()),
-    })
+        ToolName::NotebookEdit => {
+            create_notebook_edit_tool_definition(cwd, options.notebook_edit.take())
+        }
+        ToolName::Lsp => create_lsp_placeholder_definition(),
+    }
 }
 
 /// `createTool(toolName, cwd, options?)`。
@@ -323,22 +358,8 @@ pub fn create_tool(
     cwd: impl Into<String>,
     options: Option<ToolsOptions>,
 ) -> Result<AgentTool, ToolNameError> {
-    let name: ToolName = tool_name
-        .parse()
-        .map_err(|_: ToolNameError| ToolNameError {
-            name: tool_name.to_string(),
-        })?;
-    let mut options = options.unwrap_or_default();
-    Ok(match name {
-        ToolName::Read => create_read_tool(cwd, options.read.take()),
-        ToolName::Bash => create_bash_tool(cwd, options.bash.take()),
-        ToolName::PowerShell => create_power_shell_tool(cwd, options.powershell.take()),
-        ToolName::Edit => create_edit_tool(cwd, options.edit.take()),
-        ToolName::Write => create_write_tool(cwd, options.write.take()),
-        ToolName::Grep => create_grep_tool(cwd, options.grep.take()),
-        ToolName::Find => create_find_tool(cwd, options.find.take()),
-        ToolName::Ls => create_ls_tool(cwd, options.ls.take()),
-    })
+    create_tool_definition(tool_name, cwd, options)
+        .map(|definition| crate::definition::wrap_tool_definition(definition, None))
 }
 
 /// `createCodingToolDefinitions(cwd, options?)` → `[read, bash, edit, write]`。
@@ -377,49 +398,17 @@ pub fn create_read_only_tool_definitions(
 
 /// `createAllToolDefinitions(cwd, options?)`。
 ///
-/// 返回 8 个工具，键序为 read、bash、powershell、edit、write、grep、find、ls
-/// （[`ToolName::ALL`]）。黄金测试
-/// `all_tool_definitions_match_the_ts_golden_byte_for_byte` 逐字节比较整份定义 JSON。
+/// 返回按 [`ToolName::ALL`] 插入的全部 10 个工具。
 pub fn create_all_tool_definitions(
     cwd: impl Into<String>,
     options: Option<ToolsOptions>,
 ) -> ToolDefinitions {
     let cwd = cwd.into();
     let mut options = options.unwrap_or_default();
-    let mut definitions = IndexMap::new();
-    definitions.insert(
-        ToolName::Read,
-        create_read_tool_definition(cwd.clone(), options.read.take()),
-    );
-    definitions.insert(
-        ToolName::Bash,
-        create_bash_tool_definition(cwd.clone(), options.bash.take()),
-    );
-    definitions.insert(
-        ToolName::PowerShell,
-        create_power_shell_tool_definition(cwd.clone(), options.powershell.take()),
-    );
-    definitions.insert(
-        ToolName::Edit,
-        create_edit_tool_definition(cwd.clone(), options.edit.take()),
-    );
-    definitions.insert(
-        ToolName::Write,
-        create_write_tool_definition(cwd.clone(), options.write.take()),
-    );
-    definitions.insert(
-        ToolName::Grep,
-        create_grep_tool_definition(cwd.clone(), options.grep.take()),
-    );
-    definitions.insert(
-        ToolName::Find,
-        create_find_tool_definition(cwd.clone(), options.find.take()),
-    );
-    definitions.insert(
-        ToolName::Ls,
-        create_ls_tool_definition(cwd, options.ls.take()),
-    );
-    definitions
+    ToolName::ALL
+        .into_iter()
+        .map(|name| (name, builtin_tool_definition(name, &cwd, &mut options)))
+        .collect()
 }
 
 /// `createCodingTools(cwd, options?)` → `[read, bash, edit, write]`。
@@ -462,39 +451,15 @@ pub fn create_read_only_tools(
 /// 返回 [`Tools`]（`IndexMap<ToolName, AgentTool>`），键序与
 /// [`create_all_tool_definitions`] 相同；每个值都是投影后的 [`AgentTool`]。
 pub fn create_all_tools(cwd: impl Into<String>, options: Option<ToolsOptions>) -> Tools {
-    let cwd = cwd.into();
-    let mut options = options.unwrap_or_default();
-    let mut tools = IndexMap::new();
-    tools.insert(
-        ToolName::Read,
-        create_read_tool(cwd.clone(), options.read.take()),
-    );
-    tools.insert(
-        ToolName::Bash,
-        create_bash_tool(cwd.clone(), options.bash.take()),
-    );
-    tools.insert(
-        ToolName::PowerShell,
-        create_power_shell_tool(cwd.clone(), options.powershell.take()),
-    );
-    tools.insert(
-        ToolName::Edit,
-        create_edit_tool(cwd.clone(), options.edit.take()),
-    );
-    tools.insert(
-        ToolName::Write,
-        create_write_tool(cwd.clone(), options.write.take()),
-    );
-    tools.insert(
-        ToolName::Grep,
-        create_grep_tool(cwd.clone(), options.grep.take()),
-    );
-    tools.insert(
-        ToolName::Find,
-        create_find_tool(cwd.clone(), options.find.take()),
-    );
-    tools.insert(ToolName::Ls, create_ls_tool(cwd, options.ls.take()));
-    tools
+    create_all_tool_definitions(cwd, options)
+        .into_iter()
+        .map(|(name, definition)| {
+            (
+                name,
+                crate::definition::wrap_tool_definition(definition, None),
+            )
+        })
+        .collect()
 }
 
 /// 当前模型应看到的编辑工具名。
@@ -559,8 +524,7 @@ pub fn create_coding_tools_for_model(
 
 /// `createAllToolDefinitions` 的模型路由版本。
 ///
-/// 键序保持 `read, bash, powershell, edit|apply_patch, write, grep, find, ls`；启用
-/// apply_patch 的模型不会同时看到 edit。
+/// 键序见 [`ToolName::ALL`]。启用 apply_patch 的模型在 edit 槽使用 apply_patch。
 pub fn create_all_tool_definitions_for_model(
     cwd: impl Into<String>,
     options: Option<ToolsOptions>,
@@ -569,44 +533,13 @@ pub fn create_all_tool_definitions_for_model(
     apply_patch_options: Option<ApplyPatchToolOptions>,
 ) -> ToolDefinitions {
     let cwd = cwd.into();
-    let mut options = options.unwrap_or_default();
-    let mut definitions = IndexMap::new();
-    definitions.insert(
-        ToolName::Read,
-        create_read_tool_definition(cwd.clone(), options.read.take()),
-    );
-    definitions.insert(
-        ToolName::Bash,
-        create_bash_tool_definition(cwd.clone(), options.bash.take()),
-    );
-    definitions.insert(
-        ToolName::PowerShell,
-        create_power_shell_tool_definition(cwd.clone(), options.powershell.take()),
-    );
-    definitions.insert(
-        ToolName::Edit,
-        if should_expose_apply_patch(model, settings) {
-            create_apply_patch_tool_definition(cwd.clone(), apply_patch_options)
-        } else {
-            create_edit_tool_definition(cwd.clone(), options.edit.take())
-        },
-    );
-    definitions.insert(
-        ToolName::Write,
-        create_write_tool_definition(cwd.clone(), options.write.take()),
-    );
-    definitions.insert(
-        ToolName::Grep,
-        create_grep_tool_definition(cwd.clone(), options.grep.take()),
-    );
-    definitions.insert(
-        ToolName::Find,
-        create_find_tool_definition(cwd.clone(), options.find.take()),
-    );
-    definitions.insert(
-        ToolName::Ls,
-        create_ls_tool_definition(cwd, options.ls.take()),
-    );
+    let mut definitions = create_all_tool_definitions(&cwd, options);
+    if should_expose_apply_patch(model, settings) {
+        definitions.insert(
+            ToolName::Edit,
+            create_apply_patch_tool_definition(cwd, apply_patch_options),
+        );
+    }
     definitions
 }
 
@@ -629,6 +562,60 @@ pub fn create_all_tools_for_model(
         .collect()
 }
 
+// WP16-S8 replaces this executor with the configured language server integration.
+struct LspPlaceholder;
+
+impl ToolDefinitionExecute for LspPlaceholder {
+    fn execute<'a>(
+        &'a self,
+        _tool_call_id: &'a str,
+        _params: JsonValue,
+        _signal: Option<&'a CancellationToken>,
+        _on_update: Option<AgentToolUpdateCallback>,
+        _ctx: Arc<dyn ExtensionToolContextApi>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+        Box::pin(std::future::ready(Err(AgentToolError {
+            name: Some("LspServerNotFound".to_owned()),
+            message: "LSP server not found: configure tools.lsp.servers".to_owned(),
+            stack: None,
+        })))
+    }
+}
+
+fn create_lsp_placeholder_definition() -> ToolDefinition {
+    let renderers = crate::renderers::lsp_renderers();
+    ToolDefinition {
+        name: "lsp".to_owned(),
+        label: "lsp".to_owned(),
+        description:
+            "Query language servers for code intelligence. Requires a configured language server."
+                .to_owned(),
+        prompt_snippet: Some("Query configured language servers".to_owned()),
+        prompt_guidelines: None,
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string"},
+                "filePath": {"type": "string"}
+            }
+        }),
+        constrained_sampling: None,
+        render_shell: renderers.render_shell,
+        prepare_arguments: None,
+        output_schema: None,
+        exposure: None,
+        namespace: None,
+        reaches_tools: None,
+        annotations: None,
+        default_active: Some(false),
+        prepare_loadout: None,
+        execution_mode: None,
+        execute: Arc::new(LspPlaceholder),
+        render_call: renderers.render_call,
+        render_result: renderers.render_result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +630,7 @@ mod tests {
 
     #[test]
     fn all_tool_names_preserve_ts_order() {
+        // Kiana appends NotebookEdit and LSP after the original TS names.
         let names: Vec<&str> = ALL_TOOL_NAMES.iter().map(|name| name.as_str()).collect();
         assert_eq!(
             names,
@@ -654,8 +642,16 @@ mod tests {
                 "write",
                 "grep",
                 "find",
-                "ls"
+                "ls",
+                "notebook_edit",
+                "lsp",
             ]
         );
+        for name in ALL_TOOL_NAMES {
+            let wire = serde_json::json!(name.as_str());
+            assert_eq!(serde_json::to_value(name).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<ToolName>(wire).unwrap(), name);
+            assert_eq!(name.as_str().parse(), Ok(name));
+        }
     }
 }
