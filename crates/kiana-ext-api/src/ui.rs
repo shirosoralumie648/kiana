@@ -44,8 +44,8 @@
 //!
 //! # 失败模式与注意事项
 //!
-//! - 本层方法**不返回 `Result`**：失败用 `None`/`false`/空集合表达；唯一带错误文本的是
-//!   [`ExtensionUiContext::set_theme`]（返回 [`ThemeResult`]）。
+//! - [`ExtensionUiContext::ask_user`] 用 `Result` 区分无法询问与用户作答；其他对话框用
+//!   `None`/`false` 表达失败。
 //! - 异步方法返回 `LocalBoxFuture`（非 `Send`），必须在单线程 `LocalSet` 上 poll；
 //!   不要把它交给 `tokio::spawn`（编译期即要求 `Send`）。
 //! - [`ExtensionUiContext::theme`] 返回借用 `&Theme` 而不是 `Arc<Theme>`：实现必须保证该
@@ -67,6 +67,7 @@ use kiana_tui::autocomplete::AutocompleteProvider;
 use kiana_tui::components::editor::EditorTheme;
 use kiana_tui::editor_component::EditorComponent;
 use kiana_tui::tui::{Component, OverlayHandle, OverlayOptions, Tui};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::LocalBoxFuture;
@@ -90,6 +91,47 @@ pub struct ExtensionUIDialogOptions {
     /// 超时（毫秒）。
     pub timeout: Option<f64>,
 }
+
+/// 一组按展示顺序提问的问题。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AskUserRequest {
+    pub questions: Vec<AskUserPromptQuestion>,
+}
+
+/// 带标题芯片的单选或多选问题。UI 会为每题追加 Other。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AskUserPromptQuestion {
+    pub question: String,
+    pub header: String,
+    pub options: Vec<AskUserPromptOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// 一个普通选项及其可选的说明。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AskUserPromptOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// 一道题的答案。Other 文本单独返回，选中下标只指向请求里的普通选项。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskUserPromptAnswer {
+    pub selected_indices: Vec<usize>,
+    pub other: Option<String>,
+}
+
+/// 无交互式 UI 时的失败文案。
+pub const ASK_USER_REQUIRES_UI: &str = "AskUserQuestion requires an interactive UI";
+
+/// 取消或超时的失败文案。
+pub const ASK_USER_DECLINED: &str = "User declined to answer questions";
 
 /// per-tool 审批卡的作用域（第 12 周）。
 ///
@@ -523,11 +565,11 @@ impl std::fmt::Debug for OverlayOptionsOrFn {
 /// TS: `types.ts#ExtensionUIContext`。Rust 名按 `ARCHITECTURE.md` §5.2 冻结为
 /// `ExtensionUiContext`（不是 `ExtensionUIContext`）。
 ///
-/// 共 28 个成员：27 个方法 + 只读 [`ExtensionUiContext::theme`]；TS 的两个 `setWidget`
-/// 重载折叠为一个接收 [`WidgetContent`] 的方法（调用点的 `None` 表示 TS 的 `undefined`/清除）。
+/// TS 的两个 `setWidget` 重载折叠为一个接收 [`WidgetContent`] 的方法（调用点的
+/// `None` 表示 TS 的 `undefined`/清除）。
 ///
 /// 方法的行为契约（no-op 默认值、无 UI 时的返回值）由 `kiana-extensions`/`kiana-interactive`
-/// 实现；本 crate 只有声明。无 UI 时 `set_theme` 的默认结果是
+/// 实现。无 UI 时 `set_theme` 的默认结果是
 /// `{ success: false, error: "UI not available" }`（逐字）。
 ///
 /// # 为什么必须是对象安全的
@@ -546,6 +588,16 @@ impl std::fmt::Debug for OverlayOptionsOrFn {
 /// - 回调参数都带 `+ Send + Sync`，但返回值里的 `Box<dyn Component>` 是 `!Send`；
 ///   本仓库的交互式实现只在 TUI 线程调用这些工厂。
 pub trait ExtensionUiContext: Send + Sync {
+    /// 等待用户依次回答所有问题。取消或超时返回 [`ASK_USER_DECLINED`]。
+    /// 默认实现立即返回 [`ASK_USER_REQUIRES_UI`]。
+    fn ask_user(
+        &self,
+        _request: AskUserRequest,
+        _opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
+        Box::pin(async { Err(ASK_USER_REQUIRES_UI.into()) })
+    }
+
     /// 显示选择器并返回用户选择。
     ///
     /// TS: `select(title, options, opts?) => Promise<string | undefined>`；无 UI 时 `None`。

@@ -794,6 +794,7 @@ use setup::{
 mod accessors;
 mod agent_events;
 mod approval;
+mod ask_user;
 pub use approval::AUTO_APPROVE_REASON;
 pub(crate) use approval::with_shell_command_prefix;
 use approval::{

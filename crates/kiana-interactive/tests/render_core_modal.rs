@@ -40,6 +40,7 @@ fn localized_modal_headers_and_hints_follow_the_translator() {
         AskUserQuestion::Single {
             prompt: "One".to_string(),
             options: vec![AskUserOption::new("A")],
+            allow_other: false,
         },
         AskUserQuestion::YesNo {
             prompt: "Two".to_string(),
@@ -207,6 +208,7 @@ fn ask_user_single_select() {
     arbiter.enqueue_ask_user(AskUserDialog::new(vec![AskUserQuestion::Single {
         prompt: "Pick one".to_string(),
         options: vec![AskUserOption::new("A"), AskUserOption::new("B")],
+        allow_other: false,
     }]));
     assert_eq!(arbiter.active_kind(), Some(ModalKind::AskUser));
     let _ = arbiter.route_input(InputEvent::Key(ModalKey::Down));
@@ -351,6 +353,7 @@ fn ask_user_multiple_questions_advance() {
         AskUserQuestion::Single {
             prompt: "One".to_string(),
             options: vec![AskUserOption::new("A")],
+            allow_other: false,
         },
         AskUserQuestion::YesNo {
             prompt: "Two".to_string(),

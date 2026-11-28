@@ -1,0 +1,10 @@
+---
+source: crates/kiana-interactive/tests/components_ask_user.rs
+expression: "dialog.render_lines(80).join(\"\\n\")"
+---
+Question 1/2  [Checks]
+Which checks should we run?
+  [x] Lint
+  [x] Tests
+> Other: 自定义
+Enter submit

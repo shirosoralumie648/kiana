@@ -69,9 +69,8 @@
 //!   独立的 drain 任务，**跨上下文的请求没有全局顺序**。
 //! * drain 任务自己持有一个 `sender` 克隆，所以外部把上下文全部 drop 后通道也不会关闭，
 //!   任务会一直等待，直到所属任务/LocalSet 结束。
-//! * `reset_extension_ui` 只 dispose 组件、清空栈与 `custom` 表，**不 resolve** 等待中的
-//!   responder——被 reset 掉的对话框 Promise 永远挂起（测试
-//!   `reset_extension_ui_leaves_pending_dialogs_unresolved` 锁定该行为）。
+//! * `reset_extension_ui` 清空对话框栈。AskUserQuestion 的应答端随组件关闭；普通扩展对话框的
+//!   responder 仍然保留（测试 `reset_extension_ui_leaves_pending_dialogs_unresolved`）。
 //! * oneshot 发送端因故被 drop 时，接收端按默认值恢复：`select` / `input` / `editor` 得到
 //!   `None`，`confirm` 得到 `false`，`custom` 得到擦除后的 `()`。
 //! * 主题尚未初始化时 `theme()` 不 panic，而是退回内建 `dark`（`global_theme` 的
@@ -95,10 +94,11 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::ui::{
-    AutocompleteProviderFactory, CustomDoneFn, CustomFactory, CustomOptions, EditorFactory,
-    ExtensionUIDialogOptions, ExtensionUiContext, ExtensionWidgetOptions, FooterFactory,
-    HeaderFactory, NotifyKind, OverlayOptionsOrFn, PermissionCardChoice, PermissionCardRequest,
-    PermissionScopeKind, TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult, WidgetContent,
+    ASK_USER_DECLINED, AskUserPromptAnswer, AskUserRequest, AutocompleteProviderFactory,
+    CustomDoneFn, CustomFactory, CustomOptions, EditorFactory, ExtensionUIDialogOptions,
+    ExtensionUiContext, ExtensionWidgetOptions, FooterFactory, HeaderFactory, NotifyKind,
+    OverlayOptionsOrFn, PermissionCardChoice, PermissionCardRequest, PermissionScopeKind,
+    TerminalInputHandler, ThemeInfo, ThemeOrName, ThemeResult, WidgetContent,
     WorkingIndicatorOptions,
 };
 use kiana_theme::theme::Theme;
@@ -116,7 +116,10 @@ use crate::render_core::approval::{
     ApprovalCard, ApprovalDecision, ApprovalRequest, ApprovalScope,
 };
 use crate::render_core::i18n::Translator;
-use crate::render_core::modal::{InputEvent, ModalArbiter, ModalKey, ModalResolution, Routed};
+use crate::render_core::modal::{
+    AskUserAnswer, AskUserDialog, AskUserOption, AskUserQuestion, InputEvent, ModalArbiter,
+    ModalKey, ModalResolution, Routed,
+};
 use crate::tui_renderer::SharedComponentProxy;
 
 use self::widgets::{current_theme_arc, shared_from_boxed, tui_arc};
@@ -556,6 +559,148 @@ impl Component for ApprovalQueueComponent {
     }
 }
 
+type AskUserReply = tokio::sync::oneshot::Sender<Vec<AskUserPromptAnswer>>;
+
+/// 同一交互会话的提问共用一个栈位，响应端的顺序与仲裁器一致。
+struct AskUserQueueComponent {
+    arbiter: ModalArbiter,
+    pending: indexmap::IndexMap<u64, AskUserReply>,
+    on_drained: Box<dyn Fn()>,
+}
+
+impl AskUserQueueComponent {
+    fn from_component(component: &mut dyn Component) -> Option<&mut Self> {
+        component.as_any_mut()?.downcast_mut()
+    }
+
+    fn enqueue(&mut self, token: u64, request: AskUserRequest, reply: AskUserReply) {
+        let (headers, questions) = request
+            .questions
+            .into_iter()
+            .map(|question| {
+                let options = question
+                    .options
+                    .into_iter()
+                    .map(|option| AskUserOption {
+                        label: option.label,
+                        description: option.description,
+                    })
+                    .collect();
+                let dialog_question = if question.multi_select {
+                    AskUserQuestion::Multi {
+                        prompt: question.question,
+                        options,
+                        allow_all: false,
+                        allow_other: true,
+                    }
+                } else {
+                    AskUserQuestion::Single {
+                        prompt: question.question,
+                        options,
+                        allow_other: true,
+                    }
+                };
+                (question.header, dialog_question)
+            })
+            .unzip();
+        self.pending.insert(token, reply);
+        self.arbiter
+            .enqueue_ask_user(AskUserDialog::new(questions).with_headers(headers));
+    }
+
+    fn cancel(&mut self, token: u64) {
+        if let Some((position, _, _)) = self.pending.shift_remove_full(&token) {
+            self.arbiter.remove_ask_user_at(position);
+        }
+    }
+
+    fn handle_key(&mut self, key: ModalKey) {
+        let answers = match self.arbiter.route_input(InputEvent::Key(key)) {
+            Routed::Modal(Some(ModalResolution::AskUser(answers))) => Some(answers),
+            Routed::Modal(None) if key == ModalKey::Escape => None,
+            _ => return,
+        };
+        let Some((_, reply)) = self.pending.shift_remove_index(0) else {
+            return;
+        };
+        if self.pending.is_empty() {
+            (self.on_drained)();
+        }
+        if let Some(answers) = answers.and_then(prompt_answers) {
+            let _ = reply.send(answers);
+        }
+    }
+}
+
+fn prompt_answers(answers: Vec<AskUserAnswer>) -> Option<Vec<AskUserPromptAnswer>> {
+    answers
+        .into_iter()
+        .map(|answer| match answer {
+            AskUserAnswer::Single { index, other, .. } => Some(AskUserPromptAnswer {
+                selected_indices: index.into_iter().collect(),
+                other,
+            }),
+            AskUserAnswer::Multi { indices, other, .. } => Some(AskUserPromptAnswer {
+                selected_indices: indices,
+                other,
+            }),
+            AskUserAnswer::Text(_) | AskUserAnswer::YesNo(_) => None,
+        })
+        .collect()
+}
+
+impl Component for AskUserQueueComponent {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        self.arbiter.render_for(width, super::screen_reader())
+    }
+
+    fn handle_input(&mut self, data: &str) {
+        use kiana_tui::keys::{decode_printable_key, parse_key};
+        use kiana_tui::stdin::{BRACKETED_PASTE_END, BRACKETED_PASTE_START};
+
+        let key = match parse_key(data).as_deref() {
+            Some("up") => Some(ModalKey::Up),
+            Some("down") => Some(ModalKey::Down),
+            Some("enter") => Some(ModalKey::Enter),
+            Some("escape") => Some(ModalKey::Escape),
+            Some("space") => Some(ModalKey::Space),
+            Some("backspace") => Some(ModalKey::Backspace),
+            _ if data == "\n" => Some(ModalKey::Enter),
+            _ => None,
+        };
+        if let Some(key) = key {
+            self.handle_key(key);
+            return;
+        }
+        let printable = decode_printable_key(data);
+        let paste = data
+            .strip_prefix(BRACKETED_PASTE_START)
+            .and_then(|text| text.strip_suffix(BRACKETED_PASTE_END));
+        let text = paste.or(printable.as_deref()).unwrap_or(data);
+        if text.chars().any(char::is_control) {
+            return;
+        }
+        if text.chars().count() == 1
+            || self
+                .arbiter
+                .active_ask_user_mut()
+                .is_some_and(|dialog| dialog.is_editing_other())
+        {
+            for character in text.chars() {
+                self.handle_key(ModalKey::Char(character));
+            }
+        }
+    }
+
+    fn handles_input(&self) -> bool {
+        true
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+}
+
 /// 进程级自增 token 源。
 ///
 /// 每个请求（对话框、custom）都拿一个全新 token 作为 `responders` / `dialogs` / `custom`
@@ -637,6 +782,15 @@ enum UiRequest {
     PermissionCard {
         token: u64,
         request: PermissionCardRequest,
+    },
+    /// 提问的响应端与请求一起移交 UI 线程。
+    AskUser {
+        token: u64,
+        request: AskUserRequest,
+        reply: AskUserReply,
+    },
+    CancelAskUser {
+        token: u64,
     },
 }
 
@@ -766,7 +920,68 @@ async fn await_select(
     receiver.await.unwrap_or(None)
 }
 
+struct CancelAskUserOnDrop {
+    sender: tokio::sync::mpsc::UnboundedSender<UiMessage>,
+    token: u64,
+}
+
+impl Drop for CancelAskUserOnDrop {
+    fn drop(&mut self) {
+        let _ = self
+            .sender
+            .send(UiMessage::Request(UiRequest::CancelAskUser {
+                token: self.token,
+            }));
+    }
+}
+
 impl ExtensionUiContext for InteractiveUiContext {
+    fn ask_user(
+        &self,
+        request: AskUserRequest,
+        opts: Option<ExtensionUIDialogOptions>,
+    ) -> LocalBoxFuture<'_, Result<Vec<AskUserPromptAnswer>, String>> {
+        let sender = self.envelope_sender();
+        Box::pin(async move {
+            let ExtensionUIDialogOptions { signal, timeout } = opts.unwrap_or_default();
+            if signal.as_ref().is_some_and(|signal| signal.is_cancelled()) {
+                return Err(ASK_USER_DECLINED.into());
+            }
+            let timeout = timeout
+                .filter(|millis| *millis > 0.0)
+                .and_then(|millis| std::time::Duration::try_from_secs_f64(millis / 1000.0).ok());
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let token = next_token();
+            sender
+                .send(UiMessage::Request(UiRequest::AskUser {
+                    token,
+                    request,
+                    reply,
+                }))
+                .map_err(|_| ASK_USER_DECLINED.to_string())?;
+            // 放弃等待也必须移除请求，包括仍在仲裁器中排队的请求。
+            let _close = CancelAskUserOnDrop { sender, token };
+            let cancelled = async move {
+                match signal {
+                    Some(signal) => signal.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let timed_out = async move {
+                match timeout {
+                    Some(timeout) => tokio::time::sleep(timeout).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancelled => Err(ASK_USER_DECLINED.into()),
+                () = timed_out => Err(ASK_USER_DECLINED.into()),
+                result = response => result.map_err(|_| ASK_USER_DECLINED.to_string()),
+            }
+        })
+    }
+
     fn select(
         &self,
         title: &str,
@@ -1547,6 +1762,78 @@ impl InteractiveMode {
                 message: translator.t("approval.title", &[]),
             }),
         );
+    }
+
+    fn ask_user_queue(&self) -> Option<SharedComponent> {
+        self.inner
+            .borrow()
+            .extension_dialogs
+            .iter()
+            .map(|dialog| &dialog.component)
+            .find(|component| {
+                AskUserQueueComponent::from_component(&mut *component.borrow_mut()).is_some()
+            })
+            .cloned()
+    }
+
+    fn begin_ask_user(&mut self, token: u64, request: AskUserRequest, reply: AskUserReply) {
+        if reply.is_closed() || request.questions.is_empty() {
+            return;
+        }
+        if let Some(component) = self.ask_user_queue() {
+            if let Some(queue) = AskUserQueueComponent::from_component(&mut *component.borrow_mut())
+            {
+                queue.enqueue(token, request, reply);
+            }
+            self.request_render();
+            return;
+        }
+
+        let weak = self.downgrade();
+        let on_drained = Box::new(move || {
+            // 输入回调返回后再移除组件，保证编辑器槽的代理已结束分发。
+            let weak = weak.clone();
+            tokio::task::spawn_local(async move {
+                if let Some(inner) = weak.upgrade() {
+                    InteractiveMode { inner }.finish_ask_user(None);
+                }
+            });
+        });
+        let mut arbiter = ModalArbiter::new();
+        arbiter.set_translator(self.inner.borrow().render_core_host.translator());
+        let mut queue = AskUserQueueComponent {
+            arbiter,
+            pending: indexmap::IndexMap::new(),
+            on_drained,
+        };
+        queue.enqueue(token, request, reply);
+        self.push_extension_dialog(
+            Rc::new(RefCell::new(queue)),
+            Some(BlockedStatus {
+                kind: kiana_tui::terminal_colors::ProgramStatusKind::Question,
+                message: "AskUserQuestion".to_string(),
+            }),
+        );
+    }
+
+    fn finish_ask_user(&mut self, cancel_token: Option<u64>) {
+        let Some(component) = self.ask_user_queue() else {
+            return;
+        };
+        let drained = {
+            let mut component = component.borrow_mut();
+            let Some(queue) = AskUserQueueComponent::from_component(&mut *component) else {
+                return;
+            };
+            if let Some(token) = cancel_token {
+                queue.cancel(token);
+            }
+            queue.pending.is_empty()
+        };
+        if drained {
+            self.remove_extension_dialog(&component);
+        }
+        self.request_render();
     }
 
     /// 对话框创建：多行编辑器（`ExtensionUiContext::editor`）。
@@ -2707,6 +2994,14 @@ fn process_request(
         UiRequest::PermissionCard { token, request } => {
             mode.begin_permission_card(token, request);
         }
+        UiRequest::AskUser {
+            token,
+            request,
+            reply,
+        } => {
+            mode.begin_ask_user(token, request, reply);
+        }
+        UiRequest::CancelAskUser { token } => mode.finish_ask_user(Some(token)),
     }
 }
 
@@ -2724,6 +3019,16 @@ impl InteractiveMode {
     /// 当前扩展对话框栈深度。
     pub fn test_dialog_count(&self) -> usize {
         self.inner.borrow().extension_dialogs.len()
+    }
+
+    /// 当前提问请求数，包含显示中的对话框和等待中的请求。
+    pub fn test_ask_user_request_count(&self) -> usize {
+        self.ask_user_queue()
+            .and_then(|component| {
+                AskUserQueueComponent::from_component(&mut *component.borrow_mut())
+                    .map(|queue| queue.pending.len())
+            })
+            .unwrap_or_default()
     }
 
     /// 渲染第 `index` 个对话框并去掉 ANSI。

@@ -12,7 +12,7 @@
 //! # ask-user
 //!
 //! [`AskUserQuestion`] 支持：
-//! * 单选（`Single`）；
+//! * 单选（`Single`，可启用 `Other` 自定义文本）；
 //! * 多选（`Multi`，含 `All` 全选与 `Other` 自定义文本）；
 //! * 纯文本（`Text`）；
 //! * 是/否（`YesNo`，默认值可配置）。
@@ -126,6 +126,8 @@ pub enum AskUserQuestion {
         prompt: String,
         /// 选项。
         options: Vec<AskUserOption>,
+        /// 是否提供 Other（默认关闭）。
+        allow_other: bool,
     },
     /// 多选。
     Multi {
@@ -207,10 +209,12 @@ struct QuestionState {
 #[derive(Clone, Debug)]
 pub struct AskUserDialog {
     questions: Vec<AskUserQuestion>,
+    headers: Vec<String>,
     states: Vec<QuestionState>,
     answers: Vec<Option<AskUserAnswer>>,
     current: usize,
     cancelled: bool,
+    missing_answer: bool,
 }
 
 impl AskUserDialog {
@@ -220,14 +224,13 @@ impl AskUserDialog {
             .iter()
             .map(|question| {
                 let option_count = match question {
-                    AskUserQuestion::Single { options, .. } => options.len(),
                     AskUserQuestion::Multi {
                         options,
                         allow_all,
                         allow_other,
                         ..
                     } => options.len() + usize::from(*allow_all) + usize::from(*allow_other),
-                    AskUserQuestion::Text { .. } | AskUserQuestion::YesNo { .. } => 1,
+                    _ => 0,
                 };
                 let yes = matches!(
                     question,
@@ -249,11 +252,25 @@ impl AskUserDialog {
         let answers = vec![None; questions.len()];
         Self {
             questions,
+            headers: Vec::new(),
             states,
             answers,
             current: 0,
             cancelled: false,
+            missing_answer: false,
         }
+    }
+
+    /// 按问题顺序添加标题芯片。
+    pub fn with_headers(mut self, headers: Vec<String>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub(crate) fn is_editing_other(&self) -> bool {
+        self.states
+            .get(self.current)
+            .is_some_and(|state| state.other_active)
     }
 
     /// 当前问题下标。
@@ -290,25 +307,45 @@ impl AskUserDialog {
             self.cancelled = true;
             return None;
         }
-        let question = self.questions[self.current].clone();
+        let question = &self.questions[self.current];
         let state = &mut self.states[self.current];
-        match &question {
-            AskUserQuestion::Single { options, .. } => match key {
-                ModalKey::Up => state.cursor = state.cursor.saturating_sub(1),
+        let editing_other = state.other_active;
+        let answer = match question {
+            AskUserQuestion::Single { .. } if editing_other => {
+                edit_text(&mut state.other_text, key);
+                let other = state.other_text.trim();
+                (key == ModalKey::Enter && !other.is_empty()).then(|| AskUserAnswer::Single {
+                    index: None,
+                    label: "Other".to_string(),
+                    other: Some(other.to_string()),
+                })
+            }
+            AskUserQuestion::Single {
+                options,
+                allow_other,
+                ..
+            } => match key {
+                ModalKey::Up => {
+                    state.cursor = state.cursor.saturating_sub(1);
+                    None
+                }
                 ModalKey::Down => {
-                    state.cursor = (state.cursor + 1).min(options.len().saturating_sub(1));
+                    let rows = options.len() + usize::from(*allow_other);
+                    state.cursor = (state.cursor + 1).min(rows.saturating_sub(1));
+                    None
                 }
-                ModalKey::Enter => {
-                    if let Some(option) = options.get(state.cursor) {
-                        self.answers[self.current] = Some(AskUserAnswer::Single {
-                            index: Some(state.cursor),
-                            label: option.label.clone(),
-                            other: None,
-                        });
-                        self.advance();
-                    }
+                ModalKey::Enter if *allow_other && state.cursor == options.len() => {
+                    state.other_active = true;
+                    None
                 }
-                _ => {}
+                ModalKey::Enter => options
+                    .get(state.cursor)
+                    .map(|option| AskUserAnswer::Single {
+                        index: Some(state.cursor),
+                        label: option.label.clone(),
+                        other: None,
+                    }),
+                _ => None,
             },
             AskUserQuestion::Multi {
                 options,
@@ -317,116 +354,77 @@ impl AskUserDialog {
                 ..
             } => {
                 let all_index = options.len();
-                let other_index = options.len() + usize::from(*allow_all);
-                let total_rows =
-                    options.len() + usize::from(*allow_all) + usize::from(*allow_other);
-                if state.other_active {
-                    match key {
-                        ModalKey::Char(character) => state.other_text.push(character),
-                        ModalKey::Space => state.other_text.push(' '),
-                        ModalKey::Backspace => {
-                            state.other_text.pop();
-                        }
-                        ModalKey::Enter => {
-                            let indices: Vec<usize> = state
-                                .selected
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(index, selected)| {
-                                    (*selected && index < options.len()).then_some(index)
-                                })
-                                .collect();
-                            let labels = indices
-                                .iter()
-                                .filter_map(|index| {
-                                    options.get(*index).map(|option| option.label.clone())
-                                })
-                                .collect();
-                            let other = (!state.other_text.trim().is_empty())
-                                .then(|| state.other_text.trim().to_string());
-                            self.answers[self.current] = Some(AskUserAnswer::Multi {
-                                indices,
-                                labels,
-                                other,
-                            });
-                            self.advance();
-                        }
-                        _ => {}
-                    }
+                let other_index = all_index + usize::from(*allow_all);
+                if editing_other {
+                    edit_text(&mut state.other_text, key);
                 } else {
                     match key {
                         ModalKey::Up => state.cursor = state.cursor.saturating_sub(1),
                         ModalKey::Down => {
-                            if total_rows > 0 {
-                                state.cursor = (state.cursor + 1).min(total_rows - 1);
-                            }
+                            let rows = other_index + usize::from(*allow_other);
+                            state.cursor = (state.cursor + 1).min(rows.saturating_sub(1));
                         }
-                        ModalKey::Space => {
-                            if state.cursor < options.len() {
-                                state.selected[state.cursor] = !state.selected[state.cursor];
-                            } else if *allow_all && state.cursor == all_index {
-                                let all_selected = state.selected.iter().all(|value| *value);
-                                state.selected.fill(!all_selected);
-                            } else if *allow_other && state.cursor == other_index {
-                                state.other_active = true;
-                            }
+                        ModalKey::Space if state.cursor < options.len() => {
+                            state.selected[state.cursor] = !state.selected[state.cursor];
                         }
-                        ModalKey::Char('a') | ModalKey::Char('A') if *allow_all => {
-                            state.selected.fill(true);
+                        ModalKey::Space if *allow_all && state.cursor == all_index => {
+                            let all_selected = state.selected.iter().all(|value| *value);
+                            state.selected.fill(!all_selected);
                         }
-                        ModalKey::Char('o') | ModalKey::Char('O') if *allow_other => {
+                        ModalKey::Space if *allow_other && state.cursor == other_index => {
                             state.other_active = true;
                         }
-                        ModalKey::Enter => {
-                            let indices: Vec<usize> = state
-                                .selected
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(index, selected)| {
-                                    (*selected && index < options.len()).then_some(index)
-                                })
-                                .collect();
-                            let labels = indices
-                                .iter()
-                                .filter_map(|index| {
-                                    options.get(*index).map(|option| option.label.clone())
-                                })
-                                .collect();
-                            let other = (!state.other_text.trim().is_empty())
-                                .then(|| state.other_text.trim().to_string());
-                            self.answers[self.current] = Some(AskUserAnswer::Multi {
-                                indices,
-                                labels,
-                                other,
-                            });
-                            self.advance();
+                        ModalKey::Char('a' | 'A') if *allow_all => state.selected.fill(true),
+                        ModalKey::Char('o' | 'O') if *allow_other => {
+                            state.cursor = other_index;
+                            state.other_active = true;
                         }
                         _ => {}
                     }
                 }
+                if key == ModalKey::Enter {
+                    let (indices, labels): (Vec<_>, Vec<_>) = options
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| state.selected[*index])
+                        .map(|(index, option)| (index, option.label.clone()))
+                        .unzip();
+                    let other = state.other_text.trim();
+                    (!indices.is_empty() || !other.is_empty()).then(|| AskUserAnswer::Multi {
+                        indices,
+                        labels,
+                        other: (!other.is_empty()).then(|| other.to_string()),
+                    })
+                } else {
+                    None
+                }
             }
             AskUserQuestion::Text { .. } => match key {
-                ModalKey::Char(character) => state.text.push(character),
-                ModalKey::Space => state.text.push(' '),
-                ModalKey::Backspace => {
-                    state.text.pop();
+                ModalKey::Enter => Some(AskUserAnswer::Text(state.text.clone())),
+                _ => {
+                    edit_text(&mut state.text, key);
+                    None
                 }
-                ModalKey::Enter => {
-                    self.answers[self.current] = Some(AskUserAnswer::Text(state.text.clone()));
-                    self.advance();
-                }
-                _ => {}
             },
             AskUserQuestion::YesNo { .. } => match key {
-                ModalKey::Char('y') | ModalKey::Char('Y') | ModalKey::Up => state.yes = true,
-                ModalKey::Char('n') | ModalKey::Char('N') | ModalKey::Down => state.yes = false,
-                ModalKey::Space => state.yes = !state.yes,
-                ModalKey::Enter => {
-                    self.answers[self.current] = Some(AskUserAnswer::YesNo(state.yes));
-                    self.advance();
+                ModalKey::Enter => Some(AskUserAnswer::YesNo(state.yes)),
+                _ => {
+                    match key {
+                        ModalKey::Char('y' | 'Y') | ModalKey::Up => state.yes = true,
+                        ModalKey::Char('n' | 'N') | ModalKey::Down => state.yes = false,
+                        ModalKey::Space => state.yes = !state.yes,
+                        _ => {}
+                    }
+                    None
                 }
-                _ => {}
             },
+        };
+        self.missing_answer = false;
+        if let Some(answer) = answer {
+            self.answers[self.current] = Some(answer);
+            self.advance();
+        } else if key == ModalKey::Enter {
+            self.missing_answer = editing_other || !state.other_active;
         }
         if self.is_finished() {
             Some(self.collect())
@@ -460,7 +458,7 @@ impl AskUserDialog {
             return Vec::new();
         };
         let state = &self.states[self.current];
-        let header = match translator {
+        let mut header = match translator {
             Some(translator) => translator.t(
                 "modal.question_position",
                 &[
@@ -470,16 +468,31 @@ impl AskUserDialog {
             ),
             None => format!("Question {}/{}", self.current + 1, self.total()),
         };
+        if let Some(chip) = self
+            .headers
+            .get(self.current)
+            .filter(|chip| !chip.is_empty())
+        {
+            header.push_str(&format!("  [{chip}]"));
+        }
         let mut lines = vec![header, question.prompt().to_string()];
         let submit_hint = |translator: Option<&Translator>| match translator {
             Some(translator) => translator.t("modal.submit_hint", &[]),
             None => "Enter submit".to_string(),
         };
         match question {
-            AskUserQuestion::Single { options, .. } => {
+            AskUserQuestion::Single {
+                options,
+                allow_other,
+                ..
+            } => {
                 for (index, option) in options.iter().enumerate() {
                     let marker = if index == state.cursor { ">" } else { " " };
-                    lines.push(format!("{marker} {}. {}", index + 1, option.label));
+                    lines.push(option_line(format!("{marker} {}.", index + 1), option));
+                }
+                if *allow_other {
+                    lines.push(other_line(state, options.len()));
+                    lines.push(submit_hint(translator));
                 }
             }
             AskUserQuestion::Multi {
@@ -491,7 +504,7 @@ impl AskUserDialog {
                 for (index, option) in options.iter().enumerate() {
                     let marker = if index == state.cursor { ">" } else { " " };
                     let checked = if state.selected[index] { "x" } else { " " };
-                    lines.push(format!("{marker} [{checked}] {}", option.label));
+                    lines.push(option_line(format!("{marker} [{checked}]"), option));
                 }
                 if *allow_all {
                     let index = options.len();
@@ -499,13 +512,19 @@ impl AskUserDialog {
                     lines.push(format!("{marker} All"));
                 }
                 if *allow_other {
-                    let index = options.len() + usize::from(*allow_all);
-                    let marker = if index == state.cursor { ">" } else { " " };
-                    lines.push(format!("{marker} Other: {}", state.other_text));
+                    lines.push(other_line(state, options.len() + usize::from(*allow_all)));
                 }
-                lines.push(match translator {
-                    Some(translator) => translator.t("modal.multi_select_hint", &[]),
-                    None => "Space toggle, a select all, o other, Enter submit".to_string(),
+                lines.push(if state.other_active {
+                    submit_hint(translator)
+                } else if *allow_all {
+                    match translator {
+                        Some(translator) => translator.t("modal.multi_select_hint", &[]),
+                        None => "Space toggle, a select all, o other, Enter submit".to_string(),
+                    }
+                } else if *allow_other {
+                    "Space toggle, o other, Enter submit".to_string()
+                } else {
+                    "Space toggle, Enter submit".to_string()
                 });
             }
             AskUserQuestion::Text { placeholder, .. } => {
@@ -522,11 +541,48 @@ impl AskUserDialog {
                 ));
             }
         }
+        if self.missing_answer {
+            lines.push("Please answer all questions".to_string());
+        }
         lines
             .into_iter()
             .map(|line| truncate_to_width(&line, width, "...", false))
             .collect()
     }
+}
+
+fn edit_text(text: &mut String, key: ModalKey) {
+    match key {
+        ModalKey::Char(character) => text.push(character),
+        ModalKey::Space => text.push(' '),
+        ModalKey::Backspace => {
+            text.pop();
+        }
+        _ => {}
+    }
+}
+
+fn option_line(mut prefix: String, option: &AskUserOption) -> String {
+    prefix.push(' ');
+    prefix.push_str(&option.label);
+    if let Some(description) = option.description.as_ref().filter(|text| !text.is_empty()) {
+        prefix.push_str(" — ");
+        prefix.push_str(description);
+    }
+    prefix
+}
+
+fn other_line(state: &QuestionState, index: usize) -> String {
+    let marker = if index == state.cursor { ">" } else { " " };
+    if !state.other_active {
+        return format!("{marker} Other");
+    }
+    let text = if state.other_text.is_empty() {
+        "Type an answer"
+    } else {
+        &state.other_text
+    };
+    format!("{marker} Other: {text}")
 }
 
 /// 设置 modal（最小占位；真正内容由接线层提供）。
@@ -647,6 +703,20 @@ impl ModalArbiter {
     pub fn enqueue_ask_user(&mut self, dialog: AskUserDialog) {
         self.ask_users.push_back(dialog);
         self.promote_if_idle();
+    }
+
+    /// 按队列位置取消 ask-user，位置从当前活动的问题对话框开始计算。
+    pub(crate) fn remove_ask_user_at(&mut self, position: usize) {
+        if self.active_kind() == Some(ModalKind::AskUser) {
+            if position == 0 {
+                self.active = None;
+                self.promote_if_idle();
+            } else {
+                let _ = self.ask_users.remove(position - 1);
+            }
+        } else {
+            let _ = self.ask_users.remove(position);
+        }
     }
 
     /// 打开设置 modal（抢占当前 modal，但不丢队列）。
