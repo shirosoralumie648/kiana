@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::types::{AgentToolResult, AgentToolUpdateCallback, BoxFuture};
 use kiana_ai::types::{JsonValue, Model, Usage};
-use kiana_hooks::{HookError, HookEvent, HookInput, HookOutcome};
+use kiana_hooks::{HookError, HookEvent, HookInput, HookOutcome, ParsedStdout, parse_stdout};
 use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRequest};
 use tokio_util::sync::CancellationToken;
 
@@ -97,6 +97,7 @@ pub struct SubagentParentContext {
         std::collections::BTreeMap<String, kiana_ext_api::tool_types::ToolAnnotations>,
     pub(crate) run_hook: Option<RunHook>,
     pub(crate) hook_transcript_path: Option<String>,
+    pub(crate) notify_hook_warning: Option<Arc<dyn Fn(HookEvent, String) + Send + Sync>>,
 }
 
 type RunHook = Arc<
@@ -146,6 +147,7 @@ impl SubagentParentContext {
             mcp_annotations: std::collections::BTreeMap::new(),
             run_hook: None,
             hook_transcript_path: None,
+            notify_hook_warning: None,
         }
     }
 
@@ -668,6 +670,54 @@ impl SubagentRuntime {
     /// 父上下文（cwd 可能是隔离工作区）。
     pub fn parent(&self) -> &SubagentParentContext {
         &self.parent
+    }
+
+    pub(super) async fn start_hook_context(&self, cancel: &CancellationToken) -> Option<String> {
+        let hooks = self.tool_hooks.as_ref()?;
+        let mut input = hooks.input.clone();
+        input.hook_event_name = HookEvent::SubagentStart;
+        let mut outcome = hooks.run_lifecycle(input, cancel).await?;
+
+        if outcome.runs.iter().any(|run| run.exit_code == Some(2)) {
+            // 共享执行器也聚合 exit 2 的 JSON 上下文。启动事件只注入成功的输出。
+            outcome.additional_context = outcome
+                .runs
+                .iter()
+                .filter(|run| {
+                    !run.asynchronous
+                        && (run.exit_code == Some(0) || matches!(run.http_status, Some(200..=299)))
+                })
+                .filter_map(|run| match parse_stdout(&run.stdout) {
+                    ParsedStdout::Plain(text) if run.exit_code == Some(0) => Some(text),
+                    ParsedStdout::Json(json) => json
+                        .hook_specific_output
+                        .filter(|output| {
+                            output
+                                .hook_event_name
+                                .as_deref()
+                                .is_none_or(|name| name == HookEvent::SubagentStart.as_str())
+                        })
+                        .and_then(|output| output.additional_context),
+                    _ => None,
+                })
+                .collect();
+        }
+        outcome.additional_context_xml()
+    }
+
+    pub(super) async fn stop_hook_feedback(
+        &self,
+        active: bool,
+        last_assistant_message: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let hooks = self.tool_hooks.as_ref()?;
+        let mut input = hooks.input.clone().with_stop_hook_active(active);
+        input.hook_event_name = HookEvent::SubagentStop;
+        input.agent_transcript_path = self.session_file();
+        input.last_assistant_message = last_assistant_message.map(str::to_owned);
+        let outcome = hooks.run_lifecycle(input, cancel).await?;
+        outcome.blocking_error().map(str::to_owned)
     }
 
     /// 有效工具表。
@@ -1280,6 +1330,21 @@ impl SubagentRuntime {
 pub(super) struct SubagentToolHooks {
     run: RunHook,
     input: HookInput,
+}
+
+impl SubagentToolHooks {
+    async fn run_lifecycle(
+        &self,
+        input: HookInput,
+        cancel: &CancellationToken,
+    ) -> Option<HookOutcome> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            // 父会话回调负责报告执行错误。
+            outcome = (self.run)(input) => outcome.ok().flatten(),
+        }
+    }
 }
 
 pub(super) struct SubagentToolCall<'a> {

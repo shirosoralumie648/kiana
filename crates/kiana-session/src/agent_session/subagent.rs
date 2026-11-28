@@ -53,21 +53,28 @@ impl AgentSession {
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools);
         let hook_runtime = Arc::clone(&self.core.hook_runtime);
         let listeners = Arc::clone(&self.core.event_listeners);
+        let notify_warning = Arc::new(move |event: HookEvent, message| {
+            dispatch_session_event(
+                &listeners,
+                AgentSessionEvent::HookNotification {
+                    message,
+                    level: "warning".to_owned(),
+                    hook_event: event.as_str().to_owned(),
+                },
+            );
+        });
+        context.notify_hook_warning = Some(notify_warning.clone());
         context.hook_transcript_path = transcript_path;
         // HookRuntime 的可见范围在会话模块内，回调保留同一 Arc 与回合状态。
         context.run_hook = Some(Arc::new(move |input| {
             let hook_runtime = Arc::clone(&hook_runtime);
-            let listeners = Arc::clone(&listeners);
+            let notify_warning = Arc::clone(&notify_warning);
             Box::pin(async move {
                 let result = hook_runtime.run_event(&input).await;
                 if let Err(error) = &result {
-                    dispatch_session_event(
-                        &listeners,
-                        AgentSessionEvent::HookNotification {
-                            message: format!("Hook evaluation failed: {error}"),
-                            level: "warning".to_owned(),
-                            hook_event: input.hook_event_name.as_str().to_owned(),
-                        },
+                    notify_warning(
+                        input.hook_event_name,
+                        format!("Hook evaluation failed: {error}"),
                     );
                 }
                 result

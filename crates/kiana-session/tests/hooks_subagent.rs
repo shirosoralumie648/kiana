@@ -677,6 +677,61 @@ async fn wait_for_file(path: &Path) {
 }
 
 #[tokio::test]
+async fn once_hook_runs_once_across_subagents() {
+    run(async {
+        let (harness, calls) = fixture(json!({
+            "PreToolUse": [{"matcher": "probe", "hooks": [
+                {
+                    "type": "command",
+                    "command": "cat >> once.jsonl; touch once-started; while ! test -f release-once; do sleep 0.05; done",
+                    "once": true,
+                },
+                {"type": "command", "command": RECORD_INPUT},
+            ]}],
+        })).await;
+        harness.set_responses(vec![
+            tool_response(vec![model_call("parent-first", "probe")]),
+            tool_response(vec![model_call("parent-second", "probe")]),
+            faux_assistant_message("done", Default::default()).into(),
+        ]);
+        let parent = Box::pin(harness.session.prompt("Run two probes".to_owned(), PromptOptions::default()));
+        let children = Box::pin(async {
+            wait_for_file(&harness.temp_dir.path().join("once-started")).await;
+            let first = child(&harness);
+            let second = child(&harness);
+            let mut first_call = Box::pin(first.dispatch_tool("child-first", "probe", json!({})));
+            let mut second_call = Box::pin(second.dispatch_tool("child-second", "probe", json!({})));
+            // 父会话的 once hook 仍在运行时，两个子代理都必须等待同一把锁。
+            let wait = Duration::from_millis(50);
+            let (first_wait, second_wait) = tokio::join!(
+                tokio::time::timeout(wait, &mut first_call),
+                tokio::time::timeout(wait, &mut second_call),
+            );
+            assert!(first_wait.is_err() && second_wait.is_err());
+            std::fs::write(harness.temp_dir.path().join("release-once"), "").unwrap();
+            let (first_result, second_result) = tokio::join!(first_call, second_call);
+            first_result.unwrap();
+            second_result.unwrap();
+        });
+        let (parent_result, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(parent, children)
+        }).await.unwrap();
+        parent_result.unwrap();
+
+        let all_inputs = inputs(&harness);
+        let mut ids: Vec<_> = all_inputs.iter().map(|input| input["tool_use_id"].as_str().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["child-first", "child-second", "parent-first", "parent-second"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let once_log = std::fs::read_to_string(harness.temp_dir.path().join("once.jsonl")).unwrap();
+        let once_inputs: Vec<_> = once_log.lines().map(|line| kiana_json::parse(line).unwrap()).collect();
+        assert_eq!(once_inputs.len(), 1);
+        assert_eq!(once_inputs[0]["tool_use_id"], "parent-first");
+        harness.cleanup();
+    }).await;
+}
+
+#[tokio::test]
 async fn subagent_hook_wait_can_be_cancelled_while_parent_holds_lock() {
     run(async {
         let (harness, calls) = fixture(json!({

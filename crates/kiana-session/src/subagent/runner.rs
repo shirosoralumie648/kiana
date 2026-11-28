@@ -27,6 +27,7 @@ use kiana_agent_core::types::{
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, JsonValue, Model, StopReason, Usage,
 };
+use kiana_hooks::HookEvent;
 use tokio_util::sync::CancellationToken;
 
 use super::isolation::workspace_has_changes;
@@ -36,7 +37,9 @@ use super::result::{
 };
 use super::runtime::{SubagentError, SubagentRuntime};
 use super::stages::ReviewGateSummary;
-use super::yield_tool::create_yield_tool_with_state;
+use super::yield_tool::{YieldAssembler, create_yield_tool_with_state};
+
+const MAX_STOP_HOOK_RERUNS: usize = 3;
 
 /// 一次子代理运行的输入。
 #[derive(Clone)]
@@ -160,7 +163,7 @@ pub(crate) fn assistant_text(message: Option<&AssistantMessage>) -> Option<Strin
 /// 走装配器自己的投影（含单 `result` label 的 schema 感知拆包），保证取消/失败
 /// 路径与 `finish()` 成功路径给出同一种输出形状。
 fn assembler_output(
-    assembler: &Option<Arc<std::sync::Mutex<super::yield_tool::YieldAssembler>>>,
+    assembler: &Option<Arc<std::sync::Mutex<YieldAssembler>>>,
 ) -> Option<JsonValue> {
     let assembler = assembler.as_ref()?;
     let assembler = assembler
@@ -170,6 +173,32 @@ fn assembler_output(
         return None;
     }
     Some(assembler.output())
+}
+
+/// 校验候选终态的 yield 输出。未提交过可接受的输出时，保留正文回退。
+fn finish_yield(
+    assembler: Option<&std::sync::Mutex<YieldAssembler>>,
+) -> Result<Option<JsonValue>, String> {
+    let Some(assembler) = assembler else {
+        return Ok(None);
+    };
+    let mut assembler = assembler
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if assembler.values().is_empty() && !assembler.accepted() {
+        if assembler.attempted() && assembler.attempts_exhausted() {
+            return Err(
+                "yield schema validation failed: no submission was accepted before retries were exhausted"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+    // 已接受的空对象也需要通过最终校验，以便识别缺失的必填字段。
+    assembler
+        .finish()
+        .map(|finished| Some(finished.output))
+        .map_err(|error| error.to_string())
 }
 
 /// JSON 文本输出统一走 `kiana-json`：数字格式与键序必须复刻 `JSON.stringify`。
@@ -263,110 +292,111 @@ pub async fn run_subagent(
     });
     let subscription = agent.subscribe(listener);
 
-    let prompt = agent.prompt_text(options.prompt.clone());
-    tokio::pin!(prompt);
-    let mut cancelled = false;
-    let prompt_result = if let Some(cancel) = options.cancel.clone() {
-        tokio::select! {
-            result = &mut prompt => result,
-            _ = cancel.cancelled() => {
-                cancelled = true;
-                agent.abort();
-                let _ = prompt.await;
-                Ok(())
-            }
-        }
-    } else {
-        prompt.await
-    };
-    subscription.unsubscribe();
-
-    if let Err(error) = prompt_result {
-        runtime.fail(error.to_string());
+    let cancel = options.cancel.unwrap_or_default();
+    let mut prompt = options.prompt;
+    if runtime.terminal().is_none()
+        && let Some(context) = runtime.start_hook_context(&cancel).await
+    {
+        prompt.push_str("\n\n<hook-context>");
+        prompt.push_str(&context);
+        prompt.push_str("</hook-context>");
     }
 
-    let messages = runtime.messages();
-    let last_assistant = messages
-        .iter()
-        .rev()
-        .find_map(|message| message.as_assistant().cloned());
-    let mut output = assembler_output(&yield_assembler);
+    let mut reruns = 0;
+    let (messages, output) = loop {
+        if !cancel.is_cancelled() && runtime.terminal().is_none() {
+            let request = agent.prompt_text(prompt);
+            tokio::pin!(request);
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    agent.abort();
+                    let _ = request.await;
+                    Ok(())
+                }
+                result = &mut request => result,
+            };
+            if let Err(error) = result {
+                runtime.fail(error.to_string());
+            }
+        }
 
-    if cancelled {
-        runtime.cancel();
-    } else if runtime.terminal().is_none() {
-        match last_assistant.as_ref().map(|message| message.stop_reason) {
-            Some(StopReason::Error) => {
-                let error = last_assistant
-                    .as_ref()
-                    .and_then(|message| message.error_message.clone())
-                    .unwrap_or_else(|| "model error".to_string());
-                runtime.fail(error);
-            }
-            Some(StopReason::Aborted) => {
-                runtime.cancel();
-            }
-            Some(StopReason::Length) => {
-                // 输出被 max_tokens 截断：这不是一个可用的完整结果，不能按 completed
-                // 交给调用方（否则宿主要么静默采信半截答案，要么完全不知道发生了截断）。
-                let state =
-                    SubagentTerminalState::failed("model output was truncated at the token limit")
-                        .with_stop_reason(SubagentStopReason::ModelLengthCapped)
-                        .with_usage(runtime.usage_snapshot());
-                runtime.try_set_terminal(state);
-            }
-            _ => {
-                // 模型已经停下但没有写过终态：对 yield 契约做最终校验。`submit` 在
-                // 半成品阶段故意放过缺失的 required 字段，只有这里能判定“yield 不完整”。
-                let yield_error = match &yield_assembler {
-                    Some(assembler) => {
-                        let mut assembler = assembler
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        // 从未调用 yield、或调用都是畸形 payload 且还有重试机会时，
-                        // 保留 assistant 文本回退；调用被接受但装配为空（例如
-                        // `yield {}`）必须让 `finish()` 判定 required 缺失。已经用尽
-                        // 重试的 yield 必须直接判失败：模型明确尝试过结构化输出，
-                        // 静默改用正文会让宿主误以为契约被满足；而且对没有 required
-                        // 字段的契约，空对象能让 `finish()` 成功，从而丢掉正文。
-                        if assembler.values().is_empty()
-                            && assembler.attempted()
-                            && !assembler.accepted()
-                            && assembler.attempts_exhausted()
+        let messages = runtime.messages();
+        let mut output = assembler_output(&yield_assembler);
+        if cancel.is_cancelled() {
+            runtime.cancel();
+        } else if runtime.terminal().is_none() {
+            let last_assistant = messages.iter().rev().find_map(AgentMessage::as_assistant);
+            let stop_reason = last_assistant.map(|message| message.stop_reason);
+            match stop_reason {
+                Some(StopReason::Error) => {
+                    let error = last_assistant
+                        .and_then(|message| message.error_message.clone())
+                        .unwrap_or_else(|| "model error".to_string());
+                    runtime.fail(error);
+                }
+                Some(StopReason::Aborted) => {
+                    runtime.cancel();
+                }
+                Some(StopReason::Length) => {
+                    let state = SubagentTerminalState::failed(
+                        "model output was truncated at the token limit",
+                    )
+                    .with_stop_reason(SubagentStopReason::ModelLengthCapped)
+                    .with_usage(runtime.usage_snapshot());
+                    runtime.try_set_terminal(state);
+                }
+                _ => match finish_yield(yield_assembler.as_deref()) {
+                    Err(error) => {
+                        runtime.fail(error);
+                    }
+                    Ok(finished_output) => {
+                        let last_text = assistant_text(last_assistant);
+                        let feedback = match stop_reason {
+                            Some(StopReason::Stop | StopReason::ToolUse) => {
+                                runtime
+                                    .stop_hook_feedback(reruns > 0, last_text.as_deref(), &cancel)
+                                    .await
+                            }
+                            _ => None,
+                        };
+                        // Hook 执行期间，宿主仍可能取消或写入终态。
+                        if runtime.terminal().is_none()
+                            && !cancel.is_cancelled()
+                            && let Some(feedback) = feedback
                         {
-                            Some(
-                                "yield schema validation failed: no submission was accepted before retries were exhausted"
-                                    .to_string(),
-                            )
-                        } else if assembler.values().is_empty()
-                            && (!assembler.attempted() || !assembler.accepted())
-                        {
-                            None
-                        } else {
-                            match assembler.finish() {
-                                Ok(finished) => {
-                                    output = Some(finished.output);
-                                    None
-                                }
-                                Err(error) => Some(error.to_string()),
+                            if reruns < MAX_STOP_HOOK_RERUNS {
+                                reruns += 1;
+                                prompt = feedback;
+                                continue;
+                            }
+                            if let Some(notify) = &runtime.parent().notify_hook_warning {
+                                notify(
+                                    HookEvent::SubagentStop,
+                                    format!(
+                                        "Subagent stop hook retry limit ({MAX_STOP_HOOK_RERUNS}) reached"
+                                    ),
+                                );
                             }
                         }
+                        output = finished_output.or(output);
+                        if cancel.is_cancelled() {
+                            runtime.cancel();
+                        } else {
+                            let result = output
+                                .as_ref()
+                                .map(encode_json)
+                                .or(last_text)
+                                .unwrap_or_else(|| "completed".to_string());
+                            runtime.complete(result);
+                        }
                     }
-                    None => None,
-                };
-                if let Some(message) = yield_error {
-                    runtime.fail(message);
-                } else {
-                    let result = output
-                        .as_ref()
-                        .map(encode_json)
-                        .or_else(|| assistant_text(last_assistant.as_ref()))
-                        .unwrap_or_else(|| "completed".to_string());
-                    runtime.complete(result);
-                }
+                },
             }
         }
-    }
+        break (messages, output);
+    };
+    subscription.unsubscribe();
 
     let terminal = runtime
         .terminal()
