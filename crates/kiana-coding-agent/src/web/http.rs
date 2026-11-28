@@ -50,7 +50,7 @@ impl Default for WebHttpRequest {
             headers: Vec::new(),
             body: None,
             timeout_ms: Some(30_000),
-            max_response_bytes: 2 * 1024 * 1024,
+            max_response_bytes: MAX_CONTENT_BYTES,
         }
     }
 }
@@ -88,6 +88,22 @@ impl WebHttpResponse {
                 .to_ascii_lowercase()
         })
     }
+
+    /// 按 Content-Type 声明解码，缺失或未知编码时使用 UTF-8，并识别 BOM。
+    pub(crate) fn decoded_body(&self) -> std::borrow::Cow<'_, str> {
+        let charset = self.header("content-type").and_then(|value| {
+            value.split(';').skip(1).find_map(|param| {
+                let (name, label) = param.split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case("charset")
+                    .then(|| label.trim().trim_matches(['\'', '"']))
+            })
+        });
+        let encoding = charset
+            .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+            .unwrap_or(encoding_rs::UTF_8);
+        encoding.decode(&self.body).0
+    }
 }
 
 /// 传输错误。
@@ -116,6 +132,15 @@ pub enum WebTransportError {
 /// 在重定向通过 SSRF 校验后，检查下一跳是否符合调用方的权限策略。
 pub type RedirectUrlCheck = Arc<dyn Fn(&Url) -> Result<(), String> + Send + Sync>;
 
+/// 抓取结果及发送过的重定向目标，供缓存命中时重新检查权限。
+#[derive(Debug, PartialEq, Eq)]
+pub struct WebFetchResponse {
+    /// 内容响应，或带绝对 Location 的跨主机重定向响应。
+    pub response: WebHttpResponse,
+    /// 按发送顺序记录的同主机重定向目标。
+    pub redirect_targets: Vec<Url>,
+}
+
 /// HTTP 传输契约。实现必须 `Send + Sync`，因为引擎链与并行 fetch 会共享句柄。
 // `async_trait` 展开的 Future 方法自带 `#[must_use]`，clippy 看不到宏内属性。
 #[allow(clippy::double_must_use)]
@@ -136,6 +161,21 @@ pub trait WebTransport: Send + Sync {
             ));
         }
         self.execute(request).await
+    }
+
+    /// 抓取时逐跳检查，跨主机时直接返回重定向响应。
+    /// 默认实现以 `execute` 为单跳传输，安装权限检查时要求传输显式支持。
+    async fn execute_for_fetch(
+        &self,
+        request: WebHttpRequest,
+        redirect_url_check: Option<&RedirectUrlCheck>,
+    ) -> Result<WebFetchResponse, WebTransportError> {
+        if redirect_url_check.is_some() {
+            return Err(WebTransportError::Request(
+                "HTTP transport does not support redirect URL checks".to_string(),
+            ));
+        }
+        follow_fetch_redirects(request, None, |hop| self.execute(hop)).await
     }
 }
 
@@ -171,25 +211,69 @@ impl ReqwestWebTransport {
 
 /// 手动重定向的最大跳数（与 `http_dispatcher::MAX_REDIRECTS` 一致）。
 pub const MAX_REDIRECTS: usize = 20;
+/// 默认响应体字节上限（10 MiB）。
+pub const MAX_CONTENT_BYTES: usize = 10_485_760;
 
 /// 逐跳跟随重定向，发送前依次执行 SSRF 校验和可选的权限检查。
 ///
 /// `send` 是实际发送一跳的闭包；测试注入记录型替身即可断言“被禁的下一跳从未发出”。
 pub async fn follow_redirects<F, Fut>(
-    mut request: WebHttpRequest,
+    request: WebHttpRequest,
     redirect_url_check: Option<&RedirectUrlCheck>,
-    mut send: F,
+    send: F,
 ) -> Result<WebHttpResponse, WebTransportError>
 where
     F: FnMut(WebHttpRequest) -> Fut,
     Fut: std::future::Future<Output = Result<WebHttpResponse, WebTransportError>>,
 {
-    let mut hops = 0usize;
+    Ok(
+        follow_redirects_with_policy(request, redirect_url_check, false, send)
+            .await?
+            .response,
+    )
+}
+
+pub(crate) fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+pub(super) async fn follow_fetch_redirects<F, Fut>(
+    request: WebHttpRequest,
+    redirect_url_check: Option<&RedirectUrlCheck>,
+    send: F,
+) -> Result<WebFetchResponse, WebTransportError>
+where
+    F: FnMut(WebHttpRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<WebHttpResponse, WebTransportError>>,
+{
+    with_timeout(
+        request.timeout_ms,
+        follow_redirects_with_policy(request, redirect_url_check, true, send),
+    )
+    .await
+}
+
+async fn follow_redirects_with_policy<F, Fut>(
+    mut request: WebHttpRequest,
+    redirect_url_check: Option<&RedirectUrlCheck>,
+    stop_at_cross_host: bool,
+    mut send: F,
+) -> Result<WebFetchResponse, WebTransportError>
+where
+    F: FnMut(WebHttpRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<WebHttpResponse, WebTransportError>>,
+{
+    let mut redirect_targets = Vec::new();
     loop {
         let mut response = send(request.clone()).await?;
-        if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
-            response.final_url = request.url;
-            return Ok(response);
+        if !is_redirect(response.status) {
+            if !stop_at_cross_host || response.final_url.is_empty() {
+                response.final_url = request.url;
+            }
+            return Ok(WebFetchResponse {
+                response,
+                redirect_targets,
+            });
         }
         let Some(location) = response.header("location").map(str::to_string) else {
             return Err(WebTransportError::Request(format!(
@@ -197,12 +281,6 @@ where
                 response.status
             )));
         };
-        hops += 1;
-        if hops > MAX_REDIRECTS {
-            return Err(WebTransportError::Request(format!(
-                "too many redirects (limit {MAX_REDIRECTS})"
-            )));
-        }
         let current = Url::parse(&request.url).map_err(|error| {
             WebTransportError::Request(format!("invalid request URL {:?}: {error}", request.url))
         })?;
@@ -213,13 +291,30 @@ where
         let parsed = validate_url(&next_url).map_err(|error| {
             WebTransportError::Request(format!("redirect to blocked URL {next_url:?}: {error}"))
         })?;
-        resolve_public_host(&parsed, false).await.map_err(|error| {
-            WebTransportError::Request(format!("redirect to blocked URL {next_url:?}: {error}"))
-        })?;
+        let cross_host = stop_at_cross_host && next.host() != current.host();
+        if !cross_host {
+            if redirect_targets.len() == MAX_REDIRECTS {
+                return Err(WebTransportError::Request(format!(
+                    "too many redirects (limit {MAX_REDIRECTS})"
+                )));
+            }
+            resolve_public_host(&parsed, false).await.map_err(|error| {
+                WebTransportError::Request(format!("redirect to blocked URL {next_url:?}: {error}"))
+            })?;
+        }
         if let Some(check) = redirect_url_check {
             check(&next).map_err(|error| {
                 WebTransportError::Request(format!("redirect to blocked URL {next_url:?}: {error}"))
             })?;
+        }
+        if cross_host {
+            response.final_url = request.url;
+            response.headers = vec![("location".to_string(), next_url)];
+            response.body.clear();
+            return Ok(WebFetchResponse {
+                response,
+                redirect_targets,
+            });
         }
         // 浏览器语义：303 一律改 GET；301/302 上的 POST 也改 GET；307/308 保留方法与 body。
         let mut method = request.method.clone();
@@ -239,6 +334,7 @@ where
             method = "GET".to_string();
             body = None;
         }
+        redirect_targets.push(next);
         request.url = next_url;
         request.method = method;
         request.body = body;
@@ -256,94 +352,124 @@ impl WebTransport for ReqwestWebTransport {
         request: WebHttpRequest,
         redirect_url_check: Option<&RedirectUrlCheck>,
     ) -> Result<WebHttpResponse, WebTransportError> {
-        let client = guarded_web_client()?;
-        let user_agent = self.user_agent.clone();
-        let overall_timeout_ms = request.timeout_ms;
-        let fetch = follow_redirects(request, redirect_url_check, move |hop| {
-            let client = client.clone();
-            let user_agent = user_agent.clone();
-            async move {
-                let method = hop.method.to_ascii_uppercase();
-                let timeout_ms = hop.timeout_ms;
-                let mut builder = match method.as_str() {
-                    "GET" => client.get(hop.url.as_str()),
-                    "POST" => client.post(hop.url.as_str()),
-                    "HEAD" => client.head(hop.url.as_str()),
-                    other => {
-                        return Err(WebTransportError::UnsupportedMethod(other.to_string()));
-                    }
-                };
-                builder = builder.header("user-agent", user_agent.as_str());
-                for (name, value) in &hop.headers {
-                    builder = builder.header(name.as_str(), value.as_str());
-                }
-                if let Some(timeout) = timeout_ms {
-                    builder = builder.timeout(Duration::from_millis(timeout));
-                }
-                if let Some(body) = &hop.body {
-                    builder = builder.body(body.clone());
-                }
-                let mut response = builder
-                    .send()
-                    .await
-                    .map_err(|error| map_error(error, timeout_ms))?;
-                let status = response.status().as_u16();
-                let headers: Vec<(String, String)> = response
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.as_str().to_string(),
-                            value.to_str().unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect();
-                // 逐块读取并在累计超过上限时立即失败：`bytes().await` 会先把整个 body
-                // 读进内存，2 MiB 的语义上限挡不住多 GB 的流式响应。
-                let mut body: Vec<u8> = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|error| map_error(error, timeout_ms))?
-                {
-                    if body.len().saturating_add(chunk.len()) > hop.max_response_bytes {
-                        return Err(WebTransportError::TooLarge {
-                            limit: hop.max_response_bytes,
-                        });
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(WebHttpResponse {
-                    status,
-                    headers,
-                    body,
-                    final_url: hop.url,
-                })
-            }
-        });
-        // `timeout_ms` 是整条请求（含全部重定向跳数）的预算；每一跳的 reqwest
-        // `timeout` 只防止单跳挂死，不能把总时长放大到 N 倍。
-        match overall_timeout_ms {
-            Some(limit) => match tokio::time::timeout(Duration::from_millis(limit), fetch).await {
-                Ok(result) => result,
-                Err(_) => Err(WebTransportError::Timeout { timeout_ms: limit }),
-            },
-            None => fetch.await,
-        }
+        Ok(self
+            .execute_with_policy(request, redirect_url_check, false)
+            .await?
+            .response)
+    }
+
+    async fn execute_for_fetch(
+        &self,
+        request: WebHttpRequest,
+        redirect_url_check: Option<&RedirectUrlCheck>,
+    ) -> Result<WebFetchResponse, WebTransportError> {
+        self.execute_with_policy(request, redirect_url_check, true)
+            .await
     }
 }
 
-/// reqwest 错误只能通过 `Display` 使用（本 crate 没有 reqwest 依赖，不能命名
-/// `reqwest::Error`，也不能调用 `is_timeout`）。所有传输错误在引擎链里都按可重试处理，
-/// 因此这里不需要细分超时。
-fn map_error(error: impl std::fmt::Display, timeout_ms: Option<u64>) -> WebTransportError {
-    let text = error.to_string();
-    if timeout_ms.is_some() && text.to_ascii_lowercase().contains("timed out") {
-        return WebTransportError::Timeout {
-            timeout_ms: timeout_ms.unwrap_or(0),
-        };
+impl ReqwestWebTransport {
+    async fn execute_with_policy(
+        &self,
+        request: WebHttpRequest,
+        redirect_url_check: Option<&RedirectUrlCheck>,
+        stop_at_cross_host: bool,
+    ) -> Result<WebFetchResponse, WebTransportError> {
+        let client = guarded_web_client()?;
+        let user_agent = self.user_agent.clone();
+        let overall_timeout_ms = request.timeout_ms;
+        let fetch = follow_redirects_with_policy(
+            request,
+            redirect_url_check,
+            stop_at_cross_host,
+            move |hop| {
+                let client = client.clone();
+                let user_agent = user_agent.clone();
+                async move {
+                    let method = hop.method.to_ascii_uppercase();
+                    let timeout_ms = hop.timeout_ms;
+                    let mut builder = match method.as_str() {
+                        "GET" => client.get(hop.url.as_str()),
+                        "POST" => client.post(hop.url.as_str()),
+                        "HEAD" => client.head(hop.url.as_str()),
+                        other => {
+                            return Err(WebTransportError::UnsupportedMethod(other.to_string()));
+                        }
+                    };
+                    builder = builder.header("user-agent", user_agent.as_str());
+                    for (name, value) in &hop.headers {
+                        builder = builder.header(name.as_str(), value.as_str());
+                    }
+                    if let Some(timeout) = timeout_ms {
+                        builder = builder.timeout(Duration::from_millis(timeout));
+                    }
+                    if let Some(body) = &hop.body {
+                        builder = builder.body(body.clone());
+                    }
+                    let mut response = builder
+                        .send()
+                        .await
+                        .map_err(|error| map_error(error, timeout_ms))?;
+                    let status = response.status().as_u16();
+                    let headers: Vec<(String, String)> = response
+                        .headers()
+                        .iter()
+                        .map(|(name, value)| {
+                            (
+                                name.as_str().to_string(),
+                                value.to_str().unwrap_or_default().to_string(),
+                            )
+                        })
+                        .collect();
+                    // 重定向只需要响应头，其他响应逐块读取并执行字节上限。
+                    let mut body: Vec<u8> = Vec::new();
+                    while !is_redirect(status)
+                        && let Some(chunk) = response
+                            .chunk()
+                            .await
+                            .map_err(|error| map_error(error, timeout_ms))?
+                    {
+                        if body.len().saturating_add(chunk.len()) > hop.max_response_bytes {
+                            return Err(WebTransportError::TooLarge {
+                                limit: hop.max_response_bytes,
+                            });
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(WebHttpResponse {
+                        status,
+                        headers,
+                        body,
+                        final_url: hop.url,
+                    })
+                }
+            },
+        );
+        // `timeout_ms` 是整条请求（含全部重定向跳数）的预算；每一跳的 reqwest
+        // `timeout` 只防止单跳挂死，不能把总时长放大到 N 倍。
+        with_timeout(overall_timeout_ms, fetch).await
     }
-    WebTransportError::Request(text)
+}
+
+pub(crate) async fn with_timeout<T, E: From<WebTransportError>>(
+    timeout_ms: Option<u64>,
+    work: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    match timeout_ms {
+        Some(limit) => tokio::time::timeout(Duration::from_millis(limit), work)
+            .await
+            .map_err(|_| WebTransportError::Timeout { timeout_ms: limit })?,
+        None => work.await,
+    }
+}
+
+fn map_error(error: reqwest::Error, timeout_ms: Option<u64>) -> WebTransportError {
+    if error.is_timeout()
+        && let Some(timeout_ms) = timeout_ms
+    {
+        return WebTransportError::Timeout { timeout_ms };
+    }
+    WebTransportError::Request(error.to_string())
 }
 
 /// 进程级受保护 client：手动重定向、禁用代理、连接时校验 DNS。
@@ -403,6 +529,7 @@ impl reqwest::dns::Resolve for GuardedWebDnsResolver {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{ScriptedTransport, redirect as scripted_redirect, response};
     use super::*;
     use std::sync::{Arc, Mutex};
 
@@ -550,5 +677,85 @@ mod tests {
         .await
         .expect_err("must stop after MAX_REDIRECTS");
         assert!(error.to_string().contains("too many redirects"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn web_redirects_follows_same_host_with_the_permission_hook() {
+        let start = "https://93.184.216.34/start";
+        let target = "https://93.184.216.34/final";
+        let transport = ScriptedTransport::new(vec![
+            Ok(scripted_redirect(start, 301, "/final")),
+            Ok(response(target, "text/plain", "ok")),
+        ]);
+        let checked = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&checked);
+        let check: RedirectUrlCheck = Arc::new(move |url| {
+            recorded.lock().unwrap().push(url.to_string());
+            Ok(())
+        });
+        let result = transport
+            .execute_for_fetch(request(start), Some(&check))
+            .await
+            .unwrap();
+        assert_eq!(result.response.final_url, target);
+        assert_eq!(result.redirect_targets, [Url::parse(target).unwrap()]);
+        assert_eq!(*checked.lock().unwrap(), [target]);
+        assert_eq!(
+            transport
+                .requests()
+                .iter()
+                .map(|request| request.url.as_str())
+                .collect::<Vec<_>>(),
+            [start, target]
+        );
+    }
+
+    #[tokio::test]
+    async fn web_redirects_rejects_non_http_targets() {
+        let start = "https://93.184.216.34/start";
+        let transport =
+            ScriptedTransport::new(vec![Ok(scripted_redirect(start, 301, "file:///tmp/page"))]);
+        let error = transport
+            .execute_for_fetch(request(start), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("only http/https"));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_redirects_enforces_the_same_host_hop_limit() {
+        let url = "https://93.184.216.34/loop";
+        let transport = ScriptedTransport::new(vec![
+            Ok(scripted_redirect(url, 301, "/loop"));
+            MAX_REDIRECTS + 1
+        ]);
+        let error = transport
+            .execute_for_fetch(request(url), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("too many redirects (limit {MAX_REDIRECTS})"))
+        );
+        assert_eq!(transport.requests().len(), MAX_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn web_timeout_surfaces_the_budget_without_retry() {
+        let transport = ScriptedTransport::delayed(Duration::from_secs(5));
+        let request = WebHttpRequest {
+            timeout_ms: Some(50),
+            ..request("https://93.184.216.34/slow")
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            transport.execute_for_fetch(request, None),
+        )
+        .await
+        .expect("timeout must arrive within one second");
+        assert_eq!(result, Err(WebTransportError::Timeout { timeout_ms: 50 }));
+        assert_eq!(transport.requests().len(), 1);
     }
 }

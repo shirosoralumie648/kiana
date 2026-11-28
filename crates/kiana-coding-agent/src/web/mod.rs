@@ -12,7 +12,7 @@
 //! - [`search`]：`SearchEngine` trait、有序引擎链（首选 + fallback + 其余）、
 //!   单引擎 3 次退避、整链 `max_retries`、`SearchResult`/`SearchResponse` 归一化，
 //!   以及 Brave / Google CSE / Bing 三个官方 API 适配器。
-//! - [`fetch`]：并行抓取、HTML → 文本、10k 字符截断、每个 URL 独立的 SSRF 校验。
+//! - [`fetch`]：并行抓取、HTML → Markdown、10 万字符截断、逐 URL SSRF 校验和内存缓存。
 //!
 //! # 安全边界
 //!
@@ -22,8 +22,8 @@
 //! 1. 发送前 [`ssrf::resolve_public_host`] 预检，任一被禁地址即拒绝；
 //! 2. 传输层使用手动重定向（`Policy::none()`），每一跳重新执行
 //!    [`ssrf::validate_url`] + [`ssrf::resolve_public_host`]，被禁的下一跳**不会发出**；
-//!    跨源（含 https → http）重定向会清空调用方 header 并把请求降级为 GET、丢弃 body，
-//!    避免 API 凭据泄露给第三方；
+//!    WebFetch 遇到跨主机重定向时仅报告目标。跟随跨源重定向时会清空调用方 header，
+//!    以 GET 发送且丢弃 body，避免 API 凭据泄露；
 //! 3. 连接时 [`http`] 的 resolver 再次校验 DNS 结果，并禁用环境变量代理（代理会在
 //!    代理端解析域名），关闭预检与连接之间的 DNS rebinding 窗口。
 //!
@@ -32,26 +32,31 @@
 //!
 //! # 默认值
 //!
-//! - `MAX_FETCH_CHARS = 10_000`（按 Unicode 字符截断，不会切坏 UTF-8）；
-//! - `MAX_FETCH_BYTES = 2 MiB`（响应体硬上限）；
+//! - `MAX_FETCH_CHARS = 100_000`（按 Unicode 字符截断）；
+//! - `MAX_CONTENT_BYTES = 10 MiB`（响应体硬上限）；
 //! - 单引擎尝试 3 次，退避 250ms 起指数增长；
 //! - 整链最多 6 次重试（不含每个引擎的首次尝试）。
 
+mod cache;
 pub mod fetch;
 pub mod http;
+mod markdown;
 pub mod search;
 pub mod ssrf;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tools;
 
 pub use tools::{web_fetch_tool_definition, web_search_tool_definition, web_tools_extension};
 
 pub use fetch::{
-    FetchBatch, FetchFailure, FetchOptions, FetchedPage, MAX_FETCH_BYTES, MAX_FETCH_CHARS,
-    MAX_FETCH_URLS, fetch_urls, html_to_text, truncate_chars,
+    FetchBatch, FetchFailure, FetchOptions, FetchedPage, MAX_CONTENT_BYTES, MAX_FETCH_BYTES,
+    MAX_FETCH_CHARS, MAX_FETCH_URLS, fetch_urls, html_to_text, truncate_chars,
 };
 pub use http::{
     ReqwestWebTransport, WebHttpRequest, WebHttpResponse, WebTransport, WebTransportError,
 };
+pub use markdown::html_to_markdown;
 pub use search::{
     BingSearchEngine, BraveSearchEngine, EngineFailure, EngineRole, GoogleCseEngine, Recency,
     SearchChain, SearchChainConfig, SearchChainError, SearchEngine, SearchEngineError, SearchQuery,

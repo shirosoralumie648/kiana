@@ -1,4 +1,4 @@
-//! Web fetch：并行抓取、HTML → 文本、10k 字符截断与逐 URL 的 SSRF 校验。
+//! Web fetch：并行抓取、HTML → Markdown、内存缓存、10 万字符截断与逐 URL 的 SSRF 校验。
 //!
 //! 设计参照 `reference_project/ClaudeCode/src/tools/WebFetchTool/utils.ts`：先做 URL
 //! 预检（scheme/凭据/私有地址），再取回内容、转成 markdown/纯文本、按上限截断；错误
@@ -9,24 +9,31 @@
 //!
 //! # 默认值
 //!
-//! - [`MAX_FETCH_CHARS`] = 10_000：按 Unicode 字符截断，不会切坏 UTF-8；
-//! - [`MAX_FETCH_BYTES`] = 2 MiB：传输层响应体硬上限；
+//! - [`MAX_FETCH_CHARS`] = 100_000：按 Unicode 字符截断，不会切坏 UTF-8；
+//! - [`MAX_CONTENT_BYTES`] = 10 MiB：传输层响应体硬上限；
 //! - [`MAX_FETCH_URLS`] = 20：单次批量抓取的 URL 数上限；
 //! - 并发：所有合法 URL 同时抓取，结果按输入顺序返回。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
-use std::collections::HashMap;
-
-use super::http::{RedirectUrlCheck, WebHttpRequest, WebTransport};
+use super::cache::{CacheKey, CachedPage, FetchCache};
+use super::http::{
+    RedirectUrlCheck, WebFetchResponse, WebHttpRequest, WebTransport, WebTransportError,
+    is_redirect, with_timeout,
+};
+use super::markdown::html_to_markdown;
 use super::ssrf::{resolve_public_host, validate_redirect_target, validate_url};
 
-/// 单页返回字符上限（默认 10k）。
-pub const MAX_FETCH_CHARS: usize = 10_000;
-/// 响应体字节上限。
-pub const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
+pub use super::http::MAX_CONTENT_BYTES;
+
+/// 单页返回字符上限（默认 10 万）。
+pub const MAX_FETCH_CHARS: usize = 100_000;
+/// 响应体字节上限的兼容名称。
+pub const MAX_FETCH_BYTES: usize = MAX_CONTENT_BYTES;
 /// 单次批量抓取的 URL 数上限。
 pub const MAX_FETCH_URLS: usize = 20;
 
@@ -67,13 +74,13 @@ impl FetchOptions {
 pub struct FetchedPage {
     /// 请求 URL。
     pub url: String,
-    /// 跟随重定向后的最终 URL。
+    /// 最终内容 URL，或待调用方确认的跨主机重定向目标。
     pub final_url: String,
     /// HTTP 状态码。
     pub status: u16,
     /// 小写 content-type 主类型。
     pub content_type: String,
-    /// 已转成文本并截断的内容。
+    /// 已转成 Markdown 或文本并截断的内容。
     pub content: String,
     /// 是否因 `max_chars` 被截断。
     pub truncated: bool,
@@ -136,7 +143,7 @@ pub async fn fetch_urls(urls: &[String], options: &FetchOptions) -> FetchBatch {
         let options = options.clone();
         let task_url = url.clone();
         let handle = set.spawn(async move {
-            let result = fetch_one(url, &options).await;
+            let result = fetch_one(&url, &options, FetchCache::shared()).await;
             (index, result)
         });
         task_urls.insert(handle.id(), (index, task_url));
@@ -168,19 +175,72 @@ pub async fn fetch_urls(urls: &[String], options: &FetchOptions) -> FetchBatch {
     FetchBatch { pages, failures }
 }
 
-async fn fetch_one(url: String, options: &FetchOptions) -> Result<FetchedPage, FetchFailure> {
-    let fail = |reason: String| FetchFailure {
-        url: url.clone(),
-        reason,
-    };
-    let parsed = validate_url(&url).map_err(|error| fail(error.to_string()))?;
+pub(super) async fn fetch_one(
+    url: &str,
+    options: &FetchOptions,
+    cache: &FetchCache,
+) -> Result<FetchedPage, FetchFailure> {
+    with_timeout(Some(options.timeout_ms), fetch_checked(url, options, cache))
+        .await
+        .map_err(|error| FetchFailure {
+            url: url.to_owned(),
+            reason: match error {
+                WebTransportError::Request(reason) => reason,
+                other => other.to_string(),
+            },
+        })
+}
+
+async fn fetch_checked(
+    url: &str,
+    options: &FetchOptions,
+    cache: &FetchCache,
+) -> Result<FetchedPage, WebTransportError> {
+    let parsed =
+        validate_url(url).map_err(|error| WebTransportError::Request(error.to_string()))?;
+    let mut request_url = Url::parse(&parsed.to_url())
+        .map_err(|error| WebTransportError::Request(format!("invalid URL {url:?}: {error}")))?;
+    if request_url.scheme() == "http" {
+        request_url.set_scheme("https").map_err(|()| {
+            WebTransportError::Request(format!("failed to upgrade URL {url:?} to HTTPS"))
+        })?;
+    }
+    request_url.set_fragment(None);
+    // 使用实际发送的 URL 做预检，包括 URL 解析器规范化后的 IP 地址。
+    let parsed = validate_url(request_url.as_str())
+        .map_err(|error| WebTransportError::Request(error.to_string()))?;
     resolve_public_host(&parsed, false)
         .await
-        .map_err(|error| fail(error.to_string()))?;
+        .map_err(|error| WebTransportError::Request(error.to_string()))?;
+
+    let cache_key = CacheKey::new(&request_url, &options.transport, options.max_chars);
+    let permission_check = options.redirect_url_check.as_ref();
+    if let Some(CachedPage {
+        mut page,
+        redirects,
+    }) = cache.get(&cache_key)
+    {
+        if page.bytes > options.max_bytes {
+            return Err(WebTransportError::TooLarge {
+                limit: options.max_bytes,
+            });
+        }
+        if let Some(check) = permission_check {
+            for target in &redirects {
+                check(target).map_err(|error| {
+                    WebTransportError::Request(format!(
+                        "redirect to blocked URL {:?}: {error}",
+                        target.as_str()
+                    ))
+                })?;
+            }
+        }
+        page.url = url.to_owned();
+        return Ok(page);
+    }
 
     let request = WebHttpRequest {
-        method: "GET".to_string(),
-        url: parsed.to_url(),
+        url: request_url.to_string(),
         headers: vec![
             (
                 "accept".to_string(),
@@ -191,56 +251,93 @@ async fn fetch_one(url: String, options: &FetchOptions) -> Result<FetchedPage, F
                 "en;q=0.9,*;q=0.5".to_string(),
             ),
         ],
-        body: None,
         timeout_ms: Some(options.timeout_ms),
         max_response_bytes: options.max_bytes,
+        ..WebHttpRequest::default()
     };
-    let response = options
+    let WebFetchResponse {
+        response,
+        redirect_targets: redirects,
+    } = options
         .transport
-        .execute_with_redirect_url_check(request, options.redirect_url_check.as_ref())
-        .await
-        .map_err(|error| fail(error.to_string()))?;
+        .execute_for_fetch(request, permission_check)
+        .await?;
 
-    if !response.final_url.is_empty() && response.final_url != parsed.to_url() {
-        validate_redirect_target(&response.final_url).map_err(|error| fail(error.to_string()))?;
+    if is_redirect(response.status) {
+        let target = response.header("location").ok_or_else(|| {
+            WebTransportError::Request(format!(
+                "HTTP {} redirect without a Location header",
+                response.status
+            ))
+        })?;
+        return Ok(FetchedPage {
+            url: url.to_owned(),
+            final_url: target.to_owned(),
+            status: response.status,
+            content_type: "text/plain".to_string(),
+            content: format!(
+                "REDIRECT DETECTED: {url} -> {target} (HTTP {})",
+                response.status
+            ),
+            truncated: false,
+            bytes: 0,
+        });
+    }
+
+    let expected = redirects.last().unwrap_or(&request_url);
+    if response.final_url != expected.as_str() {
+        validate_redirect_target(&response.final_url)
+            .map_err(|error| WebTransportError::Request(error.to_string()))?;
+        return Err(WebTransportError::Request(format!(
+            "redirect to unchecked URL {:?}",
+            response.final_url
+        )));
     }
     if !(200..=299).contains(&response.status) {
-        return Err(fail(format!("HTTP {}", response.status)));
+        return Err(WebTransportError::Request(format!(
+            "HTTP {}",
+            response.status
+        )));
     }
     if response.body.len() > options.max_bytes {
-        return Err(fail(format!(
-            "response body exceeds {} bytes",
-            options.max_bytes
-        )));
+        return Err(WebTransportError::TooLarge {
+            limit: options.max_bytes,
+        });
     }
     let content_type = response
         .content_type()
         .unwrap_or_else(|| "text/plain".to_string());
-    let raw = String::from_utf8_lossy(&response.body).into_owned();
     let text = if content_type.contains("html") {
-        html_to_text(&raw)
+        html_to_markdown(&response.decoded_body()).into()
     } else if content_type.starts_with("text/")
         || content_type.contains("json")
         || content_type.contains("xml")
     {
-        raw
+        response.decoded_body()
     } else {
-        return Err(fail(format!("unsupported content type {content_type:?}")));
+        return Err(WebTransportError::Request(format!(
+            "unsupported content type {content_type:?}"
+        )));
     };
     let (content, truncated) = truncate_chars(&text, options.max_chars);
-    Ok(FetchedPage {
-        url,
-        final_url: if response.final_url.is_empty() {
-            parsed.to_url()
-        } else {
-            response.final_url
-        },
+    let page = FetchedPage {
+        url: url.to_owned(),
+        final_url: response.final_url,
         status: response.status,
         content_type,
         content,
         truncated,
         bytes: response.body.len(),
-    })
+    };
+    cache.insert(
+        cache_key,
+        &options.transport,
+        CachedPage {
+            page: page.clone(),
+            redirects,
+        },
+    );
+    Ok(page)
 }
 
 /// 按 Unicode 字符截断；返回 `(截断后文本, 是否截断)`。
@@ -360,8 +457,6 @@ fn collapse_whitespace(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use async_trait::async_trait;
     use kiana_permissions::{
         PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest, RuleDecision,
@@ -369,67 +464,9 @@ mod tests {
     };
     use url::Url;
 
-    use super::super::http::{WebHttpResponse, WebTransportError, follow_redirects};
+    use super::super::http::WebHttpResponse;
+    use super::super::test_support::{ScriptedTransport, redirect, response};
     use super::*;
-
-    #[derive(Default)]
-    struct CannedTransport {
-        responses: Mutex<Vec<Result<WebHttpResponse, WebTransportError>>>,
-        requests: Mutex<Vec<WebHttpRequest>>,
-        delay: Option<std::time::Duration>,
-    }
-
-    impl CannedTransport {
-        fn new(responses: Vec<Result<WebHttpResponse, WebTransportError>>) -> Arc<Self> {
-            Arc::new(Self {
-                responses: Mutex::new(responses),
-                requests: Mutex::new(Vec::new()),
-                delay: None,
-            })
-        }
-    }
-
-    #[async_trait]
-    impl WebTransport for CannedTransport {
-        async fn execute(
-            &self,
-            request: WebHttpRequest,
-        ) -> Result<WebHttpResponse, WebTransportError> {
-            if let Some(delay) = self.delay {
-                tokio::time::sleep(delay).await;
-            }
-            self.requests.lock().expect("lock").push(request.clone());
-            let mut responses = self.responses.lock().expect("lock");
-            // 优先按 `final_url` 匹配请求 URL，让并发任务与脚本顺序解耦。
-            if let Some(index) = responses.iter().position(|response| {
-                matches!(response, Ok(response) if response.final_url.is_empty() || response.final_url == request.url)
-            }) {
-                return responses.remove(index);
-            }
-            responses.pop().expect("canned response")
-        }
-
-        async fn execute_with_redirect_url_check(
-            &self,
-            request: WebHttpRequest,
-            redirect_url_check: Option<&RedirectUrlCheck>,
-        ) -> Result<WebHttpResponse, WebTransportError> {
-            if redirect_url_check.is_some() {
-                follow_redirects(request, redirect_url_check, |hop| self.execute(hop)).await
-            } else {
-                self.execute(request).await
-            }
-        }
-    }
-
-    fn response(url: &str, content_type: &str, body: &str) -> WebHttpResponse {
-        WebHttpResponse {
-            status: 200,
-            headers: vec![("content-type".to_string(), content_type.to_string())],
-            body: body.as_bytes().to_vec(),
-            final_url: url.to_string(),
-        }
-    }
 
     #[test]
     fn truncates_on_char_boundaries() {
@@ -490,8 +527,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_redirects_requires_explicit_support_for_permission_checks() {
+        let options = FetchOptions {
+            redirect_url_check: Some(Arc::new(|_| Ok(()))),
+            ..FetchOptions::new(Arc::new(PanickingTransport))
+        };
+        let batch = fetch_urls(&["https://93.184.216.34/a".to_owned()], &options).await;
+        assert_eq!(
+            batch.failures[0].reason,
+            "HTTP transport does not support redirect URL checks"
+        );
+    }
+
+    #[tokio::test]
     async fn fetches_in_parallel_and_returns_pages_in_input_order() {
-        let transport = CannedTransport::new(vec![
+        let transport = ScriptedTransport::new(vec![
             Ok(response("https://93.184.216.34/b", "text/plain", "second")),
             Ok(response(
                 "https://93.184.216.34/a",
@@ -515,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn private_and_metadata_urls_never_reach_the_transport() {
-        let transport = CannedTransport::new(vec![]);
+        let transport = ScriptedTransport::new(vec![]);
         let options = FetchOptions::new(transport.clone());
         let urls = vec![
             "http://127.0.0.1/secret".to_string(),
@@ -530,14 +580,14 @@ mod tests {
             "{:?}",
             batch.failures[1]
         );
-        assert!(transport.requests.lock().expect("lock").is_empty());
+        assert!(transport.requests().is_empty());
     }
 
     #[tokio::test]
     async fn blocked_redirect_final_url_is_rejected() {
         let mut redirected = response("http://10.0.0.5/admin", "text/plain", "secret");
         redirected.final_url = "http://10.0.0.5/admin".to_string();
-        let transport = CannedTransport::new(vec![Ok(redirected)]);
+        let transport = ScriptedTransport::new(vec![Ok(redirected)]);
         let options = FetchOptions::new(transport);
         let batch = fetch_urls(&["https://93.184.216.34/redirect".to_string()], &options).await;
         assert!(batch.pages.is_empty());
@@ -576,15 +626,9 @@ mod tests {
         });
         assert!(check(&Url::parse(start).expect("valid URL")).is_ok());
 
-        let redirect = |from: &str, location: &str| WebHttpResponse {
-            status: 302,
-            headers: vec![("location".to_string(), location.to_string())],
-            body: Vec::new(),
-            final_url: from.to_string(),
-        };
-        let transport = CannedTransport::new(vec![
-            Ok(redirect(start, "/intermediate")),
-            Ok(redirect(intermediate, blocked)),
+        let transport = ScriptedTransport::new(vec![
+            Ok(redirect(start, 302, "/intermediate")),
+            Ok(redirect(intermediate, 302, blocked)),
         ]);
         let options = FetchOptions {
             redirect_url_check: Some(check),
@@ -596,15 +640,77 @@ mod tests {
         let reason = &batch.failures[0].reason;
         assert!(reason.contains(blocked), "{reason}");
         assert!(reason.contains("Permission denied by rule"), "{reason}");
-        let requests = transport.requests.lock().expect("requests");
+        let requests = transport.requests();
         let sent = requests.iter().map(|request| request.url.as_str());
         assert!(sent.eq([start, intermediate]));
     }
 
     #[tokio::test]
-    async fn long_pages_are_truncated_to_ten_thousand_chars() {
+    async fn web_redirects_reports_cross_host_without_following() {
+        let start = "https://93.184.216.34/start";
+        let target = "https://93.184.216.35/target";
+        let transport = ScriptedTransport::new(vec![Ok(redirect(start, 302, target))]);
+        let options = FetchOptions::new(transport.clone());
+        let batch = fetch_urls(&[start.to_string()], &options).await;
+        assert!(batch.failures.is_empty());
+        let page = &batch.pages[0];
+        assert_eq!(page.url, start);
+        assert_eq!(page.final_url, target);
+        assert_eq!(page.status, 302);
+        assert_eq!(
+            page.content,
+            format!("REDIRECT DETECTED: {start} -> {target} (HTTP 302)")
+        );
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_charset_decodes_shift_jis_before_markdown_conversion() {
+        let url = "https://93.184.216.34/ja";
+        let text = "日本語のページ";
+        let html = format!("<h1>{text}</h1>");
+        let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(&html);
+        assert!(!had_errors);
+        let transport = ScriptedTransport::new(vec![Ok(response(
+            url,
+            "text/html; CHARSET = \"Shift_JIS\"",
+            encoded,
+        ))]);
+        let batch = fetch_urls(&[url.to_string()], &FetchOptions::new(transport)).await;
+        assert!(batch.failures.is_empty(), "{:?}", batch.failures);
+        assert_eq!(batch.pages[0].content, format!("# {text}"));
+    }
+
+    #[tokio::test]
+    async fn web_fetch_accepts_three_mib_of_html() {
+        let url = "https://93.184.216.34/big";
+        let html = format!("<p>{}</p>", "a".repeat(3 * 1024 * 1024 - 7));
+        let transport = ScriptedTransport::new(vec![Ok(response(url, "text/html", &html))]);
+        let batch = fetch_urls(&[url.to_string()], &FetchOptions::new(transport.clone())).await;
+        assert!(batch.failures.is_empty(), "{:?}", batch.failures);
+        assert_eq!(batch.pages[0].bytes, 3 * 1024 * 1024);
+        assert!(batch.pages[0].truncated);
+        assert_eq!(transport.requests()[0].max_response_bytes, 10_485_760);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_rejects_oversized_binary_with_the_byte_limit() {
+        let url = "https://93.184.216.34/large.bin";
+        let bytes = vec![0; MAX_CONTENT_BYTES + 1];
+        let transport =
+            ScriptedTransport::new(vec![Ok(response(url, "application/octet-stream", bytes))]);
+        let batch = fetch_urls(&[url.to_string()], &FetchOptions::new(transport)).await;
+        assert!(batch.pages.is_empty());
+        assert_eq!(
+            batch.failures[0].reason,
+            "response body exceeds 10485760 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_pages_are_truncated_to_the_default_character_limit() {
         let body = "a".repeat(MAX_FETCH_CHARS + 500);
-        let transport = CannedTransport::new(vec![Ok(response(
+        let transport = ScriptedTransport::new(vec![Ok(response(
             "https://93.184.216.34/long",
             "text/plain",
             &body,
@@ -619,7 +725,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_content_type_is_a_per_url_failure() {
-        let transport = CannedTransport::new(vec![Ok(WebHttpResponse {
+        let transport = ScriptedTransport::new(vec![Ok(WebHttpResponse {
             status: 200,
             headers: vec![("content-type".to_string(), "image/png".to_string())],
             body: vec![0, 1, 2],
@@ -637,7 +743,7 @@ mod tests {
 
     #[tokio::test]
     async fn too_many_urls_are_reported_without_calling_transport() {
-        let transport = CannedTransport::new(vec![Ok(response(
+        let transport = ScriptedTransport::new(vec![Ok(response(
             "https://93.184.216.34/a",
             "text/plain",
             "ok",
@@ -654,6 +760,6 @@ mod tests {
         assert_eq!(batch.pages.len(), 1);
         assert_eq!(batch.failures.len(), 1);
         assert!(batch.failures[0].reason.contains("too many"));
-        assert_eq!(transport.requests.lock().expect("lock").len(), 1);
+        assert_eq!(transport.requests().len(), 1);
     }
 }

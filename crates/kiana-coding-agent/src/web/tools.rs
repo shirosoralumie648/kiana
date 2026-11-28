@@ -18,7 +18,7 @@
 //! WebFetch 的每个 URL 都经过 `fetch::fetch_urls` 的三层 SSRF 校验；本模块不直接
 //! 调用传输层。WebSearch 的端点来自引擎常量/配置，不做 DNS 预解析。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use kiana_agent_core::types::{AgentToolError, AgentToolResult, AgentToolUpdateCallback};
@@ -155,8 +155,8 @@ fn web_fetch_tool_definition_with_redirect_url_check(
     ToolDefinition {
         name: "web_fetch".to_string(),
         label: "Web Fetch".to_string(),
-        description: "Fetch one or more http(s) URLs in parallel, convert HTML to text \
-            and truncate to 10,000 characters. Private/link-local/cloud-metadata \
+        description: "Fetch one or more http(s) URLs in parallel, convert HTML to Markdown \
+            and truncate to 100,000 characters. Private/link-local/cloud-metadata \
             addresses are rejected."
             .to_string(),
         prompt_snippet: Some("fetch web pages".to_string()),
@@ -303,17 +303,23 @@ impl ToolDefinitionExecute for WebFetchExecutor {
                         "web_fetch accepts at most {MAX_FETCH_URLS} URLs per call"
                     )));
                 }
+                static TRANSPORT: OnceLock<Arc<dyn WebTransport>> = OnceLock::new();
+                let transport = TRANSPORT.get_or_init(|| Arc::new(ReqwestWebTransport::new()));
                 let options = FetchOptions {
                     redirect_url_check: self.redirect_url_check.clone(),
-                    ..FetchOptions::new(Arc::new(ReqwestWebTransport::new()))
+                    ..FetchOptions::new(Arc::clone(transport))
                 };
                 let batch = fetch_urls(&urls, &options).await;
                 let mut text = String::new();
                 for page in &batch.pages {
                     text.push_str(&format!(
-                        "## {} (status {})\n{}\n\n",
+                        "## {} (status {})\n{}\n",
                         page.final_url, page.status, page.content
                     ));
+                    if page.truncated {
+                        text.push_str("\n[Content truncated]\n");
+                    }
+                    text.push('\n');
                 }
                 for failure in &batch.failures {
                     text.push_str(&format!(
@@ -325,8 +331,11 @@ impl ToolDefinitionExecute for WebFetchExecutor {
                     text.push_str("(no pages)");
                 }
                 let is_error = batch.pages.is_empty();
-                let mut result =
-                    text_result(text, serde_json::to_value(&batch).unwrap_or(Value::Null));
+                // 保留结构化值，工具结果的序列化入口通过 kiana_json 写出。
+                let details = serde_json::to_value(&batch).map_err(|error| {
+                    tool_error(format!("failed to build web fetch result: {error}"))
+                })?;
+                let mut result = text_result(text, details);
                 if is_error {
                     result.is_error = Some(true);
                 }
