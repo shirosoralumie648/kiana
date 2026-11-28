@@ -74,7 +74,7 @@ async fn loopback_http_hook_is_allowed_and_json_output_applies() {
     assert_eq!(outcome.decision, HookDecision::Deny);
     assert_eq!(outcome.reason.as_deref(), Some("remote policy"));
     assert_eq!(outcome.system_messages, vec!["remote says hi"]);
-    assert_eq!(outcome.runs[0].outcome, HookAuditOutcome::Success);
+    assert_eq!(outcome.runs[0].outcome, HookAuditOutcome::Blocked);
     assert_eq!(outcome.runs[0].http_status, Some(200));
 
     let requests = server.received_requests().await.expect("requests recorded");

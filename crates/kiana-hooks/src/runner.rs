@@ -156,11 +156,7 @@ impl HookRegistry {
         self.hooks.is_empty()
     }
 
-    fn matching_hooks(
-        &self,
-        input: &HookInput,
-        roots: &GlobRoots<'_>,
-    ) -> Vec<(usize, &RegisteredHook)> {
+    fn matching_hooks(&self, input: &HookInput) -> Vec<(usize, &RegisteredHook)> {
         let subject = input.matcher_subject();
         let mut matching: Vec<(usize, &RegisteredHook)> = self
             .hooks
@@ -172,16 +168,6 @@ impl HookRegistry {
                     .as_ref()
                     .map(|matcher| matcher.matches(subject))
                     .unwrap_or(true)
-            })
-            .filter(|(_, hook)| match hook.handler.if_condition() {
-                Some(condition) => input.tool_name.as_deref().is_some_and(|tool_name| {
-                    condition.matches_with_roots(
-                        tool_name,
-                        input.tool_input.as_ref().unwrap_or(&Value::Null),
-                        roots,
-                    )
-                }),
-                None => true,
             })
             .collect();
         // 稳定排序：同来源保持声明顺序。
@@ -429,9 +415,11 @@ impl HookRunner {
         let mut current_input = input.tool_input.clone();
         let mut updated_input: Option<Value> = None;
 
-        let home = std::env::var_os("HOME")
+        let home = ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os)
             .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+            .find(|path| path.is_absolute());
         let roots = GlobRoots {
             workspace_root: Some(self.config.project_root.as_path()),
             home: home.as_deref(),
@@ -445,10 +433,22 @@ impl HookRunner {
 
         for (index, hook) in self
             .registry
-            .matching_hooks(input, &roots)
+            .matching_hooks(input)
             .into_iter()
             .filter(|(index, _)| !consumed.contains(index))
         {
+            if let Some(condition) = hook.handler.if_condition() {
+                let matches = input.tool_name.as_deref().is_some_and(|tool_name| {
+                    condition.matches_with_roots(
+                        tool_name,
+                        current_input.as_ref().unwrap_or(&Value::Null),
+                        &roots,
+                    )
+                });
+                if !matches {
+                    continue;
+                }
+            }
             let mut hook_input = input.clone();
             // cwd 固定项目根，不允许调用方/Hook 配置改写。
             hook_input.cwd = self.config.project_root.to_string_lossy().into_owned();
@@ -637,9 +637,13 @@ impl HookRunner {
                     }
                 }
                 ParsedStdout::Json(json) => {
-                    if let Some(updated) =
-                        self.apply_json_output(outcome, state, source, &json, None, true)
-                    {
+                    if let Some(updated) = self.apply_json_output(
+                        outcome,
+                        state,
+                        source,
+                        &json,
+                        Some(&mut record.outcome),
+                    ) {
                         *current_input = Some(updated.clone());
                         *updated_input_out = Some(updated);
                     }
@@ -670,7 +674,7 @@ impl HookRunner {
                     // additionalContext）；决策由下面的 exit-2 强制 deny 决定，
                     // 避免同一个 hook 的 deny 被计数两次。
                     if let Some(updated) =
-                        self.apply_json_output(outcome, state, source, &json, Some(&reason), false)
+                        self.apply_json_output(outcome, state, source, &json, None)
                     {
                         *current_input = Some(updated.clone());
                         *updated_input_out = Some(updated);
@@ -766,7 +770,8 @@ impl HookRunner {
         } else if !matches!(run.status, Some(200..=299)) {
             record.outcome = HookAuditOutcome::Warning;
         } else if let Some(json) = run.json {
-            if let Some(updated) = self.apply_json_output(outcome, state, source, &json, None, true)
+            if let Some(updated) =
+                self.apply_json_output(outcome, state, source, &json, Some(&mut record.outcome))
             {
                 *current_input = Some(updated.clone());
                 *updated_input_out = Some(updated);
@@ -779,15 +784,14 @@ impl HookRunner {
         record
     }
 
-    /// 应用 JSON 输出；返回 `updatedInput`（仅 `PreToolUse`，且必须是对象）。
+    /// 应用 JSON 输出；提供审计结果时同时处理决策。返回有效的 `updatedInput`。
     fn apply_json_output(
         &self,
         outcome: &mut HookOutcome,
         state: &mut HookTurnState,
         source: HookSource,
         json: &HookJsonOutput,
-        fallback_reason: Option<&str>,
-        apply_decisions: bool,
+        audit_outcome: Option<&mut HookAuditOutcome>,
     ) -> Option<Value> {
         if json.continue_execution == Some(false) {
             outcome.continue_execution = false;
@@ -894,14 +898,11 @@ impl HookRunner {
             }
         }
 
-        if apply_decisions && let Some(decision) = decision {
-            self.apply_decision(
-                outcome,
-                state,
-                source,
-                decision,
-                reason.or_else(|| fallback_reason.map(str::to_string)),
-            );
+        if let (Some(audit_outcome), Some(decision)) = (audit_outcome, decision) {
+            if decision == HookDecision::Deny {
+                *audit_outcome = HookAuditOutcome::Blocked;
+            }
+            self.apply_decision(outcome, state, source, decision, reason);
         }
 
         updated_input

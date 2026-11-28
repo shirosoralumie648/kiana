@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use kiana_hooks::{
-    HookAuditOutcome, HookAuditRecord, HookAuditSink, HookEvent, HookInput, HookRegistry,
-    HookRunner, HookRunnerConfig, HookSource, HooksConfig,
+    HookAuditOutcome, HookAuditRecord, HookAuditSink, HookDecision, HookEvent, HookInput,
+    HookRegistry, HookRunner, HookRunnerConfig, HookSource, HooksConfig,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -79,6 +79,40 @@ async fn once_failure_keeps_hook() {
         let outcome = runner.run_event(&input).await.unwrap();
         assert_eq!(outcome.runs.len(), 1);
         assert_eq!(outcome.runs[0].outcome, HookAuditOutcome::Blocked);
+    }
+}
+
+#[tokio::test]
+async fn once_json_deny_with_exit_zero_keeps_hook() {
+    let temp = TempDir::new().unwrap();
+    let input = pre_tool_input(temp.path());
+    for output in [
+        json!({"decision": "block"}),
+        json!({"decision": "deny"}),
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}),
+    ] {
+        let command = format!("printf '%s' '{output}'");
+        let hooks = json!({
+            "PreToolUse": [{"hooks": [{"type": "command", "command": command, "once": true}]}]
+        });
+        let audit = Arc::new(RecordingAudit::default());
+        let config = HookRunnerConfig::new(temp.path()).with_audit(audit.clone());
+        let runner = user_runner(&hooks, config);
+
+        for _ in 0..2 {
+            let outcome = runner.run_event(&input).await.unwrap();
+            assert_eq!(outcome.decision, HookDecision::Deny);
+            assert_eq!(outcome.runs.len(), 1);
+            assert_eq!(outcome.runs[0].exit_code, Some(0));
+            assert_eq!(outcome.runs[0].outcome, HookAuditOutcome::Blocked);
+        }
+        let records = audit.snapshot();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.outcome == HookAuditOutcome::Blocked)
+        );
     }
 }
 

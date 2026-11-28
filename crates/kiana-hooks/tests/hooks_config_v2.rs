@@ -73,6 +73,44 @@ fn invalid_if_is_disabled_with_diagnostic() {
 }
 
 #[test]
+fn unsupported_if_content_reports_diagnostic_at_the_field() {
+    let hooks = json!({"PreToolUse": [{"hooks": [
+        {"command": "guard.sh", "if": "mcp__srv__tool(foo)"},
+        {"type": "prompt", "prompt": "check", "if": "Grep(foo)"},
+        {"command": "guard.sh", "if": "mcp__srv__tool(*)"}
+    ]}]});
+    let load = HooksConfig::from_value(&hooks);
+    assert_eq!(load.diagnostics.len(), 2);
+    for (index, tool) in ["mcp__srv__tool", "grep"].into_iter().enumerate() {
+        let diagnostic = &load.diagnostics[index];
+        assert_eq!(diagnostic.code, "hook_if_content_unsupported");
+        assert_eq!(diagnostic.event, Some(HookEvent::PreToolUse));
+        assert_eq!(
+            diagnostic.path,
+            format!("hooks.PreToolUse.0.hooks.{index}.if")
+        );
+        assert!(diagnostic.message.contains(tool));
+    }
+    assert_eq!(
+        load.config.event_groups(HookEvent::PreToolUse)[0]
+            .hooks
+            .len(),
+        1
+    );
+    assert_eq!(
+        first_command(&load)
+            .if_condition
+            .as_ref()
+            .unwrap()
+            .content(),
+        None
+    );
+    let strict = HooksConfig::from_value_strict(&hooks).unwrap_err();
+    assert_eq!(strict.code, load.diagnostics[0].code);
+    assert_eq!(strict.path, load.diagnostics[0].path);
+}
+
+#[test]
 fn if_on_unsupported_event_is_diagnostic() {
     assert!(!event_supports_if(HookEvent::SessionStart));
     let load = HooksConfig::from_value(&json!({

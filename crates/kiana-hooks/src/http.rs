@@ -26,7 +26,7 @@ const MAX_REDIRECTS: usize = 5;
 ///   交集（managed policy 收紧用户配置）；`None` 表示不额外限制。
 #[derive(Debug, Clone, Default)]
 pub struct HttpHookPolicy {
-    /// URL 白名单（glob，`*` 匹配任意字符）。
+    /// URL 白名单（glob，主机部分的 `*` 不跨 `/`）。
     pub allowed_url_patterns: Vec<String>,
     /// 全局允许插值的环境变量名。
     pub allowed_env_vars: Option<Vec<String>>,
@@ -59,7 +59,19 @@ pub(crate) fn compile_policy(policy: &HttpHookPolicy) -> Result<CompiledHttpPoli
 }
 
 fn compile_url_pattern(pattern: &str) -> Result<Regex, regex::Error> {
-    let escaped = regex::escape(pattern).replace(r"\*", ".*");
+    let escaped = if let Some((scheme, rest)) = pattern.split_once("://").filter(|(scheme, _)| {
+        scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.' | '*'))
+    }) {
+        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        let scheme = regex::escape(scheme).replace(r"\*", "[^:/]*");
+        let authority = regex::escape(authority).replace(r"\*", "[^/?#@]*");
+        let path = regex::escape(path).replace(r"\*", ".*");
+        format!("{scheme}://{authority}{path}")
+    } else {
+        regex::escape(pattern).replace(r"\*", ".*")
+    };
     Regex::new(&format!("(?i)^{escaped}$"))
 }
 
@@ -175,6 +187,7 @@ async fn execute(
 ) -> Result<HttpExecution, String> {
     let mut url = ssrf::validate_url(&hook.url).map_err(|error| error.to_string())?;
     check_url_policy(&url, policy)?;
+    let initial_is_loopback = is_loopback_url(&url);
 
     let (mut headers, mut warnings) = build_headers(hook, policy);
     let mut method = Method::POST;
@@ -207,10 +220,7 @@ async fn execute(
                 let next = url
                     .join(&location)
                     .map_err(|error| format!("invalid redirect location {location:?}: {error}"))?;
-                // 每一跳都重新做 scheme / host / IP 校验。
-                ssrf::validate_url(next.as_str())
-                    .map_err(|error| format!("redirect target rejected: {error}"))?;
-                check_url_policy(&next, policy)?;
+                check_redirect_target(&url, &next, policy, initial_is_loopback)?;
 
                 if next.origin() != url.origin() {
                     // 跨源：hook 配置的 header 里可能含自定义凭据（`X-Api-Key` 等），
@@ -243,6 +253,40 @@ async fn execute(
             warnings,
         });
     }
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4().is_some_and(|ip| ip.is_loopback())
+        }
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+fn check_redirect_target(
+    current: &Url,
+    next: &Url,
+    policy: &CompiledHttpPolicy,
+    initial_is_loopback: bool,
+) -> Result<(), String> {
+    // 每一跳都重新做 scheme / host / IP 校验。
+    ssrf::validate_url(next.as_str())
+        .map_err(|error| format!("redirect target rejected: {error}"))?;
+    if policy.url_patterns.is_empty()
+        && !initial_is_loopback
+        && is_loopback_url(next)
+        && next.origin() != current.origin()
+    {
+        return Err("redirect target rejected: cross-origin loopback redirect requires an allowed URL pattern".to_string());
+    }
+    check_url_policy(next, policy)
 }
 
 fn check_url_policy(url: &Url, policy: &CompiledHttpPolicy) -> Result<(), String> {
@@ -401,6 +445,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn url_host_wildcard_stops_at_the_path() {
+        let pattern = compile_url_pattern("https://*.example.com/*").unwrap();
+        assert!(pattern.is_match("https://api.example.com/a/b"));
+        assert!(!pattern.is_match("https://other.example/a.example.com/b"));
+        assert!(!pattern.is_match("https://other.example?a.example.com/b"));
+        assert!(!pattern.is_match("https://evil.example@api.example.com/a"));
+    }
+
+    #[test]
+    fn remote_redirect_to_loopback_requires_url_allowlist() {
+        let origin = Url::parse("https://hooks.example.com/start").unwrap();
+        let local_origin = Url::parse("http://127.0.0.1:8080/start").unwrap();
+        let policy = CompiledHttpPolicy::default();
+        for target in [
+            "http://127.0.2.1/hook",
+            "http://[::1]/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://localhost/hook",
+            "http://sub.localhost/hook",
+        ] {
+            let target = Url::parse(target).unwrap();
+            let error = check_redirect_target(&origin, &target, &policy, is_loopback_url(&origin))
+                .unwrap_err();
+            assert!(error.contains("cross-origin loopback redirect"), "{error}");
+            assert!(
+                check_redirect_target(
+                    &local_origin,
+                    &target,
+                    &policy,
+                    is_loopback_url(&local_origin)
+                )
+                .is_ok()
+            );
+            let allowlisted = compile_policy(&HttpHookPolicy {
+                allowed_url_patterns: vec![origin.to_string(), target.to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(check_redirect_target(&origin, &target, &allowlisted, false).is_ok());
+        }
+        let same_origin = origin.join("/end").unwrap();
+        assert!(check_redirect_target(&origin, &same_origin, &policy, false).is_ok());
     }
 
     #[test]

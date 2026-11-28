@@ -27,6 +27,7 @@ const MAX_HOOK_TIMEOUT: Duration = Duration::from_secs(3600);
 const INVALID_CONFIG: &str = "hook_config_invalid";
 const INVALID_TYPE: &str = "hook_config_invalid_type";
 const INVALID_IF: &str = "hook_config_invalid_if";
+const UNSUPPORTED_IF_CONTENT: &str = "hook_if_content_unsupported";
 const INVALID_PROMPT: &str = "hook_config_invalid_prompt";
 const INVALID_TIMEOUT: &str = "hook_config_invalid_timeout";
 
@@ -261,7 +262,7 @@ impl HookConfigLoad {
 pub struct HookConfigDiagnostic {
     /// 关联事件（能定位时）。
     pub event: Option<HookEvent>,
-    /// 稳定诊断代码（`hook_config_*`）。
+    /// 稳定诊断代码。
     pub code: String,
     /// JSON 字段路径，无法定位时为空串。
     pub path: String,
@@ -521,9 +522,20 @@ fn parse_if_condition(
             "`if` is only supported on PreToolUse, PostToolUse, PostToolUseFailure and PermissionRequest",
         ));
     }
-    IfCondition::parse(text).map(Some).map_err(|error| {
+    let condition = IfCondition::parse(text).map_err(|error| {
         HookConfigError::new(format!("{base_path}.if"), INVALID_IF, error.to_string())
-    })
+    })?;
+    if condition.content().is_some() && !condition.supports_content() {
+        return Err(HookConfigError::new(
+            format!("{base_path}.if"),
+            UNSUPPORTED_IF_CONTENT,
+            format!(
+                "tool {:?} does not support content matching in `if`; use a tool-name-only condition",
+                condition.tool_name()
+            ),
+        ));
+    }
+    Ok(Some(condition))
 }
 
 fn parse_optional_bool(

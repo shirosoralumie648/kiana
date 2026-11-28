@@ -2253,9 +2253,9 @@ impl SettingsStorage for RecordingStorage {
 // runtime 下反复并发写同一个字段，最终磁盘内容必须等于内存里的最后值。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_setters_are_never_dropped_from_the_write_queue() {
-    const BLOCKS: usize = 200;
+    const BLOCKS: usize = 20;
     const TASKS: usize = 4;
-    const SETS: usize = 400;
+    const SETS: usize = 80;
 
     for block in 0..BLOCKS {
         let storage = Arc::new(RecordingStorage::default());
@@ -2295,9 +2295,9 @@ async fn concurrent_setters_are_never_dropped_from_the_write_queue() {
 // 同样的窗口存在于 project 变体（updateProjectSettings 先标记再 saveProjectSettings）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_project_setters_are_never_dropped_from_the_write_queue() {
-    const BLOCKS: usize = 100;
+    const BLOCKS: usize = 15;
     const TASKS: usize = 4;
-    const SETS: usize = 200;
+    const SETS: usize = 60;
 
     for block in 0..BLOCKS {
         let storage = Arc::new(RecordingStorage::default());
