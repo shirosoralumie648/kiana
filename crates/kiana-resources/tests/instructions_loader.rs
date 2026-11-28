@@ -714,3 +714,273 @@ async fn reload_refreshes_instruction_views_and_diagnostics() {
         result.files[0].content
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn exclude_globs_filter_files_without_touching_managed() {
+    let dirs = TestDirs::new();
+    let managed = write_file(dirs.temp.path(), "managed/MANAGED.md", "managed");
+    let user = write_file(&dirs.agent_dir, "AGENTS.md", "excluded by absolute path");
+    let project = write_file(&dirs.cwd, "AGENTS.md", "project");
+    write_file(&dirs.cwd, "vendor/x/AGENTS.md", "excluded by relative path");
+    write_file(&dirs.cwd, "node_modules/pkg/AGENTS.md", "excluded by glob");
+
+    let mut exclude = vec![
+        "vendor/**".to_owned(),
+        "**/node_modules/**".to_owned(),
+        raw_path(&path_string(&user)),
+        "**/MANAGED.md".to_owned(),
+        "[".to_owned(),
+        "[".to_owned(),
+    ];
+    let mut nested = vec![dirs.project("vendor/x"), dirs.project("node_modules/pkg")];
+    #[cfg(unix)]
+    {
+        let canonical = write_file(&dirs.cwd, "notes/rules.md", "excluded by canonical path");
+        let alias = dirs.project("src/AGENTS.md");
+        std::fs::create_dir_all(alias.parent().unwrap()).expect("create source directory");
+        std::os::unix::fs::symlink(&canonical, &alias).expect("link to excluded file");
+        exclude.push(path_string(&canonical.canonicalize().unwrap()));
+        nested.push(dirs.project("src"));
+    }
+    write_file(
+        &dirs.agent_dir,
+        "settings.json",
+        &kiana_json::stringify(&json!({"instructions": {
+            "managedFile": path_string(&managed),
+            "exclude": exclude,
+            "projectFiles": ["vendor/x/AGENTS.md", "node_modules/pkg/AGENTS.md", "src/AGENTS.md"],
+        }})),
+    );
+    let loader = new_loader(&dirs, |_| {});
+    loader.reload(None).await.expect("reload");
+    let result = loader.get_instructions();
+    assert_eq!(
+        instruction_paths(&result),
+        [&managed, &project].map(|path| raw_path(&path_string(path)))
+    );
+    assert_eq!(result.files[0].origin, InstructionOrigin::Managed);
+    let [diagnostic] = result.diagnostics.as_slice() else {
+        panic!(
+            "expected one invalid glob warning: {:?}",
+            result.diagnostics
+        );
+    };
+    assert_eq!(diagnostic.kind, DiagnosticKind::Warning);
+    assert_eq!(diagnostic.path, None);
+    assert!(
+        diagnostic
+            .message
+            .starts_with("Invalid instruction exclude pattern [:")
+    );
+    let nested = loader.load_nested_instructions(&nested);
+    assert!(nested.files.is_empty());
+    assert_eq!(nested.diagnostics, result.diagnostics);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn require_trust_skips_project_files_but_keeps_user_and_managed() {
+    use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
+
+    let dirs = TestDirs::new();
+    let ancestor = write_file(dirs.temp.path(), "AGENTS.md", "ancestor");
+    let user = write_file(&dirs.agent_dir, "AGENTS.md", "@../project/project-note.md");
+    let managed = write_file(dirs.temp.path(), "managed/MANAGED.md", "managed");
+    let project = write_file(&dirs.cwd, "AGENTS.md", "@project-note.md");
+    let project_note = write_file(&dirs.cwd, "project-note.md", "project import");
+    let subdir = dirs.project("src");
+    let nested = write_file(&subdir, "AGENTS.md", "nested");
+    let extra = write_file(dirs.temp.path(), "extra/AGENTS.md", "@extra-note.md");
+    let extra_note = write_file(dirs.temp.path(), "extra/extra-note.md", "extra import");
+    let settings = write_file(
+        &dirs.agent_dir,
+        "settings.json",
+        &kiana_json::stringify(&json!({"instructions": {
+            "managedFile": "../managed/MANAGED.md",
+            "requireTrust": false,
+        }})),
+    );
+    let manager = SettingsManager::create_with_options(
+        &path_string(&dirs.cwd),
+        &path_string(&dirs.agent_dir),
+        SettingsManagerCreateOptions {
+            project_trusted: Some(false),
+        },
+    );
+    let loader = new_loader(&dirs, |options| {
+        options.settings_manager = Some(manager);
+        options.additional_instruction_dirs.push("../extra".into());
+    });
+    loader
+        .reload(None)
+        .await
+        .expect("reload with explicit requireTrust=false");
+    let result = loader.get_instructions();
+    assert_eq!(
+        instruction_paths(&result),
+        [&managed, &user, &project_note, &ancestor, &project]
+            .map(|path| raw_path(&path_string(path)))
+    );
+    assert!(result.diagnostics.is_empty());
+    let result = loader.load_nested_instructions(std::slice::from_ref(&subdir));
+    assert_eq!(
+        instruction_paths(&result),
+        [raw_path(&path_string(&nested))]
+    );
+
+    let mut extras = vec!["AGENTS.md", "AGENTS.md", "excluded.md"];
+    write_file(&dirs.cwd, "excluded.md", "excluded");
+    for name in ["a.md", "b.md", "c.md", "d.md", "e.md"] {
+        write_file(&dirs.cwd, name, "extra project instruction");
+        extras.push(name);
+    }
+    std::fs::write(
+        settings,
+        kiana_json::stringify(&json!({"instructions": {
+            "managedFile": "../managed/MANAGED.md",
+            "additionalDirectories": true,
+            "projectFiles": extras,
+            "exclude": ["excluded.md"],
+        }})),
+    )
+    .expect("use default requireTrust=true");
+    loader
+        .reload(None)
+        .await
+        .expect("reload with default requireTrust");
+    let result = loader.get_instructions();
+    assert_eq!(
+        instruction_paths(&result),
+        [&managed, &user, &extra, &extra_note].map(|path| raw_path(&path_string(path)))
+    );
+    assert_eq!(result.diagnostics.len(), 6);
+    for (diagnostic, path) in result.diagnostics.iter().zip([
+        project,
+        dirs.project("a.md"),
+        dirs.project("b.md"),
+        dirs.project("c.md"),
+        dirs.project("d.md"),
+    ]) {
+        let path = path_string(&path);
+        assert_budget_warning(
+            diagnostic,
+            &path,
+            format!("Project instructions skipped because the project is not trusted: {path}"),
+        );
+    }
+    let user_path = raw_path(&path_string(&user));
+    assert_budget_warning(
+        &result.diagnostics[5],
+        &user_path,
+        format!("Import ../project/project-note.md in {user_path} rejected: outside allowed roots"),
+    );
+    assert_eq!(
+        loader.load_nested_instructions(&[subdir]),
+        InstructionsResult::default()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn managed_file_and_additional_directories_loading() {
+    let dirs = TestDirs::new();
+    let managed = write_file(dirs.temp.path(), "managed/MANAGED.md", "@managed-note.md");
+    let managed_note = write_file(
+        dirs.temp.path(),
+        "managed/managed-note.md",
+        "managed import",
+    );
+    let user = write_file(&dirs.agent_dir, "AGENTS.md", "user");
+    let project = write_file(&dirs.cwd, "AGENTS.md", "project");
+    let additional = write_file(dirs.temp.path(), "extra/AGENTS.md", "@extra-note.md");
+    let additional_note = write_file(dirs.temp.path(), "extra/extra-note.md", "additional import");
+    let second = write_file(dirs.temp.path(), "extra2/CLAUDE.md", "fallback");
+    let nondirectory = write_file(dirs.temp.path(), "file.txt", "not a directory");
+    write_file(dirs.temp.path(), "extra/sub/AGENTS.md", "nested");
+    write_file(
+        dirs.temp.path(),
+        "extra/local.md",
+        "additional projectFiles entry",
+    );
+    let excluded = write_file(dirs.temp.path(), "extra2/AGENTS.md", "excluded candidate");
+    let config = |managed_file: &Path, enabled| {
+        kiana_json::stringify(&json!({"instructions": {
+            "managedFile": path_string(managed_file),
+            "additionalDirectories": enabled,
+            "exclude": [raw_path(&path_string(&excluded))],
+            "projectFiles": ["local.md"],
+        }}))
+    };
+    let settings = write_file(&dirs.agent_dir, "settings.json", &config(&managed, false));
+    let configure = |options: &mut kiana_resources::loader::DefaultResourceLoaderOptions| {
+        options.additional_instruction_dirs = vec![
+            "../extra".into(),
+            path_string(&dirs.temp_path("extra2")),
+            "../missing".into(),
+            path_string(&dirs.temp_path("missing")),
+            path_string(&nondirectory),
+        ];
+    };
+    let loader = new_loader(&dirs, configure);
+    loader.reload(None).await.expect("reload without opt-in");
+    let off = loader.get_instructions();
+    assert_eq!(
+        instruction_paths(&off),
+        [&managed, &managed_note, &user, &project].map(|path| raw_path(&path_string(path)))
+    );
+    assert!(off.diagnostics.is_empty());
+
+    std::fs::write(&settings, config(&managed, true)).expect("enable additional directories");
+    loader.reload(None).await.expect("reload with opt-in");
+    let result = loader.get_instructions();
+    assert_eq!(
+        instruction_paths(&result),
+        [
+            &managed,
+            &managed_note,
+            &user,
+            &project,
+            &additional,
+            &additional_note,
+            &second
+        ]
+        .map(|path| raw_path(&path_string(path)))
+    );
+    assert_eq!(result.files[0].origin, InstructionOrigin::Managed);
+    assert_eq!(result.files[4].origin, InstructionOrigin::AdditionalDir);
+    assert_eq!(result.files[6].origin, InstructionOrigin::AdditionalDir);
+    let unavailable = [&dirs.temp_path("missing"), &nondirectory];
+    assert_eq!(result.diagnostics.len(), unavailable.len());
+    for (diagnostic, path) in result.diagnostics.iter().zip(unavailable) {
+        let path = path_string(path);
+        assert_budget_warning(
+            diagnostic,
+            &path,
+            format!("Additional instruction directory not found: {path}"),
+        );
+    }
+
+    let missing_managed = dirs.temp_path("managed/absent.md");
+    std::fs::write(&settings, config(&missing_managed, true))
+        .expect("configure missing managed file");
+    loader
+        .reload(None)
+        .await
+        .expect("reload with missing managed file");
+    let result = loader.get_instructions();
+    assert_eq!(result.diagnostics.len(), 3);
+    let path = path_string(&missing_managed);
+    assert_budget_warning(
+        &result.diagnostics[0],
+        &path,
+        format!("Managed instructions file could not be read: {path}"),
+    );
+
+    let disabled = new_loader(&dirs, |options| {
+        configure(options);
+        options.no_context_files = true;
+    });
+    disabled
+        .reload(None)
+        .await
+        .expect("reload without context files");
+    assert_eq!(disabled.get_instructions(), InstructionsResult::default());
+}

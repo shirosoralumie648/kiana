@@ -371,7 +371,7 @@ pub struct DefaultResourceLoaderOptions {
     pub additional_prompt_template_paths: Vec<String>,
     /// 额外主题路径。
     pub additional_theme_paths: Vec<String>,
-    /// 允许解析指令导入的追加目录，缺省为空。
+    /// 允许解析指令导入的追加目录。启用 `instructions.additionalDirectories` 时也发现顶层候选。
     pub additional_instruction_dirs: Vec<String>,
     /// 内联扩展（含 `builtin: true` 的具名内置扩展）。
     ///
@@ -803,12 +803,15 @@ impl DefaultResourceLoader {
 
     /// 独立于根指令预算读取 `cwd` 下已访问的目录，返回未转义原文。
     pub fn load_nested_instructions(&self, dirs: &[PathBuf]) -> InstructionsResult {
-        if self.no_context_files || dirs.is_empty() || !self.settings_manager.is_project_trusted() {
+        if self.no_context_files || dirs.is_empty() {
             return InstructionsResult::default();
         }
         let raw_config = self.settings_manager.get_settings().raw("instructions");
         let (config, _) = InstructionsConfig::from_raw(raw_config.as_ref());
-        if !config.enabled || !config.include_subdirectories {
+        if !config.enabled
+            || !config.include_subdirectories
+            || (config.require_trust && !self.settings_manager.is_project_trusted())
+        {
             return InstructionsResult::default();
         }
         load_nested_instructions(
@@ -1330,22 +1333,23 @@ impl DefaultResourceLoader {
             state.theme_diagnostics = theme_diagnostics;
         }
 
-        // 24. 指令发现沿用项目信任规则。两份视图来自同一轮读取，禁用发现时仍调用 override。
+        // 24. 指令发现按 requireTrust 应用项目信任门控。两份视图来自同一轮读取，禁用发现时仍调用 override。
         let raw_config = self.settings_manager.get_settings().raw("instructions");
         let (config, diagnostics) = InstructionsConfig::from_raw(raw_config.as_ref());
+        let escape = config.escape;
         let instructions = if !self.no_context_files && config.enabled {
             load_root_instructions(
                 &self.cwd,
                 &self.agent_dir,
                 &self.additional_instruction_dirs,
                 self.settings_manager.is_project_trusted(),
-                &config,
+                config,
                 diagnostics,
             )
         } else {
             InstructionsResult::default()
         };
-        let agents_files = instructions.prompt_view(config.escape);
+        let agents_files = instructions.prompt_view(escape);
         let agents_files = match &self.agents_files_override {
             Some(agents_files_override) => agents_files_override(agents_files),
             None => agents_files,

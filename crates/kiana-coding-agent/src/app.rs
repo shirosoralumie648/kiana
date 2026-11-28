@@ -2504,6 +2504,7 @@ async fn create_runtime_factory(
             additional_skill_paths: captures.resolved_skill_paths,
             additional_prompt_template_paths: captures.resolved_prompt_template_paths,
             additional_theme_paths: captures.resolved_theme_paths,
+            additional_instruction_dirs: captures.parsed.add_dirs.clone(),
             no_extensions: captures.parsed.no_extensions,
             disabled_builtin_extensions: if captures.parsed.no_mcp {
                 vec!["mcp".to_string()]

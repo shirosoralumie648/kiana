@@ -318,13 +318,11 @@ async fn imports_use_nearest_project_root_agent_and_configured_roots() {
     write_file(&repo, ".git", "gitdir: nearest");
     let outer = write_file(&dirs.cwd, "outer.md", "outer");
     let agent = write_file(&dirs.agent_dir, "agent.md", "user");
+    let managed_root = write_file(dirs.temp.path(), "managed/MANAGED.md", "managed root");
     let managed = write_file(dirs.temp.path(), "managed/part.md", "managed");
     let additional = write_file(dirs.temp.path(), "additional/part.md", "additional");
     let project = write_file(&repo, "part.md", "project");
-    settings(
-        &dirs,
-        json!({"managedFile": path_string(&dirs.temp_path("managed/MANAGED.md"))}),
-    );
+    settings(&dirs, json!({"managedFile": path_string(&managed_root)}));
     let root = write_file(
         &cwd,
         "AGENTS.md",
@@ -341,7 +339,15 @@ async fn imports_use_nearest_project_root_agent_and_configured_roots() {
     let result = loader.get_instructions();
     assert_eq!(
         paths(&result),
-        [&root, &project, &agent, &managed, &additional].map(|path| raw_path(path))
+        [
+            &managed_root,
+            &root,
+            &project,
+            &agent,
+            &managed,
+            &additional
+        ]
+        .map(|path| raw_path(path))
     );
     assert_eq!(result.diagnostics.len(), 1);
     assert_warning(

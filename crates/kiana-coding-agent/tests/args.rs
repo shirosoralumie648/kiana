@@ -1225,6 +1225,14 @@ fn invalid_permission_rule_is_an_error() {
     assert!(parsed.print);
 }
 
+#[test]
+fn parses_add_dir_repeats() {
+    let parsed = parse(&["--add-dir", "../docs", "--add-dir", "extra instructions"]);
+    assert_eq!(parsed.add_dirs, ["../docs", "extra instructions"]);
+    assert!(parsed.diagnostics.is_empty());
+    assert!(parsed.messages.is_empty());
+}
+
 /// 权限 flag 不能把后面的选项当成自己的值：`--deny --permission-mode read-only`
 /// 必须保留 read-only 模式，并报 `--deny` 缺值（否则会生成一条 `--permission-mode`
 /// 拒绝规则、丢掉模式，还把 `read-only` 变成位置消息）。

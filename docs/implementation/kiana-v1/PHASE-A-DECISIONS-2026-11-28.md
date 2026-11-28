@@ -45,8 +45,11 @@
 
 1. **规格默认优先**：各 WP 文档中标注“建议 / 本方案采用 / 本文暂按”的推荐项一律作为生效默认值，不在长程阶段中断等待。
 2. **依赖与锁文件纪律**：严禁升级外部 crate 版本；仅允许按 WP 规格启用 workspace 已 pin 的既有依赖（如 `sha2.workspace = true`、`insta.workspace = true`），保证 `Cargo.lock` 零意外膨胀。
-3. **6 槽位无锁争抢流水线**：
-   - 6 个独立 worktree：`/tmp/kiana-wt-1` ～ `/tmp/kiana-wt-6`；
-   - 双 Target 缓存池：Pool A（`/data/cargo-target`，主会/宿主 L2 与部分槽位）+ Pool B（`/data/cargo-target-b`，独立叶子 crate 槽位）；
+3. **WP07 + WP10 安全默认对账（`instructions.requireTrust`）**：
+   - WP07（11-28 落地）已将未受信项目跳过项目级 `AGENTS.md`/`CLAUDE.md` 固化为安全不变量（见 `kiana-resources/tests/resource_loader.rs:864` 与真实二进制 `product_e2e::untrusted_project_warns_once_and_skips_project_instructions_in_headless_mode`），早于 WP10 文档（11-25 草案中曾暂定 `false`）。
+   - 生效裁定：`InstructionsConfig::default().require_trust = true`（未受信项目默认跳过项目指令与子目录指令，保留 user/managed/additional 目录），同时支持显式配置 `"instructions": {"requireTrust": false}` 关闭信任门。
+4. **8 槽位无锁争抢流水线（已由 6 槽升级为 8 槽）**：
+   - 8 个独立 worktree：`/tmp/kiana-wt-1` ～ `/tmp/kiana-wt-8`；
+   - 8 个独立 Cargo Target 目录 `/data/cargo-target-wt1` ～ `wt8`（`CARGO_BUILD_JOBS=6`）+ 宿主 L2 专用 `/data/cargo-target`（`CARGO_BUILD_JOBS=16`）；
    - 槽内只做精确单测试文件编译（`--test <new_test>` / `--lib`），不跑全 crate 50+ 测试二进制链接与全仓 clippy；
-   - 每波合入后由编排器统一执行全量 Diff 独立审阅、宿主机 L2 集中验证（含真实 `bwrap` / 本地 socket / `cargo fmt --all --check` / CI 7-crate Clippy）、原子 commit，并定期清理 `/data` 陈旧测试二进制保持 > 60 GiB 余量。
+   - 每波合入后由编排器统一执行全量 Diff 独立审阅、宿主机 L2 集中验证（含真实 `bwrap` / 本地 socket / `cargo fmt --all --check` / CI 7-crate Clippy）、原子 commit，并定期清理 `/data` 陈旧测试二进制保持 > 80 GiB 余量。

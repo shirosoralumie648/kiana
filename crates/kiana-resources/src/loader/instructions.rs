@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use globset::{GlobBuilder, GlobMatcher};
 use kiana_config::trust::manager::PROJECT_INSTRUCTION_FILE_CANDIDATES;
 use kiana_core::diagnostics::{DiagnosticKind, ResourceDiagnostic};
-use kiana_core::paths::canonicalize_path;
+use kiana_core::paths::{PathInputOptions, canonicalize_path, resolve_path};
 use kiana_core::text::strip_bom;
 use kiana_ext_api::system_prompt::ContextFile;
 use serde::Deserialize;
@@ -98,7 +98,7 @@ impl Default for InstructionsConfig {
             include_subdirectories: true,
             additional_directories: false,
             exclude: Vec::new(),
-            require_trust: false,
+            require_trust: true,
             escape: InstructionEscape::Xml,
         }
     }
@@ -327,6 +327,17 @@ pub struct InstructionsResult {
 }
 
 impl InstructionsResult {
+    fn deduplicate_diagnostics(&mut self) {
+        let mut seen = HashSet::new();
+        self.diagnostics.retain(|diagnostic| {
+            seen.insert((
+                diagnostic.kind,
+                diagnostic.message.clone(),
+                diagnostic.path.clone(),
+            ))
+        });
+    }
+
     fn apply_budgets(&mut self, config: &InstructionsConfig) {
         let mut remaining = (config.max_bytes != 0).then_some(config.max_bytes);
         for (index, file) in self.files.iter_mut().enumerate() {
@@ -391,7 +402,7 @@ pub(super) fn load_root_instructions(
     agent_dir: &str,
     additional_dirs: &[String],
     project_trusted: bool,
-    config: &InstructionsConfig,
+    mut config: InstructionsConfig,
     mut diagnostics: Vec<ResourceDiagnostic>,
 ) -> InstructionsResult {
     let project_files: Vec<PathBuf> = config
@@ -399,9 +410,25 @@ pub(super) fn load_root_instructions(
         .iter()
         .filter_map(|path| relative_instruction_path(path))
         .collect();
-    let excludes = compile_excludes(config, &mut diagnostics);
+    let excludes = compile_excludes(&config, &mut diagnostics);
     let include = |path: &Path| !is_excluded(path, Path::new(cwd), &excludes);
     let mut seen_paths = HashSet::new();
+    let mut files = Vec::new();
+    if let Some(path) = config.managed_file.as_mut().filter(|path| !path.is_empty()) {
+        *path = resolve_path(path, cwd, &PathInputOptions::default());
+        if let Some(file) = read_file(&*path, None) {
+            seen_paths.insert(file.path.clone());
+            files.push(InstructionFile::from_context_file(
+                file,
+                InstructionOrigin::Managed,
+            ));
+        } else {
+            diagnostics.push(warning(
+                format!("Managed instructions file could not be read: {path}"),
+                Some(path.clone()),
+            ));
+        }
+    }
     let mut read_dir = |dir: &str, origin, shadowed: Option<&str>| {
         let mut files = Vec::new();
         if let Some(file) = first_candidate(dir, &config.files, &include, Some(&mut diagnostics))
@@ -425,13 +452,15 @@ pub(super) fn load_root_instructions(
         files
     };
 
-    let mut files = read_dir(agent_dir, InstructionOrigin::User, None);
-    if project_trusted {
+    files.extend(read_dir(agent_dir, InstructionOrigin::User, None));
+    let project_dirs = Path::new(cwd)
+        .ancestors()
+        .filter(|dir| *dir != Path::new(agent_dir));
+    let load_project = !config.require_trust || project_trusted;
+    if load_project {
         let shadowed = find_shadowed_candidate(cwd, &config.files, &include);
         // 先从 cwd 向上去重，再按目录组反转，使同目录额外文件始终跟在主候选后。
-        let project_dirs: Vec<_> = Path::new(cwd)
-            .ancestors()
-            .filter(|dir| *dir != Path::new(agent_dir))
+        let project_dirs: Vec<_> = project_dirs
             .map(|dir| {
                 read_dir(
                     &dir.to_string_lossy(),
@@ -441,6 +470,73 @@ pub(super) fn load_root_instructions(
             })
             .collect();
         files.extend(project_dirs.into_iter().rev().flatten());
+    } else {
+        // 仅检查文件是否存在，避免为诊断读取未受信任的指令正文。
+        let mut skipped = HashSet::new();
+        let is_candidate = |path: &Path| include(path) && path.is_file();
+        for path in project_dirs.flat_map(|dir| {
+            config
+                .files
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|path| is_candidate(path))
+                .into_iter()
+                .chain(
+                    project_files
+                        .iter()
+                        .map(|name| dir.join(name))
+                        .filter(|path| is_candidate(path)),
+                )
+        }) {
+            let path = path.to_string_lossy().into_owned();
+            if !seen_paths.contains(&path) && skipped.insert(path.clone()) {
+                diagnostics.push(warning(
+                    format!(
+                        "Project instructions skipped because the project is not trusted: {path}"
+                    ),
+                    Some(path),
+                ));
+                if skipped.len() == 5 {
+                    break;
+                }
+            }
+        }
+    }
+    if config.additional_directories {
+        for dir in additional_dirs {
+            let source_dir = resolve_path(dir, cwd, &PathInputOptions::default());
+            let Some(dir) = Path::new(&source_dir)
+                .canonicalize()
+                .ok()
+                .filter(|dir| dir.is_dir())
+            else {
+                diagnostics.push(warning(
+                    format!("Additional instruction directory not found: {source_dir}"),
+                    Some(source_dir),
+                ));
+                continue;
+            };
+            let dir = if cfg!(windows) {
+                canonicalize_path(&source_dir)
+            } else {
+                dir.to_string_lossy().into_owned()
+            };
+            let include = |path: &Path| {
+                include(path)
+                    && path
+                        .file_name()
+                        .is_some_and(|name| include(&Path::new(&source_dir).join(name)))
+            };
+            if let Some(file) =
+                first_candidate(&dir, &config.files, include, Some(&mut diagnostics))
+                && seen_paths.insert(file.path.clone())
+            {
+                files.push(InstructionFile::from_context_file(
+                    file,
+                    InstructionOrigin::AdditionalDir,
+                ));
+            }
+        }
     }
     if cfg!(windows) {
         for file in &mut files {
@@ -448,8 +544,19 @@ pub(super) fn load_root_instructions(
         }
     }
     let mut result = InstructionsResult { files, diagnostics };
-    expand_imports(&mut result, cwd, agent_dir, additional_dirs, config);
-    result.apply_budgets(config);
+    if load_project {
+        expand_imports(&mut result, cwd, agent_dir, additional_dirs, &config);
+    } else {
+        // 空 cwd 不贡献导入根。追加目录先按实际 cwd 解析，再与用户、管理目录一起参与导入。
+        let additional_dirs: Vec<_> = additional_dirs
+            .iter()
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| resolve_path(dir, cwd, &PathInputOptions::default()))
+            .collect();
+        expand_imports(&mut result, "", agent_dir, &additional_dirs, &config);
+    }
+    result.apply_budgets(&config);
+    result.deduplicate_diagnostics();
     result
 }
 
@@ -523,6 +630,7 @@ pub(super) fn load_nested_instructions(
     }
     expand_imports(&mut result, cwd, agent_dir, additional_dirs, config);
     result.apply_budgets(config);
+    result.deduplicate_diagnostics();
     result
 }
 

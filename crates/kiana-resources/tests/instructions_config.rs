@@ -31,7 +31,7 @@ fn instructions_config_defaults_and_tolerance() {
         include_subdirectories: true,
         additional_directories: false,
         exclude: Vec::new(),
-        require_trust: false,
+        require_trust: true,
         escape: InstructionEscape::Xml,
     };
     for json in ["{}", r#"{"instructions":{"futureKey":1}}"#] {
@@ -47,7 +47,7 @@ fn instructions_config_defaults_and_tolerance() {
             "enabled":false,"files":["RULES.md"],"projectFiles":[".kiana/RULES.md"],
             "managedFile":"/managed/RULES.md","maxBytes":0,"maxFileBytes":123,"maxImportFiles":4,
             "imports":false,"maxImportDepth":0,"includeSubdirectories":false,
-            "additionalDirectories":true,"exclude":["vendor/**"],"requireTrust":true,"escape":"off"
+            "additionalDirectories":true,"exclude":["vendor/**"],"requireTrust":false,"escape":"off"
         }}"#,
     );
     let (config, diagnostics) = InstructionsConfig::from_raw(valid.raw("instructions").as_ref());
@@ -67,7 +67,7 @@ fn instructions_config_defaults_and_tolerance() {
             include_subdirectories: false,
             additional_directories: true,
             exclude: vec!["vendor/**".into()],
-            require_trust: true,
+            require_trust: false,
             escape: InstructionEscape::Off,
         }
     );
