@@ -41,7 +41,7 @@
 //!   指向内部列表的做法不同。
 
 use kiana_agent_core::ThinkingLevel;
-use kiana_config::defaults::DEFAULT_THINKING_LEVEL;
+use kiana_config::settings::effective_default_thinking_level;
 use kiana_json::js_trim;
 
 use crate::components::thinking_selector::ThinkingSelectorComponent;
@@ -134,7 +134,7 @@ impl InteractiveMode {
     /// `showThinkingSelector()`。
     ///
     /// 读取三个快照后交给 `show_selector`：会话当前等级（预选）、当前模型可用等级集合、
-    /// settings 的默认等级（缺失时用 `DEFAULT_THINKING_LEVEL`）。后两者语义不同：
+    /// 从 settings 和当前模型解析出的默认等级。后两者语义不同：
     /// 可用集合决定列表里有哪些项，默认等级只用于给组件标注 “· default”。
     ///
     /// 组件构造的 6 个参数与 TS 一一对应（旧版规格漏掉了最后两个参数：`on_select_as_default`
@@ -152,12 +152,13 @@ impl InteractiveMode {
     /// 边界：回调触发时选择器正在自己的 `handle_input` 栈里，`done.finish()` 会延后恢复
     /// 编辑器槽位（见 `commands::show_selector` 的文档）；因此这里不在回调里同步重建 UI。
     pub(crate) fn show_thinking_selector(&mut self) {
-        let current_level = self.session().thinking_level();
-        let available_levels = self.session().get_available_thinking_levels();
-        let default_level = self
-            .settings_manager()
-            .get_default_thinking_level()
-            .unwrap_or(DEFAULT_THINKING_LEVEL);
+        let session = self.session();
+        let current_level = session.thinking_level();
+        let available_levels = session.get_available_thinking_levels();
+        let current_model = session.model();
+        let settings = self.settings_manager().get_settings();
+        let (default_level, _) =
+            effective_default_thinking_level(&settings, current_model.as_ref());
         self.show_selector(move |mode, done| {
             let weak = mode.downgrade();
             let select_level = {

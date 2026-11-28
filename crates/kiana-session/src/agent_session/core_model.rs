@@ -2,6 +2,7 @@
 //! 会话门面和内部运行流程通过这些方法读取或更新相关状态。
 
 use super::*;
+use kiana_config::settings::effective_default_thinking_level;
 
 impl Core {
     /// `_executeNestedToolCall`。
@@ -200,9 +201,15 @@ impl Core {
         {
             return level;
         }
-        self.settings_manager
-            .get_default_thinking_level()
-            .unwrap_or_else(|| self.agent.thinking_level())
+        let settings = self.settings_manager.get_settings();
+        let (level, warning) = effective_default_thinking_level(&settings, target);
+        if let Some(warning) = warning {
+            let mut snapshot = lock(&self.config_snapshot);
+            if !snapshot.diagnostics.contains(&warning) {
+                snapshot.diagnostics.push(warning);
+            }
+        }
+        level
     }
 
     pub(super) fn available_thinking_levels(&self) -> Vec<ModelThinkingLevel> {

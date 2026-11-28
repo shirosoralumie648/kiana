@@ -50,10 +50,10 @@ use std::cell::RefCell;
 use std::fmt::Display;
 use std::rc::{Rc, Weak};
 
-use kiana_config::defaults::DEFAULT_THINKING_LEVEL;
 use kiana_config::settings::schema::{DoubleEscapeAction, TuiMode as SettingsTuiMode};
 use kiana_config::settings::{
     CacheWarmingMode, FullscreenScrollbar, SteeringMode, WarningSettings,
+    effective_default_thinking_level,
 };
 use kiana_theme::SYSTEM_THEME_NAME;
 use kiana_tui::tui::Component;
@@ -324,7 +324,7 @@ impl InteractiveMode {
     ///   形式的自动设置，不一定是单个主题名），没有控制器时用 `SYSTEM_THEME_NAME`；
     ///   `terminal_theme` 有控制器时经 `get_terminal_theme()` 读取（它读的是全局推导值），
     ///   没有控制器时直接调用 `kiana_theme::get_terminal_theme()`。
-    /// - `thinking_level`：settings 没有显式值时用 `DEFAULT_THINKING_LEVEL`；
+    /// - `thinking_level`：从当前 settings 和模型能力解析全局默认档位；
     ///   `available_thinking_levels` 固定取 `THINKING_LEVEL_OPTIONS`（全部 7 项）以对齐
     ///   TS 的 `config.availableThinkingLevels`；组件目前不读取该字段（见
     ///   `components/settings_selector.rs` 字段说明），真正决定子菜单可选项的是每个模型
@@ -386,6 +386,10 @@ impl InteractiveMode {
             .unwrap_or_else(kiana_theme::get_terminal_theme);
         let ui_mode = self.inner.borrow().ui.mode();
         let hide_thinking_block = self.inner.borrow().hide_thinking_block;
+        let current_model = session.model();
+        let settings = settings_manager.get_settings();
+        let (thinking_level, _) =
+            effective_default_thinking_level(&settings, current_model.as_ref());
 
         // 一次性快照：面板打开后不再回读这些值，回调只是把新值写回各自的存储。
         // `session.model()` 与 `model_runtime().get_available_snapshot()` 都取自会话；
@@ -393,7 +397,7 @@ impl InteractiveMode {
         let config = SettingsConfig {
             auto_compact: session.auto_compaction_enabled(),
             default_model,
-            current_model: session.model(),
+            current_model,
             available_default_models: session.model_runtime().get_available_snapshot(),
             show_images: settings_manager.get_show_images(),
             image_width_cells: settings_manager.get_image_width_cells(),
@@ -409,9 +413,7 @@ impl InteractiveMode {
             shell_command_prefix: settings_manager.get_shell_command_prefix(),
             external_editor_command: settings_manager.get_external_editor_command(),
             cache_warming_mode: settings_manager.get_cache_warming_mode(),
-            thinking_level: settings_manager
-                .get_default_thinking_level()
-                .unwrap_or(DEFAULT_THINKING_LEVEL),
+            thinking_level,
             available_thinking_levels: kiana_config::defaults::THINKING_LEVEL_OPTIONS.to_vec(),
             model_thinking_levels: settings_manager.get_all_model_thinking_levels(),
             current_theme,
@@ -666,18 +668,17 @@ impl InteractiveMode {
             let on_model_thinking_level_remove: ModelThinkingRemoveCallback =
                 Rc::new(move |provider, model_id| {
                     mode!(weak_model_thinking_remove, |mode: &mut InteractiveMode| {
-                        mode.settings_manager()
-                            .remove_model_thinking_level(provider, model_id);
+                        let settings_manager = mode.settings_manager();
+                        settings_manager.remove_model_thinking_level(provider, model_id);
                         // 删除覆盖后当前模型回到“全局默认级别”；仍是同一个判断：只有当前
                         // 模型被删时才需要重算会话级别与边框色。
                         let current = mode.session().model();
-                        if current.is_some_and(|current| {
+                        if current.as_ref().is_some_and(|current| {
                             current.provider == provider && current.id == model_id
                         }) {
-                            let global_default = mode
-                                .settings_manager()
-                                .get_default_thinking_level()
-                                .unwrap_or(DEFAULT_THINKING_LEVEL);
+                            let settings = settings_manager.get_settings();
+                            let (global_default, _) =
+                                effective_default_thinking_level(&settings, current.as_ref());
                             mode.session()
                                 .set_thinking_level(global_default, Default::default());
                             mode.inner.borrow().footer.borrow_mut().invalidate();

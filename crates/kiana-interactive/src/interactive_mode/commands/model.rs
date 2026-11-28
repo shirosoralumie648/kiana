@@ -41,6 +41,7 @@ use kiana_config::models::resolver::{
     find_exact_model_reference_match, resolve_model_scope_from_models,
 };
 use kiana_config::models::runtime::ModelRuntime;
+use kiana_config::settings::effective_default_thinking_level;
 use tokio_util::sync::CancellationToken;
 
 use crate::components::model_selector::{
@@ -223,8 +224,10 @@ impl InteractiveMode {
             }
             settings_manager
                 .get_model_thinking_level(&model.provider, &model.id)
-                .or_else(|| settings_manager.get_default_thinking_level())
-                .unwrap_or(current_level)
+                .unwrap_or_else(|| {
+                    effective_default_thinking_level(&settings_manager.get_settings(), Some(model))
+                        .0
+                })
         });
         self.show_selector(move |mode, done| {
             let weak = mode.downgrade();
@@ -687,5 +690,92 @@ impl InteractiveMode {
             .borrow()
             .footer_data_provider
             .get_available_provider_count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kiana_ai::types::ModelThinkingLevel::{High, Off};
+    use kiana_session::agent_session::ScopedModel;
+    use serde_json::json;
+
+    use crate::interactive_mode::{InteractiveModeOptions, test_common as common};
+
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interactive_default_paths_honor_always_thinking_setting() {
+        kiana_theme::init_theme(Some("dark"), false);
+        common::run_local(async {
+            let host = common::runtime_host(common::RuntimeHostOptions::new()).await;
+            let mut mode = InteractiveMode::new(
+                host.runtime,
+                InteractiveModeOptions {
+                    terminal: Some(Box::new(common::TestTerminal::new())),
+                    ..Default::default()
+                },
+            );
+            mode.test_apply_ui_locale("en");
+            mode.init().await;
+            let session = mode.session();
+            let settings = mode.settings_manager();
+            let current = session.model().expect("current model");
+            session.set_thinking_level(High, Default::default());
+            settings.set_cli_overrides(json!({ "alwaysThinkingEnabled": false }));
+
+            mode.handle_thinking_command(None);
+            common::yield_tasks(10).await;
+            let rendered = mode.test_selector_render_text();
+            assert!(rendered.contains("No reasoning · default"), "{rendered}");
+            assert_eq!(session.thinking_level(), High);
+            mode.test_ui_handle_input("\x1b");
+            common::yield_tasks(10).await;
+
+            let other = Model {
+                id: "other-reasoning-model".into(),
+                ..current.clone()
+            };
+            session.set_scoped_models(vec![
+                ScopedModel {
+                    model: current.clone(),
+                    thinking_level: None,
+                },
+                ScopedModel {
+                    model: other.clone(),
+                    thinking_level: None,
+                },
+            ]);
+            mode.handle_model_command(None).await;
+            common::yield_tasks(10).await;
+            mode.test_ui_handle_input("\x1b[B");
+            mode.test_ui_handle_input("\r");
+            common::yield_tasks(20).await;
+            assert_eq!(session.model().unwrap().id, other.id);
+            assert_eq!(session.thinking_level(), Off);
+
+            session
+                .set_model(current.clone(), Default::default())
+                .await
+                .unwrap();
+            settings
+                .set_model_thinking_level(&current.provider, &current.id, High)
+                .unwrap();
+            mode.show_settings_selector();
+            common::yield_tasks(10).await;
+            for character in "default thinking level per model".chars() {
+                mode.test_ui_handle_input(&character.to_string());
+            }
+            mode.test_ui_handle_input("\r");
+            common::yield_tasks(10).await;
+            mode.test_ui_handle_input("\r");
+            common::yield_tasks(10).await;
+            let rendered = mode.test_selector_render_text();
+            assert!(
+                rendered.contains("Revert to global default (off)"),
+                "{rendered}"
+            );
+            mode.test_shutdown(false).await;
+        })
+        .await;
     }
 }

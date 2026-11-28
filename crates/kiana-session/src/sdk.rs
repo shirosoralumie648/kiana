@@ -31,7 +31,7 @@
 //! 1. A：解析 cwd / agentDir，组装 SettingsManager / SessionManager / DefaultResourceLoader，
 //!    然后计算会话环境并创建 ModelRuntime（外部提供 loader 时不 reload、不打点）；
 //! 2. B：从会话 branch 恢复上次的模型与 thinking level；恢复不了或没有历史会话时走
-//!    `find_initial_model`，差异写进 `model_fallback_message`；
+//!    `find_initial_model_with_settings`，差异写进 `model_fallback_message`；
 //! 3. C-D：确定 thinking level 与工具名单（允许 / 排除 / `+name`-`-name` 修饰符）；
 //! 4. E-F：包装 convertToLlm（图片屏蔽）、创建 CacheWarmer 与各钩子闭包；
 //! 5. H：构造 `Agent`（`initial_state.tools` 恒为空、`system_prompt` 恒为 `""`，
@@ -81,15 +81,17 @@ use kiana_config::cache::warmer::{
     SharedCacheWarmerSession,
 };
 use kiana_config::client_identity::get_client_identity;
-use kiana_config::defaults::DEFAULT_THINKING_LEVEL;
-use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model};
+use kiana_config::logging::{LogLevel, log};
+use kiana_config::models::resolver::{FindInitialModelOptions, find_initial_model_with_settings};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
 use kiana_config::settings::env::EffectiveEnv;
 use kiana_config::settings::schema::{SteeringMode, TransportSetting};
 use kiana_config::settings::tools::{
     DEFAULT_TOOL_NAMES, apply_tool_modifiers, get_tool_list_error, is_tool_modifier,
 };
-use kiana_config::settings::{ConfigLayersError, SettingsManager};
+use kiana_config::settings::{
+    ConfigLayersError, Settings, SettingsManager, effective_default_thinking_level,
+};
 use kiana_core::mcp_servers::create_tool_name_matcher;
 use kiana_core::timings::{TimingLabel, time};
 use kiana_ext_api::events::{
@@ -104,6 +106,7 @@ use kiana_resources::loader::{
 use kiana_session_core::messages::convert_to_llm;
 use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use kiana_session_core::virtual_models::get_branch_selection;
+use serde_json::Value;
 
 use crate::agent_session::{
     AgentSession, AgentSessionConfig, Core, ScopedModel, load_session_effective_env,
@@ -225,15 +228,14 @@ pub struct CreateAgentSessionOptions {
 /// TS: `sdk.ts#CreateAgentSessionResult`
 ///
 /// 不变量：`session` 已经携带恢复的历史消息、已落盘 model/thinking 变更条目，并且
-/// CacheWarmer 的会话槽已指向它；`model_fallback_message` 存在时表示会话已创建但未
-/// 按预期拿到模型（恢复失败，或完全没有可用模型——三种最终形态见 spec §2.12.5），
-/// 展示层应把它呈现给用户而不是当作错误处理。
+/// CacheWarmer 的会话槽已指向它。`model_fallback_message` 携带模型选择或默认思考
+/// 等级的非致命警告，供展示层呈现给用户。
 pub struct CreateAgentSessionResult {
     /// 创建的会话。
     pub session: AgentSession,
     /// 加载的扩展（交互模式用于 UI 上下文）。
     pub extensions_result: LoadExtensionsResult,
-    /// 会话以不同模型恢复时的警告。
+    /// 模型选择或默认思考等级的警告。
     pub model_fallback_message: Option<String>,
 }
 
@@ -418,16 +420,22 @@ pub(crate) async fn create_agent_session_with_env(
     };
 
     // B8-B11：会话恢复。顺序敏感：先试"上次会话用的模型"（还要有配置好的认证），
-    // 再试 find_initial_model 的默认发现；两段失败都只产生提示，不中断创建。
+    // 再按 settings 发现默认模型；两段失败都只产生提示，不中断创建。
     let existing_session = session_manager.build_session_context();
-    let has_existing_session = !existing_session.messages.is_empty();
     let branch = session_manager.get_branch(None);
     let has_thinking_entry = branch
         .iter()
         .any(|entry| matches!(entry, SessionEntry::ThinkingLevelChange(_)));
+    let has_existing_session = !existing_session.messages.is_empty() || has_thinking_entry;
+    let mut settings = settings_manager.get_settings();
+    if settings.model_thinking_levels.is_none() {
+        // Preserve valid overrides when a malformed entry prevents parsing the whole map.
+        settings.model_thinking_levels = Some(settings_manager.get_all_model_thinking_levels());
+    }
 
     let mut model = explicit_model;
     let mut model_fallback_message: Option<String> = None;
+    let mut discovered_thinking = None;
 
     // assistant 消息命名实际回答的物理模型；虚拟选择只出现在 model_change 条目里。
     let session_model = get_branch_selection(&branch, &|provider: &str, model_id: &str| {
@@ -454,23 +462,23 @@ pub(crate) async fn create_agent_session_with_env(
     }
 
     if model.is_none() {
-        // find_initial_model 只在"没有可恢复模型"时兜底；scoped_models 传空是因为
+        // 默认发现只在"没有可恢复模型"时兜底；scoped_models 传空是因为
         // 交互模式的 Ctrl+P 循环列表不应影响首模型选择（spec 阶段 B11）。
-        let default_provider = settings_manager.get_default_provider();
-        let default_model_id = settings_manager.get_default_model();
-        let default_thinking_level = settings_manager.get_default_thinking_level();
-        let model_thinking_levels = settings_manager.get_all_model_thinking_levels();
-        let result = find_initial_model(&FindInitialModelOptions {
-            scoped_models: &[],
-            is_continuing: has_existing_session,
-            default_provider: default_provider.as_deref(),
-            default_model_id: default_model_id.as_deref(),
-            default_thinking_level,
-            model_thinking_levels: Some(&model_thinking_levels),
-            model_runtime: &model_runtime,
-        })
+        let result = find_initial_model_with_settings(
+            &FindInitialModelOptions {
+                scoped_models: &[],
+                is_continuing: has_existing_session,
+                default_provider: None,
+                default_model_id: None,
+                default_thinking_level: None,
+                model_thinking_levels: None,
+                model_runtime: &model_runtime,
+            },
+            &settings,
+        )
         .await;
         model = result.model;
+        discovered_thinking = Some((result.thinking_level, result.fallback_message));
         match &model {
             None => model_fallback_message = Some(format_no_models_available_message()),
             Some(found) => {
@@ -481,35 +489,53 @@ pub(crate) async fn create_agent_session_with_env(
         }
     }
 
-    // C12-C16：thinking level。优先级：显式传入 → 会话条目（有历史时）→ 按模型的
+    // C12-C16：thinking level。优先级：显式传入 → 会话条目 → 按模型的
     // 设置 → 全局默认；最后 clamp 到所选模型的能力上限。无模型时强制 Off。
-    let mut thinking_level = explicit_thinking_level;
-    if thinking_level.is_none() && has_existing_session {
-        thinking_level = Some(if has_thinking_entry {
-            parse_thinking_level(&existing_session.thinking_level)
-        } else {
-            settings_manager
-                .get_default_thinking_level()
-                .unwrap_or_else(default_thinking_level)
-        });
-    }
-    if thinking_level.is_none()
-        && let Some(found) = &model
-        && let Some(per_model) =
-            settings_manager.get_model_thinking_level(&found.provider, &found.id)
-    {
-        thinking_level = Some(per_model);
-    }
-    if thinking_level.is_none() {
-        thinking_level = Some(
-            settings_manager
-                .get_default_thinking_level()
-                .unwrap_or_else(default_thinking_level),
-        );
-    }
     let thinking_level = match &model {
         None => ModelThinkingLevel::Off,
-        Some(found) => clamp_thinking_level(found, thinking_level.unwrap_or_default()),
+        Some(found) => {
+            let explicit = explicit_thinking_level
+                .or_else(|| {
+                    has_thinking_entry
+                        .then(|| parse_thinking_level(&existing_session.thinking_level))
+                })
+                .or_else(|| {
+                    let key = format!("{}/{}", found.provider, found.id);
+                    settings
+                        .model_thinking_levels
+                        .as_ref()
+                        .and_then(|levels| levels.get(&key).copied())
+                });
+            let (level, warning) = if let Some(level) = explicit {
+                (level, None)
+            } else {
+                let (level, warning) = discovered_thinking
+                    .unwrap_or_else(|| default_thinking_level(&settings, Some(found)));
+                // With disabled defaults, the helper reports a warning for a model-required
+                // level. A non-Off default without a warning comes from an explicit budget.
+                if settings.always_thinking_enabled == Some(false)
+                    && settings.default_thinking_level.is_none()
+                    && level != ModelThinkingLevel::Off
+                    && warning.is_none()
+                {
+                    log(
+                        LogLevel::Debug,
+                        "kiana::config",
+                        "Explicit thinking budget takes precedence over alwaysThinkingEnabled=false",
+                    );
+                }
+                (level, warning)
+            };
+            if let Some(warning) = warning {
+                if let Some(message) = &mut model_fallback_message {
+                    message.push_str(". ");
+                    message.push_str(&warning);
+                } else {
+                    model_fallback_message = Some(warning);
+                }
+            }
+            clamp_thinking_level(found, level)
+        }
     };
 
     // D17-D23：工具选择。三份名单语义不同：selected 决定"初始激活哪些"，
@@ -1059,9 +1085,11 @@ fn join_path(dir: &str, name: &str) -> String {
     Path::new(dir).join(name).to_string_lossy().into_owned()
 }
 
-/// `DEFAULT_THINKING_LEVEL`（kiana-config 的默认值是 `ModelThinkingLevel::Medium`）。
-fn default_thinking_level() -> ModelThinkingLevel {
-    DEFAULT_THINKING_LEVEL
+fn default_thinking_level(
+    settings: &Settings,
+    model: Option<&Model>,
+) -> (ModelThinkingLevel, Option<String>) {
+    effective_default_thinking_level(settings, model)
 }
 
 /// 会话条目里的 thinking level 字符串 → 枚举（非法值按 `off`，随后由 clamp 兜底）。
@@ -1252,6 +1280,14 @@ fn build_request_options(
     if base.base.max_retry_delay_ms.is_none() {
         base.base.max_retry_delay_ms = Some(js_millis(provider_retry_settings.max_retry_delay_ms));
     }
+    if !base.base.extra.contains_key("textVerbosity")
+        && let Some(verbosity) = settings_manager.get_text_verbosity()
+    {
+        base.base.extra.insert(
+            "textVerbosity".into(),
+            Value::String(verbosity.as_str().into()),
+        );
+    }
     base.base.identity = Some(get_client_identity(settings_manager));
     let runner_ref = Arc::clone(extension_runner_ref);
     let transform_headers: kiana_ai::models::TransformHeadersFn =
@@ -1396,5 +1432,18 @@ mod tests {
         let built = build_request_options(&settings_manager, &no_runner(), Some(request))
             .expect("request options");
         assert_eq!(built.base.base.websocket_connect_timeout_ms, Some(0));
+    }
+
+    #[test]
+    fn request_text_verbosity_overrides_settings() {
+        let settings_manager = in_memory_settings(serde_json::json!({ "textVerbosity": "high" }));
+        let mut request = SimpleStreamOptions::default();
+        request
+            .base
+            .extra
+            .insert("textVerbosity".into(), Value::String("low".into()));
+        let built = build_request_options(&settings_manager, &no_runner(), Some(request))
+            .expect("request options");
+        assert_eq!(built.base.base.extra["textVerbosity"], "low");
     }
 }
