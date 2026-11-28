@@ -1213,8 +1213,8 @@ impl ConfigLayers {
         for layer in &rejected {
             policy.retain_rejected_mcp_limits(&layer.value);
         }
-        let policy_conflicts = policy.conflicts();
         policy.apply(&mut value, &mut origins, &policy_layers, &rejected);
+        let policy_conflicts = policy.conflicts();
         resolve_disable_all_hooks(&mut value, &mut origins, &policy_layers);
         if let Some(mode) = managed_plan_mode {
             if !value["planning"].is_object() {
@@ -1373,7 +1373,7 @@ fn normalize_legacy_plan_mode(
     }
 }
 
-pub(super) fn ordered_layers(layers: &[ConfigLayer]) -> Vec<&ConfigLayer> {
+pub(crate) fn ordered_layers(layers: &[ConfigLayer]) -> Vec<&ConfigLayer> {
     let mut ordered: Vec<_> = layers.iter().collect();
     // 稳定排序使同来源的层保留追加顺序。
     ordered.sort_by_key(|layer| layer.source.precedence());
@@ -1524,7 +1524,7 @@ impl MergedConfig {
         &self.policy
     }
 
-    /// managed policy 内部冲突（allow 与 deny 同时命中的服务器）。
+    /// managed allowlist 与各层 deny 规则同时命中的服务器。
     pub fn policy_conflicts(&self) -> &[ManagedPolicyConflict] {
         &self.policy_conflicts
     }
@@ -2047,6 +2047,37 @@ pub enum McpServerDecision {
     Unspecified,
 }
 
+/// Why an MCP policy allowed or denied a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerDecisionReason {
+    /// Label of the matching allow or deny rule.
+    Rule(String),
+    /// An explicitly configured allowlist contains no usable rules.
+    EmptyAllowlist,
+    /// A deny list or one of its entries could not be parsed.
+    UnparsableDenyList,
+    /// No rule in a required allowlist matched the server.
+    NotInAllowlist,
+}
+
+impl McpServerDecisionReason {
+    /// Stable label for the `blockedBy` field when policy denies a server.
+    pub fn as_blocked_by(&self) -> &str {
+        match self {
+            Self::Rule(label) => label,
+            Self::EmptyAllowlist => "allowedMcpServers (empty)",
+            Self::UnparsableDenyList => "deniedMcpServers (unparsable)",
+            Self::NotInAllowlist => "allowedMcpServers (no match)",
+        }
+    }
+}
+
+impl std::fmt::Display for McpServerDecisionReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_blocked_by())
+    }
+}
+
 /// allow 与 deny 同时命中同一服务器时的冲突。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedPolicyConflict {
@@ -2102,15 +2133,13 @@ impl ManagedPolicy {
         policy
     }
 
-    /// 从一层 JSON 解析策略值。未知/类型不符的值按“未配置”处理（严格诊断由层负责）。
+    /// 从一层 JSON 解析策略值。MCP 名单解析失败时保留拒绝限制。
     pub fn from_value(value: &Value) -> Self {
         let Some(object) = value.as_object() else {
             return Self::default();
         };
         let bool_key = |names: &[&str]| policy_field(object, names).is_some_and(is_true_or_disable);
-        let denied =
-            mcp_rules_key(object, &["deniedMcpServers", "denied_mcp_servers"]).unwrap_or_default();
-        Self {
+        let mut policy = Self {
             allow_managed_permission_rules_only: bool_key(&[
                 "allowManagedPermissionRulesOnly",
                 "allow_managed_permission_rules_only",
@@ -2133,18 +2162,21 @@ impl ManagedPolicy {
                 Some(rules) if rules.shape_invalid => Some(Vec::new()),
                 Some(rules) => Some(rules.rules),
             },
-            denied_mcp_servers: denied.rules,
-            deny_all_mcp_servers: denied.shape_invalid || denied.invalid_entries,
-            rejected_mcp_allowlists: Vec::new(),
-        }
+            ..Self::default()
+        };
+        policy.collect_mcp_denies(value);
+        policy
     }
 
     fn retain_rejected_mcp_limits(&mut self, value: &Value) {
         if let Some(allowed) = Self::from_value(value).allowed_mcp_servers {
             self.rejected_mcp_allowlists.push(allowed);
         }
-        // from_value sees the first alias. The ordinary merge also considers the other
-        // spellings and the nested entries, so keep those denials when it skips this layer.
+        self.collect_mcp_denies(value);
+    }
+
+    // Read each spelling and nesting before merge can hide a malformed deny list.
+    fn collect_mcp_denies(&mut self, value: &Value) {
         for fields in [Some(value), value.get("permissions")]
             .into_iter()
             .flatten()
@@ -2153,7 +2185,8 @@ impl ManagedPolicy {
                 continue;
             };
             for key in ["deniedMcpServers", "denied_mcp_servers"] {
-                if let Some(denied) = mcp_rules_key(fields, &[key]) {
+                if let Some(value) = fields.get(key).filter(|value| !value.is_null()) {
+                    let denied = mcp_rules_value(value);
                     self.deny_all_mcp_servers |= denied.shape_invalid || denied.invalid_entries;
                     for rule in denied.rules {
                         push_unique(&mut self.denied_mcp_servers, rule);
@@ -2178,45 +2211,61 @@ impl ManagedPolicy {
         server_command: Option<&[String]>,
         server_url: Option<&str>,
     ) -> McpServerDecision {
-        if self.deny_all_mcp_servers
-            || self
-                .denied_mcp_servers
-                .iter()
-                .any(|rule| rule.matches(server_name, server_command, server_url))
-            || self.rejected_mcp_allowlists.iter().any(|rules| {
-                !rules
-                    .iter()
-                    .any(|rule| rule.matches(server_name, server_command, server_url))
-            })
-        {
-            return McpServerDecision::Denied;
+        self.mcp_server_decision_with_reason(server_name, server_command, server_url)
+            .0
+    }
+
+    /// Evaluate the same policy and return the rule or restriction behind its decision.
+    pub fn mcp_server_decision_with_reason(
+        &self,
+        server_name: &str,
+        server_command: Option<&[String]>,
+        server_url: Option<&str>,
+    ) -> (McpServerDecision, Option<McpServerDecisionReason>) {
+        use McpServerDecisionReason::{EmptyAllowlist, NotInAllowlist, Rule, UnparsableDenyList};
+
+        let matches = |rule: &&McpServerRule| rule.matches(server_name, server_command, server_url);
+        if self.deny_all_mcp_servers {
+            return (McpServerDecision::Denied, Some(UnparsableDenyList));
         }
-        match &self.allowed_mcp_servers {
-            None => McpServerDecision::Unspecified,
-            Some(rules) if rules.is_empty() => McpServerDecision::Denied,
-            Some(rules) => {
-                if rules
-                    .iter()
-                    .any(|rule| rule.matches(server_name, server_command, server_url))
-                {
-                    McpServerDecision::Allowed
-                } else {
-                    McpServerDecision::Denied
-                }
-            }
+        if let Some(rule) = self.denied_mcp_servers.iter().find(matches) {
+            return (McpServerDecision::Denied, Some(Rule(rule.label())));
+        }
+        let allowlists = self
+            .allowed_mcp_servers
+            .iter()
+            .chain(&self.rejected_mcp_allowlists);
+        if allowlists.clone().any(Vec::is_empty) {
+            return (McpServerDecision::Denied, Some(EmptyAllowlist));
+        }
+        let mut allowed_by = None;
+        for rules in allowlists {
+            let Some(rule) = rules.iter().find(matches) else {
+                return (McpServerDecision::Denied, Some(NotInAllowlist));
+            };
+            allowed_by.get_or_insert(rule);
+        }
+        match (&self.allowed_mcp_servers, allowed_by) {
+            (Some(_), Some(rule)) => (McpServerDecision::Allowed, Some(Rule(rule.label()))),
+            _ => (McpServerDecision::Unspecified, None),
         }
     }
 
     /// 找出 allow 与 deny 同时命中的规则（用于冲突拒绝与诊断）。
     pub fn conflicts(&self) -> Vec<ManagedPolicyConflict> {
-        let Some(allowed) = &self.allowed_mcp_servers else {
-            return Vec::new();
-        };
         let mut conflicts = Vec::new();
-        for allow in allowed {
-            for deny in &self.denied_mcp_servers {
-                if rules_overlap(allow, deny) {
-                    conflicts.push(ManagedPolicyConflict {
+        for allowed in self
+            .allowed_mcp_servers
+            .iter()
+            .chain(&self.rejected_mcp_allowlists)
+        {
+            for allow in allowed {
+                if self
+                    .denied_mcp_servers
+                    .iter()
+                    .any(|deny| rules_overlap(allow, deny))
+                {
+                    push_unique(&mut conflicts, ManagedPolicyConflict {
                         server: allow.label(),
                         message: "server is present in both allowedMcpServers and deniedMcpServers; deniedMcpServers wins".to_string(),
                     });
@@ -2229,8 +2278,7 @@ impl ManagedPolicy {
     /// 把策略应用到合并后的有效配置。
     ///
     /// 会就地更新 `denied_mcp_servers`：决策用的 deny 集合包含**所有层**的条目，
-    /// 而不只是管理员层。`policy_conflicts()` 在调用本方法之前计算，所以冲突列表
-    /// 仍然只描述管理员策略内部的 allow/deny 冲突。
+    /// 而不只是管理员层。`policy_conflicts()` 在调用本方法之后计算。
     fn apply(
         &mut self,
         value: &mut Value,
@@ -2706,12 +2754,15 @@ struct McpRules {
 }
 
 fn mcp_rules_key(object: &Map<String, Value>, names: &[&str]) -> Option<McpRules> {
-    let value = policy_field(object, names)?;
+    policy_field(object, names).map(mcp_rules_value)
+}
+
+fn mcp_rules_value(value: &Value) -> McpRules {
     let Some(items) = value.as_array() else {
-        return Some(McpRules {
+        return McpRules {
             shape_invalid: true,
             ..McpRules::default()
-        });
+        };
     };
     let mut rules = McpRules::default();
     for item in items {
@@ -2720,7 +2771,7 @@ fn mcp_rules_key(object: &Map<String, Value>, names: &[&str]) -> Option<McpRules
             None => rules.invalid_entries = true,
         }
     }
-    Some(rules)
+    rules
 }
 
 fn permissions_mode(permissions: &Map<String, Value>) -> Option<&str> {

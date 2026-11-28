@@ -580,6 +580,10 @@ pub(super) fn permissions_schema(rule: FieldSchema) -> FieldSchema {
 /// 管理员策略的严格校验需要识别工作区边界键，同时保持发布 schema 的字节稳定。
 pub(super) fn strict_permissions_schema() -> FieldSchema {
     let mut schema = permissions_schema(permission_rule_schema());
+    schema.fields.insert(
+        "enableAllProjectMcpServers".to_owned(),
+        FieldSchema::boolean(),
+    );
     for key in [
         "blockReadsOutsideWorkingDirectories",
         "block_reads_outside_working_directories",

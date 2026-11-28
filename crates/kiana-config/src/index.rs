@@ -41,11 +41,16 @@ pub use crate::models;
 pub use crate::settings;
 pub use crate::trust;
 
+pub use crate::mcp_governance::{
+    McpApprovalState, McpGovernance, McpGovernanceDecision, McpGovernancePaths,
+};
+
 // 分层配置：`settings::layers` 仍可按模块路径访问；同时在 crate 根暴露主要类型，
 // 让调用方不必记住 `settings::layers::` 前缀。名字与现有扁平符号无冲突。
 pub use crate::settings::layers::{
     ArrayMergeMode, ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadError, LayerLoadMode,
-    ManagedPolicy, ManagedPolicyConflict, McpServerDecision, McpServerRule, MergedConfig,
+    ManagedPolicy, ManagedPolicyConflict, McpServerDecision, McpServerDecisionReason,
+    McpServerRule, MergedConfig,
 };
 
 // 无同名冲突的叶子模块：同时提供扁平符号（`kiana_config::get_client_identity` 等）。

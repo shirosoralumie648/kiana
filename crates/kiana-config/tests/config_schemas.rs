@@ -972,3 +972,33 @@ fn permission_rule_schema_accepts_glob_domain_boundaries() {
     let (_, diagnostics) = parse_strict_settings(file, text, &schema).expect("valid JSON");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn strict_enable_all_project_mcp_servers() {
+    let file = std::path::Path::new("settings.json");
+    let schema = strict_settings_schema();
+    let text = r#"{"permissions":{"enableAllProjectMcpServers":true}}"#;
+    let (value, diagnostics) = parse_strict_settings(file, text, &schema).expect("valid JSON");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value["permissions"]["enableAllProjectMcpServers"], true);
+
+    let text = r#"{"enableAllProjectMcpServers":true}"#;
+    let (value, diagnostics) = parse_strict_settings(file, text, &schema).expect("valid JSON");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].kind, StrictDiagnosticKind::UnknownField);
+    assert_eq!(diagnostics[0].key_path, "enableAllProjectMcpServers");
+    assert!(
+        value
+            .pointer("/permissions/enableAllProjectMcpServers")
+            .is_none()
+    );
+
+    let text = r#"{"permissions":{"enableAllProjectMcpServers":"true"}}"#;
+    let (_, diagnostics) = parse_strict_settings(file, text, &schema).expect("valid JSON");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].kind, StrictDiagnosticKind::InvalidType);
+    assert_eq!(
+        diagnostics[0].key_path,
+        "permissions.enableAllProjectMcpServers"
+    );
+}
