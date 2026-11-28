@@ -32,7 +32,7 @@
 //!
 //! # 失败模式
 //! [`parse_args`] **不返回 `Result`**：缺值、非法枚举值都累积在 [`Args::diagnostics`]，
-//! 由调用方统一消费（`app::main` 打印每条诊断，只要存在 error 就返回退出码 1；
+//! 由调用方统一消费（`app::main` 打印每条诊断，计划选项用法错误返回 2，其余错误返回 1；
 //! `--thinking` 的非法值只是 warning）。因此调用方必须检查 `diagnostics`，只读具名字段
 //! 会把错误输入当成默认值继续执行。未知长选项不进 `diagnostics`：它可能是扩展在运行时
 //! 注册的 flag，是否真的未知由扩展加载后的下游判定。
@@ -46,9 +46,9 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 use kiana_agent_core::types::ThinkingLevel;
-use kiana_config::settings::TuiMode;
 use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
 use kiana_config::settings::tools::get_tool_list_error;
+use kiana_config::settings::{PlanMode, TuiMode};
 use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
 use kiana_permissions::path_glob::compile;
 use kiana_permissions::{
@@ -117,7 +117,7 @@ pub enum DiagnosticKind {
 /// 一条参数解析诊断。
 ///
 /// 只携带类型与裸消息；`app::main` 负责加 `Error: ` / `Warning: ` 前缀、着色并写 stderr，
-/// 只要存在 error 就以退出码 1 结束（warning 不阻止启动）。
+/// 错误会终止启动（warning 不阻止启动）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     /// 类型。
@@ -194,6 +194,14 @@ pub struct Args {
     pub no_builtin_tools: bool,
     /// `--permission-mode`：覆盖 settings/env 的权限模式。
     pub permission_mode: Option<PermissionMode>,
+    /// `--plan` 或旧的 `--permission-mode plan`。
+    pub start_in_plan_mode: bool,
+    /// `--planning` 指定的计划模式档位。
+    pub planning_mode_override: Option<PlanMode>,
+    /// `--plans-dir` 指定的计划文件目录。
+    pub plans_dir_override: Option<String>,
+    /// 计划选项有用法错误，CLI 以状态码 2 退出。
+    pub planning_usage_error: bool,
     /// `--allow`（可多次）：放行规则，语法见 `kiana_permissions::parse_rule_spec`。
     pub permission_allow: Vec<String>,
     /// `--deny`（可多次）：拒绝规则。
@@ -332,6 +340,58 @@ fn push_warning(result: &mut Args, message: impl Into<String>) {
     });
 }
 
+pub(crate) const PLAN_ALIAS_DEPRECATION: &str = "--permission-mode plan is deprecated; use --plan";
+const PLANNING_MODES: &str = "off, advisory, approval, strict";
+
+fn parse_planning_mode(value: &str) -> Option<PlanMode> {
+    match value {
+        "off" => Some(PlanMode::Off),
+        "advisory" => Some(PlanMode::Advisory),
+        "approval" => Some(PlanMode::Approval),
+        "strict" => Some(PlanMode::Strict),
+        _ => None,
+    }
+}
+
+/// 计划模式环境变量的档位。关闭开关优先于同层的档位，显式 `--plan` 可覆盖环境层关闭。
+pub(crate) fn planning_mode_from_env(
+    enabled: Option<&str>,
+    mode: Option<&str>,
+    start_in_plan_mode: bool,
+) -> Option<PlanMode> {
+    let mode = match enabled.map(str::trim) {
+        Some("0") => Some(PlanMode::Off),
+        enabled => mode
+            .and_then(|value| parse_planning_mode(value.trim()))
+            .or_else(|| (enabled == Some("1")).then_some(PlanMode::Approval)),
+    };
+    mode.filter(|mode| !start_in_plan_mode || *mode != PlanMode::Off)
+}
+
+fn push_planning_error(result: &mut Args, message: impl Into<String>) {
+    result.planning_usage_error = true;
+    push_error(result, message);
+}
+
+fn parse_permission_mode(result: &mut Args, value: &str, used_plan_alias: &mut bool) {
+    if value.trim().eq_ignore_ascii_case("plan") {
+        result.start_in_plan_mode = true;
+        if !*used_plan_alias {
+            push_warning(result, PLAN_ALIAS_DEPRECATION);
+            *used_plan_alias = true;
+        }
+    } else if let Some(mode) = PermissionMode::parse(value) {
+        result.permission_mode = Some(mode);
+    } else {
+        push_error(
+            result,
+            format!(
+                "Invalid permission mode \"{value}\". Valid values: read-only, workspace, default, accept-edits, bypass"
+            ),
+        );
+    }
+}
+
 fn push_permission_rule(result: &mut Args, value: &str, decision: RuleDecision) {
     let rules = match decision {
         RuleDecision::Allow => &mut result.permission_allow,
@@ -407,6 +467,7 @@ fn split_list(value: &str) -> Vec<String> {
 ///   `-`/`@` 开头时消费 `v`，否则记 `Bool(true)` 且 `v` 留给后续分支。
 pub fn parse_args(args: &[String]) -> Args {
     let mut result = Args::default();
+    let mut used_plan_alias = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -535,16 +596,10 @@ pub fn parse_args(args: &[String]) -> Args {
             result.no_loop_guard = true;
         } else if arg == "--loop-guard-stop" {
             result.loop_guard_stop = true;
+        } else if arg == "--plan" {
+            result.start_in_plan_mode = true;
         } else if let Some(value) = arg.strip_prefix("--permission-mode=") {
-            match PermissionMode::parse(value) {
-                Some(mode) => result.permission_mode = Some(mode),
-                None => push_error(
-                    &mut result,
-                    format!(
-                        "Invalid permission mode \"{value}\". Valid values: read-only, workspace, default, accept-edits, bypass"
-                    ),
-                ),
-            }
+            parse_permission_mode(&mut result, value, &mut used_plan_alias);
         } else if arg == "--permission-mode" {
             match args.get(i + 1) {
                 // 下一个 token 也是选项时不能把它当成模式值：`--deny --permission-mode
@@ -556,15 +611,7 @@ pub fn parse_args(args: &[String]) -> Args {
                 ),
                 Some(next) => {
                     i += 1;
-                    match PermissionMode::parse(next) {
-                        Some(mode) => result.permission_mode = Some(mode),
-                        None => push_error(
-                            &mut result,
-                            format!(
-                                "Invalid permission mode \"{next}\". Valid values: read-only, workspace, default, accept-edits, bypass"
-                            ),
-                        ),
-                    }
+                    parse_permission_mode(&mut result, next, &mut used_plan_alias);
                 }
                 None => push_error(
                     &mut result,
@@ -746,6 +793,34 @@ pub fn parse_args(args: &[String]) -> Args {
                 .split_once('=')
                 .map_or((long, None), |(name, value)| (name, Some(value)));
             match name {
+                "planning" | "plans-dir" => {
+                    let value = inline_value.or_else(|| {
+                        let next = args.get(i + 1).filter(|next| !next.starts_with('-'))?;
+                        i += 1;
+                        Some(next.as_str())
+                    });
+                    if name == "planning" {
+                        match value {
+                            Some(value) => match parse_planning_mode(value) {
+                                Some(mode) => result.planning_mode_override = Some(mode),
+                                None => push_planning_error(
+                                    &mut result,
+                                    format!(
+                                        "Invalid planning mode \"{value}\". Valid values: {PLANNING_MODES}"
+                                    ),
+                                ),
+                            },
+                            None => push_planning_error(
+                                &mut result,
+                                format!("--planning requires a mode: {PLANNING_MODES}"),
+                            ),
+                        }
+                    } else if let Some(value) = value.filter(|value| !value.is_empty()) {
+                        result.plans_dir_override = Some(value.to_owned());
+                    } else {
+                        push_planning_error(&mut result, "--plans-dir requires a directory");
+                    }
+                }
                 "no-config" => {
                     if inline_value.is_some() {
                         push_error(&mut result, "--no-config does not take a value");
@@ -805,6 +880,18 @@ pub fn parse_args(args: &[String]) -> Args {
         }
 
         i += 1;
+    }
+
+    if result.start_in_plan_mode {
+        if result.permission_mode == Some(PermissionMode::BypassPermissions) {
+            push_planning_error(
+                &mut result,
+                "cannot combine --plan with --permission-mode bypass",
+            );
+        }
+        if result.planning_mode_override == Some(PlanMode::Off) {
+            push_planning_error(&mut result, "cannot combine --plan with --planning=off");
+        }
     }
 
     result
@@ -880,6 +967,9 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable
                                  Applies to all tools, MCP tools included
   --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
+  --plan                         Start the session in plan mode (advisory in headless sessions)
+  --planning <mode>              Plan mode: off, advisory, approval, or strict
+  --plans-dir <dir>               Override the directory for plan files
   --allow <rule>                 Allow a tool/command/path rule (can be used multiple times)
   --deny <rule>                  Deny a tool/command/path rule (can be used multiple times)
   --ask <rule>                   Require approval for a tool/command/path rule (can be used multiple times)
@@ -911,7 +1001,7 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --help, -h                     Show this help
   --version, -v                  Show version number
 
-Extensions can register additional flags (e.g., --plan from plan-mode extension).{extension_flags_text}
+Extensions can register additional flags.{extension_flags_text}
 
 {bold_open}Examples:{bold_close}
   # Print a provider API key for an external client
@@ -1031,6 +1121,9 @@ Extensions can register additional flags (e.g., --plan from plan-mode extension)
   KIANA_INSTALLER_API_BASE            - Managed update release API (default: KIANA_API_BASE_URL + /api/installer/releases)
   KIANA_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   KIANA_OFFLINE                       - Disable startup network operations when set to 1/true/yes
+  KIANA_PLANNING                      - Disable planning (0) or default to approval (1)
+  KIANA_PLANNING_MODE                 - Plan mode override (CLI flags take precedence)
+  KIANA_PLANS_DIR                     - Plan directory override (CLI flags take precedence)
   KIANA_TELEMETRY                     - Override install telemetry when set to 1/true/yes or 0/false/no
   KIANA_SHARE_VIEWER_URL              - Base URL for /share viewer links (default: KIANA_API_BASE_URL + /session/)
 
@@ -1052,11 +1145,10 @@ Extensions can register additional flags (e.g., --plan from plan-mode extension)
 /// 换行（`\n<title>\n<lines>\n`），插入 `HELP_TEMPLATE` 后正好与前后段落隔开。
 /// `None` 与空切片都返回空串（`tests/args.rs` 断言两者输出完全相同）。
 fn extension_flags_text(extension_flags: Option<&[ExtensionFlag]>, style: Style) -> String {
-    let Some(flags) = extension_flags.filter(|flags| !flags.is_empty()) else {
-        return String::new();
-    };
-    let lines: Vec<String> = flags
-        .iter()
+    let lines: Vec<String> = extension_flags
+        .into_iter()
+        .flatten()
+        .filter(|flag| flag.name != "plan")
         .map(|flag| {
             let value = if flag.r#type == FlagType::String {
                 " <value>"
@@ -1074,6 +1166,9 @@ fn extension_flags_text(extension_flags: Option<&[ExtensionFlag]>, style: Style)
             )
         })
         .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
     format!(
         "\n{}\n{}\n",
         style.bold("Extension CLI Flags:"),

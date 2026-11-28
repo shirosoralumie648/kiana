@@ -24,7 +24,7 @@
 //! 1. **早期短路**：`auth`、包管理、单键配置与 `mcp` 命令都在解析普通参数之前直接返回，
 //!    因此这些路径不会创建会话，也不会被后续参数校验影响。资源配置入口中，`packages`
 //!    为正式名，`config` 为弃用别名。
-//! 2. **参数与模式**：`parse_args` 的诊断先打印（存在 error 即退出 1），随后处理
+//! 2. **参数与模式**：`parse_args` 的诊断先打印（存在 error 即退出），随后处理
 //!    `--version` / `--export`，再按 `--mode`、`--print` 以及 stdin/stdout 是否为 TTY
 //!    决定 `AppMode`（交互 / 打印 / JSON / RPC）。
 //! 3. **启动准备**：迁移、启动设置与诊断、首次设置、主题覆盖、sessionDir 解析、会话
@@ -82,11 +82,12 @@ use kiana_config::settings::cli_overrides::build_cli_layer;
 use kiana_config::settings::diagnostics::{
     DiagnosticKind, collect_settings_diagnostics, deduplicate_diagnostics,
 };
-use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource};
+use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayersError};
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
+use kiana_config::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
 use kiana_config::settings::versioning::migrate_to_current;
 use kiana_config::settings::{
-    MigrationFileOutcome, ProfileSelector, SettingsManager, SettingsManagerCreateOptions,
+    MigrationFileOutcome, PlanMode, ProfileSelector, SettingsManager, SettingsManagerCreateOptions,
 };
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_config::trust::project_trust::{
@@ -135,8 +136,8 @@ use crate::cron::{
 };
 
 use crate::cli::args::{
-    Args, DiagnosticKind as ArgsDiagnosticKind, ListModelsArg, Mode, normalize_session_name,
-    parse_args, print_help, settings_stdin_policy,
+    Args, DiagnosticKind as ArgsDiagnosticKind, ListModelsArg, Mode, PLAN_ALIAS_DEPRECATION,
+    normalize_session_name, parse_args, planning_mode_from_env, print_help, settings_stdin_policy,
 };
 use crate::cli::auth_check::{
     AuthCheckOptions, AuthCheckReason, AuthCheckResult, AuthCheckStatus, check_provider_auth,
@@ -417,18 +418,14 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     if !parsed.diagnostics.is_empty() {
         let style = Style::detect();
         for diagnostic in &parsed.diagnostics {
-            let formatted = format!(
-                "{}: {}",
-                if diagnostic.kind == ArgsDiagnosticKind::Error {
-                    "Error"
-                } else {
-                    "Warning"
-                },
-                diagnostic.message
-            );
-            output.write_line_stderr(&match diagnostic.kind {
-                ArgsDiagnosticKind::Error => style.red(&formatted),
-                ArgsDiagnosticKind::Warning => style.yellow(&formatted),
+            output.write_line_stderr(&match (&diagnostic.kind, diagnostic.message.as_str()) {
+                (ArgsDiagnosticKind::Error, message) => style.red(&format!("Error: {message}")),
+                (ArgsDiagnosticKind::Warning, PLAN_ALIAS_DEPRECATION) => {
+                    style.yellow(&format!("warning: {PLAN_ALIAS_DEPRECATION}"))
+                }
+                (ArgsDiagnosticKind::Warning, message) => {
+                    style.yellow(&format!("Warning: {message}"))
+                }
             });
         }
         if parsed
@@ -436,7 +433,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
             .iter()
             .any(|diagnostic| diagnostic.kind == ArgsDiagnosticKind::Error)
         {
-            return Ok(1);
+            return Ok(if parsed.planning_usage_error { 2 } else { 1 });
         }
     }
     time("parseArgs", TimingLabel::Main);
@@ -532,6 +529,11 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
     );
+    let headless_plan = parsed.start_in_plan_mode
+        && !parsed.help
+        && parsed.list_models.is_none()
+        && (app_mode != AppMode::Interactive || parsed.serve);
+    let cli_layer = apply_planning_overrides(&parsed, cli_layer.as_ref(), headless_plan);
     let should_take_over_stdout =
         app_mode != AppMode::Interactive && !is_plain_runtime_metadata_command(&parsed);
     if should_take_over_stdout {
@@ -592,6 +594,12 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
             project_trusted: Some(startup_project_trust.unwrap_or(false)),
         },
     );
+    if let Some(error @ ConfigLayersError::UnknownPolicyPlanningKey(_)) =
+        startup_settings_manager.resolve_error()
+    {
+        output.write_line_stderr(&Style::detect().red(&format!("Error: {error}")));
+        return Ok(1);
+    }
     if let Some(layer) = &cli_layer {
         startup_settings_manager.set_cli_overrides(layer.value.clone());
     }
@@ -784,6 +792,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                             resolved_theme_paths,
                             app_mode,
                             trust_prompt_mode,
+                            headless_plan,
                         },
                     )
                     .await
@@ -2266,6 +2275,7 @@ struct CreateRuntimeCaptures {
     resolved_theme_paths: Vec<String>,
     app_mode: AppMode,
     trust_prompt_mode: AppMode,
+    headless_plan: bool,
 }
 
 /// TS `createRuntime` 函数体。
@@ -2317,6 +2327,11 @@ async fn create_runtime_factory(
         runtime_settings_manager.set_cli_overrides(layer.value.clone());
     }
     runtime_settings_manager.set_profile_selector(captures.profile_selector.clone());
+    if let Some(error @ ConfigLayersError::UnknownPolicyPlanningKey(_)) =
+        runtime_settings_manager.resolve_error()
+    {
+        return Err(AgentSessionRuntimeError::Other(error.to_string()));
+    }
     if !should_resolve_project_trust && let Some(error) = runtime_settings_manager.profile_error() {
         return Err(AgentSessionRuntimeError::Other(error.to_string()));
     }
@@ -2514,6 +2529,27 @@ async fn create_runtime_factory(
     let services = services.map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
 
     let settings_manager = services.settings_manager.clone();
+    if let Some(error @ ConfigLayersError::UnknownPolicyPlanningKey(_)) =
+        settings_manager.resolve_error()
+    {
+        return Err(AgentSessionRuntimeError::Other(error.to_string()));
+    }
+    let legacy_settings_diagnostic = legacy_settings_plan_diagnostic(&settings_manager);
+    let legacy_settings_plan = legacy_settings_diagnostic.is_some();
+    let plan_mode = settings_manager.get_planning_settings().plan_mode;
+    if is_initial_runtime {
+        let style = Style::detect();
+        if let Some(diagnostic) = &legacy_settings_diagnostic {
+            captures
+                .output
+                .write_line_stderr(&style.yellow(&diagnostic.message));
+        }
+        if captures.headless_plan && plan_mode == PlanMode::Advisory {
+            captures
+                .output
+                .write_line_stderr(&style.yellow(HEADLESS_PLAN_WARNING));
+        }
+    }
     if should_warn_untrusted_project(
         is_initial_runtime,
         captures.app_mode,
@@ -2572,9 +2608,12 @@ async fn create_runtime_factory(
     // 配置分层（System/Managed/Enterprise/User/Project/Local）的加载与严格诊断。
     // 与 `Core::new` 的权限/执行策略接线共用同一套层组装逻辑；这里只负责让启动时
     // 就能看到 managed 文件错误与未知字段，而不是等第一次权限判断才暴露。
+    let legacy_settings_message =
+        legacy_settings_diagnostic.map(|diagnostic| diagnostic.to_string());
     diagnostics.extend(
         kiana_session::agent_session::session_config_diagnostics(&settings_manager, &cwd)
             .into_iter()
+            .filter(|message| Some(message.as_str()) != legacy_settings_message.as_deref())
             .map(|message| AgentSessionRuntimeDiagnostic::new(DiagnosticKind::Warning, message)),
     );
     let extensions = resource_loader.get_extensions();
@@ -2706,6 +2745,7 @@ async fn create_runtime_factory(
     diagnostics.extend(apply_cli_permission_overrides(
         &created.session,
         &captures.parsed,
+        should_start_in_plan_mode(&captures.parsed, plan_mode, legacy_settings_plan),
     ));
     *redirect_evaluator
         .lock()
@@ -2721,14 +2761,96 @@ async fn create_runtime_factory(
     })
 }
 
-/// 把 CLI 权限覆盖叠加到刚创建的会话上。
+const HEADLESS_PLAN_WARNING: &str = "warning: --plan uses advisory mode in headless sessions";
+
+fn legacy_settings_plan_diagnostic(settings_manager: &SettingsManager) -> Option<StrictDiagnostic> {
+    settings_manager
+        .resolved()
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.kind == StrictDiagnosticKind::DeprecatedKey
+                && diagnostic.key_path == "permissions.mode"
+        })
+        .cloned()
+}
+
+fn should_start_in_plan_mode(args: &Args, mode: PlanMode, legacy_settings_plan: bool) -> bool {
+    mode != PlanMode::Off
+        && (args.start_in_plan_mode || (legacy_settings_plan && args.permission_mode.is_none()))
+}
+
+/// 把启动覆盖合并进命令行设置层，复用规划目录校验和 managed 锁定规则。
+fn apply_planning_overrides(
+    args: &Args,
+    cli_layer: Option<&Arc<ConfigLayer>>,
+    headless_plan: bool,
+) -> Option<Arc<ConfigLayer>> {
+    let env_mode = planning_mode_from_env(
+        std::env::var("KIANA_PLANNING").ok().as_deref(),
+        std::env::var("KIANA_PLANNING_MODE").ok().as_deref(),
+        args.start_in_plan_mode,
+    );
+    let env_dir = std::env::var("KIANA_PLANS_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty());
+    let cli_planning = cli_layer.and_then(|layer| layer.value.get("planning"));
+    let mode = headless_plan
+        .then_some(PlanMode::Advisory)
+        .or(args.planning_mode_override)
+        .or(env_mode.filter(|_| {
+            cli_planning
+                .and_then(|value| value.get("planMode"))
+                .is_none()
+        }));
+    let directory = args
+        .plans_dir_override
+        .as_deref()
+        .or(env_dir.as_deref().filter(|_| {
+            cli_planning
+                .and_then(|value| value.get("plansDirectory"))
+                .is_none()
+        }));
+    if mode.is_none() && directory.is_none() {
+        return cli_layer.cloned();
+    }
+
+    let mut value = cli_layer.map_or_else(|| serde_json::json!({}), |layer| layer.value.clone());
+    if !value["planning"].is_object() {
+        value["planning"] = serde_json::json!({});
+    }
+    if let Some(mode) = mode {
+        value["planning"]["planMode"] = serde_json::json!(mode);
+    }
+    if let Some(directory) = directory {
+        value["planning"]["plansDirectory"] = serde_json::json!(directory);
+    }
+    Some(Arc::new(ConfigLayer::new(
+        ConfigLayerSource::CliFlag,
+        value,
+    )))
+}
+
+/// 把 CLI 权限覆盖和启动计划状态叠加到刚创建的会话上。
 ///
-/// settings/env 显式关闭权限时，只有 `--permission-mode` 可以重新启用引擎。
+/// settings/env 显式关闭权限时，启动计划模式或指定权限模式会重新启用引擎。
 fn apply_cli_permission_overrides(
     session: &kiana_session::agent_session::AgentSession,
     args: &Args,
+    start_in_plan_mode: bool,
 ) -> Vec<AgentSessionRuntimeDiagnostic> {
-    if let Some(mode) = args.permission_mode {
+    let mode = if start_in_plan_mode {
+        let mut state = session.plan_state();
+        if !state.plan_mode {
+            state.plan_mode = true;
+            state.approved = false;
+            session.set_plan_state(state);
+        }
+        Some(PermissionMode::ReadOnly)
+    } else {
+        args.permission_mode
+    };
+    if let Some(mode) = mode {
         session.set_permission_mode(mode);
     }
     // `--add-dir` 改变的是沙箱可写根，与权限层是否启用无关：先应用再判断 rules。
@@ -2736,7 +2858,7 @@ fn apply_cli_permission_overrides(
     if !args.add_dirs.is_empty() {
         session.add_permission_directories(args.add_dirs.iter().map(PathBuf::from));
     }
-    if session.permissions_disabled() && args.permission_mode.is_none() {
+    if session.permissions_disabled() && mode.is_none() {
         return Vec::new();
     }
     let mut rules = Vec::new();
@@ -2860,7 +2982,14 @@ fn install_default_mcp_sandbox_for_permissions(
     if kiana_builtin_extensions::default_mcp_sandbox().is_some() {
         return;
     }
-    let flags = permission_flags_from_args(args);
+    let mut flags = permission_flags_from_args(args);
+    if should_start_in_plan_mode(
+        args,
+        settings_manager.get_planning_settings().plan_mode,
+        legacy_settings_plan_diagnostic(settings_manager).is_some(),
+    ) {
+        flags.mode = Some(PermissionMode::ReadOnly);
+    }
     let permission_settings = settings_manager.get_settings().raw("permissions");
     let mode = PermissionEngine::from_settings_and_flags(cwd, permission_settings.as_ref(), &flags)
         .map(|engine| engine.mode())
@@ -3643,5 +3772,49 @@ mod tests {
         let engine = PermissionEngine::from_settings_and_flags(cwd, Some(&settings), &flags)
             .expect("settings permissions always create an engine");
         assert_eq!(engine.mode(), PermissionMode::BypassPermissions);
+    }
+
+    #[tokio::test]
+    async fn cli_plan_startup_sets_session_state_distinct_from_read_only() {
+        use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.to_owned()),
+                    agent_dir: Some(cwd.to_owned()),
+                    session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                    settings_manager: Some(SettingsManager::in_memory(Settings::default())),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                let mode = session.settings_manager().get_planning_settings().plan_mode;
+                assert_eq!(mode, PlanMode::Approval);
+
+                let read_only = Args {
+                    permission_mode: Some(PermissionMode::ReadOnly),
+                    ..Default::default()
+                };
+                let start = should_start_in_plan_mode(&read_only, mode, false);
+                apply_cli_permission_overrides(&session, &read_only, start);
+                assert_eq!(session.permission_mode(), Some(PermissionMode::ReadOnly));
+                assert_eq!(session.plan_state(), Default::default());
+
+                let plan = parse_args(&["--permission-mode=plan".into(), "--plan".into()]);
+                let start = should_start_in_plan_mode(&plan, mode, false);
+                apply_cli_permission_overrides(&session, &plan, start);
+                let state = session.plan_state();
+                assert!(state.plan_mode);
+                assert!(!state.approved);
+                assert_eq!(session.permission_mode(), Some(PermissionMode::ReadOnly));
+                apply_cli_permission_overrides(&session, &plan, start);
+                assert_eq!(session.plan_state(), state);
+                session.dispose();
+            })
+            .await;
     }
 }

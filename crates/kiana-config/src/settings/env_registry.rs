@@ -213,6 +213,11 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     fallback("KIANA_PACKAGE_DIR", None),
     fallback("KIANA_PERMISSIONS", Some("permissions.mode")),
     fallback("KIANA_PERMISSION_MODE", Some("permissions.mode")),
+    EnvVarSpec::new("KIANA_PLANNING", EnvClass::B).with_settings_key(Some("planning.planMode")),
+    EnvVarSpec::new("KIANA_PLANNING_MODE", EnvClass::B)
+        .with_settings_key(Some("planning.planMode")),
+    EnvVarSpec::new("KIANA_PLANS_DIR", EnvClass::B)
+        .with_settings_key(Some("planning.plansDirectory")),
     EnvVarSpec::new("KIANA_PROFILE", EnvClass::Selector),
     EnvVarSpec::new("KIANA_PROGRAM_STATUS", EnvClass::Internal),
     EnvVarSpec::new("KIANA_PROJECT_DIR", EnvClass::Internal),
