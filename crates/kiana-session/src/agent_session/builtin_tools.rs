@@ -1,8 +1,19 @@
 //! 维护执行策略、沙箱与会话内置工具定义，并提供配置诊断。
 //! 权限设置和工具表刷新流程使用这些方法更新执行环境。
 
-use kiana_agent_core::types::BoxFuture;
-use kiana_tools::bash::{BashExecOptions, BashExecResult, BashOperationError, BashOperations};
+use std::sync::Weak;
+
+use kiana_agent_core::types::{
+    AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
+};
+use kiana_config::settings::ReadOnlyShellSettings;
+use kiana_ext_api::tool_types::ToolDefinitionExecute;
+use kiana_ext_api::types::ExtensionToolContextApi;
+use kiana_permissions::ReadOnlyShellConfig;
+use kiana_tools::bash::{
+    BashExecOptions, BashExecResult, BashOperationError, BashOperations,
+    create_bash_tool_definition,
+};
 use kiana_tools::find::PathFilter;
 use kiana_tools::index::{FindToolOptions, GrepToolOptions, LsToolOptions};
 
@@ -21,6 +32,37 @@ impl BashOperations for DisabledSandboxShellOperations {
         let error: Box<dyn std::error::Error + Send + Sync> =
             Box::new(BashOperationError::new(SHELL_SANDBOX_DISABLED));
         Box::pin(std::future::ready(Err(error)))
+    }
+}
+
+struct SessionBashExecute {
+    core: Weak<Core>,
+    policy: Arc<ExecutionPolicy>,
+    inner: Arc<dyn ToolDefinitionExecute>,
+}
+
+impl ToolDefinitionExecute for SessionBashExecute {
+    fn execute<'a>(
+        &'a self,
+        tool_call_id: &'a str,
+        params: JsonValue,
+        signal: Option<&'a CancellationToken>,
+        on_update: Option<AgentToolUpdateCallback>,
+        ctx: Arc<dyn ExtensionToolContextApi>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+        let replacement = self.core.upgrade().and_then(|core| {
+            // 同一批次可能在 EnterPlanMode 后执行 bash，此时工具注册表仍持有旧定义。
+            (!Arc::ptr_eq(&self.policy, &core.execution_policy())).then(|| {
+                create_bash_tool_definition(core.cwd.clone(), core.builtin_tool_options().bash)
+                    .execute
+            })
+        });
+        Box::pin(async move {
+            let execute = replacement.as_ref().unwrap_or(&self.inner);
+            execute
+                .execute(tool_call_id, params, signal, on_update, ctx)
+                .await
+        })
     }
 }
 
@@ -241,6 +283,8 @@ impl Core {
     /// 命中 `tools.apply_patch.models` 时，`edit` 槽的模型可见名称为 `apply_patch`。
     /// 会话跟踪工具使用自己的名称，不扩展 `ToolName` 枚举。
     pub(super) fn builtin_tool_definitions(&self) -> IndexMap<String, ToolDefinition> {
+        let planning = self.settings_manager.get_planning_settings();
+        self.sync_read_only_shell(&planning.read_only_shell);
         let apply_patch_settings = self.apply_patch_settings();
         let model_id = self.current_model().map(|model| model.id);
         let expose_apply_patch =
@@ -267,8 +311,18 @@ impl Core {
             .into_iter()
             .map(|(name, definition)| (name.as_str().to_string(), definition))
             .collect();
-        if let Some(definition) = self.plan_tracking_tool_definition() {
-            // 启动时工具表从基础工具名单激活；计划工具由 tracking 配置加入该名单。
+        if let Some(bash) = definitions.get_mut("bash") {
+            bash.execute = Arc::new(SessionBashExecute {
+                core: lock(&self.self_ref).clone(),
+                policy: self.execution_policy(),
+                inner: Arc::clone(&bash.execute),
+            });
+        }
+        for definition in self
+            .plan_session_tool_definitions(&planning)
+            .chain(std::iter::once(self.ask_user_tool_definition()))
+        {
+            // 启动时工具表从基础工具名单激活；按计划设置把会话工具加入该名单。
             if self.uses_default_tools && self.runner().is_none() {
                 let defaults = kiana_config::settings::tools::apply_tool_modifiers(
                     std::slice::from_ref(&definition.name),
@@ -281,6 +335,33 @@ impl Core {
             definitions.insert(definition.name.clone(), definition);
         }
         definitions
+    }
+
+    /// 同步显式前缀配置；缺省列表由权限分类器提供。
+    fn sync_read_only_shell(&self, settings: &ReadOnlyShellSettings) {
+        let engine = lock(&self.permissions).clone();
+        let Some(engine) = engine else {
+            return;
+        };
+        let resolved = self.settings_manager.resolved();
+        let value = resolved.value();
+        let mut config = ReadOnlyShellConfig {
+            enabled: settings.enabled,
+            ..ReadOnlyShellConfig::default()
+        };
+        if value
+            .pointer("/planning/readOnlyShell/allow")
+            .is_some_and(JsonValue::is_array)
+        {
+            config.allow.clone_from(&settings.allow);
+        }
+        if value
+            .pointer("/planning/readOnlyShell/deny")
+            .is_some_and(JsonValue::is_array)
+        {
+            config.deny.clone_from(&settings.deny);
+        }
+        engine.set_read_only_shell_config(config);
     }
 
     /// 当前会话的 `task` 工具定义；委派桥尚未安装时返回 `None`。

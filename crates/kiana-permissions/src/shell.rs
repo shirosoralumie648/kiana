@@ -848,6 +848,97 @@ pub(crate) fn has_dynamic_shell_syntax(command: &str, kind: ShellKind) -> bool {
     false
 }
 
+/// 提取字面 argv。只在解析命令段时允许静态输入及 fd 复制。
+pub(crate) fn read_only_argv(
+    text: &str,
+    allow_redirects: bool,
+) -> Result<Vec<String>, crate::ReadOnlyShellDenyReason> {
+    use crate::ReadOnlyShellDenyReason::{DynamicExpansion, WriteRedirect};
+
+    let characters: Vec<char> = text.chars().collect();
+    let mut argv = Vec::new();
+    let mut word = None::<String>;
+    let mut fd_candidate = true;
+    let mut index = 0;
+    let mut quote = None;
+    while let Some(&character) = characters.get(index) {
+        match (quote, character) {
+            (None | Some('"'), '\\') => {
+                let next = *characters.get(index + 1).ok_or(DynamicExpansion)?;
+                let word = word.get_or_insert_with(String::new);
+                if quote.is_none() || matches!(next, '$' | '"' | '`' | '\\') {
+                    word.push(next);
+                    index += 1;
+                } else {
+                    word.push(character);
+                }
+                fd_candidate = false;
+            }
+            (Some(active), character) if active == character => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(character);
+                word.get_or_insert_with(String::new);
+                fd_candidate = false;
+            }
+            (None, '{') if characters.get(index + 1) == Some(&'}') => {
+                word.get_or_insert_with(String::new).push_str("{}");
+                fd_candidate = false;
+                index += 1;
+            }
+            (None, '(' | ')' | '{' | '}' | '*' | '?' | '[' | '~' | ';' | '|' | '\n') => {
+                return Err(DynamicExpansion);
+            }
+            (None, ' ' | '\t') => {
+                argv.extend(word.take());
+                fd_candidate = true;
+            }
+            (None, '<' | '>' | '&') if allow_redirects => {
+                let (operator, mut cursor) = read_redirect_operator(&characters, index);
+                if matches!(operator.as_str(), "<<" | "<<-") {
+                    return Err(DynamicExpansion);
+                }
+                let dup =
+                    matches!(operator.as_str(), ">" | "<") && characters.get(cursor) == Some(&'&');
+                if !dup && !matches!(operator.as_str(), "<" | "<<<") {
+                    return Err(WriteRedirect);
+                }
+                if dup {
+                    cursor += 1;
+                }
+                while matches!(characters.get(cursor), Some(' ' | '\t')) {
+                    cursor += 1;
+                }
+                let (target, next) = read_redirect_target(&characters, cursor);
+                let Some(target) = target else {
+                    return Err(DynamicExpansion);
+                };
+                if dup && target != "-" && !target.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(WriteRedirect);
+                }
+                // 紧贴重定向符的十进制数是 fd，带引号或转义时仍是 argv。
+                if !fd_candidate {
+                    argv.extend(word.take());
+                }
+                word = None;
+                fd_candidate = true;
+                index = next;
+                continue;
+            }
+            (None, '<' | '>' | '&') => return Err(DynamicExpansion),
+            _ => {
+                word.get_or_insert_with(String::new).push(character);
+                fd_candidate &= character.is_ascii_digit();
+            }
+        }
+        index += 1;
+    }
+    if quote.is_some() {
+        return Err(DynamicExpansion);
+    }
+    argv.extend(word);
+    Ok(argv)
+}
+
 /// 跳过 `$(` / `<(` / `>(` 的配对括号；返回是否闭合。
 fn skip_balanced_parens(characters: &[char], start: usize) -> bool {
     let mut depth = 1usize;
@@ -976,7 +1067,7 @@ fn split_raw_segments(command: &str) -> Vec<String> {
                     index += 1;
                 }
             }
-            '&' if current.ends_with('>') || characters.get(index + 1) == Some(&'>') => {
+            '&' if current.ends_with(['>', '<']) || characters.get(index + 1) == Some(&'>') => {
                 current.push(character);
             }
             '&' => {

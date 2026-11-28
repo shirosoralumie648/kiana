@@ -1,4 +1,4 @@
-//! 会话计划跟踪工具及其输入校验。
+//! 会话计划工具及其输入校验。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -10,22 +10,28 @@ use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
 use kiana_config::settings::{PlanMode, PlanTracking, PlanningSettings};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use kiana_ext_api::types::ExtensionToolContextApi;
+use kiana_permissions::PermissionMode;
+use kiana_session_core::session_manager::SessionEntry;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::plan_state::{MAX_PLAN_REVISION, PLAN_STATE_ENTRY, entry_data, observe_entry};
+use super::plan_state::{PLAN_STATE_ENTRY, entry_data, observe_entry};
 use super::{
-    AgentSessionEvent, Core, PlanStep, PlanStepStatus, lock, now_ms, run_on_session_thread,
+    AgentSessionEvent, Core, PlanStep, PlanStepStatus, SessionPlanState, lock, now_ms,
+    run_on_session_thread,
 };
 
 pub(super) const UPDATE_PLAN_NAME: &str = "update_plan";
 pub(super) const TODO_WRITE_NAME: &str = "TodoWrite";
+const ENTER_PLAN_MODE_NAME: &str = "EnterPlanMode";
+const ENTER_SUCCESS: &str = "Entered plan mode. Explore the workspace and design a plan.";
 const TODO_SUCCESS: &str = "Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable";
 
 #[derive(Clone, Copy)]
 enum PlanTool {
     UpdatePlan,
     TodoWrite,
+    Enter,
 }
 
 impl PlanTool {
@@ -33,6 +39,7 @@ impl PlanTool {
         match self {
             Self::UpdatePlan => UPDATE_PLAN_NAME,
             Self::TodoWrite => TODO_WRITE_NAME,
+            Self::Enter => ENTER_PLAN_MODE_NAME,
         }
     }
 
@@ -61,6 +68,11 @@ impl PlanTool {
                     }
                 }
             }),
+            Self::Enter => json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
         }
     }
 
@@ -68,6 +80,7 @@ impl PlanTool {
         let (list, label, allowed) = match self {
             Self::UpdatePlan => ("plan", "step", &["plan", "explanation"][..]),
             Self::TodoWrite => ("todos", "content", &["todos"][..]),
+            Self::Enter => unreachable!("enter plan mode does not update plan steps"),
         };
         let args = strict_object(params, "arguments", allowed)?;
         let items = args
@@ -111,6 +124,7 @@ impl PlanTool {
                 Self::TodoWrite => {
                     tool_error("TodoWrite only supports pending, in_progress, completed")
                 }
+                Self::Enter => unreachable!("enter plan mode has no steps"),
             })?;
         let active_form = (matches!(self, Self::TodoWrite) || fields.contains_key("activeForm"))
             .then(|| nonempty_string(fields, "activeForm"))
@@ -225,15 +239,29 @@ impl ToolDefinitionExecute for PlanToolExecute {
         let core = self.core.clone();
         let signal = signal.cloned();
         Box::pin(async move {
-            let update = tool.parse(&params)?;
+            let update = match tool {
+                PlanTool::Enter => {
+                    strict_object(&params, "arguments", &[])?;
+                    None
+                }
+                _ => Some(tool.parse(&params)?),
+            };
             run_on_session_thread(async move {
                 if signal.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                    return Err(tool_error("Plan update was cancelled"));
+                    let message = if update.is_some() {
+                        "Plan update was cancelled"
+                    } else {
+                        "Entering plan mode was cancelled"
+                    };
+                    return Err(tool_error(message));
                 }
                 let core = core
                     .upgrade()
                     .ok_or_else(|| tool_error("The session has been dropped"))?;
-                core.update_plan(tool, update)
+                match update {
+                    Some(update) => core.update_plan(tool, update),
+                    None => core.enter_plan_mode(),
+                }
             })
             .await
             .ok_or_else(|| tool_error("The session thread is unavailable"))?
@@ -242,12 +270,23 @@ impl ToolDefinitionExecute for PlanToolExecute {
 }
 
 impl Core {
-    pub(super) fn plan_tracking_tool_definition(&self) -> Option<ToolDefinition> {
-        let tool = match self.settings_manager.get_planning_settings().tracking {
-            PlanTracking::UpdatePlan => PlanTool::UpdatePlan,
-            PlanTracking::TodoWrite => PlanTool::TodoWrite,
-            PlanTracking::TaskTools | PlanTracking::Off => return None,
+    pub(super) fn plan_session_tool_definitions(
+        &self,
+        settings: &PlanningSettings,
+    ) -> impl Iterator<Item = ToolDefinition> {
+        let tracking = match settings.tracking {
+            PlanTracking::UpdatePlan => Some(PlanTool::UpdatePlan),
+            PlanTracking::TodoWrite => Some(PlanTool::TodoWrite),
+            PlanTracking::TaskTools | PlanTracking::Off => None,
         };
+        let enter = (settings.plan_mode != PlanMode::Off).then_some(PlanTool::Enter);
+        [tracking, enter]
+            .into_iter()
+            .flatten()
+            .map(|tool| self.plan_tool_definition(tool))
+    }
+
+    fn plan_tool_definition(&self, tool: PlanTool) -> ToolDefinition {
         let name = tool.name();
         let description = match tool {
             PlanTool::UpdatePlan => {
@@ -256,8 +295,9 @@ impl Core {
             PlanTool::TodoWrite => {
                 "Replace the session todo list to track your progress. The list clears when all items are completed."
             }
+            PlanTool::Enter => "Enter plan mode to explore the workspace without making edits.",
         };
-        Some(ToolDefinition {
+        ToolDefinition {
             name: name.to_string(),
             label: name.to_string(),
             description: description.to_string(),
@@ -281,7 +321,7 @@ impl Core {
             }),
             render_call: None,
             render_result: None,
-        })
+        }
     }
 
     fn update_plan(
@@ -302,27 +342,69 @@ impl Core {
         }
 
         let mut next = current.clone();
-        next.revision = next
-            .revision
-            .checked_add(1)
-            .filter(|revision| *revision <= MAX_PLAN_REVISION)
+        next.advance_revision(now_ms())
             .ok_or_else(|| tool_error("Plan revision limit reached"))?;
-        if next
-            .plan_id
-            .as_deref()
-            .is_none_or(|id| id.trim().is_empty())
-        {
-            next.plan_id = Some(uuid::Uuid::new_v4().to_string());
-        }
         next.steps = update.steps;
         next.explanation = update.explanation;
-        next.updated_at = Some(now_ms());
         let mode = if next.plan_mode {
             settings.plan_mode
         } else {
             PlanMode::Off
         };
-        let data = entry_data(&next, mode).map_err(|error| tool_error(error.to_string()))?;
+        let entry = self.persist_plan_state(&mut current, &next, mode)?;
+        drop(current);
+        if let Some(entry) = entry {
+            self.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(plan_tool_result(match tool {
+            PlanTool::UpdatePlan => "Plan updated",
+            PlanTool::TodoWrite => TODO_SUCCESS,
+            PlanTool::Enter => unreachable!("enter plan mode does not update plan steps"),
+        }))
+    }
+
+    fn enter_plan_mode(&self) -> Result<AgentToolResult<Value>, AgentToolError> {
+        let mode = self.settings_manager.get_planning_settings().plan_mode;
+        if mode == PlanMode::Off {
+            return Err(tool_error("Plan mode is disabled"));
+        }
+        let permission_mode = lock(&self.permissions)
+            .as_ref()
+            .map_or(PermissionMode::Default, |engine| engine.mode());
+        if permission_mode.is_bypass() {
+            return Err(tool_error(
+                "Plan mode is not available while bypass permissions is active",
+            ));
+        }
+        let mut current = lock(&self.plan_state);
+        let entry = if current.plan_mode {
+            None
+        } else {
+            let mut next = current.clone();
+            next.advance_revision(now_ms())
+                .ok_or_else(|| tool_error("Plan revision limit reached"))?;
+            next.plan_mode = true;
+            next.pre_plan_mode = Some(permission_mode);
+            next.approved = false;
+            self.persist_plan_state(&mut current, &next, mode)?
+        };
+        drop(current);
+        if permission_mode != PermissionMode::ReadOnly {
+            self.set_permission_mode(PermissionMode::ReadOnly);
+        }
+        if let Some(entry) = entry {
+            self.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(plan_tool_result(ENTER_SUCCESS))
+    }
+
+    fn persist_plan_state(
+        &self,
+        current: &mut SessionPlanState,
+        next: &SessionPlanState,
+        mode: PlanMode,
+    ) -> Result<Option<SessionEntry>, AgentToolError> {
+        let data = entry_data(next, mode).map_err(|error| tool_error(error.to_string()))?;
         let entry = self.with_session_mut(|manager| {
             let id = manager.append_custom_entry(PLAN_STATE_ENTRY, Some(data.clone()))?;
             Ok::<_, kiana_session_core::session_manager::SessionManagerError>(
@@ -333,27 +415,23 @@ impl Core {
             self.record_persistence_error(&error);
             tool_error(format!("Failed to persist plan state: {error}"))
         })?;
-        observe_entry(&mut current, PLAN_STATE_ENTRY, Some(&data));
-        drop(current);
-        if let Some(entry) = entry {
-            self.emit(AgentSessionEvent::EntryAppended { entry });
-        }
-        Ok(AgentToolResult {
-            content: vec![UserContentBlock::Text(TextContent {
-                kind_text: TextKind::Text,
-                text: match tool {
-                    PlanTool::UpdatePlan => "Plan updated",
-                    PlanTool::TodoWrite => TODO_SUCCESS,
-                }
-                .to_string(),
-                text_signature: None,
-            })],
-            details: Value::Null,
-            structured_content: None,
-            usage: None,
-            is_error: None,
-            terminate: None,
-        })
+        observe_entry(current, PLAN_STATE_ENTRY, Some(&data));
+        Ok(entry)
+    }
+}
+
+fn plan_tool_result(text: &str) -> AgentToolResult<Value> {
+    AgentToolResult {
+        content: vec![UserContentBlock::Text(TextContent {
+            kind_text: TextKind::Text,
+            text: text.to_string(),
+            text_signature: None,
+        })],
+        details: Value::Null,
+        structured_content: None,
+        usage: None,
+        is_error: None,
+        terminate: None,
     }
 }
 

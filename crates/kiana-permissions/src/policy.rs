@@ -11,6 +11,7 @@ use crate::command;
 use crate::domain::normalize_domain_host;
 use crate::mode::PermissionMode;
 use crate::path_glob::{CompiledGlob, GlobRoots, PathGlobPattern, compile, parse_glob};
+use crate::read_only::{ReadOnlyShellConfig, ReadOnlyShellDecision, classify_read_only_shell};
 use crate::request::{ActionKind, PermissionRequest, path_is_inside};
 use crate::rule_parse::{
     RULE_DIAGNOSTIC_RAW_LIMIT, RuleDiagnostic, RuleDisposition, RuleParseOutcome, RuleSeverity,
@@ -961,6 +962,7 @@ pub struct PermissionFlags {
 #[derive(Debug)]
 pub struct PermissionEngine {
     policy: RwLock<PermissionPolicy>,
+    read_only_shell: RwLock<ReadOnlyShellConfig>,
     session_allow: Mutex<HashSet<String>>,
     glob_home: Option<PathBuf>,
     glob_diagnostics: Mutex<Vec<RuleDiagnostic>>,
@@ -1003,6 +1005,7 @@ impl PermissionEngine {
         );
         Self {
             policy: RwLock::new(policy),
+            read_only_shell: RwLock::new(ReadOnlyShellConfig::default()),
             session_allow: Mutex::new(HashSet::new()),
             glob_home,
             glob_diagnostics: Mutex::new(glob_diagnostics),
@@ -1522,6 +1525,14 @@ impl PermissionEngine {
             .clone()
     }
 
+    /// 更新只读模式的 bash 策略，保留现有权限规则与工作区根。
+    pub fn set_read_only_shell_config(&self, config: ReadOnlyShellConfig) {
+        *self
+            .read_only_shell
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+
     /// 返回解析及 glob 编译诊断，顺序稳定，读取后仍然保留。
     pub fn rule_diagnostics(&self) -> Vec<RuleDiagnostic> {
         let mut diagnostics = self
@@ -1754,6 +1765,24 @@ impl PermissionEngine {
             return PermissionDecision::Deny { reason };
         }
 
+        // 只读模式的限制先于任何会话批准或 Allow 规则。通过门控的调用仍受 Ask 规则约束。
+        let read_only = if mode == PermissionMode::ReadOnly {
+            let config = self
+                .read_only_shell
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let decision = read_only_decision(&policy, request, &config);
+            // 其它工具的能力由宿主定义，保留显式授权和按来源隔离的审批语义。
+            if request.action != ActionKind::Other
+                && matches!(decision, PermissionDecision::Deny { .. })
+            {
+                return decision;
+            }
+            Some(decision)
+        } else {
+            None
+        };
+
         // shell 写入 `.git`/`.kiana` 等于写入会在下一次 git 命令或启动时执行的代码。
         // 这条检查先于会话批准与 Allow 规则：即使用户写过 `Tool{bash,Allow}` 或
         // `PathPrefix{cwd,Allow}`，重定向到这些受保护目录也必须先确认。
@@ -1834,7 +1863,7 @@ impl PermissionEngine {
         }
 
         // 解析失败/超限 → Unknown：不能因为“没匹配到 Deny/Ask”就按 Allow 规则放行。
-        // read-only 继续走 base_decision 得到 Deny；bypass 是用户显式关闭全部检查。
+        // 只读模式已完成逐段检查；bypass 是用户显式关闭全部检查。
         if request.action == ActionKind::Execute
             && !mode.is_bypass()
             && mode != PermissionMode::ReadOnly
@@ -1876,7 +1905,7 @@ impl PermissionEngine {
             };
         }
 
-        base_decision(&policy, mode, request)
+        read_only.unwrap_or_else(|| base_decision(&policy, mode, request))
     }
 
     fn boundary_denial(
@@ -2100,35 +2129,80 @@ fn paths_strictly_within_workspace(paths: &[PathBuf], roots: &[PathBuf]) -> bool
     paths.iter().all(|path| path_is_inside(path, roots))
 }
 
+fn is_plan_session_tool(request: &PermissionRequest) -> bool {
+    request.builtin
+        && matches!(
+            request.tool_name.as_str(),
+            "update_plan" | "TodoWrite" | "EnterPlanMode" | "ExitPlanMode" | "AskUserQuestion"
+        )
+}
+
+fn read_only_decision(
+    policy: &PermissionPolicy,
+    request: &PermissionRequest,
+    config: &ReadOnlyShellConfig,
+) -> PermissionDecision {
+    match request.action {
+        _ if is_plan_session_tool(request) => plan_session_tool_allowed(),
+        ActionKind::Read => {
+            if !request.analysis_incomplete
+                && paths_strictly_within_workspace(&request.paths, &policy.workspace_roots)
+                && paths_strictly_within_workspace(&request.read_paths, &policy.workspace_roots)
+            {
+                PermissionDecision::Allow {
+                    reason: "read-only mode allows reads inside the workspace".to_string(),
+                }
+            } else {
+                PermissionDecision::Deny {
+                    reason: "read-only mode only allows reads inside the workspace; the target is outside or cannot be proven inside.".to_string(),
+                }
+            }
+        }
+        ActionKind::Execute if request.builtin && request.tool_name == "bash" => {
+            match classify_read_only_shell(request.command.as_deref().unwrap_or_default(), config) {
+                ReadOnlyShellDecision::Allow => PermissionDecision::Allow {
+                    reason: "read-only shell policy allows the bash command".to_string(),
+                },
+                ReadOnlyShellDecision::Deny(reason) => PermissionDecision::Deny {
+                    reason: format!("bash command is not read-only: {reason}"),
+                },
+            }
+        }
+        ActionKind::Network if matches!(request.tool_name.as_str(), "web_fetch" | "web_search") => {
+            if request.builtin {
+                return PermissionDecision::Allow {
+                    reason: "read-only mode allows web queries".to_string(),
+                };
+            }
+            // 同名扩展依然走既有网络审批，显式规则可以授权实际的查询工具。
+            base_decision(policy, PermissionMode::Default, request)
+        }
+        action => PermissionDecision::Deny {
+            reason: format!(
+                "Permission mode 'read-only' does not allow {} actions (tool '{}').",
+                action.as_str(),
+                request.tool_name
+            ),
+        },
+    }
+}
+
+fn plan_session_tool_allowed() -> PermissionDecision {
+    PermissionDecision::Allow {
+        reason: "permission mode allows built-in plan session tools".to_string(),
+    }
+}
+
 fn base_decision(
     policy: &PermissionPolicy,
     mode: PermissionMode,
     request: &PermissionRequest,
 ) -> PermissionDecision {
+    if is_plan_session_tool(request) {
+        return plan_session_tool_allowed();
+    }
     match mode {
-        PermissionMode::ReadOnly => match request.action {
-            ActionKind::Read => {
-                if !request.analysis_incomplete
-                    && paths_strictly_within_workspace(&request.paths, &policy.workspace_roots)
-                    && paths_strictly_within_workspace(&request.read_paths, &policy.workspace_roots)
-                {
-                    PermissionDecision::Allow {
-                        reason: "read-only mode allows reads inside the workspace".to_string(),
-                    }
-                } else {
-                    PermissionDecision::Deny {
-                        reason: "read-only mode only allows reads inside the workspace; the target is outside or cannot be proven inside.".to_string(),
-                    }
-                }
-            }
-            action => PermissionDecision::Deny {
-                reason: format!(
-                    "Permission mode 'read-only' does not allow {} actions (tool '{}').",
-                    action.as_str(),
-                    request.tool_name
-                ),
-            },
-        },
+        PermissionMode::ReadOnly => unreachable!("read-only permission mode is already handled"),
         PermissionMode::Workspace => match request.action {
             ActionKind::Read => {
                 if !request.analysis_incomplete
@@ -3504,10 +3578,19 @@ mod tests {
         assert!(engine.evaluate(&request).is_allow());
         engine.set_mode(PermissionMode::ReadOnly);
         assert!(engine.evaluate(&request).is_deny());
+        let read_only_cmd =
+            PermissionRequest::from_tool_call("bash", &serde_json::json!({"command": "ls"}), &cwd);
+        assert!(engine.evaluate(&read_only_cmd).is_allow());
+        let write = PermissionRequest::from_tool_call(
+            "bash",
+            &serde_json::json!({"command": "touch out.txt"}),
+            &cwd,
+        );
+        assert!(engine.evaluate(&write).is_deny());
         engine.set_rules(vec![PermissionRule::tool("bash", RuleDecision::Allow)]);
         assert!(
-            engine.evaluate(&request).is_allow(),
-            "an explicit allow rule may grant execution; deny rules still win"
+            engine.evaluate(&write).is_deny(),
+            "an explicit allow rule cannot override the read-only shell gate"
         );
     }
 
@@ -3749,19 +3832,24 @@ mod tests {
     }
 
     #[test]
-    fn powershell_and_bash_share_the_execute_policy() {
+    fn powershell_has_no_read_only_shell_classifier() {
         let cwd = std::env::temp_dir();
         let engine = PermissionEngine::new(PermissionPolicy::new(PermissionMode::ReadOnly, &cwd));
+        for (tool, allow) in [("bash", true), ("powershell", false)] {
+            let request = PermissionRequest::from_tool_call(
+                tool,
+                &serde_json::json!({"command": "ls"}),
+                &cwd,
+            );
+            assert_eq!(engine.evaluate(&request).is_allow(), allow, "{tool}");
+        }
         for tool in ["bash", "powershell"] {
             let request = PermissionRequest::from_tool_call(
                 tool,
                 &serde_json::json!({"command": "echo hi"}),
                 &cwd,
             );
-            assert!(
-                engine.evaluate(&request).is_deny(),
-                "{tool} must follow the same read-only policy as bash"
-            );
+            assert!(engine.evaluate(&request).is_deny(), "{tool}");
         }
         let engine = PermissionEngine::new(PermissionPolicy::new(
             PermissionMode::BypassPermissions,

@@ -18,7 +18,7 @@
 //!
 //! | 模式 | 读 | 写 | 执行 | 网络 / MCP / 其它 |
 //! |---|---|---|---|---|
-//! | `read-only` | 允许 | 拒绝 | 拒绝 | 拒绝 |
+//! | `read-only` | 工作区内允许 | 拒绝 | bash 逐段检查 | web 查询受网络规则约束，允许内建计划工具 |
 //! | `default` | 允许 | 询问 | 询问 | 询问 |
 //! | `accept-edits` | 允许 | 工作区内允许，区外询问 | 询问 | 询问 |
 //! | `bypass` | 允许 | 允许 | 允许 | 允许 |
@@ -30,7 +30,7 @@
 //! 1. 灾难性命令（`rm -rf /`、`mkfs`、`dd of=/dev/...`、fork bomb、`curl | sh`）→ Deny；
 //!    只有 `bypass` 模式跳过这一步。
 //! 2. `Deny` 规则。
-//! 3. `.git`/`.kiana` 受保护目录写入 → 每次 Ask（不受任何批准影响）。
+//! 3. 工作区边界及只读门控；其它非 bypass 模式下写入 `.git`/`.kiana` 受保护目录 → 每次 Ask。
 //! 4. 用户「总是允许」生成的 `Approved` 规则（`Session` 作用域对应会话批准）。
 //! 5. `Ask` 规则（含配置里的 `permissions.ask`）。
 //! 6. `Allow` 规则。
@@ -81,6 +81,7 @@ mod domain;
 mod mode;
 pub mod path_glob;
 mod policy;
+pub mod read_only;
 mod request;
 mod rule_parse;
 mod sensitive;
@@ -93,6 +94,9 @@ pub use path_glob::{GlobRoot, GlobRoots, PathGlobPattern};
 pub use policy::{
     PermissionDecision, PermissionEngine, PermissionFlags, PermissionPolicy, PermissionRule,
     RuleDecision, parse_cli_rule,
+};
+pub use read_only::{
+    ReadOnlyShellConfig, ReadOnlyShellDecision, ReadOnlyShellDenyReason, classify_read_only_shell,
 };
 pub use request::{ActionKind, PERMISSION_PATHS_ARG, PermissionRequest, resolve_permission_path};
 pub use rule_parse::{

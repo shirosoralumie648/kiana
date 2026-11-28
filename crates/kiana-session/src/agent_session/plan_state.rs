@@ -43,6 +43,25 @@ impl PlanStepStatus {
     }
 }
 
+impl SessionPlanState {
+    /// 为新版本分配身份和时间，保留同一份计划的既有标识。
+    pub(super) fn advance_revision(&mut self, updated_at: i64) -> Option<()> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .filter(|revision| *revision <= MAX_PLAN_REVISION)?;
+        if self
+            .plan_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            self.plan_id = Some(uuid::Uuid::new_v4().to_string());
+        }
+        self.updated_at = Some(updated_at);
+        Some(())
+    }
+}
+
 /// 一个计划步骤及 TodoWrite 的可选进行时文案。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
