@@ -32,11 +32,43 @@ pub enum HookEvent {
     PostCompact,
     /// 配置热加载检测到外部变更时（在应用变更之前）。
     ConfigChange,
+    /// 子代理启动时（子代理首轮请求之前）。
+    SubagentStart,
+    /// 子代理即将结束时。
+    SubagentStop,
+    /// 某次工具调用需要用户审批时（弹出审批卡之前）。
+    PermissionRequest,
+    /// 需要通知用户的事件（审批提示、空闲、后台任务完成）。
+    Notification,
+}
+
+/// 一个 hook 事件的完整元数据。
+///
+/// 这是事件语义的唯一真源：`matcher_field`、退出码 2 语义、stdout 语义、
+/// 是否要求 `tool_name`、事件必带的输入字段都从这里读取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookEventMetadata {
+    /// 事件名（等于 `as_str()`）。
+    pub name: &'static str,
+    /// matcher 匹配的 JSON 字段名；`None` 表示没有可匹配字段。
+    pub matcher_field: Option<&'static str>,
+    /// 退出码 2 是否表示“阻塞”。
+    pub blocks_on_exit_two: bool,
+    /// 退出码 2 在非阻塞事件里是否把 stderr 作为模型可见反馈。
+    pub feedback_on_exit_two: bool,
+    /// 纯文本 stdout（退出码 0）是否作为 `additionalContext` 注入。
+    pub plain_stdout_is_context: bool,
+    /// `hookSpecificOutput.additionalContext` 是否适用。
+    pub accepts_additional_context: bool,
+    /// 该事件是否必须有 `tool_name`。
+    pub requires_tool_name: bool,
+    /// 该事件触发时 `HookInput` 一定包含的字段名（顺序稳定，用于文档与校验）。
+    pub required_input_fields: &'static [&'static str],
 }
 
 impl HookEvent {
     /// 全部事件，顺序稳定，便于 UI / 文档遍历。
-    pub const ALL: [HookEvent; 11] = [
+    pub const ALL: [HookEvent; 15] = [
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::PostToolUseFailure,
@@ -48,23 +80,181 @@ impl HookEvent {
         HookEvent::PreCompact,
         HookEvent::PostCompact,
         HookEvent::ConfigChange,
+        HookEvent::SubagentStart,
+        HookEvent::SubagentStop,
+        HookEvent::PermissionRequest,
+        HookEvent::Notification,
     ];
+
+    /// 完整元数据；这是事件语义的唯一真源。
+    pub fn metadata(self) -> HookEventMetadata {
+        match self {
+            Self::PreToolUse => HookEventMetadata {
+                name: "PreToolUse",
+                matcher_field: Some("tool_name"),
+                blocks_on_exit_two: true,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: false,
+                accepts_additional_context: true,
+                requires_tool_name: true,
+                required_input_fields: &["tool_name", "tool_input"],
+            },
+            Self::PostToolUse => HookEventMetadata {
+                name: "PostToolUse",
+                matcher_field: Some("tool_name"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: true,
+                plain_stdout_is_context: true,
+                accepts_additional_context: true,
+                requires_tool_name: true,
+                required_input_fields: &["tool_name", "tool_input", "tool_response"],
+            },
+            Self::PostToolUseFailure => HookEventMetadata {
+                name: "PostToolUseFailure",
+                matcher_field: Some("tool_name"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: true,
+                plain_stdout_is_context: true,
+                accepts_additional_context: true,
+                requires_tool_name: true,
+                required_input_fields: &["tool_name", "error"],
+            },
+            Self::PermissionDenied => HookEventMetadata {
+                name: "PermissionDenied",
+                matcher_field: Some("tool_name"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: true,
+                plain_stdout_is_context: false,
+                accepts_additional_context: false,
+                requires_tool_name: true,
+                required_input_fields: &["tool_name", "reason"],
+            },
+            Self::UserPromptSubmit => HookEventMetadata {
+                name: "UserPromptSubmit",
+                matcher_field: None,
+                blocks_on_exit_two: true,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: true,
+                accepts_additional_context: true,
+                requires_tool_name: false,
+                required_input_fields: &["prompt"],
+            },
+            Self::SessionStart => HookEventMetadata {
+                name: "SessionStart",
+                matcher_field: Some("source"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: true,
+                accepts_additional_context: true,
+                requires_tool_name: false,
+                required_input_fields: &["source"],
+            },
+            Self::SessionEnd => HookEventMetadata {
+                name: "SessionEnd",
+                matcher_field: Some("reason"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: false,
+                accepts_additional_context: false,
+                requires_tool_name: false,
+                required_input_fields: &["reason"],
+            },
+            Self::Stop => HookEventMetadata {
+                name: "Stop",
+                matcher_field: None,
+                blocks_on_exit_two: true,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: false,
+                accepts_additional_context: false,
+                requires_tool_name: false,
+                required_input_fields: &["stop_hook_active", "last_assistant_message"],
+            },
+            Self::PreCompact => HookEventMetadata {
+                name: "PreCompact",
+                matcher_field: Some("trigger"),
+                blocks_on_exit_two: true,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: true,
+                accepts_additional_context: true,
+                requires_tool_name: false,
+                required_input_fields: &["trigger"],
+            },
+            Self::PostCompact => HookEventMetadata {
+                name: "PostCompact",
+                matcher_field: Some("trigger"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: true,
+                accepts_additional_context: true,
+                requires_tool_name: false,
+                required_input_fields: &["trigger"],
+            },
+            Self::ConfigChange => HookEventMetadata {
+                name: "ConfigChange",
+                matcher_field: Some("source"),
+                blocks_on_exit_two: true,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: false,
+                accepts_additional_context: false,
+                requires_tool_name: false,
+                required_input_fields: &["source", "file_path"],
+            },
+            // 退出码 0 的纯文本进入子代理上下文（AC14），退出码 2 只记警告。
+            Self::SubagentStart => HookEventMetadata {
+                name: "SubagentStart",
+                matcher_field: Some("agent_type"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: true,
+                accepts_additional_context: true,
+                requires_tool_name: false,
+                required_input_fields: &["agent_id", "agent_type"],
+            },
+            // 退出码 2 阻塞（AC05、AC15），由会话层解释 stderr。
+            Self::SubagentStop => HookEventMetadata {
+                name: "SubagentStop",
+                matcher_field: Some("agent_type"),
+                blocks_on_exit_two: true,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: false,
+                accepts_additional_context: false,
+                requires_tool_name: false,
+                required_input_fields: &[
+                    "agent_id",
+                    "agent_type",
+                    "agent_transcript_path",
+                    "stop_hook_active",
+                    "last_assistant_message",
+                ],
+            },
+            // 退出码 2 阻塞（AC05、AC16），由会话层解释 stderr。
+            Self::PermissionRequest => HookEventMetadata {
+                name: "PermissionRequest",
+                matcher_field: Some("tool_name"),
+                blocks_on_exit_two: true,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: false,
+                accepts_additional_context: false,
+                requires_tool_name: true,
+                required_input_fields: &["tool_name", "tool_input", "permission_suggestions"],
+            },
+            // 通知不可阻塞，也不会改变结果（AC17）。
+            Self::Notification => HookEventMetadata {
+                name: "Notification",
+                matcher_field: Some("notification_type"),
+                blocks_on_exit_two: false,
+                feedback_on_exit_two: false,
+                plain_stdout_is_context: false,
+                accepts_additional_context: false,
+                requires_tool_name: false,
+                required_input_fields: &["message", "notification_type"],
+            },
+        }
+    }
 
     /// 配置 / stdin 中的名字。
     pub fn as_str(self) -> &'static str {
-        match self {
-            HookEvent::PreToolUse => "PreToolUse",
-            HookEvent::PostToolUse => "PostToolUse",
-            HookEvent::PostToolUseFailure => "PostToolUseFailure",
-            HookEvent::PermissionDenied => "PermissionDenied",
-            HookEvent::UserPromptSubmit => "UserPromptSubmit",
-            HookEvent::SessionStart => "SessionStart",
-            HookEvent::SessionEnd => "SessionEnd",
-            HookEvent::Stop => "Stop",
-            HookEvent::PreCompact => "PreCompact",
-            HookEvent::PostCompact => "PostCompact",
-            HookEvent::ConfigChange => "ConfigChange",
-        }
+        self.metadata().name
     }
 
     /// 按名字查找事件。先精确匹配，再忽略大小写匹配（配置写错大小写时不静默丢弃）。
@@ -80,76 +270,34 @@ impl HookEvent {
 
     /// matcher 匹配的 JSON 字段名；返回 `None` 表示该事件没有可匹配字段。
     pub fn matcher_field(self) -> Option<&'static str> {
-        match self {
-            HookEvent::PreToolUse
-            | HookEvent::PostToolUse
-            | HookEvent::PostToolUseFailure
-            | HookEvent::PermissionDenied => Some("tool_name"),
-            HookEvent::SessionStart | HookEvent::ConfigChange => Some("source"),
-            HookEvent::SessionEnd => Some("reason"),
-            HookEvent::PreCompact | HookEvent::PostCompact => Some("trigger"),
-            HookEvent::UserPromptSubmit | HookEvent::Stop => None,
-        }
+        self.metadata().matcher_field
     }
 
     /// 退出码 2 是否表示“阻塞”（而不是只把 stderr 当反馈/警告）。
     pub fn blocks_on_exit_two(self) -> bool {
-        matches!(
-            self,
-            HookEvent::PreToolUse
-                | HookEvent::UserPromptSubmit
-                | HookEvent::Stop
-                | HookEvent::PreCompact
-                | HookEvent::ConfigChange
-        )
+        self.metadata().blocks_on_exit_two
     }
 
     /// 退出码 2 在非阻塞事件里是否把 stderr 作为模型可见反馈。
     pub fn feedback_on_exit_two(self) -> bool {
-        matches!(
-            self,
-            HookEvent::PostToolUse | HookEvent::PostToolUseFailure | HookEvent::PermissionDenied
-        )
+        self.metadata().feedback_on_exit_two
     }
 
     /// 纯文本 stdout（退出码 0）是否作为 `additionalContext` 注入。
     ///
     /// `PreToolUse` 的纯文本只进审计（决策必须走 JSON），与 Claude Code 一致。
     pub fn plain_stdout_is_context(self) -> bool {
-        matches!(
-            self,
-            HookEvent::UserPromptSubmit
-                | HookEvent::SessionStart
-                | HookEvent::PostToolUse
-                | HookEvent::PostToolUseFailure
-                | HookEvent::PreCompact
-                | HookEvent::PostCompact
-        )
+        self.metadata().plain_stdout_is_context
     }
 
     /// `hookSpecificOutput.additionalContext` 是否适用。
     pub fn accepts_additional_context(self) -> bool {
-        matches!(
-            self,
-            HookEvent::PreToolUse
-                | HookEvent::UserPromptSubmit
-                | HookEvent::SessionStart
-                | HookEvent::PostToolUse
-                | HookEvent::PostToolUseFailure
-                | HookEvent::PreCompact
-                | HookEvent::PostCompact
-        )
+        self.metadata().accepts_additional_context
     }
 
     /// 该事件是否必须有 `tool_name`（缺失时返回 `HookError::InvalidInput`）。
     pub fn requires_tool_name(self) -> bool {
-        matches!(
-            self,
-            HookEvent::PreToolUse
-                | HookEvent::PostToolUse
-                | HookEvent::PostToolUseFailure
-                | HookEvent::PermissionDenied
-        )
+        self.metadata().requires_tool_name
     }
 }
 
@@ -268,7 +416,7 @@ mod tests {
     #[test]
     fn config_change_event_contract() {
         let event = HookEvent::ConfigChange;
-        assert_eq!(HookEvent::ALL.len(), 11);
+        assert_eq!(HookEvent::ALL.len(), 15);
         assert_eq!(HookEvent::ALL[10], event);
         assert_eq!(event.as_str(), "ConfigChange");
         assert_eq!(HookEvent::from_name("ConfigChange"), Some(event));

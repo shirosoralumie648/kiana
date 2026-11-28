@@ -18,7 +18,8 @@
 //! 支持 [`HookEvent`]：
 //! `PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionDenied`、
 //! `UserPromptSubmit`、`SessionStart`、`SessionEnd`、`Stop`、`PreCompact`、
-//! `PostCompact`、`ConfigChange`。每个事件能匹配的字段不同：
+//! `PostCompact`、`ConfigChange`、`SubagentStart`、`SubagentStop`、`PermissionRequest`、
+//! `Notification`。可匹配字段由 [`HookEvent::metadata`] 定义。
 //!
 //! | 事件 | matcher 匹配对象 |
 //! |---|---|
@@ -27,6 +28,9 @@
 //! | `SessionEnd` | `reason` |
 //! | `PreCompact` / `PostCompact` | `trigger` |
 //! | `UserPromptSubmit` / `Stop` | 无（配置了 matcher 也视为匹配全部） |
+//! | `SubagentStart` / `SubagentStop` | `agent_type` |
+//! | `PermissionRequest` | `tool_name` |
+//! | `Notification` | `notification_type` |
 //!
 //! # 配置
 //!
@@ -60,9 +64,11 @@
 //! ## stdin
 //!
 //! 每个 hook 从 stdin 收到一行 JSON（[`HookInput`]）：
-//! `session_id`、`cwd`、`hook_event_name`、`transcript_path`、`permission_mode`，
-//! 以及按事件出现的 `tool_name` / `tool_input` / `tool_response` / `error` /
-//! `prompt` / `source` / `reason` / `trigger` / `custom_instructions` / `file_path`。
+//! `session_id`、`transcript_path`、`cwd`、`hook_event_name`、`permission_mode`，
+//! 以及按事件出现的 `agent_id`、`agent_type`、`tool_name`、`tool_use_id`、
+//! `tool_input`、`tool_response`、`error`、`prompt`、`source`、`reason`、`trigger`、
+//! `custom_instructions`、`file_path`、`stop_hook_active`、`last_assistant_message`、
+//! `agent_transcript_path`、`message`、`title`、`notification_type`、`permission_suggestions`。
 //! `cwd` 与进程工作目录都固定为项目根（`HookRunnerConfig::project_root`）。
 //!
 //! ## 退出码
@@ -78,6 +84,8 @@
 //! 阻止提交，`Stop` 阻止结束回合，`PreCompact` 阻止压缩，`ConfigChange` 可阻止应用配置变更。
 //! `PostToolUse` / `PostToolUseFailure` / `PermissionDenied` 把 stderr 作为模型反馈。
 //! `SessionStart` / `SessionEnd` / `PostCompact` 忽略阻塞，只记警告。
+//! v2 事件矩阵对 `SubagentStop` / `PermissionRequest` 的退出码 2 按阻塞处理，
+//! `SubagentStart` / `Notification` 忽略阻塞语义，只记警告。
 //!
 //! ## stdout JSON
 //!

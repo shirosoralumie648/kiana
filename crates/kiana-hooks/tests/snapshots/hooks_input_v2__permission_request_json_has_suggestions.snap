@@ -1,0 +1,5 @@
+---
+source: crates/kiana-hooks/tests/hooks_input_v2.rs
+expression: output
+---
+{"session_id":"sess-1","cwd":"/project","hook_event_name":"PermissionRequest","tool_name":"bash","tool_input":{"command":"rm -rf build"},"permission_suggestions":[{"type":"addRules","toolName":"bash"}]}

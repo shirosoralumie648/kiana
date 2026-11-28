@@ -1,0 +1,5 @@
+---
+source: crates/kiana-hooks/tests/hooks_input_v2.rs
+expression: output
+---
+{"session_id":"sess-1","cwd":"/project","hook_event_name":"SubagentStop","agent_id":"a1","agent_type":"general","stop_hook_active":true,"last_assistant_message":"done","agent_transcript_path":"/tmp/agent-a1.jsonl"}

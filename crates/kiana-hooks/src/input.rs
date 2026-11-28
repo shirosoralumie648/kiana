@@ -26,9 +26,18 @@ pub struct HookInput {
     /// 当前权限模式（例如 `default` / `accept-edits` / `bypass`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// 触发事件的子代理 ID（包括 `SubagentStart` / `SubagentStop`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// 触发事件的子代理类型（包括 `SubagentStart` / `SubagentStop`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
     /// 工具名（工具事件）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// 模型发出的工具调用 ID（工具事件）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
     /// 工具参数（工具事件；`updatedInput` 会沿 hook 顺序更新这个字段）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_input: Option<Value>,
@@ -56,6 +65,27 @@ pub struct HookInput {
     /// 发生变更的配置文件路径（`ConfigChange`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// 停止 hook 是否已触发过阻塞（`Stop` / `SubagentStop`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_hook_active: Option<bool>,
+    /// 最近一条助手消息（`Stop` / `SubagentStop`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_assistant_message: Option<String>,
+    /// 子代理的会话记录路径（`SubagentStop`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_transcript_path: Option<String>,
+    /// 通知正文（`Notification`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// 通知标题（`Notification`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 通知类型（`Notification`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notification_type: Option<String>,
+    /// 权限层生成的审批建议（`PermissionRequest`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_suggestions: Option<Value>,
 }
 
 impl HookInput {
@@ -67,7 +97,10 @@ impl HookInput {
             cwd: cwd.into(),
             hook_event_name: event,
             permission_mode: None,
+            agent_id: None,
+            agent_type: None,
             tool_name: None,
+            tool_use_id: None,
             tool_input: None,
             tool_response: None,
             error: None,
@@ -77,6 +110,13 @@ impl HookInput {
             trigger: None,
             custom_instructions: None,
             file_path: None,
+            stop_hook_active: None,
+            last_assistant_message: None,
+            agent_transcript_path: None,
+            message: None,
+            title: None,
+            notification_type: None,
+            permission_suggestions: None,
         }
     }
 
@@ -92,6 +132,17 @@ impl HookInput {
         self
     }
 
+    /// 设置子代理身份。
+    pub fn with_agent(
+        mut self,
+        agent_id: impl Into<String>,
+        agent_type: impl Into<String>,
+    ) -> Self {
+        self.agent_id = Some(agent_id.into());
+        self.agent_type = Some(agent_type.into());
+        self
+    }
+
     /// 设置工具名与参数。
     pub fn with_tool_call(
         mut self,
@@ -100,6 +151,12 @@ impl HookInput {
     ) -> Self {
         self.tool_name = Some(tool_name.into());
         self.tool_input = Some(tool_input.into());
+        self
+    }
+
+    /// 设置模型发出的工具调用 ID（等于 `ToolCall.id`）。
+    pub fn with_tool_use_id(mut self, tool_use_id: impl Into<String>) -> Self {
+        self.tool_use_id = Some(tool_use_id.into());
         self
     }
 
@@ -151,13 +208,53 @@ impl HookInput {
         self
     }
 
+    /// 设置 `Stop` / `SubagentStop` 的“hook 已触发过阻塞”标志。
+    pub fn with_stop_hook_active(mut self, active: bool) -> Self {
+        self.stop_hook_active = Some(active);
+        self
+    }
+
+    /// 设置最近一条助手消息（`Stop` / `SubagentStop`）。
+    pub fn with_last_assistant_message(mut self, message: impl Into<String>) -> Self {
+        self.last_assistant_message = Some(message.into());
+        self
+    }
+
+    /// 设置子代理的会话记录路径（`SubagentStop`）。
+    pub fn with_agent_transcript_path(mut self, path: impl Into<String>) -> Self {
+        self.agent_transcript_path = Some(path.into());
+        self
+    }
+
+    /// 设置通知内容（`Notification`）。
+    pub fn with_notification(
+        mut self,
+        notification_type: impl Into<String>,
+        message: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
+        self.notification_type = Some(notification_type.into());
+        self.message = Some(message.into());
+        self.title = Some(title.into());
+        self
+    }
+
+    /// 设置审批建议（`PermissionRequest`，由权限层生成）。
+    pub fn with_permission_suggestions(mut self, suggestions: impl Into<Value>) -> Self {
+        self.permission_suggestions = Some(suggestions.into());
+        self
+    }
+
     /// 当前事件 matcher 应该匹配的字段值。
     pub fn matcher_subject(&self) -> Option<&str> {
         match self.hook_event_name {
             HookEvent::PreToolUse
             | HookEvent::PostToolUse
             | HookEvent::PostToolUseFailure
-            | HookEvent::PermissionDenied => self.tool_name.as_deref(),
+            | HookEvent::PermissionDenied
+            | HookEvent::PermissionRequest => self.tool_name.as_deref(),
+            HookEvent::SubagentStart | HookEvent::SubagentStop => self.agent_type.as_deref(),
+            HookEvent::Notification => self.notification_type.as_deref(),
             HookEvent::SessionStart | HookEvent::ConfigChange => self.source.as_deref(),
             HookEvent::SessionEnd => self.reason.as_deref(),
             HookEvent::PreCompact | HookEvent::PostCompact => self.trigger.as_deref(),
@@ -166,7 +263,8 @@ impl HookInput {
     }
 
     /// 序列化成 JS 语义的一行 JSON（不包含结尾换行）。
-    pub(crate) fn to_json_string(&self) -> String {
+    /// 供集成测试与审计使用；输出字节稳定。
+    pub fn to_json_string(&self) -> String {
         match serde_json::to_value(self) {
             Ok(value) => kiana_json::stringify(&value),
             // HookInput 只含 Serialize 的基础类型，这条路径实际不可达；保底返回空对象，
