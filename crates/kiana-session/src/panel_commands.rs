@@ -1,4 +1,4 @@
-//! 面板命令注册表与 headless 文本回退（`/permissions`、`/tasks`、`/work`、`/restore`、`/todos`、`/context`）。
+//! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/restore`、`/todos`、`/context`）。
 //!
 //! `docs/history/porting/tui-panels-design.md` §9.1 要求把面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
@@ -57,8 +57,11 @@
 //!   单行，避免终端注入。
 
 use kiana_permissions::{PermissionRule, RuleDecision};
+use serde::Deserialize;
+use serde::de::value::{Error as DeserializeError, StrDeserializer};
 
 use crate::AgentSession;
+use crate::agent_session::sandbox_config::{SandboxBackend, SandboxMode, SandboxStatus};
 use crate::agent_session::{PlanStep, PlanStepStatus};
 use crate::background::BackgroundTaskRecord;
 
@@ -71,7 +74,7 @@ pub struct PanelCommandInfo {
     pub description: &'static str,
     /// 参数提示；`None` 表示命令不接受参数。
     pub argument_hint: Option<&'static str>,
-    /// 是否打开专用 TUI 面板。
+    /// 是否有 TUI 面板视图。
     pub tui: bool,
 }
 
@@ -84,6 +87,14 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         name: "permissions",
         description: "Inspect and edit permission rules and workspace directories",
         argument_hint: None,
+        tui: true,
+    },
+    PanelCommandInfo {
+        name: "sandbox",
+        description: "Inspect or override sandbox mode and backend for this session",
+        argument_hint: Some(
+            "status | mode [auto|read-only|workspace-write|danger-full-access] | backend [auto|bubblewrap|landlock|seatbelt|none] | reset",
+        ),
         tui: true,
     },
     PanelCommandInfo {
@@ -120,6 +131,9 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
     },
 ];
 
+/// `/sandbox` 的用法错误文本。
+pub const SANDBOX_COMMAND_USAGE: &str = "Usage: /sandbox [status | mode <auto|read-only|workspace-write|danger-full-access> | backend <auto|bubblewrap|landlock|seatbelt|none> | reset]";
+
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
 pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | accept <id> [--force --reason <text>] | reject <id> | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
 
@@ -152,7 +166,7 @@ pub fn panel_command_names() -> impl Iterator<Item = &'static str> {
 /// 返回 `None` 表示这条文本不是面板命令（调用方继续原有的 `prompt` 流程）；
 /// `Some(Ok(text))` 是可直接写入 stdout 的文本，`Some(Err(message))` 是命令错误。
 ///
-/// 输入接受首尾空白。`/work`、`/restore` 和 `/context` 接受参数。
+/// 输入接受首尾空白。`/sandbox`、`/work`、`/restore` 和 `/context` 接受参数。
 pub async fn execute_headless(
     session: &AgentSession,
     text: &str,
@@ -168,6 +182,9 @@ pub async fn execute_headless(
     let name = name.strip_prefix('/')?;
     if !is_panel_command(name) {
         return None;
+    }
+    if name == "sandbox" {
+        return Some(execute_sandbox(session, args));
     }
     if name == "work" {
         return Some(execute_work(session, args).await);
@@ -187,6 +204,65 @@ pub async fn execute_headless(
         "todos" => Some(Ok(format_todos(session))),
         _ => None,
     }
+}
+
+fn execute_sandbox(session: &AgentSession, args: &str) -> Result<String, String> {
+    let mut words = args.split_whitespace();
+    let status = match (words.next(), words.next(), words.next()) {
+        (None | Some("status"), None, None) => session.sandbox_status(),
+        (Some("mode"), Some(value), None) => {
+            let mode = SandboxMode::deserialize(StrDeserializer::<DeserializeError>::new(value))
+                .map_err(|_| SANDBOX_COMMAND_USAGE.to_string())?;
+            match session.set_sandbox_mode_override(Some(mode)) {
+                Ok(status) => status,
+                // A rejected mode change reports the active policy and lets print continue.
+                Err(error) => {
+                    return Ok(format!(
+                        "rejected: {error}\n{}",
+                        format_sandbox_status(&session.sandbox_status())
+                    ));
+                }
+            }
+        }
+        (Some("backend"), Some(value), None) => {
+            let backend =
+                SandboxBackend::deserialize(StrDeserializer::<DeserializeError>::new(value))
+                    .map_err(|_| SANDBOX_COMMAND_USAGE.to_string())?;
+            session.set_sandbox_backend_override(Some(backend))?
+        }
+        (Some("reset"), None, None) => session.reset_sandbox_override(),
+        _ => return Err(SANDBOX_COMMAND_USAGE.to_string()),
+    };
+    Ok(format_sandbox_status(&status))
+}
+
+/// Formats the effective sandbox policy and its requested settings for text panels.
+pub fn format_sandbox_status(status: &SandboxStatus) -> String {
+    let mut lines = vec![
+        "Sandbox".to_string(),
+        format!("  mode: {}", status.mode),
+        format!("  requestedMode: {}", status.requested_mode),
+        format!("  backend: {}", status.backend),
+        format!("  requestedBackend: {}", status.requested_backend),
+        format!("  platform: {}", status.platform),
+        format!("  available: {}", status.available),
+    ];
+    if let Some(reason) = &status.reason {
+        lines.push(format!("  reason: {}", sanitize_status_text(reason)));
+    }
+    if let Some(degradation) = &status.degradation {
+        lines.push(format!(
+            "  degradation: {} -> {}",
+            degradation.expected, degradation.actual
+        ));
+        for path in &degradation.unprotected_subpaths {
+            lines.push(format!(
+                "    unprotected subpath: {}",
+                sanitize_status_text(&path.to_string_lossy())
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 /// The local TUI actions accepted by `/plan`.

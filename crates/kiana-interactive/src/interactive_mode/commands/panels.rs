@@ -29,7 +29,10 @@ impl InteractiveMode {
             || text.starts_with("/work ")
             || text == "/restore"
             || text.starts_with("/restore ")
-            || text.split_whitespace().next() == Some("/context")
+            || matches!(
+                text.split_whitespace().next(),
+                Some("/context" | "/sandbox")
+            )
         {
             let input = text.to_string();
             let weak = self.downgrade();
@@ -101,7 +104,7 @@ impl InteractiveMode {
         });
     }
 
-    /// 执行 `/work`、`/restore` 或 `/context` 并把稳定文本写进聊天区。错误显示为警告。
+    /// 执行文本面板命令并把稳定文本写进聊天区。错误显示为警告。
     pub(crate) async fn handle_text_command(&mut self, text: &str) {
         let session = self.session();
         match kiana_session::panel_commands::execute_headless(&session, text).await {

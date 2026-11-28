@@ -4,11 +4,12 @@
 //! 内置命令不重名，headless 文本的排序/清洗/空态必须与面板一致。
 
 use kiana_core::slash_commands::BUILTIN_SLASH_COMMANDS;
+use kiana_session::agent_session::sandbox_config::{SandboxStatus, SandboxStatusDegradation};
 use kiana_session::background::journal::{BackgroundTaskJournal, MemoryTaskJournal};
 use kiana_session::background::{BackgroundTaskRecord, BackgroundTaskStatus};
 use kiana_session::panel_commands::{
-    PANEL_COMMANDS, format_task_records, is_panel_command, is_panel_command_text,
-    panel_command_names,
+    PANEL_COMMANDS, SANDBOX_COMMAND_USAGE, execute_headless, format_sandbox_status,
+    format_task_records, is_panel_command, is_panel_command_text, panel_command_names,
 };
 
 fn record(
@@ -59,6 +60,7 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
         panel_command_names().collect::<Vec<_>>(),
         vec![
             "permissions",
+            "sandbox",
             "tasks",
             "work",
             "restore",
@@ -67,6 +69,18 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
         ]
     );
     assert!(is_panel_command("permissions"));
+    let sandbox = &PANEL_COMMANDS[1];
+    assert_eq!(
+        sandbox.description,
+        "Inspect or override sandbox mode and backend for this session"
+    );
+    assert_eq!(
+        sandbox.argument_hint,
+        Some(
+            "status | mode [auto|read-only|workspace-write|danger-full-access] | backend [auto|bubblewrap|landlock|seatbelt|none] | reset"
+        )
+    );
+    assert!(sandbox.tui);
     assert!(is_panel_command("tasks"));
     assert!(is_panel_command("work"));
     assert!(is_panel_command("todos"));
@@ -205,23 +219,26 @@ mod session_support;
 
 use std::sync::Arc;
 
-use kiana_config::settings::SettingsManager;
-use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_config::settings::{SandboxModeSetting, SandboxSettings, Settings, SettingsManager};
+use kiana_permissions::{PermissionMode, PermissionRule, RuleDecision};
 use kiana_resources::loader::{
     DefaultResourceLoader, DefaultResourceLoaderOptions, ResourceLoader,
 };
 use kiana_session::agent_session::AgentSession;
-use kiana_session::panel_commands::execute_headless;
 use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
 
 /// 最小会话夹具：in-memory settings/session，无扩展、无工具。
 async fn session_fixture() -> AgentSession {
+    session_fixture_with_settings(Settings::default()).await
+}
+
+async fn session_fixture_with_settings(settings: Settings) -> AgentSession {
     let temp = tempfile::tempdir().expect("temp");
     let cwd = temp.path().to_string_lossy().into_owned();
     let agent_dir = temp.path().join("agent").to_string_lossy().into_owned();
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let settings_manager = SettingsManager::in_memory(Default::default());
+    let settings_manager = SettingsManager::in_memory(settings);
     // `ResourceLoader` 在单线程 LocalSet 上运行（trait 不带 Send/Sync），与 SDK 一样用 Arc。
     #[allow(clippy::arc_with_non_send_sync)]
     let loader: Arc<dyn ResourceLoader> =
@@ -249,6 +266,152 @@ async fn session_fixture() -> AgentSession {
     .await
     .expect("create session");
     created.session
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sandbox_panel_status_and_bare_command_match() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        let session = session_fixture().await;
+        let status = session.sandbox_status();
+        let bare = execute_headless(&session, "/sandbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execute_headless(&session, " /sandbox\tstatus ").await,
+            Some(Ok(bare.clone()))
+        );
+        let fields = [
+            "Sandbox".to_string(),
+            format!("  mode: {}", status.mode),
+            format!("  requestedMode: {}", status.requested_mode),
+            format!("  backend: {}", status.backend),
+            format!("  requestedBackend: {}", status.requested_backend),
+            format!("  platform: {}", status.platform),
+            format!("  available: {}", status.available),
+        ];
+        assert!(bare.starts_with(&fields.join("\n")), "{bare}");
+
+        let degraded = format_sandbox_status(&SandboxStatus {
+            available: false,
+            reason: Some("backend is unavailable".into()),
+            degradation: Some(SandboxStatusDegradation {
+                expected: "linux-bubblewrap",
+                actual: "linux-landlock",
+                unprotected_subpaths: vec!["/workspace/.git".into(), "/workspace/.kiana".into()],
+            }),
+            ..status
+        });
+        assert!(
+            degraded.ends_with(concat!(
+                "  available: false\n",
+                "  reason: backend is unavailable\n",
+                "  degradation: linux-bubblewrap -> linux-landlock\n",
+                "    unprotected subpath: /workspace/.git\n",
+                "    unprotected subpath: /workspace/.kiana",
+            )),
+            "{degraded}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sandbox_panel_mode_and_reset_roundtrip() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        let session = session_fixture_with_settings(Settings {
+            sandbox: Some(SandboxSettings {
+                mode: SandboxModeSetting::WorkspaceWrite,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await;
+        session.set_permission_mode(PermissionMode::Workspace);
+        let configured = session.sandbox_status();
+        assert_eq!(configured.mode, "workspace-write");
+
+        let changed = execute_headless(&session, "/sandbox mode read-only").await;
+        let read_only = session.sandbox_status();
+        assert_eq!(read_only.mode, "read-only");
+        assert_eq!(read_only.requested_mode, "read-only");
+        assert_eq!(changed, Some(Ok(format_sandbox_status(&read_only))));
+        assert_eq!(
+            execute_headless(&session, "/sandbox reset").await,
+            Some(Ok(format_sandbox_status(&configured)))
+        );
+        assert_eq!(session.sandbox_status(), configured);
+
+        session.set_permission_mode(PermissionMode::ReadOnly);
+        let capped = session.sandbox_status();
+        let rejected = execute_headless(&session, "/sandbox mode workspace-write")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rejected.starts_with("rejected: "), "{rejected}");
+        assert!(rejected.contains("permission mode read-only caps the sandbox"));
+        assert!(rejected.ends_with(&format_sandbox_status(&capped)));
+        assert_eq!(capped.mode, "read-only");
+        assert_eq!(session.sandbox_status(), capped);
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn sandbox_panel_backend_unavailable_returns_exact_error() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        let session = session_fixture().await;
+        let before = session.sandbox_status();
+        assert_eq!(
+            execute_headless(&session, "/sandbox backend seatbelt").await,
+            Some(Err(
+                "sandbox backend 'seatbelt' is not available on linux".into()
+            ))
+        );
+        assert_eq!(session.sandbox_status(), before);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sandbox_panel_invalid_usage_returns_exact_constant() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        let session = session_fixture().await;
+        let before = session.sandbox_status();
+        for input in [
+            "/sandbox bogus",
+            "/sandbox status extra",
+            "/sandbox mode bogus",
+            "/sandbox mode",
+            "/sandbox mode read-only extra",
+            "/sandbox backend bogus",
+            "/sandbox backend",
+            "/sandbox backend auto extra",
+            "/sandbox reset extra",
+        ] {
+            assert_eq!(
+                execute_headless(&session, input).await,
+                Some(Err(SANDBOX_COMMAND_USAGE.to_string())),
+                "{input}"
+            );
+        }
+        assert_eq!(session.sandbox_status(), before);
+    })
+    .await;
+}
+
+#[test]
+fn sandbox_panel_prefix_matching() {
+    assert!(is_panel_command_text("/sandbox"));
+    assert!(is_panel_command_text("/sandbox status"));
+    assert!(is_panel_command_text(" /sandbox\tmode read-only "));
+    assert!(!is_panel_command_text("/sandboxx"));
+    assert!(!is_panel_command_text("hello /sandbox"));
 }
 
 #[tokio::test(flavor = "current_thread")]
