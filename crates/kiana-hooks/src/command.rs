@@ -1,13 +1,14 @@
 //! Command hook 的执行器：进程组、超时、stdin、输出截断、环境变量白名单。
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 use crate::event::{HookEvent, HookSource};
@@ -96,12 +97,13 @@ pub(crate) struct CommandContext {
 }
 
 /// 一次 command hook 的执行结果。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CommandRun {
     pub exit_code: Option<i32>,
     pub stdout: CappedOutput,
     pub stderr: CappedOutput,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub spawn_error: Option<String>,
     pub duration: Duration,
 }
@@ -143,8 +145,15 @@ pub(crate) async fn run_command(
     timeout: Duration,
     input_json: &str,
     context: &CommandContext,
+    cancelled: impl Future<Output = ()>,
 ) -> CommandRun {
     let started = Instant::now();
+    tokio::pin!(cancelled);
+    tokio::select! {
+        biased;
+        () = &mut cancelled => return cancelled_run(started),
+        () = std::future::ready(()) => {},
+    }
     let project_dir = context.project_root.to_string_lossy().into_owned();
     let overrides = [
         ("KIANA_PROJECT_DIR".to_string(), project_dir),
@@ -191,6 +200,7 @@ pub(crate) async fn run_command(
                 stdout: CappedOutput::default(),
                 stderr: CappedOutput::default(),
                 timed_out: false,
+                cancelled: false,
                 spawn_error: Some(format!("failed to spawn hook command: {error}")),
                 duration: started.elapsed(),
             };
@@ -209,22 +219,38 @@ pub(crate) async fn run_command(
 
     let stdout_task = stdout.map(|stdout| {
         let buffer = Arc::clone(&stdout_buffer);
-        tokio::spawn(read_capped_into(stdout, MAX_HOOK_OUTPUT_BYTES, buffer))
+        PipeTask(tokio::spawn(read_capped_into(
+            stdout,
+            MAX_HOOK_OUTPUT_BYTES,
+            buffer,
+        )))
     });
     let stderr_task = stderr.map(|stderr| {
         let buffer = Arc::clone(&stderr_buffer);
-        tokio::spawn(read_capped_into(stderr, MAX_HOOK_OUTPUT_BYTES, buffer))
+        PipeTask(tokio::spawn(read_capped_into(
+            stderr,
+            MAX_HOOK_OUTPUT_BYTES,
+            buffer,
+        )))
     });
     let stdin_task = stdin.map(|mut stdin| {
         let input = input_json.to_string();
-        tokio::spawn(async move {
+        PipeTask(tokio::spawn(async move {
             let _ = stdin.write_all(input.as_bytes()).await;
             let _ = stdin.write_all(b"\n").await;
             let _ = stdin.shutdown().await;
-        })
+        }))
     });
 
-    let (status, timed_out, wait_error) = match tokio::time::timeout(timeout, child.wait()).await {
+    let wait = tokio::select! {
+        biased;
+        () = &mut cancelled => {
+            kill_and_reap(&mut child, &mut guard).await;
+            return cancelled_run(started);
+        }
+        result = tokio::time::timeout(timeout, child.wait()) => result,
+    };
+    let (status, timed_out, wait_error) = match wait {
         Ok(Ok(status)) => (Some(status), false, None),
         Ok(Err(error)) => (
             None,
@@ -233,24 +259,27 @@ pub(crate) async fn run_command(
         ),
         Err(_) => {
             // 超时：先杀整个进程组，再兜底杀直接子进程，最后回收，避免僵尸。
-            if let Some(pid) = pid {
-                kill_process_group(pid);
-            }
-            let _ = child.start_kill();
-            let status = child.wait().await.ok();
+            let status = kill_and_reap(&mut child, &mut guard).await;
             (status, true, None)
         }
     };
-    guard.disarm();
-
-    if let Some(task) = stdin_task {
-        join_with_grace(task, STDIN_GRACE).await;
-    }
-    if let Some(task) = stdout_task {
-        join_with_grace(task, READER_GRACE).await;
-    }
-    if let Some(task) = stderr_task {
-        join_with_grace(task, READER_GRACE).await;
+    let drain = async {
+        tokio::join!(
+            join_with_grace(stdin_task, STDIN_GRACE),
+            join_with_grace(stdout_task, READER_GRACE),
+            join_with_grace(stderr_task, READER_GRACE),
+        )
+    };
+    let (_, stdout_closed, stderr_closed) = tokio::select! {
+        biased;
+        () = &mut cancelled => return cancelled_run(started),
+        drained = drain => drained,
+    };
+    // 子进程退出后，仍占着管道的同组进程也必须清理。
+    if stdout_closed && stderr_closed && wait_error.is_none() {
+        guard.disarm();
+    } else {
+        drop(guard);
     }
 
     let stdout = take_output(&stdout_buffer);
@@ -261,9 +290,26 @@ pub(crate) async fn run_command(
         stdout,
         stderr,
         timed_out,
+        cancelled: false,
         spawn_error: wait_error,
         duration: started.elapsed(),
     }
+}
+
+fn cancelled_run(started: Instant) -> CommandRun {
+    CommandRun {
+        cancelled: true,
+        duration: started.elapsed(),
+        ..CommandRun::default()
+    }
+}
+
+async fn kill_and_reap(child: &mut Child, guard: &mut ProcessGroupGuard) -> Option<ExitStatus> {
+    if let Some(pid) = guard.pid.take() {
+        kill_process_group(pid);
+    }
+    let _ = child.start_kill();
+    child.wait().await.ok()
 }
 
 fn shell_command(command: &str) -> Command {
@@ -316,11 +362,19 @@ fn take_output(shared: &Arc<Mutex<RawOutput>>) -> CappedOutput {
     raw.finish()
 }
 
-async fn join_with_grace(task: JoinHandle<()>, grace: Duration) {
-    let mut task = task;
-    tokio::select! {
-        _ = &mut task => {}
-        _ = tokio::time::sleep(grace) => task.abort(),
+// 执行 future 被取消时，管道任务跟着退出。
+struct PipeTask(JoinHandle<()>);
+
+impl Drop for PipeTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn join_with_grace(task: Option<PipeTask>, grace: Duration) -> bool {
+    match task {
+        Some(mut task) => tokio::time::timeout(grace, &mut task.0).await.is_ok(),
+        None => true,
     }
 }
 

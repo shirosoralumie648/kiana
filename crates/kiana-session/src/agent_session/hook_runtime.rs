@@ -1,15 +1,48 @@
 //! 会话内串行执行 hook 事件，并把运行状态和通知投递到会话订阅者。
 
 use super::*;
-use kiana_hooks::{HookHandlerConfig, HookMatcherGroup};
+use kiana_hooks::{HookHandlerConfig, HookMatcherGroup, HookRunRecord, escape_additional_context};
+use tokio::sync::{Notify, mpsc, watch};
 
 pub(super) type SessionEventListeners = Arc<Mutex<Vec<(u64, AgentSessionEventListener)>>>;
+
+const MAX_PENDING_REWAKES: usize = 100;
+pub(super) const ASYNC_REWAKE_MESSAGE: &str = "hook-async-rewake";
+type RewakeKey = (HookEvent, Option<String>, u64);
+type AsyncCompletion = (
+    Arc<CancellationToken>,
+    HookRunRecord,
+    Option<(Option<String>, u64)>,
+);
+
+#[derive(Default)]
+struct AsyncHookState {
+    cancel: Arc<CancellationToken>,
+    cancelled: bool,
+    completions: Option<mpsc::UnboundedSender<AsyncCompletion>>,
+    pending: VecDeque<(RewakeKey, CustomMessage)>,
+    recent: VecDeque<RewakeKey>,
+}
+
+impl AsyncHookState {
+    fn remember(&mut self, key: RewakeKey) {
+        if self.recent.len() == MAX_PENDING_REWAKES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(key);
+    }
+}
 
 pub(crate) struct HookRuntime {
     pub(super) hook_runner: Mutex<Option<Arc<ConfiguredHookRunner>>>,
     pub(super) hook_turn: Mutex<HookTurnState>,
     hook_turn_lock: tokio::sync::Mutex<()>,
     listeners: SessionEventListeners,
+    async_hooks: Mutex<AsyncHookState>,
+    lifetime: watch::Sender<Option<CancellationToken>>,
+    pub(super) rewake_ready: Notify,
+    pub(super) rewake_bound: OnceLock<()>,
+    pub(super) rewake_pauses: std::sync::atomic::AtomicUsize,
 }
 
 // 配置热加载和回合入口仍可通过原字段名访问同一份状态。
@@ -73,6 +106,11 @@ impl HookRuntime {
             hook_turn: Mutex::new(HookTurnState::new()),
             hook_turn_lock: tokio::sync::Mutex::new(()),
             listeners,
+            async_hooks: Mutex::new(AsyncHookState::default()),
+            lifetime: watch::channel(None).0,
+            rewake_ready: Notify::new(),
+            rewake_bound: OnceLock::new(),
+            rewake_pauses: Default::default(),
         }
     }
 
@@ -91,7 +129,7 @@ impl HookRuntime {
     }
 
     pub(super) async fn run_event(
-        &self,
+        self: &Arc<Self>,
         input: &HookInput,
     ) -> Result<Option<HookOutcome>, kiana_hooks::HookError> {
         // 只在短同步锁里读取快照。异步锁串行化同一回合的读取、执行和写回。
@@ -115,10 +153,34 @@ impl HookRuntime {
                 hook_event,
             });
         }
-        let outcome = configured
-            .runner
-            .run_event_with_state(input, &mut turn)
-            .await;
+        let outcome = if configured.has_async_hooks(input) {
+            let completions = self.completion_sender();
+            let cancel = lock(&self.async_hooks).cancel.clone();
+            let lifetime = self.lifetime.subscribe();
+            configured
+                .runner
+                .run_event_with_async_completion(
+                    input,
+                    &mut turn,
+                    || async_hook_cancelled(cancel.clone(), lifetime.clone()),
+                    {
+                        let cancel = Arc::clone(&cancel);
+                        move |record: HookRunRecord, rewake| {
+                            if (rewake.is_some() || !record.warnings.is_empty())
+                                && let Some(sender) = &completions
+                            {
+                                let _ = sender.send((Arc::clone(&cancel), record, rewake));
+                            }
+                        }
+                    },
+                )
+                .await
+        } else {
+            configured
+                .runner
+                .run_event_with_state(input, &mut turn)
+                .await
+        };
         *lock(&self.hook_turn) = turn;
         drop(guard);
         drop(lifecycle);
@@ -129,6 +191,145 @@ impl HookRuntime {
 
     fn emit(&self, event: AgentSessionEvent) {
         dispatch_session_event(&self.listeners, event);
+    }
+
+    pub(super) fn bind_lifetime(&self, lifetime: &CancellationToken) {
+        self.lifetime.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(lifetime.clone());
+            true
+        });
+    }
+
+    pub(super) fn cancel_async_hooks(&self) {
+        let mut state = lock(&self.async_hooks);
+        state.cancelled = true;
+        let cancel = Arc::clone(&state.cancel);
+        state.pending.clear();
+        state.recent.clear();
+        drop(state);
+        cancel.cancel();
+    }
+
+    pub(super) fn begin_async_hooks(&self) {
+        let mut state = lock(&self.async_hooks);
+        if state.cancelled {
+            state.cancel = Arc::default();
+            state.cancelled = false;
+        }
+    }
+
+    pub(super) fn take_rewakes(&self, limit: usize) -> Vec<(HookEvent, CustomMessage)> {
+        let mut state = lock(&self.async_hooks);
+        if state.cancelled || self.is_closed() {
+            return Vec::new();
+        }
+        let count = state.pending.len().min(limit);
+        let mut messages = Vec::with_capacity(count);
+        while messages.len() < count
+            && let Some((key, message)) = state.pending.pop_front()
+        {
+            messages.push((key.0, message));
+            state.remember(key);
+        }
+        messages
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lifetime
+            .borrow()
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    fn completion_sender(self: &Arc<Self>) -> Option<mpsc::UnboundedSender<AsyncCompletion>> {
+        let mut state = lock(&self.async_hooks);
+        if self.is_closed() {
+            return None;
+        }
+        if let Some(sender) = &state.completions
+            && !sender.is_closed()
+        {
+            return Some(sender.clone());
+        }
+        let local = session_local_set()?;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        state.completions = Some(sender.clone());
+        drop(state);
+        let weak = Arc::downgrade(self);
+        let lifetime = self.lifetime.subscribe();
+        local.spawn_local(async move {
+            let closed = async_hook_lifetime_ended(lifetime);
+            tokio::pin!(closed);
+            loop {
+                let completion = tokio::select! {
+                    biased;
+                    () = &mut closed => {
+                        if let Some(runtime) = weak.upgrade() {
+                            runtime.cancel_async_hooks();
+                        }
+                        break;
+                    }
+                    completion = receiver.recv() => completion,
+                };
+                let Some(completion) = completion else { break };
+                let Some(runtime) = weak.upgrade() else { break };
+                runtime.complete_async_hook(completion);
+            }
+        });
+        Some(sender)
+    }
+
+    fn complete_async_hook(&self, (cancel, record, rewake): AsyncCompletion) {
+        let mut warnings = record.warnings;
+        let reminder = rewake.map(|(tool_use_id, identity)| {
+            (
+                (record.event, tool_use_id, identity),
+                rewake_message(&record.stderr, &record.stdout),
+            )
+        });
+        let (queued, overflow) = {
+            let mut state = lock(&self.async_hooks);
+            if state.cancelled || !Arc::ptr_eq(&cancel, &state.cancel) || self.is_closed() {
+                return;
+            }
+            if let Some((key, message)) = reminder
+                && !state.recent.contains(&key)
+                && !state.pending.iter().any(|(pending, _)| pending == &key)
+            {
+                let mut overflow = false;
+                if state.pending.len() == MAX_PENDING_REWAKES {
+                    if let Some((oldest, _)) = state.pending.pop_front() {
+                        state.remember(oldest);
+                    }
+                    overflow = true;
+                }
+                state.pending.push_back((key, message));
+                (true, overflow)
+            } else {
+                (false, false)
+            }
+        };
+        // 订阅者可能同步重入会话。发送前必须释放状态锁。
+        if queued {
+            self.rewake_ready.notify_one();
+        }
+        if overflow {
+            warnings
+                .push("Async hook rewake queue is full. Dropped the oldest reminder.".to_owned());
+        }
+        for message in warnings {
+            if cancel.is_cancelled() || self.is_closed() {
+                break;
+            }
+            self.emit(AgentSessionEvent::HookNotification {
+                message,
+                level: "warning".to_owned(),
+                hook_event: record.event.as_str().to_owned(),
+            });
+        }
     }
 
     fn emit_notifications(&self, outcome: &HookOutcome) {
@@ -156,6 +357,19 @@ impl HookRuntime {
 }
 
 impl ConfiguredHookRunner {
+    fn has_async_hooks(&self, input: &HookInput) -> bool {
+        self.configs.iter().any(|config| {
+            config
+                .event_groups(input.hook_event_name)
+                .iter()
+                .filter(|group| matches_subject(group, input))
+                .flat_map(|group| &group.hooks)
+                .any(|hook| {
+                    matches!(hook, HookHandlerConfig::Command(command) if command.is_async || command.async_rewake)
+                })
+        })
+    }
+
     fn status_for(&self, input: &HookInput) -> Option<Option<String>> {
         let home = ["HOME", "USERPROFILE"]
             .into_iter()
@@ -187,6 +401,48 @@ impl ConfiguredHookRunner {
             .peekable();
         matching.peek()?;
         Some(matching.find_map(|hook| hook.status_message().map(str::to_owned)))
+    }
+}
+
+async fn async_hook_cancelled(
+    cancel: Arc<CancellationToken>,
+    lifetime: watch::Receiver<Option<CancellationToken>>,
+) {
+    tokio::select! {
+        () = cancel.cancelled() => {},
+        () = async_hook_lifetime_ended(lifetime) => {},
+    }
+}
+
+async fn async_hook_lifetime_ended(mut lifetime: watch::Receiver<Option<CancellationToken>>) {
+    loop {
+        let lifetime_token = lifetime.borrow_and_update().clone();
+        if let Some(token) = lifetime_token {
+            token.cancelled().await;
+            return;
+        }
+        if lifetime.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn rewake_message(stderr: &str, stdout: &str) -> CustomMessage {
+    let text = match (stderr.trim(), stdout.trim()) {
+        ("", "") => "The background hook exited with status 2.",
+        ("", stdout) => stdout,
+        (stderr, _) => stderr,
+    };
+    let text = escape_additional_context(text);
+    CustomMessage {
+        role: kiana_session_core::messages::CustomRole::Custom,
+        custom_type: ASYNC_REWAKE_MESSAGE.to_owned(),
+        content: JsonValue::String(format!(
+            "<system-reminder>\n<hook-async-rewake>\n{text}\n</hook-async-rewake>\n</system-reminder>"
+        )),
+        display: false,
+        details: None,
+        timestamp: now_ms() as f64,
     }
 }
 

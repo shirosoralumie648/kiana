@@ -2,12 +2,16 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::future::{Future, pending};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiana_permissions::path_glob::GlobRoots;
 use serde_json::Value;
+use tokio::sync::{mpsc, watch};
 
 use crate::audit::{
     HookAuditOutcome, HookAuditRecord, HookAuditSink, HookHandlerKind, NoopAuditSink,
@@ -346,6 +350,9 @@ impl HookOutcome {
     }
 }
 
+type AsyncHookJob = Pin<Box<dyn Future<Output = ()> + Send>>;
+type AsyncHookJobs = Mutex<Option<mpsc::UnboundedSender<AsyncHookJob>>>;
+
 /// Hook 执行器。
 pub struct HookRunner {
     registry: HookRegistry,
@@ -354,6 +361,8 @@ pub struct HookRunner {
     policy: CompiledHttpPolicy,
     /// 已消费的 `once` hook 注册索引；只在一次成功运行之后写入。
     consumed_once: Mutex<HashSet<usize>>,
+    async_jobs: Arc<AsyncHookJobs>,
+    async_shutdown: watch::Sender<()>,
 }
 
 impl fmt::Debug for HookRunner {
@@ -378,6 +387,8 @@ impl HookRunner {
             client,
             policy,
             consumed_once: Mutex::new(HashSet::new()),
+            async_jobs: Arc::default(),
+            async_shutdown: watch::channel(()).0,
         })
     }
 
@@ -403,6 +414,22 @@ impl HookRunner {
         input: &HookInput,
         state: &mut HookTurnState,
     ) -> Result<HookOutcome, HookError> {
+        self.run_event_with_async_completion(input, state, pending, |_, _| {})
+            .await
+    }
+
+    /// 后台完成时回投运行记录。只有 `asyncRewake` 退出 2 时才附带唤醒键
+    /// （工具调用 ID、hook 标识）。调用方提供当前取消域，并选择处理回投的执行器。
+    pub async fn run_event_with_async_completion<F>(
+        &self,
+        input: &HookInput,
+        state: &mut HookTurnState,
+        cancelled: impl Fn() -> F + Send + Sync,
+        completed: impl Fn(HookRunRecord, Option<(Option<String>, u64)>) + Clone + Send + Sync + 'static,
+    ) -> Result<HookOutcome, HookError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         self.validate_input(input)?;
         if state.depth > self.config.max_depth {
             return Err(HookError::RecursionLimit {
@@ -457,13 +484,36 @@ impl HookRunner {
 
             let record = match &hook.handler {
                 HookHandlerConfig::Command(command) => {
-                    if command.is_async {
+                    if command.is_async || command.async_rewake {
+                        let rewake_key = command.async_rewake.then(|| {
+                            let mut identity = DefaultHasher::new();
+                            hook.source.hash(&mut identity);
+                            hook.matcher
+                                .as_ref()
+                                .map(HookMatcher::pattern)
+                                .hash(&mut identity);
+                            command.command.hash(&mut identity);
+                            command
+                                .if_condition
+                                .as_ref()
+                                .map(|condition| (condition.tool_name(), condition.content()))
+                                .hash(&mut identity);
+                            (input.tool_use_id.clone(), identity.finish())
+                        });
+                        let completed_callback = completed.clone();
                         let record = self.start_async_command(
                             hook.source,
                             input.hook_event_name,
                             command,
                             state.depth,
                             &input_json,
+                            cancelled(),
+                            move |record| {
+                                let key = (record.outcome == HookAuditOutcome::Blocked)
+                                    .then_some(rewake_key)
+                                    .flatten();
+                                completed_callback(record, key);
+                            },
                         );
                         if hook.handler.once()
                             && matches!(
@@ -488,6 +538,7 @@ impl HookRunner {
                         command.timeout,
                         &input_json,
                         &context,
+                        pending(),
                     )
                     .await;
                     self.apply_command_run(
@@ -945,6 +996,10 @@ impl HookRunner {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "异步启动需要同时传入来源、事件、命令配置、深度、输入、取消与完成回调"
+    )]
     fn start_async_command(
         &self,
         source: HookSource,
@@ -952,80 +1007,10 @@ impl HookRunner {
         command: &CommandHookConfig,
         depth: u32,
         input_json: &str,
+        cancelled: impl Future<Output = ()> + Send + 'static,
+        completed: impl FnOnce(HookRunRecord) + Send + 'static,
     ) -> HookRunRecord {
-        self.config.audit.record(HookAuditRecord {
-            event,
-            source,
-            handler: HookHandlerKind::Command,
-            summary: command.command.clone(),
-            outcome: HookAuditOutcome::AsyncStarted,
-            exit_code: None,
-            http_status: None,
-            duration: Duration::ZERO,
-            asynchronous: true,
-            status_message: command.status_message.clone(),
-            warnings: Vec::new(),
-        });
-
-        let audit = Arc::clone(&self.config.audit);
-        let context = CommandContext {
-            project_root: self.config.project_root.clone(),
-            env_allowlist: self.config.env_allowlist.clone(),
-            depth,
-            event,
-            source,
-        };
-        let command_text = command.command.clone();
-        let timeout = command.timeout;
-        let input = input_json.to_string();
-        let summary = command.command.clone();
-        let status_message = command.status_message.clone();
-
-        tokio::spawn(async move {
-            let run = command::run_command(&command_text, timeout, &input, &context).await;
-            let outcome = if run.timed_out {
-                HookAuditOutcome::Timeout
-            } else if run.spawn_error.is_some() {
-                HookAuditOutcome::SpawnError
-            } else {
-                match run.exit_code {
-                    Some(0) => HookAuditOutcome::Success,
-                    Some(2) => HookAuditOutcome::Blocked,
-                    _ => HookAuditOutcome::Warning,
-                }
-            };
-            // async hook 的结果只进审计；非零退出时把 stderr 保留在 warnings 里，
-            // 否则审计只能看到一个没有上下文的 `warning`。
-            let warnings = match run.exit_code {
-                Some(code) if code != 0 && code != 2 => {
-                    let stderr = run.stderr.text.trim();
-                    vec![format!(
-                        "{source} async command hook `{command_text}` exited with status {code}{}",
-                        if stderr.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {stderr}")
-                        }
-                    )]
-                }
-                _ => Vec::new(),
-            };
-            audit.record(HookAuditRecord {
-                event,
-                source,
-                handler: HookHandlerKind::Command,
-                summary,
-                outcome,
-                exit_code: run.exit_code,
-                http_status: None,
-                duration: run.duration,
-                asynchronous: true,
-                status_message,
-                warnings,
-            });
-        });
-
-        HookRunRecord {
+        let record = HookRunRecord {
             event,
             source,
             handler: HookHandlerKind::Command,
@@ -1040,7 +1025,117 @@ impl HookRunner {
             asynchronous: true,
             status_message: command.status_message.clone(),
             warnings: Vec::new(),
+        };
+        self.audit(&record);
+
+        let audit = Arc::clone(&self.config.audit);
+        let context = CommandContext {
+            project_root: self.config.project_root.clone(),
+            env_allowlist: self.config.env_allowlist.clone(),
+            depth,
+            event,
+            source,
+        };
+        let timeout = command.timeout;
+        let input = input_json.to_owned();
+        let mut finished = record.clone();
+        let mut shutdown = self.async_shutdown.subscribe();
+        self.schedule_async_command(async move {
+            let cancelled = async {
+                tokio::select! {
+                    _ = shutdown.changed() => {},
+                    () = cancelled => {},
+                }
+            };
+            let run =
+                command::run_command(&finished.summary, timeout, &input, &context, cancelled).await;
+            if run.cancelled {
+                return;
+            }
+
+            finished.exit_code = run.exit_code;
+            finished.duration = run.duration;
+            finished.stdout = run.stdout.text;
+            finished.stderr = run.stderr.text;
+            finished.output_truncated = run.stdout.truncated || run.stderr.truncated;
+            let summary = &finished.summary;
+            let (outcome, warning) = if run.timed_out {
+                (
+                    HookAuditOutcome::Timeout,
+                    Some(format!(
+                        "{source} async command hook `{summary}` timed out after {}s",
+                        timeout.as_secs_f32()
+                    )),
+                )
+            } else if let Some(error) = run.spawn_error {
+                (HookAuditOutcome::SpawnError, Some(error))
+            } else {
+                match finished.exit_code {
+                    Some(0) => (HookAuditOutcome::Success, None),
+                    Some(2) => (HookAuditOutcome::Blocked, None),
+                    code => {
+                        let status = code.map_or_else(
+                            || "without an exit code".to_owned(),
+                            |code| format!("with status {code}"),
+                        );
+                        let stderr = finished.stderr.trim();
+                        let detail = if stderr.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {stderr}")
+                        };
+                        (
+                            HookAuditOutcome::Warning,
+                            Some(format!(
+                                "{source} async command hook `{summary}` exited {status}{detail}"
+                            )),
+                        )
+                    }
+                }
+            };
+            finished.outcome = outcome;
+            finished.warnings.extend(warning);
+            audit.record(finished.audit_record());
+            completed(finished);
+        });
+
+        record
+    }
+
+    fn schedule_async_command(&self, job: impl Future<Output = ()> + Send + 'static) {
+        let mut sender = self
+            .async_jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sender
+            .as_ref()
+            .is_some_and(mpsc::UnboundedSender::is_closed)
+        {
+            sender.take();
         }
+        let sender = sender.get_or_insert_with(|| {
+            let (sender, mut jobs) = mpsc::unbounded_channel::<AsyncHookJob>();
+            let active = Arc::clone(&self.async_jobs);
+            tokio::spawn(async move {
+                loop {
+                    let next = {
+                        let mut sender = active
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let next = jobs.try_recv().ok();
+                        // 与提交方在同一把锁下交接。队列清空后让 worker 退出。
+                        if next.is_none() {
+                            sender.take();
+                        }
+                        next
+                    };
+                    let Some(job) = next else { break };
+                    job.await;
+                }
+            });
+            sender
+        });
+        let _ = sender.send(Box::pin(job));
     }
 
     /// 把本次 handler 产生的警告写进运行记录，再写审计。
@@ -1055,18 +1150,24 @@ impl HookRunner {
     }
 
     fn audit(&self, record: &HookRunRecord) {
-        self.config.audit.record(HookAuditRecord {
-            event: record.event,
-            source: record.source,
-            handler: record.handler,
-            summary: record.summary.clone(),
-            outcome: record.outcome,
-            exit_code: record.exit_code,
-            http_status: record.http_status,
-            duration: record.duration,
-            asynchronous: record.asynchronous,
-            status_message: record.status_message.clone(),
-            warnings: record.warnings.clone(),
-        });
+        self.config.audit.record(record.audit_record());
+    }
+}
+
+impl HookRunRecord {
+    fn audit_record(&self) -> HookAuditRecord {
+        HookAuditRecord {
+            event: self.event,
+            source: self.source,
+            handler: self.handler,
+            summary: self.summary.clone(),
+            outcome: self.outcome,
+            exit_code: self.exit_code,
+            http_status: self.http_status,
+            duration: self.duration,
+            asynchronous: self.asynchronous,
+            status_message: self.status_message.clone(),
+            warnings: self.warnings.clone(),
+        }
     }
 }

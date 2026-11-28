@@ -2,6 +2,16 @@
 //! 会话门面和会话内部事件处理通过这些方法驱动运行。
 
 use super::*;
+use kiana_agent_core::types::{PrepareRequestContext, PrepareRequestFn};
+
+struct RewakePause<'a>(&'a HookRuntime);
+
+impl Drop for RewakePause<'_> {
+    fn drop(&mut self) {
+        self.0.rewake_pauses.fetch_sub(1, Ordering::SeqCst);
+        self.0.rewake_ready.notify_one();
+    }
+}
 
 impl Core {
     /// `prompt()`（Core 版本；技能/prompt 模板来自命令快照）。分支顺序：
@@ -24,6 +34,9 @@ impl Core {
         options: PromptOptions,
         replay_session_id: Option<String>,
     ) -> Result<(), AgentSessionError> {
+        self.bind_async_hook_dispatch();
+        self.rewake_pauses.fetch_add(1, Ordering::SeqCst);
+        let _rewake_pause = RewakePause(&self.hook_runtime);
         let ensure_replay_session = || {
             if replay_session_id
                 .as_ref()
@@ -87,6 +100,7 @@ impl Core {
         // steering/follow-up 属于当前回合，不重置上限。
         if !streaming {
             lock(&self.hook_turn).reset_turn();
+            self.begin_async_hooks();
         }
         if let Some(outcome) = self.user_prompt_submit_hook(&expanded).await? {
             if let Some(reason) = outcome.blocking_error() {
@@ -166,6 +180,81 @@ impl Core {
         .await
     }
 
+    fn bind_async_hook_dispatch(&self) {
+        self.bind_lifetime(&self.config_watch_cancel);
+        if self.config_watch_cancel.is_cancelled() || self.rewake_bound.get().is_some() {
+            return;
+        }
+        let Some(local) = session_local_set() else {
+            return;
+        };
+        if self.rewake_bound.set(()).is_err() {
+            return;
+        }
+
+        let previous = self.agent.prepare_request();
+        let runtime = Arc::downgrade(&self.hook_runtime);
+        let prepare: PrepareRequestFn = Arc::new(move |request: PrepareRequestContext, signal| {
+            let previous = previous.clone();
+            let runtime = runtime.clone();
+            Box::pin(async move {
+                let mut update = previous?(request, signal.clone()).await?;
+                if let Some(context) = &mut update.context
+                    && !signal.as_ref().is_some_and(CancellationToken::is_cancelled)
+                    && let Some(runtime) = runtime.upgrade()
+                {
+                    context.messages.extend(
+                        runtime
+                            .take_rewakes(usize::MAX)
+                            .into_iter()
+                            .map(|(_, message)| message.to_agent_message()),
+                    );
+                }
+                Some(update)
+            })
+        });
+        self.agent.set_prepare_request(Some(prepare));
+
+        let runtime = Arc::clone(&self.hook_runtime);
+        let weak = lock(&self.self_ref).clone();
+        let closed = self.config_watch_cancel.clone();
+        local.spawn_local(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = closed.cancelled() => {
+                        runtime.cancel_async_hooks();
+                        break;
+                    }
+                    () = runtime.rewake_ready.notified() => {}
+                }
+                let Some(core) = weak.upgrade() else { break };
+                if core.is_streaming_active()
+                    || core.is_emitting_agent_settled.load(Ordering::SeqCst)
+                    || core.rewake_pauses.load(Ordering::SeqCst) != 0
+                    || lock(&core.compaction_abort).is_some()
+                {
+                    continue;
+                }
+                let Some((event, message)) = runtime.take_rewakes(1).pop() else {
+                    continue;
+                };
+                if let Err(error) = core
+                    .start_run(BeforeAgentStartTrigger::Custom { message }, None)
+                    .await
+                    && !closed.is_cancelled()
+                {
+                    core.emit(AgentSessionEvent::HookNotification {
+                        message: format!("Async hook could not start a model request: {error}"),
+                        level: "warning".to_owned(),
+                        hook_event: event.as_str().to_owned(),
+                    });
+                }
+            }
+        });
+        self.rewake_ready.notify_one();
+    }
+
     fn queue_streaming_prompt(
         &self,
         text: String,
@@ -215,6 +304,7 @@ impl Core {
                 });
                 return Ok(());
             }
+            self.begin_async_hooks();
             self.start_run(
                 BeforeAgentStartTrigger::Custom {
                     message: message.clone(),
@@ -410,6 +500,7 @@ impl Core {
         trigger: BeforeAgentStartTrigger,
         on_started: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), AgentSessionError> {
+        self.bind_async_hook_dispatch();
         if let Some(refusal) = &self.execution_refusal {
             return Err(AgentSessionError::other(format!(
                 "Cannot start a run: {refusal}"
@@ -439,6 +530,7 @@ impl Core {
             };
             continuity.finish_run(status, result.as_ref().err().map(|error| error.to_string()));
         }
+        self.rewake_ready.notify_one();
         result
     }
 
@@ -466,7 +558,12 @@ impl Core {
         self.take_persistence_error();
         // 上一次 run 若在 MessageEnd 前中止，未消费的召回消息不能留到下一轮。
         lock(&self.pending_memory_contexts).clear();
-        let messages = match self.prepare_run(trigger).await {
+        let rewake_trigger = matches!(
+            &trigger,
+            BeforeAgentStartTrigger::Custom { message }
+                if message.custom_type == hook_runtime::ASYNC_REWAKE_MESSAGE
+        );
+        let mut messages = match self.prepare_run(trigger).await {
             Ok(messages) => messages,
             Err(error) => {
                 self.is_agent_run_active.store(false, Ordering::SeqCst);
@@ -505,6 +602,17 @@ impl Core {
         }
 
         let run = async {
+            if rewake_trigger
+                && (self.config_watch_cancel.is_cancelled()
+                    || self.agent_run_abort_requested.load(Ordering::SeqCst))
+            {
+                return Ok(());
+            }
+            messages.extend(
+                self.take_rewakes(usize::MAX)
+                    .into_iter()
+                    .map(|(_, message)| message.to_agent_message()),
+            );
             self.agent
                 .prompt_messages(messages)
                 .await
@@ -638,6 +746,7 @@ impl Core {
     }
 
     pub(super) fn request_abort(&self) {
+        self.cancel_async_hooks();
         if self.is_agent_run_active.load(Ordering::SeqCst) {
             self.agent_run_abort_requested.store(true, Ordering::SeqCst);
         }
@@ -657,6 +766,9 @@ impl Core {
     }
 
     pub(super) fn abort_compaction(&self) {
+        // dispose 也经过这里，随后取消会话生命周期令牌。首次 prompt 之前启动的
+        // hook 同样需要观察这个令牌。
+        self.bind_lifetime(&self.config_watch_cancel);
         if let Some(token) = lock(&self.compaction_abort).as_ref() {
             token.cancel();
         }
@@ -685,6 +797,8 @@ impl Core {
         condensation_config: Option<CondensationConfig>,
     ) -> Result<CompactionResult, AgentSessionError> {
         self.abort().await;
+        self.bind_async_hook_dispatch();
+        self.begin_async_hooks();
         // 基线必须在提交压缩前采集：压缩会把旧消息移出 projection，之后再取就只剩
         // 压缩后的值。`saved_tokens` 以同一估算器（`estimate_messages_tokens`）的差值
         // 为准，与 `context_tokens()` 暴露给调用方的数字一致。
@@ -1062,7 +1176,7 @@ impl Core {
             Ok(result)
         }
         .await;
-        match outcome {
+        let result = match outcome {
             Ok(result) => Ok(result),
             Err(error) => {
                 let aborted = token.is_cancelled() || cancelled_by_extension;
@@ -1105,7 +1219,9 @@ impl Core {
                 });
                 Err(error)
             }
-        }
+        };
+        self.rewake_ready.notify_one();
+        result
     }
 
     /// `_runDefaultCompaction` 之外的 bash 记录。
