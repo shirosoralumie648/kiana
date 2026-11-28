@@ -1,10 +1,12 @@
 //! Hook registry、执行顺序与结果聚合。
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kiana_permissions::path_glob::GlobRoots;
 use serde_json::Value;
 
 use crate::audit::{
@@ -154,21 +156,36 @@ impl HookRegistry {
         self.hooks.is_empty()
     }
 
-    fn matching_hooks(&self, input: &HookInput) -> Vec<&RegisteredHook> {
+    fn matching_hooks(
+        &self,
+        input: &HookInput,
+        roots: &GlobRoots<'_>,
+    ) -> Vec<(usize, &RegisteredHook)> {
         let subject = input.matcher_subject();
-        let mut matching: Vec<&RegisteredHook> = self
+        let mut matching: Vec<(usize, &RegisteredHook)> = self
             .hooks
             .iter()
-            .filter(|hook| hook.event == input.hook_event_name)
-            .filter(|hook| {
+            .enumerate()
+            .filter(|(_, hook)| hook.event == input.hook_event_name)
+            .filter(|(_, hook)| {
                 hook.matcher
                     .as_ref()
                     .map(|matcher| matcher.matches(subject))
                     .unwrap_or(true)
             })
+            .filter(|(_, hook)| match hook.handler.if_condition() {
+                Some(condition) => input.tool_name.as_deref().is_some_and(|tool_name| {
+                    condition.matches_with_roots(
+                        tool_name,
+                        input.tool_input.as_ref().unwrap_or(&Value::Null),
+                        roots,
+                    )
+                }),
+                None => true,
+            })
             .collect();
         // 稳定排序：同来源保持声明顺序。
-        matching.sort_by_key(|hook| hook.source.priority());
+        matching.sort_by_key(|(_, hook)| hook.source.priority());
         matching
     }
 }
@@ -250,6 +267,8 @@ pub struct HookRunRecord {
     pub duration: Duration,
     /// 是否 async。
     pub asynchronous: bool,
+    /// 执行中的状态文案（配置的 `statusMessage`）。
+    pub status_message: Option<String>,
     /// 该次运行产生的警告文本（聚合后写入审计记录）。
     pub warnings: Vec<String>,
 }
@@ -347,6 +366,8 @@ pub struct HookRunner {
     config: HookRunnerConfig,
     client: reqwest::Client,
     policy: CompiledHttpPolicy,
+    /// 已消费的 `once` hook 注册索引；只在一次成功运行之后写入。
+    consumed_once: Mutex<HashSet<usize>>,
 }
 
 impl fmt::Debug for HookRunner {
@@ -354,6 +375,7 @@ impl fmt::Debug for HookRunner {
         f.debug_struct("HookRunner")
             .field("registry", &self.registry)
             .field("config", &self.config)
+            .field("consumed_once", &self.consumed_once)
             .finish_non_exhaustive()
     }
 }
@@ -369,6 +391,7 @@ impl HookRunner {
             config,
             client,
             policy,
+            consumed_once: Mutex::new(HashSet::new()),
         })
     }
 
@@ -406,14 +429,33 @@ impl HookRunner {
         let mut current_input = input.tool_input.clone();
         let mut updated_input: Option<Value> = None;
 
-        for hook in self.registry.matching_hooks(input) {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let roots = GlobRoots {
+            workspace_root: Some(self.config.project_root.as_path()),
+            home: home.as_deref(),
+        };
+        let consumed = self
+            .consumed_once
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut consumed_now = Vec::new();
+
+        for (index, hook) in self
+            .registry
+            .matching_hooks(input, &roots)
+            .into_iter()
+            .filter(|(index, _)| !consumed.contains(index))
+        {
             let mut hook_input = input.clone();
             // cwd 固定项目根，不允许调用方/Hook 配置改写。
             hook_input.cwd = self.config.project_root.to_string_lossy().into_owned();
             hook_input.tool_input = current_input.clone();
             let input_json = hook_input.to_json_string();
 
-            match &hook.handler {
+            let record = match &hook.handler {
                 HookHandlerConfig::Command(command) => {
                     if command.is_async {
                         let record = self.start_async_command(
@@ -423,6 +465,14 @@ impl HookRunner {
                             state.depth,
                             &input_json,
                         );
+                        if hook.handler.once()
+                            && matches!(
+                                record.outcome,
+                                HookAuditOutcome::Success | HookAuditOutcome::AsyncStarted
+                            )
+                        {
+                            consumed_now.push(index);
+                        }
                         outcome.runs.push(record);
                         continue;
                     }
@@ -440,7 +490,7 @@ impl HookRunner {
                         &context,
                     )
                     .await;
-                    let record = self.apply_command_run(
+                    self.apply_command_run(
                         &mut outcome,
                         state,
                         hook.source,
@@ -448,13 +498,12 @@ impl HookRunner {
                         run,
                         &mut current_input,
                         &mut updated_input,
-                    );
-                    outcome.runs.push(record);
+                    )
                 }
                 HookHandlerConfig::Http(http_config) => {
                     let run =
                         http::run_http(&self.client, http_config, &self.policy, &input_json).await;
-                    let record = self.apply_http_run(
+                    self.apply_http_run(
                         &mut outcome,
                         state,
                         hook.source,
@@ -462,16 +511,32 @@ impl HookRunner {
                         run,
                         &mut current_input,
                         &mut updated_input,
-                    );
-                    outcome.runs.push(record);
+                    )
                 }
                 HookHandlerConfig::Prompt(_) => {
                     // Prompt hook 只完成了解析（S2）；执行在 WP06-S9。
                     outcome
                         .warnings
                         .push("prompt hooks are not executed yet; hook skipped".to_string());
+                    continue;
                 }
+            };
+            if hook.handler.once()
+                && matches!(
+                    record.outcome,
+                    HookAuditOutcome::Success | HookAuditOutcome::AsyncStarted
+                )
+            {
+                consumed_now.push(index);
             }
+            outcome.runs.push(record);
+        }
+
+        if !consumed_now.is_empty() {
+            self.consumed_once
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(consumed_now);
         }
 
         // `updatedInput` 是顺序替换后的最终参数；即使最终 deny，也保留最后一次改写，
@@ -537,6 +602,7 @@ impl HookRunner {
             output_truncated: run.stdout.truncated || run.stderr.truncated,
             duration: run.duration,
             asynchronous: false,
+            status_message: command.status_message.clone(),
             warnings: Vec::new(),
         };
         let warnings_start = outcome.warnings.len();
@@ -674,6 +740,7 @@ impl HookRunner {
             output_truncated: run.body.truncated,
             duration: run.duration,
             asynchronous: false,
+            status_message: None,
             warnings: Vec::new(),
         };
         let warnings_start = outcome.warnings.len();
@@ -895,6 +962,7 @@ impl HookRunner {
             http_status: None,
             duration: Duration::ZERO,
             asynchronous: true,
+            status_message: command.status_message.clone(),
             warnings: Vec::new(),
         });
 
@@ -910,6 +978,7 @@ impl HookRunner {
         let timeout = command.timeout;
         let input = input_json.to_string();
         let summary = command.command.clone();
+        let status_message = command.status_message.clone();
 
         tokio::spawn(async move {
             let run = command::run_command(&command_text, timeout, &input, &context).await;
@@ -950,6 +1019,7 @@ impl HookRunner {
                 http_status: None,
                 duration: run.duration,
                 asynchronous: true,
+                status_message,
                 warnings,
             });
         });
@@ -967,6 +1037,7 @@ impl HookRunner {
             output_truncated: false,
             duration: Duration::ZERO,
             asynchronous: true,
+            status_message: command.status_message.clone(),
             warnings: Vec::new(),
         }
     }
@@ -993,6 +1064,7 @@ impl HookRunner {
             http_status: record.http_status,
             duration: record.duration,
             asynchronous: record.asynchronous,
+            status_message: record.status_message.clone(),
             warnings: record.warnings.clone(),
         });
     }

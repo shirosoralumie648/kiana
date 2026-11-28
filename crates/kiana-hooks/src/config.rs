@@ -74,6 +74,35 @@ pub enum HookHandlerConfig {
     Prompt(PromptHookConfig),
 }
 
+impl HookHandlerConfig {
+    /// `if` 条件；HTTP handler 没有该字段。
+    pub fn if_condition(&self) -> Option<&IfCondition> {
+        match self {
+            Self::Command(hook) => hook.if_condition.as_ref(),
+            Self::Prompt(hook) => hook.if_condition.as_ref(),
+            Self::Http(_) => None,
+        }
+    }
+
+    /// 是否只运行一次；HTTP handler 没有该字段。
+    pub fn once(&self) -> bool {
+        match self {
+            Self::Command(hook) => hook.once,
+            Self::Prompt(hook) => hook.once,
+            Self::Http(_) => false,
+        }
+    }
+
+    /// 执行中的状态文案；HTTP handler 没有该字段。
+    pub fn status_message(&self) -> Option<&str> {
+        match self {
+            Self::Command(hook) => hook.status_message.as_deref(),
+            Self::Prompt(hook) => hook.status_message.as_deref(),
+            Self::Http(_) => None,
+        }
+    }
+}
+
 /// 一个 `{ matcher, hooks }` 组。
 #[derive(Debug, Clone)]
 pub struct HookMatcherGroup {

@@ -66,6 +66,8 @@ pub struct HookAuditRecord {
     pub duration: Duration,
     /// 是否 async hook 的记录。
     pub asynchronous: bool,
+    /// 执行中的状态文案（配置的 `statusMessage`）。
+    pub status_message: Option<String>,
     /// 该次运行产生的警告文本（exit 1、超时、非法 JSON、SSRF/白名单拒绝等）。
     ///
     /// 与 `HookOutcome::warnings` 同源：审计落盘后仍能回答“hook 为什么没生效”。

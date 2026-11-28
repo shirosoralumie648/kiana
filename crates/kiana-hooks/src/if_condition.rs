@@ -4,9 +4,13 @@
 //! 纯工具名条件。内置工具名归一化为 Kiana 线格式（大小写不敏感，`Glob` → `find`，
 //! `ApplyPatch` → `apply_patch`），`mcp__<server>__<tool>` 保留原样。
 //!
-//! Bash 和 PowerShell 支持命令内容匹配。其余工具在工具名匹配时返回 `true`，
-//! 内容匹配在 S3 补齐。
+//! Bash 和 PowerShell 的 `:*` 前缀规则只匹配单条简单命令，通配规则直接匹配命令文本。
+//! Edit 和 Write 按路径 glob 匹配，其它工具的内容条件一律不命中。
 
+use std::path::Path;
+
+use kiana_permissions::path_glob::{GlobRoots, compile, parse_glob};
+use kiana_permissions::{ActionKind, ShellAnalysis, ShellKind};
 use serde_json::Value;
 
 use crate::event::HookEvent;
@@ -108,7 +112,30 @@ impl IfCondition {
     }
 
     /// 该条件是否命中一次工具调用。
+    ///
+    /// 此入口没有路径根，Edit 和 Write 的内容条件一律不命中。runner 使用
+    /// [`IfCondition::matches_with_roots`] 提供项目根和主目录。
     pub fn matches(&self, tool_name: &str, tool_input: &Value) -> bool {
+        if matches!(self.tool_name(), "edit" | "write") && self.content().is_some() {
+            return false;
+        }
+        self.matches_with_roots(
+            tool_name,
+            tool_input,
+            &GlobRoots {
+                workspace_root: None,
+                home: None,
+            },
+        )
+    }
+
+    /// 带路径根的匹配入口。
+    pub fn matches_with_roots(
+        &self,
+        tool_name: &str,
+        tool_input: &Value,
+        roots: &GlobRoots<'_>,
+    ) -> bool {
         if normalize_tool_name(tool_name).as_deref() != Some(self.tool_name()) {
             return false;
         }
@@ -117,10 +144,16 @@ impl IfCondition {
         };
 
         match self.tool_name() {
-            "bash" | "powershell" => tool_input["command"]
-                .as_str()
-                .is_some_and(|command| shell_rule_matches(content, command)),
-            _ => true,
+            "bash" | "powershell" => tool_input
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|command| shell_rule_matches(content, command, self.tool_name())),
+            "edit" | "write" => tool_input
+                .get("file_path")
+                .or_else(|| tool_input.get("path"))
+                .and_then(Value::as_str)
+                .is_some_and(|path| path_rule_matches(content, path, roots)),
+            _ => false,
         }
     }
 }
@@ -162,16 +195,48 @@ fn unescape_rule_content(content: &str) -> String {
     unescaped
 }
 
-fn shell_rule_matches(pattern: &str, command: &str) -> bool {
+fn shell_rule_matches(pattern: &str, command: &str, tool_name: &str) -> bool {
     if let Some(prefix) = pattern
         .strip_suffix(":*")
         .filter(|prefix| !prefix.trim().is_empty())
     {
+        // 前缀规则只接受单条简单命令，避免把复合命令当作仅执行了前缀指定的命令。
+        let analysis =
+            ShellAnalysis::analyze_with_kind(command, ShellKind::from_tool_name(tool_name));
+        if !analysis.is_simple() {
+            return false;
+        }
         return command
             .strip_prefix(prefix)
             .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '));
     }
     wildcard_matches(pattern, command)
+}
+
+/// 相对路径按工作区根拼接，`~` 按主目录展开。
+fn path_rule_matches(pattern: &str, path: &str, roots: &GlobRoots<'_>) -> bool {
+    let Ok(parsed) = parse_glob(pattern, vec![ActionKind::Write]) else {
+        return false;
+    };
+    let Ok(compiled) = compile(&parsed, roots) else {
+        return false;
+    };
+
+    let path = Path::new(path);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(rest) = path.strip_prefix("~") {
+        match roots.home {
+            Some(home) => home.join(rest),
+            None => return false,
+        }
+    } else {
+        match roots.workspace_root {
+            Some(root) => root.join(path),
+            None => return false,
+        }
+    };
+    compiled.matches_path(&absolute)
 }
 
 fn wildcard_matches(pattern: &str, command: &str) -> bool {
@@ -252,5 +317,32 @@ mod tests {
         ));
         assert!(!condition.matches("powershell", &serde_json::json!({ "command": 42 })));
         assert!(!condition.matches("powershell", &Value::Null));
+    }
+
+    #[test]
+    fn shell_prefix_rule_requires_a_simple_command() {
+        let condition = IfCondition::parse("Bash(git commit:*)").expect("valid condition");
+        assert!(condition.matches("bash", &serde_json::json!({ "command": "git commit -m x" })));
+        assert!(condition.matches("bash", &serde_json::json!({ "command": "git commit" })));
+        assert!(!condition.matches(
+            "bash",
+            &serde_json::json!({ "command": "git commit -m x && rm -rf /" })
+        ));
+        assert!(!condition.matches(
+            "bash",
+            &serde_json::json!({ "command": "git commit -m x; rm -rf /" })
+        ));
+    }
+
+    #[test]
+    fn path_conditions_fail_closed_without_roots() {
+        let condition = IfCondition::parse("Edit(**/src/**)").expect("valid condition");
+        assert!(!condition.matches("edit", &serde_json::json!({ "file_path": "src/a.rs" })));
+        assert!(!condition.matches("edit", &serde_json::json!({})));
+        assert!(!condition.matches("write", &serde_json::json!({ "content": "x" })));
+        let absolute = IfCondition::parse("Edit(//src/**)").expect("valid condition");
+        assert!(!absolute.matches("edit", &serde_json::json!({ "file_path": "/src/a.rs" })));
+        let read = IfCondition::parse("Read(**/src/**)").expect("valid condition");
+        assert!(!read.matches("read", &serde_json::json!({ "file_path": "src/a.rs" })));
     }
 }
