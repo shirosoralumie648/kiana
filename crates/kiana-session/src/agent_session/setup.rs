@@ -36,6 +36,28 @@ pub(crate) fn session_auth_context(env: &EffectiveEnv) -> Arc<dyn AuthContext> {
 
 const WORKSPACE_DIRECTORY_KEYS: [&str; 3] = ["addDirs", "workspaceRoots", "additionalDirectories"];
 
+impl AgentSession {
+    /// Broadcast the current degradation after a listener is installed or the policy is refreshed.
+    pub fn emit_sandbox_degradation(&self) {
+        self.core.emit_sandbox_degradation();
+    }
+}
+
+impl Core {
+    pub(super) fn emit_sandbox_degradation(&self) {
+        if lock(&self.event_listeners).is_empty() {
+            return;
+        }
+        let event = {
+            let resolution = lock(&self.sandbox_resolution);
+            lock(&resolution.degradation_events).next_event(&resolution)
+        };
+        if let Some(event) = event {
+            self.emit(event);
+        }
+    }
+}
+
 pub(super) fn workspace_paths(
     cwd: &Path,
     permissions: &JsonValue,

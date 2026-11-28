@@ -237,7 +237,7 @@ pub struct SandboxDegradation {
 
 impl SandboxDegradation {
     /// 稳定事件名，供上层写入日志/会话事件时匹配。
-    pub const EVENT_NAME: &'static str = "sandbox.degraded";
+    pub const EVENT_NAME: &'static str = "sandbox_degraded";
 
     /// 人类可读摘要（stderr 一次性警告的正文）。
     pub fn message(&self) -> String {
@@ -1251,7 +1251,7 @@ mod tests {
         );
         assert!(message.contains("no longer read-only"), "{message}");
         assert!(message.contains("KIANA_SANDBOX=none"), "{message}");
-        assert_eq!(SandboxDegradation::EVENT_NAME, "sandbox.degraded");
+        assert_eq!(SandboxDegradation::EVENT_NAME, "sandbox_degraded");
     }
 
     #[test]

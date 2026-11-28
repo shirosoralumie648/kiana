@@ -106,7 +106,7 @@ kiana/
 | 层 | crate | 一句话 |
 |---|---|---|
 | L0 | `kiana-json` | JavaScript 语义的 JSON（数字格式、键序、解析） |
-| L0 | `kiana-sandbox` | 进程级文件系统/网络沙箱（bubblewrap + Landlock） |
+| L0 | `kiana-sandbox` | [进程级文件系统与网络沙箱](SANDBOX.md)。Linux 使用 bubblewrap 或 Landlock，macOS 使用 Seatbelt，Windows 需要沙箱时使用 WSL2 |
 | L0 | `kiana-env` | 远端执行守护进程（独立二进制，帧协议） |
 | L0 | `kiana-telemetry` | 遥测 span/指标存储与渲染 |
 | L1 | `kiana-ai` | 模型类型、provider 适配、认证、流式事件 |

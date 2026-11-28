@@ -230,43 +230,28 @@ PROTECTED_PATH: <path> is inside the protected path ... (.git/.kiana cannot be m
 
 | 原因 | 典型 `reason` / 场景 |
 | --- | --- |
-| 设置了 `KIANA_SANDBOX_POLICY=workspace-write`，但主机没有可用的 bubblewrap/Landlock | `no working bubblewrap or Landlock backend is available; install bubblewrap or set KIANA_SANDBOX=none to run unsandboxed` |
-| 自动选择时只有 Landlock，而 `workspace-write` 需要保护 `.git` / `.kiana` | `the Landlock fallback cannot keep protected subpaths (.git/.kiana) read-only inside writable roots; install bubblewrap, or set KIANA_SANDBOX=landlock to accept the weaker isolation` |
-| `KIANA_SANDBOX=bwrap`，但 `bwrap` 不在 `PATH` 或用户命名空间探针失败 | `no working bubblewrap or Landlock backend is available; install bubblewrap or set KIANA_SANDBOX=none to run unsandboxed` |
-| `KIANA_SANDBOX=landlock`，但内核不支持或 ABI 不满足 | 后端选择失败，返回 `no working bubblewrap or Landlock backend is available; install bubblewrap or set KIANA_SANDBOX=none to run unsandboxed`（ABI < 4 且策略禁止网络时同样拒绝） |
-| `KIANA_SANDBOX_POLICY` 拼写错误或不是合法 UTF-8 | `INVALID_CONFIG: invalid sandbox configuration: unrecognized KIANA_SANDBOX_POLICY value ...`（执行策略层拒绝，不是 `BackendUnavailable`） |
-| 在 macOS / Windows 上要求沙箱 | 后端尚未实现，返回 `Unsupported` / `Unavailable`，不会静默放行 |
+| Linux 需要隔离，但 bubblewrap 与 Landlock 均不可用 | 安装 bubblewrap 并检查用户命名空间，或检查 Landlock ABI |
+| Linux 自动降级到 Landlock | 会话可执行，但可写根内的只读子路径失去 OS 保护。stderr 有一次性警告，显式配置的会话另有 `sandbox_degraded` 运行时事件 |
+| 显式选择的后端不可用 | 按错误原因修复后端，或将 `sandbox.backend` 设为 `auto` |
+| macOS 上 Seatbelt 不可用 | 检查 `/usr/bin/sandbox-exec` 是否存在且可执行 |
+| Windows 上需要 OS 沙箱 | 在 WSL2 中运行 Linux 版 Kiana |
+| 沙箱配置值非法 | 根据 `kiana doctor` 的诊断修正 `sandbox.mode` 或 `sandbox.backend` |
 
-处理：
+先用 `kiana doctor` 确认 `mode=`、`backend=`、`platform=` 和 `origin=`。如在会话内
+手动改过沙箱，使用 `/sandbox status` 查看覆盖后的可用性与原因。需要明确关闭 OS 隔离时
+可用 `--no-sandbox`，只读权限模式仍约束会话。
 
 ```bash
-# 1) 检查 bubblewrap 是否存在
+# 查看 Linux 上的 bubblewrap
 command -v bwrap
 
-# 2) 用系统包管理器安装 bubblewrap（常见包名 bubblewrap），然后重试
-
-# 3) 不在 PATH 时显式指定
-KIANA_BWRAP=/path/to/bwrap kiana
-
-# 4) 接受较弱隔离：显式选择 Landlock（.git/.kiana 的只读保护会失效）
-KIANA_SANDBOX=landlock KIANA_SANDBOX_POLICY=workspace-write kiana
-
-# 5) 显式关闭沙箱（危险；只在明确知道后果时使用）
-KIANA_SANDBOX=none kiana
+# 内核兼容且接受 Landlock 的隔离范围时显式选用
+kiana --sandbox workspace-write --sandbox-backend landlock
 ```
 
-相关环境变量：
-
-| 变量 | 取值 | 说明 |
-| --- | --- | --- |
-| `KIANA_SANDBOX` | `none`/`off`/`disabled`/`false`；`bwrap`/`bubblewrap`；`landlock` | 显式选择后端或关闭沙箱；未设置时自动探测 |
-| `KIANA_SANDBOX_POLICY` | `read-only`/`readonly`、`workspace-write`/`workspace`、`danger-full-access`/`danger`/`none`/`off`/`disabled` | 空值或未设置 = 不启用沙箱；无法识别的值 fail-closed |
-| `KIANA_BWRAP` | 可执行文件路径 | 显式指定 `bwrap` |
-
-注意：
-
-- `KIANA_SANDBOX=none` 是显式放行；如果没有显式关闭，而策略需要沙箱但后端不可用，则**不会**自动放行。
-- 只读权限模式本身要求沙箱；但只读模式通常先在权限层拒绝执行/写入，看到的是权限拒绝而不是沙箱错误。
+bubblewrap 不在 PATH 时，可以在设置里将 `sandbox.bwrapPath` 指向可执行文件的绝对路径。
+旧的 `KIANA_SANDBOX_POLICY`、`KIANA_SANDBOX` 和 `KIANA_BWRAP` 仅在会话没有类型化沙箱配置时生效。
+`sandbox_degraded` 不写入会话 JSONL。
 - MCP stdio 服务器在 `kiana` / `kiana-rpc` 会话内会按权限模式安装默认沙箱；后端不可用时 MCP 会连接失败。SDK/嵌入式宿主需自行注入 `SandboxManager` 或设置 `KIANA_SANDBOX_POLICY`。见下一节。
 
 ## MCP 连接失败
@@ -559,7 +544,7 @@ println!("{:?} dropped={} kept={}", outcome.strategy, outcome.dropped_lines, out
 
 ## 限制与排查边界
 
-- 当前验证平台是 Linux x86_64；macOS 的 seatbelt 与 Windows 沙箱后端尚未实现，需要沙箱时会 fail-closed。
+- Linux 支持 bubblewrap 与 Landlock。macOS 使用 Seatbelt 的共享 `/private/tmp` scratch。Windows 原生运行需要沙箱时会拒绝执行，可改在 WSL2 中运行。
 - `/debug` 是内部调试命令，不在 25 项内建斜杠命令表与自动补全中，后续可能调整。
 - `--verbose` 只影响启动页展示；要记录日志请用 `KIANA_LOG=debug`（通用滚动日志）、`/debug` 或 `KIANA_TUI_DEBUG=1`（内部开关）。
 - `kiana doctor` 只做本地只读检查，不发起网络请求，也不验证模型/provider 的连通性；后者仍用 `kiana auth check` 与 `kiana --list-models`，MCP 用 `kiana mcp list`。

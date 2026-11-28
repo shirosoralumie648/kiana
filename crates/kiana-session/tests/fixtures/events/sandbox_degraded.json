@@ -1,0 +1,1 @@
+{"type":"sandbox_degraded","policy":"workspace-write","expected":"linux-bubblewrap","actual":"linux-landlock","unprotectedSubpaths":["/ws/.git","/ws/.kiana"]}

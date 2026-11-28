@@ -7,33 +7,51 @@
 
 | 策略 | 读 | 写 | 网络 |
 |---|---|---|---|
-| `SandboxPolicy::read_only()` | 全盘可读 | bubblewrap：仅私有 `/tmp`；Landlock：无 | 禁止 |
-| `SandboxPolicy::workspace_write(root)` | 全盘可读 | 仅 `root`；`.git` / `.kiana` 仅 bubblewrap 强制只读 | 禁止 |
+| `SandboxPolicy::read_only()` | 全盘可读 | bubblewrap：私有 `/tmp`，Seatbelt：共享临时目录，Landlock：无 | 禁止 |
+| `SandboxPolicy::workspace_write(root)` | 全盘可读 | 配置的可写根。bubblewrap 与 Seatbelt 强制保护只读子路径 | 禁止 |
 | `SandboxPolicy::danger_full_access()` | 全盘 | 全盘 | 允许 |
 
 `read_only_with_network()` 与 `.with_network_access(true)` 可以打开网络。
 `workspace_write_with_roots(vec![...])` 支持多个可写根。Landlock 后端没有减法规则，
-`.git` / `.kiana` 的只读保护只在 bubblewrap 生效；可用
+`.git` / `.kiana` 的只读保护在 bubblewrap 和 Seatbelt 生效；可用
 `SandboxManager::enforces_read_only_subpaths()` 检查。
 
-## 后端
+## 配置与入口
 
-选择顺序：
+| 设置 | 默认值 | 取值或行为 |
+|---|---|---|
+| `sandbox.mode` | `auto` | `auto`、`read-only`、`workspace-write`、`danger-full-access` |
+| `sandbox.backend` | `auto` | `auto`、`bubblewrap`、`landlock`、`seatbelt`、`none` |
+| `sandbox.bwrapPath` | `null` | bubblewrap 可执行文件的绝对路径 |
+| `sandbox.filesystem.writableRoots` | `[]` | 附加可写根，使用绝对路径。与工作区及 `--add-dir` 合并去重 |
+| `sandbox.filesystem.readOnlySubpaths` | `[]` | 额外只读子路径，使用绝对路径，跨层合并去重 |
+| `sandbox.filesystem.protectDefaults` | `true` | 为每个可写根保护 `.git` 和 `.kiana`。任一配置层显式设置 `true` 即生效 |
+| `sandbox.network.enabled` | `false` | 允许后端的网络访问。任一配置层显式设置 `false` 即生效 |
 
-1. `KIANA_SANDBOX` 显式指定：`bwrap` / `landlock` / `none`。
-2. bubblewrap：PATH（或 `KIANA_BWRAP`）里存在 `bwrap`，且用户命名空间探针通过。
-3. Landlock：内核支持且策略要求的网络限制可被满足。
-4. 都没有：**fail-closed**，`spawn` 返回 `SandboxError::Unavailable`。
+System、Managed、Enterprise 层可以收紧策略。只读权限模式始终把有效模式限制为
+`read-only`。Project 和 Local 层只在项目受信时参与合并。所有有效层均无 `sandbox`
+键时，才读取旧的 `KIANA_SANDBOX_POLICY`、`KIANA_SANDBOX` 和 `KIANA_BWRAP`。
 
-Landlock 没有减法规则：自动选择在 bubblewrap 不可用、Landlock 可用时会降级到
-Landlock，此时 `workspace-write` 可写根内的 `.git` / `.kiana` 不再只读。降级会向
-stderr 打印一次进程级警告（稳定事件名 `sandbox.degraded`），并通过
-`SandboxManager::degradation()` 暴露结构化信息；显式 `KIANA_SANDBOX=bwrap` /
-`landlock` 不会在失败时改用另一个后端。两种后端都不可用时才 fail-closed。
+- `--sandbox <mode>` 选择模式，`--sandbox-backend <backend>` 选择后端。
+- `--no-sandbox` 等价于 `--sandbox danger-full-access --sandbox-backend none`，与这两个选项互斥。
+- `/sandbox status` 查看有效策略，`/sandbox mode <mode>`、`/sandbox backend <backend>` 写入
+  会话覆盖，`/sandbox reset` 清除覆盖。会话覆盖只在内存中生效。
+- `kiana doctor` 报告有效模式、后端、平台与配置来源。
 
-`KIANA_SANDBOX=none` 是显式放行；策略仍需沙箱但后端不可用时不会自动放行。
-`KIANA_SANDBOX_POLICY` 的无法识别值同样 fail-closed（第一条命令报错），不会被当成
-「不启用沙箱」。
+## 平台与后端
+
+| 平台 | `auto` 且需要隔离时 | 显式后端 |
+|---|---|---|
+| Linux | bubblewrap → Landlock。两者都不可用时拒绝执行 | bubblewrap、Landlock 各自探测 |
+| macOS | Seatbelt，通过固定的 `/usr/bin/sandbox-exec` 启动 | Seatbelt |
+| Windows / 其他 | 需要 OS 沙箱时拒绝执行。Windows 用户可在 WSL2 中运行 Linux 版 Kiana | Windows 无原生后端 |
+
+显式选定的后端不可用时会拒绝执行。`sandbox.backend=none` 需要有效模式为
+`danger-full-access`，权限审批仍按所选权限模式执行。
+
+Linux 自动选用 Landlock 时，进程向 stderr 打印一次降级警告。只有显式配置了沙箱的
+会话才广播 `sandbox_degraded`。负载记录 `policy`、`expected`、`actual` 和
+`unprotectedSubpaths`，与上一次广播相同的负载会被去重。该事件只在运行时广播，不写入会话 JSONL。
 
 ### bubblewrap
 
@@ -58,17 +76,17 @@ stderr 打印一次进程级警告（稳定事件名 `sandbox.degraded`），并
 - ABI < 4 且策略禁止网络时拒绝启用（fail-closed）；
 - 不覆盖 UDP、ICMP、Unix socket；需要完整网络隔离时用 bubblewrap。
 
-### macOS / Windows
+### macOS Seatbelt
 
-macOS seatbelt 尚未实现；需要沙箱时返回 `Unsupported` / `Unavailable`，不会静默放行。
-Windows 目前没有后端，行为同上。
+Seatbelt 强制执行指定的可写根与只读子路径，并使用共享的 `/private/tmp` 和
+`/private/var/tmp` 作为 scratch。其他进程仍能访问这些共享目录，进程退出也不会清理
+其中的内容。bubblewrap 提供独立的 tmpfs。平台取舍见
+[ADR-017](implementation/kiana-v1/ADR-017-SANDBOX-PLATFORM.md)。
 
 ## 使用
 
-零配置（只对默认 bash 工具生效）：
-
 ```bash
-KIANA_SANDBOX_POLICY=workspace-write kiana ...
+kiana --sandbox workspace-write --add-dir /data/shared
 ```
 
 程序化：
@@ -102,7 +120,7 @@ let definition = create_bash_tool_definition(
 - `.git` / `.kiana` 的保护在 bubblewrap 每次 `spawn` 构造参数时检查存在性；Landlock
   不支持减法规则，不会施加这层保护。
 - **Landlock 不支持减法规则**：它只能「允许写某些根」，不能在允许写整个根之后再把
-  `.git` 挖成只读。因此 `.git` / `.kiana` 保护只在 bubblewrap 后端生效；Landlock
+  `.git` 挖成只读。因此 `.git` / `.kiana` 保护在 bubblewrap 与 Seatbelt 下生效。Landlock
   回退只保证可写根之外的写被拒绝。可用 `SandboxManager::enforces_read_only_subpaths()`
   检查当前后端是否支持。
 - 该 crate 不处理审批、命令前缀匹配、网络代理或 per-tool 规则。
@@ -110,8 +128,8 @@ let definition = create_bash_tool_definition(
 ## 测试
 
 ```bash
-cargo test -p kiana-sandbox
-cargo test -p kiana-tools --test bash_sandbox
+cargo nextest run -p kiana-sandbox
+cargo nextest run -p kiana-tools --test bash_sandbox
 ```
 
 集成测试会真实启动 `bwrap` / Landlock；后端不可用时打印原因并跳过。

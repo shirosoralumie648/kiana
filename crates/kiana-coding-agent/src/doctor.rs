@@ -16,8 +16,7 @@
 //!   与报告严格诊断；
 //! - 会话目录与日志目录的可写性用 `access(2)` 判断，不创建探针文件；
 //! - 磁盘余量用 `statvfs(2)` 读取；
-//! - 沙箱探测复用 [`kiana_sandbox::SandboxManager`] 的只读探针（`bwrap` 会真的跑一次
-//!   命名空间探测，最多 500ms），只用于报告实际后端。
+//! - 沙箱检查复用会话的解析器与后端探测，只用于报告实际执行策略。
 //!
 //! # 隐私
 //!
@@ -37,14 +36,13 @@
 //! 退出码：全部 `OK`/`WARN` 为 0，任一 `FAIL` 为 1。
 //!
 //! 所有判定逻辑都抽成不触碰文件系统与终端的纯函数，便于在 CI 上单测；真正的探测（读文件、
-//! 跑 `bwrap --version`、`statvfs`）集中在 `probe_*` 函数里。
+//! 探测沙箱后端、调用 `statvfs`）集中在 `probe_*` 函数里。
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::io::{IsTerminal, Read as _};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use kiana_config::logging;
 use kiana_config::models::config_file::ModelConfig;
@@ -52,17 +50,23 @@ use kiana_config::settings::SettingsScope;
 use kiana_config::settings::audit::{self, AuditStatus};
 use kiana_config::settings::env::EnvSnapshot;
 use kiana_config::settings::env_registry::{EnvClass, env_internal_family, env_registry};
+use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers};
 use kiana_config::settings::storage::{
     InMemorySettingsStorage, SettingsStorage, SettingsStorageError,
 };
 use kiana_config::settings::watch::{HeartbeatStatus, inspect_heartbeat};
 use kiana_config::settings::{
-    ConfigLayerView, SettingsError, SettingsManager, SettingsManagerCreateOptions,
+    ConfigLayerView, DiagnosticKind, SettingsError, SettingsManager, SettingsManagerCreateOptions,
 };
+use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_core::config::{ENV_SESSION_DIR, expand_tilde_path, get_agent_dir};
 use kiana_core::text::strip_bom;
+use kiana_permissions::{PermissionEngine, PermissionFlags, PermissionMode};
 use kiana_resources::crash_log::crash_log_path;
-use kiana_sandbox::{SandboxManager, SandboxPolicy, SandboxType};
+use kiana_session::agent_session::sandbox_config::{
+    SandboxEnvSnapshot, SandboxPlatform, SandboxProbe, SandboxResolveInputs, SandboxResolveSource,
+    SandboxSessionOverride, SandboxStatus, resolve_sandbox,
+};
 use serde_json::{Value, json};
 
 use crate::cli::{CliResult, Output};
@@ -73,9 +77,6 @@ pub use kiana_core::doctor::{
 
 /// 磁盘余量的告警阈值：低于 1 GiB 时给出 `WARN`。
 pub const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// `bwrap --version` 的等待上限。
-const BWRAP_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
 
 const CONFIG_AUDIT_CHECK: &str = "config.audit";
 const CONFIG_WATCH_CHECK: &str = "config.watch";
@@ -417,6 +418,8 @@ pub struct SettingsProbe {
     pub global: ConfigFileState,
     /// 项目 `<cwd>/.kiana/settings.json`。
     pub project: ConfigFileState,
+    /// Whether the project and local settings participate in resolution.
+    pub project_trusted: bool,
     /// 合并后的 `sessionDir`（已展开 `~`）；未设置时为 `None`。
     pub session_dir: Option<String>,
 }
@@ -427,31 +430,59 @@ pub struct SettingsProbe {
 /// 内容预置进 [`InMemorySettingsStorage`]，再走 `from_storage_with_options`，从而复用
 /// `js_parse` → 迁移 → 宽松反序列化的真实语义，同时不写盘。
 pub fn probe_settings(agent_dir: &Path, cwd: &Path) -> SettingsProbe {
+    probe_settings_and_layers(agent_dir, cwd).0
+}
+
+fn probe_settings_and_layers(agent_dir: &Path, cwd: &Path) -> (SettingsProbe, ConfigLayers) {
     let global_read = read_text_file(&agent_dir.join("settings.json"));
     let project_read = read_text_file(&cwd.join(".kiana").join("settings.json"));
+    let trust_store = ProjectTrustStore::new(&agent_dir.to_string_lossy());
+    // The trust store takes a file lock. Skip it when there is no file to consult.
+    let project_trusted = Path::new(trust_store.trust_path()).is_file()
+        && matches!(trust_store.get(&cwd.to_string_lossy()), Ok(Some(true)));
 
     let storage = InMemorySettingsStorage::new();
     if let Ok(Some(content)) = &global_read {
         let _ = seed_storage(&storage, SettingsScope::Global, content);
     }
-    if let Ok(Some(content)) = &project_read {
+    if project_trusted && let Ok(Some(content)) = &project_read {
         let _ = seed_storage(&storage, SettingsScope::Project, content);
     }
     let manager = SettingsManager::from_storage_with_options(
         Arc::new(storage),
         SettingsManagerCreateOptions {
-            // 只为拿到“合并后的 sessionDir”；项目设置是否受信由真实启动流程判定。
-            project_trusted: Some(true),
+            project_trusted: Some(project_trusted),
         },
     );
     let errors = manager.drain_errors();
-    let session_dir = manager.get_session_dir();
-
-    SettingsProbe {
-        global: classify_settings_read(&global_read, &errors, SettingsScope::Global),
-        project: classify_settings_read(&project_read, &errors, SettingsScope::Project),
-        session_dir,
+    let mut project = classify_settings_read(&project_read, &errors, SettingsScope::Project);
+    // Report malformed JSON for support even when trust excludes the file from settings.
+    if !project_trusted
+        && let Ok(Some(content)) = &project_read
+        && !content.is_empty()
+        && let Err(error) = kiana_json::parse(&strip_bom(content))
+    {
+        project = ConfigFileState::Invalid(sanitize_error_text(&error.message));
     }
+
+    let (file_layers, _) = ConfigLayers::load_standard_filtered(cwd, |source| {
+        source.is_policy_source() || (project_trusted && source == ConfigLayerSource::Local)
+    });
+    let layers = file_layers
+        .layers()
+        .iter()
+        .cloned()
+        .fold(manager.config_layers(), ConfigLayers::with_layer);
+
+    (
+        SettingsProbe {
+            global: classify_settings_read(&global_read, &errors, SettingsScope::Global),
+            project,
+            project_trusted,
+            session_dir: manager.get_session_dir(),
+        },
+        layers,
+    )
 }
 
 fn seed_storage(
@@ -893,240 +924,135 @@ fn probe_crashes(path: &Path) -> CrashState {
 // 沙箱
 // ---------------------------------------------------------------------------
 
-/// `KIANA_SANDBOX_POLICY` 的分类。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SandboxPolicyMode {
-    /// 未设置：默认不沙箱。
-    Unset,
-    /// 显式关闭（`danger-full-access` 等）。
-    ExplicitlyDisabled,
-    /// 已启用（`read-only` / `workspace-write`）。
-    Enabled,
-    /// 无法识别的值：运行期 fail-closed。
-    Invalid,
-}
-
-/// 沙箱探测结果。
+/// Session sandbox status together with its doctor check and mapped diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SandboxInfo {
-    /// 策略分类。
-    pub policy_mode: SandboxPolicyMode,
-    /// 原始策略值。
-    pub policy_value: Option<String>,
-    /// `KIANA_SANDBOX` 是否显式关闭沙箱。
-    pub explicitly_disabled: bool,
-    /// 实际选中的后端。
-    pub backend: SandboxType,
-    /// 后端是否可用（`SandboxManager::is_available`）。
-    pub backend_available: bool,
-    /// 找到的 `bwrap` 路径。
-    pub bwrap_path: Option<PathBuf>,
-    /// `bwrap --version` 的首行。
-    pub bwrap_version: Option<String>,
-    /// Linux Landlock ABI；不支持时为 `None`。
-    pub landlock_abi: Option<u32>,
+pub struct SandboxCheck {
+    pub status: SandboxStatus,
+    pub check: Check,
+    pub diagnostics: Vec<(CheckStatus, String)>,
 }
 
-/// 沙箱检查：
-/// - 显式关闭 → `OK`（用户已知情）；
-/// - 策略已启用但后端不可用 → `FAIL`（运行期 `bash` 会 fail-closed）；
-/// - 策略值非法 → `FAIL`（运行期同样 fail-closed）；
-/// - 未配置策略 → `WARN`（默认不沙箱）。
-pub fn evaluate_sandbox(info: &SandboxInfo) -> Check {
-    let policy = info
-        .policy_value
-        .as_deref()
-        .map(one_line)
-        .unwrap_or_else(|| "(unset)".to_string());
-    let bwrap = match (&info.bwrap_path, &info.bwrap_version) {
-        (Some(path), Some(version)) => format!("bwrap={} ({})", path.display(), version),
-        (Some(path), None) => format!("bwrap={} (version unknown)", path.display()),
-        (None, _) => "bwrap=not found".to_string(),
-    };
-    let landlock = match info.landlock_abi {
-        Some(abi) => format!("landlock=ABI {abi}"),
-        None => "landlock=unavailable".to_string(),
-    };
-    let capabilities = format!("backend={}, {bwrap}, {landlock}", info.backend.as_str());
-
-    if info.explicitly_disabled {
-        return Check::ok(
-            "sandbox",
-            format!("sandbox explicitly disabled via KIANA_SANDBOX; {capabilities}"),
-        );
+/// Report the effective session resolution and the severity of each diagnostic.
+pub fn evaluate_sandbox<'a>(
+    layers: &ConfigLayers,
+    permission: PermissionMode,
+    inputs: impl Into<SandboxResolveSource<'a>>,
+) -> SandboxCheck {
+    let resolution = resolve_sandbox(layers, permission, inputs);
+    let origin = [
+        "sandbox.mode",
+        "sandbox.backend",
+        "sandbox.bwrapPath",
+        "sandbox",
+    ]
+    .into_iter()
+    .find_map(|key| resolution.origins.get(key))
+    .or_else(|| resolution.origins.values().max())
+    .copied()
+    .unwrap_or(ConfigLayerSource::Builtin);
+    let legacy_disabled =
+        origin == ConfigLayerSource::EnvDefault && resolution.status.mode == "danger-full-access";
+    let explicitly_disabled = resolution.manager.explicitly_disabled() || legacy_disabled;
+    let diagnostics = resolution
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let status = match diagnostic.kind {
+                DiagnosticKind::Error => CheckStatus::Fail,
+                DiagnosticKind::Warning => CheckStatus::Warn,
+                DiagnosticKind::Info => return None,
+            };
+            Some((status, diagnostic.message.clone()))
+        })
+        .collect::<Vec<_>>();
+    let status = resolution.status;
+    let mut detail = format!(
+        "mode={} backend={} platform={} origin={} available={}",
+        status.mode,
+        status.backend,
+        status.platform,
+        origin.as_str(),
+        status.available,
+    );
+    if let Some(reason) = &status.reason {
+        detail.push_str(&format!("; {}", one_line(reason)));
+    } else if explicitly_disabled {
+        detail.push_str("; sandbox explicitly disabled");
     }
-    match info.policy_mode {
-        SandboxPolicyMode::ExplicitlyDisabled => Check::ok(
-            "sandbox",
-            format!(
-                "sandbox policy explicitly disabled (KIANA_SANDBOX_POLICY={policy}); \
-                 {capabilities}"
-            ),
-        ),
-        SandboxPolicyMode::Invalid => Check::fail(
-            "sandbox",
-            format!(
-                "unrecognized KIANA_SANDBOX_POLICY value {policy:?}; the sandbox will fail closed; \
-                 {capabilities}"
-            ),
-            "use read-only, workspace-write, or danger-full-access (or KIANA_SANDBOX=none)",
-        ),
-        SandboxPolicyMode::Enabled => {
-            if info.backend_available && info.backend != SandboxType::None {
-                Check::ok("sandbox", format!("policy={policy}; {capabilities}"))
+    for (severity, message) in &diagnostics {
+        detail.push_str(&format!("; [{}] {}", severity.label(), one_line(message)));
+    }
+
+    let config_hint = "set sandbox.mode or use --sandbox to select a sandbox policy";
+    let unavailable_hint = match status.platform {
+        "windows" | "other" => "run Kiana in WSL2 or explicitly select --no-sandbox",
+        "macos" => "check /usr/bin/sandbox-exec and sandbox.backend",
+        _ => "check sandbox.backend and install bubblewrap or enable a compatible Landlock ABI",
+    };
+    let unconfigured = !resolution.explicit_config && diagnostics.is_empty();
+    let needs_backend = !status.available
+        && (!unconfigured
+            || permission == PermissionMode::ReadOnly
+            || matches!(status.platform, "windows" | "other"));
+    let check = if diagnostics
+        .iter()
+        .any(|(status, _)| *status == CheckStatus::Fail)
+    {
+        Check::fail("sandbox", detail, config_hint)
+    } else if needs_backend {
+        Check::fail("sandbox", detail, unavailable_hint)
+    } else if explicitly_disabled {
+        Check::ok("sandbox", detail)
+    } else if unconfigured {
+        detail.push_str("; no explicit sandbox configuration");
+        Check::warn("sandbox", detail, config_hint)
+    } else if diagnostics
+        .iter()
+        .any(|(status, _)| *status == CheckStatus::Warn)
+    {
+        Check::warn("sandbox", detail, config_hint)
+    } else {
+        Check::ok("sandbox", detail)
+    };
+    SandboxCheck {
+        status,
+        check,
+        diagnostics,
+    }
+}
+
+fn probe_sandbox(layers: &ConfigLayers, cwd: &Path) -> SandboxCheck {
+    let config = layers.resolve().ok();
+    let permission_settings = config
+        .as_ref()
+        .and_then(|config| config.value().get("permissions"));
+    let policy = PermissionEngine::from_settings_and_flags(
+        cwd,
+        permission_settings,
+        &PermissionFlags::default(),
+    )
+    .map(|engine| engine.policy());
+    let permission = policy.as_ref().map_or_else(
+        || {
+            if PermissionEngine::configuration_disables(cwd, permission_settings) {
+                PermissionMode::Default
             } else {
-                Check::fail(
-                    "sandbox",
-                    format!("policy={policy} is set but no usable backend; {capabilities}"),
-                    "install bubblewrap, or set KIANA_SANDBOX=landlock / KIANA_SANDBOX=none",
-                )
+                PermissionMode::Workspace
             }
-        }
-        SandboxPolicyMode::Unset => Check::warn(
-            "sandbox",
-            format!("no KIANA_SANDBOX_POLICY configured; commands run unsandboxed; {capabilities}"),
-            "set KIANA_SANDBOX_POLICY=workspace-write to enable sandboxing",
-        ),
-    }
-}
-
-fn probe_sandbox(cwd: &Path) -> SandboxInfo {
-    let policy_value = non_empty_env("KIANA_SANDBOX_POLICY");
-    let normalized = policy_value
-        .as_deref()
-        .map(|value| value.trim().to_ascii_lowercase());
-    let policy_mode = match normalized.as_deref() {
-        None => SandboxPolicyMode::Unset,
-        Some("danger-full-access" | "danger" | "none" | "off" | "disabled") => {
-            SandboxPolicyMode::ExplicitlyDisabled
-        }
-        Some("read-only" | "readonly" | "workspace-write" | "workspace") => {
-            SandboxPolicyMode::Enabled
-        }
-        Some(_) => SandboxPolicyMode::Invalid,
+        },
+        |policy| policy.mode,
+    );
+    let inputs = SandboxResolveInputs {
+        cwd: cwd.to_path_buf(),
+        workspace_roots: policy
+            .map_or_else(|| vec![cwd.to_path_buf()], |policy| policy.workspace_roots),
+        additional_roots: Vec::new(),
+        session_override: SandboxSessionOverride::default(),
+        env: SandboxEnvSnapshot::from_env(),
+        platform: SandboxPlatform::current(),
+        probe: SandboxProbe::default(),
     };
-    // 用实际策略探测后端：workspace-write 的受保护子路径会影响 Landlock 回退。
-    let policy = match normalized.as_deref() {
-        Some("workspace-write" | "workspace") => SandboxPolicy::workspace_write(cwd),
-        _ => SandboxPolicy::read_only(),
-    };
-    let manager = SandboxManager::new(policy, cwd);
-    let explicitly_disabled = non_empty_env("KIANA_SANDBOX").is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "none" | "off" | "disabled" | "false"
-        )
-    });
-    let bwrap_path = resolve_bwrap_path();
-    let bwrap_version = bwrap_path.as_deref().and_then(probe_bwrap_version);
-
-    SandboxInfo {
-        policy_mode,
-        policy_value,
-        explicitly_disabled,
-        backend: manager.sandbox_type(),
-        backend_available: manager.is_available(),
-        bwrap_path,
-        bwrap_version,
-        landlock_abi: landlock_abi_version(),
-    }
-}
-
-fn resolve_bwrap_path() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(explicit) = std::env::var_os("KIANA_BWRAP") {
-        candidates.push(PathBuf::from(explicit));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path) {
-            candidates.push(directory.join("bwrap"));
-        }
-    }
-    candidates.into_iter().find_map(|candidate| {
-        if is_executable(&candidate) {
-            Some(std::fs::canonicalize(&candidate).unwrap_or(candidate))
-        } else {
-            None
-        }
-    })
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
-}
-
-fn probe_bwrap_version(path: &Path) -> Option<String> {
-    let mut child = std::process::Command::new(path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    // stdout 必须持续排空：即使 --version 输出超过 pipe 容量，也不能让子进程与
-    // 等待退出的父进程互相阻塞。输出只保留有界的一小段用于报告。
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = std::io::Read::by_ref(&mut stdout)
-            .take(64 * 1024)
-            .read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = Instant::now() + BWRAP_VERSION_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-        }
-    }
-    let output = reader.join().ok()?;
-    let text = String::from_utf8_lossy(&output);
-    let first_line = text.lines().next()?.trim();
-    (!first_line.is_empty()).then(|| first_line.to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn landlock_abi_version() -> Option<u32> {
-    // SAFETY: 按 man landlock_create_ruleset(2)，attr=NULL/size=0 加
-    // LANDLOCK_CREATE_RULESET_VERSION(=1) 只查询 ABI，不创建 ruleset。
-    let version = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<libc::c_void>(),
-            0usize,
-            1u32,
-        )
-    };
-    (version >= 1).then_some(version as u32)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn landlock_abi_version() -> Option<u32> {
-    None
+    evaluate_sandbox(layers, permission, SandboxResolveSource::Host(&inputs))
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,7 +1127,7 @@ pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
     checks.push(version_check());
     checks.push(evaluate_terminal(&TerminalInfo::detect()));
 
-    let settings = probe_settings(agent_dir, cwd);
+    let (settings, config_layers) = probe_settings_and_layers(agent_dir, cwd);
     checks.push(evaluate_config_file(
         "settings.global",
         &agent_dir.join("settings.json"),
@@ -1231,7 +1157,7 @@ pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
     checks.push(evaluate_session_dir(&session_info));
     checks.push(evaluate_disk(free_bytes(&session_dir)));
 
-    checks.push(evaluate_sandbox(&probe_sandbox(cwd)));
+    checks.push(probe_sandbox(&config_layers, cwd).check);
 
     let crashes_path = PathBuf::from(crash_log_path(Some(&agent_dir.to_string_lossy())));
     let crash_state = probe_crashes(&crashes_path);
@@ -1496,19 +1422,6 @@ mod tests {
         }
     }
 
-    fn sandbox_info(policy_mode: SandboxPolicyMode) -> SandboxInfo {
-        SandboxInfo {
-            policy_mode,
-            policy_value: Some("workspace-write".to_string()),
-            explicitly_disabled: false,
-            backend: SandboxType::LinuxBubblewrap,
-            backend_available: true,
-            bwrap_path: Some(PathBuf::from("/usr/bin/bwrap")),
-            bwrap_version: Some("bubblewrap 0.11.0".to_string()),
-            landlock_abi: Some(6),
-        }
-    }
-
     #[test]
     fn status_labels_and_prefixes_are_stable() {
         assert_eq!(CheckStatus::Ok.label(), "OK");
@@ -1708,37 +1621,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_evaluation_tracks_policy_and_backend_availability() {
-        let mut info = sandbox_info(SandboxPolicyMode::Enabled);
-        assert_eq!(evaluate_sandbox(&info).status, CheckStatus::Ok);
-
-        info.backend = SandboxType::None;
-        info.backend_available = false;
-        let failed = evaluate_sandbox(&info);
-        assert_eq!(failed.status, CheckStatus::Fail);
-        assert!(failed.hint.is_some());
-
-        let mut unset = sandbox_info(SandboxPolicyMode::Unset);
-        unset.policy_value = None;
-        unset.backend = SandboxType::None;
-        unset.backend_available = false;
-        assert_eq!(evaluate_sandbox(&unset).status, CheckStatus::Warn);
-
-        let mut disabled = sandbox_info(SandboxPolicyMode::Enabled);
-        disabled.explicitly_disabled = true;
-        disabled.backend = SandboxType::None;
-        disabled.backend_available = true;
-        assert_eq!(evaluate_sandbox(&disabled).status, CheckStatus::Ok);
-
-        let explicit_policy = sandbox_info(SandboxPolicyMode::ExplicitlyDisabled);
-        assert_eq!(evaluate_sandbox(&explicit_policy).status, CheckStatus::Ok);
-
-        let mut invalid = sandbox_info(SandboxPolicyMode::Invalid);
-        invalid.policy_value = Some("bogus".to_string());
-        assert_eq!(evaluate_sandbox(&invalid).status, CheckStatus::Fail);
-    }
-
-    #[test]
     fn session_dir_check_rejects_files_and_unwritable_parents() {
         let file = path_info("/tmp/sessions", true, false, Writability::NotWritable);
         assert_eq!(evaluate_session_dir(&file).status, CheckStatus::Fail);
@@ -1862,6 +1744,112 @@ mod tests {
 
         std::fs::write(&path, "not json").expect("write crashes");
         assert_eq!(probe_crashes(&path), CrashState::Unreadable);
+    }
+
+    #[test]
+    fn evaluate_sandbox_platform_matrix() {
+        use kiana_config::settings::layers::ConfigLayer;
+
+        let cwd = tempfile::tempdir().unwrap();
+        for (platform, settings, probe, severity, backend, guidance) in [
+            (
+                SandboxPlatform::Linux,
+                json!({"mode":"workspace-write","backend":"seatbelt"}),
+                SandboxProbe::default(),
+                CheckStatus::Fail,
+                "unavailable",
+                "only available on macOS",
+            ),
+            (
+                SandboxPlatform::Macos,
+                json!({"mode":"workspace-write"}),
+                SandboxProbe {
+                    seatbelt: Some("/usr/bin/sandbox-exec".into()),
+                    ..SandboxProbe::default()
+                },
+                CheckStatus::Ok,
+                "macos-seatbelt",
+                "origin=user",
+            ),
+            (
+                SandboxPlatform::Windows,
+                json!({"mode":"workspace-write"}),
+                SandboxProbe::default(),
+                CheckStatus::Fail,
+                "unavailable",
+                "WSL2",
+            ),
+            (
+                SandboxPlatform::Windows,
+                json!({"mode":"danger-full-access","backend":"none"}),
+                SandboxProbe::default(),
+                CheckStatus::Ok,
+                "none",
+                "explicitly disabled",
+            ),
+        ] {
+            let layers = ConfigLayers::new().with_layer(ConfigLayer::new(
+                ConfigLayerSource::User,
+                json!({"sandbox":settings}),
+            ));
+            let inputs = SandboxResolveInputs {
+                cwd: cwd.path().to_path_buf(),
+                workspace_roots: Vec::new(),
+                additional_roots: Vec::new(),
+                session_override: SandboxSessionOverride::default(),
+                env: SandboxEnvSnapshot::default(),
+                platform,
+                probe,
+            };
+            let report = evaluate_sandbox(&layers, PermissionMode::Workspace, &inputs);
+            assert_eq!(report.check.status, severity, "{report:?}");
+            assert!(report.check.detail.contains(&format!("backend={backend}")));
+            assert!(
+                report
+                    .check
+                    .detail
+                    .contains(&format!("platform={}", platform.as_str()))
+            );
+            assert!(report.check.detail.contains(guidance), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn probe_settings_respects_trust() {
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        let cwd = root.path().join("project");
+        let project = cwd.join(".kiana");
+        std::fs::create_dir(&agent_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("settings.json"),
+            r#"{"sandbox":{"backend":"seatbelt"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("settings.local.json"),
+            r#"{"sandbox":{"mode":"read-only"}}"#,
+        )
+        .unwrap();
+
+        let trust = ProjectTrustStore::new(agent_dir.to_str().unwrap());
+        for decision in [None, Some(false), Some(true)] {
+            if decision.is_some() {
+                trust.set(cwd.to_str().unwrap(), decision).unwrap();
+            }
+            let (probe, layers) = probe_settings_and_layers(&agent_dir, &cwd);
+            let merged = layers.resolve().unwrap();
+            assert_eq!(probe.project_trusted, decision == Some(true));
+            assert_eq!(
+                merged.origin("sandbox.mode"),
+                probe.project_trusted.then_some(ConfigLayerSource::Local)
+            );
+            assert_eq!(
+                merged.origin("sandbox.backend"),
+                probe.project_trusted.then_some(ConfigLayerSource::Project)
+            );
+        }
     }
 
     #[test]

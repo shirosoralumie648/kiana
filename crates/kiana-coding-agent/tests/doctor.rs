@@ -13,6 +13,7 @@ use kiana_coding_agent::doctor::{CheckStatus, collect_checks, exit_code, render_
 use kiana_config::logging::timestamp_now;
 use kiana_config::settings::ConfigLayerView;
 use kiana_config::settings::watch::{heartbeat_path, write_heartbeat};
+use kiana_config::trust::manager::ProjectTrustStore;
 use serde_json::json;
 
 /// 一次子进程运行的结果。
@@ -34,6 +35,15 @@ fn create_workspace() -> PathBuf {
 }
 
 fn run_doctor(root: &Path, args: &[&str], name: &str) -> ChildResult {
+    run_doctor_with_sandbox_env(root, args, name, Some("none"))
+}
+
+fn run_doctor_with_sandbox_env(
+    root: &Path,
+    args: &[&str],
+    name: &str,
+    backend: Option<&str>,
+) -> ChildResult {
     let stdout_path = root.join(format!("{name}.out"));
     let stderr_path = root.join(format!("{name}.err"));
     let stdout = fs::File::create(&stdout_path).expect("stdout file");
@@ -49,13 +59,14 @@ fn run_doctor(root: &Path, args: &[&str], name: &str) -> ChildResult {
         .env("KIANA_PACKAGE_DIR", package_root())
         .env("KIANA_SKIP_VERSION_CHECK", "1")
         .env("KIANA_OFFLINE", "1")
-        // 固定沙箱后端选择，避免测试机是否安装 bwrap 影响结果（单元测试覆盖各分支）。
-        .env("KIANA_SANDBOX", "none")
         .env("FORCE_COLOR", "0")
         .env("TERM", "xterm-256color")
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
+    if let Some(backend) = backend {
+        command.env("KIANA_SANDBOX", backend);
+    }
     let mut child = command.spawn().expect("spawn kiana");
     let started = Instant::now();
     let status = loop {
@@ -550,4 +561,117 @@ fn doctor_json_includes_config_layer_view() {
 
     assert_eq!(fs::read_to_string(&user_settings).unwrap(), user_text);
     assert_eq!(fs::read_to_string(&project_settings).unwrap(), project_text);
+}
+
+fn sandbox_line(result: &ChildResult) -> &str {
+    result
+        .stdout
+        .lines()
+        .find(|line| line.contains("] sandbox:") || line.contains("]   sandbox:"))
+        .unwrap()
+}
+
+#[test]
+fn sandbox_doctor_reports_local_origin_only_after_project_trust() {
+    let root = create_workspace();
+    let cwd = root.join("project");
+    let project = cwd.join(".kiana");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("settings.json"),
+        r#"{"sandbox":{"mode":"invalid"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.join("settings.local.json"),
+        r#"{"sandbox":{"mode":"danger-full-access","backend":"none"}}"#,
+    )
+    .unwrap();
+    let trust = ProjectTrustStore::new(root.join("agent").to_str().unwrap());
+    trust.set(cwd.to_str().unwrap(), Some(false)).unwrap();
+
+    let untrusted = run_doctor(&root, &["doctor"], "sandbox-untrusted");
+    assert_eq!(untrusted.code, 0, "{}", untrusted.stdout);
+    let line = sandbox_line(&untrusted);
+    assert!(line.starts_with("[OK]   sandbox:"), "{line}");
+    assert!(line.contains("origin=env-default"), "{line}");
+
+    trust.set(cwd.to_str().unwrap(), Some(true)).unwrap();
+    let invalid = run_doctor_with_sandbox_env(&root, &["doctor"], "sandbox-invalid", None);
+    assert_eq!(invalid.code, 1, "{}", invalid.stdout);
+    assert!(sandbox_line(&invalid).starts_with("[FAIL] sandbox:"));
+
+    fs::write(
+        project.join("settings.json"),
+        r#"{"sandbox":{"mode":"auto"}}"#,
+    )
+    .unwrap();
+    let local = run_doctor_with_sandbox_env(&root, &["doctor"], "sandbox-local", None);
+    assert_eq!(local.code, 0, "{}", local.stdout);
+    let line = sandbox_line(&local);
+    assert!(line.starts_with("[OK]   sandbox:"), "{line}");
+    for expected in [
+        "mode=danger-full-access",
+        "backend=none",
+        "platform=",
+        "origin=local",
+        "explicitly disabled",
+    ] {
+        assert!(line.contains(expected), "{line}");
+    }
+}
+
+#[test]
+fn sandbox_doctor_unset_configuration_advertises_both_configuration_forms() {
+    let root = create_workspace();
+    fs::write(
+        root.join("agent/settings.json"),
+        r#"{"permissions":{"mode":"bypass"}}"#,
+    )
+    .unwrap();
+    let result = run_doctor_with_sandbox_env(&root, &["doctor"], "sandbox-unset", None);
+
+    assert_eq!(result.code, 0, "{}", result.stdout);
+    let line = sandbox_line(&result);
+    assert!(line.starts_with("[WARN] sandbox:"), "{line}");
+    assert!(line.contains("origin=builtin"), "{line}");
+    assert!(
+        result.stdout.contains("set sandbox.mode or use --sandbox"),
+        "{}",
+        result.stdout
+    );
+}
+
+#[test]
+fn sandbox_doctor_reports_backend_for_the_current_platform() {
+    let root = create_workspace();
+    fs::write(
+        root.join("agent/settings.json"),
+        r#"{"sandbox":{"mode":"workspace-write","backend":"seatbelt"}}"#,
+    )
+    .unwrap();
+    let result = run_doctor_with_sandbox_env(&root, &["doctor"], "sandbox-platform", None);
+    let line = sandbox_line(&result);
+    assert!(line.contains("origin=user"), "{line}");
+    match std::env::consts::OS {
+        "linux" => {
+            assert_eq!(result.code, 1);
+            assert!(line.starts_with("[FAIL] sandbox:"));
+            assert!(line.contains("platform=linux"));
+            assert!(line.contains("only available on macOS"));
+        }
+        "macos" if Path::new("/usr/bin/sandbox-exec").is_file() => {
+            assert_eq!(result.code, 0);
+            assert!(line.starts_with("[OK]   sandbox:"));
+            assert!(line.contains("platform=macos"));
+            assert!(line.contains("backend=macos-seatbelt"));
+        }
+        "windows" => {
+            assert_eq!(result.code, 1);
+            assert!(line.starts_with("[FAIL] sandbox:"));
+            assert!(line.contains("platform=windows"));
+            assert!(line.contains("WSL2"));
+        }
+        _ => assert_eq!(result.code, 1),
+    }
 }

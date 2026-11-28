@@ -80,6 +80,7 @@ impl AgentSession {
     pub fn subscribe(&self, listener: AgentSessionEventListener) -> AgentSessionUnsubscribe {
         let id = self.core.next_listener_id.fetch_add(1, Ordering::SeqCst);
         lock(&self.core.event_listeners).push((id, Arc::clone(&listener)));
+        self.core.emit_sandbox_degradation();
         let listeners = Arc::downgrade(&self.core);
         Box::new(move || {
             if let Some(core) = listeners.upgrade() {

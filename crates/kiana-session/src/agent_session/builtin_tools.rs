@@ -99,10 +99,11 @@ impl Core {
         )
     }
 
-    fn refresh_execution_policy(&self, resolution: SandboxResolution) {
+    fn refresh_execution_policy(&self, mut resolution: SandboxResolution) {
         let policy = Arc::new(resolution.execution_policy.clone());
         let sandbox = resolution.execution_manager();
         let mut snapshot = lock(&self.sandbox_resolution);
+        resolution.inherit_degradation_events(&snapshot);
         *lock(&self.execution_policy) = policy;
         *lock(&self.sandbox) = sandbox;
         *snapshot = resolution;
@@ -110,10 +111,13 @@ impl Core {
 
     /// 工具定义捕获执行策略与 manager，因此解析更新后须同步重建。
     pub(super) fn refresh_execution_policy_and_tools(&self) {
-        let session_override = lock(&self.sandbox_override);
-        self.refresh_execution_policy(self.resolve_execution_policy(&session_override));
+        {
+            let session_override = lock(&self.sandbox_override);
+            self.refresh_execution_policy(self.resolve_execution_policy(&session_override));
+        }
         self.refresh_runner_shell_cwd();
         self.rebuild_builtin_tool_definitions();
+        self.emit_sandbox_degradation();
     }
 
     pub(super) fn update_sandbox_override(
@@ -121,17 +125,21 @@ impl Core {
         change: impl FnOnce(&mut SandboxSessionOverride),
         validate: impl FnOnce(&SandboxResolution) -> Result<(), String>,
     ) -> Result<SandboxStatus, String> {
-        let _workspace_edit = lock(&self.workspace_edit_lock);
-        let mut session_override = lock(&self.sandbox_override);
-        let mut candidate = session_override.clone();
-        change(&mut candidate);
-        let resolution = self.resolve_execution_policy(&candidate);
-        validate(&resolution)?;
-        let status = resolution.status.clone();
-        *session_override = candidate;
-        self.refresh_execution_policy(resolution);
+        let status = {
+            let _workspace_edit = lock(&self.workspace_edit_lock);
+            let mut session_override = lock(&self.sandbox_override);
+            let mut candidate = session_override.clone();
+            change(&mut candidate);
+            let resolution = self.resolve_execution_policy(&candidate);
+            validate(&resolution)?;
+            let status = resolution.status.clone();
+            *session_override = candidate;
+            self.refresh_execution_policy(resolution);
+            status
+        };
         self.refresh_runner_shell_cwd();
         self.rebuild_builtin_tool_definitions();
+        self.emit_sandbox_degradation();
         Ok(status)
     }
 

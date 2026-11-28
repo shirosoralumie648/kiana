@@ -144,6 +144,16 @@ pub(super) fn estimate_messages_tokens(messages: &[AgentMessage]) -> u64 {
 // Public types
 // ============================================================================
 
+/// An automatic backend fallback observed by a live session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxDegradedEvent {
+    pub policy: String,
+    pub expected: String,
+    pub actual: String,
+    pub unprotected_subpaths: Vec<String>,
+}
+
 /// Session-specific events that extend the core [`AgentEvent`].
 ///
 /// TS: `agent-session.ts#AgentSessionEvent`。字段顺序与 `JSON.stringify` 的键序一致；
@@ -152,6 +162,9 @@ pub(super) fn estimate_messages_tokens(messages: &[AgentMessage]) -> u64 {
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 #[allow(clippy::large_enum_variant)]
 pub enum AgentSessionEvent {
+    /// An explicitly configured sandbox fell back to a weaker backend.
+    #[serde(rename = "sandbox_degraded")]
+    SandboxDegraded(SandboxDegradedEvent),
     /// `agent_start`。
     #[serde(rename = "agent_start")]
     AgentStart,

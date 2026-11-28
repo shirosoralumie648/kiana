@@ -5,37 +5,25 @@
 ## 快速开始
 
 ```bash
-# 工作区可写：当前目录可写，.git/.kiana 只读，禁止网络
-KIANA_SANDBOX_POLICY=workspace-write kiana
-
-# 只读：全盘可读，写入与网络受限
-KIANA_SANDBOX_POLICY=read-only kiana
-
-# 显式指定后端（需要同时设置策略，否则 shell 本来就不启用沙箱）
-KIANA_SANDBOX_POLICY=workspace-write KIANA_SANDBOX=bwrap kiana
-KIANA_SANDBOX_POLICY=workspace-write KIANA_SANDBOX=landlock kiana
-
-# 关闭已配置的沙箱（逃生舱，不推荐）
-KIANA_SANDBOX_POLICY=workspace-write KIANA_SANDBOX=none kiana
+kiana --sandbox workspace-write
+kiana --sandbox read-only
+kiana --sandbox workspace-write --sandbox-backend bubblewrap
 ```
 
-当前实现中，沙箱按权限模式自动安装：
+默认工作区权限模式为会话 shell 使用 `workspace-write`。只读权限模式会把沙箱收紧到
+`read-only`，即使设置或命令行请求了更宽的模式。需要显式关闭 OS 隔离时使用
+`--no-sandbox`，它与 `--sandbox`、`--sandbox-backend` 互斥。
 
-- 默认 `workspace` 模式会为会话 bash/PowerShell/`execute_bash` 安装
-  `workspace-write`，可写根为 cwd 与 `--add-dir`。
-- 权限模式 `read-only` 会为会话显式选择只读策略。
-- `bypass` 显式选择 `danger-full-access`（不隔离）。
-- MCP stdio 子进程按有效权限模式安装进程级默认沙箱（见下文「MCP stdio」）。
-
-显式关闭权限层（`permissions.mode: "off"` 或 `KIANA_PERMISSIONS=off`）且没有设置
-`KIANA_SANDBOX_POLICY` 时，shell 才会直接在宿主机权限下运行。
+在运行中的会话执行 `/sandbox status` 查看有效模式、后端、平台、可用性与原因。
+`/sandbox mode <mode>` 与 `/sandbox backend <backend>` 修改会话覆盖，
+`/sandbox reset` 恢复配置解析结果。会话覆盖保存在内存中。
 
 ## 常用操作
 
 ### 为 shell 启用工作区隔离
 
 ```bash
-KIANA_SANDBOX_POLICY=workspace-write kiana
+kiana --sandbox workspace-write
 ```
 
 这条策略同时作用于模型发起的 `bash`、`powershell`、会话接口 `execute_bash` 以及 TUI 里 `!command` 的默认本地执行路径；它们共用同一个会话级 `SandboxManager`。如果扩展通过 `user_bash` 事件提供了自己的 `operations`，执行环境由扩展负责。
@@ -43,16 +31,19 @@ KIANA_SANDBOX_POLICY=workspace-write kiana
 ### 添加可写根
 
 ```bash
-KIANA_SANDBOX_POLICY=workspace-write kiana --add-dir /data/shared
+kiana --sandbox workspace-write --add-dir /data/shared
 ```
 
 或在 settings 里写：
 
 ```json
 {
-  "permissions": {
-    "mode": "accept-edits",
-    "addDirs": ["/data/shared"]
+  "sandbox": {
+    "mode": "workspace-write",
+    "filesystem": {
+      "writableRoots": ["/data/shared"],
+      "readOnlySubpaths": ["/data/shared/releases"]
+    }
   }
 }
 ```
@@ -90,7 +81,7 @@ HTTP MCP 传输没有子进程，不经过这一层。后端不可用时 stdio �
 
 cron 的受管脚本只按环境变量启动：`KIANA_SANDBOX_POLICY` 决定策略，`KIANA_SANDBOX` 决定后端。
 
-- 设置了策略：脚本通过 `SandboxManager` 启动（bubblewrap；bwrap 不可用时自动降级到 Landlock 并打印一次性警告）；两种后端都不可用时脚本不执行。
+- 设置了策略：脚本通过 `SandboxManager` 启动，并按当前平台探测后端。需要隔离而后端不可用时拒绝执行。
 - 未设置策略：退化为宿主机 `sh`。
 
 cron 是无人值守执行，没有交互式审批通道；它不读取权限模式，也不经过权限引擎的「询问」。脚本路径必须位于受管目录内，绝对路径、`..` 与符号链接逃逸会被拒绝。
@@ -111,35 +102,36 @@ kiana --permission-mode read-only
 
 | 策略 | 读 | 写 | 网络 | 说明 |
 | --- | --- | --- | --- | --- |
-| `read-only` | 全盘可读 | bubblewrap：仅私有 `/tmp`（默认）；Landlock：无 | 禁止 | `bubblewrap` 的 `/tmp` 是 tmpfs，退出即丢弃 |
-| `workspace-write` | 全盘可读 | 仅可写根；`.git` / `.kiana` 在 bubblewrap 下保持只读（Landlock 降级时不保护） | 禁止 | 可写根默认包含会话 cwd；可由 `--add-dir` 或 `permissions.addDirs` 扩展 |
+| `read-only` | 全盘可读 | bubblewrap：私有 `/tmp`，Seatbelt：共享 scratch，Landlock：无 | 禁止 | bubblewrap 的 tmpfs 随沙箱退出清理 |
+| `workspace-write` | 全盘可读 | 仅可写根；`.git` / `.kiana` 在 bubblewrap 和 Seatbelt 下保持只读 | 禁止 | 可写根默认包含会话 cwd；可由 `--add-dir` 或 `permissions.addDirs` 扩展 |
 | `danger-full-access` | 全盘 | 全盘 | 允许 | 不做任何隔离 |
 
-策略名称的稳定字符串就是 `read-only` / `workspace-write` / `danger-full-access`。`.git` / `.kiana` 的只读保护是固定默认值，当前没有通过环境变量或 settings 自定义受保护子路径的入口。
+### 设置与兼容环境变量
 
-### 环境变量
-
-| 变量 | 取值 | 默认与边界 |
+| 设置 | 默认值 | 用途 |
 | --- | --- | --- |
-| `KIANA_SANDBOX_POLICY` | `read-only` / `readonly`、`workspace-write` / `workspace`、`danger-full-access` / `danger` / `none` / `off` / `disabled` | 未设置或空串表示不启用沙箱；无法识别的值会 fail-closed，不会被当成未设置（shell 报 `BackendUnavailable`，文件工具报 `INVALID_CONFIG`） |
-| `KIANA_SANDBOX` | `none` / `off` / `disabled` / `false`、`bwrap` / `bubblewrap`、`landlock`、`auto` 或其它值 | 未设置或其它值自动探测：bubblewrap → Landlock（降级并打印一次性警告）→ fail-closed；显式值不会在失败时改用其它后端 |
-| `KIANA_BWRAP` | `bwrap` 可执行文件路径 | 优先级高于 PATH，但仍要经过用户命名空间探针 |
+| `sandbox.mode` | `auto` | 模式可选 `auto`、`read-only`、`workspace-write`、`danger-full-access` |
+| `sandbox.backend` | `auto` | 后端可选 `auto`、`bubblewrap`、`landlock`、`seatbelt`、`none` |
+| `sandbox.bwrapPath` | `null` | bubblewrap 的绝对路径 |
+| `sandbox.filesystem.writableRoots` | `[]` | 附加可写根，与权限工作区和 CLI 目录合并 |
+| `sandbox.filesystem.readOnlySubpaths` | `[]` | 附加只读子路径 |
+| `sandbox.filesystem.protectDefaults` | `true` | 默认保护各可写根下的 `.git` 和 `.kiana` |
+| `sandbox.network.enabled` | `false` | 网络开关，覆盖范围取决于后端 |
 
-这三个变量由沙箱层直接读取，未出现在 `kiana --help` 的 Environment Variables 段。
+工作区路径使用绝对路径。项目的两层设置在受信后才生效。管理员策略和只读权限模式
+能够收紧会话策略，`sandbox.backend=none` 需要有效模式为 `danger-full-access`。
 
-`KIANA_SANDBOX_POLICY` 被显式设为 `danger-full-access`（或同义的 `danger` / `none` / `off` / `disabled`）时，会得到「不启用沙箱」而不是 fail-closed。`KIANA_SANDBOX=none` 在策略值非法或非 UTF-8 时同样是逃生舱。
+没有任何有效层声明 `sandbox` 时，会话兼容 `KIANA_SANDBOX_POLICY`（模式）、
+`KIANA_SANDBOX`（Linux 后端或 `none`）和 `KIANA_BWRAP`（bubblewrap 路径）。
+迁移后，类型化配置优先。完整配置规则见 [沙箱实现](../SANDBOX.md)。
 
-### 后端选择
+### 平台矩阵
 
-`SandboxManager::new` 按下面的顺序选择后端：
-
-| 顺序 | 条件 | 结果 |
+| 平台 | 自动后端 | 显式后端与不可用场景 |
 | --- | --- | --- |
-| 1 | 策略是 `danger-full-access` | 无后端，直接执行 |
-| 2 | `KIANA_SANDBOX` 为 `none` / `off` / `disabled` / `false` | 显式关闭，直接执行 |
-| 3 | `KIANA_SANDBOX=bwrap` / `bubblewrap` | 探测成功则使用 bubblewrap；失败则 fail-closed，**不会**改用 Landlock |
-| 4 | `KIANA_SANDBOX=landlock` | 内核支持且能兑现策略则使用 Landlock；失败则 fail-closed，**不会**改用 bubblewrap |
-| 5 | 未设置或其它值（自动） | bubblewrap 探针 → Landlock（降级并警告）→ fail-closed |
+| Linux | bubblewrap → Landlock | 显式后端不可用时拒绝执行 |
+| macOS | `macos-seatbelt` | 使用固定的 `/usr/bin/sandbox-exec`。共享 `/private/tmp` 和 `/private/var/tmp`，这些目录内的文件可以跨进程访问并在退出后保留 |
+| Windows / 其他 | 需要沙箱时拒绝执行 | Windows 用户可以通过 WSL2 使用 Linux 后端 |
 
 ### 自动降级到 Landlock
 
@@ -152,8 +144,9 @@ kiana --permission-mode read-only
   ```
 
 - 同一个进程只打印一次，不会每条命令刷屏；每个新进程（每次启动 `kiana`）会再提示一次。
-- 结构化信息通过 `SandboxManager::degradation()` 暴露（稳定事件名 `sandbox.degraded`，字段为策略、期望后端、实际后端与不再受保护的子路径）。上层可以把它写入会话事件或遥测；不需要解析 stderr。
-
+- 显式配置过沙箱的会话广播 `sandbox_degraded`，字段为 `policy`、`expected`、`actual`
+  与 `unprotectedSubpaths`。相同负载不会连续广播，事件不会写入会话 JSONL。未显式配置
+  的会话仅有 stderr 警告。
 降级的实际含义：
 
 - `workspace-write`：可写根之外的写仍然被拒绝，但可写根内的 `.git` / `.kiana` **不再只读**。需要这层保护时应安装 bubblewrap。
@@ -162,15 +155,15 @@ kiana --permission-mode read-only
 
 降级只发生在自动选择上：
 
-- 显式 `KIANA_SANDBOX=bwrap` 时，bubblewrap 不可用会直接报错（`BackendUnavailable`），不会静默换成 Landlock。
-- 显式 `KIANA_SANDBOX=landlock` 视为调用方已知情接受弱隔离，不会打印降级警告，也不会产生 `sandbox.degraded` 事件。
-- 想消除自动降级警告：安装 bubblewrap；或在确认可以接受弱隔离后显式设置 `KIANA_SANDBOX=landlock`；或显式设置 `KIANA_SANDBOX=none`（不推荐，见其风险提示）。
+- 显式选择 `sandbox.backend=bubblewrap` 时，bubblewrap 不可用会直接报错（`BackendUnavailable`），不会静默换成 Landlock。
+- 显式选择 `sandbox.backend=landlock` 视为调用方已知情接受弱隔离，不会打印降级警告，也不会产生 `sandbox_degraded` 事件。
+- 想消除自动降级警告：安装 bubblewrap；或在确认可以接受弱隔离后显式选择 `--sandbox-backend landlock`。
 
 两种后端都不可用时才 fail-closed。错误文本（`BackendUnavailable` / `INVALID_CONFIG` 的 reason）会给出可操作指引：
 
 - 安装 bubblewrap：Debian/Ubuntu `apt install bubblewrap`、Fedora `dnf install bubblewrap`、Arch `pacman -S bubblewrap`；
-- 显式 `KIANA_SANDBOX=landlock`（内核支持时）接受较弱的写隔离；
-- 显式 `KIANA_SANDBOX=none` 直接无沙箱运行，同时移除文件系统与网络隔离，只应在信任命令时使用。
+- 内核支持时，`--sandbox-backend landlock` 显式选择较弱的写隔离。
+- `--no-sandbox` 移除 OS 级文件系统与网络隔离。
 
 bubblewrap 探针最多阻塞 500ms；成功结果在进程内永久缓存，失败结果 30 秒后重试。
 
@@ -198,17 +191,17 @@ Landlock 是 Linux 的 unprivileged LSM，只处理写类文件系统访问与�
 - 要求 ABI 3 及以上（ABI 3 才有 `TRUNCATE`）；策略禁止网络时要求 ABI 4 及以上（ABI 4 才有 TCP bind/connect 位）。不满足时拒绝启用。
 - ABI 5 及以上处理 `IOCTL_DEV`，只对标准设备放行 ioctl。
 - 不覆盖 UDP、ICMP、Unix socket；需要完整网络隔离时使用 bubblewrap。
-- 没有减法规则，`.git` / `.kiana` 的只读保护只在 bubblewrap 下生效。
+- 没有减法规则，`.git` / `.kiana` 的只读保护在 bubblewrap 和 Seatbelt 下生效。
 - `read-only` 策略下没有任何可写根，`/tmp` 也是只读的（Landlock 不能挂 tmpfs）。
 
 ### 权限模式与沙箱的映射
 
 | 权限模式 | bash / powershell / `execute_bash` | `write` / `edit` / `apply_patch` 写入门禁 | MCP stdio | cron 脚本 |
 | --- | --- | --- | --- | --- |
-| `read-only` | 显式 `read-only` 策略 | 显式 `read-only`，所有写入拒绝 | `read-only` | 只按环境变量 |
-| `default` | 由 `KIANA_SANDBOX_POLICY` 决定；未设置则不隔离 | 同左；未设置时门禁放行 | `workspace-write`（cwd + `--add-dir`） | 只按环境变量 |
-| `accept-edits` | 由 `KIANA_SANDBOX_POLICY` 决定；未设置则不隔离 | 同左；`accept-edits` 本身不会启用沙箱 | `workspace-write`（cwd + `--add-dir`） | 只按环境变量 |
-| `bypass` | `danger-full-access`，不创建 manager | 门禁放行 | `danger-full-access` | 只按环境变量 |
+| `read-only` | 强制 `read-only` | 拒绝写入 | `read-only` | 只按环境变量 |
+| `workspace` / `accept-edits` | `auto` 解析为 `workspace-write` | 限于可写根和保护规则 | `workspace-write`（cwd + `--add-dir`） | 只按环境变量 |
+| `default` | 未配置沙箱时沿用工作区隔离基线 | 按会话有效沙箱策略检查 | `workspace-write`（cwd + `--add-dir`） | 只按环境变量 |
+| `bypass` | `auto` 解析为 `danger-full-access`，显式模式可以收紧 | 按会话有效沙箱策略检查 | `danger-full-access` | 只按环境变量 |
 
 补充：
 
@@ -240,7 +233,7 @@ Landlock 是 Linux 的 unprivileged LSM，只处理写类文件系统访问与�
 | `OUTSIDE_WORKSPACE` | 目标在所有可写根之外 |
 | `PROTECTED_PATH` | 目标位于 `.git` / `.kiana` 内 |
 
-`read` 不受写策略限制：三种策略下读取都允许，这与 bubblewrap/Landlock「全盘可读、只限制写」的语义一致。
+`read` 不受写策略限制：三种策略下读取都允许，这与 bubblewrap/Landlock「全盘可读、限制写」的语义一致。
 
 文件写入的路径检查会先解析符号链接，包括悬空链接与嵌套链接；无法解析时拒绝，不做猜测。大小写不敏感的平台上按大小写不敏感比较。
 
@@ -286,7 +279,7 @@ BackendUnavailable: The command was not executed: the sandbox backend is unavail
 
 ## 诊断与排查
 
-当前没有 `kiana sandbox` 子命令，也没有 `--sandbox` 之类的 CLI flag；沙箱只通过环境变量、权限模式和会话内部接线控制。排查时可以用下面的系统命令和工具错误文本。
+运行 `kiana doctor` 查看 `mode=`、`backend=`、`platform=` 和 `origin=`。`/sandbox status` 还会显示当前会话覆盖后的结论。后端不可用时请结合下面的系统检查与错误原因定位。
 
 ### 检查环境变量
 
@@ -294,7 +287,7 @@ BackendUnavailable: The command was not executed: the sandbox backend is unavail
 printenv KIANA_SANDBOX_POLICY KIANA_SANDBOX KIANA_BWRAP
 ```
 
-空输出表示未设置。注意空字符串与未设置等价。
+在没有类型化沙箱配置时，检查这些兼容变量是否改变了有效策略。
 
 ### 检查 bubblewrap
 
@@ -338,11 +331,10 @@ cat /sys/kernel/security/lsm 2>/dev/null
 
 ## 限制与排查
 
-- **默认不隔离**：`default` / `accept-edits` 权限模式下（以及未启用权限层的会话），未设置 `KIANA_SANDBOX_POLICY` 时 shell 直接在宿主机运行。需要隔离必须显式设置策略。
 - **全盘可读**：`read-only` 与 `workspace-write` 都只限制写与网络，不限制读取与执行。需要限制读取时要扩展挂载策略，当前没有对应配置项。
 - **Unix socket 不受保护**：文件只读不阻止 `connect(2)`；bubblewrap 不隐藏宿主的 `/var/run/docker.sock` 等 socket。
-- **Landlock 较弱**：不保护 `.git` / `.kiana`，不覆盖 UDP、ICMP、Unix socket，且 `read-only` 下 `/tmp` 也是只读。自动选择在 bubblewrap 不可用时会降级到 Landlock（stderr 一次性警告 + `sandbox.degraded` 结构化事件）；显式选择的后端失败时不降级。
-- **平台范围**：当前只验证 Linux x86_64。macOS 的 seatbelt 尚未实现，Windows 没有后端；需要沙箱时会 fail-closed，不会静默放行。
+- **Landlock 较弱**：不保护 `.git` / `.kiana`，不覆盖 UDP、ICMP、Unix socket，且 `read-only` 下 `/tmp` 也是只读。自动选择在 bubblewrap 不可用时会降级到 Landlock（stderr 一次性警告，显式配置时也有 `sandbox_degraded` 事件）；显式选择的后端失败时不降级。
+- **平台范围**：Linux 可用 bubblewrap 或 Landlock，macOS 使用 Seatbelt，Windows 需要隔离时请使用 WSL2。
 - **文件写入不是 OS 沙箱**：`write` / `edit` / `apply_patch` 使用进程内前置检查，检查与真实写入之间仍有 TOCTOU 窗口；只有 shell（含配置了策略的 cron 受管脚本）与 MCP 子进程走 OS 级隔离。
 - **read-before-write 有成本**：写入门禁会把文件读入内存并计算哈希，大文件上的写入有额外 I/O 开销。
 - **MCP 残余**：提前返回的 CLI 子命令（例如 `kiana mcp ...`、package、config）不经过默认沙箱安装点；部分 MCP 错误路径只返回文本，不带结构化状态；扩展 JS 的 `user_bash` 不解析 `executionStatus`。
@@ -350,9 +342,6 @@ cat /sys/kernel/security/lsm 2>/dev/null
 - **MCP 默认不看 local 层**：MCP 的进程级默认沙箱按启动期 `SettingsManager` 的全局/受信项目 `permissions` 与 CLI flag 计算，不读取 `settings.local.json` 里的 `permissions.mode`；项目未受信任时项目层也不参与。
 - **cron 没有审批**：cron 只按环境变量（`KIANA_SANDBOX_POLICY` 与 `KIANA_SANDBOX`）隔离，不读取权限模式；未设置策略时脚本直接在宿主机运行。
 - **bwrap 探针缓存**：成功结果永久缓存，失败结果 30 秒后重试；如果启动时探针失败，后续命令在一段时间内仍会报后端不可用。
-- **没有独立的沙箱诊断命令**：只能结合环境变量、系统命令和工具错误文本排查。
-- **`KIANA_SANDBOX=none` 是全局逃生舱**：它会让策略要求沙箱时也不隔离；只在确认风险时临时使用。
-- **受保护子路径不可配置**：`.git` / `.kiana` 是固定默认值；当前没有 settings key 或环境变量可以增删。
 
 ## 相关页面
 

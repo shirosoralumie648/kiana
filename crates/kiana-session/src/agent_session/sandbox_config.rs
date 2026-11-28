@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use kiana_config::settings::layers::{ConfigLayerSource, ConfigLayers};
@@ -19,6 +19,8 @@ use kiana_sandbox::{
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
+
+use super::{AgentSessionEvent, SandboxDegradedEvent};
 
 pub use kiana_config::settings::{
     SandboxBackendSetting as SandboxBackend, SandboxModeSetting as SandboxMode,
@@ -200,6 +202,56 @@ pub struct SandboxResolveInputs {
     pub probe: SandboxProbe,
 }
 
+/// Choose between a supplied capability snapshot and live host probing.
+pub enum SandboxResolveSource<'a> {
+    Snapshot(&'a SandboxResolveInputs),
+    Host(&'a SandboxResolveInputs),
+}
+
+impl<'a> From<&'a SandboxResolveInputs> for SandboxResolveSource<'a> {
+    fn from(inputs: &'a SandboxResolveInputs) -> Self {
+        Self::Snapshot(inputs)
+    }
+}
+
+/// Project a backend degradation into the session event schema.
+pub fn sandbox_degradation_event_payload(degradation: &SandboxDegradation) -> SandboxDegradedEvent {
+    SandboxDegradedEvent {
+        policy: degradation.policy.to_owned(),
+        expected: degradation.expected.as_str().to_owned(),
+        actual: degradation.actual.as_str().to_owned(),
+        unprotected_subpaths: degradation
+            .unprotected_subpaths
+            .iter()
+            .map(|path| match path.to_str() {
+                Some(text) if !text.starts_with('\0') => text.to_owned(),
+                _ => format!("\0{:02x?}", path.as_os_str().as_encoded_bytes()),
+            })
+            .collect(),
+    }
+}
+
+/// Tracks the last degradation broadcast by one live session.
+#[derive(Debug, Default)]
+pub struct SandboxDegradationEvents {
+    last_broadcast: Option<SandboxDegradedEvent>,
+}
+
+impl SandboxDegradationEvents {
+    /// Take an event when the explicit resolution differs from the last broadcast.
+    pub fn next_event(&mut self, resolution: &SandboxResolution) -> Option<AgentSessionEvent> {
+        if !resolution.explicit_config {
+            return None;
+        }
+        let payload = sandbox_degradation_event_payload(resolution.manager.degradation()?);
+        if self.last_broadcast.as_ref() == Some(&payload) {
+            return None;
+        }
+        self.last_broadcast = Some(payload.clone());
+        Some(AgentSessionEvent::SandboxDegraded(payload))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxPolicyConflict {
     pub key: String,
@@ -254,9 +306,15 @@ pub struct SandboxResolution {
     pub diagnostics: Vec<SettingsDiagnostic>,
     pub explicit_config: bool,
     unavailable_backend_override: bool,
+    pub(super) degradation_events: Arc<Mutex<SandboxDegradationEvents>>,
 }
 
 impl SandboxResolution {
+    /// Keep the last broadcast when a session replaces its resolution.
+    pub fn inherit_degradation_events(&mut self, previous: &Self) {
+        self.degradation_events = Arc::clone(&previous.degradation_events);
+    }
+
     pub(super) fn execution_manager(&self) -> Option<Arc<SandboxManager>> {
         (self.policy.requires_sandbox() || !self.manager.is_available())
             .then(|| Arc::clone(&self.manager.native))
@@ -407,12 +465,15 @@ impl ResolvedSandboxManager {
     }
 }
 
-pub fn resolve_sandbox(
+pub fn resolve_sandbox<'a>(
     layers: &ConfigLayers,
     permission: PermissionMode,
-    inputs: &SandboxResolveInputs,
+    inputs: impl Into<SandboxResolveSource<'a>>,
 ) -> SandboxResolution {
-    resolve(layers, permission, inputs, false)
+    match inputs.into() {
+        SandboxResolveSource::Snapshot(inputs) => resolve(layers, permission, inputs, false),
+        SandboxResolveSource::Host(inputs) => resolve(layers, permission, inputs, true),
+    }
 }
 
 pub(super) fn resolve_on_host(
@@ -426,10 +487,10 @@ pub(super) fn resolve_on_host(
     let permission = policy
         .as_ref()
         .map_or(PermissionMode::Default, |policy| policy.mode);
-    resolve(
+    resolve_sandbox(
         layers,
         permission,
-        &SandboxResolveInputs {
+        SandboxResolveSource::Host(&SandboxResolveInputs {
             cwd: PathBuf::from(cwd),
             workspace_roots: policy
                 .map_or_else(|| vec![PathBuf::from(cwd)], |policy| policy.workspace_roots),
@@ -438,8 +499,7 @@ pub(super) fn resolve_on_host(
             env: SandboxEnvSnapshot::from_env(),
             platform: SandboxPlatform::current(),
             probe: SandboxProbe::default(),
-        },
-        true,
+        }),
     )
 }
 
@@ -701,6 +761,7 @@ fn resolve(
         diagnostics,
         explicit_config,
         unavailable_backend_override,
+        degradation_events: Arc::default(),
     }
 }
 

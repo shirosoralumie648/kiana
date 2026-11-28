@@ -424,6 +424,7 @@ impl Harness {
 /// `AgentSessionEvent` 的 `type` 字面量（对齐 serde 的 tag 值）。
 pub fn event_type_name(event: &AgentSessionEvent) -> &'static str {
     match event {
+        AgentSessionEvent::SandboxDegraded(_) => "sandbox_degraded",
         AgentSessionEvent::AgentStart => "agent_start",
         AgentSessionEvent::AgentEnd { .. } => "agent_end",
         AgentSessionEvent::AgentSettled { .. } => "agent_settled",
