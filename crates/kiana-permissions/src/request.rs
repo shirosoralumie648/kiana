@@ -53,7 +53,7 @@ pub struct PermissionRequest {
     /// 本次调用会**写入**的路径（已按 cwd 解析）。Allow 的 PathPrefix 规则只要求
     /// 这些路径在规则范围内。
     pub paths: Vec<PathBuf>,
-    /// 本次调用会**读取**的路径（执行命令时从参数提取）。PathPrefix 的 Ask/Deny
+    /// 本次调用会**读取**的路径（从 shell 或 `lsp` 的参数提取）。PathPrefix 的 Ask/Deny
     /// 规则同时检查它；Allow 不看它（工作区写策略通常允许读区外文件）。
     pub read_paths: Vec<PathBuf>,
     /// 本次调用要访问的规范化主机，来自 `web_fetch` 的 `url`/`urls` 或 shell 的
@@ -90,8 +90,8 @@ impl PermissionRequest {
     /// 从工具名与参数构造请求。
     ///
     /// 分类规则：
-    /// - `read`/`ls`/`grep`/`find` → `Read`；
-    /// - `edit`/`write` → `Write`；
+    /// - `read`/`ls`/`grep`/`find`/`lsp` → `Read`；
+    /// - `edit`/`write`/`apply_patch`/`notebook_edit` → `Write`；
     /// - `bash`/`powershell` → `Execute`（解析命令、写入路径、网络启发式）；
     /// - `mcp__*` → `Mcp`；
     /// - 其它 → `Other`。
@@ -122,6 +122,20 @@ impl PermissionRequest {
         let mut shell = None;
 
         match action {
+            ActionKind::Read if tool_name == "lsp" => {
+                if let Some(path) = args.get("filePath").and_then(Value::as_str) {
+                    read_paths.push(resolve_path(&cwd, path));
+                }
+            }
+            ActionKind::Write if tool_name == "notebook_edit" => {
+                let path = args
+                    .get("notebook_path")
+                    .and_then(Value::as_str)
+                    .or_else(|| args.get("path").and_then(Value::as_str));
+                if let Some(path) = path {
+                    paths.push(resolve_path(&cwd, path));
+                }
+            }
             ActionKind::Read | ActionKind::Write => {
                 paths.extend(path_argument(args, &cwd));
             }
@@ -291,15 +305,19 @@ impl PermissionRequest {
         if let Some(command) = &self.command {
             message.push_str(&format!("\nCommand: {}", shorten_command(command, 320)));
         }
-        if !self.paths.is_empty() {
-            let paths = self
-                .paths
+        let paths = if self.action == ActionKind::Read && self.paths.is_empty() {
+            &self.read_paths
+        } else {
+            &self.paths
+        };
+        if !paths.is_empty() {
+            let suffix = if paths.len() > 4 { ", …" } else { "" };
+            let paths = paths
                 .iter()
                 .take(4)
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let suffix = if self.paths.len() > 4 { ", …" } else { "" };
             message.push_str(&format!("\nPaths: {paths}{suffix}"));
         }
         if self.network {
@@ -385,7 +403,7 @@ impl PermissionRequest {
             // 前两个词里也可能带 secret（`export GITHUB_TOKEN=…`）。
             return shorten_command(&redact_secret_words(&summary), 120);
         }
-        if let Some(path) = self.paths.first() {
+        if let Some(path) = self.paths.first().or_else(|| self.read_paths.first()) {
             return path.display().to_string();
         }
         if self.action == ActionKind::Mcp {
@@ -427,8 +445,8 @@ pub fn classify_with(tool_name: &str, builtin: bool) -> ActionKind {
     }
     if builtin {
         return match tool_name {
-            "read" | "ls" | "grep" | "find" => ActionKind::Read,
-            "edit" | "write" | "apply_patch" => ActionKind::Write,
+            "read" | "ls" | "grep" | "find" | "lsp" => ActionKind::Read,
+            "edit" | "write" | "apply_patch" | "notebook_edit" => ActionKind::Write,
             "bash" | "powershell" => ActionKind::Execute,
             _ => ActionKind::Other,
         };
@@ -985,6 +1003,43 @@ mod tests {
         assert_eq!(classify("bash"), ActionKind::Execute);
         assert_eq!(classify("mcp__docs__search"), ActionKind::Mcp);
         assert_eq!(classify("custom_tool"), ActionKind::Other);
+    }
+
+    #[test]
+    fn notebook_edit_classifies_as_write_and_resolves_the_notebook_path() {
+        for args in [
+            json!({"notebook_path": "@notes.ipynb"}),
+            json!({"path": "@notes.ipynb"}),
+            json!({"notebook_path": "@notes.ipynb", "path": "ignored.ipynb"}),
+        ] {
+            let request = PermissionRequest::from_tool_call("notebook_edit", &args, "/workspace");
+            assert_eq!(request.action, ActionKind::Write);
+            assert_eq!(request.paths, [PathBuf::from("/workspace/notes.ipynb")]);
+            assert!(request.read_paths.is_empty());
+        }
+        assert_eq!(classify_with("notebook_edit", false), ActionKind::Other);
+    }
+
+    #[test]
+    fn lsp_classifies_as_read_and_resolves_the_file_path() {
+        let request = PermissionRequest::from_tool_call(
+            "lsp",
+            &json!({"filePath": "@src/main.rs"}),
+            "/workspace",
+        );
+        assert_eq!(request.action, ActionKind::Read);
+        assert_eq!(
+            request.read_paths,
+            [PathBuf::from("/workspace/src/main.rs")]
+        );
+        assert!(request.paths.is_empty());
+        assert_eq!(request.target_summary(), "/workspace/src/main.rs");
+        assert!(
+            request
+                .approval_summary()
+                .contains("/workspace/src/main.rs")
+        );
+        assert_eq!(classify_with("lsp", false), ActionKind::Other);
     }
 
     #[test]
