@@ -2,6 +2,30 @@
 //! 会话运行在向模型发送请求前使用这些方法准备上下文。
 
 use super::*;
+use fallback_models::{FallbackChain, SignatureBlocks, is_overload_error, strip_signature_blocks};
+
+impl SignatureBlocks for AgentMessage {
+    fn strip_signature_blocks(&mut self) -> usize {
+        if let AgentMessage::Standard(message) = self {
+            return message.strip_signature_blocks();
+        }
+        // Legacy transcripts may preserve provider-native assistant blocks as raw messages.
+        if let AgentMessage::Custom(message) = self
+            && message.get("role").and_then(JsonValue::as_str) == Some("assistant")
+            && let Some(blocks) = message.get_mut("content").and_then(JsonValue::as_array_mut)
+        {
+            let original = blocks.len();
+            blocks.retain(|block| {
+                !matches!(
+                    block.get("type").and_then(JsonValue::as_str),
+                    Some("thinking" | "redacted_thinking" | "connector_text")
+                )
+            });
+            return original - blocks.len();
+        }
+        0
+    }
+}
 
 impl Core {
     // -- 模型辅助 -----------------------------------------------------------
@@ -33,6 +57,12 @@ impl Core {
 
     /// 当前 assistant 消息所属的模型（虚拟选择下是产生它的物理模型）。
     pub(super) fn model_for_message(&self, message: &AssistantMessage) -> Option<Model> {
+        if let Some(model) = lock(&self.fallback_turn).model.as_ref()
+            && model.provider == message.provider
+            && model.id == message.model
+        {
+            return Some(model.clone());
+        }
         let model = self.current_model()?;
         if is_virtual_model(&model) {
             return self
@@ -108,6 +138,11 @@ impl Core {
     }
 
     pub(super) fn is_retryable_error(&self, message: &AssistantMessage) -> bool {
+        if message.stop_reason == StopReason::Error
+            && is_overload_error(message.error_message.as_deref())
+        {
+            return true;
+        }
         let context_window = self
             .model_for_message(message)
             .or_else(|| self.current_model())
@@ -276,6 +311,33 @@ impl Core {
         // 第 6 周：请求前把过旧的聚合 tool result 清成 artifact 占位符（保留 tool pair）。
         self.enforce_aggregate_tool_result_budget();
         let failed = lock(&self.failed_response).take();
+        let (fallback_model, report_strip) = {
+            let sequence = self.run_sequence.load(Ordering::SeqCst);
+            let mut turn = lock(&self.fallback_turn);
+            if turn.sequence != Some(sequence) {
+                *turn = post_run::FallbackTurn::default();
+                turn.sequence = Some(sequence);
+                turn.cutoff = self.with_session(|manager| manager.get_leaf_id().map(str::to_owned));
+                let references = lock(&self.fallback_models_override)
+                    .clone()
+                    .unwrap_or_else(|| self.settings_manager.get_fallback_models());
+                if !references.is_empty()
+                    && let Some(primary) = current_model(self)
+                {
+                    turn.chain = Some(FallbackChain::new(
+                        references,
+                        &primary.provider,
+                        &primary.id,
+                    ));
+                }
+            }
+            // Additional provider calls inside one agent run follow a successful response,
+            // while outer retries carry the failed response in `failed_response`.
+            if failed.is_none() {
+                turn.overloads = 0;
+            }
+            (turn.model.clone(), std::mem::take(&mut turn.report_strip))
+        };
         let prepare = |_context: AgentContext,
                        signal: Option<CancellationToken>,
                        failed: Option<AssistantMessage>| {
@@ -327,8 +389,14 @@ impl Core {
         };
         let (previous, mut context, projection, mut scoped, model, thinking_level, failed) =
             prepare(request.context, signal.clone(), failed).await;
-        let Some(model) = model else {
+        let on_fallback = fallback_model.is_some();
+        let Some(model) = fallback_model.or(model) else {
             return previous;
+        };
+        let thinking_level = if on_fallback {
+            kiana_ai::models::thinking::clamp_thinking_level(&model, thinking_level)
+        } else {
+            thinking_level
         };
         if !is_virtual_model(&model) {
             // 先做窗口预检/压缩，再附加一次性 hook/recovery/work context：压缩后的
@@ -351,6 +419,16 @@ impl Core {
                 self.attach_pending_memory_overlays(&mut context);
                 self.attach_active_work_context(&mut context, scoped.work_id)
                     .await;
+            }
+            if on_fallback {
+                let dropped = strip_signature_blocks(&mut context.messages);
+                if report_strip {
+                    self.emit(AgentSessionEvent::HookNotification {
+                        message: format!("dropped thinking blocks={dropped}"),
+                        level: "info".to_owned(),
+                        hook_event: "fallback_models".to_owned(),
+                    });
+                }
             }
             self.record_context_revision(&scoped, &context);
             return Some(kiana_agent_core::types::AgentRequestUpdate {

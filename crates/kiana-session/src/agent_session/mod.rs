@@ -596,6 +596,8 @@ pub(crate) struct Core {
     overflow_recovery_attempted: AtomicBool,
     /// 当前自动重试次数（0 表示不在重试中），与 `retry_abort` 配合。
     retry_attempt: AtomicU64,
+    fallback_models_override: Mutex<Option<Vec<String>>>,
+    fallback_turn: Mutex<post_run::FallbackTurn>,
     /// 当前 run 内的 turn 序号，扩展的 `turn_start`/`turn_end` 事件使用。
     turn_index: AtomicU64,
 
@@ -824,6 +826,7 @@ mod config_watch;
 mod core_init;
 mod core_model;
 mod extension_api;
+pub mod fallback_models;
 mod hook_runtime;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
 mod hooks;
@@ -873,6 +876,14 @@ mod work_stages;
 pub struct AgentSession {
     core: Arc<Core>,
     resource_loader_id: usize,
+}
+
+impl AgentSession {
+    /// Override the configured fallback models for subsequent runs in this session.
+    /// An empty list disables fallback. `None` uses the current settings.
+    pub fn set_fallback_models_override(&self, fallback_models_override: Option<Vec<String>>) {
+        *lock(&self.core.fallback_models_override) = fallback_models_override;
+    }
 }
 
 #[cfg(test)]

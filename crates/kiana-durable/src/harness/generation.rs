@@ -130,12 +130,26 @@ use crate::harness::types::{
 };
 use crate::harness::usage::{UsageBucket, record_usage};
 use crate::types::{
-    AssistantEntry, BoxError, CommitOptions, ConversationId, DocDraft, DocTarget, DocumentReader,
-    EntryHead, EntryId, EntryQuery, JoinPolicy, JsonObject, JsonValue, NoData, ResetEntry,
-    RunningTask, SubmissionId, SubmissionSettlement, SystemEntry, TaskDefinition, TaskId,
-    TaskOptions, TaskOutcome, TaskOutcomeError, TaskOwnership, TaskPhase, TaskState, Tx,
-    TypedEntryDraft, UserEntry, id_from_number,
+    AssistantEntry, BoxError, CommitOptions, ContextEdit, ContextEditAction, ConversationId,
+    DocDraft, DocTarget, DocumentReader, EntryDraft, EntryHead, EntryId, EntryQuery, JoinPolicy,
+    JsonObject, JsonValue, NoData, ResetEntry, RunningTask, SubmissionId, SubmissionSettlement,
+    SystemEntry, TaskDefinition, TaskId, TaskOptions, TaskOutcome, TaskOutcomeError, TaskOwnership,
+    TaskPhase, TaskState, Tx, TypedEntryDraft, UserEntry, id_from_number,
 };
+
+// Both crates already depend on kiana-ai. Include the shared policy without adding a
+// dependency on the interactive session crate. Durable stores provider messages directly.
+type AgentMessage = Message;
+#[path = "../../../kiana-session/src/agent_session/fallback_models.rs"]
+mod fallback_models;
+use fallback_models::{
+    FALLBACK_SWITCH_EVENT, FallbackChain, FallbackSwitch, MAX_OVERLOADED_ATTEMPTS, count_overloads,
+    is_overload_error, strip_signature_blocks,
+};
+
+/// Harness stream metadata key for an ordered list of fallback model references.
+/// Generation consumes this key locally before forwarding metadata to the provider.
+pub const FALLBACK_MODELS_METADATA_KEY: &str = "fallbackModels";
 
 /// generation 任务的输入（`Record<string, never>`）。
 ///
@@ -359,6 +373,48 @@ struct Request {
     messages: Option<Vec<Message>>,
     /// 来自轮询时设置，使仍然延迟的结果严格更晚轮询。
     poll_at: Option<i64>,
+    fallback: Option<GenerationFallback>,
+}
+
+/// The live run owns this state across retries, restarts, and tool-task handovers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerationFallback {
+    cutoff: EntryId,
+    chain: FallbackChain,
+    model: Option<ModelRef>,
+    overloads: u32,
+}
+
+async fn load_fallback(
+    runtime: &Runtime<'_>,
+    context: &dyn Context,
+) -> Result<Option<GenerationFallback>, BoxError> {
+    let target = DocTarget::conversation(&LIVE_DOC, runtime.conversation_id());
+    let live = runtime.snapshot(&target, context).await?;
+    live.as_ref()
+        .and_then(|live| live.get("run"))
+        .filter(|run| {
+            run.get("taskId").and_then(JsonValue::as_i64) == Some(runtime.task_id().get())
+        })
+        .and_then(|run| run.get("modelFallback"))
+        .map(|value| serde_json::from_value(value.clone()).map_err(Into::into))
+        .transpose()
+}
+
+fn save_fallback(
+    live: &mut DocDraft,
+    fallback: Option<&GenerationFallback>,
+) -> Result<(), BoxError> {
+    if let Some(fallback) = fallback
+        && let Some(run) = live
+            .value_mut()
+            .get_mut("run")
+            .and_then(JsonValue::as_object_mut)
+    {
+        run.insert("modelFallback".to_owned(), serde_json::to_value(fallback)?);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -676,7 +732,10 @@ async fn prepare(
     let agent = runtime.agent(context).await?;
     let settings = runtime.settings()?;
     // 先解析模型：模型缺失时不必依赖 checkpoint 的形状，直接走 no_model 失败路径。
-    let model_ref = agent.model.clone();
+    let fallback = load_fallback(runtime, context).await?;
+    let model_ref = fallback
+        .and_then(|fallback| fallback.model)
+        .or_else(|| agent.model.clone());
     let resolved = model_ref.as_ref().and_then(|reference| {
         runtime
             .models()
@@ -818,7 +877,11 @@ async fn prepare(
     // 后台压缩不阻塞本次请求：只在同一提交里登记一次会话拥有的压缩，请求照发。
     let background = threshold == Some(ThresholdCompaction::Background);
     let stream_options = settings.stream.clone();
-    let thinking_level = agent.thinking_level;
+    let thinking_level = if agent.model.as_ref() == Some(&reference) {
+        agent.thinking_level
+    } else {
+        kiana_ai::models::thinking::clamp_thinking_level(&model, agent.thinking_level)
+    };
     let change = TaskCommit::new(move |tx, _current| {
         let entries = entries.clone();
         let reference = reference.clone();
@@ -979,10 +1042,38 @@ async fn request(
         compacted,
         model: reference,
         thinking_level,
-        stream_options,
+        mut stream_options,
         cutoff,
     } = checkpoint;
     let conversation_id = runtime.conversation_id();
+    let references = stream_options
+        .metadata
+        .as_mut()
+        .and_then(|metadata| metadata.shift_remove(FALLBACK_MODELS_METADATA_KEY));
+    if references.is_some()
+        && stream_options
+            .metadata
+            .as_ref()
+            .is_some_and(JsonObject::is_empty)
+    {
+        stream_options.metadata = None;
+    }
+    let fallback = load_fallback(runtime, context).await?.or_else(|| {
+        let references = references?
+            .as_array()?
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        if references.is_empty() {
+            return None;
+        }
+        Some(GenerationFallback {
+            cutoff,
+            chain: FallbackChain::new(references, &reference.provider, &reference.model_id),
+            model: None,
+            overloads: 0,
+        })
+    });
     // 清场提交：旧的 partial 先变成本次尝试之前的 `aborted` 条目，`generation` 只保留 attempt。
     let change = TaskCommit::new(move |tx, _current| {
         Box::pin(async move {
@@ -1059,6 +1150,15 @@ async fn request(
     if thinking_level != ModelThinkingLevel::Off {
         options.reasoning = thinking_level_option(thinking_level);
     }
+    if fallback
+        .as_ref()
+        .is_some_and(|fallback| fallback.model.is_some())
+    {
+        strip_signature_blocks(&mut messages);
+    }
+    if signal.is_aborted() {
+        return Err(Box::new(abort_error(&signal)));
+    }
     let message = stream_response(runtime, &model, &messages, options, attempt, context).await?;
     // `messages` 固定用钩子之前的视图快照，供工具轮推导 `offered`：钩子即使替换了真正发送的
     // 消息，工具可用性也按这份快照判定（与 TS 相同）。`poll_at: None` 表示这是普通请求而不是
@@ -1071,6 +1171,7 @@ async fn request(
         cutoff,
         messages: Some(view.messages),
         poll_at: None,
+        fallback,
     };
     classify(runtime, &request, message, context).await
 }
@@ -1181,6 +1282,7 @@ async fn poll(
         cutoff,
         messages: None,
         poll_at: Some(poll_at),
+        fallback: load_fallback(runtime, context).await?,
     };
     classify(runtime, &request, message, context).await
 }
@@ -1298,6 +1400,7 @@ async fn classify(
         model: reference,
         thinking_level,
         cutoff,
+        mut fallback,
         ..
     } = request.clone();
     // 记录请求的等级，正如 kiana-agent-core 的 agent loop 所做的。
@@ -1307,6 +1410,9 @@ async fn classify(
     // 延迟响应的下一次轮询点：至少等 provider 要求的时长，且严格晚于上一次轮询（`+1`），
     // 两者取大后 floor 到整毫秒。
     if message.stop_reason == StopReason::Deferred && message.deferred.is_some() {
+        if let Some(state) = &mut fallback {
+            state.overloads = 0;
+        }
         let handle = message.deferred.clone().expect("checked above");
         let poll_after = handle.poll_after_ms.unwrap_or(DEFAULT_POLL_AFTER_MS);
         let previous = request
@@ -1317,9 +1423,11 @@ async fn classify(
         let change = TaskCommit::new(move |tx, _current| {
             let handle = handle.clone();
             let reference = reference.clone();
+            let fallback = fallback.clone();
             Box::pin(async move {
                 let target = DocTarget::conversation(&LIVE_DOC, conversation_id);
                 let mut live = tx.doc(&target).await?;
+                save_fallback(&mut live, fallback.as_ref())?;
                 live.value_mut().insert(
                     "generation".to_owned(),
                     serde_json::json!({
@@ -1385,6 +1493,14 @@ async fn classify(
     }
     // 重试与压缩策略管辖下一次尝试，所以现在读取，而不是在准备时固定。
     let settings = runtime.settings()?;
+    if let Some(state) = &mut fallback {
+        state.overloads = count_overloads(state.overloads, &message);
+        if state.overloads >= MAX_OVERLOADED_ATTEMPTS
+            && switch_fallback(runtime, &reference, &message, state, context).await?
+        {
+            return Ok(());
+        }
+    }
     // 这里只传 `None`：只按错误文本判定溢出；静默溢出与 length 截断的判定需要 context
     // window，本调用点没有提供。
     let overflow = message.stop_reason == StopReason::Error && is_context_overflow(&message, None);
@@ -1409,9 +1525,11 @@ async fn classify(
             let change = TaskCommit::new(move |tx, _current| {
                 let message = message_for_commit.clone();
                 let text = text_for_commit.clone();
+                let fallback = fallback.clone();
                 Box::pin(async move {
                     let target = DocTarget::conversation(&LIVE_DOC, conversation_id);
                     let mut live = tx.doc(&target).await?;
+                    save_fallback(&mut live, fallback.as_ref())?;
                     // 先追加这条失败的回答（含用量），再清掉 partial 展示并创建压缩子任务；
                     // checkpoint 保存溢出文本，供 `prepare` 判定压缩是否真的产出了摘要。
                     append_assistant(tx, conversation_id, &message).await?;
@@ -1451,7 +1569,8 @@ async fn classify(
     // 一次）与崩溃后按同一 checkpoint 重放都不消耗 `attempt`。
     let retry = message.stop_reason == StopReason::Error
         && !overflow
-        && is_retryable_assistant_error(&message)
+        && (is_overload_error(message.error_message.as_deref())
+            || is_retryable_assistant_error(&message))
         && policy.enabled
         && attempt <= policy.max_retries;
     let until = if retry {
@@ -1481,6 +1600,7 @@ async fn classify(
         let text = text.clone();
         let error_message = error_message.clone();
         let settings = Arc::clone(&settings);
+        let fallback = fallback.clone();
         Box::pin(async move {
             // 在第一次表写入之前读取；只有失败会用到它。
             let failure = if retry {
@@ -1493,6 +1613,7 @@ async fn classify(
             // 无论退避还是最终失败，这次尝试的消息都追加进转录（含错误与用量）。
             append_assistant(tx, conversation_id, &message).await?;
             let Some(failure) = failure else {
+                save_fallback(&mut live, fallback.as_ref())?;
                 live.value_mut().insert(
                     "generation".to_owned(),
                     serde_json::json!({
@@ -1537,6 +1658,128 @@ async fn classify(
     runtime
         .commit(&change, context, CommitOptions::default())
         .await
+}
+
+async fn switch_fallback(
+    runtime: &Runtime<'_>,
+    reference: &ModelRef,
+    message: &AssistantMessage,
+    fallback: &mut GenerationFallback,
+    context: &dyn Context,
+) -> Result<bool, BoxError> {
+    let models = runtime.models();
+    let Some(from) = models.get_model(&reference.provider, &reference.model_id) else {
+        return Ok(false);
+    };
+    let signal = runtime.signal();
+    let token = signal.token();
+    let scope = kiana_ai::utils::abort::AbortScope::new();
+    let catalog = models.get_models(None);
+    let next = fallback.chain.next(
+        models.as_ref(),
+        |reference| {
+            if let Some((provider, id)) = reference.split_once('/')
+                && let Some(model) = models.get_model(provider, id)
+            {
+                return Some(model);
+            }
+            let mut matches = catalog.iter().filter(|model| {
+                model.id.eq_ignore_ascii_case(reference)
+                    || model.name.eq_ignore_ascii_case(reference)
+            });
+            let model = matches.next()?;
+            matches.next().is_none().then(|| model.clone())
+        },
+        &scope,
+        |warning| {
+            let diagnostic: BoxError = warning.into();
+            runtime.report(diagnostic.as_ref(), None);
+        },
+    );
+    let candidate = tokio::select! {
+        biased;
+        () = token.cancelled() => return Err(Box::new(abort_error(&signal))),
+        candidate = next => candidate,
+    };
+    let Some(candidate) = candidate else {
+        return Ok(false);
+    };
+    let conversation_id = runtime.conversation_id();
+    let view = runtime
+        .context(conversation_id, context, ContextViewOptions::default())
+        .await?;
+    let targets = view
+        .entries
+        .iter()
+        .zip(view.contributions.iter())
+        .filter_map(|(entry, messages)| {
+            (entry.id > fallback.cutoff
+                && messages.iter().any(|message| {
+                    matches!(message, Message::Assistant(_) | Message::ToolResult(_))
+                }))
+            .then_some(entry.id)
+        });
+    let edits = targets
+        .map(|target| ContextEdit {
+            target,
+            action: ContextEditAction::Omit,
+            messages: None,
+        })
+        .collect::<Vec<_>>();
+    let event = serde_json::to_value(FallbackSwitch::new(&from, &candidate))?;
+    fallback.model = Some(ModelRef {
+        provider: candidate.provider,
+        model_id: candidate.id,
+    });
+    fallback.overloads = 0;
+    let fallback = fallback.clone();
+    let message = message.clone();
+    let change = TaskCommit::new(move |tx, _current| {
+        let mut fallback = fallback.clone();
+        let message = message.clone();
+        let event = event.clone();
+        let mut edits = edits.clone();
+        Box::pin(async move {
+            let target = DocTarget::conversation(&LIVE_DOC, conversation_id);
+            let mut live = tx.doc(&target).await?;
+            let failure = append_assistant(tx, conversation_id, &message).await?;
+            edits.push(ContextEdit {
+                target: failure.id,
+                action: ContextEditAction::Omit,
+                messages: None,
+            });
+            let record = tx
+                .append_entry(
+                    conversation_id,
+                    EntryDraft {
+                        kind: FALLBACK_SWITCH_EVENT.to_owned(),
+                        data: Some(event),
+                        edits: Some(edits),
+                        model: None,
+                        head: None,
+                        key_order: None,
+                    },
+                )
+                .await?;
+            fallback.cutoff = record.id;
+            save_fallback(&mut live, Some(&fallback))?;
+            live.value_mut()
+                .insert("generation".to_owned(), serde_json::json!({ "attempt": 1 }));
+            let checkpoint = GenerationCheckpoint::Prepare(PrepareCheckpoint {
+                attempt: 1,
+                compacted: None,
+                overflow: None,
+                threshold: None,
+            });
+            Ok(Some(TaskState::Running {
+                checkpoint: checkpoint_json(&checkpoint)?,
+            }))
+        })
+    });
+    runtime
+        .commit(&change, context, CommitOptions::default())
+        .await?;
+    Ok(true)
 }
 
 /// 最终回答；`final` 边界放置排队的项（spec §6）。
@@ -1628,6 +1871,13 @@ async fn answer(
                 let child = create_generation(tx, conversation_id, None).await?;
                 // 交接运行控制但保留 `inputs` 列表：新的 generation 负责结清它们。
                 hand_over(&mut live, task_id, child);
+                if let Some(run) = live
+                    .value_mut()
+                    .get_mut("run")
+                    .and_then(JsonValue::as_object_mut)
+                {
+                    run.shift_remove("modelFallback");
+                }
                 live.value_mut().shift_remove("generation");
                 return Ok(Some(terminal));
             }
@@ -1714,13 +1964,19 @@ async fn start_tool_round(
     let task_id = runtime_task_id(runtime);
     let message = message.clone();
     let calls = calls.to_vec();
+    let mut fallback = request.fallback.clone();
+    if let Some(state) = &mut fallback {
+        state.overloads = 0;
+    }
     let change = TaskCommit::new(move |tx, _current| {
         let message = message.clone();
         let calls = calls.clone();
         let offered = offered.clone();
+        let fallback = fallback.clone();
         Box::pin(async move {
             let target = DocTarget::conversation(&LIVE_DOC, conversation_id);
             let mut live = tx.doc(&target).await?;
+            save_fallback(&mut live, fallback.as_ref())?;
             let entry = append_assistant(tx, conversation_id, &message).await?;
             let mut slots: Vec<JsonValue> = Vec::new();
             let mut task_ids: Vec<TaskId<ToolTaskResult>> = Vec::new();

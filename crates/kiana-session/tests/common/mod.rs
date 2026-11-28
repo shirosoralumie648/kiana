@@ -434,6 +434,7 @@ pub fn event_type_name(event: &AgentSessionEvent) -> &'static str {
         AgentSessionEvent::SessionInfoChanged { .. } => "session_info_changed",
         AgentSessionEvent::ThinkingLevelChanged { .. } => "thinking_level_changed",
         AgentSessionEvent::AutoRetryStart { .. } => "auto_retry_start",
+        AgentSessionEvent::FallbackModelSwitched { .. } => "fallback_model_switched",
         AgentSessionEvent::AutoRetryEnd { .. } => "auto_retry_end",
         AgentSessionEvent::SummarizationRetryScheduled { .. } => "summarization_retry_scheduled",
         AgentSessionEvent::SummarizationRetryAttemptStart { .. } => {

@@ -948,7 +948,14 @@ impl Core {
         if unresolved {
             return Err(AgentSessionError::RecoveryOmissionUnresolved);
         }
-        for target_id in target_ids.into_iter().flatten() {
+        self.omit_context_entries(target_ids.into_iter().flatten())
+    }
+
+    pub(super) fn omit_context_entries(
+        &self,
+        target_ids: impl IntoIterator<Item = String>,
+    ) -> Result<(), AgentSessionError> {
+        for target_id in target_ids {
             // TS 让 `appendContextEdit` 的异常直接冒出 `omitRecoveryAttempt`；这里同样
             // 传播错误，而不是把它当成“无事发生”——持久化失败后继续用超限上下文重试
             // 只会无限重复同一个溢出。
@@ -966,7 +973,7 @@ impl Core {
     // -- 自动重试 -----------------------------------------------------------
 
     pub(super) fn finish_cancelled_retry(&self) {
-        let attempt = self.retry_attempt.swap(0, Ordering::SeqCst);
+        let attempt = self.reset_retry_budget();
         if attempt == 0 {
             return;
         }
@@ -975,6 +982,10 @@ impl Core {
             attempt,
             final_error: Some("Retry cancelled".to_string()),
         });
+    }
+
+    pub(super) fn reset_retry_budget(&self) -> u64 {
+        self.retry_attempt.swap(0, Ordering::SeqCst)
     }
 
     /// 自动重试的前置：检查重试设置与上限（超出则回退计数），按 TS 的指数退避公式算
@@ -1012,6 +1023,9 @@ impl Core {
         self.omit_recovery_attempt(message)?;
         let token = CancellationToken::new();
         *lock(&self.retry_abort) = Some(token.clone());
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            token.cancel();
+        }
         let cancelled = tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
             _ = token.cancelled() => true,

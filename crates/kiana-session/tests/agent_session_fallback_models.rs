@@ -1,0 +1,569 @@
+mod session_support;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kiana_agent_core::types::AgentMessage;
+use kiana_ai::models::provider::{
+    CreateProviderOptions, ProviderApiImpl, ProviderStreams, create_provider,
+};
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxCore, FauxModelDefinition, FauxResponseStep,
+    FauxToolCallOptions, RegisterFauxProviderOptions, faux_assistant_message, faux_provider_with,
+    faux_text, faux_thinking, faux_tool_call_with,
+};
+use kiana_ai::types::{AnyModel, AssistantContentBlock, Message, StopReason};
+use kiana_session::agent_session::fallback_models::strip_signature_blocks;
+use kiana_session::agent_session::{AgentSession, AgentSessionEvent, PromptOptions};
+use kiana_session::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+use kiana_session_core::session_manager::{SessionEntry, SessionManager};
+use serde_json::{Value, json};
+use session_support::{SdkFixture, lock, run, sdk_fixture, settings, subscribe_events};
+
+const OVERLOAD: &str = "API error (529): capacity";
+const PRIMARY: &str = "fallback-test/primary";
+const BACKUP: &str = "fallback-test/backup";
+const LAST: &str = "fallback-test/last";
+
+#[derive(Clone)]
+struct Request {
+    model: String,
+    messages: Vec<Message>,
+    at: tokio::time::Instant,
+}
+
+struct Fixture {
+    sdk: SdkFixture,
+    session: AgentSession,
+    faux: FauxCore,
+    calls: Arc<Mutex<Vec<Request>>>,
+    events: Arc<Mutex<Vec<AgentSessionEvent>>>,
+}
+
+impl Fixture {
+    async fn new(references: &[&str]) -> Self {
+        let sdk = sdk_fixture(Some(settings(json!({
+            "retry": {"enabled": true, "maxRetries": 2, "baseDelayMs": 1},
+            "compaction": {"enabled": false},
+            "fallbackModels": references,
+        }))))
+        .await;
+        let faux = faux_provider_with(RegisterFauxProviderOptions {
+            provider: Some("fallback-test".to_owned()),
+            models: Some(
+                [
+                    ("primary", "Primary Example"),
+                    ("backup", "Backup Example"),
+                    ("last", "Last Example"),
+                ]
+                .into_iter()
+                .map(|(id, name)| FauxModelDefinition {
+                    id: id.to_owned(),
+                    name: Some(name.to_owned()),
+                    ..Default::default()
+                })
+                .collect(),
+            ),
+            ..Default::default()
+        });
+        let core = faux.core().clone();
+        sdk.model_runtime
+            .register_native_provider(faux.provider)
+            .unwrap();
+        let manager = SessionManager::create(&sdk.cwd, Some(&sdk.agent_dir), None).unwrap();
+        let mut options = session_options(&sdk, manager);
+        options.model = core.get_model(Some("primary")).cloned();
+        options.tools = Some(vec!["read".to_owned()]);
+        let session = create_agent_session(options).await.unwrap().session;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&calls);
+        let scripted = core.clone();
+        session
+            .agent()
+            .set_stream_function(Arc::new(move |model, context, options| {
+                lock(&captured).push(Request {
+                    model: model.id.clone(),
+                    messages: context.as_context().messages.clone(),
+                    at: tokio::time::Instant::now(),
+                });
+                let stream = scripted.stream_simple(&model, &context, options.unwrap_or_default());
+                Box::pin(async move { Ok(stream) })
+            }));
+        let events = subscribe_events(&session);
+        Self {
+            sdk,
+            session,
+            faux: core,
+            calls,
+            events,
+        }
+    }
+
+    async fn prompt(&self) {
+        self.session
+            .prompt("Go".to_owned(), PromptOptions::default())
+            .await
+            .unwrap();
+    }
+
+    fn models(&self) -> Vec<String> {
+        lock(&self.calls)
+            .iter()
+            .map(|call| call.model.clone())
+            .collect()
+    }
+
+    fn switches(&self) -> Vec<Value> {
+        lock(&self.events)
+            .iter()
+            .filter(|event| matches!(event, AgentSessionEvent::FallbackModelSwitched { .. }))
+            .map(|event| serde_json::to_value(event).unwrap())
+            .collect()
+    }
+
+    fn candidate_warnings(&self) -> Vec<String> {
+        lock(&self.events)
+            .iter()
+            .filter_map(|event| match event {
+                AgentSessionEvent::HookNotification {
+                    level,
+                    hook_event,
+                    message,
+                } if level == "warning"
+                    && hook_event == "fallback_models"
+                    && !message.starts_with("Switched to ") =>
+                {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn append(&self, message: AgentMessage) {
+        self.session
+            .with_session_manager_mut(|manager| manager.append_message(message))
+            .unwrap();
+        self.session.refresh_context();
+    }
+
+    fn last_assistant_reason(&self) -> StopReason {
+        self.session
+            .agent()
+            .messages()
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                AgentMessage::Standard(Message::Assistant(message)) => Some(message.stop_reason),
+                _ => None,
+            })
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.session.dispose();
+    }
+}
+
+fn session_options(sdk: &SdkFixture, manager: SessionManager) -> CreateAgentSessionOptions {
+    CreateAgentSessionOptions {
+        cwd: Some(sdk.cwd.clone()),
+        agent_dir: Some(sdk.agent_dir.clone()),
+        session_manager: Some(manager),
+        model_runtime: Some(sdk.model_runtime.clone()),
+        settings_manager: Some(sdk.settings_manager.clone()),
+        no_tools: Some(NoTools::All),
+        memory_enabled_override: Some(false),
+        ..Default::default()
+    }
+}
+
+fn error(content: &str, error: &str) -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message(
+        content,
+        FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some(error.to_owned()),
+            ..Default::default()
+        },
+    ))
+}
+
+fn overloaded() -> Vec<FauxResponseStep> {
+    vec![error("partial from primary", OVERLOAD); 3]
+}
+
+fn done() -> FauxResponseStep {
+    FauxResponseStep::Message(faux_assistant_message("done", Default::default()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn switches_after_three_consecutive_overloaded_responses() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        let switch_time = Arc::new(Mutex::new(None));
+        let time = Arc::clone(&switch_time);
+        let _unsubscribe = f.session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::FallbackModelSwitched { .. }) {
+                *lock(&time) = Some(tokio::time::Instant::now());
+            }
+        }));
+        let mut steps = overloaded();
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+
+        assert_eq!(f.models(), ["primary", "primary", "primary", "backup"]);
+        assert_eq!(f.last_assistant_reason(), StopReason::Stop);
+        assert!(lock(&f.calls)[3].at - lock(&switch_time).unwrap() <= Duration::from_millis(1));
+        let events = lock(&f.events);
+        let transitions = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentSessionEvent::AutoRetryStart { attempt, .. } => Some(*attempt),
+                AgentSessionEvent::FallbackModelSwitched { .. } => Some(0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(transitions, [1, 2, 0]);
+        drop(events);
+        assert_eq!(
+            f.switches(),
+            [json!({
+                "type": "fallback_model_switched", "from": PRIMARY, "to": BACKUP,
+                "reason": "overloaded", "attempts": 3,
+                "warning": "Switched to Backup Example due to high demand for Primary Example",
+            })]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn non_overload_errors_do_not_switch() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        for text in [
+            "API error (503): unavailable",
+            "HTTP 429: rate limited",
+            "request timed out after 529 ms",
+            "connection reset by peer",
+        ] {
+            let first_call = f.models().len();
+            f.faux.set_responses(vec![error("", text); 3]);
+            f.prompt().await;
+            let models = f.models();
+            let calls = &models[first_call..];
+            assert!(!calls.is_empty(), "{text}");
+            assert!(calls.iter().all(|model| model == "primary"), "{text}");
+            assert!(f.switches().is_empty());
+            assert_eq!(f.last_assistant_reason(), StopReason::Error);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn overload_counter_resets_on_success() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        f.faux
+            .set_responses(vec![error("", OVERLOAD), error("", OVERLOAD), done()]);
+        f.prompt().await;
+        assert_eq!(f.models(), ["primary", "primary", "primary"]);
+        assert!(f.switches().is_empty());
+
+        let mut next = overloaded();
+        next.push(done());
+        f.faux.set_responses(next);
+        f.prompt().await;
+        assert_eq!(
+            &f.models()[3..],
+            ["primary", "primary", "primary", "backup"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn overload_detected_from_body_type_without_status() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        let mut steps = vec![error("", r#"{"type":"overloaded_error"}"#); 3];
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(f.models(), ["primary", "primary", "primary", "backup"]);
+        assert_eq!(f.switches().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn strips_thinking_blocks_before_fallback() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        f.faux
+            .set_responses(vec![FauxResponseStep::Message(faux_assistant_message(
+                vec![
+                    AssistantContentBlock::Thinking(faux_thinking("prior private reasoning")),
+                    AssistantContentBlock::Thinking(kiana_ai::types::ThinkingContent {
+                        redacted: Some(true),
+                        thinking_signature: Some("prior encrypted reasoning".to_owned()),
+                        ..Default::default()
+                    }),
+                    AssistantContentBlock::Text(faux_text("prior visible answer")),
+                ],
+                Default::default(),
+            ))]);
+        f.prompt().await;
+
+        let raw = json!({"role":"assistant", "content":[
+            {"type":"thinking", "thinking":"raw thinking"},
+            {"type":"redacted_thinking", "data":"raw redacted"},
+            {"type":"connector_text", "text":"connector private data"},
+            {"type":"text", "text":"visible raw block"}
+        ]});
+        let mut copy = [serde_json::from_value::<AgentMessage>(raw.clone()).unwrap()];
+        assert_eq!(strip_signature_blocks(&mut copy), 3);
+        assert_eq!(
+            serde_json::to_value(&copy[0]).unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        f.append(serde_json::from_value(raw).unwrap());
+
+        let mut steps = overloaded();
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        let calls = lock(&f.calls);
+        let sent = serde_json::to_string(&calls.last().unwrap().messages).unwrap();
+        assert!(sent.contains("prior visible answer"));
+        for block in [
+            "prior private reasoning",
+            "prior encrypted reasoning",
+            "connector private data",
+        ] {
+            assert!(!sent.contains(block), "{block}");
+        }
+        let path = f.session.session_file().unwrap();
+        let stored = std::fs::read_to_string(path).unwrap();
+        assert!(stored.contains("prior private reasoning"));
+        assert!(stored.contains("prior encrypted reasoning"));
+        assert!(stored.contains("connector private data"));
+        assert!(lock(&f.events).iter().any(|event| matches!(
+            event, AgentSessionEvent::HookNotification { message, .. }
+                if message == "dropped thinking blocks=5"
+        )));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drops_partial_turn_state_on_fallback() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        std::fs::write(
+            std::path::Path::new(&f.sdk.cwd).join("input.txt"),
+            "fixture content",
+        )
+        .unwrap();
+        let call = faux_tool_call_with(
+            "read",
+            [("path".to_owned(), json!("input.txt"))]
+                .into_iter()
+                .collect(),
+            FauxToolCallOptions {
+                id: Some("partial-tool-call".to_owned()),
+            },
+        );
+        let mut steps = vec![FauxResponseStep::Message(faux_assistant_message(
+            call,
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        ))];
+        steps.extend(overloaded());
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(
+            f.models(),
+            ["primary", "primary", "primary", "primary", "backup"]
+        );
+        let calls = lock(&f.calls);
+        assert!(calls[1].messages.iter().any(|message| matches!(
+            message, Message::ToolResult(result)
+                if result.tool_call_id == "partial-tool-call" && !result.is_error
+        )));
+        let fallback = serde_json::to_string(&calls.last().unwrap().messages).unwrap();
+        assert!(!fallback.contains("partial-tool-call"));
+        assert!(!fallback.contains("partial from primary"));
+        let path = f.session.session_file().unwrap();
+        let stored = std::fs::read_to_string(path).unwrap();
+        assert!(stored.contains("partial-tool-call"));
+        assert!(stored.contains("partial from primary"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_fallback_repeats_existing_529_error() {
+    run(async {
+        let f = Fixture::new(&[]).await;
+        for refs in [None, Some(vec!["nope/unknown".to_owned()])] {
+            let warning_count = usize::from(refs.is_some());
+            f.session.set_fallback_models_override(refs);
+            let first_call = f.models().len();
+            f.faux.set_responses(overloaded());
+            f.prompt().await;
+            assert_eq!(f.models()[first_call..], ["primary", "primary", "primary"]);
+            assert!(f.switches().is_empty());
+            assert_eq!(f.last_assistant_reason(), StopReason::Error);
+            let messages = f.session.agent().messages();
+            let Some(AgentMessage::Standard(Message::Assistant(message))) = messages.last() else {
+                panic!("expected final error");
+            };
+            assert_eq!(message.error_message.as_deref(), Some(OVERLOAD));
+            assert_eq!(f.candidate_warnings().len(), warning_count);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallback_without_credentials_is_skipped_with_warning() {
+    run(async {
+        let f = Fixture::new(&["no-auth/candidate", BACKUP]).await;
+        let mut model = f.faux.get_model(Some("backup")).unwrap().clone();
+        model.provider = "no-auth".to_owned();
+        model.id = "candidate".to_owned();
+        let provider = create_provider(CreateProviderOptions {
+            id: "no-auth".to_owned(),
+            models: vec![AnyModel::Chat(model)],
+            api: Some(ProviderApiImpl::Single(Arc::new(f.faux.clone()))),
+            ..Default::default()
+        })
+        .unwrap();
+        f.sdk
+            .model_runtime
+            .register_native_provider(provider)
+            .unwrap();
+
+        let mut steps = overloaded();
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(f.models(), ["primary", "primary", "primary", "backup"]);
+        assert_eq!(
+            f.candidate_warnings(),
+            ["Skipping fallback model no-auth/candidate: no credentials for no-auth"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallback_chain_is_ordered_and_deduplicated() {
+    run(async {
+        let f = Fixture::new(&[LAST]).await;
+        f.session.set_fallback_models_override(Some(
+            [PRIMARY, "missing/model", BACKUP, "backup", LAST]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ));
+        let mut steps = overloaded();
+        steps.extend(overloaded());
+        steps.push(done());
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(
+            f.models(),
+            [
+                "primary", "primary", "primary", "backup", "backup", "backup", "last"
+            ]
+        );
+        let switches = f.switches();
+        assert_eq!(switches.len(), 2);
+        assert_eq!(switches[0]["to"], BACKUP);
+        assert_eq!(switches[1]["from"], BACKUP);
+        assert_eq!(switches[1]["to"], LAST);
+        assert_eq!(
+            f.candidate_warnings(),
+            ["Unknown fallback model: missing/model"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallback_does_not_persist_model_change() {
+    run(async {
+        let f = Fixture::new(&[BACKUP]).await;
+        let mut steps = overloaded();
+        steps.extend([done(), done()]);
+        f.faux.set_responses(steps);
+        f.prompt().await;
+        assert_eq!(f.session.model().unwrap().id, "primary");
+        f.prompt().await;
+        assert_eq!(f.models().last().unwrap(), "primary");
+
+        let path = f.session.session_file().unwrap();
+        f.session.dispose();
+        let reopened = SessionManager::open(&path, None, None).unwrap();
+        let models = reopened
+            .get_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::ModelChange(change) => Some(change.model_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(models, ["primary"]);
+        let reopened = create_agent_session(session_options(&f.sdk, reopened))
+            .await
+            .unwrap()
+            .session;
+        assert_eq!(reopened.model().unwrap().id, "primary");
+        reopened.dispose();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_during_fallback_aborts_cleanly() {
+    run(async {
+        let f = Fixture::new(&[BACKUP, LAST]).await;
+        let session = f.session.clone();
+        let unsubscribe = f.session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::FallbackModelSwitched { .. }) {
+                session.request_abort();
+            }
+        }));
+        let mut steps = overloaded();
+        steps.push(done());
+        f.faux.set_responses(steps);
+        tokio::time::timeout(Duration::from_millis(100), f.prompt())
+            .await
+            .unwrap();
+        assert_eq!(f.models(), ["primary", "primary", "primary"]);
+        assert_eq!(f.switches().len(), 1);
+        assert!(
+            lock(&f.events)
+                .iter()
+                .any(|event| matches!(event, AgentSessionEvent::AgentSettled { aborted: true }))
+        );
+        unsubscribe();
+        f.prompt().await;
+        assert_eq!(f.models().last().unwrap(), "primary");
+        assert_eq!(f.last_assistant_reason(), StopReason::Stop);
+    })
+    .await;
+}

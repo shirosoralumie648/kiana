@@ -2,8 +2,125 @@
 //! 会话运行循环使用这些方法判断是否继续。
 
 use super::*;
+use fallback_models::{FallbackChain, FallbackSwitch, MAX_OVERLOADED_ATTEMPTS, count_overloads};
+use kiana_config::models::resolver::find_exact_model_reference_match;
+
+#[derive(Default)]
+pub(super) struct FallbackTurn {
+    pub(super) sequence: Option<u64>,
+    pub(super) cutoff: Option<String>,
+    pub(super) model: Option<Model>,
+    pub(super) overloads: u32,
+    pub(super) report_strip: bool,
+    pub(super) chain: Option<FallbackChain>,
+}
 
 impl Core {
+    async fn apply_fallback_model(
+        &self,
+        message: &AssistantMessage,
+    ) -> Result<bool, AgentSessionError> {
+        let mut chain = {
+            let mut turn = lock(&self.fallback_turn);
+            turn.overloads = count_overloads(turn.overloads, message);
+            if turn.overloads < MAX_OVERLOADED_ATTEMPTS {
+                return Ok(false);
+            }
+            let Some(chain) = turn.chain.take() else {
+                return Ok(false);
+            };
+            chain
+        };
+        chain.skip(&message.provider, &message.model);
+        let models = self.model_runtime.get_models(None);
+        let from = self.model_for_message(message).or_else(|| {
+            self.model_runtime
+                .get_model(&message.provider, &message.model)
+        });
+        let Some(from) = from else {
+            return Ok(false);
+        };
+        let signal = kiana_ai::utils::abort::AbortScope::new();
+        *lock(&self.retry_abort) = Some(signal.token());
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            signal.token().cancel();
+        }
+        let candidate = chain
+            .next(
+                &self.model_runtime,
+                |reference| {
+                    find_exact_model_reference_match(reference, &models)
+                        .filter(|model| !is_virtual_model(model))
+                },
+                &signal,
+                |warning| self.emit_fallback_warning(warning),
+            )
+            .await;
+        *lock(&self.retry_abort) = None;
+        lock(&self.fallback_turn).chain = Some(chain);
+        if signal.is_aborted() {
+            self.agent_run_abort_requested.store(true, Ordering::SeqCst);
+            return Ok(false);
+        }
+        let Some(candidate) = candidate else {
+            return Ok(false);
+        };
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+
+        // Retain original entries in the transcript, but omit the unfinished attempt from context.
+        let cutoff = lock(&self.fallback_turn).cutoff.clone();
+        let mut already_omitted = HashSet::new();
+        let targets = self
+            .branch()
+            .into_iter()
+            .rev()
+            .take_while(|entry| Some(entry.id()) != cutoff.as_deref())
+            .filter_map(|entry| match entry {
+                SessionEntry::ContextEdit(entry) if entry.replacement.is_none() => {
+                    already_omitted.insert(entry.target_id);
+                    None
+                }
+                SessionEntry::Message(entry)
+                    if matches!(entry.message.role(), "assistant" | "toolResult")
+                        && !already_omitted.contains(&entry.id) =>
+                {
+                    Some(entry.id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        self.omit_context_entries(targets.into_iter().rev())?;
+        lock(&self.pending_tool_names).clear();
+        let switched = FallbackSwitch::new(&from, &candidate);
+        {
+            let mut turn = lock(&self.fallback_turn);
+            turn.cutoff = self.with_session(|manager| manager.get_leaf_id().map(str::to_owned));
+            turn.model = Some(candidate);
+            turn.overloads = 0;
+            turn.report_strip = true;
+        }
+        self.reset_retry_budget();
+        self.emit(AgentSessionEvent::FallbackModelSwitched {
+            from: switched.from,
+            to: switched.to,
+            reason: switched.reason,
+            attempts: switched.attempts,
+            warning: switched.warning.clone(),
+        });
+        self.emit_fallback_warning(switched.warning);
+        Ok(true)
+    }
+
+    fn emit_fallback_warning(&self, message: String) {
+        self.emit(AgentSessionEvent::HookNotification {
+            message,
+            level: "warning".to_owned(),
+            hook_event: "fallback_models".to_owned(),
+        });
+    }
+
     // -- 运行后处理 ---------------------------------------------------------
 
     pub(super) fn spawn_notification_hooks(&self, inputs: Vec<HookInput>) {
@@ -32,6 +149,13 @@ impl Core {
         let Some(message) = message else {
             return Ok(self.agent.has_queued_messages());
         };
+        if self.apply_fallback_model(&message).await? {
+            return Ok(!self.agent_run_abort_requested.load(Ordering::SeqCst));
+        }
+        if self.agent_run_abort_requested.load(Ordering::SeqCst) {
+            self.finish_cancelled_retry();
+            return Ok(false);
+        }
         if self.is_retryable_error(&message) && self.prepare_retry(&message).await? {
             if self.agent_run_abort_requested.load(Ordering::SeqCst) {
                 self.finish_cancelled_retry();

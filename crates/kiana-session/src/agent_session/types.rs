@@ -283,6 +283,15 @@ pub enum AgentSessionEvent {
         /// 错误文本。
         error_message: String,
     },
+    /// The current run switched to another model after consecutive overload responses.
+    #[serde(rename = "fallback_model_switched")]
+    FallbackModelSwitched {
+        from: String,
+        to: String,
+        reason: String,
+        attempts: u32,
+        warning: String,
+    },
     /// `auto_retry_end`。
     #[serde(rename = "auto_retry_end")]
     AutoRetryEnd {

@@ -154,7 +154,7 @@ impl Core {
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
         let standard_stream_function = wrap_stream_with_session_policy(
-            Arc::clone(&original_stream),
+            reject_cancelled_stream(Arc::clone(&original_stream)),
             !builtin_stream_function,
             Arc::clone(&pending_stream_error),
             Arc::clone(&pending_attestations),
@@ -190,7 +190,7 @@ impl Core {
                 *lock(&guard_subagent_stream) = Arc::clone(&replacement);
                 guard_subagent_builtin.store(builtin, Ordering::SeqCst);
                 wrap_stream_with_session_policy(
-                    replacement,
+                    reject_cancelled_stream(replacement),
                     !builtin,
                     Arc::clone(&guard_error),
                     Arc::clone(&guard_attestations),
@@ -427,6 +427,8 @@ impl Core {
             is_emitting_agent_settled: AtomicBool::new(false),
             overflow_recovery_attempted: AtomicBool::new(false),
             retry_attempt: AtomicU64::new(0),
+            fallback_models_override: Mutex::new(None),
+            fallback_turn: Mutex::default(),
             turn_index: AtomicU64::new(0),
             idle_wait: Mutex::new(Vec::new()),
             last_queue_update: Mutex::new((Vec::new(), Vec::new())),
@@ -984,6 +986,9 @@ impl Core {
     }
 
     pub(super) fn emit(&self, event: AgentSessionEvent) {
+        if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
+            *lock(&self.fallback_turn) = post_run::FallbackTurn::default();
+        }
         dispatch_session_event(&self.event_listeners, event);
     }
 
@@ -1004,4 +1009,17 @@ impl Core {
             follow_up,
         });
     }
+}
+
+fn reject_cancelled_stream(stream: StreamFn) -> StreamFn {
+    Arc::new(move |model, context, options| {
+        if options
+            .as_ref()
+            .and_then(|options| options.base.signal.as_ref())
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Box::pin(async { Err(kiana_ai::AiError::aborted("Request cancelled")) });
+        }
+        stream(model, context, options)
+    })
 }
