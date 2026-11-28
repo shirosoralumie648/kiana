@@ -635,6 +635,7 @@ fn preview_parses_without_touching_files() {
 fn apply_patch_only_routes_to_configured_models() {
     let settings = ApplyPatchSettings {
         models: vec!["gpt-5*".to_string(), "codex*".to_string()],
+        ..Default::default()
     };
     assert_eq!(
         edit_tool_name_for_model(Some("gpt-5.2-codex"), &settings),
@@ -660,6 +661,7 @@ fn apply_patch_only_routes_to_configured_models() {
 fn coding_tool_set_swaps_edit_for_apply_patch_per_model() {
     let settings = ApplyPatchSettings {
         models: vec!["gpt-5*".to_string()],
+        ..Default::default()
     };
     let codex = create_coding_tool_definitions_for_model(
         "/tmp",
@@ -692,6 +694,7 @@ fn coding_tool_set_swaps_edit_for_apply_patch_per_model() {
 fn all_tool_set_keeps_order_when_routing_apply_patch() {
     let settings = ApplyPatchSettings {
         models: vec!["gpt-5*".to_string()],
+        ..Default::default()
     };
     let definitions =
         create_all_tool_definitions_for_model("/tmp", None, Some("gpt-5.2"), &settings, None);
@@ -709,7 +712,9 @@ fn all_tool_set_keeps_order_when_routing_apply_patch() {
             "write",
             "grep",
             "find",
-            "ls"
+            "ls",
+            "notebook_edit",
+            "lsp"
         ]
     );
 }

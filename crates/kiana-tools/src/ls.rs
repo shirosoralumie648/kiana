@@ -107,12 +107,15 @@ pub fn ls_tool_system_prompt_contribution() -> LsToolSystemPromptContribution {
 /// 锁定其字节，改动会导致黄金测试失败。
 pub const LS_TOOL_DESCRIPTION: &str = "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).";
 
-/// `DEFAULT_LIMIT`。
+/// 未配置 `tools.ls.maxEntries` 时的条目数上限。
+pub const DEFAULT_MAX_ENTRIES: usize = 500;
+
+/// 默认条目数上限，采用输入参数的数字类型。
 ///
 /// 500 是**条目数**上限（不是字节数）。用 `f64` 是因为 TS 的 `limit` 是 `number`：
 /// 小数会原样参与 `>=` 比较，并出现在通知文案与 `details.entryLimitReached` 中。
 /// 与 grep 不同，`ls` 不会把 `limit` 夹到 `>= 1`：0 或负数直接得到空输出。
-pub const DEFAULT_LIMIT: f64 = 500.0;
+pub const DEFAULT_LIMIT: f64 = DEFAULT_MAX_ENTRIES as f64;
 
 /// `Number.MAX_SAFE_INTEGER`（2^53 - 1）；它会原样进 `details.truncation.maxLines`。
 ///
@@ -210,6 +213,8 @@ pub struct LsToolOptions {
     pub operations: Option<Arc<dyn LsOperations>>,
     /// 检查目录与条目路径。
     pub path_filter: Option<PathFilter>,
+    /// 工具调用未提供 limit 时使用的条目数上限。
+    pub max_entries: Option<usize>,
 }
 
 // 手写 Debug：`dyn LsOperations` 本身不实现 Debug，这里只报告是否配置了自定义操作。
@@ -219,6 +224,7 @@ impl std::fmt::Debug for LsToolOptions {
             .debug_struct("LsToolOptions")
             .field("operations", &self.operations.is_some())
             .field("path_filter", &self.path_filter.is_some())
+            .field("max_entries", &self.max_entries)
             .finish()
     }
 }
@@ -280,6 +286,7 @@ struct LsExecute {
     /// 目录枚举实现；缺省时使用 `LocalLsOperations`。
     operations: Option<Arc<dyn LsOperations>>,
     path_filter: Option<PathFilter>,
+    max_entries: usize,
 }
 
 // `ToolDefinitionExecute::execute` 的通用契约见 kiana-ext-api：`params` 由 agent loop
@@ -332,10 +339,10 @@ impl LsExecute {
         input: LsToolInput,
         ctx: &Arc<dyn ExtensionToolContextApi>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
-        // 阶段 1：解析目录与上限。`path` 缺省 "."；`limit` 缺省 500，不取整、不夹取。
+        // 阶段 1：解析目录与上限。`path` 缺省 "."；显式 `limit` 优先于配置默认值。
         let cwd = effective_cwd(ctx, &self.cwd);
         let dir_path: PathBuf = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
-        let effective_limit = input.limit.unwrap_or(DEFAULT_LIMIT);
+        let effective_limit = input.limit.unwrap_or(self.max_entries as f64);
         if self
             .path_filter
             .as_ref()
@@ -555,6 +562,7 @@ pub fn create_ls_tool_definition(
             cwd: cwd.into(),
             operations: options.operations,
             path_filter: options.path_filter,
+            max_entries: options.max_entries.unwrap_or(DEFAULT_MAX_ENTRIES),
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

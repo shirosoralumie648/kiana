@@ -40,8 +40,7 @@
 //!   `limit ?? 1000`；`details.resultLimitReached` 也写这个未取整值。
 //! - `details` 的键序固定为 `resultLimitReached` → `truncation`（TS 的赋值顺序），
 //!   因此这里手工构造 `serde_json::Map`，而不是序列化 `FindToolDetails` 结构体。
-//! - 只有 fd 分支的 limit 通知带 `Use limit=... for more` 提示；自定义分支不带
-//!   （由 `build_result` 的 `limit_notice_has_hint` 参数区分）。
+//! - 条目上限在排序后应用，通知带 `Use limit=... for more` 提示。
 //!
 //! # 注意事项
 //!
@@ -54,8 +53,10 @@
 //! - `FIND_TOOL_DESCRIPTION`、schema 与通知文案都是逐字契约，改动会破坏与 TS 的
 //!   输出对齐（集成测试与黄金文件会失败）。
 
-use std::path::Path;
+use std::collections::BinaryHeap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use kiana_agent_core::{AgentTool, AgentToolError, AgentToolResult};
@@ -98,6 +99,9 @@ pub(crate) fn path_passes_filter(filter: &PathFilter, root: &Path, path: &Path) 
 /// 中（`kiana-ext-api` 的 `FindToolDetails` 文档与集成测试
 /// `fd_argv_skips_full_path_for_basename_patterns` 都锁定了这一点）。
 pub const DEFAULT_LIMIT: f64 = 1000.0;
+
+/// 默认最多为这么多匹配项读取修改时间。
+pub const DEFAULT_MAX_SCAN_ENTRIES: usize = 10_000;
 
 /// `Number.MAX_SAFE_INTEGER`（`truncateHead(..., { maxLines })` 的「无行限制」值）。
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -645,22 +649,20 @@ pub fn find_parameters_schema() -> JsonValue {
 
 /// `FindOperations.glob` 的选项（TS 的内联对象 `{ ignore, limit }`）。
 ///
-/// 只由自定义分支 `run_custom` 构造：`ignore` 固定为 `**/node_modules/**` 与
-/// `**/.git/**`，`limit` 是未取整的 `limit ?? 1000`。是否真的按这两个值裁剪结果由
-/// [`FindOperations`] 的实现决定，本工具不会二次裁剪（超出 `limit` 的结果仍会全部
-/// 展示，只在通知与 details 里标明达到上限）。
+/// `ignore` 固定为 `**/node_modules/**` 与 `**/.git/**`。工具需要完整候选集
+/// 来过滤并排序，因此传入正无穷作为 `limit`。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FindGlobOptions {
     /// 要忽略的 glob。
     pub ignore: Vec<String>,
-    /// 结果上限（TS 的 `number`，未取整）。
+    /// 候选项上限。正无穷表示返回所有匹配项。
     pub limit: f64,
 }
 
 /// 可插拔的文件查找操作（例如把搜索委托给远端系统）。
 ///
 /// `find` 工具只在 [`FindToolOptions::operations`] 为 `Some` 时使用本 trait；默认
-/// 分支不经过它，直接 spawn `fd`。两个方法都在搜索根经 `resolve_to_cwd` 解析之后调用：
+/// 分支不经过它，直接 spawn `fd`。搜索根经 `resolve_to_cwd` 解析后：
 ///
 /// - [`FindOperations::exists`] 先执行，返回 `false` 时工具报
 ///   `Path not found: <搜索根>`；
@@ -683,6 +685,16 @@ pub trait FindOperations: Send + Sync {
         cwd: &Path,
         options: FindGlobOptions,
     ) -> Result<Vec<String>, ToolOperationError>;
+
+    /// 获取匹配项的修改时间。远端实现可覆盖此方法。
+    /// 缺少修改时间的路径按字典序排在已知时间的路径之后。
+    async fn modified(&self, absolute_path: &Path) -> Option<SystemTime> {
+        modified_time(absolute_path).await
+    }
+}
+
+async fn modified_time(path: &Path) -> Option<SystemTime> {
+    tokio::fs::metadata(path).await.ok()?.modified().ok()
 }
 
 /// 默认操作：本地文件系统 + fd。
@@ -713,16 +725,55 @@ impl FindOperations for LocalFindOperations {
     }
 }
 
+/// 查找结果的排序方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FindSortOrder {
+    /// 修改时间倒序，时间相同时按路径升序。
+    #[default]
+    Mtime,
+    /// 路径字典序。
+    Path,
+}
+
+/// 解析 `tools.find.sort`，返回排序方式与可选的配置诊断。
+pub fn parse_find_sort(raw: Option<&str>) -> (FindSortOrder, Option<String>) {
+    match raw {
+        None | Some("mtime") => (FindSortOrder::Mtime, None),
+        Some("path") => (FindSortOrder::Path, None),
+        Some(value) => (
+            FindSortOrder::Mtime,
+            Some(format!(
+                "Invalid tools.find.sort {value:?}. Expected \"mtime\" or \"path\". Using \"mtime\"."
+            )),
+        ),
+    }
+}
+
 /// `FindToolOptions`。
 ///
 /// `operations: Some` 会整体切换到自定义分支（不再解析或启动 `fd`）；`None` 是默认的
-/// 本地 `fd` 分支。`Default` 派生给出的就是 `None`。
-#[derive(Clone, Default)]
+/// 本地 `fd` 分支。
+#[derive(Clone)]
 pub struct FindToolOptions {
     /// 自定义查找操作。默认本地文件系统 + fd。
     pub operations: Option<Arc<dyn FindOperations>>,
     /// 检查搜索根与结果路径。
     pub path_filter: Option<PathFilter>,
+    /// 匹配项的排序方式。
+    pub sort: FindSortOrder,
+    /// 超过此数量后跳过 stat，按路径字典序返回结果。
+    pub max_scan_entries: usize,
+}
+
+impl Default for FindToolOptions {
+    fn default() -> Self {
+        Self {
+            operations: None,
+            path_filter: None,
+            sort: FindSortOrder::default(),
+            max_scan_entries: DEFAULT_MAX_SCAN_ENTRIES,
+        }
+    }
 }
 
 impl std::fmt::Debug for FindToolOptions {
@@ -731,17 +782,14 @@ impl std::fmt::Debug for FindToolOptions {
             .debug_struct("FindToolOptions")
             .field("operations", &self.operations.is_some())
             .field("path_filter", &self.path_filter.is_some())
+            .field("sort", &self.sort)
+            .field("max_scan_entries", &self.max_scan_entries)
             .finish()
     }
 }
 
-/// `limit ?? DEFAULT_LIMIT`（未取整）。
-///
-/// 不做范围校验：负数与 `0` 不会被拦截，会使 `lines.len() >= effective_limit`
-/// 恒真，通知、`details` 与（fd 分支的）`--max-results` 文本里都会原样出现。
-/// `NaN` 与 `±Infinity` 无法经 JSON 传入（serde_json 的数字必为有限值）；即便传入，
-/// 该比较也恒假，只会出现在 `--max-results` 文本里，不会产生通知或 `details`。
-/// 与 TS 的 `??` 一致，只有 `None` 才回落到默认值。
+/// 保留原始 limit，供提示、details 和路径模式的 fd 参数使用。
+/// 本地截断时向上取整，保持与条目数做 `>= limit` 比较的语义。
 fn effective_limit(limit: Option<f64>) -> f64 {
     limit.unwrap_or(DEFAULT_LIMIT)
 }
@@ -789,34 +837,30 @@ fn text_block(text: impl Into<String>) -> UserContentBlock {
     })
 }
 
-/// 结果文本 + details 的公共尾部（两条分支的 notices 只有 fd 的 limit 文案不同）。
+/// 结果文本与 details 的公共尾部。
 ///
 /// details 的键序固定为 `resultLimitReached` → `truncation`（当前稳定契约，改动需同步测试）。
 /// `FindToolDetails` 的字段序恰好相反，因此这里手工构造 JSON 对象（结构体定义在冻结契约
 /// `kiana-ext-api`，不改其字段序）。
 ///
-/// # 参数与截断
-///
-/// - `lines`：已经相对化、按 fd/自定义操作输出顺序排列的结果行。
-/// - `effective_limit`：未取整的 `limit ?? 1000`。
-/// - `limit_notice_has_hint`：fd 分支传 `true`（通知带 `Use limit=... for more`），
-///   自定义分支传 `false`。
-///
 /// 截断参数是 `max_lines = MAX_SAFE_INTEGER`、`max_bytes = None`（即默认 50 KiB）：
 /// 行数上限实际关闭，只有字节上限会触发截断，因此通知里固定写
-/// `DEFAULT_MAX_BYTES` 对应的 `50.0KB`。`limit` 本身不在这里裁剪——超出上限的行
-/// 仍会全部输出，`limit` 只影响通知与 `details`；真正的条目数限制由 fd 的
-/// `--max-results` 或自定义操作实现负责。
+/// `DEFAULT_MAX_BYTES` 对应的 `50.0KB`。条目数上限已在排序后应用。
 ///
 /// `details` 为空时返回 `JsonValue::Null`（黄金文件 `find_fd` / `find_custom_glob_root`
 /// 的 `details` 就是 `null`），而不是空对象。
 fn build_result(
     lines: &[String],
     effective_limit: f64,
-    limit_notice_has_hint: bool,
+    matched: usize,
+    scan_limit: Option<usize>,
 ) -> AgentToolResult<JsonValue> {
-    let result_limit_reached = (lines.len() as f64) >= effective_limit;
-    let raw_output = lines.join("\n");
+    let result_limit_reached = (matched as f64) >= effective_limit;
+    let raw_output = if matched == 0 {
+        "No files found matching pattern".to_string()
+    } else {
+        lines.join("\n")
+    };
     let truncation = truncate_head(
         &raw_output,
         &TruncationOptions {
@@ -827,19 +871,12 @@ fn build_result(
     let mut output = truncation.content.clone();
     let mut details = serde_json::Map::new();
     let mut notices: Vec<String> = Vec::new();
-    if result_limit_reached {
-        if limit_notice_has_hint {
-            notices.push(format!(
-                "{} results limit reached. Use limit={} for more, or refine pattern",
-                js_number(effective_limit),
-                js_number(effective_limit * 2.0)
-            ));
-        } else {
-            notices.push(format!(
-                "{} results limit reached",
-                js_number(effective_limit)
-            ));
-        }
+    if matched > 0 && result_limit_reached {
+        notices.push(format!(
+            "{} results limit reached. Use limit={} for more, or refine pattern",
+            js_number(effective_limit),
+            js_number(effective_limit * 2.0)
+        ));
         details.insert(
             "resultLimitReached".to_string(),
             js_number_value(effective_limit),
@@ -853,6 +890,11 @@ fn build_result(
         if let Ok(value) = serde_json::to_value(&truncation) {
             details.insert("truncation".to_string(), value);
         }
+    }
+    if let Some(scan_limit) = scan_limit {
+        notices.push(format!(
+            "Find exceeded tools.find.maxScanEntries ({scan_limit}). Skipped modification-time scan and applied the result limit in path order"
+        ));
     }
     if !notices.is_empty() {
         output.push_str(&format!("\n\n[{}]", notices.join(". ")));
@@ -883,8 +925,13 @@ fn js_number_value(value: f64) -> JsonValue {
 /// 操作，`None` 直接 spawn `fd`。
 struct FindExecute {
     cwd: String,
-    operations: Option<Arc<dyn FindOperations>>,
-    path_filter: Option<PathFilter>,
+    options: FindToolOptions,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FindMatch {
+    display: String,
+    absolute: PathBuf,
 }
 
 impl ToolDefinitionExecute for FindExecute {
@@ -923,6 +970,40 @@ impl ToolDefinitionExecute for FindExecute {
 }
 
 impl FindExecute {
+    async fn ordered_result(
+        &self,
+        mut paths: Vec<FindMatch>,
+        matched: usize,
+        signal: Option<&CancellationToken>,
+        effective_limit: f64,
+    ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+        let scan_limit = (self.options.sort == FindSortOrder::Mtime
+            && matched > self.options.max_scan_entries)
+            .then_some(self.options.max_scan_entries);
+        if self.options.sort == FindSortOrder::Mtime && scan_limit.is_none() {
+            let mut by_mtime = Vec::with_capacity(paths.len());
+            for path in paths {
+                let stat = async {
+                    match &self.options.operations {
+                        Some(operations) => operations.modified(&path.absolute).await,
+                        None => modified_time(&path.absolute).await,
+                    }
+                };
+                let Some(mtime) = abortable(stat, signal).await else {
+                    return Err(tool_error("Operation aborted"));
+                };
+                by_mtime.push((std::cmp::Reverse(mtime), path));
+            }
+            by_mtime.sort_unstable();
+            paths = by_mtime.into_iter().map(|(_, path)| path).collect();
+        } else {
+            paths.sort_unstable();
+        }
+        paths.truncate(effective_limit.ceil() as usize);
+        let lines: Vec<_> = paths.into_iter().map(|path| path.display).collect();
+        Ok(build_result(&lines, effective_limit, matched, scan_limit))
+    }
+
     async fn run(
         &self,
         input: FindToolInput,
@@ -934,6 +1015,7 @@ impl FindExecute {
         let cwd = crate::read::effective_cwd(ctx, &self.cwd);
         let search_path = resolve_to_cwd(input.path.as_deref().unwrap_or("."), &cwd);
         if self
+            .options
             .path_filter
             .as_ref()
             .is_some_and(|filter| !filter(&search_path))
@@ -945,7 +1027,7 @@ impl FindExecute {
 
         // 分支条件是「调用方是否提供了自定义操作」（TS 的 `customOps?.glob`），
         // 不是 `ops.glob` 是否存在——默认占位 glob 永远不会被调用。
-        if let Some(operations) = &self.operations {
+        if let Some(operations) = &self.options.operations {
             return self
                 .run_custom(operations, &input, &search_path, signal, effective_limit)
                 .await;
@@ -980,10 +1062,12 @@ impl FindExecute {
                 let mut inside_git_repo = false;
                 let mut current = search_path.clone();
                 // 从搜索根沿父链逐级检查 `.git`，直到 `parent()` 为 None 或不再变化
-                // （文件系统根）。`path_exists` 只要求 metadata 成功，因此目录形式的
-                // `.git` 与 gitfile 都算命中。
+                // （文件系统根）。Git 目录应包含 HEAD，工作树则使用 .git 文件。
                 loop {
-                    if path_exists(current.join(".git")).await {
+                    let marker = current.join(".git");
+                    if let Ok(metadata) = tokio::fs::metadata(&marker).await
+                        && (metadata.is_file() || path_exists(marker.join("HEAD")).await)
+                    {
                         inside_git_repo = true;
                         break;
                     }
@@ -1005,13 +1089,16 @@ impl FindExecute {
         if !inside_git_repo {
             args.push("--no-require-git".to_string());
         }
-        if self.path_filter.is_some() {
-            // 路径可以包含换行与回车。使用 NUL 分隔，直到收集到足够的可见结果。
+        let filtered = self.options.path_filter.is_some();
+        if filtered {
+            // NUL 分隔避免路径中的换行被解释为另一个待检查的路径。
             args.push("--print0".to_string());
-        } else {
+        }
+        if self.options.sort == FindSortOrder::Path {
             // 未取整的 limit 原样交给 fd（例如 2.5 → `--max-results 2.5`）。
+            // 需要先过滤路径时，用 fd 的 0（不限候选项），避免不可见的路径占用配额。
             args.push("--max-results".to_string());
-            args.push(js_number(effective_limit));
+            args.push(js_number(if filtered { 0.0 } else { effective_limit }));
         }
 
         // fd --glob 默认只匹配 basename；含 `/` 的模式需要 --full-path，并补 `**/` 前缀。
@@ -1063,9 +1150,15 @@ impl FindExecute {
             .take()
             .ok_or_else(|| tool_error("Failed to run fd: stdout is unavailable"))?;
         let mut lines = LossyLines::new(tokio::io::BufReader::new(stdout));
-        let mut raw_lines: Vec<String> = Vec::new();
-        let filtered = self.path_filter.is_some();
-        let mut reached_limit = false;
+        let path_module = platform_path_module();
+        let output_limit = effective_limit.ceil() as usize;
+        // 收齐 stdout；超限后只需保留路径序最小的候选项。
+        let retain_limit = match self.options.sort {
+            FindSortOrder::Mtime => self.options.max_scan_entries.max(output_limit),
+            FindSortOrder::Path => output_limit,
+        };
+        let mut candidates = BinaryHeap::new();
+        let mut matched = 0usize;
         // 没有 signal 时用 pending() 占位，让 select! 的两个分支形状统一。
         let abort = async {
             match signal {
@@ -1091,19 +1184,39 @@ impl FindExecute {
                 line = lines.next_bytes(filtered) => {
                     match line {
                         Ok(Some(line)) => {
-                            if let Some(filter) = &self.path_filter {
-                                let Ok(path) = String::from_utf8(line) else { continue; };
-                                if path.is_empty() || !path_passes_filter(filter, &search_path, Path::new(&path)) {
+                            let raw = String::from_utf8_lossy(&line);
+                            let path = if let Some(filter) = &self.options.path_filter {
+                                if std::str::from_utf8(&line).is_err()
+                                    || !path_passes_filter(filter, &search_path, Path::new(raw.as_ref()))
+                                {
                                     continue;
                                 }
-                                raw_lines.push(path);
-                                if effective_limit > 0.0 && raw_lines.len() as f64 >= effective_limit {
-                                    reached_limit = true;
-                                    let _ = child.start_kill();
-                                    break;
-                                }
+                                raw.as_ref()
                             } else {
-                                raw_lines.push(String::from_utf8_lossy(&line).into_owned());
+                                kiana_json::js_string::js_trim(&raw)
+                            };
+                            if path.is_empty() {
+                                continue;
+                            }
+                            matched += 1;
+                            // 格式化后的路径只用于排序与显示，stat 使用 fd 原始路径。
+                            #[cfg(unix)]
+                            let original = {
+                                use std::os::unix::ffi::OsStrExt;
+                                std::ffi::OsStr::from_bytes(&line)
+                            };
+                            #[cfg(not(unix))]
+                            let original = std::ffi::OsStr::new(raw.as_ref());
+                            let path = FindMatch {
+                                display: relativize_find_result_path(path, &search_path_text, path_module),
+                                absolute: search_path.join(original),
+                            };
+                            if candidates.len() < retain_limit {
+                                candidates.push(path);
+                            } else if let Some(mut largest) = candidates.peek_mut()
+                                && path < *largest
+                            {
+                                *largest = path;
                             }
                         }
                         Ok(None) | Err(_) => break,
@@ -1134,11 +1247,8 @@ impl FindExecute {
         }
 
         let exit_code = status.ok().and_then(|status| status.code());
-        let has_output =
-            raw_lines.len() > 1 || raw_lines.first().is_some_and(|line| !line.is_empty());
-        if !reached_limit && exit_code != Some(0) {
-            // 非 0 退出时先算出错误文案，但只有完全没输出时才返回错误：
-            // 有 stdout 就保留部分结果（测试 `fd_error_with_output_keeps_the_results`）。
+        if matched == 0 && exit_code != Some(0) {
+            // 有匹配的 stdout 就保留部分结果（`fd_error_with_output_keeps_the_results`）。
             // 文案优先用 JS trim 后非空的 stderr，否则用退出码；被信号杀死时没有
             // code，显示 `fd exited with code null`。
             let stderr = kiana_json::js_string::js_trim(&stderr);
@@ -1147,45 +1257,11 @@ impl FindExecute {
             } else {
                 format!("fd exited with code {}", js_exit_code(exit_code))
             };
-            if !has_output {
-                return Err(tool_error(error_message));
-            }
-        }
-        // 结果文本为空（没有读到行，或只有恰好一个空行——join 后都是空串）：
-        // 返回固定的空结果文案，details 为 null。
-        if !has_output {
-            return Ok(AgentToolResult {
-                content: vec![text_block("No files found matching pattern")],
-                details: JsonValue::Null,
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            });
+            return Err(tool_error(error_message));
         }
 
-        let path_module = platform_path_module();
-        let mut relativized: Vec<String> = Vec::new();
-        // 逐行清洗：去掉行尾残余 `\r`，再做 JS `trim`（会去掉包括部分 Unicode 空白
-        // 在内的 JS 空白字符），空行跳过。相对化保持 fd 的输出顺序：
-        // `relativize_find_result_path` 对相对路径原样保留，对绝对路径按搜索根计算。
-        for raw_line in &raw_lines {
-            let line = if filtered {
-                raw_line.as_str()
-            } else {
-                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                kiana_json::js_string::js_trim(line)
-            };
-            if line.is_empty() {
-                continue;
-            }
-            relativized.push(relativize_find_result_path(
-                line,
-                &search_path_text,
-                path_module,
-            ));
-        }
-        Ok(build_result(&relativized, effective_limit, true))
+        self.ordered_result(candidates.into_vec(), matched, signal, effective_limit)
+            .await
     }
 
     async fn run_custom(
@@ -1212,15 +1288,14 @@ impl FindExecute {
         if signal.is_some_and(CancellationToken::is_cancelled) {
             return Err(tool_error("Operation aborted"));
         }
-        // ignore 固定为 node_modules/.git；limit 原样交给实现。工具不按 limit 裁剪
-        // 返回值，超出上限只在 build_result 里报告（见 FindGlobOptions 的文档）。
+        // 先收齐候选项，随后按可见性、排序和条目上限处理。
         let mut results = match abortable(
             operations.glob(
                 &input.pattern,
                 search_path,
                 FindGlobOptions {
                     ignore: vec!["**/node_modules/**".to_string(), "**/.git/**".to_string()],
-                    limit: effective_limit,
+                    limit: f64::INFINITY,
                 },
             ),
             signal,
@@ -1234,28 +1309,20 @@ impl FindExecute {
         if signal.is_some_and(CancellationToken::is_cancelled) {
             return Err(tool_error("Operation aborted"));
         }
-        if let Some(filter) = &self.path_filter {
+        if let Some(filter) = &self.options.path_filter {
             results.retain(|path| path_passes_filter(filter, search_path, Path::new(path)));
         }
-        // 空结果与 fd 分支共用同一文案，details 为 null。
-        if results.is_empty() {
-            return Ok(AgentToolResult {
-                content: vec![text_block("No files found matching pattern")],
-                details: JsonValue::Null,
-                structured_content: None,
-                usage: None,
-                is_error: None,
-                terminate: None,
-            });
-        }
         let path_module = platform_path_module();
-        let relativized: Vec<String> = results
+        let matched = results.len();
+        let relativized = results
             .iter()
-            .map(|path| relativize_find_result_path(path, &search_path_text, path_module))
+            .map(|path| FindMatch {
+                display: relativize_find_result_path(path, &search_path_text, path_module),
+                absolute: search_path.join(path),
+            })
             .collect();
-        // 自定义分支的 limit 通知不带 `Use limit=...` 提示（测试
-        // `custom_operations_limit_notice_has_no_hint`）。
-        Ok(build_result(&relativized, effective_limit, false))
+        self.ordered_result(relativized, matched, signal, effective_limit)
+            .await
     }
 }
 
@@ -1301,8 +1368,7 @@ pub fn create_find_tool_definition(
         execution_mode: None,
         execute: Arc::new(FindExecute {
             cwd: cwd.into(),
-            operations: options.operations,
-            path_filter: options.path_filter,
+            options,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

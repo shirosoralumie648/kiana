@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use kiana_ai::types::JsonValue;
 use kiana_ext_api::tool_types::ToolDefinition;
 use kiana_tools::find::{
-    FindGlobOptions, FindOperations, FindToolOptions, POSIX_PATH, WINDOWS_PATH,
+    FindGlobOptions, FindOperations, FindSortOrder, FindToolOptions, POSIX_PATH, WINDOWS_PATH,
     create_find_tool_definition, find_tool_system_prompt_contribution, relativize_find_result_path,
 };
 use kiana_tools::read::ToolOperationError;
@@ -253,7 +253,7 @@ async fn relativizes_custom_glob_results_against_a_root_search_path() {
 }
 
 #[tokio::test]
-async fn custom_operations_limit_notice_has_no_hint() {
+async fn custom_operations_enforce_the_result_limit() {
     let temp = TempDir::new().expect("temp");
     let definition = find_definition(
         temp.path().to_string_lossy().into_owned(),
@@ -274,10 +274,11 @@ async fn custom_operations_limit_notice_has_no_hint() {
     )
     .await
     .expect("execute");
-    let expected = &golden()["find_custom_limit"];
-    assert_eq!(text_output(&result), expected["text"].as_str().unwrap());
-    assert_eq!(details(&result), expected["details"]);
-    assert!(!text_output(&result).contains("Use limit="));
+    assert_eq!(
+        text_output(&result),
+        "a.txt\nb.txt\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]"
+    );
+    assert_eq!(details(&result), json!({ "resultLimitReached": 2 }));
 }
 
 #[tokio::test]
@@ -406,9 +407,11 @@ async fn fd_branch_reports_the_limit_with_a_hint() {
         },
     )
     .await;
-    let expected = &golden()["find_fd_limit"];
-    assert_eq!(text_output(&result), expected["text"].as_str().unwrap());
-    assert_eq!(details(&result), expected["details"]);
+    assert_eq!(
+        text_output(&result),
+        "alpha.txt\nbeta.txt\n\n[2 results limit reached. Use limit=4 for more, or refine pattern]"
+    );
+    assert_eq!(details(&result), json!({ "resultLimitReached": 2 }));
 }
 
 #[tokio::test]
@@ -441,8 +444,6 @@ async fn fd_argv_uses_full_path_and_double_star_for_slash_patterns() {
         "--color=never",
         "--hidden",
         "--no-require-git",
-        "--max-results",
-        "1000",
         "--full-path",
         "--",
         "**/src/**/*.spec.ts",
@@ -458,7 +459,13 @@ async fn fd_argv_uses_full_path_and_double_star_for_slash_patterns() {
 async fn fd_argv_skips_full_path_for_basename_patterns() {
     let temp = TempDir::new().expect("temp");
     let argv_file = temp.path().join("argv.txt");
-    let definition = find_definition(temp.path().to_string_lossy().into_owned(), None);
+    let definition = create_find_tool_definition(
+        temp.path().to_string_lossy(),
+        Some(FindToolOptions {
+            sort: FindSortOrder::Path,
+            ..Default::default()
+        }),
+    );
     with_fake_tool(
         "fd",
         FAKE_FD,
@@ -498,6 +505,7 @@ async fn fd_argv_skips_full_path_for_basename_patterns() {
 async fn fd_argv_drops_no_require_git_inside_a_git_repository() {
     let temp = TempDir::new().expect("temp");
     std::fs::create_dir_all(temp.path().join(".git")).expect("mkdir .git");
+    std::fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("git HEAD");
     let argv_file = temp.path().join("argv.txt");
     let definition = find_definition(temp.path().to_string_lossy().into_owned(), None);
     with_fake_tool(
@@ -583,7 +591,7 @@ async fn fd_output_with_invalid_utf8_is_decoded_lossily_and_fully_read() {
             || async {
                 execute(
                     &definition,
-                    json!({ "pattern": "*.txt" }),
+                    json!({ "pattern": "*.txt", "limit": 6000 }),
                     &TestContext::new(temp.path()),
                 )
                 .await
@@ -606,6 +614,7 @@ async fn fd_output_with_invalid_utf8_is_decoded_lossily_and_fully_read() {
         output.len(),
         &output[output.len().saturating_sub(200)..]
     );
+    assert!(output.contains("tools.find.maxScanEntries (10000)"));
 }
 
 /// 回归：details 的键序须与 TS 的赋值顺序一致（`resultLimitReached` → `truncation`），
@@ -621,7 +630,7 @@ async fn details_key_order_matches_ts_when_limit_and_truncation_both_hit() {
         || async {
             execute(
                 &definition,
-                json!({ "pattern": "*.txt", "limit": 5 }),
+                json!({ "pattern": "*.txt", "limit": 9 }),
                 &TestContext::new(temp.path()),
             )
             .await
@@ -634,7 +643,7 @@ async fn details_key_order_matches_ts_when_limit_and_truncation_both_hit() {
         details.keys().map(String::as_str).collect::<Vec<_>>(),
         ["resultLimitReached", "truncation"]
     );
-    assert_eq!(details["resultLimitReached"], json!(5));
+    assert_eq!(details["resultLimitReached"], json!(9));
 }
 
 /// 自定义操作还 pending 时中止必须立即 reject（TS 在 execute 开头就注册 onAbort）。

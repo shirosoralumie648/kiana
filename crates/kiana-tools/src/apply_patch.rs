@@ -77,8 +77,9 @@ use crate::index::streaming_parser::{
 };
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
-    LineRange, ReadStateRegistry, ToolOperationError, effective_cwd, read_file_bytes,
-    sandbox_denied_error, write_file_bytes,
+    LineRange, PriorReadStatus, ReadStateRegistry, ToolOperationError, effective_cwd,
+    file_changed_since_read_error, prior_read_verification_error, read_before_write_error,
+    read_file_bytes, read_not_text_error, sandbox_denied_error, write_file_bytes,
 };
 
 /// `apply_patch` 工具名（不在 [`crate::index::ToolName`] 的 8 个内置工具里，按模型路由
@@ -152,13 +153,25 @@ pub fn prepare_apply_patch_arguments(args: &mut JsonValue) -> Option<JsonValue> 
     }
 }
 
-/// `tools.apply_patch.models` 配置。
+const FREEFORM_DIAGNOSTIC: &str =
+    "tools.applyPatch.freeform is not implemented yet. apply_patch still uses the patch schema.";
+
+/// `tools.applyPatch` 配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyPatchSettings {
     /// 允许看到 apply_patch 的模型 id 模式（大小写不敏感，支持 `*` 通配）。
     #[serde(default)]
     pub models: Vec<String>,
+    /// 是否要求先读取已有文件。
+    #[serde(default, alias = "require_read")]
+    pub require_read: bool,
+    /// 请求 freeform 输入。当前工具仍使用 patch schema。
+    #[serde(default)]
+    pub freeform: bool,
+    /// 解析时产生的配置诊断。
+    #[serde(skip)]
+    pub diagnostics: Vec<String>,
 }
 
 impl ApplyPatchSettings {
@@ -172,8 +185,14 @@ impl ApplyPatchSettings {
     /// 从配置 JSON 读取。
     ///
     /// 接受 `{ "tools": { "apply_patch": { "models": [...] } } }`、
-    /// `{ "tools": { "applyPatch": ... } }` 以及顶层的 `apply_patch`/`applyPatch`。
+    /// `{ "tools": { "applyPatch": ... } }`、直接模型数组以及顶层的
+    /// `apply_patch` / `applyPatch`。
     pub fn from_config(config: &JsonValue) -> Self {
+        Self::from_config_with_diagnostics(config)
+    }
+
+    /// 读取配置，将无效值及尚未支持的选项记录到 `diagnostics`。
+    pub fn from_config_with_diagnostics(config: &JsonValue) -> Self {
         let object = config.as_object();
         let value = object
             .and_then(|root| root.get("tools"))
@@ -182,24 +201,57 @@ impl ApplyPatchSettings {
             .or_else(|| {
                 object.and_then(|root| root.get("apply_patch").or_else(|| root.get("applyPatch")))
             });
-        let Some(value) = value else {
-            return Self::default();
-        };
-        match serde_json::from_value::<Self>(value.clone()) {
-            Ok(settings) => settings,
-            Err(_) => {
-                // 也接受直接给数组 `tools.apply_patch: ["gpt-5*"]`。
-                match value {
-                    JsonValue::Array(items) => Self {
-                        models: items
-                            .iter()
-                            .filter_map(JsonValue::as_str)
-                            .map(ToString::to_string)
-                            .collect(),
-                    },
-                    _ => Self::default(),
+        let mut settings = Self::default();
+        match value {
+            Some(JsonValue::Object(fields)) => {
+                if let Some(models) = fields.get("models") {
+                    match serde_json::from_value::<Vec<String>>(models.clone()) {
+                        Ok(models) => settings.models = models,
+                        Err(_) => settings.diagnostics.push(
+                            "Invalid tools.applyPatch.models: expected an array of strings."
+                                .to_string(),
+                        ),
+                    }
                 }
+                let require_read = fields
+                    .get("requireRead")
+                    .or_else(|| fields.get("require_read"));
+                settings.require_read =
+                    config_bool(require_read, "requireRead", &mut settings.diagnostics);
+                settings.freeform = config_bool(
+                    fields.get("freeform"),
+                    "freeform",
+                    &mut settings.diagnostics,
+                );
             }
+            Some(JsonValue::Array(items)) => {
+                settings.models = items
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            Some(_) => settings
+                .diagnostics
+                .push("Invalid tools.applyPatch: expected an object or a model array.".to_string()),
+            None => {}
+        }
+        if settings.freeform {
+            settings.diagnostics.push(FREEFORM_DIAGNOSTIC.to_string());
+        }
+        settings
+    }
+}
+
+fn config_bool(value: Option<&JsonValue>, field: &str, diagnostics: &mut Vec<String>) -> bool {
+    match value {
+        None => false,
+        Some(JsonValue::Bool(enabled)) => *enabled,
+        Some(_) => {
+            diagnostics.push(format!(
+                "Invalid tools.applyPatch.{field}: expected a boolean."
+            ));
+            false
         }
     }
 }
@@ -328,10 +380,23 @@ pub struct ApplyPatchToolOptions {
     pub operations: Option<Arc<dyn ApplyPatchOperations>>,
     /// 写入门禁使用的执行策略；`None` 时按执行期 cwd 从环境构造。
     pub execution_policy: Option<Arc<ExecutionPolicy>>,
-    /// 写成功后的读记录表。
+    /// 写入门槛及写成功后更新使用的读记录表。
     pub read_state: Option<Arc<ReadStateRegistry>>,
     /// 解析严格度；默认 lenient。
     pub parse_mode: Option<ParseMode>,
+    /// 是否要求先读取已有文件，默认关闭。
+    pub require_read: Option<bool>,
+    /// 接受 freeform 配置；诊断由 `ApplyPatchSettings` 提供。
+    pub freeform: Option<bool>,
+}
+
+impl ApplyPatchToolOptions {
+    /// 用配置补齐调用方未指定的选项。
+    pub fn with_settings(mut self, settings: &ApplyPatchSettings) -> Self {
+        self.require_read.get_or_insert(settings.require_read);
+        self.freeform.get_or_insert(settings.freeform);
+        self
+    }
 }
 
 impl std::fmt::Debug for ApplyPatchToolOptions {
@@ -342,6 +407,8 @@ impl std::fmt::Debug for ApplyPatchToolOptions {
             .field("execution_policy", &self.execution_policy.is_some())
             .field("read_state", &self.read_state.is_some())
             .field("parse_mode", &self.parse_mode)
+            .field("require_read", &self.require_read)
+            .field("freeform", &self.freeform)
             .finish()
     }
 }
@@ -374,6 +441,7 @@ struct ApplyPatchExecute {
     execution_policy: Option<Arc<ExecutionPolicy>>,
     read_state: Arc<ReadStateRegistry>,
     parse_mode: ParseMode,
+    require_read: bool,
 }
 
 impl ToolDefinitionExecute for ApplyPatchExecute {
@@ -430,11 +498,20 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
             };
             throw_if_aborted()?;
 
+            let read_paths = self.require_read.then(|| paths.clone());
             let result = with_locks(paths, || {
-                Box::pin(async move { self.apply(&policy, &cwd, &hunks).await })
+                Box::pin(async move {
+                    if let Some(read_paths) = read_paths {
+                        for path in read_paths {
+                            self.require_prior_read(&path).await?;
+                        }
+                    }
+                    self.apply(&policy, &cwd, &hunks)
+                        .await
+                        .map_err(|error| apply_error(error.to_string()))
+                })
             })
-            .await
-            .map_err(|error| apply_error(error.to_string()))?;
+            .await?;
             // 写盘已经完成：此时如果用户取消，返回错误会让模型重发同一个 patch（并因
             // 目标已存在/上下文过期失败）。取消只阻止**尚未开始**的写入。
             Ok(result)
@@ -443,6 +520,26 @@ impl ToolDefinitionExecute for ApplyPatchExecute {
 }
 
 impl ApplyPatchExecute {
+    async fn require_prior_read(&self, path: &Path) -> Result<(), AgentToolError> {
+        let metadata = self
+            .operations
+            .metadata(path)
+            .await
+            .map_err(|error| apply_error(error.message))?;
+        if !metadata.exists || !metadata.is_file {
+            return Ok(());
+        }
+        match self.read_state.check_prior_read(path) {
+            PriorReadStatus::Fresh(_) => Ok(()),
+            PriorReadStatus::Missing => Err(read_before_write_error(path)),
+            PriorReadStatus::Changed(reason) => Err(file_changed_since_read_error(path, &reason)),
+            PriorReadStatus::Unverifiable(reason) => {
+                Err(prior_read_verification_error(path, &reason))
+            }
+            PriorReadStatus::NotText => Err(read_not_text_error(path)),
+        }
+    }
+
     async fn apply(
         &self,
         policy: &ExecutionPolicy,
@@ -633,8 +730,7 @@ impl ApplyPatchExecute {
 
         // 写成功后更新读记录，避免紧接着的 edit 被 read-before-write 拒绝。
         //
-        // `apply_patch` 不要求先 read：模型只看到补丁 hunk，而不是整个文件。因此
-        // **新建**文件（`original == None`，模型提供了全部内容）算“看过全文件”；
+        // **新建**文件（模型提供了全部内容）算“看过全文件”；
         // Update 条目只登记补丁里真正新增（`+`）的新文件行——这几行是模型亲手写的，
         // 刚 patch 完再 edit 它们不应被拒；补丁没出现过的行仍然要重新 `read`。
         // Move 目标（MoveTo）的内容来自磁盘上的源文件，模型未必读过，保守地不登记。
@@ -933,10 +1029,10 @@ fn no_op_result() -> AgentToolResult<JsonValue> {
 /// 嵌套获取所有路径的 mutation queue 锁。
 ///
 /// 路径必须已排序去重（调用方保证），因此并发调用不会以相反顺序加锁而死锁。
-fn with_locks<'a, T, F>(paths: Vec<PathBuf>, action: F) -> BoxFuture<'a, Result<T, ApplyPatchError>>
+fn with_locks<'a, T, F>(paths: Vec<PathBuf>, action: F) -> BoxFuture<'a, Result<T, AgentToolError>>
 where
     T: Send + 'a,
-    F: FnOnce() -> BoxFuture<'a, Result<T, ApplyPatchError>> + Send + 'a,
+    F: FnOnce() -> BoxFuture<'a, Result<T, AgentToolError>> + Send + 'a,
 {
     match paths.split_first() {
         None => action(),
@@ -946,7 +1042,7 @@ where
             Box::pin(async move {
                 try_with_file_mutation_queue(head, move || with_locks(rest, action))
                     .await
-                    .map_err(|error| ApplyPatchError::Io(error.message))?
+                    .map_err(|error| apply_error(error.message))?
             })
         }
     }
@@ -1276,6 +1372,7 @@ pub fn create_apply_patch_tool_definition(
             execution_policy: options.execution_policy,
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
             parse_mode: options.parse_mode.unwrap_or_default(),
+            require_read: options.require_read.unwrap_or_default(),
         }),
         render_call: None,
         render_result: None,
