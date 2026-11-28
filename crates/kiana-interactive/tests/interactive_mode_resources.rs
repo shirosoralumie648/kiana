@@ -62,6 +62,7 @@ struct Resources {
     themes: Vec<Arc<kiana_theme::theme::Theme>>,
     theme_diagnostics: Vec<ResourceDiagnostic>,
     agents_files: Vec<ContextFile>,
+    user_instructions: Option<&'static str>,
     system_prompt_path: Option<String>,
     append_system_prompt_paths: Vec<String>,
 }
@@ -86,6 +87,13 @@ async fn fixture(resources: Resources) -> Fixture {
     let agent_dir = temp_dir.path().join("agent").to_string_lossy().into_owned();
     std::fs::create_dir_all(&cwd).expect("cwd");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    if let Some(instructions) = resources.user_instructions {
+        std::fs::write(
+            std::path::Path::new(&agent_dir).join("AGENTS.md"),
+            instructions,
+        )
+        .expect("write user instructions");
+    }
 
     let faux = create_faux_core(RegisterFauxProviderOptions {
         models: Some(vec![FauxModelDefinition {
@@ -141,7 +149,13 @@ async fn fixture(resources: Resources) -> Fixture {
         })
         .await;
 
-    let settings_manager = SettingsManager::in_memory(Settings::default());
+    let settings = if resources.user_instructions.is_some() {
+        serde_json::from_value(json!({"instructions": {"maxFileBytes": 16}}))
+            .expect("instruction budget")
+    } else {
+        Settings::default()
+    };
+    let settings_manager = SettingsManager::in_memory(settings);
     let resources_for_factory = resources.clone();
     let agent_dir_for_factory = agent_dir.clone();
     let settings_for_factory = settings_manager.clone();
@@ -165,7 +179,7 @@ async fn fixture(resources: Resources) -> Fixture {
                 cwd: input.cwd.clone(),
                 agent_dir: agent_dir.clone(),
                 settings_manager: Some(settings_manager.clone()),
-                no_context_files: true,
+                no_context_files: resources.user_instructions.is_none(),
                 system_prompt: resources.system_prompt_path.clone(),
                 append_system_prompt: if resources.append_system_prompt_paths.is_empty() {
                     None
@@ -187,9 +201,13 @@ async fn fixture(resources: Resources) -> Fixture {
                     result.diagnostics = theme_diagnostics.clone();
                     result
                 })),
-                agents_files_override: Some(Box::new(move |_result: AgentsFilesResult| {
-                    AgentsFilesResult {
-                        agents_files: agents_files.clone(),
+                agents_files_override: Some(Box::new(move |result: AgentsFilesResult| {
+                    if agents_files.is_empty() {
+                        result
+                    } else {
+                        AgentsFilesResult {
+                            agents_files: agents_files.clone(),
+                        }
                     }
                 })),
                 ..Default::default()
@@ -323,6 +341,39 @@ async fn quiet_startup_keeps_diagnostics_when_requested() {
         assert!(text.contains("[Skill conflicts]"), "{text}");
         assert!(text.contains("duplicate skill"), "{text}");
         assert!(!text.contains("[Skills]"), "{text}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn instruction_diagnostics_appear_in_loaded_resources() {
+    let _theme = theme();
+    common::run_local(async {
+        let mut clean = fixture(Resources::default()).await;
+        clean.mode.test_show_loaded_resources(false, true);
+        let text = clean.mode.test_loaded_resources_text();
+        assert!(!text.contains("Instruction issues"), "{text}");
+
+        let mut truncated = fixture(Resources {
+            user_instructions: Some("Instructions larger than the 16-byte budget"),
+            ..Default::default()
+        })
+        .await;
+        truncated.mode.test_handle_reload_command().await;
+        let text = truncated.mode.test_loaded_resources_text();
+        assert!(text.contains("[Instruction issues]"), "{text}");
+        assert!(text.contains("Loaded only 16 of"), "{text}");
+        assert!(text.contains("per-file instruction budget"), "{text}");
+
+        std::fs::write(
+            truncated._temp.path().join("agent/AGENTS.md"),
+            "Short policy",
+        )
+        .expect("repair user instructions");
+        truncated.mode.test_handle_reload_command().await;
+        let text = truncated.mode.test_loaded_resources_text();
+        assert!(!text.contains("Instruction issues"), "{text}");
+        assert!(text.contains("AGENTS.md"), "{text}");
     })
     .await;
 }

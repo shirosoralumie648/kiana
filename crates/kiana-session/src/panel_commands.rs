@@ -1,4 +1,4 @@
-//! 面板命令注册表与 headless 文本回退（`/permissions`、`/tasks`、`/work`、`/restore`、`/todos`）。
+//! 面板命令注册表与 headless 文本回退（`/permissions`、`/tasks`、`/work`、`/restore`、`/todos`、`/context`）。
 //!
 //! `docs/history/porting/tui-panels-design.md` §9.1 要求把面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
@@ -36,7 +36,7 @@
 //!   [running] shell  "cargo test --all"  task_8f...  output: /path/task_8f....output
 //! ```
 //!
-//! `/work`（唯一接受参数的面板命令）：
+//! `/work`：
 //!
 //! ```text
 //! Works (2):
@@ -71,7 +71,7 @@ pub struct PanelCommandInfo {
     pub description: &'static str,
     /// 参数提示；`None` 表示命令不接受参数。
     pub argument_hint: Option<&'static str>,
-    /// 是否有 TUI 面板（`false` = 只有 headless 文本）。
+    /// 是否打开专用 TUI 面板。
     pub tui: bool,
 }
 
@@ -112,6 +112,12 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         argument_hint: None,
         tui: true,
     },
+    PanelCommandInfo {
+        name: "context",
+        description: "Show context window usage",
+        argument_hint: Some("all"),
+        tui: false,
+    },
 ];
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
@@ -144,9 +150,9 @@ pub fn panel_command_names() -> impl Iterator<Item = &'static str> {
 /// headless 文本回退入口。
 ///
 /// 返回 `None` 表示这条文本不是面板命令（调用方继续原有的 `prompt` 流程）；
-/// `Some(Ok(text))` 是可直接写入 stdout 的文本；`Some(Err(message))` 是用法错误。
+/// `Some(Ok(text))` 是可直接写入 stdout 的文本，`Some(Err(message))` 是命令错误。
 ///
-/// 输入接受首尾空白。仅 `/work` 和 `/restore` 接受参数。
+/// 输入接受首尾空白。`/work`、`/restore` 和 `/context` 接受参数。
 pub async fn execute_headless(
     session: &AgentSession,
     text: &str,
@@ -168,6 +174,9 @@ pub async fn execute_headless(
     }
     if name == "restore" {
         return Some(execute_restore(session, args));
+    }
+    if name == "context" {
+        return Some(crate::context_command::execute_context(session, args));
     }
     if !args.is_empty() {
         return Some(Err(format!("Usage: /{name}")));

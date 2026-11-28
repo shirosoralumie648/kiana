@@ -1,0 +1,28 @@
+---
+source: crates/kiana-session/tests/context_command.rs
+expression: text
+---
+Context Usage
+Model: faux/faux-1
+Total: 1162 tokens
+Context window: 128000 tokens (0.9%)
+Messages: 1149 tokens
+System prompt: 8 tokens
+Turn context: 31 tokens
+Tools: 28 tokens
+Request messages: 4
+
+Instruction Files (2)
+  AGENTS.md  15 bytes  ~5 tokens  project
+  docs/rules.md  10 bytes  ~3 tokens  import (from AGENTS.md)
+
+Segments
+  [tool] tool:wait  28 tokens
+  [prompt] system  8 tokens
+  [turnContext] custom  31 tokens
+  [segment] user  1143 tokens
+  [segment] user  6 tokens
+
+Instruction diagnostics (2)
+[warning] Loaded only 15 of 30 bytes from [cwd]/AGENTS.md (AGENTS.md)
+[warning] Import rejected: outside allowed roots (/external/rules.md)

@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+const INIT_PROMPT_PREFIX: &str = "Please analyze this codebase and create an AGENTS.md file";
+
 /// 本地 mock provider：按请求顺序返回固定文本，并保留完整请求体。
 #[derive(Default)]
 struct MockProvider {
@@ -182,7 +184,8 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
     if has_tool_result {
         // 把工具结果带回最终文本：父会话里看不到子代理 transcript，拒绝证据必须
         // 经子代理的 tool result → 最终回答 → 父会话 task 结果这条路显式出现。
-        if is_child {
+        // `/init` 也回显实际的工具结果，便于同时核对 provider 请求与终端输出。
+        if is_child || body_text.contains(INIT_PROMPT_PREFIX) {
             let tool_text = body
                 .get("messages")
                 .and_then(serde_json::Value::as_array)
@@ -194,7 +197,11 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
                 })
                 .unwrap_or_default();
             let excerpt: String = tool_text.chars().take(2000).collect();
-            return text_sse(&format!("child tool result: {excerpt}"));
+            return if is_child {
+                text_sse(&format!("child tool result: {excerpt}"))
+            } else {
+                text_sse(&excerpt)
+            };
         }
         return text_sse("done");
     }
@@ -213,6 +220,13 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
             other => other.to_string(),
         })
         .unwrap_or_default();
+    if prompt.contains("create an AGENTS.md file") {
+        return tool_sse(
+            seq,
+            "write",
+            serde_json::json!({"path": "AGENTS.md", "content": "# AGENTS.md\n\nE2E init"}),
+        );
+    }
     if prompt.contains("E2E-APPROVAL-ALLOW") {
         return tool_sse(
             seq,
@@ -712,6 +726,131 @@ fn session_args<'a>(_session: &'a str, rest: &'a [&'a str]) -> Vec<&'a str> {
     let mut args = vec!["--print"];
     args.extend_from_slice(rest);
     args
+}
+
+fn assert_init_prompt(request: &serde_json::Value) {
+    let user = request["messages"]
+        .as_array()
+        .expect("provider messages")
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("first user message");
+    let content = &user["content"];
+    let text = content
+        .as_str()
+        .or_else(|| {
+            content
+                .as_array()?
+                .iter()
+                .find_map(|block| block["text"].as_str())
+        })
+        .expect("user prompt text");
+    assert!(text.starts_with(INIT_PROMPT_PREFIX), "{text}");
+}
+
+#[test]
+fn init_end_to_end_writes_and_respects_deny() {
+    let allowed = Workspace::new();
+    let output = allowed.run(&["--print", "--model", "e2e/e2e-model", "--yes", "/init"]);
+    output.assert_success();
+    let instructions = std::fs::read_to_string(allowed.project().join("AGENTS.md"))
+        .expect("read generated instructions");
+    assert_eq!(instructions.lines().next(), Some("# AGENTS.md"));
+    allowed
+        .provider
+        .wait_for_requests(1, Duration::from_secs(2));
+    assert_init_prompt(&allowed.provider.taken()[0]);
+
+    let denied = Workspace::new();
+    let output = denied.run(&[
+        "--print",
+        "--model",
+        "e2e/e2e-model",
+        "--yes",
+        "--deny",
+        "write",
+        "/init",
+    ]);
+    output.assert_success();
+    assert!(!denied.project().join("AGENTS.md").exists());
+    denied.provider.wait_for_requests(2, Duration::from_secs(2));
+    let requests = denied.provider.taken();
+    assert_init_prompt(&requests[0]);
+    let tool_result = requests[1]["messages"]
+        .as_array()
+        .expect("provider messages")
+        .last()
+        .expect("write tool result");
+    assert!(matches!(
+        tool_result["role"].as_str(),
+        Some("tool" | "toolResult")
+    ));
+    let result_text = tool_result["content"].to_string();
+    assert!(result_text.contains("Permission denied"), "{result_text}");
+    assert!(result_text.contains("write"), "{result_text}");
+    let displayed = format!("{}\n{}", output.stdout, output.stderr);
+    assert!(displayed.contains("Permission denied"), "{displayed}");
+    assert!(displayed.contains("write"), "{displayed}");
+}
+
+#[test]
+fn print_mode_context_and_init_paths() {
+    let with_instructions = Workspace::new();
+    std::fs::write(
+        with_instructions.project().join("AGENTS.md"),
+        "E2E instruction",
+    )
+    .expect("write project instructions");
+    let output = with_instructions.run(&["--print", "--model", "e2e/e2e-model", "/context"]);
+    output.assert_success();
+    assert!(output.stdout.contains("Context Usage"), "{}", output.stdout);
+    assert!(
+        !output.stdout.contains("Instruction Files"),
+        "{}",
+        output.stdout
+    );
+    assert_eq!(with_instructions.provider.request_count(), 0);
+
+    let output = with_instructions.run(&[
+        "--print",
+        "--model",
+        "e2e/e2e-model",
+        "--approve",
+        "/context",
+    ]);
+    output.assert_success();
+    assert!(output.stdout.contains("Context Usage"), "{}", output.stdout);
+    assert!(
+        output.stdout.contains("Instruction Files (1)"),
+        "{}",
+        output.stdout
+    );
+    assert_eq!(with_instructions.provider.request_count(), 0);
+
+    let empty = Workspace::new();
+    let output = empty.run(&["--print", "--model", "e2e/e2e-model", "/context"]);
+    output.assert_success();
+    assert!(output.stdout.contains("Context Usage"), "{}", output.stdout);
+    assert!(
+        !output.stdout.contains("Instruction Files"),
+        "{}",
+        output.stdout
+    );
+    assert_eq!(empty.provider.request_count(), 0);
+
+    let output = empty.run(&["--print", "/context foo"]);
+    assert_eq!(output.code, 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("Usage: /context [all]"),
+        "{}",
+        output.stderr
+    );
+    assert_eq!(empty.provider.request_count(), 0);
+
+    let output = empty.run(&["--print", "--model", "e2e/e2e-model", "/init"]);
+    output.assert_success();
+    empty.provider.wait_for_requests(1, Duration::from_secs(2));
+    assert_init_prompt(&empty.provider.taken()[0]);
 }
 
 #[cfg(unix)]

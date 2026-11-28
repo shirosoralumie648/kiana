@@ -63,6 +63,7 @@ pub mod agent_session_services;
 pub mod approval_broker;
 pub mod background;
 pub mod checkpoint;
+pub mod context_command;
 pub mod context_shadow;
 pub mod continuity;
 pub(crate) mod durable_store;

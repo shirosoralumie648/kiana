@@ -57,7 +57,14 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
     }
     assert_eq!(
         panel_command_names().collect::<Vec<_>>(),
-        vec!["permissions", "tasks", "work", "restore", "todos"]
+        vec![
+            "permissions",
+            "tasks",
+            "work",
+            "restore",
+            "todos",
+            "context"
+        ]
     );
     assert!(is_panel_command("permissions"));
     assert!(is_panel_command("tasks"));
@@ -70,6 +77,9 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
     assert_eq!(todos.description, "Show the session plan");
     assert_eq!(todos.argument_hint, None);
     assert!(todos.tui);
+    let context = PANEL_COMMANDS.last().unwrap();
+    assert_eq!(context.argument_hint, Some("all"));
+    assert!(!context.tui);
     assert!(!is_panel_command("mcp"));
 }
 
@@ -80,6 +90,10 @@ fn command_text_matching_is_exact_and_ignores_surrounding_space() {
     assert!(is_panel_command_text("/tasks all"));
     assert!(is_panel_command_text("/work use 3"));
     assert!(is_panel_command_text("/todos extra"));
+    assert!(is_panel_command_text("/context"));
+    assert!(is_panel_command_text(" /context\tall "));
+    assert!(is_panel_command_text("/context foo"));
+    assert!(!is_panel_command_text("/contextual"));
     assert!(!is_panel_command_text("/todos-extra"));
     assert!(!is_panel_command_text("/tasksfoo"));
     assert!(!is_panel_command_text("/mcp"));
@@ -235,6 +249,32 @@ async fn session_fixture() -> AgentSession {
     .await
     .expect("create session");
     created.session
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_headless_accepts_only_the_all_argument() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        let session = session_fixture().await;
+        let summary = execute_headless(&session, "/context")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(summary.starts_with("Context Usage\n"));
+        assert!(!summary.contains("Instruction Files"));
+        let all = execute_headless(&session, " /context\tall ")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(all.starts_with(&summary));
+        assert!(all.contains("\nSegments\n"));
+        assert!(!all.contains("Instruction diagnostics"));
+        assert_eq!(
+            execute_headless(&session, "/context foo").await,
+            Some(Err("Usage: /context [all]".into()))
+        );
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -1,0 +1,17 @@
+---
+source: crates/kiana-session/tests/context_command.rs
+expression: text
+---
+Context Usage
+Model: faux/faux-1
+Total: 6 tokens
+Context window: 128000 tokens (0.0%)
+Messages: 6 tokens
+System prompt: 0 tokens
+Turn context: 0 tokens
+Tools: 28 tokens
+Request messages: 1
+
+Instruction Files (2)
+  AGENTS.md  15 bytes  ~5 tokens  project
+  docs/rules.md  10 bytes  ~3 tokens  import (from AGENTS.md)
