@@ -170,7 +170,6 @@ use kiana_extensions::RegisteredTool;
 use kiana_extensions::runner::{
     BeforeAgentStartTrigger, BoundaryBaseEvent, BuildBoundaryContext, ExtensionRunner,
 };
-use kiana_extensions::wrapper::wrap_registered_tools;
 use kiana_extensions::{
     ExtensionErrorListener, ExtensionUiContext, ShutdownHandler, ToolDefinition, ToolExposure,
     ToolInfo, ToolLoadout,
@@ -231,6 +230,7 @@ use kiana_tools::shell_snapshot::ShellSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
+use tool_policy::{bridge_custom_tool_execute, wrap_registered_tools};
 
 use kiana_config::defaults::THINKING_LEVEL_OPTIONS;
 
@@ -530,18 +530,7 @@ pub(crate) struct Core {
     workspace_config_layers: Mutex<ConfigLayers>,
     effective_env: Arc<EffectiveEnv>,
     workspace_edit_lock: Mutex<()>,
-    /// Hook 执行器；配置解析失败时为 `None`（hook 初始化失败不阻断会话启动）。
-    hook_runner: Mutex<Option<Arc<HookRunner>>>,
-    /// 本回合共享的 hook 状态（deny 上限、`KIANA_HOOK_DEPTH` 继承）。
-    ///
-    /// 同一回合的所有事件必须复用同一个状态；每轮新建会让 deny 上限失效。
-    /// 锁只做短同步拷贝，绝不在 hook `.await` 期间持有。
-    hook_turn: Mutex<HookTurnState>,
-    /// 串行化 hook 事件对 `hook_turn` 的「读快照 → await → 写回」。
-    ///
-    /// 并行工具批次会同时触发多次 PreToolUse；若各自读快照再写回，`deny_count`
-    /// 的增量会互相覆盖，per-turn deny 上限形同虚设。
-    hook_turn_lock: tokio::sync::Mutex<()>,
+    hook_runtime: Arc<HookRuntime>,
     /// Hook 审计环形缓冲（有界、非阻塞）。
     hook_audit: Arc<SessionHookAudit>,
     /// 会话级读记录表：read 写入，write/edit 的 read-before-write 门禁读取。
@@ -571,7 +560,7 @@ pub(crate) struct Core {
     extension_error_listener: Mutex<Option<ExtensionErrorListener>>,
     extension_error_unsubscriber: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 
-    event_listeners: Mutex<Vec<(u64, AgentSessionEventListener)>>,
+    event_listeners: SessionEventListeners,
     next_listener_id: AtomicU64,
     subscription: Mutex<Option<Subscription>>,
 
@@ -798,8 +787,8 @@ pub(crate) use setup::{
     PREBUILT_RUNTIME_ENV_WARNING, load_session_effective_env, session_auth_context,
 };
 use setup::{
-    PendingRecoveryAttachment, SessionHookAudit, build_hook_runner, execution_context_for,
-    output_language_from, verify_dispatch_attestation, wrap_stream_with_session_policy,
+    PendingRecoveryAttachment, SessionHookAudit, execution_context_for, output_language_from,
+    verify_dispatch_attestation, wrap_stream_with_session_policy,
 };
 
 mod accessors;
@@ -822,6 +811,8 @@ mod config_watch;
 mod core_init;
 mod core_model;
 mod extension_api;
+mod hook_runtime;
+use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
 mod hooks;
 mod navigation;
 mod permissions_api;
@@ -843,7 +834,6 @@ mod session_queue;
 mod startup_recovery;
 mod subagent;
 mod tool_bridge;
-use tool_bridge::bridge_custom_tool_execute;
 mod tool_loadout;
 mod tool_policy;
 mod work_api;

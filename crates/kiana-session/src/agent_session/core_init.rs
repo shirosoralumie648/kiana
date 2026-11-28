@@ -290,6 +290,7 @@ impl Core {
 
         // Hooks：逐层注册以保留 local > project > user 的来源优先级。初始化失败只记
         // 诊断，不阻断会话启动。
+        let event_listeners = Arc::new(Mutex::new(Vec::new()));
         let hook_audit = Arc::new(SessionHookAudit::new());
         let (hook_runner, hook_diagnostics) = build_hook_runner(
             &config_layers,
@@ -365,9 +366,7 @@ impl Core {
             execution_refusal,
             run_sequence: AtomicU64::new(1),
             pending_memory_contexts: Mutex::new(Vec::new()),
-            hook_runner: Mutex::new(hook_runner),
-            hook_turn: Mutex::new(HookTurnState::new()),
-            hook_turn_lock: tokio::sync::Mutex::new(()),
+            hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),
             hook_audit,
             read_state: Arc::new(ReadStateRegistry::new()),
             execution_policy: Mutex::new(execution_policy),
@@ -382,7 +381,7 @@ impl Core {
             extension_shutdown_handler: Mutex::new(None),
             extension_error_listener: Mutex::new(None),
             extension_error_unsubscriber: Mutex::new(None),
-            event_listeners: Mutex::new(Vec::new()),
+            event_listeners,
             next_listener_id: AtomicU64::new(1),
             subscription: Mutex::new(None),
             is_agent_run_active: AtomicBool::new(false),
@@ -939,10 +938,7 @@ impl Core {
     }
 
     pub(super) fn emit(&self, event: AgentSessionEvent) {
-        let listeners = lock(&self.event_listeners).clone();
-        for (_id, listener) in listeners {
-            listener(&event);
-        }
+        dispatch_session_event(&self.event_listeners, event);
     }
 
     pub(super) fn emit_queue_update(&self) {

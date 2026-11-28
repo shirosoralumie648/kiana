@@ -4,12 +4,6 @@
 use super::*;
 
 impl Core {
-    // -- Hooks --------------------------------------------------------------
-
-    fn hook_runner(&self) -> Option<Arc<HookRunner>> {
-        lock(&self.hook_runner).clone()
-    }
-
     /// 构造一个带会话元数据的 hook 输入。
     pub(super) fn hook_input(&self, event: HookEvent) -> HookInput {
         let mut input = HookInput::new(event, self.session_id(), self.cwd.as_str());
@@ -23,65 +17,11 @@ impl Core {
         input
     }
 
-    /// 执行一个 hook 事件。
-    ///
-    /// `HookTurnState` 按回合共享：先短锁拷贝，执行期间不持锁，结束后写回。这样
-    /// deny 上限与递归深度在 PreToolUse / Stop / PreCompact 等事件之间连续。
-    ///
-    /// 成功返回的 `HookOutcome` 在这里统一转成用户可见事件（`systemMessage` 与非阻塞
-    /// 警告），因此所有事件类型（包括 SessionStart/SessionEnd/PostCompact）都有同一条
-    /// 展示通道，不会因某个事件没有专门消费点而静默丢弃。
     pub(super) async fn run_hook_event(
         &self,
         input: &HookInput,
     ) -> Result<Option<HookOutcome>, kiana_hooks::HookError> {
-        let Some(runner) = self.hook_runner() else {
-            return Ok(None);
-        };
-        // 状态在整个事件期间独占（跨 await 持有 tokio 锁），否则并行批次的
-        // `deny_count` 增量会丢失。
-        let _turn_guard = self.hook_turn_lock.lock().await;
-        let mut turn = *lock(&self.hook_turn);
-        let outcome = runner.run_event_with_state(input, &mut turn).await;
-        *lock(&self.hook_turn) = turn;
-        let outcome = outcome?;
-        self.emit_hook_notifications(&outcome);
-        Ok(Some(outcome))
-    }
-
-    /// 把 hook 的用户可见输出转成 [`AgentSessionEvent::HookNotification`]。
-    ///
-    /// - `systemMessage`：`suppressOutput: true` 时隐藏（与参考实现一致）；
-    /// - `warnings`：始终展示。它们代表 hook 自身失败（exit 1、超时、非法 JSON、
-    ///   HTTP 非 2xx、白名单/SSRF 拒绝），隐藏会让用户误以为 hook 生效了；
-    /// - `continue: false`：`stopReason` 作为 info 消息展示，调用方仍负责终止 run。
-    fn emit_hook_notifications(&self, outcome: &HookOutcome) {
-        let event = outcome.event.as_str().to_string();
-        if !outcome.suppress_output {
-            for message in &outcome.system_messages {
-                self.emit(AgentSessionEvent::HookNotification {
-                    message: message.clone(),
-                    level: "info".to_string(),
-                    hook_event: event.clone(),
-                });
-            }
-        }
-        for warning in &outcome.warnings {
-            self.emit(AgentSessionEvent::HookNotification {
-                message: warning.clone(),
-                level: "warning".to_string(),
-                hook_event: event.clone(),
-            });
-        }
-        if !outcome.continue_execution
-            && let Some(reason) = &outcome.stop_reason
-        {
-            self.emit(AgentSessionEvent::HookNotification {
-                message: format!("Hook stopped execution: {reason}"),
-                level: "info".to_string(),
-                hook_event: event,
-            });
-        }
+        self.hook_runtime.run_event(input).await
     }
 
     /// 暂存 hook 的 `additionalContext`，等下一次 provider 请求时注入。
@@ -107,11 +47,14 @@ impl Core {
     /// 进入下一次请求的 hidden context。
     pub(super) async fn pre_tool_use_hook(
         &self,
-        context: &BeforeToolCallContext,
+        tool_name: &str,
+        tool_call_id: &str,
+        args: &kiana_agent_core::types::ToolArguments,
     ) -> PreToolUseHookEffect {
         let input = self
             .hook_input(HookEvent::PreToolUse)
-            .with_tool_call(context.tool_call.name.clone(), context.args.get());
+            .with_tool_call(tool_name, args.get())
+            .with_tool_use_id(tool_call_id);
         let outcome = match self.run_hook_event(&input).await {
             Ok(Some(outcome)) => outcome,
             Ok(None) => {
@@ -165,7 +108,7 @@ impl Core {
         let additional_context = outcome.additional_context_xml();
         if let Some(updated) = outcome.updated_input {
             // 整体替换，不 merge；权限层随后读取的是改写后的参数。
-            context.args.set(updated);
+            args.set(updated);
         }
         PreToolUseHookEffect::Continue {
             allow: outcome.decision == kiana_hooks::HookDecision::Allow,
@@ -192,19 +135,23 @@ impl Core {
     /// PostToolUse / PostToolUseFailure：只做反馈合并，不改变已执行的副作用。
     pub(super) async fn post_tool_use_hook(
         &self,
-        context: &AfterToolCallContext,
+        tool_name: &str,
+        tool_call_id: &str,
+        args: &JsonValue,
+        result: &kiana_agent_core::AgentToolResult<JsonValue>,
+        is_error: bool,
     ) -> Option<HookOutcome> {
-        let event = if context.is_error {
+        let event = if is_error {
             HookEvent::PostToolUseFailure
         } else {
             HookEvent::PostToolUse
         };
         let mut input = self
             .hook_input(event)
-            .with_tool_call(context.tool_call.name.clone(), context.args.clone());
-        if context.is_error {
-            let error_text = context
-                .result
+            .with_tool_call(tool_name, args.clone())
+            .with_tool_use_id(tool_call_id);
+        if is_error {
+            let error_text = result
                 .content
                 .iter()
                 .filter_map(|block| match block {
@@ -216,8 +163,8 @@ impl Core {
             input = input.with_error(error_text);
         } else {
             input = input.with_tool_response(serde_json::json!({
-                "content": context.result.content,
-                "details": context.result.details,
+                "content": result.content,
+                "details": result.details,
                 "isError": false,
             }));
         }

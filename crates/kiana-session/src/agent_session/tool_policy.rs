@@ -2,11 +2,15 @@
 //! 会话工具执行流程和权限配置入口使用这里的方法。
 
 use super::*;
+use kiana_agent_core::types::{
+    AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
+    ToolArguments,
+};
 
 impl Core {
     // -- 工具钩子 -----------------------------------------------------------
 
-    /// 工具执行前的三层检查：PreToolUse hook → 扩展 `tool_call` 钩子 → 权限层。
+    /// 先检查原始参数的安全地板，再运行 PreToolUse、扩展回调和最终权限判断。
     ///
     /// 顺序很重要：hook 与扩展都可以改写 `args`，权限层必须看到最终参数；任何一层的
     /// deny 都优先，hook 的 `Allow` 不能跳过权限判断。
@@ -15,18 +19,21 @@ impl Core {
         context: BeforeToolCallContext,
         parent_tool_call_id: Option<String>,
     ) -> Option<BeforeToolCallResult> {
-        let hook_allow = match self.pre_tool_use_hook(&context).await {
-            PreToolUseHookEffect::Block(result) => return Some(result),
-            PreToolUseHookEffect::Continue {
-                allow,
-                additional_context,
-            } => {
-                if let Some(context_text) = additional_context {
-                    lock(&self.pending_hook_contexts)
-                        .push(format!("<hook-context>{context_text}</hook-context>"));
-                }
-                allow
-            }
+        let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            self.record_touched_paths(&request);
+            return Some(blocked_tool_result(reason));
+        }
+        let hook_allow = match self
+            .run_pre_tool_hook(
+                &context.tool_call.name,
+                &context.tool_call.id,
+                &context.args,
+            )
+            .await
+        {
+            Ok(allow) => allow,
+            Err(result) => return Some(result),
         };
 
         let extension_result = self
@@ -48,6 +55,27 @@ impl Core {
         self.checkpoint_before_mutating_tool(&context);
 
         extension_result
+    }
+
+    async fn run_pre_tool_hook(
+        &self,
+        tool_name: &str,
+        tool_call_id: &str,
+        args: &ToolArguments,
+    ) -> Result<bool, BeforeToolCallResult> {
+        match self.pre_tool_use_hook(tool_name, tool_call_id, args).await {
+            PreToolUseHookEffect::Block(result) => Err(result),
+            PreToolUseHookEffect::Continue {
+                allow,
+                additional_context,
+            } => {
+                if let Some(text) = additional_context {
+                    lock(&self.pending_hook_contexts)
+                        .push(format!("<hook-context>{text}</hook-context>"));
+                }
+                Ok(allow)
+            }
+        }
     }
 
     /// mutating tool 前的 checkpoint 入口（continuity 关闭时是 no-op）。
@@ -240,11 +268,51 @@ impl Core {
         tool_name: String,
         args: JsonValue,
     ) -> Option<String> {
-        let mut request = self.tool_permission_request(&tool_name, args);
+        let reason = self
+            .direct_tool_permission_refusal(&tool_name, args.clone(), false)
+            .await;
+        if reason.is_none()
+            && self.hook_runtime.has_tool_hooks()
+            && lock(&self.tool_registry).contains_key(&tool_name)
+            && let Some(task) = tokio::task::try_id()
+        {
+            // 扩展权限回调不含调用 ID。宿主在同一个 LocalSet 任务内立即进入工具包装，
+            // 由包装取走这次许可并使用实际执行 ID。独立工具实例没有会话包装。
+            let core_id = self.registry_id.load(Ordering::SeqCst) as usize;
+            DIRECT_TOOL_PERMISSION.with(|slot| {
+                slot.replace(Some(DirectToolPermission {
+                    task,
+                    core_id,
+                    tool_name,
+                    args,
+                }));
+            });
+            tokio::task::spawn_local(async move {
+                DIRECT_TOOL_PERMISSION.with(|slot| {
+                    if slot
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|permit| permit.task == task)
+                    {
+                        slot.take();
+                    }
+                });
+            });
+        }
+        reason
+    }
+
+    async fn direct_tool_permission_refusal(
+        &self,
+        tool_name: &str,
+        args: JsonValue,
+        hook_allowed: bool,
+    ) -> Option<String> {
+        let mut request = self.tool_permission_request(tool_name, args);
         if request.builtin && request.cwd != Path::new(&self.cwd) {
             // 扩展直调可能执行会话工具或同名的独立工具，两种执行目录的路径都需检查。
             let from_startup =
-                PermissionRequest::from_tool_call(&tool_name, &request.args, self.cwd.as_str());
+                PermissionRequest::from_tool_call(tool_name, &request.args, self.cwd.as_str());
             request.paths.extend(from_startup.paths);
             request.paths.sort();
             request.paths.dedup();
@@ -257,8 +325,7 @@ impl Core {
             return Some(reason);
         }
         let engine = lock(&self.permissions).clone()?;
-        // 扩展直接执行的工具没有 PreToolUse hook 的 allow 结论。
-        self.refusal_for(&engine, &request, false).await
+        self.refusal_for(&engine, &request, hook_allowed).await
     }
 
     /// 运行期切换权限模式。
@@ -790,7 +857,15 @@ impl Core {
         self.record_tool_effects(&context);
         // PostToolUse / PostToolUseFailure：在扩展 `tool_result` 之前看到执行结果，
         // 其结果只做反馈合并（不能撤销已执行的副作用）。
-        let post_hook = self.post_tool_use_hook(&context).await;
+        let post_hook = self
+            .post_tool_use_hook(
+                &context.tool_call.name,
+                &context.tool_call.id,
+                &context.args,
+                &context.result,
+                context.is_error,
+            )
+            .await;
         let runner = self.runner();
         let hook_result = match &runner {
             Some(runner) if runner.has_handlers("tool_result") => {
@@ -837,49 +912,10 @@ impl Core {
             },
             None => context.result.content.clone(),
         };
-        let mut post_hook_denied = false;
-        let mut post_hook_terminate = false;
-        let mut hook_added = false;
-        if let Some(outcome) = &post_hook {
-            post_hook_denied = outcome.is_denied();
-            let mut text = String::new();
-            if post_hook_denied && let Some(reason) = outcome.blocking_error() {
-                text.push_str(reason);
-            }
-            for feedback in &outcome.model_feedback {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(feedback);
-            }
-            if let Some(context) = outcome.additional_context_xml() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str("<hook-context>");
-                text.push_str(&context);
-                text.push_str("</hook-context>");
-            }
-            // PostToolUse 的 `continue: false`：结果已经落盘，不能撤销副作用；把
-            // stopReason 作为模型可见文本追加到结果，并让 agent loop 在批次结束后
-            // 停止（`terminate` 由 agent-loop 的批次判定消费）。
-            if !outcome.continue_execution {
-                let reason = outcome
-                    .stop_reason
-                    .clone()
-                    .unwrap_or_else(|| "Execution was stopped by a PostToolUse hook".to_string());
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&reason);
-                post_hook_terminate = true;
-                self.agent_run_abort_requested.store(true, Ordering::SeqCst);
-            }
-            if !text.is_empty() {
-                hook_added = true;
-                content.push(text_content(text));
-            }
-        }
+        let (post_hook_denied, post_hook_terminate, feedback) =
+            self.post_tool_hook_feedback(post_hook);
+        let hook_added = feedback.is_some();
+        content.extend(feedback.map(text_content));
         let resize_options = self
             .limits_model()
             .and_then(|model| model.input_limits)
@@ -940,5 +976,233 @@ impl Core {
             }),
             terminate: post_hook_terminate.then_some(true),
         })
+    }
+
+    fn post_tool_hook_feedback(
+        &self,
+        outcome: Option<HookOutcome>,
+    ) -> (bool, bool, Option<String>) {
+        let Some(outcome) = outcome else {
+            return (false, false, None);
+        };
+        let mut text = String::new();
+        let mut append = |part: &str| {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(part);
+        };
+        let denied = outcome.is_denied();
+        if denied && let Some(reason) = outcome.blocking_error() {
+            append(reason);
+        }
+        for feedback in &outcome.model_feedback {
+            append(feedback);
+        }
+        if let Some(context) = outcome.additional_context_xml() {
+            append(&format!("<hook-context>{context}</hook-context>"));
+        }
+        // 工具的副作用已经发生，stopReason 只影响反馈与是否继续运行。
+        let terminate = !outcome.continue_execution;
+        if terminate {
+            append(
+                outcome
+                    .stop_reason
+                    .as_deref()
+                    .unwrap_or("Execution was stopped by a PostToolUse hook"),
+            );
+            self.agent_run_abort_requested.store(true, Ordering::SeqCst);
+        }
+        (denied, terminate, (!text.is_empty()).then_some(text))
+    }
+}
+
+struct DirectToolPermission {
+    task: tokio::task::Id,
+    core_id: usize,
+    tool_name: String,
+    args: JsonValue,
+}
+
+thread_local! {
+    static DIRECT_TOOL_PERMISSION: std::cell::RefCell<Option<DirectToolPermission>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn wrap_registered_tools(
+    registered_tools: &[RegisteredTool],
+    runner: &Arc<ExtensionRunner>,
+) -> Vec<AgentTool> {
+    registered_tools
+        .iter()
+        .map(|registered| {
+            let tool = kiana_extensions::wrapper::wrap_registered_tool(registered, runner);
+            if registered.source_info.path.starts_with(BUILTIN_PATH_PREFIX) {
+                wrap_direct_tool_hooks(tool)
+            } else {
+                tool
+            }
+        })
+        .collect()
+}
+
+pub(super) fn bridge_custom_tool_execute(tool: AgentTool) -> AgentTool {
+    wrap_direct_tool_hooks(tool_bridge::bridge_custom_tool_execute(tool))
+}
+
+fn wrap_direct_tool_hooks(mut tool: AgentTool) -> AgentTool {
+    tool.execute = Arc::new(DirectToolHookExecute {
+        tool_name: tool.name.clone(),
+        inner: tool.execute,
+    });
+    tool
+}
+
+struct DirectToolHookExecute {
+    tool_name: String,
+    inner: Arc<dyn AgentToolExecute>,
+}
+
+impl AgentToolExecute for DirectToolHookExecute {
+    fn execute<'a>(
+        &'a self,
+        tool_call_id: &'a str,
+        params: JsonValue,
+        signal: Option<&'a CancellationToken>,
+        on_update: Option<AgentToolUpdateCallback>,
+    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
+        Box::pin(async move {
+            let core_id = DIRECT_TOOL_PERMISSION.with(|slot| {
+                let task = tokio::task::try_id()?;
+                if slot.borrow().as_ref().is_some_and(|permit| {
+                    permit.task == task
+                        && permit.tool_name == self.tool_name
+                        && permit.args == params
+                }) {
+                    return slot.take().map(|permit| permit.core_id);
+                }
+                None
+            });
+            let Some(core_id) = core_id else {
+                return self
+                    .inner
+                    .execute(tool_call_id, params, signal, on_update)
+                    .await;
+            };
+            let cwd = kiana_extensions::current_cwd_override();
+            let tool_name = self.tool_name.clone();
+            let id = tool_call_id.to_owned();
+            let inner = Arc::clone(&self.inner);
+            let signal = signal.cloned();
+            let run = async move {
+                let Some(core) = lookup_core(core_id) else {
+                    return Err(direct_tool_error("Session is disposed".to_string()));
+                };
+                core.execute_direct_tool_with_hooks(
+                    &tool_name,
+                    &id,
+                    params,
+                    &*inner,
+                    signal.as_ref(),
+                    on_update,
+                )
+                .await
+            };
+            dispatch_local_abortable(async move {
+                match cwd {
+                    Some(cwd) => kiana_extensions::with_cwd_override(cwd, run).await,
+                    None => run.await,
+                }
+            })
+            .await
+            .unwrap_or_else(|| {
+                Err(direct_tool_error(
+                    "Session runtime dispatch failed".to_string(),
+                ))
+            })
+        })
+    }
+}
+
+impl Core {
+    async fn execute_direct_tool_with_hooks(
+        &self,
+        tool_name: &str,
+        tool_call_id: &str,
+        params: JsonValue,
+        inner: &dyn AgentToolExecute,
+        signal: Option<&CancellationToken>,
+        on_update: Option<AgentToolUpdateCallback>,
+    ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+        let args = ToolArguments::new(params.clone());
+        let allow = self
+            .run_pre_tool_hook(tool_name, tool_call_id, &args)
+            .await
+            .map_err(|result| {
+                direct_tool_error(
+                    result
+                        .reason
+                        .unwrap_or_else(|| "Tool execution was blocked".to_string()),
+                )
+            })?;
+        let args = args.get();
+        if args != params
+            && let Some(reason) = self
+                .direct_tool_permission_refusal(tool_name, args.clone(), allow)
+                .await
+        {
+            return Err(direct_tool_error(reason));
+        }
+        if signal.is_some_and(CancellationToken::is_cancelled) {
+            return Err(direct_tool_error("Operation aborted".to_string()));
+        }
+        let mut executed = inner
+            .execute(tool_call_id, args.clone(), signal, on_update)
+            .await;
+        let failed;
+        let (result, is_error) = match &executed {
+            Ok(result) => (result, result.is_error.unwrap_or(false)),
+            Err(error) => {
+                failed = AgentToolResult {
+                    content: vec![text_content(error.message.clone())],
+                    details: JsonValue::Null,
+                    structured_content: None,
+                    usage: None,
+                    is_error: Some(true),
+                    terminate: None,
+                };
+                (&failed, true)
+            }
+        };
+        let outcome = self
+            .post_tool_use_hook(tool_name, tool_call_id, &args, result, is_error)
+            .await;
+        let (denied, terminate, feedback) = self.post_tool_hook_feedback(outcome);
+        match &mut executed {
+            Ok(result) => {
+                if denied {
+                    result.is_error = Some(true);
+                }
+                if terminate {
+                    result.terminate = Some(true);
+                }
+                result.content.extend(feedback.map(text_content));
+            }
+            Err(error) => {
+                if let Some(text) = feedback {
+                    error.message.push('\n');
+                    error.message.push_str(&text);
+                }
+            }
+        }
+        executed
+    }
+}
+
+fn direct_tool_error(message: String) -> AgentToolError {
+    AgentToolError {
+        message,
+        name: None,
+        stack: None,
     }
 }

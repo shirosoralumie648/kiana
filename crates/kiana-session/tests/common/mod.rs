@@ -402,6 +402,8 @@ pub fn event_type_name(event: &AgentSessionEvent) -> &'static str {
         }
         AgentSessionEvent::SummarizationRetryFinished => "summarization_retry_finished",
         AgentSessionEvent::Condensation { .. } => "condensation",
+        AgentSessionEvent::HookStarted { .. } => "hook_started",
+        AgentSessionEvent::HookFinished { .. } => "hook_finished",
         AgentSessionEvent::HookNotification { .. } => "hook_notification",
         AgentSessionEvent::ConfigChanged { .. } => "config_changed",
         AgentSessionEvent::BashExecutionUpdate { .. } => "bash_execution_update",

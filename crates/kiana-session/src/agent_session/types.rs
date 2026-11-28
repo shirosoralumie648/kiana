@@ -209,6 +209,21 @@ pub enum AgentSessionEvent {
         /// 观测事件。
         event: CondensationEvent,
     },
+    /// 开始处理一批匹配同一事件的 hooks。
+    #[serde(rename = "hook_started")]
+    HookStarted {
+        /// 事件名（`PreToolUse` 等）。
+        hook_event: String,
+        /// 配置中的执行状态文案。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_message: Option<String>,
+    },
+    /// 完成处理同一批 hooks。
+    #[serde(rename = "hook_finished")]
+    HookFinished {
+        /// 与 `HookStarted` 对应的事件名。
+        hook_event: String,
+    },
     /// `hook_notification`：hook 产生的用户可见消息。
     ///
     /// `level` 为 `"info"`（hook 的 `systemMessage`）或 `"warning"`（非阻塞警告：
