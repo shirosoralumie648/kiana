@@ -2519,9 +2519,11 @@ async fn create_runtime_factory(
         .into_iter()
         .map(|extension| match &extension {
             InlineExtension::Named { name, .. } if name == "web-tools" => {
-                crate::web::tools::web_tools_extension_with_redirect_url_check(Some(Arc::clone(
-                    &redirect_url_check,
-                )))
+                crate::web::web_tools_extension_with_runtime(
+                    crate::web::WebToolRuntime::default_with_redirect_check(Some(Arc::clone(
+                        &redirect_url_check,
+                    ))),
+                )
             }
             _ => extension,
         })

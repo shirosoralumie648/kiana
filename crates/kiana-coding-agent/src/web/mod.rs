@@ -49,7 +49,11 @@ pub mod ssrf;
 pub(crate) mod test_support;
 pub mod tools;
 
-pub use tools::{web_fetch_tool_definition, web_search_tool_definition, web_tools_extension};
+pub use tools::{
+    ExtractionModel, WebToolRuntime, persist_binary_content, web_fetch_tool_definition,
+    web_search_tool_definition, web_tools_extension, web_tools_extension_with_redirect_url_check,
+    web_tools_extension_with_runtime,
+};
 
 pub use fetch::{
     FetchBatch, FetchFailure, FetchOptions, FetchedPage, MAX_CONTENT_BYTES, MAX_FETCH_BYTES,

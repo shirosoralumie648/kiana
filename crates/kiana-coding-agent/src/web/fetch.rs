@@ -2,10 +2,8 @@
 //!
 //! 设计参照 `reference_project/ClaudeCode/src/tools/WebFetchTool/utils.ts`：先做 URL
 //! 预检（scheme/凭据/私有地址），再取回内容、转成 markdown/纯文本、按上限截断；错误
-//! 按 URL 独立返回，单个 URL 失败不影响其它 URL。
-//!
-//! 与参考实现的差异：本模块不调用模型做“按 prompt 提取”，只返回确定性文本；抽取属于
-//! 工具层/模型层，放在这里会让 fetch 不可测试。
+//! 按 URL 独立返回，单个 URL 失败不影响其它 URL。二进制响应保留原始字节，
+//! 按 prompt 抽取和二进制文件落盘由工具层处理。
 //!
 //! # 默认值
 //!
@@ -86,6 +84,12 @@ pub struct FetchedPage {
     pub truncated: bool,
     /// 原始响应体字节数（截断前）。
     pub bytes: usize,
+    /// 二进制响应的 MIME 类型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// 二进制响应原始字节，供工具层落盘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_bytes: Option<Vec<u8>>,
 }
 
 /// 单个 URL 的失败。
@@ -281,6 +285,8 @@ async fn fetch_checked(
             ),
             truncated: false,
             bytes: 0,
+            mime_type: None,
+            binary_bytes: None,
         });
     }
 
@@ -307,6 +313,21 @@ async fn fetch_checked(
     let content_type = response
         .content_type()
         .unwrap_or_else(|| "text/plain".to_string());
+    if binary_extension(&content_type).is_some() {
+        // The cache's byte accounting covers text pages. Return binary bodies directly.
+        let bytes = response.body.len();
+        return Ok(FetchedPage {
+            url: url.to_owned(),
+            final_url: response.final_url,
+            status: response.status,
+            mime_type: Some(content_type.clone()),
+            content_type,
+            content: String::new(),
+            truncated: false,
+            bytes,
+            binary_bytes: Some(response.body),
+        });
+    }
     let text = if content_type.contains("html") {
         html_to_markdown(&response.decoded_body()).into()
     } else if content_type.starts_with("text/")
@@ -328,6 +349,8 @@ async fn fetch_checked(
         content,
         truncated,
         bytes: response.body.len(),
+        mime_type: None,
+        binary_bytes: None,
     };
     cache.insert(
         cache_key,
@@ -338,6 +361,25 @@ async fn fetch_checked(
         },
     );
     Ok(page)
+}
+
+pub(super) fn binary_extension(content_type: &str) -> Option<&'static str> {
+    Some(match content_type {
+        "application/pdf" => "pdf",
+        "application/octet-stream" => "bin",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        "application/wasm" => "wasm",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        other => match other.split_once('/') {
+            Some(("image" | "audio" | "video" | "font" | "model", _)) => "bin",
+            _ => return None,
+        },
+    })
 }
 
 /// 按 Unicode 字符截断；返回 `(截断后文本, 是否截断)`。
@@ -724,10 +766,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_response_retains_mime_and_raw_bytes() {
+        let url = "https://93.184.216.34/img";
+        let bytes = b"\x89PNG\r\n\x1a\n\x00\xff";
+        let transport = ScriptedTransport::new(vec![Ok(response(url, "IMAGE/PNG", bytes))]);
+        let batch = fetch_urls(&[url.to_string()], &FetchOptions::new(transport)).await;
+        assert!(batch.failures.is_empty());
+        let page = &batch.pages[0];
+        assert_eq!(page.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(page.binary_bytes.as_deref(), Some(bytes.as_slice()));
+        assert_eq!(page.bytes, bytes.len());
+        assert!(page.content.is_empty());
+    }
+
+    #[tokio::test]
     async fn unsupported_content_type_is_a_per_url_failure() {
         let transport = ScriptedTransport::new(vec![Ok(WebHttpResponse {
             status: 200,
-            headers: vec![("content-type".to_string(), "image/png".to_string())],
+            headers: vec![(
+                "content-type".to_string(),
+                "application/x-unknown".to_string(),
+            )],
             body: vec![0, 1, 2],
             final_url: "https://93.184.216.34/img".to_string(),
         })]);
