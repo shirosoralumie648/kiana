@@ -27,9 +27,13 @@ impl AgentSession {
 
     /// 构造子代理父上下文快照。
     pub fn subagent_parent_context(&self) -> crate::subagent::SubagentParentContext {
-        let session_id = lock(&self.core.session_manager)
-            .get_session_id()
-            .to_string();
+        let (session_id, transcript_path) = {
+            let manager = lock(&self.core.session_manager);
+            (
+                manager.get_session_id().to_owned(),
+                manager.get_session_file().map(str::to_owned),
+            )
+        };
         // ADR-007：子代理不能再次调用 task，否则会把父会话当成新的委派根。
         let callable: Vec<kiana_agent_core::types::AgentTool> = self
             .core
@@ -47,6 +51,28 @@ impl AgentSession {
             .unwrap_or(PermissionMode::Default);
         let mut context =
             crate::subagent::SubagentParentContext::new(session_id, self.core.cwd.clone(), tools);
+        let hook_runtime = Arc::clone(&self.core.hook_runtime);
+        let listeners = Arc::clone(&self.core.event_listeners);
+        context.hook_transcript_path = transcript_path;
+        // HookRuntime 的可见范围在会话模块内，回调保留同一 Arc 与回合状态。
+        context.run_hook = Some(Arc::new(move |input| {
+            let hook_runtime = Arc::clone(&hook_runtime);
+            let listeners = Arc::clone(&listeners);
+            Box::pin(async move {
+                let result = hook_runtime.run_event(&input).await;
+                if let Err(error) = &result {
+                    dispatch_session_event(
+                        &listeners,
+                        AgentSessionEvent::HookNotification {
+                            message: format!("Hook evaluation failed: {error}"),
+                            level: "warning".to_owned(),
+                            hook_event: input.hook_event_name.as_str().to_owned(),
+                        },
+                    );
+                }
+                result
+            })
+        }));
         context.allowed_tools = crate::subagent::ToolPermissionSet::all();
         context.permission_policy = policy;
         context.permission_mode = permission_mode;

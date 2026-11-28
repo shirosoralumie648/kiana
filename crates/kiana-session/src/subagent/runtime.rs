@@ -22,16 +22,21 @@
 //! [`SubagentError::Isolation`]，绝不静默回退到共享目录。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use kiana_agent_core::types::{AgentToolResult, AgentToolUpdateCallback};
+use kiana_agent_core::types::{AgentToolResult, AgentToolUpdateCallback, BoxFuture};
 use kiana_ai::types::{JsonValue, Model, Usage};
+use kiana_hooks::{HookError, HookEvent, HookInput, HookOutcome};
 use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRequest};
 use tokio_util::sync::CancellationToken;
 
 use crate::acceptance::{ExecutionRecord, is_shell_tool};
 use crate::agent_definition::AgentDefinition;
+use crate::approval_broker::{
+    APPROVAL_POLICY_VERSION, ApprovalBinding, ApprovalBrokerHandle, ApprovalOutcome,
+    ApprovalRequestInput, args_digest, resource_scope,
+};
 use crate::continuity::{receipt_status, tool_result_text};
 
 use super::canonical_tool::{CanonicalToolId, ToolPermissionSet};
@@ -90,7 +95,13 @@ pub struct SubagentParentContext {
     /// destructive/openWorld 的强制确认与 read-only 模式的 readOnlyHint 放宽。
     pub mcp_annotations:
         std::collections::BTreeMap<String, kiana_ext_api::tool_types::ToolAnnotations>,
+    pub(crate) run_hook: Option<RunHook>,
+    pub(crate) hook_transcript_path: Option<String>,
 }
+
+type RunHook = Arc<
+    dyn Fn(HookInput) -> BoxFuture<'static, Result<Option<HookOutcome>, HookError>> + Send + Sync,
+>;
 
 impl std::fmt::Debug for SubagentParentContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -133,6 +144,8 @@ impl SubagentParentContext {
             custom_tools: Vec::new(),
             shell_command_prefix: None,
             mcp_annotations: std::collections::BTreeMap::new(),
+            run_hook: None,
+            hook_transcript_path: None,
         }
     }
 
@@ -302,6 +315,9 @@ pub enum SubagentError {
         /// 决策原因。
         reason: String,
     },
+    /// Hook 事件未能完成求值。
+    #[error("Hook evaluation failed: {0}")]
+    Hook(#[from] HookError),
     /// 工具执行失败（agent loop 通常会把它转成 failed tool result）。
     #[error("tool `{tool}` failed: {message}")]
     ToolFailed {
@@ -349,6 +365,7 @@ pub struct SubagentRuntime {
     parent: SubagentParentContext,
     tool_pool: ToolPool,
     permissions: SubagentPermissionContext,
+    tool_hooks: Option<SubagentToolHooks>,
     transcript: Mutex<SubagentTranscript>,
     terminal: TerminalCell,
     usage: Mutex<UsageAccumulator>,
@@ -600,6 +617,23 @@ impl SubagentRuntime {
             options.approval,
         )
         .with_mcp_annotations(parent.mcp_annotations.clone());
+        let tool_hooks = parent.run_hook.clone().map(|run| {
+            let agent_id = transcript.child_session_id();
+            let agent_id = if agent_id.is_empty() || agent_id == parent.parent_session_id {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                agent_id.to_owned()
+            };
+            let mut input = HookInput::new(
+                HookEvent::PreToolUse,
+                &parent.parent_session_id,
+                parent.cwd.to_string_lossy(),
+            )
+            .with_permission_mode(permissions.mode().as_str())
+            .with_agent(agent_id, &definition.name);
+            input.transcript_path = parent.hook_transcript_path.clone();
+            SubagentToolHooks { run, input }
+        });
         let prompt_cache_sharing =
             options.fork && options.share_prompt_cache && parent.provider_capabilities.prompt_cache;
         let budget = TokenBudget::new(options.token_budget);
@@ -608,6 +642,7 @@ impl SubagentRuntime {
             parent,
             tool_pool,
             permissions,
+            tool_hooks,
             transcript: Mutex::new(transcript),
             terminal: TerminalCell::new(),
             usage: Mutex::new(UsageAccumulator::new()),
@@ -1025,8 +1060,7 @@ impl SubagentRuntime {
     }
     /// dispatch 一次工具调用。
     ///
-    /// 顺序：pool 注册表 → allow/deny 二次检查 → 权限引擎 → 工具执行。
-    /// headless 下 `Ask` 在这里变成 `PermissionDenied`，不会触及工具实现。
+    /// 顺序：PreToolUse → 工具池与权限检查 → 可选审批 → 执行 → PostToolUse。
     pub async fn dispatch_tool(
         &self,
         tool_call_id: &str,
@@ -1048,6 +1082,35 @@ impl SubagentRuntime {
         signal: Option<&CancellationToken>,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult<JsonValue>, SubagentError> {
+        let call = SubagentToolCall {
+            hooks: self.tool_hooks.as_ref(),
+            id: tool_call_id,
+            name: tool_name,
+            signal,
+        };
+        let mut args = args;
+        let result = match call.before(&mut args).await {
+            Ok(hook_ask) => self.execute_tool(&call, &args, hook_ask, on_update).await,
+            Err(error) => Err(error),
+        };
+        call.after(&args, result.as_ref().map_err(ToString::to_string))
+            .await;
+        result
+    }
+
+    async fn execute_tool(
+        &self,
+        call: &SubagentToolCall<'_>,
+        args: &JsonValue,
+        hook_ask: Option<String>,
+        on_update: Option<AgentToolUpdateCallback>,
+    ) -> Result<AgentToolResult<JsonValue>, SubagentError> {
+        let SubagentToolCall {
+            id: tool_call_id,
+            name: tool_name,
+            signal,
+            ..
+        } = *call;
         let tool = self
             .tool_pool
             .get_checked(
@@ -1081,136 +1144,40 @@ impl SubagentRuntime {
             self.parent.cwd.clone(),
             builtin,
         );
-        // APR-02：批准后的执行阶段记录。dispatch 在工具调用前写，result 在返回后写；
-        // 进程在这两步之间崩溃时，恢复路径据此判定 outcome_unknown，不自动重放。
-        let mut approved_execution: Option<(crate::approval_broker::ApprovalBrokerHandle, String)> =
-            None;
-        match self.permissions.evaluate(&request) {
-            SubagentPermissionDecision::Allow { .. } => {}
+        let approval = SubagentToolApproval::from(&self.options);
+        let approval_reason = match self.permissions.evaluate(&request) {
+            SubagentPermissionDecision::Allow { .. } => {
+                hook_ask.map(|reason| (reason.clone(), reason))
+            }
             SubagentPermissionDecision::Deny { reason } => {
-                return Err(SubagentError::PermissionDenied {
-                    tool: tool_name.to_string(),
-                    reason,
-                });
+                return Err(call.permission_denied(reason));
             }
             SubagentPermissionDecision::NeedsApproval { prompt, reason } => {
-                // P3：Broker 只消费 Ask；没有 Broker/绑定时仍 fail-closed。
-                let Some(broker) = self.options.approval_broker.clone() else {
-                    return Err(SubagentError::PermissionDenied {
-                        tool: tool_name.to_string(),
-                        reason: format!("approval broker is not available: {reason}"),
-                    });
-                };
-                let Some(binding) = self.options.approval_binding.clone() else {
-                    return Err(SubagentError::PermissionDenied {
-                        tool: tool_name.to_string(),
-                        reason: format!("approval binding is not available: {reason}"),
-                    });
-                };
-                let input = crate::approval_broker::ApprovalRequestInput {
-                    binding,
-                    tool_call_id: tool_call_id.to_string(),
-                    tool: tool_name.to_string(),
-                    prompt: prompt.clone(),
-                    reason: reason.clone(),
-                    args: args.clone(),
-                    resource_scope: crate::approval_broker::resource_scope(&request),
-                    permission_mode: self.permissions.mode().as_str().to_string(),
-                };
-                match broker.request(input, signal.cloned()).await {
-                    crate::approval_broker::ApprovalOutcome::Approved {
-                        approval_id,
-                        args_digest,
-                        resource_scope,
-                        policy_version,
-                        profile_hash,
-                        permission_mode,
-                    } => {
-                        // 执行前逐项重算绑定。批准之后模型/策略/工作区都可能变化：
-                        // 只比较参数摘要不足以证明“批准的就是将要执行的”。
-                        let current_profile_hash = self
-                            .options
-                            .approval_binding
-                            .as_ref()
-                            .and_then(|binding| binding.profile_hash.clone());
-                        let scope_matches = kiana_json::stringify(
-                            &crate::approval_broker::resource_scope(&request),
-                        ) == kiana_json::stringify(&resource_scope);
-                        let binding_matches = crate::approval_broker::args_digest(&args)
-                            == args_digest
-                            && scope_matches
-                            && policy_version == crate::approval_broker::APPROVAL_POLICY_VERSION
-                            && profile_hash == current_profile_hash
-                            && permission_mode == self.permissions.mode().as_str();
-                        if !binding_matches {
-                            let message = format!(
-                                "approval binding mismatch for `{tool_name}`; a new approval is required"
-                            );
-                            self.fail(message.clone());
-                            return Err(SubagentError::PermissionDenied {
-                                tool: tool_name.to_string(),
-                                reason: message,
-                            });
-                        }
-                        // 策略复评：等待期间规则可能被收紧；Ask 已经批准，但 Deny 必须胜出。
-                        if let SubagentPermissionDecision::Deny { reason } =
-                            self.permissions.evaluate(&request)
-                        {
-                            let message =
-                                format!("approval re-evaluation denied `{tool_name}`: {reason}");
-                            self.fail(message.clone());
-                            return Err(SubagentError::PermissionDenied {
-                                tool: tool_name.to_string(),
-                                reason: message,
-                            });
-                        }
-                        // 执行前写入 dispatch；写失败 fail-closed，不能在没有可恢复记录
-                        // 的情况下执行已批准的高风险操作。
-                        if let Err(error) = broker.record_execution(
-                            &approval_id,
-                            "dispatch",
-                            serde_json::json!({
-                                "tool": tool_name,
-                                "toolCallId": tool_call_id,
-                                "argsDigest": args_digest,
-                            }),
-                        ) {
-                            let message = format!(
-                                "failed to record approval dispatch for `{tool_name}`: {error}"
-                            );
-                            self.fail(message.clone());
-                            return Err(SubagentError::PermissionDenied {
-                                tool: tool_name.to_string(),
-                                reason: message,
-                            });
-                        }
-                        approved_execution = Some((broker.clone(), approval_id));
-                    }
-                    crate::approval_broker::ApprovalOutcome::Denied { reason } => {
-                        let message = format!("approval denied for `{tool_name}`: {reason}");
-                        self.fail(message.clone());
-                        return Err(SubagentError::PermissionDenied {
-                            tool: tool_name.to_string(),
-                            reason: message,
-                        });
-                    }
-                    crate::approval_broker::ApprovalOutcome::Expired => {
-                        let message = format!("approval expired for `{tool_name}`");
-                        self.fail(message.clone());
-                        return Err(SubagentError::PermissionDenied {
-                            tool: tool_name.to_string(),
-                            reason: message,
-                        });
-                    }
-                    crate::approval_broker::ApprovalOutcome::Unavailable { reason } => {
-                        self.fail(format!("approval unavailable for `{tool_name}`: {reason}"));
-                        return Err(SubagentError::PermissionDenied {
-                            tool: tool_name.to_string(),
-                            reason: format!("approval unavailable: {reason}"),
-                        });
-                    }
-                }
+                Some(hook_ask.map_or((prompt, reason), |reason| (reason.clone(), reason)))
             }
+        };
+        let approved_execution = match approval_reason {
+            Some(reason) => Some(
+                call.request_approval(
+                    &approval,
+                    &self.permissions,
+                    &request,
+                    args,
+                    reason,
+                    |error| {
+                        self.fail(error);
+                    },
+                )
+                .await?,
+            ),
+            None => None,
+        };
+
+        if let Some(approved) = &approved_execution
+            && let Err(error) = approved.record_dispatch(call)
+        {
+            self.fail(error.clone());
+            return Err(call.permission_denied(error));
         }
 
         self.receipts
@@ -1229,48 +1196,39 @@ impl SubagentRuntime {
         //
         // 覆盖条件不能只看 `isolation`：`resume` 会把 parent.cwd 换成会话里记录的
         // 工作目录（可能是上次的隔离工作区），而它与扩展运行时的 cwd 不同。
-        let recorded_args = args.clone();
         // SEC-01-06：工具执行期间安装子代理执行作用域。扩展随后通过
         // `ctx.executeTool` / `ctx.tools[i].execute` 发起的嵌套调用会捕获并恢复它，
         // 从而使用子代理自己的工具池、tools/disallowedTools 与权限上下文，而不是
         // 父会话的注册表。
         let dispatcher: std::sync::Arc<dyn kiana_extensions::NestedToolDispatcher> =
-            std::sync::Arc::new(crate::subagent::NestedToolScope::new(
-                self.tool_pool.all(),
-                self.permissions.snapshot(),
-                self.parent.cwd.clone(),
-                self.parent.custom_tools.iter().cloned().collect(),
-                self.parent.shell_command_prefix.clone(),
-                std::sync::Arc::clone(&self.scope_active),
-            ));
+            std::sync::Arc::new(
+                crate::subagent::NestedToolScope::new(
+                    self.tool_pool.all(),
+                    self.permissions.snapshot(),
+                    self.parent.cwd.clone(),
+                    self.parent.custom_tools.iter().cloned().collect(),
+                    self.parent.shell_command_prefix.clone(),
+                    std::sync::Arc::clone(&self.scope_active),
+                )
+                .with_hooks(self.tool_hooks.clone(), approval),
+            );
         let nested_scope = kiana_extensions::NestedToolScopeValue { dispatcher };
-        let execution = execute.execute(tool_call_id, args, signal, on_update);
+        let execution = execute.execute(tool_call_id, args.clone(), signal, on_update);
         let cwd = self.parent.cwd.clone();
         let result = kiana_extensions::with_nested_tool_scope(nested_scope, async move {
             kiana_extensions::with_cwd_override(cwd, execution).await
         })
         .await;
-        if let Some((broker, approval_id)) = approved_execution {
-            let status = if result.is_ok() {
-                "succeeded"
-            } else {
-                "failed"
-            };
-            if let Err(error) = broker.record_execution(
-                &approval_id,
-                "result",
-                serde_json::json!({
-                    "tool": tool_name,
-                    "toolCallId": tool_call_id,
-                    "status": status,
-                }),
-            ) {
-                // 结果已经产生，不能把它改成失败；留下诊断，重启对账会看到
-                // dispatch-without-result 并进入人工对账。
-                self.fail(format!(
-                    "failed to record approval execution result for `{tool_name}`: {error}"
-                ));
-            }
+        if let Some(approved) = approved_execution
+            && let Err(error) = approved.record_result(
+                call,
+                result
+                    .as_ref()
+                    .is_ok_and(|result| result.is_error != Some(true)),
+            )
+        {
+            // 副作用已经发生，保留真实工具结果并由恢复流程对账。
+            self.fail(error);
         }
         match result {
             Ok(result) => {
@@ -1278,7 +1236,7 @@ impl SubagentRuntime {
                 self.record_execution(
                     builtin,
                     tool_name,
-                    &recorded_args,
+                    args,
                     tool_result_text(&result.content),
                     status,
                 );
@@ -1297,7 +1255,7 @@ impl SubagentRuntime {
                 self.record_execution(
                     builtin,
                     tool_name,
-                    &recorded_args,
+                    args,
                     error.message.clone(),
                     ReceiptStatus::Failed,
                 );
@@ -1315,6 +1273,270 @@ impl SubagentRuntime {
                 })
             }
         }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SubagentToolHooks {
+    run: RunHook,
+    input: HookInput,
+}
+
+pub(super) struct SubagentToolCall<'a> {
+    pub(super) hooks: Option<&'a SubagentToolHooks>,
+    pub(super) id: &'a str,
+    pub(super) name: &'a str,
+    pub(super) signal: Option<&'a CancellationToken>,
+}
+
+impl SubagentToolCall<'_> {
+    fn input(&self, event: HookEvent, args: &JsonValue) -> Option<HookInput> {
+        let mut input = self.hooks?.input.clone();
+        input.hook_event_name = event;
+        Some(
+            input
+                .with_tool_call(self.name, args.clone())
+                .with_tool_use_id(self.id),
+        )
+    }
+
+    async fn run(&self, input: HookInput) -> Result<Option<HookOutcome>, SubagentError> {
+        let Some(hooks) = self.hooks else {
+            return Ok(None);
+        };
+        let run = (hooks.run)(input);
+        let outcome = match self.signal {
+            Some(signal) => tokio::select! {
+                biased;
+                _ = signal.cancelled() => return Err(SubagentError::ToolFailed {
+                    tool: self.name.to_owned(),
+                    message: "Tool call cancelled during hook evaluation".to_owned(),
+                }),
+                outcome = run => outcome,
+            },
+            None => run.await,
+        };
+        Ok(outcome?)
+    }
+
+    pub(super) fn permission_denied(&self, reason: impl Into<String>) -> SubagentError {
+        SubagentError::PermissionDenied {
+            tool: self.name.to_owned(),
+            reason: reason.into(),
+        }
+    }
+
+    fn check_blocking(&self, outcome: &HookOutcome) -> Result<(), SubagentError> {
+        if let Some(reason) = outcome.blocking_error() {
+            return Err(self.permission_denied(reason));
+        }
+        if !outcome.continue_execution {
+            return Err(
+                self.permission_denied(outcome.stop_reason.as_deref().unwrap_or("Stopped by hook"))
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn before(
+        &self,
+        args: &mut JsonValue,
+    ) -> Result<Option<String>, SubagentError> {
+        let Some(input) = self.input(HookEvent::PreToolUse, args) else {
+            return Ok(None);
+        };
+        let Some(outcome) = self.run(input).await? else {
+            return Ok(None);
+        };
+        self.check_blocking(&outcome)?;
+        let ask = outcome.is_asking().then(|| {
+            outcome
+                .reason
+                .unwrap_or_else(|| "Approval requested by hook".to_owned())
+        });
+        if let Some(updated) = outcome.updated_input {
+            *args = updated;
+        }
+        Ok(ask)
+    }
+
+    pub(super) async fn after(
+        &self,
+        args: &JsonValue,
+        result: Result<&AgentToolResult<JsonValue>, String>,
+    ) {
+        if self.hooks.is_none() {
+            return;
+        }
+        let (event, response, error) = match result {
+            Ok(result) if result.is_error != Some(true) => (
+                HookEvent::PostToolUse,
+                serde_json::json!({
+                    "content": result.content,
+                    "details": result.details,
+                    "isError": false,
+                }),
+                None,
+            ),
+            result => {
+                let error = match result {
+                    Ok(result) => tool_result_text(&result.content),
+                    Err(error) => error,
+                };
+                (
+                    HookEvent::PostToolUseFailure,
+                    JsonValue::String(error.clone()),
+                    Some(error),
+                )
+            }
+        };
+        if let Some(mut input) = self.input(event, args) {
+            input.tool_response = Some(response);
+            input.error = error;
+            let _ = self.run(input).await;
+        }
+    }
+
+    pub(super) async fn request_approval(
+        &self,
+        approval: &SubagentToolApproval,
+        permissions: &SubagentPermissionContext,
+        request: &PermissionRequest,
+        args: &JsonValue,
+        (prompt, reason): (String, String),
+        on_failure: impl Fn(String),
+    ) -> Result<ApprovedToolExecution, SubagentError> {
+        let broker = approval.broker.as_ref().ok_or_else(|| {
+            self.permission_denied(format!(
+                "requires approval, but the approval broker is not available: {reason}"
+            ))
+        })?;
+        let binding = approval.binding.as_ref().ok_or_else(|| {
+            self.permission_denied(format!(
+                "requires approval, but the approval binding is not available: {reason}"
+            ))
+        })?;
+        if let Some(input) = self.input(HookEvent::PermissionRequest, args)
+            && let Some(outcome) = self
+                .run(input.with_permission_suggestions(serde_json::json!([])))
+                .await?
+        {
+            self.check_blocking(&outcome)?;
+        }
+        let scope = resource_scope(request);
+        let mode = permissions.mode().as_str();
+        let input = ApprovalRequestInput {
+            binding: binding.clone(),
+            tool_call_id: self.id.to_owned(),
+            tool: self.name.to_owned(),
+            prompt,
+            reason,
+            args: args.clone(),
+            resource_scope: scope.clone(),
+            permission_mode: mode.to_owned(),
+        };
+        let tool_name = self.name;
+        let (id, digest) = match broker.request(input, self.signal.cloned()).await {
+            ApprovalOutcome::Approved {
+                approval_id,
+                args_digest: digest,
+                resource_scope,
+                policy_version,
+                profile_hash,
+                permission_mode,
+            } => {
+                // 执行前逐项重算绑定，确保批准的就是将要执行的调用。
+                let binding_matches = args_digest(args) == digest
+                    && kiana_json::stringify(&scope) == kiana_json::stringify(&resource_scope)
+                    && policy_version == APPROVAL_POLICY_VERSION
+                    && profile_hash == binding.profile_hash
+                    && permission_mode == mode;
+                if !binding_matches {
+                    let message = format!(
+                        "approval binding mismatch for `{tool_name}`; a new approval is required"
+                    );
+                    on_failure(message.clone());
+                    return Err(self.permission_denied(message));
+                }
+                if let SubagentPermissionDecision::Deny { reason } = permissions.evaluate(request) {
+                    let message = format!("approval re-evaluation denied `{tool_name}`: {reason}");
+                    on_failure(message.clone());
+                    return Err(self.permission_denied(message));
+                }
+                (approval_id, digest)
+            }
+            ApprovalOutcome::Denied { reason } => {
+                let message = format!("approval denied for `{tool_name}`: {reason}");
+                on_failure(message.clone());
+                return Err(self.permission_denied(message));
+            }
+            ApprovalOutcome::Expired => {
+                let message = format!("approval expired for `{tool_name}`");
+                on_failure(message.clone());
+                return Err(self.permission_denied(message));
+            }
+            ApprovalOutcome::Unavailable { reason } => {
+                on_failure(format!("approval unavailable for `{tool_name}`: {reason}"));
+                return Err(self.permission_denied(format!("approval unavailable: {reason}")));
+            }
+        };
+        Ok(ApprovedToolExecution {
+            broker: broker.clone(),
+            id,
+            digest,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SubagentToolApproval {
+    broker: Option<ApprovalBrokerHandle>,
+    binding: Option<ApprovalBinding>,
+}
+
+impl From<&SubagentRuntimeOptions> for SubagentToolApproval {
+    fn from(options: &SubagentRuntimeOptions) -> Self {
+        Self {
+            broker: options.approval_broker.clone(),
+            binding: options.approval_binding.clone(),
+        }
+    }
+}
+
+pub(super) struct ApprovedToolExecution {
+    broker: ApprovalBrokerHandle,
+    id: String,
+    digest: String,
+}
+
+impl ApprovedToolExecution {
+    // APR-02：先写 dispatch，执行后写 result。恢复时只有 dispatch 的调用不自动重放。
+    pub(super) fn record_dispatch(&self, call: &SubagentToolCall<'_>) -> Result<(), String> {
+        self.broker.record_execution(
+            &self.id,
+            "dispatch",
+            serde_json::json!({"tool": call.name, "toolCallId": call.id, "argsDigest": self.digest}),
+        ).map_err(|error| format!("failed to record approval dispatch for `{}`: {error}", call.name))
+    }
+
+    pub(super) fn record_result(
+        &self,
+        call: &SubagentToolCall<'_>,
+        succeeded: bool,
+    ) -> Result<(), String> {
+        let status = if succeeded { "succeeded" } else { "failed" };
+        self.broker
+            .record_execution(
+                &self.id,
+                "result",
+                serde_json::json!({"tool": call.name, "toolCallId": call.id, "status": status}),
+            )
+            .map_err(|error| {
+                format!(
+                    "failed to record approval execution result for `{}`: {error}",
+                    call.name
+                )
+            })
     }
 }
 
