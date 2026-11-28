@@ -62,8 +62,7 @@
 //!    空输出视为 `None`。
 //! 3. 模板：`resolve_template` 顺序拼接；任一环境变量取不到非空值，整个结果就是
 //!    `None`，不会做部分替换。
-//! 4. `*_or_throw` 系列把 `None` 映射成 [`ConfigValueError`]，`Display` 文案逐字等于
-//!    TS 的 `Error.message`（spec §3.6）。
+//! 4. `*_or_throw` 系列把解析失败映射成 [`ConfigValueError`]。命令诊断只含退出码和脱敏首行 stderr。
 //!
 //! ## 注意事项
 //!
@@ -73,7 +72,7 @@
 //! - 模板中的环境变量每次调用都重新读取：`env` 映射优先，未命中或值为空串时回退
 //!   到进程环境（对应 TS 的 `||`）。
 //! - 命令解析是同步阻塞的：内部用 `std::process::Command` 加轮询（循环里 sleep 2 ms），
-//!   10 s 超时后 kill，子进程退出后最多再等 2 s 收集 stdout；没有取消接口。
+//!   10 s 超时后 kill，子进程退出后最多再等 2 s 收集输出；没有取消接口。
 //! - 缓存读取与写入是两次独立加锁，没有 single-flight：同一命令的并发首次调用可能
 //!   各自启动一个子进程。
 //! - 文本解码统一是 lossy UTF-8（见上文“与 TS 的已知偏差”）。
@@ -92,6 +91,7 @@ use kiana_core::child_process::SpawnSyncResult;
 use kiana_core::shell::{
     CommandTransport, Platform, ShellConfig, ShellConfigError, get_shell_config,
 };
+use kiana_sandbox::env_policy::{StdioEnvPolicy, process_env, sanitized_env};
 
 /// JS `Record<string, string>`（含顺序）的环境变量视图。
 ///
@@ -124,16 +124,16 @@ enum TemplatePart {
 
 /// 配置值引用。
 ///
-/// TS: `type ConfigValueReference = { type: "command"; config: string } | { type: "template"; parts: TemplatePart[] }`。
+/// TS: `type ConfigValueReference = { type: "command"; command: string } | { type: "template"; parts: TemplatePart[] }`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConfigValueReference {
-    /// `!command`，`config` 保留开头的 `!`。
-    Command { config: String },
+    /// 去掉开头的 `!` 后的命令。
+    Command { command: String },
     /// 模板。
     Template { parts: Vec<TemplatePart> },
 }
 
-/// 进程级命令结果缓存：键是**含 `!` 的完整 config**，成功（`Some`）与失败（`None`）都缓存。
+/// 进程级命令结果缓存：键是去掉 `!` 的命令，成功（`Some`）与失败（`None`）都缓存。
 fn command_result_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -263,9 +263,9 @@ fn parse_config_value_template(config: &str) -> Vec<TemplatePart> {
 
 /// `parseConfigValueReference(config)`。
 fn parse_config_value_reference(config: &str) -> ConfigValueReference {
-    if config.starts_with('!') {
+    if let Some(command) = config.strip_prefix('!') {
         return ConfigValueReference::Command {
-            config: config.to_string(),
+            command: command.to_string(),
         };
     }
     ConfigValueReference::Template {
@@ -354,20 +354,10 @@ fn command_result(stdout: &str) -> Option<String> {
     }
 }
 
-/// `executeWithConfiguredShell(command)` 的返回值。
-///
-/// `executed` 是 Windows 回落默认 shell 的唯一开关：只有“shell 配置无法解析”或
-/// “spawn 返回 ENOENT”才是 `false`；非零退出、超时、ENOBUFS 都算已执行
-/// （`value: None`），不会再尝试默认 shell。
-struct ShellExecution {
-    /// spawn 是否真正执行了（只有 shell 配置抛错或 ENOENT 时是 `false`）。
-    executed: bool,
-    /// 裁剪后的 stdout（空 → `None`）。
-    value: Option<String>,
-}
-
 /// `spawnSync(shell, args, options)` 的选项子集。
 struct SpawnRequest<'a> {
+    /// 覆盖白名单继承的环境。
+    env: Option<&'a ConfigEnv>,
     /// `input`：写入子进程 stdin 的内容；`None` → stdin 为 `"ignore"`。
     stdin_input: Option<&'a str>,
     /// `windowsHide`。
@@ -376,7 +366,7 @@ struct SpawnRequest<'a> {
     windows_verbatim_arguments: bool,
 }
 
-/// Node `spawnSync` 的等价物：stdout `pipe`、stderr `ignore`、可选的 stdin `input`、
+/// Node `spawnSync` 的等价物：stdout `pipe`、可选的 stdin `input`、
 /// `timeout` 与默认 `maxBuffer`（1 MiB）。
 ///
 /// `kiana_core::child_process::spawn_process_sync` 没有 `maxBuffer`：它会把任意长度的 stdout
@@ -384,7 +374,7 @@ struct SpawnRequest<'a> {
 /// 终止子进程（TS 的错误分支 → `undefined`），所以这里在累积超限时立即 kill，
 /// 既保证结果一致，也避免 `!yes` 这类无界输出耗尽内存。
 ///
-/// 返回值的 `stderr` 恒为空字符串（子进程 stderr 被丢弃，不参与 maxBuffer 计数）；
+/// stderr 仅收集有长度上限的首行作为诊断，不参与 maxBuffer 计数。
 /// ENOBUFS 时 `status` 强制为 `None`，具体原因放在 `error` 里。
 fn spawn_sync_command(
     shell: &str,
@@ -415,12 +405,18 @@ fn spawn_sync_command(
         command.args(args);
     }
     command
+        .env_clear()
+        .envs(sanitized_env(
+            process_env(),
+            request.env.into_iter().flatten(),
+            &StdioEnvPolicy::default(),
+        ))
         .stdin(match request.stdin_input {
             Some(_) => std::process::Stdio::piped(),
             None => std::process::Stdio::null(),
         })
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
 
     // spawn 失败（ENOENT、权限等）不 panic：把 io::Error 放进结果，由调用方决定是
     // 回落到默认 shell（仅 Windows 的 ENOENT）还是直接当作失败。
@@ -468,10 +464,33 @@ fn spawn_sync_command(
         }
     });
 
+    // 只保留首行。持续排空其余数据，避免 stderr 管道写满阻塞子进程。
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Read};
+        const MAX_STDERR_LINE_BYTES: usize = 4096;
+        let mut stderr = std::io::BufReader::new(stderr);
+        let mut line = Vec::new();
+        let read = (&mut stderr)
+            .take(MAX_STDERR_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line);
+        let first_line = if read.is_ok() && line.len() <= MAX_STDERR_LINE_BYTES {
+            String::from_utf8_lossy(&line)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
+        } else {
+            String::new()
+        };
+        let _ = stderr_sender.send(first_line);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    });
+
     // 超时从 spawn 成功之后开始计，不包含构造 Command 与启动进程的时间。
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let mut stdout_bytes: Vec<u8> = Vec::new();
     let mut reader_done = false;
+    let mut stderr_line = None;
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut exit_grace_deadline: Option<std::time::Instant> = None;
     let mut wait_error: Option<std::io::Error> = None;
@@ -525,12 +544,16 @@ fn spawn_sync_command(
             }
         }
 
+        if stderr_line.is_none() {
+            stderr_line = stderr_receiver.try_recv().ok();
+        }
+
         if exit_status.is_some() {
-            // 子进程已退出：最多再等 2 s（孙进程可能仍持有 stdout，不能无限等）。
+            // 子进程已退出：最多再等 2 s，避免孙进程持有输出管道时无限等待。
             let grace = *exit_grace_deadline.get_or_insert_with(|| {
                 std::time::Instant::now() + std::time::Duration::from_secs(2)
             });
-            if reader_done || std::time::Instant::now() >= grace {
+            if (reader_done && stderr_line.is_some()) || std::time::Instant::now() >= grace {
                 break;
             }
         }
@@ -575,7 +598,7 @@ fn spawn_sync_command(
             exit_status.and_then(|status| status.code())
         },
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::new(),
+        stderr: stderr_line.unwrap_or_default(),
         error,
     }
 }
@@ -584,14 +607,9 @@ fn spawn_sync_command(
 fn execute_with_configured_shell(
     command: &str,
     shell_config: Result<ShellConfig, ShellConfigError>,
-) -> ShellExecution {
-    let Ok(shell_config) = shell_config else {
-        // `getShellConfig()` 抛错：`catch` 分支 → `executed: false`。
-        return ShellExecution {
-            executed: false,
-            value: None,
-        };
-    };
+    env: Option<&ConfigEnv>,
+) -> Option<SpawnSyncResult> {
+    let shell_config = shell_config.ok()?;
 
     let command_from_stdin = shell_config.command_transport == Some(CommandTransport::Stdin);
     let (args, stdin_input) = if command_from_stdin {
@@ -606,6 +624,7 @@ fn execute_with_configured_shell(
         &shell_config.shell,
         &args,
         &SpawnRequest {
+            env,
             stdin_input,
             windows_hide: true,
             windows_verbatim_arguments: false,
@@ -613,32 +632,15 @@ fn execute_with_configured_shell(
         COMMAND_TIMEOUT_MS,
     );
 
-    if let Some(error) = result.error {
-        // `result.error.code === "ENOENT"` → 让 Windows 调用方回落到默认 shell。
-        // 其它 spawn 错误视为“已尝试”（executed = true），避免在同一环境下再用默认
-        // shell 重跑一遍。
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return ShellExecution {
-                executed: false,
-                value: None,
-            };
-        }
-        return ShellExecution {
-            executed: true,
-            value: None,
-        };
-    }
-
-    if result.status != Some(0) {
-        return ShellExecution {
-            executed: true,
-            value: None,
-        };
-    }
-
-    ShellExecution {
-        executed: true,
-        value: command_result(&result.stdout),
+    // ENOENT 表示 shell 未启动，交给调用方回落到默认 shell。
+    if result
+        .error
+        .as_ref()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        None
+    } else {
+        Some(result)
     }
 }
 
@@ -717,73 +719,65 @@ fn is_cmd_comspec(file: &str) -> bool {
     base == "cmd" || base == "cmd.exe"
 }
 
-/// `executeWithDefaultShell(command)`：任何失败（spawn 错误、非零退出、超时、ENOBUFS）→ `None`。
-fn execute_with_default_shell(command: &str) -> Option<String> {
+/// `executeWithDefaultShell(command)`。
+fn execute_with_default_shell(command: &str, env: Option<&ConfigEnv>) -> SpawnSyncResult {
     let invocation = default_shell_invocation(command);
-    // TS: `execSync` 的默认选项不含 `windowsHide`（与 `executeWithConfiguredShell` 不同）。
-    let result = spawn_sync_command(
+    spawn_sync_command(
         &invocation.shell,
         &invocation.args,
         &SpawnRequest {
+            env,
             stdin_input: None,
             windows_hide: false,
             windows_verbatim_arguments: invocation.windows_verbatim_arguments,
         },
         COMMAND_TIMEOUT_MS,
-    );
+    )
+}
+
+/// `executeCommandUncached(commandConfig)`。
+fn execute_command_uncached_with(
+    command: &str,
+    env: Option<&ConfigEnv>,
+    platform: Platform,
+    shell_config: Option<Result<ShellConfig, ShellConfigError>>,
+) -> SpawnSyncResult {
+    // Win32 仅在 configured shell 未启动时回落，已运行的命令不会重复执行。
+    if matches!(platform, Platform::Win32)
+        && let Some(result) = execute_with_configured_shell(
+            command,
+            shell_config.unwrap_or_else(|| get_shell_config(None)),
+            env,
+        )
+    {
+        return result;
+    }
+    execute_with_default_shell(command, env)
+}
+
+fn execute_command_uncached(command: &str, env: Option<&ConfigEnv>) -> SpawnSyncResult {
+    execute_command_uncached_with(command, env, Platform::current(), None)
+}
+
+fn resolved_command(result: &SpawnSyncResult) -> Option<String> {
     if result.error.is_some() || result.status != Some(0) {
         return None;
     }
     command_result(&result.stdout)
 }
 
-/// `executeCommandUncached(commandConfig)`。
-fn execute_command_uncached_with(
-    command_config: &str,
-    platform: Platform,
-    shell_config: Option<Result<ShellConfig, ShellConfigError>>,
-) -> Option<String> {
-    // TS: `commandConfig.slice(1)`（`!` 是 ASCII，字节切片安全）。
-    let command = command_config.strip_prefix('!').unwrap_or(command_config);
-
-    if matches!(platform, Platform::Win32) {
-        // Win32：先按配置的 shell 执行；只有根本没执行（shell 配置解析失败或 ENOENT）
-        // 才回落到默认 shell，普通失败（非零退出、超时、ENOBUFS）不再重试。
-        let configured_result = execute_with_configured_shell(
-            command,
-            shell_config.unwrap_or_else(|| get_shell_config(None)),
-        );
-        if configured_result.executed {
-            configured_result.value
-        } else {
-            execute_with_default_shell(command)
-        }
-    } else {
-        // 非 Windows 完全忽略 `shell_config`：Node 的 `execSync` 默认用 `/bin/sh -c`。
-        execute_with_default_shell(command)
+/// 命令结果缓存以去掉 `!` 的命令文本为键，成功与失败都缓存。
+/// 显式环境可能改变命令结果，因此带显式覆盖的调用单独执行。
+fn execute_command(command: &str, env: Option<&ConfigEnv>) -> Option<String> {
+    if env.is_some_and(|env| !env.is_empty()) {
+        return resolved_command(&execute_command_uncached(command, env));
     }
-}
-
-/// `executeCommandUncached(commandConfig)`（真实平台）。
-fn execute_command_uncached(command_config: &str) -> Option<String> {
-    execute_command_uncached_with(command_config, Platform::current(), None)
-}
-
-/// `executeCommand(commandConfig)`：进程级缓存（成功与失败都缓存）。
-///
-/// 键是**含开头 `!` 的完整配置串**：`"!echo hi"` 与 `"! echo hi"` 是两个不同的键，
-/// 不做任何规范化。
-/// 失败结果以 `None` 缓存，因此失败命令不会在缓存清空之前被重复执行。
-/// 查询缓存与写入缓存是两次独立加锁，没有 single-flight：并发的首次调用可能各自
-/// 执行一次命令，后写入的结果覆盖先写入的。
-fn execute_command(command_config: &str) -> Option<String> {
-    let cached = cache_guard().get(command_config).cloned();
-    if let Some(value) = cached {
+    if let Some(value) = cache_guard().get(command).cloned() {
         return value;
     }
 
-    let result = execute_command_uncached(command_config);
-    cache_guard().insert(command_config.to_string(), result.clone());
+    let result = resolved_command(&execute_command_uncached(command, env));
+    cache_guard().insert(command.to_string(), result.clone());
     result
 }
 
@@ -847,12 +841,11 @@ pub fn is_config_value_configured(config: &str, env: Option<&ConfigEnv>) -> bool
 
 /// `resolveConfigValue(config, env)`：命令走缓存，模板逐段解析。
 ///
-/// - 命令：经 `execute_command` 使用进程级缓存，命中时不启动子进程；stdout 已按 JS
-///   `trim()` 裁剪，空输出 → `None`。
+/// - 命令：未提供显式环境覆盖时使用进程级缓存；stdout 已按 JS `trim()` 裁剪，空输出 → `None`。
 /// - 模板：每次调用都重新读取环境变量（不缓存）；任一变量缺失 → `None`。
 pub fn resolve_config_value(config: &str, env: Option<&ConfigEnv>) -> Option<String> {
     match parse_config_value_reference(config) {
-        ConfigValueReference::Command { config } => execute_command(&config),
+        ConfigValueReference::Command { command } => execute_command(&command, env),
         ConfigValueReference::Template { parts } => resolve_template(&parts, env),
     }
 }
@@ -863,7 +856,9 @@ pub fn resolve_config_value(config: &str, env: Option<&ConfigEnv>) -> Option<Str
 /// [`resolve_config_value`] 相同。
 pub fn resolve_config_value_uncached(config: &str, env: Option<&ConfigEnv>) -> Option<String> {
     match parse_config_value_reference(config) {
-        ConfigValueReference::Command { config } => execute_command_uncached(&config),
+        ConfigValueReference::Command { command } => {
+            resolved_command(&execute_command_uncached(&command, env))
+        }
         ConfigValueReference::Template { parts } => resolve_template(&parts, env),
     }
 }
@@ -884,25 +879,24 @@ pub fn resolve_config_value_uncached_with_shell(
     shell_config: Result<ShellConfig, ShellConfigError>,
 ) -> Option<String> {
     match parse_config_value_reference(config) {
-        ConfigValueReference::Command { config } => {
-            execute_command_uncached_with(&config, platform, Some(shell_config))
-        }
+        ConfigValueReference::Command { command } => resolved_command(
+            &execute_command_uncached_with(&command, env, platform, Some(shell_config)),
+        ),
         ConfigValueReference::Template { parts } => resolve_template(&parts, env),
     }
 }
 
-/// `resolveConfigValueOrThrow` 的错误。`Display` 逐字等于 TS 的 `Error.message`（§3.6）。
-///
-/// 错误只描述“缺了什么”（命令本身或环境变量名），不携带底层 IO、退出码或超时原因：
-/// TS 侧这些原因同样被折叠成 `undefined`，不会进入错误文案。`source()` 因此为 `None`。
+/// `resolveConfigValueOrThrow` 的错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigValueError {
-    /// `Failed to resolve ${description} from shell command: ${command}`（`command` 不含 `!`）。
+    /// 命令执行失败或没有返回非空值。
     ShellCommand {
         /// 描述前缀（如 `API key for provider "x"`）。
         description: String,
-        /// 去掉开头 `!` 的命令本身。
-        command: String,
+        /// 进程退出码（若可用）。
+        exit_code: Option<i32>,
+        /// 脱敏后的首行 stderr（若可用）。
+        stderr: String,
     },
     /// `Failed to resolve ${description} from environment variable: ${name}`。
     EnvironmentVariable {
@@ -930,11 +924,21 @@ impl std::fmt::Display for ConfigValueError {
         match self {
             ConfigValueError::ShellCommand {
                 description,
-                command,
-            } => write!(
-                formatter,
-                "Failed to resolve {description} from shell command: {command}"
-            ),
+                exit_code,
+                stderr,
+            } => {
+                write!(
+                    formatter,
+                    "Failed to resolve {description} from shell command: <command>"
+                )?;
+                if let Some(exit_code) = exit_code {
+                    write!(formatter, " (exit code {exit_code})")?;
+                }
+                if !stderr.is_empty() {
+                    write!(formatter, ": {stderr}")?;
+                }
+                Ok(())
+            }
             ConfigValueError::EnvironmentVariable { description, name } => write!(
                 formatter,
                 "Failed to resolve {description} from environment variable: {name}"
@@ -958,7 +962,7 @@ impl std::error::Error for ConfigValueError {}
 /// 值已解析 → `Ok`；命令 → [`ConfigValueError::ShellCommand`]；模板按缺失的环境变量数量
 /// 给出单数/复数文案；兜底 [`ConfigValueError::Unresolved`]。
 ///
-/// 注意它调用的是 [`resolve_config_value_uncached`]（跳过缓存）：命令每次都会真的
+/// 此路径跳过缓存：命令每次都会真的
 /// 执行，即使 [`resolve_config_value`] 已缓存过同一命令的结果。可解析为空串的值
 /// （例如空配置串）返回 `Ok("")`，不当作失败。
 pub fn resolve_config_value_or_throw(
@@ -966,21 +970,27 @@ pub fn resolve_config_value_or_throw(
     description: &str,
     env: Option<&ConfigEnv>,
 ) -> Result<String, ConfigValueError> {
-    if let Some(resolved) = resolve_config_value_uncached(config, env) {
-        return Ok(resolved);
-    }
-
     match parse_config_value_reference(config) {
-        ConfigValueReference::Command {
-            config: command_config,
-        } => Err(ConfigValueError::ShellCommand {
-            description: description.to_string(),
-            command: command_config
-                .strip_prefix('!')
-                .unwrap_or(&command_config)
-                .to_string(),
-        }),
-        ConfigValueReference::Template { .. } => {
+        ConfigValueReference::Command { command } => {
+            let result = execute_command_uncached(&command, env);
+            resolved_command(&result).ok_or_else(|| {
+                // 部分 shell 诊断可能原样引用执行文本。
+                let stderr = if command.is_empty() {
+                    result.stderr
+                } else {
+                    result.stderr.replace(&command, "<command>")
+                };
+                ConfigValueError::ShellCommand {
+                    description: description.to_string(),
+                    exit_code: result.status,
+                    stderr: kiana_core::artifact_store::redact_secrets(&stderr).0,
+                }
+            })
+        }
+        ConfigValueReference::Template { parts } => {
+            if let Some(resolved) = resolve_template(&parts, env) {
+                return Ok(resolved);
+            }
             let missing = get_missing_config_value_env_var_names(config, env);
             if missing.len() == 1 {
                 Err(ConfigValueError::EnvironmentVariable {

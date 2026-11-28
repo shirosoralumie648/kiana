@@ -577,7 +577,7 @@ async fn legacy_two_scope_config_is_unchanged() {
     assert_eq!(
         listing,
         format!(
-            "a: disabled (codemode, global)\n  echo\n  project override: {}\nb: disabled (codemode, project)\n  echo",
+            "a: disabled (codemode, global)\n  echo\n  env: {{\"KEEP\":\"global\"}}\n  project override: {}\nb: disabled (codemode, project)\n  echo",
             project.shared().display()
         )
     );

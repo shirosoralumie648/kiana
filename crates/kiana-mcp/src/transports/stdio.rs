@@ -170,25 +170,6 @@ const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
 /// 缓冲更安全。调用方仍可用 [`StdioTransportOptions::max_message_bytes`] 覆盖。
 pub const DEFAULT_STDIO_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
-/// 默认透传的环境变量名（Unix 大小写敏感；代理变量同时列大小写两种写法）。
-pub const DEFAULT_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "SHELL",
-    "LANG",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "all_proxy",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "ALL_PROXY",
-];
-
 const SESSION_ENV_NAMES: &[&str] = &[
     "KIANA_SESSION_ID",
     "KIANA_SESSION_FILE",
@@ -197,47 +178,11 @@ const SESSION_ENV_NAMES: &[&str] = &[
     "KIANA_REASONING_LEVEL",
 ];
 
-/// 名字是否命中默认敏感模式：`*_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` /
-/// `*_CREDENTIAL*`。
-///
-/// 比较前统一转大写，因此 `openai_api_key` 也会被剥离。这些变量即便匹配了白名单
-/// （理论上不会，白名单里没有敏感名）也不继承，显式配置的 `env` 是唯一覆盖方式。
-pub fn is_sensitive_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.contains("_KEY")
-        || upper.contains("_TOKEN")
-        || upper.contains("_SECRET")
-        || upper.contains("_PASSWORD")
-        || upper.contains("_CREDENTIAL")
-}
+pub use kiana_sandbox::env_policy::{
+    DEFAULT_ENV_ALLOWLIST, StdioEnvPolicy, is_default_allowed_env_name, is_sensitive_env_name,
+};
 
-/// 名字是否属于默认白名单（`LC_*` 按前缀、其余精确匹配）。
-pub fn is_default_allowed_env_name(name: &str) -> bool {
-    DEFAULT_ENV_ALLOWLIST.contains(&name) || name.starts_with("LC_")
-}
-
-/// 子进程环境变量白名单策略。
-///
-/// 默认行为（字段全空）只继承 [`DEFAULT_ENV_ALLOWLIST`] 与 `LC_*`，并剥离所有敏感名。
-/// `extra_allow` 用于显式放行额外变量（例如某个服务器需要的 `GITHUB_HOST`）。
-/// 会话设置与服务器配置都可以显式覆盖继承环境（包括敏感变量）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StdioEnvPolicy {
-    /// 额外放行的环境变量名（精确匹配）。
-    pub extra_allow: Vec<String>,
-}
-
-impl StdioEnvPolicy {
-    /// 判断一个继承变量是否允许。
-    pub fn allows(&self, name: &str) -> bool {
-        is_default_allowed_env_name(name) || self.extra_allow.iter().any(|extra| extra == name)
-    }
-}
-
-/// 按白名单计算子进程环境：继承变量按 [`StdioEnvPolicy`] 过滤，然后写入显式 `env` 覆盖。
-///
-/// 顺序保证：先过滤父进程环境，再插入 explicit，因此 explicit 中的敏感变量会保留。
-/// 父进程变量名必须是合法 UTF-8（Node 的 `{...process.env}` 同样看不到非法 UTF-8 名字）。
+/// 按白名单继承父进程环境，然后应用显式覆盖。
 pub fn sanitized_env<I>(
     parent: I,
     explicit: &IndexMap<String, String>,
@@ -246,21 +191,11 @@ pub fn sanitized_env<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let mut env: IndexMap<String, String> = IndexMap::new();
-    for (key, value) in parent {
-        if explicit.contains_key(&key) {
-            continue;
-        }
-        if is_sensitive_env_name(&key) || !policy.allows(&key) {
-            continue;
-        }
-        env.insert(key, value);
-    }
-    for (key, value) in explicit {
-        env.insert(key.clone(), value.clone());
-    }
-    env
+    kiana_sandbox::env_policy::sanitized_env(parent, explicit, policy)
+        .into_iter()
+        .collect()
 }
+
 /// `DEFAULT_CLOSE_TIMEOUT_MS = 2000`（§15）。
 const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2_000;
 /// `STDIN_CLOSE_GRACE_MS = 500`：关掉 stdin 后给服务器自己退出的时间（§15）。
@@ -543,14 +478,7 @@ fn computed_env(options: &StdioTransportOptions) -> IndexMap<String, String> {
     if options.inherit_env == Some(false) {
         return overrides;
     }
-    // `{...process.env}` 枚举不到名字不是合法 UTF-8 的条目（Node 把它们藏在
-    // `getOwnPropertyNames` 里且 descriptor 为 undefined，spread/`Object.keys` 都丢弃），
-    // 因此这里也跳过；值则被 `process.env` 以 lossy UTF-8 解码（U+FFFD），与
-    // `to_string_lossy` 一致（已实测）。
-    let parent = std::env::vars_os().filter_map(|(key, value)| {
-        let key = key.into_string().ok()?;
-        Some((key, value.to_string_lossy().into_owned()))
-    });
+    let parent = kiana_sandbox::env_policy::process_env();
     if let Some(policy) = &options.env_policy {
         return sanitized_env(parent, &overrides, policy);
     }

@@ -367,7 +367,7 @@ fn gives_verbatim_resolution_errors() {
         .expect_err("command must fail");
     assert_eq!(
         error.to_string(),
-        "Failed to resolve API key for provider \"x\" from shell command: exit 1"
+        "Failed to resolve API key for provider \"x\" from shell command: <command> (exit code 1)"
     );
 
     let error =
@@ -741,4 +741,45 @@ fn builds_windows_default_shell_invocations_like_node() {
         windows_default_shell_invocation(Some("C:/Windows/System32/cmd.exe"), "x");
     assert!(!verbatim);
     assert_eq!(args, ["-c", "x"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_value_error_does_not_echo_shell_command() {
+    let _serial = serial();
+    let error = resolve_config_value_or_throw(
+        r#"!: curl -H "Authorization: Bearer xyz" https://bad; printf '%s\n' 'Authorization: Bearer xyz' 'second line' >&2; exit 17"#,
+        "header",
+        None,
+    )
+    .expect_err("command must fail");
+    let message = error.to_string();
+    assert!(message.contains("<command> (exit code 17): [REDACTED:"));
+    for fragment in ["curl -H", "Authorization", "xyz", "second line"] {
+        assert!(!message.contains(fragment), "{message}");
+        assert!(!format!("{error:?}").contains(fragment));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_config_value_env_allowlist() {
+    let _serial = serial();
+    set_env("KIANA_TEST_LEAK", "1");
+    let path = std::env::var("PATH").unwrap();
+    let home = std::env::var("HOME").unwrap();
+    let command =
+        r#"!printf '%s|%s|%s|%s' "${KIANA_TEST_LEAK-unset}" "$PATH" "$HOME" "${CUSTOM-unset}""#;
+    let inherited = resolve_config_value(command, None);
+    let explicit = IndexMap::from([
+        ("PATH".into(), "/custom/bin".into()),
+        ("CUSTOM".into(), "v".into()),
+    ]);
+    let overridden = resolve_config_value(command, Some(&explicit));
+    let override_path = resolve_config_value_uncached(r#"!printf '%s' "$PATH""#, Some(&explicit));
+    remove_env("KIANA_TEST_LEAK");
+
+    assert_eq!(inherited, Some(format!("unset|{path}|{home}|unset")));
+    assert_eq!(overridden, Some(format!("unset|/custom/bin|{home}|v")));
+    assert_eq!(override_path.as_deref(), Some("/custom/bin"));
 }

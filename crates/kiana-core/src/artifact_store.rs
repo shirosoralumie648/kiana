@@ -497,11 +497,19 @@ static SECRET_PATTERNS: LazyLock<Vec<SecretPattern>> = LazyLock::new(|| {
             "private_key",
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         ),
+        (
+            "env_assignment",
+            r#"(?i)\b[A-Z_][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL[A-Z0-9_]*)[ \t]*=[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)"#,
+        ),
         ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
         ("openai_key", r"\bsk-[A-Za-z0-9_-]{16,}\b"),
         ("github_token", r"\bghp_[A-Za-z0-9]{20,}\b"),
         ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
         ("bearer_token", r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+        (
+            "authorization_header",
+            r"(?i)\b(?:proxy-)?authorization[ \t]*:[ \t]*(?:bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+",
+        ),
         (
             "credential_assignment",
             r#"(?i)\b(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*["']?[^\s"']{6,}["']?"#,
@@ -604,6 +612,17 @@ mod tests {
         assert!(!disk.contains("hunter2"));
         assert!(disk.contains("[REDACTED:openai_key]"));
         assert!(disk.contains("[REDACTED:credential_assignment]"));
+    }
+
+    #[test]
+    fn redacts_prefixed_env_assignments() {
+        let input = "MY_SECRET=hunter2 CI_TOKEN=x TEST_KEY='two words' DB_PASSWORD=abc MODE=dev";
+        let (redacted, changed) = redact_secrets(input);
+        assert!(changed);
+        assert_eq!(
+            redacted,
+            format!("{} MODE=dev", ["[REDACTED:env_assignment]"; 4].join(" ")),
+        );
     }
 
     #[test]

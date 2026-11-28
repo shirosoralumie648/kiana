@@ -46,8 +46,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use kiana_config::trust::manager::ProjectTrustStore;
+use kiana_core::artifact_store::redact_secrets;
 use kiana_core::config::{APP_NAME, CONFIG_DIR_NAME};
 use kiana_core::mcp_servers::{McpServerConfig, get_mcp_tool_exposure};
+use kiana_sandbox::env_policy::is_sensitive_env_name;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -229,8 +231,10 @@ struct ServerReport {
     override_: Option<String>,
     enabled: bool,
     exposure: String,
-    /// `describeTransport(entry)` 的原始返回值（string、或 stdio 条目带 `url` 时的任意值）。
+    /// 脱敏后的传输地址或启动命令。
     transport: Value,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    config: Map<String, Value>,
     state: String,
     tools: Vec<String>,
     #[serde(rename = "toolExposure", skip_serializing_if = "Option::is_none")]
@@ -254,22 +258,171 @@ fn scope_string(entry: &McpServerEntry) -> String {
     }
 }
 
-/// `"url" in config ? config.url : [command, ...args].join(" ")`。
-///
-/// TS 的返回值是原始 `config.url`（stdio 条目带 `url` 时可能是 `null`/数字），JSON 输出
-/// 因此保留原值；人类可读输出用 [`js_string`] 做 `String(v)`。
-fn describe_transport(entry: &McpServerEntry) -> Value {
-    let config = config_to_value(&entry.config);
+const REDACTED_CONFIG_VALUE: &str = "***";
+
+/// URL 的显示形式只保留协议、主机、端口和路径。
+fn redact_url_for_display(value: &str) -> String {
+    let Ok(mut url) = Url::parse(value) else {
+        return REDACTED_CONFIG_VALUE.to_string();
+    };
+    if url.cannot_be_a_base() {
+        return REDACTED_CONFIG_VALUE.to_string();
+    }
+    if (!url.username().is_empty() || url.password().is_some())
+        && (url.set_password(None).is_err() || url.set_username("").is_err())
+    {
+        return REDACTED_CONFIG_VALUE.to_string();
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
+fn is_sensitive_config_name(name: &str) -> bool {
+    let normalized = name.to_ascii_uppercase().replace('-', "_");
+    is_sensitive_env_name(&normalized)
+        || matches!(
+            normalized.as_str(),
+            "AUTHORIZATION"
+                | "PROXY_AUTHORIZATION"
+                | "COOKIE"
+                | "SET_COOKIE"
+                | "APIKEY"
+                | "KEY"
+                | "TOKEN"
+                | "SECRET"
+                | "PASSWORD"
+                | "PASSWD"
+                | "CLIENTSECRET"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+        )
+}
+
+fn redact_config_value(name: &str, value: &Value) -> Value {
+    if is_sensitive_config_name(name) || value.as_str().is_some_and(|s| s.starts_with('!')) {
+        Value::String(REDACTED_CONFIG_VALUE.to_string())
+    } else {
+        value.clone()
+    }
+}
+
+/// 启动参数接受 `--api-key value` 和 `--api-key=value` 两种写法。
+fn redact_stdio_args(args: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let mut redact_next = false;
+    args.into_iter()
+        .map(|arg| {
+            let arg = arg.as_ref();
+            let assignment = arg.split_once('=');
+            let name = assignment.map_or(arg, |(flag, _)| flag);
+            let sensitive =
+                name.starts_with('-') && is_sensitive_config_name(name.trim_start_matches('-'));
+            let redact_current =
+                std::mem::replace(&mut redact_next, sensitive && assignment.is_none());
+            if redact_current || arg.starts_with('!') {
+                REDACTED_CONFIG_VALUE.to_string()
+            } else if sensitive && assignment.is_some() {
+                format!("{name}={REDACTED_CONFIG_VALUE}")
+            } else {
+                redact_secrets(arg).0
+            }
+        })
+        .collect()
+}
+
+fn describe_transport(entry: &McpServerEntry, config: &Map<String, Value>) -> Value {
     if let Some(url) = config.get("url") {
-        return url.clone();
+        return match url {
+            Value::String(url) => Value::String(redact_url_for_display(url)),
+            // 兼容带有扩展 url 字段的 stdio 条目。
+            value => value.clone(),
+        };
     }
     let McpServerConfig::Stdio(config) = &entry.config else {
-        // 与 `config_to_value` 的 `"url"` 键一致：`Http` 不可能走到这里。
         return Value::Null;
     };
-    let mut parts = vec![config.command.clone()];
-    parts.extend(config.args.iter().flatten().cloned());
+    let command = redact_config_value("command", &Value::String(config.command.clone()));
+    let mut parts = vec![kiana_json::js_string(Some(&command))];
+    parts.extend(redact_stdio_args(config.args.iter().flatten()));
     Value::String(parts.join(" "))
+}
+
+fn display_config(config: &Map<String, Value>) -> Map<String, Value> {
+    let mut display = Map::new();
+    for field in ["headers", "env"] {
+        if let Some(values) = config.get(field).and_then(Value::as_object) {
+            let values = values
+                .iter()
+                .map(|(name, value)| (name.clone(), redact_config_value(name, value)))
+                .collect();
+            display.insert(field.to_string(), Value::Object(values));
+        }
+    }
+    if let Some(secret) = config
+        .get("oauth")
+        .and_then(|oauth| oauth.get("clientSecret"))
+    {
+        let oauth = Map::from_iter([(
+            "clientSecret".to_string(),
+            redact_config_value("clientSecret", secret),
+        )]);
+        display.insert("oauth".to_string(), Value::Object(oauth));
+    }
+    display
+}
+
+/// 连接错误可能重复远端地址，或包含子进程写到 stderr 的配置值。
+fn redact_connection_error(
+    mut error: String,
+    entry: &McpServerEntry,
+    config: &Map<String, Value>,
+    display: &Map<String, Value>,
+) -> String {
+    if let Some(url) = config
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+    {
+        let redacted = redact_url_for_display(url);
+        error = error.replace(url, &redacted);
+        if let Ok(normalized) = Url::parse(url) {
+            error = error.replace(normalized.as_str(), &redacted);
+        }
+    }
+    for (field, values) in display {
+        for (name, _) in values
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| value.as_str() == Some(REDACTED_CONFIG_VALUE))
+        {
+            if let Some(secret) = config[field][name]
+                .as_str()
+                .filter(|value| !value.is_empty())
+            {
+                error = error.replace(secret, REDACTED_CONFIG_VALUE);
+            }
+        }
+    }
+    if let McpServerConfig::Stdio(config) = &entry.config {
+        if config.command.starts_with('!') {
+            error = error.replace(&config.command, REDACTED_CONFIG_VALUE);
+        }
+        let args = config.args.iter().flatten();
+        for (arg, redacted) in args.clone().zip(redact_stdio_args(args)) {
+            if arg == &redacted || arg.is_empty() {
+                continue;
+            }
+            error = error.replace(arg, &redacted);
+            if redacted.ends_with("=***")
+                && let Some((_, value)) = arg.split_once('=')
+                && !value.is_empty()
+            {
+                error = error.replace(value, REDACTED_CONFIG_VALUE);
+            }
+        }
+    }
+    redact_secrets(&error).0
 }
 
 /// 为一个条目构造一次性连接（`list`/`login`/`logout` 使用；`list`/`login` 建立连接，
@@ -1153,6 +1306,7 @@ async fn list(
         let options = options.clone();
         let credentials = Arc::clone(credentials);
         async move {
+            let config = config_to_value(&entry.config);
             let mut report = ServerReport {
                 name: entry.name.clone(),
                 scope: scope_string(&entry),
@@ -1166,7 +1320,8 @@ async fn list(
                     .unwrap_or(kiana_core::mcp_servers::McpExposure::Codemode)
                     .as_str()
                     .to_string(),
-                transport: describe_transport(&entry),
+                transport: describe_transport(&entry, &config),
+                config: display_config(&config),
                 state: "disabled".to_string(),
                 tools: Vec::new(),
                 tool_exposure: None,
@@ -1207,7 +1362,12 @@ async fn list(
             if report.state != "connected"
                 && let Some(error) = connection.error()
             {
-                report.error = Some(error);
+                report.error = Some(redact_connection_error(
+                    error,
+                    &entry,
+                    &config,
+                    &report.config,
+                ));
             }
             connection.close().await;
             report
@@ -1221,9 +1381,13 @@ async fn list(
             .iter()
             .any(|report| report.enabled && report.state != "connected");
 
+    let errors: Vec<String> = loaded
+        .errors
+        .iter()
+        .map(|error| redact_secrets(error).0)
+        .collect();
     if json {
         // 顶层键顺序是 servers、errors、note；`note` 只在项目未被信任且存在项目配置时出现。
-        // 两处 `unwrap_or` 都是防御性回退：`ServerReport` 与字符串都可序列化，正常不会触发。
         let mut output = Map::new();
         output.insert(
             "servers".to_string(),
@@ -1231,13 +1395,12 @@ async fn list(
         );
         output.insert(
             "errors".to_string(),
-            Value::Array(loaded.errors.iter().cloned().map(Value::String).collect()),
+            Value::Array(errors.into_iter().map(Value::String).collect()),
         );
         if let Some(note) = untrusted_note {
             output.insert("note".to_string(), Value::String(note.to_string()));
         }
-        log(&serde_json::to_string_pretty(&Value::Object(output))
-            .unwrap_or_else(|_| "{}".to_string()));
+        log(&kiana_json::stringify_pretty(&Value::Object(output), 2));
         return if failed { 1 } else { 0 };
     }
     if reports.is_empty() && loaded.errors.is_empty() {
@@ -1268,6 +1431,9 @@ async fn list(
             "  {}",
             kiana_json::js_string::js_string(Some(&report.transport))
         ));
+        for (field, value) in &report.config {
+            log(&format!("  {field}: {}", kiana_json::stringify(value)));
+        }
         if let Some(override_) = &report.override_ {
             log(&format!("  project override: {override_}"));
         }
@@ -1298,7 +1464,7 @@ async fn list(
             log(&format!("  {}", error.replace('\n', "\n  ")));
         }
     }
-    for config_error in &loaded.errors {
+    for config_error in &errors {
         log(&format!("config error: {config_error}"));
     }
     if let Some(note) = untrusted_note {

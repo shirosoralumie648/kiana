@@ -214,6 +214,7 @@ impl McpServerLog {
     /// 等到写盘结束。所有错误都被忽略（签名无返回值）：日志失败不能影响工具调用。
     pub fn write<'a>(&self, server: &str, params: impl Into<Option<&'a Value>>) {
         let line = format_mcp_log_message(server, params, now_ms());
+        let (line, _) = kiana_core::artifact_store::redact_secrets(&line);
         let mut size = self
             .size
             .lock()

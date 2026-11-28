@@ -47,6 +47,7 @@
 //! 再逐层绑定可写根与只读子路径」的顺序。Kiana 侧刻意缩小了策略模型（三种策略而不是
 //! Codex 的完整 permission profile），避免把 `codex-protocol` 的类型带进来。
 
+pub mod env_policy;
 mod error;
 mod policy;
 mod spawn;

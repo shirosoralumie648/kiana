@@ -898,7 +898,7 @@ async fn command_api_key_failure_and_cache() {
         .expect_err("command fails");
     assert_eq!(
         error.message,
-        "Failed to resolve API key for provider \"demo\" from shell command: exit 1"
+        "Failed to resolve API key for provider \"demo\" from shell command: <command> (exit code 1)"
     );
     clear_api_key_cache();
 }

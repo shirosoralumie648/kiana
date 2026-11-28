@@ -1,7 +1,7 @@
 # kiana 架构（TypeScript → Rust 全量重写）
 
 本文是 `/home/ctyun/code/kiana_rev/kiana`（TypeScript，11 个包、252+202 个源文件、约 19 万行 src）
-到 `/home/ctyun/code/kiana_rev/kiana`（Cargo workspace，32 个 crate）的架构定稿。
+到 `/home/ctyun/code/kiana_rev/kiana`（Cargo workspace，33 个 crate）的架构定稿。
 
 - 目标：**以参考项目的最佳设计和实际效果为准**——对齐公开 API 语义、错误消息、事件顺序、
   线格式、落盘格式、默认值与超时、确定性指纹；历史 TS 移植只作参考，参考行为不是最佳设计时以当前设计为准。
@@ -10,7 +10,7 @@
   crate 划分、依赖方向、共享约定、模块树、二进制、实施顺序与所有权边界。
 - 骨架期（2026-10-26）：30 个 crate 全部可 `cargo check --workspace --all-targets`（0 warning）、
   `cargo clippy --workspace --all-targets` 无问题、`cargo fmt --check` 通过；
-  当前为 32 个 crate（新增 `kiana-hooks`、`kiana-memory`），workspace 全量回归由各波
+  当前为 33 个 crate（新增 `kiana-hooks`、`kiana-memory`、`kiana-lsp`），workspace 全量回归由各波
   wire agent 统一执行；跨 crate 的核心类型已在骨架里完整定义（见 §4.9 的清单），
   后续并行实现按这些类型编码。
 
@@ -44,6 +44,7 @@
 | （无 TS 对应，新增） | `kiana-sandbox` | 本 crate 模块文档 |
 | （无 TS 对应，新增） | `kiana-hooks` | `docs/history/porting/plan.md` §五 |
 | （无 TS 对应，新增） | `kiana-memory` | `docs/history/porting/plan.md` §五 |
+| （无 TS 对应，新增） | `kiana-lsp` | `docs/plans/plan/WP16-tools-web-media.md` |
 
 `packages/coding-agent/src` 的 16 个 crate 与 TS 子树的对应（行数为实际统计）：
 
@@ -83,7 +84,7 @@
 
 ```
 L 0  kiana-env        kiana-json        kiana-sandbox     kiana-telemetry
-L 1  kiana-ai         kiana-chord       kiana-codemode   kiana-mcp        kiana-tui
+L 1  kiana-ai         kiana-chord       kiana-codemode   kiana-lsp        kiana-mcp        kiana-tui
 L 2  kiana-agent-core kiana-durable
 L 3  kiana-core       kiana-env-client
 L 4  kiana-session-core  kiana-permissions
@@ -105,7 +106,8 @@ L14  kiana-evals
 kiana-ai            -> kiana-json, kiana-telemetry
 kiana-chord         -> kiana-json, kiana-telemetry
 kiana-codemode      -> kiana-json
-kiana-mcp           -> kiana-json
+kiana-lsp           -> kiana-json
+kiana-mcp           -> kiana-json, kiana-sandbox
 kiana-tui           -> kiana-json
 kiana-agent-core    -> kiana-ai
 kiana-core          -> kiana-agent-core, kiana-ai, kiana-tui
@@ -114,7 +116,7 @@ kiana-env-client    -> kiana-chord, kiana-durable
 kiana-session-core  -> kiana-agent-core, kiana-ai, kiana-core
 kiana-permissions   -> kiana-core, kiana-sandbox
 kiana-compaction    -> kiana-agent-core, kiana-ai, kiana-core, kiana-session-core
-kiana-config        -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-permissions, kiana-session-core, kiana-tui
+kiana-config        -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-permissions, kiana-sandbox, kiana-session-core, kiana-tui
 kiana-theme         -> kiana-config, kiana-core, kiana-tui
 kiana-ext-api       -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-session-core, kiana-theme, kiana-tui
 kiana-ui-kit        -> kiana-core, kiana-theme, kiana-tui
