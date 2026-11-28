@@ -1,7 +1,7 @@
 //! 解析项目指令设置，并为资源加载器收集指令原文和诊断。
 //!
-//! 原文保留解码后的 Markdown，字节数以去掉 BOM 的 UTF-8 为准。转义只在派生系统提示
-//! 视图时发生，便于其他调用方复用原文。加载结果是内存快照，不写入会话文件。
+//! 原文按加载顺序应用单文件和总预算，字节数以去掉 BOM 的 UTF-8 为准。转义只在派生
+//! 系统提示视图时发生，便于其他调用方复用原文。加载结果是内存快照，不写入会话文件。
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -46,7 +46,7 @@ pub struct InstructionsConfig {
     pub managed_file: Option<String>,
     /// 总预算，单位为解码后的 UTF-8 字节，`0` 表示不限。
     pub max_bytes: usize,
-    /// 单文件字节预算，`0` 表示不限。
+    /// 单文件预算，单位为解码后的 UTF-8 字节，`0` 表示不限。
     pub max_file_bytes: usize,
     /// 一次加载最多导入的文件数，`0` 表示不限。
     pub max_import_files: usize,
@@ -257,6 +257,31 @@ impl InstructionFile {
         }
     }
 
+    fn truncate_to_budget(
+        &mut self,
+        available: usize,
+        budget: usize,
+        scope: &str,
+        diagnostics: &mut Vec<ResourceDiagnostic>,
+    ) {
+        let total = self.bytes;
+        if total <= available {
+            return;
+        }
+
+        self.bytes = self.content.floor_char_boundary(available);
+        self.content.truncate(self.bytes);
+        self.truncated = true;
+        let path = &self.path;
+        let loaded = self.bytes;
+        diagnostics.push(warning(
+            format!(
+                "Loaded only {loaded} of {total} bytes from {path} under the {budget}-byte {scope} instruction budget"
+            ),
+            Some(path.clone()),
+        ));
+    }
+
     fn prompt_file(&self, escape: InstructionEscape) -> ContextFile {
         // 原始视图统一分隔符，提示视图沿用旧加载器的本地路径格式。
         let path = if cfg!(windows) {
@@ -267,6 +292,7 @@ impl InstructionFile {
         match escape {
             InstructionEscape::Xml => ContextFile {
                 path: escape_xml(&path),
+                // 按渲染器使用的大小写中和闭合定界符前缀，保留其余 Markdown。
                 content: self
                     .content
                     .replace("</project_instructions", "&lt;/project_instructions"),
@@ -284,11 +310,58 @@ impl InstructionFile {
 pub struct InstructionsResult {
     /// 已载入的原始指令文件。
     pub files: Vec<InstructionFile>,
-    /// 配置和读取警告，供资源面板等调用方展示。
+    /// 配置、读取和预算警告，供资源面板等调用方展示。
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
 impl InstructionsResult {
+    fn apply_budgets(&mut self, config: &InstructionsConfig) {
+        let mut remaining = (config.max_bytes != 0).then_some(config.max_bytes);
+        for (index, file) in self.files.iter_mut().enumerate() {
+            if remaining == Some(0) {
+                let skipped = &self.files[index..];
+                let count = skipped.len();
+                let mut paths = skipped
+                    .iter()
+                    .take(5)
+                    .map(|file| file.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if count > 5 {
+                    paths.push_str(&format!(", ...and {} more", count - 5));
+                }
+                self.diagnostics.push(warning(
+                    format!(
+                        "Project instruction budget exhausted ({} bytes); skipped {count} file(s): {paths}",
+                        config.max_bytes
+                    ),
+                    Some(skipped[0].path.clone()),
+                ));
+                self.files.truncate(index);
+                break;
+            }
+
+            if config.max_file_bytes != 0 {
+                file.truncate_to_budget(
+                    config.max_file_bytes,
+                    config.max_file_bytes,
+                    "per-file",
+                    &mut self.diagnostics,
+                );
+            }
+            if let Some(remaining) = &mut remaining {
+                file.truncate_to_budget(
+                    *remaining,
+                    config.max_bytes,
+                    "project",
+                    &mut self.diagnostics,
+                );
+                // 字符边界回退留下的余额仍可供下一份文件使用。
+                *remaining -= file.bytes;
+            }
+        }
+    }
+
     pub(super) fn prompt_view(&self, escape: InstructionEscape) -> AgentsFilesResult {
         AgentsFilesResult {
             agents_files: self
@@ -300,7 +373,7 @@ impl InstructionsResult {
     }
 }
 
-/// 保持既有用户目录与项目祖先链的发现规则，同时收集读取失败的诊断。
+/// 沿用用户目录和项目祖先链的发现规则，按最终顺序扣减预算并收集诊断。
 pub(super) fn load_root_instructions(
     cwd: &str,
     agent_dir: &str,
@@ -358,7 +431,9 @@ pub(super) fn load_root_instructions(
             file.path = file.path.replace('\\', "/");
         }
     }
-    InstructionsResult { files, diagnostics }
+    let mut result = InstructionsResult { files, diagnostics };
+    result.apply_budgets(config);
+    result
 }
 
 fn first_candidate(

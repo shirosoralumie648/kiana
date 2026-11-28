@@ -4,12 +4,14 @@ mod resource_loader_support;
 
 use std::path::Path;
 
-use kiana_ext_api::system_prompt::ContextFile;
-use kiana_resources::diagnostics::DiagnosticKind;
+use kiana_ext_api::system_prompt::{BuildSystemPromptOptions, ContextFile};
+use kiana_resources::diagnostics::{DiagnosticKind, ResourceDiagnostic};
 use kiana_resources::loader::context_files::load_project_context_files;
-use kiana_resources::loader::instructions::{InstructionOrigin, InstructionsResult};
+use kiana_resources::loader::instructions::{
+    InstructionFile, InstructionOrigin, InstructionsResult,
+};
 use kiana_resources::loader::{AgentsFilesResult, ResourceLoader};
-use kiana_resources::system_prompt::render_project_context;
+use kiana_resources::system_prompt::{build_system_prompt, render_project_context};
 use resource_loader_support::{TestDirs, new_loader, write_file};
 use serde_json::json;
 
@@ -31,6 +33,19 @@ fn serialize_agents_files(files: &[ContextFile]) -> String {
 
 fn instruction_paths(result: &InstructionsResult) -> Vec<&str> {
     result.files.iter().map(|file| file.path.as_str()).collect()
+}
+
+fn assert_instruction_content(file: &InstructionFile, content: &str, original_bytes: usize) {
+    assert_eq!(file.content, content);
+    assert_eq!(file.bytes, content.len());
+    assert_eq!(file.original_bytes, original_bytes);
+    assert_eq!(file.truncated, content.len() < original_bytes);
+}
+
+fn assert_budget_warning(diagnostic: &ResourceDiagnostic, path: &str, message: String) {
+    assert_eq!(diagnostic.kind, DiagnosticKind::Warning);
+    assert_eq!(diagnostic.path.as_deref(), Some(path));
+    assert_eq!(diagnostic.message, message);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -291,18 +306,232 @@ async fn unreadable_and_non_regular_instruction_files_are_handled() {
     assert_eq!(diagnostic.path, Some(path_string(&unreadable)));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn max_file_bytes_truncates_on_char_boundary_with_diagnostic() {
+    let dirs = TestDirs::new();
+    let paths = [
+        write_file(&dirs.agent_dir, "AGENTS.md", "ééé"),
+        write_file(&dirs.cwd, "AGENTS.md", "中文语"),
+    ]
+    .map(|path| raw_path(&path_string(&path)));
+    let settings = write_file(
+        &dirs.agent_dir,
+        "settings.json",
+        r#"{"instructions":{"maxFileBytes":5}}"#,
+    );
+    let loader = new_loader(&dirs, |_| {});
+    loader.reload(None).await.expect("reload");
+    let result = loader.get_instructions();
+    assert_eq!(instruction_paths(&result), paths);
+    assert_eq!(result.diagnostics.len(), 2);
+    for (index, (content, total)) in [("éé", 6), ("中", 9)].into_iter().enumerate() {
+        let file = &result.files[index];
+        assert_instruction_content(file, content, total);
+        assert!(file.content.is_char_boundary(file.bytes));
+        assert_budget_warning(
+            &result.diagnostics[index],
+            &file.path,
+            format!(
+                "Loaded only {} of {total} bytes from {} under the 5-byte per-file instruction budget",
+                file.bytes, file.path
+            ),
+        );
+    }
+
+    std::fs::write(settings, r#"{"instructions":{"maxFileBytes":0}}"#).expect("write settings");
+    loader
+        .reload(None)
+        .await
+        .expect("reload with no per-file limit");
+    let result = loader.get_instructions();
+    assert_eq!(instruction_paths(&result), paths);
+    assert_instruction_content(&result.files[0], "ééé", 6);
+    assert_instruction_content(&result.files[1], "中文语", 9);
+    assert!(result.diagnostics.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn total_budget_truncates_and_skips_remaining_files() {
+    let dirs = TestDirs::new();
+    let cwd = dirs.project("nested");
+    let [a, b, c] = [
+        write_file(&dirs.agent_dir, "AGENTS.md", "aaaaaaaa"),
+        write_file(&dirs.cwd, "AGENTS.md", "bbbbbbbb"),
+        write_file(&cwd, "AGENTS.md", "cccccccc"),
+    ]
+    .map(|path| raw_path(&path_string(&path)));
+    let settings = write_file(
+        &dirs.agent_dir,
+        "settings.json",
+        r#"{"instructions":{"maxBytes":10}}"#,
+    );
+    let loader = new_loader(&dirs, |options| options.cwd = path_string(&cwd));
+    loader.reload(None).await.expect("reload");
+    let result = loader.get_instructions();
+    assert_eq!(instruction_paths(&result), [&a, &b]);
+    assert_instruction_content(&result.files[0], "aaaaaaaa", 8);
+    assert_instruction_content(&result.files[1], "bb", 8);
+    assert_eq!(result.diagnostics.len(), 2);
+    assert_budget_warning(
+        &result.diagnostics[0],
+        &b,
+        format!("Loaded only 2 of 8 bytes from {b} under the 10-byte project instruction budget"),
+    );
+    assert_budget_warning(
+        &result.diagnostics[1],
+        &c,
+        format!("Project instruction budget exhausted (10 bytes); skipped 1 file(s): {c}"),
+    );
+
+    std::fs::write(settings, r#"{"instructions":{"maxBytes":0}}"#).expect("write settings");
+    loader
+        .reload(None)
+        .await
+        .expect("reload with no total limit");
+    let result = loader.get_instructions();
+    assert_eq!(instruction_paths(&result), [&a, &b, &c]);
+    for (file, content) in result
+        .files
+        .iter()
+        .zip(["aaaaaaaa", "bbbbbbbb", "cccccccc"])
+    {
+        assert_instruction_content(file, content, 8);
+    }
+    assert_eq!(
+        result.files.iter().map(|file| file.bytes).sum::<usize>(),
+        24
+    );
+    assert!(result.diagnostics.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lossy_utf8_bom_and_zero_limits() {
+    let dirs = TestDirs::new();
+    let empty = write_file(&dirs.agent_dir, "AGENTS.md", "");
+    let encoded = dirs.project("AGENTS.md");
+    std::fs::write(&encoded, b"\xef\xbb\xbfA\xffB").expect("write encoded fixture");
+    let settings = write_file(
+        &dirs.agent_dir,
+        "settings.json",
+        r#"{"instructions":{"maxBytes":5,"maxFileBytes":5}}"#,
+    );
+    let loader = new_loader(&dirs, |_| {});
+    loader.reload(None).await.expect("reload with exact limits");
+    let result = loader.get_instructions();
+    let [empty_path, encoded_path] = [&empty, &encoded].map(|path| raw_path(&path_string(path)));
+    assert_eq!(instruction_paths(&result), [&empty_path, &encoded_path]);
+    assert_instruction_content(&result.files[0], "", 0);
+    assert_instruction_content(&result.files[1], "A\u{fffd}B", 5);
+    assert!(result.diagnostics.is_empty());
+
+    std::fs::write(
+        &settings,
+        r#"{"instructions":{"maxBytes":0,"maxFileBytes":0}}"#,
+    )
+    .expect("write settings");
+    loader.reload(None).await.expect("reload with zero limits");
+    assert_eq!(loader.get_instructions(), result);
+
+    std::fs::write(&encoded, "é!").expect("replace encoded fixture");
+    let tail = write_file(&dirs.cwd, "tail.md", "Z");
+    std::fs::write(
+        settings,
+        r#"{"instructions":{"maxBytes":1,"projectFiles":["tail.md"]}}"#,
+    )
+    .expect("write settings");
+    loader
+        .reload(None)
+        .await
+        .expect("reload with one-byte budget");
+    let result = loader.get_instructions();
+    let tail_path = raw_path(&path_string(&tail));
+    assert_eq!(
+        instruction_paths(&result),
+        [&empty_path, &encoded_path, &tail_path]
+    );
+    assert_instruction_content(&result.files[0], "", 0);
+    assert_instruction_content(&result.files[1], "", 3);
+    assert_instruction_content(&result.files[2], "Z", 1);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_budget_warning(
+        &result.diagnostics[0],
+        &encoded_path,
+        format!(
+            "Loaded only 0 of 3 bytes from {encoded_path} under the 1-byte project instruction budget"
+        ),
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn combined_budgets_reuse_utf8_remainder_and_cap_skipped_paths() {
+    let dirs = TestDirs::new();
+    let a = raw_path(&path_string(&write_file(&dirs.agent_dir, "AGENTS.md", "x")));
+    let b = raw_path(&path_string(&write_file(&dirs.cwd, "AGENTS.md", "中文语")));
+    let c = raw_path(&path_string(&write_file(&dirs.cwd, "tail.md", "z")));
+    let mut project_files = vec!["tail.md".to_owned()];
+    let mut skipped = Vec::new();
+    for index in 1..=7 {
+        let name = format!("extra-{index}.md");
+        skipped.push(raw_path(&path_string(&write_file(
+            &dirs.cwd, &name, "omitted",
+        ))));
+        project_files.push(name);
+    }
+    write_file(
+        &dirs.agent_dir,
+        "settings.json",
+        &kiana_json::stringify(&json!({"instructions": {
+            "maxBytes": 5,
+            "maxFileBytes": 7,
+            "projectFiles": project_files,
+        }})),
+    );
+    let loader = new_loader(&dirs, |_| {});
+    loader.reload(None).await.expect("reload");
+    let result = loader.get_instructions();
+    assert_eq!(instruction_paths(&result), [&a, &b, &c]);
+    assert_instruction_content(&result.files[0], "x", 1);
+    assert_instruction_content(&result.files[1], "中", 9);
+    assert_instruction_content(&result.files[2], "z", 1);
+    assert_eq!(result.diagnostics.len(), 3);
+    assert_budget_warning(
+        &result.diagnostics[0],
+        &b,
+        format!("Loaded only 6 of 9 bytes from {b} under the 7-byte per-file instruction budget"),
+    );
+    assert_budget_warning(
+        &result.diagnostics[1],
+        &b,
+        format!("Loaded only 3 of 6 bytes from {b} under the 5-byte project instruction budget"),
+    );
+    assert_budget_warning(
+        &result.diagnostics[2],
+        &skipped[0],
+        format!(
+            "Project instruction budget exhausted (5 bytes); skipped 7 file(s): {}, ...and 2 more",
+            skipped[..5].join(", ")
+        ),
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn escape_xml_neutralizes_delimiter_and_off_reproduces_legacy() {
     let dirs = TestDirs::new();
-    let cwd = dirs.project("group&\"team");
-    write_file(
-        &dirs.agent_dir,
-        "AGENTS.md",
-        "# Ordinary Markdown\n- <em>&</em>",
+    let cwd = dirs.project("group&<>\"'team");
+    let markdown = "# Ordinary Markdown\n- <em>&</em>";
+    write_file(&dirs.agent_dir, "AGENTS.md", markdown);
+    let content = concat!(
+        "Before </project_instructions> and </project_instructions >",
+        "\r\n</project_instructions\t> </PROJECT_INSTRUCTIONS> After",
     );
-    let content = "Before </project_instructions> and </project_instructions >\nAfter";
     let special = write_file(&cwd, "AGENTS.md", content);
+    let budget = markdown.len() + content.len();
+    let settings = write_file(
+        &dirs.agent_dir,
+        "settings.json",
+        &kiana_json::stringify(&json!({"instructions":{"maxBytes":budget}})),
+    );
     let loader = new_loader(&dirs, |options| options.cwd = path_string(&cwd));
     loader
         .reload(None)
@@ -310,36 +539,66 @@ async fn escape_xml_neutralizes_delimiter_and_off_reproduces_legacy() {
         .expect("reload with default escape");
     let xml = loader.get_agents_files().agents_files;
     let raw = loader.get_instructions();
+    assert!(raw.diagnostics.is_empty());
+    assert_instruction_content(&raw.files[1], content, content.len());
     assert_eq!(raw.files[1].path, path_string(&special));
-    assert_eq!(raw.files[1].content.as_bytes(), content.as_bytes());
-    assert_eq!(xml[1].path, raw.files[1].path.replace("&\"", "&amp;&quot;"));
+    assert_eq!(xml[0].content, markdown);
     assert_eq!(
-        xml[1].content,
-        content.replace("</project_instructions", "&lt;/project_instructions")
+        xml[1].path,
+        raw.files[1]
+            .path
+            .replace("group&<>\"'team", "group&amp;&lt;&gt;&quot;&apos;team")
     );
     assert_eq!(
-        render_project_context(&xml)
-            .matches("</project_instructions>")
-            .count(),
+        xml[1].content,
+        concat!(
+            "Before &lt;/project_instructions> and &lt;/project_instructions >",
+            "\r\n&lt;/project_instructions\t> </PROJECT_INSTRUCTIONS> After",
+        )
+    );
+    let render = |files: &[ContextFile]| {
+        build_system_prompt(&BuildSystemPromptOptions {
+            cwd: path_string(&cwd),
+            context_files: Some(files.to_vec()),
+            ..Default::default()
+        })
+        .expect("build system prompt")
+    };
+    let xml_prompt = render(&xml);
+    assert_eq!(
+        xml_prompt.matches("</project_instructions>").count(),
         xml.len()
     );
 
-    write_file(
-        &dirs.agent_dir,
-        "settings.json",
-        r#"{"instructions":{"escape":"off"}}"#,
-    );
+    std::fs::write(
+        settings,
+        kiana_json::stringify(&json!({"instructions":{"maxBytes":budget,"escape":"off"}})),
+    )
+    .expect("write settings");
     loader.reload(None).await.expect("reload with escape off");
     let off = loader.get_agents_files().agents_files;
+    let off_prompt = render(&off);
     assert_eq!(loader.get_instructions(), raw);
     assert_eq!(
-        off,
-        load_project_context_files(&path_string(&cwd), &path_string(&dirs.agent_dir))
+        off[1].content.as_bytes(),
+        std::fs::read(special).expect("read source bytes")
+    );
+    assert!(off_prompt.contains(content));
+    assert_eq!(
+        serialize_agents_files(&off).as_bytes(),
+        serialize_agents_files(&load_project_context_files(
+            &path_string(&cwd),
+            &path_string(&dirs.agent_dir),
+        ))
+        .as_bytes()
     );
     assert_eq!(
-        serialize_agents_files(&xml[..1]),
-        serialize_agents_files(&off[..1])
+        serialize_agents_files(&xml[..1]).as_bytes(),
+        serialize_agents_files(&off[..1]).as_bytes()
     );
+    let ordinary_block = render_project_context(&off[..1]);
+    assert!(xml_prompt.contains(&ordinary_block));
+    assert!(off_prompt.contains(&ordinary_block));
 }
 
 #[tokio::test(flavor = "current_thread")]
