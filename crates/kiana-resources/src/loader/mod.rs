@@ -98,7 +98,7 @@ pub mod warnings;
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -126,8 +126,8 @@ use kiana_tui::terminal_image::{
 };
 
 use self::instructions::{
-    InstructionFile, InstructionOrigin, InstructionsConfig, InstructionsResult,
-    load_root_instructions,
+    InstructionEscape, InstructionFile, InstructionOrigin, InstructionsConfig, InstructionsResult,
+    load_nested_instructions, load_root_instructions,
 };
 
 use crate::package::{
@@ -546,8 +546,12 @@ pub trait ResourceLoader {
         }
     }
     /// 返回按需加载的子目录指令。兼容实现默认不发现子目录指令。
-    fn load_nested_instructions(&self, _dirs: &[String]) -> InstructionsResult {
+    fn load_nested_instructions(&self, _dirs: &[PathBuf]) -> InstructionsResult {
         InstructionsResult::default()
+    }
+    /// 返回模型指令视图的正文转义方式。
+    fn instruction_escape(&self) -> InstructionEscape {
+        InstructionEscape::default()
     }
     /// `getSystemPrompt()`：返回已解析的系统提示正文。
     fn get_system_prompt(&self) -> Option<String>;
@@ -795,6 +799,25 @@ impl DefaultResourceLoader {
     /// 返回最近一次 reload 发现的指令原文与诊断，供资源面板等调用方读取。
     pub fn get_instructions(&self) -> InstructionsResult {
         read_lock(&self.state).instructions.clone()
+    }
+
+    /// 独立于根指令预算读取 `cwd` 下已访问的目录，返回未转义原文。
+    pub fn load_nested_instructions(&self, dirs: &[PathBuf]) -> InstructionsResult {
+        if self.no_context_files || dirs.is_empty() || !self.settings_manager.is_project_trusted() {
+            return InstructionsResult::default();
+        }
+        let raw_config = self.settings_manager.get_settings().raw("instructions");
+        let (config, _) = InstructionsConfig::from_raw(raw_config.as_ref());
+        if !config.enabled || !config.include_subdirectories {
+            return InstructionsResult::default();
+        }
+        load_nested_instructions(
+            &self.cwd,
+            &self.agent_dir,
+            &self.additional_instruction_dirs,
+            dirs,
+            &config,
+        )
     }
 
     /// `getSystemPrompt()`。
@@ -2049,6 +2072,15 @@ impl ResourceLoader for DefaultResourceLoader {
 
     fn get_instructions(&self) -> InstructionsResult {
         DefaultResourceLoader::get_instructions(self)
+    }
+
+    fn load_nested_instructions(&self, dirs: &[PathBuf]) -> InstructionsResult {
+        DefaultResourceLoader::load_nested_instructions(self, dirs)
+    }
+
+    fn instruction_escape(&self) -> InstructionEscape {
+        let raw_config = self.settings_manager.get_settings().raw("instructions");
+        InstructionsConfig::from_raw(raw_config.as_ref()).0.escape
     }
 
     fn get_system_prompt(&self) -> Option<String> {

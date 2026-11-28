@@ -3,10 +3,12 @@
 //! 原文按加载顺序应用单文件和总预算，字节数以去掉 BOM 的 UTF-8 为准。转义只在派生
 //! 系统提示视图时发生，便于其他调用方复用原文。加载结果是内存快照，不写入会话文件。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use globset::{GlobBuilder, GlobMatcher};
 use kiana_config::trust::manager::PROJECT_INSTRUCTION_FILE_CANDIDATES;
 use kiana_core::diagnostics::{DiagnosticKind, ResourceDiagnostic};
 use kiana_core::paths::canonicalize_path;
@@ -32,6 +34,18 @@ pub enum InstructionEscape {
     Xml,
     /// 保留旧视图的路径和正文。
     Off,
+}
+
+impl InstructionEscape {
+    /// 中和正文里的项目指令闭合定界符，保留其余 Markdown。
+    pub fn escape_content(self, content: &str) -> Cow<'_, str> {
+        match self {
+            Self::Xml if content.contains("</project_instructions") => {
+                Cow::Owned(content.replace("</project_instructions", "&lt;/project_instructions"))
+            }
+            _ => Cow::Borrowed(content),
+        }
+    }
 }
 
 /// 从 `Settings::raw("instructions")` 读出的项目指令设置。
@@ -293,10 +307,7 @@ impl InstructionFile {
         match escape {
             InstructionEscape::Xml => ContextFile {
                 path: escape_xml(&path),
-                // 按渲染器使用的大小写中和闭合定界符前缀，保留其余 Markdown。
-                content: self
-                    .content
-                    .replace("</project_instructions", "&lt;/project_instructions"),
+                content: escape.escape_content(&self.content).into_owned(),
             },
             InstructionEscape::Off => ContextFile {
                 path,
@@ -388,10 +399,12 @@ pub(super) fn load_root_instructions(
         .iter()
         .filter_map(|path| relative_instruction_path(path))
         .collect();
+    let excludes = compile_excludes(config, &mut diagnostics);
+    let include = |path: &Path| !is_excluded(path, Path::new(cwd), &excludes);
     let mut seen_paths = HashSet::new();
     let mut read_dir = |dir: &str, origin, shadowed: Option<&str>| {
         let mut files = Vec::new();
-        if let Some(file) = first_candidate(dir, &config.files, Some(&mut diagnostics))
+        if let Some(file) = first_candidate(dir, &config.files, &include, Some(&mut diagnostics))
             && shadowed.is_none_or(|path| {
                 join_path(&canonicalize_path(dir), &basename(&file.path)) != path
             })
@@ -402,6 +415,7 @@ pub(super) fn load_root_instructions(
         for path in &project_files {
             let path = Path::new(dir).join(path).to_string_lossy().into_owned();
             if !seen_paths.contains(&path)
+                && include(Path::new(&path))
                 && let Some(file) = read_file(path, Some(&mut diagnostics))
             {
                 seen_paths.insert(file.path.clone());
@@ -413,7 +427,7 @@ pub(super) fn load_root_instructions(
 
     let mut files = read_dir(agent_dir, InstructionOrigin::User, None);
     if project_trusted {
-        let shadowed = find_shadowed_candidate(cwd, &config.files);
+        let shadowed = find_shadowed_candidate(cwd, &config.files, &include);
         // 先从 cwd 向上去重，再按目录组反转，使同目录额外文件始终跟在主候选后。
         let project_dirs: Vec<_> = Path::new(cwd)
             .ancestors()
@@ -439,14 +453,127 @@ pub(super) fn load_root_instructions(
     result
 }
 
+/// 按调用方给出的目录顺序发现子目录指令，每批重新计算预算。
+pub(super) fn load_nested_instructions(
+    cwd: &str,
+    agent_dir: &str,
+    additional_dirs: &[String],
+    dirs: &[PathBuf],
+    config: &InstructionsConfig,
+) -> InstructionsResult {
+    let mut result = InstructionsResult::default();
+    let Ok(project_dir) = Path::new(cwd).canonicalize() else {
+        return result;
+    };
+    let excludes = compile_excludes(config, &mut result.diagnostics);
+    let include = |path: &Path| {
+        path.canonicalize()
+            .map_or(true, |path| path.starts_with(&project_dir))
+            && !is_excluded(path, Path::new(cwd), &excludes)
+    };
+    let mut seen_dirs = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    let project_files: Vec<_> = config
+        .project_files
+        .iter()
+        .filter_map(|path| relative_instruction_path(path))
+        .collect();
+
+    for dir in dirs {
+        let Ok(dir) = project_dir.join(dir).canonicalize() else {
+            continue;
+        };
+        let Ok(relative) = dir.strip_prefix(&project_dir) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        let source_dir = Path::new(cwd).join(relative);
+        if !seen_dirs.insert(dir) {
+            continue;
+        }
+        let candidate = first_candidate(
+            &source_dir.to_string_lossy(),
+            &config.files,
+            &include,
+            Some(&mut result.diagnostics),
+        );
+        let extras = project_files.iter().filter_map(|path| {
+            let path = source_dir.join(path);
+            if include(&path) {
+                read_file(path, Some(&mut result.diagnostics))
+            } else {
+                None
+            }
+        });
+        for mut file in candidate.into_iter().chain(extras) {
+            let path = PathBuf::from(&file.path);
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if seen_paths.insert(canonical) {
+                if cfg!(windows) {
+                    file.path = file.path.replace('\\', "/");
+                }
+                result.files.push(InstructionFile::from_context_file(
+                    file,
+                    InstructionOrigin::Subdirectory,
+                ));
+            }
+        }
+    }
+    expand_imports(&mut result, cwd, agent_dir, additional_dirs, config);
+    result.apply_budgets(config);
+    result
+}
+
+fn compile_excludes(
+    config: &InstructionsConfig,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+) -> Vec<GlobMatcher> {
+    config
+        .exclude
+        .iter()
+        .filter_map(
+            |pattern| match GlobBuilder::new(pattern).literal_separator(false).build() {
+                Ok(glob) => Some(glob.compile_matcher()),
+                Err(error) => {
+                    diagnostics.push(warning(
+                        format!("Invalid instruction exclude pattern {pattern}: {error}"),
+                        None,
+                    ));
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+fn is_excluded(path: &Path, cwd: &Path, excludes: &[GlobMatcher]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
+    let relative = path.strip_prefix(cwd).ok();
+    let canonical = path.canonicalize().ok();
+    excludes.iter().any(|matcher| {
+        matcher.is_match(path)
+            || relative.is_some_and(|path| matcher.is_match(path))
+            || canonical
+                .as_ref()
+                .is_some_and(|path| matcher.is_match(path))
+    })
+}
+
 fn first_candidate(
     dir: &str,
     files: &[String],
+    include: impl Fn(&Path) -> bool,
     mut diagnostics: Option<&mut Vec<ResourceDiagnostic>>,
 ) -> Option<ContextFile> {
     files
         .iter()
-        .find_map(|name| read_file(join_path(dir, name), diagnostics.as_deref_mut()))
+        .map(|name| join_path(dir, name))
+        .filter(|path| include(Path::new(path)))
+        .find_map(|path| read_file(path, diagnostics.as_deref_mut()))
 }
 
 pub(super) fn read_file(
@@ -484,7 +611,11 @@ pub(super) fn read_file(
     }
 }
 
-fn find_shadowed_candidate(cwd: &str, files: &[String]) -> Option<String> {
+fn find_shadowed_candidate(
+    cwd: &str,
+    files: &[String],
+    include: impl Fn(&Path) -> bool,
+) -> Option<String> {
     let git_paths = find_git_paths(Path::new(cwd))?;
     let common_git_dir = canonicalize_path(&git_paths.common_git_dir.to_string_lossy());
     let worktree_root = canonicalize_path(&git_paths.repo_dir.to_string_lossy());
@@ -496,6 +627,6 @@ fn find_shadowed_candidate(cwd: &str, files: &[String]) -> Option<String> {
         return None;
     }
     // 探测只决定遮蔽关系，沿祖先链实际读取时才产生诊断。
-    let candidate = first_candidate(&worktree_root, files, None)?;
+    let candidate = first_candidate(&worktree_root, files, include, None)?;
     Some(join_path(&main_repo_root, &basename(&candidate.path)))
 }

@@ -431,6 +431,21 @@ impl Core {
         if !matches!(event, AgentEvent::MessageEnd { .. }) {
             self.observe_run_telemetry(&event).await;
         }
+        match &event {
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } if tool_name == "read" => self.remember_instruction_read(tool_call_id, args),
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                tool_name,
+                is_error,
+                ..
+            } if tool_name == "read" => self.finish_instruction_read(tool_call_id, *is_error),
+            AgentEvent::AgentEnd { .. } => self.clear_instruction_reads(),
+            _ => {}
+        }
         // run 启动期间请求的 abort 在这里生效（before_agent_start 期间）。
         if matches!(event, AgentEvent::AgentStart)
             && self.agent_run_abort_requested.load(Ordering::SeqCst)

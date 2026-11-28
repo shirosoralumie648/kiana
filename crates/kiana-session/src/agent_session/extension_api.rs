@@ -146,7 +146,11 @@ impl AgentSession {
         self.core.settings_manager.reload().await;
         self.core.sync_queue_modes_from_settings();
         kiana_ai::compat::reset_api_providers();
-        let _ = self.loader().reload(None).await;
+        let loader = self.loader();
+        if loader.reload(None).await.is_ok() {
+            self.core
+                .reset_instruction_state(&loader.get_instructions());
+        }
         let added_default_tools: Vec<String> = get_default_tools(&self.core)
             .into_iter()
             .filter(|name| !previous_default_tools.contains(name))

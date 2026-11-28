@@ -10,15 +10,14 @@
 //! - E2E-C：RPC 审批（Allow once → 执行；Reject → 零副作用）。
 //! - E2E-NESTED：子代理 `ctx.executeTool` 受 `disallowedTools` 约束。
 //!
-//! E2E-E（SIGKILL 对账）仍为 UNVERIFIED；见
-//! `docs/implementation/kiana-v1/INTEGRATION-HARDENING.md`。
+//! - E2E-E：`sigkill_after_nested_injection_recovers` 验证 SIGKILL 后的会话恢复。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// 本地 mock provider：按请求顺序返回固定文本，并保留完整请求体。
@@ -26,6 +25,7 @@ struct MockProvider {
     port: u16,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     served: Arc<AtomicUsize>,
+    paused_request: Arc<(Mutex<Option<usize>>, Condvar)>,
 }
 
 impl MockProvider {
@@ -34,8 +34,10 @@ impl MockProvider {
         let port = listener.local_addr().expect("addr").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let served = Arc::new(AtomicUsize::new(0));
+        let paused_request = Arc::new((Mutex::new(None), Condvar::new()));
         let requests_thread = Arc::clone(&requests);
         let served_thread = Arc::clone(&served);
+        let pause_thread = Arc::clone(&paused_request);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else {
@@ -43,13 +45,15 @@ impl MockProvider {
                 };
                 let requests = Arc::clone(&requests_thread);
                 let served = Arc::clone(&served_thread);
-                std::thread::spawn(move || handle_connection(stream, requests, served));
+                let pause = Arc::clone(&pause_thread);
+                std::thread::spawn(move || handle_connection(stream, requests, served, pause));
             }
         });
         Self {
             port,
             requests,
             served,
+            paused_request,
         }
     }
 
@@ -80,12 +84,24 @@ impl MockProvider {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+
+    #[cfg(unix)]
+    fn pause_request(&self, number: usize) {
+        *self.paused_request.0.lock().unwrap() = Some(number);
+    }
+
+    #[cfg(unix)]
+    fn release_request(&self) {
+        *self.paused_request.0.lock().unwrap() = None;
+        self.paused_request.1.notify_all();
+    }
 }
 
 fn handle_connection(
     mut stream: TcpStream,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
     served: Arc<AtomicUsize>,
+    paused_request: Arc<(Mutex<Option<usize>>, Condvar)>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buffer = Vec::new();
@@ -123,11 +139,18 @@ fn handle_connection(
     let body = &buffer[body_start..buffer.len().min(body_start + content_length)];
     let body_json =
         serde_json::from_slice::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null);
-    requests
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(body_json.clone());
-    let served_count = served.fetch_add(1, Ordering::SeqCst);
+    let served_count = {
+        let mut requests = requests.lock().unwrap_or_else(|p| p.into_inner());
+        requests.push(body_json.clone());
+        served.fetch_add(1, Ordering::SeqCst)
+    };
+    {
+        let (number, ready) = &*paused_request;
+        let number = number.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = ready.wait_timeout_while(number, Duration::from_secs(30), |number| {
+            *number == Some(served_count + 1)
+        });
+    }
 
     let payload = response_for(&body_json, served_count);
     let response = format!(
@@ -358,14 +381,19 @@ impl Workspace {
         command
     }
 
-    fn run(&self, args: &[&str]) -> ChildResult {
+    fn spawn(&self, args: &[&str]) -> Child {
         let mut command = self.command_for(env!("CARGO_BIN_EXE_kiana"), args);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kiana")
+    }
+
+    fn run(&self, args: &[&str]) -> ChildResult {
         // E2E 不能挂死 CI：子进程超过 30s 一律杀掉并按失败样本返回输出。
-        let mut child = command.spawn().expect("spawn kiana");
+        let mut child = self.spawn(args);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match child.try_wait().expect("wait kiana") {
@@ -617,6 +645,90 @@ fn session_args<'a>(_session: &'a str, rest: &'a [&'a str]) -> Vec<&'a str> {
     let mut args = vec!["--print"];
     args.extend_from_slice(rest);
     args
+}
+
+#[cfg(unix)]
+#[test]
+fn sigkill_after_nested_injection_recovers() {
+    use std::os::unix::process::ExitStatusExt;
+
+    struct KillOnDrop(Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let workspace = Workspace::new();
+    let subdir = workspace.project().join("sub");
+    std::fs::create_dir_all(&subdir).expect("create subdir");
+    std::fs::write(
+        subdir.join("AGENTS.md"),
+        "crash-recovery nested instruction",
+    )
+    .expect("instructions");
+    std::fs::write(subdir.join("inside.txt"), "contents read before SIGKILL")
+        .expect("read fixture");
+    workspace.provider.pause_request(2);
+    let mut child = KillOnDrop(workspace.spawn(&[
+        "--print",
+        "--model",
+        "e2e/e2e-model",
+        "--approve",
+        "E2E-READ-SECRET:sub/inside.txt",
+    ]));
+    workspace
+        .provider
+        .wait_for_requests(2, Duration::from_secs(30));
+    let requests = workspace.provider.taken();
+    assert!(!requests[0].to_string().contains("Contents of "));
+    let second_request = requests[1].to_string();
+    assert!(second_request.contains("Contents of "), "{second_request}");
+    assert!(
+        second_request.contains("crash-recovery nested instruction"),
+        "{second_request}"
+    );
+    assert!(
+        second_request.contains("contents read before SIGKILL"),
+        "{second_request}"
+    );
+    child.0.kill().expect("SIGKILL kiana");
+    workspace.provider.release_request();
+    let status = child.0.wait().expect("reap kiana");
+    assert_eq!(status.code(), None);
+    assert_eq!(status.signal(), Some(9));
+
+    let session = std::fs::read_to_string(workspace.root.path().join("session.jsonl"))
+        .expect("read session after SIGKILL");
+    assert!(!session.contains("Contents of "));
+    let complete: Vec<_> = session
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| kiana_json::parse(line).expect("complete JSONL entry"))
+        .collect();
+    assert!(complete.len() > 1, "missing persisted messages: {session}");
+    assert_eq!(complete[0]["type"], "session");
+    assert_eq!(complete[0]["version"].as_f64(), Some(3.0));
+
+    let restarted = workspace.run(&[
+        "--print",
+        "--model",
+        "e2e/e2e-model",
+        "--approve",
+        "after restart",
+    ]);
+    restarted.assert_success();
+    assert_eq!(restarted.stdout.trim(), "ok");
+    let requests = workspace.provider.taken();
+    assert_eq!(requests.len(), 3);
+    let resumed_request = requests[2].to_string();
+    assert!(
+        !resumed_request.contains("Contents of "),
+        "{resumed_request}"
+    );
+    assert_eq!(resumed_request.matches("after restart").count(), 1);
 }
 
 #[test]

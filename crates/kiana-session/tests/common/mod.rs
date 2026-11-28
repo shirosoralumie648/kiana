@@ -5,6 +5,8 @@
 //! 辅助函数（与 `kiana-session-core/tests/common/mod.rs` 的先例一致）。
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +30,7 @@ use kiana_extensions::engine::{self, JsEngine};
 use kiana_extensions::loader::{create_extension_runtime, load_extension_from_factory};
 use kiana_extensions::runner::ExtensionRunner;
 use kiana_extensions::runner::{context, dispatch};
+use kiana_resources::loader::instructions::InstructionsResult;
 use kiana_resources::loader::{
     AgentsFilesResult, PromptsResult, ResourceExtensionPaths, ResourceLoader, ResourceLoaderError,
     ResourceLoaderReloadOptions, SkillsResult, ThemesResult,
@@ -153,6 +156,8 @@ pub struct TestResourceLoader {
     skills: Mutex<SkillsResult>,
     prompts: Mutex<PromptsResult>,
     agents_files: Mutex<AgentsFilesResult>,
+    instructions: Mutex<InstructionsResult>,
+    nested_instructions: Mutex<HashMap<PathBuf, InstructionsResult>>,
     system_prompt: Mutex<Option<String>>,
     append_system_prompt: Mutex<Vec<String>>,
 }
@@ -167,9 +172,27 @@ impl TestResourceLoader {
             }),
             prompts: Mutex::new(PromptsResult::default()),
             agents_files: Mutex::new(AgentsFilesResult::default()),
+            instructions: Mutex::new(InstructionsResult::default()),
+            nested_instructions: Mutex::new(HashMap::new()),
             system_prompt: Mutex::new(None),
             append_system_prompt: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_instructions(&self, instructions: InstructionsResult) {
+        lock(&self.agents_files).agents_files = instructions
+            .files
+            .iter()
+            .map(|file| kiana_ext_api::system_prompt::ContextFile {
+                path: file.path.clone(),
+                content: file.content.clone(),
+            })
+            .collect();
+        *lock(&self.instructions) = instructions;
+    }
+
+    pub fn set_nested_instructions(&self, dir: PathBuf, instructions: InstructionsResult) {
+        lock(&self.nested_instructions).insert(dir, instructions);
     }
 }
 
@@ -200,6 +223,20 @@ impl ResourceLoader for TestResourceLoader {
     }
     fn get_agents_files(&self) -> AgentsFilesResult {
         lock(&self.agents_files).clone()
+    }
+    fn get_instructions(&self) -> InstructionsResult {
+        lock(&self.instructions).clone()
+    }
+    fn load_nested_instructions(&self, dirs: &[PathBuf]) -> InstructionsResult {
+        let nested = lock(&self.nested_instructions);
+        let mut result = InstructionsResult::default();
+        for instructions in dirs.iter().filter_map(|dir| nested.get(dir)) {
+            result.files.extend(instructions.files.iter().cloned());
+            result
+                .diagnostics
+                .extend(instructions.diagnostics.iter().cloned());
+        }
+        result
     }
     fn get_system_prompt(&self) -> Option<String> {
         lock(&self.system_prompt).clone()
@@ -278,6 +315,8 @@ pub struct HarnessOptions {
     /// 进程内没有存储凭证，provider 的 `ApiKeyAuth::resolve` 返回该错误。
     pub check_auth_error: Option<String>,
     pub session_manager: Option<SessionManager>,
+    pub temp_dir: Option<tempfile::TempDir>,
+    pub resource_loader: Option<Arc<dyn ResourceLoader>>,
     pub agents_files: Option<Vec<kiana_ext_api::system_prompt::ContextFile>>,
     /// 覆盖 ResourceLoader 的技能列表（TS harness 的 `resourceLoader.getSkills`）。
     pub skills: Option<kiana_resources::loader::SkillsResult>,
@@ -427,7 +466,9 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
     engine::install(&engine).expect("engine prelude");
     context::install(&engine).expect("context.js");
     dispatch::install(Rc::clone(&engine)).expect("dispatch.js");
-    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let temp_dir = options
+        .temp_dir
+        .unwrap_or_else(|| tempfile::tempdir().expect("temp dir"));
     let cwd = temp_dir.path().to_string_lossy().into_owned();
     let faux = create_faux_core(RegisterFauxProviderOptions {
         provider: options.provider.clone(),
@@ -619,7 +660,7 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         create_test_extensions_result(options.extension_factories, &cwd).await
     };
     #[allow(clippy::arc_with_non_send_sync)] // ResourceLoader 是单线程 trait
-    let resource_loader: Arc<dyn ResourceLoader> = {
+    let resource_loader: Arc<dyn ResourceLoader> = options.resource_loader.unwrap_or_else(|| {
         let loader = TestResourceLoader::new(extensions_result);
         if let Some(agents_files) = options.agents_files.clone() {
             *lock(&loader.agents_files) = AgentsFilesResult { agents_files };
@@ -631,7 +672,7 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
             *lock(&loader.prompts) = prompts;
         }
         Arc::new(loader)
-    };
+    });
 
     let agent_handle = agent.clone();
     let session = AgentSession::new(AgentSessionConfig {

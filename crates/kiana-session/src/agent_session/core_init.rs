@@ -26,7 +26,7 @@ impl Core {
             settings_manager,
             cwd,
             scoped_models,
-            resource_loader: _,
+            resource_loader,
             custom_tools,
             model_runtime,
             cache_warmer,
@@ -366,6 +366,10 @@ impl Core {
             execution_refusal,
             run_sequence: AtomicU64::new(1),
             pending_memory_contexts: Mutex::new(Vec::new()),
+            pending_instruction_overlays: Mutex::new(Vec::new()),
+            nested_instructions: Mutex::new(nested_instructions::NestedInstructionState::new(
+                &resource_loader.get_instructions(),
+            )),
             hook_runtime: Arc::new(HookRuntime::new(hook_runner, Arc::clone(&event_listeners))),
             hook_audit,
             read_state: Arc::new(ReadStateRegistry::new()),
@@ -478,6 +482,7 @@ impl Core {
     ///
     /// 用消息键（role/content/timestamp）而不是纯文本匹配：同一段文本可能是用户真实
     /// 输入，不能因为内容相同就被当成召回数据跳过持久化。
+    /// 子目录指令按路径键入仓，识别消息时比较完整的 user 消息。
     pub(super) fn is_pending_memory_context(&self, message: &AgentMessage) -> bool {
         if message.role() != "user" {
             return false;
@@ -486,16 +491,25 @@ impl Core {
         lock(&self.pending_memory_contexts)
             .iter()
             .any(|pending| pending.message_key == key)
+            || lock(&self.pending_instruction_overlays)
+                .iter()
+                .any(|pending| pending.message == *message)
     }
 
     /// 把本轮召回消息追加到请求副本（已存在同键消息时不重复）。
     ///
     /// 只修改请求副本，不写 canonical；`prepare_request` 的每条返回分支都要调用。
+    /// 召回按 run 更新，子目录指令继续附加到后续 run，直到资源重载。
     pub(super) fn attach_pending_memory_overlays(&self, context: &mut AgentContext) {
-        let overlays: Vec<AgentMessage> = lock(&self.pending_memory_contexts)
+        let mut overlays: Vec<AgentMessage> = lock(&self.pending_memory_contexts)
             .iter()
             .map(|pending| pending.message.clone())
             .collect();
+        overlays.extend(
+            lock(&self.pending_instruction_overlays)
+                .iter()
+                .map(|pending| pending.message.clone()),
+        );
         for overlay in overlays {
             let key = message_key(&overlay);
             if !context

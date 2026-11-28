@@ -518,6 +518,9 @@ pub(crate) struct Core {
     /// 由召回注入的瞬时 user 消息正文。它们在 `MessageEnd` 时被识别并跳过持久化，
     /// 对外事件也不展示（`<memory-context>` 是参考数据，不是用户真实输入）。
     pending_memory_contexts: Mutex<Vec<PendingMemoryContext>>,
+    /// 子目录指令随会话保留，`reload` 后重新发现。
+    pending_instruction_overlays: Mutex<Vec<PendingMemoryContext>>,
+    nested_instructions: Mutex<nested_instructions::NestedInstructionState>,
     /// settings/env 是否显式关闭了权限检查（`permissions.off`）。
     permissions_disabled: bool,
     /// CLI `--yes`：无交互式 UI 时把 `Ask` 当作 `Allow once`。
@@ -816,6 +819,7 @@ mod hook_runtime;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
 mod hooks;
 mod navigation;
+mod nested_instructions;
 mod permissions_api;
 mod plan_artifacts;
 mod plan_state;
