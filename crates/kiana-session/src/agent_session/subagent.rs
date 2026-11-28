@@ -210,12 +210,15 @@ impl AgentSession {
     }
 
     /// 按名字从默认 agent 目录加载定义；名字不存在时列出可用名字。
+    /// 项目目录仅在项目受信时加载。
     pub(super) fn load_subagent_definition(
         &self,
         name: &str,
     ) -> Result<crate::agent_definition::AgentDefinition, crate::subagent::SubagentError> {
-        let loader =
-            crate::agent_definition::AgentDefinitionLoader::with_default_roots(&self.core.cwd);
+        let loader = crate::agent_definition::AgentDefinitionLoader::with_default_roots(
+            &self.core.cwd,
+            self.settings_manager().is_project_trusted(),
+        );
         let report = loader.load();
         report.get(name).cloned().ok_or_else(|| {
             let available = report
@@ -231,6 +234,7 @@ impl AgentSession {
     }
 
     /// 按名字从默认 agent 目录（用户/项目/策略）加载定义并启动子代理。
+    /// 项目目录仅在项目受信时加载。
     ///
     /// 名字不存在时错误里列出可用名字（内置 `general-purpose` / `explore` 始终存在）。
     pub async fn spawn_named_subagent(

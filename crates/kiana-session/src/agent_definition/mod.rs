@@ -466,17 +466,20 @@ impl AgentDefinitionLoader {
     }
 
     /// 含默认用户/项目/策略目录的加载器。
-    pub fn with_default_roots(cwd: impl AsRef<Path>) -> Self {
+    /// 项目目录仅在项目受信时加载。
+    pub fn with_default_roots(cwd: impl AsRef<Path>, project_trusted: bool) -> Self {
         let mut loader = Self::new();
         let cwd = cwd.as_ref();
         loader.add_root(AgentDefinitionRoot::new(
             AgentDefinitionSource::User,
             kiana_core::config::get_agent_dir().join("agents"),
         ));
-        loader.add_root(AgentDefinitionRoot::new(
-            AgentDefinitionSource::Project,
-            cwd.join(".kiana").join("agents"),
-        ));
+        if project_trusted {
+            loader.add_root(AgentDefinitionRoot::new(
+                AgentDefinitionSource::Project,
+                cwd.join(".kiana").join("agents"),
+            ));
+        }
         #[cfg(unix)]
         loader.add_root(AgentDefinitionRoot::new(
             AgentDefinitionSource::Policy,
@@ -1692,6 +1695,66 @@ mod tests {
                 .iter()
                 .any(|error| error.message.contains("unknown"))
         );
+    }
+
+    #[test]
+    fn default_roots_include_project_agents_only_when_trusted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cwd = temp.path();
+        let project_dir = cwd.join(".kiana").join("agents");
+        write_agent(
+            &project_dir,
+            "wp07_probe.md",
+            "---\ndescription: WP07 trust probe\n---\nprobe body\n",
+        );
+
+        let untrusted = AgentDefinitionLoader::with_default_roots(cwd, false);
+        assert!(
+            untrusted
+                .roots
+                .iter()
+                .all(|root| root.source != AgentDefinitionSource::Project)
+        );
+        assert!(
+            untrusted
+                .roots
+                .iter()
+                .any(|root| root.source == AgentDefinitionSource::User)
+        );
+        #[cfg(unix)]
+        assert!(
+            untrusted
+                .roots
+                .iter()
+                .any(|root| root.source == AgentDefinitionSource::Policy)
+        );
+        assert!(untrusted.load().get("wp07_probe").is_none());
+
+        let trusted = AgentDefinitionLoader::with_default_roots(cwd, true);
+        let project_root = trusted
+            .roots
+            .iter()
+            .find(|root| root.source == AgentDefinitionSource::Project)
+            .expect("trusted project root exists");
+        assert_eq!(project_root.dir, project_dir);
+        assert!(
+            trusted
+                .roots
+                .iter()
+                .any(|root| root.source == AgentDefinitionSource::User)
+        );
+        #[cfg(unix)]
+        assert!(
+            trusted
+                .roots
+                .iter()
+                .any(|root| root.source == AgentDefinitionSource::Policy)
+        );
+        let report = trusted.load();
+        let definition = report
+            .get("wp07_probe")
+            .expect("trusted project definition loads");
+        assert_eq!(definition.source, AgentDefinitionSource::Project);
     }
 
     #[test]

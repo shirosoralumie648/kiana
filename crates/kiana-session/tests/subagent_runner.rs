@@ -22,12 +22,14 @@ use kiana_ai::providers::faux::{
 use kiana_ai::types::{
     JsonObject, JsonValue, Model, StopReason, TextContent, TextKind, UserContentBlock,
 };
+use kiana_config::settings::schema::Settings;
+use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::agent_session::stream_simple_stream_fn;
 use kiana_session::subagent::{
-    IsolationMode, IsolationOptions, SubagentParentContext, SubagentRunOptions, SubagentRunOutcome,
-    SubagentRuntime, SubagentRuntimeOptions, SubagentStopReason, SubagentTerminal,
-    SubagentTerminalState, ToolPool, YieldContract, run_subagent,
+    IsolationMode, IsolationOptions, SubagentError, SubagentParentContext, SubagentRunOptions,
+    SubagentRunOutcome, SubagentRuntime, SubagentRuntimeOptions, SubagentStopReason,
+    SubagentTerminal, SubagentTerminalState, ToolPool, YieldContract, run_subagent,
 };
 use serde_json::json;
 
@@ -377,6 +379,84 @@ async fn agent_session_spawn_named_subagent_runs_a_builtin_definition() {
             .as_ref()
             .expect("subagent completion carries an acceptance report");
         assert!(acceptance.all_hold(), "{acceptance:?}");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn project_subagent_definition_requires_project_trust() {
+    common::run(async {
+        let write_echoer = |cwd: &std::path::Path| {
+            let agents_dir = cwd.join(".kiana").join("agents");
+            std::fs::create_dir_all(&agents_dir).expect("project agents directory");
+            std::fs::write(
+                agents_dir.join("echoer.md"),
+                "---\ndescription: Echoes the prompt\n---\nYou echo the user prompt.\n",
+            )
+            .expect("write project definition");
+        };
+
+        let harness = common::create_harness(common::HarnessOptions {
+            settings_manager: Some(SettingsManager::in_memory_with_options(
+                Settings::default(),
+                SettingsManagerCreateOptions {
+                    project_trusted: Some(false),
+                },
+            )),
+            ..Default::default()
+        })
+        .await;
+        write_echoer(harness.temp_dir.path());
+        harness.set_responses(vec![text_message("must not be consumed")]);
+        let error = harness
+            .session
+            .spawn_named_subagent(
+                "echoer",
+                SubagentRuntimeOptions::default(),
+                "say something",
+                None,
+            )
+            .await
+            .expect_err("untrusted project definition is unavailable");
+        let SubagentError::Agent { message } = error else {
+            panic!("expected agent error, got {error:?}");
+        };
+        let prefix = "unknown subagent `echoer`; available: ";
+        assert!(message.starts_with(prefix), "{message}");
+        let available = message.strip_prefix(prefix).expect("available subagents");
+        assert!(!available.split(", ").any(|name| name == "echoer"));
+        assert_eq!(harness.get_pending_response_count(), 1);
+        harness.cleanup();
+
+        let harness = common::create_harness(common::HarnessOptions {
+            settings_manager: Some(SettingsManager::in_memory_with_options(
+                Settings::default(),
+                SettingsManagerCreateOptions {
+                    project_trusted: Some(true),
+                },
+            )),
+            ..Default::default()
+        })
+        .await;
+        write_echoer(harness.temp_dir.path());
+        harness.set_responses(vec![text_message("project subagent finished")]);
+        let outcome = harness
+            .session
+            .spawn_named_subagent(
+                "echoer",
+                SubagentRuntimeOptions::default(),
+                "say something",
+                None,
+            )
+            .await
+            .expect("trusted project definition loads");
+        assert_completed(&outcome).await;
+        assert_eq!(
+            outcome.terminal.result.as_deref(),
+            Some("project subagent finished")
+        );
+        assert_eq!(harness.get_pending_response_count(), 0);
         harness.cleanup();
     })
     .await;
