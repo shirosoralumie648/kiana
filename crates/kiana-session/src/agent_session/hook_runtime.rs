@@ -1,12 +1,23 @@
 //! 会话内串行执行 hook 事件，并把运行状态和通知投递到会话订阅者。
 
 use super::*;
-use kiana_hooks::{HookHandlerConfig, HookMatcherGroup, HookRunRecord, escape_additional_context};
+use kiana_ai::types::{SimpleStreamOptions, StreamOptions};
+use kiana_config::models::resolver::find_exact_model_reference_match;
+use kiana_hooks::{
+    HookHandlerConfig, HookMatcherGroup, HookRunRecord, PromptHookError, PromptHookExecutor,
+    PromptHookFuture, PromptHookRequest, PromptHookResponse, PromptHookStatus,
+    escape_additional_context,
+};
 use tokio::sync::{Notify, mpsc, watch};
 
 pub(super) type SessionEventListeners = Arc<Mutex<Vec<(u64, AgentSessionEventListener)>>>;
 
 const MAX_PENDING_REWAKES: usize = 100;
+const PROMPT_HOOK_SYSTEM: &str = concat!(
+    "Evaluate the hook using the supplied input. Return only a JSON object. ",
+    "If the condition is met, return {\"ok\":true}. ",
+    "Otherwise return {\"ok\":false,\"reason\":\"explain why\"}."
+);
 pub(super) const ASYNC_REWAKE_MESSAGE: &str = "hook-async-rewake";
 type RewakeKey = (HookEvent, Option<String>, u64);
 type AsyncCompletion = (
@@ -38,6 +49,7 @@ pub(crate) struct HookRuntime {
     pub(super) hook_turn: Mutex<HookTurnState>,
     hook_turn_lock: tokio::sync::Mutex<()>,
     listeners: SessionEventListeners,
+    prompt_executor: OnceLock<Arc<dyn PromptHookExecutor>>,
     async_hooks: Mutex<AsyncHookState>,
     lifetime: watch::Sender<Option<CancellationToken>>,
     pub(super) rewake_ready: Notify,
@@ -51,6 +63,97 @@ impl std::ops::Deref for Core {
 
     fn deref(&self) -> &Self::Target {
         &self.hook_runtime
+    }
+}
+
+impl Core {
+    pub(super) fn bind_prompt_executor(&self) {
+        self.hook_runtime
+            .prompt_executor
+            .get_or_init(|| Arc::new(SessionPromptHookExecutor(lock(&self.self_ref).clone())));
+    }
+
+    pub(super) fn bind_lifetime(&self, lifetime: &CancellationToken) {
+        // The turn entry point binds the session lifetime before running its first hook.
+        self.bind_prompt_executor();
+        self.hook_runtime.bind_lifetime(lifetime);
+    }
+}
+
+struct SessionPromptHookExecutor(Weak<Core>);
+
+impl PromptHookExecutor for SessionPromptHookExecutor {
+    fn execute(
+        &self,
+        request: PromptHookRequest,
+    ) -> Result<(String, PromptHookFuture<'_>), PromptHookError> {
+        let core = self
+            .0
+            .upgrade()
+            .ok_or_else(|| PromptHookError::Model("session is no longer available".to_owned()))?;
+        let runtime = core.model_runtime.clone();
+        let model = match request.model {
+            Some(reference) => {
+                find_exact_model_reference_match(&reference, &runtime.get_models(None)).ok_or_else(
+                    || PromptHookError::Model(format!("could not resolve model {reference:?}")),
+                )?
+            }
+            None => core.current_model().ok_or_else(|| {
+                PromptHookError::Model("the session has no current model".to_owned())
+            })?,
+        };
+        let selected_model = model.id.clone();
+        let signal = core.agent.signal().unwrap_or_default().child_token();
+        let future: PromptHookFuture<'_> = Box::pin(async move {
+            // The model runtime can start provider work in another task. Dropping the
+            // request future on timeout or cancellation must also cancel that work.
+            let _cancel_on_drop = signal.clone().drop_guard();
+            let context = Context {
+                system_prompt: Some(PROMPT_HOOK_SYSTEM.to_owned()),
+                messages: vec![Message::User(UserMessage {
+                    role: UserRole::User,
+                    content: UserContent::Text(request.prompt),
+                    timestamp: now_ms(),
+                })],
+                tools: None,
+            };
+            let options = SimpleStreamOptions {
+                base: StreamOptions {
+                    signal: Some(signal),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let response = runtime
+                .complete_simple(&model, &context, options.into())
+                .await;
+            if response.stop_reason != StopReason::Stop {
+                return Err(PromptHookError::Provider {
+                    model: response.model,
+                    message: response.error_message.unwrap_or_else(|| {
+                        format!("model request ended with {:?}", response.stop_reason)
+                    }),
+                });
+            }
+            Ok(PromptHookResponse {
+                model: response.model,
+                text: content_text_assistant(&response.content, ""),
+            })
+        });
+        Ok((selected_model, future))
+    }
+
+    fn status(&self, event: HookEvent, status: PromptHookStatus<'_>) {
+        let Some(core) = self.0.upgrade() else { return };
+        let hook_event = event.as_str().to_owned();
+        let event = match status {
+            PromptHookStatus::Started(status_message) => AgentSessionEvent::HookStarted {
+                hook_event,
+                status_message: status_message.map(str::to_owned),
+            },
+            PromptHookStatus::Finished => AgentSessionEvent::HookFinished { hook_event },
+        };
+        core.hook_runtime.emit(event);
     }
 }
 
@@ -106,6 +209,7 @@ impl HookRuntime {
             hook_turn: Mutex::new(HookTurnState::new()),
             hook_turn_lock: tokio::sync::Mutex::new(()),
             listeners,
+            prompt_executor: OnceLock::new(),
             async_hooks: Mutex::new(AsyncHookState::default()),
             lifetime: watch::channel(None).0,
             rewake_ready: Notify::new(),
@@ -137,6 +241,9 @@ impl HookRuntime {
         let Some(configured) = lock(&self.hook_runner).clone() else {
             return Ok(None);
         };
+        if let Some(executor) = self.prompt_executor.get() {
+            configured.runner.set_prompt_executor(executor);
+        }
         let status = configured.status_for(input);
         let mut turn = *lock(&self.hook_turn);
         // 取消时先释放回合锁，再由守卫发送完成事件。
@@ -153,34 +260,30 @@ impl HookRuntime {
                 hook_event,
             });
         }
-        let outcome = if configured.has_async_hooks(input) {
-            let completions = self.completion_sender();
-            let cancel = lock(&self.async_hooks).cancel.clone();
-            let lifetime = self.lifetime.subscribe();
-            configured
-                .runner
-                .run_event_with_async_completion(
-                    input,
-                    &mut turn,
-                    || async_hook_cancelled(cancel.clone(), lifetime.clone()),
-                    {
-                        let cancel = Arc::clone(&cancel);
-                        move |record: HookRunRecord, rewake| {
-                            if (rewake.is_some() || !record.warnings.is_empty())
-                                && let Some(sender) = &completions
-                            {
-                                let _ = sender.send((Arc::clone(&cancel), record, rewake));
-                            }
+        let completions = configured
+            .has_async_hooks(input)
+            .then(|| self.completion_sender())
+            .flatten();
+        let cancel = lock(&self.async_hooks).cancel.clone();
+        let lifetime = self.lifetime.subscribe();
+        let outcome = configured
+            .runner
+            .run_event_with_async_completion(
+                input,
+                &mut turn,
+                || async_hook_cancelled(cancel.clone(), lifetime.clone()),
+                {
+                    let cancel = Arc::clone(&cancel);
+                    move |record: HookRunRecord, rewake| {
+                        if (rewake.is_some() || !record.warnings.is_empty())
+                            && let Some(sender) = &completions
+                        {
+                            let _ = sender.send((Arc::clone(&cancel), record, rewake));
                         }
-                    },
-                )
-                .await
-        } else {
-            configured
-                .runner
-                .run_event_with_state(input, &mut turn)
-                .await
-        };
+                    }
+                },
+            )
+            .await;
         *lock(&self.hook_turn) = turn;
         drop(guard);
         drop(lifecycle);

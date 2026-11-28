@@ -46,6 +46,7 @@ impl AgentSession {
             }
         };
         core.install_agent_hooks();
+        core.bind_prompt_executor();
         core.initialize_memory_runtime();
         // 子代理工作区回收统一延迟到 `recover_work` 之后由 sdk 带着完整 keep-set
         // 扫描（`AgentSession::sweep_subagent_workspaces`）。没有 Work 账本时不能用

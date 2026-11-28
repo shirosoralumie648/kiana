@@ -6,8 +6,8 @@ use std::future::{Future, pending};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use kiana_permissions::path_glob::GlobRoots;
 use serde_json::Value;
@@ -26,6 +26,10 @@ use crate::http::{self, CompiledHttpPolicy, HttpHookPolicy};
 use crate::input::{HookInput, POLICY_SETTINGS_SOURCE};
 use crate::matcher::HookMatcher;
 use crate::output::{HookJsonOutput, ParsedStdout, escape_additional_context, parse_stdout};
+use crate::prompt::{
+    PromptHookConfig, PromptHookError, PromptHookExecutor, PromptHookRequest, PromptHookStatus,
+    parse_response, render_prompt,
+};
 
 /// 递归深度环境变量：command hook 子进程里是“当前深度 + 1”。
 pub const HOOK_DEPTH_ENV: &str = "KIANA_HOOK_DEPTH";
@@ -239,7 +243,7 @@ pub struct HookRunRecord {
     pub source: HookSource,
     /// handler 类型。
     pub handler: HookHandlerKind,
-    /// command 文本或 URL。
+    /// command 文本、URL 或 prompt 模板。
     pub summary: String,
     /// 运行结果。
     pub outcome: HookAuditOutcome,
@@ -363,6 +367,7 @@ pub struct HookRunner {
     consumed_once: Mutex<HashSet<usize>>,
     async_jobs: Arc<AsyncHookJobs>,
     async_shutdown: watch::Sender<()>,
+    prompt_executor: OnceLock<Arc<dyn PromptHookExecutor>>,
 }
 
 impl fmt::Debug for HookRunner {
@@ -389,7 +394,13 @@ impl HookRunner {
             consumed_once: Mutex::new(HashSet::new()),
             async_jobs: Arc::default(),
             async_shutdown: watch::channel(()).0,
+            prompt_executor: OnceLock::new(),
         })
+    }
+
+    /// 给 runner 绑定宿主模型执行器。后续调用保留首次绑定的执行器。
+    pub fn set_prompt_executor(&self, executor: &Arc<dyn PromptHookExecutor>) {
+        self.prompt_executor.get_or_init(|| Arc::clone(executor));
     }
 
     /// 注册表引用。
@@ -564,12 +575,16 @@ impl HookRunner {
                         &mut updated_input,
                     )
                 }
-                HookHandlerConfig::Prompt(_) => {
-                    // Prompt hook 只完成了解析（S2）；执行在 WP06-S9。
-                    outcome
-                        .warnings
-                        .push("prompt hooks are not executed yet; hook skipped".to_string());
-                    continue;
+                HookHandlerConfig::Prompt(prompt) => {
+                    self.run_prompt(
+                        &mut outcome,
+                        state,
+                        hook.source,
+                        prompt,
+                        &input_json,
+                        cancelled(),
+                    )
+                    .await
                 }
             };
             if hook.handler.once()
@@ -627,6 +642,95 @@ impl HookRunner {
             )));
         }
         Ok(())
+    }
+
+    async fn run_prompt(
+        &self,
+        outcome: &mut HookOutcome,
+        state: &mut HookTurnState,
+        source: HookSource,
+        hook: &PromptHookConfig,
+        input_json: &str,
+        cancelled: impl Future<Output = ()>,
+    ) -> HookRunRecord {
+        let started = Instant::now();
+        let event = outcome.event;
+        let mut model = hook.model.clone();
+        let executor = self.prompt_executor.get().map(Arc::as_ref);
+        let _lifecycle = executor.map(|executor| {
+            executor.status(
+                event,
+                PromptHookStatus::Started(hook.status_message.as_deref()),
+            );
+            PromptLifecycle { executor, event }
+        });
+        let response = tokio::select! {
+            biased;
+            () = cancelled => Err(PromptHookError::Request("cancelled".to_owned())),
+            result = tokio::time::timeout(hook.timeout, async {
+                let executor = executor.ok_or_else(|| {
+                    PromptHookError::Request("no prompt hook executor is configured".to_owned())
+                })?;
+                let (selected_model, request) = executor.execute(PromptHookRequest {
+                    prompt: render_prompt(&hook.prompt, input_json),
+                    model: hook.model.clone(),
+                })?;
+                model = Some(selected_model);
+                let response = request.await?;
+                model = Some(response.model);
+                parse_response(&response.text)
+            }) => result.unwrap_or_else(|_| Err(PromptHookError::Request(format!(
+                "timed out after {}s", hook.timeout.as_secs_f32()
+            )))),
+        };
+
+        let warnings_start = outcome.warnings.len();
+        let result = match response {
+            Ok((true, _)) => {
+                if event != HookEvent::Notification {
+                    self.apply_decision(outcome, state, source, HookDecision::Allow, None);
+                }
+                HookAuditOutcome::Success
+            }
+            Ok((false, reason)) if event != HookEvent::Notification => {
+                self.apply_decision(outcome, state, source, HookDecision::Deny, reason);
+                HookAuditOutcome::Blocked
+            }
+            Ok((false, reason)) => {
+                let reason = reason.as_deref().unwrap_or("condition was not met");
+                outcome.warnings.push(format!(
+                    "{source} prompt hook returned a denial for Notification: {reason}"
+                ));
+                HookAuditOutcome::Warning
+            }
+            Err(error) => {
+                if let PromptHookError::Provider { model: actual, .. } = &error {
+                    model = Some(actual.clone());
+                }
+                outcome
+                    .warnings
+                    .push(format!("{source} prompt hook: {error}"));
+                HookAuditOutcome::Warning
+            }
+        };
+        let mut record = HookRunRecord {
+            event,
+            source,
+            handler: HookHandlerKind::Prompt(model),
+            summary: hook.prompt.clone(),
+            outcome: result,
+            exit_code: None,
+            http_status: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            output_truncated: false,
+            duration: started.elapsed(),
+            asynchronous: false,
+            status_message: hook.status_message.clone(),
+            warnings: Vec::new(),
+        };
+        self.finish_run_record(&mut record, outcome, warnings_start);
+        record
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1204,6 +1308,17 @@ impl HookRunner {
     }
 }
 
+struct PromptLifecycle<'a> {
+    executor: &'a dyn PromptHookExecutor,
+    event: HookEvent,
+}
+
+impl Drop for PromptLifecycle<'_> {
+    fn drop(&mut self) {
+        self.executor.status(self.event, PromptHookStatus::Finished);
+    }
+}
+
 fn notification_exit_two_warning(source: HookSource, command: &str, stderr: &str) -> String {
     let mut warning =
         format!("{source} command hook `{command}` returned exit code 2 for Notification");
@@ -1220,7 +1335,7 @@ impl HookRunRecord {
         HookAuditRecord {
             event: self.event,
             source: self.source,
-            handler: self.handler,
+            handler: self.handler.clone(),
             summary: self.summary.clone(),
             outcome: self.outcome,
             exit_code: self.exit_code,

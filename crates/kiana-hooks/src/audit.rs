@@ -3,25 +3,37 @@
 //! 审计与决策分离：async hook 的结果只进审计；同步 hook 也写一条审计记录，方便
 //! 会话层展示 / 落盘。实现方可以把它接到 tracing、会话事件或测试用的内存 sink。
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use crate::event::{HookEvent, HookSource};
 
 /// handler 类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HookHandlerKind {
     /// 本地命令。
     Command,
     /// HTTP 请求。
     Http,
+    /// 模型评估及其模型 ID（若已知）。
+    Prompt(Option<String>),
 }
 
 impl HookHandlerKind {
     /// 审计/诊断中的名字。
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             HookHandlerKind::Command => "command",
             HookHandlerKind::Http => "http",
+            HookHandlerKind::Prompt(_) => "prompt",
+        }
+    }
+}
+
+impl fmt::Display for HookHandlerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prompt(Some(model)) => write!(f, "prompt:{model}"),
+            _ => f.write_str(self.as_str()),
         }
     }
 }
@@ -54,7 +66,7 @@ pub struct HookAuditRecord {
     pub source: HookSource,
     /// handler 类型。
     pub handler: HookHandlerKind,
-    /// 可读摘要（command 文本或 URL）。
+    /// 可读摘要（command 文本、URL 或 prompt 模板）。
     pub summary: String,
     /// 结果。
     pub outcome: HookAuditOutcome,

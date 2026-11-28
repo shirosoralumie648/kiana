@@ -65,7 +65,7 @@
 //! 支持 `:*` 前缀匹配和 `*` 通配。`once` 表示只执行一次，`statusMessage` 提供执行中的
 //! 状态文案。command 的 `asyncRewake` 隐含 `async: true`。条件过滤、单次执行、状态展示和
 //! 异步唤醒将在后续切片接入。
-//! `prompt` handler 必须提供 `prompt`，`timeout` 默认 30 秒，`model` 可选，执行在 S9 接入。
+//! `prompt` handler 使用宿主提供的模型执行器，`timeout` 默认 30 秒，`model` 可覆盖会话当前模型。
 //!
 //! # 执行契约
 //!
@@ -211,7 +211,10 @@ pub use matcher::{HookMatcher, MatcherError};
 pub use output::{
     HookJsonOutput, HookSpecificOutput, ParsedStdout, escape_additional_context, parse_stdout,
 };
-pub use prompt::{DEFAULT_PROMPT_TIMEOUT, PromptHookConfig};
+pub use prompt::{
+    DEFAULT_PROMPT_TIMEOUT, PromptHookConfig, PromptHookError, PromptHookExecutor,
+    PromptHookFuture, PromptHookRequest, PromptHookResponse, PromptHookStatus,
+};
 pub use runner::{
     DEFAULT_MAX_DENIES_PER_TURN, DEFAULT_MAX_HOOK_DEPTH, HOOK_DEPTH_ENV, HookOutcome, HookRegistry,
     HookRunRecord, HookRunner, HookRunnerConfig, HookTurnState, current_hook_depth,
