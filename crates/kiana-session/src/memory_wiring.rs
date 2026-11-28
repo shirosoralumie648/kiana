@@ -1200,8 +1200,12 @@ impl SessionMemory {
         self.scope(scope)?.service.store().list_entries()
     }
 
-    /// 审计记录（诊断/测试）。
-    #[allow(dead_code)]
+    /// 当前会话是否加载了指定 scope。
+    pub(crate) fn has_scope(&self, scope: MemoryScope) -> bool {
+        self.scope(scope).is_ok()
+    }
+
+    /// 审计记录（管理面和诊断）。
     pub(crate) fn audit(&self, scope: MemoryScope) -> MemoryResult<Vec<kiana_memory::AuditRecord>> {
         read_audit(&self.scope(scope)?.paths.audit_path)
     }
@@ -1211,8 +1215,7 @@ impl SessionMemory {
         self.project.is_some() && self.config.auto_extract
     }
 
-    /// 最近一次后台抽取结果（诊断/测试）。
-    #[allow(dead_code)]
+    /// 最近一次后台抽取结果（管理面和诊断）。
     pub(crate) fn last_extraction(&self) -> Option<ExtractionOutcome> {
         lock(&self.last_extraction).clone()
     }

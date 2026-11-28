@@ -290,6 +290,15 @@ impl AgentSession {
 
     // -- memory -------------------------------------------------------------
 
+    /// 当前会话的持久记忆管理入口，禁用记忆时也可查看已有数据。
+    pub fn memory_admin(&self) -> crate::memory_admin::MemoryAdmin {
+        crate::memory_admin::MemoryAdmin::for_session(
+            self.core.memory_resolution.clone(),
+            &self.core.cwd,
+            self.core.memory.as_ref().map(Arc::clone),
+        )
+    }
+
     /// 第 10 周：持久记忆是否启用。
     pub fn memory_enabled(&self) -> bool {
         self.core.memory.is_some()

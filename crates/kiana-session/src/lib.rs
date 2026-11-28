@@ -69,6 +69,7 @@ pub mod continuity;
 pub(crate) mod durable_store;
 pub mod execution;
 pub mod index;
+pub mod memory_admin;
 pub mod memory_config;
 pub mod memory_wiring;
 pub mod panel_commands;
@@ -79,3 +80,4 @@ pub mod work_context;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;
+pub use memory_admin::{AuditRecord, MemoryScope};
