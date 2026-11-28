@@ -224,16 +224,22 @@ impl Core {
         // 第 10 周：持久记忆。默认关闭；只有显式配置/环境变量才创建目录与 service。
         // 构造失败（目录不可写、快照损坏）不让会话启动失败：记忆是增强能力，不是
         // 主循环的依赖；失败通过诊断可见，下一次显式 `/memory` 操作会重新报错。
-        let mut memory_diagnostic: Option<String> = None;
+        let project_trusted = settings_manager.is_project_trusted();
+        let mut memory_diagnostics = Vec::new();
+        if memory_options.enabled && memory_options.root.is_none() && !project_trusted {
+            memory_diagnostics
+                .push("project memory skipped because project is not trusted".to_string());
+        }
         let memory = match SessionMemory::new(
             &memory_options,
             &cwd,
             permissions.clone(),
             permissions_disabled,
+            project_trusted,
         ) {
             Ok(memory) => memory,
             Err(error) => {
-                memory_diagnostic = Some(format!("memory disabled: {error}"));
+                memory_diagnostics.push(format!("memory disabled: {error}"));
                 None
             }
         };
@@ -257,9 +263,7 @@ impl Core {
         if warn_prebuilt_runtime {
             config_diagnostics_tail.push(PREBUILT_RUNTIME_ENV_WARNING.to_string());
         }
-        if let Some(diagnostic) = memory_diagnostic {
-            config_diagnostics_tail.push(diagnostic);
-        }
+        config_diagnostics_tail.extend(memory_diagnostics);
         if let Some(diagnostic) = recovery_diagnostic {
             config_diagnostics_tail.push(diagnostic);
         }

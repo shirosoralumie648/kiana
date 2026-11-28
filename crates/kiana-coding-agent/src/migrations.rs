@@ -768,16 +768,34 @@ fn check_deprecated_extension_dirs(base_dir: &Path, label: &str) -> Vec<String> 
 /// 条目。警告文本里的 label 就是 `"Global"` / `"Project"`，由
 /// [`show_deprecation_warnings`] 原样加 `Warning: ` 前缀打印。
 pub fn migrate_extension_system(cwd: &Path) -> Vec<String> {
+    migrate_extension_system_with_project(cwd, true)
+}
+
+pub(crate) fn migrate_extension_system_with_project(
+    cwd: &Path,
+    include_project: bool,
+) -> Vec<String> {
     let agent_dir = get_agent_dir();
-    let project_dir = cwd.join(CONFIG_DIR_NAME);
 
     // 先完成两个 scope 的目录改名，再统一收集警告，保证警告顺序是 Global → Project。
     migrate_commands_to_prompts(&agent_dir, "Global");
-    migrate_commands_to_prompts(&project_dir, "Project");
+    if include_project {
+        migrate_project_extension_system(cwd);
+    }
 
     let mut warnings = check_deprecated_extension_dirs(&agent_dir, "Global");
-    warnings.extend(check_deprecated_extension_dirs(&project_dir, "Project"));
+    if include_project {
+        warnings.extend(project_extension_deprecation_warnings(cwd));
+    }
     warnings
+}
+
+pub(crate) fn migrate_project_extension_system(cwd: &Path) {
+    migrate_commands_to_prompts(&cwd.join(CONFIG_DIR_NAME), "Project");
+}
+
+pub(crate) fn project_extension_deprecation_warnings(cwd: &Path) -> Vec<String> {
+    check_deprecated_extension_dirs(&cwd.join(CONFIG_DIR_NAME), "Project")
 }
 
 // ---------------------------------------------------------------------------
@@ -868,12 +886,16 @@ fn write_deprecation_warning_lines(warnings: &[String], output: &Output) {
 /// 除 `auth.json` 与 `bin/` 目录的致命 IO 失败（panic，见模块文档）外，其余失败都被忽略。
 /// 函数同步执行、不做网络 IO；重复调用是安全的（每个迁移先检查目标状态）。
 pub fn run_migrations(cwd: &Path) -> MigrationResult {
+    run_migrations_with_project(cwd, true)
+}
+
+pub(crate) fn run_migrations_with_project(cwd: &Path, include_project: bool) -> MigrationResult {
     // 顺序即 TS `runMigrations` 的调用顺序；返回值只聚合 auth 与扩展系统两步的结果。
     let migrated_auth_providers = migrate_auth_to_auth_json();
     migrate_sessions_from_agent_root();
     migrate_tools_to_bin();
     migrate_keybindings_config_file();
-    let deprecation_warnings = migrate_extension_system(cwd);
+    let deprecation_warnings = migrate_extension_system_with_project(cwd, include_project);
     MigrationResult {
         migrated_auth_providers,
         deprecation_warnings,

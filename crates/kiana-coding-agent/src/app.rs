@@ -163,9 +163,9 @@ use crate::cli::startup_ui::{
     show_startup_selector,
 };
 use crate::migrations::{
-    MigrationResult, migrate_extension_system, migrate_keybindings_config_file,
-    migrate_sessions_from_agent_root, migrate_tools_to_bin, run_migrations,
-    show_deprecation_warnings,
+    MigrationResult, migrate_extension_system_with_project, migrate_keybindings_config_file,
+    migrate_project_extension_system, migrate_sessions_from_agent_root, migrate_tools_to_bin,
+    project_extension_deprecation_warnings, run_migrations_with_project, show_deprecation_warnings,
 };
 use crate::package_manager_cli::{
     PackageCommandRuntimeOptions, cleanup_managed_install, handle_config_command,
@@ -560,35 +560,30 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
 
     // 17. 迁移。
     //
-    // 迁移在设置与会话创建之前运行，可能重命名或改写旧文件。返回的两部分结果分别在
-    // 后面使用：`migrated_auth_providers` 交给 InteractiveMode 做启动告警，
-    // `deprecation_warnings` 由本函数在交互模式启动前展示。
+    // 全局迁移在设置与会话创建前运行；项目迁移延至运行期信任确定后、资源扫描前。
+    // 凭据和旧目录的迁移警告在交互模式启动时展示。
     let migrations = if no_config || !allows_legacy_auth_migration(&get_agent_dir()) {
         // 旧凭据迁移会直接删除 User 文件的 apiKeys，跳过只读设置文件。
         migrate_sessions_from_agent_root();
         migrate_tools_to_bin();
         migrate_keybindings_config_file();
         MigrationResult {
-            deprecation_warnings: migrate_extension_system(Path::new(&cwd)),
+            deprecation_warnings: migrate_extension_system_with_project(Path::new(&cwd), false),
             ..Default::default()
         }
     } else {
-        run_migrations(Path::new(&cwd))
+        run_migrations_with_project(Path::new(&cwd), false)
     };
     time("runMigrations", TimingLabel::Main);
 
     // 18. 启动设置与诊断。
     //
-    // Profile 选择只看当前可信的配置。需要扩展或信任存储参与决策时，等运行期确定信任。
+    // 信任未决时，启动设置仅加载可信层，Profile 的告警和报错推迟到运行期。
     let profile_selector =
         ProfileSelector::from_inputs(parsed.profile.clone(), std::env::var("KIANA_PROFILE").ok());
-    let startup_project_trust = if profile_selector.is_some() && !no_config {
-        parsed
-            .project_trust_override
-            .or_else(|| (!has_trust_requiring_project_resources(&cwd)).then_some(true))
-    } else {
-        Some(true)
-    };
+    let startup_project_trust = parsed
+        .project_trust_override
+        .or_else(|| (!has_trust_requiring_project_resources(&cwd)).then_some(true));
     let startup_settings_manager = SettingsManager::create_with_policy_and_options(
         &cwd,
         &agent_dir,
@@ -920,8 +915,14 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     time("initTheme", TimingLabel::Main);
 
     // 36. 交互模式弃用警告。
-    if app_mode == AppMode::Interactive && !migrations.deprecation_warnings.is_empty() {
-        show_deprecation_warnings(&migrations.deprecation_warnings).await;
+    if app_mode == AppMode::Interactive {
+        let mut warnings = migrations.deprecation_warnings;
+        if settings_manager.is_project_trusted() {
+            warnings.extend(project_extension_deprecation_warnings(Path::new(
+                &session_cwd,
+            )));
+        }
+        show_deprecation_warnings(&warnings).await;
     }
 
     // 37/38. 报告诊断。
@@ -2292,27 +2293,17 @@ async fn create_runtime_factory(
     // 等 reload 返回后立刻以 `createRuntime` 错误的形式抛出；不计入 diagnostics。
     let project_trust_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    // 只有“没有 CLI 覆盖、没有缓存结论、且项目含需要信任的资源”时，才把信任决定推迟到
-    // 资源加载阶段（可能弹选择器）；其余情况在此直接得出结论，优先级为
-    // 缓存 > 显式覆盖 >（无需信任的资源 ⇒ 受信，否则读 trust store）。
-    let cached_project_trust = lock_map(&captures.project_trust_by_cwd).get(&cwd).copied();
+    // 优先使用缓存及显式覆盖。有项目资源时，未决的信任交给资源加载阶段裁决。
+    let project_trust = lock_map(&captures.project_trust_by_cwd)
+        .get(&cwd)
+        .copied()
+        .or(captures.parsed.project_trust_override);
     let has_trust_requiring_resources = has_trust_requiring_project_resources(&cwd);
-    let should_resolve_project_trust = captures.parsed.project_trust_override.is_none()
-        && cached_project_trust.is_none()
-        && has_trust_requiring_resources;
-
-    let project_trusted = if should_resolve_project_trust {
-        false
-    } else if let Some(cached) = cached_project_trust {
-        cached
-    } else if let Some(override_value) = captures.parsed.project_trust_override {
-        override_value
-    } else {
-        // 显式覆盖与缓存均为 None，此时 should_resolve_project_trust 为 false 意味着
-        // has_trust_requiring_resources 为 false。没有需要信任的资源即受信，原表达式的
-        // `||` 同样短路为 true，信任存储的读取永远不会执行。
-        !has_trust_requiring_resources
-    };
+    let should_resolve_project_trust = project_trust.is_none() && has_trust_requiring_resources;
+    let project_trusted = project_trust.unwrap_or(!has_trust_requiring_resources);
+    if project_trust == Some(true) {
+        migrate_project_extension_system(Path::new(&cwd));
+    }
 
     let runtime_settings_manager = SettingsManager::create_with_policy_and_options(
         &cwd,
@@ -2422,6 +2413,9 @@ async fn create_runtime_factory(
                             return false;
                         }
                     };
+                    if trusted {
+                        migrate_project_extension_system(Path::new(&trust_cwd));
+                    }
                     lock_map(&project_trust_by_cwd).insert(trust_cwd, trusted);
                     trusted
                 })
@@ -2433,6 +2427,56 @@ async fn create_runtime_factory(
 
     // 阶段 3：创建会话服务（设置、模型运行时、资源加载器）。CLI 的扩展/技能/提示词/
     // 主题路径在这一步并入资源加载；`--no-mcp` 通过禁用内置 `"mcp"` 扩展实现。
+    let redirect_evaluator: Arc<
+        Mutex<
+            Option<
+                Arc<
+                    dyn Fn(
+                            &kiana_permissions::PermissionRequest,
+                        )
+                            -> Option<kiana_permissions::PermissionDecision>
+                        + Send
+                        + Sync,
+                >,
+            >,
+        >,
+    > = Arc::new(Mutex::new(None));
+    let redirect_evaluator_for_web = Arc::clone(&redirect_evaluator);
+    let redirect_cwd = PathBuf::from(&cwd);
+    let redirect_url_check: crate::web::http::RedirectUrlCheck = Arc::new(move |target| {
+        let evaluator = redirect_evaluator_for_web
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(evaluator) = evaluator else {
+            return Ok(());
+        };
+        let request = kiana_permissions::PermissionRequest::from_tool_call(
+            "web_fetch",
+            &serde_json::json!({ "url": target.as_str() }),
+            &redirect_cwd,
+        );
+        match evaluator(&request) {
+            None | Some(kiana_permissions::PermissionDecision::Allow { .. }) => Ok(()),
+            Some(
+                kiana_permissions::PermissionDecision::Deny { reason, .. }
+                | kiana_permissions::PermissionDecision::Ask { reason, .. },
+            ) => Err(reason),
+        }
+    });
+    let extension_factories: Vec<InlineExtension> = captures
+        .extension_factories
+        .into_iter()
+        .map(|extension| match &extension {
+            InlineExtension::Named { name, .. } if name == "web-tools" => {
+                crate::web::tools::web_tools_extension_with_redirect_url_check(Some(Arc::clone(
+                    &redirect_url_check,
+                )))
+            }
+            _ => extension,
+        })
+        .collect();
+
     let services = create_agent_session_services(CreateAgentSessionServicesOptions {
         cwd: cwd.clone(),
         agent_dir: Some(agent_dir.clone()),
@@ -2458,7 +2502,7 @@ async fn create_runtime_factory(
             no_context_files: captures.parsed.no_context_files,
             system_prompt: captures.parsed.system_prompt.clone(),
             append_system_prompt: captures.parsed.append_system_prompt.clone(),
-            extension_factories: captures.extension_factories,
+            extension_factories,
             ..Default::default()
         }),
         resource_loader_reload_options,
@@ -2664,6 +2708,10 @@ async fn create_runtime_factory(
         &created.session,
         &captures.parsed,
     ));
+    *redirect_evaluator
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some(created.session.permission_evaluator());
 
     Ok(CreateAgentSessionRuntimeResult {
         session: created.session,

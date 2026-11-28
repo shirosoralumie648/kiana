@@ -112,6 +112,34 @@ fn writes_trust_json_with_sorted_keys_and_trailing_newline() {
     assert_eq!(keys, sorted, "keys must be JS-sorted");
 }
 
+#[test]
+fn trust_store_replaces_complete_json_without_leaving_temporary_files() {
+    use std::io::Read;
+
+    let temp_dir = TempDir::new().unwrap();
+    let store = ProjectTrustStore::new(&path_string(temp_dir.path()));
+    let cwd = path_string(&temp_dir.path().join("project"));
+    store.set(&cwd, Some(false)).unwrap();
+    let original = render_trust_store_json(&[(normalize_cwd(&cwd), Some(false))]);
+    let mut old_file = fs::File::open(store.trust_path()).unwrap();
+
+    store.set(&cwd, Some(true)).unwrap();
+
+    let mut old_content = String::new();
+    old_file.read_to_string(&mut old_content).unwrap();
+    assert_eq!(old_content, original);
+    assert_eq!(
+        fs::read_to_string(store.trust_path()).unwrap(),
+        render_trust_store_json(&[(normalize_cwd(&cwd), Some(true))])
+    );
+    assert_eq!(store.get(&cwd).unwrap(), Some(true));
+    let files: Vec<_> = fs::read_dir(temp_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["trust.json"]);
+}
+
 /// detects trust-requiring project resources
 #[test]
 fn detects_trust_requiring_project_resources() {
@@ -153,8 +181,31 @@ fn detects_trust_requiring_project_resources() {
 
     fs::write(agents.join("x.md"), "# 模拟项目代理").unwrap();
     assert!(has_trust_requiring_project_resources(&path_string(&cwd)));
-    assert_eq!(TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.len(), 9);
+    assert_eq!(TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.len(), 12);
     assert!(TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.contains(&"agents"));
+}
+
+#[test]
+fn trust_gate_detects_each_local_settings_memory_and_legacy_commands_resource() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp_dir = TempDir::new().unwrap();
+    let _home = HomeGuard::set(&path_string(temp_dir.path()));
+
+    for resource in ["settings.local.json", "memory", "commands"] {
+        let cwd = temp_dir.path().join(resource);
+        let config = cwd.join(".kiana");
+        fs::create_dir_all(&config).unwrap();
+        let cwd = path_string(&cwd);
+        assert!(!has_trust_requiring_project_resources(&cwd));
+        if resource == "settings.local.json" {
+            fs::write(config.join(resource), "{}").unwrap();
+        } else {
+            fs::create_dir(config.join(resource)).unwrap();
+        }
+        assert!(has_trust_requiring_project_resources(&cwd), "{resource}");
+    }
 }
 
 #[test]

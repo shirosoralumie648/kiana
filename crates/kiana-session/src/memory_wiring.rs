@@ -791,7 +791,7 @@ enum ScopeAuthorization {
 
 /// 会话级记忆运行时：project + user 两个 scope + 冻结快照 + 召回/模型状态。
 pub(crate) struct SessionMemory {
-    project: ScopeMemory,
+    project: Option<ScopeMemory>,
     user: Option<ScopeMemory>,
     recall: Mutex<RecallSession>,
     config: MemoryConfig,
@@ -808,25 +808,30 @@ impl SessionMemory {
         cwd: &str,
         permissions: Option<Arc<PermissionEngine>>,
         permissions_disabled: bool,
+        project_trusted: bool,
     ) -> MemoryResult<Option<Arc<Self>>> {
         if !options.enabled {
             return Ok(None);
         }
         let paths = match &options.root {
-            Some(root) => ScopePaths::at_root(MemoryScope::Project, root.clone()),
-            None => ScopePaths::project_at(cwd),
+            Some(root) => Some(ScopePaths::at_root(MemoryScope::Project, root.clone())),
+            None => project_trusted.then(|| ScopePaths::project_at(cwd)),
         };
         let config = MemoryConfig {
             auto_extract: options.auto_extract,
             ..MemoryConfig::default()
         };
-        let project = ScopeMemory::new(
-            paths,
-            &config,
-            permissions.clone(),
-            permissions_disabled,
-            cwd,
-        )?;
+        let project = paths
+            .map(|paths| {
+                ScopeMemory::new(
+                    paths,
+                    &config,
+                    permissions.clone(),
+                    permissions_disabled,
+                    cwd,
+                )
+            })
+            .transpose()?;
         let user = if options.user_scope {
             let user_paths = match &options.user_root {
                 Some(root) => Some(ScopePaths::at_root(MemoryScope::User, root.clone())),
@@ -855,6 +860,9 @@ impl SessionMemory {
         } else {
             None
         };
+        if project.is_none() && user.is_none() {
+            return Ok(None);
+        }
         let session_dir = match &options.session_dir {
             Some(dir) => dir.clone(),
             None => session_dir_default(cwd),
@@ -882,19 +890,21 @@ impl SessionMemory {
     }
 
     fn scope(&self, scope: MemoryScope) -> MemoryResult<&ScopeMemory> {
-        match scope {
-            MemoryScope::Project => Ok(&self.project),
-            MemoryScope::User => self.user.as_ref().ok_or_else(|| {
-                MemoryError::InvalidArgument(
-                    "user memory scope is not available in this session".to_string(),
-                )
-            }),
-        }
+        let memory = match scope {
+            MemoryScope::Project => &self.project,
+            MemoryScope::User => &self.user,
+        };
+        memory.as_ref().ok_or_else(|| {
+            MemoryError::InvalidArgument(format!(
+                "{} memory scope is not available in this session",
+                scope.as_str()
+            ))
+        })
     }
 
     /// 当前快照的索引文本；两个 scope 都有条目时分别加标题。
     pub(crate) fn system_prompt_index(&self) -> Option<String> {
-        let project = self.project.index();
+        let project = self.project.as_ref().and_then(ScopeMemory::index);
         let user = self.user.as_ref().and_then(ScopeMemory::index);
         match (user, project) {
             (Some(user), Some(project)) => Some(format!(
@@ -908,27 +918,26 @@ impl SessionMemory {
 
     /// 压缩提交成功后重新加载两个 scope 的快照。
     pub(crate) fn after_compaction(&self) -> MemoryResult<SnapshotChange> {
-        let project = self.project.after_compaction()?;
-        let user = match &self.user {
-            Some(user) => Some(user.after_compaction()?),
-            None => None,
+        let mut combined = SnapshotChange {
+            previous_revision: 0,
+            new_revision: 0,
+            changed: false,
         };
-        let changed = project.changed || user.as_ref().is_some_and(|change| change.changed);
-        Ok(SnapshotChange {
-            previous_revision: project.previous_revision
-                + user
-                    .as_ref()
-                    .map(|change| change.previous_revision)
-                    .unwrap_or(0),
-            new_revision: project.new_revision
-                + user.as_ref().map(|change| change.new_revision).unwrap_or(0),
-            changed,
-        })
+        for scope in self.project.iter().chain(self.user.iter()) {
+            let change = scope.after_compaction()?;
+            combined.previous_revision += change.previous_revision;
+            combined.new_revision += change.new_revision;
+            combined.changed |= change.changed;
+        }
+        Ok(combined)
     }
 
     /// 合并两个 scope 的 manifest：project 优先，同名/同 id 去重。
     fn merged_manifest(&self) -> MemoryResult<Manifest> {
-        let project = self.project.service.store().scan_manifest()?;
+        let project = match &self.project {
+            Some(project) => project.service.store().scan_manifest()?,
+            None => Manifest::default(),
+        };
         let user = match &self.user {
             Some(user) => Some(user.service.store().scan_manifest()?),
             None => None,
@@ -1000,10 +1009,8 @@ impl SessionMemory {
 
     /// 权限引擎在会话构造之后才创建时，为两个 scope 补上写入门禁。
     pub(crate) fn enable_permission_gate(&self, engine: Arc<PermissionEngine>, cwd: &str) {
-        self.project
-            .enable_permission_gate(Arc::clone(&engine), cwd);
-        if let Some(user) = &self.user {
-            user.enable_permission_gate(engine, cwd);
+        for scope in self.project.iter().chain(self.user.iter()) {
+            scope.enable_permission_gate(Arc::clone(&engine), cwd);
         }
     }
 
@@ -1087,7 +1094,7 @@ impl SessionMemory {
 
     /// 是否配置了后台自动抽取。
     pub(crate) fn auto_extract(&self) -> bool {
-        self.config.auto_extract
+        self.project.is_some() && self.config.auto_extract
     }
 
     /// 最近一次后台抽取结果（诊断/测试）。
@@ -1143,7 +1150,7 @@ impl SessionMemory {
         current_session_id: Option<&str>,
         hooks: &dyn ExtractionHooks,
     ) -> MemoryResult<ExtractionOutcome> {
-        if !self.config.auto_extract {
+        let Some(project) = self.project.as_ref().filter(|_| self.config.auto_extract) else {
             return Ok(ExtractionOutcome {
                 status: kiana_memory::ExtractionStatus::SkippedDisabled,
                 sessions_seen: 0,
@@ -1155,12 +1162,12 @@ impl SessionMemory {
                 revision: None,
                 watermark_ms: 0,
             });
-        }
+        };
         let bridge = lock(&self.model).clone().ok_or_else(|| {
             MemoryError::Provider("memory extraction requires a model bridge".to_string())
         })?;
         let state: Arc<dyn ExtractionStateStore> = Arc::new(FileExtractionStore::for_scope(
-            &self.project.paths,
+            &project.paths,
             self.config.lock_timeout,
         ));
         let extractor = ProviderPhase1Extractor {
@@ -1168,7 +1175,7 @@ impl SessionMemory {
         };
         let consolidator = ProviderPhase2Consolidator { bridge };
         let mut job = ExtractionJob::new(
-            &self.project.service,
+            &project.service,
             state,
             &self.session_source,
             &extractor,
@@ -1829,10 +1836,88 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some(bypass_engine(dir.path())),
             false,
+            true,
         )
         .unwrap();
         assert!(memory.is_none());
         assert!(!dir.path().join(".kiana").exists());
+    }
+
+    #[tokio::test]
+    async fn memory_trust_gates_project_index_and_recall_but_preserves_user_scope() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd_string = cwd.to_str().unwrap();
+        let wiring = MemoryWiringOptions {
+            user_root: Some(dir.path().join("user")),
+            ..MemoryWiringOptions::enabled()
+        };
+        let open = |wiring, trusted| {
+            SessionMemory::new(
+                wiring,
+                cwd_string,
+                Some(bypass_engine(&cwd)),
+                false,
+                trusted,
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        {
+            let trusted = open(&wiring, true);
+            for (scope, name) in [
+                (MemoryScope::Project, "project-deployment"),
+                (MemoryScope::User, "user-deployment"),
+            ] {
+                trusted
+                    .apply(
+                        scope,
+                        WriteBatch::new().add(MemoryEntryDraft::new(
+                            name,
+                            "friday deployment",
+                            MemoryType::User,
+                            format!("Friday deployment guidance from {name}."),
+                        )),
+                        WriteSource::Tool,
+                    )
+                    .unwrap();
+            }
+        }
+        let project_root = cwd.join(".kiana/memory");
+        let index = std::fs::read_to_string(project_root.join("MEMORY.md")).unwrap();
+        assert!(index.contains("project-deployment"));
+
+        let explicit_root = MemoryWiringOptions {
+            root: Some(project_root),
+            ..wiring.clone()
+        };
+        for (options, trusted, includes_project) in [
+            (&wiring, false, false),
+            (&wiring, true, true),
+            (&explicit_root, false, true),
+        ] {
+            let memory = open(options, trusted);
+            assert_eq!(
+                memory.list_entries(MemoryScope::Project).is_ok(),
+                includes_project
+            );
+            let index = memory.system_prompt_index().unwrap();
+            assert!(index.contains("user-deployment"), "{index}");
+            assert_eq!(
+                index.contains("project-deployment"),
+                includes_project,
+                "{index}"
+            );
+            let recalled = memory.recall("friday deployment").await.unwrap();
+            assert!(recalled.contains("user-deployment"), "{recalled}");
+            assert_eq!(
+                recalled.contains("project-deployment"),
+                includes_project,
+                "{recalled}"
+            );
+        }
     }
 
     #[test]
@@ -1843,6 +1928,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some(bypass_engine(dir.path())),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -1880,6 +1966,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some(read_only_engine(dir.path())),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -1915,6 +2002,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             None,
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -1941,6 +2029,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some(bypass_engine(dir.path())),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2003,6 +2092,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some(bypass_engine(dir.path())),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2077,6 +2167,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some(bypass_engine(dir.path())),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2108,6 +2199,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some(default_engine(dir.path())),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2228,6 +2320,7 @@ mod tests {
             cwd.to_str().unwrap(),
             Some(bypass_engine(&cwd)),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2278,6 +2371,7 @@ mod tests {
             cwd.to_str().unwrap(),
             Some(bypass_engine(&cwd)),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2341,6 +2435,7 @@ mod tests {
             cwd.to_str().unwrap(),
             Some(bypass_engine(&cwd)),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2349,6 +2444,7 @@ mod tests {
             cwd.to_str().unwrap(),
             Some(bypass_engine(&cwd)),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2401,6 +2497,7 @@ mod tests {
             cwd.to_str().unwrap(),
             Some(bypass_engine(&cwd)),
             false,
+            true,
         )
         .unwrap()
         .expect("memory enabled");
@@ -2415,8 +2512,10 @@ mod tests {
             .unwrap_err();
         // 应用已写入、watermark 未提交、lease 未释放。
         assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
-        let state =
-            FileExtractionStore::for_scope(&memory.project.paths, Duration::from_millis(500));
+        let state = FileExtractionStore::for_scope(
+            &memory.scope(MemoryScope::Project).unwrap().paths,
+            Duration::from_millis(500),
+        );
         assert!(state.load().unwrap().lease.is_some());
 
         // stale lease 过期后重试：source_key 幂等，不重复写。

@@ -51,7 +51,7 @@
 //!   `Invalid trust store ...`；
 //! - 写入：`mkdir` / `open` / `write` 的 Node 风格文案**不**加 `Failed to write ...` 前缀
 //!   （错误文案是当前稳定契约，测试逐字断言）；
-//! - 写入非原子：`File::create` 先截断再 `write_all`，中途失败可能留下部分内容。
+//! - 写入：同步同目录临时文件后原子替换，避免中途失败留下部分内容。
 //!
 //! 字节格式（排序、缩进、末尾换行）由 `tests/trust_manager.rs` 的黄金 fixture 锁定；修改
 //! 渲染逻辑会让 fixture 失败，并破坏与 TS 的字节级一致。
@@ -106,16 +106,19 @@ pub struct ProjectTrustOption {
 type TrustFile = IndexMap<String, Option<bool>>;
 
 /// 当前目录 `.kiana` 下触发项目信任判定的资源。WP07 新增的 `agents` 对应 `.kiana/agents`。
-pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 9] = [
+pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 12] = [
     "settings.json",
+    "settings.local.json",
     "mcp.json",
     "extensions",
     "skills",
     "prompts",
+    "commands",
     "themes",
     "SYSTEM.md",
     "APPEND_SYSTEM.md",
     "agents",
+    "memory",
 ];
 
 /// 项目指令文件的候选名，按加载优先级排列。
@@ -386,9 +389,7 @@ pub fn render_trust_store_json(entries: &[(String, ProjectTrustDecision)]) -> St
 
 /// `writeTrustFile(path, data)`：排序渲染后写盘（`mkdirSync(dirname)` 递归）。
 ///
-/// 顺序：`create_dir_all(dirname)` → `File::create`（截断）→ `write_all`。三个阶段的错误
-/// 分别映射为 Node 风格的 `mkdir` / `open` / `write` 文案；`write` 阶段不带路径（见
-/// `node_io_error`）。写入不是原子替换，中途失败可能留下截断或部分写入的文件。
+/// 在同目录写入并同步临时文件，再用重命名原子替换。失败时临时文件自动清理。
 fn write_trust_file(path: &str, data: &TrustFile) -> Result<(), TrustError> {
     use std::io::Write;
 
@@ -397,10 +398,29 @@ fn write_trust_file(path: &str, data: &TrustFile) -> Result<(), TrustError> {
     fs::create_dir_all(&directory)
         .map_err(|error| TrustError::new(node_io_mkdir(&directory, &error)))?;
     let file_path = Path::new(path);
-    let mut file = fs::File::create(file_path)
+    // 原子替换只要求目录可写；保留既有文件不可写时的 open 错误和现有权限。
+    let permissions = match fs::OpenOptions::new().write(true).open(file_path) {
+        Ok(file) => Some(
+            file.metadata()
+                .map_err(|error| TrustError::new(node_io_open(file_path, &error)))?
+                .permissions(),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(TrustError::new(node_io_open(file_path, &error))),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(&directory)
         .map_err(|error| TrustError::new(node_io_open(file_path, &error)))?;
-    file.write_all(content.as_bytes())
-        .map_err(|error| TrustError::new(node_io_write(file_path, &error)))
+    if let Some(permissions) = permissions {
+        temp.as_file()
+            .set_permissions(permissions)
+            .map_err(|error| TrustError::new(node_io_open(file_path, &error)))?;
+    }
+    temp.write_all(content.as_bytes())
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|error| TrustError::new(node_io_write(file_path, &error)))?;
+    temp.persist(file_path)
+        .map_err(|error| TrustError::new(node_io_write(file_path, &error.error)))?;
+    Ok(())
 }
 
 /// Node `errno` 文案（`mkdir` 带 path）。
