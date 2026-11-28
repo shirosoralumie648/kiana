@@ -300,6 +300,17 @@ pub struct SettingsError {
     pub error: String,
 }
 
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(path) = &self.path {
+            write!(formatter, "{path}: ")?;
+        }
+        formatter.write_str(&self.error)
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
 impl SettingsError {
     /// `error.message`。
     pub fn message(&self) -> &str {
@@ -2972,6 +2983,19 @@ impl SettingsManager {
         drop(self.read_state());
     }
 
+    /// 检查最近一次 User 设置加载是否失败。读取诊断列表后仍可检查该错误。
+    pub fn check_user_settings_loaded(&self) -> Result<(), SettingsError> {
+        let state = self.read_state();
+        match &state.global_settings_load_error {
+            Some(error) => Err(SettingsError {
+                scope: SettingsScope::Global,
+                path: state.settings_paths.diagnostic_path(SettingsScope::Global),
+                error: error.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// `drainErrors()`：返回并清空错误列表（保持顺序）。
     pub fn drain_errors(&self) -> Vec<SettingsError> {
         let mut state = self.write_state();
@@ -5428,7 +5452,11 @@ impl KeyEdit<'_> {
             migrate_shell(root.as_object_mut().expect("settings root is an object"));
         }
         // 单键 API 写回时总是将版本字段置于首位。
-        let text = stringify_settings_with_version_first(root);
+        let preserve_trust = has_hook_trust_values(&root);
+        let mut text = stringify_settings_with_version_first(root);
+        if preserve_trust && let Some(current) = current.as_deref() {
+            preserve_hook_trust_values(current, &mut text);
+        }
         let bytes = text.as_bytes().to_vec();
         let fingerprint = Some(settings_bytes_sha256(&bytes));
         let snapshot = ScopeSnapshot::from_raw(kiana_json::parse(&text)?, bytes)?;
@@ -5631,10 +5659,53 @@ fn stringify_settings_for_write(value: Value, version: u64, current: Option<&str
             .strip_prefix('{')
             .is_some_and(|body| body.trim_start().starts_with(r#""settingsVersion""#))
     });
-    if version == CURRENT_SETTINGS_VERSION && !version_was_first {
-        return kiana_json::stringify_pretty(&value, 2);
+    let preserve_trust = has_hook_trust_values(&value);
+    let mut text = if version == CURRENT_SETTINGS_VERSION && !version_was_first {
+        kiana_json::stringify_pretty(&value, 2)
+    } else {
+        stringify_settings_with_version_first(value)
+    };
+    if preserve_trust && let Some(current) = current {
+        preserve_hook_trust_values(current, &mut text);
     }
-    stringify_settings_with_version_first(value)
+    text
+}
+
+const HOOK_TRUST_KEYS: [&str; 2] = ["hookTrust", "hookTrustV2"];
+
+fn has_hook_trust_values(value: &Value) -> bool {
+    HOOK_TRUST_KEYS.iter().any(|key| value.get(key).is_some())
+}
+
+fn preserve_hook_trust_values(current: &str, written: &mut String) {
+    use serde_json::value::RawValue;
+
+    let current = current.strip_prefix('\u{feff}').unwrap_or(current);
+    // 只用借用的原始值定位字节。新内容仍由 kiana_json 序列化。
+    let (Ok(before), Ok(after)) = (
+        serde_json::from_str::<IndexMap<String, &RawValue>>(current),
+        serde_json::from_str::<IndexMap<String, &RawValue>>(written),
+    ) else {
+        return;
+    };
+    let mut replacements = Vec::new();
+    for key in HOOK_TRUST_KEYS {
+        if let (Some(old), Some(new)) = (before.get(key), after.get(key)) {
+            let (old, new) = (old.get(), new.get());
+            if old != new
+                && let (Ok(old_value), Ok(new_value)) =
+                    (kiana_json::parse(old), kiana_json::parse(new))
+                && old_value == new_value
+            {
+                let start = new.as_ptr() as usize - written.as_ptr() as usize;
+                replacements.push((start..start + new.len(), old));
+            }
+        }
+    }
+    replacements.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, original) in replacements {
+        written.replace_range(range, original);
+    }
 }
 
 fn stringify_settings_with_version_first(mut value: Value) -> String {
@@ -5719,8 +5790,22 @@ fn try_load_from_storage(
     }
 
     let content = String::from_utf8_lossy(&original_bytes);
-    let value = kiana_json::js_parse::parse(&strip_bom(&content))
-        .map_err(|error| SettingsValueError::new(error.message))?;
+    let text = strip_bom(&content);
+    let value = kiana_json::parse(&text).map_err(|error| {
+        if path.is_some()
+            && error.position.is_none()
+            && error.message == "Unexpected end of JSON input"
+        {
+            let line = text.split(['\r', '\n']).count() - text.matches("\r\n").count();
+            let last_line = text.rsplit(['\r', '\n']).next().unwrap_or_default();
+            let column = last_line.encode_utf16().count() + 1;
+            return SettingsValueError::new(format!(
+                "{} (line {line} column {column})",
+                error.message
+            ));
+        }
+        SettingsValueError::new(error.message)
+    })?;
     ScopeSnapshot::from_raw(migrate_scope_value(value)?, original_bytes).map(Some)
 }
 

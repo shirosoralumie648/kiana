@@ -2,9 +2,11 @@ use std::fs;
 use std::path::Path;
 
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, LayerLoadMode};
-use kiana_config::settings::strict::Severity;
+use kiana_config::settings::strict::{
+    FieldSchema, Severity, StrictDiagnosticKind, parse_strict_settings,
+};
 use kiana_config::settings::{
-    CURRENT_SETTINGS_VERSION, ConfigPaths, FingerprintExpectation, SettingsManager,
+    ConfigPaths, FingerprintExpectation, SettingsError, SettingsManager,
     SettingsManagerCreateOptions, SettingsScope,
 };
 use serde_json::{Value, json};
@@ -14,20 +16,25 @@ const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 fn manager(root: &Path, user: Value, project: Value, local: Value) -> SettingsManager {
     let cwd = root.join("project");
+    fs::create_dir_all(cwd.join(".kiana")).unwrap();
+    for (path, value) in [
+        (root.join("settings.json"), user),
+        (cwd.join(".kiana/settings.json"), project),
+        (cwd.join(".kiana/settings.local.json"), local),
+    ] {
+        fs::write(path, kiana_json::stringify(&value)).unwrap();
+    }
+    load_manager(root)
+}
+
+fn load_manager(root: &Path) -> SettingsManager {
+    let cwd = root.join("project");
     let paths = ConfigPaths {
         system_dir: root.join("system"),
         managed_settings: root.join("managed.json"),
         enterprise_settings: root.join("enterprise.json"),
         user_settings: root.join("settings.json"),
     };
-    fs::create_dir_all(cwd.join(".kiana")).unwrap();
-    for (path, value) in [
-        (paths.user_settings.clone(), user),
-        (cwd.join(".kiana/settings.json"), project),
-        (cwd.join(".kiana/settings.local.json"), local),
-    ] {
-        fs::write(path, kiana_json::stringify(&value)).unwrap();
-    }
     SettingsManager::create_with_config_paths(
         cwd.to_str().unwrap(),
         root.to_str().unwrap(),
@@ -165,10 +172,9 @@ fn hook_trust_is_sorted_array_in_user_settings() {
             .modified
     );
     let file = fs::read(root.path().join("settings.json")).unwrap();
-    let expected = format!(
-        "{{\n  \"settingsVersion\": {CURRENT_SETTINGS_VERSION},\n  \"hookTrust\": [\n    \"{HASH_A}\",\n    \"{HASH_B}\"\n  ]\n}}"
-    );
-    assert_eq!(file, expected.as_bytes());
+    let expected = include_bytes!("fixtures/hook_trust_user_settings.json");
+    assert_eq!(expected.last(), Some(&b'}'));
+    assert_eq!(file, expected);
     assert_eq!(
         settings.get_settings().hook_trust,
         Some(vec![HASH_A.into(), HASH_B.into()])
@@ -187,19 +193,192 @@ fn hook_trust_is_sorted_array_in_user_settings() {
 }
 
 #[test]
+fn stale_temp_file_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    let stale = root.path().join("settings.json.tmp-killed");
+    fs::write(
+        &path,
+        kiana_json::stringify(&json!({"hookTrust": [HASH_A]})),
+    )
+    .unwrap();
+    let partial = br#"{"hookTrust":["#;
+    fs::write(&stale, partial).unwrap();
+
+    let settings = load_manager(root.path());
+    assert!(settings.drain_errors().is_empty());
+    assert!(settings.resolved().diagnostics().is_empty());
+    assert_eq!(settings.resolved().value()["hookTrust"], json!([HASH_A]));
+    assert_eq!(fs::read(&stale).unwrap(), partial);
+
+    settings.set_theme("dark".to_owned());
+    assert!(settings.drain_errors().is_empty());
+    let updated = kiana_json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(updated["theme"], "dark");
+    assert_eq!(updated["hookTrust"], json!([HASH_A]));
+    assert_eq!(fs::read(&stale).unwrap(), partial);
+    let mut files: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files, [path, stale]);
+}
+
+#[test]
+fn invalid_settings_json_is_typed_error() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    let last_line = format!("  \"hookTrust\": [\"{HASH_A}\"]");
+    let partial = format!("{{\r\n{last_line}");
+    fs::write(&path, &partial).unwrap();
+
+    let settings = load_manager(root.path());
+    let errors: Vec<SettingsError> = settings.drain_errors();
+    let [error] = errors.as_slice() else {
+        panic!("expected one settings load error, got {errors:?}");
+    };
+    assert_eq!(&settings.check_user_settings_loaded().unwrap_err(), error);
+    assert_eq!(error.scope, SettingsScope::Global);
+    assert_eq!(error.path.as_deref(), path.to_str());
+    assert!(error.to_string().contains(path.to_str().unwrap()));
+    let column = last_line.len() + 1;
+    assert!(
+        error
+            .message()
+            .contains(&format!("(line 2 column {column})"))
+    );
+    assert!(settings.resolved().value().get("hookTrust").is_none());
+    assert!(
+        settings
+            .set_value(
+                SettingsScope::Global,
+                "theme",
+                json!("dark"),
+                &FingerprintExpectation::Any,
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), partial);
+}
+
+#[test]
+fn successful_write_leaves_no_temp_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    fs::write(
+        &path,
+        kiana_json::stringify(&json!({"hookTrust": [HASH_A]})),
+    )
+    .unwrap();
+    let settings = load_manager(root.path());
+    assert!(
+        settings
+            .set_value(
+                SettingsScope::Global,
+                "hookTrust",
+                json!([HASH_B]),
+                &FingerprintExpectation::Any,
+            )
+            .unwrap()
+            .modified
+    );
+
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        kiana_json::stringify_pretty(&json!({"settingsVersion": 1, "hookTrust": [HASH_B]}), 2)
+    );
+    let files: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(files, [path]);
+}
+
+#[test]
+fn unknown_future_keys_survive_write() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    let future = r#"{ "schema":2.0, "note":"\u0076", "keys" : [3,2,1] }"#;
+    let legacy = format!(r#"["{HASH_A}", {{ "newField" : ["\u0061", 1.00] }}]"#);
+    let input = format!(
+        r#"{{"settingsVersion":1,"hookTrustV2":{future},"hookTrust":{legacy},"theme":"light"}}"#
+    );
+    fs::write(&path, &input).unwrap();
+
+    let settings = load_manager(root.path());
+    assert_eq!(settings.resolved().value()["hookTrust"], json!([HASH_A]));
+    settings.set_theme("dark".to_owned());
+    assert!(settings.drain_errors().is_empty());
+    assert_eq!(
+        kiana_json::parse(&fs::read_to_string(&path).unwrap()).unwrap()["theme"],
+        "dark"
+    );
+    let check_preserved_values = |written: &str| {
+        for (key, raw) in [("hookTrustV2", future), ("hookTrust", &legacy)] {
+            assert!(written.contains(&format!(r#""{key}": {raw}"#)), "{written}");
+        }
+    };
+    check_preserved_values(&fs::read_to_string(&path).unwrap());
+    assert!(
+        settings
+            .set_value(
+                SettingsScope::Global,
+                "theme",
+                json!("light"),
+                &FingerprintExpectation::Any,
+            )
+            .unwrap()
+            .modified
+    );
+    let written = fs::read_to_string(&path).unwrap();
+    check_preserved_values(&written);
+
+    // 模拟只认识旧设置键的严格校验器。
+    let old_schema = FieldSchema::object([
+        ("settingsVersion", FieldSchema::number()),
+        ("theme", FieldSchema::string()),
+    ]);
+    let (value, diagnostics) = parse_strict_settings(&path, &written, &old_schema).unwrap();
+    assert_eq!(value["theme"], "light");
+    assert!(kiana_json::deep_equal(
+        &value["hookTrust"],
+        &kiana_json::parse(&legacy).unwrap()
+    ));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.key_path == "hookTrust"
+            && diagnostic.kind == StrictDiagnosticKind::UnknownField
+            && diagnostic.severity == Severity::Warning
+    }));
+}
+
+#[test]
 fn invalid_hash_entries_are_ignored_but_valid_ones_apply() {
     let root = tempfile::tempdir().unwrap();
     let settings = manager(
         root.path(),
-        json!({"hookTrust": [HASH_B, true, HASH_A.to_ascii_uppercase(), HASH_B, HASH_A]}),
+        json!({"hookTrust": [
+            HASH_B,
+            true,
+            HASH_A.to_ascii_uppercase(),
+            HASH_B,
+            HASH_A,
+            &HASH_A[..63],
+            "g".repeat(64),
+        ]}),
         json!({}),
         json!({}),
     );
     let resolved = settings.resolved();
     assert_eq!(resolved.value()["hookTrust"], json!([HASH_A, HASH_B]));
     let diagnostics = resolved.diagnostics();
-    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
-    for (diagnostic, key) in diagnostics.iter().zip(["hookTrust.1", "hookTrust.2"]) {
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+    for (diagnostic, key) in
+        diagnostics
+            .iter()
+            .zip(["hookTrust.1", "hookTrust.2", "hookTrust.5", "hookTrust.6"])
+    {
         assert_eq!(diagnostic.code, "hook_trust_invalid");
         assert_eq!(diagnostic.key_path, key);
         assert!(diagnostic.message.contains("user layer"));

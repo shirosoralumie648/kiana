@@ -88,13 +88,22 @@ pub struct HookTrust<'a> {
 impl<'a> HookTrust<'a> {
     /// 建立内容审批集合。无效哈希不会获得信任。
     pub fn new(require_approval: bool, approved: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::with_hasher(require_approval, approved, TrustHasher::default())
+    }
+
+    /// 用指定版本计算内容哈希。已保存的审批只适用于当前版本。
+    pub fn with_hasher(
+        require_approval: bool,
+        approved: impl IntoIterator<Item = &'a str>,
+        hasher: TrustHasher,
+    ) -> Self {
         Self {
             require_approval,
             approved: approved
                 .into_iter()
                 .filter(|hash| is_valid_hash(hash))
                 .collect(),
-            hasher: TrustHasher::default(),
+            hasher,
         }
     }
 
@@ -109,7 +118,10 @@ impl<'a> HookTrust<'a> {
             HookTrustStatus::UntrustedSource
         } else if source.is_managed() {
             HookTrustStatus::Managed
-        } else if !self.require_approval || hash.is_some_and(|hash| self.approved.contains(hash)) {
+        } else if !self.require_approval
+            || (self.hasher.version == TrustHasher::HASH_VERSION
+                && hash.is_some_and(|hash| self.approved.contains(hash)))
+        {
             HookTrustStatus::Allowed
         } else {
             HookTrustStatus::PendingApproval
@@ -119,6 +131,20 @@ impl<'a> HookTrust<'a> {
     /// 解析已通过来源检查的 hooks，保留配置诊断并移除待审批的条目。
     pub fn load(&self, source: HookSource, hooks: &Value) -> HookConfigLoad {
         let mut load = HooksConfig::from_value(hooks);
+        if !self.approved.is_empty() && self.hasher.version != TrustHasher::HASH_VERSION {
+            load.diagnostics.push(
+                HookConfigDiagnostic::new(
+                    None,
+                    format!(
+                        "Stored hook approvals use hash version {}; active version {} requires reapproval",
+                        TrustHasher::HASH_VERSION,
+                        self.hasher.version
+                    ),
+                )
+                .with_code("hook_trust_version_mismatch")
+                .with_path("hookTrust"),
+            );
+        }
         if self.check(source, true, None) != HookTrustStatus::PendingApproval || load.is_empty() {
             return load;
         }

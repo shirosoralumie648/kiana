@@ -359,6 +359,9 @@ pub async fn create_agent_session_services(
         kiana_ai::AiError::new(kiana_ai::AiErrorKind::Other, error.to_string())
     };
     Core::check_policy_version(&settings_manager).map_err(policy_error)?;
+    settings_manager
+        .check_user_settings_loaded()
+        .map_err(|error| kiana_ai::AiError::new(kiana_ai::AiErrorKind::Other, error.to_string()))?;
     let mut loader_options = options.resource_loader_options.unwrap_or_default();
     loader_options.cwd = cwd.clone();
     loader_options.agent_dir = agent_dir.clone();
@@ -371,6 +374,9 @@ pub async fn create_agent_session_services(
         .reload(options.resource_loader_reload_options)
         .await;
     Core::check_policy_version(&settings_manager).map_err(policy_error)?;
+    settings_manager
+        .check_user_settings_loaded()
+        .map_err(|error| kiana_ai::AiError::new(kiana_ai::AiErrorKind::Other, error.to_string()))?;
     if let Err(error) = reload_result {
         // TS 的 `reload()` 失败会抛出；Rust 的 ResourceLoaderError 只携带 message。
         return Err(kiana_ai::AiError::new(

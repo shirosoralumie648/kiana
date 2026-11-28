@@ -1,10 +1,14 @@
 mod common;
+mod session_support;
 
 use std::fs;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Harness, HarnessOptions, create_harness, run};
+use kiana_ai::providers::faux::faux_assistant_message;
 use kiana_config::settings::layers::ConfigLayerSource;
 use kiana_config::settings::{
     ConfigPaths, FingerprintExpectation, SettingsManager, SettingsManagerCreateOptions,
@@ -12,6 +16,9 @@ use kiana_config::settings::{
 };
 use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_hooks::{HookAuditOutcome, HookEvent, HookSource, TrustHasher};
+use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
+use kiana_session_core::session_manager::SessionManager;
 use serde_json::{Value, json};
 
 const POLICY_LAYERS: [ConfigLayerSource; 3] = [
@@ -86,6 +93,31 @@ impl Fixture {
         harness
     }
 
+    #[cfg(unix)]
+    async fn sdk_options(&self, sdk: &session_support::SdkFixture) -> CreateAgentSessionOptions {
+        fs::create_dir_all(&self.cwd).unwrap();
+        let cwd = self.cwd.to_str().unwrap();
+        let agent_dir = self.root.path().to_str().unwrap();
+        let settings_manager = self.manager(true);
+        let loader = session_support::build_loader(
+            cwd,
+            agent_dir,
+            &settings_manager,
+            vec![session_support::faux_provider_factory(&sdk.faux)],
+        )
+        .await;
+        CreateAgentSessionOptions {
+            cwd: Some(cwd.to_owned()),
+            agent_dir: Some(agent_dir.to_owned()),
+            settings_manager: Some(settings_manager),
+            resource_loader: Some(loader),
+            session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+            model: sdk.model(Some("faux-1")),
+            model_runtime: Some(sdk.model_runtime.clone()),
+            ..Default::default()
+        }
+    }
+
     fn populate_layers(&self) {
         for source in POLICY_LAYERS.into_iter().chain(NON_POLICY_LAYERS) {
             self.write(
@@ -145,6 +177,115 @@ fn pending(harness: &Harness) -> Vec<String> {
 
 fn source_names(runs: &[(String, String)]) -> Vec<&str> {
     runs.iter().map(|(source, _)| source.as_str()).collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settings_load_error_aborts_session() {
+    run(async {
+        let sdk = session_support::sdk_fixture(None).await;
+        let fixture = Fixture::new();
+        let handler = command("touch unexpected-hook-run");
+        let mut user = start_hook(&handler);
+        user["hookTrust"] = json!([approval_hash(HookEvent::SessionStart, &handler)]);
+        user["hooksRequireApproval"] = json!(true);
+        let full = kiana_json::stringify_pretty(&user, 2);
+        let truncated = full.strip_suffix('}').unwrap();
+        fs::write(&fixture.paths.user_settings, truncated).unwrap();
+        let result = create_agent_session(fixture.sdk_options(&sdk).await).await;
+
+        assert!(!fixture.cwd.join("unexpected-hook-run").exists());
+        assert_eq!(sdk.faux.state().call_count(), 0);
+        let error = match result {
+            Err(error) => error.to_string(),
+            Ok(result) => {
+                assert!(result.session.hook_audit_records().is_empty());
+                result.session.dispose();
+                panic!("session initialized with truncated user settings");
+            }
+        };
+        assert!(
+            error.contains(fixture.paths.user_settings.to_str().unwrap()),
+            "{error}"
+        );
+        assert!(
+            error.contains("line") && error.contains("column"),
+            "{error}"
+        );
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn killed_session_state_is_not_restored() {
+    run(async {
+        let sdk = session_support::sdk_fixture(None).await;
+        let fixture = Fixture::new();
+        let hooks: Vec<_> = (0..101)
+            .map(|index| {
+                json!({
+                    "type": "command",
+                    "command": format!("printf 'old-session-{index}' >&2; exit 2"),
+                    "asyncRewake": true,
+                })
+            })
+            .collect();
+        fixture.write(
+            ConfigLayerSource::User,
+            json!({"hooks": {"SessionStart": [{"hooks": hooks}]}}),
+        );
+        let previous = create_agent_session(fixture.sdk_options(&sdk).await)
+            .await
+            .unwrap()
+            .session;
+        let overflow = Arc::new(tokio::sync::Notify::new());
+        let notice = Arc::clone(&overflow);
+        let _unsubscribe = previous.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::HookNotification { message, .. }
+                if message.contains("rewake queue is full"))
+            {
+                notice.notify_one();
+            }
+        }));
+        previous.run_session_start_hook("startup").await;
+        // 等待队列溢出的诊断，确认旧会话确实有尚未领取的唤醒。
+        tokio::time::timeout(Duration::from_secs(5), overflow.notified())
+            .await
+            .expect("the previous session queued its wakeups");
+        assert_eq!(
+            previous
+                .hook_audit_records()
+                .iter()
+                .filter(|record| record.outcome == HookAuditOutcome::Blocked)
+                .count(),
+            101
+        );
+
+        // 在旧会话执行清理之前构造新会话，模拟异常退出时没有清空内存状态。
+        let fresh = create_agent_session(fixture.sdk_options(&sdk).await)
+            .await
+            .unwrap()
+            .session;
+        assert_ne!(fresh.session_id(), previous.session_id());
+        assert!(fresh.hook_audit_records().is_empty());
+        sdk.set_responses(vec![
+            faux_assistant_message("ready", Default::default()).into(),
+        ]);
+        fresh
+            .prompt("new session".to_owned(), PromptOptions::default())
+            .await
+            .unwrap();
+        fresh.wait_for_idle().await;
+        assert_eq!(sdk.faux.state().call_count(), 1);
+        assert!(fresh.messages().iter().all(|message| {
+            !session_support::message_text(message).contains("<hook-async-rewake>")
+        }));
+        assert!(fresh.hook_audit_records().is_empty());
+        fresh.dispose();
+        previous.dispose();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -355,25 +496,37 @@ async fn trusted_project_and_approved_hash_runs() {
 }
 
 #[tokio::test]
-async fn external_approval_reloads_into_the_running_session() {
+async fn approval_unblocks_next_turn() {
     run(async {
         let fixture = Fixture::new();
         let handler = command(": project");
-        fixture.write(ConfigLayerSource::Project, start_hook(&handler));
+        fixture.write(
+            ConfigLayerSource::Project,
+            json!({"hooks": {"UserPromptSubmit": [{"hooks": [handler]}]}}),
+        );
         fixture.write(
             ConfigLayerSource::User,
             json!({"hooksRequireApproval": true}),
         );
         let harness = fixture.start(true).await;
+        harness.set_responses(vec![
+            faux_assistant_message("first", Default::default()).into(),
+            faux_assistant_message("second", Default::default()).into(),
+        ]);
         assert_eq!(pending(&harness).len(), 1);
-        assert!(runs(&harness).is_empty());
+        harness
+            .session
+            .prompt("before approval".to_owned(), PromptOptions::default())
+            .await
+            .unwrap();
+        assert!(harness.session.hook_audit_records().is_empty());
 
         // 内部写盘由 watcher 去重。这里模拟外部修改，验证重载后的注册表。
         fixture.write(
             ConfigLayerSource::User,
             json!({
                 "hooksRequireApproval": true,
-                "hookTrust": [approval_hash(HookEvent::SessionStart, &handler)],
+                "hookTrust": [approval_hash(HookEvent::UserPromptSubmit, &handler)],
             }),
         );
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -385,8 +538,16 @@ async fn external_approval_reloads_into_the_running_session() {
         })
         .await
         .expect("watcher applies content approval to the running session");
-        harness.session.run_session_start_hook("startup").await;
-        assert_eq!(source_names(&runs(&harness)), ["project"]);
+        harness
+            .session
+            .prompt("after approval".to_owned(), PromptOptions::default())
+            .await
+            .unwrap();
+        let audit = harness.session.hook_audit_records();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].event, HookEvent::UserPromptSubmit);
+        assert_eq!(audit[0].source, HookSource::Project);
+        assert_eq!(audit[0].outcome, HookAuditOutcome::Success);
         assert!(pending(&harness).is_empty());
         harness.cleanup();
     })

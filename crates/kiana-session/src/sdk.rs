@@ -361,6 +361,9 @@ pub(crate) async fn create_agent_session_with_env(
     let settings_manager =
         settings_manager_option.unwrap_or_else(|| SettingsManager::create(&cwd, &agent_dir));
     Core::check_policy_version(&settings_manager)?;
+    settings_manager
+        .check_user_settings_loaded()
+        .map_err(|error| CreateAgentSessionError::SessionManager(error.to_string()))?;
     let session_manager = match session_manager_option {
         Some(session_manager) => session_manager,
         None => {
@@ -385,6 +388,9 @@ pub(crate) async fn create_agent_session_with_env(
                 }));
             let reload_result = loader.reload(None).await;
             Core::check_policy_version(&settings_manager)?;
+            settings_manager
+                .check_user_settings_loaded()
+                .map_err(|error| CreateAgentSessionError::SessionManager(error.to_string()))?;
             if let Err(error) = reload_result {
                 return Err(CreateAgentSessionError::Other(error.to_string()));
             }
