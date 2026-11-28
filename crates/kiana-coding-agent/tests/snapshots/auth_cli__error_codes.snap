@@ -1,0 +1,20 @@
+---
+source: crates/kiana-coding-agent/tests/auth_cli.rs
+assertion_line: 480
+expression: "ALL_AUTH_ERROR_CODES.join(\"\\n\")"
+---
+keyring_unavailable
+keyring_locked
+keyring_timeout
+keyring_verify_failed
+keyring_backend_error
+invalid_api_key
+unknown_provider
+empty_api_key
+auth_json_invalid
+auth_json_unreadable
+tls_ca_read_failed
+tls_ca_parse_failed
+tls_client_cert_read_failed
+tls_client_key_read_failed
+tls_client_key_encrypted

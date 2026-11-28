@@ -1,0 +1,6 @@
+---
+source: crates/kiana-coding-agent/tests/auth_cli.rs
+assertion_line: 180
+expression: workspace.status(0).await
+---
+{"loggedIn":true,"authMethod":"oauth","apiProvider":"anthropic","credentialStore":"file","email":"example@example.org","orgId":"org-123","orgName":"Example Org","subscriptionType":"pro","warnings":["keyring unavailable: using file credentials"]}

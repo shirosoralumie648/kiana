@@ -1,0 +1,6 @@
+---
+source: crates/kiana-coding-agent/tests/auth_cli.rs
+assertion_line: 162
+expression: workspace.status(0).await
+---
+{"loggedIn":true,"authMethod":"api_key","apiProvider":"anthropic","credentialStore":"keyring","apiKeySource":"stored credential"}

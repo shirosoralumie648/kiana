@@ -141,6 +141,10 @@ pub struct Args {
     pub provider: Option<String>,
     /// `--model`。
     pub model: Option<String>,
+    /// Ordered per-run override for fallbackModels.
+    pub fallback_models: Vec<String>,
+    /// A fallback flag was given without its required value.
+    pub fallback_model_usage_error: bool,
     /// `--api-key`。
     pub api_key: Option<String>,
     /// `--system-prompt`。
@@ -542,6 +546,21 @@ pub fn parse_args(args: &[String]) -> Args {
         } else if arg == "--model" && i + 1 < args.len() {
             i += 1;
             result.model = Some(args[i].clone());
+        } else if arg == "--fallback-model" {
+            match args.get(i + 1) {
+                Some(value) if !value.starts_with('-') => {
+                    i += 1;
+                    if value.is_empty() {
+                        push_warning(&mut result, "empty --fallback-model ignored");
+                    } else {
+                        result.fallback_models.push(value.clone());
+                    }
+                }
+                _ => {
+                    result.fallback_model_usage_error = true;
+                    push_error(&mut result, "--fallback-model requires a value");
+                }
+            }
         } else if arg == "--api-key" && i + 1 < args.len() {
             i += 1;
             result.api_key = Some(args[i].clone());
@@ -1020,11 +1039,14 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   {app} doctor                    Run read-only environment diagnostics
   {app} auth <command>            Print credentials or check provider readiness
   {app} mcp <command>             Manage MCP servers
-  {app} <command> --help          Show help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp
+  {app} memory <command>          Show, edit, and rebuild persistent memory
+  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)
   --model <pattern>              Model pattern or ID (supports "provider/id" and optional ":<thinking>")
+  --fallback-model <provider/model>
+                                 Override fallbackModels for this run (repeatable, in priority order)
   --api-key <key>                API key (defaults to env vars)
   --system-prompt <text>         System prompt (default: coding assistant prompt)
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)

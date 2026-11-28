@@ -1,4 +1,4 @@
-//! `cli/**`（14 个文件）：参数解析、启动子命令和启动期 UI。
+//! `cli/**`（15 个文件）：参数解析、启动子命令和启动期 UI。
 //!
 //! # 这个模块负责什么
 //! 它覆盖命令行进程从 `argv` 到“真正跑起来”之间的一次性工作：
@@ -6,7 +6,7 @@
 //! - [`args`]：把 `argv` 解析成 [`args::Args`]，并检测未知选项、诊断与 `--` 终止符；
 //! - [`setup`]：进程级初始化（标题、环境标记、HTTP dispatcher）以及所有子模块共用的
 //!   输出/样式/退出码抽象；
-//! - [`auth_command`]/[`auth_check`]/[`credential_print`]：`kiana auth ...` 子命令；
+//! - [`auth_command`]/[`auth_check`]/[`auth_status`]/[`credential_print`]：`kiana auth ...` 子命令；
 //! - [`config_cli`]：设置文件的备份列表与回滚子命令；
 //! - [`settings_command`]：设置单键读写与配置诊断子命令；
 //! - [`config_selector`]/[`session_picker`]/[`startup_ui`]/[`project_trust`]：启动期 TUI
@@ -27,6 +27,7 @@
 pub mod args;
 pub mod auth_check;
 pub mod auth_command;
+pub mod auth_status;
 pub mod config_cli;
 pub mod config_selector;
 pub mod credential_print;

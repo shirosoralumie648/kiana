@@ -14,11 +14,14 @@ Commands:
   kiana doctor                    Run read-only environment diagnostics
   kiana auth <command>            Print credentials or check provider readiness
   kiana mcp <command>             Manage MCP servers
-  kiana <command> --help          Show help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp
+  kiana memory <command>          Show, edit, and rebuild persistent memory
+  kiana <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory
 
 Options:
   --provider <name>              Provider to search for --model (requires --model)
   --model <pattern>              Model pattern or ID (supports "provider/id" and optional ":<thinking>")
+  --fallback-model <provider/model>
+                                 Override fallbackModels for this run (repeatable, in priority order)
   --api-key <key>                API key (defaults to env vars)
   --system-prompt <text>         System prompt (default: coding assistant prompt)
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)

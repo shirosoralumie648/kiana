@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use kiana_ai::AiError;
 use kiana_ai::auth::types::{
-    AuthError, AuthOperationOptions, AuthResult, AuthType, Credential, CredentialStore,
+    AuthContext, AuthError, AuthOperationOptions, AuthResult, AuthType, Credential, CredentialStore,
 };
 use kiana_ai::models::store::ModelsStore;
 use kiana_config::auth::models_store::InMemoryCodingAgentModelsStore;
@@ -298,9 +298,18 @@ pub async fn get_provider_credential(
 pub async fn create_auth_check_model_runtime(
     credentials: Arc<dyn CredentialStore>,
 ) -> Result<ModelRuntime, AiError> {
+    create_auth_model_runtime(credentials, None).await
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn create_auth_model_runtime(
+    credentials: Arc<dyn CredentialStore>,
+    auth_context: Option<Arc<dyn AuthContext>>,
+) -> Result<ModelRuntime, AiError> {
     let models_store: Arc<dyn ModelsStore> = Arc::new(InMemoryCodingAgentModelsStore::new());
     ModelRuntime::create(CreateModelRuntimeOptions {
         credentials: Some(credentials),
+        auth_context,
         models_path: ModelsPathOption::Default,
         models_store: Some(models_store),
         allow_model_network: false,
@@ -345,6 +354,8 @@ impl<'a> AuthCheckJson<'a> {
 
     /// `JSON.stringify(value)`（字段序即声明序）。
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("AuthCheckJson is always serializable")
+        kiana_json::stringify(
+            &serde_json::to_value(self).expect("AuthCheckJson is always serializable"),
+        )
     }
 }

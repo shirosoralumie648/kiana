@@ -1,31 +1,14 @@
-//! `cli/auth-command.ts`（126 行）：`kiana auth` 子命令的解析与校验。
+//! Argument parsing, help, and credential operations for `kiana auth`.
 //!
-//! TS: `packages/coding-agent/src/cli/auth-command.ts`
-//!
-//! # 职责边界（两段式解析）
-//! 本模块只做“识别与校验”，不解析通用选项、不访问模型运行时：
-//! [`parse_auth_command`] 先剥离 `auth`、子命令名以及本子命令专属的开关
-//! （`--json` / `--credentials` / `--no-refresh` / `--min-expiry`），把其余 token 按原
-//! 顺序放进 [`AuthCommand::args`]；调用方（`app::run_auth_command`）再对它跑
-//! `args::parse_args`，最后用 [`validate_auth_command_args`] 做跨字段校验。
-//! 这样 auth 子命令复用了通用 flag 解析；代价是专属开关的位置无关（可出现在任意位置），
-//! 重复出现也不报错（布尔项重复置位，`--min-expiry` 后者覆盖前者）。
-//!
-//! # 调用方与错误约定
-//! `app::run_auth_command` 先用 [`is_auth_command_help`] 短路帮助，再处理
-//! [`parse_auth_command`] 的返回值：`Ok(None)` 表示 argv 不是 auth 命令；`Err` 的
-//! `Display` 就是 TS 的 `error.message`（stderr 的 `Error: ` 前缀与退出码由调用方加）。
-//! 本模块的错误都是 [`AuthCommandError`]，不包含 IO/网络错误。
-//!
-//! # 逐字文案
-//! usage、命令名与帮助文本是当前稳定契约（`tests/credential_print.rs` 有 golden 断言）；
-//! 修改空格或标点会破坏 CLI 契约，改动需同步测试。
+//! The legacy check and credential-print commands keep their two-stage parser and byte-stable
+//! usage. Status, login, and logout validate their own flags and reuse global settings parsing.
+//! Logout takes the same lock as both persistent backends when updating their provider entries.
 
 use kiana_ai::auth::types::AuthResult;
 
 use crate::cli::args::Args;
 
-/// `AuthCommandKind`：`"check" | "api_key" | "bearer_token"`。
+/// The subcommands accepted by `kiana auth`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuthCommandKind {
     /// `kiana auth check`。
@@ -35,6 +18,9 @@ pub enum AuthCommandKind {
     ApiKey,
     /// `kiana auth print-bearer-token`。
     BearerToken,
+    Status,
+    Login,
+    Logout,
 }
 
 impl AuthCommandKind {
@@ -47,6 +33,9 @@ impl AuthCommandKind {
             AuthCommandKind::Check => "check",
             AuthCommandKind::ApiKey => "api_key",
             AuthCommandKind::BearerToken => "bearer_token",
+            AuthCommandKind::Status => "status",
+            AuthCommandKind::Login => "login",
+            AuthCommandKind::Logout => "logout",
         }
     }
 }
@@ -63,7 +52,7 @@ pub struct AuthCommand {
     pub kind: AuthCommandKind,
     /// 交给 `parseArgs` 的剩余参数。
     pub args: Vec<String>,
-    /// `--json`（仅 check）。
+    /// `--json` for the legacy check command.
     pub json: bool,
     /// `--credentials`（仅 check）。
     pub credentials: bool,
@@ -115,6 +104,15 @@ pub fn get_auth_command_usage(kind: AuthCommandKind) -> String {
         AuthCommandKind::BearerToken => format!(
             "{app} auth print-bearer-token --provider <provider> [--model <model>] [--min-expiry <duration>]"
         ),
+        AuthCommandKind::Status => {
+            format!("{app} auth status [--provider <provider>] [--model <model>] [--json] [--text]")
+        }
+        AuthCommandKind::Login => format!(
+            "{app} auth login [--provider <provider>] [--api-key-stdin] [--console] [--claudeai]"
+        ),
+        AuthCommandKind::Logout => {
+            format!("{app} auth logout [--provider <provider> | <provider>]")
+        }
     }
 }
 
@@ -127,6 +125,9 @@ pub fn get_auth_command_name(kind: AuthCommandKind) -> &'static str {
         AuthCommandKind::Check => "auth check",
         AuthCommandKind::ApiKey => "auth print-api-key",
         AuthCommandKind::BearerToken => "auth print-bearer-token",
+        AuthCommandKind::Status => "auth status",
+        AuthCommandKind::Login => "auth login",
+        AuthCommandKind::Logout => "auth logout",
     }
 }
 
@@ -147,8 +148,8 @@ pub fn is_auth_command_help(args: &[String]) -> bool {
 
 /// `printAuthCommandHelp()` 的纯文本（`console.log` 会追加末尾换行，这里已包含）。
 ///
-/// 返回字节即用户可见输出；`tests/credential_print.rs::auth_command_help_text_matches_ts`
-/// 逐字比对（含末尾换行）。
+/// Legacy help text, including the trailing newline checked by
+/// `tests/credential_print.rs::auth_command_help_text_matches_ts`.
 pub fn auth_command_help_text() -> String {
     let app = kiana_core::config::APP_NAME;
     format!(
@@ -162,9 +163,22 @@ Auth commands require at least one of --provider or --model. Checks refresh expi
     )
 }
 
-/// `printAuthCommandHelp()`：单次 `console.log`（文本已含末尾换行）。
+/// Print the complete command help while preserving the legacy help text as a prefix.
 pub fn print_auth_command_help(output: &crate::cli::setup::Output) {
-    output.write_stdout(&auth_command_help_text());
+    let mut help = auth_command_help_text();
+    help.push_str(
+        "\nAccount commands (use the configured default provider when no target is supplied):\n",
+    );
+    for kind in [
+        AuthCommandKind::Status,
+        AuthCommandKind::Login,
+        AuthCommandKind::Logout,
+    ] {
+        help.push_str("  ");
+        help.push_str(&get_auth_command_usage(kind));
+        help.push('\n');
+    }
+    output.write_stdout(&help);
 }
 
 /// `parseAuthCommand(args)`。
@@ -189,6 +203,9 @@ pub fn parse_auth_command(args: &[String]) -> Result<Option<AuthCommand>, AuthCo
         Some("check") => AuthCommandKind::Check,
         Some("print-api-key") => AuthCommandKind::ApiKey,
         Some("print-bearer-token") => AuthCommandKind::BearerToken,
+        Some("status") => AuthCommandKind::Status,
+        Some("login") => AuthCommandKind::Login,
+        Some("logout") => AuthCommandKind::Logout,
         _ => {
             let value = args.get(1).map(String::as_str).unwrap_or("");
             return Err(AuthCommandError::new(format!(
@@ -197,6 +214,14 @@ pub fn parse_auth_command(args: &[String]) -> Result<Option<AuthCommand>, AuthCo
             )));
         }
     };
+
+    if is_account_command(kind) {
+        return Ok(Some(AuthCommand {
+            kind,
+            args: args[2..].to_vec(),
+            ..Default::default()
+        }));
+    }
 
     let mut command_args: Vec<String> = Vec::new();
     let mut json = false;
@@ -251,6 +276,77 @@ pub fn parse_auth_command(args: &[String]) -> Result<Option<AuthCommand>, AuthCo
         no_refresh,
         min_expiry_ms,
     }))
+}
+
+pub(crate) fn is_account_command(kind: AuthCommandKind) -> bool {
+    matches!(
+        kind,
+        AuthCommandKind::Status | AuthCommandKind::Login | AuthCommandKind::Logout
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct AccountAuthOptions {
+    pub json: bool,
+    pub api_key_stdin: bool,
+    pub console: bool,
+    pub claudeai: bool,
+}
+
+pub(crate) fn parse_account_auth_args(
+    command: &AuthCommand,
+) -> Result<(Args, AccountAuthOptions), AuthCommandError> {
+    use AuthCommandKind::{Login, Logout, Status};
+
+    let mut options = AccountAuthOptions::default();
+    let mut common = Vec::new();
+    let mut args = command.args.iter();
+    let mut positional = None;
+    let mut explicit_provider = false;
+    while let Some(arg) = args.next() {
+        match (command.kind, arg.as_str()) {
+            (Status, "--json") => options.json = true,
+            (Status, "--text") => options.json = false,
+            (Login, "--api-key-stdin") => options.api_key_stdin = true,
+            (Login, "--console") => options.console = true,
+            (Login, "--claudeai") => options.claudeai = true,
+            (Status, "--model")
+            | (_, "--provider" | "--settings" | "--config" | "--config-json" | "--profile") => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| AuthCommandError::new(format!("{arg} requires a value")))?;
+                explicit_provider |= arg == "--provider";
+                common.extend([arg.clone(), value.clone()]);
+            }
+            (_, "--no-config" | "--approve" | "--no-approve" | "--offline") => {
+                common.push(arg.clone())
+            }
+            (Logout, provider) if !provider.starts_with('-') && positional.is_none() => {
+                positional = Some(arg.clone());
+            }
+            _ => {
+                return Err(AuthCommandError::new(format!(
+                    "Invalid argument for {}. Usage: {}",
+                    get_auth_command_name(command.kind),
+                    get_auth_command_usage(command.kind)
+                )));
+            }
+        }
+    }
+    if options.console && options.claudeai {
+        return Err(AuthCommandError::new(
+            "--console and --claudeai are mutually exclusive",
+        ));
+    }
+    if explicit_provider && positional.is_some() {
+        return Err(AuthCommandError::new(
+            "Specify the provider either positionally or with --provider",
+        ));
+    }
+    let mut parsed = crate::cli::args::parse_args(&common);
+    parsed.provider = parsed.provider.or(positional);
+    Ok((parsed, options))
 }
 
 /// `/^(\d+)(ms|s|m|h)$/iu` + `Number(amount) * multiplier`。
@@ -402,4 +498,265 @@ pub fn get_auth_credential(auth: Option<&AuthResult>) -> Option<String> {
     BEARER_RE
         .captures(&authorization)
         .and_then(|captures| captures.get(1).map(|value| value.as_str().to_string()))
+}
+
+pub(crate) async fn read_login_api_key() -> Result<String, super::auth_status::AuthStatusError> {
+    use std::io::Read;
+
+    use super::auth_status::AuthStatusError;
+
+    let value = tokio::task::spawn_blocking(|| {
+        let mut value = String::new();
+        std::io::stdin().lock().read_to_string(&mut value)?;
+        Ok::<_, std::io::Error>(value)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| {
+        AuthStatusError::new("invalid_api_key", "Could not read the API key from stdin")
+    })?;
+    let key = kiana_json::js_trim(&value);
+    if key.is_empty() {
+        return Err(AuthStatusError::new("empty_api_key", "api key is empty"));
+    }
+    if key.chars().any(char::is_control) {
+        return Err(AuthStatusError::new(
+            "invalid_api_key",
+            "api key contains a control character",
+        ));
+    }
+    Ok(key.to_owned())
+}
+
+pub(crate) struct TerminalAuthInteraction {
+    pub output: super::Output,
+    pub signal: kiana_ai::utils::abort::AbortScope,
+    pub console: bool,
+}
+
+#[async_trait::async_trait]
+impl kiana_ai::auth::types::AuthInteraction for TerminalAuthInteraction {
+    fn signal(&self) -> &kiana_ai::utils::abort::AbortScope {
+        &self.signal
+    }
+
+    async fn prompt(
+        &self,
+        request: kiana_ai::auth::types::AuthPromptRequest,
+    ) -> Result<String, kiana_ai::auth::types::AuthError> {
+        use kiana_ai::auth::types::{AuthError, AuthPrompt};
+
+        self.output.write_line_stderr(request.prompt.message());
+        if let AuthPrompt::Select { options, .. } = &request.prompt {
+            for option in options {
+                self.output
+                    .write_line_stderr(&format!("  {}  {}", option.id, option.label));
+            }
+        }
+        let (send, read) = tokio::sync::oneshot::channel();
+        // A browser callback can complete OAuth while a manual-code prompt waits on the terminal.
+        std::thread::Builder::new()
+            .name("auth-input".into())
+            .spawn(move || {
+                let mut line = String::new();
+                if std::io::stdin()
+                    .read_line(&mut line)
+                    .is_ok_and(|bytes| bytes > 0)
+                {
+                    let _ = send.send(kiana_json::js_trim(&line).to_owned());
+                }
+            })
+            .map_err(|_| AuthError::new("Could not read login input"))?;
+        match request.signal {
+            Some(signal) => tokio::select! {
+                result = read => result,
+                _ = signal.cancelled() => return Err(AuthError::new("Login cancelled")),
+            },
+            None => read.await,
+        }
+        .map_err(|_| AuthError::new("Login cancelled"))
+    }
+
+    fn notify(&self, event: &kiana_ai::auth::types::AuthEvent) {
+        use kiana_ai::auth::types::AuthEvent;
+
+        match event {
+            AuthEvent::AuthUrl { url, instructions } => {
+                let url = if self.console
+                    && let Some(query) = url.strip_prefix("https://claude.ai/oauth/authorize?")
+                {
+                    format!("https://platform.claude.com/oauth/authorize?{query}")
+                } else {
+                    url.clone()
+                };
+                self.output
+                    .write_line_stderr(&format!("Open this URL in your browser: {url}"));
+                if let Some(instructions) = instructions {
+                    self.output.write_line_stderr(instructions);
+                }
+            }
+            AuthEvent::DeviceCode {
+                user_code,
+                verification_uri,
+                ..
+            } => {
+                self.output.write_line_stderr(&format!(
+                    "Open {verification_uri} and enter code {user_code}"
+                ));
+            }
+            AuthEvent::Info { message, .. } | AuthEvent::Progress { message } => {
+                self.output.write_line_stderr(message);
+            }
+        }
+    }
+}
+
+/// Remove the provider from both stores while holding their shared auth.json lock.
+pub(crate) async fn logout_provider(
+    auth_path: &std::path::Path,
+    mode: kiana_config::settings::CredentialsStoreMode,
+    provider: &str,
+) -> Result<bool, super::auth_status::AuthStatusError> {
+    use std::fs;
+    use std::time::Duration;
+
+    use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
+    use kiana_config::auth::keyring::{KeyringError, KeyringKey, system_keyring_backend};
+    use kiana_config::auth::lock::{LockOptions, lock_async};
+    use kiana_config::settings::CredentialsStoreMode::{Auto, Ephemeral, File, Keyring};
+
+    use super::auth_status::{AuthStatusError, read_auth_json};
+
+    let file_error = |error: std::io::Error| {
+        AuthStatusError::new(
+            "auth_json_unreadable",
+            format!("Cannot update auth.json ({error})"),
+        )
+    };
+    let keyring_error = |error: KeyringError| {
+        let code = error.code();
+        let message = match error {
+            KeyringError::Unavailable(_) => "The system keyring is unavailable",
+            KeyringError::Locked => "The system keyring is locked",
+            KeyringError::Timeout => "The system keyring operation timed out",
+            KeyringError::VerifyFailed => "Keyring verification failed",
+            KeyringError::BackendError(_) => "The system keyring operation failed",
+        };
+        AuthStatusError::new(code, message)
+    };
+    let parent = auth_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let restore_marker = auth_path.with_file_name("auth.json.keyring");
+    let probe = read_auth_json(auth_path)?;
+    if mode == Ephemeral || (mode == File && probe.is_none() && !restore_marker.is_file()) {
+        return Ok(false);
+    }
+    fs::create_dir_all(parent).map_err(file_error)?;
+    let lock = lock_async(auth_path, &LockOptions::async_default(), None)
+        .await
+        .map_err(|error| {
+            AuthStatusError::new(
+                "auth_json_unreadable",
+                format!("Cannot lock auth.json ({error})"),
+            )
+        })?;
+
+    let file = read_auth_json(auth_path)?;
+    let file_exists = file.is_some();
+    let mut file = file.unwrap_or_default();
+    let remove_file_entry = file.shift_remove(provider).is_some();
+    let needs_keyring = mode != File || restore_marker.is_file();
+    let backend = needs_keyring.then(system_keyring_backend).flatten();
+    let key = KeyringKey::for_auth_path(auth_path);
+    let (original, keyring_readable) =
+        match &backend {
+            Some(backend) => match tokio::time::timeout(Duration::from_secs(5), backend.get(&key))
+                .await
+                .unwrap_or(Err(KeyringError::Timeout))
+            {
+                Ok(value) => (value, true),
+                Err(
+                    KeyringError::Unavailable(_) | KeyringError::Locked | KeyringError::Timeout,
+                ) if mode == Auto || (mode == File && file_exists) => (None, false),
+                Err(error) => return Err(keyring_error(error)),
+            },
+            None if mode == Keyring || (mode == File && needs_keyring && !file_exists) => {
+                return Err(keyring_error(KeyringError::Unavailable(String::new())));
+            }
+            None => (None, false),
+        };
+    let mut keyring = match original.as_deref() {
+        Some(payload) => match kiana_json::parse(payload) {
+            Ok(serde_json::Value::Object(data)) => data,
+            _ => return Err(keyring_error(KeyringError::BackendError(String::new()))),
+        },
+        None => serde_json::Map::new(),
+    };
+    let remove_keyring_entry = keyring.shift_remove(provider).is_some();
+    let keyring_empty = keyring.is_empty();
+    let check_lock = || {
+        if let Some(error) = lock.compromised_error() {
+            return Err(AuthStatusError::new(
+                "auth_json_unreadable",
+                format!("Cannot lock auth.json ({error})"),
+            ));
+        }
+        Ok(())
+    };
+    let file_target = if remove_file_entry {
+        Some(
+            fs::canonicalize(parent)
+                .map_err(file_error)?
+                .join("auth.json"),
+        )
+    } else {
+        None
+    };
+    check_lock()?;
+    if remove_keyring_entry && let Some(backend) = &backend {
+        let update = async {
+            if keyring_empty {
+                backend.delete(&key).await
+            } else {
+                let payload = kiana_json::stringify(&serde_json::Value::Object(keyring));
+                backend.set(&key, &payload).await
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), update)
+            .await
+            .unwrap_or(Err(KeyringError::Timeout))
+            .map_err(keyring_error)?;
+    }
+    if let Some(target) = file_target {
+        let write = check_lock().and_then(|()| {
+            let updated = kiana_json::stringify_pretty(&serde_json::Value::Object(file), 2);
+            write_atomic(&target, updated.as_bytes(), AtomicWriteMode::Private).map_err(file_error)
+        });
+        if let Err(error) = write {
+            // The atomic writer can report a sync error after replacing the file.
+            if remove_keyring_entry
+                && check_lock().is_ok()
+                && let Some((backend, previous)) = backend.as_ref().zip(original.as_deref())
+                && !read_auth_json(auth_path)
+                    .is_ok_and(|file| file.is_some_and(|file| !file.contains_key(provider)))
+            {
+                tokio::time::timeout(Duration::from_secs(5), backend.set(&key, previous))
+                    .await
+                    .unwrap_or(Err(KeyringError::Timeout))
+                    .map_err(keyring_error)?;
+            }
+            return Err(error);
+        }
+    }
+    if keyring_readable && keyring_empty {
+        check_lock()?;
+        match fs::remove_file(restore_marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(file_error(error)),
+        }
+    }
+    Ok(remove_keyring_entry || remove_file_entry)
 }

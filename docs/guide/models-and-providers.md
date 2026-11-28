@@ -2,7 +2,7 @@
 
 本页讲什么：kiana 内置哪些 provider、各自认哪些环境变量，`--provider` / `--model` / `--list-models`
 怎样选模型，交互模式里的 `/model`、`/scoped-models`、`/thinking` 怎样切换模型与思考等级，以及
-`kiana auth` 三个子命令和 `/login`、`/logout` 的当前行为。
+`kiana auth` 子命令和 `/login`、`/logout` 的当前行为。
 
 > 版本与平台口径见 [快速开始](getting-started.md#版本说明)：`kiana --version` 输出 workspace
 > 包版本（当前 `0.1.0`）；当前只在 Linux x86_64 上验证。
@@ -50,8 +50,7 @@ kiana auth print-api-key --provider openai
 1. **显式 `--api-key`**：只用于本次进程，写入运行时，不落盘；也不参与“多个 provider 同名模型”
    的裁决（错误信息会写 `--api-key does not choose a provider.`）。纯 OAuth provider
    （如 `openai-codex`）会忽略它。
-2. **已保存凭据**（`<agentDir>/auth.json`，默认 `~/.kiana/agent/auth.json`，受
-   `KIANA_CODING_AGENT_DIR` 影响）：由 `/login` 写入。
+2. **已保存凭据**由 `kiana auth login` 或 `/login` 写入，位置由 `credentials.store` 决定。
 3. **环境变量 / 云凭据链**。查找同名环境变量时，优先使用可信 settings `env` 中解析后的非空值，再查进程环境。provider 还可使用 AWS 凭据链、Google ADC 等来源。
 
 关键规则：
@@ -67,6 +66,17 @@ kiana auth print-api-key --provider openai
   `ANTHROPIC_AUTH_TOKEN` → `ANTHROPIC_OAUTH_TOKEN` → `ANTHROPIC_API_KEY`。
 - `--api-key` 要求先选出模型；没有 `--model` / `--provider --model` / `--models` 时会报
   `--api-key requires a model to be specified via --model, --provider/--model, or --models`。
+
+### 选择凭据后端
+
+| `credentials.store` | 适用方式 |
+| --- | --- |
+| `file`（默认） | 保留现有的 `<agentDir>/auth.json` 凭据文件 |
+| `keyring` | 仅使用系统钥匙串，后端不可用时给出错误 |
+| `auto` | 优先使用钥匙串，后端不可用时使用明文文件。成功写入并验证钥匙串时迁移已有明文凭据 |
+| `ephemeral` | 只在当前进程内保留凭据 |
+
+通过 `kiana auth status --json` 查看生效的存储。钥匙串、文件权限和恢复规则见 [凭据与执行安全](security.md)。
 
 ## 支持的 provider
 
@@ -266,6 +276,30 @@ kiana --list-models "openai gpt-4.1"
 | 匹配范围 | 只在认证就绪的模型里匹配；未命中的 pattern 以 `Warning:` 写到 stderr |
 | 用途 | 决定 `Ctrl+P` 循环范围，以及新会话的初始模型候选 |
 
+## 模型过载与请求选项
+
+`fallbackModels` 接受按优先顺序排列的 `provider/model` 引用。模型连续三次报告过载（HTTP 529
+或 `overloaded_error`）后，Kiana 从列表选择下一个已认证模型。不可解析、重复或缺少凭据的候选会被跳过。
+本回合结束后，下一回合从原模型开始。用重复的 `--fallback-model` 可为本次启动替换整个候选列表。
+
+```bash
+kiana --model anthropic/claude-sonnet-4-6 \
+  --fallback-model anthropic/claude-haiku-4-5 \
+  --fallback-model openai/gpt-5.6-mini
+```
+
+`fastMode` 默认为 `false`。支持快速模式的模型可以申请更快的服务档位，价格及账户权限受 provider 约束。
+提供 `/fast` 的交互构建可用该命令查看或切换当前会话的快速模式。
+`fastModePerSessionOptIn: true` 要求每个新会话显式启用。过载切换仍按 `fallbackModels` 处理。
+
+`textVerbosity` 接受 `low`、`medium`、`high`。响应适配器按显式请求值、settings、模型
+`compat.defaultVerbosity` 和适配器默认值依次解析。Codex Responses 默认 `low`。其他 Responses
+模型根据 `compat.supportsVerbosity` 或模型默认值判定支持，`supportsVerbosity: false` 时省略该参数。
+
+`alwaysThinkingEnabled` 默认为 `true`，保留隐式默认档位 `medium`。设为 `false` 后，
+支持关闭思考的模型默认使用 `off`。必需推理的模型使用其最低支持档位。显式思考等级、已有会话的选择
+和正数 `thinkingBudgets` 仍按各自的优先级生效。[设置键参考](settings.md#模型与思考)
+
 ## Thinking 等级与预算
 
 ### 等级
@@ -398,8 +432,11 @@ kiana --list-models "openai gpt-4.1"
 
 ## `kiana auth` 子命令
 
-三个子命令都要求至少给出 `--provider` 或 `--model`。`kiana auth --help`（或
-`kiana auth check --help`）打印完整用法。
+`kiana auth --help` 列出所有认证命令。查看认证状态用 `kiana auth status --json`，
+从 stdin 保存 API key 用 `kiana auth login --provider <provider> --api-key-stdin`，
+删除存储凭据用 `kiana auth logout <provider>`。详情见 [CLI 认证命令](cli.md#kiana-auth)。
+
+下文的检查与凭据输出命令要求提供 `--provider` 或 `--model`。
 
 ### `auth check`
 
@@ -452,7 +489,7 @@ kiana auth print-api-key --provider openai --model gpt-4o
 - 显式 `--provider` 时，即使没有已保存凭据，也可以从环境变量解析并打印。
 - 如果该 provider 已保存的是 OAuth 凭据，会报
   `Provider "<id>" is configured with OAuth, not an API key`。
-- 只给 `--model` 时，候选 provider 仅限在 `auth.json` 里有存储凭据的 provider；纯环境变量
+- 只给 `--model` 时，候选 provider 仅限在当前凭据存储中有记录的 provider；纯环境变量
   认证的 provider 不会被考虑。多个 provider 命中时报
   `Multiple configured providers matched (...). Specify --provider.`。
 - 成功退出 `0`；参数/解析/凭据错误退出 `1`，stderr 前缀 `Error:`。
@@ -477,7 +514,7 @@ kiana auth print-bearer-token --provider openai-codex --min-expiry 1h
 
 ### `/login` 与 `/logout`
 
-登录/登出只在交互模式提供，**没有** `kiana login` / `kiana logout` CLI 子命令。
+交互会话内可用斜杠命令登录和登出。
 
 `/login`：
 
@@ -485,13 +522,13 @@ kiana auth print-bearer-token --provider openai-codex --min-expiry 1h
 - `/login <provider>`：按 **id 或显示名**做 trim 后的小写精确匹配；唯一命中时直接进入该
   provider 的登录流程；同一 provider 同时有 OAuth 和 API key 时再让你选方式；未命中则打开
   provider 选择器，并把参数作为搜索初值。
-- API key 登录会把 key 写入 `auth.json`；OAuth 登录完成后的目录刷新在后台进行，15 秒超时只会
+- API key 登录会写入当前凭据存储。OAuth 登录完成后的目录刷新在后台进行，15 秒超时只会
   显示警告，登录本身已经成功。
 - 登录不会修改环境变量或 `models.json`。
 
 `/logout`：
 
-- 列出 `auth.json` 中已保存的凭据，删除选中 provider 的持久化凭据。
+- 列出当前存储中的凭据，删除选中 provider 的持久化凭据。
 - OAuth 凭据删除后显示 `Logged out of <name>`。
 - 存储的 API key 删除后显示
   `Removed stored API key for <name>. Environment variables and models.json config are unchanged.`

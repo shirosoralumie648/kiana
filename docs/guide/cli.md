@@ -2,7 +2,7 @@
 
 本页讲什么：`kiana` 命令行的完整参考。先说明启动模式和最常用命令，再按会话、模型、工具、权限、
 扩展资源、输出模式、daemon、诊断分组列出 flag，然后给出 `install` / `remove` / `update` /
-`list` / `config` / `auth` / `mcp` 子命令、退出码和 stdin/stdout 约定。
+`list` / `config` / `auth` / `mcp` / `memory` 子命令、退出码和 stdin/stdout 约定。
 
 第一次使用请先看 [快速开始](getting-started.md)。
 
@@ -85,6 +85,7 @@ kiana --no-config --config-json '{"quietStartup":true}' -p "Review src/"
 | `--fork <path\|id>` | 会话文件路径或部分 UUID | 复制源会话为新会话 |
 | `--session-dir <dir>` | 目录 | 覆盖会话存储目录 |
 | `--no-session` | 无 | 不保存会话（临时） |
+| `--memory` / `--no-memory` | 无 | 为当前会话启用或关闭持久记忆。重复指定时最后一项生效，优先于 settings 和环境变量 |
 | `--name`, `-n <name>` | 名称 | 设置会话显示名；空值报 `--name requires a non-empty value` 并退出 `1` |
 | `--export <file> [output]` | 输入会话文件；可选输出路径 | 导出 HTML 后退出；输出路径取自第一个位置消息参数（`@file` 不计入） |
 
@@ -126,6 +127,7 @@ kiana --export session.jsonl output.html
 | --- | --- | --- |
 | `--provider <name>` | provider id | 与 `--model` 配合，缩小模型搜索范围；单独使用会报 `--provider requires --model` |
 | `--model <pattern>` | 模型 pattern 或 ID | 支持 `provider/id` 与可选 `:<thinking>`，例如 `sonnet:high`、`openai/gpt-4o` |
+| `--fallback-model <provider/model>` | 完整模型引用 | 可重复，按声明顺序完整覆盖 settings 的 `fallbackModels` |
 | `--api-key <key>` | 字符串 | 本次运行的 API key；默认从 provider 环境变量读取，不写入磁盘 |
 | `--thinking <level>` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 设置思考级别；非法值只打印 `Warning`，不中止启动 |
 | `--models <patterns>` | 逗号分隔的 pattern | 定义 Ctrl+P 可循环的模型范围；支持 glob 与模糊匹配 |
@@ -134,6 +136,8 @@ kiana --export session.jsonl output.html
 未指定 `--model` 时，初始模型来自 settings 的 `defaultProvider` / `defaultModel`，或 `--models`
 范围内的默认模型/第一项；显式 `--thinking` 最后覆盖以上来源的思考级别。`--api-key` 要求先选出
 模型；没有 `--model` / `--models` 时会报 `--api-key requires a model ...` 并退出 `1`。
+`--fallback-model` 在末尾或紧跟其他 flag 时，打印一行用法并退出 `2`。
+空字符串会产生 `empty --fallback-model ignored` 警告，启动继续。候选切换仅作用于发生过载的回合。
 
 示例：
 
@@ -206,6 +210,14 @@ kiana --no-mcp
 | `--add-dir <dir>` | 目录 | 追加可写工作区根和指令导入允许根。可重复，指令发现规则见下文 |
 | `--approve`, `-a` | 无 | 本次运行信任项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及项目、祖先与按需子目录指令。不写 `trust.json` |
 | `--no-approve`, `-na` | 无 | 本次运行忽略项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及默认信任门下的项目、祖先与按需子目录指令。不写 `trust.json` |
+
+| 沙箱选项 | 取值 | 说明 |
+| --- | --- | --- |
+| `--sandbox <mode>` | `auto` / `read-only` / `workspace-write` / `danger-full-access` | 覆盖本次运行的 `sandbox.mode` |
+| `--sandbox-backend <backend>` | `auto` / `bubblewrap` / `landlock` / `seatbelt` / `none` | 覆盖本次运行的 `sandbox.backend` |
+| `--no-sandbox` | 无 | 请求 `danger-full-access` 和 `none`。与前两项一起使用时退出 `1` |
+
+沙箱限制受管子进程的执行环境。工具权限和项目信任由各自的规则决定。[沙箱与执行隔离](sandbox.md)
 
 模式行为：
 
@@ -571,12 +583,36 @@ kiana config -l
 ### `kiana auth`
 
 ```text
+kiana auth status [--provider <provider>] [--model <model>] [--json] [--text]
+kiana auth login [--provider <provider>] [--api-key-stdin] [--console] [--claudeai]
+kiana auth logout [--provider <provider> | <provider>]
+```
+
+未提供目标时使用 settings 的 `defaultProvider`，缺省为 `anthropic`。
+
+| 子命令 | 输出和退出码 |
+| --- | --- |
+| `status` | 默认三行文本，分别以 `provider:`、`auth:` 和 `store:` 开头。`--json` 输出单行 JSON，报告认证方式、生效存储和可用的账户元数据。可用凭据退出 `0`，缺少凭据或检查失败退出 `1` |
+| `login` | `--api-key-stdin` 从 stdin 读取 key 并去除首尾空白，成功退出 `0`。无终端且未指定该选项、空 key、存储失败均退出 `1`。未知 provider 或同时指定 `--console` 和 `--claudeai` 退出 `2` |
+| `logout` | 删除所选 provider 的存储凭据。已登出时输出 `Not logged in`，退出 `0`。损坏或不可读的 `auth.json`、无法使用显式配置的 keyring 均退出 `1`。未知 provider 退出 `2` |
+
+JSON 状态始终包含 `loggedIn`、`authMethod`、`apiProvider` 和 `credentialStore`。`authMethod`
+取 `api_key`、`oauth` 或 `none`。可用时附带 `apiKeySource`、`email`、`orgId`、`orgName`、
+`subscriptionType` 和 `warnings`。检查失败时可通过 `error.code` 和 `error.message` 读取原因。
+
+终端中，`login` 可启动 provider 的 OAuth 流程。Anthropic 登录可用 `--console` 或 `--claudeai` 选择授权入口。
+重复登录会替换该 provider 的存储凭据。环境变量和 `models.json` 中的认证信息由各自的来源管理。
+[凭据与执行安全](security.md)
+
+旧版检查和凭据输出命令继续可用。
+
+```text
 kiana auth print-api-key [--provider <provider>] [--model <model>]
 kiana auth print-bearer-token [--provider <provider>] [--model <model>] [--min-expiry <duration>]
 kiana auth check [--provider <provider>] [--model <model>] [--json] [--credentials] [--no-refresh]
 ```
 
-共同约束：至少给出 `--provider` 或 `--model` 之一。裸 `kiana auth` 打印帮助并退出 `0`。
+这三个命令都要求提供 `--provider` 或 `--model`。裸 `kiana auth` 打印帮助并退出 `0`。
 
 | 子命令 | 说明 |
 | --- | --- |
@@ -585,7 +621,7 @@ kiana auth check [--provider <provider>] [--model <model>] [--json] [--credentia
 | `check` | 检查 provider 是否就绪；默认刷新过期 OAuth，`--no-refresh` 禁止刷新 |
 
 `print-bearer-token` 的 `--min-expiry` 取值形如 `<数字><ms|s|m|h>`（例如 `30m`、`1h`），默认
-`30m`。`--json` / `--credentials` / `--no-refresh` 只允许用于 `check`。
+`30m`。`check` 支持 `--json`、`--credentials` 和 `--no-refresh`。
 
 `check` 的状态与退出码：
 
@@ -605,6 +641,47 @@ kiana auth check --provider anthropic --no-refresh
 kiana auth check --provider anthropic --no-refresh --json
 kiana auth check --provider anthropic --no-refresh --credentials
 ```
+
+#### 稳定的认证和 TLS 错误码
+
+| 错误码 | 含义 |
+| --- | --- |
+| `keyring_unavailable` | 系统钥匙串后端或会话不可用 |
+| `keyring_locked` | 系统钥匙串处于锁定状态 |
+| `keyring_timeout` | 钥匙串操作超时 |
+| `keyring_verify_failed` | 写入后重新读取的凭据与待提交内容不一致 |
+| `keyring_backend_error` | 钥匙串后端操作或记录解析失败 |
+| `invalid_api_key` | API key 格式无效或凭据无法解析 |
+| `unknown_provider` | 无法解析所选 provider |
+| `empty_api_key` | 从 stdin 读取的 API key 去掉首尾空白后为空 |
+| `auth_json_invalid` | `auth.json` 为空、JSON 无效或顶层值不是对象 |
+| `auth_json_unreadable` | 无法读取凭据文件，例如权限不足或路径指向目录 |
+| `tls_ca_read_failed` | 无法读取附加 CA 文件 |
+| `tls_ca_parse_failed` | CA 文件中没有可用的证书 |
+| `tls_client_cert_read_failed` | 客户端证书缺失、不可读或无效 |
+| `tls_client_key_read_failed` | 客户端私钥缺失、不可读、无效或与证书不匹配 |
+| `tls_client_key_encrypted` | 客户端私钥含密码短语或配置了密码短语 |
+
+### `kiana memory`
+
+```text
+kiana memory list [--scope user|project|all] [--json]
+kiana memory show <id> [--scope user|project|all] [--json]
+kiana memory edit <id> [--scope user|project|all]
+kiana memory rebuild [--scope user|project|all] [--json] [--force]
+kiana memory audit [--scope user|project|all] [--json]
+```
+
+| 子命令 | 操作 | 默认 scope |
+| --- | --- | --- |
+| `list` | 列出已保存的记忆 | `all` |
+| `show <id>` | 显示指定记忆 | `project` |
+| `edit <id>` | 用外部编辑器打开指定记忆 | `project` |
+| `rebuild` | 重建记忆索引。遇到不受支持的索引版本时，可用 `--force` 重建 | `all` |
+| `audit` | 检查记忆索引与存储内容 | `all` |
+
+`--json` 让机器可读的操作输出 JSON。成功退出 `0`。用法错误、I/O 错误、记忆未初始化或
+不受支持的索引版本会退出 `1`。会话记忆的开关、限额和写入审批见 [设置](settings.md#持久记忆)。
 
 ### `kiana mcp`
 
@@ -683,7 +760,7 @@ kiana mcp remove myserver
 | --- | --- |
 | `0` | 成功；`--help` / `--version` / `--list-models` 成功；`--export` 成功；`auth check` 为 `ready`；daemon 收到 SIGINT 正常退出 |
 | `1` | 用法错误；缺少安装 source；非交互模式没有可用模型；`auth check` 为 `not_ready`；`auth print-*` 取不到凭据；print 模式的请求错误/中止/截断/预算耗尽；会话错误；包安装或更新失败；`mcp list` 有服务器失败；`--export` 失败 |
-| `2` | `auth check` 为 `invalid`，或 auth 参数无法解析 |
+| `2` | `auth check` 为 `invalid`，新认证命令的用法错误，或 `--fallback-model` 缺值 |
 | `129` | Print/JSON 模式收到 SIGHUP（Unix） |
 | `143` | Print/JSON 模式收到 SIGTERM（Unix） |
 | `101` | 未预期的 Rust panic；不属于稳定契约 |

@@ -1675,11 +1675,7 @@ mod tests {
         ))
         .expect("theme fixture");
         theme["name"] = serde_json::json!("bad/name");
-        std::fs::write(
-            &theme_path,
-            serde_json::to_string(&theme).expect("serialize theme"),
-        )
-        .expect("write theme");
+        std::fs::write(&theme_path, kiana_json::stringify(&theme)).expect("write theme");
         let settings = kiana_config::settings::Settings {
             themes: Some(vec![theme_path.to_string_lossy().into_owned()]),
             ..Default::default()

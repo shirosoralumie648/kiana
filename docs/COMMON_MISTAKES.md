@@ -183,3 +183,14 @@ Kiana 的 `/` 固定为工作区根。迁移配置时需按目标路径改写规
 证据：`crates/kiana-permissions/src/path_glob.rs`、
 `crates/kiana-permissions/tests/path_glob.rs` 的 `rule_paths_do_not_follow_process_cwd`、
 [`docs/guide/permissions.md`](guide/permissions.md)。
+
+---
+
+## 18. “过载时切到 fallback 模型后，应该把它保存成用户选的模型吧？”
+
+fallback 只在发生过载的当前回合内切换请求模型。下一回合继续从用户选定的模型发起请求。
+会话的 `model`、`modelChanges` 和 settings 的默认模型保留用户选择。记录过载切换用
+`FallbackModelSwitched`，用户主动切换用普通模型选择流程。
+
+证据见 `crates/kiana-session/tests/agent_session_fallback_models.rs` 的
+`fallback_does_not_persist_model_change`。

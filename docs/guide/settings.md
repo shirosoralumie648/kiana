@@ -268,6 +268,11 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `modelThinkingLevels` | record<string, 同上枚举> | — | 按模型覆盖思考等级；键为精确的 `provider/id`，不做 glob |
 | `enabledModels` | string[] | — | `Ctrl+P` / `/scoped-models` 使用的模型 pattern 列表；可用 glob 与模糊匹配 |
 | `thinkingBudgets` | object | — | 各思考等级的 token 预算，见下表 |
+| `alwaysThinkingEnabled` | bool | `true` | `false` 将隐式默认思考等级设为 `off`，必需推理的模型使用所支持的最低档。显式思考等级或正数预算优先 |
+| `fallbackModels` | string[] | `[]` | 按顺序尝试的 `provider/model` 引用，连续 3 次过载后进入候选链。CLI 可用 `--fallback-model` 全量覆盖 |
+| `fastMode` | bool | `false` | 为支持快速模式的模型请求更快的服务档位 |
+| `fastModePerSessionOptIn` | bool | `false` | 为 `true` 时，新会话需要显式启用快速模式 |
+| `textVerbosity` | `low` / `medium` / `high` | 未设置 | 支持的 Responses 模型可通过该键设置输出详细程度，缺省按模型及适配器默认值决定 |
 
 ### 会话、上下文与网络
 
@@ -285,6 +290,9 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `httpProxy` | string | — | HTTP/HTTPS 代理地址；启动时从全局设置读取 |
 | `httpIdleTimeoutMs` | number 或 `"disabled"` | `300000`（5 分钟） | 等待响应头/响应体的最大空闲间隔；`disabled` 表示不限制 |
 | `websocketConnectTimeoutMs` | number 或 `"disabled"` | — | WebSocket 连接超时；`disabled` 表示不限制 |
+| `http` | object | 见下表 | HTTP 的额外 CA 与 mTLS 客户端身份 |
+| `credentials` | object | 见下表 | provider 凭据存储 |
+| `memory` | bool 或 object | 见下表 | 会话记忆、用途范围、限额与写入审批 |
 
 ### 界面与终端
 
@@ -339,8 +347,118 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `themes` | string[] | — | 额外主题文件或目录 |
 | `enableSkillCommands` | bool | `true` | 把 skills 注册为 `/skill:<name>` 命令 |
 | `defaultTools` | string[] | — | 默认工具选择。纯工具名列表替换内置默认（`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`）；纯 `+name` / `-name` 列表在继承列表上增删 |
+| `tools` | object | 见下表 | 内建工具的单项配置 |
+| `web` | object | 见下表 | 网页抓取与搜索设置 |
+| `sandbox` | object | 见下表 | 操作系统沙箱模式、后端、文件系统与网络 |
 | `codemode` | object | 见下表 | codemode 工具描述与内联预算 |
 | `instructions` | object | 见下表 | 项目指令的加载与提示视图 |
+
+### 沙箱
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `sandbox.mode` | `auto` / `read-only` / `workspace-write` / `danger-full-access` | `auto` | `auto` 根据调用类型、权限模式和兼容环境变量解析 |
+| `sandbox.backend` | `auto` / `bubblewrap` / `landlock` / `seatbelt` / `none` | `auto` | 选择平台后端，`none` 请求关闭操作系统沙箱 |
+| `sandbox.bwrapPath` | string 或 null | 未设置 | bubblewrap 可执行文件路径 |
+| `sandbox.filesystem.writableRoots` | string[] | `[]` | 追加现有可写目录，使用绝对路径。会话工作区仍由策略决定 |
+| `sandbox.filesystem.readOnlySubpaths` | string[] | `[]` | 在可写根内保持只读的子路径 |
+| `sandbox.filesystem.protectDefaults` | bool | `true` | 保留默认敏感路径保护，支持范围由后端决定 |
+| `sandbox.network.enabled` | bool | `false` | 允许受管子进程使用网络 |
+
+本次运行可用 `--sandbox`、`--sandbox-backend` 或 `--no-sandbox` 覆盖。
+[凭据与执行安全](security.md#执行边界)
+
+### 持久记忆
+
+`memory: true` 启用记忆，`memory: false` 关闭记忆。对象形式可设置以下各项。没有 `memory` 键时，
+`KIANA_MEMORY` 和 `KIANA_MEMORY_AUTO_EXTRACT` 提供启用回退，两者默认关闭。CLI 开关覆盖设置中的启用状态。
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `memory.enabled` | bool | 对象内为 `true` | 控制会话记忆是否启用 |
+| `memory.autoExtract` | bool | `false` | 启用后台自动提取 |
+| `memory.root` | string | `<cwd>/.kiana/memory` | 项目记忆根 |
+| `memory.userRoot` | string | `~/.kiana/memory` | 用户记忆根 |
+| `memory.scopes.user` | bool | `true` | 启用用户范围 |
+| `memory.scopes.project` | bool | `true` | 项目范围常开，传 `false` 时会报告诊断 |
+| `memory.limits.maxIndexLines` | integer | `200` | 索引行数上限，范围 1–2,000 |
+| `memory.limits.maxIndexBytes` | integer | `25000` | 索引字节上限，范围 1,024–1,000,000 |
+| `memory.limits.maxTotalBytes` | integer | `2000000` | 单个范围的正文预算，范围 1–100,000,000 字节 |
+| `memory.recall.maxSelected` | integer | `5` | 每次最多召回的条数，范围 1–20 |
+| `memory.recall.tokenBudget` | integer | `2000` | 召回 token 预算，范围 200–32,000 |
+| `memory.extraction.minSessionAgeMs` | integer | `300000` | 抽取前会话的最短闲置时间，范围 0–604,800,000 ms |
+| `memory.extraction.maxRunsPerDay` | integer | `12` | 每日抽取次数上限，范围 1–144 |
+| `memory.extraction.maxBytesPerDay` | integer | `4000000` | 每日写入字节上限，范围 1,024–1,000,000,000 |
+| `memory.lockTimeoutMs` | integer | `2000` | 写锁等待时间，范围 100–60,000 ms |
+| `memory.redactSecrets` | bool | `true` | 写入前脱敏，始终生效 |
+| `memory.writes.requireApproval` | bool | `true` | 写入记忆需要审批 |
+| `memory.writes.rememberApproval` | bool | `true` | 在当前会话内记住审批 |
+| `memory.writes.autoApproveSources` | string[] | `["extraction"]` | 自动批准的来源，支持 `extraction` 和 `tool` |
+
+覆盖记忆根时使用绝对路径。项目、项目本地、Profile 和会话层的根目录覆盖会被忽略。
+抽取和整理沿用当前会话模型，`memory.model` 和 `memory.consolidationModel` 尚无独立配置。
+[CLI 记忆管理](cli.md#kiana-memory)
+
+### 工具配置
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `tools.applyPatch` | object 或 string[] | `[]` | 用 `apply_patch` 替代匹配模型的 `edit`。数组等价于对象中的 `models` |
+| `tools.applyPatch.models` | string[] | `[]` | 模型 ID 匹配模式，支持不区分大小写的 `*` |
+| `tools.applyPatch.requireRead` | bool | `false` | 修改已有文件前先读取文件。兼容 `require_read` |
+| `tools.applyPatch.freeform` | bool | `false` | 设为 `true` 会产生诊断，工具继续使用 patch schema |
+| `tools.find.sort` | `mtime` / `path` | `mtime` | 按修改时间从新到旧，或按路径排序 |
+| `tools.find.maxScanEntries` | integer | `10000` | 为 `mtime` 排序读取元数据的匹配条目上限 |
+| `tools.ls.maxEntries` | integer | `500` | 默认最多返回的目录条目 |
+| `tools.lsp.servers` | record<string, object> | `{}` | 按名称注册 stdio 语言服务器，由 `lsp` 工具按扩展名选择 |
+
+常用 patch 拼写为 `tools.applyPatch`、`tools.apply_patch` 和旧顶层 `apply_patch`。工具的兼容解析器
+也接受顶层 `applyPatch`。在会话设置中使用 `tools` 下的键，两个嵌套拼写同时出现时 `tools.apply_patch` 优先。
+
+`tools.lsp.servers.<name>` 要求字符串 `command`。可选的 `args` 与 `fileExtensions` 为字符串数组，
+`env` 与 `extensionToLanguage` 为字符串映射，缺省为空。`startupTimeout`、`requestTimeout` 和
+`shutdownTimeout` 为毫秒整数，默认分别是 `10000`、`15000` 和 `5000`。
+
+`tools.read` 的 schema 包含 `lineNumbers`、`unchangedStub`（布尔），`maxFileBytes`、
+`maxOutputBytes`、`maxOutputTokens`（整数），`encoding`（字符串），以及
+`pdf.maxPages`、`pdf.inlinePages`、`pdf.extractThresholdBytes`（整数）。
+文本读取器的内建默认值依次为 `true`、`true`、256 KiB、50 KiB、25,000 token 和 `auto`。
+PDF 读取器默认每次最多 20 页，最多内联 10 页。`pdf.extractThresholdBytes` 缺省未设置。
+
+### 网页抓取与搜索
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `web.fetch.maxContentBytes` | integer | 10 MiB（内建） | 响应体上限 |
+| `web.fetch.maxMarkdownChars` | integer | `100000`（内建） | Markdown 字符上限 |
+| `web.fetch.extractModel` | string | 未设置 | 内容提取的模型引用 |
+| `web.fetch.proxy` | string | 未设置 | 抓取代理 |
+| `web.fetch.preapprovedHosts` | string[] | 内建精确主机名列表 | 额外预批准的抓取主机 |
+| `web.fetch.rateLimit.maxRequests` | integer | 未设置 | 限流窗口内的请求数 |
+| `web.fetch.rateLimit.windowMs` | integer | 未设置 | 限流窗口，单位为毫秒 |
+| `web.search.braveApiKey` | string | `BRAVE_API_KEY` | Brave Search 凭据 |
+| `web.search.googleCseApiKey` | string | `GOOGLE_CSE_API_KEY` | Google 自定义搜索凭据 |
+| `web.search.googleCseCx` | string | `GOOGLE_CSE_CX` | Google 搜索引擎 ID |
+| `web.search.bingApiKey` | string | `BING_API_KEY` | Bing Search 凭据 |
+| `web.search.maxUses` | integer | `8` | 当前会话的搜索调用预算 |
+
+内建 `web_search` 读取 `web.search`，凭据和搜索引擎 ID 可回退到表中的环境变量。
+`web.fetch` 的键已纳入 schema。当前内建抓取工具采用代码中的传输与内容上限，未读取这些覆盖值。
+
+### 凭据与 HTTP TLS
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `credentials.store` | `file` / `keyring` / `auto` / `ephemeral` | `file` | 选择已保存凭据的后端 |
+| `http.caFile` | string 或 null | 未设置 | 受信设置中的附加 CA，合并到系统信任根。可同时加载 `NODE_EXTRA_CA_CERTS` |
+| `http.clientCert` | string 或 null | 未设置 | PEM 客户端证书路径，须与 `http.clientKey` 配对 |
+| `http.clientKey` | string 或 null | 未设置 | 未加密的 PEM 客户端私钥路径，Unix 上应设为 `0600` |
+| `http.clientKeyPassphrase` | string 或 null | 未设置 | schema 兼容键。设置密码短语时，TLS 解析器拒绝该客户端身份 |
+
+TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为客户端身份回退。
+显式设置的证书和私钥优先作为一组加载。设置中无法加载的 TLS 材料会报错，环境变量中的加载失败会产生警告。
+这些设置通过 `resolve_tls_options` 与 `configure_http_dispatcher_with_tls` 生效。CLI 构建须接入这两个入口。
+[凭据与执行安全](security.md)
 
 ### 其他
 

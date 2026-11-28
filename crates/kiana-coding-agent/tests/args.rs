@@ -1548,3 +1548,228 @@ fn parses_no_loop_guard() {
     assert!(result.no_loop_guard);
     assert!(!result.loop_guard_stop);
 }
+
+#[tokio::test]
+async fn fallback_model_flag_is_repeatable_and_overrides_settings() {
+    use std::fs;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    const CHILD: &str = "KIANA_FALLBACK_ARGS_CHILD";
+    let flags = [
+        "--fallback-model",
+        "e2e/second-choice",
+        "--fallback-model",
+        "e2e/first-choice",
+    ];
+    if std::env::var_os(CHILD).is_some() {
+        run_fallback_probe(&flags).await;
+        return;
+    }
+    let parsed = parse(&flags);
+    assert_eq!(
+        parsed.fallback_models,
+        ["e2e/second-choice", "e2e/first-choice"]
+    );
+    assert!(parsed.diagnostics.is_empty());
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    fs::create_dir(&agent).unwrap();
+    let settings = kiana_json::stringify(&json!({
+        "retry": {"maxRetries": 3, "baseDelayMs": 1},
+        "fallbackModels": ["e2e/settings-only"],
+    }));
+    fs::write(agent.join("settings.json"), &settings).unwrap();
+    let child = std::env::current_exe().unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        fallback_command(child, root.path())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "fallback_model_flag_is_repeatable_and_overrides_settings",
+                "--nocapture",
+            ])
+            .output(),
+    )
+    .await
+    .expect("fallback run timed out")
+    .expect("run fallback probe");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("fallback-ok"),
+        "{output:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(agent.join("settings.json")).unwrap(),
+        settings
+    );
+}
+
+async fn run_fallback_probe(flags: &[&str]) {
+    use std::sync::{Arc, Mutex};
+
+    use kiana_ai::providers::faux::{
+        FauxAssistantMessageOptions, FauxModelDefinition, FauxResponseStep,
+        RegisterFauxProviderOptions, faux_assistant_message, faux_provider_with,
+    };
+    use kiana_ai::types::StopReason;
+    use kiana_coding_agent::{MainOptions, main};
+    use kiana_ext_api::types::{InlineExtension, ProviderRegistration};
+
+    let faux = faux_provider_with(RegisterFauxProviderOptions {
+        provider: Some("e2e".into()),
+        models: Some(
+            ["primary", "settings-only", "first-choice", "second-choice"]
+                .into_iter()
+                .map(|id| FauxModelDefinition {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&calls);
+    let respond = FauxResponseStep::factory(move |input| {
+        observed.lock().unwrap().push(input.model.id.clone());
+        async move {
+            let message = if matches!(input.model.id.as_str(), "primary" | "second-choice") {
+                faux_assistant_message(
+                    "",
+                    FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::Error),
+                        error_message: Some("API error (529): overloaded".into()),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                faux_assistant_message("fallback-ok", Default::default())
+            };
+            Ok(message)
+        }
+    });
+    faux.core().set_responses(vec![respond; 7]);
+    let provider = faux.provider;
+    let extension = InlineExtension::Factory(Arc::new(move |api| {
+        api.register_provider(ProviderRegistration::Native(Arc::clone(&provider)));
+        Box::pin(async {})
+    }));
+    let args = flags
+        .iter()
+        .copied()
+        .chain([
+            "--no-session",
+            "--no-mcp",
+            "--model",
+            "e2e/primary",
+            "--print",
+            "test fallback",
+        ])
+        .map(str::to_owned)
+        .collect();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _host = kiana_extensions::ExtensionHost::new().unwrap();
+            assert_eq!(
+                main(
+                    args,
+                    Some(MainOptions {
+                        extension_factories: vec![extension]
+                    })
+                )
+                .await,
+                0
+            );
+            kiana_coding_agent::cli::Output::process().flush().await;
+        })
+        .await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "primary",
+            "primary",
+            "primary",
+            "second-choice",
+            "second-choice",
+            "second-choice",
+            "first-choice",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fallback_model_flag_requires_value() {
+    let root = tempfile::tempdir().unwrap();
+    for flags in [
+        &["--fallback-model"][..],
+        &["--fallback-model", "--version"][..],
+    ] {
+        let parsed = parse(flags);
+        assert!(parsed.fallback_model_usage_error);
+        assert_eq!(
+            parsed.diagnostics,
+            vec![error("--fallback-model requires a value")]
+        );
+        let output = fallback_command(env!("CARGO_BIN_EXE_kiana"), root.path())
+            .args(["--no-session", "--no-mcp", "--no-extensions"])
+            .args(flags)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1);
+        assert!(stderr.starts_with("Usage: kiana --fallback-model <provider/model>"));
+    }
+
+    let parsed = parse(&["--fallback-model", "", "--version"]);
+    assert!(parsed.fallback_models.is_empty());
+    assert_eq!(
+        parsed.diagnostics,
+        vec![warning("empty --fallback-model ignored")]
+    );
+    let output = fallback_command(env!("CARGO_BIN_EXE_kiana"), root.path())
+        .args([
+            "--no-session",
+            "--no-mcp",
+            "--no-extensions",
+            "--fallback-model",
+            "",
+            "--help",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("empty --fallback-model ignored"));
+}
+
+fn fallback_command(
+    program: impl AsRef<std::ffi::OsStr>,
+    root: &std::path::Path,
+) -> tokio::process::Command {
+    use std::path::Path;
+    use std::process::Stdio;
+
+    let mut command = tokio::process::Command::new(program);
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root)
+        .env("KIANA_CODING_AGENT_DIR", root.join("agent"))
+        .env(
+            "KIANA_PACKAGE_DIR",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package_root"),
+        )
+        .env("KIANA_OFFLINE", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
