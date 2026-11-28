@@ -70,9 +70,14 @@ jobs:
         run: |
           set -o pipefail
           cargo nextest run -p kiana-core -p kiana-permissions -p kiana-agent-core -p kiana-hooks \
-            -p kiana-tools -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print \
+            -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print \
             -p kiana-session -p kiana-env-client --profile ci 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/nextest.log
+      - name: Check the non-macOS Seatbelt test gate
+        run: |
+          set -o pipefail
+          cargo nextest run -p kiana-sandbox --test seatbelt_live --no-tests=pass 2>&1 \
+            | tee docs/implementation/kiana-v1/evidence/CI/seatbelt-gate.log
       - name: Product smoke E2E (real binary + local mock provider)
         run: |
           set -o pipefail
@@ -91,8 +96,9 @@ jobs:
             cargo build -p kiana-env &&
             KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env"
             cargo nextest run -p kiana-core -p kiana-permissions -p kiana-agent-core -p kiana-hooks
-            -p kiana-tools -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print
+            -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print
             -p kiana-session -p kiana-env-client --profile ci &&
+            cargo nextest run -p kiana-sandbox --test seatbelt_live --no-tests=pass &&
             cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2
         run: |
           python3 scripts/write_gate_record.py \
@@ -104,6 +110,7 @@ jobs:
             --evidence evidence/CI/check.log \
             --evidence evidence/CI/env-build.log \
             --evidence evidence/CI/nextest.log \
+            --evidence evidence/CI/seatbelt-gate.log \
             --evidence evidence/CI/product-e2e.log \
             --certification ci \
             --reviewer-json "$GATE_REVIEWER_JSON" \
@@ -118,3 +125,14 @@ jobs:
           path: |
             docs/implementation/kiana-v1/evidence/CI/
             docs/implementation/kiana-v1/gate-records/
+
+  verify-seatbelt-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - name: Run live Seatbelt tests
+        run: cargo nextest run -p kiana-sandbox --test seatbelt_live
+      - name: Run sandbox and configuration tests
+        run: cargo nextest run -p kiana-sandbox -p kiana-config
