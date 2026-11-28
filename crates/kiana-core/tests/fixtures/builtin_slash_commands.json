@@ -4,6 +4,14 @@
   "description": "Open settings menu"
  },
  {
+  "name": "config",
+  "description": "Open the configuration panel (same as /settings)"
+ },
+ {
+  "name": "doctor",
+  "description": "Run read-only environment diagnostics"
+ },
+ {
   "name": "model",
   "description": "Select model (opens selector UI)",
   "argumentHint": "<provider/model>"
@@ -64,6 +72,11 @@
   "description": "Show all keyboard shortcuts"
  },
  {
+  "name": "plan",
+  "description": "Enter, inspect, approve, or exit plan mode",
+  "argumentHint": "[prompt|status|edit|approve|off]"
+ },
+ {
   "name": "fork",
   "description": "Create a new fork from a previous user message"
  },
@@ -91,6 +104,11 @@
  {
   "name": "compact",
   "description": "Manually compact the session context"
+ },
+ {
+  "name": "memory",
+  "description": "Show, edit, and rebuild persistent memory",
+  "argumentHint": "[status|list|show|edit|rebuild|audit]"
  },
  {
   "name": "resume",

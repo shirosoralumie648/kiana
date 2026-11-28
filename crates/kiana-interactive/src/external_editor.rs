@@ -22,8 +22,8 @@
 //!
 //! ## 被谁调用
 //! `interactive_mode` 的编辑器动作与 [`crate::components::extension_editor`] 都经由
-//! [`edit_in_external_editor`] 复用这条流程。调用方负责在等待前后停/启 TUI 并回填编辑器
-//! 内容——本模块不碰 TUI。
+//! [`edit_in_external_editor`] 复用这条流程。`/memory edit` 通过
+//! [`edit_in_external_editor_with_reason`] 读取完整文件并获取失败原因。调用方负责停/启 TUI。
 //!
 //! ## 失败模式
 //! - 临时目录/文件 I/O 失败、读回失败：返回 [`std::io::Result`] 的 `Err`；
@@ -32,10 +32,18 @@
 //! - 无论成功失败，临时目录都在返回前删除；删除失败不改变返回值。
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Stdio;
 
 use tempfile::Builder;
+
+const EDITOR_OVERRIDES: &[(&str, &str)] = &[
+    ("code", "-w"),
+    ("code.cmd", "-w"),
+    ("code.exe", "-w"),
+    ("subl", "--wait"),
+    ("subl.exe", "--wait"),
+];
 
 /// `ExternalEditorOptions`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +66,11 @@ pub enum ExternalEditorResult {
     Failed,
 }
 
+pub(crate) enum ExternalEditorOutcome {
+    Complete(Vec<u8>),
+    Failed(String),
+}
+
 /// `editInExternalEditor(options)`。
 ///
 /// 输入：`options.command` 是完整命令行字符串，按**单个空格**切分（与 TS 的 `split(" ")`
@@ -74,6 +87,23 @@ pub enum ExternalEditorResult {
 pub async fn edit_in_external_editor(
     options: ExternalEditorOptions,
 ) -> std::io::Result<ExternalEditorResult> {
+    Ok(match edit_in_external_editor_with_reason(options).await? {
+        ExternalEditorOutcome::Complete(bytes) => {
+            // `readFileSync(filePath, "utf-8")`：Node 用 U+FFFD 替换非法字节。
+            let text = String::from_utf8_lossy(&bytes);
+            // `stripBom(...).replace(/\n$/, "")`：只去掉最后一个 `\n`。
+            let stripped = kiana_core::text::strip_bom(&text);
+            let content = stripped.strip_suffix('\n').unwrap_or(&stripped).to_string();
+            ExternalEditorResult::Complete { content }
+        }
+        ExternalEditorOutcome::Failed(_) => ExternalEditorResult::Failed,
+    })
+}
+
+/// 返回编辑后的原始字节，并报告子进程失败原因。
+pub(crate) async fn edit_in_external_editor_with_reason(
+    options: ExternalEditorOptions,
+) -> std::io::Result<ExternalEditorOutcome> {
     // `mkdtempSync(join(tmpdir(), "kiana-editor-"))`：mkdtemp 固定创建 0700 目录（不受 umask 影响），
     // tempfile 默认走 `create_dir`（受 umask 影响），因此显式要求 0700。
     let mut builder = Builder::new();
@@ -84,7 +114,7 @@ pub async fn edit_in_external_editor(
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let directory = builder.tempdir()?;
-    let file_path: PathBuf = directory.path().join("prompt.md");
+    let file_path = directory.path().join("prompt.md");
     std::fs::write(&file_path, options.content.as_bytes())?;
 
     // `process.stdout.write("Launching external editor: ...\nKiana will resume when the editor exits.\n")`
@@ -96,31 +126,35 @@ pub async fn edit_in_external_editor(
     let _ = stdout.write_all(announcement.as_bytes());
     let _ = stdout.flush();
 
-    // 非 0 退出码、spawn 失败、被信号终止都走同一条 Failed 分支：不读回文件。
-    let exit_code = spawn_editor(&options.command, &file_path).await;
-    if exit_code != Some(0) {
-        return Ok(ExternalEditorResult::Failed);
+    if let Err(reason) = spawn_editor(&options.command, &file_path).await {
+        return Ok(ExternalEditorOutcome::Failed(reason));
     }
 
-    // `readFileSync(filePath, "utf-8")`：Node 用 U+FFFD 替换非法字节。
     // 读回失败（例如编辑器删除了临时文件）以 `Err` 返回，调用方走崩溃/错误提示路径。
-    let bytes = std::fs::read(&file_path)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    // `stripBom(...).replace(/\n$/, "")`：只去掉最后一个 `\n`。
-    let stripped = kiana_core::text::strip_bom(&text);
-    let content = stripped.strip_suffix('\n').unwrap_or(&stripped).to_string();
-    Ok(ExternalEditorResult::Complete { content })
+    Ok(ExternalEditorOutcome::Complete(std::fs::read(&file_path)?))
 }
 
-/// `const [editor, ...editorArgs] = command.split(" "); spawn(editor, [...args, filePath], {stdio:"inherit", shell:win32})`。
-///
-/// 返回 `null`（`None`）表示 spawn 出错或子进程被信号终止（TS 的 `exitCode` 为 `null`）。
-async fn spawn_editor(command: &str, file_path: &PathBuf) -> Option<i32> {
+fn editor_wait_flag(editor: &str, args: &[&str]) -> Option<&'static str> {
+    let name = Path::new(editor).file_name()?.to_str()?;
+    if args.contains(&"-w") || args.contains(&"--wait") {
+        return None;
+    }
+    EDITOR_OVERRIDES
+        .iter()
+        .find_map(|&(executable, flag)| (name == executable).then_some(flag))
+}
+
+async fn spawn_editor(command: &str, file_path: &Path) -> Result<(), String> {
     let mut parts = command.split(' ');
     let editor = parts.next().unwrap_or("");
     let editor_args: Vec<&str> = parts.collect();
+    let wait_flag = editor_wait_flag(editor, &editor_args);
 
     let mut cmd = if cfg!(windows) {
+        let command = match wait_flag {
+            Some(flag) => format!("{editor} {flag}{}", &command[editor.len()..]),
+            None => command.to_string(),
+        };
         let mut cmd = tokio::process::Command::new("cmd");
         cmd.arg("/d")
             .arg("/s")
@@ -129,27 +163,26 @@ async fn spawn_editor(command: &str, file_path: &PathBuf) -> Option<i32> {
         cmd
     } else {
         let mut cmd = tokio::process::Command::new(editor);
-        cmd.args(&editor_args).arg(file_path);
+        cmd.args(wait_flag).args(&editor_args).arg(file_path);
         cmd
     };
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    match cmd.status().await {
-        Ok(status) => status.code(),
-        Err(_) => None,
+    let status = cmd
+        .status()
+        .await
+        .map_err(|error| format!("Could not run editor {editor}: {error}"))?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(code) => Err(format!("{editor} exited with code {code}")),
+        None => Err(format!("{editor} terminated: {status}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // 测试目标：只覆盖结果枚举的形状匹配（构造后能解构出 `Complete` 的 `content`）。
-    // 真实子进程/临时目录流程由 tests/external_editor.rs（用 fixtures/fake-external-editor.mjs
-    // 走完整流程，断言目录前缀、权限、文件名、内容清理与失败路径）与
-    // tests/components_extension_dialogs.rs 的 ctrl-G 测试覆盖；interactive_mode::input 侧
-    // 只覆盖 finish_open_external_editor 的 I/O 失败崩溃路径（tests/interactive_mode_lifecycle.rs
-    // 的 external_editor_io_failures_follow_the_crash_path）。
     use super::*;
 
     #[test]
@@ -161,5 +194,44 @@ mod tests {
             ExternalEditorResult::Complete { content } => assert_eq!(content, "edited"),
             ExternalEditorResult::Failed => panic!("expected complete"),
         }
+    }
+
+    #[test]
+    fn supplies_wait_flags_only_when_missing() {
+        assert_eq!(editor_wait_flag("code", &["--reuse-window"]), Some("-w"));
+        assert_eq!(editor_wait_flag("subl", &[]), Some("--wait"));
+        for editor in ["code", "subl"] {
+            assert_eq!(editor_wait_flag(editor, &["-w"]), None);
+            assert_eq!(editor_wait_flag(editor, &["--wait"]), None);
+        }
+        assert_eq!(editor_wait_flag("nano", &["-l"]), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reports_editor_exit_and_launch_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("editor.sh");
+        std::fs::write(&script, "exit 23\n").unwrap();
+        let result = edit_in_external_editor_with_reason(ExternalEditorOptions {
+            command: format!("sh {}", script.display()),
+            content: String::new(),
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, ExternalEditorOutcome::Failed(reason) if reason == "sh exited with code 23")
+        );
+
+        let missing = dir.path().join("missing-editor");
+        let result = edit_in_external_editor_with_reason(ExternalEditorOptions {
+            command: missing.display().to_string(),
+            content: String::new(),
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, ExternalEditorOutcome::Failed(reason) if reason.starts_with(&format!("Could not run editor {}: ", missing.display())))
+        );
     }
 }

@@ -42,7 +42,7 @@
 //!   两个槽位表示；`show_selector`/`done()` 的先后顺序见函数注释，改动会影响选择器能否
 //!   正确关闭。
 //! - 本模块按命令域拆成子模块；`mod.rs` 只放共享辅助、分派表和键盘接线，具体命令实现
-//!   在 `auth`/`bash_compact`/`diff`/`doctor`/`export_import_share`/`mcp`/`misc`/`model`/
+//!   在 `auth`/`bash_compact`/`diff`/`doctor`/`export_import_share`/`mcp`/`memory`/`misc`/`model`/
 //!   `panels`/`permissions`/`session`/`settings`/`tasks`/`thinking` 里。
 //! - `test_*` 方法为 `tests/` 集成测试而声明为 `pub` 并加 `#[doc(hidden)]`，只做转发或
 //!   状态读取，不参与生产路径。
@@ -55,6 +55,7 @@ pub mod doctor;
 pub mod export_import_share;
 mod hooks;
 pub mod mcp;
+pub mod memory;
 pub mod misc;
 pub mod model;
 pub mod panels;
@@ -1039,6 +1040,15 @@ impl InteractiveMode {
             let mut mode = self.clone();
             tokio::task::spawn_local(async move {
                 mode.handle_diff_command(path_filter).await;
+            });
+            self.clear_editor();
+            return;
+        }
+        if text == "/memory" || text.starts_with("/memory ") {
+            let argument = js_trim(&slice_chars(text, 8)).to_string();
+            let mut mode = self.clone();
+            tokio::task::spawn_local(async move {
+                mode.handle_memory_command(argument).await;
             });
             self.clear_editor();
             return;

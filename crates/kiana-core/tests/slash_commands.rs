@@ -1,8 +1,7 @@
 //! `core/slash-commands.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
-//! 28 项表由 `tests/fixtures/builtin_slash_commands.json` 的 25 项与 `config`、`doctor`、`plan`
-//! 三个原生扩展组成。fixture 是 TS 参考实现的 24 项 `BUILTIN_SLASH_COMMANDS` 加 `diff`
-//! 的逐字节金样，保留名称、描述、参数提示与顺序。`diff` 排在 `session` 与 `changelog` 之间。
+//! `tests/fixtures/builtin_slash_commands.json` 固定全部 29 项的名称、描述、参数提示与顺序，
+//! 包括 TS 参考实现的 24 项和 `config`、`doctor`、`diff`、`plan`、`memory` 五个原生命令。
 //!
 //! TS: `packages/coding-agent/src/core/slash-commands.ts`。
 
@@ -18,39 +17,10 @@ const FIXTURE: &str = include_str!("fixtures/builtin_slash_commands.json");
 
 #[test]
 fn builtin_table_matches_the_ts_golden_fixture() {
-    let mut expected: Vec<BuiltinSlashCommand> =
+    let expected: Vec<BuiltinSlashCommand> =
         Vec::deserialize(kiana_json::parse(FIXTURE).expect("fixture JSON"))
             .expect("fixture is a BuiltinSlashCommand array");
-    assert_eq!(expected.len(), 25, "fixture 是 TS 金样，保持 25 项不动");
-    let native = [
-        (
-            "settings",
-            json!({"name": "doctor", "description": "Run read-only environment diagnostics"}),
-        ),
-        (
-            "settings",
-            json!({"name": "config", "description": "Open the configuration panel (same as /settings)"}),
-        ),
-        (
-            "hotkeys",
-            json!({
-                "name": "plan",
-                "description": "Enter, inspect, approve, or exit plan mode",
-                "argumentHint": "[prompt|status|edit|approve|off]"
-            }),
-        ),
-    ];
-    for (after, value) in native {
-        let index = expected
-            .iter()
-            .position(|command| command.name == after)
-            .unwrap();
-        expected.insert(
-            index + 1,
-            BuiltinSlashCommand::deserialize(value).expect("native command"),
-        );
-    }
-    assert_eq!(expected.len(), 28);
+    assert_eq!(expected.len(), 29);
     assert_eq!(&*BUILTIN_SLASH_COMMANDS, &expected);
     assert_eq!(builtin_slash_commands(), expected.as_slice());
 }
@@ -58,18 +28,8 @@ fn builtin_table_matches_the_ts_golden_fixture() {
 #[test]
 fn serialization_round_trips_the_fixture() {
     let fixture: serde_json::Value = kiana_json::parse(FIXTURE).expect("fixture");
-    let mut serialized = serde_json::to_value(&*BUILTIN_SLASH_COMMANDS).expect("serialize");
-    let array = serialized.as_array_mut().expect("array of commands");
-    assert_eq!(array.len(), 28);
-    assert_eq!(array[0]["name"], "settings");
-    assert_eq!(array[1]["name"], "config");
-    assert_eq!(array[2]["name"], "doctor");
-    let hotkeys = array
-        .iter()
-        .position(|command| command["name"] == "hotkeys")
-        .unwrap();
-    assert_eq!(array[hotkeys + 1]["name"], "plan");
-    array.retain(|command| !matches!(command["name"].as_str(), Some("config" | "doctor" | "plan")));
+    let serialized = serde_json::to_value(&*BUILTIN_SLASH_COMMANDS).expect("serialize");
+    assert_eq!(serialized.as_array().expect("array of commands").len(), 29);
     assert_eq!(serialized, fixture);
 }
 
