@@ -53,6 +53,7 @@ mod copy_code;
 pub mod diff;
 pub mod doctor;
 pub mod export_import_share;
+mod hooks;
 pub mod mcp;
 pub mod misc;
 pub mod model;

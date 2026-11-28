@@ -241,6 +241,7 @@ Kiana 不内置任何上游服务域名；远端模型目录、版本检查、�
 | [ARCHITECTURE_OVERVIEW.md](ARCHITECTURE_OVERVIEW.md) | 系统如何分层、关键设计决策与边界 |
 | [EXECUTION_FLOW.md](EXECUTION_FLOW.md) | 从进程启动到一次任务结束的完整时序 |
 | [GLOSSARY.md](GLOSSARY.md) | 术语表 |
+| [docs/hooks.md](hooks.md) | Hook 事件、处理器、策略与审批 |
 | [COMMON_MISTAKES.md](COMMON_MISTAKES.md) | 新人最容易误解的地方 |
 | [DEBUGGING_GUIDE.md](DEBUGGING_GUIDE.md) | 出问题时如何定位 |
 | [COMMENT_STYLE.md](COMMENT_STYLE.md) | 本仓库注释与文档的写作规范 |

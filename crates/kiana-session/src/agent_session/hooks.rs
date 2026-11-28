@@ -1,9 +1,156 @@
 //! 管理会话的 hook 运行器、事件输入、附加上下文与审计记录。
 //! 会话生命周期、工具策略和压缩流程在各自的边界调用这些方法。
 
+use kiana_config::settings::{FingerprintExpectation, SettingsScope, SettingsValueError};
+use kiana_hooks::trust::is_valid_hash;
+
+#[path = "hook_listing.rs"]
+mod hook_listing;
+
+use hook_listing::HookListingSnapshot;
+
 use super::*;
 
+impl AgentSession {
+    /// Snapshot the configured hooks and their current eligibility for the TUI.
+    pub fn hook_listing_snapshot(&self) -> HookListingSnapshot {
+        self.core.hook_listing_snapshot()
+    }
+
+    /// Atomically approve a currently pending hook in user settings.
+    pub fn approve_hook_hash(&self, hash: &str) -> Result<(), SettingsValueError> {
+        let mut runner = lock(&self.core.hook_runner);
+        if !self
+            .hook_listing_snapshot()
+            .events
+            .iter()
+            .any(|(_, entries)| {
+                entries
+                    .iter()
+                    .any(|entry| entry.pending_approval_hash() == Some(hash))
+            })
+        {
+            return Err(SettingsValueError::new(
+                "This hook is no longer pending approval.",
+            ));
+        }
+
+        let settings = &self.core.settings_manager;
+        // Read the current approvals from disk and compare the file fingerprint at commit.
+        let expected = settings.fingerprint_of_file(SettingsScope::Global)?.map_or(
+            FingerprintExpectation::Absent,
+            FingerprintExpectation::Sha256,
+        );
+        let current = settings
+            .get_key_info("hookTrust", Some(SettingsScope::Global))
+            .value;
+        let mut hashes = match current {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(JsonValue::Array(hashes)) => hashes
+                .into_iter()
+                .filter(|item| item.as_str().is_some_and(is_valid_hash))
+                .collect(),
+            Some(_) => return Err(SettingsValueError::new("User hookTrust must be an array.")),
+        };
+        let hash = JsonValue::String(hash.to_owned());
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+        settings.set_value(
+            SettingsScope::Global,
+            "hookTrust",
+            JsonValue::Array(hashes),
+            &expected,
+        )?;
+        *runner = self.core.rebuild_hooks_from_settings();
+        Ok(())
+    }
+
+    /// Save the user switch and refresh the running hook registry after a successful write.
+    pub fn set_disable_all_hooks(&self, disabled: bool) -> Result<(), SettingsValueError> {
+        let mut runner = lock(&self.core.hook_runner);
+        let settings = &self.core.settings_manager;
+        let effective = settings.resolved();
+        if effective.value()["disableAllHooks"] == true
+            && effective
+                .origin("disableAllHooks")
+                .is_some_and(ConfigLayerSource::is_policy_source)
+        {
+            return Err(SettingsValueError::new(
+                "Disable all hooks is read-only (policy).",
+            ));
+        }
+        settings.set_value(
+            SettingsScope::Global,
+            "disableAllHooks",
+            JsonValue::Bool(disabled),
+            &FingerprintExpectation::Any,
+        )?;
+        *runner = self.core.rebuild_hooks_from_settings();
+        Ok(())
+    }
+}
+
 impl Core {
+    fn hook_listing_snapshot(&self) -> HookListingSnapshot {
+        let settings = &self.settings_manager;
+        let (mut layers, effective, _) = settings.resolved_with_layers();
+        let trusted = settings.is_project_trusted();
+        if !trusted
+            && !effective.policy().allow_managed_hooks_only
+            && !settings.load_policy().skip_user_project_local
+        {
+            // Untrusted project settings are absent from the effective stack. Read only
+            // their hooks for inspection without applying the settings to the session.
+            for (scope, source) in [
+                (SettingsScope::Project, ConfigLayerSource::Project),
+                (SettingsScope::Local, ConfigLayerSource::Local),
+            ] {
+                if !layers.layers().iter().any(|layer| layer.source == source)
+                    && let Some(hooks) = settings.get_key_info("hooks", Some(scope)).value
+                {
+                    layers = layers.with_layer(ConfigLayer::new(
+                        source,
+                        serde_json::json!({ "hooks": hooks }),
+                    ));
+                }
+            }
+        }
+        HookListingSnapshot::from_settings(&layers, &effective, trusted)
+    }
+
+    fn rebuild_hooks_from_settings(&self) -> Option<Arc<hook_runtime::ConfiguredHookRunner>> {
+        let (layers, effective, _) = self.settings_manager.resolved_with_layers();
+        let (runner, hook_diagnostics) = build_hook_runner(
+            &layers,
+            &effective,
+            &self.settings_manager,
+            &self.cwd,
+            Arc::clone(&self.hook_audit),
+        );
+        let mut diagnostics: Vec<_> = self
+            .settings_manager
+            .layer_load_diagnostics()
+            .into_iter()
+            .chain(effective.diagnostics().iter().map(ToString::to_string))
+            .chain(self.config_diagnostics_tail.iter().cloned())
+            .collect();
+        if let Some(engine) = lock(&self.permissions).as_deref() {
+            setup::append_permission_rule_diagnostics(
+                &mut diagnostics,
+                engine,
+                effective.diagnostics(),
+            );
+        }
+        diagnostics.extend(hook_diagnostics);
+        *lock(&self.config_snapshot) = ConfigSnapshot {
+            fingerprint: effective.fingerprint().to_owned(),
+            origins: effective.origins().clone(),
+            diagnostics,
+        };
+        runner
+    }
+
     /// 构造一个带会话元数据的 hook 输入。
     pub(super) fn hook_input(&self, event: HookEvent) -> HookInput {
         let mut input = HookInput::new(event, self.session_id(), self.cwd.as_str());

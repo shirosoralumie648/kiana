@@ -1,0 +1,41 @@
+---
+source: crates/kiana-interactive/tests/components_hooks_dialog.rs
+expression: screen
+---
+Hooks
+Disable all hooks: on
+> PreToolUse
+    user · read · command · allHooksDisabled · echo disabled
+    managed · * · command · enabled · Running managed checks
+  PostToolUse
+    project · read · command · untrusted · echo untrusted
+    managed · * · command · enabled · Running managed checks
+  PostToolUseFailure
+    managed · * · command · enabled · Running managed checks
+  PermissionDenied
+    managed · * · command · enabled · Running managed checks
+  UserPromptSubmit
+    managed · * · command · enabled · Running managed checks
+  SessionStart
+    user · * · command · pendingApproval · echo pending
+    managed · * · command · enabled · Running managed checks
+  SessionEnd
+    managed · * · command · enabled · Running managed checks
+  Stop
+    managed · * · command · enabled · Running managed checks
+  PreCompact
+    managed · * · command · enabled · Running managed checks
+  PostCompact
+    managed · * · command · enabled · Running managed checks
+  ConfigChange
+    managed · * · command · enabled · Running managed checks
+  SubagentStart
+    managed · * · command · enabled · Running managed checks
+  SubagentStop
+    local · * · command · rejected · command hook requires a non-empty `command`
+    managed · * · command · enabled · Running managed checks
+  PermissionRequest
+    managed · * · command · enabled · Running managed checks
+  Notification
+    managed · * · command · enabled · Running managed checks
+↑↓ navigate · Enter details · d toggle · Esc close

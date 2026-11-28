@@ -35,6 +35,7 @@
 //! * 关停请求不走本文件：`AgentSettled` 分支把退出判断交给 `check_shutdown_requested`
 //!   （`lifecycle` 子模块），本文件的分支只负责 UI。
 
+use std::any::Any;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -50,10 +51,12 @@ use kiana_session_core::session_manager::{CustomMessageEntry, SessionEntry};
 use kiana_theme::theme_tokens::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
 use kiana_tui::components::text_component::StyleFn;
+use kiana_tui::text::truncate_to_width_default;
 use kiana_tui::tui::Component;
 use kiana_ui_kit::themed_text::ThemedText;
 
 use crate::components::assistant_message::AssistantMessageComponent;
+use crate::components::hooks_dialog::clean_text;
 use crate::components::status_indicator::{
     BranchSummaryStatusIndicator, CompactionStatusIndicator, CompactionStatusReason,
     RetryStatusIndicator, WorkingStatusIndicator,
@@ -63,6 +66,25 @@ use crate::components::tool_execution::ToolExecutionResult;
 use super::InteractiveMode;
 use super::extension_ui::widgets::editor_supports_embedded_status as is_embedded_status;
 use super::render::{AddMessageOptions, RenderOptions};
+
+struct HookStatusLine {
+    event: String,
+    message: String,
+}
+
+impl Component for HookStatusLine {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        vec![truncate_to_width_default(&self.message, width)]
+    }
+
+    fn handles_input(&self) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+}
 
 fn fg(color: ThemeColor, text: &str) -> String {
     kiana_theme::THEME
@@ -977,6 +999,44 @@ impl InteractiveMode {
                     crate::components::status_indicator::StatusIndicatorKind::Retry,
                 ));
                 self.request_render();
+            }
+            AgentSessionEvent::HookStarted {
+                hook_event,
+                status_message: Some(message),
+            } => {
+                let container = Rc::clone(&self.inner.borrow().status_container);
+                let mut status = container.borrow_mut();
+                // Keep the existing working, retry or compaction indicator in place.
+                if let Some(index) = status.children.iter().position(|child| {
+                    child
+                        .as_any()
+                        .is_some_and(|child| child.is::<HookStatusLine>())
+                }) {
+                    status.remove_child_at(index);
+                }
+                let message = clean_text(message);
+                if !message.trim().is_empty() {
+                    status.add_child(Box::new(HookStatusLine {
+                        event: hook_event.clone(),
+                        message,
+                    }));
+                }
+                drop(status);
+                self.request_render();
+            }
+            AgentSessionEvent::HookFinished { hook_event } => {
+                let container = Rc::clone(&self.inner.borrow().status_container);
+                let mut status = container.borrow_mut();
+                if let Some(index) = status.children.iter().position(|child| {
+                    child
+                        .as_any()
+                        .and_then(|child| child.downcast_ref::<HookStatusLine>())
+                        .is_some_and(|line| &line.event == hook_event)
+                }) {
+                    status.remove_child_at(index);
+                    drop(status);
+                    self.request_render();
+                }
             }
             AgentSessionEvent::HookNotification {
                 message,

@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/hooks_status_line.rs
+expression: "format!(\"Before [{original}]\\nHook started [{running}]\\nHook finished [{finished}]\",)"
+---
+Before [Working]
+Hook started [Working
+running linters]
+Hook finished [Working]

@@ -39,6 +39,7 @@ pub mod extension_input;
 pub mod extension_selector;
 pub mod first_time_setup;
 pub mod footer;
+pub mod hooks_dialog;
 pub mod index;
 pub mod login_dialog;
 pub mod markdown_transform;

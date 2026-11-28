@@ -128,7 +128,7 @@ kiana-resources     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kia
 kiana-session       -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-export, kiana-ext-api,
                     kiana-extensions, kiana-hooks, kiana-json, kiana-memory, kiana-permissions, kiana-resources, kiana-session-core,
                     kiana-theme, kiana-tools, kiana-tui
-kiana-hooks         -> kiana-json
+kiana-hooks         -> kiana-json, kiana-permissions
 kiana-memory        -> （无 workspace 依赖）
 kiana-interactive   -> kiana-agent-core, kiana-ai, kiana-builtin-extensions, kiana-config, kiana-core, kiana-export, kiana-ext-api,
                     kiana-extensions, kiana-permissions, kiana-resources, kiana-session, kiana-session-core, kiana-theme,
@@ -578,6 +578,12 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 工具调用优先采用显式指定的作用域 cwd，其次是 `ShellCwdState` 的当前目录，最后是构造时的 cwd。
 会话 cwd 超出允许根或已失效时重置为会话启动目录。`shell.persistCwd=false` 时每条命令独立处理目录变化。
 恢复会话时以会话记录的启动目录新建 cwd 状态。
+
+### 4.12 Hook 内容审批
+
+`hookTrust` 是 user settings 的新增顶层键，保存小写十六进制 SHA-256 哈希数组。
+哈希输入版本由 `TrustHasher::HASH_VERSION` 固定为 v1。旧设置无需迁移，缺省值为空信任集合。
+配置与规范输入字段见 [Hooks](docs/hooks.md)。
 
 ---
 

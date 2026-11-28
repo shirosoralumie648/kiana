@@ -35,6 +35,14 @@ impl InteractiveMode {
             self.show_warning("Usage: /permissions");
             return true;
         }
+        if text == "/hooks" {
+            self.show_hooks_selector();
+            return true;
+        }
+        if text.starts_with("/hooks ") {
+            self.show_warning("Usage: /hooks");
+            return true;
+        }
         if text == "/tasks" {
             self.show_tasks_selector();
             return true;
