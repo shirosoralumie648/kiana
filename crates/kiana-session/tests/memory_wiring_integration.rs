@@ -9,18 +9,28 @@
 
 mod common;
 
+use std::fs;
+use std::time::{Duration, SystemTime};
+
 use common::*;
-use kiana_agent_core::types::{AgentTool, AgentToolError, AgentToolResult, BoxFuture};
+use kiana_agent_core::types::{
+    AgentMessage, AgentTool, AgentToolError, AgentToolResult, BoxFuture,
+};
 use kiana_ai::providers::faux::{FauxResponseStep, faux_assistant_message};
-use kiana_ai::types::{TextContent, TextKind, ToolCall, ToolCallKind, UserContentBlock};
+use kiana_ai::types::{
+    Message, StopReason, TextContent, TextKind, ToolCall, ToolCallKind, UserContent,
+    UserContentBlock, UserMessage, UserRole,
+};
+use kiana_config::settings::SettingsManager;
 use kiana_config::settings::schema::Settings;
 use kiana_memory::{
-    MemoryConfig, MemoryEntryDraft, MemoryScope, MemoryService, MemoryStore, MemoryType,
-    ScopePaths, WriteBatch, WriteSource,
+    FileExtractionStore, MemoryConfig, MemoryEntryDraft, MemoryScope, MemoryService, MemoryStore,
+    MemoryType, ScopePaths, WriteBatch, WriteSource, read_audit,
 };
-use kiana_session::agent_session::PromptOptions;
+use kiana_session::agent_session::{ExtensionBindings, PromptOptions};
 use kiana_session::memory_wiring::MemoryWiringOptions;
-use serde_json::json;
+use kiana_session_core::session_manager::SessionManager;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 fn bypass_settings() -> Settings {
@@ -199,6 +209,30 @@ async fn memory_is_disabled_by_default_and_creates_no_directory() {
     .await;
 }
 
+#[tokio::test]
+async fn memory_invalid_settings_are_diagnosed() {
+    run(async {
+        let mut settings = Settings::default();
+        settings.extra.insert("memory".to_string(), json!(42));
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings),
+            ..Default::default()
+        })
+        .await;
+        assert!(!harness.session.memory_enabled());
+        let diagnostics = harness.session.settings_config_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic == "memory: expected boolean or object, got number; memory is disabled"
+            }),
+            "{diagnostics:?}"
+        );
+        assert!(!harness.temp_dir.path().join(".kiana/memory").exists());
+        harness.cleanup();
+    })
+    .await;
+}
+
 struct ProbeTool;
 
 impl kiana_agent_core::types::AgentToolExecute for ProbeTool {
@@ -253,6 +287,306 @@ fn probe_tool_call() -> ToolCall {
         namespace: None,
         arguments_error: None,
     }
+}
+
+fn default_memory_settings(writes: Value) -> Settings {
+    let mut settings = Settings::default();
+    settings
+        .extra
+        .insert("permissions".into(), json!({"mode": "default"}));
+    settings
+        .extra
+        .insert("memory".into(), json!({"enabled": true, "writes": writes}));
+    settings
+}
+
+fn project_memory_options(paths: &ScopePaths) -> MemoryWiringOptions {
+    MemoryWiringOptions {
+        enabled: true,
+        root: Some(paths.root.clone()),
+        ..Default::default()
+    }
+}
+
+fn add_memory_args(name: &str) -> Value {
+    json!({
+        "action": "add",
+        "name": name,
+        "description": "Release guidance",
+        "type": "project",
+        "body": "Fact: deploy on Tuesdays.\nWhy: team availability.\nHow to apply: use Tuesday releases.",
+    })
+}
+
+async fn run_memory_tool(
+    harness: &Harness,
+    call_id: &str,
+    args: Value,
+    has_entries: bool,
+) -> (bool, String) {
+    let tool_call = ToolCall {
+        kind_tool_call: ToolCallKind::ToolCall,
+        id: call_id.into(),
+        name: "memory".into(),
+        arguments: serde_json::from_value(args).unwrap(),
+        thought_signature: None,
+        namespace: None,
+        arguments_error: None,
+    };
+    let mut responses = Vec::new();
+    if has_entries {
+        responses.push(faux_text_response("[]"));
+    }
+    responses.extend([
+        faux_tool_response(tool_call, StopReason::ToolUse),
+        faux_text_response("done"),
+    ]);
+    harness.set_responses(responses);
+    harness
+        .session
+        .prompt("Update project memory".into(), PromptOptions::default())
+        .await
+        .unwrap();
+    let result = get_tool_result(harness, "memory");
+    assert_eq!(result.tool_call_id, call_id);
+    let is_error = result.is_error;
+    let text = get_message_text(&AgentMessage::Standard(Message::ToolResult(result)));
+    (is_error, text)
+}
+
+async fn bind_session_approval_ui(harness: &Harness) -> std::sync::Arc<ScriptedUi> {
+    let ui = ScriptedUi::new(
+        vec![Some("Always allow".into()), Some("This session".into())],
+        vec![],
+    );
+    harness
+        .session
+        .bind_extensions(ExtensionBindings {
+            ui_context: Some(ui.clone()),
+            ..Default::default()
+        })
+        .await;
+    ui
+}
+
+#[tokio::test]
+async fn allow_always_session_approves_subsequent_memory_writes() {
+    run(async {
+        let workspace = tempfile::tempdir().unwrap();
+        let agent_dir = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_str().unwrap().to_string();
+        let paths = ScopePaths::project_at(&cwd);
+        let settings_path = agent_dir.path().join("settings.json");
+        let settings = json!({
+            "permissions": {"mode": "default"},
+            "memory": {"enabled": true, "writes": {"rememberApproval": true}},
+        });
+        fs::write(&settings_path, settings.to_string()).unwrap();
+        // Backdate the fixture so even a rewrite with identical bytes changes its mtime.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&settings_path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+            .unwrap();
+        let original_bytes = fs::read(&settings_path).unwrap();
+        let original_mtime = fs::metadata(&settings_path).unwrap().modified().unwrap();
+        let settings_manager = || SettingsManager::create(&cwd, agent_dir.path().to_str().unwrap());
+
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(workspace),
+            settings_manager: Some(settings_manager()),
+            memory: Some(project_memory_options(&paths)),
+            ..Default::default()
+        })
+        .await;
+        let ui = bind_session_approval_ui(&harness).await;
+        let (is_error, text) =
+            run_memory_tool(&harness, "first", add_memory_args("first-note"), false).await;
+        assert!(!is_error, "{text}");
+        assert_eq!(ui.select_count(), 2);
+        assert_eq!(ui.select_options.lock().unwrap()[1], ["This session"]);
+        let (is_error, text) =
+            run_memory_tool(&harness, "second", add_memory_args("second-note"), true).await;
+        assert!(!is_error, "{text}");
+        assert_eq!(ui.select_count(), 2);
+
+        let index = fs::read_to_string(paths.root.join("MEMORY.md")).unwrap();
+        assert!(index.contains("<!-- revision: 2 -->"), "{index}");
+        assert!(
+            index.contains("first-note") && index.contains("second-note"),
+            "{index}"
+        );
+        assert!(paths.entry_path("first-note").is_file());
+        assert!(paths.entry_path("second-note").is_file());
+        harness.cleanup();
+
+        let Harness { temp_dir, .. } = harness;
+        let second_session = create_harness(HarnessOptions {
+            temp_dir: Some(temp_dir),
+            settings_manager: Some(settings_manager()),
+            memory: Some(project_memory_options(&paths)),
+            ..Default::default()
+        })
+        .await;
+        let ui = bind_session_approval_ui(&second_session).await;
+        let (is_error, text) = run_memory_tool(
+            &second_session,
+            "third",
+            add_memory_args("third-note"),
+            true,
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        assert_eq!(ui.select_count(), 2);
+        assert_eq!(fs::read(&settings_path).unwrap(), original_bytes);
+        assert_eq!(
+            fs::metadata(&settings_path).unwrap().modified().unwrap(),
+            original_mtime
+        );
+        second_session.cleanup();
+    })
+    .await;
+}
+
+async fn headless_memory_harness(writes: Value) -> (Harness, ScopePaths) {
+    let workspace = tempfile::tempdir().unwrap();
+    let paths = ScopePaths::project_at(workspace.path());
+    let harness = create_harness(HarnessOptions {
+        temp_dir: Some(workspace),
+        settings: Some(default_memory_settings(writes)),
+        memory: Some(project_memory_options(&paths)),
+        ..Default::default()
+    })
+    .await;
+    (harness, paths)
+}
+
+#[tokio::test]
+async fn memory_tool_fails_closed_without_ui() {
+    run(async {
+        let (harness, paths) = headless_memory_harness(json!({})).await;
+        let (is_error, text) = run_memory_tool(&harness, "add", add_memory_args("blocked-note"), false).await;
+        assert!(is_error, "{text}");
+        assert_eq!(text, concat!(
+            "memory write denied: memory write requires interactive approval, but no UI is available; ",
+            "allow this source via memory.writes.autoApproveSources or disable memory.writes.requireApproval",
+        ));
+        assert!(!paths.entry_path("blocked-note").exists());
+        harness.cleanup();
+    }).await;
+}
+
+fn assert_applied_add(paths: &ScopePaths, entry: &str, source: &str) {
+    assert!(paths.entry_path(entry).is_file());
+    assert!(read_audit(&paths.audit_path).unwrap().iter().any(|record| {
+        record.source == source
+            && record.outcome == "applied"
+            && record.op == "add"
+            && record.entry.as_deref() == Some(entry)
+    }));
+}
+
+#[tokio::test]
+async fn memory_tool_allowed_when_tool_source_auto_approved() {
+    run(async {
+        let (harness, paths) =
+            headless_memory_harness(json!({"autoApproveSources": ["extraction", "tool"]})).await;
+        let (is_error, text) =
+            run_memory_tool(&harness, "add", add_memory_args("auto-note"), false).await;
+        assert!(!is_error, "{text}");
+        assert_applied_add(&paths, "auto-note", "tool");
+        let (is_error, text) = run_memory_tool(
+            &harness,
+            "forget",
+            json!({"action": "forget", "id": "auto-note"}),
+            true,
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        assert!(!paths.entry_path("auto-note").exists());
+        assert!(read_audit(&paths.audit_path).unwrap().iter().any(|entry| {
+            entry.source == "tool" && entry.outcome == "applied" && entry.op == "forget"
+        }));
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn memory_tool_allowed_when_approval_not_required() {
+    run(async {
+        let (harness, paths) = headless_memory_harness(json!({"requireApproval": false})).await;
+        let (is_error, text) =
+            run_memory_tool(&harness, "add", add_memory_args("no-approval-note"), false).await;
+        assert!(!is_error, "{text}");
+        assert_applied_add(&paths, "no-approval-note", "tool");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn extraction_allowed_without_ui_by_default() {
+    run(async {
+        let workspace = tempfile::tempdir().unwrap();
+        let paths = ScopePaths::project_at(workspace.path());
+        let sessions = workspace.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let mut persisted = SessionManager::create(workspace.path().to_str().unwrap(), sessions.to_str(), None).unwrap();
+        persisted.append_message(AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text("Remember our Tuesday release cadence".into()),
+            timestamp: 1,
+        }))).unwrap();
+        persisted.append_message(AgentMessage::Standard(Message::Assistant(faux_assistant_message(
+            "We release on Tuesdays", Default::default(),
+        )))).unwrap();
+        let persisted_path = persisted.get_session_file().unwrap().to_string();
+        drop(persisted);
+        fs::OpenOptions::new().write(true).open(persisted_path).unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(workspace),
+            settings: Some(default_memory_settings(json!({}))),
+            memory: Some(MemoryWiringOptions {
+                auto_extract: true,
+                session_dir: Some(sessions),
+                ..project_memory_options(&paths)
+            }),
+            ..Default::default()
+        }).await;
+        let entry = json!({
+            "name": "release cadence",
+            "description": "Tuesday releases",
+            "type": "project",
+            "body": "Fact: release on Tuesdays.\nWhy: team availability.\nHow to apply: plan Tuesday releases.",
+        });
+        let mut operation = entry.clone();
+        operation["action"] = json!("upsert");
+        harness.set_responses(vec![
+            faux_text_response(json!({"memories": [entry]}).to_string()),
+            faux_text_response(json!({"operations": [operation]}).to_string()),
+        ]);
+
+        let extraction_state = FileExtractionStore::for_scope(&paths, MemoryConfig::default().lock_timeout);
+        let extraction_committed = tokio::time::timeout(Duration::from_secs(10), async {
+            while extraction_state.load().unwrap().watermark_ms == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        assert!(
+            extraction_committed.is_ok(),
+            "background extraction did not commit: {:?}, pending faux responses: {}",
+            extraction_state.load(),
+            harness.get_pending_response_count(),
+        );
+        assert_applied_add(&paths, "release-cadence", "extraction");
+        let index = fs::read_to_string(paths.root.join("MEMORY.md")).unwrap();
+        assert!(index.contains("<!-- revision: 1 -->"), "{index}");
+        harness.cleanup();
+    }).await;
 }
 
 /// I-04：同一个 run 内跨 tool turn 的每个 provider 请求都必须保留召回消息，且只保留

@@ -595,6 +595,12 @@ impl Core {
                     }
                 }
             }
+            // 会话内建 `memory` 工具对每条写入意图有独立的门状态机（autoApproveSources、
+            // requireApproval、Session 级 AllowAlways、无 UI 拒绝文案），因此通用入口保留
+            // 安全地板、显式 `Deny` 与 hook，把 `Ask` 交给 `MemoryToolExecute` 精细审批。
+            if self.memory.is_some() && request.tool_name == "memory" {
+                return None;
+            }
         }
         let reason = self
             .permission_refusal_inner(engine, request, decision)

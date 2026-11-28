@@ -641,8 +641,8 @@ pub trait ExtensionUiContext: Send + Sync {
         Box::pin(async move {
             // 标题必须包含工具名与实际命令/路径（`card_title`），否则用户是在盲批。
             let title = request.card_title();
-            // 没有可持久化作用域时（MCP destructive/open-world、`.git`/`.kiana` 安全确认）
-            // 不展示「Always allow」：选择后只会得到一个拒绝，属于误导。
+            // 默认卡策略为 MCP destructive/open-world 和 `.git`/`.kiana` 安全确认传入
+            // 空作用域列表。memory 工具自建卡片，可显式提供 Session 作用域。
             let mut options = vec!["Allow once".to_string()];
             if !request.always_scopes.is_empty() {
                 options.push("Always allow".to_string());

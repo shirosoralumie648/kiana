@@ -39,7 +39,7 @@ use kiana_ai::types::{
 };
 use kiana_ext_api::BoxFuture;
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
-use kiana_ext_api::ui::{PermissionCardChoice, PermissionCardRequest};
+use kiana_ext_api::ui::{PermissionCardChoice, PermissionCardRequest, PermissionScopeKind};
 use kiana_memory::{
     ConsolidationOperation, ConsolidationPlan, ExtractionDraft, ExtractionHooks, ExtractionJob,
     ExtractionOutcome, ExtractionStateStore, FileExtractionStore, ForgetReport, Manifest,
@@ -47,11 +47,13 @@ use kiana_memory::{
     MemoryScope, MemorySelector, MemoryService, MemorySession, MemoryType, MemoryWriteGate,
     NoHooks, Phase1Extractor, Phase2Consolidator, RawMemory, RecallCandidate, RecallReport,
     RecallSession, ScopePaths, SessionCandidate, SessionSource, SessionTranscript, SnapshotChange,
-    TranscriptMessage, WriteBatch, WriteIntent, WriteOpKind, WriteReport, WriteRequest,
-    WriteSource, now_millis, read_audit,
+    TranscriptMessage, WriteBatch, WriteIntent, WriteReport, WriteRequest, WriteSource, now_millis,
+    read_audit,
 };
 use kiana_permissions::{ActionKind, PermissionDecision, PermissionEngine, PermissionRequest};
 use serde_json::json;
+
+use crate::memory_config::{MemoryResolution, MemoryWritePolicy};
 
 /// 记忆接线的显式配置。
 ///
@@ -705,17 +707,43 @@ struct ScopePromptSnapshot {
 
 /// 可在运行期注入 [`SessionMemoryGate`] 的 gate 包装。
 struct PermissionGateSlot {
-    inner: Mutex<Option<Arc<SessionMemoryGate>>>,
+    inner: Mutex<GateState>,
+}
+
+#[derive(Clone)]
+enum GateState {
+    DenyUntilEngine,
+    Engine(Arc<SessionMemoryGate>),
+    Trusted,
+}
+
+impl GateState {
+    fn resolve(&self, request: &WriteRequest) -> GateResolution {
+        match self {
+            Self::Engine(gate) => gate.resolve(request),
+            state => {
+                if let Err(reason) = validate_explicit_ids(&request.intents) {
+                    return GateResolution::Denied { reason };
+                }
+                if matches!(state, Self::Trusted) {
+                    GateResolution::Allowed
+                } else {
+                    GateResolution::Denied {
+                        reason: "memory writes require the permission layer to be enabled"
+                            .to_string(),
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl MemoryWriteGate for PermissionGateSlot {
     fn authorize(&self, request: &WriteRequest) -> MemoryResult<()> {
-        let gate = lock(&self.inner).clone();
-        match gate {
-            Some(gate) => gate.authorize(request),
-            None => Err(MemoryError::PermissionDenied {
-                reason: "memory writes require the permission layer to be enabled".to_string(),
-            }),
+        let state = lock(&self.inner).clone();
+        match state {
+            GateState::Engine(gate) => gate.authorize(request),
+            state => state.resolve(request).into_result(),
         }
     }
 }
@@ -724,48 +752,59 @@ impl ScopeMemory {
     fn new(
         paths: ScopePaths,
         config: &MemoryConfig,
+        writes: &MemoryWritePolicy,
         permissions: Option<Arc<PermissionEngine>>,
         permissions_disabled: bool,
         cwd: &str,
     ) -> MemoryResult<Self> {
         let store = kiana_memory::MemoryStore::open(paths.clone(), config.clone())?;
-        let permission_gate = match (permissions, permissions_disabled) {
-            (Some(engine), false) => Some(Arc::new(SessionMemoryGate {
-                engine,
-                cwd: PathBuf::from(cwd),
-                paths: paths.clone(),
-                approved: Mutex::new(Vec::new()),
-            })),
-            _ => None,
+        let state = if permissions_disabled {
+            GateState::Trusted
+        } else {
+            GateState::DenyUntilEngine
         };
         let gate = Arc::new(PermissionGateSlot {
-            inner: Mutex::new(permission_gate),
+            inner: Mutex::new(state),
         });
         let service = MemoryService::new(store, Arc::clone(&gate) as Arc<dyn MemoryWriteGate>);
         let session = MemorySession::load(service.clone())?;
         let summary = service.store().read_summary()?;
-        Ok(Self {
+        let scope = Self {
             service,
             prompt: Mutex::new(ScopePromptSnapshot { session, summary }),
             paths,
             gate,
-        })
+        };
+        if let Some(engine) = permissions {
+            scope.enable_permission_gate(engine, cwd, writes);
+        }
+        Ok(scope)
     }
 
     /// 当前权限 gate（未启用时 `None`）。
     fn gate(&self) -> Option<Arc<SessionMemoryGate>> {
-        lock(&self.gate.inner).clone()
+        match &*lock(&self.gate.inner) {
+            GateState::Engine(gate) => Some(Arc::clone(gate)),
+            _ => None,
+        }
     }
 
     /// 权限引擎在会话构造之后才创建时（CLI `--permission-mode`），补上门禁。
-    fn enable_permission_gate(&self, engine: Arc<PermissionEngine>, cwd: &str) {
+    fn enable_permission_gate(
+        &self,
+        engine: Arc<PermissionEngine>,
+        cwd: &str,
+        writes: &MemoryWritePolicy,
+    ) {
         let mut slot = lock(&self.gate.inner);
-        if slot.is_none() {
-            *slot = Some(Arc::new(SessionMemoryGate {
+        if matches!(*slot, GateState::DenyUntilEngine) {
+            *slot = GateState::Engine(Arc::new(SessionMemoryGate {
                 engine,
                 cwd: PathBuf::from(cwd),
                 paths: self.paths.clone(),
+                writes: writes.clone(),
                 approved: Mutex::new(Vec::new()),
+                session_approvals: Mutex::new(Vec::new()),
             }));
         }
     }
@@ -794,13 +833,27 @@ impl ScopeMemory {
 }
 
 /// 一个 scope 的预检查结果。
-enum ScopeAuthorization {
-    /// 权限层允许（或已经登记过一次精确审批）。
+enum GateResolution {
+    /// 权限层和记忆写策略允许。
     Allowed,
     /// 需要交互式审批。
     NeedsApproval { reason: String },
     /// 拒绝。
     Denied { reason: String },
+}
+
+impl GateResolution {
+    fn into_result(self) -> MemoryResult<()> {
+        match self {
+            Self::Allowed => Ok(()),
+            Self::Denied { reason } => Err(MemoryError::PermissionDenied { reason }),
+            Self::NeedsApproval { reason } => Err(MemoryError::PermissionDenied {
+                reason: format!(
+                    "{reason} (interactive memory approval is required and was not completed)"
+                ),
+            }),
+        }
+    }
 }
 
 /// 会话级记忆运行时：project + user 两个 scope + 冻结快照 + 召回/模型状态。
@@ -809,6 +862,7 @@ pub(crate) struct SessionMemory {
     user: Option<ScopeMemory>,
     recall: Mutex<RecallSession>,
     config: MemoryConfig,
+    writes: MemoryWritePolicy,
     cwd: String,
     model: Mutex<Option<Arc<dyn MemoryModelBridge>>>,
     session_source: SessionFileSource,
@@ -817,8 +871,71 @@ pub(crate) struct SessionMemory {
 
 impl SessionMemory {
     /// 构造并加载 load-time 快照。`enabled == false` 时返回 `Ok(None)`。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Retain the explicit wiring constructor")
+    )]
     pub(crate) fn new(
         options: &MemoryWiringOptions,
+        cwd: &str,
+        permissions: Option<Arc<PermissionEngine>>,
+        permissions_disabled: bool,
+        project_trusted: bool,
+    ) -> MemoryResult<Option<Arc<Self>>> {
+        let config = MemoryConfig {
+            auto_extract: options.auto_extract,
+            ..MemoryConfig::default()
+        };
+        Self::new_with_config(
+            options,
+            &config,
+            &MemoryWritePolicy::default(),
+            cwd,
+            permissions,
+            permissions_disabled,
+            project_trusted,
+        )
+    }
+
+    /// 使用已解析的配置加载会话记忆，允许默认项目根目录。
+    pub fn new_resolved(
+        resolution: &MemoryResolution,
+        cwd: &str,
+        permissions: Option<Arc<PermissionEngine>>,
+        permissions_disabled: bool,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::new_resolved_with_project_trust(
+            resolution,
+            cwd,
+            permissions,
+            permissions_disabled,
+            true,
+        )
+    }
+
+    pub(crate) fn new_resolved_with_project_trust(
+        resolution: &MemoryResolution,
+        cwd: &str,
+        permissions: Option<Arc<PermissionEngine>>,
+        permissions_disabled: bool,
+        project_trusted: bool,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::new_with_config(
+            &resolution.options,
+            &resolution.config,
+            &resolution.writes,
+            cwd,
+            permissions,
+            permissions_disabled,
+            project_trusted,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn new_with_config(
+        options: &MemoryWiringOptions,
+        config: &MemoryConfig,
+        writes: &MemoryWritePolicy,
         cwd: &str,
         permissions: Option<Arc<PermissionEngine>>,
         permissions_disabled: bool,
@@ -831,15 +948,12 @@ impl SessionMemory {
             Some(root) => Some(ScopePaths::at_root(MemoryScope::Project, root.clone())),
             None => project_trusted.then(|| ScopePaths::project_at(cwd)),
         };
-        let config = MemoryConfig {
-            auto_extract: options.auto_extract,
-            ..MemoryConfig::default()
-        };
         let project = paths
             .map(|paths| {
                 ScopeMemory::new(
                     paths,
-                    &config,
+                    config,
+                    writes,
                     permissions.clone(),
                     permissions_disabled,
                     cwd,
@@ -854,7 +968,8 @@ impl SessionMemory {
             match user_paths {
                 Some(user_paths) => match ScopeMemory::new(
                     user_paths,
-                    &config,
+                    config,
+                    writes,
                     permissions.clone(),
                     permissions_disabled,
                     cwd,
@@ -885,7 +1000,8 @@ impl SessionMemory {
             project,
             user,
             recall: Mutex::new(RecallSession::new()),
-            config,
+            config: config.clone(),
+            writes: writes.clone(),
             cwd: cwd.to_string(),
             model: Mutex::new(None),
             session_source: SessionFileSource::new(session_dir, Some(cwd.to_string())),
@@ -1024,7 +1140,7 @@ impl SessionMemory {
     /// 权限引擎在会话构造之后才创建时，为两个 scope 补上写入门禁。
     pub(crate) fn enable_permission_gate(&self, engine: Arc<PermissionEngine>, cwd: &str) {
         for scope in self.project.iter().chain(self.user.iter()) {
-            scope.enable_permission_gate(Arc::clone(&engine), cwd);
+            scope.enable_permission_gate(Arc::clone(&engine), cwd, &self.writes);
         }
     }
 
@@ -1038,23 +1154,8 @@ impl SessionMemory {
         if let Ok(scope) = self.scope(request.scope)
             && let Some(gate) = scope.gate()
         {
-            lock(&gate.approved).push((request.scope, request.source, request.intents.clone()));
+            lock(&gate.approved).push(request.clone());
         }
-    }
-
-    /// 对一批写入做权限预检查（不消费审批 token）。
-    fn authorize(&self, request: &WriteRequest) -> ScopeAuthorization {
-        let Ok(scope) = self.scope(request.scope) else {
-            return ScopeAuthorization::Denied {
-                reason: "requested memory scope is not available".to_string(),
-            };
-        };
-        let Some(gate) = scope.gate() else {
-            return ScopeAuthorization::Denied {
-                reason: "memory writes require the permission layer to be enabled".to_string(),
-            };
-        };
-        gate.evaluate(request)
     }
 
     /// 工具/审批层唯一的写入口。
@@ -1073,16 +1174,15 @@ impl SessionMemory {
         scope: MemoryScope,
         batch: &WriteBatch,
         source: WriteSource,
-    ) -> MemoryResult<(WriteRequest, ScopeAuthorization)> {
-        let request = self
-            .scope(scope)?
-            .service
-            .authorization_request(batch, source);
-        let authorization = self.authorize(&request);
+    ) -> MemoryResult<(WriteRequest, GateResolution)> {
+        let memory = self.scope(scope)?;
+        let request = memory.service.authorization_request(batch, source);
+        let state = lock(&memory.gate.inner).clone();
+        let authorization = state.resolve(&request);
         Ok((request, authorization))
     }
 
-    /// 遗忘入口（工具调用使用 `WriteSource::User`；审批层可传 `Approval`）。
+    /// 遗忘入口（工具调用使用 `WriteSource::Tool`）。
     pub(crate) fn forget(
         &self,
         scope: MemoryScope,
@@ -1240,32 +1340,49 @@ impl std::fmt::Debug for SessionMemory {
 // permission gate
 // ---------------------------------------------------------------------------
 
-/// `MemoryWriteGate` 的权限层实现。
-///
-/// 每个 `WriteIntent` 单独评估；`Deny` 永远优先。`Ask` 不能在这里弹 UI（trait 是同步
-/// 的），因此只有在 `approved` 里登记过精确 intent 集合时才放行，否则返回
-/// `PermissionDenied`。memory 工具在调用 `apply` 之前通过 `permission_card` 完成审批并
-/// 登记 token；RPC/print/无 UI 路径 fail-closed。
+fn validate_explicit_ids(intents: &[WriteIntent]) -> Result<(), String> {
+    for id in intents.iter().filter_map(|intent| intent.id.as_deref()) {
+        if !kiana_memory::is_valid_id(id) {
+            return Err(format!("invalid memory entry id: {id}"));
+        }
+    }
+    Ok(())
+}
+
+/// 检查各写入意图，再按来源和会话审批处理引擎返回的 `Ask`。
 struct SessionMemoryGate {
     engine: Arc<PermissionEngine>,
     cwd: PathBuf,
     paths: ScopePaths,
-    approved: Mutex<Vec<(MemoryScope, WriteSource, Vec<WriteIntent>)>>,
+    writes: MemoryWritePolicy,
+    approved: Mutex<Vec<WriteRequest>>,
+    session_approvals: Mutex<Vec<(MemoryScope, WriteSource)>>,
 }
 
 impl SessionMemoryGate {
-    fn evaluate(&self, request: &WriteRequest) -> ScopeAuthorization {
-        {
-            let approved = lock(&self.approved);
-            if approved.iter().any(|entry| {
-                entry.0 == request.scope && entry.1 == request.source && entry.2 == request.intents
-            }) {
-                return ScopeAuthorization::Allowed;
-            }
+    fn record_session_approval(&self, scope: MemoryScope, source: WriteSource) {
+        let mut approvals = lock(&self.session_approvals);
+        if !approvals.contains(&(scope, source)) {
+            approvals.push((scope, source));
         }
+    }
+
+    fn resolve(&self, request: &WriteRequest) -> GateResolution {
+        if let Err(reason) = validate_explicit_ids(&request.intents) {
+            return GateResolution::Denied { reason };
+        }
+        let mut first_ask = None;
         for intent in &request.intents {
             let path = match &intent.id {
-                Some(id) => self.paths.entry_path(id),
+                Some(id) => {
+                    let path = self.paths.entry_path(id);
+                    if !path.starts_with(&self.paths.topics_dir) {
+                        return GateResolution::Denied {
+                            reason: format!("invalid memory entry id: {id}"),
+                        };
+                    }
+                    path
+                }
                 None => self.paths.topics_dir.clone(),
             };
             let permission = PermissionRequest {
@@ -1292,37 +1409,44 @@ impl SessionMemoryGate {
             match self.engine.evaluate(&permission) {
                 PermissionDecision::Allow { .. } => {}
                 PermissionDecision::Deny { reason } => {
-                    return ScopeAuthorization::Denied { reason };
+                    return GateResolution::Denied { reason };
                 }
                 PermissionDecision::Ask { reason, .. } => {
-                    return ScopeAuthorization::NeedsApproval { reason };
+                    first_ask.get_or_insert(reason);
                 }
             }
         }
-        ScopeAuthorization::Allowed
+        let Some(reason) = first_ask else {
+            return GateResolution::Allowed;
+        };
+        let source = request.source;
+        if (source == WriteSource::Extraction && self.writes.auto_approve_extraction)
+            || (source == WriteSource::Tool && self.writes.auto_approve_tool)
+            || !self.writes.require_approval
+            || lock(&self.session_approvals).contains(&(request.scope, source))
+            || source == WriteSource::Approval
+        {
+            GateResolution::Allowed
+        } else {
+            GateResolution::NeedsApproval { reason }
+        }
     }
 }
 
 impl MemoryWriteGate for SessionMemoryGate {
     fn authorize(&self, request: &WriteRequest) -> MemoryResult<()> {
-        {
+        let resolution = self.resolve(request);
+        let exact_approval = {
             let mut approved = lock(&self.approved);
-            if let Some(index) = approved.iter().position(|entry| {
-                entry.0 == request.scope && entry.1 == request.source && entry.2 == request.intents
-            }) {
-                approved.remove(index);
-                return Ok(());
-            }
+            approved
+                .iter()
+                .position(|entry| entry == request)
+                .map(|index| approved.remove(index))
+        };
+        if matches!(resolution, GateResolution::NeedsApproval { .. }) && exact_approval.is_some() {
+            return Ok(());
         }
-        match self.evaluate(request) {
-            ScopeAuthorization::Allowed => Ok(()),
-            ScopeAuthorization::Denied { reason } => Err(MemoryError::PermissionDenied { reason }),
-            ScopeAuthorization::NeedsApproval { reason } => Err(MemoryError::PermissionDenied {
-                reason: format!(
-                    "{reason} (interactive memory approval is required and was not completed)"
-                ),
-            }),
-        }
+        resolution.into_result()
     }
 }
 
@@ -1527,17 +1651,15 @@ impl MemoryToolExecute {
                     .get("reason")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("forgotten by tool call");
-                let request = WriteRequest {
+                let source = WriteSource::Tool;
+                let (request, authorization) = self.memory.write_authorization(
                     scope,
-                    source: WriteSource::User,
-                    intents: vec![WriteIntent {
-                        kind: WriteOpKind::Remove,
-                        id: Some(id.clone()),
-                        name: None,
-                    }],
-                };
-                self.approve_if_needed(&request, &ctx).await?;
-                let report = self.memory.forget(scope, &id, reason, WriteSource::User)?;
+                    &WriteBatch::new().remove(&id),
+                    source,
+                )?;
+                self.approve_if_needed(&request, authorization, &ctx)
+                    .await?;
+                let report = self.memory.forget(scope, &id, reason, source)?;
                 Ok(format!(
                     "Forgot {} entr{} (revision {}).",
                     report.removed.len(),
@@ -1618,20 +1740,21 @@ impl MemoryToolExecute {
         source: WriteSource,
         ctx: &Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
     ) -> MemoryResult<WriteReport> {
-        let (request, _) = self.memory.write_authorization(scope, &batch, source)?;
-        self.approve_if_needed(&request, ctx).await?;
+        let (request, authorization) = self.memory.write_authorization(scope, &batch, source)?;
+        self.approve_if_needed(&request, authorization, ctx).await?;
         self.memory.apply(scope, batch, source)
     }
 
     async fn approve_if_needed(
         &self,
         request: &WriteRequest,
+        authorization: GateResolution,
         ctx: &Arc<dyn kiana_ext_api::types::ExtensionToolContextApi>,
     ) -> MemoryResult<()> {
-        match self.memory.authorize(request) {
-            ScopeAuthorization::Allowed => Ok(()),
-            ScopeAuthorization::Denied { reason } => Err(MemoryError::PermissionDenied { reason }),
-            ScopeAuthorization::NeedsApproval { reason } => {
+        match authorization {
+            GateResolution::Allowed => Ok(()),
+            GateResolution::Denied { reason } => Err(MemoryError::PermissionDenied { reason }),
+            GateResolution::NeedsApproval { reason } => {
                 let card = PermissionCardRequest {
                     tool_name: "memory".to_string(),
                     args: json!({
@@ -1645,31 +1768,46 @@ impl MemoryToolExecute {
                     }),
                     cwd: self.memory.cwd.clone(),
                     decision_reason: reason,
-                    // 一次性批准：gate 的 token 只绑定这一组精确 intent。
-                    always_scopes: Vec::new(),
+                    always_scopes: if self.memory.writes.remember_approval {
+                        vec![PermissionScopeKind::Session]
+                    } else {
+                        Vec::new()
+                    },
                     dangerous: false,
                 };
                 let ctx = Arc::clone(ctx);
                 let choice = crate::agent_session::run_on_session_thread(async move {
-                    ctx.ui().permission_card(card).await
+                    if ctx.has_ui() {
+                        ctx.ui().permission_card(card).await
+                    } else {
+                        None
+                    }
                 })
                 .await
                 .flatten();
                 match choice {
-                    Some(
-                        PermissionCardChoice::AllowOnce | PermissionCardChoice::AllowAlways(_),
-                    ) => {
+                    Some(PermissionCardChoice::AllowOnce) => {
+                        self.memory.approve_write(request);
+                        Ok(())
+                    }
+                    Some(PermissionCardChoice::AllowAlways(scope)) => {
+                        if scope != PermissionScopeKind::Session {
+                            eprintln!("kiana: memory approval scope {scope:?} is limited to the current session");
+                        }
+                        if let Some(gate) = self.memory.scope(request.scope)?.gate() {
+                            gate.record_session_approval(request.scope, request.source);
+                        }
                         self.memory.approve_write(request);
                         Ok(())
                     }
                     Some(PermissionCardChoice::Reject { reason }) => {
                         Err(MemoryError::PermissionDenied {
                             reason: reason
-                                .unwrap_or_else(|| "memory write rejected by the user".to_string()),
+                                .unwrap_or_else(|| "memory approval was cancelled".to_string()),
                         })
                     }
                     None => Err(MemoryError::PermissionDenied {
-                        reason: "memory approval was cancelled".to_string(),
+                        reason: "memory write requires interactive approval, but no UI is available; allow this source via memory.writes.autoApproveSources or disable memory.writes.requireApproval".to_string(),
                     }),
                 }
             }
@@ -1762,7 +1900,8 @@ fn text_result(text: impl Into<String>) -> AgentToolResult<JsonValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiana_permissions::{PermissionMode, PermissionPolicy};
+    use kiana_memory::WriteOpKind;
+    use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -1782,13 +1921,14 @@ mod tests {
         let temp = tempdir().expect("temp");
         let cwd = temp.path().to_string_lossy().into_owned();
         let paths = ScopePaths::project_at(&cwd);
-        let scope =
-            ScopeMemory::new(paths, &MemoryConfig::default(), None, false, &cwd).expect("scope");
+        let writes = MemoryWritePolicy::default();
+        let scope = ScopeMemory::new(paths, &MemoryConfig::default(), &writes, None, false, &cwd)
+            .expect("scope");
         assert!(
             scope.gate().is_none(),
             "构造时没有引擎，槽位应为空而不是固化 deny-all"
         );
-        scope.enable_permission_gate(bypass_engine(temp.path()), &cwd);
+        scope.enable_permission_gate(bypass_engine(temp.path()), &cwd, &writes);
         let gate = scope.gate().expect("gate installed");
         let request = WriteRequest {
             scope: MemoryScope::Project,
@@ -1822,6 +1962,192 @@ mod tests {
             PermissionMode::Default,
             cwd,
         )))
+    }
+
+    fn engine_with_denied_path(cwd: &Path, path: &Path) -> Arc<PermissionEngine> {
+        Arc::new(PermissionEngine::new(
+            PermissionPolicy::new(PermissionMode::Default, cwd).with_rule(
+                PermissionRule::path(path, RuleDecision::Deny)
+                    .with_reason(format!("memory path blocked: {}", path.display())),
+            ),
+        ))
+    }
+
+    #[test]
+    fn deny_rule_wins_over_auto_approve() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let paths = ScopePaths::project_at(cwd);
+        let blocked_path = paths.entry_path("blocked");
+        let resolution = MemoryResolution {
+            enabled: true,
+            options: options(&paths.root),
+            config: MemoryConfig::default(),
+            writes: MemoryWritePolicy::default(),
+            diagnostics: Vec::new(),
+        };
+        let memory = SessionMemory::new_resolved(
+            &resolution,
+            cwd,
+            Some(engine_with_denied_path(dir.path(), &blocked_path)),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let add = WriteBatch::new().add(MemoryEntryDraft::new(
+            "aaa",
+            "release cadence",
+            MemoryType::Project,
+            "body",
+        ));
+        let scope = MemoryScope::Project;
+        assert!(matches!(
+            memory
+                .write_authorization(scope, &add, WriteSource::Tool)
+                .unwrap()
+                .1,
+            GateResolution::NeedsApproval { .. }
+        ));
+        let batch = add.replace(
+            "blocked",
+            MemoryEntryDraft::new("blocked", "release cadence", MemoryType::Project, "body"),
+        );
+        let (request, authorization) = memory
+            .write_authorization(scope, &batch, WriteSource::Extraction)
+            .unwrap();
+        assert!(
+            matches!(authorization, GateResolution::Denied { reason } if reason.contains("blocked.md"))
+        );
+
+        // Session approval and an exact token cannot override a Deny at apply time.
+        memory
+            .scope(scope)
+            .unwrap()
+            .gate()
+            .unwrap()
+            .record_session_approval(scope, WriteSource::Extraction);
+        memory.approve_write(&request);
+        let error = memory
+            .apply(scope, batch, WriteSource::Extraction)
+            .unwrap_err();
+        assert!(
+            matches!(error, MemoryError::PermissionDenied { reason } if reason.contains("blocked.md"))
+        );
+        assert!(!blocked_path.exists());
+        assert!(!paths.entry_path("aaa").exists());
+        assert!(
+            memory
+                .audit(scope)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.outcome != "applied")
+        );
+    }
+
+    #[test]
+    fn invalid_memory_id_is_denied_before_engine() {
+        for (engine_enabled, permissions_disabled) in [(true, false), (false, false), (false, true)]
+        {
+            let dir = tempdir().unwrap();
+            let root = dir.path().join(".kiana/memory");
+            let memory = SessionMemory::new(
+                &options(&root),
+                dir.path().to_str().unwrap(),
+                engine_enabled.then(|| default_engine(dir.path())),
+                permissions_disabled,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let scope = MemoryScope::Project;
+            let long_id = "a".repeat(65);
+            for id in ["../../evil", "a/b", "UPPER", "", &long_id] {
+                let batch = WriteBatch::new().replace(
+                    id,
+                    MemoryEntryDraft::new("valid-name", "description", MemoryType::Project, "body"),
+                );
+                let expected = format!("invalid memory entry id: {id}");
+                let (_, authorization) = memory
+                    .write_authorization(scope, &batch, WriteSource::Tool)
+                    .unwrap();
+                assert!(
+                    matches!(authorization, GateResolution::Denied { reason } if reason == expected)
+                );
+                let error = memory.apply(scope, batch, WriteSource::Tool).unwrap_err();
+                assert!(
+                    matches!(error, MemoryError::PermissionDenied { reason } if reason == expected)
+                );
+            }
+            assert!(!dir.path().join(".kiana/evil.md").exists());
+            assert!(!dir.path().join("evil.md").exists());
+            assert!(
+                std::fs::read_dir(root.join("topics"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            assert!(
+                memory
+                    .audit(scope)
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry.outcome == "rejected")
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_writes_when_permissions_disabled_are_audited_and_redacted() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let paths = ScopePaths::project_at(cwd);
+        let memory = SessionMemory::new(&options(&paths.root), cwd, None, true, true)
+            .unwrap()
+            .unwrap();
+        // Injecting an engine later must leave a Trusted slot in place.
+        memory.enable_permission_gate(read_only_engine(dir.path()), cwd);
+        let secret = format!("sk-ant-api03-{}", "A".repeat(40));
+        let batch = WriteBatch::new().add(MemoryEntryDraft::new(
+            "redaction",
+            "test redaction",
+            MemoryType::User,
+            format!("Example credential: {secret}"),
+        ));
+        let scope = MemoryScope::Project;
+        memory.apply(scope, batch, WriteSource::Tool).unwrap();
+        let body = std::fs::read_to_string(paths.entry_path("redaction")).unwrap();
+        assert!(body.contains("[REDACTED_API_KEY]"));
+        assert!(!body.contains(&secret));
+        assert!(memory.audit(scope).unwrap().iter().any(|entry| {
+            entry.source == "tool" && entry.outcome == "applied" && entry.redactions >= 1
+        }));
+    }
+
+    #[test]
+    fn memory_writes_fail_closed_without_engine() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let paths = ScopePaths::project_at(cwd);
+        let memory = SessionMemory::new(&options(&paths.root), cwd, None, false, true)
+            .unwrap()
+            .unwrap();
+        let scope = MemoryScope::Project;
+        let batch = WriteBatch::new().add(MemoryEntryDraft::new(
+            "cadence",
+            "release cadence",
+            MemoryType::User,
+            "body",
+        ));
+        let error = memory
+            .apply(scope, batch.clone(), WriteSource::Tool)
+            .unwrap_err();
+        assert!(matches!(error, MemoryError::PermissionDenied { reason }
+            if reason == "memory writes require the permission layer to be enabled"));
+        assert!(!paths.entry_path("cadence").exists());
+
+        memory.enable_permission_gate(bypass_engine(dir.path()), cwd);
+        memory.apply(scope, batch, WriteSource::Tool).unwrap();
+        assert!(paths.entry_path("cadence").is_file());
     }
 
     struct FixedBridge {
@@ -2283,7 +2609,7 @@ mod tests {
             .write_authorization(MemoryScope::Project, &batch, WriteSource::Tool)
             .unwrap();
         assert!(
-            matches!(authorization, ScopeAuthorization::NeedsApproval { .. }),
+            matches!(authorization, GateResolution::NeedsApproval { .. }),
             "default mode must ask before writing under .kiana"
         );
 
@@ -2305,9 +2631,13 @@ mod tests {
         // 审批 token 只对完全相同的 scope/source/intents 生效，且消费一次。
         memory.approve_write(&request);
         memory
-            .apply(MemoryScope::Project, batch, WriteSource::Tool)
+            .apply(MemoryScope::Project, batch.clone(), WriteSource::Tool)
             .expect("approved write");
         assert_eq!(memory.list_entries(MemoryScope::Project).unwrap().len(), 1);
+        assert!(matches!(
+            memory.apply(MemoryScope::Project, batch, WriteSource::Tool),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
 
         let another = WriteBatch::new().add(MemoryEntryDraft::new(
             "second-entry",
@@ -2324,7 +2654,17 @@ mod tests {
         );
     }
 
-    struct PhaseBridge;
+    struct PhaseBridge {
+        include_summary: bool,
+    }
+
+    impl Default for PhaseBridge {
+        fn default() -> Self {
+            Self {
+                include_summary: true,
+            }
+        }
+    }
 
     impl MemoryModelBridge for PhaseBridge {
         fn complete<'a>(
@@ -2334,10 +2674,23 @@ mod tests {
             _max_tokens: u64,
         ) -> BoxFuture<'a, Result<String, String>> {
             Box::pin(async move {
-                if system.contains("Consolidate") {
-                    Ok(r#"{"operations":[{"action":"upsert","name":"deployment policy","description":"release cadence","type":"project","body":"Fact: deploy on Tuesdays.\nWhy: team availability.\nHow to apply: use Tuesday releases.","source_key":"sess-1:0-1"}],"synopsis":"Tuesday releases"}"#.to_string())
+                let synopsis = if self.include_summary {
+                    "Tuesday releases"
                 } else {
-                    Ok(r#"{"memories":[{"name":"deployment policy","description":"release cadence","type":"project","body":"Fact: deploy on Tuesdays.\nWhy: team availability.\nHow to apply: use Tuesday releases.","source_key":"sess-1:0-1"}],"synopsis":"Tuesday releases"}"#.to_string())
+                    ""
+                };
+                let mut entry = json!({
+                    "name": "deployment policy",
+                    "description": "release cadence",
+                    "type": "project",
+                    "body": "Fact: deploy on Tuesdays.\nWhy: team availability.\nHow to apply: use Tuesday releases.",
+                    "source_key": "sess-1:0-1",
+                });
+                if system.contains("Consolidate") {
+                    entry["action"] = json!("upsert");
+                    Ok(json!({"operations": [entry], "synopsis": synopsis}).to_string())
+                } else {
+                    Ok(json!({"memories": [entry], "synopsis": synopsis}).to_string())
                 }
             })
         }
@@ -2377,6 +2730,100 @@ mod tests {
         }
     }
 
+    async fn extract_under_default_permissions(
+        cwd: &Path,
+        paths: &ScopePaths,
+        auto_approve_extraction: bool,
+    ) -> ExtractionOutcome {
+        let sessions = cwd.join("sessions");
+        write_session(&sessions, "sess-1", None, cwd.to_str().unwrap());
+        let resolution = MemoryResolution {
+            enabled: true,
+            options: extraction_options(&paths.root, &sessions),
+            config: MemoryConfig {
+                auto_extract: true,
+                ..MemoryConfig::default()
+            },
+            writes: MemoryWritePolicy {
+                auto_approve_extraction,
+                ..MemoryWritePolicy::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let memory = SessionMemory::new_resolved(
+            &resolution,
+            cwd.to_str().unwrap(),
+            Some(default_engine(cwd)),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        // The control group isolates rejection of the batch. The job handles a
+        // separate summary write error as an Err rather than a Failed outcome.
+        memory.set_model_bridge(Arc::new(PhaseBridge {
+            include_summary: auto_approve_extraction,
+        }));
+        memory
+            .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn extraction_auto_approves_protected_project_paths() {
+        let dir = tempdir().unwrap();
+        let paths = ScopePaths::project_at(dir.path());
+        let outcome = extract_under_default_permissions(dir.path(), &paths, true).await;
+        assert_eq!(
+            outcome.status,
+            kiana_memory::ExtractionStatus::Extracted,
+            "{outcome:?}"
+        );
+        assert!(outcome.entries_written >= 1);
+        assert!(outcome.errors.is_empty(), "{outcome:?}");
+        assert!(paths.entry_path("deployment-policy").is_file());
+        assert!(paths.root.join("memory_summary.md").is_file());
+        let index = std::fs::read_to_string(paths.root.join("MEMORY.md")).unwrap();
+        assert!(index.contains("<!-- revision: 1 -->"), "{index}");
+        assert!(read_audit(&paths.audit_path).unwrap().iter().any(|entry| {
+            entry.source == "extraction"
+                && entry.outcome == "applied"
+                && matches!(entry.op.as_str(), "add" | "replace" | "remove" | "patch")
+        }));
+    }
+
+    #[tokio::test]
+    async fn extraction_denied_when_auto_approve_disabled() {
+        let dir = tempdir().unwrap();
+        let paths = ScopePaths::project_at(dir.path());
+        let outcome = extract_under_default_permissions(dir.path(), &paths, false).await;
+        assert_eq!(
+            outcome.status,
+            kiana_memory::ExtractionStatus::Failed,
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.entries_written, 0);
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.contains("interactive memory approval")),
+            "{outcome:?}"
+        );
+        assert!(
+            std::fs::read_dir(&paths.topics_dir)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(
+            read_audit(&paths.audit_path)
+                .unwrap()
+                .iter()
+                .any(|entry| { entry.source == "extraction" && entry.outcome == "rejected" })
+        );
+    }
+
     #[tokio::test]
     async fn extraction_runs_from_persisted_sessions_and_is_idempotent() {
         let dir = tempdir().unwrap();
@@ -2393,7 +2840,7 @@ mod tests {
         )
         .unwrap()
         .expect("memory enabled");
-        memory.set_model_bridge(Arc::new(PhaseBridge));
+        memory.set_model_bridge(Arc::new(PhaseBridge::default()));
 
         let outcome = memory
             .run_extraction_at(now_millis() + 600_000, None, &NoHooks)
@@ -2444,7 +2891,7 @@ mod tests {
         )
         .unwrap()
         .expect("memory enabled");
-        memory.set_model_bridge(Arc::new(PhaseBridge));
+        memory.set_model_bridge(Arc::new(PhaseBridge::default()));
         let outcome = memory
             .run_extraction_at(now_millis() + 600_000, Some("current"), &NoHooks)
             .await
@@ -2570,7 +3017,7 @@ mod tests {
         )
         .unwrap()
         .expect("memory enabled");
-        memory.set_model_bridge(Arc::new(PhaseBridge));
+        memory.set_model_bridge(Arc::new(PhaseBridge::default()));
         let crash = CrashOnce {
             calls: std::sync::atomic::AtomicUsize::new(0),
         };

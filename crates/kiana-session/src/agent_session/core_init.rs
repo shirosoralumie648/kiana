@@ -235,17 +235,28 @@ impl Core {
         let project_trusted = settings_manager.is_project_trusted();
         let memory_options = &memory_resolution.options;
         let mut memory_diagnostics = Vec::new();
-        if memory_options.enabled && memory_options.root.is_none() && !project_trusted {
-            memory_diagnostics
-                .push("project memory skipped because project is not trusted".to_string());
-        }
-        let memory = match SessionMemory::new(
-            memory_options,
-            &cwd,
-            permissions.clone(),
-            permissions_disabled,
-            project_trusted,
-        ) {
+        let skip_project_memory = memory_options.root.is_none() && !project_trusted;
+        let memory_result = if skip_project_memory {
+            if memory_options.enabled {
+                memory_diagnostics
+                    .push("project memory skipped because project is not trusted".to_string());
+            }
+            SessionMemory::new_resolved_with_project_trust(
+                &memory_resolution,
+                &cwd,
+                permissions.clone(),
+                permissions_disabled,
+                project_trusted,
+            )
+        } else {
+            SessionMemory::new_resolved(
+                &memory_resolution,
+                &cwd,
+                permissions.clone(),
+                permissions_disabled,
+            )
+        };
+        let memory = match memory_result {
             Ok(memory) => memory,
             Err(error) => {
                 memory_diagnostics.push(format!("memory disabled: {error}"));
