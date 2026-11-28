@@ -1,0 +1,5 @@
+---
+source: crates/kiana-coding-agent/tests/memory_cli.rs
+expression: normalized
+---
+{"scope":"project","path":"[TMP]/workspace/.kiana/memory/topics/deploy-rule.md","bytes":100,"entry":{"id":"deploy-rule","name":"Deploy Rule","description":"Production rollout guidance","type":"feedback","revision":1,"body":"Never deploy on Fridays.\n\n**Why:** Weekend support is limited.\n\n**How to apply:** 部署前检查。"}}

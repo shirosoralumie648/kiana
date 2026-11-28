@@ -106,6 +106,7 @@ pub mod credential_store_factory;
 pub mod cron;
 pub mod doctor;
 pub mod ide;
+pub mod memory_cli;
 pub mod migrations;
 pub mod package_manager_cli;
 pub mod sdk_exports;

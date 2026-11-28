@@ -1,0 +1,5 @@
+---
+source: crates/kiana-coding-agent/tests/memory_cli.rs
+expression: normalized
+---
+{"scopes":[{"scope":"project","root":"[TMP]/workspace/.kiana/memory","exists":true,"revision":1,"entries":[{"id":"deploy-rule","name":"Deploy Rule","description":"Production rollout guidance","type":"feedback","path":"[TMP]/workspace/.kiana/memory/topics/deploy-rule.md","bytes":100},{"id":"on-call-notes","name":"On-call Notes","description":"Incident handoff","type":"project","path":"[TMP]/workspace/.kiana/memory/topics/on-call-notes.md","bytes":111}]},{"scope":"user","root":"[TMP]/user-memory","exists":true,"revision":1,"entries":[{"id":"editor-preference","name":"Editor Preference","description":"Preferred editor","type":"user","path":"[TMP]/user-memory/topics/editor-preference.md","bytes":47}]}]}

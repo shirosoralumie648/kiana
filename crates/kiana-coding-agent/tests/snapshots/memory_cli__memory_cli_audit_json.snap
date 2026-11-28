@@ -1,0 +1,5 @@
+---
+source: crates/kiana-coding-agent/tests/memory_cli.rs
+expression: normalized
+---
+{"scope":"project","records":[{"version":1,"ts_ms":0,"scope":"project","source":"user","op":"add","entry":"on-call-notes","name":"On-call Notes","outcome":"applied","reason":null,"revision":1,"redactions":0},{"version":1,"ts_ms":0,"scope":"project","source":"user","op":"add","entry":"deploy-rule","name":"Deploy Rule","outcome":"applied","reason":null,"revision":1,"redactions":0}]}

@@ -1890,22 +1890,22 @@ fn report_settings_errors(
 
 /// `createCommandSettingsManager` 的结果：已完成项目信任决策的设置管理器，以及在信任
 /// 解析期间收集、需要由调用方打印的警告（单个扩展加载失败、扩展报告的错误等）。
-struct CommandSettingsResult {
-    settings_manager: SettingsManager,
+pub(crate) struct CommandSettingsResult {
+    pub(crate) settings_manager: SettingsManager,
     project_trust_warnings: Vec<String>,
 }
 
 /// `createCommandSettingsManager` 的输入。
 ///
-/// `use_saved_project_trust_only` 为 true 时（仅 `update`）只读信任存储，不加载扩展、
+/// `use_saved_project_trust_only` 为 true 时只读信任存储，不加载扩展、
 /// 不弹提示；否则走完整的 `resolve_project_trusted` 流程。`project_trust_override`
 /// 来自 `--approve/--no-approve`：`Some` 时直接作为结果，且不写入信任存储。
-struct CommandSettingsOptions {
-    cwd: String,
-    agent_dir: String,
-    project_trust_override: Option<bool>,
-    use_saved_project_trust_only: bool,
-    extension_factories: Vec<InlineExtension>,
+pub(crate) struct CommandSettingsOptions {
+    pub(crate) cwd: String,
+    pub(crate) agent_dir: String,
+    pub(crate) project_trust_override: Option<bool>,
+    pub(crate) use_saved_project_trust_only: bool,
+    pub(crate) extension_factories: Vec<InlineExtension>,
 }
 
 /// `createCommandSettingsManager(options)`：创建设置管理器并解析项目信任。
@@ -1922,7 +1922,7 @@ struct CommandSettingsOptions {
 ///
 /// 错误：信任存储读取失败、扩展加载失败或 `resolve_project_trusted` 失败都返回
 /// `Err(message)`，调用方打印 `Error:` 并返回 1。
-async fn create_command_settings_manager(
+pub(crate) async fn create_command_settings_manager(
     options: CommandSettingsOptions,
     output: &Output,
 ) -> Result<CommandSettingsResult, String> {
@@ -1940,10 +1940,17 @@ async fn create_command_settings_manager(
     if options.use_saved_project_trust_only {
         // update 只认已保存的信任记录：不加载项目扩展、不向用户提问（测试
         // does_not_prompt_or_ask_extensions_for_project_trust_during_update 锁定）。
-        let saved_project_trusted = trust_store
-            .get(&options.cwd)
-            .map_err(|error| error.message)?
-            == Some(true);
+        // 没有信任文件时跳过加锁读取，避免在只读命令中创建 agent 目录。
+        let saved_project_trusted = match std::fs::symlink_metadata(trust_store.trust_path()) {
+            Ok(_) => {
+                trust_store
+                    .get(&options.cwd)
+                    .map_err(|error| error.message)?
+                    == Some(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("{}: {error}", trust_store.trust_path())),
+        };
         settings_manager.set_project_trusted(
             options
                 .project_trust_override
