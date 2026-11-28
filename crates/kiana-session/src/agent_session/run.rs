@@ -1056,7 +1056,7 @@ impl Core {
                 },
             )?;
             self.refresh_finalized_context();
-            self.refresh_memory_after_compaction();
+            let _ = self.refresh_memory_after_compaction();
             // 压缩删除 read 结果后，旧的读记录不能再授权 write/edit；随后按压缩前
             // 快照恢复仍能验证指纹的文件。
             self.read_state.clear();

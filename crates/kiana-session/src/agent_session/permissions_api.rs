@@ -304,6 +304,11 @@ impl AgentSession {
         self.core.memory.is_some()
     }
 
+    /// 从磁盘刷新记忆快照，快照变化时更新 system prompt 并返回 `true`。
+    pub fn refresh_memory(&self) -> bool {
+        self.core.refresh_memory_after_compaction()
+    }
+
     /// 当前 load-time 记忆索引（诊断/测试；不含 topic 正文）。
     pub fn memory_prompt_index(&self) -> Option<String> {
         self.core

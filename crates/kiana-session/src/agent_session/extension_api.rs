@@ -100,7 +100,7 @@ impl AgentSession {
         }
     }
 
-    /// `reload(options?)`：重建扩展运行时。阶段：向旧 runner 发 `session_shutdown` 并
+    /// `reload(options?)`：刷新记忆快照并重建扩展运行时。向旧 runner 发 `session_shutdown` 并
     /// 失效 → 记录默认工具集（重载前后对比用于补激活）→ 重载设置与 API provider 注册
     /// 表、重载资源加载器 → 以「旧激活工具 + 新增默认工具 + 旧 flag 值」重建运行时 →
     /// 有绑定时回调 `before_session_start` 并重发 `session_start`（reason = reload）与
@@ -109,6 +109,7 @@ impl AgentSession {
         &self,
         before_session_start: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), AgentSessionError> {
+        let _ = self.refresh_memory();
         let Some(old_runner) = self.core.runner() else {
             return Ok(());
         };
@@ -212,5 +213,71 @@ impl AgentSession {
     /// `setAutoRetryEnabled(enabled)`。
     pub fn set_auto_retry_enabled(&self, enabled: bool) {
         let _ = self.core.settings_manager.set_retry_enabled(enabled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+    use kiana_config::settings::schema::Settings;
+    use kiana_memory::{
+        MemoryConfig, MemoryEntryDraft, MemoryService, MemoryStore, MemoryType, ScopePaths,
+        WriteBatch, WriteSource,
+    };
+
+    #[tokio::test]
+    async fn reload_refreshes_memory_without_a_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let mut settings = Settings::default();
+        settings.extra.insert(
+            "memory".into(),
+            serde_json::json!({"enabled": true, "scopes": {"user": false}}),
+        );
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.to_owned()),
+                    agent_dir: Some(cwd.to_owned()),
+                    session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                    settings_manager: Some(SettingsManager::in_memory(settings)),
+                    no_tools: Some(NoTools::All),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                let runner = lock(&session.core.extension_runner).take().unwrap();
+                assert!(session.memory_enabled());
+                assert!(session.memory_prompt_index().is_none());
+
+                let paths = ScopePaths::project_at(dir.path());
+                let store = MemoryStore::open(paths, MemoryConfig::default()).unwrap();
+                MemoryService::trusted(store)
+                    .apply(
+                        WriteBatch::new().add(MemoryEntryDraft::new(
+                            "deploy-rule2",
+                            "Deploy guidance",
+                            MemoryType::User,
+                            "Deploy on Mondays.",
+                        )),
+                        WriteSource::User,
+                    )
+                    .unwrap();
+
+                session.reload(None).await.unwrap();
+
+                assert!(session.core.runner().is_none());
+                assert!(
+                    session
+                        .memory_prompt_index()
+                        .unwrap()
+                        .contains("deploy-rule2")
+                );
+                *lock(&session.core.extension_runner) = Some(runner);
+                session.dispose();
+            })
+            .await;
     }
 }

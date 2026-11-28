@@ -748,7 +748,7 @@ impl Core {
                 });
             let checkpoint_entry_id = commit_result?;
             self.refresh_finalized_context();
-            self.refresh_memory_after_compaction();
+            let _ = self.refresh_memory_after_compaction();
             // 压缩把部分 read 结果移出 live history：先整表失效，再用压缩前快照恢复
             // （指纹不一致/文件缺失只跳过该文件，不阻塞压缩）。
             self.read_state.clear();

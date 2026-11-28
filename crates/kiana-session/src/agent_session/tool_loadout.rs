@@ -344,14 +344,13 @@ impl Core {
         lock(&self.isolation_state_dirs).insert(state_dir.to_path_buf());
     }
 
-    /// 第 10 周：压缩提交成功后刷新 load-time 记忆快照。
+    /// 刷新 load-time 记忆快照，返回快照是否变化。
     ///
-    /// 这是 mid-session 写入进入 system prompt 的唯一时机；快照变化时同时重建 base/run
-    /// options，下一次 `prepareNextTurn` 的 `diff_system_prompt_sections` 会把新的
-    /// `memory` section 推给模型。压缩失败路径不会调用本方法。
-    pub(super) fn refresh_memory_after_compaction(&self) {
+    /// 由压缩成功或显式刷新触发。快照变化时同时重建 base/run options，下一次
+    /// `prepareNextTurn` 的 `diff_system_prompt_sections` 会把新的 `memory` section 推给模型。
+    pub(super) fn refresh_memory_after_compaction(&self) -> bool {
         let Some(memory) = &self.memory else {
-            return;
+            return false;
         };
         if let Ok(change) = memory.after_compaction()
             && change.changed
@@ -362,7 +361,9 @@ impl Core {
             if let Some(options) = self.rebuild_system_prompt(&names) {
                 *lock(&self.run_system_prompt_options) = Some(options);
             }
+            return true;
         }
+        false
     }
 
     /// `_rebuildSystemPrompt(toolNames)`：需要资源加载器，由 `AgentSession` 注入技能/上下文。
@@ -412,8 +413,7 @@ impl Core {
             }
             None => skills,
         };
-        // 第 10 周：load-time 记忆索引。mid-session 写入只改磁盘，不重建本 section；
-        // 只有压缩成功后才通过 `refresh_memory_after_compaction` 刷新快照。
+        // 使用 load-time 记忆快照。压缩成功或显式刷新后，本 section 才能看到会话期间的写入。
         if let Some(memory) = &self.memory
             && let Some(index) = memory.system_prompt_index()
         {
