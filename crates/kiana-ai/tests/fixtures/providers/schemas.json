@@ -1275,6 +1275,10 @@
   "OpenAIResponsesCompatSchema": {
    "type": "object",
    "properties": {
+    "supportsFastMode": {
+     "type": "boolean",
+     "description": "Whether the model supports fast mode."
+    },
     "supportsDeveloperRole": {
      "type": "boolean",
      "description": "Whether the provider supports the developer role instead of system.",
@@ -1369,6 +1373,10 @@
   "AnthropicMessagesCompatSchema": {
    "type": "object",
    "properties": {
+    "supportsFastMode": {
+     "type": "boolean",
+     "description": "Whether the model supports fast mode."
+    },
     "supportsEagerToolInputStreaming": {
      "type": "boolean",
      "description": "Whether the provider accepts per-tool eager_input_streaming. When false, the Anthropic provider omits tools[].eager_input_streaming and sends the legacy fine-grained-tool-streaming-2025-05-14 beta header for tool-enabled requests.",
@@ -2086,6 +2094,10 @@
    "vllmPriority": {
     "type": "number",
     "description": "vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog."
+   },
+   "supportsFastMode": {
+    "type": "boolean",
+    "description": "Whether the model supports fast mode."
    },
    "supportsAdditionalTools": {
     "type": "boolean",
@@ -2815,6 +2827,10 @@
   "openai-responses": {
    "type": "object",
    "properties": {
+    "supportsFastMode": {
+     "type": "boolean",
+     "description": "Whether the model supports fast mode."
+    },
     "supportsDeveloperRole": {
      "type": "boolean",
      "description": "Whether the provider supports the developer role instead of system.",
@@ -2909,6 +2925,10 @@
   "azure-openai-responses": {
    "type": "object",
    "properties": {
+    "supportsFastMode": {
+     "type": "boolean",
+     "description": "Whether the model supports fast mode."
+    },
     "supportsDeveloperRole": {
      "type": "boolean",
      "description": "Whether the provider supports the developer role instead of system.",
@@ -3003,6 +3023,10 @@
   "openai-codex-responses": {
    "type": "object",
    "properties": {
+    "supportsFastMode": {
+     "type": "boolean",
+     "description": "Whether the model supports fast mode."
+    },
     "supportsDeveloperRole": {
      "type": "boolean",
      "description": "Whether the provider supports the developer role instead of system.",
@@ -3097,6 +3121,10 @@
   "anthropic-messages": {
    "type": "object",
    "properties": {
+    "supportsFastMode": {
+     "type": "boolean",
+     "description": "Whether the model supports fast mode."
+    },
     "supportsEagerToolInputStreaming": {
      "type": "boolean",
      "description": "Whether the provider accepts per-tool eager_input_streaming. When false, the Anthropic provider omits tools[].eager_input_streaming and sends the legacy fine-grained-tool-streaming-2025-05-14 beta header for tool-enabled requests.",
@@ -3376,6 +3404,10 @@
   "sendSessionAffinityHeaders": {
    "type": "boolean",
    "description": "Whether to send session-affinity data from options.sessionId. Defaults are API-specific."
+  },
+  "supportsFastMode": {
+   "type": "boolean",
+   "description": "Whether the model supports fast mode."
   }
  },
  "overrideNames": [
@@ -3386,7 +3418,8 @@
   "supportsLongCacheRetention",
   "supportsStrictMode",
   "supportsOpenAIGrammarTools",
-  "sendSessionAffinityHeaders"
+  "sendSessionAffinityHeaders",
+  "supportsFastMode"
  ],
  "defaults": {
   "ThinkingLevelMapSchema": {},

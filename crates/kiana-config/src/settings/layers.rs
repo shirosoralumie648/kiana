@@ -75,10 +75,11 @@ use crate::settings::schema::{
     CredentialsSettings, FieldTypeSchema, HttpSettings, Settings, normalized_hook_trust,
 };
 use crate::settings::strict::{
-    FieldSchema, SettingsRecord, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
-    TextRange, is_hook_trust_path, is_settings_record_path, parse_strict_settings,
-    strict_settings_schema, validate_hook_trust, validate_planning_settings,
-    validate_settings_records, validate_strict_settings,
+    APPLY_PATCH_FREEFORM_UNSUPPORTED, FieldSchema, SettingsRecord, Severity, StrictDiagnostic,
+    StrictDiagnosticKind, TextPosition, TextRange, is_hook_trust_path, is_settings_record_path,
+    parse_strict_settings, strict_settings_schema, validate_hook_trust,
+    validate_model_and_tool_settings, validate_planning_settings, validate_settings_records,
+    validate_strict_settings,
 };
 use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
 use crate::settings::versioning::{CURRENT_SETTINGS_VERSION, settings_version};
@@ -387,6 +388,14 @@ impl ConfigLayer {
                 }),
         );
         let file = Path::new("<memory>");
+        diagnostics.extend(
+            validate_model_and_tool_settings(file, "", &value)
+                .into_iter()
+                .map(|mut diagnostic| {
+                    set_field_severity(source, mode, &mut diagnostic);
+                    diagnostic
+                }),
+        );
         if source == ConfigLayerSource::User {
             diagnostics.extend(validate_hook_trust(file, "", &value));
         }
@@ -550,6 +559,7 @@ impl ConfigLayer {
                 let mut diagnostics = validate_settings_records(path, text, &value);
                 diagnostics.extend(validate_planning_settings(path, text, &value));
                 diagnostics.extend(validate_hook_trust(path, text, &value));
+                diagnostics.extend(validate_model_and_tool_settings(path, text, &value));
                 diagnostics
             } else {
                 validate_strict_settings(path, text, &value, resolved_layer_schema())
@@ -774,7 +784,12 @@ fn set_field_severity(
     diagnostic: &mut StrictDiagnostic,
 ) {
     diagnostic.severity = match diagnostic.code {
-        PLANNING_INVALID_VALUE => Severity::Warning,
+        PLANNING_INVALID_VALUE | APPLY_PATCH_FREEFORM_UNSUPPORTED => Severity::Warning,
+        _ if diagnostic.key_path == "fallbackModels"
+            || diagnostic.key_path.starts_with("fallbackModels.") =>
+        {
+            Severity::Warning
+        }
         PLANNING_UNKNOWN_KEY if mode == LayerLoadMode::Lenient => Severity::Warning,
         _ => severity_for_source(source, diagnostic.kind),
     };
@@ -1831,6 +1846,10 @@ fn record_tree_origins(
                         .iter()
                         .map(|(key, child)| (child_key_path(&path, key), child)),
                 );
+            }
+            // An explicit empty fallback list clears inherited candidates.
+            Value::Array(items) if items.is_empty() && path == "fallbackModels" => {
+                origins.insert(path, source);
             }
             Value::Array(items) => {
                 pending.extend(

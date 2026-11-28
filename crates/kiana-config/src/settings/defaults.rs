@@ -142,6 +142,10 @@ pub struct CodemodeDefaults {
 /// [`SETTINGS_DEFAULTS`] 的初始化，那里是唯一事实来源。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SettingsDefaults {
+    pub fallback_models: &'static [&'static str],
+    pub fast_mode: bool,
+    pub fast_mode_per_session_opt_in: bool,
+    pub always_thinking_enabled: bool,
     pub transport: TransportSetting,
     pub session_share_destination: SessionShareDestination,
     pub steering_mode: SteeringMode,
@@ -178,6 +182,10 @@ pub struct SettingsDefaults {
 
 /// `SETTINGS_DEFAULTS`（§2.7，逐字）。
 pub const SETTINGS_DEFAULTS: SettingsDefaults = SettingsDefaults {
+    fallback_models: &[],
+    fast_mode: false,
+    fast_mode_per_session_opt_in: false,
+    always_thinking_enabled: true,
     transport: TransportSetting::Auto,
     session_share_destination: SessionShareDestination::Auto,
     steering_mode: SteeringMode::OneAtATime,
@@ -268,9 +276,18 @@ impl SettingsDefaults {
     /// `..Settings::default()` 保持 `None`（例如 `terminal.hyperlinks`、`retry.provider`
     /// 的 `timeoutMs` / `maxRetries`）。
     ///
-    /// 仓库内目前由 `tests/config_schemas.rs` 用来验证 32 个默认顶层键都存在。
+    /// 仓库内目前由 `tests/config_schemas.rs` 用来验证 默认顶层键都存在。
     pub fn to_settings(&self) -> Settings {
         Settings {
+            fallback_models: Some(
+                self.fallback_models
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect(),
+            ),
+            fast_mode: Some(self.fast_mode),
+            fast_mode_per_session_opt_in: Some(self.fast_mode_per_session_opt_in),
+            always_thinking_enabled: Some(self.always_thinking_enabled),
             transport: Some(self.transport),
             session_share_destination: Some(self.session_share_destination),
             steering_mode: Some(self.steering_mode),

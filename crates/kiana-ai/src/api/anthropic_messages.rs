@@ -74,6 +74,7 @@ use crate::api::constrained_sampling::{
     UnsupportedStrictSchemaKeywordCheck, get_json_schema_tool_parameters,
     resolve_json_schema_strict_sampling,
 };
+use crate::api::fast_mode::{FAST_MODE_BETA_HEADER, model_supports_fast_mode};
 use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copilot_vision_input};
 use crate::api::lazy::{lazy_api, lazy_stream_error};
 use crate::api::simple_options::{
@@ -198,6 +199,8 @@ pub struct AnthropicOptions {
     pub thinking_display: Option<AnthropicThinkingDisplay>,
     /// `interleavedThinking`：`None` 视为默认开启，只有显式 `Some(false)` 才不发对应 beta。
     pub interleaved_thinking: Option<bool>,
+    /// Requests fast mode on models that advertise support.
+    pub fast_mode: Option<bool>,
     /// `"auto" | "any" | "none" | { type: "tool", name }`。
     ///
     /// 字符串值会被包成 `{ "type": <值> }`，对象值原样进入请求体。
@@ -226,6 +229,7 @@ impl AnthropicOptions {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             interleaved_thinking: extra.get("interleavedThinking").and_then(Value::as_bool),
+            fast_mode: extra.get("fastMode").and_then(Value::as_bool),
             tool_choice: extra.get("toolChoice").cloned(),
             force_null_max_tokens: false,
             base,
@@ -234,7 +238,7 @@ impl AnthropicOptions {
 
     /// 写回冻结形态（ProviderStreams 的入口用）。
     ///
-    /// 只写回六个 API 专属字段；`force_null_max_tokens` 是请求构建期的临时标记，不写入
+    /// 只写回 API 专属字段；`force_null_max_tokens` 是请求构建期的临时标记，不写入
     /// `extra`。`extra` 里已有的同名键会被覆盖，其余键原样保留。
     pub fn into_stream_options(mut self) -> StreamOptions {
         if let Some(value) = self.thinking_enabled {
@@ -261,6 +265,11 @@ impl AnthropicOptions {
             self.base
                 .extra
                 .insert("interleavedThinking".into(), Value::Bool(value));
+        }
+        if let Some(value) = self.fast_mode {
+            self.base
+                .extra
+                .insert("fastMode".into(), Value::Bool(value));
         }
         if let Some(value) = self.tool_choice {
             self.base.extra.insert("toolChoice".into(), value);
@@ -1442,15 +1451,43 @@ async fn create_message_response(
     client: &AnthropicClient,
     params: &Value,
     betas: Option<&[String]>,
+    fast_mode: bool,
     token_auth: Option<&str>,
     timeout_ms: Option<u64>,
     signal: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<HttpResponse, AnthropicApiError> {
-    let headers = client.headers(betas, token_auth);
+    let mut headers = client.headers(betas, token_auth);
+    // The client can also inherit the beta from configured request headers.
+    let beta_name = "anthropic-beta";
+    if let Some(index) = headers
+        .iter()
+        .position(|(key, _)| key.eq_ignore_ascii_case(beta_name))
+    {
+        let value = &mut headers[index].1;
+        let features = || value.split(',').map(kiana_json::js_string::js_trim);
+        if fast_mode || features().any(|feature| feature == FAST_MODE_BETA_HEADER) {
+            let mut features: Vec<_> = features()
+                .filter(|feature| !feature.is_empty() && *feature != FAST_MODE_BETA_HEADER)
+                .collect();
+            if fast_mode {
+                features.push(FAST_MODE_BETA_HEADER);
+            }
+            if features.is_empty() {
+                headers.remove(index);
+            } else {
+                *value = features.join(",");
+            }
+        }
+    } else if fast_mode {
+        headers.push((beta_name.into(), FAST_MODE_BETA_HEADER.into()));
+    }
     let body = {
         let mut wire_params = params.clone();
         if let Value::Object(map) = &mut wire_params {
             map.shift_remove("betas");
+            if !fast_mode {
+                map.shift_remove("speed");
+            }
         }
         kiana_json::js_object::stringify(&wire_params).into_bytes()
     };
@@ -1934,6 +1971,9 @@ pub fn stream_simple(
             },
         );
     }
+    if let Some(value) = options.base.extra.get("fastMode") {
+        base.extra.insert("fastMode".into(), value.clone());
+    }
     let mut anthropic_options = AnthropicOptions::from_stream_options(base);
     let model_max_tokens_missing = model.max_tokens.is_none();
     let base_max_tokens_missing = anthropic_options.base.max_tokens.is_none();
@@ -2174,6 +2214,7 @@ async fn run_stream_inner(
 
     // 阶段 3：strict 工具降级循环。每轮重新 build_params（降级后 strict 被移除）；
     // `retry_provider_request` 只包住“建立响应”，拿到 2xx 之后的流错误不会触发重试。
+    let fast_mode = options.fast_mode == Some(true) && model_supports_fast_mode(model);
     let mut disable_preferred_strict_tools = false;
     let response = loop {
         if options
@@ -2252,6 +2293,7 @@ async fn run_stream_inner(
                         client,
                         &params,
                         betas.as_deref(),
+                        fast_mode,
                         token_auth.as_deref(),
                         timeout_ms,
                         signal.as_ref(),
@@ -3665,6 +3707,7 @@ fn build_params(
         native_tool_changes.then_some(&convert_tool_definitions as ConvertToolDefinitions<'_>),
     )?;
     let active_effort = options.effort.clone().unwrap_or_else(|| "high".to_string());
+    let fast_mode = options.fast_mode == Some(true) && model_supports_fast_mode(model);
     let beta_features =
         get_beta_features(model, context, is_oauth_token, native_tool_changes, options);
 
@@ -3688,6 +3731,9 @@ fn build_params(
         push(&mut params, "max_tokens", json!(max_tokens));
     }
     push(&mut params, "stream", Value::Bool(true));
+    if fast_mode {
+        push(&mut params, "speed", Value::String("fast".into()));
+    }
     if !beta_features.is_empty() {
         push(
             &mut params,

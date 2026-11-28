@@ -75,6 +75,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use crate::api::constrained_sampling::create_grammar_tool_input_properties;
+use crate::api::fast_mode::model_supports_fast_mode;
 use crate::api::github_copilot_headers::{build_copilot_dynamic_headers, has_copilot_vision_input};
 use crate::api::lazy::{lazy_api, lazy_stream_error, spawn_forward};
 use crate::api::openai_prompt_cache::clamp_openai_prompt_cache_key;
@@ -591,8 +592,15 @@ fn build_params(
         params.insert("temperature".into(), Value::from(temperature));
     }
     // `service_tier` 不参与 ChatGPT 登录态的字段过滤：只要调用方给了就发送。
-    if let Some(service_tier) = &options.service_tier {
-        params.insert("service_tier".into(), Value::String(service_tier.clone()));
+    let fast_mode = options.base.extra.get("fastMode").and_then(Value::as_bool) == Some(true)
+        && model_supports_fast_mode(model);
+    let service_tier = options
+        .service_tier
+        .as_deref()
+        .or(fast_mode.then_some("priority"))
+        .or_else(|| model.compat.as_ref()?.get("serviceTier")?.as_str());
+    if let Some(service_tier) = service_tier {
+        params.insert("service_tier".into(), Value::String(service_tier.into()));
     }
     // 只有顶层工具非空时才发 `tools`：Changes 级别下工具都在 input 的增量条目里，
     // 这里自然为空。
@@ -770,7 +778,7 @@ fn build_headers(
 /// `gpt-5.5` 的 2.5 倍按**请求模型 id** 判定（不是按响应返回的 tier）：`gpt-6-luna`
 /// 请求 `priority`、响应 `fast` 时仍按 2 倍计价（回归 #10034，见
 /// `tests/openai_responses_compat.rs` 的 `applies_service_tier_cost_multipliers`）。
-fn get_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&str>) -> f64 {
+pub fn get_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&str>) -> f64 {
     match service_tier {
         Some("flex") => 0.5,
         Some("priority") | Some("fast") => {
@@ -929,7 +937,10 @@ async fn run_responses_inner(
     let pricing_model_id = model.id.clone();
     let stream_options = OpenAIResponsesStreamOptions {
         on_provider_stream_event: options.base.on_provider_stream_event.clone(),
-        service_tier: options.service_tier.clone(),
+        service_tier: params
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         grammar_tool_input_properties: Some(grammar_tool_input_properties.clone()),
         resolve_service_tier: None,
         apply_service_tier_pricing: Some(Arc::new(move |usage, service_tier| {
@@ -1150,8 +1161,10 @@ pub fn stream_simple(
         options.base.api_key.as_deref(),
     );
     // build_base_options leaves extra empty. Preserve the raw value for request-time validation.
-    if let Some(value) = options.base.extra.get("textVerbosity") {
-        base.extra.insert("textVerbosity".into(), value.clone());
+    for key in ["textVerbosity", "fastMode", "serviceTier"] {
+        if let Some(value) = options.base.extra.get(key) {
+            base.extra.insert(key.into(), value.clone());
+        }
     }
     // 先按模型支持的档位 clamp；`Off` 表示关闭思考，映射为“不设置 reasoningEffort”。
     let clamped_reasoning = options
@@ -1169,11 +1182,9 @@ pub fn stream_simple(
         model,
         context,
         OpenAIResponsesOptions {
-            base,
             reasoning_effort,
-            reasoning_summary: None,
-            service_tier: None,
             tool_choice,
+            ..OpenAIResponsesOptions::from_stream_options(base)
         },
     ))
 }

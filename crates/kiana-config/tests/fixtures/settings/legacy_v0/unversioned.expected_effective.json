@@ -70,5 +70,9 @@
   "fullscreenExitOutput": "transcript",
   "fullscreenScrollbar": "auto",
   "fullscreenCopyOnSelect": true,
-  "fullscreenWheelScrollLines": "auto"
+  "fullscreenWheelScrollLines": "auto",
+  "fallbackModels": [],
+  "fastMode": false,
+  "fastModePerSessionOptIn": false,
+  "alwaysThinkingEnabled": true
 }

@@ -1491,6 +1491,268 @@
         }
       },
       "description": "沙箱模式、后端、文件系统访问权限和网络设置。"
+    },
+    "fallbackModels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "按声明顺序尝试的备用模型。"
+    },
+    "fastMode": {
+      "type": "boolean",
+      "default": false,
+      "description": "对支持的模型启用快速模式。"
+    },
+    "fastModePerSessionOptIn": {
+      "type": "boolean",
+      "default": false,
+      "description": "每个会话开始时关闭快速模式，等待用户主动启用。"
+    },
+    "textVerbosity": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "description": "对支持的模型设置文本详细程度。"
+    },
+    "alwaysThinkingEnabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "默认启用模型思考。"
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "applyPatch": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "freeform": {
+                  "type": "boolean"
+                },
+                "models": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "requireRead": {
+                  "type": "boolean"
+                }
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "apply_patch": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "freeform": {
+                  "type": "boolean"
+                },
+                "models": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "requireRead": {
+                  "type": "boolean"
+                }
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "find": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "maxScanEntries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "sort": {
+              "type": "string",
+              "enum": [
+                "mtime",
+                "path"
+              ]
+            }
+          }
+        },
+        "ls": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "maxEntries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        "lsp": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "servers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "read": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "encoding": {
+              "type": "string"
+            },
+            "lineNumbers": {
+              "type": "boolean"
+            },
+            "maxFileBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "maxOutputBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "maxOutputTokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "pdf": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "extractThresholdBytes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "inlinePages": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "maxPages": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            },
+            "unchangedStub": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "description": "内置工具的设置。"
+    },
+    "web": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "fetch": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "extractModel": {
+              "type": "string"
+            },
+            "maxContentBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "maxMarkdownChars": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "preapprovedHosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "proxy": {
+              "type": "string"
+            },
+            "rateLimit": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "maxRequests": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "windowMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            }
+          }
+        },
+        "search": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "bingApiKey": {
+              "type": "string"
+            },
+            "braveApiKey": {
+              "type": "string"
+            },
+            "googleCseApiKey": {
+              "type": "string"
+            },
+            "googleCseCx": {
+              "type": "string"
+            },
+            "maxUses": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        }
+      },
+      "description": "网页抓取和搜索设置。"
     }
   }
 }

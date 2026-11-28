@@ -87,8 +87,8 @@ use kiana_ai::models::models_are_equal;
 use kiana_ai::types::{AnyModel, Model, ModelThinkingLevel};
 use kiana_json::js_trim;
 
-use crate::defaults::DEFAULT_THINKING_LEVEL;
 use crate::models::runtime::ModelRuntime;
+use crate::settings::{Settings, effective_default_thinking_level};
 
 // ---------------------------------------------------------------------------
 // 常量与校验
@@ -523,7 +523,7 @@ pub struct InitialModelResult {
     pub model: Option<Model>,
     /// thinking 等级（TS 里恒有值）。
     pub thinking_level: ModelThinkingLevel,
-    /// 回退说明（`findInitialModel` 恒为 `None`）。
+    /// A warning when settings require a different thinking level.
     pub fallback_message: Option<String>,
 }
 
@@ -778,6 +778,19 @@ pub fn find_exact_model_reference_match(model_reference: &str, models: &[Model])
         ModelReferenceResult::Resolved { model, .. } => Some(model),
         ModelReferenceResult::Ambiguous { .. } | ModelReferenceResult::NotFound { .. } => None,
     }
+}
+
+/// Resolve configured fallback references in order, keeping a warning for each unknown reference.
+pub fn resolve_fallback_models(settings: &Settings, models: &[Model]) -> (Vec<Model>, Vec<String>) {
+    let mut resolved = Vec::new();
+    let mut warnings = Vec::new();
+    for reference in settings.fallback_models.iter().flatten() {
+        match find_exact_model_reference_match(reference, models) {
+            Some(model) => resolved.push(model),
+            None => warnings.push(format!("Unknown fallback model: {reference}")),
+        }
+    }
+    (resolved, warnings)
 }
 
 /// `resolveText`：递归核心。
@@ -4046,94 +4059,93 @@ pub fn resolve_cli_model(options: &ResolveCliModelOptions<'_>) -> ResolveCliMode
 /// 3. 第一个可用的默认 provider 模型，否则第一个可用模型；
 /// 4. 无。
 ///
-/// 注意：
-///
-/// - `is_continuing` 只跳过第 1 步，第 2 步及以后总会执行。
-/// - 第 1 步的 thinking 优先级：作用域模式里写出的等级 → `model_thinking_levels`
-///   （键为 `provider/id`）→ `default_thinking_level` → `DEFAULT_THINKING_LEVEL`。
-/// - 第 2 步要求 `default_provider` / `default_model_id` 都非空，且找到的模型满足
-///   `has_configured_auth`；thinking 键用**设置里的原始字符串**
-///   （`default_provider/default_model_id`），而不是模型对象里的 provider。
-/// - 第 3 步先按 [`DEFAULT_MODEL_PER_PROVIDER`] 的声明顺序找默认模型，再退回第一个
-///   可用模型；两步都使用 `DEFAULT_THINKING_LEVEL`，不读取设置里的默认 thinking。
-///
-/// TS: `core/model-resolver.ts#findInitialModel`
+/// The legacy options carry an explicit default for scoped and saved models.
 pub async fn find_initial_model(options: &FindInitialModelOptions<'_>) -> InitialModelResult {
-    let mut thinking_level = DEFAULT_THINKING_LEVEL;
+    find_initial_model_impl(options, None)
+}
 
-    // 1. 作用域模型（继续/恢复会话时跳过）。
-    if !options.scoped_models.is_empty() && !options.is_continuing {
-        let scoped_model = &options.scoped_models[0];
-        let key = format!("{}/{}", scoped_model.model.provider, scoped_model.model.id);
-        let per_model = options
-            .model_thinking_levels
-            .and_then(|levels| levels.get(&key).copied());
-        return InitialModelResult {
-            model: Some(scoped_model.model.clone()),
-            thinking_level: scoped_model
+/// Select an initial model and resolve its default thinking from the full settings.
+pub async fn find_initial_model_with_settings(
+    options: &FindInitialModelOptions<'_>,
+    settings: &Settings,
+) -> InitialModelResult {
+    find_initial_model_impl(options, Some(settings))
+}
+
+fn find_initial_model_impl(
+    options: &FindInitialModelOptions<'_>,
+    settings: Option<&Settings>,
+) -> InitialModelResult {
+    let legacy_defaults = Settings {
+        default_thinking_level: options.default_thinking_level,
+        ..Settings::default()
+    };
+    let defaults = Settings::default();
+    let finish = |model: Option<&Model>,
+                  explicit_thinking: Option<ModelThinkingLevel>,
+                  legacy_defaults: &Settings| {
+        let (thinking_level, fallback_message) = explicit_thinking.map_or_else(
+            || effective_default_thinking_level(settings.unwrap_or(legacy_defaults), model),
+            |level| (level, None),
+        );
+        InitialModelResult {
+            model: model.cloned(),
+            thinking_level,
+            fallback_message,
+        }
+    };
+    let model_levels = settings
+        .and_then(|settings| settings.model_thinking_levels.as_ref())
+        .or(options.model_thinking_levels);
+    let per_model = |provider: &str, id: &str| {
+        let key = format!("{provider}/{id}");
+        model_levels.and_then(|levels| levels.get(&key).copied())
+    };
+
+    if !options.is_continuing
+        && let Some(scoped) = options.scoped_models.first()
+    {
+        return finish(
+            Some(&scoped.model),
+            scoped
                 .thinking_level
-                .or(per_model)
-                .or(options.default_thinking_level)
-                .unwrap_or(DEFAULT_THINKING_LEVEL),
-            fallback_message: None,
-        };
+                .or_else(|| per_model(&scoped.model.provider, &scoped.model.id)),
+            &legacy_defaults,
+        );
     }
 
-    // 2. 设置里的已保存默认模型（认证已配置时）。
-    if let (Some(default_provider), Some(default_model_id)) =
-        (options.default_provider, options.default_model_id)
-        && !default_provider.is_empty()
-        && !default_model_id.is_empty()
-        && let Some(found) = options
-            .model_runtime
-            .get_model(default_provider, default_model_id)
+    let provider = settings
+        .and_then(|settings| settings.default_provider.as_deref())
+        .or(options.default_provider);
+    let model_id = settings
+        .and_then(|settings| settings.default_model.as_deref())
+        .or(options.default_model_id);
+    if let (Some(provider), Some(model_id)) = (provider, model_id)
+        && !provider.is_empty()
+        && !model_id.is_empty()
+        && let Some(found) = options.model_runtime.get_model(provider, model_id)
         && options.model_runtime.has_configured_auth(&found.provider)
     {
-        let key = format!("{default_provider}/{default_model_id}");
-        let per_model = options
-            .model_thinking_levels
-            .and_then(|levels| levels.get(&key).copied());
-        if let Some(per_model) = per_model {
-            thinking_level = per_model;
-        } else if let Some(default_thinking_level) = options.default_thinking_level {
-            thinking_level = default_thinking_level;
-        }
-        return InitialModelResult {
-            model: Some(found),
-            thinking_level,
-            fallback_message: None,
-        };
+        return finish(
+            Some(&found),
+            per_model(provider, model_id),
+            &legacy_defaults,
+        );
     }
 
-    // 3. 第一个有有效 API key 的可用模型。
-    let available_models = options.model_runtime.get_available_snapshot();
-    if !available_models.is_empty() {
-        // 先找已知 provider 的默认模型（按 `defaultModelPerProvider` 声明顺序）。
-        for (provider, default_id) in DEFAULT_MODEL_PER_PROVIDER.iter() {
-            let found = available_models
+    let available = options.model_runtime.get_available_snapshot();
+    let model = DEFAULT_MODEL_PER_PROVIDER
+        .iter()
+        .find_map(|(provider, id)| {
+            available
                 .iter()
-                .find(|model| model.provider == *provider && model.id == *default_id);
-            if let Some(model) = found {
-                return InitialModelResult {
-                    model: Some(model.clone()),
-                    thinking_level: DEFAULT_THINKING_LEVEL,
-                    fallback_message: None,
-                };
-            }
-        }
-        return InitialModelResult {
-            model: Some(available_models[0].clone()),
-            thinking_level: DEFAULT_THINKING_LEVEL,
-            fallback_message: None,
-        };
-    }
-
-    // 4. 没有可用模型。
-    InitialModelResult {
-        model: None,
-        thinking_level: DEFAULT_THINKING_LEVEL,
-        fallback_message: None,
-    }
+                .find(|model| model.provider == *provider && model.id == *id)
+        })
+        .or_else(|| available.first());
+    let explicit_thinking = settings
+        .and_then(|_| model)
+        .and_then(|model| per_model(&model.provider, &model.id));
+    finish(model, explicit_thinking, &defaults)
 }
 
 /// `restoreModelFromSession(savedProvider, savedModelId, currentModel, shouldPrintMessages, modelRuntime)`。

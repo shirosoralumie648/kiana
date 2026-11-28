@@ -160,8 +160,9 @@ pub use crate::settings::schema::{
     FullscreenWheelScrollLines, HttpSettings, ImageSettings, MarkdownSettings,
     MermaidRenderingMode, ModelThinkingLevel, NotificationsSettings, PackageSource,
     ProviderRetrySettings, QuietStartup, RetrySettings, SessionShareDestination, Settings,
-    SteeringMode, TerminalImagesSetting, TerminalSettings, ThinkingBudgetsSettings, TimeoutSetting,
-    TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
+    SteeringMode, TerminalImagesSetting, TerminalSettings, TextVerbositySetting,
+    ThinkingBudgetsSettings, TimeoutSetting, ToolsSettings, TransportSetting, TreeFilterMode,
+    TuiMode, UiSettings, WarningSettings, WebSettings,
 };
 use crate::settings::tools::{apply_tool_modifiers, is_tool_modifier, resolve_default_tools};
 use crate::settings::versioning::{
@@ -170,6 +171,52 @@ use crate::settings::versioning::{
 use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, parse_http_idle_timeout_ms};
 use kiana_core::paths::{PathInputOptions, normalize_path};
 use kiana_core::text::strip_bom;
+
+/// Resolve the default thinking level and report when a model requires thinking.
+pub fn effective_default_thinking_level(
+    settings: &Settings,
+    model: Option<&kiana_ai::types::Model>,
+) -> (ModelThinkingLevel, Option<String>) {
+    if let Some(level) = settings.default_thinking_level {
+        return (level, None);
+    }
+    let uses_positive_budget = settings.thinking_budgets.as_ref().is_some_and(|budgets| {
+        [budgets.minimal, budgets.low, budgets.medium, budgets.high]
+            .into_iter()
+            .flatten()
+            .any(|budget| budget > 0.0)
+    });
+    if settings.always_thinking_enabled != Some(false) || uses_positive_budget {
+        return (crate::defaults::DEFAULT_THINKING_LEVEL, None);
+    }
+
+    let off = ModelThinkingLevel::Off;
+    if let Some(model) = model {
+        let levels = kiana_ai::models::get_supported_thinking_levels(model);
+        match levels.first().copied() {
+            Some(ModelThinkingLevel::Off) => {}
+            Some(level) => {
+                return (
+                    level,
+                    Some(format!(
+                        "alwaysThinkingEnabled=false cannot turn thinking off for {}/{}. Using the lowest supported level.",
+                        model.provider, model.id
+                    )),
+                );
+            }
+            None => {
+                return (
+                    off,
+                    Some(format!(
+                        "alwaysThinkingEnabled=false cannot turn thinking off for {}/{}. The model has no supported thinking levels.",
+                        model.provider, model.id
+                    )),
+                );
+            }
+        }
+    }
+    (off, None)
+}
 
 /// `CACHE_WARMING_MODES`（合法值的顺序即 `includes` 检查的集合）。
 pub const CACHE_WARMING_MODES: [CacheWarmingMode; 3] = [
@@ -565,6 +612,17 @@ macro_rules! impl_settings_merge {
         }
     };
 
+    (@field $result:ident, $base:ident, $over:ident, $field:ident, $key:literal, (typed_json_object)) => {
+        if let Some(over) = $over.raw($key) {
+            let base = $base.raw($key);
+            let merged = merge_json_value(base.as_ref(), &over);
+            $result.$field = deserialize_merged(merged, $key, &mut $result.extra);
+            if $result.$field.is_some() {
+                $result.extra.shift_remove($key);
+            }
+        }
+    };
+
     // 嵌套对象：两侧都能整体解析时逐字段合并；任一侧无法整体解析时退回原始 JSON 逐键
     // 合并（TS `deepMergeObjects` 只让真正非法的条目失去类型化表示，合法条目必须保留）。
     (@field $result:ident, $base:ident, $over:ident, $field:ident, $key:literal, (object $ty:ty)) => {
@@ -823,6 +881,13 @@ impl_settings_merge!(Settings {
     hooks_require_approval: "hooksRequireApproval": (scalar),
     hook_trust: "hookTrust": (scalar),
     sandbox: "sandbox": (scalar),
+    fallback_models: "fallbackModels": (scalar),
+    fast_mode: "fastMode": (scalar),
+    fast_mode_per_session_opt_in: "fastModePerSessionOptIn": (scalar),
+    text_verbosity: "textVerbosity": (scalar),
+    always_thinking_enabled: "alwaysThinkingEnabled": (scalar),
+    tools: "tools": (typed_json_object),
+    web: "web": (typed_json_object),
 });
 
 /// `deepMergeSettings(base, overrides)`：project/overrides 优先，嵌套对象递归合并。
@@ -3524,6 +3589,42 @@ impl SettingsManager {
     }
 
     // -- thinking level ----------------------------------------------------
+
+    pub fn get_fallback_models(&self) -> Vec<String> {
+        self.with_settings(|settings| {
+            settings.fallback_models.clone().unwrap_or_else(|| {
+                SETTINGS_DEFAULTS
+                    .fallback_models
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect()
+            })
+        })
+    }
+
+    pub fn get_fast_mode(&self) -> bool {
+        self.with_settings(|settings| settings.fast_mode.unwrap_or(SETTINGS_DEFAULTS.fast_mode))
+    }
+
+    pub fn get_fast_mode_per_session_opt_in(&self) -> bool {
+        self.with_settings(|settings| {
+            settings
+                .fast_mode_per_session_opt_in
+                .unwrap_or(SETTINGS_DEFAULTS.fast_mode_per_session_opt_in)
+        })
+    }
+
+    pub fn get_text_verbosity(&self) -> Option<TextVerbositySetting> {
+        self.with_settings(|settings| settings.text_verbosity)
+    }
+
+    pub fn get_always_thinking_enabled(&self) -> bool {
+        self.with_settings(|settings| {
+            settings
+                .always_thinking_enabled
+                .unwrap_or(SETTINGS_DEFAULTS.always_thinking_enabled)
+        })
+    }
 
     /// `getDefaultThinkingLevel()`。
     pub fn get_default_thinking_level(&self) -> Option<ModelThinkingLevel> {

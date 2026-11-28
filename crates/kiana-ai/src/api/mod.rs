@@ -65,6 +65,7 @@ pub mod classifier_shared;
 pub mod cloudflare;
 pub mod cloudflare_workers_ai_system_one;
 pub mod constrained_sampling;
+pub mod fast_mode;
 pub mod github_copilot_headers;
 pub mod google_generative_ai;
 pub mod google_shared;

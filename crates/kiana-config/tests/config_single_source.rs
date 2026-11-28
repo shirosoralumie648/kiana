@@ -86,6 +86,17 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("lastChangelogVersion", "2.8.1", last_changelog_version),
         key_case!("defaultProvider", "local-provider", default_provider),
         key_case!("defaultModel", "local-model", default_model),
+        key_case!("fallbackModels", ["backup/model"], fallback_models),
+        key_case!("fastMode", true, fast_mode),
+        key_case!(
+            "fastModePerSessionOptIn",
+            true,
+            fast_mode_per_session_opt_in
+        ),
+        key_case!("textVerbosity", "high", text_verbosity),
+        key_case!("alwaysThinkingEnabled", false, always_thinking_enabled),
+        key_case!("tools", {"read": {"lineNumbers": false}}, tools),
+        key_case!("web", {"fetch": {"proxy": "none"}}, web),
         key_case!("defaultThinkingLevel", "high", default_thinking_level),
         key_case!(
             "modelThinkingLevels",

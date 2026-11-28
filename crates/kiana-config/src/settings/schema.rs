@@ -79,6 +79,7 @@ use super::strict::{
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
 /// "xhigh" | "max"`）。复用 kiana-ai 的 7 值枚举，serde 表示与 TS 相同。
 pub use kiana_ai::ModelThinkingLevel;
+pub use kiana_ai::api::text_verbosity::TextVerbosity as TextVerbositySetting;
 
 /// Rust 设置字段对应的 JSON schema。字面量枚举按声明顺序提供合法字符串。
 pub trait FieldTypeSchema {
@@ -86,6 +87,28 @@ pub trait FieldTypeSchema {
 
     fn allowed_values() -> &'static [&'static str] {
         &[]
+    }
+}
+
+const TEXT_VERBOSITY_VALUES: &[&str] = &[
+    TextVerbositySetting::Low.as_str(),
+    TextVerbositySetting::Medium.as_str(),
+    TextVerbositySetting::High.as_str(),
+];
+
+impl FieldTypeSchema for TextVerbositySetting {
+    fn schema() -> FieldSchema {
+        FieldSchema::enum_of(Self::allowed_values())
+    }
+
+    fn allowed_values() -> &'static [&'static str] {
+        TEXT_VERBOSITY_VALUES
+    }
+}
+
+impl FieldTypeSchema for u64 {
+    fn schema() -> FieldSchema {
+        FieldSchema::non_negative_safe_integer()
     }
 }
 
@@ -1047,6 +1070,134 @@ settings_object! {
 // SettingsInput / Settings（§2.8.3，顶层字段的声明顺序）
 // ---------------------------------------------------------------------------
 
+settings_object! {
+    pub struct ToolsSettings {
+        read: ReadSettings = "read",
+        find: FindSettings = "find",
+        ls: LsSettings = "ls",
+        apply_patch: ApplyPatchSetting = "applyPatch",
+        legacy_apply_patch: ApplyPatchSetting = "apply_patch",
+        lsp: LspSettings = "lsp",
+    }
+}
+
+settings_object! {
+    pub struct ReadSettings {
+        line_numbers: bool = "lineNumbers",
+        unchanged_stub: bool = "unchangedStub",
+        max_file_bytes: u64 = "maxFileBytes",
+        max_output_bytes: u64 = "maxOutputBytes",
+        max_output_tokens: u64 = "maxOutputTokens",
+        encoding: String = "encoding",
+        pdf: ReadPdfSettings = "pdf",
+    }
+}
+
+settings_object! {
+    pub struct ReadPdfSettings {
+        max_pages: u64 = "maxPages",
+        inline_pages: u64 = "inlinePages",
+        extract_threshold_bytes: u64 = "extractThresholdBytes",
+    }
+}
+
+settings_enum! {
+    pub enum FindSortSetting {
+        Mtime = "mtime",
+        Path = "path",
+    }
+}
+
+settings_object! {
+    pub struct FindSettings {
+        sort: FindSortSetting = "sort",
+        max_scan_entries: u64 = "maxScanEntries",
+    }
+}
+
+settings_object! {
+    pub struct LsSettings {
+        max_entries: u64 = "maxEntries",
+    }
+}
+
+settings_object! {
+    pub struct ApplyPatchSettings {
+        models: Vec<String> = "models",
+        require_read: bool = "requireRead",
+        freeform: bool = "freeform",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApplyPatchSetting {
+    Settings(ApplyPatchSettings),
+    Models(Vec<String>),
+}
+
+impl FieldTypeSchema for ApplyPatchSetting {
+    fn schema() -> FieldSchema {
+        FieldSchema::union([ApplyPatchSettings::schema(), Vec::<String>::schema()])
+    }
+}
+
+settings_object! {
+    pub struct LspSettings {
+        servers: IndexMap<String, Value> = "servers" => FieldSchema::record(FieldSchema::object_open([])),
+    }
+}
+
+settings_object! {
+    pub struct WebSettings {
+        fetch: WebFetchSettings = "fetch",
+        search: WebSearchSettings = "search",
+    }
+}
+
+settings_object! {
+    pub struct WebFetchSettings {
+        max_content_bytes: u64 = "maxContentBytes",
+        max_markdown_chars: u64 = "maxMarkdownChars",
+        extract_model: String = "extractModel",
+        proxy: String = "proxy",
+        preapproved_hosts: Vec<String> = "preapprovedHosts",
+        rate_limit: WebFetchRateLimitSettings = "rateLimit",
+    }
+}
+
+settings_object! {
+    pub struct WebFetchRateLimitSettings {
+        max_requests: u64 = "maxRequests",
+        window_ms: u64 = "windowMs",
+    }
+}
+
+settings_object! {
+    pub struct WebSearchSettings {
+        brave_api_key: String = "braveApiKey",
+        google_cse_api_key: String = "googleCseApiKey",
+        google_cse_cx: String = "googleCseCx",
+        bing_api_key: String = "bingApiKey",
+        max_uses: u64 = "maxUses",
+    }
+}
+
+fn parse_fallback_models(value: Value) -> Option<Vec<String>> {
+    let Value::Array(models) = value else {
+        return None;
+    };
+    Some(
+        models
+            .into_iter()
+            .filter_map(|model| match model {
+                Value::String(id) => Some(id),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 fn parse_env(value: Value) -> Option<IndexMap<String, Value>> {
     Some(SettingsRecord::Env.normalize(value)?.into_iter().collect())
 }
@@ -1157,6 +1308,13 @@ settings_object! {
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
         sandbox: SandboxSettings = "sandbox",
+        fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
+        fast_mode: bool = "fastMode",
+        fast_mode_per_session_opt_in: bool = "fastModePerSessionOptIn",
+        text_verbosity: TextVerbositySetting = "textVerbosity",
+        always_thinking_enabled: bool = "alwaysThinkingEnabled",
+        tools: ToolsSettings = "tools",
+        web: WebSettings = "web",
     }
 }
 
@@ -1240,6 +1398,13 @@ settings_object! {
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
         sandbox: SandboxSettings = "sandbox",
+        fallback_models: Vec<String> = "fallbackModels" => Vec::<String>::schema(); parse_fallback_models,
+        fast_mode: bool = "fastMode",
+        fast_mode_per_session_opt_in: bool = "fastModePerSessionOptIn",
+        text_verbosity: TextVerbositySetting = "textVerbosity",
+        always_thinking_enabled: bool = "alwaysThinkingEnabled",
+        tools: ToolsSettings = "tools",
+        web: WebSettings = "web",
     }
 }
 
@@ -1338,9 +1503,11 @@ pub mod schema_meta {
     use kiana_json::js_object::{sort_js_keys, stringify_pretty};
     use serde_json::{Value, json};
 
+    use crate::settings::defaults::SETTINGS_DEFAULTS;
+    use crate::settings::strict::typed_field_json_schema;
     use crate::settings::{base_schema_meta, planning, sandbox};
 
-    use super::{CredentialsStoreMode, FieldTypeSchema};
+    use super::{CredentialsStoreMode, FieldTypeSchema, TEXT_VERBOSITY_VALUES};
 
     pub use base_schema_meta::{SchemaFieldKind, SchemaFieldMeta};
 
@@ -1390,6 +1557,49 @@ pub mod schema_meta {
         ..PLANNING
     };
 
+    pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 7] = [
+        SchemaFieldMeta {
+            key: "fallbackModels",
+            default_path: Some("fallbackModels"),
+            description: "按声明顺序尝试的备用模型。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "fastMode",
+            default_path: Some("fastMode"),
+            description: "对支持的模型启用快速模式。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "fastModePerSessionOptIn",
+            default_path: Some("fastModePerSessionOptIn"),
+            description: "每个会话开始时关闭快速模式，等待用户主动启用。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "textVerbosity",
+            enum_values: Some(TEXT_VERBOSITY_VALUES),
+            description: "对支持的模型设置文本详细程度。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "alwaysThinkingEnabled",
+            default_path: Some("alwaysThinkingEnabled"),
+            description: "默认启用模型思考。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "tools",
+            description: "内置工具的设置。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "web",
+            description: "网页抓取和搜索设置。",
+            ..PLANNING
+        },
+    ];
+
     /// 返回完整顶层字段表。
     pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
         static FIELDS: LazyLock<Vec<SchemaFieldMeta>> = LazyLock::new(|| {
@@ -1399,6 +1609,7 @@ pub mod schema_meta {
                 .chain([HTTP, CREDENTIALS, PLANNING])
                 .chain(HOOK_SETTINGS)
                 .chain([SANDBOX])
+                .chain(MODEL_AND_TOOL_SETTINGS)
                 .collect()
         });
         &FIELDS
@@ -1446,6 +1657,17 @@ pub mod schema_meta {
         let mut property = sandbox::json_schema();
         property["description"] = json!(SANDBOX.description);
         schema["properties"][SANDBOX.key] = property;
+        let defaults = SETTINGS_DEFAULTS.builtin_value();
+        for field in MODEL_AND_TOOL_SETTINGS {
+            let field_schema = super::SettingsInput::field_schema(field.key)
+                .expect("published setting must have an input field schema");
+            let mut property = typed_field_json_schema(&field_schema);
+            if let Some(default) = field.default_path.and_then(|key| defaults.get(key)) {
+                property["default"] = default.clone();
+            }
+            property["description"] = json!(field.description);
+            schema["properties"][field.key] = property;
+        }
         schema
     }
 

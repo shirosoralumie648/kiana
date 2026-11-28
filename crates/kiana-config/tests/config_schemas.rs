@@ -319,8 +319,12 @@ fn settings_defaults_expand_to_a_settings_value() {
 
     let value = serde_json::to_value(&settings).expect("defaults serialize");
     let object = value.as_object().expect("defaults are an object");
-    // §2.7 的全部 32 个顶层键都存在，且没有多余键。
+    // 所有内置默认键都存在，且没有多余键。
     let expected_keys = [
+        "fallbackModels",
+        "fastMode",
+        "fastModePerSessionOptIn",
+        "alwaysThinkingEnabled",
         "transport",
         "sessionShareDestination",
         "steeringMode",
@@ -793,9 +797,16 @@ fn settings_input_mirrors_the_72_top_level_properties() {
         "hooksRequireApproval",
         "hookTrust",
         "sandbox",
+        "fallbackModels",
+        "fastMode",
+        "fastModePerSessionOptIn",
+        "textVerbosity",
+        "alwaysThinkingEnabled",
+        "tools",
+        "web",
     ];
     assert_eq!(SettingsInput::known_keys(), expected);
-    assert_eq!(SettingsInput::known_keys().len(), 72);
+    assert_eq!(SettingsInput::known_keys().len(), 79);
 
     // 运行期视图去掉两个旧字段，其余顺序不变。
     let expected_runtime: Vec<&str> = expected
@@ -804,7 +815,7 @@ fn settings_input_mirrors_the_72_top_level_properties() {
         .filter(|key| *key != "queueMode" && *key != "websockets")
         .collect();
     assert_eq!(Settings::known_keys(), expected_runtime);
-    assert_eq!(Settings::known_keys().len(), 70);
+    assert_eq!(Settings::known_keys().len(), 77);
 
     // `SettingsInput` 接受 input-only 的字段形状。
     let input: SettingsInput = serde_json::from_value(json!({

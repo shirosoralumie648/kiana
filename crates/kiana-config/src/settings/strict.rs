@@ -521,6 +521,49 @@ pub fn strict_settings_schema() -> FieldSchema {
     )
 }
 
+/// Render the schema kinds used by the typed model, tool, and web settings.
+pub(super) fn typed_field_json_schema(schema: &FieldSchema) -> Value {
+    use serde_json::json;
+
+    match &schema.kind {
+        FieldKind::Bool => json!({"type": "boolean"}),
+        FieldKind::String => json!({"type": "string"}),
+        FieldKind::NonNegativeSafeInteger => {
+            json!({"type": "integer", "minimum": 0, "maximum": MAX_SAFE_INTEGER})
+        }
+        FieldKind::Enum(values) => json!({"type": "string", "enum": values}),
+        FieldKind::Array => json!({
+            "type": "array",
+            "items": typed_field_json_schema(schema.items.as_deref().expect("array items")),
+        }),
+        FieldKind::Object => {
+            let mut object =
+                json!({"type": "object", "additionalProperties": schema.allow_unknown});
+            if !schema.fields.is_empty() {
+                object["properties"] = Value::Object(
+                    schema
+                        .fields
+                        .iter()
+                        .map(|(key, child)| (key.clone(), typed_field_json_schema(child)))
+                        .collect(),
+                );
+            }
+            object
+        }
+        FieldKind::Record {
+            items,
+            bracketed: false,
+        } => json!({
+            "type": "object",
+            "additionalProperties": typed_field_json_schema(items),
+        }),
+        FieldKind::Union(alternatives) => json!({
+            "anyOf": alternatives.iter().map(typed_field_json_schema).collect::<Vec<_>>(),
+        }),
+        kind => unreachable!("unsupported schema kind for model and tool settings: {kind:?}"),
+    }
+}
+
 pub(super) fn credentials_schema() -> FieldSchema {
     let mut schema = CredentialsSettings::schema();
     schema.allow_unknown = false;
@@ -687,8 +730,45 @@ pub fn validate_strict_settings(
             ControlFlow::Continue(())
         },
     );
+    if schema.fields.contains_key("tools")
+        && let Some(tools) = value.get("tools")
+        && let Some((key, patch)) = ["apply_patch", "applyPatch"]
+            .into_iter()
+            .find_map(|key| tools.get(key).map(|patch| (key, patch)))
+        && patch.get("freeform").and_then(Value::as_bool) == Some(true)
+    {
+        let path = format!("tools.{key}.freeform");
+        let issue = ValidationIssue::new(
+            StrictDiagnosticKind::InvalidValue,
+            "freeform is not yet supported for apply_patch".into(),
+        );
+        let mut diagnostic = diagnostic_at(file, &spans, &path, issue);
+        diagnostic.code = APPLY_PATCH_FREEFORM_UNSUPPORTED;
+        diagnostics.push(diagnostic);
+    }
     diagnostics
 }
+
+/// Check typed model and tool settings in layers that otherwise accept arbitrary keys.
+pub(super) fn validate_model_and_tool_settings(
+    file: &Path,
+    text: &str,
+    value: &Value,
+) -> Vec<StrictDiagnostic> {
+    use super::schema::schema_meta::MODEL_AND_TOOL_SETTINGS;
+
+    let fields = MODEL_AND_TOOL_SETTINGS
+        .iter()
+        .filter(|field| value.get(field.key).is_some())
+        .map(|field| (field.key, field.strict_schema()))
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    validate_strict_settings(file, text, value, &FieldSchema::object_open(fields))
+}
+
+pub(super) const APPLY_PATCH_FREEFORM_UNSUPPORTED: &str = "apply-patch-freeform-unsupported";
 
 /// 宽松层也检查计划设置，保留同一份 schema 和诊断文案。
 pub(super) fn validate_planning_settings(
