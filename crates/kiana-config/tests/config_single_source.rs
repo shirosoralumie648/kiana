@@ -223,6 +223,11 @@ async fn all_typed_keys_come_from_merged_layers() {
         ),
         key_case!("env", {"CI": true}, "env", json!({"CI": "true"}), env, &[]),
         key_case!("profiles", {"ci": {"theme": "dark"}}, profiles),
+        key_case!(
+            "planning",
+            {"planMode": "strict", "maxInProgress": 2},
+            planning
+        ),
     ];
 
     let known_keys: BTreeSet<_> = Settings::known_keys()
@@ -1146,7 +1151,7 @@ fn cli_flag_and_session_layers_override_files() {
 
     let manager = manager(&cwd, &temp.path().join("agent"), &paths);
     let baseline = manager.resolved();
-    let cli = |number: Value| json!({"theme": "cli", "permissions": {"mode": "plan"}, "cliNumber": number});
+    let cli = |number: Value| json!({"theme": "cli", "permissions": {"mode": "accept-edits"}, "cliNumber": number});
     let session = |number: Value| json!({"theme": "session", "defaultModel": "session-model", "sessionNumber": [number]});
     manager.set_cli_overrides(cli(json!(1)));
     let cli_config = manager.resolved();
@@ -1162,7 +1167,7 @@ fn cli_flag_and_session_layers_override_files() {
         manager.get_default_model().as_deref(),
         Some("session-model")
     );
-    assert_eq!(both.value()["permissions"]["mode"], "plan");
+    assert_eq!(both.value()["permissions"]["mode"], "accept-edits");
     assert_ne!(both.fingerprint(), cli_config.fingerprint());
     for source in [
         ConfigLayerSource::Builtin,

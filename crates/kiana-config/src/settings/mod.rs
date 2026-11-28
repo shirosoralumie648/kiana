@@ -73,6 +73,10 @@
 
 pub mod audit;
 mod background;
+// 发布入口在 schema 模块中追加规划配置，沿用现有字段元数据。
+#[allow(dead_code)]
+#[path = "schema_meta.rs"]
+mod base_schema_meta;
 pub mod cli_overrides;
 pub mod compaction;
 pub mod defaults;
@@ -87,9 +91,9 @@ pub mod layer_view;
 pub mod load_policy;
 pub mod migrations;
 pub mod permissions;
+pub mod planning;
 pub mod profiles;
 pub mod schema;
-pub mod schema_meta;
 mod shell;
 pub mod storage;
 pub mod strict;
@@ -104,6 +108,11 @@ pub use diagnostics::{
     DiagnosticKind, DiagnosticLike, SettingsDiagnostic, collect_settings_diagnostics,
     deduplicate_diagnostics,
 };
+pub use planning::{
+    PlanApprovalChoice, PlanApprovalSettings, PlanContextInject, PlanContextSettings, PlanMode,
+    PlanTracking, PlanningSettings, ReadOnlyShellSettings,
+};
+pub use schema::schema_meta;
 pub use shell::{ShellSettings, ShellSnapshotSettings, validate_shell_settings};
 pub use storage::{
     FileSettingsStorage, InMemorySettingsStorage, SettingsLockCallback, SettingsStorage,
@@ -988,7 +997,7 @@ struct ManagerState {
     global_settings: ScopeSnapshot,
     project_settings: ScopeSnapshot,
     layers: ConfigLayers,
-    /// 保留解析失败的层栈，使运行时覆盖不能绕过仍在生效的策略版本错误。
+    /// 保留解析失败的层栈，使运行时覆盖不能绕过策略版本或 schema 错误。
     unresolved_layers: Option<ConfigLayers>,
     resolved: Arc<MergedConfig>,
     resolve_error: Option<ConfigLayersError>,
@@ -1048,7 +1057,11 @@ impl ManagerState {
             Ok(effective) => effective,
             Err((layers, error)) => {
                 let message = SettingsValueError::new(error.to_string());
-                if matches!(error, ConfigLayersError::PolicyVersionTooNew { .. }) {
+                if matches!(
+                    error,
+                    ConfigLayersError::PolicyVersionTooNew { .. }
+                        | ConfigLayersError::UnknownPolicyPlanningKey(_)
+                ) {
                     self.unresolved_layers = Some(layers);
                 }
                 self.resolve_error = Some(error);
@@ -1683,6 +1696,9 @@ fn record_error_locked(state: &mut ManagerState, scope: SettingsScope, message: 
 fn record_resolve_error_locked(state: &mut ManagerState, message: &str) {
     let path = state.resolve_error.as_ref().and_then(|error| match error {
         ConfigLayersError::PolicyVersionTooNew { path, .. } => Some(path.display().to_string()),
+        ConfigLayersError::UnknownPolicyPlanningKey(diagnostic) => {
+            Some(diagnostic.file.display().to_string())
+        }
         ConfigLayersError::Profile(_) => None,
     });
     state.errors.push(SettingsError {
@@ -1975,7 +1991,11 @@ impl SettingsManager {
         let empty = ConfigLayers::new()
             .resolve()
             .expect("an empty layer stack has no invalid policy files");
-        let layers = ConfigLayers::for_settings_manager()
+        let cwd = watch_source.as_ref().map_or_else(
+            || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            |source| source.cwd.clone(),
+        );
+        let layers = ConfigLayers::for_settings_manager(cwd, agent_dir.clone())
             .with_layer(ConfigLayer::new(
                 ConfigLayerSource::Builtin,
                 SETTINGS_DEFAULTS.builtin_value(),
@@ -2074,6 +2094,21 @@ impl SettingsManager {
     /// 从最近一次成功解析的有效配置生成的类型化设置（深拷贝）。
     pub fn get_settings(&self) -> Settings {
         self.read_state().settings().clone()
+    }
+
+    /// 读取含默认值且经过路径校验的有效计划设置。
+    pub fn get_planning_settings(&self) -> PlanningSettings {
+        let state = self.read_state();
+        let directory = state
+            .resolved
+            .plans_directory()
+            .map_or_else(|| self.shared.agent_dir.join("plans"), Path::to_path_buf);
+        state
+            .settings()
+            .planning
+            .clone()
+            .unwrap_or_default()
+            .resolve(directory)
     }
 
     /// `getGlobalSettings()`。

@@ -14,12 +14,12 @@
 //!
 //! `Builtin < EnvDefault < System < Managed < Enterprise < User < Project < Local < Profile < CliFlag < Session`
 //!
-//! 同一 key 出现在多层时高层的非 null 值胜；对象递归合并；数组由
+//! 同一 key 出现在多层时高层的非 null 值胜，`planning` 保留显式 null；对象递归合并；数组由
 //! [`array_merge_mode`] 的 key 表决定 `concat + 去重` 还是整体替换。默认替换：
 //! 只有明确列出的“集合型”键才跨层累加，避免无意把 `npmCommand` 之类的顺序敏感
 //! 配置拼在一起。`defaultTools` 按专用规则合并工具名单与修饰符。
 //!
-//! `SettingsV0` 模式下，合并表中的 `permissions.*`、`hooks.*` 和
+//! `SettingsV0` 模式下，合并表中的 `planning`、`permissions.*`、`hooks.*` 和
 //! `allowedMcpServers` / `deniedMcpServers` 数组跨层累加，以保持管理器与会话的
 //! 合并语义一致。这是与 v0 的 `deep_merge_settings` 有意保留的差异。
 //! 除上述键与专用处理的 `defaultTools` 外，数组整体替换。
@@ -51,7 +51,7 @@
 //! User 和 Project 的读写继续由作用域存储负责。会话仍有自己的权限与钩子装配入口。
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -61,16 +61,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::settings::diagnostics::{
+    PLANNING_DIRECTORY_OUTSIDE_WORKSPACE, PLANNING_INVALID_VALUE, PLANNING_MANAGED_LOCKED,
+    PLANNING_UNKNOWN_KEY,
+};
 use crate::settings::env::EnvSnapshot;
 use crate::settings::env_registry::{EnvAliasResolver, EnvClass, env_registry};
 use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
+use crate::settings::planning::{PlanMode, resolve_plans_directory};
 use crate::settings::profiles::ProfileError;
-use crate::settings::schema::Settings;
+use crate::settings::schema::{FieldTypeSchema, Settings};
 use crate::settings::strict::{
     FieldSchema, SettingsRecord, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
     TextRange, is_settings_record_path, parse_strict_settings, strict_settings_schema,
-    validate_settings_records, validate_strict_settings,
+    validate_planning_settings, validate_settings_records, validate_strict_settings,
 };
 use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
 use crate::settings::versioning::{CURRENT_SETTINGS_VERSION, settings_version};
@@ -256,6 +261,9 @@ pub enum ArrayMergeMode {
 /// 只有本函数明确列出的路径才 concat，新增设置项时需要逐项评审。
 pub fn array_merge_mode(path: &str) -> ArrayMergeMode {
     match path {
+        "planning.readOnlyShell.allow" | "planning.readOnlyShell.deny" => {
+            ArrayMergeMode::ConcatDedup
+        }
         // 权限规则与目录：跨层累加，否则项目层会把用户层的 deny 覆盖掉。
         "permissions.rules"
         | "permissions.allow"
@@ -289,7 +297,7 @@ pub fn array_merge_mode(path: &str) -> ArrayMergeMode {
 /// 层文件的解析模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerLoadMode {
-    /// 宽松：未知字段/类型不符不报错（旧 settings.json 的既有语义）。
+    /// 宽松：保留旧 settings.json，校验设置记录与计划配置。
     Lenient,
     /// 严格：未知字段/类型错误带文件、行列与 key path。
     Strict,
@@ -342,7 +350,7 @@ pub struct ConfigLayer {
     pub path: Option<PathBuf>,
     /// 解析后的 JSON 对象。非对象输入会被规范化为空对象并记录诊断。
     pub value: Value,
-    /// Schema 诊断。宽松加载仍会检查 `env` 和 `profiles`。
+    /// Schema 诊断。宽松加载仍会检查 `env`、`profiles` 和 `planning`。
     pub diagnostics: Vec<StrictDiagnostic>,
     // Preserve which profile definitions can control each flattened environment entry.
     pub(super) profile_env_defined_in: HashMap<String, ConfigLayerSource>,
@@ -362,6 +370,15 @@ impl ConfigLayer {
     pub fn new(source: ConfigLayerSource, value: Value) -> Self {
         let (value, mut diagnostics) = normalize_root(None, value, source.is_strict_by_default());
         diagnostics.extend(validate_settings_records(Path::new("<memory>"), "", &value));
+        let mode = LayerLoadMode::default_for(source);
+        diagnostics.extend(
+            validate_planning_settings(Path::new("<memory>"), "", &value)
+                .into_iter()
+                .map(|mut diagnostic| {
+                    set_field_severity(source, mode, &mut diagnostic);
+                    diagnostic
+                }),
+        );
         Self {
             source,
             label: None,
@@ -388,7 +405,9 @@ impl ConfigLayer {
     pub fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         for diagnostic in &mut self.diagnostics {
-            if is_settings_record_path(&diagnostic.key_path) {
+            if is_settings_record_path(&diagnostic.key_path)
+                || is_planning_path(&diagnostic.key_path)
+            {
                 diagnostic.file = path.clone();
             }
         }
@@ -515,7 +534,9 @@ impl ConfigLayer {
         if mode == LayerLoadMode::Lenient && !text.trim().is_empty() {
             let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             diagnostics = if matches!(purpose, FileLoadPurpose::Layer) {
-                validate_settings_records(path, text, &value)
+                let mut diagnostics = validate_settings_records(path, text, &value);
+                diagnostics.extend(validate_planning_settings(path, text, &value));
+                diagnostics
             } else {
                 validate_strict_settings(path, text, &value, resolved_layer_schema())
             };
@@ -523,7 +544,7 @@ impl ConfigLayer {
         // 从文件加载时就确定严重性，直接读取层诊断和读取合并诊断的调用方看到相同结果。
         for diagnostic in &mut diagnostics {
             if !is_settings_record_path(&diagnostic.key_path) {
-                diagnostic.severity = severity_for_source(source, diagnostic.kind);
+                set_field_severity(source, mode, diagnostic);
             }
         }
         if migrate && (mode == LayerLoadMode::Lenient || value.is_object()) {
@@ -679,6 +700,18 @@ fn severity_for_source(source: ConfigLayerSource, kind: StrictDiagnosticKind) ->
     }
 }
 
+fn set_field_severity(
+    source: ConfigLayerSource,
+    mode: LayerLoadMode,
+    diagnostic: &mut StrictDiagnostic,
+) {
+    diagnostic.severity = match diagnostic.code {
+        PLANNING_INVALID_VALUE => Severity::Warning,
+        PLANNING_UNKNOWN_KEY if mode == LayerLoadMode::Lenient => Severity::Warning,
+        _ => severity_for_source(source, diagnostic.kind),
+    };
+}
+
 fn diagnostic_for_source(
     source: ConfigLayerSource,
     mut diagnostic: StrictDiagnostic,
@@ -770,6 +803,9 @@ pub enum ConfigLayersError {
     /// 选中的 profile 无法解析。
     #[error(transparent)]
     Profile(#[from] ProfileError),
+    /// 严格策略层含有未知的计划设置键。
+    #[error("{0}")]
+    UnknownPolicyPlanningKey(Box<StrictDiagnostic>),
     /// 策略文件由更高版本的设置格式生成。
     #[error("Policy settings file {path} uses version {found}; supported version is {supported}")]
     PolicyVersionTooNew {
@@ -795,6 +831,13 @@ enum MergeMode {
 pub struct ConfigLayers {
     layers: Arc<Vec<ConfigLayer>>,
     mode: MergeMode,
+    planning_paths: Option<Arc<PlanningPaths>>,
+}
+
+#[derive(Debug)]
+struct PlanningPaths {
+    cwd: PathBuf,
+    agent_dir: PathBuf,
 }
 
 impl ConfigLayers {
@@ -803,9 +846,10 @@ impl ConfigLayers {
         Self::default()
     }
 
-    pub(super) fn for_settings_manager() -> Self {
+    pub(super) fn for_settings_manager(cwd: PathBuf, agent_dir: PathBuf) -> Self {
         Self {
             mode: MergeMode::SettingsV0,
+            planning_paths: Some(Arc::new(PlanningPaths { cwd, agent_dir })),
             ..Self::default()
         }
     }
@@ -944,7 +988,13 @@ impl ConfigLayers {
         mut aggregate: Option<&mut Sha256>,
     ) -> (Self, Vec<LayerLoadError>) {
         let mut errors = Vec::new();
-        let mut layers = Self::new();
+        let mut layers = Self {
+            planning_paths: Some(Arc::new(PlanningPaths {
+                cwd: cwd.to_path_buf(),
+                agent_dir: kiana_core::config::get_agent_dir(),
+            })),
+            ..Self::default()
+        };
         for source in ConfigLayerSource::ALL {
             if !include(source) {
                 continue;
@@ -982,6 +1032,8 @@ impl ConfigLayers {
         let mut value = Value::Object(Map::new());
         let mut merge = MergeState::default();
         let mut diagnostics = Vec::new();
+        let mut planning_validation_keys = HashSet::new();
+        let mut managed_plan_mode = None;
         let mut restrictions = Vec::with_capacity(ordered.len());
         let mut applied = Vec::with_capacity(ordered.len());
         for layer in ordered {
@@ -998,7 +1050,21 @@ impl ConfigLayers {
                     supported: CURRENT_SETTINGS_VERSION,
                 });
             }
-            diagnostics.extend(layer.diagnostics.iter().cloned());
+            for diagnostic in &layer.diagnostics {
+                if diagnostic.code == PLANNING_UNKNOWN_KEY && diagnostic.severity == Severity::Error
+                {
+                    return Err(ConfigLayersError::UnknownPolicyPlanningKey(Box::new(
+                        diagnostic.clone(),
+                    )));
+                }
+                if !matches!(
+                    diagnostic.code,
+                    PLANNING_UNKNOWN_KEY | PLANNING_INVALID_VALUE
+                ) || planning_validation_keys.insert(diagnostic.key_path.clone())
+                {
+                    diagnostics.push(diagnostic.clone());
+                }
+            }
             diagnostics.extend(invalid_permission_deny(layer));
             let errors = layer.field_error_count();
             applied.push(errors == 0);
@@ -1020,6 +1086,32 @@ impl ConfigLayers {
                 ));
                 restrictions.push(Cow::Owned(layer.rejected_restrictions()));
                 continue;
+            }
+            if let Some(mode) = layer
+                .value
+                .get("planning")
+                .and_then(|planning| planning.get("planMode"))
+            {
+                if layer.source == ConfigLayerSource::Managed {
+                    managed_plan_mode = mode
+                        .as_str()
+                        .filter(|mode| PlanMode::allowed_values().contains(mode));
+                } else if layer.source > ConfigLayerSource::Managed && managed_plan_mode.is_some() {
+                    let mut diagnostic = StrictDiagnostic::new(
+                        layer
+                            .path
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("<memory>")),
+                        "planning.planMode".to_owned(),
+                        StrictDiagnosticKind::InvalidValue,
+                        format!(
+                            "planning.planMode from the {} layer is ignored because the managed layer locks it",
+                            layer.source
+                        ),
+                    );
+                    diagnostic.code = PLANNING_MANAGED_LOCKED;
+                    diagnostics.push(diagnostic);
+                }
             }
             restrictions.push(Cow::Borrowed(layer));
             merge.merge_layer(
@@ -1060,10 +1152,22 @@ impl ConfigLayers {
         }
         let policy_conflicts = policy.conflicts();
         policy.apply(&mut value, &mut origins, &policy_layers, &rejected);
+        if let Some(mode) = managed_plan_mode {
+            if !value["planning"].is_object() {
+                value["planning"] = Value::Object(Map::new());
+                clear_descendant_origins(&mut origins, "planning");
+            }
+            value["planning"]["planMode"] = Value::String(mode.to_owned());
+            origins.insert("planning.planMode".to_owned(), ConfigLayerSource::Managed);
+        }
+        normalize_legacy_plan_mode(&mut value, &origins, &policy_layers, &mut diagnostics);
+        let plans_directory =
+            self.resolve_plans_directory(&value, &origins, &policy_layers, &mut diagnostics);
 
         Ok(MergedConfig {
             value,
             origins,
+            plans_directory,
             default_tools_start_from_empty,
             fingerprints: ConfigFingerprints {
                 layers: Arc::clone(&self.layers),
@@ -1074,6 +1178,101 @@ impl ConfigLayers {
             policy,
             policy_conflicts,
         })
+    }
+
+    fn resolve_plans_directory(
+        &self,
+        value: &Value,
+        origins: &BTreeMap<String, ConfigLayerSource>,
+        layers: &[&ConfigLayer],
+        diagnostics: &mut Vec<StrictDiagnostic>,
+    ) -> Option<PathBuf> {
+        let directory = value.get("planning")?.get("plansDirectory")?.as_str()?;
+        let fallback_paths;
+        let paths = if let Some(paths) = &self.planning_paths {
+            paths
+        } else {
+            fallback_paths = PlanningPaths {
+                cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                agent_dir: kiana_core::config::get_agent_dir(),
+            };
+            &fallback_paths
+        };
+        if let Some(path) = resolve_plans_directory(
+            directory,
+            &paths.cwd,
+            &paths.agent_dir,
+            value.get("permissions"),
+        ) {
+            return Some(path);
+        }
+        let key = "planning.plansDirectory";
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.key_path == key)
+        {
+            let mut diagnostic = StrictDiagnostic::new(
+                diagnostic_file_for_origin(origins.get(key), layers, "planning", "plansDirectory"),
+                key.to_owned(),
+                StrictDiagnosticKind::InvalidValue,
+                format!("{key} must be inside a workspace root or the agent directory"),
+            );
+            diagnostic.code = PLANNING_DIRECTORY_OUTSIDE_WORKSPACE;
+            diagnostics.push(diagnostic);
+        }
+        None
+    }
+}
+
+fn diagnostic_file_for_origin(
+    source: Option<&ConfigLayerSource>,
+    layers: &[&ConfigLayer],
+    parent: &str,
+    key: &str,
+) -> PathBuf {
+    layers
+        .iter()
+        .rev()
+        .find(|layer| {
+            Some(&layer.source) == source
+                && layer
+                    .value
+                    .get(parent)
+                    .and_then(|value| value.get(key))
+                    .is_some()
+        })
+        .and_then(|layer| layer.path.clone())
+        .unwrap_or_else(|| PathBuf::from("<memory>"))
+}
+
+fn normalize_legacy_plan_mode(
+    value: &mut Value,
+    origins: &BTreeMap<String, ConfigLayerSource>,
+    layers: &[&ConfigLayer],
+    diagnostics: &mut Vec<StrictDiagnostic>,
+) {
+    let Some(mode) = value
+        .get_mut("permissions")
+        .and_then(|value| value.get_mut("mode"))
+    else {
+        return;
+    };
+    if mode
+        .as_str()
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("plan"))
+    {
+        *mode = Value::String(
+            kiana_permissions::PermissionMode::ReadOnly
+                .as_str()
+                .to_owned(),
+        );
+        let key = "permissions.mode";
+        diagnostics.push(StrictDiagnostic::new(
+            diagnostic_file_for_origin(origins.get(key), layers, "permissions", "mode"),
+            key.to_owned(),
+            StrictDiagnosticKind::DeprecatedKey,
+            r#"warning: permissions.mode "plan" is deprecated; use planning.planMode"#.to_owned(),
+        ));
     }
 }
 
@@ -1139,6 +1338,7 @@ impl PartialEq for ConfigFingerprints {
 pub struct MergedConfig {
     value: Value,
     origins: BTreeMap<String, ConfigLayerSource>,
+    plans_directory: Option<PathBuf>,
     default_tools_start_from_empty: bool,
     fingerprints: ConfigFingerprints,
     diagnostics: Vec<StrictDiagnostic>,
@@ -1156,6 +1356,10 @@ impl MergedConfig {
     /// 合并后的有效 JSON 对象。
     pub fn value(&self) -> &Value {
         &self.value
+    }
+
+    pub(super) fn plans_directory(&self) -> Option<&Path> {
+        self.plans_directory.as_deref()
     }
 
     pub(super) fn default_tools_start_from_empty(&self) -> bool {
@@ -1303,7 +1507,8 @@ fn merge_value_into(
     };
     let mut pending = vec![(base, overlay, path.to_string(), 0)];
     while let Some((base, overlay, path, depth)) = pending.pop() {
-        if overlay.is_null() {
+        let planning = is_planning_path(&path);
+        if overlay.is_null() && !planning {
             if preserve_raw {
                 *base = Value::Null;
             }
@@ -1322,6 +1527,16 @@ fn merge_value_into(
             }
             continue;
         }
+        if planning {
+            // 逐字段合并首个对象，保留显式 null，并对首个命令列表去重。
+            if overlay.is_object() && !base.is_object() {
+                clear_descendant_origins(&mut merge.origins, &path);
+                *base = Value::Object(Map::new());
+            } else if overlay.is_array() && !base.is_array() && concat_layer_arrays(&path, mode) {
+                clear_descendant_origins(&mut merge.origins, &path);
+                *base = Value::Array(Vec::new());
+            }
+        }
         match (base, overlay) {
             (Value::Object(base_object), Value::Object(overlay_object)) => {
                 // 先按高层键顺序追加新键，再借用子值放入遍历栈。
@@ -1331,7 +1546,11 @@ fn merge_value_into(
                         && matches!(key.as_str(), "$schema" | "settingsVersion");
                     let invalid_record =
                         depth == 0 && !value.is_object() && SettingsRecord::from_key(key).is_some();
-                    if preserve_raw || (!value.is_null() && !is_metadata && !invalid_record) {
+                    if preserve_raw
+                        || planning
+                        || (depth == 0 && key == "planning")
+                        || (!value.is_null() && !is_metadata && !invalid_record)
+                    {
                         base_object.entry(key.clone()).or_insert(Value::Null);
                     }
                 }
@@ -1369,7 +1588,7 @@ fn merge_value_into(
                 }
             }
             (base, overlay) => {
-                if !base.is_null() {
+                if planning || !base.is_null() {
                     clear_descendant_origins(&mut merge.origins, &path);
                 }
                 *base = clone_value(overlay);
@@ -1377,6 +1596,10 @@ fn merge_value_into(
             }
         }
     }
+}
+
+fn is_planning_path(path: &str) -> bool {
+    path == "planning" || path.starts_with("planning.")
 }
 
 fn merge_settings_record_into(
@@ -1405,6 +1628,7 @@ fn merge_settings_record_into(
 fn concat_layer_arrays(path: &str, mode: MergeMode) -> bool {
     array_merge_mode(path) == ArrayMergeMode::ConcatDedup
         && (matches!(mode, MergeMode::Layered | MergeMode::CliOverlay)
+            || is_planning_path(path)
             || path.starts_with("permissions.")
             || path.starts_with("hooks.")
             || matches!(
@@ -2681,17 +2905,20 @@ mod tests {
     fn hooks_deduplicate_js_equivalent_timeouts() {
         let user_group = json!({"hooks": [{"command": "check", "timeout": 600}]});
         let local_group = json!({"hooks": [{"command": "check", "timeout": 600.0}]});
-        let merged = ConfigLayers::for_settings_manager()
-            .with_layer(layer(
-                ConfigLayerSource::User,
-                json!({"hooks": {"PreToolUse": [user_group.clone()]}}),
-            ))
-            .with_layer(layer(
-                ConfigLayerSource::Local,
-                json!({"hooks": {"PreToolUse": [local_group]}}),
-            ))
-            .resolve()
-            .unwrap();
+        let merged = ConfigLayers::for_settings_manager(
+            PathBuf::from("/workspace"),
+            PathBuf::from("/agent"),
+        )
+        .with_layer(layer(
+            ConfigLayerSource::User,
+            json!({"hooks": {"PreToolUse": [user_group.clone()]}}),
+        ))
+        .with_layer(layer(
+            ConfigLayerSource::Local,
+            json!({"hooks": {"PreToolUse": [local_group]}}),
+        ))
+        .resolve()
+        .unwrap();
 
         assert_eq!(merged.value()["hooks"]["PreToolUse"], json!([user_group]));
         assert_eq!(

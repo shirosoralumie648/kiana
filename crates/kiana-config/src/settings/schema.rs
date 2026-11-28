@@ -70,6 +70,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::planning::{PlanningSettingsInput, planning_schema};
 use super::strict::{FieldSchema, SettingsRecord, validate_known_schema};
 
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
@@ -239,8 +240,7 @@ macro_rules! settings_object {
             /// 全部 schema 已知键（JSON 名称，声明顺序）。
             ///
             /// 顺序即结构体声明顺序（= `settings-schema.ts` 的属性顺序）：
-            /// `tests/config_schemas.rs` 逐个锁定 `SettingsInput` 的 65 项与 `Settings`
-            /// 的 63 项，调整声明顺序会让该测试失败。
+            /// `tests/config_schemas.rs` 逐项锁定 `SettingsInput` 与 `Settings` 的键序。
             pub fn known_keys() -> &'static [&'static str] {
                 &[$($key),*]
             }
@@ -359,6 +359,8 @@ macro_rules! settings_object {
     };
 }
 
+pub(super) use settings_object;
+
 // ---------------------------------------------------------------------------
 // 字符串字面量联合
 // ---------------------------------------------------------------------------
@@ -391,6 +393,8 @@ macro_rules! settings_enum {
         }
     };
 }
+
+pub(super) use settings_enum;
 
 impl FieldTypeSchema for ModelThinkingLevel {
     fn schema() -> FieldSchema {
@@ -1094,6 +1098,7 @@ settings_object! {
         background: Value = "background" => background_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
+        planning: PlanningSettingsInput = "planning" => planning_schema(),
     }
 }
 
@@ -1170,6 +1175,7 @@ settings_object! {
         background: Value = "background" => background_schema(),
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
+        planning: PlanningSettingsInput = "planning" => planning_schema(),
     }
 }
 
@@ -1259,6 +1265,56 @@ pub fn settings_schema_accepts(value: &Value) -> bool {
 pub fn validate_settings_schema(value: &Value) -> Result<(), SettingsSchemaError> {
     validate_known_schema(value, &SettingsInput::schema())
         .map_err(|(path, message)| SettingsSchemaError::new(path, message))
+}
+
+/// 发布 schema 与严格校验共用的顶层设置元数据。
+pub mod schema_meta {
+    use std::sync::LazyLock;
+
+    use kiana_json::js_object::{sort_js_keys, stringify_pretty};
+    use serde_json::{Value, json};
+
+    use crate::settings::{base_schema_meta, planning};
+
+    pub use base_schema_meta::{SchemaFieldKind, SchemaFieldMeta};
+
+    const PLANNING: SchemaFieldMeta = SchemaFieldMeta {
+        key: "planning",
+        kind: SchemaFieldKind::Typed,
+        enum_values: None,
+        default_path: None,
+        description: "计划模式、步骤跟踪、审批和只读 Shell 设置。",
+        raw_only: false,
+        metadata: false,
+    };
+
+    /// 返回包含计划配置的完整顶层字段表。
+    pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
+        static FIELDS: LazyLock<Vec<SchemaFieldMeta>> = LazyLock::new(|| {
+            base_schema_meta::settings_schema_fields()
+                .iter()
+                .map(|field| SchemaFieldMeta { ..*field })
+                .chain([PLANNING])
+                .collect()
+        });
+        &FIELDS
+    }
+
+    /// 生成包含计划配置的 JSON Schema。
+    pub fn generate_settings_schema() -> Value {
+        let mut schema = base_schema_meta::generate_settings_schema();
+        let mut property = planning::json_schema();
+        property["description"] = json!(PLANNING.description);
+        schema["properties"][PLANNING.key] = property;
+        schema
+    }
+
+    /// 按 kiana-json 的键序和数字格式渲染发布文档。
+    pub fn settings_schema_json() -> String {
+        let mut text = stringify_pretty(&sort_js_keys(&generate_settings_schema()), 2);
+        text.push('\n');
+        text
+    }
 }
 
 #[cfg(test)]

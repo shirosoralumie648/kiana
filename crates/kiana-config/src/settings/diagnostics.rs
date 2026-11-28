@@ -27,6 +27,12 @@
 
 use crate::settings::SettingsManager;
 
+pub(super) const PLANNING_INVALID_VALUE: &str = "planning.invalid_value";
+pub(super) const PLANNING_UNKNOWN_KEY: &str = "planning.unknown_key";
+pub(super) const PLANNING_MANAGED_LOCKED: &str = "planning.managed_locked";
+pub(super) const PLANNING_DIRECTORY_OUTSIDE_WORKSPACE: &str =
+    "planning.plans_directory_outside_workspace";
+
 /// `AgentSessionRuntimeDiagnostic["type"]`（`"info" | "warning" | "error"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagnosticKind {

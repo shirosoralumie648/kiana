@@ -1261,6 +1261,110 @@
       "type": "array",
       "items": {},
       "description": "deniedMcpServers 的兼容拼写。"
+    },
+    "planning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "approval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "clearContextOnAccept": {
+              "type": "boolean"
+            },
+            "defaultChoice": {
+              "type": "string",
+              "enum": [
+                "keep_planning",
+                "accept_manual",
+                "accept_auto"
+              ]
+            },
+            "ttlSeconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 86400
+            }
+          }
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "includeCompleted": {
+              "type": "boolean"
+            },
+            "inject": {
+              "type": "string",
+              "enum": [
+                "off",
+                "auto",
+                "always"
+              ]
+            },
+            "maxSteps": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        },
+        "maxInProgress": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "planMode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "advisory",
+            "approval",
+            "strict"
+          ]
+        },
+        "plansDirectory": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "readOnlyShell": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allow": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "deny": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "requireReconcile": {
+          "type": "boolean"
+        },
+        "tracking": {
+          "type": "string",
+          "enum": [
+            "update_plan",
+            "todo_write",
+            "task_tools",
+            "off"
+          ]
+        }
+      },
+      "description": "计划模式、步骤跟踪、审批和只读 Shell 设置。"
     }
   }
 }

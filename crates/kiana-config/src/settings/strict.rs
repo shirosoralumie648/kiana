@@ -30,7 +30,7 @@
 //!
 //! 分层加载使用此校验；`SettingsManager` 仍保留宽松的反序列化行为。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,9 @@ use kiana_permissions::PermissionMode;
 use serde_json::{Map, Value};
 
 use crate::settings::deprecated;
+use crate::settings::diagnostics::{PLANNING_INVALID_VALUE, PLANNING_UNKNOWN_KEY};
 use crate::settings::key_path::{child_key_path, index_key_path};
+use crate::settings::planning::planning_schema;
 use crate::settings::schema::MAX_SAFE_INTEGER;
 use crate::settings::schema_meta::settings_schema_fields;
 use crate::settings::validation_tips;
@@ -339,17 +341,19 @@ pub struct FieldSchema {
     pub items: Option<Box<FieldSchema>>,
     /// 对象是否允许 schema 之外的键。
     pub allow_unknown: bool,
+    pub(super) constraint: Option<FieldConstraint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldConstraint {
+    Nullable,
+    IntegerRange(u32, u32),
 }
 
 impl FieldSchema {
     /// 接受任意值。
     pub fn any() -> Self {
-        Self {
-            kind: FieldKind::Any,
-            fields: BTreeMap::new(),
-            items: None,
-            allow_unknown: true,
-        }
+        Self::leaf(FieldKind::Any)
     }
 
     /// JSON 布尔。
@@ -360,6 +364,13 @@ impl FieldSchema {
     /// JSON 字符串。
     pub fn string() -> Self {
         Self::leaf(FieldKind::String)
+    }
+
+    pub(super) fn nullable_string() -> Self {
+        Self {
+            constraint: Some(FieldConstraint::Nullable),
+            ..Self::string()
+        }
     }
 
     /// JSON 数字。
@@ -373,6 +384,13 @@ impl FieldSchema {
 
     pub(super) fn non_negative_integer() -> Self {
         Self::leaf(FieldKind::NonNegativeInteger)
+    }
+
+    pub(super) fn bounded_integer((min, max): (u32, u32)) -> Self {
+        Self {
+            constraint: Some(FieldConstraint::IntegerRange(min, max)),
+            ..Self::number()
+        }
     }
 
     pub fn non_negative_safe_integer() -> Self {
@@ -439,6 +457,7 @@ impl FieldSchema {
                 .collect(),
             items: None,
             allow_unknown: false,
+            constraint: None,
         }
     }
 
@@ -461,12 +480,7 @@ impl FieldSchema {
 
     /// 对象，但接受任意未知键（例如 `hooks` 的事件名）。
     pub fn object_any() -> Self {
-        Self {
-            kind: FieldKind::Object,
-            fields: BTreeMap::new(),
-            items: None,
-            allow_unknown: true,
-        }
+        Self::leaf(FieldKind::Object)
     }
 
     /// 数组。
@@ -476,6 +490,7 @@ impl FieldSchema {
             fields: BTreeMap::new(),
             items: Some(Box::new(items)),
             allow_unknown: true,
+            constraint: None,
         }
     }
 
@@ -485,6 +500,7 @@ impl FieldSchema {
             fields: BTreeMap::new(),
             items: None,
             allow_unknown: true,
+            constraint: None,
         }
     }
 }
@@ -633,17 +649,38 @@ pub fn validate_strict_settings(
 ) -> Vec<StrictDiagnostic> {
     let spans = JsonSpanIndex::build(text);
     let mut diagnostics = Vec::new();
+    let mut planning_keys = HashSet::new();
     let _: ControlFlow<()> = visit_issues(
         value,
         schema,
         "",
         ValidationMode::Strict,
         &mut |path, issue| {
-            diagnostics.push(diagnostic_at(file, &spans, path, issue));
+            let diagnostic = diagnostic_at(file, &spans, path, issue);
+            if !matches!(
+                diagnostic.code,
+                PLANNING_INVALID_VALUE | PLANNING_UNKNOWN_KEY
+            ) || planning_keys.insert(diagnostic.key_path.clone())
+            {
+                diagnostics.push(diagnostic);
+            }
             ControlFlow::Continue(())
         },
     );
     diagnostics
+}
+
+/// 宽松层也检查计划设置，保留同一份 schema 和诊断文案。
+pub(super) fn validate_planning_settings(
+    file: &Path,
+    text: &str,
+    value: &Value,
+) -> Vec<StrictDiagnostic> {
+    if value.get("planning").is_none() {
+        return Vec::new();
+    }
+    let schema = FieldSchema::object_open([("planning", planning_schema())]);
+    validate_strict_settings(file, text, value, &schema)
 }
 
 /// Validate the settings records even on otherwise lenient layer entry points.
@@ -792,14 +829,14 @@ fn visit_issues<B>(
     mode: ValidationMode,
     report: &mut dyn FnMut(&str, ValidationIssue) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
-    if !matches_kind(&schema.kind, value) {
+    if !matches_kind(schema, value) {
         return report(
             path,
             ValidationIssue::new(
                 StrictDiagnosticKind::InvalidType,
                 format!(
                     "expected {}, but received {}",
-                    expected_type(&schema.kind),
+                    expected_type(schema),
                     describe_value(value)
                 ),
             ),
@@ -889,7 +926,7 @@ fn visit_issues<B>(
         (FieldKind::Union(alternatives), _) => {
             let mut matching = alternatives
                 .iter()
-                .filter(|alternative| matches_kind(&alternative.kind, value));
+                .filter(|alternative| matches_kind(alternative, value));
             let first = matching
                 .next()
                 .expect("the union matches at least one type");
@@ -916,7 +953,7 @@ fn visit_issues<B>(
             return report(path, ValidationIssue::enum_value(&allowed));
         }
         _ => {
-            if let Some(expected) = invalid_value_expectation(&schema.kind, value) {
+            if let Some(expected) = invalid_value_expectation(schema, value) {
                 return report(
                     path,
                     ValidationIssue::new(StrictDiagnosticKind::InvalidValue, expected),
@@ -951,8 +988,11 @@ fn visit_profile_deprecated_keys<B>(
     ControlFlow::Continue(())
 }
 
-fn matches_kind(kind: &FieldKind, value: &Value) -> bool {
-    match kind {
+fn matches_kind(schema: &FieldSchema, value: &Value) -> bool {
+    if schema.constraint == Some(FieldConstraint::Nullable) && value.is_null() {
+        return true;
+    }
+    match &schema.kind {
         FieldKind::Any => true,
         FieldKind::Bool | FieldKind::BoolLiteral(_) => value.is_boolean(),
         FieldKind::String | FieldKind::Enum(_) | FieldKind::PermissionMode => value.is_string(),
@@ -980,12 +1020,19 @@ fn matches_kind(kind: &FieldKind, value: &Value) -> bool {
         }
         FieldKind::Union(alternatives) => alternatives
             .iter()
-            .any(|alternative| matches_kind(&alternative.kind, value)),
+            .any(|alternative| matches_kind(alternative, value)),
     }
 }
 
-fn invalid_value_expectation(kind: &FieldKind, value: &Value) -> Option<String> {
-    match kind {
+fn invalid_value_expectation(schema: &FieldSchema, value: &Value) -> Option<String> {
+    if let Some(FieldConstraint::IntegerRange(min, max)) = schema.constraint
+        && !value.as_f64().is_some_and(|number| {
+            number.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(&number)
+        })
+    {
+        return Some(format!("expected an integer between {min} and {max}"));
+    }
+    match &schema.kind {
         FieldKind::NonNegativeNumber if value.as_f64().is_some_and(|number| number < 0.0) => {
             Some("expected a number >= 0".to_owned())
         }
@@ -1022,8 +1069,11 @@ fn invalid_value_expectation(kind: &FieldKind, value: &Value) -> Option<String> 
     }
 }
 
-fn expected_type(kind: &FieldKind) -> String {
-    match kind {
+fn expected_type(schema: &FieldSchema) -> String {
+    if schema.constraint == Some(FieldConstraint::Nullable) {
+        return "string or null".to_owned();
+    }
+    match &schema.kind {
         FieldKind::Any => "any value".to_owned(),
         FieldKind::Bool | FieldKind::BoolLiteral(_) => "boolean".to_owned(),
         FieldKind::String | FieldKind::Enum(_) | FieldKind::PermissionMode => "String".to_owned(),
@@ -1042,7 +1092,7 @@ fn expected_type(kind: &FieldKind) -> String {
         FieldKind::DisableFlag => "boolean, \"true\", or \"disable\"".to_owned(),
         FieldKind::Union(alternatives) => alternatives
             .iter()
-            .map(|alternative| expected_type(&alternative.kind))
+            .map(expected_type)
             .collect::<Vec<_>>()
             .join(" or "),
     }
@@ -1121,6 +1171,25 @@ fn diagnostic_at(
     }
     if issue.suggestion.is_some() {
         diagnostic.suggestion = issue.suggestion;
+    }
+    if path == "planning" || path.starts_with("planning.") {
+        match issue.kind {
+            StrictDiagnosticKind::UnknownField => diagnostic.code = PLANNING_UNKNOWN_KEY,
+            StrictDiagnosticKind::InvalidType | StrictDiagnosticKind::InvalidValue => {
+                diagnostic.code = PLANNING_INVALID_VALUE;
+                // 列表整体回退，多个非法元素只报告一次，保留首个元素的定位。
+                if let Some((key, _)) = path.rsplit_once('.')
+                    && matches!(
+                        key,
+                        "planning.readOnlyShell.allow" | "planning.readOnlyShell.deny"
+                    )
+                {
+                    diagnostic.key_path = key.to_owned();
+                }
+            }
+            _ => return diagnostic,
+        }
+        diagnostic.message = format!("{}: {}", diagnostic.key_path, diagnostic.message);
     }
     diagnostic
 }
@@ -1490,12 +1559,7 @@ mod tests {
     #[test]
     fn escaped_keys_are_located_through_the_escaped_path() {
         let text = r#"{"a.b": 1}"#;
-        let schema = FieldSchema {
-            kind: FieldKind::Object,
-            fields: BTreeMap::new(),
-            items: None,
-            allow_unknown: false,
-        };
+        let schema = FieldSchema::object([]);
         let value: Value = serde_json::from_str(text).expect("json");
         let diagnostics =
             validate_strict_settings(Path::new("managed.json"), text, &value, &schema);

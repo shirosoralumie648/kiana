@@ -65,12 +65,12 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_are_the_last_typed_keys() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 65),
-        (Settings::known_keys(), 63),
+        (SettingsInput::known_keys(), 66),
+        (Settings::known_keys(), 64),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
-        assert_eq!(&keys[expected_len - 2..], ["env", "profiles"]);
+        assert_eq!(&keys[expected_len - 3..], ["env", "profiles", "planning"]);
     }
 
     let value = json!({
