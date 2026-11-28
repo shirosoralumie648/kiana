@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 
 use std::sync::OnceLock;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -487,6 +487,31 @@ impl std::fmt::Debug for BackgroundTaskManager {
     }
 }
 
+async fn prune_output_file(path: &Path, output_dir: &Path) -> std::io::Result<u64> {
+    let path = std::path::absolute(path)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("output path does not name a file"));
+    };
+    let parent = tokio::fs::canonicalize(parent).await?;
+    if !parent.starts_with(output_dir) {
+        return Err(std::io::Error::other(
+            "output path is outside the output directory",
+        ));
+    }
+
+    // 校验链接目标的范围，但只删除记录指向的目录项。
+    let path = parent.join(name);
+    let target = tokio::fs::canonicalize(&path).await?;
+    if target == output_dir || !target.starts_with(output_dir) {
+        return Err(std::io::Error::other(
+            "output path is outside the output directory",
+        ));
+    }
+    let metadata = tokio::fs::symlink_metadata(&path).await?;
+    tokio::fs::remove_file(&path).await?;
+    Ok(metadata.len())
+}
+
 impl BackgroundTaskManager {
     /// 新建。
     pub fn new(options: BackgroundTaskOptions) -> Arc<Self> {
@@ -542,34 +567,9 @@ impl BackgroundTaskManager {
         let spawn_task_id = task_id.clone();
         let join = tokio::spawn(async move {
             let _live_guard = live_guard;
-            // 进程级并发上限：拿不到许可时记录已经是 Queued，等 FIFO 队列；拿到后
-            // 由本任务自己把记录推进到 Running（不依赖另一个线程的 CAS）。
-            let _permit = match immediate {
-                Some(permit) => permit,
-                None => {
-                    let permit = permits
-                        .acquire_owned()
-                        .await
-                        .expect("background semaphore is never closed");
-                    if let Err(error) = manager.mark_running(&spawn_task_id).await {
-                        *manager
-                            .inner
-                            .last_error
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                            Some(error.to_string());
-                    }
-                    permit
-                }
-            };
-            let outcome = work(context).await;
-            if let Err(error) = manager.finish_task(&spawn_task_id, outcome).await {
-                *manager
-                    .inner
-                    .last_error
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
-            }
+            manager
+                .run_task(&spawn_task_id, context, work, immediate, permits)
+                .await;
         });
         *slot
             .join
@@ -590,7 +590,8 @@ impl BackgroundTaskManager {
     /// 临时 `LocalSet`；没有常驻句柄时在写 journal / 打开输出文件之前返回
     /// [`BackgroundTaskError::NoRuntime`]，不留任何半初始化的记录。
     ///
-    /// 取消是**协作式**的：`cancel` 只取消 token，不 abort future、也不抢写 journal
+    /// 排队任务在观察到取消后直接结束。运行中的取消是**协作式**的：
+    /// `cancel` 只取消 token，不 abort future、也不抢写 journal
     /// 终态——`!Send` Work 的生命周期需要在取消后继续运行到写出自己的终态，否则
     /// Work 账本会停在 Running；task 终态则由该终态映射而来，两条账不会互相矛盾。
     pub async fn start_local<F, Fut>(
@@ -639,32 +640,9 @@ impl BackgroundTaskManager {
         let finish_task_id = task_id.clone();
         let join = local.spawn_local(async move {
             let _live_guard = live_guard;
-            let _permit = match immediate {
-                Some(permit) => permit,
-                None => {
-                    let permit = permits
-                        .acquire_owned()
-                        .await
-                        .expect("background semaphore is never closed");
-                    if let Err(error) = manager.mark_running(&finish_task_id).await {
-                        *manager
-                            .inner
-                            .last_error
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                            Some(error.to_string());
-                    }
-                    permit
-                }
-            };
-            let outcome = work(context).await;
-            if let Err(error) = manager.finish_task(&finish_task_id, outcome).await {
-                *manager
-                    .inner
-                    .last_error
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
-            }
+            manager
+                .run_task(&finish_task_id, context, work, immediate, permits)
+                .await;
         });
         *slot
             .join
@@ -674,6 +652,45 @@ impl BackgroundTaskManager {
             task_id,
             output_path,
         })
+    }
+
+    async fn run_task<F, Fut>(
+        self: &Arc<Self>,
+        task_id: &str,
+        context: BackgroundTaskContext,
+        work: F,
+        immediate: Option<OwnedSemaphorePermit>,
+        permits: Arc<Semaphore>,
+    ) where
+        F: FnOnce(BackgroundTaskContext) -> Fut,
+        Fut: std::future::Future<Output = TaskOutcome>,
+    {
+        let permit = match immediate {
+            Some(permit) => Some(permit),
+            None => tokio::select! {
+                biased;
+                _ = context.cancel.cancelled() => None,
+                permit = permits.acquire_owned() => {
+                    let permit = permit.expect("background semaphore is never closed");
+                    if context.cancel.is_cancelled() {
+                        None
+                    } else {
+                        if let Err(error) = self.mark_running(task_id).await {
+                            self.record_error(error.to_string());
+                        }
+                        (!context.cancel.is_cancelled()).then_some(permit)
+                    }
+                }
+            },
+        };
+        let outcome = if permit.is_some() {
+            work(context).await
+        } else {
+            TaskOutcome::cancelled()
+        };
+        if let Err(error) = self.finish_task(task_id, outcome).await {
+            self.record_error(error.to_string());
+        }
     }
 
     /// 排队任务拿到进程级许可后，把 journal 记录从 `Queued` 推进到 `Running`。
@@ -987,14 +1004,22 @@ impl BackgroundTaskManager {
                 .then_with(|| left.task_id.cmp(&right.task_id))
         });
 
+        if expired.is_empty() {
+            return Ok(report);
+        }
+        let output_dir = match tokio::fs::canonicalize(&self.inner.options.output_dir).await {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                report.missing = expired
+                    .iter()
+                    .map(|record| record.task_id.clone())
+                    .collect();
+                return Ok(report);
+            }
+            Err(error) => return Err(BackgroundTaskError::Io(error)),
+        };
         for record in expired {
-            // 对符号链接只读取链接自身的元数据并删除链接本身。
-            let removed = match tokio::fs::symlink_metadata(&record.output_path).await {
-                Ok(metadata) => tokio::fs::remove_file(&record.output_path)
-                    .await
-                    .map(|()| metadata.len()),
-                Err(error) => Err(error),
-            };
+            let removed = prune_output_file(Path::new(&record.output_path), &output_dir).await;
             match removed {
                 Ok(bytes) => {
                     report.removed.push(record.task_id.clone());
@@ -1003,7 +1028,10 @@ impl BackgroundTaskManager {
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     report.missing.push(record.task_id.clone());
                 }
-                Err(error) => return Err(BackgroundTaskError::Io(error)),
+                Err(error) => self.record_error(format!(
+                    "Failed to prune background output for {}: {error}",
+                    record.task_id
+                )),
             }
         }
         Ok(report)
@@ -1294,7 +1322,15 @@ impl BackgroundTaskManager {
             .add(usage);
     }
 
-    /// 最近一次后台完成路径的错误（journal/通知失败）。
+    fn record_error(&self, error: String) {
+        *self
+            .inner
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+    }
+
+    /// 最近一次后台执行或清理错误。
     pub fn last_error(&self) -> Option<String> {
         self.inner
             .last_error

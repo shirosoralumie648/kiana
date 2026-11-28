@@ -35,7 +35,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = TempDir::new().expect("temp dir");
+        Self::with_temp(TempDir::new().expect("temp dir"))
+    }
+
+    fn with_temp(temp: TempDir) -> Self {
         let project = temp.path().join("project");
         let captures = temp.path().join("captures");
         std::fs::create_dir(&project).expect("project dir");
@@ -133,6 +136,72 @@ async fn failed_command_still_captures_cwd() {
 
     let after = fixture.run(&definition, "pwd").await;
     assert_pwd(&after, &sub);
+}
+
+#[tokio::test]
+async fn failed_command_resets_outside_cwd_before_returning() {
+    let fixture = Fixture::new();
+    let definition = fixture.definition();
+    let failed = fixture.run(&definition, "cd .. && false").await;
+    assert_exit_code(&failed, 1);
+    assert_eq!(fixture.state.current(), fixture.project);
+    assert!(text_output(&failed).ends_with(&fixture.reset_message()));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bubblewrap_cwd_capture_uses_writable_root_and_cleans_up() {
+    assert_sandbox_cwd_capture(kiana_sandbox::SandboxType::LinuxBubblewrap).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn landlock_cwd_capture_uses_writable_root_and_cleans_up() {
+    assert_sandbox_cwd_capture(kiana_sandbox::SandboxType::LinuxLandlock).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_sandbox_cwd_capture(backend: kiana_sandbox::SandboxType) {
+    use kiana_sandbox::{SandboxManager, SandboxPolicy};
+
+    let test_dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(test_dir).expect("cargo target temp dir");
+    let fixture = Fixture::with_temp(TempDir::new_in(test_dir).expect("temp dir"));
+    let writable = fixture.temp.path().join("writable");
+    let sub = writable.join("sub");
+    std::fs::create_dir_all(&sub).expect("writable directory");
+    std::fs::create_dir(writable.join(".git")).expect("protected git directory");
+    std::fs::create_dir(writable.join(".kiana")).expect("protected kiana directory");
+    // 保持文件系统隔离，兼容禁止创建网络命名空间的测试环境。
+    let policy = SandboxPolicy::workspace_write(&writable).with_network_access(true);
+    let Ok(sandbox) = SandboxManager::with_type(backend, policy, &fixture.project) else {
+        eprintln!("Workspace sandbox backend {backend:?} is unavailable");
+        return;
+    };
+    eprintln!("Testing cwd capture with {backend:?}");
+    let definition = fixture.definition_with_options(BashToolOptions {
+        operations: None,
+        sandbox: Some(Arc::new(sandbox)),
+        workspace_roots: vec![fixture.project.clone(), writable.clone()],
+        cwd_capture_temp_dir: None,
+        ..fixture.options()
+    });
+    let command = format!(
+        "set -- {}/.kiana-cwd-*; test -d \"$1\" && cd \"$1/../sub\" && pwd -P",
+        shell_quote(writable.to_str().expect("writable path")),
+    );
+    let first = fixture.run(&definition, &command).await;
+    let sub = sub.canonicalize().expect("physical sandbox cwd");
+    assert_pwd(&first, &sub);
+    assert_eq!(fixture.state.current(), sub);
+    assert_pwd(&fixture.run(&definition, "pwd -P").await, &sub);
+    let mut remaining: Vec<_> = std::fs::read_dir(&writable)
+        .expect("writable directory")
+        .map(|entry| entry.expect("directory entry").file_name())
+        .collect();
+    remaining.sort();
+    assert_eq!(remaining, [".git", ".kiana", "sub"]);
+    assert_eq!(std::fs::read_dir(&fixture.project).unwrap().count(), 0);
 }
 
 #[tokio::test]

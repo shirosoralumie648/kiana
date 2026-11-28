@@ -32,6 +32,7 @@
 
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use kiana_agent_core::AgentTool;
 use kiana_core::shell::get_power_shell_config;
 use kiana_ext_api::tool_result::{BashExecOptions, BashExecResult};
@@ -40,7 +41,7 @@ use kiana_ext_api::tool_types::ToolDefinition;
 pub use crate::bash::BashOperations as PowerShellOperations;
 use crate::bash::{
     BashSpawnContext, BashSpawnHook, BashToolOptions, ShellToolConfig, TimeoutPolicy,
-    create_local_shell_operations, create_local_shell_operations_from_env,
+    TraceContextProvider, create_local_shell_operations, create_local_shell_operations_from_env,
     create_local_shell_operations_with_sandbox, create_shell_tool_definition,
 };
 use crate::definition::wrap_tool_definition;
@@ -98,6 +99,8 @@ pub struct PowerShellToolOptions {
     pub operations: Option<Arc<dyn PowerShellOperations>>,
     /// 是否把当前 Kiana 会话元数据暴露为 KIANA_* 环境变量。默认 `true`。
     pub expose_session_environment: bool,
+    /// 会话已解析的 settings env，在宿主环境清理后应用。
+    pub settings_env: IndexMap<String, String>,
     /// spawn 前调整命令/cwd/env 的 hook。
     pub spawn_hook: Option<PowerShellSpawnHook>,
     /// 本地 PowerShell 的沙箱；语义与 [`BashToolOptions::sandbox`] 一致。
@@ -105,6 +108,8 @@ pub struct PowerShellToolOptions {
     /// `None` 时由 `KIANA_SANDBOX_POLICY` 决定；显式传入会话的 `SandboxManager` 后，
     /// PowerShell 与会话里的 bash 使用同一份策略（包括 `--add-dir` 追加的可写根）。
     pub sandbox: Option<Arc<kiana_sandbox::SandboxManager>>,
+    /// 当前 trace context 提供者，用于注入子进程环境。
+    pub trace_context: Option<TraceContextProvider>,
     /// 工具的默认与最大超时。`None` 使用内置策略。
     pub timeout_policy: Option<TimeoutPolicy>,
 }
@@ -114,8 +119,10 @@ impl Default for PowerShellToolOptions {
         Self {
             operations: None,
             expose_session_environment: true,
+            settings_env: IndexMap::new(),
             spawn_hook: None,
             sandbox: None,
+            trace_context: None,
             timeout_policy: None,
         }
     }
@@ -132,8 +139,13 @@ impl std::fmt::Debug for PowerShellToolOptions {
                 "expose_session_environment",
                 &self.expose_session_environment,
             )
+            .field(
+                "settings_env_keys",
+                &self.settings_env.keys().collect::<Vec<_>>(),
+            )
             .field("spawn_hook", &self.spawn_hook.is_some())
             .field("sandbox", &self.sandbox.is_some())
+            .field("trace_context", &self.trace_context.is_some())
             .field("timeout_policy", &self.timeout_policy)
             .finish()
     }
@@ -231,11 +243,13 @@ pub fn create_power_shell_tool_definition(
     // 本地执行器，`create_shell_tool_definition` 不会再用 sandbox 重新包装。
     let operations = match (options.operations, options.sandbox) {
         (Some(operations), _) => operations,
-        (None, Some(sandbox)) => create_local_shell_operations_with_sandbox(
-            "PowerShell",
-            Arc::new(get_power_shell_config),
-            Some(sandbox),
-        ),
+        (None, Some(sandbox)) => Arc::new(Utf8PrefixOperations {
+            inner: create_local_shell_operations_with_sandbox(
+                "PowerShell",
+                Arc::new(get_power_shell_config),
+                Some(sandbox),
+            ),
+        }),
         (None, None) => create_local_power_shell_operations_for_cwd(&cwd),
     };
     let bash_options = BashToolOptions {
@@ -243,10 +257,10 @@ pub fn create_power_shell_tool_definition(
         command_prefix: None,
         shell_path: None,
         expose_session_environment: options.expose_session_environment,
-        settings_env: Default::default(),
+        settings_env: options.settings_env,
         spawn_hook: options.spawn_hook,
         sandbox: None,
-        trace_context: None,
+        trace_context: options.trace_context,
         timeout_policy: options.timeout_policy,
         login: false,
         snapshot: None,

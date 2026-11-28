@@ -217,12 +217,17 @@ impl std::fmt::Debug for OutputBudgetOptions {
 ///
 /// 只处理**纯文本**结果：含图片的结果原样返回（图片由 provider 视觉预算管理，不做
 /// 文本 middle-out）。落盘成功后把 handle 写入 `details.artifact`，方便 UI/恢复逻辑
-/// 复用；`details` 不是对象时保持原样。
+/// 复用；`details` 为空时创建对象。
 struct BudgetedExecute {
     inner: Arc<dyn AgentToolExecute>,
     tool_name: String,
     store: Arc<kiana_core::artifact_store::ArtifactStore>,
     shell_max_output_chars: Option<usize>,
+}
+
+tokio::task_local! {
+    // 将执行预算传入同一次调用中的 Shell 累加器。
+    pub(crate) static SHELL_OUTPUT_MAX_CHARS: usize;
 }
 
 impl AgentToolExecute for BudgetedExecute {
@@ -234,10 +239,14 @@ impl AgentToolExecute for BudgetedExecute {
         on_update: Option<AgentToolUpdateCallback>,
     ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
         Box::pin(async move {
-            let mut result = self
-                .inner
-                .execute(tool_call_id, params, signal, on_update)
-                .await?;
+            let max_chars = self
+                .shell_max_output_chars
+                .filter(|_| matches!(self.tool_name.as_str(), "bash" | "powershell" | "shell"));
+            let execute = self.inner.execute(tool_call_id, params, signal, on_update);
+            let mut result = match max_chars {
+                Some(max_chars) => SHELL_OUTPUT_MAX_CHARS.scope(max_chars, execute).await?,
+                None => execute.await?,
+            };
             if result.content.is_empty()
                 || result
                     .content
@@ -255,10 +264,8 @@ impl AgentToolExecute for BudgetedExecute {
                 })
                 .collect();
             let mut policy = kiana_core::output_budget::ToolOutputPolicy::for_tool(&self.tool_name);
-            if let Some(max_chars) = self.shell_max_output_chars
-                && matches!(self.tool_name.as_str(), "bash" | "powershell" | "shell")
-            {
-                policy.max_chars = max_chars;
+            if let Some(max_chars) = max_chars {
+                policy = policy.with_max_chars(max_chars);
             }
             let budgeted = kiana_core::output_budget::apply_output_budget_with_policy(
                 &self.tool_name,
@@ -274,8 +281,10 @@ impl AgentToolExecute for BudgetedExecute {
                 text: budgeted.content,
                 text_signature: None,
             })];
-            if budgeted.spilled
-                && let Some(handle) = &budgeted.artifact
+            if budgeted.spilled && result.details.is_null() {
+                result.details = serde_json::json!({});
+            }
+            if let Some(handle) = &budgeted.artifact
                 && let JsonValue::Object(details) = &mut result.details
             {
                 details.insert(

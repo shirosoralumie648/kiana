@@ -14,6 +14,8 @@ use kiana_session::background::{
 };
 use tokio::sync::oneshot;
 
+static WORKER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn manager(
     dir: &std::path::Path,
     journal: Arc<MemoryTaskJournal>,
@@ -49,6 +51,7 @@ async fn record_status(
 
 #[tokio::test(flavor = "current_thread")]
 async fn three_workers_with_cap_two_queue_the_third_and_notify_once() {
+    let _lock = WORKER_TEST_LOCK.lock().await;
     configure_background_concurrency(2);
     let temp = tempfile::tempdir().expect("temp");
     let journal = Arc::new(MemoryTaskJournal::new());
@@ -153,6 +156,87 @@ async fn three_workers_with_cap_two_queue_the_third_and_notify_once() {
             "{notifications:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn background_cancels_queued_start_and_start_local_before_releasing_permits() {
+    let _lock = WORKER_TEST_LOCK.lock().await;
+    configure_background_concurrency(2);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let temp = tempfile::tempdir().expect("temp");
+            let notifier = Arc::new(RecordingNotifier::new());
+            let manager = manager(
+                temp.path(),
+                Arc::new(MemoryTaskJournal::new()),
+                notifier.clone(),
+            );
+            let mut blockers = Vec::new();
+            for _ in 0..2 {
+                let (release, wait) = oneshot::channel::<()>();
+                let blocker = manager
+                    .start(
+                        BackgroundTaskSpec::new("parent", "turn", "agent"),
+                        move |_| async {
+                            let _ = wait.await;
+                            TaskOutcome::completed("released")
+                        },
+                    )
+                    .await
+                    .expect("start blocker");
+                assert_eq!(
+                    record_status(&manager, &blocker.task_id).await,
+                    Some(BackgroundTaskStatus::Running)
+                );
+                blockers.push(release);
+            }
+
+            let ran = Arc::new(AtomicBool::new(false));
+            let work = {
+                let ran = ran.clone();
+                move |_| async move {
+                    ran.store(true, Ordering::SeqCst);
+                    TaskOutcome::completed("unexpected work")
+                }
+            };
+            let spec = || BackgroundTaskSpec::new("parent", "turn", "agent");
+            let threaded = manager
+                .start(spec(), work.clone())
+                .await
+                .expect("start queued task");
+            let local = manager
+                .start_local(spec(), work)
+                .await
+                .expect("start queued local task");
+            for handle in [&threaded, &local] {
+                assert_eq!(
+                    record_status(&manager, &handle.task_id).await,
+                    Some(BackgroundTaskStatus::Queued)
+                );
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(400),
+                        manager.cancel(&handle.task_id)
+                    )
+                    .await
+                    .expect("cancellation should not wait for a permit or abort grace period")
+                    .expect("cancel queued task")
+                );
+            }
+            wait_until("two cancellation notifications", || notifier.len() == 2).await;
+            for handle in [&threaded, &local] {
+                assert_eq!(
+                    record_status(&manager, &handle.task_id).await,
+                    Some(BackgroundTaskStatus::Cancelled)
+                );
+            }
+            for release in blockers {
+                release.send(()).expect("release blocker");
+            }
+            wait_until("both blockers finished", || notifier.len() == 4).await;
+            assert!(!ran.load(Ordering::SeqCst));
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]

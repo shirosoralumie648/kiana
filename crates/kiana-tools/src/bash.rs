@@ -432,7 +432,7 @@ pub struct BashToolOptions {
     pub shell_cwd: Option<Arc<ShellCwdState>>,
     /// 持久 cwd 允许停留的根目录。为空时只检查目录有效性。
     pub workspace_roots: Vec<PathBuf>,
-    /// `pwd -P` 临时文件所在目录。`None` 使用 `std::env::temp_dir()`。
+    /// `pwd -P` 临时文件所在目录。缺省使用沙箱可写根或宿主临时目录。
     pub cwd_capture_temp_dir: Option<PathBuf>,
     /// 检测子代理的 cwd 覆盖，即使覆盖值与会话 cwd 相同也隔离持久状态。
     pub shell_cwd_is_scoped: Option<fn() -> bool>,
@@ -628,7 +628,7 @@ fn json_schema_prefer() -> kiana_ai::types::ConstrainedSampling {
 struct LocalShellOperations {
     shell_name: String,
     resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
-    sandbox: SandboxSource,
+    sandbox: Arc<SandboxSource>,
     snapshot: Option<Arc<ShellSnapshot>>,
 }
 
@@ -648,15 +648,15 @@ enum SandboxSource {
 }
 
 impl SandboxSource {
-    fn fixed(sandbox: Option<Arc<SandboxManager>>) -> Self {
-        Self::Fixed(sandbox)
+    fn fixed(sandbox: Option<Arc<SandboxManager>>) -> Arc<Self> {
+        Arc::new(Self::Fixed(sandbox))
     }
 
-    fn from_env(cwd: impl Into<String>) -> Self {
-        Self::FromEnv {
+    fn from_env(cwd: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self::FromEnv {
             cwd: cwd.into(),
             cell: OnceCell::new(),
-        }
+        })
     }
 
     /// 解析沙箱。`Err` 表示解析过程本身失败（探针 panic / blocking 线程池关闭），
@@ -1123,7 +1123,7 @@ fn sandbox_stdio(mode: StdioMode) -> SandboxStdioMode {
 fn local_shell_operations(
     shell_name: String,
     resolve_shell_config: Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>,
-    sandbox: SandboxSource,
+    sandbox: Arc<SandboxSource>,
     snapshot: Option<Arc<ShellSnapshot>>,
 ) -> Arc<dyn BashOperations> {
     Arc::new(LocalShellOperations {
@@ -1642,7 +1642,7 @@ impl CwdCapture {
     fn new(base_dir: &Path) -> std::io::Result<Self> {
         let pid = std::process::id();
         let sequence = CWD_CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let dir = std::path::absolute(base_dir)?.join(format!("kiana-cwd-{pid}-{sequence}"));
+        let dir = std::path::absolute(base_dir)?.join(format!(".kiana-cwd-{pid}-{sequence}"));
         // 先预留私有目录，避免在共享临时目录中跟随他人创建的链接。
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -1654,6 +1654,41 @@ impl CwdCapture {
         builder.create(&dir)?;
         let path = dir.join("cwd");
         Ok(Self { dir, path })
+    }
+
+    fn for_sandbox(policy: &SandboxPolicy, cwd: &Path) -> std::io::Result<Self> {
+        let mut roots: Vec<_> = policy
+            .writable_roots()
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .collect();
+        let cwd = cwd.canonicalize().ok();
+        roots.sort_by_key(|root| !cwd.as_ref().is_some_and(|cwd| cwd.starts_with(root)));
+        let writable_cwd = cwd
+            .filter(|cwd| !roots.contains(cwd) && roots.iter().any(|root| cwd.starts_with(root)));
+        let protected: Vec<_> = policy
+            .read_only_subpaths()
+            .iter()
+            .filter_map(|path| {
+                path.canonicalize()
+                    .or_else(|_| std::path::absolute(path))
+                    .ok()
+            })
+            .collect();
+        let mut failure = std::io::Error::other("sandbox has no usable writable root");
+        for root in roots.into_iter().chain(writable_cwd) {
+            if protected.iter().any(|path| root.starts_with(path)) {
+                continue;
+            }
+            match Self::new(&root) {
+                Ok(capture) => return Ok(capture),
+                Err(error) => {
+                    failure =
+                        std::io::Error::new(error.kind(), format!("{}: {error}", root.display()))
+                }
+            }
+        }
+        Err(failure)
     }
 
     fn path(&self) -> &Path {
@@ -1669,8 +1704,7 @@ impl CwdCapture {
 
 impl Drop for CwdCapture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -1681,6 +1715,7 @@ impl Drop for CwdCapture {
 struct ShellExecute {
     cwd: String,
     operations: Arc<dyn BashOperations>,
+    sandbox: Arc<SandboxSource>,
     command_prefix: Option<String>,
     expose_session_environment: bool,
     settings_env: IndexMap<String, String>,
@@ -1734,28 +1769,6 @@ impl ToolDefinitionExecute for ShellExecute {
                 }
                 None => base_cwd,
             };
-            let mut capture_diagnostic = None;
-            let cwd_capture = active_shell_cwd.and_then(|_| {
-                let dir = self
-                    .cwd_capture_temp_dir
-                    .clone()
-                    .unwrap_or_else(std::env::temp_dir);
-                match CwdCapture::new(&dir) {
-                    Ok(capture) => Some(capture),
-                    Err(error) => {
-                        let reason = match error.kind() {
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                                format!("{} is not a directory", dir.display())
-                            }
-                            _ => format!("{}: {error}", dir.display()),
-                        };
-                        capture_diagnostic = Some(ShellToolDiagnostic::warning(format!(
-                            "shell cwd capture unavailable: {reason}"
-                        )));
-                        None
-                    }
-                }
-            });
             let mut spawn_context = resolve_spawn_context(
                 resolved_command,
                 cwd,
@@ -1764,13 +1777,50 @@ impl ToolDefinitionExecute for ShellExecute {
                 &self.settings_env,
                 &ctx,
             );
+            let mut capture_diagnostic = None;
+            let cwd_capture = if active_shell_cwd.is_some() {
+                let capture = if let Some(dir) = &self.cwd_capture_temp_dir {
+                    CwdCapture::new(dir).map_err(|error| match error.kind() {
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                            format!("{} is not a directory", dir.display())
+                        }
+                        _ => format!("{}: {error}", dir.display()),
+                    })
+                } else {
+                    let sandbox = self.sandbox.resolve().await.map_err(tool_error)?;
+                    match sandbox.as_deref().map(SandboxManager::policy) {
+                        Some(policy) if policy.requires_sandbox() => {
+                            CwdCapture::for_sandbox(policy, Path::new(&spawn_context.cwd))
+                        }
+                        _ => CwdCapture::new(&std::env::temp_dir()),
+                    }
+                    .map_err(|error| error.to_string())
+                };
+                match capture {
+                    Ok(capture) => Some(capture),
+                    Err(reason) => {
+                        capture_diagnostic = Some(ShellToolDiagnostic::warning(format!(
+                            "shell cwd capture unavailable: {reason}"
+                        )));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             if let Some(capture) = &cwd_capture {
                 spawn_context.command = append_cwd_capture(&spawn_context.command, capture.path());
             }
 
             // 阶段 2：每次调用独立的输出状态；临时文件只在截断时创建，前缀决定文件名。
+            let expanded_output_limit = crate::definition::SHELL_OUTPUT_MAX_CHARS
+                .try_with(|limit| *limit)
+                .ok()
+                .filter(|limit| *limit > kiana_core::output_budget::SHELL_MAX_OUTPUT_CHARS);
             let output = Arc::new(Mutex::new(SharedOutput {
                 accumulator: Some(OutputAccumulator::new(OutputAccumulatorOptions {
+                    // 每个 Unicode 字符最多四字节，行数上限仍由累加器独立控制。
+                    max_bytes: expanded_output_limit.map(|limit| limit.saturating_mul(4)),
                     temp_file_prefix: Some(self.temp_file_prefix.clone()),
                     ..OutputAccumulatorOptions::default()
                 })),
@@ -1958,15 +2008,10 @@ impl ToolDefinitionExecute for ShellExecute {
                 )
                 && let Some(captured) = capture.read()
             {
-                // 用户命令的非零退出码也可携带有效 cwd。失败时将越界和失效检查留给
-                // 下一次 spawn，删目录的命令会由下一次调用在重置后继续执行。
-                if exit_code == 0 {
-                    reset_notice = state
-                        .set_or_reset(&captured, &self.workspace_roots)
-                        .or(reset_notice);
-                } else {
-                    state.set(&captured);
-                }
+                // 非零退出也可携带有效 cwd，写回前统一校验工作区边界。
+                reset_notice = state
+                    .set_or_reset(&captured, &self.workspace_roots)
+                    .or(reset_notice);
             }
             let shell_diagnostics: Vec<_> = result
                 .diagnostics
@@ -2057,19 +2102,20 @@ pub fn create_shell_tool_definition(
     let options = options.unwrap_or_default();
     // 显式传入的 manager 优先；否则由 KIANA_SANDBOX_POLICY 决定，但推迟到首次 exec
     // 才解析（构造发生在会话启动的运行时线程上，不能同步跑 bubblewrap 探针）。
-    // 自定义 operations 已经接管执行，不需要沙箱。
+    // 自定义 operations 接管执行；显式沙箱仍可告知 cwd 采集哪些根可写。
+    let sandbox = if options.sandbox.is_some() || options.operations.is_some() {
+        SandboxSource::fixed(options.sandbox.clone())
+    } else {
+        SandboxSource::from_env(cwd.clone())
+    };
     let operations = options.operations.clone().unwrap_or_else(|| {
         let shell_path = options.shell_path.clone();
         let resolve_shell_config = Arc::new(move || get_shell_config(shell_path.as_deref()))
             as Arc<dyn Fn() -> Result<ShellConfig, ShellConfigError> + Send + Sync>;
-        let sandbox = match options.sandbox.clone() {
-            Some(sandbox) => SandboxSource::fixed(Some(sandbox)),
-            None => SandboxSource::from_env(cwd.clone()),
-        };
         local_shell_operations(
             config.shell_name.clone(),
             resolve_shell_config,
-            sandbox,
+            Arc::clone(&sandbox),
             options.snapshot.clone(),
         )
     });
@@ -2108,6 +2154,7 @@ pub fn create_shell_tool_definition(
         execute: Arc::new(ShellExecute {
             cwd,
             operations,
+            sandbox,
             command_prefix: options.command_prefix,
             expose_session_environment,
             settings_env: options.settings_env,

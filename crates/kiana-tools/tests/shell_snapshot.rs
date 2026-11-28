@@ -156,9 +156,7 @@ async fn snapshot_contents() {
     let mut lines = contents.lines();
     assert_eq!(lines.next(), Some("# Kiana shell snapshot"));
     assert!(lines.next().expect("version line").contains("version=1"));
-    let rc_line = format!("source \"{}\" < /dev/null", bashrc.display());
     for fragment in [
-        rc_line.as_str(),
         "unalias -a",
         "shopt -s expand_aliases",
         "shopt -p",
@@ -168,9 +166,52 @@ async fn snapshot_contents() {
     ] {
         assert!(contents.contains(fragment), "missing {fragment:?}");
     }
+    assert!(!contents.contains(bashrc.to_str().expect("bashrc path")));
     assert!(!contents.contains("export -p"));
     #[cfg(unix)]
     assert_permissions(&path, &fixture.snapshots);
+}
+
+#[tokio::test]
+async fn snapshot_omits_sensitive_exports_and_runs_bashrc_only_once() {
+    let fixture = Fixture::new();
+    fixture.write_rc(
+        r#"printf x >> "${BASH_SOURCE[0]%/*}/rc-runs"
+export UPPER_KEY=fixture-secret lower_token=fixture-secret
+export APP_SECRET_SUFFIX=fixture-secret APP_PASSWORD=fixture-secret APP_CREDENTIAL=fixture-secret
+export DATABASE_URL=fixture-secret REDIS_URL=fixture-secret MONGODB_URI=fixture-secret
+export DOCKER_AUTH_CONFIG=fixture-secret
+export PATH=/snapshot-test-bin:$PATH
+snapshot_function() { printf '%s\n' 'snapshot-function'; }
+alias snapshot_alias='echo snapshot-alias'
+"#,
+    );
+    let definition = fixture.definition(Some(fixture.provider()), false);
+    let ctx = TestContext::new(&fixture.cwd);
+    let command = r#"snapshot_function
+snapshot_alias
+printf '%s\n' "${PATH%%:*}"
+for name in UPPER_KEY lower_token APP_SECRET_SUFFIX APP_PASSWORD APP_CREDENTIAL DATABASE_URL REDIS_URL MONGODB_URI DOCKER_AUTH_CONFIG; do
+    if [[ -v $name ]]; then printf 'present: %s\n' "$name"; fi
+done"#;
+    for _ in 0..2 {
+        let result = execute(&definition, json!({"command": command}), &ctx)
+            .await
+            .expect("execute with snapshot");
+        assert_eq!(
+            text_output(&result),
+            "snapshot-function\nsnapshot-alias\n/snapshot-test-bin\n"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.home.join("rc-runs")).unwrap(),
+        "x"
+    );
+    assert!(
+        !std::fs::read_to_string(fixture.only_snapshot())
+            .unwrap()
+            .contains("fixture-secret")
+    );
 }
 
 #[tokio::test]
@@ -269,9 +310,7 @@ async fn snapshot_disabled_writes_nothing() {
 async fn snapshot_cached_across_commands() {
     let fixture = Fixture::new();
     std::fs::create_dir(&fixture.snapshots).expect("snapshot dir");
-    let stale = fixture.snapshots.join("snapshot-bash-old.sh");
     let retained = fixture.snapshots.join("keep.txt");
-    std::fs::write(&stale, MINIMAL_SNAPSHOT).expect("old snapshot");
     std::fs::write(&retained, "keep").expect("unrelated file");
     let runner_calls = Arc::new(AtomicUsize::new(0));
     let snapshot = fixture.provider().with_command_runner({
@@ -295,7 +334,6 @@ async fn snapshot_cached_across_commands() {
     }
     assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
     let first = fixture.only_snapshot();
-    assert!(!stale.exists());
     assert!(retained.exists());
 
     let second_definition = fixture.definition(Some(fixture.provider()), false);
@@ -308,6 +346,44 @@ async fn snapshot_cached_across_commands() {
         .await
         .expect("original session command succeeds");
     assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_cleanup_keeps_live_foreign_pid_and_removes_stale_dead_pid() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(&fixture.snapshots).expect("snapshot dir");
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start foreign process");
+    let pid = child.id().expect("foreign PID");
+    let live = fixture
+        .snapshots
+        .join(format!("snapshot-bash-0-{pid}-0.sh"));
+    std::fs::write(&live, MINIMAL_SNAPSHOT).expect("live foreign snapshot");
+    let definition = fixture.definition(Some(fixture.provider()), false);
+    let ctx = TestContext::new(&fixture.cwd);
+    execute(&definition, json!({"command": "true"}), &ctx)
+        .await
+        .expect("first cleanup");
+    assert!(live.is_file());
+
+    child.kill().await.expect("end foreign process");
+    assert!(
+        child
+            .wait()
+            .await
+            .expect("reap foreign process")
+            .code()
+            .is_none()
+    );
+    let definition = fixture.definition(Some(fixture.provider()), false);
+    execute(&definition, json!({"command": "true"}), &ctx)
+        .await
+        .expect("second cleanup");
+    assert!(!live.exists());
 }
 
 #[tokio::test]
@@ -385,7 +461,7 @@ async fn snapshot_alias_visible() {
 }
 
 #[tokio::test]
-async fn login_keeps_source_line() {
+async fn snapshot_is_loaded_for_login_shell() {
     let fixture = Fixture::new();
     fixture.write_rc("alias ll='ls -l'\n");
     let definition = fixture.definition(Some(fixture.provider()), true);

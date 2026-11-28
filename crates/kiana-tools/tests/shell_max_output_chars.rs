@@ -63,6 +63,50 @@ fn bash_full_output_path(details: &JsonValue) -> TempPath {
 }
 
 #[tokio::test]
+async fn bash_budget_above_default_keeps_multibyte_output_inline() {
+    let temp = TempDir::new().expect("temp");
+    let project = temp.path();
+    let store = Arc::new(ArtifactStore::new(project, "session").expect("artifact store"));
+    let result = execute_with_budget(
+        bash_definition(project),
+        project,
+        json!({"command": "printf '🙂%.0s' {1..120000}"}),
+        store,
+        150_000,
+    )
+    .await;
+
+    assert_eq!(text_output(&result), "🙂".repeat(120_000));
+    assert!(result.details.is_null());
+}
+
+#[tokio::test]
+async fn bash_budget_spill_keeps_artifact_when_shell_details_are_null() {
+    let temp = TempDir::new().expect("temp");
+    let project = temp.path();
+    let store = Arc::new(ArtifactStore::new(project, "session").expect("artifact store"));
+    let result = execute_with_budget(
+        bash_definition(project),
+        project,
+        json!({"command": "printf 'a%.0s' {1..160000}"}),
+        Arc::clone(&store),
+        150_000,
+    )
+    .await;
+
+    let preview = text_output(&result);
+    assert!(preview.contains("<persisted-output>"));
+    assert!((150_000..151_000).contains(&preview.chars().count()));
+    let id = result.details["artifact"]["id"]
+        .as_str()
+        .expect("artifact ID");
+    assert_eq!(
+        store.read(id).expect("artifact content"),
+        "a".repeat(160_000)
+    );
+}
+
+#[tokio::test]
 async fn override_truncates_real_bash_output() {
     let temp = TempDir::new().expect("temp");
     let project = temp.path();

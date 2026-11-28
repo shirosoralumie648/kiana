@@ -10,6 +10,7 @@ mod search_shell_test_support;
 
 use std::sync::{Arc, Mutex};
 
+use indexmap::IndexMap;
 use kiana_agent_core::AgentToolError;
 use kiana_ai::types::JsonValue;
 use kiana_core::shell::POWERSHELL_ARGS;
@@ -25,9 +26,10 @@ use tempfile::TempDir;
 
 use search_shell_test_support::{TestContext, execute, golden, text_output};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RecordingOps {
-    commands: Arc<Mutex<Vec<String>>>,
+    commands: Mutex<Vec<String>>,
+    env: Mutex<IndexMap<String, String>>,
 }
 
 impl BashOperations for RecordingOps {
@@ -35,9 +37,10 @@ impl BashOperations for RecordingOps {
         &'a self,
         command: &'a str,
         _cwd: &'a str,
-        _options: BashExecOptions<'a>,
+        options: BashExecOptions<'a>,
     ) -> BoxFuture<'a, Result<BashExecResult, Box<dyn std::error::Error + Send + Sync>>> {
         self.commands.lock().unwrap().push(command.to_string());
+        *self.env.lock().unwrap() = options.env.unwrap_or_default();
         Box::pin(async move {
             Ok(BashExecResult {
                 exit_code: Some(0),
@@ -96,21 +99,19 @@ async fn local_operations_parse_to_the_execution_policy_args() {
 }
 
 #[tokio::test]
-async fn custom_operations_receive_the_raw_command_without_the_utf8_prefix() {
+async fn powershell_custom_operations_receive_raw_command_and_configured_environment() {
     // TS: `createPowerShellToolDefinition` 只在默认的 `createLocalPowerShellOperations()`
     // 里包 UTF-8 前缀；调用方提供的 operations 原样使用。
     let temp = TempDir::new().expect("temp");
-    let commands = Arc::new(Mutex::new(Vec::new()));
+    let operations = Arc::new(RecordingOps::default());
     let definition = powershell_definition(
         &temp,
         PowerShellToolOptions {
-            operations: Some(Arc::new(RecordingOps {
-                commands: Arc::clone(&commands),
-            })),
+            operations: Some(operations.clone()),
             expose_session_environment: false,
-            spawn_hook: None,
-            sandbox: None,
-            timeout_policy: None,
+            settings_env: IndexMap::from([("PS_SETTINGS_TEST".into(), "configured".into())]),
+            trace_context: Some(Arc::new(|| Some(("parent".into(), Some("state".into()))))),
+            ..PowerShellToolOptions::default()
         },
     );
     let result = execute(
@@ -122,9 +123,13 @@ async fn custom_operations_receive_the_raw_command_without_the_utf8_prefix() {
     .expect("execute");
     assert_eq!(text_output(&result), "(no output)");
     assert_eq!(
-        commands.lock().unwrap().as_slice(),
+        operations.commands.lock().unwrap().as_slice(),
         ["Write-Output 'héllo €'"]
     );
+    let env = operations.env.lock().unwrap();
+    assert_eq!(env["PS_SETTINGS_TEST"], "configured");
+    assert_eq!(env["TRACEPARENT"], "parent");
+    assert_eq!(env["TRACESTATE"], "state");
 }
 
 #[test]
@@ -205,13 +210,9 @@ async fn golden_shape_is_stable() {
     let definition = powershell_definition(
         &temp,
         PowerShellToolOptions {
-            operations: Some(Arc::new(RecordingOps {
-                commands: Arc::new(Mutex::new(Vec::new())),
-            })),
+            operations: Some(Arc::new(RecordingOps::default())),
             expose_session_environment: false,
-            spawn_hook: None,
-            sandbox: None,
-            timeout_policy: None,
+            ..PowerShellToolOptions::default()
         },
     );
     let result = execute(

@@ -185,7 +185,7 @@ impl Core {
                 command_prefix: self.settings_manager.get_shell_command_prefix(),
                 shell_path,
                 sandbox: sandbox.clone(),
-                trace_context: Some(trace_context_provider),
+                trace_context: Some(Arc::clone(&trace_context_provider)),
                 settings_env: self.effective_env.child_env(),
                 timeout_policy: Some(timeout_policy),
                 login: shell_settings.login,
@@ -200,7 +200,9 @@ impl Core {
             }),
             powershell: Some(PowerShellToolOptions {
                 operations: powershell_operations,
+                settings_env: self.effective_env.child_env(),
                 sandbox: sandbox.clone(),
+                trace_context: Some(trace_context_provider),
                 timeout_policy: Some(timeout_policy),
                 ..Default::default()
             }),

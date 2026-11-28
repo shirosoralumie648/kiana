@@ -25,7 +25,7 @@
 //!
 //! # 不变量
 //!
-//! 1. 返回的 `content` 字符数**永远小于** 50_000（10MB 的 bash 输出也一样）；
+//! 1. 预览正文受策略限制，落盘说明与可选的 JSON 大纲另计；
 //! 2. 只要提供了 [`ArtifactStore`] 且落盘成功，完整内容（redaction 后）可以从
 //!    handle 逐字节回读；
 //! 3. 没有 store / 落盘失败时退化为 middle-out 截断，不丢 wrapper 结构，也不会 panic；
@@ -71,6 +71,14 @@ impl ToolOutputPolicy {
             spill_threshold_chars: SPILL_THRESHOLD_CHARS,
             preview_chars: MIDDLE_OUT_PREVIEW_CHARS,
         }
+    }
+
+    /// 覆盖字符上限，并保留至少等量的溢出阈值和预览容量。
+    pub fn with_max_chars(mut self, max_chars: usize) -> Self {
+        self.max_chars = max_chars;
+        self.spill_threshold_chars = self.spill_threshold_chars.max(max_chars);
+        self.preview_chars = self.preview_chars.max(max_chars);
+        self
     }
 }
 

@@ -181,7 +181,7 @@ async fn builtin_tools_follow_shell_cwd() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn builtin_tools_fall_back_when_shell_cwd_is_outside() {
+async fn builtin_tools_reset_outside_shell_cwd_before_returning() {
     run(async {
         let harness = create_harness(HarnessOptions {
             settings: Some(settings_from_json(json!({
@@ -221,8 +221,11 @@ async fn builtin_tools_fall_back_when_shell_cwd_is_outside() {
         let (is_error, text) =
             run_tool_text(bash, "leave-roots", json!({"command": command})).await;
         assert!(is_error, "{text}");
-        let outside_physical = outside.path().canonicalize().expect("outside cwd");
-        assert_eq!(session.session_cwd(), outside_physical.to_string_lossy());
+        assert!(
+            text.contains(&format!("Shell cwd was reset to {}", project.display())),
+            "{text}"
+        );
+        assert_eq!(session.session_cwd(), project.to_string_lossy());
 
         let (is_error, text) =
             run_tool_text(read, "read-fallback", json!({"path": "root-only.txt"})).await;
@@ -235,17 +238,10 @@ async fn builtin_tools_fall_back_when_shell_cwd_is_outside() {
         assert!(!text.contains("marker-outside.txt"), "{text}");
 
         let (is_error, text) =
-            run_tool_text(bash, "reset-after-outside", json!({"command": "pwd"})).await;
+            run_tool_text(bash, "pwd-after-outside", json!({"command": "pwd"})).await;
         assert!(!is_error, "{text}");
-        assert!(
-            text.contains(&format!("Shell cwd was reset to {}", project.display())),
-            "{text}"
-        );
         let project_physical = project.canonicalize().expect("project cwd");
-        assert_eq!(
-            text.trim_end_matches('\n').lines().next(),
-            Some(project_physical.to_string_lossy().as_ref())
-        );
+        assert_eq!(text.trim_end(), project_physical.to_string_lossy());
         assert_eq!(session.session_cwd(), project.to_string_lossy());
         session.dispose();
     })

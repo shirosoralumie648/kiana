@@ -312,6 +312,73 @@ async fn prune_matrix() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn background_prune_rejects_external_paths_and_continues_after_errors() {
+    use BackgroundTaskStatus::Completed;
+
+    let now = now_ms();
+    let stale = now - 8 * DAY;
+    let fixture = Fixture::new();
+    let external = tempfile::tempdir().expect("external directory");
+    let outside = save_record(
+        &fixture.journal,
+        external.path().join("external.output"),
+        RecordSpec::new("A-outside", Completed, stale, b"external output"),
+    )
+    .await;
+    let directory = fixture
+        .save(RecordSpec::new(
+            "B-directory",
+            Completed,
+            stale,
+            b"replaced",
+        ))
+        .await;
+    tokio::fs::remove_file(&directory.output_path)
+        .await
+        .unwrap();
+    tokio::fs::create_dir(&directory.output_path).await.unwrap();
+    let interior = fixture
+        .save(RecordSpec::new("Z-inside", Completed, stale, b"delete"))
+        .await;
+
+    #[cfg(unix)]
+    let linked = {
+        let link = fixture.dir.path().join("escape");
+        std::os::unix::fs::symlink(external.path(), &link).expect("link external directory");
+        save_record(
+            &fixture.journal,
+            link.join("linked.output"),
+            RecordSpec::new("C-linked", Completed, stale, b"linked output"),
+        )
+        .await
+    };
+    #[cfg(unix)]
+    let symlink = {
+        let record = fixture
+            .save(RecordSpec::new("D-symlink", Completed, stale, b"replaced"))
+            .await;
+        tokio::fs::remove_file(&record.output_path).await.unwrap();
+        std::os::unix::fs::symlink(&outside.output_path, &record.output_path)
+            .expect("link external file");
+        record
+    };
+
+    let report = fixture.manager.prune_expired(now, RETENTION).await.unwrap();
+    assert_eq!(report.removed, [interior.task_id.clone()]);
+    assert_eq!(report.removed_bytes, 6);
+    assert!(report.missing.is_empty());
+    assert_retained(&outside).await;
+    assert!(Path::new(&directory.output_path).is_dir());
+    assert_missing(&interior).await;
+    #[cfg(unix)]
+    assert_retained(&linked).await;
+    #[cfg(unix)]
+    assert!(Path::new(&symlink.output_path).is_symlink());
+    let error = fixture.manager.last_error().expect("prune error recorded");
+    assert!(error.contains("Failed to prune background output"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn prune_keeps_non_terminal_and_work_backed() {
     use BackgroundTaskStatus::{Completed, Running};
 
