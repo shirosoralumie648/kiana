@@ -1,4 +1,4 @@
-//! `extensions/mcp/`（9 个文件）。
+//! `extensions/mcp/`。
 //!
 //! MCP（Model Context Protocol）客户端扩展的全部实现；TS 目录
 //! `packages/coding-agent/src/extensions/mcp/`。各 TS `*.lazy.ts` 的动态 import 包装并入同名
@@ -13,6 +13,7 @@
 //!
 //! # 子模块与依赖方向
 //!
+//! - [`approval`]：项目 MCP 服务器的批准对话框与本机批准记录。
 //! - [`config`]：`mcp.json` 的读取、全局/项目合并、编辑与重写；不建连接、不解析 OAuth。
 //! - [`runtime`]：一个 [`runtime::McpServerConnection`] 对应一个服务器，负责懒连接、重连、
 //!   重试、会话过期与 401；消费 [`config::McpServerEntry`]，不读 `mcp.json`
@@ -39,6 +40,7 @@
 //!   假定 `mcp.json` 在写回后保持原字节布局。
 
 // --- 子模块 ---
+pub mod approval;
 pub mod cli;
 pub mod config;
 pub mod filter;
