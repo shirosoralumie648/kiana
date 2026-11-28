@@ -691,11 +691,16 @@ fn system_time_millis(time: SystemTime) -> u64 {
 /// 单个 scope 的运行时：service + 冻结快照 + 权限 gate。
 struct ScopeMemory {
     service: MemoryService,
-    session: Mutex<MemorySession>,
+    prompt: Mutex<ScopePromptSnapshot>,
     paths: ScopePaths,
     /// 权限 gate 的动态槽位。`Core::new` 时权限层可能还没启用（CLI
     /// `--permission-mode` 稍后才创建引擎），因此不能把 `None` 固化成 `DenyAllGate`。
     gate: Arc<PermissionGateSlot>,
+}
+
+struct ScopePromptSnapshot {
+    session: MemorySession,
+    summary: Option<String>,
 }
 
 /// 可在运行期注入 [`SessionMemoryGate`] 的 gate 包装。
@@ -738,9 +743,10 @@ impl ScopeMemory {
         });
         let service = MemoryService::new(store, Arc::clone(&gate) as Arc<dyn MemoryWriteGate>);
         let session = MemorySession::load(service.clone())?;
+        let summary = service.store().read_summary()?;
         Ok(Self {
             service,
-            session: Mutex::new(session),
+            prompt: Mutex::new(ScopePromptSnapshot { session, summary }),
             paths,
             gate,
         })
@@ -764,18 +770,26 @@ impl ScopeMemory {
         }
     }
 
-    fn index(&self) -> Option<String> {
-        let session = lock(&self.session);
-        let snapshot = session.snapshot();
+    fn prompt_section(&self) -> Option<String> {
+        let prompt = lock(&self.prompt);
+        let snapshot = prompt.session.snapshot();
         if snapshot.entries.is_empty() {
-            None
-        } else {
-            Some(snapshot.prompt_index().to_string())
+            return None;
         }
+        let index = snapshot.prompt_index();
+        Some(match &prompt.summary {
+            Some(summary) => format!("{index}\n<memory-summary>\n{summary}\n</memory-summary>"),
+            None => index.to_string(),
+        })
     }
 
     fn after_compaction(&self) -> MemoryResult<SnapshotChange> {
-        lock(&self.session).after_compaction()
+        let mut prompt = lock(&self.prompt);
+        let summary = self.service.store().read_summary()?;
+        let mut change = prompt.session.after_compaction()?;
+        change.changed |= prompt.summary != summary;
+        prompt.summary = summary;
+        Ok(change)
     }
 }
 
@@ -902,10 +916,10 @@ impl SessionMemory {
         })
     }
 
-    /// 当前快照的索引文本；两个 scope 都有条目时分别加标题。
+    /// 当前快照的索引与摘要；两个 scope 都有条目时分别加标题。
     pub(crate) fn system_prompt_index(&self) -> Option<String> {
-        let project = self.project.as_ref().and_then(ScopeMemory::index);
-        let user = self.user.as_ref().and_then(ScopeMemory::index);
+        let project = self.project.as_ref().and_then(ScopeMemory::prompt_section);
+        let user = self.user.as_ref().and_then(ScopeMemory::prompt_section);
         match (user, project) {
             (Some(user), Some(project)) => Some(format!(
                 "## User memory\n{user}\n\n## Project memory\n{project}"
@@ -1956,6 +1970,61 @@ mod tests {
             .system_prompt_index()
             .expect("index after compaction");
         assert!(index.contains("store-preference"), "index: {index}");
+    }
+
+    #[test]
+    fn summary_changes_refresh_the_prompt_after_compaction() {
+        let dir = tempdir().unwrap();
+        let paths = ScopePaths::at_root(MemoryScope::Project, dir.path());
+        let store =
+            kiana_memory::MemoryStore::open(paths.clone(), MemoryConfig::default()).unwrap();
+        MemoryService::trusted(store)
+            .apply(
+                WriteBatch::new().add(MemoryEntryDraft::new(
+                    "release-checklist",
+                    "how to release",
+                    MemoryType::User,
+                    "Follow the release checklist.",
+                )),
+                WriteSource::Test,
+            )
+            .unwrap();
+        let memory = SessionMemory::new(
+            &options(dir.path()),
+            dir.path().to_str().unwrap(),
+            None,
+            false,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let baseline = memory.system_prompt_index();
+
+        std::fs::write(&paths.summary_path, "First release summary.\n").unwrap();
+        assert_eq!(memory.system_prompt_index(), baseline);
+        let change = memory.after_compaction().unwrap();
+        assert!(change.changed);
+        assert_eq!(change.previous_revision, change.new_revision);
+        assert!(
+            memory
+                .system_prompt_index()
+                .unwrap()
+                .contains("First release summary.")
+        );
+        assert!(!memory.after_compaction().unwrap().changed);
+
+        std::fs::write(&paths.summary_path, "Updated release summary.\n").unwrap();
+        assert!(memory.after_compaction().unwrap().changed);
+        assert!(
+            memory
+                .system_prompt_index()
+                .unwrap()
+                .contains("Updated release summary.")
+        );
+
+        std::fs::remove_file(&paths.summary_path).unwrap();
+        assert!(memory.after_compaction().unwrap().changed);
+        assert_eq!(memory.system_prompt_index(), baseline);
     }
 
     #[test]

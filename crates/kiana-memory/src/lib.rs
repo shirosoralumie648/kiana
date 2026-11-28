@@ -85,11 +85,11 @@ pub use recall::{
 pub use redact::{RedactionReport, redact, redact_secrets};
 pub use service::{
     AUDIT_FORMAT_VERSION, AuditRecord, DenyAllGate, MemoryService, MemorySession, MemorySnapshot,
-    MemoryWriteGate, SnapshotChange, StagedWrite, TrustedGate, WriteIntent, WriteRequest,
-    WriteSource, now_millis, open_project_service, read_audit,
+    MemoryWriteGate, RebuildReport, SnapshotChange, StagedWrite, TrustedGate, WriteIntent,
+    WriteRequest, WriteSource, now_millis, open_project_service, read_audit,
 };
 pub use store::{
     AppliedOperation, ForgetReport, ForgottenEntry, INDEX_FILE_NAME, Manifest, ManifestEntry,
-    MemoryStore, SUMMARY_FILE_NAME, ScanError, StoreSnapshot, TombstoneRecord, WriteBatch,
-    WriteOpKind, WriteOperation, WriteReport, read_tombstones,
+    MemoryStore, SUMMARY_FILE_NAME, ScanError, StoreRebuildOutcome, StoreSnapshot, TombstoneRecord,
+    WriteBatch, WriteOpKind, WriteOperation, WriteReport, read_tombstones,
 };

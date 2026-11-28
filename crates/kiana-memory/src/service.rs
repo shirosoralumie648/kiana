@@ -23,7 +23,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,11 +36,23 @@ use crate::index::IndexEntry;
 use crate::lock::FileLock;
 use crate::redact::redact_secrets;
 use crate::store::{
-    ForgetReport, MemoryStore, StoreSnapshot, WriteBatch, WriteOpKind, WriteOperation, WriteReport,
+    ForgetReport, MemoryStore, StoreRebuildOutcome, StoreSnapshot, WriteBatch, WriteOpKind,
+    WriteOperation, WriteReport,
 };
 
 /// 审计格式版本。
 pub const AUDIT_FORMAT_VERSION: u32 = 1;
+
+/// 经权限检查和审计的索引重建结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebuildReport {
+    /// 重建后的索引快照。
+    pub snapshot: StoreSnapshot,
+    /// 是否写入了新索引。
+    pub changed: bool,
+    /// 被替换的索引的备份。
+    pub backup: Option<PathBuf>,
+}
 
 /// 写入来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +232,7 @@ impl MemoryService {
                 self.audit_applied(&report, source)?;
                 Ok(report)
             }
+            Err(error @ MemoryError::LockTimeout { .. }) => Err(error),
             Err(error) => {
                 self.audit_rejected(&redacted_batch, source, &error)?;
                 Err(error)
@@ -409,6 +422,13 @@ impl MemoryService {
 
     /// 维护入口：重建索引（同样经过权限 gate 与审计）。
     pub fn rebuild_index(&self, now_ms: u64) -> MemoryResult<StoreSnapshot> {
+        self.rebuild_index_with(now_ms, false)
+            .map(|report| report.snapshot)
+    }
+
+    /// 重建索引。仅在 `force` 为 true 时允许替换不支持的索引版本。
+    pub fn rebuild_index_with(&self, now_ms: u64, force: bool) -> MemoryResult<RebuildReport> {
+        self.store.require_existing_scope()?;
         let request = WriteRequest {
             scope: self.store.paths().scope,
             source: WriteSource::User,
@@ -422,27 +442,38 @@ impl MemoryService {
             self.audit_rejected_request(&request, now_ms, &denied)?;
             return Err(denied);
         }
-        let snapshot = match self.store.rebuild_index() {
-            Ok(snapshot) => snapshot,
+        let StoreRebuildOutcome {
+            snapshot,
+            changed,
+            backup,
+        } = match self.store.rebuild_index_with(force) {
+            Ok(outcome) => outcome,
+            Err(error @ MemoryError::LockTimeout { .. }) => return Err(error),
             Err(error) => {
                 self.audit_rejected_request(&request, now_ms, &error)?;
                 return Err(error);
             }
         };
-        self.audit_record(AuditRecord {
-            version: AUDIT_FORMAT_VERSION,
-            ts_ms: now_ms,
-            scope: self.store.paths().scope.as_str().to_string(),
-            source: WriteSource::User.as_str().to_string(),
-            op: "rebuild_index".into(),
-            entry: None,
-            name: Some("MEMORY.md".into()),
-            outcome: "applied".into(),
-            reason: None,
-            revision: Some(snapshot.revision),
-            redactions: 0,
-        })?;
-        Ok(snapshot)
+        if changed {
+            self.audit_record(AuditRecord {
+                version: AUDIT_FORMAT_VERSION,
+                ts_ms: now_ms,
+                scope: self.store.paths().scope.as_str().to_string(),
+                source: WriteSource::User.as_str().to_string(),
+                op: "rebuild_index".into(),
+                entry: None,
+                name: Some("MEMORY.md".into()),
+                outcome: "applied".into(),
+                reason: None,
+                revision: Some(snapshot.revision),
+                redactions: 0,
+            })?;
+        }
+        Ok(RebuildReport {
+            snapshot,
+            changed,
+            backup,
+        })
     }
 
     /// 加载 system prompt 快照。

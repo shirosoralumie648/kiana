@@ -1,0 +1,12 @@
+---
+source: crates/kiana-session/tests/memory_compat.rs
+expression: with_summary
+---
+<!-- kiana-memory-format: 1 -->
+<!-- revision: 1 -->
+- [deploy-rule](topics/deploy-rule.md) — never deploy on Fridays
+
+<memory-summary>
+Schedule deployments Monday through Thursday.
+- Confirm on-call coverage.
+</memory-summary>

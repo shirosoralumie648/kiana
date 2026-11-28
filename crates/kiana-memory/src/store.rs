@@ -12,8 +12,7 @@
 //!    `CorruptIndex` / `CorruptEntry`；原文件保持原样。
 //! 5. **有界**：正文总量超过 `limits.max_total_bytes` 时拒绝批次并返回使用量。
 //!
-//! 本模块的写 API 是 `pub(crate)`；外部调用方必须经 [`crate::service::MemoryService`]
-//! 通过权限 gate 并写审计。
+//! 需要权限检查和审计的修改通过 [`crate::service::MemoryService`] 执行。
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -42,6 +41,7 @@ pub const SUMMARY_FILE_NAME: &str = "memory_summary.md";
 pub const TOMBSTONE_FORMAT_VERSION: u32 = 1;
 /// 摘要格式版本。
 pub const SUMMARY_FORMAT_VERSION: u32 = 1;
+const MAX_SUMMARY_CHARS: usize = 4_000;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -60,6 +60,17 @@ pub struct StoreSnapshot {
     pub warnings: Vec<String>,
     /// 是否发生截断。
     pub truncated: bool,
+}
+
+/// 从主题文件重建索引的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreRebuildOutcome {
+    /// 重建后的索引快照。
+    pub snapshot: StoreSnapshot,
+    /// 是否写入了新索引。
+    pub changed: bool,
+    /// 被替换的损坏或不支持的索引的备份。
+    pub backup: Option<PathBuf>,
 }
 
 /// manifest 扫描错误（坏文件被跳过，不影响其他条目）。
@@ -351,6 +362,29 @@ impl MemoryStore {
         Ok(Self { paths, config })
     }
 
+    /// 探测已有 scope，目录存在时返回存储句柄。探测不会创建任何文件或目录。
+    pub fn open_existing(paths: ScopePaths, config: MemoryConfig) -> MemoryResult<Option<Self>> {
+        let store = Self { paths, config };
+        match store.require_existing_scope() {
+            Ok(()) => Ok(Some(store)),
+            Err(MemoryError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn require_existing_scope(&self) -> MemoryResult<()> {
+        let root = &self.paths.root;
+        let metadata = fs::metadata(root).map_err(|error| io_error(root, error))?;
+        if !metadata.is_dir() {
+            return Err(io_error(root, std::io::ErrorKind::NotADirectory.into()));
+        }
+        Ok(())
+    }
+
     /// user scope（`~/.kiana/memory`）。
     pub fn open_user(config: MemoryConfig) -> MemoryResult<Self> {
         let paths = ScopePaths::user_default()
@@ -515,24 +549,92 @@ impl MemoryStore {
         })
     }
 
-    /// 从磁盘重建索引（维护入口；也会刷新 revision）。外部调用请走
-    /// [`crate::service::MemoryService::rebuild_index`] 以经过权限 gate 与审计。
-    pub(crate) fn rebuild_index(&self) -> MemoryResult<StoreSnapshot> {
+    /// 从主题文件重建索引。内容变化时才写入并增加 revision。
+    /// 需要权限检查和审计时使用 [`crate::service::MemoryService::rebuild_index_with`]。
+    pub fn rebuild_index_with(&self, force: bool) -> MemoryResult<StoreRebuildOutcome> {
+        self.require_existing_scope()?;
         let _lock = self.lock()?;
-        let parsed = self.read_index_for_write()?;
-        let entries = self.load_all_entries()?;
-        let revision = parsed.as_ref().map(|parsed| parsed.revision).unwrap_or(0) + 1;
+        let path = &self.paths.index_path;
+        let previous = read_optional(path)?;
+        let (revision, needs_backup) = match previous.as_deref() {
+            None => (0, false),
+            Some(bytes) => match parse_index_bytes(path, bytes) {
+                Ok(parsed) => (parsed.revision, false),
+                Err(MemoryError::CorruptIndex { .. }) => (recover_index_revision(bytes), true),
+                Err(MemoryError::UnsupportedFormat { .. }) if force => {
+                    (recover_index_revision(bytes), true)
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let mut entries = self.load_all_entries()?;
+        sort_index_entries(&mut entries);
         let index_entries = to_index_entries(&entries);
-        let rendered = render_index(&index_entries, revision, &self.config.limits);
-        atomic_write(&self.paths.index_path, rendered.content.as_bytes())?;
-        Ok(StoreSnapshot {
-            scope: self.paths.scope,
-            revision,
-            index: rendered.content,
-            entries: index_entries,
-            warnings: rendered.warning.into_iter().collect(),
-            truncated: rendered.dropped > 0,
+        let mut rendered = render_index(&index_entries, revision, &self.config.limits);
+        let changed = previous.as_deref() != Some(rendered.content.as_bytes());
+        let mut backup = None;
+        if changed {
+            let revision = revision.checked_add(1).ok_or_else(|| {
+                MemoryError::InvalidArgument("memory index revision is exhausted".into())
+            })?;
+            rendered = render_index(&index_entries, revision, &self.config.limits);
+            if let Some(bytes) = previous.filter(|_| needs_backup) {
+                let mut backup_path = path.as_os_str().to_os_string();
+                backup_path.push(".bak");
+                let backup_path = PathBuf::from(backup_path);
+                atomic_write(&backup_path, &bytes)?;
+                backup = Some(backup_path);
+            }
+            atomic_write(path, rendered.content.as_bytes())?;
+        }
+        Ok(StoreRebuildOutcome {
+            snapshot: StoreSnapshot {
+                scope: self.paths.scope,
+                revision: rendered.revision,
+                index: rendered.content,
+                entries: index_entries,
+                warnings: rendered.warning.into_iter().collect(),
+                truncated: rendered.dropped > 0,
+            },
+            changed,
+            backup,
         })
+    }
+
+    /// 读取摘要正文，兼容纯文本摘要和带版本头的摘要。
+    pub fn read_summary(&self) -> MemoryResult<Option<String>> {
+        let path = &self.paths.summary_path;
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(path, error)),
+        };
+        let (first_line, rest) = text.split_once('\n').unwrap_or((&text, ""));
+        let body = if let Some(header) = first_line
+            .trim_end()
+            .strip_prefix("<!-- kiana-memory-summary:")
+        {
+            let version = header
+                .strip_suffix("-->")
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .ok_or_else(|| {
+                    MemoryError::InvalidArgument(format!(
+                        "invalid memory summary version header at {}",
+                        path.display()
+                    ))
+                })?;
+            if version != SUMMARY_FORMAT_VERSION {
+                return Err(MemoryError::UnsupportedFormat {
+                    path: path.clone(),
+                    version,
+                });
+            }
+            rest
+        } else {
+            &text
+        };
+        let body = body.trim();
+        Ok((!body.is_empty()).then(|| body.chars().take(MAX_SUMMARY_CHARS).collect()))
     }
 
     /// 写入 `memory_summary.md`（由抽取整合调用；调用方负责脱敏）。
@@ -722,12 +824,7 @@ impl MemoryStore {
         }
 
         let mut entries: Vec<MemoryEntry> = by_id.into_values().collect();
-        entries.sort_by(|left, right| {
-            left.name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        sort_index_entries(&mut entries);
         let index_entries = to_index_entries(&entries);
         let revision = current_revision.saturating_add(1);
         let rendered = render_index(&index_entries, revision, &self.config.limits);
@@ -821,12 +918,7 @@ impl MemoryStore {
         }
 
         let mut entries: Vec<MemoryEntry> = by_id.into_values().collect();
-        entries.sort_by(|left, right| {
-            left.name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        sort_index_entries(&mut entries);
         let revision = current_revision.saturating_add(1);
         let rendered = render_index(&to_index_entries(&entries), revision, &self.config.limits);
 
@@ -864,32 +956,17 @@ impl MemoryStore {
 
     fn read_index_optional(&self) -> MemoryResult<Option<ParsedIndex>> {
         let path = &self.paths.index_path;
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io_error(path, error)),
+        let Some(bytes) = read_optional(path)? else {
+            return Ok(None);
         };
-        let text = std::str::from_utf8(&bytes).map_err(|error| {
-            let backup = backup_file(path);
-            MemoryError::CorruptIndex {
-                path: path.clone(),
-                message: format!("not UTF-8: {error}"),
-                backup,
-            }
-        })?;
-        match parse_index(text) {
-            Ok(parsed) => Ok(Some(parsed)),
-            Err(IndexParseError::UnsupportedVersion(version)) => {
-                Err(MemoryError::UnsupportedFormat {
-                    path: path.clone(),
-                    version,
-                })
-            }
-            Err(error) => {
-                let backup = backup_file(path);
-                Err(corrupt_index_error(path.clone(), error, backup))
-            }
-        }
+        parse_index_bytes(path, &bytes)
+            .map(Some)
+            .map_err(|mut error| {
+                if let MemoryError::CorruptIndex { backup, .. } = &mut error {
+                    *backup = backup_file(path);
+                }
+                error
+            })
     }
 
     fn read_index_for_write(&self) -> MemoryResult<Option<ParsedIndex>> {
@@ -946,6 +1023,15 @@ impl MemoryStore {
         }
         Ok(result)
     }
+}
+
+fn sort_index_entries(entries: &mut [MemoryEntry]) {
+    entries.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
 }
 
 fn to_index_entries(entries: &[MemoryEntry]) -> Vec<IndexEntry> {
@@ -1107,6 +1193,44 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> MemoryResult<()> {
     result
 }
 
+fn read_optional(path: &Path) -> MemoryResult<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+fn parse_index_bytes(path: &Path, bytes: &[u8]) -> MemoryResult<ParsedIndex> {
+    let text = std::str::from_utf8(bytes).map_err(|error| MemoryError::CorruptIndex {
+        path: path.to_path_buf(),
+        message: format!("not UTF-8: {error}"),
+        backup: None,
+    })?;
+    parse_index(text).map_err(|error| match error {
+        IndexParseError::UnsupportedVersion(version) => MemoryError::UnsupportedFormat {
+            path: path.to_path_buf(),
+            version,
+        },
+        error => corrupt_index_error(path.to_path_buf(), error, None),
+    })
+}
+
+fn recover_index_revision(bytes: &[u8]) -> u64 {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("<!-- revision:")?
+                .strip_suffix("-->")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
 fn append_tombstones(path: &Path, records: &[TombstoneRecord]) -> MemoryResult<()> {
     if records.is_empty() {
         return Ok(());
@@ -1120,8 +1244,8 @@ fn append_tombstones(path: &Path, records: &[TombstoneRecord]) -> MemoryResult<(
         .open(path)
         .map_err(|error| io_error(path, error))?;
     for record in records {
-        let line = serde_json::to_string(record)?;
-        file.write_all(line.as_bytes())
+        let line = serde_json::to_vec(record)?;
+        file.write_all(&line)
             .and_then(|()| file.write_all(b"\n"))
             .map_err(|error| io_error(path, error))?;
     }
