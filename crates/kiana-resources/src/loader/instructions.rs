@@ -1,0 +1,420 @@
+//! 解析项目指令设置，并为资源加载器收集指令原文和诊断。
+//!
+//! 原文保留解码后的 Markdown，字节数以去掉 BOM 的 UTF-8 为准。转义只在派生系统提示
+//! 视图时发生，便于其他调用方复用原文。加载结果是内存快照，不写入会话文件。
+
+use std::collections::HashSet;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+use kiana_config::trust::manager::PROJECT_INSTRUCTION_FILE_CANDIDATES;
+use kiana_core::diagnostics::{DiagnosticKind, ResourceDiagnostic};
+use kiana_core::paths::canonicalize_path;
+use kiana_core::text::strip_bom;
+use kiana_ext_api::system_prompt::ContextFile;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+
+use crate::footer_data_provider::find_git_paths;
+use crate::skills::prompt::escape_xml;
+
+use super::AgentsFilesResult;
+use super::source_info_map::{basename, dirname, join_path, node_error_to_string};
+
+/// 系统提示视图采用的转义方式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstructionEscape {
+    /// 转义路径并中和正文里的项目指令闭合定界符。
+    #[default]
+    Xml,
+    /// 保留旧视图的路径和正文。
+    Off,
+}
+
+/// 从 `Settings::raw("instructions")` 读出的项目指令设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionsConfig {
+    /// 是否发现指令文件。
+    pub enabled: bool,
+    /// 每个目录按此优先级选择第一个可读候选。
+    pub files: Vec<String>,
+    /// 每个目录在候选之后追加的相对路径。
+    pub project_files: Vec<String>,
+    /// 显式配置的管理指令文件路径。
+    pub managed_file: Option<String>,
+    /// 总预算，单位为解码后的 UTF-8 字节，`0` 表示不限。
+    pub max_bytes: usize,
+    /// 单文件字节预算，`0` 表示不限。
+    pub max_file_bytes: usize,
+    /// 一次加载最多导入的文件数，`0` 表示不限。
+    pub max_import_files: usize,
+    /// 是否处理指令文件中的导入。
+    pub imports: bool,
+    /// 导入深度上限，根文件深度为 `0`，上限为 `0` 时关闭导入。
+    pub max_import_depth: usize,
+    /// 是否按需发现子目录指令。
+    pub include_subdirectories: bool,
+    /// 是否在追加目录中发现指令。
+    pub additional_directories: bool,
+    /// 排除指令文件的 glob 配置。
+    pub exclude: Vec<String>,
+    /// 是否要求项目受信才加载项目指令。
+    pub require_trust: bool,
+    /// 提示视图的转义方式。
+    pub escape: InstructionEscape,
+}
+
+impl Default for InstructionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            files: PROJECT_INSTRUCTION_FILE_CANDIDATES
+                .map(str::to_owned)
+                .into(),
+            project_files: Vec::new(),
+            managed_file: None,
+            max_bytes: 32_768,
+            max_file_bytes: 4_194_304,
+            max_import_files: 64,
+            imports: true,
+            max_import_depth: 5,
+            include_subdirectories: true,
+            additional_directories: false,
+            exclude: Vec::new(),
+            require_trust: false,
+            escape: InstructionEscape::Xml,
+        }
+    }
+}
+
+impl InstructionsConfig {
+    /// 逐字段解析设置。缺省和未知字段无需诊断，类型错误只回退对应字段。
+    /// 路径数组的元素类型正确时，单独忽略不符合路径约束的元素。
+    pub fn from_raw(raw: Option<&Value>) -> (Self, Vec<ResourceDiagnostic>) {
+        let mut config = Self::default();
+        let Some(raw) = raw else {
+            return (config, Vec::new());
+        };
+        let Some(raw) = raw.as_object() else {
+            return (
+                config,
+                vec![warning("Invalid instructions value; using default", None)],
+            );
+        };
+
+        let mut diagnostics = Vec::new();
+        macro_rules! read_fields {
+            ($($key:literal => $field:ident),+ $(,)?) => {
+                $(read_field(raw, $key, &mut config.$field, &mut diagnostics);)+
+            };
+        }
+        read_fields!(
+            "enabled" => enabled,
+            "files" => files,
+            "projectFiles" => project_files,
+            "managedFile" => managed_file,
+            "maxBytes" => max_bytes,
+            "maxFileBytes" => max_file_bytes,
+            "maxImportFiles" => max_import_files,
+            "imports" => imports,
+            "maxImportDepth" => max_import_depth,
+            "includeSubdirectories" => include_subdirectories,
+            "additionalDirectories" => additional_directories,
+            "exclude" => exclude,
+            "requireTrust" => require_trust,
+            "escape" => escape,
+        );
+        for (key, paths, is_valid) in [
+            ("files", &mut config.files, is_file_name as fn(&str) -> bool),
+            ("projectFiles", &mut config.project_files, |path: &str| {
+                relative_instruction_path(path).is_some()
+            }),
+        ] {
+            paths.retain(|path| {
+                if is_valid(path) {
+                    return true;
+                }
+                diagnostics.push(warning(
+                    format!("Ignored instruction file pattern {path:?} in instructions.{key}"),
+                    None,
+                ));
+                false
+            });
+        }
+        (config, diagnostics)
+    }
+}
+
+fn read_field<T: DeserializeOwned>(
+    raw: &Map<String, Value>,
+    key: &str,
+    field: &mut T,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+) {
+    if let Some(value) = raw.get(key) {
+        match T::deserialize(value) {
+            Ok(value) => *field = value,
+            Err(_) => diagnostics.push(warning(
+                format!("Invalid instructions.{key} value; using default"),
+                None,
+            )),
+        }
+    }
+}
+
+fn is_file_name(path: &str) -> bool {
+    !path.contains(['/', '\\', '\0'])
+        && matches!(
+            Path::new(path).components().next(),
+            Some(Component::Normal(_))
+        )
+}
+
+fn relative_instruction_path(path: &str) -> Option<PathBuf> {
+    let bytes = path.as_bytes();
+    if path.starts_with(['/', '\\'])
+        || path.contains('\0')
+        || (bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic())
+    {
+        return None;
+    }
+
+    // 先消去目录内的 `..`，避免拼接后的路径通过符号链接再回退到意外的位置。
+    let mut relative = PathBuf::new();
+    let path = path.replace('\\', "/");
+    for component in Path::new(&path).components() {
+        match component {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if relative.pop() => {}
+            _ => return None,
+        }
+    }
+    matches!(relative.components().next(), Some(Component::Normal(_))).then_some(relative)
+}
+
+fn warning(message: impl Into<String>, path: Option<String>) -> ResourceDiagnostic {
+    ResourceDiagnostic {
+        kind: DiagnosticKind::Warning,
+        message: message.into(),
+        path,
+        collision: None,
+    }
+}
+
+/// 指令进入加载结果的来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionOrigin {
+    /// 管理指令文件。
+    Managed,
+    /// 用户的 agent 配置目录。
+    User,
+    /// cwd 及其祖先目录。
+    Project,
+    /// 显式追加的目录。
+    AdditionalDir,
+    /// 由另一份指令文件导入。
+    Import,
+    /// 读取项目文件时发现的子目录指令。
+    Subdirectory,
+}
+
+/// 一个指令文件的未转义视图，包括加载来源与解码后的字节计数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionFile {
+    /// 使用 `/` 分隔的绝对路径。
+    pub path: String,
+    /// 有损 UTF-8 解码并去除 BOM 后的正文。
+    pub content: String,
+    /// 发现此文件的来源。
+    pub origin: InstructionOrigin,
+    /// 直接导入此文件的父指令路径，根文件为空。
+    pub import_parent: Option<String>,
+    /// 实际载入的解码字节数。
+    pub bytes: usize,
+    /// 截断前的解码字节数。
+    pub original_bytes: usize,
+    /// 正文是否因预算缩短。
+    pub truncated: bool,
+    /// 导入深度，根文件为 `0`。
+    pub depth: usize,
+}
+
+impl InstructionFile {
+    pub(super) fn from_context_file(file: ContextFile, origin: InstructionOrigin) -> Self {
+        let bytes = file.content.len();
+        Self {
+            path: file.path,
+            content: file.content,
+            origin,
+            import_parent: None,
+            bytes,
+            original_bytes: bytes,
+            truncated: false,
+            depth: 0,
+        }
+    }
+
+    fn prompt_file(&self, escape: InstructionEscape) -> ContextFile {
+        // 原始视图统一分隔符，提示视图沿用旧加载器的本地路径格式。
+        let path = if cfg!(windows) {
+            self.path.replace('/', "\\")
+        } else {
+            self.path.clone()
+        };
+        match escape {
+            InstructionEscape::Xml => ContextFile {
+                path: escape_xml(&path),
+                content: self
+                    .content
+                    .replace("</project_instructions", "&lt;/project_instructions"),
+            },
+            InstructionEscape::Off => ContextFile {
+                path,
+                content: self.content.clone(),
+            },
+        }
+    }
+}
+
+/// 一次加载的原文与诊断快照，文件按送入提示的顺序排列。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstructionsResult {
+    /// 已载入的原始指令文件。
+    pub files: Vec<InstructionFile>,
+    /// 配置和读取警告，供资源面板等调用方展示。
+    pub diagnostics: Vec<ResourceDiagnostic>,
+}
+
+impl InstructionsResult {
+    pub(super) fn prompt_view(&self, escape: InstructionEscape) -> AgentsFilesResult {
+        AgentsFilesResult {
+            agents_files: self
+                .files
+                .iter()
+                .map(|file| file.prompt_file(escape))
+                .collect(),
+        }
+    }
+}
+
+/// 保持既有用户目录与项目祖先链的发现规则，同时收集读取失败的诊断。
+pub(super) fn load_root_instructions(
+    cwd: &str,
+    agent_dir: &str,
+    project_trusted: bool,
+    config: &InstructionsConfig,
+    mut diagnostics: Vec<ResourceDiagnostic>,
+) -> InstructionsResult {
+    let project_files: Vec<PathBuf> = config
+        .project_files
+        .iter()
+        .filter_map(|path| relative_instruction_path(path))
+        .collect();
+    let mut seen_paths = HashSet::new();
+    let mut read_dir = |dir: &str, origin, shadowed: Option<&str>| {
+        let mut files = Vec::new();
+        if let Some(file) = first_candidate(dir, &config.files, Some(&mut diagnostics))
+            && shadowed.is_none_or(|path| {
+                join_path(&canonicalize_path(dir), &basename(&file.path)) != path
+            })
+            && seen_paths.insert(file.path.clone())
+        {
+            files.push(InstructionFile::from_context_file(file, origin));
+        }
+        for path in &project_files {
+            let path = Path::new(dir).join(path).to_string_lossy().into_owned();
+            if !seen_paths.contains(&path)
+                && let Some(file) = read_file(path, Some(&mut diagnostics))
+            {
+                seen_paths.insert(file.path.clone());
+                files.push(InstructionFile::from_context_file(file, origin));
+            }
+        }
+        files
+    };
+
+    let mut files = read_dir(agent_dir, InstructionOrigin::User, None);
+    if project_trusted {
+        let shadowed = find_shadowed_candidate(cwd, &config.files);
+        // 先从 cwd 向上去重，再按目录组反转，使同目录额外文件始终跟在主候选后。
+        let project_dirs: Vec<_> = Path::new(cwd)
+            .ancestors()
+            .filter(|dir| *dir != Path::new(agent_dir))
+            .map(|dir| {
+                read_dir(
+                    &dir.to_string_lossy(),
+                    InstructionOrigin::Project,
+                    shadowed.as_deref(),
+                )
+            })
+            .collect();
+        files.extend(project_dirs.into_iter().rev().flatten());
+    }
+    if cfg!(windows) {
+        for file in &mut files {
+            file.path = file.path.replace('\\', "/");
+        }
+    }
+    InstructionsResult { files, diagnostics }
+}
+
+fn first_candidate(
+    dir: &str,
+    files: &[String],
+    mut diagnostics: Option<&mut Vec<ResourceDiagnostic>>,
+) -> Option<ContextFile> {
+    files
+        .iter()
+        .find_map(|name| read_file(join_path(dir, name), diagnostics.as_deref_mut()))
+}
+
+fn read_file(
+    path: String,
+    diagnostics: Option<&mut Vec<ResourceDiagnostic>>,
+) -> Option<ContextFile> {
+    // 先检查文件类型，以免遇到 FIFO 时等待写端，或把目录误报为读取失败。
+    let (result, operation) = match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => (std::fs::read(&path), "open"),
+        Ok(_) => return None,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return None;
+        }
+        Err(error) => (Err(error), "stat"),
+    };
+    match result {
+        Ok(bytes) => Some(ContextFile {
+            path,
+            content: strip_bom(&String::from_utf8_lossy(&bytes)),
+        }),
+        Err(error) => {
+            if let Some(diagnostics) = diagnostics {
+                let message = node_error_to_string(&error, operation, &path);
+                tracing::warn!("Warning: Could not read {path}: {message}");
+                diagnostics.push(warning(
+                    format!("Instruction file could not be read: {path}"),
+                    Some(path),
+                ));
+            }
+            None
+        }
+    }
+}
+
+fn find_shadowed_candidate(cwd: &str, files: &[String]) -> Option<String> {
+    let git_paths = find_git_paths(Path::new(cwd))?;
+    let common_git_dir = canonicalize_path(&git_paths.common_git_dir.to_string_lossy());
+    let worktree_root = canonicalize_path(&git_paths.repo_dir.to_string_lossy());
+    let main_repo_root = dirname(&common_git_dir);
+    // 与旧加载器使用同一字符串前缀和 git 目录检查，只有嵌套 linked worktree 会遮蔽。
+    if !worktree_root.starts_with(&format!("{main_repo_root}{}", std::path::MAIN_SEPARATOR))
+        || canonicalize_path(&join_path(&main_repo_root, ".git")) != common_git_dir
+    {
+        return None;
+    }
+    // 探测只决定遮蔽关系，沿祖先链实际读取时才产生诊断。
+    let candidate = first_candidate(&worktree_root, files, None)?;
+    Some(join_path(&main_repo_root, &basename(&candidate.path)))
+}

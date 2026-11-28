@@ -7,7 +7,7 @@
 //!
 //! 交互模式在 header 与聊天区之间挂了一个独立的 `loaded_resources_container`
 //! （见 `InteractiveMode` 构造器）。本文件把资源加载器的快照——上下文文件、技能、
-//! prompt 模板、扩展，以及技能/prompt/扩展/主题的冲突与加载诊断——渲染成若干可折叠
+//! prompt 模板、扩展，以及指令/技能/prompt/扩展/主题的冲突与加载诊断——渲染成若干可折叠
 //! 小节写进该容器。没有它，用户看不到本次会话实际加载了哪些资源，资源冲突只能靠日志
 //! 排查。
 //!
@@ -26,7 +26,7 @@
 //!    `hidden == Some(true)` 的条目。
 //! 4. 建立“路径 → 来源信息”索引，供诊断行的来源标签使用。
 //! 5. 列表可见时按 `Context`、`Skills`、`Prompts`、`Extensions` 顺序追加小节；诊断可见时
-//!    按 `Skill conflicts`、`Prompt conflicts`、`Extension issues`、`Theme conflicts`
+//!    按 `Instruction issues`、`Skill conflicts`、`Prompt conflicts`、`Extension issues`、`Theme conflicts`
 //!    顺序追加。空诊断列表不产生小节。
 //!
 //! 小节内容放在 `ExpandableText` / `ThemedText` 的闭包里，**渲染期才求值**：颜色、
@@ -706,7 +706,7 @@ impl InteractiveMode {
     /// 两者都为假时只清空容器后返回。
     ///
     /// 列表顺序：`Context` → `Skills` → `Prompts` → `Extensions`；诊断顺序：
-    /// `Skill conflicts` → `Prompt conflicts` → `Extension issues` → `Theme conflicts`
+    /// `Instruction issues` → `Skill conflicts` → `Prompt conflicts` → `Extension issues` → `Theme conflicts`
     /// （空诊断列表不产生小节）。`Extension issues` 依次拼接 `errors`、`warnings`、
     /// 扩展命令诊断、内置命令冲突诊断与快捷键诊断，保持各自原顺序。
     ///
@@ -967,6 +967,8 @@ impl InteractiveMode {
                 container.borrow_mut().add_child(Box::new(Spacer::new()));
             };
 
+            let instructions_result = loader.get_instructions();
+            add_diagnostics("Instruction issues", &instructions_result.diagnostics);
             add_diagnostics("Skill conflicts", &skills_result.diagnostics);
             add_diagnostics("Prompt conflicts", &prompts_result.diagnostics);
 

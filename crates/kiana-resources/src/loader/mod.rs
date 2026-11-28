@@ -23,7 +23,7 @@
 //! 直接查询的快照。没有它，每个调用方都要自己处理包解析、启用/禁用、路径优先级、元数据
 //! 归属与诊断文案，并且无法保证与 TS 的顺序一致。
 //!
-//! 输入是构造时的 [`DefaultResourceLoaderOptions`]；输出是 9 个 getter 的快照，以及
+//! 输入是构造时的 [`DefaultResourceLoaderOptions`]；输出是资源 getter 的快照，以及
 //! [`ResourceLoader::reload`] 的 `Result<(), ResourceLoaderError>`。`reload` 的副作用是
 //! 重读 settings、可能写回内存中的项目信任状态、重新求值扩展模块。
 //!
@@ -89,6 +89,7 @@
 //! `themes`。
 
 pub mod context_files;
+pub mod instructions;
 pub mod source_info_map;
 pub mod themes;
 pub mod warnings;
@@ -121,6 +122,11 @@ use kiana_ext_api::types::{
 };
 use kiana_tui::terminal_image::{
     CapabilityOverrides, TerminalCapabilities, detect_capabilities, get_terminal_color_mode,
+};
+
+use self::instructions::{
+    InstructionFile, InstructionOrigin, InstructionsConfig, InstructionsResult,
+    load_root_instructions,
 };
 
 use crate::package::{
@@ -320,7 +326,8 @@ pub type SkillsOverride = Box<dyn Fn(SkillsResult) -> SkillsResult>;
 pub type PromptsOverride = Box<dyn Fn(PromptsResult) -> PromptsResult>;
 /// `themesOverride`。入参已按 name 去重；返回后重新回填 `source_info`（见 [`ThemesResult`]）。
 pub type ThemesOverride = Box<dyn Fn(ThemesResult) -> ThemesResult>;
-/// `agentsFilesOverride`。返回的列表成为 `get_agents_files()` 的最终结果。
+/// `agentsFilesOverride`。接收提示视图，返回值原样成为 `get_agents_files()` 的最终结果。
+/// 新增或替换的文件由回调负责转义。
 pub type AgentsFilesOverride = Box<dyn Fn(AgentsFilesResult) -> AgentsFilesResult>;
 /// `systemPromptOverride`。入参是已解析的正文（`None` 表示没有来源）；返回 `None` 表示最终
 /// 没有系统提示。
@@ -363,6 +370,8 @@ pub struct DefaultResourceLoaderOptions {
     pub additional_prompt_template_paths: Vec<String>,
     /// 额外主题路径。
     pub additional_theme_paths: Vec<String>,
+    /// 供追加目录发现接线使用的指令目录，缺省为空。
+    pub additional_instruction_dirs: Vec<String>,
     /// 内联扩展（含 `builtin: true` 的具名内置扩展）。
     ///
     /// `builtin: true` 的项不参与普通内联加载：只有最终扩展集合里出现 `builtin:<name>`
@@ -446,6 +455,7 @@ struct LoaderState {
     prompt_diagnostics: Vec<ResourceDiagnostic>,
     themes: Vec<Arc<kiana_theme::Theme>>,
     theme_diagnostics: Vec<ResourceDiagnostic>,
+    instructions: InstructionsResult,
     agents_files: Vec<ContextFile>,
     system_prompt: Option<String>,
     // 只记录“来源字符串指向存在的路径”的情形；与文件能否读出、override 是否保留正文无关。
@@ -477,6 +487,7 @@ impl LoaderState {
             prompt_diagnostics: Vec::new(),
             themes: Vec::new(),
             theme_diagnostics: Vec::new(),
+            instructions: InstructionsResult::default(),
             agents_files: Vec::new(),
             system_prompt: None,
             system_prompt_source_path: None,
@@ -505,7 +516,7 @@ fn empty_extensions_result() -> LoadExtensionsResult {
     }
 }
 
-/// `ResourceLoader` 接口（TS 的 11 个方法）。TS: `resource-loader.ts#ResourceLoader`。
+/// `ResourceLoader` 接口。TS: `resource-loader.ts#ResourceLoader`。
 ///
 /// 所有 getter 同步；`extend_resources` / `reload` 通过内部 `RwLock` 修改状态（TS 是原地
 /// 修改，语义相同）。`reload` 返回非 `Send` future（见模块文档）。
@@ -519,8 +530,24 @@ pub trait ResourceLoader {
     fn get_prompts(&self) -> PromptsResult;
     /// `getThemes()`：返回主题（`Arc` 共享）与诊断的快照。
     fn get_themes(&self) -> ThemesResult;
-    /// `getAgentsFiles()`：返回上下文文件列表（全局 → 根祖先 → cwd）。
+    /// `getAgentsFiles()`：返回用于系统提示的上下文文件列表。
     fn get_agents_files(&self) -> AgentsFilesResult;
+    /// 返回加载的原始指令和诊断。仅实现旧接口的加载器沿用已有内容并标记为项目来源。
+    fn get_instructions(&self) -> InstructionsResult {
+        InstructionsResult {
+            files: self
+                .get_agents_files()
+                .agents_files
+                .into_iter()
+                .map(|file| InstructionFile::from_context_file(file, InstructionOrigin::Project))
+                .collect(),
+            diagnostics: Vec::new(),
+        }
+    }
+    /// 返回按需加载的子目录指令。兼容实现默认不发现子目录指令。
+    fn load_nested_instructions(&self, _dirs: &[String]) -> InstructionsResult {
+        InstructionsResult::default()
+    }
     /// `getSystemPrompt()`：返回已解析的系统提示正文。
     fn get_system_prompt(&self) -> Option<String>;
     /// `getSystemPromptSource()`：返回来源文件路径（仅当该路径存在）。
@@ -755,11 +782,16 @@ impl DefaultResourceLoader {
 
     /// `getAgentsFiles()`。
     ///
-    /// 返回快照；未 reload 或设置了 `no_context_files` 时为空列表。
+    /// 返回系统提示视图快照。禁用指令发现时，仍可由 override 提供文件。
     pub fn get_agents_files(&self) -> AgentsFilesResult {
         AgentsFilesResult {
             agents_files: read_lock(&self.state).agents_files.clone(),
         }
+    }
+
+    /// 返回最近一次 reload 发现的指令原文与诊断，供资源面板等调用方读取。
+    pub fn get_instructions(&self) -> InstructionsResult {
+        read_lock(&self.state).instructions.clone()
     }
 
     /// `getSystemPrompt()`。
@@ -1272,24 +1304,30 @@ impl DefaultResourceLoader {
             state.theme_diagnostics = theme_diagnostics;
         }
 
-        // 24. 上下文文件。受信时按全局 → 根祖先 → cwd 的顺序加载，未受信时只加载全局文件。
-        //     `no_context_files` 时跳过发现，override 仍会被调用。
-        let agents_files = AgentsFilesResult {
-            agents_files: if self.no_context_files {
-                Vec::new()
-            } else {
-                context_files::load_project_context_files_with_trust(
-                    &self.cwd,
-                    &self.agent_dir,
-                    self.settings_manager.is_project_trusted(),
-                )
-            },
+        // 24. 指令发现沿用项目信任规则。两份视图来自同一轮读取，禁用发现时仍调用 override。
+        let raw_config = self.settings_manager.get_settings().raw("instructions");
+        let (config, diagnostics) = InstructionsConfig::from_raw(raw_config.as_ref());
+        let instructions = if !self.no_context_files && config.enabled {
+            load_root_instructions(
+                &self.cwd,
+                &self.agent_dir,
+                self.settings_manager.is_project_trusted(),
+                &config,
+                diagnostics,
+            )
+        } else {
+            InstructionsResult::default()
         };
+        let agents_files = instructions.prompt_view(config.escape);
         let agents_files = match &self.agents_files_override {
             Some(agents_files_override) => agents_files_override(agents_files),
             None => agents_files,
         };
-        write_lock(&self.state).agents_files = agents_files.agents_files;
+        {
+            let mut state = write_lock(&self.state);
+            state.instructions = instructions;
+            state.agents_files = agents_files.agents_files;
+        }
 
         // 25. 系统提示。来源优先级：显式 `system_prompt` → 自动发现（项目 `.kiana/SYSTEM.md`
         //     仅在项目受信时 → 全局 `agentDir/SYSTEM.md`）。`resolve_prompt_input` 只对存在的
@@ -2003,6 +2041,10 @@ impl ResourceLoader for DefaultResourceLoader {
 
     fn get_agents_files(&self) -> AgentsFilesResult {
         DefaultResourceLoader::get_agents_files(self)
+    }
+
+    fn get_instructions(&self) -> InstructionsResult {
+        DefaultResourceLoader::get_instructions(self)
     }
 
     fn get_system_prompt(&self) -> Option<String> {

@@ -147,9 +147,8 @@ pub fn normalize_build_system_prompt_options(
 /// TS: `system-prompt.ts#renderProjectContext`。
 ///
 /// 首行是固定标题，之后每个文件一段 `<project_instructions path="...">`；段与段之间用空行
-/// 连接。`path` 与 `content` 原样拼入，**不做 XML 转义**（转义会改变指令文本）；内容里若含
-/// `</project_instructions>` 会破坏结构，调用方需自行保证来源可信。
-fn render_project_context(context_files: &[ContextFile]) -> String {
+/// 连接。调用方必须传入已转义的 `ContextFile`。本函数原样拼接路径和正文，不做转义。
+pub fn render_project_context(context_files: &[ContextFile]) -> String {
     let mut parts: Vec<String> = vec!["Project-specific instructions and guidelines:".to_string()];
     for file in context_files {
         parts.push(format!(
