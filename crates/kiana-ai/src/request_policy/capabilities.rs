@@ -26,10 +26,13 @@ use crate::error::{AiError, AiErrorKind};
 ///
 /// 字符串与 cline 的 `ModelOperation` 一致（kebab-case）；未知值在反序列化时报错，
 /// 避免把拼写错误静默降级成 `language`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelOperation {
     /// 文本/多模态对话。
+    #[default]
     Language,
     /// 文生图 / 图生图。
     ImageGeneration,
@@ -78,12 +81,6 @@ impl ModelOperation {
             "video-generation" => Some(ModelOperation::VideoGeneration),
             _ => None,
         }
-    }
-}
-
-impl Default for ModelOperation {
-    fn default() -> Self {
-        ModelOperation::Language
     }
 }
 

@@ -1309,8 +1309,8 @@ fn build_http(value: &Map<String, Value>) -> McpHttpServerConfig {
 /// # 检查顺序
 ///
 /// 1. server 名 → 2. 输入是对象 → 3. 别名替换 → 4. 公共字段（`exposure`、`toolExposure`
-/// 逐项、`enabled`、`description`、`timeout`）→ 5. `type: "sse"` 直接拒绝 →
-/// 6. transport 分派（HTTP 先）→ 7. 该 transport 的字段检查 → 8. 都不匹配时的兜底错误。
+///    逐项、`enabled`、`description`、`timeout`）→ 5. `type: "sse"` 直接拒绝 →
+///    6. transport 分派（HTTP 先）→ 7. 该 transport 的字段检查 → 8. 都不匹配时的兜底错误。
 ///
 /// 第 4 步的顺序决定多条字段同时非法时先报哪一条；第 6-7 步只检查被选中 transport 的键，
 /// 另一个 transport 的键不做类型检查、原样进入 `extra`。

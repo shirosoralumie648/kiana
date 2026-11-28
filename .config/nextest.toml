@@ -9,6 +9,8 @@
 [profile.default]
 # 一次跑完全部失败用例，便于一轮修完。
 fail-fast = false
+# 与 CI 一样限制并发，避免 16 核满载触发时序抖动。
+test-threads = 8
 # 默认 60s 对压缩/队列类用例偏短：只标记 slow，不中止（2 倍后终止）。
 slow-timeout = { period = "120s", terminate-after = 2 }
 
@@ -36,8 +38,13 @@ filter = 'binary(openai_chatgpt_oauth) | binary(openai_codex_oauth) | binary(ant
 test-group = 'oauth-fixed-port'
 
 # 这个用例要在 TS 的 10s deadline 内通过输出桥产出 16 MiB；与其它测试抢 CPU 时
-# 会先撞 deadline（单独跑 36s 通过，满并发 44s 失败）。给它整个线程池（等于 ci 的
-# test-threads），让 nextest 等其它用例腾空后再跑它，而不是放宽 deadline 掩盖行为。
+# 会先撞 deadline（单独跑 36s 通过，满并发 44s 失败）。`proxy` 的 16,000 delta 线性
+# 时间用例同样有 10s 墙钟断言（单跑约 5s，8 并发争抢时易超 10s）。本地与 CI 都给
+# 它们整个线程池，让 nextest 等其它用例腾空后再跑，而不是放宽 deadline 掩盖行为。
+[[profile.default.overrides]]
+filter = 'test(fails_a_script_whose_output_passes_the_limits_even_if_it_catches_the_error) | test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
+threads-required = 8
+
 [[profile.ci.overrides]]
-filter = 'test(fails_a_script_whose_output_passes_the_limits_even_if_it_catches_the_error)'
+filter = 'test(fails_a_script_whose_output_passes_the_limits_even_if_it_catches_the_error) | test(shows_growing_partial_arguments_without_keeping_the_raw_text_on_the_block)'
 threads-required = 8

@@ -708,6 +708,7 @@ fn has_valid_common_reasoning_detail_fields(candidate: &Map<String, Value>) -> b
 /// - `reasoning.summary`：必须带字符串 `summary`；
 /// - `reasoning.encrypted`：必须带字符串 `data`；
 /// - `reasoning.text`：必须带字符串 `text`，`signature` 可为缺失/null/字符串。
+///
 /// 未知 `type` 与非对象一律返回 `false`；校验失败的元素会被流式循环直接跳过。
 fn is_openai_reasoning_detail(detail: &Value) -> bool {
     let Some(candidate) = detail.as_object() else {
@@ -2146,6 +2147,7 @@ fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
 /// - 非 BYOK：`cost` 必须存在、有限且 >= 0，直接作为总费用并标记来自 provider；
 /// - BYOK：`cost` 与 `cost_details.upstream_inference_cost` 缺一不可；后者显式为 `null`
 ///   时用 prompt + completion 两个上游成本求和（两者都必须存在且合法）。
+///
 /// 任一步不满足就保持本地 `calculate_cost` 的结果，不报错。
 fn apply_open_router_accounting(usage: &mut Usage, raw: &Value) {
     let Some(is_byok) = raw.get("is_byok").and_then(Value::as_bool) else {

@@ -14,8 +14,8 @@ Usage:
     --reviewer-json '{"id":"reviewer","context_id":"ctx-2","independent":true,"verdict":"PASS"}' \
     [--certification ci|local] [--notes "..."]
 
-CI mode is selected with --certification ci; workflow/run_id/repository are
-read from GITHUB_WORKFLOW / GITHUB_RUN_ID / GITHUB_REPOSITORY.
+CI mode requires GITHUB_ACTIONS=true and populated GITHUB_WORKFLOW,
+GITHUB_RUN_ID and GITHUB_REPOSITORY variables.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gate", required=True, choices=["G0", "G1", "G2", "G3", "G4"])
     parser.add_argument("--status", required=True, choices=["PASS", "FAIL", "UNVERIFIED"])
@@ -62,7 +62,47 @@ def main() -> int:
     parser.add_argument("--certification", choices=["local", "ci"], default="local")
     parser.add_argument("--notes", default="")
     parser.add_argument("--author-context-id", default="")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    certification = {"kind": args.certification}
+    if args.certification == "ci":
+        ci_fields = {
+            "workflow": "GITHUB_WORKFLOW",
+            "run_id": "GITHUB_RUN_ID",
+            "repository": "GITHUB_REPOSITORY",
+        }
+        certification.update(
+            {field: os.environ.get(var, "") for field, var in ci_fields.items()}
+        )
+        missing = []
+        if os.environ.get("GITHUB_ACTIONS") != "true":
+            missing.append("GITHUB_ACTIONS=true")
+        missing.extend(
+            var for field, var in ci_fields.items() if not certification[field].strip()
+        )
+        if missing:
+            print(f"ERROR: CI certification requires {', '.join(missing)}", file=sys.stderr)
+            return 1
+        certification["sha"] = os.environ.get("GITHUB_SHA", "")
+
+    try:
+        reviewer = json.loads(args.reviewer_json)
+    except json.JSONDecodeError as error:
+        print(f"ERROR: invalid --reviewer-json: {error}", file=sys.stderr)
+        return 1
+    if args.status == "PASS" and (
+        not isinstance(reviewer, dict)
+        or reviewer.get("independent") is not True
+        or reviewer.get("verdict") != "PASS"
+        or not reviewer.get("context_id")
+        or reviewer["context_id"] == args.author_context_id
+    ):
+        print(
+            "ERROR: PASS requires an independent reviewer with verdict PASS "
+            "and a non-empty context_id distinct from the author context",
+            file=sys.stderr,
+        )
+        return 1
 
     commit = run("rev-parse", "HEAD")
     tree = run("rev-parse", "HEAD^{tree}")
@@ -87,23 +127,6 @@ def main() -> int:
             print(f"ERROR: evidence file does not exist: {raw}", file=sys.stderr)
             return 1
         evidence.append({"path": raw, "sha256": sha256(path)})
-
-    try:
-        reviewer = json.loads(args.reviewer_json)
-    except json.JSONDecodeError as error:
-        print(f"ERROR: invalid --reviewer-json: {error}", file=sys.stderr)
-        return 1
-
-    certification = {"kind": args.certification}
-    if args.certification == "ci":
-        certification.update(
-            {
-                "workflow": os.environ.get("GITHUB_WORKFLOW", ""),
-                "run_id": os.environ.get("GITHUB_RUN_ID", ""),
-                "repository": os.environ.get("GITHUB_REPOSITORY", ""),
-                "sha": os.environ.get("GITHUB_SHA", ""),
-            }
-        )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     record = {

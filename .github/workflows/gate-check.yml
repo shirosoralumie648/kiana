@@ -12,6 +12,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+      - name: Test the gate record scripts
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Validate gate records against HEAD
         run: python3 scripts/check_gate_records.py
       - name: Preserve checker output
@@ -27,8 +29,7 @@ jobs:
           path: target/gate-check/ci.log
 
   verify:
-    # Real compile + targeted tests + product smoke E2E. This job, not the JSON
-    # checker, is what can produce a CI certification. Local runs cannot.
+    # Controlled CI verification produces the G0 certification.
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -45,15 +46,32 @@ jobs:
         with:
           shared-key: kiana-ci
       - uses: taiki-e/install-action@nextest
-      - name: Compile the workspace and all test targets
+      - name: Format check
         run: |
           mkdir -p docs/implementation/kiana-v1/evidence/CI
           set -o pipefail
-          cargo check --workspace --all-targets 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/check.log
-      - name: Targeted security and session tests
+          cargo fmt --all --check 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/format.log
+      - name: Clippy check (core crates)
         run: |
           set -o pipefail
-          cargo nextest run -p kiana-permissions -p kiana-session --profile ci 2>&1 \
+          cargo clippy -p kiana-core -p kiana-agent-core -p kiana-hooks -p kiana-tools \
+            -p kiana-ai -p kiana-builtin-extensions -p kiana-rpc-print --no-deps -- -D warnings 2>&1 \
+            | tee docs/implementation/kiana-v1/evidence/CI/clippy.log
+      - name: Compile the workspace and all test targets
+        run: |
+          set -o pipefail
+          cargo check --workspace --all-targets 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/check.log
+      - name: Build kiana-env daemon
+        run: |
+          set -o pipefail
+          cargo build -p kiana-env 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/env-build.log
+          printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
+      - name: Core runtime and security tests
+        run: |
+          set -o pipefail
+          cargo nextest run -p kiana-core -p kiana-permissions -p kiana-agent-core -p kiana-hooks \
+            -p kiana-tools -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print \
+            -p kiana-session -p kiana-env-client --profile ci 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/nextest.log
       - name: Product smoke E2E (real binary + local mock provider)
         run: |
@@ -61,20 +79,38 @@ jobs:
           cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/product-e2e.log
       - name: Write a CI-bound gate record (G0)
+        env:
+          GATE_AUTHOR_CONTEXT_ID: github-actor:${{ github.actor }}@${{ github.sha }}
+          GATE_REVIEWER_JSON: >-
+            {"id":"github-actions-verify","context_id":${{ toJSON(format('github-actions:{0}#{1}', github.workflow, github.run_id)) }},"independent":true,"verdict":"PASS"}
+          VERIFY_COMMAND: >-
+            cargo fmt --all --check &&
+            cargo clippy -p kiana-core -p kiana-agent-core -p kiana-hooks -p kiana-tools
+            -p kiana-ai -p kiana-builtin-extensions -p kiana-rpc-print --no-deps -- -D warnings &&
+            cargo check --workspace --all-targets &&
+            cargo build -p kiana-env &&
+            KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env"
+            cargo nextest run -p kiana-core -p kiana-permissions -p kiana-agent-core -p kiana-hooks
+            -p kiana-tools -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print
+            -p kiana-session -p kiana-env-client --profile ci &&
+            cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2
         run: |
           python3 scripts/write_gate_record.py \
             --gate G0 --status PASS \
-            --command "cargo check --workspace --all-targets && cargo nextest run -p kiana-permissions -p kiana-session --profile ci && cargo test -p kiana-coding-agent --test product_e2e" \
+            --command "$VERIFY_COMMAND" \
             --exit-code 0 --failed 0 \
+            --evidence evidence/CI/format.log \
+            --evidence evidence/CI/clippy.log \
             --evidence evidence/CI/check.log \
+            --evidence evidence/CI/env-build.log \
             --evidence evidence/CI/nextest.log \
             --evidence evidence/CI/product-e2e.log \
             --certification ci \
-            --reviewer-json '{"id":"ci-independent-review","context_id":"ci-github-actions","independent":true,"verdict":"PASS"}' \
-            --author-context-id "ci-author" \
-            --notes "Produced by the controlled CI executor; bound to the checked-out commit/tree."
+            --reviewer-json "$GATE_REVIEWER_JSON" \
+            --author-context-id "$GATE_AUTHOR_CONTEXT_ID" \
+            --notes "This record attests that controlled CI automation passed on the checked-out commit/tree. Branch protection and PR reviews enforce independent human code review."
       - name: Re-run the gate checker with the CI record
-        run: python3 scripts/check_gate_records.py
+        run: python3 scripts/check_gate_records.py --require-certified G0
       - uses: actions/upload-artifact@v4
         if: always()
         with:

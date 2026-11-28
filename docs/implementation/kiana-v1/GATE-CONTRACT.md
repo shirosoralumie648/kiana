@@ -104,9 +104,13 @@ BLOCKED。
 8. 不解析 Markdown 作为证据；Markdown 仅供人读。
 
 `scripts/write_gate_record.py` 负责生成绑定当前 commit/tree 的记录；CI 用
-`--certification ci`。`.github/workflows/gate-check.yml` 的 `verify` job 真实运行
-编译、定向测试与产品 smoke E2E，再生成记录并重跑 checker。本地没有执行
-GitHub Actions 时，CI 状态保持 `UNVERIFIED`。
+`--certification ci`。`.github/workflows/gate-check.yml` 的 `verify` job 运行格式检查、
+Clippy、编译、定向测试与产品 smoke E2E，生成记录后用 `--require-certified G0` 强制
+校验。该记录证明受控 CI 自动化通过，独立代码审阅由分支保护与 PR review 执行。
+
+无参数运行 checker 时，`STALE` 和 `LOCAL` 按原契约标记及降级。可重复传入
+`--require-certified GATE`（`G0` 至 `G4`），任一指定 Gate 的最终状态非 `PASS` 时
+退出码为 `1`。`--fail-on-stale` 在任一 Gate 标记 `STALE` 时以退出码 `1` 退出。
 
 **强制执行**：`scripts/run_gate_check.sh` 把 checker 输出写入
 `target/gate-check/<UTC>-<commit>.log` 并打印 sha256；`.github/workflows/gate-check.yml`

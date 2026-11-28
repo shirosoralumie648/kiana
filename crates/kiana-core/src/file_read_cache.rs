@@ -159,7 +159,7 @@ impl FileReadCache {
     /// 最近 `limit` 个快照（按捕获时间从新到旧）。
     pub fn recent(&self, limit: usize) -> Vec<FileReadSnapshot> {
         let mut snapshots: Vec<_> = self.entries.iter().cloned().collect();
-        snapshots.sort_by(|left, right| right.captured_at_ms.cmp(&left.captured_at_ms));
+        snapshots.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.captured_at_ms));
         snapshots.truncate(limit);
         snapshots
     }

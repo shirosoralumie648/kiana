@@ -21,10 +21,12 @@ Exit code 1 on any violation.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +37,10 @@ RECORDS = BASE / "gate-records"
 GATES = ["G0", "G1", "G2", "G3", "G4"]
 STATUSES = {"PASS", "FAIL", "UNVERIFIED"}
 CI_REQUIRED_FIELDS = ("workflow", "run_id", "repository")
+TIMESTAMP_FORMATS = {
+    15: ("%Y%m%dT%H%M%S",),
+    19: ("%Y-%m-%dT%H-%M-%S", "%Y-%m-%dT%H:%M:%S"),
+}
 
 
 def load_json(path: Path) -> dict:
@@ -89,15 +95,21 @@ def current_git_state() -> tuple[str, str, bool]:
     return commit, tree, dirty
 
 
+def record_sort_key(path: Path) -> tuple[str, str]:
+    stamp, separator, _ = path.stem.partition("Z-")
+    if separator:
+        for fmt in TIMESTAMP_FORMATS.get(len(stamp), ()):
+            try:
+                return datetime.strptime(stamp, fmt).isoformat(), path.name
+            except ValueError:
+                continue
+    # Undated records sort before dated ones, with filenames breaking ties.
+    return "", path.name
+
+
 def latest_record(gate: str) -> tuple[Path, dict] | None:
-    directory = RECORDS / gate
-    if not directory.is_dir():
-        return None
-    files = sorted(directory.glob("*.json"))
-    if not files:
-        return None
-    path = files[-1]
-    return path, load_json(path)
+    path = max((RECORDS / gate).glob("*.json"), key=record_sort_key, default=None)
+    return (path, load_json(path)) if path is not None else None
 
 
 def file_sha256(path: Path) -> str | None:
@@ -197,7 +209,20 @@ def validate_record(
     return problems, note
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--require-certified",
+        action="append",
+        choices=GATES,
+        default=[],
+        help="require the specified gate to resolve to PASS (repeatable)",
+    )
+    parser.add_argument(
+        "--fail-on-stale", action="store_true", help="fail if any gate is marked STALE"
+    )
+    args = parser.parse_args(argv)
+
     graph = load_json(GRAPH)
     claims = load_json(CLAIMS)
     if graph.get("schema") != "kiana.gate-graph/v1":
@@ -243,6 +268,14 @@ def main() -> int:
             status[gate] = "UNVERIFIED"
         else:
             status[gate] = recorded
+
+    for gate in dict.fromkeys(args.require_certified):
+        if status[gate] != "PASS":
+            problems.append(f"{gate}: --require-certified requires PASS, found {status[gate]}")
+    if args.fail_on_stale:
+        for gate, note in notes.items():
+            if note.startswith("STALE:"):
+                problems.append(f"{gate}: {note}")
 
     for claim in claims.get("claims") or []:
         if claim.get("status") != "complete":

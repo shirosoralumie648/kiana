@@ -11,6 +11,7 @@
 //! - `auth/oauth/github_copilot.rs` 的 `fetch_with_rate_limit_retry`：在 429 限流重试的
 //!   退避中调用（只覆盖 `/models` 与 `/models/{id}/policy`）；OAuth 刷新路径
 //!   `refresh_github_copilot_token` 给它传 `max_retries: 0`，不经过这里。
+//!
 //! `utils/retry.rs` 的退避**不**复用这里的 `sleep`：那边需要忽略取消原因、返回一个
 //! 轻量的内部错误（见 `sleep_with_abort`），与 TS 的 `RetrySleepAbortError` 对应。
 //!

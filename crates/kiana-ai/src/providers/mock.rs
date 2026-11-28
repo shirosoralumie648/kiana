@@ -141,7 +141,7 @@ pub enum MockContent {
 }
 
 /// 一条脚本化的助手响应。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MockResponse {
     /// 内容块。
     pub content: Vec<MockContent>,
@@ -151,17 +151,6 @@ pub struct MockResponse {
     pub usage: Option<Usage>,
     /// 失败文本（同时把 stop_reason 设为 `Error`）。
     pub error_message: Option<String>,
-}
-
-impl Default for MockResponse {
-    fn default() -> Self {
-        MockResponse {
-            content: Vec::new(),
-            stop_reason: None,
-            usage: None,
-            error_message: None,
-        }
-    }
 }
 
 impl MockResponse {

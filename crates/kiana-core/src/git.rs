@@ -784,6 +784,7 @@ struct SplitRef {
 ///    `set_path` 改回 `/{repo_path}` 再序列化，并去掉尾随 `/`（TS 同款）。
 ///    query/fragment 不在 pathname 里，会原样保留在 repo 中。
 /// 3. 裸 `host/path`：path 中首个 `@` 拆分，repo 重建为 `{host}/{repo_path}`。
+///
 /// 任一形态下只要 `@` 左侧或右侧为空、或 `Url::parse` 失败，就原样返回且
 /// `ref` 为 `None`。
 fn split_ref(url: &str) -> SplitRef {

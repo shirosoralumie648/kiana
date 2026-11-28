@@ -480,13 +480,13 @@ impl McpOAuthServerStore {
         &self,
         states: &Map<String, Value>,
     ) -> (Option<Value>, Vec<String>, Option<(String, Value)>) {
-        if let Some(value) = states.get(&self.key) {
-            if kiana_json::js_string::is_truthy(Some(value)) {
-                if self.issuer_matches(value) {
-                    return (Some(value.clone()), Vec::new(), None);
-                }
-                return (None, vec![self.key.clone()], None);
+        if let Some(value) = states.get(&self.key)
+            && kiana_json::js_string::is_truthy(Some(value))
+        {
+            if self.issuer_matches(value) {
+                return (Some(value.clone()), Vec::new(), None);
             }
+            return (None, vec![self.key.clone()], None);
         }
         // 基础键（旧版无 issuer 键）。
         if let Some(value) = states.get(&self.base_key)

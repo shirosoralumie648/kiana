@@ -367,8 +367,8 @@ pub struct ToolCallArgumentsFinish {
 ///
 /// 空/纯空白文本返回空参数且 `arguments_error` 为 `None`；根值不是对象（数组、`null`、
 /// 标量）或修复后仍无法解析时，`arguments` 为空对象，`arguments_error` 是
-/// `json_parse::parse_tool_call_arguments` 生成的文本（错误消息 + `"\n\nReceived arguments:\n"`
-/// + 原文）。注意不要与 [`crate::utils::json_parse::parse_tool_call_arguments`] 混淆：那个
+/// `json_parse::parse_tool_call_arguments` 生成的文本（错误消息 + `"\n\nReceived arguments:\n"` +
+/// 原文）。注意不要与 [`crate::utils::json_parse::parse_tool_call_arguments`] 混淆：那个
 /// 入口接收 `Option<&str>` 并返回 `ParsedToolCallArguments`，本函数只是它在本模块的
 /// 公开薄包装（TS 的 `streaming-json.ts` 也从 `json-parse.ts` 引入同名函数）。
 pub fn parse_tool_call_arguments(text: &str) -> ToolCallArgumentsFinish {
