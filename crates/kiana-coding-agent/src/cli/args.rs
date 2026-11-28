@@ -47,14 +47,16 @@ use std::path::Path;
 use indexmap::IndexMap;
 use kiana_agent_core::types::ThinkingLevel;
 use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
+use kiana_config::settings::schema::FieldTypeSchema;
 use kiana_config::settings::tools::get_tool_list_error;
-use kiana_config::settings::{PlanMode, TuiMode};
+use kiana_config::settings::{PlanMode, SandboxBackendSetting, SandboxModeSetting, TuiMode};
 use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
 use kiana_permissions::path_glob::compile;
 use kiana_permissions::{
     GlobRoots, PermissionMode, PermissionRule, RuleDecision, RuleSeverity, parse_rule_spec,
 };
 use kiana_tui::text::trim_js;
+use serde_json::{Map, Value, json};
 
 use crate::cli::setup::{Output, Style};
 
@@ -217,6 +219,12 @@ pub struct Args {
     pub yes: bool,
     /// `--add-dir`（可多次）：追加可写工作区根。
     pub add_dirs: Vec<String>,
+    /// `--sandbox`：本次启动请求的沙箱模式。
+    pub sandbox: Option<String>,
+    /// `--sandbox-backend`：本次启动请求的沙箱后端。
+    pub sandbox_backend: Option<String>,
+    /// `--no-sandbox`：本次启动请求 `danger-full-access` 和 `none`。
+    pub no_sandbox: bool,
     /// `--extension` / `-e`。
     pub extensions: Option<Vec<String>>,
     /// `--no-extensions` / `-ne`。
@@ -273,6 +281,23 @@ pub struct Args {
     pub unknown_flags: IndexMap<String, FlagValue>,
     /// 诊断。
     pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Args {
+    /// Sandbox settings supplied by dedicated flags for this invocation.
+    pub fn sandbox_cli_overlay(&self) -> Option<Value> {
+        if self.no_sandbox {
+            return Some(json!({"sandbox": {"mode": "danger-full-access", "backend": "none"}}));
+        }
+        let mut sandbox = Map::new();
+        if let Some(mode) = &self.sandbox {
+            sandbox.insert("mode".to_owned(), json!(mode));
+        }
+        if let Some(backend) = &self.sandbox_backend {
+            sandbox.insert("backend".to_owned(), json!(backend));
+        }
+        (!sandbox.is_empty()).then(|| json!({"sandbox": sandbox}))
+    }
 }
 
 /// `VALID_THINKING_LEVELS`（顺序即错误消息里的顺序）。
@@ -462,9 +487,9 @@ fn split_list(value: &str) -> Vec<String> {
 ///   消息，因此 `-p "---\ntitle: ..."` 这类 YAML frontmatter 不会被当成选项。
 /// - `--list-models` 的可选搜索值必须不以 `-`/`@` 开头，否则退化为
 ///   [`ListModelsArg::True`]。
-/// - `--permission-mode` / `--allow` / `--deny` / `--ask` / `--add-dir` 的取值不能
-///   以 `-` 开头（`--flag=value` 形式除外）：缺值或后面紧跟另一个选项时记 error
-///   诊断，且不消费该选项，后面的 flag 继续按正常流程解析。
+/// - `--permission-mode` / `--allow` / `--deny` / `--ask` / `--add-dir` / `--sandbox` /
+///   `--sandbox-backend` 的取值不能以 `-` 开头（`--flag=value` 形式除外）：缺值或后面
+///   紧跟另一个选项时记 error 诊断，且不消费该选项，后面的 flag 继续按正常流程解析。
 /// - 未知长选项：`--x=v` 一定取 `v`（`v` 可为空串）；`--x v` 仅在 `v` 不以
 ///   `-`/`@` 开头时消费 `v`，否则记 `Bool(true)` 且 `v` 留给后续分支。
 pub fn parse_args(args: &[String]) -> Args {
@@ -799,6 +824,44 @@ pub fn parse_args(args: &[String]) -> Args {
                 .split_once('=')
                 .map_or((long, None), |(name, value)| (name, Some(value)));
             match name {
+                "sandbox" | "sandbox-backend" => {
+                    let value = inline_value.or_else(|| {
+                        let next = args.get(i + 1).filter(|next| !next.starts_with('-'))?;
+                        i += 1;
+                        Some(next.as_str())
+                    });
+                    let (target, allowed, expected) = if name == "sandbox" {
+                        (
+                            &mut result.sandbox,
+                            SandboxModeSetting::allowed_values(),
+                            "auto, read-only, workspace-write, or danger-full-access",
+                        )
+                    } else {
+                        (
+                            &mut result.sandbox_backend,
+                            SandboxBackendSetting::allowed_values(),
+                            "auto, bubblewrap, landlock, seatbelt, or none",
+                        )
+                    };
+                    match value.filter(|value| !value.is_empty()) {
+                        Some(value) if allowed.contains(&value) => *target = Some(value.to_owned()),
+                        Some(value) => push_error(
+                            &mut result,
+                            format!("--{name}: invalid value '{value}' (expected {expected})"),
+                        ),
+                        None => push_error(
+                            &mut result,
+                            format!("--{name} requires a value: {expected}"),
+                        ),
+                    }
+                }
+                "no-sandbox" => {
+                    if inline_value.is_some() {
+                        push_error(&mut result, "--no-sandbox does not take a value");
+                    } else {
+                        result.no_sandbox = true;
+                    }
+                }
                 "planning" | "plans-dir" => {
                     let value = inline_value.or_else(|| {
                         let next = args.get(i + 1).filter(|next| !next.starts_with('-'))?;
@@ -886,6 +949,23 @@ pub fn parse_args(args: &[String]) -> Args {
         }
 
         i += 1;
+    }
+
+    if result.no_sandbox && (result.sandbox.is_some() || result.sandbox_backend.is_some()) {
+        push_error(
+            &mut result,
+            "--no-sandbox cannot be combined with --sandbox or --sandbox-backend",
+        );
+    } else if result.sandbox.as_deref() == Some("danger-full-access")
+        && result
+            .sandbox_backend
+            .as_deref()
+            .is_some_and(|backend| backend != "none")
+    {
+        push_error(
+            &mut result,
+            "--sandbox-backend cannot be combined with --sandbox danger-full-access",
+        );
     }
 
     if result.start_in_plan_mode {
@@ -983,6 +1063,9 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --ask <rule>                   Require approval for a tool/command/path rule (can be used multiple times)
   --yes, -y                      Auto-approve Ask in -p/--mode json as Allow once (Deny and rules still apply; not bypass)
   --add-dir <dir>                Add a writable workspace root (can be used multiple times)
+  --sandbox <mode>               Sandbox mode: auto, read-only, workspace-write, or danger-full-access
+  --sandbox-backend <backend>    Sandbox backend: auto, bubblewrap, landlock, seatbelt, or none
+  --no-sandbox                   Request no OS sandboxing (danger-full-access, none)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)
@@ -1129,6 +1212,9 @@ Extensions can register additional flags.{extension_flags_text}
   KIANA_INSTALLER_API_BASE            - Managed update release API (default: KIANA_API_BASE_URL + /api/installer/releases)
   KIANA_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   KIANA_OFFLINE                       - Disable startup network operations when set to 1/true/yes
+  KIANA_SANDBOX                       - Legacy sandbox backend (deprecated: use sandbox.* in settings)
+  KIANA_SANDBOX_POLICY                - Legacy sandbox policy (deprecated: use sandbox.* in settings)
+  KIANA_BWRAP                         - Legacy bubblewrap executable path (deprecated: use sandbox.* in settings)
   KIANA_PLANNING                      - Disable planning (0) or default to approval (1)
   KIANA_PLANNING_MODE                 - Plan mode override (CLI flags take precedence)
   KIANA_PLANS_DIR                     - Plan directory override (CLI flags take precedence)

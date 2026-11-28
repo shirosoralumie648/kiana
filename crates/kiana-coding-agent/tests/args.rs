@@ -12,6 +12,7 @@ use kiana_config::settings::TuiMode;
 use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
 use kiana_ext_api::types::{ExtensionFlag, FlagType, FlagValue};
 use kiana_permissions::PermissionMode;
+use serde_json::json;
 
 fn parse(args: &[&str]) -> Args {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -975,16 +976,36 @@ fn help_with_extensions_matches_ts_golden() {
             extension_path: "builtin:teams".to_string(),
         },
     ];
-    let ask_line = include_str!("golden/help.txt")
-        .lines()
-        .find(|line| line.starts_with("  --ask <rule>"))
-        .expect("--ask help line");
-    let expected = include_str!("golden/help_with_extensions.txt").replacen(
-        "  --yes, -y",
-        &format!("{ask_line}\n  --yes, -y"),
-        1,
+    assert_eq!(
+        help_text_with_style(Some(&flags), Style::plain()),
+        include_str!("golden/help_with_extensions.txt")
     );
-    assert_eq!(help_text_with_style(Some(&flags), Style::plain()), expected);
+}
+
+#[test]
+fn sandbox_help_flags_align_with_adjacent_options() {
+    let help = help_text_with_style(None, Style::plain());
+    let mut lines = help.lines();
+    let permission = lines
+        .find(|line| line.starts_with("  --permission-mode <mode>"))
+        .unwrap();
+    let add_dir = lines
+        .find(|line| line.starts_with("  --add-dir <dir>"))
+        .unwrap();
+    let column = add_dir.find("Add a writable workspace root").unwrap();
+    assert_eq!(permission.find("Permission mode:"), Some(column));
+    for flag in [
+        "--sandbox <mode>",
+        "--sandbox-backend <backend>",
+        "--no-sandbox",
+    ] {
+        let line = lines.next().unwrap();
+        assert!(line.len() <= 120, "{line}");
+        assert!(!line.contains('\t'), "{line}");
+        assert_eq!(line[..column].trim_end(), format!("  {flag}"));
+        assert!(line[column..].starts_with(|ch: char| !ch.is_whitespace()));
+    }
+    assert!(lines.next().unwrap().starts_with("  --thinking <level>"));
 }
 
 #[test]
@@ -1327,6 +1348,155 @@ fn permission_flags_accept_equals_values() {
     assert_eq!(parsed.permission_deny, vec!["tool:mcp__*".to_string()]);
     assert_eq!(parsed.permission_ask, ["Read(./src/**)"]);
     assert_eq!(parsed.add_dirs, vec!["/tmp/extra".to_string()]);
+}
+
+#[test]
+fn sandbox_flag_accepts_canonical_values() {
+    for mode in ["auto", "read-only", "workspace-write", "danger-full-access"] {
+        for parsed in [
+            parse(&["--sandbox", mode]),
+            parse(&[&format!("--sandbox={mode}")]),
+        ] {
+            assert!(parsed.diagnostics.is_empty(), "{parsed:?}");
+            assert!(parsed.unknown_flags.is_empty(), "{parsed:?}");
+            assert_eq!(parsed.sandbox.as_deref(), Some(mode));
+            assert_eq!(
+                parsed.sandbox_cli_overlay(),
+                Some(json!({"sandbox": {"mode": mode}}))
+            );
+        }
+    }
+    for backend in ["auto", "bubblewrap", "landlock", "seatbelt", "none"] {
+        for parsed in [
+            parse(&["--sandbox-backend", backend]),
+            parse(&[&format!("--sandbox-backend={backend}")]),
+        ] {
+            assert!(parsed.diagnostics.is_empty(), "{parsed:?}");
+            assert!(parsed.unknown_flags.is_empty(), "{parsed:?}");
+            assert_eq!(parsed.sandbox_backend.as_deref(), Some(backend));
+            assert_eq!(
+                parsed.sandbox_cli_overlay(),
+                Some(json!({"sandbox": {"backend": backend}}))
+            );
+        }
+    }
+
+    let repeated = parse(&[
+        "--sandbox=danger-full-access",
+        "--sandbox-backend",
+        "seatbelt",
+        "--sandbox",
+        "auto",
+        "--sandbox-backend=landlock",
+    ]);
+    assert!(repeated.diagnostics.is_empty(), "{repeated:?}");
+    assert_eq!(
+        repeated.sandbox_cli_overlay(),
+        Some(json!({"sandbox": {"mode": "auto", "backend": "landlock"}}))
+    );
+}
+
+#[test]
+fn sandbox_flag_errors() {
+    let missing_mode =
+        "--sandbox requires a value: auto, read-only, workspace-write, or danger-full-access";
+    let missing_backend =
+        "--sandbox-backend requires a value: auto, bubblewrap, landlock, seatbelt, or none";
+    let cases: &[(&[&str], &str)] = &[
+        (&["--sandbox"], missing_mode),
+        (&["--sandbox="], missing_mode),
+        (
+            &["--sandbox", "bogus"],
+            "--sandbox: invalid value 'bogus' (expected auto, read-only, workspace-write, or danger-full-access)",
+        ),
+        (
+            &["--sandbox=Read-Only"],
+            "--sandbox: invalid value 'Read-Only' (expected auto, read-only, workspace-write, or danger-full-access)",
+        ),
+        (&["--sandbox-backend"], missing_backend),
+        (
+            &["--sandbox-backend=bwrap"],
+            "--sandbox-backend: invalid value 'bwrap' (expected auto, bubblewrap, landlock, seatbelt, or none)",
+        ),
+        (
+            &["--sandbox-backend", "Auto"],
+            "--sandbox-backend: invalid value 'Auto' (expected auto, bubblewrap, landlock, seatbelt, or none)",
+        ),
+        (&["--no-sandbox=true"], "--no-sandbox does not take a value"),
+    ];
+    for (args, message) in cases {
+        assert_eq!(parse(args).diagnostics, [error(*message)], "{args:?}");
+    }
+
+    let parsed = parse(&["--sandbox", "--sandbox-backend", "--help"]);
+    assert!(parsed.help);
+    assert_eq!(
+        parsed.diagnostics,
+        [error(missing_mode), error(missing_backend)]
+    );
+}
+
+#[test]
+fn sandbox_flag_conflicts() {
+    for args in [
+        ["--no-sandbox", "--sandbox=read-only"],
+        ["--sandbox-backend=none", "--no-sandbox"],
+    ] {
+        assert_eq!(
+            parse(&args).diagnostics,
+            [error(
+                "--no-sandbox cannot be combined with --sandbox or --sandbox-backend"
+            )]
+        );
+    }
+    for backend in ["auto", "bubblewrap", "landlock", "seatbelt"] {
+        let parsed = parse(&["--sandbox-backend", backend, "--sandbox=danger-full-access"]);
+        assert_eq!(
+            parsed.diagnostics,
+            [error(
+                "--sandbox-backend cannot be combined with --sandbox danger-full-access"
+            )]
+        );
+    }
+
+    let compatible = parse(&["--sandbox", "danger-full-access", "--sandbox-backend=none"]);
+    assert!(compatible.diagnostics.is_empty(), "{compatible:?}");
+    assert_eq!(
+        compatible.sandbox_cli_overlay(),
+        Some(json!({"sandbox": {"mode": "danger-full-access", "backend": "none"}}))
+    );
+}
+
+#[test]
+fn no_sandbox_maps_to_danger_plus_none() {
+    assert_eq!(parse(&[]).sandbox_cli_overlay(), None);
+    let parsed = parse(&["--no-sandbox"]);
+    assert!(parsed.no_sandbox);
+    assert!(parsed.diagnostics.is_empty(), "{parsed:?}");
+    assert_eq!(
+        parsed.sandbox_cli_overlay(),
+        Some(json!({"sandbox": {"mode": "danger-full-access", "backend": "none"}}))
+    );
+}
+
+#[test]
+fn sandbox_flags_after_end_of_options_are_positional() {
+    let positional = [
+        "--sandbox",
+        "read-only",
+        "--sandbox=auto",
+        "--sandbox-backend",
+        "none",
+        "--sandbox-backend=bwrap",
+        "--no-sandbox",
+    ];
+    let mut args = vec!["--print", "--"];
+    args.extend(positional);
+    let parsed = parse(&args);
+    assert_eq!(parsed.messages, positional);
+    assert_eq!(parsed.sandbox_cli_overlay(), None);
+    assert!(parsed.diagnostics.is_empty(), "{parsed:?}");
+    assert!(parsed.unknown_flags.is_empty(), "{parsed:?}");
 }
 
 // ---------------------------------------------------------------------------

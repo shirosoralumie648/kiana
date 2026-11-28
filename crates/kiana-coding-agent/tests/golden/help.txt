@@ -57,6 +57,9 @@ Options:
   --ask <rule>                   Require approval for a tool/command/path rule (can be used multiple times)
   --yes, -y                      Auto-approve Ask in -p/--mode json as Allow once (Deny and rules still apply; not bypass)
   --add-dir <dir>                Add a writable workspace root (can be used multiple times)
+  --sandbox <mode>               Sandbox mode: auto, read-only, workspace-write, or danger-full-access
+  --sandbox-backend <backend>    Sandbox backend: auto, bubblewrap, landlock, seatbelt, or none
+  --no-sandbox                   Request no OS sandboxing (danger-full-access, none)
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)
@@ -203,6 +206,9 @@ Environment Variables:
   KIANA_INSTALLER_API_BASE            - Managed update release API (default: KIANA_API_BASE_URL + /api/installer/releases)
   KIANA_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   KIANA_OFFLINE                       - Disable startup network operations when set to 1/true/yes
+  KIANA_SANDBOX                       - Legacy sandbox backend (deprecated: use sandbox.* in settings)
+  KIANA_SANDBOX_POLICY                - Legacy sandbox policy (deprecated: use sandbox.* in settings)
+  KIANA_BWRAP                         - Legacy bubblewrap executable path (deprecated: use sandbox.* in settings)
   KIANA_PLANNING                      - Disable planning (0) or default to approval (1)
   KIANA_PLANNING_MODE                 - Plan mode override (CLI flags take precedence)
   KIANA_PLANS_DIR                     - Plan directory override (CLI flags take precedence)

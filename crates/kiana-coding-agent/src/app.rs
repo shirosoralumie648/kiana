@@ -77,7 +77,7 @@ use kiana_config::models::resolver::{
     resolve_model_scope_with_diagnostics,
 };
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime};
-use kiana_config::settings::cli_overrides::build_cli_layer;
+use kiana_config::settings::cli_overrides::{CliConfigSource, build_cli_layer};
 use kiana_config::settings::diagnostics::{
     DiagnosticKind, collect_settings_diagnostics, deduplicate_diagnostics,
 };
@@ -438,6 +438,15 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     }
     time("parseArgs", TimingLabel::Main);
 
+    // Dedicated sandbox flags override the corresponding keys in the CLI settings layer.
+    if let Some(overlay) = parsed.sandbox_cli_overlay() {
+        parsed.config_assignments.push(
+            CliConfigSource::ConfigJson {
+                raw: kiana_json::stringify(&overlay),
+            }
+            .into(),
+        );
+    }
     let settings_from_stdin = parsed
         .config_assignments
         .iter()
