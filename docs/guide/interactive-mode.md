@@ -115,6 +115,14 @@ kiana --use-theme dark
 | `/reload` | — | 重载键位、扩展、skills、prompts、主题与上下文文件 | 流式回复或压缩进行中会被拒绝 |
 | `/quit` | — | 退出 kiana | — |
 
+### `/plan`
+
+- `/plan` 进入计划模式并显示状态。用 `/plan <多词提示>` 进入后将提示发送给模型。
+- `/plan status` 显示档位、计划 ID、修订号、完成数、批准状态与文件路径。路径失效时标注 `(missing)`。
+- `/plan edit`（或 `/plan open`）在外部编辑器打开计划文件。编辑后的 Markdown 可更新会话计划。
+- `/plan approve` 对当前计划走与 `ExitPlanMode` 相同的审批路径。即使排除了 `update_plan`，仍可审批已有计划。
+- `/plan off` 离开计划模式并恢复进入前的权限。严格模式要求通过审批退出。
+
 ### 面板命令
 
 在交互模式中，可以直接输入以下命令打开面板。
@@ -123,6 +131,7 @@ kiana --use-theme dark
 | --- | --- | --- | --- |
 | `/permissions` | — | 打开权限面板 | Workspace 页可增删持久化的目录；列表标明来源，只读目录会说明原因。[权限与作用域](permissions.md) |
 | `/queue` | — | 编辑或删除单条待发消息 | 先选消息，再选编辑或删除。 |
+| `/todos` | — | 显示当前会话的计划步骤 | 标题为 `Plan (完成数/总数)`，列表标出每步状态。 |
 | `/tasks` | — | 打开后台任务面板 | 按状态分组查看 agent、shell 和 monitor，支持筛选、刷新、取消和查看输出。[操作说明](#后台任务面板) |
 | `/mcp` | — | 打开 MCP 管理面板 | 扩展已加载时显示当前会话的连接状态和发现的工具。未加载时可查看配置，更改的启用状态在以后加载扩展时生效。 |
 
@@ -240,6 +249,18 @@ kiana --use-theme dark
 - destructive / open-world 的 MCP 工具以及必须每次重新确认的场景，卡片只提供 `Allow once` 与 `Reject`，不提供“总是允许”。
 - 风险解释目前只有 UI 状态机与单元测试（加载态、3 秒超时），**没有任何生产调用点，也没有接入真实的模型旁路查询**；生产路径构造的审批卡固定处于隐藏态，不会显示“分析中”加载态、真实分析或超时行为，也不阻塞审批。
 
+### 计划审批
+
+在 `approval` 档位，“Approve this plan?” 菜单依次显示以下选项。
+
+1. `Yes, auto-accept edits` 批准并启用自动接受编辑。进入前已为只读时继续使用只读权限。
+2. `Yes, manually approve edits` 批准并恢复进入计划模式前的权限设置。
+3. `No, keep planning` 保留计划模式和只读权限。
+
+方向键移动，`Enter` 确认，`Esc` 继续规划。`strict` 只提供后两项，默认继续规划。`advisory` 直接走手动批准路径。审批超时继续规划。
+
+规划和跟踪都启用且有步骤时，编辑器上方显示 `Plan (完成数/总数)` 和各步骤。`/todos` 可查看当前会话的步骤。
+
 ### 用读屏软件审批
 
 用 `KIANA_SCREEN_READER=1 kiana` 启动。默认进入常规滚屏模式，显式传入 `--tui-mode` 仍按命令行选择。空会话显示文字提示，常规模式把页脚放在输入区之前。模型工作时显示稳定的文字，省去波形和逐秒报时。
@@ -325,7 +346,8 @@ kiana --no-themes
 | `Ctrl+P` | 切换到下一个模型 |
 | `Shift+Ctrl+P` | 切换到上一个模型（Windows/WSL 键位为 `Alt+P`） |
 | `Ctrl+L` | 打开模型设置，与 `/model` 相同 |
-| `Shift+Tab` | 循环切换 thinking level |
+| `Shift+Tab` | 循环权限模式（`app.permission.cycle`，`Cycle permission mode`） |
+| `Alt+T` | 循环切换 thinking level（`app.thinking.cycle`，`Cycle thinking level`） |
 | `Ctrl+T` | 切换 thinking 块显示 |
 | `Ctrl+O` | 展开/收起工具输出 |
 | `Ctrl+G` | 用外部编辑器编辑当前输入 |
@@ -334,6 +356,8 @@ kiana --no-themes
 | `Alt+Up` | 取回排队消息到编辑器（Windows/WSL 键位为 `Alt+Q`） |
 | `Ctrl+V` | 粘贴文件路径（macOS）、图片或剪贴板文本（Windows/WSL 键位为 `Alt+V`） |
 | 连按两次 `Esc` | 执行 `doubleEscapeAction`：`tree`（默认）/ `fork` / `none`；两次按键需在 500ms 内且编辑器为空 |
+
+权限循环从 `default` 到 `accept-edits`，再进入计划模式并使用 `read-only`，退出后回到 `default`。规划关闭时跳过计划模式。严格计划模式通过审批退出。
 
 ### 选择器与对话框
 
@@ -344,7 +368,7 @@ kiana --no-themes
 | `Esc` / `Ctrl+C` | 取消 |
 | `Space` | 切换设置项的取值（设置面板搜索框为空时） |
 
-- **`/model`** 中用 `Shift+Tab` 循环选中模型支持的思考档位，支持 Ultra 时可用 `Alt+U` 切换。按 `Enter` 应用或 `Ctrl+S` 将模型和档位一起保存为默认。
+- **`/model`** 中用 `Alt+T` 循环选中模型支持的思考档位，支持 Ultra 时可用 `Alt+U` 切换。按 `Enter` 应用或 `Ctrl+S` 将模型和档位一起保存为默认。
 - **`/scoped-models`** 中用 `Ctrl+A` 启用全部模型、`Ctrl+X` 清空选择、`Ctrl+P` 切换整个 provider、`Alt+Up` / `Alt+Down` 调整顺序。`Ctrl+S` 保存圈选范围。
 - **`/thinking`** 中用 `Ctrl+S` 将选中的等级保存为默认思考等级。
 
@@ -364,7 +388,7 @@ kiana --no-themes
 ```
 
 - 键位 id 形如 `app.interrupt`、`tui.select.confirm`；非法键位值会被静默丢弃。
-- 旧键名会在启动迁移中自动改名。
+- 旧键名会在启动迁移中自动改名。自定义键位与其他操作重叠时会产生冲突诊断。
 - 修改后执行 `/reload` 重新加载键位（扩展提供的自定义编辑器可能仍使用旧绑定）。
 
 ## 限制与排查

@@ -381,6 +381,35 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 
 ## 嵌套键参考
 
+### `planning`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `planMode` | `approval` | `off` 关闭计划模式入口，`advisory` 可直接批准退出，`approval` 由用户审批，`strict` 仅可手动批准编辑或继续规划 |
+| `tracking` | `update_plan` | 用 `update_plan`、`todo_write` 或 `task_tools` 跟踪，或用 `off` 关闭跟踪 |
+| `plansDirectory` | `<agentDir>/plans` | Markdown 计划目录。相对路径以会话工作目录解析，结果须位于工作区根、额外工作区目录或 agent 目录 |
+| `maxInProgress` | `1` | 同时进行中的步骤上限，范围 1–4 |
+| `requireReconcile` | `true` | 禁止把已完成的同名步骤改回未完成状态。允许从列表移除步骤 |
+| `context.inject` | `auto` | 计划模式中注入步骤，`always` 也在模式外注入，`off` 关闭步骤注入。注入取决于跟踪工具是否对模型可见 |
+| `context.maxSteps` | `20` | 注入步骤上限，范围 1–100 |
+| `context.includeCompleted` | `false` | 是否在注入中包含已完成步骤 |
+| `approval.ttlSeconds` | `600` | 审批有效期，范围 60–86,400 秒。超时继续规划 |
+| `approval.clearContextOnAccept` | `false` | 保留字段，当前批准后保留上下文 |
+| `approval.defaultChoice` | `keep_planning` | 计划审批预选项，可设 `accept_manual` 或 `accept_auto`。`strict` 始终预选继续规划 |
+| `readOnlyShell.enabled` | `true` | 启用只读权限模式下的 Bash 分类器 |
+| `readOnlyShell.allow` | 内置只读命令前缀 | 字面 argv 前缀列表，见[权限设置](permissions.md#计划模式与只读命令) |
+| `readOnlyShell.deny` | 内置拒绝命令前缀 | 字面 argv 前缀列表，优先于 allow |
+
+`planning` 按设置层递归合并。显式配置的 shell 前缀数组跨层累加并去重。只配置其中一个数组时，另一个仍使用内置默认值。Managed 层设定有效 `planMode` 后，更高层对此字段的覆盖会被忽略。启动环境变量和专用 flag 进入 `CliFlag`，也受此锁定规则约束。详见[命令行计划模式](cli.md#计划模式)。
+
+| 诊断 code | 含义 |
+| --- | --- |
+| `planning.invalid_value` | 字段类型、枚举值或取值范围无效 |
+| `planning.unknown_key` | 遇到未知的规划字段。管理员层出现未知规划字段时，启动会报错 |
+| `planning.managed_locked` | 更高层尝试覆盖托管的 `planMode` |
+| `planning.plans_directory_outside_workspace` | 计划目录超出允许范围，有效路径回退为 `<agentDir>/plans` |
+| `planning.task_tools_unavailable` | 选择 `task_tools` 时会话工具表缺少 `task` |
+
 ### `compaction`
 
 | 嵌套键 | 类型 | 已知默认 | 说明 |

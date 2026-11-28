@@ -287,3 +287,158 @@ async fn recovered_plan_path_is_protected_from_aggregate_pruning() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn plan_state_crash_recovery_and_forward_compat() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use common::settings_from_json;
+    use kiana_ext_api::ui::PlanApprovalChoice;
+    use kiana_session::approval_broker::args_digest;
+    use kiana_session_core::session_manager::diagnose_session_file;
+
+    const REQUESTED: &str = "kiana.plan.approval.requested";
+    const RESOLVED: &str = "kiana.plan.approval.resolved";
+    const TTL_MS: i64 = 60_000;
+
+    run(async {
+        for expired in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let transcript = workspace.path().join("session.jsonl");
+            let plan_path = workspace.path().join("recovered.md");
+            let body = "# Recovered plan\n";
+            std::fs::write(&plan_path, body).unwrap();
+            let steps = json!([{"step":"Recover the plan","status":"pending"}]);
+            let mut latest = state(3, steps.clone());
+            latest["path"] = json!(plan_path);
+            latest["futureField"] = json!({"editor":"future client"});
+            latest["steps"][0]["futureField"] = json!(true);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let at_ms = if expired { now - TTL_MS } else { now };
+            let header = json!({
+                "type":"session", "id":"recovery-session", "version":3,
+                "timestamp":"2026-01-01T00:00:00.000Z", "cwd":workspace.path(),
+            });
+            let legacy = json!({"enabled":true,"path":"legacy.md","approved":false});
+            let facts = [
+                ("legacy", Value::Null, "plan-mode", legacy.clone()),
+                ("latest", json!("legacy"), STATE, latest),
+                ("older", json!("latest"), STATE, state(2, steps.clone())),
+                (
+                    "pending",
+                    json!("older"),
+                    REQUESTED,
+                    json!({
+                        "approvalId":"crash-pending",
+                        "planRevision":3,
+                        "stepsDigest":args_digest(&steps),
+                        "atMs":at_ms,
+                        "futureField":true,
+                    }),
+                ),
+            ];
+            let entries = facts.into_iter().map(|(id, parent, kind, data)| {
+                json!({
+                    "type":"custom", "id":id, "parentId":parent, "customType":kind,
+                    "timestamp":"2026-01-01T00:00:00.000Z", "data":data,
+                })
+            });
+            let mut jsonl = std::iter::once(header)
+                .chain(entries)
+                .map(|entry| kiana_json::stringify(&entry) + "\n")
+                .collect::<String>();
+            jsonl.push_str(
+                r#"{"type":"custom","customType":"kiana.plan.approval.resolved","data":"#,
+            );
+            std::fs::write(&transcript, jsonl).unwrap();
+
+            let file = transcript.to_str().unwrap();
+            assert_eq!(
+                diagnose_session_file(file)
+                    .unwrap()
+                    .health
+                    .malformed_lines(),
+                1
+            );
+            for attempt in 0..2 {
+                let manager = SessionManager::open(file, None, None).unwrap();
+                // The legacy reader only consumes plan-mode. Its record survives the new format.
+                let entries = manager.get_entries();
+                let legacy_data: Vec<_> = entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        SessionEntry::Custom(custom) if custom.custom_type == "plan-mode" => {
+                            custom.data.as_ref()
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(legacy_data, [&legacy]);
+                let harness = create_harness(HarnessOptions {
+                    session_manager: Some(manager),
+                    settings: Some(settings_from_json(json!({
+                        "planning": {
+                            "planMode":"advisory", "plansDirectory":"plans",
+                            "approval":{"ttlSeconds":60}
+                        }
+                    }))),
+                    ..Default::default()
+                })
+                .await;
+                let session = &harness.session;
+                let plan = session.plan_state();
+                assert_eq!(plan.plan_id.as_deref(), Some("plan-3"));
+                let already_approved = !expired && attempt == 1;
+                assert_eq!(plan.revision, if already_approved { 4 } else { 3 });
+                assert_eq!(plan.plan_mode, !already_approved);
+                assert_eq!(plan.approved, already_approved);
+                assert_eq!(plan.steps[0].step, "Recover the plan");
+                if !already_approved {
+                    assert_eq!(plan.path.as_deref(), plan_path.to_str());
+                    assert!(plan.content.as_deref().unwrap().contains(body.trim()));
+                }
+                let approvals = session.plan_approvals();
+                assert!(approvals.warnings.is_empty(), "{:?}", approvals.warnings);
+                assert_eq!(approvals.approvals.len(), 1);
+                let approval = &approvals.approvals["crash-pending"];
+                assert_eq!(approval.resolution.is_some(), already_approved);
+                if !already_approved {
+                    assert_eq!(approval.status_at(at_ms + TTL_MS - 1).as_str(), "pending");
+                    assert_eq!(
+                        approval.status_at(at_ms + TTL_MS).decision(),
+                        Some(PlanApprovalChoice::KeepPlanning),
+                    );
+                }
+                let result = session.exit_plan_mode(None).await;
+                if expired {
+                    assert_eq!(result.unwrap(), "Plan rejected; still in plan mode");
+                    assert_eq!(session.plan_state(), plan);
+                } else if already_approved {
+                    assert_eq!(result.unwrap_err().message, "Not in plan mode.");
+                } else {
+                    assert_eq!(result.unwrap(), "Exited plan mode");
+                }
+                for (kind, count) in [(REQUESTED, 1), (RESOLVED, usize::from(!expired))] {
+                    assert_eq!(
+                        harness
+                            .session_entries()
+                            .iter()
+                            .filter(|entry| matches!(
+                                entry,
+                                SessionEntry::Custom(custom) if custom.custom_type == kind
+                            ))
+                            .count(),
+                        count,
+                        "{kind}, expired={expired}, attempt={attempt}",
+                    );
+                }
+                harness.cleanup();
+                drop(harness);
+            }
+        }
+    })
+    .await;
+}

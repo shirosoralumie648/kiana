@@ -43,13 +43,13 @@ kiana --no-builtin-tools
 | `find` | 按 glob 模式查找文件 | 是 |
 | `ls` | 列出目录内容 | 是 |
 
-没有 `defaultTools` 设置时，启动工具集固定为 `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls` 七个内建工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
+没有 `defaultTools` 设置时，基础工具集为 `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls` 七个内建工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
 
 `web_fetch` 与 `web_search` 不是内建工具，而是由 `web-tools` 内联扩展注册的扩展工具，默认激活规则见[Web 工具](#web-工具)。
 
 ### 工具名与匹配规则
 
-- 工具名是小写、精确匹配的：`Bash`、`read `（带空格）都不等于 `bash`、`read`。
+- 本地工具按注册名精确匹配，区分大小写。基础工具名为小写，会话工具保留注册时的拼写，例如 `AskUserQuestion`。
 - `--tools` 的普通名单与 `--exclude-tools` 支持 `*` 通配；只有 `*` 是特殊字符，`.`、`?`、`[` 等按字面量处理，匹配大小写敏感。
 - `+name` / `-name` 只接受精确工具名，不接受 `*`，也不能与普通名单混写。
 
@@ -292,6 +292,32 @@ kiana --exclude-tools web_fetch
 - 输出截断到 500 个条目或 50 KiB（先到者为准）。
 - 路径不存在报 `Path not found`；不是目录报 `Not a directory`。
 
+### 规划与提问工具
+
+| 工具 | 参数 | 结果 |
+| --- | --- | --- |
+| `update_plan` | `plan` 步骤数组，每项含非空 `step`、`status`，可带 `activeForm`。顶层可带 `explanation` | 替换步骤，`[]` 清空。成功返回 `Plan updated`。支持 `pending`、`in_progress`、`completed`、`blocked` |
+| `TodoWrite` | `todos` 数组，每项含非空 `content`、`activeForm` 和 `status` | 替换列表，全部完成或传 `[]` 时清空。支持 `pending`、`in_progress`、`completed`，成功返回确认文本 |
+| `EnterPlanMode` | `{}` | 进入计划模式并切换到只读权限，返回确认文本 |
+| `ExitPlanMode` | `{}` | 请求批准非空计划。批准后退出并写 Markdown 文件。继续规划时返回 `Plan rejected; still in plan mode` |
+| `AskUserQuestion` | `questions` 含 1–4 个不同问题，每项含 `question`、最多 12 字符的 `header`、2–4 个 `options`（`label`、可选 `description`），可用 `multiSelect` 开启多选。界面自动添加 `Other` | 交互成功返回 JSON 文本 `{answers, cancelled: false}`，每项含 `header`、`question`、`selected`、`other`。取消、超时或无 UI 时返回工具错误 |
+
+下表以默认基础工具集为起点。各行独立，未列出的设置沿用默认值。
+
+| 会话设置 | 对模型可见的规划与提问工具 |
+| --- | --- |
+| `tracking=update_plan`、`planMode=approval` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`update_plan` |
+| `tracking=todo_write` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`、`TodoWrite` |
+| `tracking=off` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode` |
+| `tracking=task_tools` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`，工具表有 `task` 时可用于跟踪。缺失时会话诊断含一条 `planning.task_tools_unavailable` |
+| `planMode=off` | `AskUserQuestion`、`update_plan` |
+| 子代理 | 按子代理工具范围继承 `AskUserQuestion` 及当前跟踪工具。计划模式开关仅供父会话模型调用 |
+| `--exclude-tools update_plan` | `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`，仍可用 `/plan approve` 审批已有计划 |
+
+Anthropic 的 Claude Code 兼容通路使用表中的五个规范工具名，接收工具调用时按注册名归一化大小写。其他 provider 保留注册名。
+
+`planning.readOnlyShell` 在只读权限模式下按字面 argv 前缀逐段检查内建 `bash`。每段须命中 allow，deny 优先。写重定向、动态展开和被识别为写入的子命令会被拒绝。详见[计划模式与只读命令](permissions.md#计划模式与只读命令)。
+
 ## BashExecutionStatus
 
 `BashExecutionStatus` 是 bash 执行结果的结构化状态，定义在扩展 API 中，不依赖沙箱实现。JSON 使用外部标签 + camelCase 变体名：
@@ -343,7 +369,7 @@ kiana --exclude-tools web_fetch
 
 | 模式 | `read`/`ls`/`grep`/`find` | `edit`/`write` | `bash`/`powershell` | MCP / 其它 |
 | --- | --- | --- | --- | --- |
-| `read-only` | 工作区内允许；区外拒绝 | 拒绝 | 拒绝 | 拒绝 |
+| `read-only` | 工作区内允许，区外拒绝 | 拒绝 | 内建 Bash 通过只读分类后允许 | 见[计划模式与只读命令](permissions.md#计划模式与只读命令) |
 | `workspace`（默认） | 工作区内允许；区外询问 | 工作区内允许；区外询问 | 区内且可分析时允许；否则询问 | MCP 询问；非文件系统工具允许 |
 | `default` | 允许 | 询问 | 询问 | 询问 |
 | `accept-edits` | 允许 | 工作区内允许，区外询问 | 询问 | 询问 |
@@ -377,7 +403,7 @@ kiana --exclude-tools web_fetch
 
 文件工具（`write`/`edit`）与 shell 共用同一份执行策略：在 `workspace-write` 下，工作区外的写入和 `.git`/`.kiana` 内的写入会被执行策略直接拒绝，不会因为审批通过而放行；可写根由当前工作区、`--add-dir` 与权限层的 `permissions.addDirs`/`workspaceRoots` 决定。
 
-`read-only` 模式下，写与执行默认被权限层拒绝；显式 `allow` 规则仍可放行匹配的调用。即使 `KIANA_SANDBOX=none` 关闭了操作系统级后端，文件写入门禁仍继续使用只读执行策略。
+`read-only` 先检查写入与命令执行门控，通过门控的内建 Bash 命令才进入后续规则判定。`KIANA_SANDBOX=none` 关闭操作系统级后端时，文件写入门禁继续使用只读执行策略。
 
 `bash`/`powershell` 的沙箱状态会通过 `BashExecutionStatus` 暴露给程序化调用方；沙箱拒绝与后端不可用是 fail-closed，详见[沙箱](sandbox.md)。
 

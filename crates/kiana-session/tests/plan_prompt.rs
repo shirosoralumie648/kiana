@@ -106,7 +106,7 @@ async fn no_plan_residue_when_tracking_off() {
     run(async {
         for (tracking, excluded) in [
             ("off", None),
-            ("task_tools", None),
+            ("task_tools", Some("task")),
             ("update_plan", Some("update_plan")),
         ] {
             let harness = create_harness(HarnessOptions {

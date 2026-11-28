@@ -5431,6 +5431,7 @@ sortMode === "recent" → 过滤但保持输入顺序
 | `"/session"` | `handleSessionCommand()` |
 | `"/changelog"` | `handleChangelogCommand()` |
 | `"/hotkeys"` | `handleHotkeysCommand()` |
+| `parse_plan_command(text)` 命中 `/plan` | 先清空编辑器，再分派进入、提示、状态、编辑、审批或退出。无效参数显示用法 |
 | `"/fork"` | `showUserMessageSelector()` |
 | `"/clone"` | `await handleCloneCommand()` |
 | `"/tree"` | `showTreeSelector()` |
@@ -5449,6 +5450,8 @@ sortMode === "recent" → 过滤但保持输入顺序
 | 其他 | 见「非命令输入」 |
 
 参数切片长度（**逐字**）：`/model ` → `slice(7)`；`/thinking ` → `slice(10)`；`/bug` → `slice("/bug".length)`；`/login ` → `slice(7)`；`/compact ` → `slice(9)`。
+
+`/todos` 在内建命令处理之后由面板命令分派，处理成功后清空编辑器，优先于 Bash 与普通消息。
 
 **bash 模式**：`isExcluded = text.startsWith("!!")`；`command = isExcluded ? text.slice(2).trim() : text.slice(1).trim()`；非空时：
 - `session.isBashRunning` → `showWarning("A bash command is already running. Press Esc to cancel it first.")`，并把原文本**放回编辑器**；return。
@@ -5525,7 +5528,8 @@ sortMode === "recent" → 过滤但保持输入顺序
 | `app.model.cycleForward` | `ctrl+p` | Cycle to next model |
 | `app.model.cycleBackward` | `shift+ctrl+p`（Windows/WSL `alt+p`） | Cycle to previous model |
 | `app.models.save` | `ctrl+s` | Save default model / scoped config |
-| `app.thinking.cycle` | `shift+tab` | Cycle thinking level |
+| `app.permission.cycle` | `shift+tab` | Cycle permission mode |
+| `app.thinking.cycle` | `alt+t` | Cycle thinking level |
 | `app.thinking.save` | `ctrl+s` | Save thinking level to settings |
 | `app.thinking.toggle` | `ctrl+t` | Collapse or expand thinking blocks |
 | `app.tools.expand` | `ctrl+o` | Collapse or expand tool output |

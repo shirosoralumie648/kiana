@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// 本地 mock provider：按请求顺序返回固定文本，并保留完整请求体。
+#[derive(Default)]
 struct MockProvider {
     port: u16,
     requests: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -137,8 +138,10 @@ fn handle_connection(
         }
     }
     let body = &buffer[body_start..buffer.len().min(body_start + content_length)];
-    let body_json =
-        serde_json::from_slice::<serde_json::Value>(body).unwrap_or(serde_json::Value::Null);
+    let body_json = std::str::from_utf8(body)
+        .ok()
+        .and_then(|body| kiana_json::parse(body).ok())
+        .unwrap_or_default();
     let served_count = {
         let mut requests = requests.lock().unwrap_or_else(|p| p.into_inner());
         requests.push(body_json.clone());
@@ -164,6 +167,9 @@ fn handle_connection(
 
 /// 按请求内容脚本化响应：第一次请求返回 tool call，工具结果之后返回文本。
 fn response_for(body: &serde_json::Value, seq: usize) -> String {
+    if let Some(response) = plan_response(body, seq) {
+        return response;
+    }
     let has_tool_result = body
         .get("messages")
         .and_then(serde_json::Value::as_array)
@@ -261,6 +267,50 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
     text_sse("ok")
 }
 
+fn plan_response(body: &serde_json::Value, seq: usize) -> Option<String> {
+    use serde_json::json;
+
+    let messages = body["messages"].as_array()?;
+    let user = messages
+        .iter()
+        .rposition(|message| message["role"] == "user")?;
+    let content = &messages[user]["content"];
+    let prompt = content.as_str().or_else(|| {
+        content
+            .as_array()?
+            .iter()
+            .find_map(|block| block["text"].as_str())
+    })?;
+    if prompt.starts_with("Read the approved plan at ") {
+        return Some(text_sse("plan turn finished"));
+    }
+    let results = messages[user + 1..]
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    let (name, arguments) = match (prompt, results) {
+        ("E2E-PLAN-WRITE", 0) => ("EnterPlanMode", json!({})),
+        ("E2E-PLAN-WRITE", 1) => ("update_plan", json!({"plan": plan_steps()})),
+        ("E2E-PLAN-WRITE", 2) => (
+            "write",
+            json!({"path":"must-not-write.txt","content":"unexpected write"}),
+        ),
+        ("E2E-PLAN-EXIT", 0) => ("ExitPlanMode", json!({})),
+        ("E2E-PLAN-WRITE" | "E2E-PLAN-EXIT", _) => {
+            return Some(text_sse("plan turn finished"));
+        }
+        _ => return None,
+    };
+    Some(tool_sse(seq, name, arguments))
+}
+
+fn plan_steps() -> serde_json::Value {
+    serde_json::json!([
+        {"step":"Review requirements","status":"in_progress"},
+        {"step":"Record findings","status":"pending"}
+    ])
+}
+
 fn tool_sse(seq: usize, name: &str, arguments: serde_json::Value) -> String {
     let call = serde_json::json!({
         "id": format!("chatcmpl-e2e-{seq}"),
@@ -276,7 +326,7 @@ fn tool_sse(seq: usize, name: &str, arguments: serde_json::Value) -> String {
                     "type": "function",
                     "function": {
                         "name": name,
-                        "arguments": arguments.to_string(),
+                        "arguments": kiana_json::stringify(&arguments),
                     },
                 }],
             },
@@ -284,7 +334,7 @@ fn tool_sse(seq: usize, name: &str, arguments: serde_json::Value) -> String {
         }],
         "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
     });
-    format!("data: {call}\n\ndata: [DONE]\n\n")
+    format!("data: {}\n\ndata: [DONE]\n\n", kiana_json::stringify(&call))
 }
 
 fn text_sse(text: &str) -> String {
@@ -296,7 +346,10 @@ fn text_sse(text: &str) -> String {
         "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
     });
-    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        kiana_json::stringify(&chunk)
+    )
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -310,10 +363,13 @@ struct Workspace {
 
 impl Workspace {
     fn new() -> Self {
+        Self::with_provider(MockProvider::start())
+    }
+
+    fn with_provider(provider: MockProvider) -> Self {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::create_dir_all(root.path().join("agent")).expect("agent dir");
         std::fs::create_dir_all(root.path().join("project")).expect("project dir");
-        let provider = MockProvider::start();
         let models = serde_json::json!({
             "providers": {
                 "e2e": {
@@ -332,7 +388,7 @@ impl Workspace {
         });
         std::fs::write(
             root.path().join("agent/models.json"),
-            serde_json::to_vec_pretty(&models).expect("models json"),
+            kiana_json::stringify(&models),
         )
         .expect("write models.json");
         // `--print` 的面板命令不会自己落盘会话文件；先写一个合法的 v3 header，
@@ -346,7 +402,7 @@ impl Workspace {
         });
         std::fs::write(
             root.path().join("session.jsonl"),
-            format!("{}\n", serde_json::to_string(&header).expect("header")),
+            format!("{}\n", kiana_json::stringify(&header)),
         )
         .expect("write session header");
         Self { root, provider }
@@ -512,6 +568,17 @@ You are a restricted test agent.
             r#"{"permissions":{"mode":"default"}}"#,
         )
         .expect("settings");
+    }
+
+    fn install_planning(&self, mode: &str) {
+        let settings = serde_json::json!({
+            "planning": {"planMode":mode, "plansDirectory":self.project().join("plans")}
+        });
+        std::fs::write(
+            self.root.path().join("agent/settings.json"),
+            kiana_json::stringify(&settings),
+        )
+        .expect("planning settings");
     }
 
     fn spawn_rpc(&self, args: &[&str]) -> RpcProcess {
@@ -1378,4 +1445,326 @@ fn help_and_list_models_never_print_the_untrusted_warning() {
         "stderr: {}",
         listed.stderr
     );
+}
+
+const PLAN_STATE: &str = "kiana.plan.state";
+const PLAN_REQUESTED: &str = "kiana.plan.approval.requested";
+const PLAN_RESOLVED: &str = "kiana.plan.approval.resolved";
+
+fn read_main_session(workspace: &Workspace) -> Vec<serde_json::Value> {
+    let contents =
+        std::fs::read_to_string(workspace.root.path().join("session.jsonl")).expect("session");
+    contents
+        .lines()
+        .map(|line| kiana_json::parse(line).unwrap_or_else(|err| panic!("{err}: {line}")))
+        .collect()
+}
+
+fn plan_facts<'a>(
+    entries: &'a [serde_json::Value],
+    kind: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a serde_json::Value> + 'a {
+    entries
+        .iter()
+        .filter(move |entry| entry["customType"] == kind)
+        .map(|entry| &entry["data"])
+}
+
+#[test]
+fn plan_mode_end_to_end() {
+    let workspace = Workspace::new();
+    workspace.install_planning("approval");
+    let output = workspace.run(&["--print", "--model", "e2e/e2e-model", "E2E-PLAN-WRITE"]);
+    output.assert_success();
+    assert_eq!(output.stdout.trim(), "plan turn finished");
+    assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
+    assert!(
+        !output.stderr.contains("RUST_BACKTRACE"),
+        "{}",
+        output.stderr
+    );
+    let requests = workspace.provider.taken();
+    assert_eq!(requests.len(), 4);
+    let last = requests[3]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "tool");
+    assert_eq!(last["tool_call_id"], "call_e2e_2");
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .contains("Permission mode 'read-only' does not allow"),
+        "{last}",
+    );
+    assert!(!workspace.project().join("must-not-write.txt").exists());
+
+    let entries = read_main_session(&workspace);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["customType"] != "plan-mode")
+    );
+    let states: Vec<_> = plan_facts(&entries, PLAN_STATE).collect();
+    assert!(states.len() >= 2, "{states:?}");
+    assert!(states.windows(2).all(|pair| {
+        pair[0]["revision"].as_f64().unwrap() < pair[1]["revision"].as_f64().unwrap()
+    }));
+    let before = states.last().unwrap();
+    assert_eq!(before["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(before["planMode"], "approval");
+
+    workspace.install_planning("advisory");
+    let output = workspace.run(&["--print", "--model", "e2e/e2e-model", "E2E-PLAN-EXIT"]);
+    output.assert_success();
+    assert_eq!(output.stdout.trim(), "plan turn finished");
+    assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
+    assert!(
+        !output.stderr.contains("RUST_BACKTRACE"),
+        "{}",
+        output.stderr
+    );
+    let entries = read_main_session(&workspace);
+    let after = plan_facts(&entries, PLAN_STATE).next_back().unwrap();
+    assert_eq!(after["planId"], before["planId"]);
+    assert!(after["revision"].as_f64().unwrap() > before["revision"].as_f64().unwrap());
+    assert_eq!(after["approved"], true);
+    assert_eq!(after["planMode"], "off");
+    let resolved: Vec<_> = plan_facts(&entries, PLAN_RESOLVED).collect();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0]["decision"], "accept_manual");
+    assert_eq!(resolved[0]["planRevision"], before["revision"]);
+    let path = Path::new(after["path"].as_str().unwrap());
+    assert_eq!(path.parent().unwrap(), workspace.project().join("plans"));
+    let plan = std::fs::read_to_string(path).expect("persisted plan");
+    assert!(plan.contains("Review requirements") && plan.contains("Record findings"));
+}
+
+#[cfg(unix)]
+struct PlanTerminal {
+    child: Child,
+    master: std::fs::File,
+    output: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl PlanTerminal {
+    fn spawn(workspace: &Workspace, args: &[&str]) -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let (mut master_fd, mut slave_fd) = (-1, -1);
+        let size = libc::winsize {
+            ws_row: 36,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // The two descriptors are handed to File exactly once on success.
+        let result = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size,
+            )
+        };
+        assert_eq!(result, 0, "openpty: {}", std::io::Error::last_os_error());
+        let (master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master_fd),
+                std::fs::File::from_raw_fd(slave_fd),
+            )
+        };
+        // Keep reads bounded by the test deadline and prevent the child inheriting the master.
+        let fd = master.as_raw_fd();
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
+            -1
+        );
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            -1
+        );
+        let child = workspace
+            .command_for(env!("CARGO_BIN_EXE_kiana"), args)
+            .env("TERM", "xterm-256color")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .spawn()
+            .expect("spawn kiana with a pseudo-terminal");
+        Self {
+            child,
+            master,
+            output: Vec::new(),
+        }
+    }
+
+    fn wait_for(&mut self, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut bytes = [0; 4096];
+        while Instant::now() < deadline {
+            if self
+                .output
+                .windows(expected.len())
+                .any(|part| part == expected.as_bytes())
+            {
+                return;
+            }
+            match self.master.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(len) => self.output.extend_from_slice(&bytes[..len]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("read pseudo-terminal: {error}"),
+            }
+        }
+        panic!(
+            "terminal did not show {expected:?}:\n{}",
+            String::from_utf8_lossy(&self.output)
+        );
+    }
+
+    fn kill(&mut self) {
+        use std::os::unix::process::ExitStatusExt;
+
+        self.child.kill().expect("SIGKILL kiana");
+        assert_eq!(self.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    fn submit(&mut self, command: &str) {
+        self.master.write_all(command.as_bytes()).unwrap();
+        self.master.write_all(b"\r").unwrap();
+    }
+
+    fn approve(&mut self) {
+        self.wait_for("e2e-model");
+        self.submit("/plan approve");
+        self.wait_for("Approve this plan?");
+    }
+
+    fn quit(&mut self) {
+        self.submit("/quit");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait for kiana") {
+                assert_eq!(status.code(), Some(0));
+                return;
+            }
+            assert!(Instant::now() < deadline, "kiana did not exit after /quit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PlanTerminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_after_kill_during_plan_approval() {
+    use serde_json::json;
+
+    // Seed a real transcript at the boundary before approval. The TUI commands below
+    // are local and can exercise recovery without opening a network listener.
+    let workspace = Workspace::with_provider(MockProvider::default());
+    workspace.install_planning("approval");
+    let session = workspace.root.path().join("session.jsonl");
+    let mut fixture = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&session)
+        .unwrap();
+    let time = "2026-01-01T00:00:00.000Z";
+    let before = json!({
+        "schemaVersion":1, "planId":"crash-plan", "revision":2, "steps":plan_steps(),
+        "planMode":"approval", "approved":false, "path":null, "prePlanMode":"default",
+        "updatedAt":1_764_350_000_002_i64,
+    });
+    for entry in [
+        json!({
+            "type":"message", "id":"user", "parentId":null, "timestamp":time,
+            "message":{"role":"user", "content":"Plan the work", "timestamp":1}
+        }),
+        json!({
+            "type":"custom", "id":"plan", "parentId":"user", "timestamp":time,
+            "customType":PLAN_STATE, "data":before,
+        }),
+    ] {
+        writeln!(fixture, "{}", kiana_json::stringify(&entry)).unwrap();
+    }
+    drop(fixture);
+
+    let mut first = PlanTerminal::spawn(&workspace, &["--model", "e2e/e2e-model"]);
+    first.approve();
+    first.wait_for("Yes, auto-accept edits");
+    first.wait_for("Yes, manually approve edits");
+    first.wait_for("No, keep planning");
+    first.kill();
+    let entries = read_main_session(&workspace);
+    let before = plan_facts(&entries, PLAN_STATE).next_back().unwrap();
+    let pending: Vec<_> = plan_facts(&entries, PLAN_REQUESTED).collect();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["planRevision"], before["revision"]);
+    assert_eq!(before["planId"], "crash-plan");
+    assert_eq!(before["revision"].as_f64(), Some(2.0));
+    assert_eq!(before["planMode"], "approval");
+    assert_eq!(before["approved"], false);
+    assert_eq!(plan_facts(&entries, PLAN_RESOLVED).count(), 0);
+
+    // Reopen the same pending request using /plan approve with update_plan excluded.
+    let mut retry = PlanTerminal::spawn(
+        &workspace,
+        &[
+            "--resume",
+            "--model",
+            "e2e/e2e-model",
+            "--exclude-tools",
+            "update_plan",
+        ],
+    );
+    retry.wait_for("e2e-model");
+    retry.submit("/plan status");
+    retry.wait_for("planId: crash-plan");
+    retry.wait_for("revision: 2");
+    retry.approve();
+    retry.kill();
+    let mut restarted = read_main_session(&workspace);
+    assert_eq!(plan_facts(&restarted, PLAN_STATE).next_back(), Some(before));
+    assert_eq!(
+        plan_facts(&restarted, PLAN_REQUESTED).collect::<Vec<_>>(),
+        pending
+    );
+    assert_eq!(plan_facts(&restarted, PLAN_RESOLVED).count(), 0);
+
+    // Age the pending fact so the expiry path needs no wall-clock TTL wait.
+    let request = restarted
+        .iter_mut()
+        .find(|entry| entry["customType"] == PLAN_REQUESTED)
+        .unwrap();
+    request["data"]["atMs"] = json!(1);
+    let transcript: String = restarted
+        .iter()
+        .map(|entry| kiana_json::stringify(entry) + "\n")
+        .collect();
+    std::fs::write(&session, transcript).unwrap();
+
+    let mut expired = PlanTerminal::spawn(&workspace, &["--resume", "--model", "e2e/e2e-model"]);
+    expired.wait_for("e2e-model");
+    for _ in 0..2 {
+        expired.output.clear();
+        expired.submit("/plan approve");
+        expired.wait_for("Plan rejected; still in plan mode");
+        assert!(!String::from_utf8_lossy(&expired.output).contains("Approve this plan?"));
+    }
+    expired.quit();
+    let entries = read_main_session(&workspace);
+    assert_eq!(plan_facts(&entries, PLAN_STATE).next_back(), Some(before));
+    assert_eq!(plan_facts(&entries, PLAN_REQUESTED).count(), 1);
+    assert_eq!(plan_facts(&entries, PLAN_RESOLVED).count(), 0);
 }

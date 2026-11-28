@@ -211,7 +211,7 @@ kiana --no-mcp
 
 | 模式 | 行为 |
 | --- | --- |
-| `read-only` | 工作区内读允许、区外拒绝；写、执行、网络、MCP/其它全部拒绝 |
+| `read-only` | 工作区内可读，拒绝写入。仅通过只读分类的内建 Bash 命令可执行，内建搜索与抓取仍可用。详见[计划模式与只读命令](permissions.md#计划模式与只读命令) |
 | `workspace`（默认） | 工作区内读/写/可分析执行允许；区外与不可分析调用询问；MCP 询问；无 UI 时询问转拒绝 |
 | `default` | 读允许；其余询问 |
 | `accept-edits` | 工作区内写允许；区外写、执行、网络、MCP/其它询问 |
@@ -272,6 +272,18 @@ kiana --add-dir ../shared-lib
 
 完整的审批作用域、持久化与沙箱行为见 [权限与审批](permissions.md)；schema 外的 `permissions`
 字段见 [设置](settings.md)。
+
+## 计划模式
+
+| Flag | 行为 |
+| --- | --- |
+| `--plan` | 启动时进入计划模式并使用 `read-only` 权限。无头启动请求使用 `advisory`，实际档位仍受托管设置约束 |
+| `--planning <mode>` | 设置本次运行的档位 `off`、`advisory`、`approval` 或 `strict` |
+| `--plans-dir <dir>` | 覆盖本次运行的计划文件目录，使用 `planning.plansDirectory` 的路径校验 |
+
+`--permission-mode plan` 是已弃用的 `--plan` 兼容写法。启动计划模式与 `--permission-mode bypass`、`--planning off` 冲突。无头模式中使用 `advisory` 可批准已有计划。`approval` 和 `strict` 的退出工具需要交互 UI。
+
+`KIANA_PLANNING=0` 关闭规划，`KIANA_PLANNING=1` 默认选 `approval`。`KIANA_PLANNING_MODE` 接受上述四个档位，环境层的 `0` 优先于该字段。显式 `--plan` 可以覆盖环境层的关闭值。用 `KIANA_PLANS_DIR` 设置目录。专用 flag 和通用 CLI 配置覆盖环境变量，托管的 `planning.planMode` 优先。详见[规划设置](settings.md#planning)。
 
 ## 扩展资源
 

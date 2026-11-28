@@ -6,8 +6,8 @@ use std::sync::Weak;
 use kiana_agent_core::types::{
     AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
-use kiana_config::settings::ReadOnlyShellSettings;
-use kiana_ext_api::tool_types::ToolDefinitionExecute;
+use kiana_config::settings::{PlanTracking, ReadOnlyShellSettings};
+use kiana_ext_api::tool_types::{ToolDefinitionExecute, ToolExposure};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_permissions::ReadOnlyShellConfig;
 use kiana_tools::bash::{
@@ -19,6 +19,9 @@ use kiana_tools::index::{FindToolOptions, GrepToolOptions, LsToolOptions};
 
 use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
 use super::*;
+use crate::subagent::task_tool::TASK_TOOL_NAME;
+
+const TASK_TOOLS_UNAVAILABLE: &str = "planning.task_tools_unavailable";
 
 struct DisabledSandboxShellOperations;
 
@@ -318,23 +321,35 @@ impl Core {
                 inner: Arc::clone(&bash.execute),
             });
         }
-        for definition in self
+        for mut definition in self
             .plan_session_tool_definitions(&planning)
             .chain(std::iter::once(self.ask_user_tool_definition()))
         {
-            // 启动时工具表从基础工具名单激活；按计划设置把会话工具加入该名单。
-            if self.uses_default_tools && self.runner().is_none() {
-                let defaults = kiana_config::settings::tools::apply_tool_modifiers(
-                    std::slice::from_ref(&definition.name),
-                    &self.default_tool_modifiers,
-                );
-                if defaults.contains(&definition.name) && self.is_allowed_tool(&definition.name) {
-                    lock(&self.pending_tool_names).insert(definition.name.clone());
-                }
+            if matches!(definition.name.as_str(), "EnterPlanMode" | "ExitPlanMode") {
+                // 子代理工具池从父会话的 callable 工具构造，计划开关只供父模型调用。
+                definition.exposure = Some(ToolExposure::ModelOnly);
             }
+            // 启动时工具表从基础工具名单激活；按计划设置把会话工具加入该名单。
+            self.queue_default_tool(&definition.name);
             definitions.insert(definition.name.clone(), definition);
         }
         definitions
+    }
+
+    fn is_default_tool_enabled(&self, name: &String) -> bool {
+        self.uses_default_tools
+            && self.is_allowed_tool(name)
+            && kiana_config::settings::tools::apply_tool_modifiers(
+                std::slice::from_ref(name),
+                &self.default_tool_modifiers,
+            )
+            .contains(name)
+    }
+
+    fn queue_default_tool(&self, name: &String) {
+        if self.runner().is_none() && self.is_default_tool_enabled(name) {
+            lock(&self.pending_tool_names).insert(name.clone());
+        }
     }
 
     /// 同步显式前缀配置；缺省列表由权限分类器提供。
@@ -366,13 +381,15 @@ impl Core {
 
     /// 当前会话的 `task` 工具定义；委派桥尚未安装时返回 `None`。
     ///
-    /// 工具默认 `default_active = false`，是否可见由激活名单决定（ADR-007）。
+    /// `tracking=task_tools` 将委派工具加入默认模型工具集。
     pub(super) fn task_tool_definition(&self) -> Option<(String, ToolDefinition)> {
         let delegator = lock(&self.task_delegator).clone()?;
-        Some((
-            crate::subagent::task_tool::TASK_TOOL_NAME.to_string(),
-            crate::subagent::task_tool::create_task_tool_definition(delegator),
-        ))
+        let mut definition = crate::subagent::task_tool::create_task_tool_definition(delegator);
+        if self.settings_manager.get_planning_settings().tracking == PlanTracking::TaskTools {
+            definition.default_active = Some(self.is_default_tool_enabled(&definition.name));
+            self.queue_default_tool(&definition.name);
+        }
+        Some((definition.name.clone(), definition))
     }
 
     /// 用当前选项重建 `base_tool_definitions`。
@@ -425,7 +442,13 @@ impl Core {
 
     /// 配置层加载/严格诊断。
     pub(super) fn config_diagnostics(&self) -> Vec<String> {
-        lock(&self.config_snapshot).diagnostics.clone()
+        let mut diagnostics = lock(&self.config_snapshot).diagnostics.clone();
+        if self.settings_manager.get_planning_settings().tracking == PlanTracking::TaskTools
+            && !lock(&self.tool_definitions).contains_key(TASK_TOOL_NAME)
+        {
+            diagnostics.push(TASK_TOOLS_UNAVAILABLE.to_string());
+        }
+        diagnostics
     }
 }
 

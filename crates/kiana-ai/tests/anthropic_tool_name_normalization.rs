@@ -62,7 +62,9 @@ fn sse_with_tool_call(name: &str) -> String {
         ("message_stop", json!({ "type": "message_stop" })),
     ]
     .iter()
-    .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+    .map(|(event, data)| {
+        format!("event: {event}\ndata: {}\n\n", kiana_json::stringify(data))
+    })
     .collect()
 }
 
@@ -253,4 +255,80 @@ async fn replaces_astral_characters_in_tool_call_ids_per_utf16_code_unit() {
         }
     }
     assert_eq!(ids, vec![expected.clone(), expected]);
+}
+
+const PLANNING_NAMES: [&str; 5] = [
+    "AskUserQuestion",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "TodoWrite",
+    "update_plan",
+];
+
+#[tokio::test]
+async fn canonical_names_for_anthropic_planning_tools() {
+    let model = catalog_model("anthropic", "claude-sonnet-4-6");
+    // Register lowercase mode-switch names to exercise outbound casing, and the actual
+    // session names for the two tools whose inbound lowercase aliases are under test.
+    let registered = [
+        "AskUserQuestion",
+        "enterplanmode",
+        "exitplanmode",
+        "TodoWrite",
+        "update_plan",
+    ];
+    for (alias, canonical) in [
+        ("todowrite", "TodoWrite"),
+        ("askuserquestion", "AskUserQuestion"),
+    ] {
+        let (result, fetch) = run(
+            &model,
+            registered
+                .into_iter()
+                .map(|name| tool(name, "input"))
+                .collect(),
+            MockResponse::sse(sse_with_tool_call(alias)),
+        )
+        .await;
+        let body = fetch.first_json_body().unwrap();
+        let names: Vec<_> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, PLANNING_NAMES);
+        assert_eq!(result.stop_reason, kiana_ai::types::StopReason::ToolUse);
+        assert!(matches!(
+            result.content.as_slice(),
+            [AssistantContentBlock::ToolCall(call)] if call.name == canonical
+        ));
+    }
+}
+
+#[tokio::test]
+async fn canonical_names_pass_through_openai_completions() {
+    let model = catalog_model("openai", "gpt-4o");
+    let fetch = MockHttpClient::fixed(MockResponse::sse("data: [DONE]\n\n"));
+    let mut options = harness::stream_options(fetch.clone());
+    options.api_key = Some("test-key".into());
+    // The case-sensitive control catches accidental application of the Anthropic mapping.
+    let registered: Vec<_> = PLANNING_NAMES.into_iter().chain(["todowrite"]).collect();
+    let context = context_with_tools(
+        None,
+        vec![user("Use the tool.")],
+        registered.iter().map(|name| tool(name, "input")).collect(),
+    );
+    harness::run_to_result(kiana_ai::api::openai_completions::stream(
+        &model, &context, options,
+    ))
+    .await;
+    let body = fetch.first_json_body().unwrap();
+    let names: Vec<_> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, registered);
 }

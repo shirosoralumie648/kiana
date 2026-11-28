@@ -69,7 +69,7 @@ kiana --permission-mode default \
 | 模式 | 读 | 写 | 执行 shell | MCP / 其它工具 |
 | --- | --- | --- | --- | --- |
 | `workspace`（默认） | 工作区内允许；区外询问 | 工作区内允许；区外/`.git`/`.kiana` 询问 | 区内且可静态分析时允许；区外/网络/危险命令/解释器脚本询问 | MCP 询问；内建非文件工具允许；扩展工具与网络工具（`web_fetch`/`web_search`）询问 |
-| `read-only` | 工作区内允许；区外拒绝 | 拒绝 | 拒绝 | 拒绝（`readOnlyHint` 只收紧，不能放行） |
+| `read-only` | 工作区内允许，区外拒绝 | 拒绝 | 内建 Bash 通过只读分类后允许 | 内建搜索和抓取可用。MCP 和其它工具默认拒绝 |
 | `default` | 允许 | 询问 | 询问 | 询问 |
 | `accept-edits` | 允许 | 工作区内允许；区外与 `.git`/`.kiana` 询问 | 询问 | 询问 |
 | `bypass` | 允许 | 允许 | 允许 | 允许 |
@@ -82,15 +82,27 @@ kiana --permission-mode default \
 
 表中的「允许/询问/拒绝」是模式给出的默认结论，不是最终结论：
 
-- 显式 `allow` 规则优先于模式。shell 中的网络访问、危险命令与不可信分析仍会按相应检查询问或拒绝，即使已有 `Tool{bash,Allow}` 或宽松的「总是允许」记忆。变量展开（例如 `$SCRIPT`）等动态内容也始终询问；只有精确 argv 规则（`argv`，见后文）可以覆盖明确的内联解释器脚本（例如 `python3 -c ...`）。例如 `--permission-mode read-only --allow "command:git status"` 仍会放行 `git status`，其它命令继续按只读拒绝。
+- 显式 `allow` 规则优先于模式。shell 中的网络访问、危险命令与不可信分析仍会按相应检查询问或拒绝，即使已有 `Tool{bash,Allow}` 或宽松的「总是允许」记忆。变量展开（例如 `$SCRIPT`）等动态内容也始终询问；只有精确 argv 规则（`argv`，见后文）可以覆盖明确的内联解释器脚本（例如 `python3 -c ...`）。只读权限门控先于已有批准与 Allow，详见[计划模式与只读命令](#计划模式与只读命令)。
 - 显式 `deny` 规则优先于批准记录及 `ask` / `allow` 规则。`--permission-mode bypass --deny bash` 仍然拒绝 `bash`。
 - 灾难性命令检查先于一切规则；只有 `bypass` 会跳过它。
-- 写入 `.git` / `.kiana` 是安全确认：在 `default` / `accept-edits` 下即使有 `allow` 规则也会每次询问；`read-only` 默认拒绝（显式 `allow` 规则仍可覆盖）；`bypass` 跳过确认。
+- 写入 `.git` / `.kiana` 是安全确认：在 `default` / `accept-edits` 下即使有 `allow` 规则也会每次询问；`read-only` 直接拒绝；`bypass` 跳过确认。
 - `bypass` 可以被 `disableBypassPermissionsMode` 强制降级为 `default`（管理员层常用它做强制限制）。
 
 `workspace` / `accept-edits` 的「工作区内」按会话工作目录与 `addDirs` 计算；符号链接会先解析真实路径再判断。`workspace` 会同时安装 `workspace-write` 沙箱；`accept-edits` 只影响审批，不会自动启用沙箱。
 
-代码还接受一组兼容别名（`plan` → `read-only`，`workspace-write` → `accept-edits`，`danger-full-access` / `bypass-permissions` → `bypass`），但 `--help` 与本文以上述规范值为准。
+命令行仍接受 `workspace-write` 和 `danger-full-access` / `bypass-permissions` 作为兼容别名，分别对应 `accept-edits` 和 `bypass`。`--permission-mode plan` 已弃用，现等同于 `--plan`。
+
+## 计划模式与只读命令
+
+进入计划模式会保存进入前的权限，并启用 `read-only`。批准后恢复进入前的权限。`approval` 中选择自动接受编辑则切换到 `accept-edits`，原权限已是 `read-only` 时继续保持只读。继续规划及审批超时均保留只读权限。
+
+只读门控在显式 Deny 和工作区边界之后、已有批准与 Allow 之前检查。门控适用于读写、执行和网络动作。只读模式仍允许内建的会话规划工具、提问和内建 Web 查询。
+
+`planning.readOnlyShell.enabled` 默认为 `true`。设为 `false` 后，只读权限中的内建 Bash 全部被分类器拒绝。前缀按字面 argv 单词匹配，并逐段检查命令。每段都要命中 allow 且避开 deny。动态展开、命令替换、写重定向与写入型参数会被额外拒绝，执行时仍受沙箱约束。
+
+- 默认 allow 包括 `git status`、`git diff`、`git log`、`git show`、`git branch`、`git rev-parse`、`ls`、`pwd`、`cat`、`head`、`tail`、`rg`、`grep`、`find`、`sed -n`、`wc`、`file`、`stat`、`date`。
+- 默认 deny 包括 `rm`、`rmdir`、`mv`、`cp`、`dd`、`tee`、`truncate`、`chmod`、`chown`、`kill`、`pkill`、`git push`、`git checkout`、`git reset`、`git clean`、`git stash`、`npm`、`pnpm`、`yarn`、`cargo build`、`cargo run`、`cargo install`。其余未命中 allow 的命令也会被拒绝。
+- 显式配置的前缀列表替换对应的分类器默认列表，多个显式配置层的列表会累加去重。
 
 ## 工具如何分类
 
@@ -104,7 +116,7 @@ kiana --permission-mode default \
 | `mcp__<server>__<tool>` | MCP | 按 MCP 规则与 annotations 处理 |
 | 内建 `task`/`skill`/记忆工具 | 其它 | `workspace`：非文件系统**内建**工具允许（仍受显式 deny 规则约束）；`default`：询问；`read-only`：拒绝 |
 | 扩展/SDK 工具（裸名或 `plugin:`） | 其它 | `workspace`：**询问**；扩展可以执行部署、远程 API 等宿主副作用，不能仅凭模式免审 |
-| `web_fetch` / `web_search` | 网络 | 所有模式按网络动作处理：`workspace`/`default` 询问，`read-only` 拒绝；`bypass` 才允许 |
+| `web_fetch` / `web_search` | 网络 | `workspace` 和 `default` 询问，`read-only` 允许内建 Web 查询，`bypass` 允许 |
 
 `apply_patch` 从补丁解析出的目标路径与会话注入的路径取并集；客户端自报的
 `kiana_permission_paths` 会被删除，不能用来隐藏真实目标。
@@ -349,6 +361,7 @@ S6 统一解析后，`Bash(git status)` 是精确命令。旧版 skills 曾把�
 | 2 | `deny` 规则 | 拒绝 |
 | 3 | shell 等价操作的 `deny` 规则（`cat`、`ls`、`curl`、重定向等） | 拒绝 |
 | 4 | 工作区读写边界键 | 拒绝；当前在 `bypass` 下仍生效，待产品确认 |
+| 4a | 只读门控 | 在 `read-only` 模式检查读写、执行和网络动作 |
 | 5 | 写入受保护目录 `.git` / `.kiana` | 询问；`read-only` 与 `bypass` 不走此分支 |
 | 6 | 「总是允许」生成的 `approved` 规则 | 允许 |
 | 7 | 本会话的批准记录 | 允许 |

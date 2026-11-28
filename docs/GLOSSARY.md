@@ -29,6 +29,11 @@
 | **AgentSession** | 面向应用层的会话门面：把 Agent、配置、工具、扩展、持久化、UI 事件组装在一起 | `crates/kiana-session/src/agent_session/mod.rs` |
 | **AgentMessage** | 代理内部的消息类型，比 LLM 消息更宽：可包含 UI 专用或自定义消息 | `crates/kiana-agent-core/src/types.rs` |
 | **Message** | 只发给模型的三种消息：`user`、`assistant`、`toolResult`；由 `convert_to_llm` 从 `AgentMessage` 转换而来 | `crates/kiana-ai/src/types.rs` |
+| **PlanState（会话计划状态）** | 会话中跟踪的步骤、计划模式、批准状态与 Markdown 路径。通过 `kiana.plan.state` 保存，旧 `plan-mode` 条目仍可读取 | `crates/kiana-session/src/agent_session/plan_state.rs` |
+| **plan mode（计划模式）** | 进入后使用只读权限，退出受 `advisory`、`approval` 或 `strict` 档位控制 | `crates/kiana-session/src/agent_session/plan_tools.rs` |
+| **plan steps（计划步骤）** | `pending` 待处理、`in_progress` 进行中、`completed` 已完成、`blocked` 受阻 | `crates/kiana-session/src/agent_session/plan_state.rs` |
+| **planId / revision（计划标识与修订号）** | `planId` 在计划更新间保持稳定，`revision` 随持久化更新递增。恢复时读取支持的最高修订 | 同上 |
+| **plan approval facts（计划审批事实）** | JSONL 的 `kiana.plan.approval.requested` 和 `kiana.plan.approval.resolved`，通过审批 ID 和计划修订关联。悬空请求超时后按继续规划处理 | `crates/kiana-session/src/agent_session/plan_approval.rs` |
 | **turn（轮）** | 一次“用户输入 → 模型输出（可能含多次工具调用）→ 结束”的过程 | `kiana-agent-core` |
 | **content block（内容块）** | 消息内容的最小单元：文本、图片、思考、工具调用等 | `crates/kiana-ai/src/types.rs` |
 | **tool call（工具调用）** | 模型请求执行某个工具及其 JSON 参数 | `crates/kiana-ai/src/types.rs`、`kiana-tools` |
