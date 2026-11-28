@@ -87,6 +87,7 @@ use crate::api::openai_responses_shared::{
     provider_response, request_with_retry, set_header, truthy,
 };
 use crate::api::simple_options::{build_base_options, resolve_sampling_params};
+use crate::api::text_verbosity::{resolve_text_verbosity, warn_once};
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::HttpRequest;
@@ -686,6 +687,19 @@ fn build_params(
             params.insert(key, value);
         }
     }
+    let verbosity = resolve_text_verbosity(model, options.base.extra.get("textVerbosity"), None);
+    if let Some(warning) = verbosity.warning {
+        warn_once(options.base.session_id.as_deref(), &warning);
+    }
+    if let Some(verbosity) = verbosity.value {
+        let text = params
+            .entry("text")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !text.is_object() {
+            *text = Value::Object(Map::new());
+        }
+        text["verbosity"] = Value::String(verbosity.as_str().into());
+    }
     Ok(Value::Object(params))
 }
 
@@ -1129,12 +1143,16 @@ pub fn stream_simple(
         options.base.api_key.as_deref(),
         options.base.headers.as_ref(),
     )?;
-    let base = build_base_options(
+    let mut base = build_base_options(
         model,
         context,
         Some(&options),
         options.base.api_key.as_deref(),
     );
+    // build_base_options leaves extra empty. Preserve the raw value for request-time validation.
+    if let Some(value) = options.base.extra.get("textVerbosity") {
+        base.extra.insert("textVerbosity".into(), value.clone());
+    }
     // 先按模型支持的档位 clamp；`Off` 表示关闭思考，映射为“不设置 reasoningEffort”。
     let clamped_reasoning = options
         .reasoning

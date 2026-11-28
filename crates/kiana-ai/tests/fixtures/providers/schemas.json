@@ -1340,6 +1340,27 @@
      "type": "boolean",
      "description": "Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.",
      "default": true
+    },
+    "supportsVerbosity": {
+     "type": "boolean",
+     "description": "Whether the model accepts text.verbosity. When omitted, a valid defaultVerbosity enables verbosity, and Codex Responses supports it by default."
+    },
+    "defaultVerbosity": {
+     "anyOf": [
+      {
+       "type": "string",
+       "const": "low"
+      },
+      {
+       "type": "string",
+       "const": "medium"
+      },
+      {
+       "type": "string",
+       "const": "high"
+      }
+     ],
+     "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",
@@ -2091,6 +2112,27 @@
     "description": "Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.",
     "default": true
    },
+   "supportsVerbosity": {
+    "type": "boolean",
+    "description": "Whether the model accepts text.verbosity. When omitted, a valid defaultVerbosity enables verbosity, and Codex Responses supports it by default."
+   },
+   "defaultVerbosity": {
+    "anyOf": [
+     {
+      "type": "string",
+      "const": "low"
+     },
+     {
+      "type": "string",
+      "const": "medium"
+     },
+     {
+      "type": "string",
+      "const": "high"
+     }
+    ],
+    "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
+   },
    "supportsEagerToolInputStreaming": {
     "type": "boolean",
     "description": "Whether the provider accepts per-tool eager_input_streaming. When false, the Anthropic provider omits tools[].eager_input_streaming and sends the legacy fine-grained-tool-streaming-2025-05-14 beta header for tool-enabled requests.",
@@ -2838,6 +2880,27 @@
      "type": "boolean",
      "description": "Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.",
      "default": true
+    },
+    "supportsVerbosity": {
+     "type": "boolean",
+     "description": "Whether the model accepts text.verbosity. When omitted, a valid defaultVerbosity enables verbosity, and Codex Responses supports it by default."
+    },
+    "defaultVerbosity": {
+     "anyOf": [
+      {
+       "type": "string",
+       "const": "low"
+      },
+      {
+       "type": "string",
+       "const": "medium"
+      },
+      {
+       "type": "string",
+       "const": "high"
+      }
+     ],
+     "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",
@@ -2911,6 +2974,27 @@
      "type": "boolean",
      "description": "Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.",
      "default": true
+    },
+    "supportsVerbosity": {
+     "type": "boolean",
+     "description": "Whether the model accepts text.verbosity. When omitted, a valid defaultVerbosity enables verbosity, and Codex Responses supports it by default."
+    },
+    "defaultVerbosity": {
+     "anyOf": [
+      {
+       "type": "string",
+       "const": "low"
+      },
+      {
+       "type": "string",
+       "const": "medium"
+      },
+      {
+       "type": "string",
+       "const": "high"
+      }
+     ],
+     "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",
@@ -2984,6 +3068,27 @@
      "type": "boolean",
      "description": "Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.",
      "default": true
+    },
+    "supportsVerbosity": {
+     "type": "boolean",
+     "description": "Whether the model accepts text.verbosity. When omitted, a valid defaultVerbosity enables verbosity, and Codex Responses supports it by default."
+    },
+    "defaultVerbosity": {
+     "anyOf": [
+      {
+       "type": "string",
+       "const": "low"
+      },
+      {
+       "type": "string",
+       "const": "medium"
+      },
+      {
+       "type": "string",
+       "const": "high"
+      }
+     ],
+     "description": "Text verbosity to send when the request does not specify a value and the model supports verbosity."
     }
    },
    "description": "Compatibility settings for OpenAI Responses APIs.",

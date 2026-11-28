@@ -145,7 +145,9 @@ pub fn open_ai_completions_compat_schema() -> &'static Value {
 
 static OPEN_AI_RESPONSES_COMPAT_SCHEMA_VALUE: LazyLock<Value> = LazyLock::new(|| {
     parse_schema(
-        r#"{"type":"object","properties":{"supportsDeveloperRole":{"type":"boolean","description":"Whether the provider supports the developer role instead of system.","default":true},"supportsMidConvoSystemMessages":{"type":"boolean","description":"Whether the exact model accepts developer or system messages after the conversation has started. When false, later system messages are folded into the leading system message. The generated catalog enables this for verified models.","default":false},"sessionAffinityFormat":{"anyOf":[{"type":"string","const":"openai"},{"type":"string","const":"openai-nosession"},{"type":"string","const":"openrouter"}],"description":"Session-affinity header format. openai sends session_id and x-client-request-id; openai-nosession sends x-client-request-id; openrouter sends x-session-id. Does not affect prompt_cache_key. Default: auto-detected."},"supportsLongCacheRetention":{"type":"boolean","description":"Whether the provider supports long prompt cache retention. This uses prompt_cache_options.ttl: \"30m\" on GPT-5.6+ and prompt_cache_retention: \"24h\" on earlier models.","default":true},"supportsStrictMode":{"type":"boolean","description":"Whether the provider supports strict JSON-schema function tools. Defaults are API-specific; generated OpenAI models enable it explicitly."},"supportsOpenAIGrammarTools":{"type":"boolean","description":"Whether to emit OpenAI custom tools with Lark or regex grammar formats. When false, grammar-constrained tools fall back to normal function tools. The generated catalog enables this for capable models.","default":false},"supportsAdditionalTools":{"type":"boolean","description":"Whether the model supports message-anchored additional_tools input items.","default":false},"supportsToolSearch":{"type":"boolean","description":"Whether the model supports client-executed tool search for transcript-anchored additions.","default":false},"supportsExplicitPromptCacheMode":{"type":"boolean","description":"Whether the model accepts prompt_cache_options. Older OpenAI models reject the parameter.","default":false},"supportsMidConvoEffort":{"type":"boolean","description":"Whether thinking level changes are sent as configuration_update input items instead of changing reasoning.effort, so a change keeps the prompt cache. Only used by the openai-responses API, and ignored with Sign in with ChatGPT on the openai provider.","default":false},"supportsMaxOutputTokens":{"type":"boolean","description":"Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.","default":true}},"description":"Compatibility settings for OpenAI Responses APIs.","additionalProperties":true}"#,
+        r#"{"type":"object","properties":{"supportsDeveloperRole":{"type":"boolean","description":"Whether the provider supports the developer role instead of system.","default":true},"supportsMidConvoSystemMessages":{"type":"boolean","description":"Whether the exact model accepts developer or system messages after the conversation has started. When false, later system messages are folded into the leading system message. The generated catalog enables this for verified models.","default":false},"sessionAffinityFormat":{"anyOf":[{"type":"string","const":"openai"},{"type":"string","const":"openai-nosession"},{"type":"string","const":"openrouter"}],"description":"Session-affinity header format. openai sends session_id and x-client-request-id; openai-nosession sends x-client-request-id; openrouter sends x-session-id. Does not affect prompt_cache_key. Default: auto-detected."},"supportsLongCacheRetention":{"type":"boolean","description":"Whether the provider supports long prompt cache retention. This uses prompt_cache_options.ttl: \"30m\" on GPT-5.6+ and prompt_cache_retention: \"24h\" on earlier models.","default":true},"supportsStrictMode":{"type":"boolean","description":"Whether the provider supports strict JSON-schema function tools. Defaults are API-specific; generated OpenAI models enable it explicitly."},"supportsOpenAIGrammarTools":{"type":"boolean","description":"Whether to emit OpenAI custom tools with Lark or regex grammar formats. When false, grammar-constrained tools fall back to normal function tools. The generated catalog enables this for capable models.","default":false},"supportsAdditionalTools":{"type":"boolean","description":"Whether the model supports message-anchored additional_tools input items.","default":false},"supportsToolSearch":{"type":"boolean","description":"Whether the model supports client-executed tool search for transcript-anchored additions.","default":false},"supportsExplicitPromptCacheMode":{"type":"boolean","description":"Whether the model accepts prompt_cache_options. Older OpenAI models reject the parameter.","default":false},"supportsMidConvoEffort":{"type":"boolean","description":"Whether thinking level changes are sent as configuration_update input items instead of changing reasoning.effort, so a change keeps the prompt cache. Only used by the openai-responses API, and ignored with Sign in with ChatGPT on the openai provider.","default":false},"supportsMaxOutputTokens":{"type":"boolean","description":"Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.","default":true},
+        "supportsVerbosity":{"type":"boolean","description":"Whether the model accepts text.verbosity. When omitted, a valid defaultVerbosity enables verbosity, and Codex Responses supports it by default."},
+        "defaultVerbosity":{"anyOf":[{"type":"string","const":"low"},{"type":"string","const":"medium"},{"type":"string","const":"high"}],"description":"Text verbosity to send when the request does not specify a value and the model supports verbosity."}},"description":"Compatibility settings for OpenAI Responses APIs.","additionalProperties":true}"#,
     )
 });
 
@@ -358,4 +360,25 @@ pub fn provider_compat_schema() -> &'static Value {
         Value::Object(schema)
     });
     &PROVIDER_COMPAT_SCHEMA_VALUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::model_schema::check;
+    use serde_json::json;
+
+    #[test]
+    fn responses_compat_schema_validates_verbosity() {
+        for schema in [open_ai_responses_compat_schema(), provider_compat_schema()] {
+            for verbosity in ["low", "medium", "high"] {
+                assert!(check(
+                    schema,
+                    &json!({"supportsVerbosity": true, "defaultVerbosity": verbosity}),
+                ));
+            }
+            assert!(!check(schema, &json!({"supportsVerbosity": "true"})));
+            assert!(!check(schema, &json!({"defaultVerbosity": "verbose"})));
+        }
+    }
 }

@@ -82,5 +82,6 @@ pub mod openai_responses_shared;
 pub mod openrouter_images;
 pub mod simple_options;
 pub mod system_one_shared;
+pub mod text_verbosity;
 pub mod transform_messages;
 pub mod typesafe_system_one;

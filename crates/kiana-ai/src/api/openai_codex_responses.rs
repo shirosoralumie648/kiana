@@ -96,6 +96,7 @@ use crate::api::openai_responses_shared::{
     process_responses_stream,
 };
 use crate::api::simple_options::build_base_options;
+use crate::api::text_verbosity::{TextVerbosity, resolve_text_verbosity, warn_once};
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{HttpError, HttpRequest, SharedHttpClient};
@@ -171,7 +172,7 @@ pub struct OpenAICodexResponsesOptions {
     /// `serviceTier`：`"flex"` / `"priority"` 等；同时影响请求体与费用倍率
     /// （见 `get_service_tier_cost_multiplier`）。
     pub service_tier: Option<String>,
-    /// `textVerbosity`：缺省或空串都回落到 `"low"`（TS 的真值判断）。
+    /// 显式 `textVerbosity`，优先于 `base.extra`。合法值为 `"low" | "medium" | "high"`。
     pub text_verbosity: Option<String>,
     /// `"auto" | "none" | "required"` 或 SimpleStreamOptions 的 `{ type }` 对象。
     /// 缺省时请求体写入字符串 `"auto"`。
@@ -481,6 +482,10 @@ pub fn stream_simple(
         ));
     };
     let mut base = build_base_options(model, context, Some(&options), Some(&api_key));
+    // build_base_options leaves extra empty. Preserve the raw value for request-time validation.
+    if let Some(value) = options.base.extra.get("textVerbosity") {
+        base.extra.insert("textVerbosity".into(), value.clone());
+    }
     if let Some(tool_choice) = options.tool_choice {
         let value = match tool_choice {
             ToolChoice::Auto => json!({ "type": "auto" }),
@@ -1240,11 +1245,20 @@ fn build_request_body(
         }),
     );
     body.insert("input".into(), Value::Array(messages));
-    body.insert(
-        "text".into(),
-        // TS: `options?.textVerbosity || "low"` —— 空串是假值，同样回退 "low"。
-        json!({ "verbosity": options.text_verbosity.clone().filter(|value| !value.is_empty()).unwrap_or_else(|| "low".into()) }),
+    let explicit_verbosity = options.text_verbosity.clone().map(Value::String);
+    let verbosity = resolve_text_verbosity(
+        model,
+        explicit_verbosity
+            .as_ref()
+            .or_else(|| options.base.extra.get("textVerbosity")),
+        Some(TextVerbosity::Low),
     );
+    if let Some(warning) = verbosity.warning {
+        warn_once(options.base.session_id.as_deref(), &warning);
+    }
+    if let Some(verbosity) = verbosity.value {
+        body.insert("text".into(), json!({ "verbosity": verbosity.as_str() }));
+    }
     body.insert(
         "include".into(),
         Value::Array(vec![Value::String("reasoning.encrypted_content".into())]),
