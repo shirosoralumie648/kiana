@@ -103,6 +103,8 @@ use kiana_ai::auth::types::{
 };
 use kiana_ai::error::{AiError, AiErrorKind};
 use kiana_ai::event_stream::AssistantMessageEventStream;
+use kiana_ai::http::HttpClient;
+use kiana_ai::http::reqwest_client::ReqwestHttpClient;
 use kiana_ai::models::{
     CreateModelsOptions, GetAuthTarget, Models, ModelsClassifierOptions,
     ModelsDeferredCancelOptions, ModelsDeferredFetchOptions, ModelsImagesOptions,
@@ -130,6 +132,7 @@ use kiana_ai::utils::model_operations::{
 };
 use kiana_ai::utils::models_error::{TsModelsErrorCode, models_error};
 use kiana_ai::utils::transcript::normalize_context;
+use kiana_core::http_dispatcher::http_idle_read_timeout;
 use kiana_session_core::virtual_models::{
     ModelRoute, ModelRouteReason, ModelRouteRequest, RouteFailure, RouteFuture, RouteModelRef,
     VirtualModelDefinition, VirtualModelRouteError, create_virtual_model, find_latest_response,
@@ -148,6 +151,34 @@ use crate::models::config_file::ModelConfig;
 use crate::models::remote_catalog::{
     PersonalizeCatalog, with_personalized_catalog, with_remote_catalog,
 };
+
+fn runtime_http_client(no_redirects: bool) -> Result<Arc<dyn HttpClient>, AiError> {
+    type CachedClient = Mutex<Option<(Option<Duration>, Arc<dyn HttpClient>)>>;
+    static CLIENT: CachedClient = Mutex::new(None);
+    static NO_REDIRECT_CLIENT: CachedClient = Mutex::new(None);
+    let cache = if no_redirects {
+        &NO_REDIRECT_CLIENT
+    } else {
+        &CLIENT
+    };
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let read_timeout = http_idle_read_timeout();
+    if let Some((timeout, client)) = cached.as_ref()
+        && *timeout == read_timeout
+    {
+        return Ok(Arc::clone(client));
+    }
+    let client = if no_redirects {
+        ReqwestHttpClient::with_read_timeout_no_redirects(read_timeout)
+    } else {
+        ReqwestHttpClient::with_read_timeout(read_timeout)
+    }?
+    .shared();
+    *cached = Some((read_timeout, Arc::clone(&client)));
+    Ok(client)
+}
 
 /// `ModelRuntimeAuthOverrides extends AuthOperationOptions`。
 ///
@@ -2205,6 +2236,17 @@ impl ModelRuntime {
         options.api_key = api_key;
         options.headers = headers;
         options.env = env;
+        // Google 适配器把任何显式 fetch 都视为自定义并拒绝，默认构造器已读取同一超时配置。
+        if options.fetch.is_none()
+            && !matches!(
+                request_model.api.as_str(),
+                "google-generative-ai" | "google-vertex"
+            )
+        {
+            options.fetch = Some(runtime_http_client(
+                request_model.api == "azure-openai-responses",
+            )?);
+        }
         Ok(PreparedRequest {
             provider,
             model: request_model,
@@ -3485,5 +3527,139 @@ impl Models for ModelRuntime {
         options: ModelsClassifierOptions,
     ) -> ClassifierResult {
         ModelRuntime::classify(self, model, context, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+    use kiana_ai::auth::credential_store::InMemoryCredentialStore;
+    use kiana_ai::http::HttpRequest;
+    use kiana_ai::http::reqwest_client::TIMEOUT_MESSAGE;
+    use kiana_core::http_dispatcher::{DEFAULT_HTTP_IDLE_TIMEOUT_MS, configure_http_dispatcher};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    async fn runtime_http_fixture() -> (ModelRuntime, Model) {
+        let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+            credentials: Some(Arc::new(InMemoryCredentialStore::new())),
+            models_path: ModelsPathOption::Disabled,
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("runtime");
+        let model = Model {
+            id: "claude-test".into(),
+            api: "anthropic-messages".into(),
+            provider: "anthropic".into(),
+            ..Default::default()
+        };
+        (runtime, model)
+    }
+
+    fn runtime_http_options() -> StreamOptions {
+        StreamOptions {
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_injects_http_client_and_preserves_caller_fetch() {
+        let (runtime, model) = runtime_http_fixture().await;
+        let prepared = runtime
+            .prepare_request(&model, runtime_http_options().into())
+            .await
+            .expect("request");
+        assert!(prepared.options.fetch.is_some());
+        let (_, _, prepared) = runtime
+            .prepare_simple_request(
+                &model,
+                SimpleStreamOptions {
+                    base: runtime_http_options(),
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await
+            .expect("simple request");
+        assert!(prepared.base.fetch.is_some());
+
+        let custom = ReqwestHttpClient::with_read_timeout(None)
+            .expect("custom client")
+            .shared();
+        let prepared = runtime
+            .prepare_request(
+                &model,
+                StreamOptions {
+                    fetch: Some(Arc::clone(&custom)),
+                    ..runtime_http_options()
+                }
+                .into(),
+            )
+            .await
+            .expect("request with custom fetch");
+        assert!(Arc::ptr_eq(
+            &custom,
+            &prepared.options.fetch.expect("custom fetch")
+        ));
+    }
+
+    #[tokio::test]
+    async fn runtime_injects_configured_http_read_timeout_with_fetch_decoding() {
+        struct RestoreTimeout;
+        impl Drop for RestoreTimeout {
+            fn drop(&mut self) {
+                configure_http_dispatcher(DEFAULT_HTTP_IDLE_TIMEOUT_MS).expect("restore timeout");
+            }
+        }
+
+        configure_http_dispatcher(250).expect("configure timeout");
+        let _restore_timeout = RestoreTimeout;
+        let (runtime, model) = runtime_http_fixture().await;
+        let prepared = runtime
+            .prepare_request(&model, runtime_http_options().into())
+            .await
+            .expect("request");
+        let client = prepared.options.fetch.expect("default fetch");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0; 1024];
+            assert_ne!(socket.read(&mut request).await.expect("request"), 0);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 512\r\n\r\n",
+                )
+                .await
+                .expect("write headers");
+            std::future::pending::<()>().await;
+        });
+        let mut response = client
+            .execute(
+                HttpRequest {
+                    method: "GET".into(),
+                    url: format!("http://{addr}/"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("read headers");
+        assert_eq!(response.response.headers["content-encoding"], "gzip");
+        assert_eq!(response.response.headers["content-length"], "512");
+        let error = tokio::time::timeout(Duration::from_secs(3), response.body.next())
+            .await
+            .expect("configured idle timeout")
+            .expect("body error")
+            .expect_err("idle body timed out");
+        assert_eq!(error.message, TIMEOUT_MESSAGE);
+        assert_eq!(error.status, Some(200));
+        server.abort();
     }
 }

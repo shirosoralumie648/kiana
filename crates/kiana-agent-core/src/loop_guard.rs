@@ -123,7 +123,7 @@ impl DetectorThreshold {
 pub struct LoopGuardConfig {
     /// 总开关；关闭后所有观察都返回 [`LoopGuardOutcome::Continue`]。
     pub enabled: bool,
-    /// 默认行为：`true` 时达到 `stop_at` 立即硬停；`false` 时先 Warn。
+    /// 为 `true` 时首次达到提醒阈值即中止本次运行；为 `false` 时先提醒，达到 `stop_at` 才中止。
     pub stop_on_detection: bool,
     /// 每种检测器的阈值（缺省用 [`LoopGuardConfig::default_thresholds`]）。
     pub thresholds: BTreeMap<LoopDetectorKind, DetectorThreshold>,
@@ -309,6 +309,12 @@ impl LoopGuard {
         self.stopped.as_ref()
     }
 
+    /// 开始独立的用户运行，清空检测历史、待处理状态与上次的停止标记。
+    pub fn reset_for_new_run(&mut self) {
+        self.clear_history();
+        self.stopped = None;
+    }
+
     /// 取出待注入的提醒（只返回一次）。
     pub fn take_reminder(&mut self) -> Option<String> {
         self.pending_reminder.take()
@@ -409,7 +415,7 @@ impl LoopGuard {
                     self.turn_tool_calls
                 ),
             );
-            outcome = outcome.merge(self.warn_only(detection));
+            outcome = outcome.merge(self.stop_or_warn(detection));
         }
 
         // 思考内容重复。没有 thinking 的 assistant 消息会打断“连续相同思考”，
@@ -1040,7 +1046,7 @@ impl LoopGuard {
     }
 
     fn stop_or_warn(&mut self, detection: LoopDetection) -> LoopGuardOutcome {
-        if detection.count >= detection.stop_at || self.config.stop_on_detection {
+        if self.config.stop_on_detection || detection.count >= detection.stop_at {
             self.stopped = Some(detection.clone());
             LoopGuardOutcome::Stop(detection)
         } else {

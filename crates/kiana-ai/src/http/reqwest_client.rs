@@ -5,8 +5,9 @@
 //! - **超时覆盖整条请求**：`timeout_ms` 对应 TS 传给 `fetch` 的 `AbortSignal.timeout(ms)`。
 //!   Node 的该信号**同时覆盖等响应头与读响应体**（本机实测：头立刻到达、100ms 超时，body
 //!   reader 在约 50ms 后以 `TimeoutError` 失败；`AbortSignal.any([options.signal, timeout])`
-//!   同理），因此本实现的 deadline 也覆盖 body；`timeout_ms` 为 `None` 时不设超时（`fetch`
-//!   默认）。需要“只等响应头”的 provider（Mistral #10609、Codex SSE）在 TS 里是 headers 到手
+//!   同理），因此本实现的 deadline 也覆盖 body；`timeout_ms` 为 `None` 时不设整条请求的
+//!   deadline。客户端另外按每次读操作设置空闲超时。需要“只等响应头”的 provider（Mistral
+//!   #10609、Codex SSE）在 TS 里是 headers 到手
 //!   后 `cleanup()` 组合信号，Rust 侧由该 provider 自己用单独的取消令牌表达，不把超时交给本层。
 //! - **取消**：调用方的 [`CancellationToken`]（TS 的 `options.signal`）同样覆盖等头与读体。
 //!   Node 在**等头阶段与读体阶段**都抛 `DOMException`（`name = "AbortError"`、
@@ -20,7 +21,7 @@
 //!   （`ARCHITECTURE.md` §8 第 19 条，改动需同步测试）。Node 的 `fetch` 只在 URL 解析
 //!   失败时给出专属文案（`Failed to parse URL from <input>`），其余请求阶段失败（连接被拒/DNS/TLS/重定向次数/
 //!   不支持的 scheme……）都是 `TypeError: fetch failed`（`cause` 才是底层细节）。因此
-//!   `map_reqwest_error` 把 reqwest 的 Display 文本转写成 `fetch failed`，**不透出**
+//!   `map_reqwest_error` 将底层超时映射到固定超时文案，其余传输错误映射到 `fetch failed`，**不透出**
 //!   `error sending request for url (...)`。`fetch failed` 是 `utils/retry.ts` 的可重试模式，
 //!   也是 `/llama` 连接错误识别（`isConnectionError`）的输入。
 //! - **不自动重试**：TS 的重试在 `utils/retry.ts`/`provider-retry.ts`，reqwest 没有内建重试。
@@ -94,7 +95,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -135,37 +136,70 @@ pub const TERMINATED_MESSAGE: &str = "terminated";
 /// undici 允许的 `content-encoding` 个数上限（CVE 缓解：`too many content-encodings`）。
 pub const MAX_CONTENT_ENCODINGS: usize = 5;
 
+static DEFAULT_READ_TIMEOUT: RwLock<Option<Duration>> = RwLock::new(Some(Duration::from_secs(300)));
+
 /// 默认实现。也用作测试里 `wiremock` 服务器指向的客户端。
 ///
 /// `reqwest::Client` 自身是连接池的共享句柄，`Clone` 只复制句柄、不复制连接池；
 /// 因此 provider 可以按需克隆本类型，不必再套一层 `Arc`。
 ///
-/// 注意 `#[derive(Default)]` 展开为 `reqwest::Client::default()`（即 `Client::new()`），
-/// 它**不会**关闭内建解压：workspace 为 reqwest 打开了 `gzip`/`deflate`/`brotli` feature，
-/// 这种 client 会在客户端解压中间件（reqwest 内部的 tower-http `Decompression`）中解压
-/// 响应体，并且**仅当** reqwest 实际识别并解压该响应时（`content-encoding` 是单个
-/// `gzip`/`deflate`/`br`/`zstd` 之一且对应 feature 已启用）才删掉 `content-encoding`/
-/// `content-length`，此时本层与 provider 看不到这两个头；未识别或多编码的响应头仍原样
-/// 可见。需要 `fetch` 语义时请用 [`ReqwestHttpClient::new`]，或用
-/// [`ReqwestHttpClient::from_client`] 传入已关闭解压的 client。另外 `Client::new()` 在
-/// builder 构建失败（如 TLS 后端初始化失败）时会 panic，而不是返回 `Err`。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
 }
 
+impl Default for ReqwestHttpClient {
+    fn default() -> Self {
+        Self::new().expect("Failed to build the default HTTP client")
+    }
+}
+
 impl ReqwestHttpClient {
-    /// 用默认配置构造（rustls、跟随重定向、无整体超时、**不做**内建解压）。
+    /// 用进程级配置构造，初始空闲读超时为 5 分钟。
+    pub fn new() -> Result<Self, HttpError> {
+        Self::with_read_timeout(Self::default_read_timeout())
+    }
+
+    /// 当前默认空闲读超时。
+    pub fn default_read_timeout() -> Option<Duration> {
+        *DEFAULT_READ_TIMEOUT
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 设置后续默认客户端的空闲读超时。
+    pub fn set_default_read_timeout(read_timeout: Option<Duration>) {
+        *DEFAULT_READ_TIMEOUT
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = read_timeout;
+    }
+
+    /// 按读操作设置空闲超时；`None` 表示禁用。解压始终由本层处理。
     ///
     /// 关闭内建解压的原因见模块文档：它与 `fetch` 的响应头/`accept-encoding` 行为不同。
-    pub fn new() -> Result<Self, HttpError> {
-        // `Client::builder().build()` 只在 TLS 后端初始化失败等极少数情况报错；
-        // `HttpError::message` 保留 reqwest 原文（ARCHITECTURE §8 第 19 条）。
-        reqwest::Client::builder()
-            .no_gzip()
-            .no_deflate()
-            .no_brotli()
-            .no_zstd()
+    pub fn with_read_timeout(read_timeout: Option<Duration>) -> Result<Self, HttpError> {
+        Self::build(reqwest::Client::builder(), read_timeout)
+    }
+
+    /// 构造原样返回重定向响应的客户端，适用于 Azure API key 请求。
+    pub fn with_read_timeout_no_redirects(
+        read_timeout: Option<Duration>,
+    ) -> Result<Self, HttpError> {
+        Self::build(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            read_timeout,
+        )
+    }
+
+    fn build(
+        builder: reqwest::ClientBuilder,
+        read_timeout: Option<Duration>,
+    ) -> Result<Self, HttpError> {
+        let mut builder = builder.no_gzip().no_deflate().no_brotli().no_zstd();
+        if let Some(read_timeout) = read_timeout {
+            builder = builder.read_timeout(read_timeout);
+        }
+        builder
             .build()
             .map(|client| ReqwestHttpClient { client })
             .map_err(map_reqwest_error)
@@ -946,7 +980,11 @@ impl AsyncRead for PrefixedReader {
 fn map_reqwest_error(error: reqwest::Error) -> HttpError {
     // `status` 只在极少数错误上存在（本层不会对非 2xx 报错），保留它不改变文案。
     HttpError {
-        message: "fetch failed".to_string(),
+        message: if error.is_timeout() {
+            TIMEOUT_MESSAGE.to_string()
+        } else {
+            "fetch failed".to_string()
+        },
         status: error.status().map(|status| status.as_u16()),
     }
 }
@@ -1014,12 +1052,15 @@ where
         }
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes.as_ref().to_vec()))),
-            Poll::Ready(Some(Err(_error))) => {
-                // Node 对 body 中途的传输错误统一是 `TypeError: terminated`（reqwest 的
-                // `error decoding response body` 不能透出：它不在重试模式里）。
+            Poll::Ready(Some(Err(error))) => {
+                // 空闲超时使用统一超时文案，其他传输错误使用 `terminated`。
                 this.failed = true;
                 Poll::Ready(Some(Err(HttpError::with_status(
-                    TERMINATED_MESSAGE,
+                    if error.is_timeout() {
+                        TIMEOUT_MESSAGE
+                    } else {
+                        TERMINATED_MESSAGE
+                    },
                     this.status,
                 ))))
             }
@@ -1410,6 +1451,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_timeout_stops_an_idle_sse_body_after_headers() {
+        let (base, _request, server) = spawn_raw_server(vec![(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n9\r\ndata: x\n\n\r\n".to_vec(),
+            Duration::from_secs(10),
+        )])
+        .await;
+        let client =
+            ReqwestHttpClient::with_read_timeout(Some(Duration::from_millis(250))).expect("client");
+        let mut response = client
+            .execute(
+                HttpRequest {
+                    method: "GET".into(),
+                    url: base,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("response headers");
+        assert_eq!(response.response.status, 200);
+        assert_eq!(response.body.next().await.unwrap().unwrap(), b"data: x\n\n");
+        let error = tokio::time::timeout(Duration::from_secs(3), response.body.next())
+            .await
+            .expect("client should time out")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.message, TIMEOUT_MESSAGE);
+        assert_eq!(error.status, Some(200));
+        assert!(response.body.next().await.is_none());
+        server.abort();
+    }
+
+    #[test]
+    fn reqwest_read_timeout_and_decompression_configuration() {
+        let default = ReqwestHttpClient::new().expect("default client");
+        assert!(format!("{:?}", default.client()).contains("read_timeout: 300s"));
+
+        let configured = ReqwestHttpClient::with_read_timeout(Some(Duration::from_millis(250)))
+            .expect("configured client");
+        let debug = format!("{:?}", configured.client());
+        assert!(debug.contains("read_timeout: 250ms"));
+        for encoding in ["gzip", "deflate", "brotli", "zstd"] {
+            assert!(!debug.contains(&format!("{encoding}: true")));
+        }
+
+        let disabled = ReqwestHttpClient::with_read_timeout(None).expect("client without timeout");
+        assert!(!format!("{:?}", disabled.client()).contains("read_timeout:"));
+    }
+
+    #[tokio::test]
+    async fn read_timeout_client_preserves_fetch_content_decoding() {
+        let client =
+            ReqwestHttpClient::with_read_timeout(Some(Duration::from_secs(5))).expect("client");
+        let payload = b"data: event\n\n";
+        for (encoding, compressed) in [
+            ("gzip", gzip(payload)),
+            ("deflate", zlib(payload)),
+            ("br", brotli(payload).await),
+            ("zstd", zstd(payload)),
+        ] {
+            let compressed_len = compressed.len().to_string();
+            let (base, _request, _server) = serve_body(Some(encoding), compressed).await;
+            let response = client
+                .execute(
+                    HttpRequest {
+                        method: "GET".into(),
+                        url: base,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.response.headers["content-encoding"], encoding);
+            assert_eq!(response.response.headers["content-length"], compressed_len);
+            assert_eq!(collect_body(response).await, payload);
+        }
+    }
+
+    #[tokio::test]
     async fn timeout_covers_waiting_for_headers() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1678,7 +1799,6 @@ mod tests {
         let _: &reqwest::Client = client.client();
         let shared: Arc<dyn HttpClient> = client.clone().shared();
         assert_eq!(Arc::strong_count(&shared), 1);
-        // `Default` 等价于 `Client::new()`（结构体上标了 `#[derive(Default)]`）。
         let defaulted = ReqwestHttpClient::default();
         let _: &reqwest::Client = defaulted.client();
     }

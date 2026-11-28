@@ -631,6 +631,7 @@ async fn run_loop(
     let mut current_context = initial_context;
     let mut config = initial_config;
     let mut last_completed_turn: Option<AgentTurnContext> = None;
+    let mut unstarted_turn_cap = None;
     let mut explicit_continuation = false;
     // 进入外层循环之前先轮询一次 steering（用户可能在等待期间已输入）。
     let mut pending_messages = poll_steering(&config).await;
@@ -643,6 +644,9 @@ async fn run_loop(
 
         // 内层循环：处理工具调用与 steering 消息。
         while has_more_tool_calls || !pending_messages.is_empty() {
+            if last_completed_turn.is_some() && is_aborted(&signal) {
+                break 'outer;
+            }
             // 每次内层迭代 = 一次 provider 请求 = 一个 budget turn。turn / wall-clock
             // 超限时在这里直接停止，不产生额外的 assistant 消息。
             let mut budget_reminders: Vec<String> = Vec::new();
@@ -659,6 +663,7 @@ async fn run_loop(
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     controller.mark_capped(reason);
+                    unstarted_turn_cap = Some(reason);
                     break 'outer;
                 }
                 budget_force_final = decision.force_final;
@@ -700,6 +705,9 @@ async fn run_loop(
                 // 仅当之前那次轮询没有返回内容时才轮询，避免 one-at-a-time 模式一次送达两条。
                 if pending_messages.is_empty() {
                     pending_messages = poll_steering(&config).await;
+                }
+                if is_aborted(&signal) {
+                    break 'outer;
                 }
                 emit(AgentEvent::TurnStart).await;
             }
@@ -838,20 +846,6 @@ async fn run_loop(
                 return Ok(());
             }
 
-            // loop guard：在工具真正执行之前观察本次 assistant 输出（工具参数、thought、
-            // 文本）。硬停时不执行这批工具调用，已经产生的 tool result 保留在 transcript 中。
-            if let Some(guard) = &config.loop_guard {
-                let outcome = {
-                    let mut guard = guard
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.observe_assistant(&message)
-                };
-                if let crate::loop_guard::LoopGuardOutcome::Stop(detection) = outcome {
-                    return Err(AgentLoopError::LoopDetected(Box::new(detection)));
-                }
-            }
-
             // 检查工具调用。
             let tool_calls: Vec<AgentToolCall> = message
                 .content
@@ -868,56 +862,22 @@ async fn run_loop(
             if let Some(reason) = budget_force_final {
                 let mut tool_results: Vec<ToolResultMessage> = Vec::new();
                 for call in &tool_calls {
-                    let result = ToolResultMessage {
-                        role: ToolResultRole::ToolResult,
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content: vec![UserContentBlock::Text(TextContent {
-                            kind_text: TextKind::Text,
-                            text: format!(
-                                "Tool call `{}` was not executed: the {} budget is exhausted. \
-                                 Respond with a final answer without tools.",
-                                call.name,
-                                reason.as_str()
-                            ),
-                            text_signature: None,
-                        })],
-                        details: None,
-                        usage: None,
-                        nested_calls: None,
-                        is_error: true,
-                        timestamp: now_unix_ms(),
-                        duration_ms: None,
-                    };
+                    let result = emit_skipped_tool_result(
+                        call.clone(),
+                        format!(
+                            "Tool call `{}` was not executed: the {} budget is exhausted. \
+                             Respond with a final answer without tools.",
+                            call.name,
+                            reason.as_str()
+                        ),
+                        &emit,
+                    )
+                    .await;
                     tool_results.push(result.clone());
                     current_context
                         .messages
                         .push(AgentMessage::Standard(Message::ToolResult(result.clone())));
                     new_messages.push(AgentMessage::Standard(Message::ToolResult(result)));
-                }
-                // `observe_assistant` 已经把本批 tool call 记入 `pending_result`；跳过
-                // 执行时必须补上对应的合成结果，否则下一轮的 tool result 会被错误地
-                // 匹配到这批过期条目（停滞/失败检测会归因到错误的调用）。
-                if let Some(guard) = &config.loop_guard {
-                    let mut outcome = crate::loop_guard::LoopGuardOutcome::Continue;
-                    for (call, result) in tool_calls.iter().zip(&tool_results) {
-                        let output = crate::loop_guard::tool_result_text(result);
-                        let observed = {
-                            let mut guard = guard
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.observe_tool_result(
-                                &call.name,
-                                &call.arguments,
-                                &output,
-                                result.is_error,
-                            )
-                        };
-                        outcome = outcome.merge(observed);
-                    }
-                    if let crate::loop_guard::LoopGuardOutcome::Stop(detection) = outcome {
-                        return Err(AgentLoopError::LoopDetected(Box::new(detection)));
-                    }
                 }
                 if let Some(budget) = &config.budget {
                     let mut controller = budget
@@ -935,6 +895,29 @@ async fn run_loop(
                 })
                 .await;
                 return Ok(());
+            }
+
+            // 预算收尾已处理。普通轮次先观察模型输出，硬停时为已落盘的调用补齐结果。
+            if let Some(guard) = &config.loop_guard
+                && !is_aborted(&signal)
+            {
+                let outcome = {
+                    let mut guard = guard
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.observe_assistant(&message)
+                };
+                if let crate::loop_guard::LoopGuardOutcome::Stop(detection) = outcome {
+                    for call in tool_calls {
+                        emit_skipped_tool_result(
+                            call,
+                            "Tool call was not executed: loop detected.",
+                            &emit,
+                        )
+                        .await;
+                    }
+                    return Err(AgentLoopError::LoopDetected(Box::new(detection)));
+                }
             }
 
             let mut tool_results: Vec<ToolResultMessage> = Vec::new();
@@ -969,7 +952,9 @@ async fn run_loop(
 
                 // loop guard：工具结果写入 transcript 之后再观察（失败重复、shell 停滞等）。
                 // 硬停返回 `LoopDetected`，前 N 个 tool result 已经保留。
-                if let Some(guard) = &config.loop_guard {
+                if let Some(guard) = &config.loop_guard
+                    && !is_aborted(&signal)
+                {
                     let mut outcome = crate::loop_guard::LoopGuardOutcome::Continue;
                     for result in &batch.messages {
                         let Some(call) = tool_calls
@@ -1017,8 +1002,8 @@ async fn run_loop(
             })
             .await;
 
-            // `end`：立即结束整个 run，不再轮询队列，也不准备下一轮。
-            if decision == Some(AgentTurnDecision::End) {
+            // 结束或取消时停止轮询队列。
+            if decision == Some(AgentTurnDecision::End) || is_aborted(&signal) {
                 emit(AgentEvent::AgentEnd {
                     messages: new_messages.clone(),
                 })
@@ -1033,6 +1018,10 @@ async fn run_loop(
             if has_more_tool_calls || !pending_messages.is_empty() {
                 explicit_continuation = false;
             }
+        }
+
+        if is_aborted(&signal) {
+            break;
         }
 
         // agent 本应在此停止：检查 follow-up 消息。
@@ -1056,6 +1045,26 @@ async fn run_loop(
         break;
     }
 
+    // 入口已发出首轮 TurnStart，预算阻止首个请求时也要结束该轮。
+    if let Some(reason) = unstarted_turn_cap
+        && last_completed_turn.is_none()
+    {
+        // 收尾消息只用于事件，避免把尚未发起的请求记进对话。
+        let message = AssistantMessage {
+            api: config.model.api.clone(),
+            provider: config.model.provider.clone(),
+            model: config.model.id.clone(),
+            stop_reason: reason.stop_reason(),
+            raw_stop_reason: Some(reason.as_str().to_owned()),
+            timestamp: now_unix_ms(),
+            ..Default::default()
+        };
+        emit(AgentEvent::TurnEnd {
+            message: AgentMessage::Standard(Message::Assistant(message)),
+            tool_results: Vec::new(),
+        })
+        .await;
+    }
     emit(AgentEvent::AgentEnd {
         messages: new_messages.clone(),
     })
@@ -1886,7 +1895,9 @@ async fn execute_tool_calls(
             == Some(ToolExecutionMode::Sequential)
     });
     let hooks = ToolCallHooks::from_config(config);
-    if config.tool_execution == Some(ToolExecutionMode::Sequential) || has_sequential_tool_call {
+    let mut batch = if config.tool_execution == Some(ToolExecutionMode::Sequential)
+        || has_sequential_tool_call
+    {
         execute_tool_calls_sequential(
             current_context,
             assistant_message,
@@ -1906,7 +1917,18 @@ async fn execute_tool_calls(
             emit,
         )
         .await
+    };
+    // 已开始的调用由执行路径收尾，未开始的调用只补写结果消息。
+    for &index in &tool_call_indices[batch.messages.len()..] {
+        let result = emit_skipped_tool_result(
+            tool_call_at(assistant_message, index),
+            "Operation aborted",
+            emit,
+        )
+        .await;
+        batch.messages.push(result);
     }
+    batch
 }
 
 /// `executeToolCallsSequential`：逐个 start → prepare → execute → finalize → end。
@@ -1915,8 +1937,7 @@ async fn execute_tool_calls(
 /// `Immediate` 结果（未知工具、校验失败、被拦截、abort）不执行工具、没有 `durationMs`，
 /// 也不会调用 `afterToolCall`。
 ///
-/// 每处理完一个调用检查一次取消：已取消就 `break`，剩余调用既不会产生结果消息，也不会
-/// 进入 `terminate` 的判定（`finalized_calls` 只包含已收尾的调用）。
+/// 每次准备调用前检查取消；剩余调用由批次入口补写结果消息。
 async fn execute_tool_calls_sequential(
     current_context: &AgentContext,
     assistant_message: &mut AssistantMessage,
@@ -1929,6 +1950,9 @@ async fn execute_tool_calls_sequential(
     let mut messages: Vec<ToolResultMessage> = Vec::new();
 
     for &content_index in tool_call_indices {
+        if is_aborted(&signal) {
+            break;
+        }
         // `tool_execution_start` 在准备之前发出：`args` 是尚未被 `prepareArguments` 改写的对象。
         let start_call = tool_call_at(assistant_message, content_index);
         emit(AgentEvent::ToolExecutionStart {
@@ -1982,10 +2006,6 @@ async fn execute_tool_calls_sequential(
         emit_tool_result_message(&tool_result_message, emit).await;
         finalized_calls.push(finalized);
         messages.push(tool_result_message);
-
-        if is_aborted(&signal) {
-            break;
-        }
     }
 
     ExecutedToolCallBatch {
@@ -2030,6 +2050,9 @@ async fn execute_tool_calls_parallel(
     // 预检阶段：顺序地 start + prepare；立即结果（未知工具、校验失败、被拦截、已 abort）
     // 在这里就发出 tool_execution_end。
     for &content_index in tool_call_indices {
+        if is_aborted(&signal) {
+            break;
+        }
         let start_call = tool_call_at(assistant_message, content_index);
         emit(AgentEvent::ToolExecutionStart {
             tool_call_id: start_call.id.clone(),
@@ -2062,15 +2085,9 @@ async fn execute_tool_calls_parallel(
                 };
                 emit_tool_execution_end(&finalized, emit).await;
                 entries.push(ParallelEntry::Immediate(Box::new(finalized)));
-                if is_aborted(&signal) {
-                    break;
-                }
             }
             prepared @ PreparedToolCall::Prepared { .. } => {
                 entries.push(ParallelEntry::Deferred(Box::new(prepared)));
-                if is_aborted(&signal) {
-                    break;
-                }
             }
         }
     }
@@ -2756,6 +2773,22 @@ async fn emit_tool_result_message(message: &ToolResultMessage, emit: &AgentEvent
         message: AgentMessage::Standard(Message::ToolResult(message.clone())),
     })
     .await;
+}
+
+/// 为未开始执行的调用补写一条错误结果。
+async fn emit_skipped_tool_result(
+    tool_call: AgentToolCall,
+    error: impl Into<String>,
+    emit: &AgentEventSink,
+) -> ToolResultMessage {
+    let result = create_tool_result_message(&FinalizedToolCallOutcome {
+        tool_call,
+        result: create_error_tool_result(error),
+        is_error: true,
+        duration_ms: None,
+    });
+    emit_tool_result_message(&result, emit).await;
+    result
 }
 
 /// 是否已取消：`None` 视为未取消；`Some` 时读取共享令牌（可能被其它任务取消）。

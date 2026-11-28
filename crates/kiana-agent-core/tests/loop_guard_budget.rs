@@ -347,7 +347,19 @@ async fn consecutive_bash_calls_warn_at_three_and_stop_at_five() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(requests.len(), 5);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert!(tool_result_messages(&events) >= 3);
+    assert_eq!(tool_result_messages(&events), 5);
+    let last_result = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            AgentEvent::MessageEnd {
+                message: AgentMessage::Standard(Message::ToolResult(result)),
+            } => Some(result),
+            _ => None,
+        })
+        .expect("synthetic tool result");
+    assert_eq!(last_result.tool_call_id, "call-bash");
+    assert!(last_result.is_error);
     // 第 3 次调用产生的 reminder 出现在第 4 次请求末尾。
     assert!(last_message_text(&requests[3]).contains("loop-guard"));
 }
@@ -487,6 +499,39 @@ async fn max_turns_three_produces_exactly_three_assistant_turns_then_turn_capped
 }
 
 #[tokio::test]
+async fn budget_stop_before_first_request_closes_the_open_turn() {
+    let budget = budget_handle(BudgetConfig::new().with_max_wall_clock(std::time::Duration::ZERO));
+    let config = base_config().with_budget(budget.clone());
+    let requests = Requests::default();
+    let stream_fn = scripted_stream(Script::default(), requests.clone());
+    let (result, events) = run(AgentContext::default(), config, stream_fn).await;
+
+    assert_eq!(result.unwrap(), vec![user_message("go")]);
+    assert!(requests.lock().unwrap().is_empty());
+    let lifecycle: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::AgentStart
+                    | AgentEvent::TurnStart
+                    | AgentEvent::TurnEnd { .. }
+                    | AgentEvent::AgentEnd { .. }
+            )
+        })
+        .collect();
+    assert!(matches!(
+        lifecycle.as_slice(),
+        [AgentEvent::AgentStart, AgentEvent::TurnStart, AgentEvent::TurnEnd { message, tool_results }, AgentEvent::AgentEnd { .. }]
+            if tool_results.is_empty() && message.as_assistant().is_some_and(|m| m.stop_reason == StopReason::TimeCapped)
+    ));
+    assert_eq!(
+        budget.lock().unwrap().stop_reason(),
+        Some(BudgetStopReason::TimeCapped)
+    );
+}
+
+#[tokio::test]
 async fn token_budget_forces_final_turn_without_tools() {
     let calls = Arc::new(AtomicUsize::new(0));
     let context = AgentContext {
@@ -497,7 +542,14 @@ async fn token_budget_forces_final_turn_without_tools() {
         )]),
     };
     let budget = budget_handle(BudgetConfig::new().with_max_tokens(100));
-    let config = base_config().with_budget(budget.clone());
+    let guard = Arc::new(Mutex::new(LoopGuard::new(LoopGuardConfig {
+        soft_tool_calls_per_turn: 2,
+        hard_tool_call_multiplier: 1,
+        ..Default::default()
+    })));
+    let config = base_config()
+        .with_budget(budget.clone())
+        .with_loop_guard(guard.clone());
     let script: Script = Arc::new(Mutex::new(VecDeque::from(vec![
         assistant(
             vec![tool_call("bash", json!({"command": "step 1"}))],
@@ -509,7 +561,14 @@ async fn token_budget_forces_final_turn_without_tools() {
             StopReason::ToolUse,
             60,
         ),
-        assistant(vec![text_block("final answer")], StopReason::Stop, 5),
+        assistant(
+            vec![
+                tool_call("bash", json!({"command": "must not run"})),
+                tool_call("read", json!({"path": "must not read"})),
+            ],
+            StopReason::ToolUse,
+            5,
+        ),
     ])));
     let requests: Requests = Arc::new(Mutex::new(Vec::new()));
     let stream_fn = scripted_stream(script, requests.clone());
@@ -522,6 +581,27 @@ async fn token_budget_forces_final_turn_without_tools() {
     assert!(last_message_text(&requests[2]).contains("budget-exhausted"));
     // 最后一轮请求里没有任何可用工具。
     assert!(get_current_tools(requests[2].as_context().messages.as_slice()).is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(guard.lock().unwrap().stopped().is_none());
+    let [
+        ..,
+        AgentEvent::TurnEnd { tool_results, .. },
+        AgentEvent::AgentEnd { .. },
+    ] = events.as_slice()
+    else {
+        panic!("budget should close the turn and run");
+    };
+    assert_eq!(tool_results.len(), 2);
+    for result in tool_results {
+        assert!(result.is_error);
+        assert!(events.windows(2).any(|pair| matches!(
+            pair,
+            [
+                AgentEvent::MessageStart { message: AgentMessage::Standard(Message::ToolResult(start)) },
+                AgentEvent::MessageEnd { message: AgentMessage::Standard(Message::ToolResult(end)) }
+            ] if start == result && end == result
+        )));
+    }
     // final turn 的 assistant 消息以精确的 cap 变体收尾；rawStopReason 保留同一原因的
     // camelCase 文本，供只读字符串的消费方使用。
     let last_assistant = events

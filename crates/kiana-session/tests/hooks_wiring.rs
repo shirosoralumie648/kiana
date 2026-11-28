@@ -984,6 +984,150 @@ async fn post_compact_additional_context_reaches_the_next_request() {
     .await;
 }
 
+const SESSION_START_CONTEXT_SCRIPT: &str = concat!(
+    "#!/bin/sh\ncat >/dev/null\n",
+    "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",",
+    "\"additionalContext\":\"queued hook context\"}}'\n",
+);
+
+fn session_start_context_settings() -> Value {
+    settings_with_hooks(
+        json!({
+            "SessionStart": [{
+                "hooks": [{"type": "command", "command": "sh .hook-session.sh"}]
+            }]
+        }),
+        Some(json!({"mode": "bypass"})),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn overflow_compaction_keeps_hook_and_recovery_context_in_the_request() {
+    use std::sync::{Arc, Mutex};
+
+    use kiana_ai::providers::faux::FauxModelDefinition;
+    use kiana_ai::types::{Usage, UserContent, UserMessage, UserRole};
+    use kiana_compaction::compaction::CompactionResult;
+    use kiana_ext_api::events::{
+        CompactionReason, ExtensionEvent, ExtensionEventKind, ExtensionEventResult,
+        SessionBeforeCompactResult, SessionEvent,
+    };
+    use kiana_session::agent_session::AgentSessionEvent;
+
+    run(async {
+        let mut settings = session_start_context_settings();
+        settings["compaction"] = json!({"keepRecentTokens": 1, "reserveTokens": 0});
+        let harness = create_harness(HarnessOptions {
+            settings: Some(settings_from_json(settings)),
+            provider: Some("overflow-attachment-test".to_string()),
+            models: Some(vec![FauxModelDefinition {
+                id: "overflow-window".to_string(),
+                context_window: Some(8_192),
+                max_tokens: Some(512),
+                ..Default::default()
+            }]),
+            initial_active_tool_names: Some(Vec::new()),
+            extension_factories: vec![common::factory(|kiana| {
+                let _ = kiana.on(
+                    ExtensionEventKind::SessionBeforeCompact,
+                    common::standard(|event, _ctx| {
+                        Box::pin(async move {
+                            let ExtensionEvent::Session(SessionEvent::BeforeCompact(before)) =
+                                event
+                            else {
+                                return Ok(None);
+                            };
+                            Ok(Some(ExtensionEventResult::SessionBeforeCompact(
+                                SessionBeforeCompactResult {
+                                    cancel: None,
+                                    compaction: Some(CompactionResult {
+                                        summary: "overflow summary".to_string(),
+                                        first_kept_entry_id: before
+                                            .preparation
+                                            .first_kept_entry_id
+                                            .clone(),
+                                        tokens_before: before.preparation.tokens_before,
+                                        estimated_tokens_after: None,
+                                        usage: None,
+                                        details: Some(json!({})),
+                                    }),
+                                },
+                            )))
+                        })
+                    }),
+                );
+            })],
+            ..Default::default()
+        })
+        .await;
+        std::fs::write(
+            harness.temp_dir.path().join(".hook-session.sh"),
+            SESSION_START_CONTEXT_SCRIPT,
+        )
+        .expect("write hook script");
+        harness.session.run_session_start_hook("startup").await;
+
+        harness.append_session_message(AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text("old prompt".to_string()),
+            timestamp: 1,
+        })));
+        let mut assistant = faux_assistant_message("old reply", Default::default());
+        let model = harness.agent.model();
+        assistant.provider = model.provider;
+        assistant.model = model.id;
+        assistant.usage = Usage {
+            input: 10,
+            total_tokens: 10,
+            ..Default::default()
+        };
+        harness.append_session_message(AgentMessage::Standard(Message::Assistant(assistant)));
+        // 把大段输入放在最近的用量记录之后，使超窗发生在请求预检阶段。
+        harness.append_session_message(AgentMessage::Standard(Message::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Text("old oversized history ".repeat(2_500)),
+            timestamp: 2,
+        })));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        harness.set_responses(vec![capturing_factory(Arc::clone(&captured), "done")]);
+
+        harness
+            .session
+            .prompt("new prompt".to_string(), PromptOptions::default())
+            .await
+            .expect("prompt");
+        let compactions = harness.events_of_type("compaction_end");
+        assert!(
+            compactions.iter().any(|event| matches!(
+                event,
+                AgentSessionEvent::CompactionEnd {
+                    reason: CompactionReason::Overflow,
+                    result: Some(result),
+                    ..
+                } if result.summary == "overflow summary"
+            )),
+            "overflow compaction did not commit: {compactions:?}"
+        );
+        let requests = captured.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("expected one model request, got {}", requests.len());
+        };
+        assert!(
+            request.contains("overflow summary"),
+            "missing compaction summary"
+        );
+        assert!(request.contains("<hook-context ") && request.contains("queued hook context"));
+        assert!(
+            request.contains("<post-compaction-recovery "),
+            "missing recovery attachment"
+        );
+        assert!(!request.contains("old oversized history"));
+        harness.cleanup();
+    })
+    .await;
+}
+
 /// HTTP hook 白名单从 settings 读取：不在白名单内的 URL 在 I/O 前被拒绝。
 #[tokio::test]
 async fn http_hook_url_allowlist_is_read_from_settings() {

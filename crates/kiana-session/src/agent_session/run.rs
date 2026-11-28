@@ -500,6 +500,9 @@ impl Core {
             on_started();
         }
         lock(&self.pending_tool_names).clear();
+        if let Some(guard) = self.agent.loop_guard() {
+            lock(&guard).reset_for_new_run();
+        }
 
         let run = async {
             self.agent

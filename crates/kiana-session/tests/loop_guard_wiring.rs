@@ -1,15 +1,16 @@
 //! 第 8 周共享接线：`CreateAgentSessionOptions` 的 loop guard / budget 必须落到
 //! `AgentOptions` 并可从 `AgentSession::agent()` 读回。
 //!
-//! 完整的检测/硬停/预算行为在 `kiana-agent-core` 的 `loop_guard_budget` 测试里覆盖；
-//! 这里只验证会话工厂的透传，不重复实现 agent loop。
+//! 验证会话工厂透传配置、硬停后的 JSONL 配对，以及下一条用户输入能继续运行。
 
 mod session_support;
 
 use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::budget::BudgetConfig;
-use kiana_agent_core::loop_guard::{LoopGuard, LoopGuardConfig};
+use kiana_agent_core::loop_guard::{
+    DetectorThreshold, LoopDetectorKind, LoopGuard, LoopGuardConfig,
+};
 use kiana_ai::providers::mock::{MockLlmAdmin, MockResponse, MockStep, MockTrajectory};
 use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelRuntime, ModelsPathOption};
@@ -73,13 +74,16 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
         let fixture = sdk_fixture(None).await;
         let admin = MockLlmAdmin::new();
         let mut trajectory = MockTrajectory::new();
-        for _ in 0..5 {
+        for index in 0..5 {
             let arguments = [("command".to_string(), json!("true"))]
                 .into_iter()
                 .collect::<serde_json::Map<_, _>>();
-            trajectory = trajectory.push(MockStep::Respond(MockResponse::tool_call(
-                "bash", arguments,
-            )));
+            let response = if index == 4 {
+                MockResponse::tool_calls(vec![("bash", arguments), ("read", Default::default())])
+            } else {
+                MockResponse::tool_call("bash", arguments)
+            };
+            trajectory = trajectory.push(MockStep::Respond(response));
         }
         trajectory = trajectory.then_text("done");
         admin.register("loop", trajectory);
@@ -106,10 +110,16 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
 
         let loader =
             empty_loader(&fixture.cwd, &fixture.agent_dir, &fixture.settings_manager).await;
-        let session_manager =
-            SessionManager::in_memory(&fixture.cwd, None, None).expect("in-memory session manager");
-        // 默认策略：第 3 次先 reminder，第 5 次硬停（`stop_on_detection` 保持 false）。
-        let loop_guard = Arc::new(Mutex::new(LoopGuard::new(LoopGuardConfig::default())));
+        let sessions = fixture.temp_dir.path().join("sessions");
+        let session_manager = SessionManager::create(&fixture.cwd, sessions.to_str(), None)
+            .expect("file-backed session manager");
+        // 让相同调用在第五条 assistant 消息中熔断，覆盖从未开始执行的整批调用。
+        let loop_guard = Arc::new(Mutex::new(LoopGuard::new(
+            LoopGuardConfig::default().with_threshold(
+                LoopDetectorKind::ShellStagnation,
+                DetectorThreshold::new(10, 15),
+            ),
+        )));
         let created = create_agent_session(CreateAgentSessionOptions {
             cwd: Some(fixture.cwd.clone()),
             agent_dir: Some(fixture.agent_dir.clone()),
@@ -126,22 +136,19 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
 
         // `Agent::execute_run` 会把 `LoopDetected` 合成为一条 assistant 失败消息（run
         // 可能同步返回 Ok），因此错误断言读 transcript，而不是只看 `prompt` 的返回值。
-        let _ = created
+        created
             .session
             .prompt("repeat".to_string(), PromptOptions::default())
-            .await;
+            .await
+            .expect("first prompt");
         let stopped = loop_guard
             .lock()
             .unwrap()
             .stopped()
             .cloned()
             .expect("loop guard should hard-stop at the fifth identical call");
-        // 具体检测器取决于输出是否变化（相同输出会先触发 shell stagnation）；
-        // 这里只要求“重复动作被检测并硬停”。
-        assert!(
-            stopped.count >= 3 && !stopped.message.is_empty(),
-            "unexpected detection: {stopped:?}"
-        );
+        assert_eq!(stopped.kind, LoopDetectorKind::ConsecutiveToolCalls);
+        assert_eq!(stopped.count, 5);
         let error_message =
             created
                 .session
@@ -172,6 +179,56 @@ async fn repeated_tool_calls_trigger_reminder_then_hard_stop() {
                 .map(|request| request.prompt_text.clone())
                 .collect::<Vec<_>>()
         );
+        let file = created.session.session_file().expect("session file");
+        let raw = std::fs::read_to_string(file).expect("read session JSONL");
+        let mut pending = std::collections::HashSet::new();
+        let mut skipped = 0;
+        for line in raw.lines() {
+            let entry: serde_json::Value = serde_json::from_str(line).expect("session entry");
+            let message = &entry["message"];
+            match message["role"].as_str() {
+                Some("assistant") => {
+                    assert!(pending.is_empty(), "unpaired tool calls: {pending:?}");
+                    for block in message["content"].as_array().expect("assistant content") {
+                        if block["type"] == "toolCall" {
+                            let id = block["id"].as_str().expect("tool call id");
+                            assert!(pending.insert(id.to_owned()));
+                        }
+                    }
+                }
+                Some("toolResult") => {
+                    let id = message["toolCallId"].as_str().expect("tool result id");
+                    assert!(pending.remove(id), "unexpected tool result: {id}");
+                    if message["isError"] == true
+                        && message["content"][0]["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("loop detected"))
+                    {
+                        skipped += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(pending.is_empty(), "unpaired tool calls: {pending:?}");
+        assert_eq!(skipped, 2);
+
+        created
+            .session
+            .prompt("try again".to_string(), PromptOptions::default())
+            .await
+            .expect("second prompt");
+        let messages = created.session.messages();
+        let assistant = messages
+            .last()
+            .and_then(|message| message.as_assistant())
+            .expect("second prompt assistant response");
+        assert_eq!(assistant.stop_reason, kiana_ai::types::StopReason::Stop);
+        assert_eq!(
+            kiana_ai::utils::text::content_text_assistant(&assistant.content, "\n"),
+            "done",
+        );
+        assert!(loop_guard.lock().unwrap().stopped().is_none());
         created.session.dispose();
         fixture.cleanup();
     })
@@ -253,7 +310,6 @@ async fn defaults_keep_loop_guard_and_budget_disabled() {
 // 深度修复：shipped CLI 的 services 入口必须能从 settings 启用 loop guard / 预算
 // ---------------------------------------------------------------------------
 
-use kiana_agent_core::loop_guard::LoopDetectorKind;
 use kiana_session::agent_session_services::{
     AgentSessionServices, CreateAgentSessionFromServicesOptions, create_agent_session_from_services,
 };

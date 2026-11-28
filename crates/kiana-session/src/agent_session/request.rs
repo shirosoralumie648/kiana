@@ -123,7 +123,7 @@ impl Core {
     fn attach_recovery_context(
         &self,
         context: &mut AgentContext,
-        model: Option<&Model>,
+        model: &Model,
         current_work: Option<crate::subagent::WorkId>,
         current_work_uid: Option<&str>,
     ) {
@@ -149,8 +149,7 @@ impl Core {
         }
         // 脚本化测试 provider 的窗口只驱动阈值判定，不执行 provider 侧预算；注入附件
         // 会改变脚本轨迹的 usage/overflow 判定。真实 provider 才注入。
-        if model.is_some_and(|model| model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER)
-        {
+        if model.provider == kiana_ai::providers::faux::DEFAULT_PROVIDER {
             return;
         }
         let mut candidate = context.clone();
@@ -163,11 +162,9 @@ impl Core {
                 content: UserContent::Text(attachment.text),
                 timestamp: now_ms(),
             })));
-        if let Some(model) = model {
-            let transcript = transcript_for_context(&candidate);
-            if precheck_input_with_defaults(&transcript, model).is_err() {
-                return;
-            }
+        let transcript = transcript_for_context(&candidate);
+        if precheck_input_with_defaults(&transcript, model).is_err() {
+            return;
         }
         *context = candidate;
     }
@@ -239,7 +236,6 @@ impl Core {
             }
         };
         context.messages = refreshed.messages.clone();
-        self.attach_pending_memory_overlays(context);
         let transcript = transcript_for_context(context);
         match precheck_input_with_defaults(&transcript, model) {
             Ok(_) => (None, Some(refreshed)),
@@ -259,6 +255,17 @@ impl Core {
         request: kiana_agent_core::types::PrepareRequestContext,
         signal: Option<CancellationToken>,
         previous_prepare: Option<kiana_agent_core::types::PrepareRequestFn>,
+    ) -> Option<kiana_agent_core::types::AgentRequestUpdate> {
+        self.prepare_request_with_model(request, signal, previous_prepare, Self::current_model)
+            .await
+    }
+
+    async fn prepare_request_with_model(
+        &self,
+        request: kiana_agent_core::types::PrepareRequestContext,
+        signal: Option<CancellationToken>,
+        previous_prepare: Option<kiana_agent_core::types::PrepareRequestFn>,
+        current_model: fn(&Self) -> Option<Model>,
     ) -> Option<kiana_agent_core::types::AgentRequestUpdate> {
         // P2：本请求必须先通过作用域门禁；失败时零 provider 请求。
         self.refresh_work_scope().await;
@@ -302,7 +309,7 @@ impl Core {
                 let model = previous
                     .as_ref()
                     .and_then(|update| update.model.clone())
-                    .or_else(|| self.current_model());
+                    .or_else(|| current_model(self));
                 let thinking_level = previous
                     .as_ref()
                     .and_then(|update| update.thinking_level)
@@ -320,20 +327,6 @@ impl Core {
         };
         let (previous, mut context, projection, mut scoped, model, thinking_level, failed) =
             prepare(request.context, signal.clone(), failed).await;
-        // 压缩后的 hidden context：作为 system 消息注入本次请求副本，不写入会话、
-        // 不伪造 tool result；放不进模型窗口时丢弃（避免恢复附件本身触发 overflow）。
-        // 虚拟模型要等路由到物理模型后再按实际窗口判断。
-        if model.as_ref().is_none_or(|model| !is_virtual_model(model)) {
-            self.attach_hook_contexts(&mut context);
-            self.attach_recovery_context(
-                &mut context,
-                model.as_ref(),
-                scoped.work_id,
-                scoped.work_uid.as_deref(),
-            );
-        }
-        // 召回消息不在 canonical projection 里；每次重建请求都要重新附加。
-        self.attach_pending_memory_overlays(&mut context);
         let Some(model) = model else {
             return previous;
         };
@@ -347,17 +340,18 @@ impl Core {
             }
             if let Some(error) = fit_error {
                 *lock(&self.pending_stream_error) = Some(error);
+            } else {
+                self.attach_hook_contexts(&mut context);
+                self.attach_recovery_context(
+                    &mut context,
+                    &model,
+                    scoped.work_id,
+                    scoped.work_uid.as_deref(),
+                );
+                self.attach_pending_memory_overlays(&mut context);
+                self.attach_active_work_context(&mut context, scoped.work_id)
+                    .await;
             }
-            self.attach_hook_contexts(&mut context);
-            self.attach_recovery_context(
-                &mut context,
-                Some(&model),
-                scoped.work_id,
-                scoped.work_uid.as_deref(),
-            );
-            self.attach_pending_memory_overlays(&mut context);
-            self.attach_active_work_context(&mut context, scoped.work_id)
-                .await;
             self.record_context_revision(&scoped, &context);
             return Some(kiana_agent_core::types::AgentRequestUpdate {
                 context: Some(context),
@@ -455,17 +449,18 @@ impl Core {
         }
         if let Some(error) = fit_error {
             *lock(&self.pending_stream_error) = Some(error);
+        } else {
+            self.attach_hook_contexts(&mut context);
+            self.attach_recovery_context(
+                &mut context,
+                &route.model,
+                scoped.work_id,
+                scoped.work_uid.as_deref(),
+            );
+            self.attach_pending_memory_overlays(&mut context);
+            self.attach_active_work_context(&mut context, scoped.work_id)
+                .await;
         }
-        self.attach_hook_contexts(&mut context);
-        self.attach_recovery_context(
-            &mut context,
-            Some(&route.model),
-            scoped.work_id,
-            scoped.work_uid.as_deref(),
-        );
-        self.attach_pending_memory_overlays(&mut context);
-        self.attach_active_work_context(&mut context, scoped.work_id)
-            .await;
         self.record_context_revision(&scoped, &context);
         Some(kiana_agent_core::types::AgentRequestUpdate {
             context: Some(context),
@@ -506,5 +501,68 @@ impl Core {
         };
         self.attach_pending_memory_overlays(&mut next);
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+    use kiana_agent_core::types::{AgentRequestUpdate, PrepareRequestContext, PrepareRequestFn};
+    use kiana_ai::auth::credential_store::InMemoryCredentialStore;
+    use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelsPathOption};
+
+    #[tokio::test]
+    async fn request_without_a_model_keeps_queued_hook_context() {
+        let dir = tempfile::tempdir().expect("session directory");
+        let cwd = dir.path().to_str().expect("UTF-8 directory").to_owned();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+                    credentials: Some(Arc::new(InMemoryCredentialStore::new())),
+                    models_path: ModelsPathOption::Disabled,
+                    refresh_on_create: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("model runtime");
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.clone()),
+                    agent_dir: Some(cwd.clone()),
+                    model: Some(Model::default()),
+                    model_runtime: Some(runtime),
+                    settings_manager: Some(SettingsManager::in_memory(Default::default())),
+                    session_manager: Some(
+                        SessionManager::in_memory(&cwd, None, None).expect("session manager"),
+                    ),
+                    no_tools: Some(NoTools::All),
+                    ..Default::default()
+                })
+                .await
+                .expect("session")
+                .session;
+                let core = &session.core;
+                let hook = "<hook-context>queued hook context</hook-context>";
+                lock(&core.pending_hook_contexts).push(hook.to_owned());
+                let previous: PrepareRequestFn =
+                    Arc::new(|_, _| Box::pin(async { Some(AgentRequestUpdate::default()) }));
+                let update = core
+                    .prepare_request_with_model(
+                        PrepareRequestContext {
+                            context: AgentContext::default(),
+                            model: core.agent.model(),
+                            thinking_level: core.agent.thinking_level(),
+                        },
+                        None,
+                        Some(previous),
+                        |_| None,
+                    )
+                    .await
+                    .expect("previous prepare update");
+                assert!(update.model.is_none() && update.context.is_none());
+                assert_eq!(*lock(&core.pending_hook_contexts), [hook]);
+                session.dispose();
+            })
+            .await;
     }
 }

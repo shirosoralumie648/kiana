@@ -94,6 +94,7 @@
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
+use kiana_ai::http::reqwest_client::ReqwestHttpClient;
 use reqwest::redirect::Policy;
 use reqwest::{Client, ClientBuilder, Proxy, Url};
 
@@ -271,8 +272,14 @@ pub fn configure_http_dispatcher(timeout_ms: i64) -> Result<(), HttpDispatcherEr
     let mut guard = slot
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ReqwestHttpClient::set_default_read_timeout(read_timeout);
     *guard = Some(Arc::new(client));
     Ok(())
+}
+
+/// 当前配置的空闲读超时，供需要自行处理响应解压的客户端使用。
+pub fn http_idle_read_timeout() -> Option<Duration> {
+    ReqwestHttpClient::default_read_timeout()
 }
 
 /// `shared_http_client()`：进程级共享 client（首次调用时惰性构造默认配置）。

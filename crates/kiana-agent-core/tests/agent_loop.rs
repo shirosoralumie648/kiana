@@ -4689,6 +4689,12 @@ async fn run_tool_call_with_an_aborted_signal_reports_operation_aborted() {
 /// 收尾（TS `prepareToolCall` 在钩子返回后的 abort 检查），工具不再执行。
 #[tokio::test]
 async fn aborting_during_before_tool_call_short_circuits_the_tool() {
+    for mode in [ToolExecutionMode::Sequential, ToolExecutionMode::Parallel] {
+        assert_aborted_batch_completes_tool_pairs(mode).await;
+    }
+}
+
+async fn assert_aborted_batch_completes_tool_pairs(mode: ToolExecutionMode) {
     let executed = Arc::new(AtomicBool::new(false));
     let executed_for_tool = executed.clone();
     let tool = agent_tool(
@@ -4703,6 +4709,7 @@ async fn aborting_during_before_tool_call_short_circuits_the_tool() {
         }),
     );
     let mut config = base_config();
+    config.tool_execution = Some(mode);
     config.before_tool_call = Some(Arc::new(|_context, signal| {
         Box::pin(async move {
             if let Some(signal) = signal {
@@ -4717,11 +4724,16 @@ async fn aborting_during_before_tool_call_short_circuits_the_tool() {
     let stream_fn = stream_fn_with(move |_model, _context, _options| {
         if calls_for_fn.fetch_add(1, Ordering::SeqCst) == 0 {
             done_stream(create_assistant_message(
-                vec![AssistantContentBlock::ToolCall(tool_call(
-                    "tool-1",
-                    "echo",
-                    serde_json::json!({ "value": "hello" }),
-                ))],
+                ["tool-1", "tool-2", "tool-3"]
+                    .into_iter()
+                    .map(|id| {
+                        AssistantContentBlock::ToolCall(tool_call(
+                            id,
+                            "echo",
+                            serde_json::json!({ "value": "hello" }),
+                        ))
+                    })
+                    .collect(),
                 StopReason::ToolUse,
             ))
         } else {
@@ -4745,6 +4757,15 @@ async fn aborting_during_before_tool_call_short_circuits_the_tool() {
     let events = collect_events(&stream).await;
 
     assert!(!executed.load(Ordering::SeqCst));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let starts: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolExecutionStart { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, ["tool-1"]);
     let (is_error, result) = events
         .iter()
         .find_map(|event| match event {
@@ -4756,4 +4777,24 @@ async fn aborting_during_before_tool_call_short_circuits_the_tool() {
         .expect("tool_execution_end");
     assert!(is_error);
     assert_eq!(result["content"][0]["text"], "Operation aborted");
+    let results: Vec<_> = events
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [
+                AgentEvent::MessageStart {
+                    message: AgentMessage::Standard(Message::ToolResult(start)),
+                },
+                AgentEvent::MessageEnd {
+                    message: AgentMessage::Standard(Message::ToolResult(end)),
+                },
+            ] if start == end && end.is_error => Some(end.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["tool-1", "tool-2", "tool-3"]);
+    assert!(matches!(
+        events.as_slice(),
+        [.., AgentEvent::TurnEnd { tool_results, .. }, AgentEvent::AgentEnd { .. }]
+            if tool_results.len() == 3
+    ));
 }
