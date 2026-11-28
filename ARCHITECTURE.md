@@ -79,25 +79,25 @@
 
 ### 2.1 分层（按最长路径）
 
-`[workspace.dependencies]` 里的 31 个 path 依赖构成 DAG（所有 crate 的 `Cargo.toml` 只引用
-`workspace = true` 的 path 依赖，因此这张图就是编译顺序）：
+33 个 workspace crate 的常规内部依赖构成 DAG。下图按最长依赖路径分层，测试依赖另见 §2.2。
 
 ```
-L 0  kiana-env        kiana-json        kiana-sandbox     kiana-telemetry
-L 1  kiana-ai         kiana-chord       kiana-codemode   kiana-lsp        kiana-mcp        kiana-tui
-L 2  kiana-agent-core kiana-durable
-L 3  kiana-core       kiana-env-client
-L 4  kiana-session-core  kiana-permissions
-L 5  kiana-compaction  kiana-config
-L 6  kiana-theme      kiana-hooks       kiana-memory
-L 7  kiana-ext-api     kiana-ui-kit
-L 8  kiana-export      kiana-tools
-L 9  kiana-extensions
-L10  kiana-builtin-extensions        kiana-resources
-L11  kiana-session
-L12  kiana-interactive kiana-rpc-print
-L13  kiana-coding-agent
-L14  kiana-evals
+L 0  kiana-env         kiana-json       kiana-memory      kiana-sandbox
+L 1  kiana-codemode    kiana-lsp        kiana-mcp         kiana-telemetry  kiana-tui
+L 2  kiana-ai          kiana-chord
+L 3  kiana-agent-core  kiana-durable
+L 4  kiana-core        kiana-env-client
+L 5  kiana-permissions kiana-session-core
+L 6  kiana-compaction  kiana-config     kiana-hooks
+L 7  kiana-theme
+L 8  kiana-ext-api     kiana-ui-kit
+L 9  kiana-export      kiana-tools
+L10  kiana-extensions
+L11  kiana-builtin-extensions           kiana-resources
+L12  kiana-session
+L13  kiana-interactive kiana-rpc-print
+L14  kiana-coding-agent
+L15  kiana-evals
 ```
 
 ### 2.2 边（每条边都有实际用途，不允许“顺手加依赖”）
@@ -109,43 +109,48 @@ kiana-codemode      -> kiana-json
 kiana-lsp           -> kiana-json
 kiana-mcp           -> kiana-json, kiana-sandbox
 kiana-tui           -> kiana-json
-kiana-agent-core    -> kiana-ai
-kiana-core          -> kiana-agent-core, kiana-ai, kiana-tui
+kiana-agent-core    -> kiana-ai, kiana-json, kiana-telemetry
+kiana-core          -> kiana-agent-core, kiana-ai, kiana-json, kiana-tui
 kiana-durable       -> kiana-ai, kiana-chord, kiana-codemode, kiana-json, kiana-telemetry
 kiana-env-client    -> kiana-chord, kiana-durable
-kiana-session-core  -> kiana-agent-core, kiana-ai, kiana-core
+kiana-session-core  -> kiana-agent-core, kiana-ai, kiana-core, kiana-json
 kiana-permissions   -> kiana-core, kiana-sandbox
-kiana-compaction    -> kiana-agent-core, kiana-ai, kiana-core, kiana-session-core
+kiana-compaction    -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-session-core
 kiana-config        -> kiana-agent-core, kiana-ai, kiana-core, kiana-json, kiana-permissions, kiana-sandbox, kiana-session-core, kiana-tui
-kiana-theme         -> kiana-config, kiana-core, kiana-tui
-kiana-ext-api       -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-session-core, kiana-theme, kiana-tui
+kiana-theme         -> kiana-config, kiana-core, kiana-json, kiana-tui
+kiana-ext-api       -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-json, kiana-session-core, kiana-theme, kiana-tui
 kiana-ui-kit        -> kiana-core, kiana-theme, kiana-tui
-kiana-export        -> kiana-ai, kiana-core, kiana-ext-api, kiana-session-core, kiana-theme, kiana-tui
-kiana-tools         -> kiana-agent-core, kiana-ai, kiana-core, kiana-ext-api, kiana-sandbox, kiana-session-core, kiana-theme, kiana-tui, kiana-ui-kit
-kiana-extensions    -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
+kiana-export        -> kiana-ai, kiana-core, kiana-ext-api, kiana-json, kiana-session-core, kiana-theme, kiana-tui
+kiana-tools         -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-json, kiana-lsp,
+                    kiana-sandbox, kiana-session-core, kiana-theme, kiana-tui, kiana-ui-kit
+kiana-extensions    -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-json, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
 kiana-builtin-extensions -> kiana-agent-core, kiana-ai, kiana-codemode, kiana-config, kiana-core, kiana-ext-api, kiana-extensions,
-                         kiana-json, kiana-mcp, kiana-session-core, kiana-theme, kiana-tools, kiana-tui, kiana-ui-kit
-kiana-resources     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-extensions, kiana-session-core,
-                    kiana-theme, kiana-tui
-kiana-session       -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-export, kiana-ext-api,
-                    kiana-extensions, kiana-hooks, kiana-json, kiana-memory, kiana-permissions, kiana-resources, kiana-session-core,
-                    kiana-theme, kiana-tools, kiana-tui
+                         kiana-json, kiana-mcp, kiana-sandbox, kiana-session-core, kiana-theme, kiana-tools, kiana-tui, kiana-ui-kit
+kiana-resources     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-extensions, kiana-json,
+                    kiana-permissions, kiana-session-core, kiana-theme, kiana-tui
+kiana-session       -> kiana-agent-core, kiana-ai, kiana-chord, kiana-compaction, kiana-config, kiana-core, kiana-durable,
+                    kiana-export, kiana-ext-api, kiana-extensions, kiana-hooks, kiana-json, kiana-memory, kiana-permissions,
+                    kiana-resources, kiana-sandbox, kiana-session-core, kiana-telemetry, kiana-theme, kiana-tools, kiana-tui
 kiana-hooks         -> kiana-json, kiana-permissions
 kiana-memory        -> （无 workspace 依赖）
 kiana-interactive   -> kiana-agent-core, kiana-ai, kiana-builtin-extensions, kiana-config, kiana-core, kiana-export, kiana-ext-api,
-                    kiana-extensions, kiana-permissions, kiana-resources, kiana-session, kiana-session-core, kiana-theme,
-                    kiana-tools, kiana-tui, kiana-ui-kit
-kiana-rpc-print     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-extensions, kiana-session,
-                    kiana-session-core, kiana-theme, kiana-tools, kiana-tui
+                    kiana-extensions, kiana-json, kiana-permissions, kiana-resources, kiana-session, kiana-session-core,
+                    kiana-theme, kiana-tools, kiana-tui, kiana-ui-kit
+kiana-rpc-print     -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-ext-api, kiana-extensions,
+                    kiana-json, kiana-session, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
 kiana-coding-agent  -> kiana-agent-core, kiana-ai, kiana-builtin-extensions, kiana-compaction, kiana-config, kiana-core,
-                    kiana-export, kiana-ext-api, kiana-extensions, kiana-interactive, kiana-resources, kiana-rpc-print,
-                    kiana-session, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
-kiana-evals         -> kiana-ai, kiana-coding-agent
+                    kiana-durable, kiana-export, kiana-ext-api, kiana-extensions, kiana-interactive, kiana-json, kiana-permissions,
+                    kiana-resources, kiana-rpc-print, kiana-sandbox, kiana-session, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
+kiana-evals         -> kiana-agent-core, kiana-ai, kiana-coding-agent, kiana-json, kiana-sandbox
 kiana-env           -> （无）
 kiana-json          -> （无）
 kiana-sandbox       -> （无）
-kiana-telemetry     -> （无）
+kiana-telemetry     -> kiana-json
 ```
+
+- `kiana-lsp` 是 workspace 成员，依赖 `kiana-json` 编解码 stdio JSON-RPC 帧。`kiana-tools` 依赖 `kiana-lsp` 提供语言服务器连接，并复用 workspace 的 `ignore` 处理 `.gitignore`。
+- `kiana-sandbox` 的依赖边为空指 workspace 内部边。常规第三方依赖复用 `thiserror`、`tokio` 和 Unix 的 `libc` 已有 pin，Seatbelt 使用系统 `sandbox-exec`。
+- `kiana-interactive` 和 `kiana-coding-agent` 均通过 `workspace = true` 使用 `kiana-memory` 作为 dev-dependency。`kiana-core` 的 TLS 集成测试同样通过 workspace 引用 `tokio-rustls = "=0.26.6"`。
 
 ### 2.3 与 TS 包图对照
 
@@ -587,12 +592,19 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 哈希输入版本由 `TrustHasher::HASH_VERSION` 固定为 v1。旧设置无需迁移，缺省值为空信任集合。
 配置与规范输入字段见 [Hooks](docs/hooks.md)。
 
+### 4.13 凭据存储 / TLS / 每请求模型参数透传（extra）/ fallback 与 fast mode
+
+- **凭据存储**。会话和 CLI 通过 `ConfiguredCredentialStore` 解析 `credentials.store`。`file` 是默认模式，使用 agent 目录的私有 `auth.json`。`keyring` 使用 macOS Keychain（`security`）或 Linux Secret Service（`secret-tool`）。`auto` 优先使用钥匙串，后端不可用时带诊断退回文件。`ephemeral` 将凭据保存在内存中。
+- **TLS**。`kiana-core::http_dispatcher` 的 TLS 解析器读取 `http.caFile` 追加信任根，由 `http.clientCert` 和 `http.clientKey` 配对配置 mTLS 身份。共享 client 以读空闲超时、代理配置及 TLS 文件指纹为复用条件，指纹包括文件路径、长度和内容摘要。配置变化且 client 创建成功后才替换共享实例。当前 CLI 启动入口仍调用使用默认 TLS 选项的 dispatcher。
+- **每请求参数**。provider 适配器从请求 `extra["fastMode"]` 读取 fast 意图。模型声明 `compat.supportsFastMode` 后，Anthropic Messages 发送 `speed: "fast"` 和 beta 头，OpenAI Responses 可映射为 `service_tier: "priority"`。SDK 将已配置的 `textVerbosity` 补入 `extra`，保留请求显式值。Responses 适配器经 API 和模型能力校验后构造 `text.verbosity`，支持 `low`、`medium` 和 `high`。
+- **模型回退**。`fallbackModels` 在当前运行回合内按声明顺序尝试，连续 3 次过载后选择下一可认证的候选，跳过重复和不可用项。会话下一回合从用户选择的模型开始。Durable generation 复用同一回退策略、过载判定和切换事件。两条路径向回退模型发送请求前从请求副本移除原模型的 thinking 块（含签名或 redacted 内容），保留历史消息。
+- **Fast mode**。`kiana-ai::api::fast_mode::FastModeRuntime` 表达 `Off`、`On`、`Cooldown` 三态，拒绝不支持 fast 的模型。其 429 策略在 `retry-after` 小于 20 秒时保持 fast 重试，否则进入至少 10 分钟的冷却，缺少时长时默认 30 分钟。收到 400 且消息含 `Fast mode is not enabled` 时，状态机会将本会话标为账号不可用。WP18 规定 529 交由模型回退处理。会话层 `agent_session/fast_mode.rs` 已接入 429/400/529 策略与请求注入，交互模式通过 `/fast` 暴露三态查询与切换。
+
 ---
 
 ## 5. 每个 crate 的模块树
 
-本节内容由骨架的实际文件生成（每行 `<文件>  <该文件的 TS 源与职责>`）。所有文件都已存在、
-参与 `cargo check`，实现时直接替换文件内容即可。
+本节记录模块的职责及对应的 TS 来源。后续工作包引入的 Rust 模块按其职责列出。
 
 映射规则（全部 crate 一致）：
 
@@ -667,11 +679,13 @@ api/classifier_shared.rs                 api/classifier-shared.ts。
 api/cloudflare.rs                        api/cloudflare.ts / api/cloudflare-ai-binding.ts。
 api/cloudflare_workers_ai_system_one.rs  api/cloudflare-workers-ai-system-one.ts。
 api/constrained_sampling.rs              api/constrained-sampling.ts。
+api/fast_mode.rs                         fast 能力门控、会话级状态与冷却策略。
 api/github_copilot_headers.rs            api/github-copilot-headers.ts。
 api/google_generative_ai.rs              api/google-generative-ai.ts。
 api/google_shared.rs                     api/google-shared.ts。
 api/google_vertex.rs                     api/google-vertex.ts。
 api/lazy.rs                              api/lazy.ts。
+api/text_verbosity.rs                    Responses 文本详细度、能力校验与诊断。
 api/llama_cpp_classify.rs                api/llama-cpp-classify.ts。
 api/mistral_conversations.rs             api/mistral-conversations.ts。
 api/mod.rs                               api 目录：每个 API 实现一个文件。
@@ -814,6 +828,40 @@ utils/typebox_helpers.rs                 utils/typebox-helpers.ts。
 utils/uuid.rs                            utils/uuid.ts。
 utils/validation.rs                      utils/validation.ts。
 utils/version.rs                         utils/version.ts。
+```
+
+#### `kiana-sandbox`
+
+```
+bwrap.rs                                      Linux bubblewrap 后端。
+env_policy.rs                                 沙箱子进程的环境白名单。
+error.rs                                      执行错误与诊断。
+execution_policy.rs                           文件和命令执行策略。
+landlock.rs                                   Linux Landlock 后端。
+lib.rs                                        后端与策略的公共接口。
+policy.rs                                     隔离策略、可写根和网络模式。
+relay.rs                                      沙箱进程执行状态中继。
+seatbelt/
+  mod.rs                                      macOS Seatbelt 后端入口。
+  profile.rs                                  将策略和路径参数转换为 SBPL。
+  args.rs                                     探测并构造 /usr/bin/sandbox-exec 命令。
+  seatbelt_base_policy.sbpl                   基础沙箱策略。
+  seatbelt_network_policy.sbpl                网络规则。
+  seatbelt_preferences_policy.sbpl            系统偏好访问规则。
+  seatbelt_read_only_platform_defaults.sbpl   平台默认只读路径。
+  tests.rs                                    策略生成与命令参数测试。
+spawn.rs                                      进程创建与执行辅助。
+```
+
+#### `kiana-lsp`（WP16）
+
+```
+lib.rs          stdio LSP 客户端的公开接口与错误类型。
+jsonrpc.rs      用 kiana_json 编解码带 Content-Length 的 JSON-RPC 帧。
+config.rs       服务器命令、扩展名路由和请求超时。
+client.rs       单个服务器进程的连接、请求、通知与取消。
+manager.rs      在 Tokio LocalSet 内按需启动并管理服务器生命周期。
+normalize.rs    将九种 LSP 操作的响应转成工具可消费的类型。
 ```
 
 #### `kiana-mcp`（阶段 1，9 文件）
@@ -1130,7 +1178,7 @@ frontmatter.rs       utils/frontmatter.ts。
 fs_watch.rs          utils/fs-watch.ts。
 git.rs               utils/git.ts。
 html.rs              utils/html.ts。
-http_dispatcher.rs   core/http-dispatcher.ts。
+http_dispatcher.rs   core/http-dispatcher.ts，含 TLS 选项解析和共享 client 指纹缓存。
 image_process.rs     utils/{image-process,image-convert,image-resize-core,image-resize,image-resize-worker,exif-orientation,photon,clipboard-image,tool-result-images}.ts。
 json.rs              utils/json.ts（stripJsonComments/stripBom）。
 lib.rs               coding-agent 基础层：config 路径/常量、utils/*、启动期基础设施。
@@ -1167,9 +1215,17 @@ usage_totals.rs       core/usage-totals.ts。
 virtual_models.rs     core/virtual-models.ts。
 ```
 
-#### `kiana-config`（阶段 3，36 文件）
+#### `kiana-config`（阶段 3，含凭据存储模块）
 
 ```
+auth/keyring/                平台钥匙串与配置驱动的凭据存储工厂。
+  mod.rs                     KeyringAuthStorage 和 ConfiguredCredentialStore。
+  auto.rs                    优先钥匙串、不可用时回退文件。
+  backend.rs                 平台接口、超时与错误分类。
+  cache.rs                   钥匙串快照缓存。
+  ephemeral.rs               进程内凭据存储。
+  linux_secret_tool.rs       Linux Secret Service 命令后端。
+  macos_security.rs          macOS Keychain 命令后端。
 auth/lock.rs                 `proper-lockfile` 等价物：目录锁 + 10×20 ms 同步重试 + Windows EPERM 额外重试。
 auth/mod.rs                  `core/{auth-storage,runtime-credentials,models-store}.ts` 的内部拆分。
 auth/models_store.rs         `FileModelsStore` / `InMemoryCodingAgentModelsStore`。
@@ -1254,9 +1310,10 @@ types.rs          core/extensions/types.ts（2308 行，唯一权威）。
 ui.rs             ExtensionUIContext 与对话框/组件工厂选项。
 ```
 
-#### `kiana-tools`（阶段 4，26 文件）
+#### `kiana-tools`（阶段 4，含 WP16 新增模块）
 
 ```
+apply_patch.rs          补丁解析、模型暴露门槛与文件写入。
 bash.rs                 core/tools/bash.ts。
 bash_executor.rs        core/bash-executor.ts。
 definition.rs           core/tools/tool-definition-wrapper.ts。
@@ -1267,9 +1324,13 @@ find.rs                 core/tools/find.ts。
 grep.rs                 core/tools/grep.ts。
 index.rs                core/tools/index.ts。
 lib.rs                  对应 ca-tools-compaction-export 的工具部分。
-ls.rs                   core/tools/ls.ts。
+ls.rs                   core/tools/ls.ts，含可配置条目上限。
+lsp.rs                  语言服务器工具、位置参数及 gitignore 结果过滤。
+notebook.rs             .ipynb 单元格和文本、图片输出渲染。
+notebook_edit.rs        单元格替换、插入与删除，校验先读后写并原子落盘。
 output_accumulator.rs   core/tools/output-accumulator.ts。
 path_utils.rs           core/tools/path-utils.ts。
+pdf.rs                  校验页码与文件头，用外部 Poppler 渲染。
 powershell.rs           core/tools/powershell.ts。
 read.rs                 core/tools/read.ts。
 render_utils.rs         core/tools/render-utils.ts。
@@ -1396,6 +1457,8 @@ agent_session/             core/agent-session.ts（4458 行）对应的会话目
   core_init.rs             实现 Core 的构造、会话访问与工作上下文管理。
   core_model.rs            管理 Core 的模型选择、thinking 级别、嵌套工具调用和会话统计。
   extension_api.rs         提供扩展绑定、资源扩展、重载和自动重试设置。
+  fallback_models.rs       会话与 durable 共用的过载判定、回退链和 thinking 清洗。
+  fast_mode.rs             会话级 fast mode 控制、请求注入与 429/400 恢复。
   helpers.rs               提供会话请求、消息与事件转换的自由函数，以及 Bash 执行选项。
   hooks.rs                 管理会话的 hook 运行器、事件输入、附加上下文与审计记录。
   navigation.rs            提供会话树导航、统计、上下文、导出和替换会话上下文。
@@ -1409,6 +1472,7 @@ agent_session/             core/agent-session.ts（4458 行）对应的会话目
   replaced_context.rs      实现会话替换后交给扩展的命令上下文。
   request.rs               提供模型选择、上下文容量检查和 prepareRequest 请求投影。
   run.rs                   处理 prompt、Agent 运行循环、取消、手动压缩与 Bash 结果记录。
+  sandbox_config.rs        汇总平台探测、设置和权限模式，解析生效沙箱策略。
   session_admin.rs         提供活动 Work、审批与会话名称等管理接口。
   session_controls.rs      提供会话生命周期、模型、thinking、队列模式和压缩控制。
   session_init.rs          构造 AgentSession，并装配运行时、扩展核心和工具状态。
@@ -1432,6 +1496,9 @@ agent_session_services.rs  core/agent-session-services.ts。
 context_command.rs         为 TUI 和文本 print 渲染 `/context [all]` 报告。
 index.rs                   core/index.ts 的会话层再导出面。
 lib.rs                     对应 ca-session：AgentSession、AgentSessionRuntime/Services、SDK 工厂。
+memory_config.rs           解析记忆开关、路径、限额和写入策略。
+memory_admin.rs            会话记忆的管理操作与输出格式。
+memory_wiring.rs           将存储、召回和提取绑定到会话。
 sdk.rs                     core/sdk.ts：createAgentSession（依赖 AgentSession，故放在此 crate 而非 kiana-resources）。
 durable_store.rs           background journal 与 Work 账本共用的 per-session durable 存储（目录命名、owner 标记、Session/Tx 提交）。
 subagent/                  子代理运行时、AgentDefinition 执行、Work envelope、durable Work 账本（work_store.rs）与顺序 stage 流水线（stages.rs）。
@@ -1471,7 +1538,7 @@ tool_search/mod.rs    `extensions/tool-search/`（2 个文件）。
 tool_search/tool.rs   extensions/tool-search/tool.ts。
 ```
 
-#### `kiana-interactive`（阶段 7，51 文件）
+#### `kiana-interactive`（阶段 7，含会话命令）
 
 ```
 assets/mod.rs                             modes/interactive/assets/。
@@ -1518,7 +1585,9 @@ components/user_message.rs                components/user-message.ts。
 components/user_message_selector.rs       components/user-message-selector.ts。
 external_editor.rs                        modes/interactive/external-editor.ts。
 index.rs                                  modes/index.ts 的交互侧再导出。
-interactive_mode.rs                       modes/interactive/interactive-mode.ts。
+interactive_mode.rs                       modes/interactive/interactive-mode.ts 的门面。
+interactive_mode/commands/fast.rs         /fast 命令与快速模式三态展示。
+interactive_mode/commands/memory.rs       /memory 命令与记忆管理对话。
 lib.rs                                    对应 ca-interactive-mode + ca-interactive-components。
 model_catalog_refresh.rs                  modes/interactive/model-catalog-refresh.ts。
 model_search.rs                           modes/interactive/model-search.ts。
@@ -1540,7 +1609,7 @@ rpc_mode.rs    modes/rpc/rpc-mode.ts。
 rpc_types.rs   modes/rpc/rpc-types.ts。
 ```
 
-#### `kiana-coding-agent`（阶段 8，22 文件）
+#### `kiana-coding-agent`（阶段 8，含 Web 工具）
 
 ```
 app.rs                   main.ts（1001 行）：启动编排、会话选择、模式分发、迁移调用。
@@ -1548,23 +1617,36 @@ bin/kiana-rpc.rs            `packages/coding-agent/src/rpc-entry.ts`（13 行）
 bun/mod.rs               `bun/**` 的等价启动逻辑（`bun/{cli,runtime-setup,restore-sandbox-env,sandbox-env-setup}.ts`；`quickjs-wasm.d.ts` 是类型垫片）。原生二进制下全部为 no-op，但 `restoreSandboxEnv` 的 `/proc/self/environ` 语义见 `spec/ca-cli.md` §2.20。
 cli/args.rs              `cli/args.ts`（479 行）：`Args` / `Diagnostic` / `parse_args` / `print_help` / thinking 校验。
 cli/auth_check.rs        `cli/auth-check.ts`：`checkProviderAuth` / `createAuthCheckModelRuntime`。
-cli/auth_command.rs      `cli/auth-command.ts`：`parseAuthCommand` / 文案 / `getAuthCredential`。
+cli/auth_command.rs      `cli/auth-command.ts`：`parseAuthCommand` / `status|login|logout` 参数与登出。
+cli/auth_status.rs       `AuthStatus` 值对象、15 稳定错误码与 `auth.json` 只读校验。
 cli/config_selector.rs   `cli/config-selector.ts`：`kiana config` 选择器。
 cli/credential_print.rs  `cli/credential-print.ts`：`print-api-key` / `print-bearer-token`。
 cli/file_processor.rs    `cli/file-processor.ts`：`@file` 参数处理。
 cli/initial_message.rs   `cli/initial-message.ts`：初始消息拼接。
 cli/list_models.rs       `cli/list-models.ts`：`--list-models` 表格。
-cli/mod.rs               `cli/**`（12 个文件）：参数解析、认证子命令、启动期 UI。
+cli/mod.rs               `cli/**`（15 个文件）：参数解析、认证子命令、启动期 UI。
 cli/project_trust.rs     `cli/project-trust.ts`：启动期 `ProjectTrustContext`（选择器版）。
 cli/session_picker.rs    `cli/session-picker.ts`：`--resume` 选择器。
 cli/setup.rs             `cli/setup.ts`（13 行）：`setupCli()`——进程标题、`KIANA_CODING_AGENT`/`AI_AGENT` 标记、HTTP dispatcher、警告抑制。
 cli/startup_ui.rs        `cli/startup-ui.ts`（253 行）：启动期 TUI、首次设置。
+credential_store_factory.rs  按生效设置构造 CLI 凭据存储。
 lib.rs                   对应 ca-cli：启动编排、参数解析、CLI 子命令、迁移、SDK 导出面；二进制 `kiana` 与 `kiana-rpc`。
 main.rs                  `packages/coding-agent/src/cli.ts`（6 行；bin.kiana = dist/bundle/cli.js）——只调 `setup_cli()` 与 `app::run`。
+memory_cli.rs            `kiana memory` 独立 CLI 子命令与稳定 JSON 输出。
 migrations.rs            migrations.ts。
 package_manager_cli.rs   package-manager-cli.ts：install/remove/update/list/config（kiana config 入口）。
 sdk_exports.rs           index.ts：SDK 公共导出面（498 行，只 re-export）。
 source_resolver.rs       experimental/source-resolver.ts。
+web/
+  mod.rs                 Web 工具和传输的公开入口。
+  cache.rs               进程内抓取 LRU 与 TTL。
+  fetch.rs               抓取编排、文本转换、响应上限与缓存。
+  http.rs                HTTP 传输、charset 解码与逐跳重定向处理。
+  markdown.rs            HTML 转 Markdown 和实体解码。
+  rules.rs               域权限辅助函数及预批准主机列表。
+  search.rs              搜索引擎适配、域过滤与引擎回退。
+  ssrf.rs                URL、DNS 和目标地址校验。
+  tools.rs               工具注册、搜索配额、可注入抽取器与二进制落盘。
 ```
 
 #### `kiana-evals`（阶段 8，7 文件）
@@ -2121,10 +2203,10 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 
 ## 附录 A：workspace pin 表
 
-`Cargo.toml` 的 `[workspace.dependencies]` 共 119 项（31 个 path crate + 88 个外部 crate），
-全部精确 pin（`=x.y.z`），2026-10-26 用 `cargo info` 校验并由 `cargo check --workspace` 实际解析。
-未被任何 crate 引用的条目是惰性的（Cargo 不解析），保留它们是为了后续阶段不必临时选版本。
+`Cargo.toml` 的 `[workspace.dependencies]` 是依赖版本真源，第三方依赖使用精确 pin（`=x.y.z`）。
+下表记录骨架期基线和后续工作包涉及的 pin。
 - WP05（shell runtime）无新增依赖；下方 pin 表无变化。
+- WP08 / WP11 / WP16 / WP18 的运行期第三方新增 pin 数为零。WP16 复用 workspace 的 `ignore` 和 `filetime`，PDF 渲染使用外部运行时 Poppler（`pdfinfo`、`pdftoppm`）。WP18 的 TLS 测试复用 workspace 与 `Cargo.lock` 已固定的 `tokio-rustls`。
 - WP10 项目指令复用已固定的 `globset`、`dirs` 和 `url`，无需增加第三方 pin。
 - WP17 MCP 治理复用 `kiana-sandbox` 的环境白名单。§2.2 列有 `kiana-mcp` 和 `kiana-config` 到 `kiana-sandbox` 的内部依赖边，第三方 pin 表无变化。
 
@@ -2154,10 +2236,12 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 | fancy-regex | 0.16.2 | — |
 | glob | 0.3.3 | — |
 | globset | 0.4.20 | — |
-| ignore | 0.4.33 | — |
+| ignore | 0.4.33 | LSP 工具的 gitignore 过滤复用 |
+| filetime | 0.2.29 | `kiana-tools` mtime 相关测试复用 |
 | semver | 1.0.27 | — |
 | tokio | 1.54.1 | rt, rt-multi-thread, macros, sync, time, process, io-util, fs, net, signal |
 | tokio-util | 0.7.20 | — |
+| tokio-rustls | 0.26.6 | default-features=false，`kiana-core` TLS 测试依赖 |
 | futures | 0.3.34 | — |
 | futures-core | 0.3.34 | — |
 | async-trait | 0.1.89 | — |
@@ -2235,8 +2319,8 @@ cargo test -p kiana-tui --features x11,native                 # 6 passed（nativ
 > 以免默认构建掩盖 feature 门控里的 dead code/未用依赖。
 
 骨架规模（2026-10-26 快照）：30 个 crate、756 个 `.rs` 文件、10,516 行（含注释与契约类型）；
-当前规模为 32 个 crate（新增 `kiana-hooks`、`kiana-memory`）；其中真正实现的
-跨 crate 契约约 6,800 行（`kiana-json` 约 2,300、`kiana-telemetry` 766、`kiana-ai` 的 `types.rs`/`error.rs`/
+当前 workspace 包含 33 个 crate（新增 `kiana-hooks`、`kiana-memory`、`kiana-lsp`）。
+骨架期已实现的跨 crate 契约约 6,800 行（`kiana-json` 约 2,300、`kiana-telemetry` 766、`kiana-ai` 的 `types.rs`/`error.rs`/
 `event_stream.rs`/`http/` 1,630、`kiana-tui` 的 `tui.rs`/`terminal_colors.rs`/`colors.rs`/`native/`
 约 1,100、`kiana-chord` 的 `wire.rs`/`errors.rs` 686、`kiana-mcp` 的 `jsonrpc.rs` 333、
 `kiana-agent-core/src/proxy.rs` 与 `kiana-ai/src/utils/streaming_json.rs` 约 480）。

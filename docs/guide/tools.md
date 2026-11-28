@@ -1,13 +1,13 @@
 # 内置工具
 
-本页讲什么：Kiana 内置工具（`read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls`）分别能做什么、默认哪些开启、如何用命令行与 `settings` 选择工具，以及工具审批与沙箱之间的关系。
+本页介绍 Kiana 内置工具的用途、默认激活条件，以及如何选择工具和配置审批。
 
 > 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），在编译期取自 `CARGO_PKG_VERSION`。本地产物目录 `dist/v0.1.0-alpha/` 只是目录名。
 
 ## 快速开始
 
 ```bash
-# 默认启动：read、bash、edit、write、grep、find、ls 七个内建工具处于激活状态
+# 默认启动包含 read、bash、edit、write、grep、find、ls、notebook_edit
 kiana
 
 # 只启用一组只读工具
@@ -34,7 +34,7 @@ kiana --no-builtin-tools
 
 | 工具 | 用途 | 默认激活 |
 | --- | --- | --- |
-| `read` | 读取文本文件或图片 | 是 |
+| `read` | 读取文本、图片、PDF 或 Jupyter Notebook | 是 |
 | `bash` | 在当前目录执行 shell 命令 | 是 |
 | `powershell` | 执行 PowerShell 命令（仅 Windows 可用） | 否 |
 | `edit` | 用精确文本替换编辑单个文件 | 是 |
@@ -42,8 +42,11 @@ kiana --no-builtin-tools
 | `grep` | 按正则或字面量搜索文件内容 | 是 |
 | `find` | 按 glob 模式查找文件 | 是 |
 | `ls` | 列出目录内容 | 是 |
+| `notebook_edit` | 修改 Jupyter Notebook 单元格 | 是，沿用默认工具集且未设置 `defaultTools` 时 |
+| `apply_patch` | 用补丁修改一个或多个文件 | 当前模型命中配置时替换 `edit` |
+| `lsp` | 查询语言服务器的符号、位置和调用关系 | 否 |
 
-没有 `defaultTools` 设置时，基础工具集为 `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls` 七个内建工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
+标准会话默认激活上表标为「是」的工具。`powershell` 不在默认集合，也不在 coding / read-only 工具组里，需要按名启用。
 
 `web_fetch` 与 `web_search` 不是内建工具，而是由 `web-tools` 内联扩展注册的扩展工具，默认激活规则见[Web 工具](#web-工具)。
 
@@ -106,9 +109,9 @@ kiana --tools +find,-bash
 
 规则：
 
-- 普通名单（`["read","bash"]`）整体替换内建默认集合，不继承 `read,bash,edit,write,grep,find,ls`。
+- 普通名单（`["read","bash"]`）整体替换内建默认集合，旧名单按所列工具继续生效。需要编辑 Notebook 时，在名单中加入 `notebook_edit`。
 - 空数组 `[]` 得到空的内建选择。
-- 只有 `+name` / `-name` 的列表从内建默认集合起步做增删。
+- 只有 `+name` / `-name` 的列表从基础名单起步。显式设置此类 `defaultTools` 时也可通过 `+notebook_edit` 加入 Notebook 编辑工具。
 - 配置分层合并时，项目层的普通名单替换全局名单；项目层只有修饰符时追加到继承来的名单之后。
 - `defaultTools` 的普通名单决定初始激活集合：列出的内建工具会替换内建默认集合，列出的扩展工具名也会被点名激活。没有列出的扩展工具是否激活仍由扩展自己的 `default_active` 决定（例如 `web_fetch` 在默认情况下仍会激活）。要一并关闭扩展工具，使用 `--exclude-tools` 或 `--no-tools`。
 - 例外：只要对应 MCP 服务器启用，且 `codemode`/`tool_search` 没有被工具过滤排除，内置 MCP 扩展会自动激活它们（前者可用 `mcp.json` 顶层 `autoEnableCodemode: false` 关闭），见 [MCP 服务器](mcp.md)。
@@ -119,7 +122,7 @@ kiana --tools +find,-bash
 
 | 输入 | 结果 |
 | --- | --- |
-| 未设置 | `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls` |
+| 未设置 | `read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`、`notebook_edit` |
 | `defaultTools` 普通名单 | 该名单 |
 | `--tools` 普通名单 | 该名单（覆盖 `defaultTools` 的选择） |
 | `--tools +name/-name` | 在 `defaultTools` 或内建默认集合上增删 |
@@ -129,66 +132,53 @@ kiana --tools +find,-bash
 
 ## Web 工具
 
-`web_fetch` 与 `web_search` 由 `web-tools` 内联扩展注册，不是内建工具。
-
-| 工具 | 默认激活 | 说明 |
-| --- | --- | --- |
-| `web_fetch` | 是 | 抓取一个或多个 http(s) URL，HTML 转文本后截断 |
-| `web_search` | 条件激活 | **注册时**至少配置一个搜索 API key 才默认激活 |
-
-`web_search` 的 key 条件（环境变量在注册时读取）：
-
-- `BRAVE_API_KEY`；或
-- `BING_API_KEY`；或
-- `GOOGLE_CSE_API_KEY` 与 `GOOGLE_CSE_CX` 同时存在且非空。
-
-搜索链顺序为 Brave → Google CSE → Bing，第一个成功的结果直接返回。参数：
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| `query` | string，必填 | 搜索词 |
-| `limit` | integer，1–20 | 返回结果数；默认 10 |
-
-`web_fetch` 参数：
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| `url` | string | 单个 URL |
-| `urls` | string[] | 批量 URL，最多 20 个 |
-
-每个页面最多返回 10,000 个字符，响应体硬上限 2 MiB，单请求超时 30 秒；私有地址、链路本地地址与云元数据地址会被拒绝。`url` 与 `urls` 至少给一个；只给 `urls` 时按输入顺序返回。
-
-强制启用或禁用：
-
-```bash
-# 没有 key 也强制启用（调用时会报 no web search engine configured）
-kiana --tools web_search
-
-# 禁用默认激活的 web_fetch
-kiana --exclude-tools web_fetch
-```
-
-注意：搜索 key 只从上述环境变量读取，`settings.json` 中没有对应的激活开关；激活判断发生在注册时，运行中再改环境变量不会改变本次会话的默认激活结果。请用环境变量提供 key，或用 `--tools web_search` 强制启用。
+`web-tools` 内联扩展默认激活 `web_fetch`，并在至少一个搜索引擎具备凭据时默认激活 `web_search`。抓取参数、域级权限和搜索引擎配置见 [Web 工具指南](web.md)。
 
 ## 各工具行为
 
 ### read
 
-读取文本文件或图片。文本输出按“2000 行或 50 KiB，先到者为准”截断；图片以附件形式发送，支持 jpg、png、gif、webp、bmp。
+读取文本、图片、PDF 和 Jupyter Notebook。jpg、png、gif、webp、bmp 图片以附件形式返回。
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `path` | string，必填 | 文件路径（相对或绝对） |
-| `offset` | number | 起始行号，1 起；默认从第 1 行开始 |
-| `limit` | number | 最多读取的行数 |
+| `path` | string，必填 | 文件路径，可以是绝对路径或相对工作目录的路径 |
+| `offset` | number | 文本起始行号，从 1 开始，默认第 1 行 |
+| `limit` | number | 最多读取的文本行数 |
+| `pages` | string | PDF 页码，从 1 开始。支持 `"5"`、`"1-5"`（含首尾）和 `"3-"`（直到末页） |
 
-大文件用 `offset`/`limit` 分段读取；输出被截断时会有脚注说明当前显示的行范围。
+- `offset` 从 1 开始。启用行号时，输出采用类似 `cat -n` 的格式，每行以原文件的行号和制表符开头，例如 `12<TAB>内容`。当前内置会话沿用无行号输出。
+- 文本和 Notebook 的默认文件大小上限为 256 KiB。超过上限会报 `file_too_large`，文本分段也受此上限约束。
+- 文本选区默认最多输出 2000 行或 50 KiB，先到者触发截断。截断时会给出续读范围或截断标记。
+- 截断前按选区的 UTF-8 字节数除以 4 并向上取整来估算 token。内置会话的上限取 `KIANA_FILE_READ_MAX_OUTPUT_TOKENS`，缺省为 25000。超过上限时用 `offset` 和 `limit` 缩小选区。
+- 默认 `auto` 编码会探测 UTF-8、UTF-16LE 或 UTF-16BE 的 BOM，无 BOM 时按 UTF-8 严格解码。无效字节和被识别为二进制的文本输入会报错。
+- 会话内重复读取同一文件和选区时，若路径、文件标识、mtime、大小及内容指纹均匹配，文本或 Notebook 读会返回 `File unchanged since last read.` 开头的占位符。
+
+`tools.read` schema 已登记 `lineNumbers`、`maxFileBytes`、`maxOutputBytes`、`maxOutputTokens`、`encoding` 和 `unchangedStub`。自定义工具可通过 `ReadToolOptions.text` 使用对应设置，例如启用行号、覆盖环境变量的 token 上限，或用 `encoding_rs` 支持的 `gbk` 读取无 BOM 文本。配置解析器遇到未知编码标签时发出诊断并回退 UTF-8。这组设置在当前工作树尚未传入标准会话的读工具。
+
+PDF 分支检查文件头，用 Poppler 的 `pdfinfo` 取得页数，再用 `pdftoppm` 把选中页渲染成 PNG 附件。默认在总页数超过 10 页时要求填写 `pages`，单次最多 20 页。缺少任一程序时，错误会提示安装 Poppler，例如 Debian/Ubuntu 的 `poppler-utils`。
+
+`.ipynb` 分支读取 UTF-8 Notebook JSON，返回带 ID 的单元格源码、保存的文本输出、错误输出和 PNG 附件。缺失 ID 的单元格显示为从 0 开始的 `cell-N`。过长的单元格输出以提示代替。
 
 `read` 还会记录会话内的读取历史，供 `edit`/`write` 的“先读后写”门禁使用：
 
 - 对已存在的普通文件，`edit` 要求本会话读过该文件，并且只能修改实际看到过的行。
 - `write` 要求本会话完整读过已存在的普通文件；新建文件不需要预先读取。
 - 读取后文件被外部修改（内容哈希不一致）时，`edit`/`write` 会拒绝并要求重新读取。
+
+### notebook_edit
+
+用 `notebook_path` 指定已有的 `.ipynb`，用 `edit_mode` 选择操作。`new_source` 为必填字符串。
+
+| 模式 | 参数与行为 |
+| --- | --- |
+| `replace`（默认） | 用 `new_source` 替换 `cell_id` 指向的单元格源码。可用 `cell_type` 切换为 `code` 或 `markdown`。代码单元格的旧输出及执行计数会清空。 |
+| `insert` | 插入 `new_source`，并指定 `cell_type` 为 `code` 或 `markdown`。传入 `cell_id` 时插到该单元格之后，省略时插到开头。 |
+| `delete` | 删除 `cell_id` 指向的单元格，`new_source` 传空字符串。 |
+
+`cell_id` 首先匹配 Notebook 中的实际 ID，也支持从 0 开始的 `cell-N` 下标。编辑前须在本会话成功 `read`。写回会复核文件身份、mtime、大小和内容哈希，检测到外部修改时要求重新读取。工具用 `kiana_json` 以 1 空格缩进序列化，将结果写入同目录临时文件，再原子替换原文件。
+
+工具随标准会话的默认工具集激活。已有显式 `defaultTools` 配置的会话需要在普通名单中加上 `notebook_edit`，或在修饰符名单中加入 `+notebook_edit`。命令行普通名单也需按名选择。使用 `kiana --tools read,notebook_edit` 可以同时启用先读后写所需的两个工具。
 
 ### bash
 
@@ -276,8 +266,12 @@ kiana --exclude-tools web_fetch
 | `limit` | number | 最多返回的结果数；默认 1000 |
 
 - 遵守 `.gitignore`；返回相对于搜索目录的路径。
-- 输出截断到 1000 个结果或 50 KiB（先到者为准）。
+- 默认按修改时间倒序返回，mtime 相同时按路径排序。`tools.find.sort` 支持 `mtime`（默认）和 `path`（路径顺序）。
+- `tools.find.maxScanEntries` 默认是 10000，用于限制 mtime 排序前收集的匹配项。超过阈值时退回按路径排序并给出提示。提高调用的 `limit` 可扩大候选收集范围。
+- 排序后应用 `limit`（默认 1000），文本输出另受 50 KiB 上限限制。
 - 默认实现调用 `fd`。本地找不到时会尝试下载；仍不可用则报 `fd is not available and could not be downloaded`。
+
+**迁移**　旧脚本若依赖路径顺序，设置 `"tools": {"find": {"sort": "path"}}`。默认改为 mtime 倒序后，即使 glob 和 `limit` 相同，第一页也可能含不同文件。
 
 ### ls
 
@@ -286,11 +280,55 @@ kiana --exclude-tools web_fetch
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `path` | string | 目录；默认当前目录 |
-| `limit` | number | 最多返回的条目数；默认 500 |
+| `limit` | number | 本次调用的条目上限，优先于 `tools.ls.maxEntries` |
 
 - 条目按大小写不敏感的规则排序；目录名带 `/` 后缀；包含点文件。
-- 输出截断到 500 个条目或 50 KiB（先到者为准）。
+- 省略 `limit` 时用 `tools.ls.maxEntries`，默认 500。显式 `limit` 可以调低或调高条目上限，文本输出仍受 50 KiB 限制。
 - 路径不存在报 `Path not found`；不是目录报 `Not a directory`。
+
+### apply_patch
+
+用补丁新增、更新、移动或删除文件。`tools.applyPatch.models` 按模型 ID 匹配，忽略大小写并支持 `*`。命中时会话将 `edit` 槽暴露为 `apply_patch`。省略 `models` 或设为空数组时保留 `edit`。
+
+| 设置 | 行为 |
+| --- | --- |
+| `models` | 例如 `["GPT-5*"]`，匹配 `gpt-5.2` |
+| `requireRead` | 默认 `false`。设为 `true` 时，修改已有文件须持有经校验的读取记录 |
+| `freeform` | 默认 `false`。设为 `true` 会产生尚未支持的诊断，工具继续使用补丁 JSON schema |
+
+以下三种写法均可加载。新增配置可使用第一种。
+
+| 形式 | `settings.json` 示例 |
+| --- | --- |
+| 类型化对象 | `{"tools":{"applyPatch":{"models":["GPT-5*"],"requireRead":true}}}` |
+| 旧下划线对象 | `{"tools":{"apply_patch":{"models":["GPT-5*"]}}}` |
+| 旧模型数组 | `{"tools":{"apply_patch":["GPT-5*"]}}` |
+
+模型数组也接受 `applyPatch` 拼写。旧字段 `require_read` 仍可由工具解析。两个键同时出现时，会话的工具解析器优先取 `tools.apply_patch`。
+
+### lsp
+
+`lsp` 默认关闭。先在 `tools.lsp.servers` 为相应扩展名配置 stdio 语言服务器，再用 `--tools +lsp` 或在 `defaultTools` 中显式启用。以下配置将 `.rs` 文件交给 `rust-analyzer`。
+
+```json
+{"tools":{"lsp":{"servers":{"rust":{"command":"rust-analyzer","fileExtensions":["rs"]}}}}}
+```
+
+调用用 `operation` 选择操作。位置参数指 `filePath`、`line` 和 `character`，后两者均从 1 开始，字符位置使用服务器协商的编码。
+
+| 操作 | 参数 | 用途 |
+| --- | --- | --- |
+| `goToDefinition` | 位置参数 | 查询符号定义 |
+| `findReferences` | 位置参数，`includeDeclaration` 可选（默认 `true`） | 查询引用 |
+| `hover` | 位置参数 | 查看类型、签名或文档 |
+| `documentSymbol` | `filePath` | 列出文件内符号 |
+| `workspaceSymbol` | `query`，可用 `filePath` 选择服务器 | 搜索工作区符号 |
+| `goToImplementation` | 位置参数 | 查询符号的实现 |
+| `prepareCallHierarchy` | 位置参数 | 查找可建立调用层次的符号 |
+| `incomingCalls` | 位置参数 | 查询调用该符号的位置 |
+| `outgoingCalls` | 位置参数 | 查询该符号的被调用项 |
+
+传给 LSP 的文件上限为 10 MB（10,000,000 字节）。工具会按工作区内的分层 `.gitignore` 规则过滤返回结果中的文件位置。
 
 ### 规划与提问工具
 
@@ -421,7 +459,7 @@ Anthropic 的 Claude Code 兼容通路使用表中的五个规范工具名，接
 | `workspace-write` 下写 `.git`/`.kiana` 被拒 | 执行策略默认保护这些目录；这不是审批问题，改写到工作区其它位置 |
 | 编辑被要求先读文件 | `edit`/`write` 有先读后写门禁；先用 `read` 完整读取（`edit` 至少读到要改的行） |
 | 编辑报内容已变化 | 读取后文件被外部修改；重新 `read` 再编辑 |
-| `web_search` 默认不出现 | 注册时没有 `BRAVE_API_KEY`、`BING_API_KEY` 或成对的 `GOOGLE_CSE_API_KEY`/`GOOGLE_CSE_CX`；用环境变量提供，或 `--tools web_search` 强制启用 |
+| `web_search` 默认不出现 | 当前会话缺少可用搜索引擎凭据，见 [Web 工具指南](web.md#web_search) |
 | `web_search` 调用报 `no web search engine configured` | 工具被强制启用但没有可用 key |
 | 命令超时或取消后提示可能已执行 | 结果处于 unconfirmed；不要自动重试，先检查工作区 |
 | `powershell` 在 Linux/macOS 失败 | 当前只在 Windows 可用 |
@@ -435,6 +473,7 @@ Anthropic 的 Claude Code 兼容通路使用表中的五个规范工具名，接
 
 ## 相关页面
 
+- [Web 工具指南](web.md)介绍抓取、搜索和域级权限。
 - [权限与审批](permissions.md)：规则语法、审批作用域与持久化。
 - [沙箱](sandbox.md)：bubblewrap / Landlock 后端与策略细节。
 - [MCP 服务器](mcp.md)：MCP 工具、exposure 与 MCP 服务器的沙箱/环境变量规则。
