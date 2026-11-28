@@ -89,6 +89,7 @@
 //! `themes`。
 
 pub mod context_files;
+mod instruction_imports;
 pub mod instructions;
 pub mod source_info_map;
 pub mod themes;
@@ -370,7 +371,7 @@ pub struct DefaultResourceLoaderOptions {
     pub additional_prompt_template_paths: Vec<String>,
     /// 额外主题路径。
     pub additional_theme_paths: Vec<String>,
-    /// 供追加目录发现接线使用的指令目录，缺省为空。
+    /// 允许解析指令导入的追加目录，缺省为空。
     pub additional_instruction_dirs: Vec<String>,
     /// 内联扩展（含 `builtin: true` 的具名内置扩展）。
     ///
@@ -584,6 +585,7 @@ pub struct DefaultResourceLoader {
     additional_skill_paths: Vec<String>,
     additional_prompt_template_paths: Vec<String>,
     additional_theme_paths: Vec<String>,
+    additional_instruction_dirs: Vec<String>,
     extension_factories: Vec<InlineExtension>,
     builtin_extensions: IndexMap<String, BuiltinExtensionSpec>,
     no_extensions: bool,
@@ -706,6 +708,7 @@ impl DefaultResourceLoader {
             additional_skill_paths: options.additional_skill_paths,
             additional_prompt_template_paths: options.additional_prompt_template_paths,
             additional_theme_paths: options.additional_theme_paths,
+            additional_instruction_dirs: options.additional_instruction_dirs,
             extension_factories,
             builtin_extensions,
             no_extensions: options.no_extensions,
@@ -1311,6 +1314,7 @@ impl DefaultResourceLoader {
             load_root_instructions(
                 &self.cwd,
                 &self.agent_dir,
+                &self.additional_instruction_dirs,
                 self.settings_manager.is_project_trusted(),
                 &config,
                 diagnostics,

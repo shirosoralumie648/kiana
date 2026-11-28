@@ -20,6 +20,7 @@ use crate::footer_data_provider::find_git_paths;
 use crate::skills::prompt::escape_xml;
 
 use super::AgentsFilesResult;
+use super::instruction_imports::expand_imports;
 use super::source_info_map::{basename, dirname, join_path, node_error_to_string};
 
 /// 系统提示视图采用的转义方式。
@@ -195,7 +196,7 @@ fn relative_instruction_path(path: &str) -> Option<PathBuf> {
     matches!(relative.components().next(), Some(Component::Normal(_))).then_some(relative)
 }
 
-fn warning(message: impl Into<String>, path: Option<String>) -> ResourceDiagnostic {
+pub(super) fn warning(message: impl Into<String>, path: Option<String>) -> ResourceDiagnostic {
     ResourceDiagnostic {
         kind: DiagnosticKind::Warning,
         message: message.into(),
@@ -377,6 +378,7 @@ impl InstructionsResult {
 pub(super) fn load_root_instructions(
     cwd: &str,
     agent_dir: &str,
+    additional_dirs: &[String],
     project_trusted: bool,
     config: &InstructionsConfig,
     mut diagnostics: Vec<ResourceDiagnostic>,
@@ -432,6 +434,7 @@ pub(super) fn load_root_instructions(
         }
     }
     let mut result = InstructionsResult { files, diagnostics };
+    expand_imports(&mut result, cwd, agent_dir, additional_dirs, config);
     result.apply_budgets(config);
     result
 }
@@ -446,13 +449,14 @@ fn first_candidate(
         .find_map(|name| read_file(join_path(dir, name), diagnostics.as_deref_mut()))
 }
 
-fn read_file(
-    path: String,
+pub(super) fn read_file(
+    path: impl AsRef<Path>,
     diagnostics: Option<&mut Vec<ResourceDiagnostic>>,
 ) -> Option<ContextFile> {
+    let path = path.as_ref();
     // 先检查文件类型，以免遇到 FIFO 时等待写端，或把目录误报为读取失败。
-    let (result, operation) = match std::fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => (std::fs::read(&path), "open"),
+    let (result, operation) = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => (std::fs::read(path), "open"),
         Ok(_) => return None,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return None;
@@ -461,11 +465,13 @@ fn read_file(
     };
     match result {
         Ok(bytes) => Some(ContextFile {
-            path,
+            path: path.to_string_lossy().into_owned(),
             content: strip_bom(&String::from_utf8_lossy(&bytes)),
         }),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => {
             if let Some(diagnostics) = diagnostics {
+                let path = path.to_string_lossy().into_owned();
                 let message = node_error_to_string(&error, operation, &path);
                 tracing::warn!("Warning: Could not read {path}: {message}");
                 diagnostics.push(warning(
