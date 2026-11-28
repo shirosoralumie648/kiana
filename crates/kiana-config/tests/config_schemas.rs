@@ -43,6 +43,12 @@ fn validates_representative_settings_json_documents() {
     let valid = json!({
         "theme": "dark",
         "cacheWarming": "idle",
+        "http": {
+            "caFile": "./ca.pem",
+            "clientCert": "./client.pem",
+            "clientKey": "./client.key.pem",
+            "clientKeyPassphrase": "test-only",
+        },
         "extensionSetting": { "enabled": true },
         "queueMode": "all",
         "websockets": true,
@@ -712,8 +718,8 @@ fn settings_accept_every_literal_and_union_branch() {
 }
 
 #[test]
-fn settings_input_mirrors_the_70_top_level_properties() {
-    // 既有字段沿用 `SettingsSchema.properties` 的顺序，Kiana 新字段追加在末尾。
+fn settings_input_mirrors_the_71_top_level_properties() {
+    // 锁定 SettingsInput 和 Settings 的字段声明顺序。
     let expected = [
         "$schema",
         "lastChangelogVersion",
@@ -767,6 +773,7 @@ fn settings_input_mirrors_the_70_top_level_properties() {
         "sessionDir",
         "httpProxy",
         "httpIdleTimeoutMs",
+        "http",
         "cacheWarming",
         "websocketConnectTimeoutMs",
         "tuiMode",
@@ -787,7 +794,7 @@ fn settings_input_mirrors_the_70_top_level_properties() {
         "sandbox",
     ];
     assert_eq!(SettingsInput::known_keys(), expected);
-    assert_eq!(SettingsInput::known_keys().len(), 70);
+    assert_eq!(SettingsInput::known_keys().len(), 71);
 
     // 运行期视图去掉两个旧字段，其余顺序不变。
     let expected_runtime: Vec<&str> = expected
@@ -796,7 +803,7 @@ fn settings_input_mirrors_the_70_top_level_properties() {
         .filter(|key| *key != "queueMode" && *key != "websockets")
         .collect();
     assert_eq!(Settings::known_keys(), expected_runtime);
-    assert_eq!(Settings::known_keys().len(), 68);
+    assert_eq!(Settings::known_keys().len(), 69);
 
     // `SettingsInput` 接受 input-only 的字段形状。
     let input: SettingsInput = serde_json::from_value(json!({
@@ -1001,5 +1008,30 @@ fn strict_enable_all_project_mcp_servers() {
     assert_eq!(
         diagnostics[0].key_path,
         "permissions.enableAllProjectMcpServers"
+    );
+}
+
+#[test]
+fn published_http_schema_matches_the_generated_document() {
+    use kiana_config::settings::schema_meta::{generate_settings_schema, settings_schema_json};
+
+    let schema = generate_settings_schema();
+    assert_eq!(
+        schema["properties"]["http"],
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "caFile": {"type": ["string", "null"]},
+                "clientCert": {"type": ["string", "null"]},
+                "clientKey": {"type": ["string", "null"]},
+                "clientKeyPassphrase": {"type": ["string", "null"]},
+            },
+            "description": "HTTP 额外信任根证书和 mTLS 客户端证书设置。",
+        })
+    );
+    assert_eq!(
+        include_str!("../../../schemas/settings.schema.json"),
+        settings_schema_json()
     );
 }

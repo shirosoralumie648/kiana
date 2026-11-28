@@ -65,11 +65,13 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 70),
-        (Settings::known_keys(), 68),
+        (SettingsInput::known_keys(), 71),
+        (Settings::known_keys(), 69),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
+        let http = keys.iter().position(|key| *key == "http").unwrap();
+        assert_eq!(keys[http - 1], "httpIdleTimeoutMs");
         assert_eq!(
             &keys[expected_len - 7..],
             [
@@ -87,9 +89,14 @@ fn env_and_profiles_keep_their_typed_key_order() {
     let value = json!({
         "env": {"Z_VAR": "last alphabetically", "A_VAR": "first alphabetically"},
         "profiles": {"z": {"theme": "dark"}, "a": {}},
+        "http": {"caFile": "ca.pem"},
     });
     let input: SettingsInput = serde_json::from_value(value.clone()).unwrap();
     assert!(input.extra.is_empty(), "{:?}", input.extra);
+    assert_eq!(
+        input.http.as_ref().unwrap().ca_file.as_deref(),
+        Some("ca.pem")
+    );
     let settings: Settings = serde_json::from_value(value).unwrap();
     assert!(settings.extra.is_empty(), "{:?}", settings.extra);
 

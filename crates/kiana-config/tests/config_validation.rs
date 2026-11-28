@@ -39,8 +39,8 @@ fn every_known_key_has_typed_schema() {
     // Document any future intentionally untyped settings here.
     const UNTYPED_KEYS: &[&str] = &[];
 
-    assert_eq!(Settings::known_keys().len(), 68);
-    assert_eq!(SettingsInput::known_keys().len(), 70);
+    assert_eq!(Settings::known_keys().len(), 69);
+    assert_eq!(SettingsInput::known_keys().len(), 71);
     for (name, keys, field_schema) in [
         (
             "Settings",
@@ -136,6 +136,13 @@ fn boolean_validator_and_strict_agree_on_known_keys() {
         (r#"{"packages":[{"autoload":true}]}"#, false),
         (r#"{"outputPad":2}"#, false),
         (r#"{"httpIdleTimeoutMs":-1}"#, false),
+        (r#"{"http":[]}"#, false),
+        (r#"{"http":{"clientCert":true}}"#, false),
+        (
+            r#"{"http":{"clientKey":null,"clientKeyPassphrase":"test"}}"#,
+            true,
+        ),
+        (r#"{"http":null}"#, false),
         (r#"{"codemode":{"inlineBudget":-1}}"#, false),
         (r#"{"$schema":42}"#, false),
         (
@@ -158,6 +165,12 @@ fn boolean_validator_and_strict_agree_on_known_keys() {
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].code, "unknown-field");
     assert_eq!(diagnostics[0].key_path, "extensionSetting");
+
+    let (value, diagnostics) = validate(r#"{"http":{"caFile":"ca.pem","caPath":"ca.pem"}}"#);
+    assert!(settings_schema_accepts(&value));
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].kind, StrictDiagnosticKind::UnknownField);
+    assert_eq!(diagnostics[0].key_path, "http.caPath");
 }
 
 #[test]

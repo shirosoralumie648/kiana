@@ -14,7 +14,7 @@
 //!
 //! `Builtin < EnvDefault < System < Managed < Enterprise < User < Project < Local < Profile < CliFlag < Session`
 //!
-//! 同一 key 出现在多层时高层的非 null 值胜，`planning` 保留显式 null；对象递归合并；数组由
+//! 同一 key 出现在多层时高层的非 null 值胜，`planning`、`sandbox` 和已知的 `http.*` 字段保留显式 null；对象递归合并；数组由
 //! [`array_merge_mode`] 的 key 表决定 `concat + 去重` 还是整体替换。默认替换：
 //! 只有明确列出的“集合型”键才跨层累加，避免无意把 `npmCommand` 之类的顺序敏感
 //! 配置拼在一起。`defaultTools` 按专用规则合并工具名单与修饰符。
@@ -71,7 +71,7 @@ use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
 use crate::settings::planning::{PlanMode, resolve_plans_directory};
 use crate::settings::profiles::ProfileError;
-use crate::settings::schema::{FieldTypeSchema, Settings, normalized_hook_trust};
+use crate::settings::schema::{FieldTypeSchema, HttpSettings, Settings, normalized_hook_trust};
 use crate::settings::strict::{
     FieldSchema, SettingsRecord, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
     TextRange, is_hook_trust_path, is_settings_record_path, parse_strict_settings,
@@ -1608,7 +1608,12 @@ fn merge_value_into(
     let mut pending = vec![(base, overlay, path.to_string(), 0)];
     while let Some((base, overlay, path, depth)) = pending.pop() {
         let preserve_explicit_fields = is_planning_path(&path) || is_sandbox_path(&path);
-        if overlay.is_null() && !preserve_explicit_fields {
+        let is_http_object = path == "http";
+        let preserve_null = preserve_explicit_fields
+            || path
+                .strip_prefix("http.")
+                .is_some_and(|key| HttpSettings::known_keys().contains(&key));
+        if overlay.is_null() && !preserve_null {
             if preserve_raw {
                 *base = Value::Null;
             }
@@ -1627,7 +1632,7 @@ fn merge_value_into(
             }
             continue;
         }
-        if preserve_explicit_fields {
+        if preserve_explicit_fields || is_http_object {
             // 逐字段合并首个对象，保留显式 null，并按路径策略对首个数组去重。
             if overlay.is_object() && !base.is_object() {
                 clear_descendant_origins(&mut merge.origins, &path);
@@ -1652,6 +1657,7 @@ fn merge_value_into(
                     if preserve_raw
                         || preserve_explicit_fields
                         || (depth == 0 && matches!(key.as_str(), "planning" | "sandbox"))
+                        || (is_http_object && HttpSettings::known_keys().contains(&key.as_str()))
                         || (!value.is_null() && !is_metadata && !invalid_record)
                     {
                         base_object.entry(key.clone()).or_insert(Value::Null);
@@ -1694,7 +1700,7 @@ fn merge_value_into(
                 }
             }
             (base, overlay) => {
-                if preserve_explicit_fields || !base.is_null() {
+                if preserve_null || !base.is_null() {
                     clear_descendant_origins(&mut merge.origins, &path);
                 }
                 *base = clone_value(overlay);

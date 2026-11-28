@@ -156,11 +156,12 @@ pub use crate::settings::profiles::{ProfileSelector, ProfileSelectorOrigin};
 pub use crate::settings::schema::{
     BranchSummarySettings, CacheWarmingMode, CodemodeMode, CodemodeSettings,
     CompactionModelOverride, CompactionSettings, DefaultProjectTrust, DoubleEscapeAction,
-    FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines, ImageSettings,
-    MarkdownSettings, MermaidRenderingMode, ModelThinkingLevel, NotificationsSettings,
-    PackageSource, ProviderRetrySettings, QuietStartup, RetrySettings, SessionShareDestination,
-    Settings, SteeringMode, TerminalImagesSetting, TerminalSettings, ThinkingBudgetsSettings,
-    TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
+    FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines, HttpSettings,
+    ImageSettings, MarkdownSettings, MermaidRenderingMode, ModelThinkingLevel,
+    NotificationsSettings, PackageSource, ProviderRetrySettings, QuietStartup, RetrySettings,
+    SessionShareDestination, Settings, SteeringMode, TerminalImagesSetting, TerminalSettings,
+    ThinkingBudgetsSettings, TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings,
+    WarningSettings,
 };
 use crate::settings::tools::{apply_tool_modifiers, is_tool_modifier, resolve_default_tools};
 use crate::settings::versioning::{
@@ -743,6 +744,13 @@ impl_settings_merge!(CodemodeSettings {
     inline_budget: "inlineBudget": (scalar),
 });
 
+impl_settings_merge!(HttpSettings {
+    ca_file: "caFile": (scalar),
+    client_cert: "clientCert": (scalar),
+    client_key: "clientKey": (scalar),
+    client_key_passphrase: "clientKeyPassphrase": (scalar),
+});
+
 impl_settings_merge!(Settings {
     schema: "$schema": (scalar),
     last_changelog_version: "lastChangelogVersion": (scalar),
@@ -796,6 +804,7 @@ impl_settings_merge!(Settings {
     session_dir: "sessionDir": (scalar),
     http_proxy: "httpProxy": (scalar),
     http_idle_timeout_ms: "httpIdleTimeoutMs": (scalar),
+    http: "http": (object HttpSettings),
     cache_warming: "cacheWarming": (scalar),
     websocket_connect_timeout_ms: "websocketConnectTimeoutMs": (scalar),
     tui_mode: "tuiMode": (scalar),
@@ -3908,6 +3917,11 @@ impl SettingsManager {
                 ),
             }
         })
+    }
+
+    /// Effective TLS settings from the project's active configuration layers.
+    pub fn get_http_settings(&self) -> HttpSettings {
+        self.with_settings(|settings| settings.http.clone().unwrap_or_default())
     }
 
     /// `getHttpIdleTimeoutMs()`。

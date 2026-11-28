@@ -176,6 +176,12 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("sessionDir", "./local-sessions", session_dir),
         key_case!("httpProxy", "http://localhost:8123", http_proxy),
         key_case!("httpIdleTimeoutMs", 16000, http_idle_timeout_ms),
+        key_case!(
+            "http",
+            {"caFile": "local-ca.pem", "clientCert": "client.pem", "clientKey": "client.key.pem",
+             "clientKeyPassphrase": "test-only"},
+            http
+        ),
         key_case!("cacheWarming", "idle", cache_warming),
         key_case!(
             "websocketConnectTimeoutMs",
@@ -1250,4 +1256,57 @@ fn cli_flag_and_session_layers_override_files() {
     manager.clear_cli_overrides();
     assert_eq!(manager.resolved().fingerprint(), baseline.fingerprint());
     assert!(manager.drain_errors().is_empty());
+}
+
+#[tokio::test]
+async fn http_tls_settings_merge_by_field_and_preserve_explicit_null() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let project_path = ConfigLayerSource::Project
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    let local_path = ConfigLayerSource::Local
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    write_json(
+        &paths.user_settings,
+        &json!({"http": {"caFile": "user-ca.pem", "clientCert": "user-cert.pem", "clientKey": "user-key.pem"}}),
+    );
+    write_json(
+        &project_path,
+        &json!({"http": {"caFile": "project-ca.pem", "clientKey": "project-key.pem"}}),
+    );
+    write_json(&local_path, &json!({"http": {"caFile": null}}));
+
+    let agent_dir = temp.path().join("agent");
+    let manager = manager(&cwd, &agent_dir, &paths);
+    let http = manager.get_http_settings();
+    assert!(http.ca_file.is_none());
+    assert_eq!(http.client_cert.as_deref(), Some("user-cert.pem"));
+    assert_eq!(http.client_key.as_deref(), Some("project-key.pem"));
+    assert_eq!(http.raw("caFile"), Some(Value::Null));
+
+    let merged = manager.resolved();
+    assert_eq!(merged.origin("http.caFile"), Some(ConfigLayerSource::Local));
+    assert_eq!(
+        merged.origin("http.clientCert"),
+        Some(ConfigLayerSource::User)
+    );
+    assert_eq!(
+        merged.origin("http.clientKey"),
+        Some(ConfigLayerSource::Project)
+    );
+
+    write_json(&local_path, &json!({"http": {"clientKey": null}}));
+    manager.reload().await;
+    let http = manager.get_http_settings();
+    assert_eq!(http.ca_file.as_deref(), Some("project-ca.pem"));
+    assert!(http.client_key.is_none());
+    assert_eq!(http.raw("clientKey"), Some(Value::Null));
+
+    manager.set_project_trusted(false);
+    let http = manager.get_http_settings();
+    assert_eq!(http.ca_file.as_deref(), Some("user-ca.pem"));
+    assert_eq!(http.client_key.as_deref(), Some("user-key.pem"));
 }

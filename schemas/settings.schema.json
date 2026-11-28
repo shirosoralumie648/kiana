@@ -1262,6 +1262,37 @@
       "items": {},
       "description": "deniedMcpServers 的兼容拼写。"
     },
+    "http": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "caFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clientCert": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clientKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clientKeyPassphrase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "description": "HTTP 额外信任根证书和 mTLS 客户端证书设置。"
+    },
     "planning": {
       "type": "object",
       "additionalProperties": false,

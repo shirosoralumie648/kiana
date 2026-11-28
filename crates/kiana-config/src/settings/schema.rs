@@ -72,7 +72,7 @@ use serde_json::Value;
 
 use super::planning::{PlanningSettingsInput, planning_schema};
 use super::sandbox::SandboxSettings;
-use super::strict::{FieldSchema, SettingsRecord, validate_known_schema};
+use super::strict::{FieldSchema, SettingsRecord, http_schema, validate_known_schema};
 
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
 /// "xhigh" | "max"`）。复用 kiana-ai 的 7 值枚举，serde 表示与 TS 相同。
@@ -1013,6 +1013,16 @@ impl FieldTypeSchema for SkillsInput {
     }
 }
 
+settings_object! {
+    /// Extra HTTP trust roots and the mTLS client identity.
+    pub struct HttpSettings {
+        ca_file: String = "caFile" => FieldSchema::nullable_string(),
+        client_cert: String = "clientCert" => FieldSchema::nullable_string(),
+        client_key: String = "clientKey" => FieldSchema::nullable_string(),
+        client_key_passphrase: String = "clientKeyPassphrase" => FieldSchema::nullable_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SettingsInput / Settings（§2.8.3，顶层字段的声明顺序）
 // ---------------------------------------------------------------------------
@@ -1107,6 +1117,7 @@ settings_object! {
         session_dir: String = "sessionDir",
         http_proxy: String = "httpProxy",
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
+        http: HttpSettings = "http" => http_schema(),
         cache_warming: CacheWarmingMode = "cacheWarming",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
@@ -1190,6 +1201,7 @@ settings_object! {
         session_dir: String = "sessionDir",
         http_proxy: String = "httpProxy",
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
+        http: HttpSettings = "http" => http_schema(),
         cache_warming: CacheWarmingMode = "cacheWarming",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
@@ -1336,6 +1348,12 @@ pub mod schema_meta {
         },
     ];
 
+    const HTTP: SchemaFieldMeta = SchemaFieldMeta {
+        key: "http",
+        description: "HTTP 额外信任根证书和 mTLS 客户端证书设置。",
+        ..PLANNING
+    };
+
     const SANDBOX: SchemaFieldMeta = SchemaFieldMeta {
         key: "sandbox",
         description: "沙箱模式、后端、文件系统访问权限和网络设置。",
@@ -1348,7 +1366,7 @@ pub mod schema_meta {
             base_schema_meta::settings_schema_fields()
                 .iter()
                 .map(|field| SchemaFieldMeta { ..*field })
-                .chain([PLANNING])
+                .chain([HTTP, PLANNING])
                 .chain(HOOK_SETTINGS)
                 .chain([SANDBOX])
                 .collect()
@@ -1359,6 +1377,16 @@ pub mod schema_meta {
     /// 生成完整的 JSON Schema。
     pub fn generate_settings_schema() -> Value {
         let mut schema = base_schema_meta::generate_settings_schema();
+        let properties = super::HttpSettings::known_keys()
+            .iter()
+            .map(|&key| (key.to_owned(), json!({"type": ["string", "null"]})))
+            .collect::<serde_json::Map<_, _>>();
+        schema["properties"][HTTP.key] = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": properties,
+            "description": HTTP.description,
+        });
         let mut property = planning::json_schema();
         property["description"] = json!(PLANNING.description);
         schema["properties"][PLANNING.key] = property;

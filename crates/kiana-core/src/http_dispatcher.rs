@@ -64,16 +64,9 @@
 //!
 //! ## 执行流程与共享状态
 //!
-//! [`configure_http_dispatcher`] 先校验 `timeout_ms`，再读取一次环境变量构造新的
-//! `reqwest::Client`（代理 URL 非法会在这一步返回 `HttpDispatcherError`），最后在写锁内
-//! 把进程级槽位替换成新的 `Arc<Client>`。构造失败时槽位保持不变（旧 client 继续服务）；
-//! 替换成功后，已经持有旧 `Arc` 的调用方仍用旧配置完成在途请求，之后的新调用才拿到新
-//! client。
-//!
-//! [`shared_http_client`] 是懒加载读取：先持读锁克隆已有 `Arc`；槽位为空时在锁外构造默认
-//! client，再用写锁 `get_or_insert` 发布。两个线程同时首次调用可能各构造一次，但只有先
-//! 发布者被保留，另一个实例被丢弃（只多一次构造，不会产生两个可见实例）。读写锁中毒时
-//! 通过 `into_inner` 恢复：槽位里只有 `Arc`，不存在需要回滚的半更新状态。
+//! The TLS configuration entry point reuses clients by idle timeout, proxy snapshot, and TLS
+//! fingerprint. The write lock serializes construction and publishes the new client on success.
+//! Callers holding the previous client can finish their requests on its connection pool.
 //!
 //! `apply_http_proxy_settings` 只写**大写** `HTTP_PROXY`/`HTTPS_PROXY`，且只写缺失的键；
 //! `apply_http_proxy_settings_override` 用显式 CLI 设置覆盖这两个键；
@@ -91,12 +84,16 @@
 //! `apply_proxy_env`/`NoProxyPolicy`（代理选择与直连规则）→ `build_client`（undici 默认头、
 //! 连接超时）→ 测试（`crates/kiana-core/tests/http_dispatcher.rs`）。
 
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use kiana_ai::http::reqwest_client::ReqwestHttpClient;
 use reqwest::redirect::Policy;
-use reqwest::{Client, ClientBuilder, Proxy, Url};
+use reqwest::{Certificate, Client, ClientBuilder, Identity, Proxy, Url};
 
 /// `DEFAULT_HTTP_IDLE_TIMEOUT_MS`（TS 逐字）。
 pub const DEFAULT_HTTP_IDLE_TIMEOUT_MS: i64 = 300_000;
@@ -161,6 +158,345 @@ impl std::fmt::Display for HttpDispatcherError {
 }
 
 impl std::error::Error for HttpDispatcherError {}
+
+/// Stable error codes for TLS input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsErrorCode {
+    CaReadFailed,
+    CaParseFailed,
+    ClientCertReadFailed,
+    ClientKeyReadFailed,
+    ClientKeyEncrypted,
+}
+
+impl TlsErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CaReadFailed => "tls_ca_read_failed",
+            Self::CaParseFailed => "tls_ca_parse_failed",
+            Self::ClientCertReadFailed => "tls_client_cert_read_failed",
+            Self::ClientKeyReadFailed => "tls_client_key_read_failed",
+            Self::ClientKeyEncrypted => "tls_client_key_encrypted",
+        }
+    }
+}
+
+impl std::fmt::Display for TlsErrorCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct TlsConfigError {
+    pub code: TlsErrorCode,
+    pub message: String,
+}
+
+#[derive(Clone, Default)]
+pub struct TlsSettingsInput {
+    pub ca_file: Option<PathBuf>,
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
+    pub client_key_passphrase: Option<String>,
+    pub ca_from_untrusted_project: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct TlsEnvInput {
+    pub extra_ca_certs: Option<PathBuf>,
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
+    pub client_key_passphrase: Option<String>,
+}
+
+impl TlsEnvInput {
+    /// Snapshot the TLS environment before resolving options.
+    pub fn from_env() -> Self {
+        fn read(name: &str) -> Option<OsString> {
+            std::env::var_os(name).filter(|value| !value.is_empty())
+        }
+        Self {
+            extra_ca_certs: read("NODE_EXTRA_CA_CERTS").map(PathBuf::from),
+            client_cert: read("CLAUDE_CODE_CLIENT_CERT").map(PathBuf::from),
+            client_key: read("CLAUDE_CODE_CLIENT_KEY").map(PathBuf::from),
+            client_key_passphrase: read("CLAUDE_CODE_CLIENT_KEY_PASSPHRASE")
+                .map(|value| value.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+/// Resolved TLS material and diagnostics. Resolve again to pick up changes to files.
+#[derive(Clone)]
+pub struct TlsOptions {
+    pub extra_roots: Vec<Certificate>,
+    pub client_identity: Option<Identity>,
+    pub merges_platform_roots: bool,
+    pub warnings: Vec<String>,
+    fingerprint: TlsFingerprint,
+}
+
+impl TlsOptions {
+    pub fn fingerprint(&self) -> &TlsFingerprint {
+        &self.fingerprint
+    }
+}
+
+impl Default for TlsOptions {
+    fn default() -> Self {
+        Self {
+            extra_roots: Vec::new(),
+            client_identity: None,
+            merges_platform_roots: true,
+            warnings: Vec::new(),
+            fingerprint: TlsFingerprint::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for TlsOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TlsOptions")
+            .field("extra_roots", &self.extra_roots.len())
+            .field("has_client_identity", &self.client_identity.is_some())
+            .field("merges_platform_roots", &self.merges_platform_roots)
+            .field("warning_count", &self.warnings.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TlsFingerprint {
+    ca_files: Vec<TlsFileFingerprint>,
+    identity_files: Option<[TlsFileFingerprint; 2]>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TlsFileFingerprint {
+    path: OsString,
+    len: usize,
+    digest: u64,
+}
+
+impl TlsFileFingerprint {
+    fn new(path: &Path, bytes: &[u8]) -> Self {
+        // FNV-1a gives a deterministic cache key without retaining the PEM bytes.
+        let digest = bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+        Self {
+            path: path.as_os_str().to_owned(),
+            len: bytes.len(),
+            digest,
+        }
+    }
+}
+
+/// Resolve explicit settings and environment snapshots using the contents of their TLS files.
+pub fn resolve_tls_options(
+    settings: &TlsSettingsInput,
+    env: &TlsEnvInput,
+) -> Result<TlsOptions, TlsConfigError> {
+    let mut tls = TlsOptions::default();
+    if let Some(path) = settings.ca_file.as_deref() {
+        if settings.ca_from_untrusted_project {
+            tls.warnings.push(format!(
+                "Ignoring http.caFile from an untrusted project: {}",
+                path.display()
+            ));
+        } else {
+            load_ca_bundle(&mut tls, "http.caFile", path)?;
+        }
+    }
+    if let Some(path) = env.extra_ca_certs.as_deref()
+        && let Err(error) = load_ca_bundle(&mut tls, "NODE_EXTRA_CA_CERTS", path)
+    {
+        tls.warnings.push(error.to_string());
+    }
+    let settings_identity = IdentityInput {
+        cert: settings.client_cert.as_deref(),
+        key: settings.client_key.as_deref(),
+        has_passphrase: settings.client_key_passphrase.is_some(),
+        cert_name: "http.clientCert",
+        key_name: "http.clientKey",
+        passphrase_name: "http.clientKeyPassphrase",
+    };
+    tls.client_identity = if settings_identity.is_configured() {
+        settings_identity.load(&mut tls)?
+    } else {
+        let env_identity = IdentityInput {
+            cert: env.client_cert.as_deref(),
+            key: env.client_key.as_deref(),
+            has_passphrase: env.client_key_passphrase.is_some(),
+            cert_name: "CLAUDE_CODE_CLIENT_CERT",
+            key_name: "CLAUDE_CODE_CLIENT_KEY",
+            passphrase_name: "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+        };
+        match env_identity.load(&mut tls) {
+            Ok(identity) => identity,
+            Err(error) => {
+                tls.warnings.push(error.to_string());
+                None
+            }
+        }
+    };
+    Ok(tls)
+}
+
+fn tls_file_error(
+    code: TlsErrorCode,
+    name: &str,
+    path: &Path,
+    detail: impl std::fmt::Display,
+) -> TlsConfigError {
+    TlsConfigError {
+        code,
+        message: format!("{name} ({}): {detail}", path.display()),
+    }
+}
+
+fn load_ca_bundle(tls: &mut TlsOptions, name: &str, path: &Path) -> Result<(), TlsConfigError> {
+    let bytes = fs::read(path)
+        .map_err(|error| tls_file_error(TlsErrorCode::CaReadFailed, name, path, error))?;
+    let invalid = || {
+        tls_file_error(
+            TlsErrorCode::CaParseFailed,
+            name,
+            path,
+            "expected a PEM bundle containing valid certificates",
+        )
+    };
+    let roots = Certificate::from_pem_bundle(&bytes).map_err(|_| invalid())?;
+    if roots.is_empty() {
+        return Err(invalid());
+    }
+    // The PEM parser decodes base64. The Rustls root store also checks the decoded DER.
+    Client::builder()
+        .no_proxy()
+        .tls_certs_only(roots.clone())
+        .build()
+        .map_err(|_| invalid())?;
+    tls.extra_roots.extend(roots);
+    tls.fingerprint
+        .ca_files
+        .push(TlsFileFingerprint::new(path, &bytes));
+    Ok(())
+}
+
+struct IdentityInput<'a> {
+    cert: Option<&'a Path>,
+    key: Option<&'a Path>,
+    has_passphrase: bool,
+    cert_name: &'static str,
+    key_name: &'static str,
+    passphrase_name: &'static str,
+}
+
+impl IdentityInput<'_> {
+    fn is_configured(&self) -> bool {
+        self.cert.is_some() || self.key.is_some() || self.has_passphrase
+    }
+
+    fn load(&self, tls: &mut TlsOptions) -> Result<Option<Identity>, TlsConfigError> {
+        use TlsErrorCode::{ClientCertReadFailed, ClientKeyEncrypted, ClientKeyReadFailed};
+
+        let cert_name = self.cert_name;
+        let key_name = self.key_name;
+        let encrypted = || TlsConfigError {
+            code: ClientKeyEncrypted,
+            message: format!(
+                "{key_name}: passphrase-encrypted client keys are not supported ({} is unsupported)",
+                self.passphrase_name
+            ),
+        };
+        if self.has_passphrase {
+            return Err(encrypted());
+        }
+        let (cert_path, key_path) = match (self.cert, self.key) {
+            (None, None) => return Ok(None),
+            (Some(cert), Some(key)) => (cert, key),
+            (cert, _) => {
+                return Err(TlsConfigError {
+                    code: if cert.is_some() {
+                        ClientKeyReadFailed
+                    } else {
+                        ClientCertReadFailed
+                    },
+                    message: format!("{cert_name} and {key_name} must be provided together"),
+                });
+            }
+        };
+        let mut cert = fs::read(cert_path)
+            .map_err(|error| tls_file_error(ClientCertReadFailed, cert_name, cert_path, error))?;
+        if !Certificate::from_pem_bundle(&cert).is_ok_and(|certs| !certs.is_empty()) {
+            return Err(tls_file_error(
+                ClientCertReadFailed,
+                cert_name,
+                cert_path,
+                "expected a PEM certificate",
+            ));
+        }
+        let key_error = |error| tls_file_error(ClientKeyReadFailed, key_name, key_path, error);
+        let mut key_file = File::open(key_path).map_err(key_error)?;
+        let mut key = Vec::new();
+        key_file.read_to_end(&mut key).map_err(key_error)?;
+        if key
+            .windows(b"ENCRYPTED".len())
+            .any(|part| part == b"ENCRYPTED")
+        {
+            return Err(encrypted());
+        }
+        let invalid = || TlsConfigError {
+            code: ClientKeyReadFailed,
+            message: format!(
+                "{cert_name} ({}) and {key_name} ({}): expected a valid PEM certificate and matching private key",
+                cert_path.display(),
+                key_path.display()
+            ),
+        };
+        if !key.split(|&byte| byte == b'\n').any(|line| {
+            matches!(
+                line.trim_ascii(),
+                b"-----BEGIN PRIVATE KEY-----"
+                    | b"-----BEGIN RSA PRIVATE KEY-----"
+                    | b"-----BEGIN EC PRIVATE KEY-----"
+            )
+        }) {
+            return Err(invalid());
+        }
+        let fingerprint = [
+            TlsFileFingerprint::new(cert_path, &cert),
+            TlsFileFingerprint::new(key_path, &key),
+        ];
+        cert.push(b'\n');
+        cert.extend_from_slice(&key);
+        let identity = Identity::from_pem(&cert).map_err(|_| invalid())?;
+        // Identity::from_pem only parses the blocks. Rustls validates their pairing at build time.
+        Client::builder()
+            .no_proxy()
+            .tls_certs_only([])
+            .identity(identity.clone())
+            .build()
+            .map_err(|_| invalid())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if key_file
+                .metadata()
+                .is_ok_and(|metadata| metadata.permissions().mode() & 0o004 != 0)
+            {
+                tls.warnings.push(format!(
+                    "{key_name} ({}): client key is world-readable",
+                    key_path.display()
+                ));
+            }
+        }
+        tls.fingerprint.identity_files = Some(fingerprint);
+        Ok(Some(identity))
+    }
+}
 
 /// Node `fetch` 的最大重定向次数（WHATWG Fetch：第 20 次重定向后报网络错误）。
 const MAX_REDIRECTS: usize = 20;
@@ -251,7 +587,7 @@ fn write_http_proxy_env(http_proxy: &str, force: bool) {
     }
 }
 
-/// `configureHttpDispatcher(timeoutMs)`：按 `timeoutMs` 重建进程级共享 client。
+/// `configureHttpDispatcher(timeoutMs)`：按 `timeoutMs` 配置进程级共享 client。
 ///
 /// 失败（`parseHttpIdleTimeoutMs` 为 `undefined`）时 `Display` 逐字
 /// `Invalid HTTP idle timeout: {value}`；代理 URL 非法时按 undici 构造期的两种文案报错
@@ -261,20 +597,49 @@ fn write_http_proxy_env(http_proxy: &str, force: bool) {
 /// [`shared_http_client`] 返回的 `Arc` 的调用方不受影响。`0` 表示禁用 idle 超时
 /// （不设 `read_timeout`），与 [`DEFAULT_HTTP_IDLE_TIMEOUT_MS`] 的 300s 不同。
 pub fn configure_http_dispatcher(timeout_ms: i64) -> Result<(), HttpDispatcherError> {
+    configure_http_dispatcher_with_tls(timeout_ms, &TlsOptions::default())
+        .map(|_| ())
+        .map_err(HttpDispatcherError::new)
+}
+
+/// Reuse the shared client while idle timeout, proxy configuration and TLS files match.
+pub fn configure_http_dispatcher_with_tls(
+    timeout_ms: i64,
+    tls: &TlsOptions,
+) -> Result<Arc<Client>, String> {
+    configure_shared_client(shared_slot(), timeout_ms, ProxyEnv::read(), tls)
+        .map_err(|error| error.to_string())
+}
+
+fn configure_shared_client(
+    slot: &RwLock<Option<SharedClient>>,
+    timeout_ms: i64,
+    proxy: ProxyEnv,
+    tls: &TlsOptions,
+) -> Result<Arc<Client>, HttpDispatcherError> {
     let normalized =
         parse_http_idle_timeout_ms(&serde_json::Value::from(timeout_ms)).ok_or_else(|| {
             HttpDispatcherError::new(format!("Invalid HTTP idle timeout: {timeout_ms}"))
         })?;
-    // 0 = disabled：bodyTimeout/headersTimeout 为 0 时 undici 关闭超时。
     let read_timeout = (normalized > 0.0).then(|| Duration::from_millis(normalized as u64));
-    let client = build_client(read_timeout, Policy::limited(MAX_REDIRECTS), true)?;
-    let slot = shared_slot();
+    let config = ClientConfig {
+        read_timeout,
+        proxy,
+        tls: tls.fingerprint.clone(),
+    };
     let mut guard = slot
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(shared) = guard.as_ref()
+        && shared.config.as_ref() == Some(&config)
+    {
+        return Ok(Arc::clone(&shared.client));
+    }
+    let shared = SharedClient::build(config, tls)?;
+    let client = Arc::clone(&shared.client);
     ReqwestHttpClient::set_default_read_timeout(read_timeout);
-    *guard = Some(Arc::new(client));
-    Ok(())
+    *guard = Some(shared);
+    Ok(client)
 }
 
 /// 当前配置的空闲读超时，供需要自行处理响应解压的客户端使用。
@@ -288,22 +653,35 @@ pub fn http_idle_read_timeout() -> Option<Duration> {
 /// [`configure_http_dispatcher`] 之后返回新实例；同一时刻只有一个实例，所有调用方拿到
 /// 同一个 `Arc<reqwest::Client>`（§8 第 29 条）。
 ///
-/// 槽位为空时在锁外构造默认 client；并发首次调用可能各自构造一次，`get_or_insert` 只保留
-/// 先发布的实例，另一个被丢弃。
 pub fn shared_http_client() -> Arc<Client> {
     let slot = shared_slot();
     {
         let guard = slot.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(client) = guard.as_ref() {
-            return Arc::clone(client);
+        if let Some(shared) = guard.as_ref() {
+            return Arc::clone(&shared.client);
         }
     }
-    let client = Arc::new(default_http_client());
     let mut guard = slot
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // 构造在锁外完成；`get_or_insert` 保证“先发布者胜出”，并返回槽位里最终的实例。
-    Arc::clone(guard.get_or_insert(client))
+    let shared = guard.get_or_insert_with(|| {
+        let client = build_client(
+            Some(Duration::from_millis(DEFAULT_HTTP_IDLE_TIMEOUT_MS as u64)),
+            Policy::limited(MAX_REDIRECTS),
+            &ProxyEnv::read(),
+            &TlsOptions::default(),
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!("Failed to configure HTTP client: {error}");
+            fallback_client()
+        });
+        SharedClient {
+            client: Arc::new(client),
+            // The first explicit configuration replaces the lazy startup client.
+            config: None,
+        }
+    });
+    Arc::clone(&shared.client)
 }
 
 /// `redirect: "manual"` 请求（GitHub release 页面）专用的 client。
@@ -317,7 +695,13 @@ pub fn shared_http_client() -> Arc<Client> {
 /// 相同的降级路径）。
 pub fn redirect_manual_http_client() -> Client {
     static SLOT: LazyLock<Client> = LazyLock::new(|| {
-        build_client(None, Policy::none(), true).unwrap_or_else(|error| {
+        build_client(
+            None,
+            Policy::none(),
+            &ProxyEnv::read(),
+            &TlsOptions::default(),
+        )
+        .unwrap_or_else(|error| {
             tracing::warn!("Failed to configure HTTP client: {error}");
             fallback_client()
         })
@@ -325,30 +709,40 @@ pub fn redirect_manual_http_client() -> Client {
     SLOT.clone()
 }
 
-/// 槽位为空时构造的默认 client：`DEFAULT_HTTP_IDLE_TIMEOUT_MS` 的 `read_timeout`、跟随
-/// 最多 `MAX_REDIRECTS` 次重定向、HTTP/1、环境代理。构造失败时记录 warning 并退回
-/// `fallback_client`。
-fn default_http_client() -> Client {
-    build_client(
-        Some(Duration::from_millis(DEFAULT_HTTP_IDLE_TIMEOUT_MS as u64)),
-        Policy::limited(MAX_REDIRECTS),
-        true,
-    )
-    .unwrap_or_else(|error| {
-        tracing::warn!("Failed to configure HTTP client: {error}");
-        fallback_client()
-    })
-}
-
-/// 理论上不可达的兜底（TLS 后端初始化失败时 `reqwest::Client::new()` 也会 panic；
-/// 这里只是避免把构造错误升级成 `unwrap`）。
 fn fallback_client() -> Client {
-    reqwest::Client::new()
+    Client::new()
 }
 
-fn shared_slot() -> &'static RwLock<Option<Arc<Client>>> {
-    static SLOT: OnceLock<RwLock<Option<Arc<Client>>>> = OnceLock::new();
-    SLOT.get_or_init(|| RwLock::new(None))
+#[derive(PartialEq, Eq)]
+struct ClientConfig {
+    read_timeout: Option<Duration>,
+    proxy: ProxyEnv,
+    tls: TlsFingerprint,
+}
+
+struct SharedClient {
+    client: Arc<Client>,
+    config: Option<ClientConfig>,
+}
+
+impl SharedClient {
+    fn build(config: ClientConfig, tls: &TlsOptions) -> Result<Self, HttpDispatcherError> {
+        let client = build_client(
+            config.read_timeout,
+            Policy::limited(MAX_REDIRECTS),
+            &config.proxy,
+            tls,
+        )?;
+        Ok(Self {
+            client: Arc::new(client),
+            config: Some(config),
+        })
+    }
+}
+
+fn shared_slot() -> &'static RwLock<Option<SharedClient>> {
+    static SLOT: RwLock<Option<SharedClient>> = RwLock::new(None);
+    &SLOT
 }
 
 /// undici `connect.js#buildConnector` 的默认连接超时（`timeout == null ? 10e3 : timeout`）。
@@ -402,22 +796,27 @@ fn client_default_headers() -> reqwest::header::HeaderMap {
 fn build_client(
     read_timeout: Option<Duration>,
     redirect: Policy,
-    http1_only: bool,
+    proxy: &ProxyEnv,
+    tls: &TlsOptions,
 ) -> Result<Client, HttpDispatcherError> {
+    #[cfg(test)]
+    CLIENT_BUILDS.set(CLIENT_BUILDS.get() + 1);
     let mut builder = Client::builder()
         .redirect(redirect)
+        .http1_only()
+        .tls_certs_merge(tls.extra_roots.clone())
         // undici fetch 的默认请求头（UA/accept/accept-language/sec-fetch-mode/accept-encoding）。
         .default_headers(client_default_headers())
         // undici 的 `buildConnector` 默认每个连接 10s 超时（含 DNS 后的 TCP/TLS 与代理隧道）。
         // `read_timeout` 只约束已建立连接上的读写，不能替代它。
         .connect_timeout(CONNECT_TIMEOUT);
-    if http1_only {
-        builder = builder.http1_only();
+    if let Some(identity) = &tls.client_identity {
+        builder = builder.identity(identity.clone());
     }
     if let Some(read_timeout) = read_timeout {
         builder = builder.read_timeout(read_timeout);
     }
-    builder = apply_proxy_env(builder)?;
+    builder = apply_proxy_env(builder, proxy)?;
     builder
         .build()
         .map_err(|error| HttpDispatcherError::new(error.to_string()))
@@ -431,16 +830,16 @@ fn build_client(
 ///
 /// 匹配器在每个请求上执行，但闭包捕获的是构造时解析好的代理 URL 与 `NO_PROXY` 快照，
 /// 不会重新读取环境变量。
-fn apply_proxy_env(builder: ClientBuilder) -> Result<ClientBuilder, HttpDispatcherError> {
-    let http_proxy = env_proxy("http_proxy", "HTTP_PROXY");
-    let https_proxy = env_proxy("https_proxy", "HTTPS_PROXY").or_else(|| http_proxy.clone());
-    if http_proxy.is_none() && https_proxy.is_none() {
-        // 显式关闭 system-proxy 自动探测，避免 `proxy()`/环境探测各装一次。
+fn apply_proxy_env(
+    builder: ClientBuilder,
+    proxy: &ProxyEnv,
+) -> Result<ClientBuilder, HttpDispatcherError> {
+    if proxy.http.is_none() && proxy.https.is_none() {
         return Ok(builder.no_proxy());
     }
-    let http_proxy_url = http_proxy.as_deref().map(parse_proxy_url).transpose()?;
-    let https_proxy_url = https_proxy.as_deref().map(parse_proxy_url).transpose()?;
-    let no_proxy = NoProxyPolicy::from_env();
+    let http_proxy_url = proxy.http.as_deref().map(parse_proxy_url).transpose()?;
+    let https_proxy_url = proxy.https.as_deref().map(parse_proxy_url).transpose()?;
+    let no_proxy = NoProxyPolicy::parse(&proxy.no_proxy);
     Ok(builder.proxy(Proxy::custom(move |url| {
         // undici：协议是 https 时用 kHttpsProxyAgent，否则用 kHttpProxyAgent
         // （kHttpsProxyAgent 在 HTTPS_PROXY 缺失时回退到 HTTP 代理）。
@@ -455,6 +854,30 @@ fn apply_proxy_env(builder: ClientBuilder) -> Result<ClientBuilder, HttpDispatch
             .should_proxy(&hostname, port)
             .then(|| proxy.clone())
     })))
+}
+
+#[derive(PartialEq, Eq)]
+struct ProxyEnv {
+    http: Option<String>,
+    https: Option<String>,
+    no_proxy: String,
+}
+
+impl ProxyEnv {
+    fn read() -> Self {
+        let http = env_proxy("http_proxy", "HTTP_PROXY");
+        let https = env_proxy("https_proxy", "HTTPS_PROXY").or_else(|| http.clone());
+        let no_proxy = if http.is_some() || https.is_some() {
+            env_proxy("no_proxy", "NO_PROXY").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Self {
+            http,
+            https,
+            no_proxy,
+        }
+    }
 }
 
 /// `process.env.<lower> ?? process.env.<upper>`：小写存在（含空串）即采用，空串随后被视为
@@ -512,15 +935,6 @@ struct NoProxyEntry {
 }
 
 impl NoProxyPolicy {
-    /// `process.env.no_proxy ?? process.env.NO_PROXY ?? ''`：**小写优先**（与 undici 一致）。
-    fn from_env() -> Self {
-        let raw = std::env::var_os("no_proxy")
-            .or_else(|| std::env::var_os("NO_PROXY"))
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Self::parse(&raw)
-    }
-
     /// 复刻 `noProxyValue.split(/[,\s]/)` 与每条目的解析/规范化。
     fn parse(raw: &str) -> Self {
         let entries = raw
@@ -681,8 +1095,64 @@ fn normalize_request_hostname(hostname: &str) -> String {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static CLIENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_dispatcher_configuration_builds_once() {
+        let slot = RwLock::new(None);
+        let tls = resolve_tls_options(
+            &TlsSettingsInput {
+                ca_file: Some(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls/ca.pem"),
+                ),
+                ..TlsSettingsInput::default()
+            },
+            &TlsEnvInput::default(),
+        )
+        .unwrap();
+        let proxy = || ProxyEnv {
+            http: None,
+            https: None,
+            no_proxy: String::new(),
+        };
+        let before = CLIENT_BUILDS.get();
+        let first =
+            configure_shared_client(&slot, DEFAULT_HTTP_IDLE_TIMEOUT_MS, proxy(), &tls).unwrap();
+        let second =
+            configure_shared_client(&slot, DEFAULT_HTTP_IDLE_TIMEOUT_MS, proxy(), &tls).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(CLIENT_BUILDS.get(), before + 1);
+    }
+
+    #[test]
+    fn proxy_changes_replace_client_only_after_success() {
+        let slot = RwLock::new(None);
+        let tls = TlsOptions::default();
+        let proxy = |url: &str| ProxyEnv {
+            http: Some(url.to_owned()),
+            https: Some(url.to_owned()),
+            no_proxy: String::new(),
+        };
+        let timeout = DEFAULT_HTTP_IDLE_TIMEOUT_MS;
+        let first =
+            configure_shared_client(&slot, timeout, proxy("http://127.0.0.1:17891"), &tls).unwrap();
+        let second =
+            configure_shared_client(&slot, timeout, proxy("http://127.0.0.1:17892"), &tls).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        let error = configure_shared_client(&slot, timeout, proxy("http://"), &tls).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid URL");
+        assert!(Arc::ptr_eq(
+            &second,
+            &slot.read().unwrap().as_ref().unwrap().client
+        ));
+    }
 
     fn should_proxy(raw: &str, hostname: &str, port: u16) -> bool {
         NoProxyPolicy::parse(raw).should_proxy(&normalize_request_hostname(hostname), port)
