@@ -755,7 +755,6 @@ impl HookRunner {
                 } else if outcome.event.feedback_on_exit_two() {
                     outcome.model_feedback.push(reason);
                 } else {
-                    record.outcome = HookAuditOutcome::Warning;
                     outcome.warnings.push(format!(
                         "{source} command hook `{}` returned exit code 2, which is not blocking for {}; ignored",
                         command.command, outcome.event
