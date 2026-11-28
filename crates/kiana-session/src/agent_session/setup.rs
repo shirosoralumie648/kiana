@@ -6,6 +6,7 @@ use kiana_ai::auth::context::default_provider_auth_context;
 use kiana_ai::auth::resolve::overlay_env_auth_context;
 use kiana_ai::auth::types::AuthContext;
 use kiana_config::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
+use kiana_hooks::HookTrust;
 
 // ============================================================================
 // 配置层与执行策略接线
@@ -336,11 +337,7 @@ impl HookAuditSink for SessionHookAudit {
 
 /// 从分层配置构建 hook runner。
 ///
-/// 逐层 `add_source` 保留 `local → project → user → policy` 的执行顺序和每条 hook 的来源。
-///
-/// `allowManagedHooksOnly` 为真时，整体停用 hooks，并把原因写入诊断。
-/// 设置管理器跳过未受信项目的 Project/Local 层，`add_source` 同样接收项目的信任状态。
-/// 策略层（System、Managed、Enterprise）的 hooks 不需要项目信任。
+/// 逐层保留来源与执行顺序，先检查项目来源信任，再检查逐条内容审批。
 pub(super) fn build_hook_runner(
     layers: &ConfigLayers,
     effective: &MergedConfig,
@@ -349,28 +346,49 @@ pub(super) fn build_hook_runner(
     audit: Arc<SessionHookAudit>,
 ) -> (Option<Arc<HookRunner>>, Vec<String>) {
     let mut diagnostics = Vec::new();
-    if effective.policy().allow_managed_hooks_only {
-        diagnostics.push(
-            "allowManagedHooksOnly is enabled; user/project/local hooks were not loaded because kiana-hooks has no managed hook source yet"
-                .to_string(),
-        );
+    let disable_all = effective.value()["disableAllHooks"] == true;
+    if disable_all
+        && effective
+            .origin("disableAllHooks")
+            .is_some_and(ConfigLayerSource::is_policy_source)
+    {
         return (None, diagnostics);
     }
 
+    let managed_only = effective.policy().allow_managed_hooks_only || disable_all;
     let trusted = settings_manager.is_project_trusted();
+    let content_trust = HookTrust::new(
+        effective.value()["hooksRequireApproval"] == true,
+        effective.value()["hookTrust"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(JsonValue::as_str),
+    );
     let mut registry = HookRegistry::new();
-    for layer in layers.layers() {
+    let mut ordered_layers: Vec<_> = layers.layers().iter().collect();
+    ordered_layers.sort_by_key(|layer| layer.source.precedence());
+    for layer in ordered_layers {
         let source = match layer.source {
             ConfigLayerSource::System
             | ConfigLayerSource::Managed
-            | ConfigLayerSource::Enterprise => HookSource::Policy,
+            | ConfigLayerSource::Enterprise => HookSource::Managed,
             ConfigLayerSource::User => HookSource::User,
             ConfigLayerSource::Project => HookSource::Project,
             ConfigLayerSource::Local => HookSource::Local,
             _ => continue,
         };
-        let hooks = layer.value.get("hooks").cloned().unwrap_or(JsonValue::Null);
-        let load = HooksConfig::from_value(&hooks);
+        if (managed_only && !source.is_managed()) || layer.is_rejected() {
+            continue;
+        }
+        let Some(hooks) = layer.value.get("hooks") else {
+            continue;
+        };
+        let load = if source.requires_trust() && !trusted {
+            HooksConfig::from_value(hooks)
+        } else {
+            content_trust.load(source, hooks)
+        };
         diagnostics.extend(
             registry
                 .add_source(source, load, trusted)
@@ -379,6 +397,9 @@ pub(super) fn build_hook_runner(
         );
     }
 
+    if registry.is_empty() {
+        return (None, diagnostics);
+    }
     let mut config = HookRunnerConfig::new(PathBuf::from(cwd));
     config.audit = audit;
     // HTTP hook 的 URL / 环境变量白名单来自合并后的有效设置。参考实现把两个键放在

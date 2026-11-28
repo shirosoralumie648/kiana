@@ -1365,6 +1365,23 @@
         }
       },
       "description": "计划模式、步骤跟踪、审批和只读 Shell 设置。"
+    },
+    "disableAllHooks": {
+      "type": "boolean",
+      "description": "停用用户和项目 hooks。管理员策略启用此项时停用所有 hooks。"
+    },
+    "hooksRequireApproval": {
+      "type": "boolean",
+      "description": "要求批准非管理员 hook 的内容，缺省关闭。"
+    },
+    "hookTrust": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "uniqueItems": true,
+      "description": "用户设置中已批准的 hook 内容哈希。"
     }
   }
 }

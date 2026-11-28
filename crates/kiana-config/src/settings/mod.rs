@@ -789,6 +789,9 @@ impl_settings_merge!(Settings {
     fullscreen_wheel_scroll_lines: "fullscreenWheelScrollLines": (scalar),
     shell: "shell": (raw_object),
     background: "background": (raw_object),
+    disable_all_hooks: "disableAllHooks": (scalar),
+    hooks_require_approval: "hooksRequireApproval": (scalar),
+    hook_trust: "hookTrust": (scalar),
 });
 
 /// `deepMergeSettings(base, overrides)`：project/overrides 优先，嵌套对象递归合并。
@@ -2393,13 +2396,21 @@ impl SettingsManager {
                 "read-only：settingsVersion 由设置迁移机制维护。",
             ));
         }
+        if path[0] == "hookTrust" && scope != SettingsScope::Global && value.is_some() {
+            return Err(SettingsValueError::new(
+                "hook_trust_in_project_layer_ignored: Only user settings can approve hooks.",
+            ));
+        }
         if let Some(value) = value {
             validate_settings_key(&path, value)?;
         }
+        let normalized_trust = value
+            .filter(|_| path[0] == "hookTrust")
+            .and_then(schema::normalized_hook_trust);
         let edit = KeyEdit {
             scope,
             path: &path,
-            value,
+            value: normalized_trust.as_ref().or(value),
             expected,
         };
         if scope == SettingsScope::Local {
@@ -5720,8 +5731,15 @@ fn migrate_scope_value(mut value: Value) -> Result<Value, SettingsValueError> {
             .map_err(|error| SettingsValueError::new(error.message))?;
         return Ok(Value::Object(spread_object(value)));
     }
+    // 保留显式 null，供配置层区分非法信任值和缺失键。
+    let has_null_hook_trust = value.get("hookTrust").is_some_and(Value::is_null);
     match migrate_to_current(&mut value) {
-        Ok(_) | Err(VersioningError::TooNew { .. }) => Ok(value),
+        Ok(_) | Err(VersioningError::TooNew { .. }) => {
+            if has_null_hook_trust {
+                value["hookTrust"] = Value::Null;
+            }
+            Ok(value)
+        }
         Err(error) => Err(SettingsValueError::new(error.to_string())),
     }
 }

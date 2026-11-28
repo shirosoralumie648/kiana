@@ -32,6 +32,8 @@ pub(super) const PLANNING_UNKNOWN_KEY: &str = "planning.unknown_key";
 pub(super) const PLANNING_MANAGED_LOCKED: &str = "planning.managed_locked";
 pub(super) const PLANNING_DIRECTORY_OUTSIDE_WORKSPACE: &str =
     "planning.plans_directory_outside_workspace";
+pub(super) const HOOK_TRUST_INVALID: &str = "hook_trust_invalid";
+pub(super) const HOOK_TRUST_IN_PROJECT_LAYER_IGNORED: &str = "hook_trust_in_project_layer_ignored";
 
 /// `AgentSessionRuntimeDiagnostic["type"]`（`"info" | "warning" | "error"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

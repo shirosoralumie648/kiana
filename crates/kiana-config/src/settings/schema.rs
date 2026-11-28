@@ -1025,6 +1025,27 @@ fn parse_profiles(value: Value) -> Option<IndexMap<String, Value>> {
     Some(entries.into_iter().collect())
 }
 
+pub(super) const HOOK_TRUST_HASH_PATTERN: &str = "^[0-9a-f]{64}$";
+
+pub(super) fn is_hook_trust_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn normalized_hook_trust(value: &Value) -> Option<Value> {
+    let mut hashes: Vec<_> = value
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|hash| is_hook_trust_hash(hash))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    Some(serde_json::json!(hashes))
+}
+
 settings_object! {
     top_level
     /// `SettingsInput = Static<typeof SettingsSchema>`：settings.json 的原始形状。
@@ -1099,6 +1120,9 @@ settings_object! {
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
         planning: PlanningSettingsInput = "planning" => planning_schema(),
+        disable_all_hooks: bool = "disableAllHooks",
+        hooks_require_approval: bool = "hooksRequireApproval",
+        hook_trust: Vec<String> = "hookTrust",
     }
 }
 
@@ -1176,6 +1200,9 @@ settings_object! {
         env: IndexMap<String, Value> = "env" => FieldSchema::settings_record(SettingsRecord::Env); parse_env,
         profiles: IndexMap<String, Value> = "profiles" => FieldSchema::settings_record(SettingsRecord::Profiles); parse_profiles,
         planning: PlanningSettingsInput = "planning" => planning_schema(),
+        disable_all_hooks: bool = "disableAllHooks",
+        hooks_require_approval: bool = "hooksRequireApproval",
+        hook_trust: Vec<String> = "hookTrust",
     }
 }
 
@@ -1288,24 +1315,55 @@ pub mod schema_meta {
         metadata: false,
     };
 
-    /// 返回包含计划配置的完整顶层字段表。
+    const HOOK_SETTINGS: [SchemaFieldMeta; 3] = [
+        SchemaFieldMeta {
+            key: "disableAllHooks",
+            description: "停用用户和项目 hooks。管理员策略启用此项时停用所有 hooks。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "hooksRequireApproval",
+            description: "要求批准非管理员 hook 的内容，缺省关闭。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "hookTrust",
+            description: "用户设置中已批准的 hook 内容哈希。",
+            ..PLANNING
+        },
+    ];
+
+    /// 返回完整顶层字段表。
     pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
         static FIELDS: LazyLock<Vec<SchemaFieldMeta>> = LazyLock::new(|| {
             base_schema_meta::settings_schema_fields()
                 .iter()
                 .map(|field| SchemaFieldMeta { ..*field })
                 .chain([PLANNING])
+                .chain(HOOK_SETTINGS)
                 .collect()
         });
         &FIELDS
     }
 
-    /// 生成包含计划配置的 JSON Schema。
+    /// 生成完整的 JSON Schema。
     pub fn generate_settings_schema() -> Value {
         let mut schema = base_schema_meta::generate_settings_schema();
         let mut property = planning::json_schema();
         property["description"] = json!(PLANNING.description);
         schema["properties"][PLANNING.key] = property;
+        for field in HOOK_SETTINGS {
+            let mut property = match field.key {
+                "hookTrust" => json!({
+                    "type": "array",
+                    "items": {"type": "string", "pattern": super::HOOK_TRUST_HASH_PATTERN},
+                    "uniqueItems": true,
+                }),
+                _ => json!({"type": "boolean"}),
+            };
+            property["description"] = json!(field.description);
+            schema["properties"][field.key] = property;
+        }
         schema
     }
 

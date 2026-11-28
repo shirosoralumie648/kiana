@@ -63,14 +63,24 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 }
 
 #[test]
-fn env_and_profiles_are_the_last_typed_keys() {
+fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 66),
-        (Settings::known_keys(), 64),
+        (SettingsInput::known_keys(), 69),
+        (Settings::known_keys(), 67),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
-        assert_eq!(&keys[expected_len - 3..], ["env", "profiles", "planning"]);
+        assert_eq!(
+            &keys[expected_len - 6..],
+            [
+                "env",
+                "profiles",
+                "planning",
+                "disableAllHooks",
+                "hooksRequireApproval",
+                "hookTrust"
+            ]
+        );
     }
 
     let value = json!({

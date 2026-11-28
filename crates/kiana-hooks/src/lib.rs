@@ -105,7 +105,7 @@
 //!
 //! # 顺序与聚合
 //!
-//! - 来源执行顺序为 `local → project → user → policy`（[`HookSource::priority`]）。
+//! - 来源执行顺序为 `local → project → user → managed`（[`HookSource::priority`]）。
 //! - 同一来源内按配置声明顺序执行（先 matcher 组顺序，再组内 `hooks` 顺序）；
 //! - 决策按 `deny > ask > allow > passthrough` 合并，任一 deny 胜出；
 //! - `updatedInput` **整体替换**当前工具参数，并顺序传给后续 hook：第二个 hook
@@ -119,7 +119,7 @@
 //!
 //! # 安全边界
 //!
-//! - 项目未受信时丢弃 `Project` / `Local` 来源的 hooks。`Policy` 来源无需项目信任。
+//! - 项目未受信时丢弃 `Project` / `Local` 来源的 hooks。`Managed` / `Policy` 来源无需审批。
 //! - **策略配置变更**不可被 hook 阻塞。`ConfigChange` 事件的 `source` 为 `policy_settings` 时，
 //!   非 `Passthrough` 决策降级为 `Passthrough` 并记录一条警告。
 //! - **环境变量白名单**：command hook 只拿到 [`DEFAULT_HOOK_ENV_ALLOWLIST`] 中的变量，
@@ -194,6 +194,7 @@ mod output;
 mod prompt;
 mod runner;
 mod ssrf;
+pub mod trust;
 
 pub use audit::{HookAuditOutcome, HookAuditRecord, HookAuditSink, HookHandlerKind, NoopAuditSink};
 pub use command::{CappedOutput, DEFAULT_HOOK_ENV_ALLOWLIST, MAX_HOOK_OUTPUT_BYTES};
@@ -215,3 +216,4 @@ pub use runner::{
     DEFAULT_MAX_DENIES_PER_TURN, DEFAULT_MAX_HOOK_DEPTH, HOOK_DEPTH_ENV, HookOutcome, HookRegistry,
     HookRunRecord, HookRunner, HookRunnerConfig, HookTurnState, current_hook_depth,
 };
+pub use trust::{HookTrust, HookTrustStatus, TrustHasher};

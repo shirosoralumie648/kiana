@@ -228,6 +228,13 @@ async fn all_typed_keys_come_from_merged_layers() {
             {"planMode": "strict", "maxInProgress": 2},
             planning
         ),
+        key_case!("disableAllHooks", true, disable_all_hooks),
+        key_case!("hooksRequireApproval", true, hooks_require_approval),
+        key_case!(
+            "hookTrust",
+            ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            hook_trust
+        ),
     ];
 
     let known_keys: BTreeSet<_> = Settings::known_keys()
@@ -254,7 +261,17 @@ async fn all_typed_keys_come_from_merged_layers() {
         let input = json!({(case.input_key): case.input_value});
         validate_settings_schema(&input)
             .unwrap_or_else(|error| panic!("{}: {error}", case.input_key));
-        write_json(&local_path, &input);
+        let source = if case.input_key == "hookTrust" {
+            write_json(&local_path, &json!({}));
+            write_json(
+                &paths.user_settings,
+                &json!({"$schema": schema, "hookTrust": case.input_value}),
+            );
+            ConfigLayerSource::User
+        } else {
+            write_json(&local_path, &input);
+            ConfigLayerSource::Local
+        };
         manager.reload().await;
         assert!(manager.drain_errors().is_empty(), "{}", case.input_key);
         let resolved = manager.resolved();
@@ -267,7 +284,7 @@ async fn all_typed_keys_come_from_merged_layers() {
         );
         assert_eq!(
             resolved.origin(case.effective_key),
-            Some(ConfigLayerSource::Local),
+            Some(source),
             "{}",
             case.input_key
         );

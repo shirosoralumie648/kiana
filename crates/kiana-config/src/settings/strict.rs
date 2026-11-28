@@ -38,10 +38,13 @@ use kiana_permissions::PermissionMode;
 use serde_json::{Map, Value};
 
 use crate::settings::deprecated;
-use crate::settings::diagnostics::{PLANNING_INVALID_VALUE, PLANNING_UNKNOWN_KEY};
+use crate::settings::diagnostics::{
+    HOOK_TRUST_INVALID, PLANNING_INVALID_VALUE, PLANNING_UNKNOWN_KEY,
+};
 use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::planning::planning_schema;
 use crate::settings::schema::MAX_SAFE_INTEGER;
+use crate::settings::schema::is_hook_trust_hash;
 use crate::settings::schema_meta::settings_schema_fields;
 use crate::settings::validation_tips;
 
@@ -683,6 +686,16 @@ pub(super) fn validate_planning_settings(
     validate_strict_settings(file, text, value, &schema)
 }
 
+/// 宽松层同样检查信任数组，保留非法条目的位置。
+pub(super) fn validate_hook_trust(file: &Path, text: &str, value: &Value) -> Vec<StrictDiagnostic> {
+    if value.get("hookTrust").is_none() {
+        return Vec::new();
+    }
+    let schema =
+        FieldSchema::object_open([("hookTrust", FieldSchema::array(FieldSchema::string()))]);
+    validate_strict_settings(file, text, value, &schema)
+}
+
 /// Validate the settings records even on otherwise lenient layer entry points.
 pub(super) fn validate_settings_records(
     file: &Path,
@@ -919,7 +932,20 @@ fn visit_issues<B>(
         (FieldKind::Array, Value::Array(items)) => {
             if let Some(item_schema) = &schema.items {
                 for (index, item) in items.iter().enumerate() {
-                    visit_issues(item, item_schema, &mode.index(path, index), mode, report)?;
+                    let item_path = mode.index(path, index);
+                    if path == "hookTrust"
+                        && item.as_str().is_some_and(|hash| !is_hook_trust_hash(hash))
+                    {
+                        report(
+                            &item_path,
+                            ValidationIssue::new(
+                                StrictDiagnosticKind::InvalidValue,
+                                "expected a 64-character lowercase SHA-256 hash".to_owned(),
+                            ),
+                        )?;
+                    } else {
+                        visit_issues(item, item_schema, &item_path, mode, report)?;
+                    }
                 }
             }
         }
@@ -1172,6 +1198,9 @@ fn diagnostic_at(
     if issue.suggestion.is_some() {
         diagnostic.suggestion = issue.suggestion;
     }
+    if is_hook_trust_path(path) {
+        diagnostic.code = HOOK_TRUST_INVALID;
+    }
     if path == "planning" || path.starts_with("planning.") {
         match issue.kind {
             StrictDiagnosticKind::UnknownField => diagnostic.code = PLANNING_UNKNOWN_KEY,
@@ -1192,6 +1221,10 @@ fn diagnostic_at(
         diagnostic.message = format!("{}: {}", diagnostic.key_path, diagnostic.message);
     }
     diagnostic
+}
+
+pub(super) fn is_hook_trust_path(path: &str) -> bool {
+    path == "hookTrust" || path.starts_with("hookTrust.")
 }
 
 /// 一个 key path 的 key 起点与 value 起点。

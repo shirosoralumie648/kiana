@@ -62,8 +62,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::settings::diagnostics::{
-    PLANNING_DIRECTORY_OUTSIDE_WORKSPACE, PLANNING_INVALID_VALUE, PLANNING_MANAGED_LOCKED,
-    PLANNING_UNKNOWN_KEY,
+    HOOK_TRUST_IN_PROJECT_LAYER_IGNORED, PLANNING_DIRECTORY_OUTSIDE_WORKSPACE,
+    PLANNING_INVALID_VALUE, PLANNING_MANAGED_LOCKED, PLANNING_UNKNOWN_KEY,
 };
 use crate::settings::env::EnvSnapshot;
 use crate::settings::env_registry::{EnvAliasResolver, EnvClass, env_registry};
@@ -71,11 +71,12 @@ use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
 use crate::settings::planning::{PlanMode, resolve_plans_directory};
 use crate::settings::profiles::ProfileError;
-use crate::settings::schema::{FieldTypeSchema, Settings};
+use crate::settings::schema::{FieldTypeSchema, Settings, normalized_hook_trust};
 use crate::settings::strict::{
     FieldSchema, SettingsRecord, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
-    TextRange, is_settings_record_path, parse_strict_settings, strict_settings_schema,
-    validate_planning_settings, validate_settings_records, validate_strict_settings,
+    TextRange, is_hook_trust_path, is_settings_record_path, parse_strict_settings,
+    strict_settings_schema, validate_hook_trust, validate_planning_settings,
+    validate_settings_records, validate_strict_settings,
 };
 use crate::settings::tools::{is_tool_modifier_value, merge_default_tools_raw};
 use crate::settings::versioning::{CURRENT_SETTINGS_VERSION, settings_version};
@@ -368,7 +369,8 @@ enum FileLoadPurpose<'a> {
 impl ConfigLayer {
     /// 从内存 JSON 值构造。非对象根会被规范化为 `{}`。
     pub fn new(source: ConfigLayerSource, value: Value) -> Self {
-        let (value, mut diagnostics) = normalize_root(None, value, source.is_strict_by_default());
+        let (mut value, mut diagnostics) =
+            normalize_root(None, value, source.is_strict_by_default());
         diagnostics.extend(validate_settings_records(Path::new("<memory>"), "", &value));
         let mode = LayerLoadMode::default_for(source);
         diagnostics.extend(
@@ -379,6 +381,11 @@ impl ConfigLayer {
                     diagnostic
                 }),
         );
+        let file = Path::new("<memory>");
+        if source == ConfigLayerSource::User {
+            diagnostics.extend(validate_hook_trust(file, "", &value));
+        }
+        normalize_layer_hook_trust(source, file, &mut value, &mut diagnostics);
         Self {
             source,
             label: None,
@@ -407,6 +414,7 @@ impl ConfigLayer {
         for diagnostic in &mut self.diagnostics {
             if is_settings_record_path(&diagnostic.key_path)
                 || is_planning_path(&diagnostic.key_path)
+                || is_hook_trust_path(&diagnostic.key_path)
             {
                 diagnostic.file = path.clone();
             }
@@ -536,6 +544,7 @@ impl ConfigLayer {
             diagnostics = if matches!(purpose, FileLoadPurpose::Layer) {
                 let mut diagnostics = validate_settings_records(path, text, &value);
                 diagnostics.extend(validate_planning_settings(path, text, &value));
+                diagnostics.extend(validate_hook_trust(path, text, &value));
                 diagnostics
             } else {
                 validate_strict_settings(path, text, &value, resolved_layer_schema())
@@ -556,7 +565,8 @@ impl ConfigLayer {
             aggregate.update([0u8]);
             aggregate.update(Sha256::digest(canonical_json(&value).as_bytes()));
         }
-        let (value, _) = normalize_root(Some(path), value, false);
+        let (mut value, _) = normalize_root(Some(path), value, false);
+        normalize_layer_hook_trust(source, path, &mut value, &mut diagnostics);
         Ok(Self {
             source,
             label: None,
@@ -585,6 +595,11 @@ impl ConfigLayer {
             })
             .count()
             + usize::from(has_invalid_permission_deny(self))
+    }
+
+    /// 是否因策略层字段错误而未参与普通合并。
+    pub fn is_rejected(&self) -> bool {
+        self.field_error_count() != 0
     }
 
     fn rejected_restrictions(&self) -> Self {
@@ -630,6 +645,9 @@ impl ConfigLayer {
             .as_object()
             .map(|fields| project(fields, ""))
             .unwrap_or_default();
+        if self.value["disableAllHooks"] == true {
+            restrictions.insert("disableAllHooks".to_owned(), Value::Bool(true));
+        }
         if let Some(fields) = self.value.get("permissions").and_then(Value::as_object) {
             let permissions = project(fields, "permissions");
             if !permissions.is_empty() {
@@ -648,6 +666,51 @@ impl ConfigLayer {
                         .strip_prefix(path)
                         .is_some_and(|suffix| suffix.starts_with('.')))
         })
+    }
+}
+
+fn normalize_layer_hook_trust(
+    source: ConfigLayerSource,
+    file: &Path,
+    value: &mut Value,
+    diagnostics: &mut Vec<StrictDiagnostic>,
+) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let Some(raw) = object.get_mut("hookTrust") else {
+        return;
+    };
+    if source == ConfigLayerSource::User {
+        for diagnostic in diagnostics
+            .iter_mut()
+            .filter(|diagnostic| is_hook_trust_path(&diagnostic.key_path))
+        {
+            diagnostic.message = format!("{source} layer: {}", diagnostic.message);
+        }
+        if let Some(hashes) = normalized_hook_trust(raw) {
+            *raw = hashes;
+        } else {
+            object.shift_remove("hookTrust");
+        }
+        return;
+    }
+    object.shift_remove("hookTrust");
+    diagnostics.retain(|diagnostic| !is_hook_trust_path(&diagnostic.key_path));
+    if matches!(
+        source,
+        ConfigLayerSource::Project | ConfigLayerSource::Local
+    ) {
+        let mut diagnostic = StrictDiagnostic::new(
+            file.to_path_buf(),
+            "hookTrust".to_owned(),
+            StrictDiagnosticKind::InvalidValue,
+            format!(
+                "hookTrust from the {source} layer is ignored; only user settings can approve hooks"
+            ),
+        );
+        diagnostic.code = HOOK_TRUST_IN_PROJECT_LAYER_IGNORED;
+        diagnostics.push(diagnostic);
     }
 }
 
@@ -1152,6 +1215,7 @@ impl ConfigLayers {
         }
         let policy_conflicts = policy.conflicts();
         policy.apply(&mut value, &mut origins, &policy_layers, &rejected);
+        resolve_disable_all_hooks(&mut value, &mut origins, &policy_layers);
         if let Some(mode) = managed_plan_mode {
             if !value["planning"].is_object() {
                 value["planning"] = Value::Object(Map::new());
@@ -1221,6 +1285,39 @@ impl ConfigLayers {
             diagnostics.push(diagnostic);
         }
         None
+    }
+}
+
+fn resolve_disable_all_hooks(
+    value: &mut Value,
+    origins: &mut BTreeMap<String, ConfigLayerSource>,
+    layers: &[&ConfigLayer],
+) {
+    const KEY: &str = "disableAllHooks";
+    let explicit_values = || {
+        layers
+            .iter()
+            .rev()
+            .filter_map(|layer| Some((layer.source, layer.value.get(KEY)?.as_bool()?)))
+    };
+    // 任何策略层都可全禁，普通设置的开关按 User → Project → Local 覆盖。
+    let selected = explicit_values()
+        .find(|(source, disabled)| source.is_policy_source() && *disabled)
+        .or_else(|| {
+            explicit_values().find(|(source, _)| {
+                matches!(
+                    source,
+                    ConfigLayerSource::User | ConfigLayerSource::Project | ConfigLayerSource::Local
+                )
+            })
+        })
+        .or_else(|| explicit_values().find(|(source, _)| source.is_policy_source()));
+    clear_descendant_origins(origins, KEY);
+    if let Some((source, disabled)) = selected {
+        value[KEY] = Value::Bool(disabled);
+        origins.insert(KEY.to_owned(), source);
+    } else if let Some(object) = value.as_object_mut() {
+        object.shift_remove(KEY);
     }
 }
 
@@ -1541,6 +1638,9 @@ fn merge_value_into(
             (Value::Object(base_object), Value::Object(overlay_object)) => {
                 // 先按高层键顺序追加新键，再借用子值放入遍历栈。
                 for (key, value) in overlay_object {
+                    if depth == 0 && key == "hookTrust" && source != ConfigLayerSource::User {
+                        continue;
+                    }
                     let is_metadata = depth == 0
                         && path.is_empty()
                         && matches!(key.as_str(), "$schema" | "settingsVersion");
@@ -1555,6 +1655,9 @@ fn merge_value_into(
                     }
                 }
                 pending.extend(base_object.iter_mut().filter_map(|(key, base_value)| {
+                    if depth == 0 && key == "hookTrust" && source != ConfigLayerSource::User {
+                        return None;
+                    }
                     let overlay_value = overlay_object.get(key)?;
                     Some((
                         base_value,

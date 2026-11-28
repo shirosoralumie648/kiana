@@ -317,11 +317,9 @@ impl FromStr for HookEvent {
 
 /// Hook 配置来源。
 ///
-/// 按优先级数值从小到大执行，顺序为 local (0) → project (1) → user (2) → policy (3)。
+/// 按优先级数值从小到大执行，顺序为 local (0) → project (1) → user (2) → managed (3)。
 /// `Local` / `Project` 来自项目目录，项目未受信时必须整体丢弃。
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum HookSource {
     /// `<project>/.kiana/settings.local.json`。
     Local,
@@ -329,9 +327,10 @@ pub enum HookSource {
     Project,
     /// `~/.kiana/.../settings.json`（用户全局）。
     User,
-    /// 管理员策略层（System / Managed / Enterprise 配置里的 hooks）。
-    /// 不需要项目信任，执行顺序在 user 之后。
+    /// 管理员策略层的旧来源名，保留既有序列化和环境变量值。
     Policy,
+    /// 管理员策略层（System / Managed / Enterprise 配置里的 hooks）。
+    Managed,
 }
 
 impl HookSource {
@@ -341,8 +340,13 @@ impl HookSource {
             HookSource::Local => 0,
             HookSource::Project => 1,
             HookSource::User => 2,
-            HookSource::Policy => 3,
+            HookSource::Managed | HookSource::Policy => 3,
         }
+    }
+
+    /// 是否由管理员策略提供。
+    pub fn is_managed(self) -> bool {
+        matches!(self, Self::Managed | Self::Policy)
     }
 
     /// 是否依赖项目受信。
@@ -357,7 +361,35 @@ impl HookSource {
             HookSource::Project => "project",
             HookSource::User => "user",
             HookSource::Policy => "policy",
+            HookSource::Managed => "managed",
         }
+    }
+}
+
+// 旧的 Policy 与 Managed 表示同一信任层级，仍保留各自的外部名称。
+impl PartialEq for HookSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority() == other.priority()
+    }
+}
+
+impl Eq for HookSource {}
+
+impl PartialOrd for HookSource {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HookSource {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority().cmp(&other.priority())
+    }
+}
+
+impl std::hash::Hash for HookSource {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.priority().hash(state);
     }
 }
 
