@@ -781,6 +781,7 @@ fn scope_str(scope: McpServerScope) -> &'static str {
     match scope {
         McpServerScope::Global => "global",
         McpServerScope::Project => "project",
+        McpServerScope::Local => "local",
         McpServerScope::Extension => "extension",
     }
 }

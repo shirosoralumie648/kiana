@@ -311,6 +311,7 @@ pub fn scope_label(scope: McpServerScope) -> &'static str {
     match scope {
         McpServerScope::Global => "global",
         McpServerScope::Project => "project",
+        McpServerScope::Local => "local",
         McpServerScope::Extension => "extension",
     }
 }

@@ -2,9 +2,8 @@
 //!
 //! TS: `packages/coding-agent/src/extensions/mcp/config.ts`。
 //!
-//! 服务器从 agent 目录的 `mcp.json` 读取；项目被信任时再从 `<project>/.kiana/mcp.json` 读取。
-//! 两者都是 MCP 客户端通用的 `mcpServers` 形状，因此已有的配置可以直接复制过来。同名的项目
-//! 条目替换全局条目。
+//! 服务器按全局、受信任项目、本机的顺序加载。每层都使用通用的 `mcpServers` 形状。
+//! 本机配置在 agent 目录的 `mcp.local.json` 里按规范化项目绝对路径分组，同名条目整条替换。
 //!
 //! 没有 `command`、`url`、`type` 的项目条目只覆盖同名全局服务器的 `enabled`、`exposure`、
 //! `toolExposure`（例如在某个项目里关掉它：`{ "mcpServers": { "internal-tools": { "enabled": false } } }`）。
@@ -13,9 +12,8 @@
 //! # 与 TS 的对应
 //!
 //! - JSON 解析错误用 [`kiana_json::js_parse`]（V8 的 `JSON.parse` 文案），而不是 `serde_json`。
-//! - 读文件按 Node 的 `readFileSync(path, "utf8")` 语义做有损 UTF-8 解码（非法字节 → U+FFFD）。
-//! - 文件 IO 错误使用 Node 的 `error.message`（`EISDIR: illegal operation on a directory, read`、
-//!   `EACCES: permission denied, open '<path>'` …），不是 `io::Error` 的 Display。
+//! - 旧两层配置沿用 Node 的有损 UTF-8 解码与 `error.message` 文案。
+//!   本机配置使用严格 UTF-8，诊断不回显 JSON 内容。
 //! - 编辑函数按 JS 普通对象语义访问条目：没有自有键时还会看到 `Object.prototype` 上的属性
 //!   （`toString`/`constructor` 是函数 → 报错；`__proto__` 是原型对象 → 赋值只改原型）。
 //! - 重写时保留文件检测到的缩进（`/^([ \t]+)\S/m`，字符串 `space` 取前 10 个 UTF-16 码元）、
@@ -26,9 +24,10 @@
 //!
 //! 本文件只做“文件 ↔ 校验后的配置”：
 //!
-//! - 读：[`load_mcp_config`] 读全局（以及受信任时的项目）文件，合并成 [`LoadedMcpConfig`]；
+//! - 读：[`load_mcp_config`] 只读合并全局、受信任项目与当前项目的本机配置；
 //! - 写：[`update_mcp_server_config`] / [`add_mcp_server_config`] /
-//!   [`remove_mcp_server_config`] 读改写单个文件，保留其它内容、键序与缩进。
+//!   [`remove_mcp_server_config`] 编辑两层共享形状的配置，[`upsert_local_server`] /
+//!   [`remove_local_server`] 编辑当前项目的本机配置，均保留其它内容、键序与缩进。
 //!
 //! 配置项的类型校验、`exposure` 语义与命名空间规则都不在这里，而在 `kiana_core::mcp_servers`
 //! （`validate_mcp_server_config` / `mcp_namespace`）；连接与 OAuth 分别在
@@ -49,12 +48,13 @@
 //!
 //! 1. 先读 `<agent_dir>/mcp.json`（Global），项目受信任时再读 `<cwd>/.kiana/mcp.json`
 //!    （Project）。顺序有意义：项目里的“覆盖条目”要合并到已经载入的全局条目上。
-//! 2. 每个文件独立处理：文件不存在直接跳过（不记为错误）；读失败、JSON 解析失败、根不是
+//! 2. 最后读 `<agent_dir>/mcp.local.json`，只校验当前项目键下的配置。
+//! 3. 每个文件独立处理：文件不存在直接跳过（不记为错误）；读失败、JSON 解析失败、根不是
 //!    对象、`mcpServers` 不是对象时，把带路径前缀的错误写入 `errors` 并停止处理**该文件**；
 //!    另一个文件不受影响（先读的已完成，后读的仍会处理）。
-//! 3. 逐服务器校验；项目条目若是对象且没有 `command`/`url`/`type`，按覆盖处理（只能设置
+//! 4. 逐服务器校验；项目条目若是对象且没有 `command`/`url`/`type`，按覆盖处理（只能设置
 //!    `enabled`/`exposure`/`toolExposure`）。
-//! 4. 普通条目校验通过后检查命名空间冲突（`-`/`_` 归一后同名），以及项目文件里的 `auth`
+//! 5. 普通条目校验通过后检查命名空间冲突（`-`/`_` 归一后同名），以及项目文件里的 `auth`
 //!    限制。
 //!
 //! 函数本身不返回 `Result`：所有问题都进 `LoadedMcpConfig::errors`，由调用方决定是提示
@@ -62,22 +62,18 @@
 //!
 //! # 写入流程与失败模式（编辑函数）
 //!
-//! 三个编辑函数都经过 `edit_mcp_servers`：
-//! 读文件（不存在则视为空对象）→ JS `JSON.parse` → 校验根与 `mcpServers` 形状 → 回调修改
-//! `mcpServers` → 回调要求写入时，用检测到的缩进重写整个文件并补一个 `\n`。由此：
-//!
-//! - 回调返回 `false`（没有实际改动）时不写文件，原字节不变；
-//! - 解析/形状错误返回 [`McpConfigError`]，文件保持原样；
-//! - 回调通过后的写阶段失败同样返回 [`McpConfigError`]，但代码用 `fs::write` 直接覆盖目标
-//!   文件（没有临时文件 + rename 的原子替换），因此不能假定失败后磁盘上还是旧内容；
-//! - 编辑是“读-改-写”，模块内没有文件锁：同一文件被并发编辑时，本模块不提供顺序或合并
-//!   保证，需由调用方协调。
+//! `edit_mcp_servers` 持文件锁读改写，拒绝符号链接目标。回调要求保存时按原缩进序列化，
+//! 补一个 `\n`，再通过同目录临时文件原子替换目标。回调没有改动时保留原文件。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use indexmap::IndexMap;
+use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
+use kiana_config::auth::lock::acquire_lock_sync_with_retry;
 use kiana_core::config::CONFIG_DIR_NAME;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -90,8 +86,11 @@ use kiana_core::mcp_servers::{mcp_namespace, validate_mcp_server_config};
 
 /// `mcp.json` 里项目覆盖允许的键（顺序即错误信息里的列表）。TS: `config.ts#OVERRIDE_KEYS`。
 const OVERRIDE_KEYS: [&str; 3] = ["enabled", "exposure", "toolExposure"];
+const LOCAL_CONFIG_NAME: &str = "mcp.local.json";
+static LOCAL_WRITERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 一个条目的来源：全局 `mcp.json`、项目的 `mcp.json`，或 `kiana.registerMcpServer()`。
+/// 一个条目的来源：全局、项目、本机配置，或 `kiana.registerMcpServer()`。
 ///
 /// TS: `config.ts#McpServerEntry.scope` 的字符串字面量联合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -101,6 +100,8 @@ pub enum McpServerScope {
     Global,
     /// `<cwd>/.kiana/mcp.json`（仅项目被信任时读取）。
     Project,
+    /// `<agentDir>/mcp.local.json` 中当前项目的条目。
+    Local,
     /// 扩展用 `kiana.registerMcpServer()` 注册；改动不写回文件。
     Extension,
 }
@@ -118,10 +119,10 @@ pub struct McpServerEntry {
     /// 项目覆盖条目保留被覆盖的全局条目的 `source`：这里指向全局文件，项目文件只记录在
     /// `override_` 字段。
     pub source: String,
-    /// 来源（`global` / `project` / `extension`）。
+    /// 来源（`global` / `project` / `local` / `extension`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<McpServerScope>,
-    /// 覆盖这个全局服务器的 `enabled`/`exposure`/`toolExposure` 的项目 `mcp.json`。
+    /// 项目部分覆盖指向项目文件，本机整条覆盖指向被替换条目的来源。
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     pub override_: Option<String>,
 }
@@ -133,7 +134,7 @@ pub struct LoadedMcpConfig {
     /// 合并后的服务器（禁用的也在内，`enabled: false`）。
     ///
     /// 顺序基本是插入序：每个文件内部先按 JS `Object.keys` 规则（整数样式的名字升序在前），
-    /// 再按“先全局、后项目”的顺序合并——覆盖保持原位置，新增的项目条目追加在后。
+    /// 再按全局、项目、本机的顺序合并，覆盖保持原位置，新条目追加在后。
     pub servers: Vec<McpServerEntry>,
     /// `codemode` 服务器连接时是否激活 codemode 工具（缺省 `true`，即键不存在）。
     ///
@@ -224,6 +225,41 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn local_project_key(cwd: &Path) -> std::io::Result<String> {
+    let normalized = match fs::canonicalize(cwd) {
+        Ok(canonical) => canonical,
+        Err(_) => {
+            let mut normalized = PathBuf::new();
+            for part in std::path::absolute(cwd)?.components() {
+                match part {
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    Component::CurDir => {}
+                    _ => normalized.push(part.as_os_str()),
+                }
+            }
+            normalized
+        }
+    };
+    // 避免两个不同的非 UTF-8 路径经有损转换后共用一个项目键。
+    normalized.into_os_string().into_string().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "project path is not valid UTF-8",
+        )
+    })
+}
+
+fn local_project_key_for_file(path: &Path, cwd: &Path) -> Result<String, McpConfigError> {
+    local_project_key(cwd).map_err(|error| {
+        McpConfigError::new(format!(
+            "{}: could not resolve the current project path: {error}",
+            path.display()
+        ))
+    })
+}
+
 /// JS 的 `Array.prototype` 索引判定：`0`、`1`、…、`4294967294`（无前导零）。
 fn is_array_index(key: &str) -> Option<u32> {
     if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.starts_with('0')) {
@@ -254,11 +290,6 @@ pub(crate) fn js_keys(map: &Map<String, Value>) -> Vec<String> {
     keys.extend(indices.into_iter().map(|(_, key)| key));
     keys.extend(others);
     keys
-}
-
-/// `typeof value === "object" && value !== null && !Array.isArray(value)`。
-fn is_record(value: &Value) -> bool {
-    value.is_object()
 }
 
 /// 条目是否只覆盖其它地方定义的服务器。TS: `config.ts#isOverride`。
@@ -416,23 +447,38 @@ fn read_config_file(path: &Path, scope: McpServerScope, state: &mut McpConfigSta
             return;
         }
     };
-    if !is_record(&parsed) {
-        state.errors.push(format!(
-            "{}: expected an object with an \"mcpServers\" object",
-            path_string(path)
-        ));
-        return;
+    merge_config(path, scope, &parsed, state);
+}
+
+/// 只校验当前项目的配置；解析错误可能带原文片段，因此使用固定诊断。
+fn read_local_config_file(
+    path: &Path,
+    cwd: &Path,
+    state: &mut McpConfigState,
+) -> Result<(), McpConfigError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(McpConfigError::new(format!("{}: {error}", path.display())));
+        }
+    };
+    let projects = parse_config_document(path, &kiana_core::text::strip_bom(&text), true)?;
+    let key = local_project_key_for_file(path, cwd)?;
+    if let Some(project) = projects.get(&key) {
+        merge_config(path, McpServerScope::Local, project, state);
     }
-    let parsed = parsed.as_object().expect("checked is_record above");
-    if let Some(mcp_servers) = parsed.get("mcpServers")
-        && !is_record(mcp_servers)
-    {
-        state.errors.push(format!(
-            "{}: expected an object with an \"mcpServers\" object",
-            path_string(path)
-        ));
+    Ok(())
+}
+
+fn merge_config(path: &Path, scope: McpServerScope, parsed: &Value, state: &mut McpConfigState) {
+    let Some(parsed) = parsed
+        .as_object()
+        .filter(|object| object.get("mcpServers").is_none_or(Value::is_object))
+    else {
+        state.errors.push(config_shape_error(path).message);
         return;
-    }
+    };
 
     // 文件级开关，不进入服务器条目；类型错误只记一条，文件里的服务器仍会处理。
     match parsed.get("autoEnableCodemode") {
@@ -444,12 +490,10 @@ fn read_config_file(path: &Path, scope: McpServerScope, state: &mut McpConfigSta
         None => {}
     }
 
-    let servers_map = parsed
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for name in js_keys(&servers_map) {
+    let Some(servers_map) = parsed.get("mcpServers").and_then(Value::as_object) else {
+        return;
+    };
+    for name in js_keys(servers_map) {
         let value = &servers_map[&name];
         // 项目条目的“覆盖”分支：必须已有同名全局条目，且只能出现 OVERRIDE_KEYS 里的键。
         if scope == McpServerScope::Project
@@ -498,6 +542,11 @@ fn read_config_file(path: &Path, scope: McpServerScope, state: &mut McpConfigSta
         }
         match validate_mcp_server_config(&name, value) {
             Err(message) => {
+                let message = if scope == McpServerScope::Local {
+                    "invalid local MCP server configuration"
+                } else {
+                    &message
+                };
                 state
                     .errors
                     .push(format!("{}: {message}", path_string(path)));
@@ -514,10 +563,12 @@ fn read_config_file(path: &Path, scope: McpServerScope, state: &mut McpConfigSta
                     .find(|other| *other != &name && mcp_namespace(other) == namespace)
                     .cloned();
                 if let Some(clash) = clash {
-                    state.errors.push(format!(
-                        "{}: server \"{name}\" conflicts with \"{clash}\"",
-                        path_string(path)
-                    ));
+                    let message = if scope == McpServerScope::Local {
+                        "conflicting MCP server names".to_string()
+                    } else {
+                        format!("server \"{name}\" conflicts with \"{clash}\"")
+                    };
+                    state.errors.push(format!("{}: {message}", path.display()));
                     continue;
                 }
                 // TS 检查的是校验后对象上的键（`"url" in config && config.auth`），而不是
@@ -534,12 +585,17 @@ fn read_config_file(path: &Path, scope: McpServerScope, state: &mut McpConfigSta
                     ));
                     continue;
                 }
+                let override_ = if scope == McpServerScope::Local {
+                    state.servers.get(&name).map(|entry| entry.source.clone())
+                } else {
+                    None
+                };
                 let entry = McpServerEntry {
                     name: name.clone(),
                     config,
                     source: path_string(path),
                     scope: Some(scope),
-                    override_: None,
+                    override_,
                 };
                 state.servers.insert(entry.name.clone(), entry);
             }
@@ -547,8 +603,7 @@ fn read_config_file(path: &Path, scope: McpServerScope, state: &mut McpConfigSta
     }
 }
 
-/// 读取全局（以及项目被信任时的项目）MCP 配置。禁用的服务器也在结果里（`enabled: false`），
-/// 这样 `/mcp` 能重新启用它们。
+/// 只读合并全局、受信任项目与本机的 MCP 配置。结果包含禁用的服务器。
 /// TS: `config.ts#loadMcpConfig`。
 ///
 /// # 参数与返回
@@ -582,6 +637,13 @@ pub fn load_mcp_config(options: LoadMcpConfigOptions) -> LoadedMcpConfig {
     if let Some(project_config) = &project_config {
         read_config_file(project_config, McpServerScope::Project, &mut state);
     }
+    if let Err(error) = read_local_config_file(
+        &options.agent_dir.join(LOCAL_CONFIG_NAME),
+        &options.cwd,
+        &mut state,
+    ) {
+        state.errors.push(error.message);
+    }
     LoadedMcpConfig {
         servers: state.servers.into_values().collect(),
         auto_enable_codemode: state.auto_enable_codemode,
@@ -610,7 +672,7 @@ pub fn update_mcp_server_config(
     patch: &McpServerConfigPatch,
     options: UpdateMcpServerConfigOptions,
 ) -> Result<(), McpConfigError> {
-    edit_mcp_servers(path, |servers, _parsed| {
+    edit_mcp_servers(path, None, options.override_, |servers| {
         // `let server = servers?.[name]`：缺失才走 override 创建（继承的属性不算缺失）。
         if matches!(js_property(servers.as_ref(), name), JsProperty::Missing) && options.override_ {
             servers
@@ -665,8 +727,7 @@ pub fn update_mcp_server_config(
 ///
 /// # 错误
 ///
-/// 文件解析/形状错误、创建父目录失败或写入失败都返回 [`McpConfigError`]；这些情况下文件
-/// 可能未被修改（解析阶段）或只被部分覆盖（写入阶段，见模块文档）。
+/// 文件解析、形状、加锁或原子写入错误都返回 [`McpConfigError`]。
 ///
 /// # 注意
 ///
@@ -681,7 +742,7 @@ pub fn add_mcp_server_config(
     let value =
         serde_json::to_value(config).map_err(|error| McpConfigError::new(format!("{error}")))?;
     let mut replaced = false;
-    edit_mcp_servers(path, |servers, _parsed| {
+    edit_mcp_servers(path, None, true, |servers| {
         // `target = servers ?? {}`；`target[name] !== undefined` 也看 Object.prototype。
         // 文件没有 `mcpServers` 时 `target` 是一个新的 `{}`，继承属性依然存在。
         let own = servers.as_ref().is_some_and(|map| map.contains_key(name));
@@ -692,7 +753,7 @@ pub fn add_mcp_server_config(
         // 没有自有 `__proto__` 时，`target["__proto__"] = config` 走继承的 setter：改的是原型，
         // 条目不会写进文件（TS 里它就此丢失）。
         if !(name == "__proto__" && !own) {
-            target.insert(name.to_string(), value.clone());
+            target.insert(name.to_string(), value);
         }
         Ok(true)
     })?;
@@ -706,11 +767,8 @@ pub fn add_mcp_server_config(
 /// 文件；实际删除是空操作，因此条目集合不变（若原文件已是本模块的规范排版，字节也不变；
 /// `tests/mcp_config.rs` 锁定该场景）。
 pub fn remove_mcp_server_config(path: &Path, name: &str) -> Result<bool, McpConfigError> {
-    if !path.exists() {
-        return Ok(false);
-    }
     let mut removed = false;
-    edit_mcp_servers(path, |servers, _parsed| {
+    edit_mcp_servers(path, None, false, |servers| {
         match js_property(servers.as_ref(), name) {
             JsProperty::Missing => Ok(false),
             // `delete servers[name]` 对继承属性是空操作，但 TS 仍报告删除成功并重写文件。
@@ -731,70 +789,193 @@ pub fn remove_mcp_server_config(path: &Path, name: &str) -> Result<bool, McpConf
     Ok(removed)
 }
 
-/// 读一个 `mcp.json`（缺失时视为空配置），让 `edit` 修改它的 `mcpServers`，返回 `true` 时按原
-/// 缩进写回。其它内容保持不变。TS: `config.ts#editMcpServers`（模块私有，不导出）。
-fn edit_mcp_servers<F>(path: &Path, edit: F) -> Result<(), McpConfigError>
-where
-    F: FnOnce(
-        &mut Option<Map<String, Value>>,
-        &mut Map<String, Value>,
-    ) -> Result<bool, McpConfigError>,
-{
-    // 文件不存在时按空配置处理；存在但读失败/解析失败则直接返回错误，不写文件。
-    let text = if path.exists() {
-        Some(kiana_core::text::strip_bom(&read_utf8(path).map_err(
-            |error| McpConfigError::new(node_read_error(&error, path)),
-        )?))
-    } else {
-        None
-    };
-    // 解析错误用 JS 的 JSON.parse 文案；非对象根与非法 `mcpServers` 都按形状错误处理。
-    let mut parsed: Map<String, Value> = match &text {
-        None => Map::new(),
-        Some(text) => match kiana_json::js_parse::parse(text) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => {
-                return Err(McpConfigError::new(format!(
-                    "{}: expected an object with an \"mcpServers\" object",
-                    path_string(path)
-                )));
-            }
-            Err(error) => return Err(McpConfigError::new(error.message)),
-        },
-    };
-    if let Some(mcp_servers) = parsed.get("mcpServers")
-        && !is_record(mcp_servers)
+/// 添加或替换当前项目的本机条目。返回是否替换了同名条目。
+pub fn upsert_local_server(
+    agent_dir: &Path,
+    cwd: &Path,
+    name: &str,
+    config: &McpServerConfig,
+) -> Result<bool, McpConfigError> {
+    let path = agent_dir.join(LOCAL_CONFIG_NAME);
+    let key = local_project_key_for_file(&path, cwd)?;
+    let value = Value::Object(config_to_value(config));
+    let mut replaced = false;
+    edit_mcp_servers(&path, Some(&key), true, |servers| {
+        replaced = servers
+            .get_or_insert_with(Map::new)
+            .insert(name.to_string(), value)
+            .is_some();
+        Ok(true)
+    })?;
+    Ok(replaced)
+}
+
+/// 删除当前项目的本机条目。缺失时返回 `false`，保留原文件。
+pub fn remove_local_server(
+    agent_dir: &Path,
+    cwd: &Path,
+    name: &str,
+) -> Result<bool, McpConfigError> {
+    let path = agent_dir.join(LOCAL_CONFIG_NAME);
+    let key = local_project_key_for_file(&path, cwd)?;
+    let mut removed = false;
+    edit_mcp_servers(&path, Some(&key), false, |servers| {
+        removed = servers
+            .as_mut()
+            .and_then(|servers| servers.shift_remove(name))
+            .is_some();
+        Ok(removed)
+    })?;
+    Ok(removed)
+}
+
+fn config_shape_error(path: &Path) -> McpConfigError {
+    McpConfigError::new(format!(
+        "{}: expected an object with an \"mcpServers\" object",
+        path.display()
+    ))
+}
+
+fn parse_config_document(
+    path: &Path,
+    text: &str,
+    local: bool,
+) -> Result<Map<String, Value>, McpConfigError> {
+    match kiana_json::js_parse::parse(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) if local => Err(McpConfigError::new(format!(
+            "{}: expected an object keyed by project path",
+            path.display()
+        ))),
+        Ok(_) => Err(config_shape_error(path)),
+        Err(_) if local => Err(McpConfigError::new(format!(
+            "{}: invalid JSON",
+            path.display()
+        ))),
+        Err(error) => Err(McpConfigError::new(error.message)),
+    }
+}
+
+/// 同一进程的本机写入按文件排队，避免并发线程耗尽文件锁留给外部竞争者的重试预算。
+fn local_write_mutex(path: &Path) -> Arc<Mutex<()>> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let key = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let mut writers = LOCAL_WRITERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    writers.retain(|_, writer| writer.strong_count() > 0);
+    if let Some(writer) = writers.get(&key).and_then(Weak::upgrade) {
+        return writer;
+    }
+    let writer = Arc::new(Mutex::new(()));
+    writers.insert(key, Arc::downgrade(&writer));
+    writer
+}
+
+/// 在整次读改写期间持有文件锁。提供项目键时，仅编辑该键下的 `mcpServers`。
+fn edit_mcp_servers(
+    path: &Path,
+    project_key: Option<&str>,
+    create_parent: bool,
+    edit: impl FnOnce(&mut Option<Map<String, Value>>) -> Result<bool, McpConfigError>,
+) -> Result<(), McpConfigError> {
+    let local = project_key.is_some();
+    if !local
+        && path
+            .file_name()
+            .is_some_and(|name| name == LOCAL_CONFIG_NAME)
     {
         return Err(McpConfigError::new(format!(
-            "{}: expected an object with an \"mcpServers\" object",
-            path_string(path)
+            "{}: editing local MCP config requires a project path",
+            path.display()
         )));
     }
-    // 回调修改的是 `mcpServers` 的副本；`parsed` 仍持有原对象，用于写回其它键。
-    let mut servers = parsed.get("mcpServers").and_then(Value::as_object).cloned();
-    // 回调返回 `false` 表示没有实际改动：不重写文件，原字节保持不变。
-    if !edit(&mut servers, &mut parsed)? {
+    if create_parent && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|error| McpConfigError::new(node_io_error(&error, "mkdir", Some(parent))))?;
+    }
+    let writer = local.then(|| local_write_mutex(path));
+    let _writer = writer
+        .as_ref()
+        .map(|writer| writer.lock().unwrap_or_else(|error| error.into_inner()));
+    let _lock = match acquire_lock_sync_with_retry(path) {
+        Ok(lock) => lock,
+        Err(error) if !create_parent && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+            // 父目录缺失时，删除或普通更新按空配置处理，不创建目录。
+            return edit(&mut None).map(|_| ());
+        }
+        Err(error) => {
+            return Err(McpConfigError::new(format!(
+                "{}: could not acquire MCP config lock: {error}",
+                path.display()
+            )));
+        }
+    };
+    // 在读取前拒绝符号链接，原子替换时再由 write_atomic 检查目标。
+    let text = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => {
+            return Err(McpConfigError::new(format!(
+                "{}: refusing to edit a symbolic link",
+                path.display()
+            )));
+        }
+        Ok(_) if local => Some(kiana_core::text::strip_bom(
+            &fs::read_to_string(path)
+                .map_err(|error| McpConfigError::new(format!("{}: {error}", path.display())))?,
+        )),
+        Ok(_) => Some(kiana_core::text::strip_bom(&read_utf8(path).map_err(
+            |error| McpConfigError::new(node_read_error(&error, path)),
+        )?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(McpConfigError::new(node_read_error(&error, path))),
+    };
+    let mut root = text
+        .as_deref()
+        .map(|text| parse_config_document(path, text, local))
+        .transpose()?
+        .unwrap_or_default();
+    let config = match project_key {
+        Some(key) => root
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| config_shape_error(path))?,
+        None => &mut root,
+    };
+    let mut servers = match config.get("mcpServers") {
+        Some(Value::Object(servers)) => Some(servers.clone()),
+        Some(_) => return Err(config_shape_error(path)),
+        None => None,
+    };
+    if !edit(&mut servers)? {
         return Ok(());
     }
     if let Some(servers) = servers {
-        parsed.insert("mcpServers".to_string(), Value::Object(servers));
+        config.insert("mcpServers".to_string(), Value::Object(servers));
     }
-    // 保留原文件第一处行首缩进；新文件或检测不到时用两个空格。
     let indent = text
         .as_deref()
         .and_then(detect_indent)
         .unwrap_or_else(|| "  ".to_string());
-    // add 可能写一个还不存在的目录（agent 目录尚未创建）。
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| McpConfigError::new(node_io_error(&error, "mkdir", Some(parent))))?;
-    }
-    let body = stringify_with_gap(&Value::Object(parsed), &indent);
+    let mut body = stringify_with_gap(&Value::Object(root), &indent);
     // 结尾恰好一个换行；读取时已去掉 BOM，因此写回无 BOM。
-    fs::write(path, format!("{body}\n"))
-        .map_err(|error| McpConfigError::new(node_io_error(&error, "open", Some(path))))
+    body.push('\n');
+    let mode = if local {
+        AtomicWriteMode::Private
+    } else if path.ends_with(Path::new(CONFIG_DIR_NAME).join("mcp.json")) {
+        AtomicWriteMode::ProjectShared
+    } else {
+        AtomicWriteMode::PreserveOrPrivate
+    };
+    write_atomic(path, body.as_bytes(), mode).map_err(|error| {
+        McpConfigError::new(format!(
+            "{}: could not write MCP config: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// JS 的空白集合（`WhiteSpace` + `LineTerminator`，含 U+FEFF，不含 U+0085）。
@@ -842,63 +1023,20 @@ fn detect_indent(text: &str) -> Option<String> {
 /// `JSON.stringify(value, null, gap)`：`gap` 是缩进字符串（JS 的字符串 `space` 取前 10 个
 /// UTF-16 码元），键序与数字格式按 JS 规则。
 fn stringify_with_gap(value: &Value, gap: &str) -> String {
-    // gap 只来自 `detect_indent`（空格/制表符），因此按 char 取 10 个与 JS 按 UTF-16
-    // 码元取 10 个等价。
-    let gap: String = gap.chars().take(10).collect();
-    let sorted = kiana_json::js_object::sort_js_keys(value);
+    if gap.bytes().all(|byte| byte == b' ') {
+        return kiana_json::stringify_pretty(value, gap.len());
+    }
+    // 每级先用一个空格排版，再把行首缩进替换成旧文件的空格与制表符。
+    // JSON 字符串里的换行已转义，不会被当作行首缩进。
+    let gap = &gap[..gap.len().min(10)];
+    let pretty = kiana_json::stringify_pretty(value, 1);
     let mut out = String::new();
-    write_gap_value(&sorted, &gap, 0, &mut out);
+    for line in pretty.split_inclusive('\n') {
+        let content = line.trim_start_matches(' ');
+        for _ in 0..line.len() - content.len() {
+            out.push_str(gap);
+        }
+        out.push_str(content);
+    }
     out
-}
-
-fn push_gap(out: &mut String, gap: &str, level: usize) {
-    for _ in 0..level {
-        out.push_str(gap);
-    }
-}
-
-/// `JSON.stringify` 缩进排版的递归实现：空数组/空对象写成 `[]`/`{}`（无换行），非空容器
-/// 每个元素独占一行。键序已由 [`stringify_with_gap`] 里的 `sort_js_keys` 归一。
-fn write_gap_value(value: &Value, gap: &str, level: usize, out: &mut String) {
-    match value {
-        Value::Array(items) => {
-            if items.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push('\n');
-                push_gap(out, gap, level + 1);
-                write_gap_value(item, gap, level + 1, out);
-            }
-            out.push('\n');
-            push_gap(out, gap, level);
-            out.push(']');
-        }
-        Value::Object(map) => {
-            if map.is_empty() {
-                out.push_str("{}");
-                return;
-            }
-            out.push('{');
-            for (index, (key, item)) in map.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push('\n');
-                push_gap(out, gap, level + 1);
-                out.push_str(&kiana_json::js_string::js_quote(key));
-                out.push_str(": ");
-                write_gap_value(item, gap, level + 1, out);
-            }
-            out.push('\n');
-            push_gap(out, gap, level);
-            out.push('}');
-        }
-        scalar => out.push_str(&kiana_json::js_object::stringify(scalar)),
-    }
 }

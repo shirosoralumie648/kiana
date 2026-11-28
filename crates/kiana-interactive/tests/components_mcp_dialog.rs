@@ -104,6 +104,7 @@ fn server(
     let source = match scope {
         McpServerScope::Global => "/home/user/.kiana/agent/mcp.json".to_string(),
         McpServerScope::Project => "/repo/.kiana/mcp.json".to_string(),
+        McpServerScope::Local => "/home/user/.kiana/agent/mcp.local.json".to_string(),
         McpServerScope::Extension => "test-extension".to_string(),
     };
     McpServerRow {

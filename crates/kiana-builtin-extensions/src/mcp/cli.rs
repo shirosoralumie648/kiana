@@ -248,6 +248,7 @@ struct ServerReport {
 fn scope_string(entry: &McpServerEntry) -> String {
     match entry.scope {
         Some(McpServerScope::Project) => "project".to_string(),
+        Some(McpServerScope::Local) => "local".to_string(),
         Some(McpServerScope::Extension) => "extension".to_string(),
         Some(McpServerScope::Global) | None => "global".to_string(),
     }
