@@ -151,6 +151,24 @@ kiana --no-session -p --permission-mode accept-edits \
   --allow 'command:cargo test' --allow 'command:cargo check' "修复失败测试"
 ```
 
+### 持久记忆写入
+
+记忆启用后，如果写入需要确认而会话未绑定审批 UI，`memory` 工具默认 fail-closed 拒绝写入。
+默认策略会自动放行 `extraction` 来源的后台抽取。可在 `<agentDir>/settings.json` 的 `memory.writes` 中选用以下任一设置来放行需要确认的工具写入。
+
+- `"autoApproveSources": ["extraction", "tool"]` 同时自动批准抽取和工具来源。
+- `"requireApproval": false` 取消记忆写入层的确认要求。
+
+权限引擎的 `Deny` 仍优先。`--yes` 处理外层工具审批，记忆写入审批读取 `memory.writes`。[持久记忆](memory.md)
+
+### 查看沙箱状态
+
+```bash
+kiana --print "/sandbox status"
+```
+
+这条面板命令打印本次运行的请求模式、实际模式和后端，以及平台与可用性。[沙箱](sandbox.md)
+
 ## JSON 事件流（`--mode json`）
 
 ```bash

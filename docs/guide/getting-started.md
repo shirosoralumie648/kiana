@@ -316,6 +316,10 @@ KIANA_FIRST_RUN=off kiana
 如果 stdin 或 stdout 不是终端（例如在 CI、脚本或重定向里运行），`kiana` 会自动退化为非交互的
 print 模式；需要明确非交互时请直接使用 `-p`。
 
+进入交互模式后，`/memory status` 查看持久记忆状态，`/sandbox status` 查看当前沙箱模式和后端，
+`/fast` 查看本会话的快速模式状态。可用 `kiana --memory` 启用记忆，并在支持快速模式的模型上用
+`/fast on` 或 `/fast off` 修改本会话的状态。[持久记忆](memory.md) · [沙箱](sandbox.md) · [交互模式](interactive-mode.md)
+
 ## 4. 一次性运行（`-p`）
 
 `--print` / `-p` 处理完 prompt 后退出：

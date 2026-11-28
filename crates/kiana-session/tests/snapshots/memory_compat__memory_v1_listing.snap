@@ -1,0 +1,7 @@
+---
+source: crates/kiana-session/tests/memory_compat.rs
+expression: listing_text
+---
+Project memory (revision 1):
+  deploy-rule  user  deploy-rule  (51 chars)
+User memory is not initialized (<PROJECT_ROOT>/home/.kiana/memory).

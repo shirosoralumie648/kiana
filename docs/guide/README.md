@@ -67,7 +67,8 @@ kiana --help
 | [Skills 与扩展](skills-and-extensions.md) | Markdown 技能、prompt 模板、主题，以及扩展与包的安装、启用、禁用和排查；`kiana install` 如何把包写进 settings。 |
 | [子代理](subagents.md) | 子代理运行时与定义加载协议、权限收窄、工作区隔离和后台任务边界。**内建 `task` 工具默认不激活，需 `--tools +task` 或 `defaultTools` 显式启用。** |
 | [项目指令](project-instructions.md) | `AGENTS.md` 的加载顺序、设置、导入与子目录行为，以及 `/init`、`/context`。 |
-| [持久记忆](memory.md) | 记忆的作用域与目录、启用方式、`memory` 工具协议、写入/召回/审计流程、遗忘清理与隐私边界。**默认关闭，需 `KIANA_MEMORY=1`。** |
+| [持久记忆](memory.md) | 作用域、召回与写入审批。用 `memory.enabled` 或 `--memory` 启用，用 `/memory` 或 `kiana memory` 管理已有条目。 |
+| [Web 抓取与搜索](web.md) | `web_fetch` 和 `web_search` 的用法、搜索凭据与权限规则。 |
 | [IDE 集成](ide.md) | 通过 `~/.kiana/ide/*.lock` 发现编辑器、建立 MCP Streamable HTTP 连接、发送 `ide/contextUpdate` 与处理 diff 通知。**当前仅包含 kiana 侧客户端，需外部 IDE 插件配合。** |
 
 ### 运行方式
@@ -101,7 +102,7 @@ alpha 阶段各能力的接线程度不同，读具体页面前可以先看这�
 | 权限与沙箱 | 已实现，两层相互独立、可只开一层 | [权限与审批](permissions.md)、[沙箱](sandbox.md) |
 | MCP、Hooks、Skills/扩展/主题 | 已实现 | [MCP](mcp.md)、[Hooks](hooks.md)、[Skills 与扩展](skills-and-extensions.md) |
 | Daemon 事件服务 | 已实现；默认只监听 `127.0.0.1:0`，可用 `--serve-addr` 覆盖 | [Daemon](daemon.md) |
-| 持久记忆 | 已实现并接入会话，但**默认关闭**；无 `/memory` 命令、无 `kiana memory` 子命令、无 settings 开关，用 `KIANA_MEMORY=1` 启用 | [持久记忆](memory.md) |
+| 持久记忆 | 默认关闭。用 `memory.enabled` 或 `--memory` 启用，已有数据可用 `/memory` 或 `kiana memory` 管理 | [持久记忆](memory.md) |
 | 子代理 | 运行时与定义加载器已实现；内建 `task` 工具默认不激活，需显式启用 | [子代理](subagents.md) |
 | IDE 集成 | 仅 kiana 侧客户端接线，需要外部 IDE 插件写 lockfile 并提供 MCP 端点 | [IDE 集成](ide.md) |
 | 国际化 | 主界面和常用设置支持中英文，首次向导等界面仍有英文 | [国际化](i18n.md) |

@@ -85,14 +85,17 @@ kiana --use-theme dark
 
 ## 斜杠命令
 
-在编辑器中输入 `/` 会打开命令补全。内建斜杠命令共 25 个：
+在编辑器中输入 `/` 会打开命令补全。下表列出 30 个内建斜杠命令。
 
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
 | `/settings` | — | 打开设置面板 | 语言等设置的写入位置见 [设置（settings）](settings.md) |
+| `/config` | — | 打开配置面板 | 与 `/settings` 相同 |
+| `/doctor` | — | 运行只读环境诊断 | — |
 | `/model` | `[provider/model]` | 打开模型选择器；参数精确命中时直接切换 | `Enter` 应用到会话，`Ctrl+S` 保存默认模型及其思考档位 |
 | `/tree` | — | 浏览会话树、切换分支 | — |
 | `/thinking` | `[level]` | 打开思考等级选择器，或直接设置等级 | 完整级别为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，实际可用值取决于当前模型；未知值会报错并列出可用等级 |
+| `/fast` | `[on\|off]` | 查看或切换本会话的快速模式 | 模型须支持快速模式；冷却中会显示剩余时间 |
 | `/scoped-models` | — | 启用/禁用 `Ctrl+P` 循环使用的模型 | 选择结果可持久化到 `enabledModels` |
 | `/export` | `[path]` | 导出当前会话 | 路径以 `.jsonl` 结尾时导出 JSONL，其余情况导出 HTML；省略路径时由导出模块生成默认文件名 |
 | `/import` | `<path.jsonl>` | 从 JSONL 导入并恢复会话 | 会先确认是否替换当前会话 |
@@ -104,6 +107,7 @@ kiana --use-theme dark
 | `/diff` | `[path]` | 显示相对当前 HEAD 的工作区改动 | Kiana 原生新增命令。只读；先列文件清单与增删行数，再逐文件展示 unified diff。基线为 `HEAD`（尚无提交时对比空树），因此包含已暂存、未暂存与 untracked 改动；会话期间产生的 commit 已包含在 `HEAD` 中，不单独展示。带 `path` 时只显示该路径（相对当前工作目录）。非 git 工作区提示仅支持 git 工作区 |
 | `/changelog` | — | 显示 changelog 条目 | — |
 | `/hotkeys` | — | 显示当前键位下的快捷键表 | 全屏对话搜索、匹配跳转、前后提示词跳转和会话选择器预览按使用场景列出。这些操作解绑后会显示 `Unbound`。表末列出扩展快捷键 |
+| `/plan` | `[prompt\|status\|edit\|approve\|off]` | 进入或管理计划模式 | 见下文 |
 | `/fork` | — | 从之前的用户消息创建 fork | 打开用户消息选择器 |
 | `/clone` | — | 在当前点复制整个会话 | — |
 | `/trust` | — | 保存项目信任决定 | 写入 `trust.json`；提示重启 kiana 后生效 |
@@ -111,6 +115,7 @@ kiana --use-theme dark
 | `/logout` | — | 移除 provider 认证 | 打开 OAuth 登出选择器 |
 | `/new` | — | 开始新会话 | — |
 | `/compact` | `[instructions]` | 手动压缩上下文 | 可附带自定义压缩指令 |
+| `/memory` | `[status\|list\|show\|edit\|rebuild\|audit]` | 查看或管理持久记忆 | 无参显示状态。[持久记忆](memory.md) |
 | `/resume` | — | 恢复另一个会话 | 打开会话选择器 |
 | `/reload` | — | 重载键位、扩展、skills、prompts、主题与上下文文件 | 成功后清除按需子目录指令缓存和 overlay。流式回复或压缩进行中会被拒绝 |
 | `/quit` | — | 退出 kiana | — |
@@ -130,6 +135,9 @@ kiana --use-theme dark
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
 | `/permissions` | — | 打开权限面板 | Workspace 页可增删持久化的目录；列表标明来源，只读目录会说明原因。[权限与作用域](permissions.md) |
+| `/sandbox` | `[status\|mode <mode>\|backend <backend>\|reset]` | 查看或调整当前会话的沙箱 | 本次会话的覆盖用 `reset` 清除。[沙箱](sandbox.md) |
+| `/memory` | `[status\|list\|show\|edit\|rebuild\|audit]` | 在面板中查看记忆状态、条目或审计，也可编辑条目和重建索引 | 默认显示状态。[持久记忆](memory.md) |
+| `/fast` | `[on\|off]` | 查看或切换快速模式 | 会话级状态，支持情况取决于当前模型 |
 | `/queue` | — | 编辑或删除单条待发消息 | 先选消息，再选编辑或删除。 |
 | `/context` | 可选 `all` | 在聊天区显示上下文占用与指令文件 | `/context all` 追加请求分段和指令诊断。会话空闲时可用。 |
 | `/todos` | — | 显示当前会话的计划步骤 | 标题为 `Plan (完成数/总数)`，列表标出每步状态。 |
@@ -145,7 +153,7 @@ kiana --use-theme dark
 | `/skill:<name> [args]` | skills | 仅当 `enableSkillCommands` 为真时注册；`/skill:deactivate <name>` 或 `/skill:off <name>` 显式停用 |
 | `/init` | 内置 prompt 模板 | 让模型分析仓库并创建 `AGENTS.md`。已加载的同名模板优先，写入遵循正常权限规则。[项目指令](project-instructions.md) |
 | `/<template-name> [args]` | prompt templates | 名称精确匹配、大小写敏感；未命中时按普通输入处理 |
-| `/debug` | 内部调试命令 | 不在 25 项内建命令表中，也不进入自动补全；把当前渲染行与会话消息写入 `<agentDir>/kiana-debug.log` |
+| `/debug` | 内部调试命令 | 自动补全隐藏此命令。执行后把当前渲染行与会话消息写入 `<agentDir>/kiana-debug.log` |
 
 注意：
 
