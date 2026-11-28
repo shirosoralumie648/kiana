@@ -1,9 +1,10 @@
 //! `core/{auth-storage,runtime-credentials,models-store}.ts` 的内部拆分。
 //!
-//! 四个子模块各负责一件事：
+//! 各子模块的职责：
 //!
 //! - [`storage`]：`auth.json` 的加锁后端（文件/内存两种实现）与 `StorageDocument`——后者
 //!   在 Rust 侧复刻 JS 对象/属性语义、键序与字节形状，供 auth 与 models-store 共用；
+//! - [`keyring`]：系统钥匙串后端、整表缓存与凭据存储；
 //! - [`lock`]：文件锁（`proper-lockfile` 的等价物：目录锁 + 心跳 + 陈旧判定），
 //!   `settings` 与 `trust` 也直接复用它；
 //! - [`models_store`]：`models-store.json` 的按 provider 目录存储，复用 `storage` 的加锁
@@ -27,6 +28,7 @@
 //! `models-store.json` 的磁盘字节，以及与其它进程（Node 版）对这些文件的互斥；`lock` 的
 //! 语义还被 settings/trust 复用，改动前先看各自模块文档。
 
+pub mod keyring;
 pub mod lock;
 pub mod models_store;
 pub mod runtime_credentials;

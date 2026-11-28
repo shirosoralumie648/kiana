@@ -1,13 +1,14 @@
 //! `AuthStorage` / `FileAuthStorageBackend` / `ReadOnlyAuthStorage` / `InMemoryAuthStorageBackend`.
 //!
-//! CredentialStore implementation backed by `auth.json`（TS: `core/auth-storage.ts`）。
+//! 文件和内存凭据存储、共享 JSON 文档语义与钥匙串入口。
 //!
 //! 结构映射：
 //! - [`FileAuthStorageBackend`]：`proper-lockfile` 目录锁 + `auth.json` 读写；同步路径 10×20 ms
 //!   重试，异步路径 30 s 预算的指数退避（[`crate::auth::lock`] 提供锁语义）。
 //! - [`InMemoryAuthStorageBackend`]：单进程内存 JSON 文本；异步操作以 `tokio::sync::Mutex`
 //!   串行化并按 `AbortSignal` 取消排队项。
-//! - [`AuthStorage`]：解析后的快照 + 进程内按路径共享的读状态（`getFileRevision` 合并并发读）。
+//! - [`AuthStorage`]：文件/内存后端使用解析后的快照（文件按修订号合并并发读），
+//!   钥匙串后端由 [`KeyringAuthStorage`] 管理。
 //! - [`ReadOnlyAuthStorage`]：绝不创建文件的校验型只读实现（不执行 `!command`）。
 //! - [`read_stored_credential`]：无锁、无创建的一次性同步读。
 //!
@@ -93,6 +94,7 @@ use kiana_core::text::strip_bom;
 use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::auth::keyring::{KeyringAuthStorage, KeyringBackend};
 use crate::auth::lock::{self, LockError, LockOptions};
 use crate::resolve_config_value::{is_command_config_value, resolve_config_value};
 
@@ -436,6 +438,86 @@ impl StorageDocument {
         merged.insert(key.to_string(), value);
         Ok(Self::Object(js_order_data(merged)))
     }
+
+    pub(super) fn stored_credential(
+        &self,
+        provider: &str,
+    ) -> Result<Option<Credential>, AuthError> {
+        Ok(self.get(provider)?.as_ref().and_then(credential_from_value))
+    }
+
+    pub(super) fn set_credential(
+        &self,
+        provider: &str,
+        credential: &Credential,
+    ) -> Result<Self, AuthError> {
+        let value =
+            serde_json::to_value(credential).map_err(|error| AuthError::new(error.to_string()))?;
+        self.set_spread(provider, value)
+    }
+
+    pub(super) fn read_credential(
+        &self,
+        provider: &str,
+        signal: Option<&AbortScope>,
+    ) -> Result<Option<Credential>, AuthError> {
+        // TS: `const credential = data[provider]; signal?.throwIfAborted();`
+        let Some(value) = self.get(provider)? else {
+            throw_if_aborted_opt(signal)?;
+            return Ok(None);
+        };
+        throw_if_aborted_opt(signal)?;
+        // TS: `if (credential?.type !== "api_key") return credential;`
+        // 无法投影的条目按“不可表达的凭证”返回 `None`（见 `credential_from_value`）。
+        if value.get("type").and_then(Value::as_str) == Some("api_key")
+            && let Value::Object(object) = &value
+            && let Some(key) = object.get("key")
+            && !key.is_string()
+        {
+            // TS 在 `resolveConfigValue(credential.key, ...)` 里对非字符串 key 抛 TypeError
+            // （`config.startsWith` / `null.startsWith`），这里逐字复刻。
+            return Err(if key.is_null() {
+                js_type_error("Cannot read properties of null (reading 'startsWith')")
+            } else {
+                js_type_error("config.startsWith is not a function")
+            });
+        }
+        let Some(credential) = credential_from_value(&value) else {
+            return Ok(None);
+        };
+        let Credential::ApiKey(api_key) = &credential else {
+            return Ok(Some(credential));
+        };
+        let Some(key) = &api_key.key else {
+            return Ok(Some(credential));
+        };
+        let resolved = resolve_config_value(key, api_key.env.as_ref());
+        let mut api_key = api_key.clone();
+        api_key.key = resolved;
+        Ok(Some(Credential::ApiKey(api_key)))
+    }
+
+    pub(super) fn list_credentials(&self) -> Result<Vec<CredentialInfo>, AuthError> {
+        let mut credentials = Vec::new();
+        for (provider_id, value) in self.entries()? {
+            // TS: `credential.type`；`null` 条目会抛 TypeError。
+            if value.is_null() {
+                return Err(js_type_error(
+                    "Cannot read properties of null (reading 'type')",
+                ));
+            }
+            // TS: `{ providerId, type: credential.type }`。冻结的 `CredentialInfo.type` 是
+            // `AuthType`（只有 api_key/oauth），未知 type 的条目无法表达，只能省略（TS 会给出
+            // `type: undefined`）——见交付说明的剩余缺口。
+            if let Some(type_) = credential_type(&value) {
+                credentials.push(CredentialInfo {
+                    provider_id,
+                    r#type: type_,
+                });
+            }
+        }
+        Ok(credentials)
+    }
 }
 
 /// `type LockResult<T> = { result: T; next?: string }`。
@@ -484,14 +566,14 @@ pub type LockFuture<T> =
 /// `AuthReadState`/`ReadOnly` 的缓存可以从磁盘重建，但 `InMemoryAuthStorageBackend` 的
 /// `value` 是该份 JSON 文本在进程内的唯一副本，没有其它来源可恢复；这里统一选择继续运行
 /// 而不是把中毒扩散给调用方。
-fn lock_state<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock_state<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// `signal?.throwIfAborted()`。
 ///
 /// `None` 表示该操作不可取消（不是“沿用调用方的信号”），直接返回 `Ok`。
-fn throw_if_aborted_opt(signal: Option<&AbortScope>) -> Result<(), AuthError> {
+pub(super) fn throw_if_aborted_opt(signal: Option<&AbortScope>) -> Result<(), AuthError> {
     match signal {
         Some(signal) => throw_if_aborted(signal),
         None => Ok(()),
@@ -503,7 +585,7 @@ fn throw_if_aborted_opt(signal: Option<&AbortScope>) -> Result<(), AuthError> {
 /// reason 的 `name`/`message` 原样保留（例如 `TimeoutError` 不会被改写成 `AbortError`）；
 /// 没有 reason 时用 TS `abortReason()` 的回退文案 "The operation was aborted"，而不是
 /// DOMException 的 "This operation was aborted"。
-fn abort_error_from_signal(signal: Option<&AbortScope>) -> AuthError {
+pub(super) fn abort_error_from_signal(signal: Option<&AbortScope>) -> AuthError {
     match signal.and_then(AbortScope::reason) {
         Some(reason) => AuthError::with_name(reason.name, reason.message),
         None => AuthError::with_name("AbortError", "The operation was aborted"),
@@ -657,7 +739,7 @@ fn io_auth_error(syscall: &str, path: &Path, error: io::Error) -> AuthError {
 ///
 /// `modify`/`delete` 会把这个错误原样返回；`read` 仅在带 signal 时原样返回，无 signal 时
 /// 回退旧快照（见 `read_latest_data`）。因此 name/message/code 是公开可观察契约。
-fn lock_auth_error(error: LockError, signal: Option<&AbortScope>) -> AuthError {
+pub(super) fn lock_auth_error(error: LockError, signal: Option<&AbortScope>) -> AuthError {
     match &error {
         LockError::Aborted => abort_error_from_signal(signal),
         LockError::Locked { .. } => AuthError::new(error.to_string()).with_error_code("ELOCKED"),
@@ -701,6 +783,29 @@ fn parent_dir(path: &str) -> String {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
         Some(_) | None => ".".to_string(),
     }
+}
+
+/// `ensureParentDir()`：不存在 → `mkdirSync(dir, { recursive: true, mode: 0o700 })`。
+///
+/// 只在目录不存在时创建，`recursive(true)` 会连同缺失的祖先一起建。Unix 上的
+/// `mode(0o700)` 只作用于本次新建的目录，已存在的目录权限保持不变；失败按 `mkdir`
+/// syscall 映射成带 `error_code` 的 Node 错误。
+pub(super) fn ensure_auth_parent_dir(auth_path: &str) -> Result<(), AuthError> {
+    let dir = parent_dir(auth_path);
+    let dir = Path::new(&dir);
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|error| io_auth_error("mkdir", dir, error))
 }
 
 /// `JSON.stringify(value, null, 2)`（JS 键序 + JS 数字格式）。
@@ -852,29 +957,6 @@ impl FileAuthStorageBackend {
         self
     }
 
-    /// `ensureParentDir()`：不存在 → `mkdirSync(dir, { recursive: true, mode: 0o700 })`。
-    ///
-    /// 只在目录不存在时创建，`recursive(true)` 会连同缺失的祖先一起建。Unix 上的
-    /// `mode(0o700)` 只作用于本次新建的目录，已存在的目录权限保持不变；失败按 `mkdir`
-    /// syscall 映射成带 `error_code` 的 Node 错误。
-    fn ensure_parent_dir(&self) -> Result<(), AuthError> {
-        let dir = parent_dir(&self.auth_path);
-        let dir = Path::new(&dir);
-        if dir.exists() {
-            return Ok(());
-        }
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(dir)
-            .map_err(|error| io_auth_error("mkdir", dir, error))
-    }
-
     /// `ensureFileExists()`：不存在 → 写入 `{}`（创建时 mode 0600）。
     ///
     /// 正常路径下，已存在的文件会在 `path.exists()` 处直接返回，内容与权限都不变（测试锁定
@@ -949,7 +1031,7 @@ impl FileAuthStorageBackend {
     where
         F: FnOnce(Option<&str>) -> Result<LockResult<T>, AuthError>,
     {
-        self.ensure_parent_dir()?;
+        ensure_auth_parent_dir(&self.auth_path)?;
         self.ensure_file_exists()?;
 
         let guard = lock::lock_sync(Path::new(&self.auth_path), &LockOptions::sync_default())
@@ -994,7 +1076,7 @@ impl FileAuthStorageBackend {
         let signal = options.signal.clone();
         // 先于任何文件系统操作检查：已取消的调用不应创建 auth.json 或锁目录。
         throw_if_aborted_opt(signal.as_ref())?;
-        self.ensure_parent_dir()?;
+        ensure_auth_parent_dir(&self.auth_path)?;
         self.ensure_file_exists()?;
 
         // `on_compromised` 在心跳线程上同步调用，不能在那里直接返回错误；回调只把错误记进
@@ -1304,14 +1386,22 @@ struct AuthStorageInner {
     read_state: Arc<Mutex<AuthReadState>>,
 }
 
-/// Credential storage backed by a JSON file。
+/// 凭据存储，支持文件、内存和系统钥匙串。
 ///
-/// TS: `auth-storage.ts#AuthStorage`
-///
-/// 实例内部只有一份 `Arc`：克隆共享同一个后端、快照与进行中的重载。快照缓存的是解析后的
-/// JSON 文档（`StorageDocument`），不是 `Credential`——每次 `read` 都重新投影并解析 key。
+/// 克隆共享后端、快照和进行中的读取。每次读取仍会从快照投影凭证并解析 API key。
 #[derive(Clone)]
 pub struct AuthStorage {
+    kind: AuthStorageKind,
+}
+
+#[derive(Clone)]
+enum AuthStorageKind {
+    Json(JsonAuthStorage),
+    Keyring(Arc<KeyringAuthStorage>),
+}
+
+#[derive(Clone)]
+struct JsonAuthStorage {
     inner: Arc<AuthStorageInner>,
 }
 
@@ -1320,12 +1410,135 @@ impl std::fmt::Debug for AuthStorage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AuthStorage")
-            .field("auth_path", &self.inner.auth_path)
+            .field("auth_path", &self.path())
             .finish_non_exhaustive()
     }
 }
 
 impl AuthStorage {
+    /// `AuthStorage.create(authPath = join(getAgentDir(), "auth.json"))`。
+    ///
+    /// 路径先经 `normalize_path` 再交给文件后端。构造会装载初始快照：需要真实读取时通过
+    /// `reload` 加锁；文件缺失则由 `ensureFileExists` 创建为 `{}`，新建文件权限是 0600。
+    pub fn create(auth_path: &str) -> Self {
+        let normalized = normalize_path(auth_path, &PathInputOptions::default());
+        let backend = AuthStorageBackend::File(FileAuthStorageBackend::new(&normalized));
+        Self {
+            kind: AuthStorageKind::Json(JsonAuthStorage::new(backend, Some(normalized))),
+        }
+    }
+
+    /// 默认路径版本（`create()`）。
+    ///
+    /// 路径来自 [`default_auth_path`]，因此每次调用都会重读 `KIANA_CODING_AGENT_DIR`。
+    pub fn create_default() -> Self {
+        Self::create(&default_auth_path())
+    }
+
+    /// `AuthStorage.fromStorage(storage)`。
+    ///
+    /// 不关联路径：后续读操作不会检查 revision，也不复用跨实例的快照；写回与并发语义完全由
+    /// 传入后端决定（内存后端是进程内串行门，文件后端仍是跨进程文件锁）。
+    pub fn from_storage(storage: AuthStorageBackend) -> Self {
+        Self {
+            kind: AuthStorageKind::Json(JsonAuthStorage::new(storage, None)),
+        }
+    }
+
+    /// `AuthStorage.inMemory(data = {})`。
+    ///
+    /// 先把初始数据序列化成整份 JSON 文本写进内存后端，再走 `from_storage`（其构造会同步
+    /// reload 一次，因此初始快照立即可读）。
+    pub fn in_memory(data: AuthStorageData) -> Self {
+        let storage = InMemoryAuthStorageBackend::new();
+        let json = stringify_json(&entries_to_value(&data));
+        // 内存后端不可能失败（回调永不报错）。
+        let _ = storage.with_lock(|_| Ok(LockResult::with_next((), json)));
+        Self::from_storage(AuthStorageBackend::InMemory(storage))
+    }
+
+    /// 构造使用指定钥匙串后端的存储。首次访问时才读取钥匙串。
+    pub fn with_keyring_backend(auth_path: &str, backend: Arc<dyn KeyringBackend>) -> Self {
+        Self {
+            kind: AuthStorageKind::Keyring(Arc::new(KeyringAuthStorage::new(auth_path, backend))),
+        }
+    }
+
+    /// 构造时关联的 auth 路径。钥匙串模式使用它派生记录键和写锁路径。
+    pub fn path(&self) -> Option<&str> {
+        match &self.kind {
+            AuthStorageKind::Json(storage) => storage.inner.auth_path.as_deref(),
+            AuthStorageKind::Keyring(storage) => Some(storage.path()),
+        }
+    }
+
+    /// 供文件和内存后端的测试观察已执行的重载次数。
+    #[doc(hidden)]
+    pub fn reload_count(&self) -> usize {
+        match &self.kind {
+            AuthStorageKind::Json(storage) => storage.reload_count(),
+            AuthStorageKind::Keyring(_) => 0,
+        }
+    }
+
+    /// 文件和内存后端同步重载；钥匙串在下次异步读取时刷新。
+    pub fn reload(&self) {
+        match &self.kind {
+            AuthStorageKind::Json(storage) => storage.reload(),
+            AuthStorageKind::Keyring(storage) => storage.reload(),
+        }
+    }
+
+    /// 读取一条凭证，并解析 API key 中的环境变量或命令。
+    pub async fn read_credential(
+        &self,
+        provider: &str,
+        options: &AuthOperationOptions,
+    ) -> Result<Option<Credential>, AuthError> {
+        match &self.kind {
+            AuthStorageKind::Json(storage) => storage.read_credential(provider, options).await,
+            AuthStorageKind::Keyring(storage) => storage.read(provider, options.clone()).await,
+        }
+    }
+
+    /// 在写锁内读取和更新凭证。回调返回 `None` 时保留现有凭证。
+    pub async fn modify_credential(
+        &self,
+        provider: &str,
+        f: CredentialModifyFn,
+        options: &AuthOperationOptions,
+    ) -> Result<Option<Credential>, AuthError> {
+        match &self.kind {
+            AuthStorageKind::Json(storage) => storage.modify_credential(provider, f, options).await,
+            AuthStorageKind::Keyring(storage) => storage.modify(provider, f, options.clone()).await,
+        }
+    }
+
+    /// 删除指定 provider 的凭证。
+    pub async fn delete_credential(
+        &self,
+        provider: &str,
+        options: &AuthOperationOptions,
+    ) -> Result<(), AuthError> {
+        match &self.kind {
+            AuthStorageKind::Json(storage) => storage.delete_credential(provider, options).await,
+            AuthStorageKind::Keyring(storage) => storage.delete(provider, options.clone()).await,
+        }
+    }
+
+    /// 按存储顺序列出凭证元数据。
+    pub async fn list_credentials(
+        &self,
+        options: &AuthOperationOptions,
+    ) -> Result<Vec<CredentialInfo>, AuthError> {
+        match &self.kind {
+            AuthStorageKind::Json(storage) => storage.list_credentials(options).await,
+            AuthStorageKind::Keyring(storage) => storage.list(options.clone()).await,
+        }
+    }
+}
+
+impl JsonAuthStorage {
     /// 构造并装载初始快照；这是 `create`/`from_storage` 的共同实现。
     ///
     /// 有路径时先读一次 revision：若与共享状态的 `revision` 相同且已有快照，直接复用（不发
@@ -1339,7 +1552,7 @@ impl AuthStorage {
             Some(path) => shared_read_state(path),
             None => Arc::new(Mutex::new(AuthReadState::default())),
         };
-        let storage = AuthStorage {
+        let storage = Self {
             inner: Arc::new(AuthStorageInner {
                 storage,
                 auth_path,
@@ -1358,43 +1571,6 @@ impl AuthStorage {
         }
         storage.reload();
         storage
-    }
-
-    /// `AuthStorage.create(authPath = join(getAgentDir(), "auth.json"))`。
-    ///
-    /// 路径先经 `normalize_path` 再交给文件后端。构造会装载初始快照：需要真实读取时通过
-    /// `reload` 加锁；文件缺失则由 `ensureFileExists` 创建为 `{}`，新建文件权限是 0600。
-    pub fn create(auth_path: &str) -> Self {
-        let normalized = normalize_path(auth_path, &PathInputOptions::default());
-        let backend = AuthStorageBackend::File(FileAuthStorageBackend::new(&normalized));
-        Self::new(backend, Some(normalized))
-    }
-
-    /// 默认路径版本（`create()`）。
-    ///
-    /// 路径来自 [`default_auth_path`]，因此每次调用都会重读 `KIANA_CODING_AGENT_DIR`。
-    pub fn create_default() -> Self {
-        Self::create(&default_auth_path())
-    }
-
-    /// `AuthStorage.fromStorage(storage)`。
-    ///
-    /// 不关联路径：后续读操作不会检查 revision，也不复用跨实例的快照；写回与并发语义完全由
-    /// 传入后端决定（内存后端是进程内串行门，文件后端仍是跨进程文件锁）。
-    pub fn from_storage(storage: AuthStorageBackend) -> Self {
-        Self::new(storage, None)
-    }
-
-    /// `AuthStorage.inMemory(data = {})`。
-    ///
-    /// 先把初始数据序列化成整份 JSON 文本写进内存后端，再走 `from_storage`（其构造会同步
-    /// reload 一次，因此初始快照立即可读）。
-    pub fn in_memory(data: AuthStorageData) -> Self {
-        let storage = InMemoryAuthStorageBackend::new();
-        let json = stringify_json(&entries_to_value(&data));
-        // 内存后端不可能失败（回调永不报错）。
-        let _ = storage.with_lock(|_| Ok(LockResult::with_next((), json)));
-        Self::from_storage(AuthStorageBackend::InMemory(storage))
     }
 
     fn read_state(&self) -> MutexGuard<'_, AuthReadState> {
@@ -1628,40 +1804,7 @@ impl AuthStorage {
         options: &AuthOperationOptions,
     ) -> Result<Option<Credential>, AuthError> {
         let data = self.read_latest_data(options).await?;
-        // TS: `const credential = data[provider]; signal?.throwIfAborted();`
-        let Some(value) = data.get(provider)? else {
-            throw_if_aborted_opt(options.signal.as_ref())?;
-            return Ok(None);
-        };
-        throw_if_aborted_opt(options.signal.as_ref())?;
-        // TS: `if (credential?.type !== "api_key") return credential;`
-        // 无法投影的条目按“不可表达的凭证”返回 `None`（见 `credential_from_value`）。
-        if value.get("type").and_then(Value::as_str) == Some("api_key")
-            && let Value::Object(object) = &value
-            && let Some(key) = object.get("key")
-            && !key.is_string()
-        {
-            // TS 在 `resolveConfigValue(credential.key, ...)` 里对非字符串 key 抛 TypeError
-            // （`config.startsWith` / `null.startsWith`），这里逐字复刻。
-            return Err(if key.is_null() {
-                js_type_error("Cannot read properties of null (reading 'startsWith')")
-            } else {
-                js_type_error("config.startsWith is not a function")
-            });
-        }
-        let Some(credential) = credential_from_value(&value) else {
-            return Ok(None);
-        };
-        let Credential::ApiKey(api_key) = &credential else {
-            return Ok(Some(credential));
-        };
-        let Some(key) = &api_key.key else {
-            return Ok(Some(credential));
-        };
-        let resolved = resolve_config_value(key, api_key.env.as_ref());
-        let mut api_key = api_key.clone();
-        api_key.key = resolved;
-        Ok(Some(Credential::ApiKey(api_key)))
+        data.read_credential(provider, options.signal.as_ref())
     }
 
     /// `modify(provider, fn, options)`：唯一写路径；`f` 返回 `None` 时不写盘。
@@ -1705,10 +1848,7 @@ impl AuthStorage {
                         // TS 把原始条目直接交给回调（`fn(currentData[provider])`）。无法投影
                         // 到冻结 `Credential` 的形状传 `None`：回调（如 login 的
                         // `async () => credential`）仍能运行并修复该条目。
-                        let current_credential = match current.get(&provider_id)? {
-                            Some(value) => credential_from_value(&value),
-                            None => None,
-                        };
+                        let current_credential = current.stored_credential(&provider_id)?;
                         let next = f(current_credential.clone()).await?;
 
                         let (result, next_content) = match next {
@@ -1719,11 +1859,7 @@ impl AuthStorage {
                                 (current_credential, None)
                             }
                             Some(next) => {
-                                let merged = current.set_spread(
-                                    &provider_id,
-                                    serde_json::to_value(&next)
-                                        .map_err(|error| AuthError::new(error.to_string()))?,
-                                )?;
+                                let merged = current.set_credential(&provider_id, &next)?;
                                 *lock_state(&latest) = merged.clone();
                                 let content = merged.to_json_string();
                                 (Some(next), Some(content))
@@ -1792,25 +1928,7 @@ impl AuthStorage {
     ) -> Result<Vec<CredentialInfo>, AuthError> {
         let data = self.read_latest_data(options).await?;
         throw_if_aborted_opt(options.signal.as_ref())?;
-        let mut credentials = Vec::new();
-        for (provider_id, value) in data.entries()? {
-            // TS: `credential.type`；`null` 条目会抛 TypeError。
-            if value.is_null() {
-                return Err(js_type_error(
-                    "Cannot read properties of null (reading 'type')",
-                ));
-            }
-            // TS: `{ providerId, type: credential.type }`。冻结的 `CredentialInfo.type` 是
-            // `AuthType`（只有 api_key/oauth），未知 type 的条目无法表达，只能省略（TS 会给出
-            // `type: undefined`）——见交付说明的剩余缺口。
-            if let Some(type_) = credential_type(&value) {
-                credentials.push(CredentialInfo {
-                    provider_id,
-                    r#type: type_,
-                });
-            }
-        }
-        Ok(credentials)
+        data.list_credentials()
     }
 }
 
