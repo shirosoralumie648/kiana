@@ -15,12 +15,43 @@ pub struct HookSpecificOutput {
     pub permission_decision: Option<String>,
     /// 决策原因（`PreToolUse`）。
     pub permission_decision_reason: Option<String>,
-    /// 工具参数整体替换（`PreToolUse`）。
+    /// 审批决策（`PermissionRequest`）。对象使用 `behavior`，也接受简写字符串。
+    #[serde(rename = "decision")]
+    pub permission_request_decision: Option<Value>,
+    /// 简写审批决策的说明（`PermissionRequest`）。
+    pub message: Option<Value>,
+    /// 工具参数整体替换（`PreToolUse`、`PermissionRequest` 简写）。
     pub updated_input: Option<Value>,
     /// 注入模型上下文的附加文本。
     pub additional_context: Option<String>,
     /// `PermissionDenied`：是否允许模型重试。
     pub retry: Option<bool>,
+}
+
+impl HookSpecificOutput {
+    pub(crate) fn permission_request_decision(
+        &self,
+    ) -> Option<(&str, Option<&Value>, Option<&str>)> {
+        let decision = self.permission_request_decision.as_ref()?;
+        if let Some(behavior) = decision.as_str() {
+            return Some((
+                behavior,
+                self.updated_input.as_ref(),
+                self.message.as_ref().and_then(Value::as_str),
+            ));
+        }
+        Some((
+            decision.get("behavior")?.as_str()?,
+            decision.get("updatedInput"),
+            decision.get("message").and_then(Value::as_str),
+        ))
+    }
+
+    pub(crate) fn matches_event(&self, event: crate::HookEvent) -> bool {
+        self.hook_event_name
+            .as_deref()
+            .is_none_or(|name| name == event.as_str())
+    }
 }
 
 /// Hook 的 JSON 输出。

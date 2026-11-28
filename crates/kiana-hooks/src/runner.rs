@@ -707,6 +707,14 @@ impl HookRunner {
                     ));
                 }
             },
+            Some(2) if outcome.event == HookEvent::Notification => {
+                record.outcome = HookAuditOutcome::Warning;
+                outcome.warnings.push(notification_exit_two_warning(
+                    source,
+                    &command.command,
+                    &run.stderr.text,
+                ));
+            }
             Some(2) => {
                 record.outcome = HookAuditOutcome::Blocked;
                 let mut reason = run.stderr.text.trim().to_string();
@@ -717,7 +725,15 @@ impl HookRunner {
                         reason = json
                             .hook_specific_output
                             .as_ref()
-                            .and_then(|specific| specific.permission_decision_reason.clone())
+                            .and_then(|specific| {
+                                if outcome.event == HookEvent::PermissionRequest {
+                                    return specific
+                                        .permission_request_decision()
+                                        .filter(|_| specific.matches_event(outcome.event))
+                                        .and_then(|(_, _, message)| message.map(str::to_owned));
+                                }
+                                specific.permission_decision_reason.clone()
+                            })
                             .or_else(|| json.reason.clone())
                             .unwrap_or_default();
                     }
@@ -739,6 +755,7 @@ impl HookRunner {
                 } else if outcome.event.feedback_on_exit_two() {
                     outcome.model_feedback.push(reason);
                 } else {
+                    record.outcome = HookAuditOutcome::Warning;
                     outcome.warnings.push(format!(
                         "{source} command hook `{}` returned exit code 2, which is not blocking for {}; ignored",
                         command.command, outcome.event
@@ -844,17 +861,20 @@ impl HookRunner {
         json: &HookJsonOutput,
         audit_outcome: Option<&mut HookAuditOutcome>,
     ) -> Option<Value> {
-        if json.continue_execution == Some(false) {
-            outcome.continue_execution = false;
-            if let Some(reason) = &json.stop_reason {
-                outcome.stop_reason = Some(reason.clone());
-            }
-        }
         if json.suppress_output == Some(true) {
             outcome.suppress_output = true;
         }
         if let Some(message) = &json.system_message {
             outcome.system_messages.push(message.clone());
+        }
+        if outcome.event == HookEvent::Notification {
+            return None;
+        }
+        if json.continue_execution == Some(false) {
+            outcome.continue_execution = false;
+            if let Some(reason) = &json.stop_reason {
+                outcome.stop_reason = Some(reason.clone());
+            }
         }
 
         let mut decision: Option<HookDecision> = None;
@@ -875,12 +895,7 @@ impl HookRunner {
 
         let mut updated_input = None;
         if let Some(specific) = &json.hook_specific_output {
-            let event_matches = specific
-                .hook_event_name
-                .as_deref()
-                .map(|name| name == outcome.event.as_str())
-                .unwrap_or(true);
-            if !event_matches {
+            if !specific.matches_event(outcome.event) {
                 outcome.warnings.push(format!(
                     "{source} hook returned hookSpecificOutput for {:?}, expected {:?}; event-specific fields ignored",
                     specific.hook_event_name.as_deref().unwrap_or(""),
@@ -919,19 +934,47 @@ impl HookRunner {
                     }
                 }
 
-                if let Some(input) = &specific.updated_input {
-                    if outcome.event == HookEvent::PreToolUse {
-                        if input.is_object() {
-                            updated_input = Some(input.clone());
-                        } else {
-                            outcome.warnings.push(format!(
-                                "{source} hook returned non-object updatedInput; ignored"
-                            ));
+                let rewrite = if outcome.event == HookEvent::PermissionRequest {
+                    if let Some((behavior, input, message)) = specific.permission_request_decision()
+                    {
+                        match behavior {
+                            "allow" => {
+                                decision = Some(HookDecision::Allow);
+                                // 退出码 2 的拒绝优先，且不向后续 hook 传递改写。
+                                input.filter(|_| audit_outcome.is_some())
+                            }
+                            "deny" => {
+                                decision = Some(HookDecision::Deny);
+                                reason = message.map(str::to_owned).or(reason);
+                                None
+                            }
+                            other => {
+                                outcome.warnings.push(format!(
+                                    "{source} hook returned unknown permission request behavior {other:?}; ignored"
+                                ));
+                                None
+                            }
                         }
                     } else {
+                        None
+                    }
+                } else if outcome.event == HookEvent::PreToolUse {
+                    specific.updated_input.as_ref()
+                } else {
+                    if specific.updated_input.is_some() {
                         outcome.warnings.push(format!(
-                            "{source} hook set updatedInput on {}; only PreToolUse can rewrite tool input",
+                            "{source} hook set updatedInput on {}; only PreToolUse and PermissionRequest can rewrite tool input",
                             outcome.event
+                        ));
+                    }
+                    None
+                };
+                if let Some(input) = rewrite {
+                    if input.is_object() {
+                        updated_input = Some(input.clone());
+                    } else {
+                        outcome.warnings.push(format!(
+                            "{source} hook returned non-object updatedInput; ignored"
                         ));
                     }
                 }
@@ -1072,6 +1115,14 @@ impl HookRunner {
             } else {
                 match finished.exit_code {
                     Some(0) => (HookAuditOutcome::Success, None),
+                    Some(2) if event == HookEvent::Notification => (
+                        HookAuditOutcome::Warning,
+                        Some(notification_exit_two_warning(
+                            source,
+                            summary,
+                            &finished.stderr,
+                        )),
+                    ),
                     Some(2) => (HookAuditOutcome::Blocked, None),
                     code => {
                         let status = code.map_or_else(
@@ -1152,6 +1203,17 @@ impl HookRunner {
     fn audit(&self, record: &HookRunRecord) {
         self.config.audit.record(record.audit_record());
     }
+}
+
+fn notification_exit_two_warning(source: HookSource, command: &str, stderr: &str) -> String {
+    let mut warning =
+        format!("{source} command hook `{command}` returned exit code 2 for Notification");
+    let stderr = stderr.trim();
+    if !stderr.is_empty() {
+        warning.push_str(": ");
+        warning.push_str(stderr);
+    }
+    warning
 }
 
 impl HookRunRecord {

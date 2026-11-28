@@ -203,6 +203,48 @@ pub(super) enum PreToolUseHookEffect {
 }
 
 impl Core {
+    pub(super) async fn permission_request_hook(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        tool_use_id: &str,
+        input: JsonValue,
+    ) -> Option<HookOutcome> {
+        let annotations = self.tool_annotations(&request.tool_name);
+        let suggestions = if allows_persistent_approval(annotations.as_ref())
+            && engine.approval_can_persist(request)
+        {
+            ApprovalDecision::AllowAlways {
+                scope: ApprovalScope::Session,
+            }
+            .rules_for(request)
+            .iter()
+            .map(PermissionRule::to_settings_value)
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let input = self
+            .hook_input(HookEvent::PermissionRequest)
+            .with_tool_call(&request.tool_name, input)
+            .with_tool_use_id(tool_use_id)
+            .with_permission_suggestions(JsonValue::Array(suggestions));
+        self.run_hook_event(&input).await.ok().flatten()
+    }
+
+    pub(super) async fn permission_prompt_notification(&self, tool_name: &str) {
+        let input = self.permission_prompt_notification_input(tool_name);
+        let _ = self.run_hook_event(&input).await;
+    }
+
+    fn permission_prompt_notification_input(&self, tool_name: &str) -> HookInput {
+        self.hook_input(HookEvent::Notification).with_notification(
+            "permission_prompt",
+            format!("Permission is required to use {tool_name}."),
+            "Permission required",
+        )
+    }
+
     /// 本会话的审批 Broker 句柄（进程内；未注册时请求会 fail-closed）。
     pub(super) fn approval_broker_handle(&self) -> crate::approval_broker::ApprovalBrokerHandle {
         crate::approval_broker::ApprovalBrokerHandle::new(
@@ -309,6 +351,9 @@ impl Core {
             reason: record.reason.clone(),
             approval_id: Some(record.approval_id.clone()),
         });
+        self.spawn_notification_hooks(vec![
+            self.permission_prompt_notification_input(&record.tool),
+        ]);
         Ok(())
     }
 

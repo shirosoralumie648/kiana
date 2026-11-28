@@ -1,13 +1,52 @@
+mod common;
 mod session_support;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use kiana_session::agent_session::{AgentSessionEvent, PromptOptions};
+use common::ScriptedUi;
+use kiana_ai::providers::faux::{
+    FauxAssistantMessageOptions, FauxResponseStep, FauxToolCallOptions, faux_assistant_message,
+    faux_tool_call_with,
+};
+use kiana_ai::types::{Message, StopReason, ToolResultMessage, UserContentBlock};
+use kiana_hooks::{HookAuditOutcome, HookEvent};
+use kiana_permissions::{PermissionRule, RuleDecision};
+use kiana_session::agent_session::{
+    AgentSession, AgentSessionEvent, ExtensionBindings, PromptOptions,
+};
+use kiana_session::background::{BackgroundTaskSpec, TaskOutcome};
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
-use serde_json::json;
-use session_support::{build_loader, faux_provider_factory, lock, run, sdk_fixture, settings};
+use serde_json::{Value, json};
+use session_support::{
+    SdkFixture, build_loader, faux_provider_factory, lock, run, sdk_fixture, settings,
+    subscribe_events,
+};
+
+async fn create_session(fixture: &SdkFixture) -> AgentSession {
+    let loader = build_loader(
+        &fixture.cwd,
+        &fixture.agent_dir,
+        &fixture.settings_manager,
+        vec![faux_provider_factory(&fixture.faux)],
+    )
+    .await;
+    create_agent_session(CreateAgentSessionOptions {
+        model: fixture.model(Some("faux-1")),
+        cwd: Some(fixture.cwd.clone()),
+        agent_dir: Some(fixture.agent_dir.clone()),
+        settings_manager: Some(fixture.settings_manager.clone()),
+        model_runtime: Some(fixture.model_runtime.clone()),
+        resource_loader: Some(loader),
+        session_manager: Some(SessionManager::in_memory(&fixture.cwd, None, None).unwrap()),
+        ..Default::default()
+    })
+    .await
+    .expect("create session")
+    .session
+}
 
 #[tokio::test]
 async fn hook_started_carries_status_message() {
@@ -19,22 +58,7 @@ async fn hook_started_carries_status_message() {
                 "statusMessage": "running linters",
             }]}]}
         })))).await;
-        let loader = build_loader(
-            &fixture.cwd,
-            &fixture.agent_dir,
-            &fixture.settings_manager,
-            vec![faux_provider_factory(&fixture.faux)],
-        ).await;
-        let session = create_agent_session(CreateAgentSessionOptions {
-            model: fixture.model(Some("faux-1")),
-            cwd: Some(fixture.cwd.clone()),
-            agent_dir: Some(fixture.agent_dir.clone()),
-            settings_manager: Some(fixture.settings_manager.clone()),
-            model_runtime: Some(fixture.model_runtime.clone()),
-            resource_loader: Some(loader),
-            session_manager: Some(SessionManager::in_memory(&fixture.cwd, None, None).unwrap()),
-            ..Default::default()
-        }).await.expect("create session").session;
+        let session = create_session(&fixture).await;
         let marker = Path::new(&fixture.cwd).join("lint-finished");
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
@@ -51,5 +75,416 @@ async fn hook_started_carries_status_message() {
             (r#"{"type":"hook_finished","hookEvent":"UserPromptSubmit"}"#.to_owned(), true),
         ]);
         session.dispose();
+    }).await;
+}
+
+async fn approval_session(fixture: &SdkFixture) -> (AgentSession, Arc<ScriptedUi>) {
+    let session = create_session(fixture).await;
+    session.set_permission_rules(vec![PermissionRule::tool("write", RuleDecision::Ask)]);
+    let ui = ScriptedUi::new(vec![Some("Allow once".to_owned())], Vec::new());
+    session
+        .bind_extensions(ExtensionBindings {
+            ui_context: Some(ui.clone()),
+            ..Default::default()
+        })
+        .await;
+    (session, ui)
+}
+
+async fn run_write(fixture: &SdkFixture, session: &AgentSession, args: Value) -> ToolResultMessage {
+    let result = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&result);
+    fixture.set_responses(vec![
+        faux_assistant_message(
+            faux_tool_call_with(
+                "write",
+                args.as_object().unwrap().clone().into_iter().collect(),
+                FauxToolCallOptions {
+                    id: Some("write-1".to_owned()),
+                },
+            ),
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )
+        .into(),
+        FauxResponseStep::message_factory(move |input| {
+            let captured = Arc::clone(&captured);
+            async move {
+                *lock(&captured) =
+                    input
+                        .context
+                        .as_context()
+                        .messages
+                        .iter()
+                        .rev()
+                        .find_map(|message| match message {
+                            Message::ToolResult(result) if result.tool_call_id == "write-1" => {
+                                Some(result.clone())
+                            }
+                            _ => None,
+                        });
+                faux_assistant_message("done", Default::default())
+            }
+        }),
+    ]);
+    session
+        .prompt("write a file".to_owned(), PromptOptions::default())
+        .await
+        .expect("prompt");
+    lock(&result).take().expect("tool result in model context")
+}
+
+fn write_args() -> Value {
+    json!({"path": "original.txt", "content": "original"})
+}
+
+fn permission_hook_settings(command: &str) -> Value {
+    json!({
+        "permissions": {"mode": "default"},
+        "hooks": {"PermissionRequest": [{"matcher": "write", "hooks": [{
+            "type": "command", "command": command,
+        }]}]}
+    })
+}
+
+fn hook_inputs(fixture: &SdkFixture, file: &str) -> Vec<Value> {
+    let content = std::fs::read_to_string(Path::new(&fixture.cwd).join(file)).expect(file);
+    content
+        .lines()
+        .map(|line| kiana_json::parse(line).expect("hook stdin"))
+        .collect()
+}
+
+fn permission_requested(events: &[AgentSessionEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, AgentSessionEvent::PermissionRequested { .. }))
+        .count()
+}
+
+fn assert_error(result: &ToolResultMessage, reason: &str) {
+    assert!(result.is_error, "{result:?}");
+    assert!(
+        result.content.iter().any(|block| matches!(block,
+            UserContentBlock::Text(text) if text.text.contains(reason)
+        )),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn permission_request_allow_skips_prompt_and_rewrites_input() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(permission_hook_settings("cat > permission.json; cat decision.json")))).await;
+        let cwd = Path::new(&fixture.cwd);
+        let decision = json!({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "allow", "updatedInput": {"path": "rewritten.txt", "content": "rewritten"}},
+        }});
+        std::fs::write(cwd.join("decision.json"), kiana_json::stringify(&decision)).unwrap();
+        let (session, ui) = approval_session(&fixture).await;
+        let events = subscribe_events(&session);
+        let result = run_write(&fixture, &session, write_args()).await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(permission_requested(&lock(&events)), 0);
+        assert_eq!(ui.select_count(), 0);
+        assert!(!cwd.join("original.txt").exists());
+        assert_eq!(std::fs::read_to_string(cwd.join("rewritten.txt")).unwrap(), "rewritten");
+        let inputs = hook_inputs(&fixture, "permission.json");
+        let [input] = inputs.as_slice() else { panic!("expected one hook call: {inputs:?}") };
+        assert_eq!(input["hook_event_name"], "PermissionRequest");
+        assert_eq!(input["tool_name"], "write");
+        assert_eq!(input["tool_use_id"], "write-1");
+        assert_eq!(input["tool_input"], write_args());
+        assert!(!input["permission_suggestions"].as_array().unwrap().is_empty());
+        session.dispose();
+    }).await;
+}
+
+async fn assert_permission_hook_denial(command: &str, reason: &str, exit_code: i32) {
+    let fixture = sdk_fixture(Some(settings(permission_hook_settings(command)))).await;
+    let (session, ui) = approval_session(&fixture).await;
+    let events = subscribe_events(&session);
+    let result = run_write(&fixture, &session, write_args()).await;
+    assert_error(&result, reason);
+    assert_eq!(permission_requested(&lock(&events)), 0);
+    assert_eq!(ui.select_count(), 0);
+    assert!(!Path::new(&fixture.cwd).join("original.txt").exists());
+    let records = session.hook_audit_records();
+    let [record] = records.as_slice() else {
+        panic!("expected one audit record: {records:?}")
+    };
+    assert_eq!(record.event, HookEvent::PermissionRequest);
+    assert_eq!(record.outcome, HookAuditOutcome::Blocked);
+    assert_eq!(record.exit_code, Some(exit_code));
+    session.dispose();
+}
+
+#[tokio::test]
+async fn permission_request_deny_prevents_prompt() {
+    run(assert_permission_hook_denial(
+        r#"printf '%s' '{"hookSpecificOutput":{"decision":"deny","message":"fixture rejected this write"}}'"#,
+        "fixture rejected this write",
+        0,
+    )).await;
+}
+
+#[tokio::test]
+async fn permission_request_exit_two_denies() {
+    run(assert_permission_hook_denial(
+        r#"printf '%s' '{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}'; printf '%s' 'fixture exit two denied this write' >&2; exit 2"#,
+        "fixture exit two denied this write",
+        2,
+    )).await;
+}
+
+#[tokio::test]
+async fn permission_request_allow_cannot_override_safety_floor() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(permission_hook_settings(
+            "cat >> permission.jsonl; cat decision.json",
+        ))))
+        .await;
+        let cwd = Path::new(&fixture.cwd);
+        let outside = fixture.temp_dir.path().join(".env");
+        std::fs::write(&outside, "FIXTURE=before").unwrap();
+        let unsafe_args = json!({"path": outside, "content": "FIXTURE=rewritten"});
+        let decision = json!({"hookSpecificOutput": {"decision": {
+            "behavior": "allow", "updatedInput": unsafe_args,
+        }}});
+        std::fs::write(cwd.join("decision.json"), kiana_json::stringify(&decision)).unwrap();
+        let (session, ui) = approval_session(&fixture).await;
+        let events = subscribe_events(&session);
+        let reason = "environment file outside the workspace";
+        assert_error(&run_write(&fixture, &session, unsafe_args).await, reason);
+        assert!(session.hook_audit_records().is_empty());
+        assert_error(&run_write(&fixture, &session, write_args()).await, reason);
+        let records = session.hook_audit_records();
+        let [record] = records.as_slice() else {
+            panic!("expected one audit record: {records:?}")
+        };
+        assert_eq!(record.event, HookEvent::PermissionRequest);
+        assert_eq!(record.outcome, HookAuditOutcome::Success);
+        assert_eq!(hook_inputs(&fixture, "permission.jsonl").len(), 1);
+        assert_eq!(permission_requested(&lock(&events)), 0);
+        assert_eq!(ui.select_count(), 0);
+        assert!(!cwd.join("original.txt").exists());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "FIXTURE=before");
+        session.dispose();
+    })
+    .await;
+}
+
+fn notification_hook(matcher: &str, command: &str) -> Value {
+    json!({"matcher": matcher, "hooks": [{"type": "command", "command": command}]})
+}
+
+fn assert_notification(input: &Value, notification_type: &str) {
+    assert_eq!(input["hook_event_name"], "Notification");
+    assert_eq!(input["notification_type"], notification_type);
+    for field in ["message", "title"] {
+        assert!(
+            input[field]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty()),
+            "{input:?}"
+        );
+    }
+}
+
+fn notification_audit_count(session: &AgentSession) -> usize {
+    session
+        .hook_audit_records()
+        .iter()
+        .filter(|record| record.event == HookEvent::Notification)
+        .count()
+}
+
+#[tokio::test]
+async fn notification_fires_on_permission_prompt() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(json!({
+            "permissions": {"mode": "default"},
+            "hooks": {
+                "PermissionRequest": [{"hooks": [{"type": "command", "command": "true"}]}],
+                "Notification": [
+                    notification_hook("permission_prompt", "cat >> permission-notifications.jsonl"),
+                    notification_hook("background_task_completed", "touch unexpected-notification"),
+                    {"hooks": [{"type": "command", "command": "cat >> all-notifications.jsonl"}]},
+                ],
+            },
+        }))))
+        .await;
+        let (session, ui) = approval_session(&fixture).await;
+        let events = subscribe_events(&session);
+        assert!(!run_write(&fixture, &session, write_args()).await.is_error);
+        assert_eq!(ui.select_count(), 1);
+        assert_eq!(permission_requested(&lock(&events)), 1);
+        let matched = hook_inputs(&fixture, "permission-notifications.jsonl");
+        let all = hook_inputs(&fixture, "all-notifications.jsonl");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(all.len(), 2);
+        assert_notification(&matched[0], "permission_prompt");
+        assert_eq!(matched[0], all[0]);
+        assert_notification(&all[1], "idle_prompt");
+        assert_eq!(notification_audit_count(&session), 3);
+        assert!(
+            !Path::new(&fixture.cwd)
+                .join("unexpected-notification")
+                .exists()
+        );
+        session.dispose();
+    })
+    .await;
+}
+
+async fn prompt_text(fixture: &SdkFixture, session: &AgentSession) {
+    fixture.set_responses(vec![
+        faux_assistant_message("done", Default::default()).into(),
+    ]);
+    session
+        .prompt("check status".to_owned(), PromptOptions::default())
+        .await
+        .expect("prompt");
+}
+
+#[tokio::test]
+async fn notification_fires_on_idle_prompt() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(json!({"hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command":
+                "if ! test -f stop-ran; then touch stop-ran; echo 'continue once' >&2; exit 2; fi"
+            }]}],
+            "Notification": [notification_hook("idle_prompt", "cat >> idle-notifications.jsonl")],
+        }}))))
+        .await;
+        let session = create_session(&fixture).await;
+        let events = subscribe_events(&session);
+        fixture.set_responses(vec![
+            faux_assistant_message("first", Default::default()).into(),
+            faux_assistant_message("second", Default::default()).into(),
+        ]);
+        session
+            .prompt(
+                "settle after the stop hook".to_owned(),
+                PromptOptions::default(),
+            )
+            .await
+            .expect("prompt");
+        let inputs = hook_inputs(&fixture, "idle-notifications.jsonl");
+        assert_eq!(inputs.len(), 1);
+        assert_notification(&inputs[0], "idle_prompt");
+        assert_eq!(notification_audit_count(&session), 1);
+        assert_eq!(
+            session
+                .hook_audit_records()
+                .iter()
+                .filter(|record| record.event == HookEvent::Stop)
+                .count(),
+            2
+        );
+        assert_eq!(
+            lock(&events)
+                .iter()
+                .filter(|event| matches!(event, AgentSessionEvent::AgentSettled { .. }))
+                .count(),
+            1
+        );
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn notification_fires_on_background_completion() {
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let fixture = sdk_fixture(Some(settings(json!({
+            "continuity": {"enabled": false, "background": true, "dir": state.path()},
+            "hooks": {"Notification": [notification_hook("background_task_completed", "cat >> background-notifications.jsonl")]},
+        })))).await;
+        let session = create_session(&fixture).await;
+        let task = session.start_background_task(
+            BackgroundTaskSpec::new(session.session_id(), "turn-1", "fixture"),
+            |_| async { TaskOutcome::completed("finished") },
+        ).await.expect("start background task");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.pending_background_notifications() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("terminal notification enqueued");
+        prompt_text(&fixture, &session).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while notification_audit_count(&session) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("terminal notification hook completed");
+        prompt_text(&fixture, &session).await;
+        let inputs = hook_inputs(&fixture, "background-notifications.jsonl");
+        assert_eq!(inputs.len(), 1);
+        assert_notification(&inputs[0], "background_task_completed");
+        assert!(inputs[0]["message"].as_str().unwrap().contains(&task.task_id));
+        assert_eq!(notification_audit_count(&session), 1);
+        assert_eq!(session.pending_background_notifications(), 0);
+        session.dispose();
+    }).await;
+}
+
+#[tokio::test]
+async fn notification_exit_two_never_blocks() {
+    run(async {
+        let mut outcomes = Vec::new();
+        for has_hook in [false, true] {
+            let mut config = json!({"permissions": {"mode": "default"}});
+            if has_hook {
+                config["hooks"] = json!({"Notification": [notification_hook(
+                    "permission_prompt|idle_prompt",
+                    r#"printf '%s' '{"decision":"deny","continue":false,"stopReason":"fixture stop"}'; echo 'fixture notification warning' >&2; exit 2"#,
+                )]});
+            }
+            let fixture = sdk_fixture(Some(settings(config))).await;
+            let (session, ui) = approval_session(&fixture).await;
+            let events = subscribe_events(&session);
+            assert!(!run_write(&fixture, &session, write_args()).await.is_error);
+            assert_eq!(ui.select_count(), 1);
+            assert_eq!(std::fs::read_to_string(Path::new(&fixture.cwd).join("original.txt")).unwrap(), "original");
+            let mut result = session.messages().into_iter().find_map(|message| match message {
+                kiana_agent_core::types::AgentMessage::Standard(Message::ToolResult(result)) => Some(result),
+                _ => None,
+            }).expect("session tool result");
+            result.timestamp = 0;
+            result.duration_ms = None;
+            let events = lock(&events);
+            let approvals: Vec<_> = events.iter().filter(|event| matches!(event,
+                AgentSessionEvent::PermissionRequested { .. } | AgentSessionEvent::PermissionDecided { .. }
+            )).map(|event| {
+                let mut value = serde_json::to_value(event).unwrap();
+                let target = Path::new(value["target"].as_str().unwrap());
+                value["target"] = json!(target.strip_prefix(&fixture.cwd).unwrap());
+                value
+            }).collect();
+            assert_eq!(approvals.len(), 2);
+            outcomes.push((result, approvals));
+            if has_hook {
+                assert_eq!(notification_audit_count(&session), 2);
+                for record in session.hook_audit_records() {
+                    assert_eq!(record.outcome, HookAuditOutcome::Warning);
+                    assert_eq!(record.exit_code, Some(2));
+                    assert_eq!(record.warnings.len(), 1);
+                    assert!(record.warnings[0].contains("fixture notification warning"));
+                }
+                let notifications: Vec<_> = events.iter().filter_map(|event| match event {
+                    AgentSessionEvent::HookNotification { hook_event, level, message } if hook_event == "Notification" => Some((level, message)),
+                    _ => None,
+                }).collect();
+                assert_eq!(notifications.len(), 2);
+                assert!(notifications.iter().all(|(level, message)| *level == "warning" && message.contains("fixture notification warning")));
+            }
+            drop(events);
+            session.dispose();
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
     }).await;
 }

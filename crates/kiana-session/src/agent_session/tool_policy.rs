@@ -127,8 +127,9 @@ impl Core {
         let Some(continuity) = &self.continuity else {
             return Vec::new();
         };
-        continuity
-            .take_background_notifications(&self.session_id())
+        let notifications = continuity.take_background_notifications(&self.session_id());
+        let mut hook_inputs = Vec::with_capacity(notifications.len());
+        let messages = notifications
             .into_iter()
             .map(|notification| {
                 let summary = match (&notification.reason, notification.exit_code) {
@@ -149,6 +150,11 @@ impl Core {
                     "Background task {} finished: status={status}, summary={summary}, output={} ({} bytes{truncated}).",
                     notification.task_id, notification.output_path, notification.output_bytes,
                 );
+                hook_inputs.push(self.hook_input(HookEvent::Notification).with_notification(
+                    "background_task_completed",
+                    content.clone(),
+                    "Background task finished",
+                ));
                 CustomMessage {
                     role: kiana_session_core::messages::CustomRole::Custom,
                     custom_type: "kiana.background-task".to_string(),
@@ -171,7 +177,12 @@ impl Core {
                     timestamp: now_ms() as f64,
                 }
             })
-            .collect()
+            .collect();
+        if !hook_inputs.is_empty() {
+            // 只为本次取走的通知派发 hook，模型消息的投递与确认照常进行。
+            self.spawn_notification_hooks(hook_inputs);
+        }
+        messages
     }
 
     /// `kiana.background-task` 自定义消息落盘后确认对应的 durable 投递。
@@ -256,9 +267,14 @@ impl Core {
             return Some(blocked_tool_result(reason));
         }
         let engine = lock(&self.permissions).clone()?;
-        self.refusal_for(&engine, &request, hook_allowed)
-            .await
-            .map(blocked_tool_result)
+        self.refusal_for(
+            &engine,
+            &request,
+            hook_allowed,
+            Some((&context.tool_call.id, &context.args)),
+        )
+        .await
+        .map(blocked_tool_result)
     }
 
     /// 扩展**直接**执行工具（`ctx.tools[i].execute` / `create*Tool().execute`）时的权限
@@ -325,7 +341,8 @@ impl Core {
             return Some(reason);
         }
         let engine = lock(&self.permissions).clone()?;
-        self.refusal_for(&engine, &request, hook_allowed).await
+        self.refusal_for(&engine, &request, hook_allowed, None)
+            .await
     }
 
     /// 运行期切换权限模式。
@@ -530,7 +547,7 @@ impl Core {
             return Some(reason);
         }
         let engine = lock(&self.permissions).clone()?;
-        self.refusal_for(&engine, &request, false).await
+        self.refusal_for(&engine, &request, false, None).await
     }
 
     /// 权限引擎的共用决策（含 PermissionDenied hook 接线）。
@@ -546,11 +563,71 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         hook_allowed: bool,
+        tool_call: Option<(&str, &ToolArguments)>,
     ) -> Option<String> {
+        let decision = self.tool_permission_decision(engine, request);
+        if matches!(decision, PermissionDecision::Ask { .. }) {
+            if hook_allowed {
+                return None;
+            }
+            if let Some((tool_use_id, args)) = tool_call {
+                let outcome = self
+                    .permission_request_hook(engine, request, tool_use_id, args.get())
+                    .await;
+                if let Some(outcome) = outcome {
+                    if let Some(reason) = outcome.blocking_error().or_else(|| {
+                        (!outcome.continue_execution)
+                            .then(|| outcome.stop_reason.as_deref().unwrap_or("Stopped by hook"))
+                    }) {
+                        let reason = format!("Permission denied by hook: {reason}");
+                        self.report_permission_denial(request, "permission-request-hook", &reason);
+                        return Some(self.permission_denied_message(request, reason).await);
+                    }
+                    if outcome.decision == kiana_hooks::HookDecision::Allow {
+                        return self
+                            .apply_permission_hook_allow(
+                                engine,
+                                request,
+                                args,
+                                outcome.updated_input,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
         let reason = self
-            .permission_refusal_inner(engine, request, hook_allowed)
+            .permission_refusal_inner(engine, request, decision)
             .await?;
         Some(self.permission_denied_message(request, reason).await)
+    }
+
+    async fn apply_permission_hook_allow(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        args: &ToolArguments,
+        updated_input: Option<JsonValue>,
+    ) -> Option<String> {
+        let rewritten = updated_input.as_ref().map(|input| {
+            let request = self.tool_permission_request(&request.tool_name, input.clone());
+            self.record_touched_paths(&request);
+            request
+        });
+        let candidate = rewritten.as_ref().unwrap_or(request);
+        if let Some(reason) = self.safety_floor_refusal(candidate).await {
+            return Some(reason);
+        }
+        if let PermissionDecision::Deny { reason } =
+            self.tool_permission_decision(engine, candidate)
+        {
+            self.report_permission_denial(candidate, "policy", &reason);
+            return Some(self.permission_denied_message(candidate, reason).await);
+        }
+        if let Some(input) = updated_input {
+            args.set(input);
+        }
+        None
     }
 
     /// 在拒绝原因后追加 `PermissionDenied` hook 的提示；hook 不能把拒绝改成允许。
@@ -588,13 +665,17 @@ impl Core {
             .is_some_and(|engine| engine.mode().is_bypass());
         let roots = self.bash_cwd_roots();
         let reason = kiana_permissions::request_floor_denial(request, &roots, allow_bypass)?;
+        self.report_permission_denial(request, "safety-floor", &reason);
+        Some(self.permission_denied_message(request, reason).await)
+    }
+
+    fn report_permission_denial(&self, request: &PermissionRequest, source: &str, reason: &str) {
         self.emit(AgentSessionEvent::PermissionDenied {
             tool_name: request.tool_name.clone(),
-            reason: reason.clone(),
+            reason: reason.to_owned(),
             target: request.target_summary(),
         });
-        self.record_permission_audit(request, "safety-floor", &reason);
-        Some(self.permission_denied_message(request, reason).await)
+        self.record_permission_audit(request, source, reason);
     }
 
     /// 追加一条结构化权限审计记录（best effort；失败只写诊断）。
@@ -621,13 +702,11 @@ impl Core {
         }
     }
 
-    async fn permission_refusal_inner(
+    fn tool_permission_decision(
         &self,
         engine: &PermissionEngine,
         request: &PermissionRequest,
-        hook_allowed: bool,
-    ) -> Option<String> {
-        let target = request.target_summary();
+    ) -> PermissionDecision {
         // 顺序：引擎（deny 永远优先）→ 技能激活只把 `Ask` 放行 → MCP annotations
         // 只对 MCP 工具做额外收紧/read-only 放宽。任何一层都不会把 deny 改成 allow。
         let decision = match lock(&self.skill_tool).as_ref() {
@@ -638,7 +717,7 @@ impl Core {
             }
             None => engine.evaluate(request),
         };
-        let decision = if request.action == kiana_permissions::ActionKind::Mcp {
+        if request.action == kiana_permissions::ActionKind::Mcp {
             let annotations = self.tool_annotations(&request.tool_name);
             let explicit_deny = engine.policy().rules.iter().any(|rule| {
                 rule.decision() == kiana_permissions::RuleDecision::Deny && rule.matches(request)
@@ -651,24 +730,23 @@ impl Core {
             ))
         } else {
             decision
-        };
-        // PreToolUse hook 的 `permissionDecision: allow` 只跳过“询问”，不能覆盖 deny：
-        // 引擎/规则/annotations 已经算出 Deny 时仍走下面的拒绝分支。
-        if hook_allowed && matches!(decision, PermissionDecision::Ask { .. }) {
-            return None;
         }
+    }
+
+    async fn permission_refusal_inner(
+        &self,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        decision: PermissionDecision,
+    ) -> Option<String> {
         match decision {
             PermissionDecision::Allow { .. } => None,
             PermissionDecision::Deny { reason } => {
-                self.emit(AgentSessionEvent::PermissionDenied {
-                    tool_name: request.tool_name.clone(),
-                    reason: reason.clone(),
-                    target,
-                });
-                self.record_permission_audit(request, "policy", &reason);
+                self.report_permission_denial(request, "policy", &reason);
                 Some(reason)
             }
             PermissionDecision::Ask { prompt, reason } => {
+                let target = request.target_summary();
                 self.emit(AgentSessionEvent::PermissionRequested {
                     tool_name: request.tool_name.clone(),
                     action: request.action.as_str().to_string(),
@@ -734,6 +812,8 @@ impl Core {
                 };
                 let card_request =
                     build_permission_card_request(request, reason.clone(), always_scopes);
+                self.permission_prompt_notification(&request.tool_name)
+                    .await;
                 let decision =
                     dispatch_local(async move { ui_context.permission_card(card_request).await })
                         .await

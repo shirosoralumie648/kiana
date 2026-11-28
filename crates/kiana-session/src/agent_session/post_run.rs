@@ -6,6 +6,20 @@ use super::*;
 impl Core {
     // -- 运行后处理 ---------------------------------------------------------
 
+    pub(super) fn spawn_notification_hooks(&self, inputs: Vec<HookInput>) {
+        let runtime = Arc::clone(&self.hook_runtime);
+        let closed = self.config_watch_cancel.clone();
+        spawn_local_dispatch(async move {
+            for input in inputs {
+                tokio::select! {
+                    biased;
+                    () = closed.cancelled() => break,
+                    _ = runtime.run_event(&input) => {}
+                }
+            }
+        });
+    }
+
     /// run 后处理：取走 `last_assistant_message`，按 abort → 可重试（`prepare_retry`，
     /// 退避可被取消）→ 报告 `AutoRetryEnd` 失败 → 压缩检查 → 是否还有排队消息的顺序
     /// 决定返回值；`true` 表示 `start_run` 的循环应该 `continue_()` 推进下一轮。
@@ -50,6 +64,19 @@ impl Core {
     /// 不可续时发 `ExtensionError` 并返回 `false`。派发期间（`is_before_settle`）收到的
     /// abort 记入 `abort_during_before_settle`，等边界结束再让循环退出。
     pub(super) async fn run_before_settle_boundary(&self) -> bool {
+        let should_continue = self.before_settle_decision().await;
+        if !should_continue {
+            let input = self.hook_input(HookEvent::Notification).with_notification(
+                "idle_prompt",
+                "The session is idle.",
+                "Session idle",
+            );
+            let _ = self.run_hook_event(&input).await;
+        }
+        should_continue
+    }
+
+    async fn before_settle_decision(&self) -> bool {
         // Stop：hook deny 的语义是“不要结束回合”。达到每轮 deny 上限后 crate 会把
         // deny 降级为 ask；对 Stop 来说 ask 不能再续命，否则 hook 可以无限拖住回合。
         let stop_outcome = self.stop_hook().await;
