@@ -102,6 +102,7 @@
 pub mod app;
 pub mod bun;
 pub mod cli;
+pub mod credential_store_factory;
 pub mod cron;
 pub mod doctor;
 pub mod ide;

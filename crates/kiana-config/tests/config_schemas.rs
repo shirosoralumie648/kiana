@@ -718,7 +718,7 @@ fn settings_accept_every_literal_and_union_branch() {
 }
 
 #[test]
-fn settings_input_mirrors_the_71_top_level_properties() {
+fn settings_input_mirrors_the_72_top_level_properties() {
     // 锁定 SettingsInput 和 Settings 的字段声明顺序。
     let expected = [
         "$schema",
@@ -774,6 +774,7 @@ fn settings_input_mirrors_the_71_top_level_properties() {
         "httpProxy",
         "httpIdleTimeoutMs",
         "http",
+        "credentials",
         "cacheWarming",
         "websocketConnectTimeoutMs",
         "tuiMode",
@@ -794,7 +795,7 @@ fn settings_input_mirrors_the_71_top_level_properties() {
         "sandbox",
     ];
     assert_eq!(SettingsInput::known_keys(), expected);
-    assert_eq!(SettingsInput::known_keys().len(), 71);
+    assert_eq!(SettingsInput::known_keys().len(), 72);
 
     // 运行期视图去掉两个旧字段，其余顺序不变。
     let expected_runtime: Vec<&str> = expected
@@ -803,7 +804,7 @@ fn settings_input_mirrors_the_71_top_level_properties() {
         .filter(|key| *key != "queueMode" && *key != "websockets")
         .collect();
     assert_eq!(Settings::known_keys(), expected_runtime);
-    assert_eq!(Settings::known_keys().len(), 69);
+    assert_eq!(Settings::known_keys().len(), 70);
 
     // `SettingsInput` 接受 input-only 的字段形状。
     let input: SettingsInput = serde_json::from_value(json!({
@@ -1012,7 +1013,7 @@ fn strict_enable_all_project_mcp_servers() {
 }
 
 #[test]
-fn published_http_schema_matches_the_generated_document() {
+fn published_http_and_credentials_schemas_match_the_generated_document() {
     use kiana_config::settings::schema_meta::{generate_settings_schema, settings_schema_json};
 
     let schema = generate_settings_schema();
@@ -1028,6 +1029,20 @@ fn published_http_schema_matches_the_generated_document() {
                 "clientKeyPassphrase": {"type": ["string", "null"]},
             },
             "description": "HTTP 额外信任根证书和 mTLS 客户端证书设置。",
+        })
+    );
+    assert_eq!(
+        schema["properties"]["credentials"],
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "store": {
+                    "type": "string",
+                    "enum": ["file", "keyring", "auto", "ephemeral"],
+                },
+            },
+            "description": "模型提供方的凭据存储设置，缺省使用 file。",
         })
     );
     assert_eq!(

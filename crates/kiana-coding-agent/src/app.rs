@@ -71,7 +71,6 @@ use kiana_ai::auth::types::AuthOperationOptions;
 use kiana_ai::models::ModelsRefreshOptions;
 use kiana_ai::types::{Model, ModelType};
 use kiana_ai::utils::abort::AbortScope;
-use kiana_config::auth::storage::{AuthStorage, ReadOnlyAuthStorage};
 use kiana_config::auth_guidance::format_no_models_available_message;
 use kiana_config::models::resolver::{
     ResolveCliModelOptions, find_exact_model_reference_match, resolve_cli_model,
@@ -131,6 +130,7 @@ use kiana_session_core::session_manager::{NewSessionOptions, SessionManager};
 use kiana_theme::{init_theme, set_theme_json_validator, stop_theme_watcher, validate_theme_json};
 use kiana_tui::set_capability_overrides;
 
+use crate::credential_store_factory::build_credential_store;
 use crate::cron::{
     SessionJobDispatcher, build_cron_scheduler, cron_turn_channel, run_cron_loop, run_cron_worker,
 };
@@ -323,7 +323,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     );
 
     // 4. auth 子命令短路。
-    if let Some(code) = run_auth_command(&args, &output).await? {
+    if let Some(code) = run_auth_command(&args, &output, settings_policy).await? {
         return Ok(code);
     }
 
@@ -1352,7 +1352,11 @@ fn is_plain_runtime_metadata_command(parsed: &Args) -> bool {
 }
 
 /// `runAuthCommand(args)`：`Some(code)` 表示已处理。
-async fn run_auth_command(args: &[String], output: &Output) -> CliResult<Option<i32>> {
+async fn run_auth_command(
+    args: &[String],
+    output: &Output,
+    settings_policy: SettingsLoadPolicy,
+) -> CliResult<Option<i32>> {
     let style = Style::detect();
     if is_auth_command_help(args) {
         print_auth_command_help(output);
@@ -1381,7 +1385,7 @@ async fn run_auth_command(args: &[String], output: &Output) -> CliResult<Option<
         return Ok(Some(1));
     }
 
-    match execute_auth_command(&command, parsed, output).await {
+    match execute_auth_command(&command, parsed, output, settings_policy).await {
         Ok(code) => Ok(Some(code)),
         Err(error) => {
             output.write_line_stderr(&style.red(&format!("Error: {error}")));
@@ -1400,6 +1404,7 @@ async fn execute_auth_command(
     command: &AuthCommand,
     parsed: Args,
     output: &Output,
+    settings_policy: SettingsLoadPolicy,
 ) -> Result<i32, AuthCommandError> {
     if !parsed.diagnostics.is_empty() {
         return Err(AuthCommandError::new(
@@ -1412,12 +1417,44 @@ async fn execute_auth_command(
         ));
     }
 
+    let cwd = process_cwd();
+    let agent_dir = get_agent_dir().to_string_lossy().into_owned();
+    let settings = SettingsManager::create_with_policy_and_options(
+        &cwd,
+        &agent_dir,
+        settings_policy,
+        SettingsManagerCreateOptions {
+            project_trusted: Some(
+                parsed
+                    .project_trust_override
+                    .unwrap_or_else(|| !has_trust_requiring_project_resources(&cwd)),
+            ),
+        },
+    );
+    if !parsed.config_assignments.is_empty() {
+        let layer = build_cli_layer(
+            &parsed.config_assignments,
+            Path::new(&cwd),
+            std::io::stdin().lock(),
+        )
+        .map_err(|error| AuthCommandError::new(error.to_string()))?;
+        settings.set_cli_overrides(layer.value);
+    }
+    settings.set_profile_selector(ProfileSelector::from_inputs(
+        parsed.profile.clone(),
+        std::env::var("KIANA_PROFILE").ok(),
+    ));
+
     let kind = command.kind;
     // 两条分支共用本函数：非 `check` 子命令解析并打印凭据；`check` 需要构造凭据存储、
     // 做一次 auth 检查，并把结果映射成退出码 0/1/2（ready/not_ready/invalid）。
     if kind != AuthCommandKind::Check {
         let signal = abort_scope_with_timeout(15_000);
+        let credentials = build_credential_store(&settings, false)
+            .await
+            .map_err(|_| AuthCommandError::new("Failed to resolve credential"))?;
         let model_runtime = ModelRuntime::create(CreateModelRuntimeOptions {
+            credentials: Some(credentials.store()),
             allow_model_network: false,
             signal: Some(signal.clone()),
             ..Default::default()
@@ -1446,11 +1483,10 @@ async fn execute_auth_command(
         .clone()
         .or_else(|| requested_auth.model.clone())
         .unwrap_or_default();
-    let credentials: Arc<dyn kiana_ai::auth::types::CredentialStore> = if command.no_refresh {
-        Arc::new(ReadOnlyAuthStorage::with_default_path())
-    } else {
-        Arc::new(AuthStorage::create_default())
-    };
+    let credentials = build_credential_store(&settings, command.no_refresh)
+        .await
+        .map_err(|error| AuthCommandError::new(error.message))?
+        .store();
 
     let mut result: AuthCheckResult;
     let mut credential: Option<String> = None;
@@ -2491,7 +2527,17 @@ async fn create_runtime_factory(
         })
         .collect();
 
-    let services = create_agent_session_services(CreateAgentSessionServicesOptions {
+    let credential_settings = runtime_settings_manager.clone();
+    let credential_agent_dir = kiana_core::paths::resolve_path(
+        &agent_dir,
+        &process_cwd(),
+        &kiana_core::paths::PathInputOptions::default(),
+    );
+    let auth_path = Path::new(&credential_agent_dir)
+        .join("auth.json")
+        .to_string_lossy()
+        .into_owned();
+    let create_services = create_agent_session_services(CreateAgentSessionServicesOptions {
         cwd: cwd.clone(),
         agent_dir: Some(agent_dir.clone()),
         settings_manager: Some(runtime_settings_manager),
@@ -2521,8 +2567,10 @@ async fn create_runtime_factory(
             ..Default::default()
         }),
         resource_loader_reload_options,
-    })
-    .await;
+    });
+    let services =
+        ModelRuntime::with_credential_settings(auth_path, credential_settings, create_services)
+            .await;
     // 项目信任解析抛错优先于 reload 自身的失败（TS 在 reload 中途抛出，后续步骤不再执行）。
     if let Some(message) = lock_option(&project_trust_error).take() {
         return Err(AgentSessionRuntimeError::Other(message));

@@ -65,13 +65,14 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 71),
-        (Settings::known_keys(), 69),
+        (SettingsInput::known_keys(), 72),
+        (Settings::known_keys(), 70),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
         let http = keys.iter().position(|key| *key == "http").unwrap();
         assert_eq!(keys[http - 1], "httpIdleTimeoutMs");
+        assert_eq!(keys[http + 1], "credentials");
         assert_eq!(
             &keys[expected_len - 7..],
             [
@@ -90,6 +91,7 @@ fn env_and_profiles_keep_their_typed_key_order() {
         "env": {"Z_VAR": "last alphabetically", "A_VAR": "first alphabetically"},
         "profiles": {"z": {"theme": "dark"}, "a": {}},
         "http": {"caFile": "ca.pem"},
+        "credentials": {"store": "auto"},
     });
     let input: SettingsInput = serde_json::from_value(value.clone()).unwrap();
     assert!(input.extra.is_empty(), "{:?}", input.extra);
@@ -99,6 +101,11 @@ fn env_and_profiles_keep_their_typed_key_order() {
     );
     let settings: Settings = serde_json::from_value(value).unwrap();
     assert!(settings.extra.is_empty(), "{:?}", settings.extra);
+    let manager = kiana_config::settings::SettingsManager::in_memory(settings.clone());
+    assert_eq!(
+        manager.get_credentials_store(),
+        kiana_config::settings::CredentialsStoreMode::Auto
+    );
 
     for env in [input.raw("env").unwrap(), settings.raw("env").unwrap()] {
         assert_eq!(

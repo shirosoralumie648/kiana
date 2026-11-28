@@ -72,7 +72,9 @@ use serde_json::Value;
 
 use super::planning::{PlanningSettingsInput, planning_schema};
 use super::sandbox::SandboxSettings;
-use super::strict::{FieldSchema, SettingsRecord, http_schema, validate_known_schema};
+use super::strict::{
+    FieldSchema, SettingsRecord, credentials_schema, http_schema, validate_known_schema,
+};
 
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
 /// "xhigh" | "max"`）。复用 kiana-ai 的 7 值枚举，serde 表示与 TS 相同。
@@ -1013,6 +1015,24 @@ impl FieldTypeSchema for SkillsInput {
     }
 }
 
+settings_enum! {
+    /// Credential persistence for model providers.
+    #[derive(Default)]
+    pub enum CredentialsStoreMode {
+        #[default]
+        File = "file",
+        Keyring = "keyring",
+        Auto = "auto",
+        Ephemeral = "ephemeral",
+    }
+}
+
+settings_object! {
+    pub struct CredentialsSettings {
+        store: CredentialsStoreMode = "store",
+    }
+}
+
 settings_object! {
     /// Extra HTTP trust roots and the mTLS client identity.
     pub struct HttpSettings {
@@ -1118,6 +1138,7 @@ settings_object! {
         http_proxy: String = "httpProxy",
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
         http: HttpSettings = "http" => http_schema(),
+        credentials: CredentialsSettings = "credentials" => credentials_schema(),
         cache_warming: CacheWarmingMode = "cacheWarming",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
@@ -1202,6 +1223,7 @@ settings_object! {
         http_proxy: String = "httpProxy",
         http_idle_timeout_ms: TimeoutSetting = "httpIdleTimeoutMs",
         http: HttpSettings = "http" => http_schema(),
+        credentials: CredentialsSettings = "credentials" => credentials_schema(),
         cache_warming: CacheWarmingMode = "cacheWarming",
         websocket_connect_timeout_ms: TimeoutSetting = "websocketConnectTimeoutMs",
         tui_mode: TuiMode = "tuiMode",
@@ -1318,6 +1340,8 @@ pub mod schema_meta {
 
     use crate::settings::{base_schema_meta, planning, sandbox};
 
+    use super::{CredentialsStoreMode, FieldTypeSchema};
+
     pub use base_schema_meta::{SchemaFieldKind, SchemaFieldMeta};
 
     const PLANNING: SchemaFieldMeta = SchemaFieldMeta {
@@ -1354,6 +1378,12 @@ pub mod schema_meta {
         ..PLANNING
     };
 
+    const CREDENTIALS: SchemaFieldMeta = SchemaFieldMeta {
+        key: "credentials",
+        description: "模型提供方的凭据存储设置，缺省使用 file。",
+        ..PLANNING
+    };
+
     const SANDBOX: SchemaFieldMeta = SchemaFieldMeta {
         key: "sandbox",
         description: "沙箱模式、后端、文件系统访问权限和网络设置。",
@@ -1366,7 +1396,7 @@ pub mod schema_meta {
             base_schema_meta::settings_schema_fields()
                 .iter()
                 .map(|field| SchemaFieldMeta { ..*field })
-                .chain([HTTP, PLANNING])
+                .chain([HTTP, CREDENTIALS, PLANNING])
                 .chain(HOOK_SETTINGS)
                 .chain([SANDBOX])
                 .collect()
@@ -1386,6 +1416,17 @@ pub mod schema_meta {
             "additionalProperties": false,
             "properties": properties,
             "description": HTTP.description,
+        });
+        schema["properties"][CREDENTIALS.key] = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "store": {
+                    "type": "string",
+                    "enum": CredentialsStoreMode::allowed_values(),
+                },
+            },
+            "description": CREDENTIALS.description,
         });
         let mut property = planning::json_schema();
         property["description"] = json!(PLANNING.description);

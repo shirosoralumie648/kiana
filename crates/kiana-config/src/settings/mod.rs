@@ -155,13 +155,13 @@ pub use crate::settings::profiles::{ProfileSelector, ProfileSelectorOrigin};
 // 下游可以写 `kiana_config::settings::Settings`（与 TS 同名），也可以走 `settings::schema`。
 pub use crate::settings::schema::{
     BranchSummarySettings, CacheWarmingMode, CodemodeMode, CodemodeSettings,
-    CompactionModelOverride, CompactionSettings, DefaultProjectTrust, DoubleEscapeAction,
-    FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines, HttpSettings,
-    ImageSettings, MarkdownSettings, MermaidRenderingMode, ModelThinkingLevel,
-    NotificationsSettings, PackageSource, ProviderRetrySettings, QuietStartup, RetrySettings,
-    SessionShareDestination, Settings, SteeringMode, TerminalImagesSetting, TerminalSettings,
-    ThinkingBudgetsSettings, TimeoutSetting, TransportSetting, TreeFilterMode, TuiMode, UiSettings,
-    WarningSettings,
+    CompactionModelOverride, CompactionSettings, CredentialsSettings, CredentialsStoreMode,
+    DefaultProjectTrust, DoubleEscapeAction, FullscreenExitOutput, FullscreenScrollbar,
+    FullscreenWheelScrollLines, HttpSettings, ImageSettings, MarkdownSettings,
+    MermaidRenderingMode, ModelThinkingLevel, NotificationsSettings, PackageSource,
+    ProviderRetrySettings, QuietStartup, RetrySettings, SessionShareDestination, Settings,
+    SteeringMode, TerminalImagesSetting, TerminalSettings, ThinkingBudgetsSettings, TimeoutSetting,
+    TransportSetting, TreeFilterMode, TuiMode, UiSettings, WarningSettings,
 };
 use crate::settings::tools::{apply_tool_modifiers, is_tool_modifier, resolve_default_tools};
 use crate::settings::versioning::{
@@ -744,6 +744,10 @@ impl_settings_merge!(CodemodeSettings {
     inline_budget: "inlineBudget": (scalar),
 });
 
+impl_settings_merge!(CredentialsSettings {
+    store: "store": (scalar),
+});
+
 impl_settings_merge!(HttpSettings {
     ca_file: "caFile": (scalar),
     client_cert: "clientCert": (scalar),
@@ -805,6 +809,7 @@ impl_settings_merge!(Settings {
     http_proxy: "httpProxy": (scalar),
     http_idle_timeout_ms: "httpIdleTimeoutMs": (scalar),
     http: "http": (object HttpSettings),
+    credentials: "credentials": (object CredentialsSettings),
     cache_warming: "cacheWarming": (scalar),
     websocket_connect_timeout_ms: "websocketConnectTimeoutMs": (scalar),
     tui_mode: "tuiMode": (scalar),
@@ -3916,6 +3921,17 @@ impl SettingsManager {
                     SETTINGS_DEFAULTS.retry.provider.max_retry_delay_ms,
                 ),
             }
+        })
+    }
+
+    /// Effective model credential storage mode.
+    pub fn get_credentials_store(&self) -> CredentialsStoreMode {
+        self.with_settings(|settings| {
+            settings
+                .credentials
+                .as_ref()
+                .and_then(|credentials| credentials.store)
+                .unwrap_or_default()
         })
     }
 

@@ -461,6 +461,15 @@ impl StorageDocument {
         provider: &str,
         signal: Option<&AbortScope>,
     ) -> Result<Option<Credential>, AuthError> {
+        self.read_credential_with_commands(provider, signal, true)
+    }
+
+    pub(super) fn read_credential_with_commands(
+        &self,
+        provider: &str,
+        signal: Option<&AbortScope>,
+        allow_commands: bool,
+    ) -> Result<Option<Credential>, AuthError> {
         // TS: `const credential = data[provider]; signal?.throwIfAborted();`
         let Some(value) = self.get(provider)? else {
             throw_if_aborted_opt(signal)?;
@@ -491,6 +500,9 @@ impl StorageDocument {
         let Some(key) = &api_key.key else {
             return Ok(Some(credential));
         };
+        if !allow_commands && is_command_config_value(key) {
+            return Ok(Some(credential));
+        }
         let resolved = resolve_config_value(key, api_key.env.as_ref());
         let mut api_key = api_key.clone();
         api_key.key = resolved;
@@ -722,7 +734,7 @@ fn lowercase_first(message: &str) -> String {
 /// 构造 Node 风格的文件错误：`Display` 是 `CODE: message, syscall`（`read`/`write` 不带路径，
 /// 其余 syscall 带 `'path'`），`error_code` 保留 `CODE` 供调用方分支（对应 TS 的
 /// `error.code`）。
-fn io_auth_error(syscall: &str, path: &Path, error: io::Error) -> AuthError {
+pub(super) fn io_auth_error(syscall: &str, path: &Path, error: io::Error) -> AuthError {
     // Node 的 fs 错误带 `error.code`（`EACCES`/`EPERM`/`EISDIR`…），调用方可以据此分支。
     let code = node_error_parts(&error).0;
     AuthError::new(node_io_error(syscall, path, &error)).with_error_code(code)
@@ -909,6 +921,13 @@ fn credential_type(value: &Value) -> Option<AuthType> {
 // FileAuthStorageBackend
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy)]
+enum FileWritePermissions {
+    Preserve,
+    Private,
+    LegacyCredential,
+}
+
 /// `auth.json` 的加锁后端（复用给 models-store）。
 ///
 /// TS: `auth-storage.ts#FileAuthStorageBackend`
@@ -921,6 +940,7 @@ pub struct FileAuthStorageBackend {
     auth_path: String,
     /// 测试钩子：异步锁的 `update_ms`（proper-lockfile 的 `update`）。
     async_update_ms: Option<u64>,
+    write_permissions: FileWritePermissions,
 }
 
 impl FileAuthStorageBackend {
@@ -932,12 +952,20 @@ impl FileAuthStorageBackend {
         Self {
             auth_path: normalize_path(auth_path, &PathInputOptions::default()),
             async_update_ms: None,
+            write_permissions: FileWritePermissions::Preserve,
         }
     }
 
     /// 默认路径 `join(getAgentDir(), "auth.json")`。
     pub fn default_path() -> Self {
-        Self::new(&default_auth_path())
+        Self::for_credentials(&default_auth_path())
+    }
+
+    pub(super) fn for_credentials(auth_path: &str) -> Self {
+        Self {
+            write_permissions: FileWritePermissions::Private,
+            ..Self::new(auth_path)
+        }
     }
 
     /// 规范化后的文件路径。
@@ -960,26 +988,25 @@ impl FileAuthStorageBackend {
     /// `ensureFileExists()`：不存在 → 写入 `{}`（创建时 mode 0600）。
     ///
     /// 正常路径下，已存在的文件会在 `path.exists()` 处直接返回，内容与权限都不变（测试锁定
-    /// 0o660 的保留）；0600 只对新建文件生效（`OpenOptions::truncate(true)` 本身对已存在
-    /// 文件同样会截断，这里只是靠先检查存在性避开它）。`exists()` 与 `open()` 不是原子的：
-    /// 若其它进程在这个窗口创建了 `auth.json`，`create + truncate` 会把该文件截断为 `{}`。
-    /// 写入内容是两个字节 `{}`，没有结尾换行。这一步发生在拿文件锁**之前**（与 TS 的顺序
-    /// 一致）。
+    /// 0o660 的保留）；`create_new` 保证不会截断已存在的文件。
+    /// 持锁时创建文件，写入两个字节 `{}`，没有结尾换行。
     fn ensure_file_exists(&self) -> Result<(), AuthError> {
         let path = Path::new(&self.auth_path);
         if path.exists() {
             return Ok(());
         }
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options
-            .open(path)
-            .map_err(|error| io_auth_error("open", path, error))?;
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(error) => return Err(io_auth_error("open", path, error)),
+        };
         file.write_all(b"{}")
             .map_err(|error| io_auth_error("write", path, error))
     }
@@ -990,7 +1017,7 @@ impl FileAuthStorageBackend {
     /// [`read_syscall`] 选择 syscall 文案（Unix 上 EISDIR 是 `read` 且不带路径，其余按
     /// `open` 带路径）。UTF-8 解码是 lossy 的，与 Node `readFileSync(path, "utf-8")` 对非法
     /// 字节的处理一致。
-    fn read_current(&self) -> Result<Option<String>, AuthError> {
+    pub(super) fn read_current(&self) -> Result<Option<String>, AuthError> {
         let path = Path::new(&self.auth_path);
         match fs::read(path) {
             Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
@@ -1001,10 +1028,10 @@ impl FileAuthStorageBackend {
 
     /// `writeFileSync(path, next, { encoding: "utf-8", mode: 0o600 })`。
     ///
-    /// 加锁后调用；`create + truncate` 覆盖整份内容，0600 只在新建文件时生效。没有临时文件
+    /// 加锁后调用；`create + truncate` 覆盖整份内容，并在 Unix 上修正凭据文件权限。没有临时文件
     /// 或 rename：持锁的参与者之间互斥，非持锁的外部读者可能观察到部分内容。函数不
     /// `fsync`，成功返回表示内容已写入内核缓冲，而非已落盘。
-    fn write_current(&self, next: &str) -> Result<(), AuthError> {
+    pub(super) fn write_current(&self, next: &str) -> Result<(), AuthError> {
         let path = Path::new(&self.auth_path);
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -1016,14 +1043,44 @@ impl FileAuthStorageBackend {
         let mut file = options
             .open(path)
             .map_err(|error| io_auth_error("open", path, error))?;
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = match self.write_permissions {
+                FileWritePermissions::Preserve => None,
+                FileWritePermissions::Private => Some(0o600),
+                FileWritePermissions::LegacyCredential => {
+                    let current = file
+                        .metadata()
+                        .map_err(|error| io_auth_error("fstat", path, error))?
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    Some(if current == 0o660 { 0o660 } else { 0o600 })
+                }
+            };
+            mode.map(fs::Permissions::from_mode)
+        };
+        #[cfg(unix)]
+        if let Some(permissions) = &permissions {
+            file.set_permissions(permissions.clone())
+                .map_err(|error| io_auth_error("chmod", path, error))?;
+        }
         file.write_all(next.as_bytes())
-            .map_err(|error| io_auth_error("write", path, error))
+            .map_err(|error| io_auth_error("write", path, error))?;
+        #[cfg(unix)]
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)
+                .map_err(|error| io_auth_error("chmod", path, error))?;
+        }
+        Ok(())
     }
 
     /// `withLock(fn)`：同步加锁执行。
     ///
-    /// 阶段：`ensureParentDir` → `ensureFileExists` → 同步文件锁（`LockOptions::sync_default`，
-    /// 10 次 × 20 ms 重试）→ 读取当前文本 → 回调 → 若返回 `next` 则写回 → 释放锁。
+    /// 阶段：创建父目录 → 同步文件锁（`LockOptions::sync_default`，10 次 × 20 ms 重试）
+    /// → 确保文件存在 → 读取当前文本 → 回调 → 若返回 `next` 则写回 → 释放锁。
     ///
     /// 回调在**持锁**期间执行，因此其中的读改写对其它进程也是原子的。第一次调用会创建目录
     /// 与文件（即使回调只读）。回调返回 `Err` 时不写盘，锁随 guard 的 `Drop` 释放。
@@ -1032,10 +1089,9 @@ impl FileAuthStorageBackend {
         F: FnOnce(Option<&str>) -> Result<LockResult<T>, AuthError>,
     {
         ensure_auth_parent_dir(&self.auth_path)?;
-        self.ensure_file_exists()?;
-
         let guard = lock::lock_sync(Path::new(&self.auth_path), &LockOptions::sync_default())
             .map_err(|error| lock_auth_error(error, None))?;
+        self.ensure_file_exists()?;
         let current = self.read_current()?;
         let outcome = f(current.as_deref())?;
         if let Some(next) = &outcome.next {
@@ -1049,10 +1105,10 @@ impl FileAuthStorageBackend {
     ///
     /// 时序：
     /// 1. 先检查 signal（`throwIfAborted`），因此已取消的调用不会创建目录/文件；
-    /// 2. `ensureParentDir` + `ensureFileExists`（此时仍未持锁）；
+    /// 2. 创建父目录；
     /// 3. 以 `LockOptions::async_default()`（stale 30 s、心跳 15 s）等待文件锁；等待可被
     ///    signal 取消，`on_compromised` 只把错误记进共享槽，由后续检查抛出；
-    /// 4. 持锁后依次检查锁破坏与取消，读取当前文本，再 await 回调；
+    /// 4. 持锁后依次检查锁破坏与取消，确保凭据文件存在，读取当前文本，再 await 回调；
     /// 5. 回调之后再次检查破坏/取消，然后（有 `next` 时）写盘，写完再检查一次破坏；
     /// 6. guard 的 `Drop` 停止心跳并删除锁目录，等价于忽略错误的 `release()`。
     ///
@@ -1077,7 +1133,6 @@ impl FileAuthStorageBackend {
         // 先于任何文件系统操作检查：已取消的调用不应创建 auth.json 或锁目录。
         throw_if_aborted_opt(signal.as_ref())?;
         ensure_auth_parent_dir(&self.auth_path)?;
-        self.ensure_file_exists()?;
 
         // `on_compromised` 在心跳线程上同步调用，不能在那里直接返回错误；回调只把错误记进
         // 共享槽，本任务在进入回调前、写盘前、写盘后各检查一次。
@@ -1107,6 +1162,7 @@ impl FileAuthStorageBackend {
         let outcome = async {
             throw_if_compromised()?;
             throw_if_aborted_opt(signal.as_ref())?;
+            self.ensure_file_exists()?;
             let current = self.read_current()?;
             let outcome = f(current).await?;
             Ok(outcome)
@@ -1421,10 +1477,25 @@ impl AuthStorage {
     /// 路径先经 `normalize_path` 再交给文件后端。构造会装载初始快照：需要真实读取时通过
     /// `reload` 加锁；文件缺失则由 `ensureFileExists` 创建为 `{}`，新建文件权限是 0600。
     pub fn create(auth_path: &str) -> Self {
-        let normalized = normalize_path(auth_path, &PathInputOptions::default());
-        let backend = AuthStorageBackend::File(FileAuthStorageBackend::new(&normalized));
+        Self::create_file(auth_path, true)
+    }
+
+    pub(super) fn create_private_file(auth_path: &str) -> Self {
+        Self::create_file(auth_path, false)
+    }
+
+    fn create_file(auth_path: &str, preserve_legacy_group_mode: bool) -> Self {
+        let mut backend = FileAuthStorageBackend::for_credentials(auth_path);
+        // Explicit-path legacy callers can share an auth file via group write access.
+        if preserve_legacy_group_mode {
+            backend.write_permissions = FileWritePermissions::LegacyCredential;
+        }
+        let normalized = backend.path().to_owned();
         Self {
-            kind: AuthStorageKind::Json(JsonAuthStorage::new(backend, Some(normalized))),
+            kind: AuthStorageKind::Json(JsonAuthStorage::new(
+                AuthStorageBackend::File(backend),
+                Some(normalized),
+            )),
         }
     }
 
@@ -1432,7 +1503,7 @@ impl AuthStorage {
     ///
     /// 路径来自 [`default_auth_path`]，因此每次调用都会重读 `KIANA_CODING_AGENT_DIR`。
     pub fn create_default() -> Self {
-        Self::create(&default_auth_path())
+        Self::create_private_file(&default_auth_path())
     }
 
     /// `AuthStorage.fromStorage(storage)`。

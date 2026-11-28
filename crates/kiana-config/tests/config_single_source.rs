@@ -10,7 +10,8 @@ use kiana_config::settings::layers::{
 };
 use kiana_config::settings::schema::{SettingsInput, validate_settings_schema};
 use kiana_config::settings::{
-    ConfigPaths, Settings, SettingsManager, SettingsManagerCreateOptions, SettingsScope,
+    ConfigPaths, CredentialsStoreMode, Settings, SettingsManager, SettingsManagerCreateOptions,
+    SettingsScope,
 };
 use kiana_json::js_object::{sort_js_keys, stringify, stringify_pretty};
 use kiana_json::js_parse::parse;
@@ -176,6 +177,7 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("sessionDir", "./local-sessions", session_dir),
         key_case!("httpProxy", "http://localhost:8123", http_proxy),
         key_case!("httpIdleTimeoutMs", 16000, http_idle_timeout_ms),
+        key_case!("credentials", {"store": "keyring"}, credentials),
         key_case!(
             "http",
             {"caFile": "local-ca.pem", "clientCert": "client.pem", "clientKey": "client.key.pem",
@@ -1309,4 +1311,39 @@ async fn http_tls_settings_merge_by_field_and_preserve_explicit_null() {
     let http = manager.get_http_settings();
     assert_eq!(http.ca_file.as_deref(), Some("user-ca.pem"));
     assert_eq!(http.client_key.as_deref(), Some("user-key.pem"));
+}
+
+#[test]
+fn credentials_store_follows_merged_settings_layers() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("project");
+    let paths = paths_in(temp.path());
+    let project_path = ConfigLayerSource::Project
+        .standard_path_with(&paths, &cwd)
+        .unwrap();
+    write_json(
+        &paths.user_settings,
+        &json!({"credentials": {"store": "keyring"}}),
+    );
+    write_json(&project_path, &json!({"credentials": {}}));
+
+    let manager = manager(&cwd, &temp.path().join("agent"), &paths);
+    assert_eq!(
+        manager.get_credentials_store(),
+        CredentialsStoreMode::Keyring
+    );
+    assert_eq!(
+        manager.resolved().origin("credentials.store"),
+        Some(ConfigLayerSource::User)
+    );
+
+    manager.set_cli_overrides(json!({"credentials": {"store": "ephemeral"}}));
+    assert_eq!(
+        manager.get_credentials_store(),
+        CredentialsStoreMode::Ephemeral
+    );
+    assert_eq!(
+        manager.resolved().origin("credentials.store"),
+        Some(ConfigLayerSource::CliFlag)
+    );
 }

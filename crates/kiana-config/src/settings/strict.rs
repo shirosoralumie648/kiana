@@ -44,7 +44,7 @@ use crate::settings::diagnostics::{
 use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::planning::planning_schema;
 use crate::settings::schema::{
-    FieldTypeSchema, HttpSettings, MAX_SAFE_INTEGER, is_hook_trust_hash,
+    CredentialsSettings, FieldTypeSchema, HttpSettings, MAX_SAFE_INTEGER, is_hook_trust_hash,
 };
 use crate::settings::schema_meta::settings_schema_fields;
 use crate::settings::validation_tips;
@@ -519,6 +519,12 @@ pub fn strict_settings_schema() -> FieldSchema {
             .iter()
             .map(|field| (field.key, field.strict_schema())),
     )
+}
+
+pub(super) fn credentials_schema() -> FieldSchema {
+    let mut schema = CredentialsSettings::schema();
+    schema.allow_unknown = false;
+    schema
 }
 
 pub(super) fn http_schema() -> FieldSchema {

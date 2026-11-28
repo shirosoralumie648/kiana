@@ -71,7 +71,9 @@ use crate::settings::key_path::{child_key_path, index_key_path};
 use crate::settings::migrate_scope_value;
 use crate::settings::planning::{PlanMode, resolve_plans_directory};
 use crate::settings::profiles::ProfileError;
-use crate::settings::schema::{FieldTypeSchema, HttpSettings, Settings, normalized_hook_trust};
+use crate::settings::schema::{
+    CredentialsSettings, FieldTypeSchema, HttpSettings, Settings, normalized_hook_trust,
+};
 use crate::settings::strict::{
     FieldSchema, SettingsRecord, Severity, StrictDiagnostic, StrictDiagnosticKind, TextPosition,
     TextRange, is_hook_trust_path, is_settings_record_path, parse_strict_settings,
@@ -1608,11 +1610,16 @@ fn merge_value_into(
     let mut pending = vec![(base, overlay, path.to_string(), 0)];
     while let Some((base, overlay, path, depth)) = pending.pop() {
         let preserve_explicit_fields = is_planning_path(&path) || is_sandbox_path(&path);
-        let is_http_object = path == "http";
+        let known_fields = match path.as_str() {
+            "http" => Some(HttpSettings::known_keys()),
+            "credentials" => Some(CredentialsSettings::known_keys()),
+            _ => None,
+        };
         let preserve_null = preserve_explicit_fields
             || path
                 .strip_prefix("http.")
-                .is_some_and(|key| HttpSettings::known_keys().contains(&key));
+                .is_some_and(|key| HttpSettings::known_keys().contains(&key))
+            || path == "credentials.store";
         if overlay.is_null() && !preserve_null {
             if preserve_raw {
                 *base = Value::Null;
@@ -1632,7 +1639,7 @@ fn merge_value_into(
             }
             continue;
         }
-        if preserve_explicit_fields || is_http_object {
+        if preserve_explicit_fields || known_fields.is_some() {
             // 逐字段合并首个对象，保留显式 null，并按路径策略对首个数组去重。
             if overlay.is_object() && !base.is_object() {
                 clear_descendant_origins(&mut merge.origins, &path);
@@ -1657,7 +1664,7 @@ fn merge_value_into(
                     if preserve_raw
                         || preserve_explicit_fields
                         || (depth == 0 && matches!(key.as_str(), "planning" | "sandbox"))
-                        || (is_http_object && HttpSettings::known_keys().contains(&key.as_str()))
+                        || known_fields.is_some_and(|fields| fields.contains(&key.as_str()))
                         || (!value.is_null() && !is_metadata && !invalid_record)
                     {
                         base_object.entry(key.clone()).or_insert(Value::Null);

@@ -139,6 +139,7 @@ use kiana_session_core::virtual_models::{
     is_virtual_model, with_virtual_models,
 };
 
+use crate::auth::keyring::ConfiguredCredentialStore;
 use crate::auth::models_store::{FileModelsStore, InMemoryCodingAgentModelsStore};
 use crate::auth::runtime_credentials::RuntimeCredentials;
 use crate::auth::storage::AuthStorage;
@@ -151,6 +152,11 @@ use crate::models::config_file::ModelConfig;
 use crate::models::remote_catalog::{
     PersonalizeCatalog, with_personalized_catalog, with_remote_catalog,
 };
+use crate::settings::SettingsManager;
+
+tokio::task_local! {
+    static SESSION_CREDENTIAL_SETTINGS: (String, SettingsManager);
+}
 
 fn runtime_http_client(no_redirects: bool) -> Result<Arc<dyn HttpClient>, AiError> {
     type CachedClient = Mutex<Option<(Option<Duration>, Arc<dyn HttpClient>)>>;
@@ -773,6 +779,18 @@ impl std::fmt::Debug for ModelRuntime {
 }
 
 impl ModelRuntime {
+    /// Supply settings for the runtime created by session services. The mode is read after
+    /// resource reload resolves the active configuration layers. Explicit stores still take priority.
+    pub async fn with_credential_settings<T>(
+        auth_path: String,
+        settings: SettingsManager,
+        create_services: impl std::future::Future<Output = T>,
+    ) -> T {
+        SESSION_CREDENTIAL_SETTINGS
+            .scope((auth_path, settings), create_services)
+            .await
+    }
+
     /// `static async create(options)`。
     ///
     /// 逐条对齐 §2.20.4（包括构造后**两次** `rebuildProviders`、`KIANA_OFFLINE` 的存在性判断、
@@ -787,13 +805,26 @@ impl ModelRuntime {
     ///   之后由 [`ModelRuntime::get_error`] 暴露；
     /// - 联网刷新是否真的发生同时受 `allow_model_network` 与 `KIANA_OFFLINE` 约束。
     pub async fn create(options: CreateModelRuntimeOptions) -> Result<Self, AiError> {
-        // 凭证来源优先级：显式注入的 credentials > auth_path 指向的文件 > 默认 auth.json。
-        let store: Arc<dyn CredentialStore> = match &options.credentials {
-            Some(credentials) => Arc::clone(credentials),
-            None => Arc::new(match &options.auth_path {
-                Some(path) => AuthStorage::create(path),
-                None => AuthStorage::create_default(),
-            }),
+        let store: Arc<dyn CredentialStore> = if let Some(credentials) = &options.credentials {
+            Arc::clone(credentials)
+        } else if let Some(path) = &options.auth_path {
+            let configured_mode = SESSION_CREDENTIAL_SETTINGS
+                .try_with(|(session_path, settings)| {
+                    (path == session_path).then(|| settings.get_credentials_store())
+                })
+                .ok()
+                .flatten();
+            match configured_mode {
+                Some(mode) => {
+                    ConfiguredCredentialStore::new(path, mode, false, None, options.signal.as_ref())
+                        .await
+                        .map_err(|error| error_to_ai(&error.into()))?
+                        .store()
+                }
+                None => Arc::new(AuthStorage::create(path)),
+            }
+        } else {
+            Arc::new(AuthStorage::create_default())
         };
         let credentials = Arc::new(RuntimeCredentials::new(store));
         // modelsPath 三态 → 具体路径或 None；None/空串会让 ModelConfig 得到空配置。

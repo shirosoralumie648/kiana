@@ -1,16 +1,18 @@
 //! 系统钥匙串凭据存储。每个 agent 目录对应一个保存完整凭据对象的条目。
 
+mod auto;
 mod backend;
 mod cache;
+mod ephemeral;
 #[cfg(any(target_os = "linux", test))]
 mod linux_secret_tool;
 #[cfg(any(target_os = "macos", test))]
 mod macos_security;
 
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{fs, io};
 
 use async_trait::async_trait;
 use kiana_ai::auth::types::{
@@ -22,18 +24,23 @@ use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::paths::{PathInputOptions, normalize_path, resolve_path};
 use sha2::{Digest, Sha256};
 
+pub use auto::AutoAuthStorage;
 pub use backend::{KeyringBackend, KeyringError};
+pub use ephemeral::EphemeralAuthStorage;
 #[cfg(any(target_os = "linux", test))]
 pub use linux_secret_tool::LinuxSecretTool;
 #[cfg(any(target_os = "macos", test))]
 pub use macos_security::MacOsSecurity;
 
+use crate::atomic_file::{AtomicWriteMode, write_atomic};
+use crate::settings::CredentialsStoreMode;
+
 use self::backend::COMMAND_TIMEOUT;
 use self::cache::{Cache, Snapshot};
 use super::lock::{self, AsyncLockGuard, LockOptions};
 use super::storage::{
-    StorageDocument, abort_error_from_signal, ensure_auth_parent_dir, entries_to_value,
-    lock_auth_error, throw_if_aborted_opt,
+    AuthStorage, ReadOnlyAuthStorage, StorageDocument, abort_error_from_signal,
+    ensure_auth_parent_dir, entries_to_value, io_auth_error, lock_auth_error, throw_if_aborted_opt,
 };
 
 const SERVICE: &str = "Kiana-credentials";
@@ -179,6 +186,8 @@ pub struct KeyringAuthStorage {
     key: KeyringKey,
     backend: Arc<dyn KeyringBackend>,
     cache: Cache,
+    read_only: bool,
+    track_file_restore: bool,
 }
 
 impl KeyringAuthStorage {
@@ -189,6 +198,8 @@ impl KeyringAuthStorage {
             auth_path,
             backend,
             cache: Cache::default(),
+            read_only: false,
+            track_file_restore: false,
         }
     }
 
@@ -228,14 +239,26 @@ impl KeyringAuthStorage {
         backend: &dyn KeyringBackend,
         key: &KeyringKey,
     ) -> Result<Snapshot, KeyringError> {
-        let payload = tokio::time::timeout(COMMAND_TIMEOUT, backend.get(key))
+        let payload = Self::get_payload(backend, key).await?;
+        payload
+            .as_deref()
+            .map(Self::parse_payload)
+            .transpose()
+            .map(|document| document.map(Arc::new))
+    }
+
+    async fn get_payload(
+        backend: &dyn KeyringBackend,
+        key: &KeyringKey,
+    ) -> Result<Option<String>, KeyringError> {
+        tokio::time::timeout(COMMAND_TIMEOUT, backend.get(key))
             .await
-            .map_err(|_| KeyringError::Timeout)??;
-        let Some(payload) = payload else {
-            return Ok(None);
-        };
+            .map_err(|_| KeyringError::Timeout)?
+    }
+
+    fn parse_payload(payload: &str) -> Result<StorageDocument, KeyringError> {
         // 顶层必须是实际的 JSON 对象。空字符串也属于损坏的钥匙串条目。
-        let Ok(document) = StorageDocument::parse(Some(&payload)) else {
+        let Ok(document) = StorageDocument::parse(Some(payload)) else {
             return Err(KeyringError::BackendError(
                 "Invalid keyring JSON payload".into(),
             ));
@@ -245,7 +268,7 @@ impl KeyringAuthStorage {
                 "Keyring payload must be a JSON object".into(),
             ));
         }
-        Ok(Some(Arc::new(document)))
+        Ok(document)
     }
 
     async fn read_snapshot(&self, signal: Option<&AbortScope>) -> Result<Snapshot, AuthError> {
@@ -258,22 +281,26 @@ impl KeyringAuthStorage {
         self.await_read(read, signal).await
     }
 
-    async fn await_read(
+    async fn await_read<T>(
         &self,
-        read: impl Future<Output = Result<Snapshot, KeyringError>>,
+        read: impl Future<Output = Result<T, KeyringError>>,
         signal: Option<&AbortScope>,
-    ) -> Result<Snapshot, AuthError> {
-        let result = if let Some(signal) = signal {
-            let token = signal.token();
-            tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(abort_error_from_signal(Some(signal))),
-                result = read => result,
+    ) -> Result<T, AuthError> {
+        with_read_signal(read, signal)
+            .await?
+            .map_err(|error| self.auth_error(error, true))
+    }
+
+    async fn write_payload(&self, payload: Option<&str>) -> Result<(), KeyringError> {
+        let write = async {
+            match payload {
+                Some(payload) => self.backend.set(&self.key, payload).await,
+                None => self.backend.delete(&self.key).await,
             }
-        } else {
-            read.await
         };
-        result.map_err(|error| self.auth_error(error, true))
+        tokio::time::timeout(COMMAND_TIMEOUT, write)
+            .await
+            .unwrap_or(Err(KeyringError::Timeout))
     }
 
     async fn lock_for_write(
@@ -308,21 +335,9 @@ impl KeyringAuthStorage {
         if let Some(error) = lock.compromised_error() {
             return Err(lock_auth_error(error, signal));
         }
-        let entries = data.as_object().expect("keyring document is an object");
-        let payload = (!entries.is_empty())
-            .then(|| kiana_json::js_object::stringify(&entries_to_value(entries)));
-
+        let payload = document_payload(&data);
         self.cache.expire();
-        let write = async {
-            match payload.as_deref() {
-                Some(payload) => self.backend.set(&self.key, payload).await,
-                None => self.backend.delete(&self.key).await,
-            }
-        };
-        let result = tokio::time::timeout(COMMAND_TIMEOUT, write)
-            .await
-            .unwrap_or(Err(KeyringError::Timeout));
-        if let Err(error) = result {
+        if let Err(error) = self.write_payload(payload.as_deref()).await {
             self.cache.expire();
             return Err(self.auth_error(error, false));
         }
@@ -330,8 +345,13 @@ impl KeyringAuthStorage {
             self.cache.expire();
             return Err(lock_auth_error(error, signal));
         }
+        let marker_result = if self.track_file_restore {
+            update_file_restore_marker(&self.auth_path, payload.is_some())
+        } else {
+            Ok(())
+        };
         self.cache.replace(payload.map(|_| Arc::new(data)));
-        Ok(())
+        marker_result
     }
 }
 
@@ -344,7 +364,11 @@ impl CredentialStore for KeyringAuthStorage {
     ) -> Result<Option<Credential>, AuthError> {
         let snapshot = self.read_snapshot(options.signal.as_ref()).await?;
         match snapshot {
-            Some(data) => data.read_credential(provider, options.signal.as_ref()),
+            Some(data) => data.read_credential_with_commands(
+                provider,
+                options.signal.as_ref(),
+                !self.read_only,
+            ),
             None => {
                 throw_if_aborted_opt(options.signal.as_ref())?;
                 Ok(None)
@@ -364,6 +388,7 @@ impl CredentialStore for KeyringAuthStorage {
         f: CredentialModifyFn,
         options: AuthOperationOptions,
     ) -> Result<Option<Credential>, AuthError> {
+        check_writable(self.read_only)?;
         let signal = options.signal.as_ref();
         let lock = self.lock_for_write(signal).await?;
         let snapshot = self.load_for_write(signal).await?;
@@ -393,6 +418,7 @@ impl CredentialStore for KeyringAuthStorage {
     }
 
     async fn delete(&self, provider: &str, options: AuthOperationOptions) -> Result<(), AuthError> {
+        check_writable(self.read_only)?;
         let signal = options.signal.as_ref();
         let lock = self.lock_for_write(signal).await?;
         if let Some(snapshot) = self.load_for_write(signal).await? {
@@ -407,6 +433,227 @@ impl CredentialStore for KeyringAuthStorage {
             self.cache.replace(None);
             Ok(())
         }
+    }
+}
+
+async fn with_read_signal<T>(
+    read: impl Future<Output = T>,
+    signal: Option<&AbortScope>,
+) -> Result<T, AuthError> {
+    throw_if_aborted_opt(signal)?;
+    if let Some(signal) = signal {
+        let token = signal.token();
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(abort_error_from_signal(Some(signal))),
+            result = read => Ok(result),
+        }
+    } else {
+        Ok(read.await)
+    }
+}
+
+fn document_payload(data: &StorageDocument) -> Option<String> {
+    let entries = data.as_object().expect("keyring document is an object");
+    (!entries.is_empty()).then(|| kiana_json::js_object::stringify(&entries_to_value(entries)))
+}
+
+fn check_writable(read_only: bool) -> Result<(), AuthError> {
+    if read_only {
+        return Err(AuthError::new(
+            "Read-only credential storage cannot modify credentials",
+        ));
+    }
+    Ok(())
+}
+
+// A non-secret marker distinguishes a return to file mode from the ordinary file default.
+fn file_restore_marker(auth_path: &str) -> PathBuf {
+    PathBuf::from(format!("{auth_path}.keyring"))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
+    // Resolve the agent directory alias before creating a private file with the atomic writer.
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory =
+        fs::canonicalize(parent).map_err(|error| io_auth_error("open", parent, error))?;
+    let target = directory.join(path.file_name().expect("credential filename"));
+    write_atomic(&target, bytes, AtomicWriteMode::Private)
+        .map_err(|error| io_auth_error("write", path, error))
+}
+
+fn update_file_restore_marker(
+    auth_path: &str,
+    keyring_has_credentials: bool,
+) -> Result<(), AuthError> {
+    let marker = file_restore_marker(auth_path);
+    if keyring_has_credentials {
+        if !marker.is_file() {
+            write_private_file(&marker, b"")?;
+        }
+    } else {
+        match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_auth_error("unlink", &marker, error)),
+        }
+    }
+    Ok(())
+}
+
+async fn restore_file_mode(
+    keyring: &KeyringAuthStorage,
+    signal: Option<&AbortScope>,
+) -> Result<Option<&'static str>, AuthError> {
+    let marker = file_restore_marker(keyring.path());
+    let lock = keyring.lock_for_write(signal).await?;
+    if !marker.is_file() {
+        return Ok(None);
+    }
+    let path = Path::new(keyring.path());
+    let file_exists = match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(io_auth_error("open", path, error)),
+    };
+    let payload = match keyring
+        .await_read(
+            KeyringAuthStorage::get_payload(keyring.backend.as_ref(), keyring.key()),
+            signal,
+        )
+        .await
+    {
+        Ok(payload) => payload,
+        // Keep a usable file available and retry the lookup on a subsequent startup.
+        Err(error) if file_exists && is_backend_unavailable(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    throw_if_aborted_opt(signal)?;
+    if let Some(error) = lock.compromised_error() {
+        return Err(lock_auth_error(error, signal));
+    }
+    let warning = match payload {
+        None => None,
+        Some(_) if file_exists => Some("credentials diverged: kept plaintext file"),
+        Some(payload) => {
+            KeyringAuthStorage::parse_payload(&payload)
+                .map_err(|error| keyring.auth_error(error, true))?;
+            write_private_file(path, payload.as_bytes())?;
+            Some("restored credentials from keyring")
+        }
+    };
+    update_file_restore_marker(keyring.path(), false)?;
+    Ok(warning)
+}
+
+fn is_backend_unavailable(error: &AuthError) -> bool {
+    matches!(
+        error.error_code.as_deref(),
+        Some("keyring_unavailable" | "keyring_locked" | "keyring_timeout")
+    )
+}
+
+struct UnsupportedKeyring;
+
+#[async_trait]
+impl KeyringBackend for UnsupportedKeyring {
+    fn name(&self) -> &str {
+        "system keyring"
+    }
+
+    async fn get(&self, _: &KeyringKey) -> Result<Option<String>, KeyringError> {
+        Err(KeyringError::Unavailable("unsupported platform".into()))
+    }
+
+    async fn set(&self, _: &KeyringKey, _: &str) -> Result<(), KeyringError> {
+        Err(KeyringError::Unavailable("unsupported platform".into()))
+    }
+
+    async fn delete(&self, _: &KeyringKey) -> Result<(), KeyringError> {
+        Err(KeyringError::Unavailable("unsupported platform".into()))
+    }
+}
+
+/// A selected credential store and its current backend diagnostics.
+pub struct ConfiguredCredentialStore {
+    store: Arc<dyn CredentialStore>,
+    mode: CredentialsStoreMode,
+    auto: Option<Arc<AutoAuthStorage>>,
+    file_warning: Option<&'static str>,
+}
+
+impl ConfiguredCredentialStore {
+    /// A backend may be supplied by the host. Otherwise the platform backend is used when needed.
+    pub async fn new(
+        auth_path: &str,
+        mode: CredentialsStoreMode,
+        read_only: bool,
+        backend: Option<Arc<dyn KeyringBackend>>,
+        signal: Option<&AbortScope>,
+    ) -> Result<Self, AuthError> {
+        let auth_path = normalize_path(auth_path, &PathInputOptions::default());
+        let backend = || {
+            backend
+                .or_else(system_keyring_backend)
+                .unwrap_or_else(|| Arc::new(UnsupportedKeyring))
+        };
+        let mut auto = None;
+        let mut file_warning = None;
+        let store: Arc<dyn CredentialStore> = match mode {
+            CredentialsStoreMode::File if read_only => {
+                Arc::new(ReadOnlyAuthStorage::new(&auth_path))
+            }
+            CredentialsStoreMode::File => {
+                if file_restore_marker(&auth_path).is_file() {
+                    let keyring = KeyringAuthStorage::new(&auth_path, backend());
+                    file_warning = restore_file_mode(&keyring, signal).await?;
+                    if let Some(warning) = file_warning {
+                        eprintln!("Warning: {warning}");
+                    }
+                }
+                Arc::new(AuthStorage::create_private_file(&auth_path))
+            }
+            CredentialsStoreMode::Keyring => {
+                let mut keyring = KeyringAuthStorage::new(&auth_path, backend());
+                keyring.read_only = read_only;
+                keyring.track_file_restore = true;
+                Arc::new(keyring)
+            }
+            CredentialsStoreMode::Auto => {
+                let mut storage = AutoAuthStorage::new(&auth_path, backend());
+                storage.read_only = read_only;
+                let storage = Arc::new(storage);
+                auto = Some(Arc::clone(&storage));
+                storage
+            }
+            CredentialsStoreMode::Ephemeral => Arc::new(EphemeralAuthStorage::new(read_only)),
+        };
+        Ok(Self {
+            store,
+            mode,
+            auto,
+            file_warning,
+        })
+    }
+
+    pub fn store(&self) -> Arc<dyn CredentialStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn effective_store(&self) -> CredentialsStoreMode {
+        self.auto
+            .as_ref()
+            .map_or(self.mode, |auto| auto.effective_store())
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.auto.as_ref().map_or_else(
+            || self.file_warning.into_iter().map(str::to_owned).collect(),
+            |auto| auto.warnings(),
+        )
     }
 }
 
