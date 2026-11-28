@@ -23,6 +23,10 @@ use super::{
 
 #[path = "plan_approval.rs"]
 mod plan_approval;
+#[path = "plan_file.rs"]
+mod plan_file;
+#[path = "plan_prompt.rs"]
+pub(super) mod plan_prompt;
 
 pub(super) const UPDATE_PLAN_NAME: &str = "update_plan";
 pub(super) const TODO_WRITE_NAME: &str = "TodoWrite";
@@ -293,7 +297,7 @@ impl super::AgentSession {
         path: Option<String>,
         content: String,
     ) -> Result<bool, AgentToolError> {
-        self.core.save_plan_content_edit(path, content)
+        self.core.save_plan_content_edit(path, content, None)
     }
 }
 
@@ -437,14 +441,21 @@ impl Core {
         &self,
         path: Option<String>,
         content: String,
+        file_session_id: Option<&str>,
     ) -> Result<bool, AgentToolError> {
         let mut current = lock(&self.plan_state);
-        if current.content.as_deref() == Some(content.as_str())
-            && (path.is_none() || current.path == path)
-        {
+        let unchanged = current.content.as_deref() == Some(content.as_str());
+        if let Some(session_id) = file_session_id {
+            if unchanged || plan_file::render_plan(&current, session_id) == content {
+                return Ok(false);
+            }
+        } else if unchanged && (path.is_none() || current.path == path) {
             return Ok(false);
         }
         let mut next = current.clone();
+        if let Some(session_id) = file_session_id {
+            next.plan_id = Some(plan_file::plan_id(&current, session_id).to_owned());
+        }
         next.advance_revision(now_ms())
             .ok_or_else(|| tool_error("Plan revision limit reached"))?;
         next.content = Some(content);
@@ -482,6 +493,7 @@ impl Core {
             tool_error(format!("Failed to persist plan state: {error}"))
         })?;
         observe_entry(current, PLAN_STATE_ENTRY, Some(&data));
+        self.refresh_base_planning_section(current);
         Ok(entry)
     }
 }

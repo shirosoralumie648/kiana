@@ -41,6 +41,15 @@ impl PlanStepStatus {
             Self::Blocked => "blocked",
         }
     }
+
+    pub(super) const fn markdown_marker(self) -> &'static str {
+        match self {
+            Self::Completed => "[x]",
+            Self::InProgress => "[~]",
+            Self::Pending => "[ ]",
+            Self::Blocked => "[!]",
+        }
+    }
 }
 
 impl SessionPlanState {

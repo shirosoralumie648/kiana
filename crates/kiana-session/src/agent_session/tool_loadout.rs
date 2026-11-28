@@ -1,6 +1,7 @@
 //! 维护会话工具表、ToolLoadout、记忆工具及 system prompt。
 //! 会话配置和请求准备使用这些方法构建工具和提示词。
 
+use super::plan_tools::plan_prompt;
 use super::*;
 
 impl Core {
@@ -426,7 +427,7 @@ impl Core {
         {
             sections.insert("output_language".to_string(), rule);
         }
-        let options = normalize_build_system_prompt_options(&BuildSystemPromptOptions {
+        let mut options = normalize_build_system_prompt_options(&BuildSystemPromptOptions {
             cwd: self.cwd.clone(),
             skills: Some(skills),
             context_files: Some(context_files),
@@ -439,6 +440,7 @@ impl Core {
             sections: Some(sections),
             ..Default::default()
         });
+        self.update_planning_section(&mut options);
         *lock(&self.base_system_prompt_options) = Some(options.clone());
         Some(options)
     }
@@ -456,6 +458,7 @@ impl Core {
             .map(|tool| tool.name)
             .collect();
         options.hidden_tools = lock(&self.hidden_declarations).iter().cloned().collect();
+        self.update_planning_section(&mut options);
         // 每一轮都按当前已触达路径重建技能索引：`paths` 技能在第一次 read 之后的
         // 下一轮系统提示增量里出现。定义/预算本身不变时输出确定，diff 为空。
         // 有定义时总是清空旧格式列表（即使本轮没有任何可见技能），避免回退路径忽略 paths。
@@ -517,7 +520,7 @@ impl Core {
         for (name, value) in &options.tool_guidelines {
             tool_guidelines.insert(name.clone(), value.clone());
         }
-        normalize_build_system_prompt_options(&BuildSystemPromptOptions {
+        let mut options = normalize_build_system_prompt_options(&BuildSystemPromptOptions {
             custom_prompt: options.custom_prompt.clone(),
             force_system_prompt: options.force_system_prompt.clone(),
             selected_tools: Some(tool_names),
@@ -530,7 +533,21 @@ impl Core {
             cwd: options.cwd.clone(),
             context_files: Some(options.context_files.clone()),
             skills: Some(options.skills.clone()),
-        })
+        });
+        self.update_planning_section(&mut options);
+        options
+    }
+
+    fn update_planning_section(&self, options: &mut NormalizedBuildSystemPromptOptions) {
+        let settings = self.settings_manager.get_planning_settings();
+        plan_prompt::update_section(options, &settings, &lock(&self.plan_state));
+    }
+
+    pub(super) fn refresh_base_planning_section(&self, state: &SessionPlanState) {
+        let settings = self.settings_manager.get_planning_settings();
+        if let Some(options) = lock(&self.base_system_prompt_options).as_mut() {
+            plan_prompt::update_section(options, &settings, state);
+        }
     }
 }
 

@@ -21,12 +21,13 @@ use super::super::{
     AgentSession, AgentSessionEvent, Core, PlanStep, SessionPlanState, dispatch_local_abortable,
     lock, now_ms,
 };
-use super::tool_error;
+use super::{plan_file, tool_error};
 
 const REQUESTED: &str = "kiana.plan.approval.requested";
 const RESOLVED: &str = "kiana.plan.approval.resolved";
 const REJECTED: &str = "Plan rejected; still in plan mode";
 const EXITED: &str = "Exited plan mode";
+const EXITED_WITH_WARNING: &str = "Exited plan mode\nWarning: plan file was not written";
 const NOT_IN_PLAN: &str = "Not in plan mode.";
 const PLAN_CHANGED: &str = "Plan changed while approval was pending";
 
@@ -342,8 +343,35 @@ impl Core {
         } else {
             pre_plan_mode
         };
+        let mut exit_result = EXITED;
         let state_entry = if approved {
-            self.record_plan_transition(&mut state, true, PlanMode::Off)
+            (|| {
+                let mut next = plan_transition(&state, true, PlanMode::Off)?;
+                if next.content.is_none() {
+                    // Preserve external Markdown when replacing a legacy plan file.
+                    next.content = plan
+                        .content
+                        .filter(|content| plan_file::markdown_body(content) == content);
+                }
+                next.path = match self.write_plan_file(&next) {
+                    Ok(path) => Some(path.to_string_lossy().into_owned()),
+                    Err(_) => {
+                        exit_result = EXITED_WITH_WARNING;
+                        None
+                    }
+                };
+                let entry = self.persist_plan_state(&mut state, &next, PlanMode::Off);
+                if entry.is_ok()
+                    && let Some(path) = next.path
+                {
+                    // The request overlay drains this queue after context preparation, including
+                    // tool follow-ups in the current run. It does not persist an extra message.
+                    lock(&self.pending_hook_contexts).push(format!(
+                        "Read the approved plan at {path} and implement it."
+                    ));
+                }
+                entry
+            })()
         } else if state.approved {
             self.record_plan_transition(&mut state, false, mode)
         } else {
@@ -362,7 +390,7 @@ impl Core {
         if let Some(error) = ui_error {
             return Err(tool_error(error));
         }
-        Ok(if approved { EXITED } else { REJECTED })
+        Ok(if approved { exit_result } else { REJECTED })
     }
 
     pub(in crate::agent_session) fn leave_plan_mode_off(&self) -> Result<(), AgentToolError> {
@@ -389,11 +417,7 @@ impl Core {
         approved: bool,
         mode: PlanMode,
     ) -> Result<Option<SessionEntry>, AgentToolError> {
-        let mut next = state.clone();
-        next.advance_revision(now_ms())
-            .ok_or_else(|| tool_error("Plan revision limit reached"))?;
-        next.approved = approved;
-        next.plan_mode = mode != PlanMode::Off;
+        let next = plan_transition(state, approved, mode)?;
         self.persist_plan_state(state, &next, mode)
     }
 
@@ -483,4 +507,17 @@ impl Core {
         self.record_persistence_error(error);
         tool_error(format!("Failed to persist plan approval: {error}"))
     }
+}
+
+fn plan_transition(
+    state: &SessionPlanState,
+    approved: bool,
+    mode: PlanMode,
+) -> Result<SessionPlanState, AgentToolError> {
+    let mut next = state.clone();
+    next.advance_revision(now_ms())
+        .ok_or_else(|| tool_error("Plan revision limit reached"))?;
+    next.approved = approved;
+    next.plan_mode = mode != PlanMode::Off;
+    Ok(next)
 }
