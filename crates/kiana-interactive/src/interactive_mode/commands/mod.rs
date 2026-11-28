@@ -59,6 +59,7 @@ pub mod misc;
 pub mod model;
 pub mod panels;
 pub mod permissions;
+mod plan;
 mod queue;
 pub mod session;
 pub mod settings;
@@ -281,7 +282,8 @@ impl InteractiveMode {
 
         // 先构造新选择器（`create` 可能读取当前会话/设置），再卸载旧选择器；新的
         // dispose 回调在构造后立刻放进共享槽，供 `done()`/`dispose_active_selector()` 复用。
-        let creation = create(self, done);
+        let mut creation = create(self, done);
+        creation.component = panels::with_permission_mode_shortcuts(creation.component);
         *dispose_slot.borrow_mut() = creation.dispose;
 
         self.dispose_active_selector();
@@ -462,6 +464,15 @@ impl InteractiveMode {
                 "app.thinking.cycle",
                 Box::new(move || {
                     run_after_dispatch(&weak, |mode| mode.cycle_thinking_level());
+                }),
+            );
+        }
+        {
+            let weak = self.downgrade();
+            editor.borrow_mut().set_action_handler(
+                "app.permission.cycle",
+                Box::new(move || {
+                    run_after_dispatch(&weak, |mode| mode.cycle_permission_mode());
                 }),
             );
         }
@@ -1042,6 +1053,14 @@ impl InteractiveMode {
             self.clear_editor();
             return;
         }
+        if let Some(command) = kiana_session::panel_commands::parse_plan_command(text) {
+            self.clear_editor();
+            match command {
+                Ok(command) => self.dispatch_plan_command(command),
+                Err(usage) => self.show_warning(usage),
+            }
+            return;
+        }
         if text == "/fork" {
             self.show_user_message_selector();
             self.clear_editor();
@@ -1128,7 +1147,9 @@ impl InteractiveMode {
             let weak = self.downgrade();
             tokio::task::spawn_local(async move {
                 if let Some(inner) = weak.upgrade() {
-                    InteractiveMode { inner }.handle_reload_command().await;
+                    let mut mode = InteractiveMode { inner };
+                    mode.handle_reload_command().await;
+                    mode.refresh_todo_panel();
                 }
             });
             return;

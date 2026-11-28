@@ -11,7 +11,7 @@
 //!
 //! - `KEYBINDING_NAME_MIGRATIONS`：59 个旧键名 → 命名空间 id（§2.27.4）。
 //! - [`keybindings`] / [`app_keybindings`]：TS `KEYBINDINGS`（47 个 TUI id + 4 个平台覆盖 +
-//!   43 个 `app.*`，共 90）与未导出的 `APP_KEYBINDINGS`（43）。二者在首次访问时按
+//!   45 个 `app.*`，共 92）与未导出的 `APP_KEYBINDINGS`（45）。二者在首次访问时按
 //!   `process.platform` / `process.env` 求值一次（`LazyLock`，对应 TS 的模块级 `const`）。
 //! - [`migrate_keybindings_config`] / `order_keybindings_config`：纯函数（case 1–2 直接测它们，
 //!   **不写文件**；真正的 `keybindings.json` 重写在 `ca-cli` 的 `runMigrations`）。
@@ -43,7 +43,7 @@
 //! 应用层还需要 43 个 `app.*` id、旧配置的改名兼容与「改文件后重新加载」，本模块因此做三件事：
 //!
 //! 1. 组合默认表：`build_keybindings` 以 TUI 表为基底，在原位置覆盖 4 个平台相关的 TUI
-//!    默认键，再追加 43 个 `app.*`，得到 TS 的 `KEYBINDINGS`（共 90 项）。顺序固定为
+//!    默认键，再追加 45 个 `app.*`，得到 `KEYBINDINGS`（共 92 项）。顺序固定为
 //!    「TUI 47 项原序 → app 43 项原序」，测试
 //!    `keybindings_is_tui_defaults_then_overrides_then_app_keybindings` 逐项锁定。
 //! 2. 解析用户配置：读取 `<agentDir>/keybindings.json`，经 [`migrate_keybindings_config`]
@@ -243,10 +243,11 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         },
         "Suspend to background",
     );
+    add("app.thinking.cycle", one("alt+t"), "Cycle thinking level");
     add(
-        "app.thinking.cycle",
+        "app.permission.cycle",
         one("shift+tab"),
-        "Cycle thinking level",
+        "Cycle permission mode",
     );
     add("app.thinking.save", one("ctrl+s"), "Save thinking level");
     add(
@@ -426,7 +427,7 @@ pub fn app_keybindings() -> &'static KeybindingDefinitions {
 }
 
 // =============================================================================
-// KEYBINDINGS（TUI 47 + 4 覆盖 + APP 43 = 90）
+// KEYBINDINGS（TUI 47 + 4 覆盖 + APP 45 = 92）
 // =============================================================================
 
 /// 构造 TS 的 `KEYBINDINGS`：`TUI_KEYBINDINGS` 原序，4 个覆盖**在原位置**生效
@@ -498,7 +499,7 @@ fn set_default_keys(table: &mut KeybindingDefinitions, id: &str, default_keys: K
 
 /// TS `KEYBINDINGS`：按当前进程的 `process.platform` / `process.env` 在首次访问时求值一次。
 ///
-/// 返回 90 项（47 个 TUI + 43 个 `app.*`）的共享静态表，顺序见模块文档。首次访问后表即固定；
+/// 返回 92 项（47 个 TUI + 45 个 `app.*`）的共享静态表，顺序见模块文档。首次访问后表即固定；
 /// 调用方包括 `schema.rs`（属性顺序）、[`KeybindingsManager::new`]（默认表）以及
 /// `kiana-interactive`（克隆后装入 `kiana_tui` 的全局单例）。返回的是引用，需要修改时
 /// 必须先 `clone()`。
@@ -970,7 +971,7 @@ impl KeybindingsManager {
 
     /// `getEffectiveConfig()`：等价于 `getResolvedBindings()`。
     ///
-    /// 返回全部 90 个已定义 id 的最终绑定：用户覆盖优先，`Many(vec![])` 表示显式解绑。
+    /// 返回全部 92 个已定义 id 的最终绑定：用户覆盖优先，`Many(vec![])` 表示显式解绑。
     /// `kiana-interactive` 把它交给扩展 runner 查询快捷键，并用于生成 `/hotkeys` 文案
     /// （`handle_hotkeys_command` 生成的 Keyboard Shortcuts 列表）。
     pub fn get_effective_config(&self) -> KeybindingsConfig {
@@ -1016,11 +1017,33 @@ impl KeybindingsManager {
 
     /// `getConflicts()`。
     ///
-    /// 只统计用户绑定之间的重复键：默认表里不同 id 共用同一个键（例如 `up` 同时出现在
-    /// `tui.editor.cursorUp` 与 `tui.select.up`）不算冲突，用户配置里的未知 id 也不参与。
-    /// 顺序为冲突键在用户配置中首次出现的顺序；返回副本。
+    /// 报告显式绑定之间的冲突，以及思考档位和权限模式动作之间的冲突。
+    ///
+    /// 思考和权限动作在同一编辑器处理按键，旧的显式 Shift+Tab 思考绑定与新的默认
+    /// 权限绑定重叠时也需要诊断。已解析的键位仍保留用户设置。
     pub fn get_conflicts(&self) -> Vec<KeybindingConflict> {
-        self.inner.get_conflicts()
+        let mut conflicts = self.inner.get_conflicts();
+        let thinking = "app.thinking.cycle";
+        let permission = "app.permission.cycle";
+        let permission_keys = self.get_keys(permission);
+        for key in self.get_keys(thinking) {
+            if !permission_keys.contains(&key) {
+                continue;
+            }
+            if let Some(conflict) = conflicts.iter_mut().find(|conflict| conflict.key == key) {
+                for action in [thinking, permission] {
+                    if !conflict.keybindings.iter().any(|binding| binding == action) {
+                        conflict.keybindings.push(action.to_string());
+                    }
+                }
+            } else {
+                conflicts.push(KeybindingConflict {
+                    key,
+                    keybindings: vec![thinking.to_string(), permission.to_string()],
+                });
+            }
+        }
+        conflicts
     }
 
     /// `setUserBindings(config)`：与构造器一样先把键序归一成 JS 对象的枚举序。
@@ -1094,8 +1117,8 @@ mod tests {
 
     #[test]
     fn default_tables_have_expected_sizes() {
-        assert_eq!(app_keybindings().len(), 44);
-        assert_eq!(keybindings().len(), 91);
+        assert_eq!(app_keybindings().len(), 45);
+        assert_eq!(keybindings().len(), 92);
     }
 
     #[test]

@@ -141,6 +141,7 @@ use crate::components::mermaid::{
 };
 use crate::components::oauth_selector::AuthSelectorProvider;
 use crate::components::status_indicator::{IdleStatus, StatusIndicator};
+use crate::components::todo_panel::TodoPanel;
 use crate::components::tool_execution::ToolExecutionComponent;
 use crate::model_search::get_model_search_text;
 use crate::program_status_reporter::{
@@ -949,6 +950,9 @@ pub(crate) struct InteractiveModeInner {
     pub(crate) status_container: Rc<RefCell<Container>>,
     pub(crate) widget_container_above: Rc<RefCell<Container>>,
     pub(crate) widget_container_below: Rc<RefCell<Container>>,
+    // The built-in above-editor slot has its own key space, outside extension widgets.
+    todo_panel: Option<Rc<RefCell<TodoPanel>>>,
+    todo_dialog: std::rc::Weak<RefCell<TodoPanel>>,
     pub(crate) editor_container: Rc<RefCell<Container>>,
     composer_container: Rc<RefCell<Container>>,
     composer_ready: Rc<Cell<bool>>,
@@ -1834,6 +1838,8 @@ impl InteractiveMode {
             status_container,
             widget_container_above,
             widget_container_below,
+            todo_panel: None,
+            todo_dialog: std::rc::Weak::new(),
             editor_container,
             composer_container,
             composer_ready,
@@ -2436,9 +2442,7 @@ impl InteractiveMode {
                 })
                 .collect();
 
-        // 面板命令（`/permissions`、`/tasks`）：与内置命令共用同一份补全列表，
-        // 但不进入 `BUILTIN_SLASH_COMMANDS`（内置表由 TS 的 24 项加
-        // `diff`/`config`/`doctor` 三个原生扩展组成）。`/mcp` 不在此表，由扩展注册。
+        // 面板命令与内置命令共用同一份补全列表。`/mcp` 由扩展注册。
         slash_commands.extend(kiana_session::panel_commands::PANEL_COMMANDS.iter().map(
             |command| {
                 let mut slash = SlashCommand::new(command.name.to_string())

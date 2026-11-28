@@ -251,8 +251,12 @@
     "description": "Suspend to background"
   },
   "app.thinking.cycle": {
-    "defaultKeys": "shift+tab",
+    "defaultKeys": "alt+t",
     "description": "Cycle thinking level"
+  },
+  "app.permission.cycle": {
+    "defaultKeys": "shift+tab",
+    "description": "Cycle permission mode"
   },
   "app.thinking.save": {
     "defaultKeys": "ctrl+s",

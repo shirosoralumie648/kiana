@@ -220,6 +220,7 @@ impl InteractiveMode {
         let session = self.session();
         let unsubscribe = session.subscribe(listener);
         self.inner.borrow_mut().unsubscribe = Some(unsubscribe);
+        self.refresh_todo_panel();
 
         let weak = self.downgrade();
         let task = tokio::task::spawn_local(async move {
@@ -349,12 +350,17 @@ impl InteractiveMode {
                 // 在聊天区出现两次）。标记在本事件下方 Compaction 分支重放“压缩点
                 // 之后”条目时写入（events.rs:278-287）；CompactionEnd 的成功分支只调
                 // `render_session_entries`，不经过该集合。
-                if self
+                let already_rendered = self
                     .inner
                     .borrow_mut()
                     .entries_rendered_by_boundary_compaction
-                    .shift_remove(entry.id())
+                    .shift_remove(entry.id());
+                if matches!(entry, SessionEntry::Custom(custom) if matches!(custom.custom_type.as_str(), "kiana.plan.state" | "plan-mode"))
                 {
+                    self.refresh_todo_panel();
+                    return;
+                }
+                if already_rendered {
                     return;
                 }
                 match entry {
@@ -1082,6 +1088,7 @@ impl InteractiveMode {
                 // 被阻止时只提示原因。设置面板是打开时快照，不在这里重建。
                 if *applied {
                     self.apply_runtime_settings();
+                    self.refresh_todo_panel();
                     self.apply_theme_from_settings();
                     let keys = if keys.is_empty() {
                         String::new()

@@ -59,6 +59,24 @@ fn bold(text: &str) -> String {
         .expect("theme must be initialized before rendering (TS throws here)")
 }
 
+pub(super) fn mode_cycle_hotkeys() -> [(String, &'static str); 2] {
+    [
+        ("app.permission.cycle", "Cycle permission mode"),
+        ("app.thinking.cycle", "Cycle thinking level"),
+    ]
+    .map(|(binding, action)| {
+        let keys = key_display_text(binding);
+        (
+            if keys.is_empty() {
+                "Unbound".to_string()
+            } else {
+                keys
+            },
+            action,
+        )
+    })
+}
+
 impl InteractiveMode {
     /// `handleChangelogCommand()`。
     ///
@@ -156,7 +174,10 @@ impl InteractiveMode {
         let clear = self.get_app_key_display("app.clear");
         let exit = self.get_app_key_display("app.exit");
         let suspend = self.get_app_key_display("app.suspend");
-        let cycle_thinking_level = self.get_app_key_display("app.thinking.cycle");
+        let [
+            (cycle_permission_mode, permission_action),
+            (cycle_thinking_level, thinking_action),
+        ] = mode_cycle_hotkeys();
         let cycle_model_forward = self.get_app_key_display("app.model.cycleForward");
         let select_model = self.get_app_key_display("app.model.select");
         let expand_tools = self.get_app_key_display("app.tools.expand");
@@ -202,7 +223,8 @@ impl InteractiveMode {
 | `{clear}` | Clear editor (first) / exit (second) |
 | `{exit}` | Exit (when editor is empty) |
 | `{suspend}` | Suspend to background |
-| `{cycle_thinking_level}` | Cycle thinking level |
+| `{cycle_permission_mode}` | {permission_action} |
+| `{cycle_thinking_level}` | {thinking_action} |
 | `{cycle_model_forward}` / `{cycle_model_backward}` | Cycle models |
 | `{select_model}` | Open model selector |
 | `{expand_tools}` | Toggle tool output expansion |

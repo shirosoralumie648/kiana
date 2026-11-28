@@ -1,4 +1,4 @@
-//! 面板命令注册表与 headless 文本回退（`/permissions`、`/tasks`、`/work`）。
+//! 面板命令注册表与 headless 文本回退（`/permissions`、`/tasks`、`/work`、`/restore`、`/todos`）。
 //!
 //! `docs/history/porting/tui-panels-design.md` §9.1 要求把面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
@@ -8,7 +8,7 @@
 //!   [`execute_headless`]，输出稳定文本而不触发模型请求。
 //!
 //! 注册表**不包含** `/mcp`：它由内建扩展注册（`kiana-builtin-extensions/src/mcp`），
-//! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。25 个内置命令同样不在表内
+//! 面板与扩展命令的所有权不同，不能在这里同名遮蔽。28 个内置命令同样不在表内
 //! （`kiana-core::slash_commands::BUILTIN_SLASH_COMMANDS` 是稳定契约，其中 `diff` 为
 //! Kiana 原生新增项）。
 //!
@@ -59,6 +59,7 @@
 use kiana_permissions::{PermissionRule, RuleDecision};
 
 use crate::AgentSession;
+use crate::agent_session::{PlanStep, PlanStepStatus};
 use crate::background::BackgroundTaskRecord;
 
 /// 面板命令的元数据。
@@ -105,6 +106,12 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         argument_hint: Some("confirm"),
         tui: false,
     },
+    PanelCommandInfo {
+        name: "todos",
+        description: "Show the session plan",
+        argument_hint: None,
+        tui: true,
+    },
 ];
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
@@ -118,7 +125,7 @@ pub fn is_panel_command(name: &str) -> bool {
     PANEL_COMMANDS.iter().any(|command| command.name == name)
 }
 
-/// 一条完整输入是否是面板命令（`/name` 或 `/name ...`）。
+/// print 模式应拦截的面板命令或无效的 `/plan` 输入。
 ///
 /// print 模式用它做**调用前**过滤：只有可能是面板命令的文本才去取 `AgentSession`，
 /// 普通消息不改变既有的 `prompt` 路径（测试替身的 `agent_session()` 可以继续 panic）。
@@ -126,6 +133,7 @@ pub fn is_panel_command_text(text: &str) -> bool {
     let text = text.trim();
     let name = text.split_whitespace().next().unwrap_or("");
     name.strip_prefix('/').is_some_and(is_panel_command)
+        || matches!(parse_plan_command(text), Some(Err(_)))
 }
 
 /// 面板命令名的迭代器。
@@ -138,8 +146,7 @@ pub fn panel_command_names() -> impl Iterator<Item = &'static str> {
 /// 返回 `None` 表示这条文本不是面板命令（调用方继续原有的 `prompt` 流程）；
 /// `Some(Ok(text))` 是可直接写入 stdout 的文本；`Some(Err(message))` 是用法错误。
 ///
-/// `text` 不必预先 trim；内部同时接受 `"/tasks"` 与 `"/tasks   "`。除 `/work`
-/// （`list` / `use <id>` / `clear`）外，面板命令不接受参数。
+/// 输入接受首尾空白。仅 `/work` 和 `/restore` 接受参数。
 pub async fn execute_headless(
     session: &AgentSession,
     text: &str,
@@ -149,6 +156,9 @@ pub async fn execute_headless(
         Some((name, args)) => (name, args.trim()),
         None => (text, ""),
     };
+    if let Some(Err(usage)) = parse_plan_command(text) {
+        return Some(Err(usage.to_string()));
+    }
     let name = name.strip_prefix('/')?;
     if !is_panel_command(name) {
         return None;
@@ -165,8 +175,70 @@ pub async fn execute_headless(
     match name {
         "permissions" => Some(Ok(format_permissions(session))),
         "tasks" => Some(format_tasks(session).await),
+        "todos" => Some(Ok(format_todos(session))),
         _ => None,
     }
+}
+
+/// The local TUI actions accepted by `/plan`.
+pub enum PlanCommand<'a> {
+    Enter,
+    Prompt(&'a str),
+    Status,
+    Edit,
+    Approve,
+    Off,
+}
+
+pub const PLAN_COMMAND_USAGE: &str = "Usage: /plan [prompt|status|edit|approve|off]";
+pub const NO_SESSION_PLAN: &str = "No plan for this session.";
+
+/// Parses `/plan` for the TUI and reports the same usage error in print mode.
+/// A bare word names a subcommand. Free-form prompts have multiple words.
+pub fn parse_plan_command(text: &str) -> Option<Result<PlanCommand<'_>, &'static str>> {
+    let text = kiana_json::js_trim(text);
+    let (command, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    if command != "/plan" {
+        return None;
+    }
+    let args = kiana_json::js_trim(args);
+    Some(Ok(match args {
+        "" => PlanCommand::Enter,
+        "status" => PlanCommand::Status,
+        "edit" | "open" => PlanCommand::Edit,
+        "approve" => PlanCommand::Approve,
+        "off" => PlanCommand::Off,
+        prompt if prompt.contains(char::is_whitespace) => PlanCommand::Prompt(prompt),
+        _ => return Some(Err(PLAN_COMMAND_USAGE)),
+    }))
+}
+
+/// Completed steps and total steps, shared by TUI and headless plan displays.
+pub fn plan_step_counts(steps: &[PlanStep]) -> (usize, usize) {
+    (
+        steps
+            .iter()
+            .filter(|step| step.status == PlanStepStatus::Completed)
+            .count(),
+        steps.len(),
+    )
+}
+
+fn format_todos(session: &AgentSession) -> String {
+    let plan = session.plan_state();
+    if plan.steps.is_empty() {
+        return NO_SESSION_PLAN.to_string();
+    }
+    let (completed, total) = plan_step_counts(&plan.steps);
+    let mut lines = vec![format!("Plan ({completed}/{total})")];
+    lines.extend(plan.steps.iter().map(|step| {
+        format!(
+            "  [{}] {}",
+            step.status.as_str(),
+            sanitize_status_text(&step.step)
+        )
+    }));
+    lines.join("\n")
 }
 
 /// `/work` 的 headless 实现：`list` / `use <id>` / `clear` / 无参数显示状态。

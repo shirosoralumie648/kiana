@@ -1,6 +1,19 @@
 //! Routes built-in TUI panel commands before ordinary messages.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use kiana_theme::{THEME, ThemeColor};
+use kiana_tui::layout_node::SharedComponent;
+use kiana_tui::text::truncate_to_width;
+use kiana_tui::tui::{Component, Focusable};
+
+use crate::components::permissions_dialog::{PermissionsDialog, PermissionsView};
+use crate::components::todo_panel::TodoPanel;
+use crate::tui_renderer::SharedComponentProxy;
+
 use super::super::InteractiveMode;
+use super::{SelectorCreation, SelectorFocus, misc::mode_cycle_hotkeys};
 
 impl InteractiveMode {
     /// 尝试把一条输入作为面板命令处理。
@@ -51,6 +64,14 @@ impl InteractiveMode {
             self.show_warning("Usage: /tasks");
             return true;
         }
+        if text.split_whitespace().next() == Some("/todos") {
+            if text == "/todos" {
+                self.show_todos_selector();
+            } else {
+                self.show_warning("Usage: /todos");
+            }
+            return true;
+        }
         if text == "/queue" {
             self.show_queue_selector();
             return true;
@@ -65,6 +86,21 @@ impl InteractiveMode {
 }
 
 impl InteractiveMode {
+    fn show_todos_selector(&mut self) {
+        let steps = self.session().plan_state().steps;
+        self.show_selector(move |mode, done| {
+            let panel = Rc::new(RefCell::new(
+                TodoPanel::new(steps).dismissible(move || done.finish()),
+            ));
+            mode.inner.borrow_mut().todo_dialog = Rc::downgrade(&panel);
+            SelectorCreation {
+                component: kiana_tui::layout_node::shared(panel),
+                focus: SelectorFocus::Component,
+                dispose: None,
+            }
+        });
+    }
+
     /// 执行 `/work` / `/restore` 并把稳定文本写进聊天区；用法错误显示 warning。
     pub(crate) async fn handle_text_command(&mut self, text: &str) {
         let session = self.session();
@@ -73,5 +109,50 @@ impl InteractiveMode {
             Some(Err(message)) => self.show_warning(&message),
             None => self.show_warning(kiana_session::panel_commands::WORK_COMMAND_USAGE),
         }
+    }
+}
+
+// Keep shortcut labels on the mode picker, using the same resolved keys as /hotkeys.
+pub(super) fn with_permission_mode_shortcuts(component: SharedComponent) -> SharedComponent {
+    if component
+        .borrow()
+        .as_any()
+        .is_some_and(|any| any.is::<PermissionsDialog>())
+    {
+        return Rc::new(RefCell::new(PermissionModeShortcuts(
+            SharedComponentProxy::new(component),
+        )));
+    }
+    component
+}
+
+struct PermissionModeShortcuts(SharedComponentProxy);
+
+impl Component for PermissionModeShortcuts {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        let mut lines = self.0.render(width);
+        let dialog = self.0.component().borrow();
+        let selecting_mode = dialog
+            .as_any()
+            .and_then(|any| any.downcast_ref::<PermissionsDialog>())
+            .is_some_and(|dialog| matches!(dialog.view(), PermissionsView::ModeSelect { .. }));
+        if selecting_mode {
+            let theme = THEME.current().expect("theme initialized");
+            let hints = mode_cycle_hotkeys().map(|(key, action)| {
+                let hint = theme.fg(ThemeColor::Muted, &format!(" {key} · {action}"));
+                truncate_to_width(&hint, width, "…", false)
+            });
+            let before_border = lines.len().saturating_sub(1);
+            lines.splice(before_border..before_border, hints);
+        }
+        lines
+    }
+
+    fn handle_input(&mut self, data: &str) {
+        self.0.handle_input(data);
+    }
+
+    fn as_focusable(&mut self) -> Option<&mut dyn Focusable> {
+        self.0.as_focusable()
     }
 }

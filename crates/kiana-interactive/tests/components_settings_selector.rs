@@ -1333,9 +1333,7 @@ const GOLDEN_SETTINGS_ITEM_DESCRIPTIONS: &[(&str, &[&str])] = &[
     ("warnings", &["  Enable or disable individual warnings"]),
     (
         "model-thinking",
-        &[
-            "  Override the default thinking level for specific models. Shift+Tab cycles in-session.",
-        ],
+        &["  Override the default thinking level for specific models. Alt+T cycles in-session."],
     ),
     (
         "tui-mode",

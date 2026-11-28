@@ -1,7 +1,7 @@
 //! `panel_commands` 注册表、headless 文本与 `list_for_session` 的回归测试。
 //!
-//! 这些是 `tui-panels-design.md` §6.3/§9.1 新增的稳定面：面板命令不能进入 25 个
-//! 内置命令表，headless 文本的排序/清洗/空态必须与面板一致。
+//! 这些是 `tui-panels-design.md` §6.3/§9.1 新增的稳定面：面板命令与 28 个
+//! 内置命令不重名，headless 文本的排序/清洗/空态必须与面板一致。
 
 use kiana_core::slash_commands::BUILTIN_SLASH_COMMANDS;
 use kiana_session::background::journal::{BackgroundTaskJournal, MemoryTaskJournal};
@@ -57,11 +57,19 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
     }
     assert_eq!(
         panel_command_names().collect::<Vec<_>>(),
-        vec!["permissions", "tasks", "work", "restore"]
+        vec!["permissions", "tasks", "work", "restore", "todos"]
     );
     assert!(is_panel_command("permissions"));
     assert!(is_panel_command("tasks"));
     assert!(is_panel_command("work"));
+    assert!(is_panel_command("todos"));
+    let todos = PANEL_COMMANDS
+        .iter()
+        .find(|command| command.name == "todos")
+        .unwrap();
+    assert_eq!(todos.description, "Show the session plan");
+    assert_eq!(todos.argument_hint, None);
+    assert!(todos.tui);
     assert!(!is_panel_command("mcp"));
 }
 
@@ -71,6 +79,8 @@ fn command_text_matching_is_exact_and_ignores_surrounding_space() {
     assert!(is_panel_command_text("  /tasks   "));
     assert!(is_panel_command_text("/tasks all"));
     assert!(is_panel_command_text("/work use 3"));
+    assert!(is_panel_command_text("/todos extra"));
+    assert!(!is_panel_command_text("/todos-extra"));
     assert!(!is_panel_command_text("/tasksfoo"));
     assert!(!is_panel_command_text("/mcp"));
     assert!(!is_panel_command_text("hello /tasks"));
@@ -288,6 +298,73 @@ async fn permissions_text_sanitizes_repository_controlled_rule_text() {
             !text.contains('\u{7}'),
             "control character leaked into /permissions: {text:?}"
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn todos_headless_formats_plan_steps_safely() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        use kiana_session::agent_session::{PlanStep, PlanStepStatus, SessionPlanState};
+
+        let session = session_fixture().await;
+        session.set_plan_state(SessionPlanState {
+            steps: [
+                ("\x1b[31mA\x1b[0m", PlanStepStatus::Completed),
+                ("B\x00", PlanStepStatus::InProgress),
+                ("C\nmore", PlanStepStatus::Pending),
+            ]
+            .into_iter()
+            .map(|(step, status)| PlanStep {
+                step: step.into(),
+                status,
+                active_form: None,
+            })
+            .collect(),
+            ..Default::default()
+        });
+        assert_eq!(
+            execute_headless(&session, "/todos").await,
+            Some(Ok(
+                "Plan (1/3)\n  [completed] A\n  [in_progress] B\n  [pending] C more".into()
+            ))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn todos_headless_reports_empty_plan_and_rejects_arguments() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        let session = session_fixture().await;
+        assert_eq!(
+            execute_headless(&session, " /todos ").await,
+            Some(Ok("No plan for this session.".into()))
+        );
+        assert_eq!(
+            execute_headless(&session, "/todos extra").await,
+            Some(Err("Usage: /todos".into()))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn headless_dispatch_rejects_invalid_plan_subcommands() {
+    session_support::run(async {
+        let _engine = session_support::install_engine();
+        let session = session_fixture().await;
+        for text in ["/plan foo", "/plan unknown"] {
+            assert!(is_panel_command_text(text));
+            assert_eq!(
+                execute_headless(&session, text).await,
+                Some(Err("Usage: /plan [prompt|status|edit|approve|off]".into()))
+            );
+        }
+        assert!(!is_panel_command_text("/plan edit the design"));
+        assert!(!is_panel_command_text("/plan status"));
     })
     .await;
 }

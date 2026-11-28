@@ -4,15 +4,15 @@
 //! 每个测试的 `TS:` 注释保留原测试标题逐字。
 //!
 //! 另外用 TS 参考实现生成的四份 golden fixture（`tests/fixtures/keybindings_defaults_*.json`）
-//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的完整 91 项默认表
+//! 逐一校验 `linux` / WSL / `win32` / `darwin` 四种平台变体的完整 92 项默认表
 //! （`KEYBINDINGS` 是模块级常量，TS 测试只能覆盖当前平台；这里把全部分支都钉住）。
 
 use std::fs;
 use std::path::PathBuf;
 
 use kiana_config::keybindings::{
-    KeyIdList, KeybindingDefinition, KeybindingDefinitions, KeybindingEnv, app_keybindings,
-    keybindings, keybindings_for, use_windows_keybindings,
+    KeyIdList, KeybindingDefinition, KeybindingDefinitions, KeybindingEnv, KeybindingsManager,
+    app_keybindings, keybindings, keybindings_for, use_windows_keybindings,
 };
 use serde_json::Value;
 
@@ -245,8 +245,8 @@ fn keybindings_is_tui_defaults_then_overrides_then_app_keybindings() {
     assert_eq!(&actual[..tui.len()], tui_ids.as_slice());
     assert_eq!(&actual[tui.len()..], app_ids.as_slice());
     assert_eq!(tui.len(), 47);
-    assert_eq!(app_ids.len(), 44);
-    assert_eq!(actual.len(), 91);
+    assert_eq!(app_ids.len(), 45);
+    assert_eq!(actual.len(), 92);
 }
 
 #[test]
@@ -267,9 +267,9 @@ fn overridden_tui_definitions_keep_their_descriptions() {
 }
 
 #[test]
-fn app_keybindings_are_the_last_forty_four_entries() {
+fn app_keybindings_are_the_last_forty_five_entries() {
     let app = app_keybindings();
-    assert_eq!(app.len(), 44);
+    assert_eq!(app.len(), 45);
     assert_eq!(app.keys().next().map(String::as_str), Some("app.interrupt"));
     assert_eq!(
         app.keys().last().map(String::as_str),
@@ -284,4 +284,57 @@ fn sorting_preserves_keybindings_order_for_known_ids() {
     let first_app = ids.iter().position(|id| id.starts_with("app.")).unwrap();
     assert!(ids[first_app..].iter().all(|id| id.starts_with("app.")));
     assert!(ids[..first_app].iter().all(|id| id.starts_with("tui.")));
+}
+
+#[test]
+fn permission_cycle_default() {
+    let manager = KeybindingsManager::new(Default::default(), None);
+    for (action, key, description) in [
+        ("app.permission.cycle", "shift+tab", "Cycle permission mode"),
+        ("app.thinking.cycle", "alt+t", "Cycle thinking level"),
+    ] {
+        assert_eq!(manager.get_keys(action), [key]);
+        assert_eq!(
+            manager
+                .get_definition(action)
+                .unwrap()
+                .description
+                .as_deref(),
+            Some(description)
+        );
+    }
+    assert!(manager.get_conflicts().is_empty());
+}
+
+#[test]
+fn permission_cycle_reports_conflict_with_explicit_legacy_thinking_binding() {
+    let agent_dir = tempfile::tempdir().unwrap();
+    let path = agent_dir.path().join("keybindings.json");
+    let config = kiana_json::stringify(&serde_json::json!({"app.thinking.cycle": "shift+tab"}));
+    fs::write(&path, &config).unwrap();
+
+    let mut manager = KeybindingsManager::create(agent_dir.path());
+    let conflicts = manager.get_conflicts();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].key, "shift+tab");
+    assert_eq!(
+        conflicts[0].keybindings,
+        ["app.thinking.cycle", "app.permission.cycle"]
+    );
+    assert_eq!(manager.get_keys("app.thinking.cycle"), ["shift+tab"]);
+    assert_eq!(manager.get_keys("app.permission.cycle"), ["shift+tab"]);
+    assert_eq!(fs::read_to_string(path).unwrap(), config);
+
+    manager.set_user_bindings(
+        [
+            (
+                "app.thinking.cycle".into(),
+                KeyIdList::One("shift+tab".into()),
+            ),
+            ("app.permission.cycle".into(), KeyIdList::Many(vec![])),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    assert!(manager.get_conflicts().is_empty());
 }

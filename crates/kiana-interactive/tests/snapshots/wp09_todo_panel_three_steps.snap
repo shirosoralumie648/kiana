@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/components_todo_panel.rs
+expression: visible
+---
+Plan (1/3)
+✓ A
+● B
+○ C

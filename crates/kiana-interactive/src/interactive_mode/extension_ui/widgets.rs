@@ -115,6 +115,7 @@ use kiana_ui_kit::themed_text::ThemedText;
 
 use crate::components::assistant_message::AssistantMessageComponent;
 use crate::components::status_indicator::{IdleStatus, StatusIndicator, StatusIndicatorKind};
+use crate::components::todo_panel::TodoPanel;
 use crate::tui_renderer::{InteractiveTuiReference, SharedComponentProxy};
 
 use super::super::{
@@ -986,6 +987,44 @@ impl InteractiveMode {
         self.render_widgets();
     }
 
+    pub(crate) fn refresh_todo_panel(&mut self) {
+        use kiana_config::settings::{PlanMode, PlanTracking};
+
+        let settings = self.settings_manager().get_planning_settings();
+        let steps = self.session().plan_state().steps;
+        let visible = settings.plan_mode != PlanMode::Off
+            && settings.tracking != PlanTracking::Off
+            && !steps.is_empty();
+
+        let mut inner = self.inner.borrow_mut();
+        let dialog = inner.todo_dialog.upgrade();
+        if let Some(dialog) = &dialog {
+            dialog.borrow_mut().set_steps(steps.clone());
+        }
+        let remount = match (visible, &inner.todo_panel) {
+            (true, Some(panel)) => {
+                panel.borrow_mut().set_steps(steps);
+                false
+            }
+            (true, None) => {
+                inner.todo_panel = Some(Rc::new(RefCell::new(TodoPanel::new(steps))));
+                true
+            }
+            (false, Some(_)) => {
+                inner.todo_panel = None;
+                true
+            }
+            (false, None) if dialog.is_some() => false,
+            (false, None) => return,
+        };
+        drop(inner);
+        if remount {
+            self.render_widgets();
+        } else {
+            self.request_render();
+        }
+    }
+
     /// `renderWidgets()`。
     ///
     /// 按两个容器各自的规则重建子项：上方容器为空时放一个 `Spacer` 占位，非空时改为
@@ -993,17 +1032,18 @@ impl InteractiveMode {
     /// （`IndexMap`）即渲染顺序。重建只换代理，不 `dispose` 组件——组件仍由
     /// `extension_widgets_*` 表持有。
     pub(crate) fn render_widgets(&mut self) {
-        let (above, below, above_container, below_container) = {
+        let (above, below, todo_panel, above_container, below_container) = {
             let inner = self.inner.borrow();
             (
                 inner.extension_widgets_above.clone(),
                 inner.extension_widgets_below.clone(),
+                inner.todo_panel.as_ref().map(super::super::shared),
                 Rc::clone(&inner.widget_container_above),
                 Rc::clone(&inner.widget_container_below),
             )
         };
-        render_widget_container(&above_container, &above, true, true);
-        render_widget_container(&below_container, &below, false, false);
+        render_widget_container(&above_container, &above, todo_panel, true);
+        render_widget_container(&below_container, &below, None, false);
         self.request_render();
     }
 
@@ -1392,28 +1432,20 @@ fn create_widget(factory: WidgetFactory, handles: &UiHandles) -> Box<dyn Compone
     factory(Arc::clone(&handles.tui), &theme)
 }
 
-/// `renderWidgetContainer(container, widgets, spacerWhenEmpty, leadingSpacer)`。
-///
-/// 先 `clear` 再重建：`widgets` 为空时仅在 `spacer_when_empty` 下放一个 `Spacer`；
-/// 非空时按 `IndexMap` 迭代顺序逐个挂 `SharedComponentProxy`，`leading_spacer` 为真时
-/// 先放一个 `Spacer`。`clear` 只丢代理、不 `dispose`——组件仍由 `extension_widgets_*`
-/// 表持有，重建后继续复用同一实例。
+/// Rebuild the container from shared components, with the built-in panel before extension widgets.
 fn render_widget_container(
     container: &Rc<RefCell<Container>>,
     widgets: &indexmap::IndexMap<String, SharedComponent>,
-    spacer_when_empty: bool,
+    builtin: Option<SharedComponent>,
     leading_spacer: bool,
 ) {
     let mut container = container.borrow_mut();
     container.clear();
-    if widgets.is_empty() {
-        if spacer_when_empty {
-            container.add_child(Box::new(Spacer::new()));
-        }
-        return;
-    }
     if leading_spacer {
         container.add_child(Box::new(Spacer::new()));
+    }
+    if let Some(component) = builtin {
+        container.add_child(Box::new(SharedComponentProxy::new(component)));
     }
     for component in widgets.values() {
         container.add_child(Box::new(SharedComponentProxy::new(Rc::clone(component))));
@@ -1562,6 +1594,15 @@ impl InteractiveMode {
     /// `updateThinkingBlockVisibility()` 的测试接缝。
     pub fn test_update_thinking_block_visibility(&mut self) {
         self.update_thinking_block_visibility();
+    }
+
+    /// Identity of the mounted above-editor plan panel.
+    pub fn test_todo_panel_address(&self) -> Option<usize> {
+        self.inner
+            .borrow()
+            .todo_panel
+            .as_ref()
+            .map(|panel| Rc::as_ptr(panel) as usize)
     }
 
     /// 两个 widget 容器渲染出的文本（去掉 ANSI）。

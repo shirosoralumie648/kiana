@@ -1291,7 +1291,7 @@ async fn model_settings_preserve_drafts_and_apply_supported_ultra_effort() {
         assert!(rendered.contains("Ultra 已关闭"), "{rendered}");
         let visible = kiana_tui::text::strip_terminal_sequences(&rendered);
         assert!(visible.contains("思考强度  高"), "{rendered}");
-        fixture.mode.test_ui_handle_input("\x1b[Z");
+        fixture.mode.test_ui_handle_input("\x1bt");
         let rendered = fixture.mode.test_selector_render_text();
         let visible = kiana_tui::text::strip_terminal_sequences(&rendered);
         assert!(visible.contains("思考强度  极高"), "{rendered}");

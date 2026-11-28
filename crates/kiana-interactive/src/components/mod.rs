@@ -61,6 +61,7 @@ pub mod status_indicator;
 pub mod tasks_dialog;
 pub mod theme_selector;
 pub mod thinking_selector;
+pub mod todo_panel;
 pub mod tool_execution;
 pub mod tree_selector;
 pub mod trust_selector;

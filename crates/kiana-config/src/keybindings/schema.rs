@@ -112,13 +112,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_has_ninety_two_properties_in_keybindings_order() {
+    fn schema_has_ninety_three_properties_in_keybindings_order() {
         let schema = keybindings_schema();
         let properties = schema
             .get("properties")
             .and_then(Value::as_object)
             .expect("properties");
-        assert_eq!(properties.len(), 92);
+        assert_eq!(properties.len(), 93);
         let keys: Vec<&str> = properties.keys().map(String::as_str).collect();
         assert_eq!(keys[0], "$schema");
         let expected: Vec<&str> = keybindings().keys().map(String::as_str).collect();
