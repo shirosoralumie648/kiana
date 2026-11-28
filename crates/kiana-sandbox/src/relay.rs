@@ -16,8 +16,8 @@
 //!   命令**可能已经执行**，调用方必须提示模型不要自动重试；
 //! - 连 `started` 都没有 → [`ExecutionStatus::BackendUnavailable`]：命令没有启动。
 //!
-//! relay 本身在沙箱**外面**（否则它写不了状态文件）；对 bubblewrap 后端，relay 启动的
-//! 就是已经包装好的 `bwrap ...` 命令；对 Landlock 后端，relay 进程本身被
+//! bubblewrap 和 Seatbelt 的 relay 在沙箱外面，负责启动已经包装好的命令并写状态文件。
+//! 对 Landlock 后端，relay 进程本身被
 //! `restrict_self`，状态目录额外列入可写根（私有临时目录，权限 0700）。
 //!
 //! # 信号与进程树
@@ -35,8 +35,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
 use crate::error::SandboxError;
 use crate::execution_policy::ExecutionStatus;
 
@@ -44,6 +46,7 @@ use crate::execution_policy::ExecutionStatus;
 ///
 /// 命令放在后台执行，relay 通过 `wait` 取得退出码；收到 TERM/INT/HUP 时转发给命令。
 /// 使用位置参数而不是把用户命令拼进脚本，避免任何引用/转义问题。
+#[cfg(unix)]
 const RELAY_SCRIPT: &str = r#"
 status=$1
 shift
@@ -87,6 +90,7 @@ impl std::fmt::Debug for RelayedChild {
 }
 
 impl RelayedChild {
+    #[cfg(unix)]
     pub(crate) fn new(
         child: tokio::process::Child,
         status_file: PathBuf,
@@ -171,9 +175,11 @@ pub fn parse_status(contents: &str) -> ExecutionStatus {
 }
 
 /// 原子计数器：同一进程内状态目录名唯一。
+#[cfg(unix)]
 static RELAY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 创建一个私有状态目录（0700）并返回目录路径。
+#[cfg(unix)]
 pub(crate) fn create_status_dir() -> Result<PathBuf, SandboxError> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
@@ -223,6 +229,37 @@ pub(crate) fn relay_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_status_matrix() {
+        for (contents, code) in [
+            ("started\nexit 0\n", 0),
+            ("started\nexit 137\n", 137),
+            ("exit 0\n", 0),
+        ] {
+            assert_eq!(
+                parse_status(contents),
+                ExecutionStatus::ConfirmedExit { code, signal: None },
+                "{contents:?}"
+            );
+        }
+        for contents in ["started\n", "started\nbogus\n"] {
+            assert!(
+                matches!(parse_status(contents), ExecutionStatus::Unconfirmed { .. }),
+                "{contents:?}"
+            );
+        }
+        for contents in ["", "garbage\n"] {
+            assert!(
+                matches!(
+                    parse_status(contents),
+                    ExecutionStatus::BackendUnavailable { reason }
+                        if reason.contains("before the command could start")
+                ),
+                "{contents:?}"
+            );
+        }
+    }
 
     #[test]
     fn confirmed_exit_is_parsed() {
