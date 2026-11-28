@@ -16,7 +16,9 @@ use kiana_config::settings::SettingsManager;
 use kiana_config::settings::schema::{PackageSource, Settings};
 use kiana_ext_api::types::{InlineExtension, LoadExtensionsResult};
 use kiana_resources::loader::ResourceLoaderReloadOptions;
-use kiana_resources::loader::context_files::load_project_context_files;
+use kiana_resources::loader::context_files::{
+    load_project_context_files, load_project_context_files_with_trust,
+};
 
 use support::{
     EMPTY_EXTENSION, LoaderHarness, TestDirs, command_extension, command_factory, new_loader,
@@ -858,8 +860,9 @@ async fn should_skip_project_resources_that_require_trust_when_project_is_not_tr
             .iter()
             .any(|file| file.path == s(&dirs.agent_dir.join("AGENTS.md")))
     );
+    // 项目未受信时跳过项目 AGENTS.md。
     assert!(
-        agents_files
+        !agents_files
             .iter()
             .any(|file| file.path == s(&dirs.cwd.join("AGENTS.md")))
     );
@@ -887,6 +890,39 @@ async fn should_skip_project_resources_that_require_trust_when_project_is_not_tr
             .iter()
             .any(|theme| theme.name() == Some("project-theme"))
     );
+}
+
+#[test]
+fn trusted_context_file_loading_matches_the_legacy_two_arg_entry() {
+    let dirs = TestDirs::new();
+    let global_path = write_file(&dirs.agent_dir, "AGENTS.md", "global instructions");
+    let ancestor_path = write_file(dirs.temp.path(), "AGENTS.md", "ancestor instructions");
+    let project_path = write_file(&dirs.cwd, "AGENTS.override.md", "project override");
+
+    let trusted = load_project_context_files_with_trust(&s(&dirs.cwd), &s(&dirs.agent_dir), true);
+    let legacy = load_project_context_files(&s(&dirs.cwd), &s(&dirs.agent_dir));
+    assert_eq!(trusted, legacy);
+
+    let paths: Vec<&str> = trusted.iter().map(|file| file.path.as_str()).collect();
+    let global = paths
+        .iter()
+        .position(|&path| Path::new(path) == global_path)
+        .expect("global instructions");
+    let ancestor = paths
+        .iter()
+        .position(|&path| Path::new(path) == ancestor_path)
+        .expect("ancestor instructions");
+    let project = paths
+        .iter()
+        .position(|&path| Path::new(path) == project_path)
+        .expect("project override");
+    assert!(global < ancestor && ancestor < project, "{paths:?}");
+
+    let untrusted =
+        load_project_context_files_with_trust(&s(&dirs.cwd), &s(&dirs.agent_dir), false);
+    assert_eq!(untrusted.len(), 1);
+    assert_eq!(untrusted[0].path, s(&dirs.agent_dir.join("AGENTS.md")));
+    assert_eq!(untrusted[0].content, "global instructions");
 }
 
 #[tokio::test(flavor = "current_thread")]

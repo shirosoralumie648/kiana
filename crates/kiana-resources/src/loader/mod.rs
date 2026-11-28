@@ -1272,13 +1272,17 @@ impl DefaultResourceLoader {
             state.theme_diagnostics = theme_diagnostics;
         }
 
-        // 24. 上下文文件。顺序由 load_project_context_files 固定：全局 → 根祖先 → cwd
-        //     （最近的最后）；`no_context_files` 时跳过发现，但 override 仍会被调用。
+        // 24. 上下文文件。受信时按全局 → 根祖先 → cwd 的顺序加载，未受信时只加载全局文件。
+        //     `no_context_files` 时跳过发现，override 仍会被调用。
         let agents_files = AgentsFilesResult {
             agents_files: if self.no_context_files {
                 Vec::new()
             } else {
-                context_files::load_project_context_files(&self.cwd, &self.agent_dir)
+                context_files::load_project_context_files_with_trust(
+                    &self.cwd,
+                    &self.agent_dir,
+                    self.settings_manager.is_project_trusted(),
+                )
             },
         };
         let agents_files = match &self.agents_files_override {

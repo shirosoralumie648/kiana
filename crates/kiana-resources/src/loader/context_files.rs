@@ -16,7 +16,8 @@
 //! （`kiana-coding-agent` 的 SDK 导出也引用它），因此文件名顺序与去重结果同样是可观察契约。
 //!
 //! # 一次加载的执行流程
-//! 1. 先读 `agent_dir` 下的全局上下文文件，命中则放进结果最前面；
+//! 1. 先读 `agent_dir` 下的全局上下文文件，命中则放进结果最前面。
+//!    项目未受信时在此返回，只保留全局候选文件，跳过 worktree 遮蔽判断和祖先链。
 //! 2. 用 [`find_shadowed_context_file`] 判断 cwd 是否在“嵌套 linked worktree”里；
 //! 3. 从 `cwd` 逐级向上直到根，每层读一个候选文件；收集时头插，因此祖先链结果是
 //!    “根祖先 → … → cwd”（越靠近 cwd 越靠后）；
@@ -130,11 +131,19 @@ pub fn find_shadowed_context_file(cwd: &str) -> Option<String> {
     ))
 }
 
-/// 加载全局（agentDir）与 cwd 祖先链上的上下文文件，并按 worktree 规则去重。
+/// 兼容入口，等价于传入 `project_trusted = true`。
+pub fn load_project_context_files(cwd: &str, agent_dir: &str) -> Vec<ContextFile> {
+    load_project_context_files_with_trust(cwd, agent_dir, true)
+}
+
+/// 按项目信任状态加载上下文文件。
 /// TS: `resource-loader.ts#loadProjectContextFiles`。
 ///
-/// 顺序：全局 → 根祖先 → … → cwd 自身（最近的最后）。`seenPaths` 用原始路径
-/// （未 canonicalize），因此同一文件经不同路径（符号链接）可能重复加载。
+/// 项目未受信时，只读取 `agent_dir` 中第一个可读的候选文件，跳过 worktree 遮蔽判断
+/// 和 `cwd` 祖先链。全局目录无可读候选时返回空列表。
+///
+/// 项目受信时，结果顺序为全局 → 根祖先 → … → cwd 自身（最近的最后）。
+/// `seen_paths` 用原始路径（未 canonicalize），因此同一文件经不同路径（符号链接）可能重复加载。
 ///
 /// `cwd` / `agent_dir` 先以进程当前目录为基准、用 `resolve_path` 默认选项解析（展开 `~`、
 /// 转换 `file://`），之后才参与比较。循环终止条件是 `dirname(current) == current`
@@ -146,7 +155,11 @@ pub fn find_shadowed_context_file(cwd: &str) -> Option<String> {
 ///
 /// 全局文件与祖先链共用同一个 `seen_paths`；若两者恰好是同一原始路径字符串，全局那份
 /// 保留在结果最前面，祖先链中的重复项被跳过。
-pub fn load_project_context_files(cwd: &str, agent_dir: &str) -> Vec<ContextFile> {
+pub fn load_project_context_files_with_trust(
+    cwd: &str,
+    agent_dir: &str,
+    project_trusted: bool,
+) -> Vec<ContextFile> {
     let resolved_cwd = resolve_path(
         cwd,
         &crate::loader::source_info_map::process_cwd(),
@@ -164,6 +177,10 @@ pub fn load_project_context_files(cwd: &str, agent_dir: &str) -> Vec<ContextFile
     if let Some(global_context) = load_context_file_from_dir(&resolved_agent_dir) {
         seen_paths.insert(global_context.path.clone());
         context_files.push(global_context);
+    }
+
+    if !project_trusted {
+        return context_files;
     }
 
     let shadowed_context_file = find_shadowed_context_file(&resolved_cwd);
