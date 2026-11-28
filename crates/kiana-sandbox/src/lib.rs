@@ -58,6 +58,7 @@ mod execution_policy;
 #[cfg(target_os = "linux")]
 mod landlock;
 mod relay;
+pub mod seatbelt;
 
 pub use error::SandboxError;
 pub use execution_policy::{
