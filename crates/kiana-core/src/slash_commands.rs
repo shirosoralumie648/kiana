@@ -1,4 +1,4 @@
-//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（29 项，顺序即 UI 顺序）与
+//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（30 项，顺序即 UI 顺序）与
 //! `SlashCommandInfo` / `SlashCommandSource` / `BuiltinSlashCommand`。
 //!
 //! `SlashCommandInfo.sourceInfo` 是 [`crate::source_info::SourceInfo`]，`quit` 的描述含
@@ -9,8 +9,8 @@
 //!
 //! ## 逐字性
 //!
-//! 表里 29 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序）。
-//! 其中 24 项来自 TS 表，`config`、`doctor`、`diff`、`plan`、`memory` 是 Kiana 原生命令。
+//! 表里 30 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序）。
+//! 其中 24 项来自 TS 表，`config`、`doctor`、`diff`、`plan`、`memory`、`fast` 是 Kiana 原生命令。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
 //!
@@ -28,7 +28,7 @@
 //! - [`SlashCommandInfo`] 是扩展 API `getCommands()` 的返回元素；`kiana-rpc-print` 把它
 //!   再导出为 `RpcSlashCommand`，camelCase 字段名是跨进程契约。`description` 为 `None`
 //!   时整个键被省略（`skip_serializing_if`）。
-//! - 改 29 项表中任何 `name` / `description` / `argument_hint` 都会让
+//! - 改 30 项表中任何 `name` / `description` / `argument_hint` 都会让
 //!   `crates/kiana-core/tests/slash_commands.rs` 与 fixture 的逐项对比失败。
 
 use std::sync::LazyLock;
@@ -99,13 +99,13 @@ fn command_with_hint(name: &str, description: &str, hint: &str) -> BuiltinSlashC
     }
 }
 
-/// 内置斜杠命令（29 项，顺序即 UI 顺序）。TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
+/// 内置斜杠命令（30 项，顺序即 UI 顺序）。TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
 ///
 /// `/diff` 展示自会话起点以来的工作区
 /// 改动，实现在 `kiana-interactive` 的 `commands/diff.rs`，排在 `session` 之后。
 /// `/config` 复用设置选择器，`/doctor` 实现在 `kiana-interactive` 的 `commands/doctor.rs`，
 /// 两者排在 `settings` 之后。`/plan` 排在 `hotkeys` 之后，`/memory` 排在 `compact`
-/// 之后。其余条目保持 TS 顺序。
+/// 之后，`/fast` 紧跟 `/memory`。其余条目保持 TS 顺序。
 ///
 /// `LazyLock`：`quit` 的描述由 `format!` 在运行期分配 `String`（[`crate::config::APP_NAME`]
 /// 是编译期常量，但拼接结果无法放进 const/static 初始化器）。
@@ -170,12 +170,13 @@ pub static BUILTIN_SLASH_COMMANDS: LazyLock<Vec<BuiltinSlashCommand>> = LazyLock
             "Show, edit, and rebuild persistent memory",
             "[status|list|show|edit|rebuild|audit]",
         ),
+        command_with_hint("fast", "Toggle or inspect fast mode", "[on|off]"),
         command("resume", "Resume a different session"),
         command(
             "reload",
             "Reload keybindings, extensions, skills, prompts, themes, and context files",
         ),
-        // 唯一在运行期拼描述的一项：`Quit ${APP_NAME}`（其余 28 项是固定文案）。
+        // 唯一在运行期拼描述的一项：`Quit ${APP_NAME}`（其余 29 项是固定文案）。
         command("quit", &format!("Quit {}", crate::config::APP_NAME)),
     ]
 });
@@ -193,7 +194,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_has_the_29_builtin_entries_in_order() {
+    fn table_has_the_30_builtin_entries_in_order() {
         let names: Vec<&str> = builtin_slash_commands()
             .iter()
             .map(|c| c.name.as_str())
@@ -227,6 +228,7 @@ mod tests {
                 "new",
                 "compact",
                 "memory",
+                "fast",
                 "resume",
                 "reload",
                 "quit",
@@ -251,6 +253,7 @@ mod tests {
                 ("plan", Some("[prompt|status|edit|approve|off]")),
                 ("login", Some("<provider>")),
                 ("memory", Some("[status|list|show|edit|rebuild|audit]")),
+                ("fast", Some("[on|off]")),
             ]
         );
     }

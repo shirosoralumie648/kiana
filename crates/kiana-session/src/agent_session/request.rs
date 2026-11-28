@@ -34,6 +34,29 @@ impl Core {
         self.agent.state().model
     }
 
+    pub(super) fn fast_mode_model(&self) -> Option<Model> {
+        let fallback = lock(&self.fallback_turn).model.clone();
+        fallback.or_else(|| self.limits_model())
+    }
+
+    pub(super) fn prepare_fast_mode_request(
+        &self,
+        model: &Model,
+        options: &mut kiana_ai::types::SimpleStreamOptions,
+    ) -> Option<Arc<Mutex<Option<kiana_ai::types::ProviderResponse>>>> {
+        let effective = lock(&self.fast_mode).is_effective_for(model);
+        set_fast_mode_request_option(options, effective);
+        let request = effective.then(|| fast_mode::FastModeRequest {
+            model: model.clone(),
+            response: Arc::new(Mutex::new(None)),
+        });
+        let response = request
+            .as_ref()
+            .map(|request| Arc::clone(&request.response));
+        *lock(&self.last_fast_mode_request) = request;
+        response
+    }
+
     pub(super) fn routed_model(&self) -> Option<RoutedModel> {
         let model = self.current_model()?;
         if !is_virtual_model(&model) {
@@ -302,6 +325,7 @@ impl Core {
         previous_prepare: Option<kiana_agent_core::types::PrepareRequestFn>,
         current_model: fn(&Self) -> Option<Model>,
     ) -> Option<kiana_agent_core::types::AgentRequestUpdate> {
+        lock(&self.last_fast_mode_request).take();
         // P2：本请求必须先通过作用域门禁；失败时零 provider 请求。
         self.refresh_work_scope().await;
         if let Err(error) = self.check_work_scope() {
@@ -390,13 +414,20 @@ impl Core {
         let (previous, mut context, projection, mut scoped, model, thinking_level, failed) =
             prepare(request.context, signal.clone(), failed).await;
         let on_fallback = fallback_model.is_some();
-        let Some(model) = fallback_model.or(model) else {
-            return previous;
-        };
-        let thinking_level = if on_fallback {
-            kiana_ai::models::thinking::clamp_thinking_level(&model, thinking_level)
-        } else {
-            thinking_level
+        let fast_retry = lock(&self.fast_mode_retry).take();
+        let (model, thinking_level) = match fast_retry {
+            Some((model, level)) => (model, level.unwrap_or(thinking_level)),
+            None => {
+                let Some(model) = fallback_model.or(model) else {
+                    return previous;
+                };
+                let thinking_level = if on_fallback {
+                    kiana_ai::models::thinking::clamp_thinking_level(&model, thinking_level)
+                } else {
+                    thinking_level
+                };
+                (model, thinking_level)
+            }
         };
         if !is_virtual_model(&model) {
             // 先做窗口预检/压缩，再附加一次性 hook/recovery/work context：压缩后的
@@ -579,6 +610,20 @@ impl Core {
         };
         self.attach_pending_memory_overlays(&mut next);
         next
+    }
+}
+
+pub(crate) fn set_fast_mode_request_option(
+    options: &mut kiana_ai::types::SimpleStreamOptions,
+    effective: bool,
+) {
+    if effective {
+        options
+            .base
+            .extra
+            .insert("fastMode".into(), JsonValue::Bool(true));
+    } else {
+        options.base.extra.shift_remove("fastMode");
     }
 }
 

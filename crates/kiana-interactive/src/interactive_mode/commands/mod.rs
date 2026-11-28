@@ -53,6 +53,7 @@ mod copy_code;
 pub mod diff;
 pub mod doctor;
 pub mod export_import_share;
+pub mod fast;
 mod hooks;
 pub mod mcp;
 pub mod memory;
@@ -1050,6 +1051,13 @@ impl InteractiveMode {
             tokio::task::spawn_local(async move {
                 mode.handle_memory_command(argument).await;
             });
+            self.clear_editor();
+            return;
+        }
+        if let Some(args) = text.strip_prefix("/fast")
+            && (args.is_empty() || args.starts_with(char::is_whitespace))
+        {
+            self.handle_fast_command(js_trim(args));
             self.clear_editor();
             return;
         }

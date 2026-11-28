@@ -94,6 +94,9 @@ impl Core {
         self.omit_context_entries(targets.into_iter().rev())?;
         lock(&self.pending_tool_names).clear();
         let switched = FallbackSwitch::new(&from, &candidate);
+        let fast_mode_warning = (lock(&self.fast_mode).is_effective_for(&from)
+            && !fast_mode::model_supports_fast_mode(&candidate))
+        .then(|| format!("Fast mode disabled: {} does not support it", candidate.name));
         {
             let mut turn = lock(&self.fallback_turn);
             turn.cutoff = self.with_session(|manager| manager.get_leaf_id().map(str::to_owned));
@@ -110,6 +113,9 @@ impl Core {
             warning: switched.warning.clone(),
         });
         self.emit_fallback_warning(switched.warning);
+        if let Some(warning) = fast_mode_warning {
+            self.emit_fast_mode_warning(warning);
+        }
         Ok(true)
     }
 
@@ -149,6 +155,9 @@ impl Core {
         let Some(message) = message else {
             return Ok(self.agent.has_queued_messages());
         };
+        if let Some(retry) = self.retry_fast_mode_error(&message).await? {
+            return Ok(retry);
+        }
         if self.apply_fallback_model(&message).await? {
             return Ok(!self.agent_run_abort_requested.load(Ordering::SeqCst));
         }

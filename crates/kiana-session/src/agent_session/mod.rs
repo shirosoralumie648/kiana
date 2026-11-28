@@ -598,6 +598,9 @@ pub(crate) struct Core {
     retry_attempt: AtomicU64,
     fallback_models_override: Mutex<Option<Vec<String>>>,
     fallback_turn: Mutex<post_run::FallbackTurn>,
+    fast_mode: Mutex<kiana_ai::api::fast_mode::FastModeRuntime>,
+    last_fast_mode_request: Mutex<Option<fast_mode::FastModeRequest>>,
+    fast_mode_retry: Mutex<Option<(Model, Option<ModelThinkingLevel>)>>,
     /// 当前 run 内的 turn 序号，扩展的 `turn_start`/`turn_end` 事件使用。
     turn_index: AtomicU64,
 
@@ -739,7 +742,7 @@ pub(crate) struct Core {
     /// `message_start` 时为 toolResult 算好的替换消息（`nestedCalls` + 合并 usage），
     /// 等 `message_end` 把消息放进 agent state 后再应用；按 `tool_call_id` 索引。
     nested_result_replacements: Mutex<HashMap<String, ToolResultMessage>>,
-    self_ref: Mutex<Weak<Core>>,
+    self_ref: Arc<Mutex<Weak<Core>>>,
     registry_id: AtomicU64,
     /// 子代理复用的“原始”流函数（尚未套本会话的 attestation / request-policy 包装）。
     ///
@@ -827,6 +830,7 @@ mod core_init;
 mod core_model;
 mod extension_api;
 pub mod fallback_models;
+pub mod fast_mode;
 mod hook_runtime;
 use hook_runtime::{HookRuntime, SessionEventListeners, build_hook_runner, dispatch_session_event};
 mod hooks;
@@ -846,6 +850,7 @@ pub use plan_state::{PlanStep, PlanStepStatus};
 mod post_run;
 mod recovery_api;
 mod request;
+pub(crate) use request::set_fast_mode_request_option;
 mod run;
 mod session_admin;
 mod session_controls;

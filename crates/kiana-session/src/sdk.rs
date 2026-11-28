@@ -70,6 +70,7 @@ use kiana_agent_core::agent::{Agent, AgentInitialState, AgentOptions};
 use kiana_agent_core::budget::{BudgetConfig, budget_handle};
 use kiana_agent_core::loop_guard::LoopGuardHandle;
 use kiana_agent_core::types::{AgentMessage, StreamFn};
+use kiana_ai::api::fast_mode::model_supports_fast_mode;
 use kiana_ai::models::thinking::clamp_thinking_level;
 use kiana_ai::types::{
     Message, Model, ModelThinkingLevel, ProviderHeaders, SimpleStreamOptions, TextContent,
@@ -108,9 +109,10 @@ use kiana_session_core::session_manager::{SessionEntry, SessionManager};
 use kiana_session_core::virtual_models::get_branch_selection;
 use serde_json::Value;
 
+use crate::agent_session::fast_mode::ORIGINAL_FAST_MODE_FETCH;
 use crate::agent_session::{
     AgentSession, AgentSessionConfig, Core, ScopedModel, load_session_effective_env,
-    session_auth_context,
+    session_auth_context, set_fast_mode_request_option,
 };
 use crate::continuity::ContinuityOptions;
 
@@ -763,7 +765,8 @@ pub(crate) async fn create_agent_session_with_env(
         let cache_warmer = stream_cache_warmer.clone();
         let agent_ref = Arc::clone(&stream_agent_ref);
         Box::pin(async move {
-            let request_options = build_request_options(&settings_manager, &runner_ref, options)?;
+            let request_options =
+                build_request_options(&settings_manager, &runner_ref, &model, options)?;
             if session_matches {
                 let agent = agent_ref
                     .get()
@@ -783,11 +786,15 @@ pub(crate) async fn create_agent_session_with_env(
                         )
                     })
                 });
+                let mut warm_options = request_options.duplicate();
+                if let Ok(fetch) = ORIGINAL_FAST_MODE_FETCH.try_with(Clone::clone) {
+                    warm_options.base.base.fetch = fetch;
+                }
                 cache_warmer.start(
                     CacheWarmRequest {
                         model: model.clone(),
                         context: context.as_context().clone(),
-                        options: request_options.duplicate(),
+                        options: warm_options,
                     },
                     is_current,
                 );
@@ -1238,9 +1245,13 @@ fn cache_context_is_current(
 fn build_request_options(
     settings_manager: &SettingsManager,
     extension_runner_ref: &Arc<Mutex<Option<Arc<ExtensionRunner>>>>,
+    model: &Model,
     options: Option<SimpleStreamOptions>,
 ) -> Result<kiana_ai::models::ModelsSimpleStreamOptions, kiana_ai::AiError> {
     let mut base = options.unwrap_or_default();
+    let fast_mode = base.base.extra.get("fastMode") == Some(&Value::Bool(true))
+        && model_supports_fast_mode(model);
+    set_fast_mode_request_option(&mut base, fast_mode);
     let provider_retry_settings = settings_manager.get_provider_retry_settings();
     let http_idle_timeout_ms = settings_manager
         .get_http_idle_timeout_ms()
@@ -1416,8 +1427,13 @@ mod tests {
         let settings_manager = in_memory_settings(serde_json::json!({ "httpIdleTimeoutMs": 1234 }));
         let mut request = SimpleStreamOptions::default();
         request.base.timeout_ms = Some(0);
-        let built = build_request_options(&settings_manager, &no_runner(), Some(request))
-            .expect("request options");
+        let built = build_request_options(
+            &settings_manager,
+            &no_runner(),
+            &Model::default(),
+            Some(request),
+        )
+        .expect("request options");
         assert_eq!(built.base.base.timeout_ms, Some(0));
     }
 
@@ -1429,8 +1445,13 @@ mod tests {
             in_memory_settings(serde_json::json!({ "websocketConnectTimeoutMs": 1234 }));
         let mut request = SimpleStreamOptions::default();
         request.base.websocket_connect_timeout_ms = Some(0);
-        let built = build_request_options(&settings_manager, &no_runner(), Some(request))
-            .expect("request options");
+        let built = build_request_options(
+            &settings_manager,
+            &no_runner(),
+            &Model::default(),
+            Some(request),
+        )
+        .expect("request options");
         assert_eq!(built.base.base.websocket_connect_timeout_ms, Some(0));
     }
 
@@ -1442,8 +1463,13 @@ mod tests {
             .base
             .extra
             .insert("textVerbosity".into(), Value::String("low".into()));
-        let built = build_request_options(&settings_manager, &no_runner(), Some(request))
-            .expect("request options");
+        let built = build_request_options(
+            &settings_manager,
+            &no_runner(),
+            &Model::default(),
+            Some(request),
+        )
+        .expect("request options");
         assert_eq!(built.base.base.extra["textVerbosity"], "low");
     }
 }

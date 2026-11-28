@@ -145,6 +145,7 @@ impl Core {
             Arc::new(Mutex::new(None));
         let last_context_error: Arc<Mutex<Option<crate::work_context::ContextScopeError>>> =
             Arc::new(Mutex::new(None));
+        let self_ref = Arc::new(Mutex::new(Weak::new()));
         // P3：审批等待者与默认 TTL；Broker 请求在 Core 上登记等待者，决定由
         // `decide_approval` 持久化后唤醒。
         let approval_waiters: crate::approval_broker::ApprovalWaiters =
@@ -154,7 +155,10 @@ impl Core {
         // policy；SDK/嵌入方传入的自定义 stream_fn 没有，需要在这里统一应用。两条路径
         // 都必须经过同一套能力门/预检/输出预算，不能靠调用方自觉。
         let standard_stream_function = wrap_stream_with_session_policy(
-            reject_cancelled_stream(Arc::clone(&original_stream)),
+            reject_cancelled_stream(fast_mode::wrap_stream(
+                Arc::clone(&original_stream),
+                Arc::clone(&self_ref),
+            )),
             !builtin_stream_function,
             Arc::clone(&pending_stream_error),
             Arc::clone(&pending_attestations),
@@ -176,6 +180,7 @@ impl Core {
             let guard_subagent_stream = Arc::clone(&subagent_original_stream_function);
             let guard_subagent_builtin = Arc::clone(&subagent_stream_is_builtin);
             let guard_original_stream = Arc::clone(&original_stream);
+            let guard_self_ref = Arc::clone(&self_ref);
             agent.set_stream_function_guard(Some(Arc::new(move |replacement: StreamFn| {
                 if Arc::ptr_eq(&replacement, &guard_standard) {
                     *lock(&guard_class) = None;
@@ -190,7 +195,10 @@ impl Core {
                 *lock(&guard_subagent_stream) = Arc::clone(&replacement);
                 guard_subagent_builtin.store(builtin, Ordering::SeqCst);
                 wrap_stream_with_session_policy(
-                    reject_cancelled_stream(replacement),
+                    reject_cancelled_stream(fast_mode::wrap_stream(
+                        replacement,
+                        Arc::clone(&guard_self_ref),
+                    )),
                     !builtin,
                     Arc::clone(&guard_error),
                     Arc::clone(&guard_attestations),
@@ -355,6 +363,10 @@ impl Core {
             session_override: Mutex::new(None),
             snapshot,
             shell_snapshot: OnceLock::new(),
+            fast_mode: Mutex::new(fast_mode::FastModeRuntime::new(
+                settings_manager.get_fast_mode(),
+                settings_manager.get_fast_mode_per_session_opt_in(),
+            )),
             settings_manager,
             model_runtime,
             cache_warmer,
@@ -429,6 +441,8 @@ impl Core {
             retry_attempt: AtomicU64::new(0),
             fallback_models_override: Mutex::new(None),
             fallback_turn: Mutex::default(),
+            last_fast_mode_request: Mutex::default(),
+            fast_mode_retry: Mutex::default(),
             turn_index: AtomicU64::new(0),
             idle_wait: Mutex::new(Vec::new()),
             last_queue_update: Mutex::new((Vec::new(), Vec::new())),
@@ -481,7 +495,7 @@ impl Core {
             run_system_prompt_options: Mutex::new(None),
             nested_tool_calls: Mutex::new(None),
             nested_result_replacements: Mutex::new(HashMap::new()),
-            self_ref: Mutex::new(Weak::new()),
+            self_ref,
             registry_id: AtomicU64::new(0),
             subagent_original_stream_function,
             subagent_stream_is_builtin,
@@ -889,7 +903,7 @@ impl Core {
                 let digest = crate::work_context::wire_digest(&context.as_context().messages);
                 core.push_attestation_from_digest(purpose, digest);
             }
-            inner(model, context, options)
+            Box::pin(fast_mode::INTERNAL_REQUEST.scope((), inner(model, context, options)))
         })
     }
 
@@ -985,9 +999,21 @@ impl Core {
         self.runner().expect("extension runner is installed")
     }
 
-    pub(super) fn emit(&self, event: AgentSessionEvent) {
+    pub(super) fn emit(&self, mut event: AgentSessionEvent) {
+        if let AgentSessionEvent::AgentEnd {
+            messages,
+            will_retry,
+        } = &mut event
+            && !*will_retry
+            && !self.agent_run_abort_requested.load(Ordering::SeqCst)
+            && let Some(message) = messages.iter().rev().find_map(as_assistant)
+        {
+            *will_retry = self.will_retry_fast_mode(message);
+        }
         if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
             *lock(&self.fallback_turn) = post_run::FallbackTurn::default();
+            lock(&self.last_fast_mode_request).take();
+            lock(&self.fast_mode_retry).take();
         }
         dispatch_session_event(&self.event_listeners, event);
     }

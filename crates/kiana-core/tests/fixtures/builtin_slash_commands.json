@@ -111,6 +111,11 @@
   "argumentHint": "[status|list|show|edit|rebuild|audit]"
  },
  {
+  "name": "fast",
+  "description": "Toggle or inspect fast mode",
+  "argumentHint": "[on|off]"
+ },
+ {
   "name": "resume",
   "description": "Resume a different session"
  },
