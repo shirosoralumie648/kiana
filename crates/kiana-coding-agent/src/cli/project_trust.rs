@@ -9,14 +9,11 @@
 //! - [`kiana_config::trust::project_trust::ProjectTrustContext`]：给
 //!   [`resolve_project_trusted`](kiana_config::trust::project_trust::resolve_project_trusted)
 //!   的决策逻辑用，只有 `has_ui` + `Option<Arc<dyn ProjectTrustUi>>`，trait 的 `select`
-//!   返回 `Send` future。
+//!   返回可在当前线程上等待的 `!Send` future。
 //!
 //! [`create_project_trust_context_views`] 从同一组选项同时构造两份视图：
 //! 扩展视图供 `emit_project_trust_event` 使用，kiana-config 视图由
-//! [`ProjectTrustAdapter`] 把 `select` 转发回扩展视图的回调。适配器把 `!Send` 的
-//! [`LocalBoxFuture`](kiana_ext_api::LocalBoxFuture) 包成 `Send`：所有调用都发生在同一个 UI 线程（`LocalSet`）上，
-//! `Send` 只是 `async_trait` 的签名要求（与 `kiana-interactive` 的 `SendOverlayOptions`
-//! 同一理由）。
+//! [`ProjectTrustAdapter`] 把 `select` 转发回扩展视图的回调，并在当前线程上等待结果。
 //!
 //! # 执行流程
 //! 1. [`create_project_trust_context`] 用一份 [`ProjectTrustOptions`] 构造四个 UI 回调；
@@ -30,9 +27,7 @@
 //!
 //! # 注意事项
 //! - 对话框每次都通过 `show_startup_selector`/`show_startup_input` 新建并销毁一个启动期
-//!   TUI，因此调用方必须在 `LocalSet` 上执行（TUI 基于 `Rc`）；
-//!   `ProjectTrustEmitterAdapter` 的 `unsafe impl Send/Sync` 只是 trait 签名适配，
-//!   不构成并发保证。
+//!   TUI，因此调用方必须在 `LocalSet` 上执行（TUI 基于 `Rc`）。
 //! - `notify` 在交互模式下是 no-op（由 TUI 自己展示），非交互模式按 `NotifyKind` 染色写
 //!   stderr。
 //! - `config` 视图的 `ui` 恒为 `Some`；`has_ui == false` 时由 kiana-config 的决策逻辑先
@@ -40,10 +35,7 @@
 //!
 //! TS 源：`packages/coding-agent/src/cli/project-trust.ts`、`spec/ca-cli.md` §2.16 / §5.4。
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use kiana_config::settings::SettingsManager;
@@ -281,37 +273,6 @@ pub fn create_project_trust_context(options: ProjectTrustOptions) -> ExtProjectT
     }
 }
 
-/// 把 `!Send` 的 [`kiana_ext_api::LocalBoxFuture`] 包装成 `Send`。
-///
-/// SAFETY: 值只在创建它的 UI 线程（`LocalSet`）上被 poll；`Send` 仅用于满足
-/// `async_trait` 的签名。调用方（[`ProjectTrustAdapter`]）从不把 future 交给其它线程。
-struct SendLocalFuture<T>(kiana_ext_api::LocalBoxFuture<'static, T>);
-
-// SAFETY: 见上；所有 poll 都发生在创建 future 的同一线程。
-unsafe impl<T> Send for SendLocalFuture<T> {}
-
-impl<T> Future for SendLocalFuture<T> {
-    type Output = T;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        self.0.as_mut().poll(cx)
-    }
-}
-
-/// 把任意 `!Send` future 包装成 `Send`（只在 UI 线程 poll）。
-struct SendFuture<F>(F);
-
-// SAFETY: 与 [`SendLocalFuture`] 相同：future 只在创建它的 UI 线程上被 poll。
-unsafe impl<F> Send for SendFuture<F> {}
-
-impl<F: Future + Unpin> Future for SendFuture<F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        Pin::new(&mut self.0).poll(cx)
-    }
-}
-
 /// kiana-config 侧 [`ProjectTrustUi`](ConfigProjectTrustUi) 的适配器：`select` 转发到扩展视图。
 ///
 /// kiana-config 的 trait 只有 `select`；`confirm`/`input`/`notify` 不参与它的
@@ -327,12 +288,10 @@ impl ProjectTrustAdapter {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ConfigProjectTrustUi for ProjectTrustAdapter {
     async fn select(&self, title: &str, options: Vec<String>) -> Option<String> {
-        // `SendLocalFuture` 把扩展回调的 `!Send` future 适配成 trait 要求的 `Send` future；
-        // 实际 poll 仍发生在当前 UI 线程。
-        SendLocalFuture((self.ui.select)(title.to_string(), options, None)).await
+        (self.ui.select)(title.to_string(), options, None).await
     }
 }
 
@@ -380,15 +339,6 @@ pub struct ProjectTrustEmitterAdapter {
     context: ExtProjectTrustContext,
 }
 
-// SAFETY: kiana-config 的 [`ProjectTrustEmitter`] 要求 `Send + Sync`，但
-// [`LoadExtensionsResult`] 持有 rquickjs 的单线程值（`Rc`/裸指针）。与 TS 一样，项目信任
-// 只在同一个 UI 线程（`LocalSet`）上评估：adapter 在调用线程创建、在调用线程被 poll，
-// 从不跨线程移动。`Send + Sync` 只是 trait 的签名要求（同 `kiana-interactive` 的
-// `SendOverlayOptions`）。
-unsafe impl Send for ProjectTrustEmitterAdapter {}
-// SAFETY: 见上。
-unsafe impl Sync for ProjectTrustEmitterAdapter {}
-
 impl ProjectTrustEmitterAdapter {
     /// 构造：`result` 是预信任阶段加载的扩展，`context` 来自
     /// [`create_project_trust_context_views`] 的 `extension`。
@@ -397,7 +347,7 @@ impl ProjectTrustEmitterAdapter {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ProjectTrustEmitter for ProjectTrustEmitterAdapter {
     async fn emit_project_trust(
         &self,
@@ -407,16 +357,14 @@ impl ProjectTrustEmitter for ProjectTrustEmitterAdapter {
         if self.result.extensions.is_empty() {
             return EmitProjectTrustResult::default();
         }
-        let outcome = SendFuture(Box::pin(
-            kiana_extensions::project_trust::emit_project_trust_event(
-                &self.result,
-                kiana_ext_api::events::ProjectTrustEvent {
-                    event_type: ProjectTrustEventType::ProjectTrust,
-                    cwd: event.cwd,
-                },
-                self.context.clone(),
-            ),
-        ))
+        let outcome = kiana_extensions::project_trust::emit_project_trust_event(
+            &self.result,
+            kiana_ext_api::events::ProjectTrustEvent {
+                event_type: ProjectTrustEventType::ProjectTrust,
+                cwd: event.cwd,
+            },
+            self.context.clone(),
+        )
         .await;
         EmitProjectTrustResult {
             result: outcome.result.map(|result| ProjectTrustEventOutcome {

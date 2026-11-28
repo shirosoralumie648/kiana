@@ -9,9 +9,7 @@
 //!   `tokio::spawn` + 代际计数复刻（`spec/ca-resources.md` §2.15、§8.4 第 13 条）；
 //! - watcher 用 `notify`（`kiana_core::fs_watch`），WSL `/mnt/[a-z]` 走 1s 轮询（`watchFile` 等价物）。
 //!
-//! `getExtensionStatuses` 在 TS 返回实时引用；这里把状态表放在 `&self` 可直接借出的字段里，
-//! 因此修改状态的 setter 也接收 `&self`，通过 `UnsafeCell` 写入；调用方必须保证读写都在
-//! UI 线程（见 `unsafe impl Sync` 的说明）。
+//! 扩展状态表由互斥锁保护。读操作在锁内按插入顺序复制状态，调用方持有独立快照。
 //!
 //! # 这个文件解决什么问题
 //! `kiana-interactive` 的 footer 要显示“当前 git 分支”，扩展还能通过 `ctx.ui.setStatus`
@@ -38,7 +36,6 @@
 //! - 后台任务通过代际计数（`refresh_generation` / `retry_generation`）识别“已被取消”的
 //!   定时器；`dispose` 只标记 `disposed` 并 abort 轮询任务，不 join 已经 spawn 的去抖/
 //!   刷新任务，它们醒来后自行返回。
-//! - 状态表与 `UnsafeCell` 的线程约束见 `FooterDataProvider::statuses` 字段文档。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -334,7 +331,7 @@ struct Shared {
 
 /// 取共享状态锁；锁中毒时恢复内层数据（与仓库其它模块一致），避免一次 panic 让 footer
 /// 永久不可用。
-fn lock(shared: &Arc<Mutex<Shared>>) -> std::sync::MutexGuard<'_, Shared> {
+fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -360,19 +357,12 @@ fn fallback_handle() -> tokio::runtime::Handle {
 ///
 /// TS: `footer-data-provider.ts#FooterDataProvider`。
 pub struct FooterDataProvider {
-    /// 扩展状态（TS 的可变 `Map`）。TS 的 UI 是单线程的，状态只在 UI 线程读写；
-    /// `ReadonlyFooterDataProvider` 需要 `Sync` 以便交给扩展工厂，因此用 `UnsafeCell`
-    /// 提供与 TS 相同的“共享引用可变”语义（见下方 `unsafe impl Sync` 的说明）。
-    statuses: std::cell::UnsafeCell<IndexMap<String, String>>,
+    statuses: Mutex<IndexMap<String, String>>,
     /// 有可用模型的 provider 数；footer 渲染线程与扩展查询都可能读，所以用原子。
     available_provider_count: AtomicUsize,
     shared: Arc<Mutex<Shared>>,
     handle: tokio::runtime::Handle,
 }
-
-// SAFETY: `statuses` 是 `UnsafeCell`，但只在 UI 线程读写（TS 的单线程 UI 语义）。
-// 其余字段本身满足 `Send + Sync`（`Shared` 用 `Mutex`，计数是原子）。
-unsafe impl Sync for FooterDataProvider {}
 
 impl FooterDataProvider {
     /// 构造并启动 git watcher。TS: `new FooterDataProvider(cwd)`。
@@ -384,7 +374,7 @@ impl FooterDataProvider {
         let handle = tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback_handle());
         let cwd = cwd.into();
         let provider = FooterDataProvider {
-            statuses: std::cell::UnsafeCell::new(IndexMap::new()),
+            statuses: Mutex::new(IndexMap::new()),
             available_provider_count: AtomicUsize::new(0),
             shared: Arc::new(Mutex::new(Shared::default())),
             handle,
@@ -413,10 +403,9 @@ impl FooterDataProvider {
         shared.cached_branch.clone().flatten()
     }
 
-    /// 扩展状态文本（实时引用，插入序）。TS: `getExtensionStatuses`。
-    pub fn get_extension_statuses(&self) -> &IndexMap<String, String> {
-        // SAFETY: 状态只由 UI 线程写入；读取发生在同一线程的渲染/工厂调用里。
-        unsafe { &*self.statuses.get() }
+    /// 扩展状态文本的快照，保留插入顺序。TS: `getExtensionStatuses`。
+    pub fn get_extension_statuses(&self) -> IndexMap<String, String> {
+        lock(&self.statuses).clone()
     }
 
     /// 订阅 git 分支变化；返回退订闭包。TS: `onBranchChange`。
@@ -442,13 +431,9 @@ impl FooterDataProvider {
 
     /// 设置扩展状态（`None` 删除）。TS: `setExtensionStatus`。
     ///
-    /// 签名用 `&self`（TS 的字段可变）：宿主与 footer 共享同一个 `Arc<FooterDataProvider>`，
-    /// 无法取得 `&mut`。见字段注释的线程约束。
-    ///
     /// `Some("")` 会保留一个空字符串状态，并不等于删除；删除必须传 `None`。
     pub fn set_extension_status(&self, key: &str, text: Option<&str>) {
-        // SAFETY: 见字段注释；只由 UI 线程调用。
-        let statuses = unsafe { &mut *self.statuses.get() };
+        let mut statuses = lock(&self.statuses);
         match text {
             Some(text) => {
                 statuses.insert(key.to_string(), text.to_string());
@@ -461,8 +446,7 @@ impl FooterDataProvider {
 
     /// 清空扩展状态。TS: `clearExtensionStatuses`。
     pub fn clear_extension_statuses(&self) {
-        // SAFETY: 见字段注释；只由 UI 线程调用。
-        unsafe { &mut *self.statuses.get() }.clear();
+        lock(&self.statuses).clear();
     }
 
     /// 可用 provider 数。TS: `getAvailableProviderCount`。
@@ -556,7 +540,7 @@ impl kiana_ext_api::ui::ReadonlyFooterDataProvider for FooterDataProvider {
         FooterDataProvider::get_git_branch(self)
     }
 
-    fn get_extension_statuses(&self) -> &IndexMap<String, String> {
+    fn get_extension_statuses(&self) -> IndexMap<String, String> {
         self.get_extension_statuses()
     }
 

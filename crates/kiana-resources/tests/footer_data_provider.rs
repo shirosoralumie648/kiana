@@ -5,7 +5,7 @@
 //! 去抖/重试用 `tokio::time::pause()` + `advance`（见 `ca-resources.md` §8.4 第 13 条）。
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Barrier, OnceLock};
 use std::time::Duration;
 
 use kiana_ext_api::ui::ReadonlyFooterDataProvider;
@@ -333,6 +333,41 @@ async fn read_only_trait_exposes_statuses_and_provider_count() {
     let trait_view: &dyn ReadonlyFooterDataProvider = &provider;
     assert_eq!(trait_view.get_available_provider_count(), 3);
     assert_eq!(trait_view.get_git_branch().as_deref(), Some("main"));
+    provider.dispose();
+}
+
+#[test]
+fn extension_status_snapshots_are_independent_during_concurrent_writes_and_clears() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let provider = FooterDataProvider::new(temp.path().to_string_lossy().into_owned());
+    provider.set_extension_status("initial", Some("initial"));
+    let initial_snapshot = provider.get_extension_statuses();
+    let keys = ["a", "b", "c", "d"];
+    let start = Barrier::new(keys.len());
+
+    std::thread::scope(|scope| {
+        for key in keys {
+            let provider = &provider;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..256 {
+                    provider.set_extension_status(key, Some(key));
+                    for (status_key, text) in provider.get_extension_statuses() {
+                        assert_eq!(status_key, text);
+                    }
+                    provider.clear_extension_statuses();
+                }
+            });
+        }
+    });
+
+    assert!(provider.get_extension_statuses().is_empty());
+    assert_eq!(initial_snapshot.len(), 1);
+    assert_eq!(
+        initial_snapshot.get("initial").map(String::as_str),
+        Some("initial")
+    );
     provider.dispose();
 }
 

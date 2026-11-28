@@ -141,8 +141,8 @@ impl ReadonlyFooterDataProvider for FakeFooterData {
     fn get_git_branch(&self) -> Option<String> {
         Some("main".to_owned())
     }
-    fn get_extension_statuses(&self) -> &indexmap::IndexMap<String, String> {
-        &self.statuses
+    fn get_extension_statuses(&self) -> indexmap::IndexMap<String, String> {
+        self.statuses.clone()
     }
     fn get_available_provider_count(&self) -> usize {
         3
@@ -153,24 +153,17 @@ impl ReadonlyFooterDataProvider for FakeFooterData {
 }
 
 /// 可变的 footer 数据（模拟 `setStatus()` 之后同一个 `ReadonlyMap` 立即变化）。
-///
-/// `ReadonlyFooterDataProvider::get_extension_statuses` 返回 `&IndexMap`，只能靠内部可变性
-/// 模拟宿主更新；测试是单线程的，`UnsafeCell` + `unsafe impl Send/Sync` 足够。
 #[derive(Default)]
 struct LiveFooterData {
-    statuses: std::cell::UnsafeCell<indexmap::IndexMap<String, String>>,
+    statuses: Mutex<indexmap::IndexMap<String, String>>,
 }
-
-// SAFETY: 测试单线程访问；没有跨线程共享同一实例。
-unsafe impl Send for LiveFooterData {}
-unsafe impl Sync for LiveFooterData {}
 
 impl LiveFooterData {
     fn set(&self, key: &str, value: &str) {
-        // SAFETY: 见上（测试单线程）。
-        unsafe {
-            (*self.statuses.get()).insert(key.to_owned(), value.to_owned());
-        }
+        self.statuses
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), value.to_owned());
     }
 }
 
@@ -178,9 +171,8 @@ impl ReadonlyFooterDataProvider for LiveFooterData {
     fn get_git_branch(&self) -> Option<String> {
         Some("main".to_owned())
     }
-    fn get_extension_statuses(&self) -> &indexmap::IndexMap<String, String> {
-        // SAFETY: 见上（测试单线程）。
-        unsafe { &*self.statuses.get() }
+    fn get_extension_statuses(&self) -> indexmap::IndexMap<String, String> {
+        self.statuses.lock().unwrap().clone()
     }
     fn get_available_provider_count(&self) -> usize {
         0
@@ -197,10 +189,8 @@ impl ReadonlyFooterDataProvider for NoRepoFooterData {
     fn get_git_branch(&self) -> Option<String> {
         None
     }
-    fn get_extension_statuses(&self) -> &indexmap::IndexMap<String, String> {
-        static EMPTY: std::sync::LazyLock<indexmap::IndexMap<String, String>> =
-            std::sync::LazyLock::new(indexmap::IndexMap::new);
-        &EMPTY
+    fn get_extension_statuses(&self) -> indexmap::IndexMap<String, String> {
+        indexmap::IndexMap::new()
     }
     fn get_available_provider_count(&self) -> usize {
         0

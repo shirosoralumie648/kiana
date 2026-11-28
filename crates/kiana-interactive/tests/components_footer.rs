@@ -152,8 +152,8 @@ impl ReadonlyFooterDataProvider for MockFooterData {
         self.branch.clone()
     }
 
-    fn get_extension_statuses(&self) -> &IndexMap<String, String> {
-        &self.statuses
+    fn get_extension_statuses(&self) -> IndexMap<String, String> {
+        self.statuses.clone()
     }
 
     fn get_available_provider_count(&self) -> usize {

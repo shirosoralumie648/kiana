@@ -50,8 +50,8 @@
 //!   不要把它交给 `tokio::spawn`（编译期即要求 `Send`）。
 //! - [`ExtensionUiContext::theme`] 返回借用 `&Theme` 而不是 `Arc<Theme>`：实现必须保证该
 //!   引用在借用期内有效。三个生产实现都把用到的 `Arc` 存入进程级历史表。
-//! - [`ReadonlyFooterDataProvider::get_extension_statuses`] 返回实时 map 的引用（不是快照），
-//!   因此实现需要内部可变性；`kiana-resources` 用 `UnsafeCell`，写操作限定在 UI 线程。
+//! - [`ReadonlyFooterDataProvider::get_extension_statuses`] 返回当前扩展状态的独立快照，
+//!   JS 的只读状态表在每次读取时取得新快照。
 //! - 这些类型被 `kiana-tools`/`kiana-extensions`/`kiana-interactive`/`kiana-rpc-print`/
 //!   `kiana-session` 等直接依赖，而本 crate 是扩展公开 API 的唯一权威定义位置（crate 根
 //!   文档）；改动签名会同时波及 Rust 实现与 JS 桥。
@@ -782,12 +782,8 @@ pub trait ReadonlyFooterDataProvider: Send + Sync {
     /// 字面量 `"detached"`（`footer-data-provider.ts:126/245/247/260/263`）。
     fn get_git_branch(&self) -> Option<String>;
 
-    /// 通过 `ctx.ui.setStatus()` 设置的扩展状态文本。
-    ///
-    /// TS 返回**实时**的 `ReadonlyMap`（不是快照），因此这里返回引用。返回引用意味着实现
-    /// 需要内部可变性：`kiana-resources::FooterDataProvider` 把表放在 `UnsafeCell` 中，
-    /// 写操作限定在 UI 线程（trait 本身只含只读方法）。
-    fn get_extension_statuses(&self) -> &IndexMap<String, String>;
+    /// 通过 `ctx.ui.setStatus()` 设置的扩展状态文本，按插入顺序返回独立快照。
+    fn get_extension_statuses(&self) -> IndexMap<String, String>;
 
     /// 有可用模型的 provider 数量（footer 展示用）。
     fn get_available_provider_count(&self) -> usize;

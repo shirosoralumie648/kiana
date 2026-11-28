@@ -4573,13 +4573,7 @@ impl JsFooterStatuses {
     fn snapshot(&self) -> Vec<(String, String)> {
         self.provider
             .as_ref()
-            .map(|provider| {
-                provider
-                    .get_extension_statuses()
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect()
-            })
+            .map(|provider| provider.get_extension_statuses().into_iter().collect())
             .unwrap_or_default()
     }
 }

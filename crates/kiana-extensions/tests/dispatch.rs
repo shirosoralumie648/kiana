@@ -2522,6 +2522,113 @@ export default function(kiana) {
     .await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn user_bash_operations_drop_on_cancel_ignores_late_js_on_data() {
+    run_local(async {
+        let e2e = E2e::new();
+        let (runner, errors) = e2e
+            .runner(&[(
+                "ops_cancel",
+                r#"
+export default function(kiana) {
+  let savedOnData = null;
+  kiana.on("user_bash", () => ({
+    operations: {
+      async exec(command, _cwd, options) {
+        if (command === "cancel-me") {
+          savedOnData = options.onData;
+          options.onData(new TextEncoder().encode("before"));
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          options.onData(new TextEncoder().encode("after-timeout"));
+          return { exitCode: 0 };
+        }
+        if (savedOnData) {
+          savedOnData(new TextEncoder().encode("after-drop-replay"));
+        }
+        options.onData(new TextEncoder().encode("second-ok"));
+        return { exitCode: 0 };
+      },
+    },
+  }));
+}
+"#,
+            )])
+            .await;
+        let result = runner
+            .emit_user_bash(user_bash_event())
+            .await
+            .expect("user_bash")
+            .expect("operations");
+        let UserBashEventResult::Operations(operations) = result else {
+            panic!("expected operations");
+        };
+
+        let cancelled_chunks = Arc::new(Mutex::new(Vec::<u8>::new()));
+        {
+            let chunks_ref = Arc::clone(&cancelled_chunks);
+            let on_data = move |bytes: &[u8]| {
+                chunks_ref
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(bytes);
+            };
+            let timed_out = tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                operations.exec(
+                    "cancel-me",
+                    "/tmp",
+                    kiana_ext_api::tool_result::BashExecOptions {
+                        on_data: &on_data,
+                        signal: None,
+                        timeout: None,
+                        env: None,
+                        login: false,
+                    },
+                ),
+            )
+            .await;
+            assert!(timed_out.is_err(), "first exec should be dropped on timeout");
+        }
+        // 等原 JS 延迟回调和 `setTimeout` 触发，确认已注销登记不会再回调。
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let second_chunks = Mutex::new(Vec::<u8>::new());
+        let second_on_data = |bytes: &[u8]| {
+            second_chunks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(bytes);
+        };
+        let exec = operations
+            .exec(
+                "replay",
+                "/tmp",
+                kiana_ext_api::tool_result::BashExecOptions {
+                    on_data: &second_on_data,
+                    signal: None,
+                    timeout: None,
+                    env: None,
+                    login: false,
+                },
+            )
+            .await
+            .expect("second exec");
+        assert_eq!(exec.exit_code, Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&second_chunks.lock().unwrap()),
+            "second-ok"
+        );
+        let first_text =
+            String::from_utf8_lossy(&cancelled_chunks.lock().unwrap()).into_owned();
+        assert!(
+            !first_text.contains("after-timeout") && !first_text.contains("after-drop-replay"),
+            "late onData must be ignored after drop, got: {first_text:?}"
+        );
+        assert!(take_collected(&errors).is_empty());
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // project_trust：JS handler 的抛出 / null / 缺 trusted（TS 语义）
 // ---------------------------------------------------------------------------

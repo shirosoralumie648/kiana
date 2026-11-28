@@ -504,8 +504,8 @@ impl ReadonlyFooterDataProvider for MockFooter {
         Some("detached".to_string())
     }
 
-    fn get_extension_statuses(&self) -> &IndexMap<String, String> {
-        &self.statuses
+    fn get_extension_statuses(&self) -> IndexMap<String, String> {
+        self.statuses.clone()
     }
 
     fn get_available_provider_count(&self) -> usize {
@@ -524,14 +524,9 @@ fn readonly_footer_data_provider_contract() {
     });
 
     assert_eq!(footer.get_git_branch().as_deref(), Some("detached"));
-    assert_eq!(
-        footer
-            .get_extension_statuses()
-            .get("ext")
-            .map(String::as_str),
-        Some("ok")
-    );
-    // 返回实时引用：底层 map 变化后能看到。
+    let mut statuses = footer.get_extension_statuses();
+    assert_eq!(statuses.get("ext").map(String::as_str), Some("ok"));
+    statuses.clear();
     assert_eq!(footer.get_extension_statuses().len(), 1);
     assert_eq!(footer.get_available_provider_count(), 3);
 

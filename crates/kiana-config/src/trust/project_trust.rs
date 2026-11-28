@@ -119,16 +119,16 @@ pub struct EmitProjectTrustResult {
 // `async_trait` 生成的 boxed future 自带 `#[must_use]`；clippy 的 double_must_use 看不到宏内
 // 属性（与 kiana-ai 的 5 个 trait 相同），因此在这里显式关闭。
 #[allow(clippy::double_must_use)]
-#[async_trait]
-pub trait ProjectTrustEmitter: Send + Sync {
+#[async_trait(?Send)]
+pub trait ProjectTrustEmitter {
     /// `emitProjectTrustEvent(extensionsResult, event, context)`。
     async fn emit_project_trust(&self, event: ProjectTrustEvent) -> EmitProjectTrustResult;
 }
 
 /// `ctx.ui.select(title, items)`（TUI 适配层实现）。
 #[allow(clippy::double_must_use)]
-#[async_trait]
-pub trait ProjectTrustUi: Send + Sync {
+#[async_trait(?Send)]
+pub trait ProjectTrustUi {
     /// 返回被选中的选项标签；取消 → `None`。
     ///
     /// 调用方按**字符串逐字相等**在候选列表中反查选项，因此实现必须返回传入 `options` 中的

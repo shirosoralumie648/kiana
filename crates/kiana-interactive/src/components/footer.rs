@@ -866,11 +866,11 @@ impl Component for FooterComponent {
 
         let extension_statuses = self.footer_data.get_extension_statuses();
         if !extension_statuses.is_empty() {
-            let mut entries: Vec<(&String, &String)> = extension_statuses.iter().collect();
+            let mut entries: Vec<_> = extension_statuses.into_iter().collect();
             entries.sort_by(|(a, _), (b, _)| locale_compare(a, b));
             let status_line = entries
                 .into_iter()
-                .map(|(_, text)| sanitize_status_text(text))
+                .map(|(_, text)| sanitize_status_text(&text))
                 .collect::<Vec<String>>()
                 .join(" ");
             if self.translator.is_some() {

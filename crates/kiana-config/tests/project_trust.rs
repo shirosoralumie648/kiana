@@ -47,7 +47,7 @@ struct RecordingUi {
     calls: Mutex<Vec<(String, Vec<String>)>>,
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ProjectTrustUi for RecordingUi {
     async fn select(&self, title: &str, options: Vec<String>) -> Option<String> {
         self.calls
@@ -62,7 +62,7 @@ struct StaticEmitter {
     outcome: EmitProjectTrustResult,
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ProjectTrustEmitter for StaticEmitter {
     async fn emit_project_trust(&self, event: ProjectTrustEvent) -> EmitProjectTrustResult {
         assert!(!event.cwd.is_empty());
@@ -380,7 +380,7 @@ struct LockOnSelectUi {
     selected: Option<String>,
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ProjectTrustUi for LockOnSelectUi {
     async fn select(&self, _title: &str, _options: Vec<String>) -> Option<String> {
         fs::create_dir_all(&self.lock_path).expect("create lock dir");

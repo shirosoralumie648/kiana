@@ -2168,9 +2168,8 @@ thread_local! {
     static PROVIDER_ACTION_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     /// `project_trust` handler 的失败文本（`ProjectTrustHandler` 没有错误通道）。
     static PROJECT_TRUST_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// `user_bash` 的 `{ operations }` 里 `exec` 传递给 JS `onData` 的宿主回调
-    /// （id → `&dyn Fn(&[u8])` 的地址；只在对应 `exec` 的 future 存活期间登记）。
-    static BASH_ON_DATA: RefCell<HashMap<u64, (usize, usize)>> = RefCell::new(HashMap::new());
+    /// `user_bash` 的 `exec` 输出表，按 id 查找 JS 任务持有的发送端。
+    static BASH_ON_DATA: Arc<BashOnDataRegistry> = Arc::default();
     /// `kiana.on()` / `host.off()` 改变 live 扩展的 handler 表时，把扩展快照推给 runner
     /// 的扩展表（runner 安装在装配期）。TS 的 `extension.handlers` 与 runner 看到的是
     /// **同一个 Map**，所以 handler 里的自我退订对后续派发立即生效；Rust 的 runner 表是
@@ -4928,13 +4927,12 @@ fn user_bash_result_from_js<'js>(
 // `user_bash` 的 `{ operations }`：JS `exec` → Rust [`BashOperations`]
 // ---------------------------------------------------------------------------
 
-/// `onData` 转发回调的登记（见 [`JsBashOperations::exec`]）。
-///
-/// `BashExecOptions::on_data` 是 `&dyn Fn`（只在 `exec` 的 future 存活期间有效），而 JS
-/// 函数必须 `'static`。登记表把回调的胖指针拆成 `(data, vtable)` 两个 `usize`；守卫在
-/// `exec` 返回（或被取消）时移除登记，因此 JS 侧在 `exec` 结束后再调用 `onData` 是安全的
-/// no-op，绝不会解引用悬空指针。
+type BashOnDataSender = tokio::sync::mpsc::UnboundedSender<Vec<u8>>;
+type BashOnDataRegistry = Mutex<HashMap<u64, Weak<BashOnDataSender>>>;
+
+/// 外层 `exec` future 持有此守卫，即使在别的线程被取消也能注销原线程的登记。
 struct OnDataRegistration {
+    registry: Arc<BashOnDataRegistry>,
     id: u64,
 }
 
@@ -4943,39 +4941,32 @@ thread_local! {
 }
 
 impl OnDataRegistration {
-    fn register_raw(data: usize, vtable: usize) -> Self {
+    fn register(sender: &Arc<BashOnDataSender>) -> Self {
         let id = NEXT_BASH_ON_DATA.with(|cell| {
             let id = cell.get();
-            cell.set(id.wrapping_add(1));
+            cell.set(id.checked_add(1).expect("Bash onData id exhausted"));
             id
         });
-        let _ = BASH_ON_DATA.try_with(|map| {
-            map.borrow_mut().insert(id, (data, vtable));
-        });
-        Self { id }
+        let registry = BASH_ON_DATA.with(Arc::clone);
+        lock(&registry).insert(id, Arc::downgrade(sender));
+        Self { registry, id }
     }
-}
-
-/// 按 id 转发一段输出；登记已被移除时是 no-op（`exec` 结束后 JS 再调用 `onData`）。
-fn call_registered_on_data(id: u64, bytes: &[u8]) {
-    // `try_with`：线程退出时 JS 仍可能持有 `onData` 函数，TLS 析构后调用是 no-op。
-    let _ = BASH_ON_DATA.try_with(|map| {
-        let Some((data, vtable)) = map.borrow().get(&id).copied() else {
-            return;
-        };
-        // SAFETY: `register` 只在对应 `exec` 的 future 存活期间登记该回调；`Drop`
-        // 在 future 结束（含取消）时移除，之后本函数不会再取到指针。
-        let callback: &(dyn Fn(&[u8]) + Send + Sync) =
-            unsafe { std::mem::transmute((data, vtable)) };
-        callback(bytes);
-    });
 }
 
 impl Drop for OnDataRegistration {
     fn drop(&mut self) {
-        let _ = BASH_ON_DATA.try_with(|map| {
-            map.borrow_mut().remove(&self.id);
-        });
+        lock(&self.registry).remove(&self.id);
+    }
+}
+
+/// 在对应的执行取消或 JS 任务结束后，保留的 `onData` 调用会直接返回。
+fn send_bash_on_data(id: u64, value: &Value<'_>) {
+    let sender = BASH_ON_DATA
+        .try_with(|registry| lock(registry).get(&id).and_then(Weak::upgrade))
+        .ok()
+        .flatten();
+    if let Some(sender) = sender {
+        let _ = sender.send(js_data_bytes(value));
     }
 }
 
@@ -5028,17 +5019,14 @@ impl BashOperations for JsBashOperations {
         let timeout = options.timeout;
         let env = options.env.clone();
         let signal = options.signal.clone();
-        // `on_data` 是只在本次 `exec` 期间有效的借用；把胖指针拆开搬进 `spawn_local`
-        // （局部任务与外层 future 在同一线程，见 `ARCHITECTURE.md` §4.2）。
-        // SAFETY: 外层 future 存活期间登记有效；局部任务在 `exec` settle 前持守卫。
-        let (data, vtable): (usize, usize) = unsafe { std::mem::transmute(options.on_data) };
-        // `BoxFuture` 要求 `Send`，而 JS 调用持有 `Rc<JsEngine>`；与 `call_async_send`
-        // 相同，把工作投给同线程 `LocalSet`，外层只等 `oneshot`。
+        let on_data = options.on_data;
+        // JS 任务只发送拥有所有权的字节块；借用的回调始终由外层 future 调用。
         Box::pin(async move {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            tokio::task::spawn_local(async move {
-                let registration = OnDataRegistration::register_raw(data, vtable);
-                let on_data_id = registration.id;
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let sender = Arc::new(sender);
+            let registration = OnDataRegistration::register(&sender);
+            let on_data_id = registration.id;
+            let task = tokio::task::spawn_local(async move {
                 let args = vec![
                     JsArg::Json(JsonValue::String(command)),
                     JsArg::Json(JsonValue::String(cwd)),
@@ -5047,8 +5035,7 @@ impl BashOperations for JsBashOperations {
                         let on_data = Function::new(
                             ctx.clone(),
                             move |_ctx: Ctx<'_>, value: Value<'_>| -> rquickjs::Result<()> {
-                                let bytes = js_data_bytes(&value);
-                                call_registered_on_data(on_data_id, &bytes);
+                                send_bash_on_data(on_data_id, &value);
                                 Ok(())
                             },
                         )?;
@@ -5067,10 +5054,14 @@ impl BashOperations for JsBashOperations {
                     })),
                 ];
                 let result = callback.call_async(args).await;
-                let _ = sender.send(result);
-                drop(registration);
+                drop(sender);
+                result
             });
-            let result = receiver.await.map_err(|_| {
+            // 逐块按发送顺序转发，包括 JS 返回前已经产生的最后一块输出。
+            while let Some(bytes) = receiver.recv().await {
+                on_data(&bytes);
+            }
+            let result = task.await.map_err(|_| {
                 Box::new(engine_missing_error()) as Box<dyn std::error::Error + Send + Sync>
             })??;
             let exit_code = result
