@@ -248,6 +248,7 @@ mod provider_config;
 pub use provider_config::ExportThemeOptions;
 
 mod replaced_context;
+pub mod sandbox_config;
 
 mod session_thread;
 use session_thread::{

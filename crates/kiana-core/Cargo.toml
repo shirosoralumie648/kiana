@@ -60,6 +60,10 @@ tempfile = { workspace = true }
 wiremock = { workspace = true }
 # `regressions_5303_bash_output_truncation` 需要 `tokio::time::pause` 虚拟时间。
 tokio = { workspace = true, features = ["test-util"] }
+# WP18-S3 本地回环 CA / mTLS 集成测试（已在 Cargo.lock 锁定）。
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [features]
 # ARCHITECTURE.md §8 第 16 条：阶段 2 起 `images` 进 default。

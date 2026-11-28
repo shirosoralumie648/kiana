@@ -16,6 +16,8 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+base64 = { workspace = true }
+tempfile = { workspace = true }
 regex = { workspace = true }
 unicode-normalization = { workspace = true }
 encoding_rs = { workspace = true }
@@ -36,4 +38,3 @@ kiana-ui-kit = { workspace = true }
 [dev-dependencies]
 filetime = { workspace = true }
 insta = { workspace = true }
-tempfile = { workspace = true }
