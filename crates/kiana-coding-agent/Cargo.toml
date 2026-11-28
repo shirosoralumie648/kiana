@@ -52,6 +52,7 @@ name = "kiana-rpc"
 path = "src/bin/kiana-rpc.rs"
 
 [dev-dependencies]
+kiana-memory = { workspace = true }
 tempfile = { workspace = true }
 insta = { workspace = true }
 wiremock = { workspace = true }

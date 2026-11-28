@@ -47,6 +47,7 @@ libm = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+kiana-memory = { workspace = true }
 tempfile = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

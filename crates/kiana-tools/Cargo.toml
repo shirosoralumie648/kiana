@@ -19,12 +19,14 @@ tokio-util = { workspace = true }
 base64 = { workspace = true }
 tempfile = { workspace = true }
 regex = { workspace = true }
+ignore = { workspace = true }
 unicode-normalization = { workspace = true }
 encoding_rs = { workspace = true }
 # `fs.access` 用真正的 access(2)（Node/libuv 同一 syscall）；`std` 没有对应封装。
 libc = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-json = { workspace = true }
+kiana-lsp = { workspace = true }
 kiana-sandbox = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }
