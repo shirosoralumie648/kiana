@@ -265,6 +265,9 @@ pub fn array_merge_mode(path: &str) -> ArrayMergeMode {
         "planning.readOnlyShell.allow" | "planning.readOnlyShell.deny" => {
             ArrayMergeMode::ConcatDedup
         }
+        "sandbox.filesystem.writableRoots" | "sandbox.filesystem.readOnlySubpaths" => {
+            ArrayMergeMode::ConcatDedup
+        }
         // 权限规则与目录：跨层累加，否则项目层会把用户层的 deny 覆盖掉。
         "permissions.rules"
         | "permissions.allow"
@@ -715,7 +718,7 @@ fn normalize_layer_hook_trust(
 }
 
 impl SettingsManager {
-    /// Project a scope into a session layer, preserving raw settings records for validation.
+    /// Project a scope into a session layer, preserving explicit settings for validation.
     pub fn scoped_config_layer_value(&self, scope: SettingsScope) -> Value {
         let state = self.read_state();
         let snapshot = match scope {
@@ -733,7 +736,7 @@ impl SettingsManager {
         };
         let mut value = serde_json::to_value(&snapshot.typed).unwrap_or(Value::Null);
         if let Some(object) = value.as_object_mut() {
-            for key in ["env", "profiles"] {
+            for key in ["env", "profiles", "sandbox"] {
                 if let Some(raw) = snapshot.raw.get(key) {
                     object.insert(key.to_owned(), raw.clone());
                 }
@@ -1604,8 +1607,8 @@ fn merge_value_into(
     };
     let mut pending = vec![(base, overlay, path.to_string(), 0)];
     while let Some((base, overlay, path, depth)) = pending.pop() {
-        let planning = is_planning_path(&path);
-        if overlay.is_null() && !planning {
+        let preserve_explicit_fields = is_planning_path(&path) || is_sandbox_path(&path);
+        if overlay.is_null() && !preserve_explicit_fields {
             if preserve_raw {
                 *base = Value::Null;
             }
@@ -1624,8 +1627,8 @@ fn merge_value_into(
             }
             continue;
         }
-        if planning {
-            // 逐字段合并首个对象，保留显式 null，并对首个命令列表去重。
+        if preserve_explicit_fields {
+            // 逐字段合并首个对象，保留显式 null，并按路径策略对首个数组去重。
             if overlay.is_object() && !base.is_object() {
                 clear_descendant_origins(&mut merge.origins, &path);
                 *base = Value::Object(Map::new());
@@ -1647,8 +1650,8 @@ fn merge_value_into(
                     let invalid_record =
                         depth == 0 && !value.is_object() && SettingsRecord::from_key(key).is_some();
                     if preserve_raw
-                        || planning
-                        || (depth == 0 && key == "planning")
+                        || preserve_explicit_fields
+                        || (depth == 0 && matches!(key.as_str(), "planning" | "sandbox"))
                         || (!value.is_null() && !is_metadata && !invalid_record)
                     {
                         base_object.entry(key.clone()).or_insert(Value::Null);
@@ -1691,7 +1694,7 @@ fn merge_value_into(
                 }
             }
             (base, overlay) => {
-                if planning || !base.is_null() {
+                if preserve_explicit_fields || !base.is_null() {
                     clear_descendant_origins(&mut merge.origins, &path);
                 }
                 *base = clone_value(overlay);
@@ -1703,6 +1706,10 @@ fn merge_value_into(
 
 fn is_planning_path(path: &str) -> bool {
     path == "planning" || path.starts_with("planning.")
+}
+
+fn is_sandbox_path(path: &str) -> bool {
+    path == "sandbox" || path.starts_with("sandbox.")
 }
 
 fn merge_settings_record_into(
@@ -1732,6 +1739,7 @@ fn concat_layer_arrays(path: &str, mode: MergeMode) -> bool {
     array_merge_mode(path) == ArrayMergeMode::ConcatDedup
         && (matches!(mode, MergeMode::Layered | MergeMode::CliOverlay)
             || is_planning_path(path)
+            || is_sandbox_path(path)
             || path.starts_with("permissions.")
             || path.starts_with("hooks.")
             || matches!(

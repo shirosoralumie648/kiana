@@ -65,20 +65,21 @@ fn assert_warning(diagnostics: &[StrictDiagnostic], key_path: &str, code: &str) 
 #[test]
 fn env_and_profiles_keep_their_typed_key_order() {
     for (keys, expected_len) in [
-        (SettingsInput::known_keys(), 69),
-        (Settings::known_keys(), 67),
+        (SettingsInput::known_keys(), 70),
+        (Settings::known_keys(), 68),
     ] {
         assert_eq!(keys.len(), expected_len);
         assert_eq!(keys.first(), Some(&"$schema"));
         assert_eq!(
-            &keys[expected_len - 6..],
+            &keys[expected_len - 7..],
             [
                 "env",
                 "profiles",
                 "planning",
                 "disableAllHooks",
                 "hooksRequireApproval",
-                "hookTrust"
+                "hookTrust",
+                "sandbox"
             ]
         );
     }

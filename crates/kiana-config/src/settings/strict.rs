@@ -25,7 +25,7 @@
 //! # 严格范围
 //!
 //! 顶层已知键来自发布 schema 共用的设置元数据表，涵盖旧版输入和管理员策略。
-//! 对 `permissions` / policy 对象内部启用 unknown-field 检查；
+//! 对 `permissions` / policy 和 `sandbox` 对象内部启用 unknown-field 检查；
 //! 其它嵌套对象（例如 `hooks` 的事件名）保持开放，避免把合法的自定义键当成错误。
 //!
 //! 分层加载使用此校验；`SettingsManager` 仍保留宽松的反序列化行为。
@@ -510,8 +510,8 @@ impl FieldSchema {
 
 /// settings + managed policy 的严格 schema。
 ///
-/// 顶层键与发布 schema 共用设置元数据表。这里会报告未知顶层键和未知权限字段，
-/// 普通设置的嵌套对象沿用各自的类型定义。
+/// 顶层键与发布 schema 共用设置元数据表。嵌套对象沿用各自的类型定义，
+/// 权限和沙箱对象也会报告未知字段。
 pub fn strict_settings_schema() -> FieldSchema {
     FieldSchema::object(
         settings_schema_fields()

@@ -93,6 +93,7 @@ pub mod migrations;
 pub mod permissions;
 pub mod planning;
 pub mod profiles;
+pub mod sandbox;
 pub mod schema;
 mod shell;
 pub mod storage;
@@ -111,6 +112,10 @@ pub use diagnostics::{
 pub use planning::{
     PlanApprovalChoice, PlanApprovalSettings, PlanContextInject, PlanContextSettings, PlanMode,
     PlanTracking, PlanningSettings, ReadOnlyShellSettings,
+};
+pub use sandbox::{
+    SandboxBackendSetting, SandboxFilesystemSettings, SandboxModeSetting, SandboxNetworkSettings,
+    SandboxSettings, parse_sandbox_value,
 };
 pub use schema::schema_meta;
 pub use shell::{ShellSettings, ShellSnapshotSettings, validate_shell_settings};
@@ -803,6 +808,7 @@ impl_settings_merge!(Settings {
     disable_all_hooks: "disableAllHooks": (scalar),
     hooks_require_approval: "hooksRequireApproval": (scalar),
     hook_trust: "hookTrust": (scalar),
+    sandbox: "sandbox": (scalar),
 });
 
 /// `deepMergeSettings(base, overrides)`：project/overrides 优先，嵌套对象递归合并。
@@ -2108,6 +2114,19 @@ impl SettingsManager {
     /// 从最近一次成功解析的有效配置生成的类型化设置（深拷贝）。
     pub fn get_settings(&self) -> Settings {
         self.read_state().settings().clone()
+    }
+
+    /// Read the effective sandbox settings with validation and defaults applied.
+    pub fn get_sandbox_settings(&self) -> SandboxSettings {
+        self.get_sandbox_settings_with_diagnostics().0
+    }
+
+    /// Read the sandbox settings and their diagnostics from the same merged snapshot.
+    pub fn get_sandbox_settings_with_diagnostics(
+        &self,
+    ) -> (SandboxSettings, Vec<SettingsDiagnostic>) {
+        let resolved = self.resolved();
+        parse_sandbox_value(resolved.value().get("sandbox"))
     }
 
     /// 读取含默认值且经过路径校验的有效计划设置。

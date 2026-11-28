@@ -235,6 +235,7 @@ async fn all_typed_keys_come_from_merged_layers() {
             ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
             hook_trust
         ),
+        key_case!("sandbox", {"mode": "workspace-write"}, sandbox),
     ];
 
     let known_keys: BTreeSet<_> = Settings::known_keys()

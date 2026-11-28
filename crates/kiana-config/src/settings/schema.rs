@@ -71,6 +71,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::planning::{PlanningSettingsInput, planning_schema};
+use super::sandbox::SandboxSettings;
 use super::strict::{FieldSchema, SettingsRecord, validate_known_schema};
 
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
@@ -1123,6 +1124,7 @@ settings_object! {
         disable_all_hooks: bool = "disableAllHooks",
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
+        sandbox: SandboxSettings = "sandbox",
     }
 }
 
@@ -1203,6 +1205,7 @@ settings_object! {
         disable_all_hooks: bool = "disableAllHooks",
         hooks_require_approval: bool = "hooksRequireApproval",
         hook_trust: Vec<String> = "hookTrust",
+        sandbox: SandboxSettings = "sandbox",
     }
 }
 
@@ -1301,7 +1304,7 @@ pub mod schema_meta {
     use kiana_json::js_object::{sort_js_keys, stringify_pretty};
     use serde_json::{Value, json};
 
-    use crate::settings::{base_schema_meta, planning};
+    use crate::settings::{base_schema_meta, planning, sandbox};
 
     pub use base_schema_meta::{SchemaFieldKind, SchemaFieldMeta};
 
@@ -1333,6 +1336,12 @@ pub mod schema_meta {
         },
     ];
 
+    const SANDBOX: SchemaFieldMeta = SchemaFieldMeta {
+        key: "sandbox",
+        description: "沙箱模式、后端、文件系统访问权限和网络设置。",
+        ..PLANNING
+    };
+
     /// 返回完整顶层字段表。
     pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
         static FIELDS: LazyLock<Vec<SchemaFieldMeta>> = LazyLock::new(|| {
@@ -1341,6 +1350,7 @@ pub mod schema_meta {
                 .map(|field| SchemaFieldMeta { ..*field })
                 .chain([PLANNING])
                 .chain(HOOK_SETTINGS)
+                .chain([SANDBOX])
                 .collect()
         });
         &FIELDS
@@ -1364,6 +1374,9 @@ pub mod schema_meta {
             property["description"] = json!(field.description);
             schema["properties"][field.key] = property;
         }
+        let mut property = sandbox::json_schema();
+        property["description"] = json!(SANDBOX.description);
+        schema["properties"][SANDBOX.key] = property;
         schema
     }
 
