@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use kiana_lsp::{LspClient, LspOperation, LspResponse, LspServerConfig};
+use kiana_lsp::{
+    LspConfig, LspError, LspOperation, LspResponse, LspServerConfig, LspServerManager,
+};
 use serde_json::json;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
@@ -31,8 +33,21 @@ async fn rust_analyzer_go_to_definition() {
 
             let mut config = LspServerConfig::new("rust-analyzer");
             config.file_extensions.push("rs".to_owned());
-            let client = LspClient::start(config, root).await.unwrap();
+            config.env.insert(
+                "CARGO_TARGET_DIR".to_owned(),
+                root.join("target").to_string_lossy().into_owned(),
+            );
+            let manager = LspServerManager::new(
+                LspConfig {
+                    servers: [("rust-analyzer".to_owned(), config)].into_iter().collect(),
+                },
+                root,
+            );
             let cancellation = CancellationToken::new();
+            let client = manager
+                .client_for_file(&source, &cancellation)
+                .await
+                .unwrap();
             let uri = client.document_uri(&source).unwrap();
             let params = json!({
                 "textDocument": { "uri": uri.as_str() },
@@ -42,7 +57,7 @@ async fn rust_analyzer_go_to_definition() {
             // rust-analyzer loads the Cargo workspace asynchronously after initialization.
             let location = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    match client
+                    match manager
                         .request_operation(
                             &source,
                             LspOperation::GoToDefinition,
@@ -56,7 +71,7 @@ async fn rust_analyzer_go_to_definition() {
                                 return Ok(location);
                             }
                         }
-                        Err(kiana_lsp::LspError::Rpc {
+                        Err(LspError::Rpc {
                             code: -32801 | -32802,
                             ..
                         }) => {}
@@ -66,19 +81,23 @@ async fn rust_analyzer_go_to_definition() {
                 }
             })
             .await;
-            client.shutdown().await.unwrap();
-            assert!(
-                client
-                    .try_wait()
-                    .unwrap()
-                    .expect("child was not reaped")
-                    .success()
-            );
-            let location = location.unwrap().unwrap();
+            let shutdown = manager.shutdown_all().await;
+            let status = client.try_wait().unwrap().expect("child was not reaped");
+            let location = location
+                .expect("definition timed out")
+                .expect("definition failed");
             let path = Url::parse(&location.uri).unwrap().to_file_path().unwrap();
             assert!(path.ends_with("src/main.rs"), "{path:?}");
             assert_eq!(location.range.start.line, 0);
             assert_eq!(location.range.start.character, 3);
+
+            // Some rust-analyzer versions wait for stdin EOF during exit.
+            // The manager's timeout path still reaps the process.
+            match shutdown {
+                Ok(()) => assert!(status.success(), "{status}"),
+                Err(LspError::Timeout { method, .. }) if method == "shutdown" => {}
+                Err(error) => panic!("could not shut down rust-analyzer: {error}"),
+            }
         })
         .await;
 }

@@ -3,13 +3,13 @@
 //! 「8 个工具的 schema 与黄金 fixture 逐字节一致」「description/promptSnippet/promptGuidelines 逐字一致」）。
 //!
 //! 比较是**字节级**的：Rust 侧按 TS 的对象字面量键序重建同样的 JSON，再用
-//! `serde_json::to_string_pretty`（与 `JSON.stringify(value, null, 2)` 同格式）输出，
+//! `kiana_json::stringify_pretty`（与 `JSON.stringify(value, null, 2)` 同格式）输出，
 //! 因此键顺序、`undefined` 字段的缺省、数组顺序都被固定。
 //! 自 WP05（ADR-016）起，bash 和 PowerShell 的工具描述与 schema 中共有四处超时文案
 //! 按生效策略生成。WP16-S5 在末尾追加 NotebookEdit 和 LSP。
 
 use kiana_tools::index::{ToolName, create_all_tool_definitions};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 const GOLDEN: &str = include_str!("fixtures/tool-definitions.golden.json");
 
@@ -54,7 +54,7 @@ fn all_tool_definitions_match_the_ts_golden_byte_for_byte() {
         let definition = definitions.get(&name).expect("every tool name is defined");
         actual.insert(name.as_str().to_string(), definition_json(definition));
     }
-    let actual = serde_json::to_string_pretty(&Value::Object(actual)).expect("serializes");
+    let actual = kiana_json::stringify_pretty(&Value::Object(actual), 2);
     assert_eq!(
         actual,
         GOLDEN.trim_end(),
@@ -164,9 +164,8 @@ fn every_definition_has_an_object_parameter_schema_with_expected_strictness() {
             Some("object"),
             "{name}"
         );
-        // NotebookEdit mirrors the reference strict object and rejects unknown fields.
         let strict = Value::Bool(false);
-        let expected = (name == ToolName::NotebookEdit).then_some(&strict);
+        let expected = matches!(name, ToolName::NotebookEdit | ToolName::Lsp).then_some(&strict);
         assert_eq!(
             definition.parameters.get("additionalProperties"),
             expected,
@@ -176,11 +175,16 @@ fn every_definition_has_an_object_parameter_schema_with_expected_strictness() {
 }
 
 #[tokio::test]
-async fn lsp_placeholder_returns_configuration_error() {
+async fn unconfigured_lsp_returns_configuration_error() {
     let tool = kiana_tools::create_tool("lsp", "/workspace", None).unwrap();
     let error = tool
         .execute
-        .execute("lsp-call", serde_json::json!({}), None, None)
+        .execute(
+            "lsp-call",
+            json!({"operation": "workspaceSymbol", "query": ""}),
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(error.name.as_deref(), Some("LspServerNotFound"));

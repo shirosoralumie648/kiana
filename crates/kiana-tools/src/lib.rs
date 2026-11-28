@@ -140,6 +140,7 @@ pub mod find;
 pub mod grep;
 pub mod index;
 pub mod ls;
+pub mod lsp;
 pub mod notebook;
 pub mod notebook_edit;
 pub mod output_accumulator;

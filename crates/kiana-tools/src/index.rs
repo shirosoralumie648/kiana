@@ -48,17 +48,10 @@
 //! 调整集合成员或顺序会同时改变 `ToolDefinitions` 的键序、黄金测试的 JSON 输出，以及
 //! 依赖这些集合的会话与扩展端；[`ToolName::as_str`] 的返回值是模型可见的工具名，不能改。
 
-use std::sync::Arc;
-
 use indexmap::IndexMap;
 
-use kiana_agent_core::types::{
-    AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
-};
-use kiana_ai::types::JsonValue;
-use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
-use kiana_ext_api::types::ExtensionToolContextApi;
-use tokio_util::sync::CancellationToken;
+use kiana_agent_core::types::AgentTool;
+use kiana_ext_api::tool_types::ToolDefinition;
 
 // 第 7 周的编辑体验模块。`lib.rs` 是跨周共享文件，本单元不直接修改；这里用
 // `#[path]` 让它们挂在注册面上（`lib.rs` 的 `pub use index::*;` 会把模块名一起
@@ -111,6 +104,9 @@ pub use crate::grep::{
 };
 pub use crate::ls::{
     LsOperations, LsToolDetails, LsToolOptions, create_ls_tool, create_ls_tool_definition,
+};
+pub use crate::lsp::{
+    LspToolOptions, MAX_LSP_FILE_SIZE_BYTES, create_lsp_tool, create_lsp_tool_definition,
 };
 pub use crate::notebook_edit::{
     NotebookEditToolOptions, create_notebook_edit_tool, create_notebook_edit_tool_definition,
@@ -280,6 +276,8 @@ pub struct ToolsOptions {
     pub ls: Option<LsToolOptions>,
     /// `notebook_edit` 选项。
     pub notebook_edit: Option<NotebookEditToolOptions>,
+    /// `lsp` 选项。
+    pub lsp: Option<LspToolOptions>,
 }
 
 // 手写 Debug：只输出每个字段是否配置（不展开内部选项），与各 `*ToolOptions` 的
@@ -297,6 +295,7 @@ impl std::fmt::Debug for ToolsOptions {
             .field("find", &self.find.is_some())
             .field("ls", &self.ls.is_some())
             .field("notebook_edit", &self.notebook_edit.is_some())
+            .field("lsp", &self.lsp.is_some())
             .finish()
     }
 }
@@ -344,7 +343,7 @@ fn builtin_tool_definition(
         ToolName::NotebookEdit => {
             create_notebook_edit_tool_definition(cwd, options.notebook_edit.take())
         }
-        ToolName::Lsp => create_lsp_placeholder_definition(),
+        ToolName::Lsp => create_lsp_tool_definition(cwd, options.lsp.take()),
     }
 }
 
@@ -560,60 +559,6 @@ pub fn create_all_tools_for_model(
             )
         })
         .collect()
-}
-
-// WP16-S8 replaces this executor with the configured language server integration.
-struct LspPlaceholder;
-
-impl ToolDefinitionExecute for LspPlaceholder {
-    fn execute<'a>(
-        &'a self,
-        _tool_call_id: &'a str,
-        _params: JsonValue,
-        _signal: Option<&'a CancellationToken>,
-        _on_update: Option<AgentToolUpdateCallback>,
-        _ctx: Arc<dyn ExtensionToolContextApi>,
-    ) -> BoxFuture<'a, Result<AgentToolResult<JsonValue>, AgentToolError>> {
-        Box::pin(std::future::ready(Err(AgentToolError {
-            name: Some("LspServerNotFound".to_owned()),
-            message: "LSP server not found: configure tools.lsp.servers".to_owned(),
-            stack: None,
-        })))
-    }
-}
-
-fn create_lsp_placeholder_definition() -> ToolDefinition {
-    let renderers = crate::renderers::lsp_renderers();
-    ToolDefinition {
-        name: "lsp".to_owned(),
-        label: "lsp".to_owned(),
-        description:
-            "Query language servers for code intelligence. Requires a configured language server."
-                .to_owned(),
-        prompt_snippet: Some("Query configured language servers".to_owned()),
-        prompt_guidelines: None,
-        parameters: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "operation": {"type": "string"},
-                "filePath": {"type": "string"}
-            }
-        }),
-        constrained_sampling: None,
-        render_shell: renderers.render_shell,
-        prepare_arguments: None,
-        output_schema: None,
-        exposure: None,
-        namespace: None,
-        reaches_tools: None,
-        annotations: None,
-        default_active: Some(false),
-        prepare_loadout: None,
-        execution_mode: None,
-        execute: Arc::new(LspPlaceholder),
-        render_call: renderers.render_call,
-        render_result: renderers.render_result,
-    }
 }
 
 #[cfg(test)]

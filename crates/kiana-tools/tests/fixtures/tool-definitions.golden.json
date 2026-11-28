@@ -403,12 +403,165 @@
       "type": "object",
       "properties": {
         "operation": {
-          "type": "string"
+          "type": "string",
+          "enum": [
+            "goToDefinition",
+            "findReferences",
+            "hover",
+            "documentSymbol",
+            "workspaceSymbol",
+            "goToImplementation",
+            "prepareCallHierarchy",
+            "incomingCalls",
+            "outgoingCalls"
+          ]
         },
         "filePath": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute or workspace-relative file path. For workspaceSymbol, optionally selects the language server."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "One-based line number."
+        },
+        "character": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "One-based character offset in the server's position encoding."
+        },
+        "query": {
+          "type": "string",
+          "description": "Symbol search text for workspaceSymbol."
+        },
+        "includeDeclaration": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include the declaration in findReferences results."
         }
-      }
+      },
+      "required": [
+        "operation"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "operation": {
+              "const": "goToDefinition"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath",
+            "line",
+            "character"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "findReferences"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath",
+            "line",
+            "character"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "hover"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath",
+            "line",
+            "character"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "documentSymbol"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "workspaceSymbol"
+            }
+          },
+          "required": [
+            "operation",
+            "query"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "goToImplementation"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath",
+            "line",
+            "character"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "prepareCallHierarchy"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath",
+            "line",
+            "character"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "incomingCalls"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath",
+            "line",
+            "character"
+          ]
+        },
+        {
+          "properties": {
+            "operation": {
+              "const": "outgoingCalls"
+            }
+          },
+          "required": [
+            "operation",
+            "filePath",
+            "line",
+            "character"
+          ]
+        }
+      ]
     },
     "defaultActive": false
   }
