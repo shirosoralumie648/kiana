@@ -2696,6 +2696,7 @@ dependencies = [
  "kiana-core",
  "kiana-json",
  "kiana-permissions",
+ "kiana-sandbox",
  "kiana-session-core",
  "kiana-tui",
  "libc",
@@ -3036,6 +3037,24 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kiana-lsp"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "indexmap",
+ "kiana-json",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]

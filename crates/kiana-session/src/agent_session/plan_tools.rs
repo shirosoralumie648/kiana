@@ -281,6 +281,22 @@ impl ToolDefinitionExecute for PlanToolExecute {
     }
 }
 
+impl super::AgentSession {
+    /// 进入计划模式（与 `EnterPlanMode` 工具语义一致，供 `/plan` 与 Shift+Tab 调用）。
+    pub fn enter_plan_mode(&self) -> Result<(), AgentToolError> {
+        self.core.enter_plan_mode().map(|_| ())
+    }
+
+    /// 写回外部编辑器修改后的计划正文；内容未变化时不追加条目并返回 `false`。
+    pub fn save_plan_content_edit(
+        &self,
+        path: Option<String>,
+        content: String,
+    ) -> Result<bool, AgentToolError> {
+        self.core.save_plan_content_edit(path, content)
+    }
+}
+
 impl Core {
     pub(super) fn plan_session_tool_definitions(
         &self,
@@ -415,6 +431,37 @@ impl Core {
             self.emit(AgentSessionEvent::EntryAppended { entry });
         }
         Ok(plan_tool_result(ENTER_SUCCESS))
+    }
+
+    fn save_plan_content_edit(
+        &self,
+        path: Option<String>,
+        content: String,
+    ) -> Result<bool, AgentToolError> {
+        let mut current = lock(&self.plan_state);
+        if current.content.as_deref() == Some(content.as_str())
+            && (path.is_none() || current.path == path)
+        {
+            return Ok(false);
+        }
+        let mut next = current.clone();
+        next.advance_revision(now_ms())
+            .ok_or_else(|| tool_error("Plan revision limit reached"))?;
+        next.content = Some(content);
+        if let Some(path) = path {
+            next.path = Some(path);
+        }
+        let mode = if next.plan_mode {
+            self.settings_manager.get_planning_settings().plan_mode
+        } else {
+            PlanMode::Off
+        };
+        let entry = self.persist_plan_state(&mut current, &next, mode)?;
+        drop(current);
+        if let Some(entry) = entry {
+            self.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(true)
     }
 
     fn persist_plan_state(
