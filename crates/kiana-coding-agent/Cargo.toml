@@ -21,6 +21,7 @@ libc = { workspace = true }
 url = { workspace = true }
 encoding_rs = { workspace = true }
 kiana-json = { workspace = true }
+kiana-headless-protocol = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-core = { workspace = true }

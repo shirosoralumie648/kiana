@@ -34,6 +34,8 @@ members = [
     "crates/kiana-hooks",
     "crates/kiana-memory",
     "crates/kiana-lsp",
+    "crates/kiana-headless-protocol",
+    "crates/kiana-sdk",
 ]
 
 [workspace.package]
@@ -86,6 +88,8 @@ kiana-evals = { path = "crates/kiana-evals" }
 kiana-hooks = { path = "crates/kiana-hooks" }
 kiana-memory = { path = "crates/kiana-memory" }
 kiana-lsp = { path = "crates/kiana-lsp" }
+kiana-headless-protocol = { path = "crates/kiana-headless-protocol" }
+kiana-sdk = { path = "crates/kiana-sdk" }
 
 # serialization / JS semantics ----------------------------------------------
 serde = { version = "=1.0.229", features = ["derive", "rc"] }

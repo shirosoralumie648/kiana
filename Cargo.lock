@@ -2640,6 +2640,7 @@ dependencies = [
  "kiana-export",
  "kiana-ext-api",
  "kiana-extensions",
+ "kiana-headless-protocol",
  "kiana-interactive",
  "kiana-json",
  "kiana-memory",
@@ -2967,6 +2968,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiana-headless-protocol"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "insta",
+ "kiana-json",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "kiana-hooks"
 version = "0.1.0"
 dependencies = [
@@ -3173,6 +3188,7 @@ dependencies = [
  "kiana-core",
  "kiana-ext-api",
  "kiana-extensions",
+ "kiana-headless-protocol",
  "kiana-json",
  "kiana-session",
  "kiana-session-core",
@@ -3200,12 +3216,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiana-sdk"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "kiana-headless-protocol",
+ "kiana-json",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "kiana-session"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures",
+ "hex",
  "indexmap",
  "insta",
  "kiana-agent-core",
@@ -3218,6 +3251,7 @@ dependencies = [
  "kiana-export",
  "kiana-ext-api",
  "kiana-extensions",
+ "kiana-headless-protocol",
  "kiana-hooks",
  "kiana-json",
  "kiana-memory",
@@ -3233,6 +3267,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

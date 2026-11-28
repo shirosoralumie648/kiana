@@ -18,10 +18,13 @@ tokio-util = { workspace = true }
 futures = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 uuid = { workspace = true }
 tempfile = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-json = { workspace = true }
+kiana-headless-protocol = { workspace = true }
 kiana-agent-core = { workspace = true }
 kiana-telemetry = { workspace = true }
 kiana-core = { workspace = true }
