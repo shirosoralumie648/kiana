@@ -216,6 +216,8 @@ pub struct CreateAgentSessionOptions {
     /// 在模型解析完成后用 `budget_handle(config, &model)` 构造成 `BudgetHandle`
     /// 并放进 `AgentOptions`；没有可用模型时忽略该配置。
     pub budget_config: Option<BudgetConfig>,
+    /// 本次会话的记忆开关，覆盖 settings 和环境变量。
+    pub memory_enabled_override: Option<bool>,
 }
 
 /// `createAgentSession` 的结果。
@@ -328,6 +330,7 @@ pub(crate) async fn create_agent_session_with_env(
         session_start_event,
         loop_guard,
         budget_config,
+        memory_enabled_override,
     } = options;
 
     // A1-A6：基础对象。cwd / agentDir 的三态决定 auth.json 与 models.json 是否交给
@@ -841,6 +844,8 @@ pub(crate) async fn create_agent_session_with_env(
         extension_runner_ref: Some(Arc::clone(&extension_runner_ref)),
         session_start_event,
         memory: None,
+        memory_enabled_override,
+        memory_writes: None,
         output_language: None,
         continuity,
         continuity_disabled,

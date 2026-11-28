@@ -95,6 +95,8 @@ async fn create_session(in_memory: bool) -> LiveHarness {
         extension_runner_ref: None,
         session_start_event: None,
         memory: None,
+        memory_enabled_override: None,
+        memory_writes: None,
         output_language: None,
         continuity: None,
         continuity_disabled: false,

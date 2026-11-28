@@ -835,6 +835,7 @@ pub async fn faux_session(options: FauxSessionOptions) -> FauxFixture {
         session_start_event: None,
         loop_guard: None,
         budget_config: None,
+        memory_enabled_override: None,
     })
     .await
     .expect("agent session");

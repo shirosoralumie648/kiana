@@ -694,6 +694,8 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         extension_runner_ref: Some(Arc::clone(&extension_runner_ref)),
         session_start_event: None,
         memory: options.memory.clone(),
+        memory_enabled_override: None,
+        memory_writes: None,
         output_language: options.output_language.clone(),
         continuity: options.continuity.clone(),
         continuity_disabled: options.continuity_disabled,

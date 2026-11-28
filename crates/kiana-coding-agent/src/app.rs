@@ -120,7 +120,7 @@ use kiana_session::agent_session_runtime::{
 };
 use kiana_session::agent_session_services::{
     AgentSessionRuntimeDiagnostic, CreateAgentSessionFromServicesOptions,
-    CreateAgentSessionServicesOptions, create_agent_session_from_services,
+    CreateAgentSessionServicesOptions, create_agent_session_from_services_with_memory_override,
     create_agent_session_services,
 };
 use kiana_session::sdk::NoTools;
@@ -2701,23 +2701,26 @@ async fn create_runtime_factory(
         }
     }
 
-    // 阶段 8：创建会话本身。`services` 按值交给 `create_agent_session_from_services`，
+    // 阶段 8：创建会话本身。服务按值交给会话构造入口，
     // 因此先 clone 一份用于返回结果；会话创建失败同样以 `AgentSessionRuntimeError` 上抛。
     let services_for_result = services.clone();
-    let created = create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
-        services,
-        session_manager,
-        session_start_event,
-        model: built.model,
-        thinking_level: built.thinking_level,
-        scoped_models: built.scoped_models,
-        tools: built.tools,
-        exclude_tools: built.exclude_tools,
-        no_tools: built.no_tools,
-        custom_tools: Vec::new(),
-        loop_guard: built.loop_guard,
-        budget_config: built.budget_config,
-    })
+    let created = create_agent_session_from_services_with_memory_override(
+        CreateAgentSessionFromServicesOptions {
+            services,
+            session_manager,
+            session_start_event,
+            model: built.model,
+            thinking_level: built.thinking_level,
+            scoped_models: built.scoped_models,
+            tools: built.tools,
+            exclude_tools: built.exclude_tools,
+            no_tools: built.no_tools,
+            custom_tools: Vec::new(),
+            loop_guard: built.loop_guard,
+            budget_config: built.budget_config,
+        },
+        captures.parsed.memory,
+    )
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
     kiana_config::logging::log(

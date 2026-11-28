@@ -382,6 +382,19 @@ fn name_works_alongside_other_flags() {
     assert_eq!(result.messages, vec!["hello".to_string()]);
 }
 
+#[test]
+fn cli_parses_memory_overrides() {
+    assert_eq!(parse(&[]).memory, None);
+    assert_eq!(parse(&["--memory"]).memory, Some(true));
+    assert_eq!(parse(&["--no-memory"]).memory, Some(false));
+    assert_eq!(parse(&["--memory", "--no-memory"]).memory, Some(false));
+    assert_eq!(parse(&["--no-memory", "--memory"]).memory, Some(true));
+
+    let positional = parse(&["--memory", "--", "--no-memory", "--memory"]);
+    assert_eq!(positional.memory, Some(true));
+    assert_eq!(positional.messages, ["--no-memory", "--memory"]);
+}
+
 // describe("--no-session flag")
 #[test]
 fn parses_no_session_flag() {

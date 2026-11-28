@@ -31,6 +31,8 @@ Options:
   --fork <path|id>               Fork specific session file or partial UUID into a new session
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
+  --memory                       Enable memory for this session
+  --no-memory                    Disable memory for this session
   --settings <file-or-json>      Load settings from a file, inline JSON, or stdin (-)
   --config <key=value>           Override a setting by dotted path (use := for a literal string)
   --config-json <json>           Override settings with a JSON object

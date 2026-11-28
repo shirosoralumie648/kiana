@@ -2,6 +2,7 @@
 //! 会话内部通过这些方法读取状态、维护上下文证明并派发会话事件。
 
 use super::*;
+use crate::memory_config::resolve_memory_settings_for_session;
 use kiana_config::settings::ConfigLayersError;
 
 impl Core {
@@ -39,6 +40,8 @@ impl Core {
             extension_runner_ref,
             session_start_event,
             memory: memory_options,
+            memory_enabled_override,
+            memory_writes,
             output_language,
             continuity: continuity_options,
             continuity_disabled,
@@ -47,7 +50,13 @@ impl Core {
         let (config_layers, effective_config, config_profile) =
             settings_manager.resolved_with_layers();
         Self::check_policy_version(&settings_manager)?;
-        let memory_options = memory_options.unwrap_or_else(MemoryWiringOptions::from_env);
+        let memory_resolution = resolve_memory_settings_for_session(
+            &settings_manager,
+            &cwd,
+            memory_enabled_override,
+            memory_options.as_ref(),
+            memory_writes.as_ref(),
+        );
         let output_language = output_language_from(output_language, &effective_config);
         // 连续性接线默认关闭；KIANA_CONTINUITY=1 时才创建状态目录与执行 claim。
         let mut continuity_options = if continuity_disabled {
@@ -224,13 +233,14 @@ impl Core {
         // 构造失败（目录不可写、快照损坏）不让会话启动失败：记忆是增强能力，不是
         // 主循环的依赖；失败通过诊断可见，下一次显式 `/memory` 操作会重新报错。
         let project_trusted = settings_manager.is_project_trusted();
+        let memory_options = &memory_resolution.options;
         let mut memory_diagnostics = Vec::new();
         if memory_options.enabled && memory_options.root.is_none() && !project_trusted {
             memory_diagnostics
                 .push("project memory skipped because project is not trusted".to_string());
         }
         let memory = match SessionMemory::new(
-            &memory_options,
+            memory_options,
             &cwd,
             permissions.clone(),
             permissions_disabled,
@@ -262,6 +272,7 @@ impl Core {
         if warn_prebuilt_runtime {
             config_diagnostics_tail.push(PREBUILT_RUNTIME_ENV_WARNING.to_string());
         }
+        config_diagnostics_tail.extend(memory_resolution.diagnostics.iter().cloned());
         config_diagnostics_tail.extend(memory_diagnostics);
         if let Some(diagnostic) = recovery_diagnostic {
             config_diagnostics_tail.push(diagnostic);
@@ -356,6 +367,7 @@ impl Core {
             effective_env,
             workspace_edit_lock: Mutex::new(()),
             memory,
+            memory_resolution,
             output_language,
             continuity,
             isolation_state_dirs: Mutex::new(std::collections::BTreeSet::new()),

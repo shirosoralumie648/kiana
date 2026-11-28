@@ -750,8 +750,12 @@ pub struct AgentSessionConfig {
     pub extension_runner_ref: Option<Arc<Mutex<Option<Arc<ExtensionRunner>>>>>,
     /// 扩展绑定时发出的 `session_start` 元数据。
     pub session_start_event: Option<SessionStartEvent>,
-    /// 第 10 周持久记忆接线；`None` 时回退到 `KIANA_MEMORY` 环境变量（默认关闭）。
+    /// 显式记忆接线选项，优先于会话开关、settings 和环境变量。
     pub memory: Option<MemoryWiringOptions>,
+    /// 会话级记忆开关，覆盖 settings 和环境变量。
+    pub memory_enabled_override: Option<bool>,
+    /// 显式记忆写入审批策略。
+    pub memory_writes: Option<MemoryWritePolicy>,
     /// 模型回答语言（`zh` / `en` / …），独立于 UI locale。缺省时依次查找 settings
     /// 的 `output_language`、`ui.outputLanguage`、`ui.output_language` 和环境默认值。
     pub output_language: Option<String>,

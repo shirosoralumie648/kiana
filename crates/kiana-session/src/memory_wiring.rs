@@ -96,7 +96,7 @@ impl MemoryWiringOptions {
     }
 }
 
-fn env_truthy(name: &str) -> bool {
+pub(crate) fn env_truthy(name: &str) -> bool {
     match std::env::var(name) {
         Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),

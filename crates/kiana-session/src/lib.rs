@@ -68,6 +68,7 @@ pub mod continuity;
 pub(crate) mod durable_store;
 pub mod execution;
 pub mod index;
+pub mod memory_config;
 pub mod memory_wiring;
 pub mod panel_commands;
 mod permission_audit;

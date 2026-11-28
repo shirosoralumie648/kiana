@@ -162,6 +162,8 @@ pub struct Args {
     pub name: Option<String>,
     /// `--no-session`。
     pub no_session: bool,
+    /// `--memory` / `--no-memory`，最后出现的开关优先。
+    pub memory: Option<bool>,
     /// `--session`。
     pub session: Option<String>,
     /// `--session-id`。
@@ -536,6 +538,10 @@ pub fn parse_args(args: &[String]) -> Args {
             }
         } else if arg == "--no-session" {
             result.no_session = true;
+        } else if arg == "--memory" {
+            result.memory = Some(true);
+        } else if arg == "--no-memory" {
+            result.memory = Some(false);
         } else if arg == "--session" && i + 1 < args.len() {
             i += 1;
             result.session = Some(args[i].clone());
@@ -951,6 +957,8 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --fork <path|id>               Fork specific session file or partial UUID into a new session
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
+  --memory                       Enable memory for this session
+  --no-memory                    Disable memory for this session
   --settings <file-or-json>      Load settings from a file, inline JSON, or stdin (-)
   --config <key=value>           Override a setting by dotted path (use := for a literal string)
   --config-json <json>           Override settings with a JSON object

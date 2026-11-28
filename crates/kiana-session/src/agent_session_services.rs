@@ -497,6 +497,14 @@ pub async fn create_agent_session_services(
 pub async fn create_agent_session_from_services(
     options: CreateAgentSessionFromServicesOptions,
 ) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
+    create_agent_session_from_services_with_memory_override(options, None).await
+}
+
+/// 从已创建的服务构造会话，并传入本次会话的记忆开关。
+pub async fn create_agent_session_from_services_with_memory_override(
+    options: CreateAgentSessionFromServicesOptions,
+    memory_enabled_override: Option<bool>,
+) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
     // 第 8 周：shipped CLI 走这条桥。settings 是 CLI 的配置入口；显式选项（来自
     // CLI flag）优先。loop guard 默认启用保守阈值（只 Warn，不 Stop），预算只在用户
     // 配置了 cap 时启用。
@@ -524,6 +532,7 @@ pub async fn create_agent_session_from_services(
         session_start_event: options.session_start_event,
         loop_guard,
         budget_config,
+        memory_enabled_override,
         ..Default::default()
     };
     create_agent_session_with_env(session_options, options.services.effective_env).await

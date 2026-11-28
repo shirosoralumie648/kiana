@@ -73,6 +73,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use crate::continuity::{
     ContinuityOptions, ContinuityRuntime, receipt_status, tool_result_text, written_paths_from_args,
 };
+use crate::memory_config::{MemoryResolution, MemoryWritePolicy};
 use crate::memory_wiring::{
     MemoryModelBridge, MemoryWiringOptions, ProviderMemoryModel, SessionMemory,
 };
@@ -487,6 +488,7 @@ pub(crate) struct Core {
     /// 第 10 周持久记忆运行时；默认关闭，`AgentSessionConfig::memory`/`KIANA_MEMORY=1`
     /// 显式启用。load-time 快照是 system prompt `memory` section 的唯一来源。
     memory: Option<Arc<SessionMemory>>,
+    memory_resolution: MemoryResolution,
     /// 模型回答语言（system prompt `output_language` section）；`None` 不追加规则。
     output_language: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
