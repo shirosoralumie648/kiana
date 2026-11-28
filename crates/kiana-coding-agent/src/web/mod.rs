@@ -13,6 +13,7 @@
 //!   单引擎 3 次退避、整链 `max_retries`、`SearchResult`/`SearchResponse` 归一化，
 //!   以及 Brave / Google CSE / Bing 三个官方 API 适配器。
 //! - [`fetch`]：并行抓取、HTML → Markdown、10 万字符截断、逐 URL SSRF 校验和内存缓存。
+//! - [`rules`]：WebFetch 域规则内容及预批准主机决策。
 //!
 //! # 安全边界
 //!
@@ -41,6 +42,7 @@ mod cache;
 pub mod fetch;
 pub mod http;
 mod markdown;
+pub mod rules;
 pub mod search;
 pub mod ssrf;
 #[cfg(test)]
@@ -57,6 +59,10 @@ pub use http::{
     ReqwestWebTransport, WebHttpRequest, WebHttpResponse, WebTransport, WebTransportError,
 };
 pub use markdown::html_to_markdown;
+pub use rules::{
+    WebFetchPreapproval, evaluate_web_fetch_domain_permission, is_preapproved_host,
+    web_fetch_permission_content,
+};
 pub use search::{
     BingSearchEngine, BraveSearchEngine, EngineFailure, EngineRole, GoogleCseEngine, Recency,
     SearchChain, SearchChainConfig, SearchChainError, SearchEngine, SearchEngineError, SearchQuery,

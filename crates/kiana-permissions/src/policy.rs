@@ -87,9 +87,9 @@ pub enum PermissionRule {
         /// 原因。
         reason: Option<String>,
     },
-    /// 按网络请求的主机名匹配。
+    /// 按网络请求的精确主机名或 `*.` 子域模式匹配。
     Domain {
-        /// 主机名。
+        /// 主机名或子域模式。
         host: String,
         /// 决策。
         decision: RuleDecision,
@@ -238,12 +238,11 @@ impl PermissionRule {
         }
     }
 
-    /// 构造域名规则。只去首尾空白并转为 ASCII 小写，不校验主机。
-    ///
-    /// 匹配要求 host 已规范化。文本和设置解析会调用 [`normalize_domain_host`]。
+    /// 构造域名规则。无效模式保留原文，匹配时拒绝将其作为授权。
     pub fn domain(host: impl AsRef<str>, decision: RuleDecision) -> Self {
+        let host = host.as_ref();
         Self::Domain {
-            host: host.as_ref().trim().to_ascii_lowercase(),
+            host: validate_domain_pattern(host).unwrap_or_else(|_| host.to_owned()),
             decision,
             reason: None,
         }
@@ -445,6 +444,9 @@ impl PermissionRule {
                     "domain": host,
                     "decision": decision.as_str(),
                 });
+                if host.starts_with("*.") {
+                    value["tool"] = Value::String("web_fetch".into());
+                }
                 if let Some(reason) = reason {
                     value["reason"] = serde_json::Value::String(reason);
                 }
@@ -653,24 +655,33 @@ impl PermissionRule {
                     }
                 }
             }
-            Self::Domain { host, decision, .. } => match decision {
-                RuleDecision::Allow => {
-                    request.action == ActionKind::Network
-                        && !allow_rule_blocked(request)
-                        && !request.hosts.is_empty()
-                        && request.hosts.iter().all(|target| target == host)
+            Self::Domain { host, decision, .. } => {
+                let Ok(pattern) = validate_domain_pattern(host) else {
+                    return *decision != RuleDecision::Allow
+                        && is_web_fetch_tool(&request.tool_name);
+                };
+                let content_host = domain_content_host(request);
+                let mut hosts = request
+                    .hosts
+                    .iter()
+                    .map(String::as_str)
+                    .chain(content_host.as_deref());
+                let matches = |target| domain_matches(&pattern, target);
+                match (decision, request.action) {
+                    (RuleDecision::Allow, ActionKind::Network) => {
+                        !allow_rule_blocked(request)
+                            && hosts.next().is_some_and(matches)
+                            && hosts.all(matches)
+                    }
+                    (RuleDecision::Ask | RuleDecision::Deny, ActionKind::Network) => {
+                        hosts.any(matches)
+                    }
+                    (RuleDecision::Ask | RuleDecision::Deny, ActionKind::Execute) => {
+                        request.analysis_incomplete || hosts.any(matches)
+                    }
+                    _ => false,
                 }
-                RuleDecision::Ask | RuleDecision::Deny => match request.action {
-                    ActionKind::Network => request.hosts.iter().any(|target| target == host),
-                    ActionKind::Execute => {
-                        request.analysis_incomplete
-                            || request.hosts.iter().any(|target| target == host)
-                    }
-                    ActionKind::Read | ActionKind::Write | ActionKind::Mcp | ActionKind::Other => {
-                        false
-                    }
-                },
-            },
+            }
             Self::ExactCommand {
                 command, decision, ..
             } => {
@@ -779,6 +790,103 @@ impl PermissionRule {
             Self::Approved { rule, .. } => rule.reason(),
         }
     }
+}
+
+fn is_web_fetch_tool(tool: &str) -> bool {
+    tool.eq_ignore_ascii_case("web_fetch") || tool.eq_ignore_ascii_case("webfetch")
+}
+
+fn valid_domain_labels(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn validate_domain_pattern(pattern: &str) -> Result<String, &'static str> {
+    let wildcard = pattern.strip_prefix("*.");
+    let host = wildcard.unwrap_or(pattern);
+    if host.contains('*') {
+        return Err("域名通配符只能使用 *.example.com 形式");
+    }
+    if host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("域名规则不能包含空白或控制字符");
+    }
+    if host.contains(['/', '?', '#', '\\', '%', '@']) {
+        return Err("域名规则只能包含主机名或 IP 地址");
+    }
+    // 精确规则保留 WP04 的数字端口和 IPv6 写法。
+    let label_source = host
+        .rsplit_once(':')
+        .filter(|(name, port)| {
+            !name.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(host, |(name, _)| name);
+    if label_source.ends_with(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']) {
+        return Err("域名规则不能以空标签结尾");
+    }
+    let normalized = normalize_domain_host(host).map_err(|error| error.message())?;
+    if host.starts_with('[') && !normalized.contains(':') {
+        return Err("域名规则的方括号只用于 IPv6 地址");
+    }
+    if normalized.parse::<std::net::IpAddr>().is_ok() {
+        if wildcard.is_some() {
+            return Err("域名通配符只能匹配 DNS 子域名");
+        }
+    } else if !valid_domain_labels(&normalized) {
+        return Err("域名规则包含无效的 DNS 标签");
+    }
+    if wildcard.is_some() {
+        if host.contains(':') {
+            return Err("域名通配符不能包含端口");
+        }
+        Ok(format!("*.{normalized}"))
+    } else {
+        Ok(normalized)
+    }
+}
+
+fn domain_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        let Some((prefix, tail)) = host
+            .len()
+            .checked_sub(suffix.len())
+            .and_then(|start| host.split_at_checked(start))
+        else {
+            return false;
+        };
+        tail.eq_ignore_ascii_case(suffix) && valid_domain_labels(prefix)
+    } else {
+        pattern.eq_ignore_ascii_case(host)
+    }
+}
+
+fn domain_content_host(request: &PermissionRequest) -> Option<String> {
+    if request.action != ActionKind::Network
+        || request.tool_name != "web_fetch"
+        || !request.hosts.is_empty()
+        || request.args.get("url").is_some()
+        || request.args.get("urls").is_some()
+    {
+        return None;
+    }
+    let content = request
+        .args
+        .as_str()
+        .or_else(|| request.args.get("content")?.as_str())?;
+    let host = content.strip_prefix("domain:")?;
+    if host.contains('*') {
+        return None;
+    }
+    validate_domain_pattern(host).ok()
 }
 
 /// 请求使用的 shell 方言；手工构造（没有 shell 分析）的请求按 POSIX 处理。
@@ -1752,6 +1860,20 @@ impl PermissionEngine {
             };
         }
 
+        // 即使另有 Allow 或模式默认放行，损坏的域配置也必须先修正。
+        if is_web_fetch_tool(&request.tool_name)
+            && let Some(diagnostic) = self
+                .parse_diagnostics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .find(|diagnostic| diagnostic.code == "invalid-domain")
+        {
+            return PermissionDecision::Deny {
+                reason: format!("Permission denied: {}", diagnostic.summary()),
+            };
+        }
+
         // virtual operations：`cat`/`ls`/`curl`/重定向被映射成 read_file /
         // list_directory / web_fetch / write_file。Deny/Ask 型 Tool 规则因此也能约束
         // shell 的等价操作；Allow 不参与（避免用读规则扩大 shell 权限）。
@@ -2370,7 +2492,15 @@ fn base_decision(
 
 /// 解析命令行 `--allow` / `--deny` 的规则文本。
 pub fn parse_cli_rule(spec: &str, decision: RuleDecision) -> Option<PermissionRule> {
-    parse_rule_spec(spec, decision).rule
+    let outcome = parse_policy_rule_spec(spec, decision);
+    if outcome
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "invalid-domain")
+    {
+        return None;
+    }
+    outcome.rule
 }
 
 fn rule_decision(value: Option<&serde_json::Value>) -> Option<RuleDecision> {
@@ -2471,7 +2601,7 @@ fn invalid_rule_entry(
 }
 
 fn parse_text_rule(spec: &str, decision: RuleDecision, key_path: &str) -> RuleParseOutcome {
-    let mut outcome = parse_rule_spec(spec, decision);
+    let mut outcome = parse_policy_rule_spec(spec, decision);
     if outcome.rule.is_none() && outcome.diagnostics.is_empty() {
         return invalid_rule_entry(spec, key_path, Some(decision), None, "规则文本需要有效的值");
     }
@@ -2479,6 +2609,43 @@ fn parse_text_rule(spec: &str, decision: RuleDecision, key_path: &str) -> RulePa
         diagnostic.key_path = key_path.to_owned();
     }
     outcome
+}
+
+fn parse_policy_rule_spec(spec: &str, decision: RuleDecision) -> RuleParseOutcome {
+    let text = spec.trim_start();
+    let domain = if let Some((tool, content)) = text.split_once('(')
+        && is_web_fetch_tool(tool)
+        && let Some(pattern) = content.strip_prefix("domain:")
+    {
+        pattern
+            .trim_end()
+            .strip_suffix(')')
+            .ok_or("域名规则需要完整的 WebFetch(domain:主机名) 括号")
+    } else if let Some((prefix, pattern)) = text.split_once([':', '='])
+        && prefix.eq_ignore_ascii_case("domain")
+    {
+        Ok(pattern)
+    } else {
+        return parse_rule_spec(spec, decision);
+    };
+    match domain.and_then(validate_domain_pattern) {
+        Ok(host) => RuleParseOutcome {
+            rule: Some(PermissionRule::Domain {
+                host,
+                decision,
+                reason: None,
+            }),
+            diagnostics: Vec::new(),
+        },
+        Err(message) => recover_malformed_rule(
+            spec,
+            "",
+            Some(decision),
+            Some("web_fetch"),
+            "invalid-domain",
+            message,
+        ),
+    }
 }
 
 /// 供兼容性单测读取设置规则本身。
@@ -2523,6 +2690,7 @@ fn rule_from_settings_value_with_diagnostics(
         return outcome;
     }
 
+    let scoped_domain = object.contains_key("domain") && object.contains_key("tool");
     let declared = rule_decision(object.get("decision"));
     let Some(decision) = context.or(declared) else {
         return recover_malformed_rule(
@@ -2530,7 +2698,11 @@ fn rule_from_settings_value_with_diagnostics(
             key_path,
             None,
             None,
-            "invalid-rule-decision",
+            if scoped_domain {
+                "invalid-domain"
+            } else {
+                "invalid-rule-decision"
+            },
             "规则对象需要有效的 decision",
         );
     };
@@ -2558,13 +2730,13 @@ fn rule_from_settings_value_with_diagnostics(
                 )],
             };
         }
-        Err(InvalidRuleShape::Domain(message)) => {
+        Err(InvalidRuleShape::Domain { code, message }) => {
             return recover_malformed_rule(
                 &stringify_js_value(value),
                 key_path,
                 Some(decision),
                 Some("web_fetch"),
-                "invalid-domain",
+                code,
                 message,
             );
         }
@@ -2598,7 +2770,9 @@ fn rule_from_settings_value_with_diagnostics(
             };
         }
     };
-    let diagnostics = if context.is_some() && declared != Some(decision) {
+    let conflicting_decision =
+        declared != Some(decision) && (!scoped_domain || object.contains_key("decision"));
+    let diagnostics = if context.is_some() && conflicting_decision {
         let severity = match (declared, decision) {
             (Some(RuleDecision::Allow), RuleDecision::Ask | RuleDecision::Deny)
             | (Some(RuleDecision::Ask), RuleDecision::Deny) => RuleSeverity::Error,
@@ -2642,7 +2816,10 @@ enum InvalidRuleShape<'a> {
         actions: Vec<ActionKind>,
         message: String,
     },
-    Domain(&'static str),
+    Domain {
+        code: &'static str,
+        message: &'static str,
+    },
 }
 
 fn settings_rule_shape(
@@ -2654,7 +2831,7 @@ fn settings_rule_shape(
         .and_then(Value::as_str)
         .filter(|tool| !tool.trim().is_empty());
     let invalid_entry = |message| InvalidRuleShape::EntryType { tool, message };
-    if object.contains_key("tool") && tool.is_none() {
+    if object.contains_key("tool") && tool.is_none() && !object.contains_key("domain") {
         return Err(invalid_entry("tool 需要非空字符串"));
     }
     let rule = if let Some(argv) = object.get("argv") {
@@ -2699,12 +2876,34 @@ fn settings_rule_shape(
             reason: None,
         }
     } else if let Some(host) = object.get("domain") {
-        let host = host
-            .as_str()
-            .ok_or_else(|| invalid_entry("domain 需要字符串"))?;
+        let invalid_domain = |message| InvalidRuleShape::Domain {
+            code: "invalid-domain",
+            message,
+        };
+        let host = if object.contains_key("tool") {
+            if !tool.is_some_and(is_web_fetch_tool) {
+                return Err(invalid_domain("域名规则的 tool 必须是 web_fetch"));
+            }
+            validate_domain_pattern(
+                host.as_str()
+                    .ok_or_else(|| invalid_domain("domain 需要字符串"))?,
+            )
+            .map_err(invalid_domain)?
+        } else {
+            let host = host
+                .as_str()
+                .ok_or_else(|| invalid_entry("domain 需要字符串"))?;
+            // 保留 WP04 无 tool 对象的精确域语义。通配规则落盘时显式写入 tool。
+            if host.starts_with("*.") && validate_domain_pattern(host).is_ok() {
+                return Err(InvalidRuleShape::Domain {
+                    code: "unsupported-domain-pattern",
+                    message: "域名通配规则需要显式声明 tool 为 web_fetch",
+                });
+            }
+            normalize_domain_host(host).map_err(|error| invalid_domain(error.message()))?
+        };
         PermissionRule::Domain {
-            host: normalize_domain_host(host)
-                .map_err(|error| InvalidRuleShape::Domain(error.message()))?,
+            host,
             decision,
             reason: None,
         }
