@@ -47,6 +47,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use kiana_config::settings::SettingsManager;
+use kiana_config::trust::manager::has_trust_requiring_project_resources;
 use kiana_config::trust::project_trust::{
     AppMode, EmitProjectTrustResult, ProjectTrustContext as ConfigProjectTrustContext,
     ProjectTrustEmitter, ProjectTrustEventError, ProjectTrustEventOutcome,
@@ -104,6 +105,15 @@ pub fn should_warn_untrusted_project(
 /// 将未受信项目警告写入 stderr。
 pub fn warn_untrusted_project(output: &Output) {
     output.write_line_stderr(&format_untrusted_project_warning());
+}
+
+/// reload 后可自动持久化信任的候选 cwd。
+///
+/// 只有用户没有显式覆盖、且当前项目没有需要信任的资源时才给值；为 `None` 时
+/// reload 后不会自动写入信任。`cwd` 原样返回，不做规范化。
+pub fn auto_trust_candidate(project_trust_override: Option<bool>, cwd: &str) -> Option<String> {
+    (project_trust_override.is_none() && !has_trust_requiring_project_resources(cwd))
+        .then(|| cwd.to_string())
 }
 
 /// `ui.select` 回调类型（TS `(title, options, opts?) => Promise<string | undefined>`）。
@@ -432,7 +442,48 @@ impl ProjectTrustEmitter for ProjectTrustEmitterAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
     use super::*;
+
+    #[test]
+    fn auto_trust_candidate_requires_no_trust_requiring_resources() {
+        let empty = TempDir::new().expect("create empty project directory");
+        let empty_cwd = format!("{}/.", empty.path().display());
+        assert_eq!(
+            auto_trust_candidate(None, &empty_cwd),
+            Some(empty_cwd.clone()),
+            "empty project with no override returns the original cwd: {empty_cwd}"
+        );
+
+        let project_agents = TempDir::new().expect("create project directory for .kiana/agents");
+        let agents_dir = project_agents.path().join(".kiana/agents");
+        fs::create_dir_all(&agents_dir).expect("create .kiana/agents");
+        fs::write(agents_dir.join("x.md"), "# Agent\n").expect("write .kiana/agents/x.md");
+        let project_agents_cwd = project_agents.path().to_str().expect("UTF-8 project cwd");
+        assert_eq!(
+            auto_trust_candidate(None, project_agents_cwd),
+            None,
+            "project with only .kiana/agents/x.md has no candidate: {project_agents_cwd}"
+        );
+
+        let agents_md = TempDir::new().expect("create project directory for AGENTS.md");
+        fs::write(agents_md.path().join("AGENTS.md"), "# Instructions\n").expect("write AGENTS.md");
+        let agents_md_cwd = agents_md.path().to_str().expect("UTF-8 project cwd");
+        assert_eq!(
+            auto_trust_candidate(None, agents_md_cwd),
+            None,
+            "project with only AGENTS.md has no candidate: {agents_md_cwd}"
+        );
+
+        assert_eq!(
+            auto_trust_candidate(Some(false), &empty_cwd),
+            None,
+            "empty project with an explicit denial has no candidate: {empty_cwd}"
+        );
+    }
 
     #[test]
     fn maps_app_modes_to_extension_modes() {

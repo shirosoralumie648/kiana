@@ -504,15 +504,7 @@ impl InteractiveMode {
             chat.add_child(Box::new(Spacer::new()));
         }
         chat.add_child(Box::new(ThemedText::with_padding(
-            Box::new(|| {
-                fg(
-                    ThemeColor::Warning,
-                    &format!(
-                        "This project is not trusted. Project {} resources and packages are ignored. Use /trust to save a trust decision, then restart kiana.",
-                        kiana_core::config::CONFIG_DIR_NAME
-                    ),
-                )
-            }),
+            Box::new(|| fg(ThemeColor::Warning, &format_untrusted_project_banner())),
             1,
             0,
         )));
@@ -2102,5 +2094,29 @@ impl InteractiveMode {
             ..Default::default()
         };
         self.add_compaction_cost_notice(kind, &usage);
+    }
+}
+
+/// 交互模式启动时的未受信项目 banner 文案（`renderProjectTrustWarningIfNeeded`）。
+pub(crate) fn format_untrusted_project_banner() -> String {
+    format!(
+        "This project is not trusted. Project {} resources and packages are ignored. Use /trust to save a trust decision, then restart kiana.",
+        kiana_core::config::CONFIG_DIR_NAME
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_untrusted_project_banner;
+
+    #[test]
+    fn formats_untrusted_project_banner_verbatim() {
+        let banner = format_untrusted_project_banner();
+        assert_eq!(
+            banner,
+            "This project is not trusted. Project .kiana resources and packages are ignored. Use /trust to save a trust decision, then restart kiana."
+        );
+        assert!(!banner.contains('\n'));
+        assert!(!banner.contains('\u{1b}'));
     }
 }

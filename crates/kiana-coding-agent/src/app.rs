@@ -718,9 +718,10 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     // 阶段因此不会弹选择器（`has_ui` 随之为 false）。
     let trust_store = ProjectTrustStore::new(&agent_dir);
     let session_cwd = session_manager.get_cwd().to_string();
-    let auto_trust_on_reload_cwd = (parsed.project_trust_override.is_none()
-        && !has_trust_requiring_project_resources(&session_cwd))
-    .then(|| session_cwd.clone());
+    let auto_trust_on_reload_cwd = crate::cli::project_trust::auto_trust_candidate(
+        parsed.project_trust_override,
+        &session_cwd,
+    );
     let trust_prompt_mode = if parsed.help || parsed.list_models.is_some() {
         AppMode::Print
     } else {
@@ -2307,12 +2308,10 @@ async fn create_runtime_factory(
     } else if let Some(override_value) = captures.parsed.project_trust_override {
         override_value
     } else {
+        // 显式覆盖与缓存均为 None，此时 should_resolve_project_trust 为 false 意味着
+        // has_trust_requiring_resources 为 false。没有需要信任的资源即受信，原表达式的
+        // `||` 同样短路为 true，信任存储的读取永远不会执行。
         !has_trust_requiring_resources
-            || captures
-                .trust_store
-                .get(&cwd)
-                .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?
-                .unwrap_or(false)
     };
 
     let runtime_settings_manager = SettingsManager::create_with_policy_and_options(
