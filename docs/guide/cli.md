@@ -201,6 +201,7 @@ kiana --no-mcp
 | `--permission-mode <mode>` | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` | 覆盖本次运行的权限模式 |
 | `--allow <rule>` | 规则文本 | 追加允许规则；可重复 |
 | `--deny <rule>` | 规则文本 | 追加拒绝规则；可重复；deny 永远优先 |
+| `--ask <rule>` | 规则文本 | 追加询问规则，可重复。`deny` 永远优先 |
 | `--yes`, `-y` | 无 | print/json 无头模式把无 UI 的 `Ask` 当作 Allow once；不是 bypass，`Deny` 仍优先 |
 | `--add-dir <dir>` | 目录 | 追加可写工作区根；可重复 |
 | `--approve`, `-a` | 无 | 本次运行信任项目本地文件 |
@@ -214,16 +215,19 @@ kiana --no-mcp
 | `workspace`（默认） | 工作区内读/写/可分析执行允许；区外与不可分析调用询问；MCP 询问；无 UI 时询问转拒绝 |
 | `default` | 读允许；其余询问 |
 | `accept-edits` | 工作区内写允许；区外写、执行、网络、MCP/其它询问 |
-| `bypass` | 全部放行（仍记录决策；灾难性命令也放行） |
+| `bypass` | 模式默认放行，仍记录决策。显式 Deny 与工作区边界拒绝仍生效，后者口径待产品确认 |
 
-规则语法（`--allow` / `--deny` 相同）：
+`--allow`、`--deny` 和 `--ask` 使用同一套规则语法。
 
 | 写法 | 匹配对象 |
 | --- | --- |
 | `tool:<pattern>` 或裸工具名 | 工具名；`*` 用于开头/结尾通配 |
-| `command:<words>` 或含空白的文本 | 命令前缀（只对简单命令生效）；以 `*` 结尾时是通配规则 |
+| `command:<words>` 或含空白的文本 | 命令前缀，Allow 仅匹配简单命令。以 `*` 结尾时是通配规则 |
 | `path:<prefix>` 或绝对路径形态 | 路径前缀；`~`、`$`、`./`、Windows 盘符与 UNC 都识别 |
 | `tool:` / `command:` / `path:` 的 `=` 形式 | 同上 |
+| `glob:actions=read,write:<pattern>` | 动作列表必填且非空，用 `read`、`write` 指定要匹配的路径动作 |
+| `domain:<host>` | 规范化后精确匹配域名，通配符无效 |
+| `Tool(content)` | 按工具解析内容，例如 `Bash(git status)` 匹配精确命令，`Read(./src/**)` 匹配读路径 glob，`WebFetch(domain:example.com)` 匹配域名。详见 [括号语法](permissions.md#括号语法) |
 
 示例：
 
@@ -234,6 +238,10 @@ kiana --permission-mode bypass
 kiana --allow 'command:git status'
 kiana --deny 'path:~/secrets'
 kiana --allow 'tool:mcp__*'
+kiana --allow 'Read(./src/**)'
+kiana --allow 'domain:api.example.com'
+kiana --ask 'WebFetch(domain:docs.example.com)'
+kiana --deny 'glob:actions=write:./secrets/**'
 kiana --add-dir ../shared-lib
 ```
 
@@ -241,16 +249,21 @@ kiana --add-dir ../shared-lib
 
 1. 命令行 `--permission-mode` 覆盖 settings 和 env。
 2. settings 的 `permissions` 对象优先于环境变量；`permissions.mode` / `permissions.defaultMode`
-   决定该对象里的模式。只要对象生效（包含规则或目录），环境变量就不再参与。
+   决定该对象里的模式。只要对象生效（例如包含规则、目录或工作区边界键），环境变量就不再参与。
 3. 环境变量 `KIANA_PERMISSIONS` / `KIANA_PERMISSION_MODE`；两者都设置时按数组顺序先命中者
    优先（即 `KIANA_PERMISSIONS` 优先）。
-4. 三个来源都没有时不会创建权限引擎，工具按引入权限层之前的路径直接执行。
+4. 三个来源都没有时，会话默认启用 `workspace` 模式。
 
 其他行为：
 
-- 只给 `--allow` / `--deny` 而未给 `--permission-mode` 时，会以 `default` 模式创建权限引擎；
-  未匹配的操作仍会询问（非交互下按拒绝处理）。
-- CLI 的 `--allow` / `--deny` 只影响当前进程，不写回 `settings.json`。
+- 未给 `--permission-mode` 时，`--allow`、`--deny`、`--ask` 或 `--add-dir` 会叠加到会话现有策略。
+  没有 settings 或环境变量配置时，会话使用 `workspace` 模式。直接用这些 flag 构造引擎时，
+  工厂回退到 `default` 模式。显式关闭权限层后，需要用 `--permission-mode` 重新启用。
+- CLI 的 `--allow`、`--deny` 和 `--ask` 规则仅对当前进程生效。
+- 规则产生 Error 诊断或 glob 编译错误时，CLI 打印 `Invalid --allow rule "...": ...` 形式的错误，
+  其中 flag 与实际输入一致，详情包含诊断 code。解析丢弃整条规则且没有 Error 诊断时，只打印
+  `Invalid --allow rule "..."` 形式的错误。`--print` 等无头模式遇到这些启动错误时退出码为 `1`。
+  可恢复的 Warning 可以保留收紧后的规则，详见 [规则诊断](permissions.md#规则诊断)。
 - print/json 模式没有审批 UI，`Ask` 默认按拒绝处理。`--yes` / `-y` 把这种“没有 UI 可问”的
   `Ask` 当作 Allow once（会写 `permission_decided` 审计事件）；它不是 bypass：`Deny` 规则、
   灾难性命令检查与权限模式仍然生效。详见[无头模式](headless.md#自动批准--yes)。
@@ -777,6 +790,7 @@ kiana --permission-mode read-only -p "Review src/"
 | 以 `-` 开头的 prompt 被当成选项 | 用 `kiana -p -- "- ..."` |
 | `--list-models -foo` 没有按搜索串处理 | 搜索串不能以 `-` 或 `@` 开头，否则退化为无搜索 |
 | print 模式里写文件/执行命令被拒绝 | 非交互模式没有审批 UI，`Ask` 按拒绝处理；加 `--yes` 自动按 Allow once 批准，或改用 `--allow`、`accept-edits`、`bypass` |
+| `--allow` / `--deny` / `--ask` 报 `Invalid ... rule` | 检查括号闭合、glob 动作和模式、域名格式。已有诊断 code 时，按 [规则诊断](permissions.md#规则诊断) 定位 |
 | 没有配置权限却期望审批 | 默认 `workspace`：工作区内自动放行，区外/不可分析调用才询问；需要逐次询问请显式 `--permission-mode default` |
 | `--fork` / `--session-id` 报冲突 | 按“会话”一节的互斥规则去掉冲突项 |
 | `--serve` 启动失败 | 先确认有可用模型；再检查 `--serve-addr` 是否是合法的 `host:port` |

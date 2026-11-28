@@ -534,18 +534,39 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `mode` / `defaultMode` | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` / `off` | 权限模式；未知值按 `default` 处理（fail-closed）；`mode` 优先于 `defaultMode` |
-| `rules` | 规则数组 | 支持 `{tool, decision, reason}`、`{command, decision, reason}`、`{path, decision, reason}`；也支持 `{allow: [...]}` / `{deny: [...]}` / `{ask: [...]}` 简写 |
+| `rules` | 规则数组 | 支持 `{tool, decision, reason}`、`{command, decision, reason}`、`{path, decision, reason}`、`{glob, actions, decision}`、`{domain, decision}`，以及 `{allow: [...]}` / `{deny: [...]}` / `{ask: [...]}` 简写 |
 | `allow` / `deny` / `ask` | 规则数组 | 简写形式 |
 | `addDirs` / `workspaceRoots` / `additionalDirectories` | string[] | 额外可写根目录 |
+| `blockReadsOutsideWorkingDirectories` / `block_reads_outside_working_directories` | bool 或字符串 `"true"` / `"false"` | 启用后拒绝分析不完整的读或执行请求，以及读路径越界的请求（执行请求中的中性路径豁免）。仅 strict 层严格校验 |
+| `blockWritesOutsideWorkingDirectories` / `block_writes_outside_working_directories` | bool 或字符串 `"true"` / `"false"` | 启用后拒绝分析不完整的写或执行请求，以及写路径越界的请求（执行请求中的中性路径豁免）。仅 strict 层严格校验 |
+| `denyInsteadOfPrompting` / `deny_instead_of_prompting` | bool 或字符串 `"true"` / `"false"` | 启用后把所有询问改为拒绝，同时关闭批准持久化入口。仅 strict 层严格校验 |
 | `enabledMcpjsonServers` / `disabledMcpjsonServers` | string[] | MCP 服务器开关 |
 | `allowedMcpServers` / `deniedMcpServers` | array | 管理员 MCP allowlist / denylist；deny 永远合并并优先 |
 | `disableBypassPermissionsMode` | bool | 禁止 `bypass` 模式；管理员层可强制 |
 | `allowManagedPermissionRulesOnly` | bool | 只保留管理员层的 allow/ask 规则；deny 仍合并 |
 | `allowManagedHooksOnly` | bool | 只保留管理员层 hooks |
 
+三个边界键的两种拼写同时出现时，以 camelCase 为准。字符串值不区分大小写。仅 System、Managed 和 Enterprise 层使用严格 schema 校验；引擎收到无效值时按开启处理，并产生 `invalid-boundary-value` 诊断。
+
+以下 `settings.json` 示例为 `./src/**` 的读取和对 `docs.example.com` 的网络请求添加放行规则，并开启越界读写拦截。
+
+```json
+{
+  "permissions": {
+    "rules": [
+      { "glob": "./src/**", "actions": ["read"], "decision": "allow" },
+      { "domain": "docs.example.com", "decision": "allow" }
+    ],
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true,
+    "denyInsteadOfPrompting": false
+  }
+}
+```
+
 没有 `permissions` 配置（也没有环境变量或命令行覆盖）时，产品会直接安装 `workspace` 模式的工作区审批引擎，而不是枚举里的 `Default`；只有显式 `mode: "off"`（或 `off` 的同义值）才会关闭权限引擎。
 
-`permissions` 通过合并后的有效配置读取。规则数组跨层合并并去重。各层对 `mode` 的覆盖遵循层序，最终权限还受管理员策略约束。完整行为见 [权限与审批](permissions.md)。
+`permissions` 通过合并后的有效配置读取。规则数组跨层合并并去重。各层对 `mode` 的覆盖遵循层序，最终权限还受管理员策略约束。无效的 Allow 文本规则会丢弃，可恢复的 Ask / Deny 规则会按原决策收紧。详见[规则诊断](permissions.md#规则诊断)。
 
 ## 未知键保留
 

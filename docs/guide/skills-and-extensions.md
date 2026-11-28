@@ -85,10 +85,12 @@ allowed-tools: Read Grep Bash(git diff)
 | 写法 | 含义 |
 | --- | --- |
 | `Read` / `mcp__docs__search` / `*` | 工具名 Allow 规则 |
-| `Bash(git status)` | 命令前缀 Allow |
-| `Bash(git status:*)` / `Bash(git status*)` | 命令通配 Allow |
-| `Bash(*)` | `bash` 工具 Allow |
-| `Read(src/**)` / `Edit(src/**)` | 路径前缀 Allow（读/写动作） |
+| `Bash(git status)` | 精确命令 Allow（整串逐字匹配） |
+| `Bash(git status:*)` | 命令前缀 Allow |
+| `Bash(git status*)` | 命令通配 Allow |
+| `Bash(*)` | `bash` 工具的 tool-wide Allow |
+| `Read(src/**)` / `Edit(src/**)` | 路径 glob Allow（读/写动作） |
+| `WebFetch(domain:example.com)` | 域名 Allow |
 
 无法识别的括号语法会进入 `invalid` 列表，不会退化成宽泛的工具名规则。
 

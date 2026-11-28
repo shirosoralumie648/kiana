@@ -167,3 +167,19 @@ TS 的 assistant 消息、`newMessages` 与 `currentContext.messages` 引用同�
 它非常昂贵：测试二进制数量极多，`[profile.test]` 专门关闭了调试信息以避免占满磁盘。
 日常改动先用 `cargo test -p <crate>`；只有在合并/发布前才跑全量。
 证据：根 `Cargo.toml` 的 `[profile.test]` 注释、`docs/START_HERE.md`。
+
+---
+
+## 17. “规则里的 `/` 和 `./` 都是相对进程当前目录吧？”
+
+在 `glob:` 和路径工具的括号规则里，`/x` 和 `./x` 都以**第一个工作区根**为根。
+主机绝对路径写作 `//x`，Windows 上写作 `//C:/...`。裸模式也以工作区为根，
+含 `/` 的模式锚定到根，无 `/` 的裸模式按 gitignore 语义匹配任意深度。
+
+引擎以创建时显式传入的工作区根为基准，解析相对规则和相对请求路径。匹配从不读取进程 cwd，
+之后调用 `chdir` 不会改变匹配结果。Claude Code 的 `/` 按 settings 来源根解释，
+Kiana 的 `/` 固定为工作区根。迁移配置时需按目标路径改写规则。
+
+证据：`crates/kiana-permissions/src/path_glob.rs`、
+`crates/kiana-permissions/tests/path_glob.rs` 的 `rule_paths_do_not_follow_process_cwd`、
+[`docs/guide/permissions.md`](guide/permissions.md)。
