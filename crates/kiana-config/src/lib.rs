@@ -134,6 +134,7 @@
 //! 5. `keybindings`、`cache::warmer`、`resolve_config_value`、`client_identity`、
 //!    `auth_guidance` 等独立能力。
 //! 6. 最后看 `index`：它列出 crate 的公开再导出面与维护规则。
+pub mod atomic_file;
 pub mod auth;
 pub mod auth_guidance;
 pub mod cache;

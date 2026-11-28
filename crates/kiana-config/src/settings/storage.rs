@@ -41,7 +41,8 @@ use std::sync::Mutex;
 use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::paths::{PathInputOptions, resolve_path};
 
-use crate::auth::lock::{acquire_lock_sync_with_retry, node_io_error_parts};
+use crate::atomic_file::{AtomicWriteMode, acquire_lock_sync_with_retry, replace_atomic};
+use crate::auth::lock::node_io_error_parts;
 use crate::settings::SettingsScope;
 
 /// 存储层的错误（任意 `Error`；`Display` 是 Node 风格的错误文案）。
@@ -554,15 +555,28 @@ pub(super) fn write_settings_atomic_before_rename<E: From<io::Error>>(
     before_rename: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
     super::watch::mark_internal_write(path);
-    let permissions = settings_write_permissions(path, false)?;
-    let mut temp = tempfile::NamedTempFile::new_in(settings_parent(path))?;
-    if let Some(permissions) = permissions {
-        temp.as_file().set_permissions(permissions)?;
+    settings_write_permissions(path, false)?;
+    let mode = if path
+        .file_name()
+        .is_some_and(|name| name == "settings.local.json")
+    {
+        AtomicWriteMode::Private
+    } else {
+        AtomicWriteMode::PreserveOrPrivate
+    };
+    if let Err(error) = replace_atomic(path, contents, mode, before_rename, |_, error| {
+        E::from(error)
+    })? {
+        // 文件已替换。继续发布设置状态和审计，避免误走重命名前的失败流程。
+        crate::logging::log(
+            crate::logging::LogLevel::Warn,
+            "settings",
+            &format!(
+                "Failed to sync parent directory of {}: {error}",
+                path.display()
+            ),
+        );
     }
-    temp.write_all(contents)?;
-    temp.as_file().sync_all()?;
-    before_rename()?;
-    temp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 

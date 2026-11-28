@@ -113,14 +113,19 @@ fn writes_trust_json_with_sorted_keys_and_trailing_newline() {
 }
 
 #[test]
-fn trust_store_replaces_complete_json_without_leaving_temporary_files() {
-    use std::io::Read;
+fn trust_file_reads_legacy_bytes_and_replaces_them_atomically() {
+    use std::io::{Read, Write};
 
     let temp_dir = TempDir::new().unwrap();
     let store = ProjectTrustStore::new(&path_string(temp_dir.path()));
     let cwd = path_string(&temp_dir.path().join("project"));
-    store.set(&cwd, Some(false)).unwrap();
-    let original = render_trust_store_json(&[(normalize_cwd(&cwd), Some(false))]);
+    let key = serde_json::to_string(&normalize_cwd(&cwd)).unwrap();
+    let original = format!("{{{key}:false}}");
+    fs::File::create(store.trust_path())
+        .unwrap()
+        .write_all(original.as_bytes())
+        .unwrap();
+    assert_eq!(store.get(&cwd).unwrap(), Some(false));
     let mut old_file = fs::File::open(store.trust_path()).unwrap();
 
     store.set(&cwd, Some(true)).unwrap();
@@ -138,6 +143,62 @@ fn trust_store_replaces_complete_json_without_leaving_temporary_files() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(files, ["trust.json"]);
+}
+
+#[test]
+fn trust_file_keeps_all_ten_concurrent_updates_without_temporary_files() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    const WRITERS: usize = 10;
+    let temp_dir = TempDir::new().unwrap();
+    let agent = path_string(temp_dir.path());
+    let projects: Vec<_> = (0..WRITERS)
+        .map(|id| path_string(&temp_dir.path().join(format!("project-{id}"))))
+        .collect();
+    let start = Barrier::new(WRITERS);
+    thread::scope(|scope| {
+        for cwd in &projects {
+            let store = ProjectTrustStore::new(&agent);
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                store.set(cwd, Some(true)).unwrap();
+            });
+        }
+    });
+
+    let text = fs::read_to_string(temp_dir.path().join("trust.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let entries = parsed.as_object().unwrap();
+    assert_eq!(entries.len(), WRITERS);
+    for cwd in &projects {
+        assert_eq!(entries[&normalize_cwd(cwd)], true);
+    }
+    let files: Vec<_> = fs::read_dir(temp_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["trust.json"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_file_refuses_symbolic_links() {
+    use std::os::unix::fs::symlink;
+
+    let temp_dir = TempDir::new().unwrap();
+    let store = ProjectTrustStore::new(&path_string(temp_dir.path()));
+    let cwd = path_string(&temp_dir.path().join("project"));
+    let referent = temp_dir.path().join("outside.json");
+    fs::write(&referent, b"{}").unwrap();
+    symlink(&referent, store.trust_path()).unwrap();
+
+    assert!(store.get(&cwd).is_err());
+    assert!(store.set(&cwd, Some(true)).is_err());
+    assert_eq!(fs::read(&referent).unwrap(), b"{}");
+    assert_eq!(fs::read_link(store.trust_path()).unwrap(), referent);
+    assert_eq!(fs::read_dir(temp_dir.path()).unwrap().count(), 2);
 }
 
 /// detects trust-requiring project resources

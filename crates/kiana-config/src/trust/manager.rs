@@ -32,7 +32,7 @@
 //! # 读写流程与并发
 //!
 //! `get_entry` 与 `set_many` 共用 1–3 的 gate/建目录/文件锁流程：
-//! 1. 取进程内 `gate`（同一 `ProjectTrustStore` 及其 `clone` 共享；`std::sync::Mutex` 中毒后
+//! 1. 取进程内 `gate`（相同 trust 路径的实例共享；`std::sync::Mutex` 中毒后
 //!    取回内部值继续）；
 //! 2. `create_dir_all(dirname(trust_path))` —— 因此**只读的 `get` 也会创建 agent 目录**；
 //! 3. 以 `<trust.json>.lock` 为锁目录加同步文件锁（[`crate::auth::lock`]）：最多 10 次、
@@ -40,8 +40,7 @@
 //!    `Lock file is already being held`；
 //! 4. `get_entry` 随后只读取文件；`set_many` 才继续读文件 → 修改内存表 → 整份重写。
 //!
-//! 跨进程互斥只靠这个目录锁。两个**独立构造**的 store 各有自己的 `gate`，同进程内也会走
-//! 文件锁；竞争超过重试窗口时不会继续等待，而是返回错误。
+//! 跨进程互斥由目录锁保证，竞争超过重试窗口时返回错误。
 //!
 //! # 失败模式
 //!
@@ -56,9 +55,12 @@
 //! 字节格式（排序、缩进、末尾换行）由 `tests/trust_manager.rs` 的黄金 fixture 锁定；修改
 //! 渲染逻辑会让 fixture 失败，并破坏与 TS 的字节级一致。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
 use indexmap::IndexMap;
 use kiana_core::config::CONFIG_DIR_NAME;
@@ -66,7 +68,9 @@ use kiana_core::paths::{PathInputOptions, canonicalize_path, resolve_path};
 use kiana_core::text::strip_bom;
 use serde_json::{Map, Value};
 
-use crate::auth::lock;
+use crate::atomic_file::{
+    AtomicWriteMode, WritePhase, acquire_lock_sync_with_retry_at, replace_atomic,
+};
 
 /// `ProjectTrustDecision = boolean | null`。
 pub type ProjectTrustDecision = Option<bool>;
@@ -155,8 +159,24 @@ impl fmt::Display for TrustError {
 
 impl std::error::Error for TrustError {}
 
-fn lock_state<T>(slot: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock_state<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+type TrustGate = Mutex<()>;
+
+static TRUST_GATES: LazyLock<Mutex<HashMap<String, Weak<TrustGate>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_trust_gate(path: &str) -> Arc<TrustGate> {
+    let mut gates = lock_state(&TRUST_GATES);
+    if let Some(gate) = gates.get(path).and_then(Weak::upgrade) {
+        return gate;
+    }
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(path.to_owned(), Arc::downgrade(&gate));
+    gate
 }
 
 fn current_dir_string() -> String {
@@ -305,11 +325,8 @@ pub fn get_project_trust_options(cwd: &str, include_session_only: bool) -> Vec<P
 /// `kiana_json::js_parse`（错误文案与 V8 的 `JSON.parse` 对齐，测试逐字断言）。根必须是
 /// 对象，值只能是 `true` / `false` / `null`，其余形状返回 [`TrustError`]。
 fn read_trust_file(path: &str) -> Result<TrustFile, TrustError> {
-    if !Path::new(path).exists() {
-        return Ok(TrustFile::new());
-    }
     let result_path = Path::new(path);
-    let bytes = fs::read(result_path).map_err(|error| {
+    let read_error = |error: io::Error| {
         TrustError::new(format!(
             "Failed to read trust store {path}: {}",
             crate::auth::storage::node_io_error(
@@ -318,7 +335,12 @@ fn read_trust_file(path: &str) -> Result<TrustFile, TrustError> {
                 &error,
             )
         ))
-    })?;
+    };
+    let Some(mut file) = open_trust_file(result_path, false).map_err(read_error)? else {
+        return Ok(TrustFile::new());
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_error)?;
     let content = String::from_utf8_lossy(&bytes);
     let parsed = kiana_json::js_parse::parse(&strip_bom(&content)).map_err(|error| {
         TrustError::new(format!(
@@ -346,6 +368,52 @@ fn read_trust_file(path: &str) -> Result<TrustFile, TrustError> {
         data.insert(key, decision);
     }
     Ok(data)
+}
+
+/// 读改写的读取和写权限检查都只打开普通文件。
+fn open_trust_file(path: &Path, write: bool) -> io::Result<Option<fs::File>> {
+    let disallowed = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "trust store must be a regular file",
+        )
+    };
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        #[cfg(unix)]
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        Ok(_) => return Err(disallowed()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(!write).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // 防止目标在检查后被换成符号链接或 FIFO。
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(disallowed());
+    }
+    Ok(Some(file))
 }
 
 /// `Object.keys(data).sort()`：JS 默认字符串排序 = UTF-16 码元比较。
@@ -387,40 +455,30 @@ pub fn render_trust_store_json(entries: &[(String, ProjectTrustDecision)]) -> St
     render_trust_file(&data)
 }
 
-/// `writeTrustFile(path, data)`：排序渲染后写盘（`mkdirSync(dirname)` 递归）。
+/// `writeTrustFile(path, data)`：排序渲染后在已持锁的目录写盘。
 ///
 /// 在同目录写入并同步临时文件，再用重命名原子替换。失败时临时文件自动清理。
 fn write_trust_file(path: &str, data: &TrustFile) -> Result<(), TrustError> {
-    use std::io::Write;
-
     let content = render_trust_file(data);
-    let directory = dirname(path);
-    fs::create_dir_all(&directory)
-        .map_err(|error| TrustError::new(node_io_mkdir(&directory, &error)))?;
     let file_path = Path::new(path);
-    // 原子替换只要求目录可写；保留既有文件不可写时的 open 错误和现有权限。
-    let permissions = match fs::OpenOptions::new().write(true).open(file_path) {
-        Ok(file) => Some(
-            file.metadata()
-                .map_err(|error| TrustError::new(node_io_open(file_path, &error)))?
-                .permissions(),
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(TrustError::new(node_io_open(file_path, &error))),
-    };
-    let mut temp = tempfile::NamedTempFile::new_in(&directory)
-        .map_err(|error| TrustError::new(node_io_open(file_path, &error)))?;
-    if let Some(permissions) = permissions {
-        temp.as_file()
-            .set_permissions(permissions)
-            .map_err(|error| TrustError::new(node_io_open(file_path, &error)))?;
-    }
-    temp.write_all(content.as_bytes())
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|error| TrustError::new(node_io_write(file_path, &error)))?;
-    temp.persist(file_path)
-        .map_err(|error| TrustError::new(node_io_write(file_path, &error.error)))?;
-    Ok(())
+    // 保留既有文件不可写时的 Node open 错误。
+    drop(
+        open_trust_file(file_path, true)
+            .map_err(|error| TrustError::new(node_io_open(file_path, &error)))?,
+    );
+    replace_atomic(
+        file_path,
+        content.as_bytes(),
+        AtomicWriteMode::PreserveOrPrivate,
+        || Ok(()),
+        |phase, error| {
+            TrustError::new(match phase {
+                WritePhase::Open => node_io_open(file_path, &error),
+                WritePhase::Write => node_io_write(file_path, &error),
+            })
+        },
+    )?
+    .map_err(|error| TrustError::new(node_io_write(file_path, &error)))
 }
 
 /// Node `errno` 文案（`mkdir` 带 path）。
@@ -451,9 +509,8 @@ fn with_trust_file_lock<T>(
     fs::create_dir_all(&trust_dir)
         .map_err(|error| TrustError::new(node_io_mkdir(&trust_dir, &error)))?;
     let lockfile_path = format!("{path}.lock");
-    let guard =
-        lock::acquire_lock_sync_with_retry_at(Path::new(&trust_dir), Path::new(&lockfile_path))
-            .map_err(|error| TrustError::new(error.to_string()))?;
+    let guard = acquire_lock_sync_with_retry_at(Path::new(&trust_dir), Path::new(&lockfile_path))
+        .map_err(|error| TrustError::new(error.to_string()))?;
     let result = f();
     drop(guard);
     result
@@ -509,15 +566,14 @@ pub fn has_trust_requiring_project_resources(cwd: &str) -> bool {
 
 /// `ProjectTrustStore`：`<agent-dir>/trust.json` 的读写门面。
 ///
-/// 所有方法都是同步的（内部使用 `std::fs` 与同步目录锁），没有 async 包装；`clone` 得到的
-/// 副本与原件共享同一个进程内 `gate`，但**分别构造**的实例不共享。
+/// 所有方法都使用同步文件 I/O 和目录锁。相同路径的实例共享进程内互斥锁。
 ///
 /// TS: `trust-manager.ts#ProjectTrustStore`
 #[derive(Debug, Clone)]
 pub struct ProjectTrustStore {
     trust_path: String,
     /// 串行化同一进程内的读改写（跨进程由文件锁保证）。
-    gate: std::sync::Arc<std::sync::Mutex<()>>,
+    gate: Arc<TrustGate>,
 }
 
 impl ProjectTrustStore {
@@ -527,9 +583,10 @@ impl ProjectTrustStore {
     /// 因此 `trust_path` 只是词法拼接的结果。
     pub fn new(agent_dir: &str) -> Self {
         let resolved = resolve_path(agent_dir, &current_dir_string(), &path_options());
+        let trust_path = join_path(&[&resolved, "trust.json"]);
         Self {
-            trust_path: join_path(&[&resolved, "trust.json"]),
-            gate: std::sync::Arc::new(std::sync::Mutex::new(())),
+            gate: shared_trust_gate(&trust_path),
+            trust_path,
         }
     }
 
