@@ -1116,3 +1116,154 @@ fn e2e_c_rpc_approval_allow_executes_and_reject_has_no_side_effect() {
         session_digest(&workspace),
     );
 }
+
+#[test]
+fn untrusted_project_warns_once_and_skips_project_instructions_in_headless_mode() {
+    let workspace = Workspace::new();
+    std::fs::write(
+        workspace.project().join("AGENTS.md"),
+        "WP07_UNTRUSTED_MARKER project instructions",
+    )
+    .expect("write project instructions");
+
+    let result = workspace.run(&session_args(
+        "e2e-trust",
+        &["--model", "e2e/e2e-model", "hello"],
+    ));
+    result.assert_success();
+    workspace
+        .provider
+        .wait_for_requests(1, Duration::from_secs(30));
+    let requests = workspace.provider.taken();
+    let body = serde_json::to_string(&requests[0]).expect("request json");
+
+    let warning = kiana_coding_agent::cli::project_trust::format_untrusted_project_warning();
+    assert_eq!(
+        result.stderr.matches(&warning).count(),
+        1,
+        "stderr: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains(&format!("{warning}\n")),
+        "stderr: {}",
+        result.stderr
+    );
+    assert!(
+        !result.stdout.contains("Warning:"),
+        "stdout: {}\nstderr: {}",
+        result.stdout,
+        result.stderr
+    );
+    assert!(!body.contains("WP07_UNTRUSTED_MARKER"), "request: {body}");
+}
+
+#[test]
+fn approve_flag_loads_project_instructions_without_warning() {
+    let workspace = Workspace::new();
+    std::fs::write(
+        workspace.project().join("AGENTS.md"),
+        "WP07_UNTRUSTED_MARKER project instructions",
+    )
+    .expect("write project instructions");
+
+    let result = workspace.run(&session_args(
+        "e2e-trust",
+        &["--approve", "--model", "e2e/e2e-model", "hello"],
+    ));
+    result.assert_success();
+    workspace
+        .provider
+        .wait_for_requests(1, Duration::from_secs(30));
+    let requests = workspace.provider.taken();
+    let body = serde_json::to_string(&requests[0]).expect("request json");
+
+    assert!(body.contains("WP07_UNTRUSTED_MARKER"), "request: {body}");
+    assert!(
+        !result.stderr.contains("This project is not trusted"),
+        "stderr: {}",
+        result.stderr
+    );
+}
+
+#[test]
+fn no_approve_overrides_stored_trust_true() {
+    let workspace = Workspace::new();
+    std::fs::write(
+        workspace.project().join("AGENTS.md"),
+        "WP07_UNTRUSTED_MARKER project instructions",
+    )
+    .expect("write project instructions");
+    let store = kiana_config::trust::manager::ProjectTrustStore::new(
+        &workspace.root.path().join("agent").display().to_string(),
+    );
+    let project = workspace.project().display().to_string();
+    store.set(&project, Some(true)).expect("write trust");
+    assert_eq!(store.get(&project).expect("read trust"), Some(true));
+
+    let denied = workspace.run(&session_args(
+        "e2e-trust",
+        &["--no-approve", "--model", "e2e/e2e-model", "hello"],
+    ));
+    denied.assert_success();
+    workspace
+        .provider
+        .wait_for_requests(1, Duration::from_secs(30));
+    let requests = workspace.provider.taken();
+    let body = serde_json::to_string(&requests[0]).expect("request json");
+    assert!(!body.contains("WP07_UNTRUSTED_MARKER"), "request: {body}");
+    assert!(
+        denied.stderr.contains("This project is not trusted"),
+        "stderr: {}",
+        denied.stderr
+    );
+
+    let trusted = workspace.run(&session_args(
+        "e2e-trust",
+        &["--model", "e2e/e2e-model", "hello"],
+    ));
+    trusted.assert_success();
+    workspace
+        .provider
+        .wait_for_requests(2, Duration::from_secs(30));
+    let requests = workspace.provider.taken();
+    let body = serde_json::to_string(&requests[1]).expect("request json");
+    assert!(body.contains("WP07_UNTRUSTED_MARKER"), "request: {body}");
+    assert!(
+        !trusted.stderr.contains("This project is not trusted"),
+        "stderr: {}",
+        trusted.stderr
+    );
+}
+
+#[test]
+fn help_and_list_models_never_print_the_untrusted_warning() {
+    let workspace = Workspace::new();
+    std::fs::write(
+        workspace.project().join("AGENTS.md"),
+        "WP07_UNTRUSTED_MARKER project instructions",
+    )
+    .expect("write project instructions");
+
+    let help = workspace.run(&["--help"]);
+    help.assert_success();
+    assert!(help.stdout.contains("Usage:"), "stdout: {}", help.stdout);
+    assert!(
+        !help.stderr.contains("This project is not trusted"),
+        "stderr: {}",
+        help.stderr
+    );
+
+    let listed = workspace.run(&["--list-models"]);
+    listed.assert_success();
+    assert!(
+        listed.stdout.contains("e2e-model"),
+        "stdout: {}",
+        listed.stdout
+    );
+    assert!(
+        !listed.stderr.contains("This project is not trusted"),
+        "stderr: {}",
+        listed.stderr
+    );
+}

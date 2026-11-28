@@ -153,7 +153,7 @@ use crate::cli::initial_message::{InitialMessageInput, build_initial_message};
 use crate::cli::list_models::list_models;
 use crate::cli::project_trust::{
     ProjectTrustAdapter, ProjectTrustEmitterAdapter, ProjectTrustOptions,
-    create_project_trust_context_views,
+    create_project_trust_context_views, should_warn_untrusted_project, warn_untrusted_project,
 };
 use crate::cli::session_picker::select_session;
 use crate::cli::settings_command::{SettingsCommandOutcome, handle_settings_subcommand};
@@ -2472,6 +2472,16 @@ async fn create_runtime_factory(
     let services = services.map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
 
     let settings_manager = services.settings_manager.clone();
+    if should_warn_untrusted_project(
+        is_initial_runtime,
+        captures.app_mode,
+        captures.parsed.help,
+        captures.parsed.list_models.is_some(),
+        has_trust_requiring_resources,
+        settings_manager.is_project_trusted(),
+    ) {
+        warn_untrusted_project(&captures.output);
+    }
     // 只在 CLI 首次进入交互会话时写回迁移。此时项目信任已确定，只有受信项目的 Local
     // 设置可写。doctor、SDK、非交互模式、元数据命令和会话替换沿用内存迁移结果。
     if is_initial_runtime

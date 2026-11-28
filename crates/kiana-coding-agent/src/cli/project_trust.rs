@@ -52,6 +52,7 @@ use kiana_config::trust::project_trust::{
     ProjectTrustEmitter, ProjectTrustEventError, ProjectTrustEventOutcome,
     ProjectTrustUi as ConfigProjectTrustUi,
 };
+use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_ext_api::events::{
     ProjectTrustContext as ExtProjectTrustContext, ProjectTrustEventDecision,
     ProjectTrustEventType, ProjectTrustUi as ExtProjectTrustUi,
@@ -72,6 +73,37 @@ pub fn extension_mode_for_app_mode(mode: AppMode) -> ExtensionMode {
         AppMode::Json => ExtensionMode::Json,
         AppMode::Rpc => ExtensionMode::Rpc,
     }
+}
+
+/// 构建未受信项目的固定警告文案。
+pub fn format_untrusted_project_warning() -> String {
+    format!(
+        "Warning: This project is not trusted. Project resources (including {CONFIG_DIR_NAME} \
+         settings, agents, hooks, MCP servers, and instruction files) are ignored. Use --approve to \
+         trust it for this run, or /trust in interactive mode to save a decision."
+    )
+}
+
+/// 判断首次创建运行时是否应提示项目未受信。
+pub fn should_warn_untrusted_project(
+    is_initial_runtime: bool,
+    mode: AppMode,
+    help: bool,
+    list_models: bool,
+    has_resources: bool,
+    project_trusted: bool,
+) -> bool {
+    is_initial_runtime
+        && mode != AppMode::Interactive
+        && !help
+        && !list_models
+        && has_resources
+        && !project_trusted
+}
+
+/// 将未受信项目警告写入 stderr。
+pub fn warn_untrusted_project(output: &Output) {
+    output.write_line_stderr(&format_untrusted_project_warning());
 }
 
 /// `ui.select` 回调类型（TS `(title, options, opts?) => Promise<string | undefined>`）。
@@ -524,5 +556,58 @@ mod tests {
         assert_eq!(views.extension.mode, ExtensionMode::Rpc);
         assert!(!views.config.has_ui);
         assert!(views.config.ui.is_some());
+    }
+
+    #[test]
+    fn formats_untrusted_project_warning_verbatim() {
+        let warning = format_untrusted_project_warning();
+        assert_eq!(
+            warning,
+            "Warning: This project is not trusted. Project resources (including .kiana settings, agents, hooks, MCP servers, and instruction files) are ignored. Use --approve to trust it for this run, or /trust in interactive mode to save a decision."
+        );
+        assert!(!warning.contains('\n'));
+        assert!(!warning.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn should_warn_untrusted_project_follows_the_decision_table() {
+        let cases = [
+            (true, AppMode::Print, false, false, true, false, true),
+            (true, AppMode::Json, false, false, true, false, true),
+            (true, AppMode::Rpc, false, false, true, false, true),
+            (true, AppMode::Print, true, false, true, false, false),
+            (true, AppMode::Print, false, true, true, false, false),
+            (true, AppMode::Interactive, false, false, true, false, false),
+            (false, AppMode::Print, false, false, true, false, false),
+            (true, AppMode::Print, false, false, false, false, false),
+            (true, AppMode::Print, false, false, true, true, false),
+        ];
+        for (index, case) in cases.into_iter().enumerate() {
+            let (is_initial_runtime, mode, help, list_models, has_resources, trusted, expected) =
+                case;
+            assert_eq!(
+                should_warn_untrusted_project(
+                    is_initial_runtime,
+                    mode,
+                    help,
+                    list_models,
+                    has_resources,
+                    trusted,
+                ),
+                expected,
+                "case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn warn_untrusted_project_writes_one_line_to_stderr() {
+        let output = Output::capture();
+        warn_untrusted_project(&output);
+        assert_eq!(
+            output.captured_stderr(),
+            format!("{}\n", format_untrusted_project_warning())
+        );
+        assert!(output.captured_stdout().is_empty());
     }
 }
