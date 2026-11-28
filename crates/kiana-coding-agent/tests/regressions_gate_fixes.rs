@@ -583,3 +583,94 @@ fn non_iterable_settings_values_abort_startup() {
         "Error: object is not iterable (cannot read property Symbol(Symbol.iterator))\n"
     );
 }
+
+#[test]
+fn agents_only_project_reads_trust_store_and_aborts_on_corrupt_file() {
+    let root = create_workspace();
+    fs::write(root.join("agent/trust.json"), "{not-json").expect("trust.json");
+    let agents = root.join("project/.kiana/agents");
+    fs::create_dir_all(&agents).expect("agents dir");
+    fs::write(agents.join("probe.md"), "# probe\n").expect("agent file");
+
+    let result = run_cli(&["--help"], &root, None, "agents-only-trust-store");
+    let stderr = result.stderr_text();
+    assert_eq!(result.code, 1, "stderr was: {stderr}");
+    assert!(result.stdout.is_empty(), "stderr was: {stderr}");
+    assert!(
+        stderr.starts_with("Error: Failed to read trust store "),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("Expected property name"),
+        "stderr was: {stderr}"
+    );
+    assert!(!stderr.contains("Warning:"), "stderr was: {stderr}");
+}
+
+#[test]
+fn approve_flag_skips_corrupt_trust_store() {
+    let root = create_workspace();
+    fs::write(root.join("agent/trust.json"), "{not-json").expect("trust.json");
+    fs::write(root.join("project/AGENTS.md"), "# project instructions\n").expect("AGENTS.md");
+
+    let result = run_cli(
+        &["--help", "--approve"],
+        &root,
+        None,
+        "approve-corrupt-store",
+    );
+    let stdout = result.stdout_text();
+    let stderr = result.stderr_text();
+    assert_eq!(result.code, 0, "stderr was: {stderr}");
+    assert!(
+        !stderr.contains("Failed to read trust store"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stdout.contains("Usage:"),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+}
+
+#[test]
+fn zero_byte_trust_store_aborts_and_recovers_after_delete() {
+    let root = create_workspace();
+    let trust_path = root.join("agent/trust.json");
+    fs::write(&trust_path, "").expect("empty trust.json");
+    let agents = root.join("project/.kiana/agents");
+    fs::create_dir_all(&agents).expect("agents dir");
+    fs::write(agents.join("probe.md"), "# probe\n").expect("agent file");
+
+    let result = run_cli(&["--help"], &root, None, "zero-byte-trust");
+    let stderr = result.stderr_text();
+    assert_eq!(result.code, 1, "stderr was: {stderr}");
+    assert!(result.stdout.is_empty(), "stderr was: {stderr}");
+    assert!(
+        stderr.starts_with("Error: Failed to read trust store "),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("Unexpected end of JSON input"),
+        "stderr was: {stderr}"
+    );
+    assert!(!stderr.contains("Warning:"), "stderr was: {stderr}");
+    assert_eq!(
+        fs::metadata(&trust_path)
+            .expect("trust.json still exists")
+            .len(),
+        0,
+        "stderr was: {stderr}"
+    );
+
+    fs::remove_file(&trust_path).expect("remove trust.json");
+
+    let result = run_cli(&["--help"], &root, None, "zero-byte-trust-recovered");
+    let stdout = result.stdout_text();
+    let stderr = result.stderr_text();
+    assert_eq!(result.code, 0, "stderr was: {stderr}");
+    assert!(
+        stdout.contains("Usage:"),
+        "stdout was: {stdout}\nstderr was: {stderr}"
+    );
+    assert!(!trust_path.exists(), "stderr was: {stderr}");
+}

@@ -383,3 +383,59 @@ fn builds_project_trust_options_in_order() {
     assert_eq!(without_session.len(), 3);
     assert_eq!(without_session[2].label, "Do not trust");
 }
+
+#[test]
+fn reports_lock_contention_for_reads_and_writes() {
+    let temp_dir = TempDir::new().unwrap();
+    let store = ProjectTrustStore::new(&path_string(&temp_dir.path().join("agent")));
+    let project = temp_dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let cwd = path_string(&project);
+
+    let lock_path = format!("{}.lock", store.trust_path());
+    fs::create_dir_all(&lock_path).unwrap();
+
+    let error = store
+        .get(&cwd)
+        .expect_err("read must fail while the trust store lock is held");
+    assert!(
+        error.message.contains("Lock file is already being held"),
+        "unexpected read error: {}",
+        error.message
+    );
+
+    let error = store
+        .set(&cwd, Some(true))
+        .expect_err("write must fail while the trust store lock is held");
+    assert!(
+        error.message.contains("Lock file is already being held"),
+        "unexpected write error: {}",
+        error.message
+    );
+
+    fs::remove_dir_all(&lock_path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn takes_over_stale_lock_left_by_killed_process() {
+    let temp_dir = TempDir::new().unwrap();
+    let store = ProjectTrustStore::new(&path_string(&temp_dir.path().join("agent")));
+    let project = temp_dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let cwd = path_string(&project);
+
+    let lock_dir = format!("{}.lock", store.trust_path());
+    fs::create_dir_all(&lock_dir).unwrap();
+    let handle = fs::File::open(&lock_dir).expect("open lock dir");
+    handle
+        .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+        .expect("set lock mtime");
+    drop(handle);
+
+    store
+        .set(&cwd, Some(true))
+        .expect("stale lock must be taken over");
+    assert!(!Path::new(&lock_dir).exists(), "stale lock remains");
+    assert_eq!(store.get(&cwd).unwrap(), Some(true));
+}

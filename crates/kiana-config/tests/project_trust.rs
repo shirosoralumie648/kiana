@@ -373,3 +373,46 @@ fn save_project_trust_prompt_result_only_writes_non_empty_updates() {
     save_project_trust_prompt_result(&store, &session_only).unwrap();
     assert!(!Path::new(store.trust_path()).exists());
 }
+
+/// 在选择回调内占用锁，让第 4 步能读到信任存储，第 7 步写入时才失败。
+struct LockOnSelectUi {
+    lock_path: String,
+    selected: Option<String>,
+}
+
+#[async_trait]
+impl ProjectTrustUi for LockOnSelectUi {
+    async fn select(&self, _title: &str, _options: Vec<String>) -> Option<String> {
+        fs::create_dir_all(&self.lock_path).expect("create lock dir");
+        self.selected.clone()
+    }
+}
+
+#[tokio::test]
+async fn ui_selection_propagates_trust_store_write_failure() {
+    let temp_dir = TempDir::new().unwrap();
+    let cwd = project_with_resources(&temp_dir);
+    let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+    let lock_path = format!("{}.lock", store.trust_path());
+    let ui = Arc::new(LockOnSelectUi {
+        lock_path: lock_path.clone(),
+        selected: Some("Trust".to_string()),
+    });
+    let mut options = base_options(cwd.clone(), store.clone());
+    options.project_trust_context = ProjectTrustContext {
+        has_ui: true,
+        ui: Some(ui),
+    };
+
+    let error = resolve_project_trusted(options)
+        .await
+        .expect_err("saving the UI selection must fail while the lock is held");
+    assert!(
+        error.message.contains("Lock file is already being held"),
+        "unexpected trust store write error: {}",
+        error.message
+    );
+
+    fs::remove_dir_all(&lock_path).unwrap();
+    assert_eq!(store.get(&cwd).unwrap(), None);
+}
