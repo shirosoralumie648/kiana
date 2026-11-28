@@ -19,9 +19,15 @@ __pycache__/
 
 # 本地 harness 配置与审计证据（不入库）
 /.claude/
-/reports/architecture-audit/
-/reports/evaluations/frontierharness-v1.1/
+/reports/
 
-# 计划工作目录的临时构建/测试日志与运行期 pid（随档保留，不入库）
+# 计划工作目录的临时构建/测试日志、运行期 pid 与一次性草稿（本地保留，不入库）
 /docs/plans/**/*.log
 /docs/plans/**/*.pid
+/docs/plans/logs/*.exit
+/docs/plans/logs/*.final.md
+/docs/plans/scratch/
+
+# 注释审计生成的中间 CSV 与分片工作单（保留 README 与 reports，生成物不入库）
+/docs/internal/comment-audit/scan*.csv
+/docs/internal/comment-audit/work/
