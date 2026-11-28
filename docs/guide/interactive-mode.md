@@ -63,7 +63,7 @@ kiana --use-theme dark
 | 区域 | 内容 |
 | --- | --- |
 | Header | Kiana 名称与版本，按终端宽度显示模型设置、命令和快捷键入口 |
-| Loaded resources | 本次加载的扩展、skills、prompts、themes 等资源摘要（启动和 `/reload` 时输出） |
+| Loaded resources | 启动和 `/reload` 时输出本次加载的扩展、skills、prompts、themes 等资源摘要。有根指令诊断时显示 `[Instruction issues]` |
 | Chat | 空会话在宽屏中显示 `/resume` 和 `/settings` 提示。发送消息后，此处显示会话正文、工具执行和摘要 |
 | 待发消息区 | 尚未处理完的排队消息（Steering / Follow-up）与尚未回显的待发消息 |
 | 状态行 | 短提示，例如模型切换、HTTP idle timeout、TUI mode、reload 状态 |
@@ -112,7 +112,7 @@ kiana --use-theme dark
 | `/new` | — | 开始新会话 | — |
 | `/compact` | `[instructions]` | 手动压缩上下文 | 可附带自定义压缩指令 |
 | `/resume` | — | 恢复另一个会话 | 打开会话选择器 |
-| `/reload` | — | 重载键位、扩展、skills、prompts、主题与上下文文件 | 流式回复或压缩进行中会被拒绝 |
+| `/reload` | — | 重载键位、扩展、skills、prompts、主题与上下文文件 | 成功后清除按需子目录指令缓存和 overlay。流式回复或压缩进行中会被拒绝 |
 | `/quit` | — | 退出 kiana | — |
 
 ### `/plan`
@@ -125,23 +125,25 @@ kiana --use-theme dark
 
 ### 面板命令
 
-在交互模式中，可以直接输入以下命令打开面板。
+在交互模式中，可以直接输入以下面板命令。
 
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
 | `/permissions` | — | 打开权限面板 | Workspace 页可增删持久化的目录；列表标明来源，只读目录会说明原因。[权限与作用域](permissions.md) |
 | `/queue` | — | 编辑或删除单条待发消息 | 先选消息，再选编辑或删除。 |
+| `/context` | 可选 `all` | 在聊天区显示上下文占用与指令文件 | `/context all` 追加请求分段和指令诊断。会话空闲时可用。 |
 | `/todos` | — | 显示当前会话的计划步骤 | 标题为 `Plan (完成数/总数)`，列表标出每步状态。 |
 | `/tasks` | — | 打开后台任务面板 | 按状态分组查看 agent、shell 和 monitor，支持筛选、刷新、取消和查看输出。[操作说明](#后台任务面板) |
 | `/mcp` | — | 打开 MCP 管理面板 | 扩展已加载时显示当前会话的连接状态和发现的工具。未加载时可查看配置，更改的启用状态在以后加载扩展时生效。 |
 
-除内建命令外，扩展还可以注册命令：
+还可使用扩展命令和提示模板。
 
 | 命令 | 来源 | 说明 |
 | --- | --- | --- |
 | `/mcp` | 内建 MCP 扩展 | 无参打开实时管理器，也可用子命令登录、登出、重连或调整工具暴露范围 |
 | `/llama` | 内建 `llama.cpp` 扩展 | 仅交互模式可用；`--no-extensions` 会连同其它内建扩展一起关闭 |
 | `/skill:<name> [args]` | skills | 仅当 `enableSkillCommands` 为真时注册；`/skill:deactivate <name>` 或 `/skill:off <name>` 显式停用 |
+| `/init` | 内置 prompt 模板 | 让模型分析仓库并创建 `AGENTS.md`。已加载的同名模板优先，写入遵循正常权限规则。[项目指令](project-instructions.md) |
 | `/<template-name> [args]` | prompt templates | 名称精确匹配、大小写敏感；未命中时按普通输入处理 |
 | `/debug` | 内部调试命令 | 不在 25 项内建命令表中，也不进入自动补全；把当前渲染行与会话消息写入 `<agentDir>/kiana-debug.log` |
 

@@ -134,6 +134,14 @@ VER-01、VER-02）；SEC-01 复核后部分不成立；APR-01/02 与 DEFAULT 仍
   `queue_hook_context` 增加 `source="extension" trust="untrusted"`。
 - 工具结果继续使用原生 `ToolResult` 类型；反证组确认该路径不成立（见 §5）。
 
+### WP10：项目指令
+
+- `InstructionsConfig::default().require_trust` 为 `true`。项目未受信时默认跳过项目和按需子目录指令，managed、user 与已启用的 additional 层独立加载。导入以 realpath 校验目标是否位于允许根内。
+- 根指令保留未转义快照与系统提示视图。预算、导入和读取诊断可在 `/context all` 查看。交互资源面板用 `[Instruction issues]` 展示根指令诊断。
+- 成功读取子目录文件后生成的指令 overlay 只进入模型请求副本，跨 run 留在会话内存，资源重载后清除。子代理继承根指令的系统提示快照，`omitClaudeMd: true` 时省略该快照。
+- `/init` 展开模型提示并遵循现有工具权限。`/context` 在文本 print 模式由本地命令处理。
+- 本次以临时 settings 文件核对 AC37。schema 接受完整 `instructions` 块，重载前后 `Settings::raw("instructions")` 和文件字节保持一致，删除后原始配置块消失。当前 `Settings::known_keys()` 有 77 项，`instructions` 通过扩展键读取。
+
 ### WORK-01：Fork 身份
 
 - `WorkOp::Fork`（`work_store.rs`）在复制 header 后遍历 `runs`，重绑
@@ -243,8 +251,21 @@ E2E-D ... verify_exit=0 accept_exit=1 override_exit=0
 - **E2E-NESTED（子代理嵌套工具）**：已执行（2026-11-12）。restricted 子代理的
   JS 工具分别尝试 `ctx.executeTool("write")` 与 `createBashTool(cwd).execute`，
   两者都被 `disallowedTools` 拒绝且不产生文件；拒绝信息回显到父会话。
-- **E2E-E（SIGKILL 对账）**：未执行。已有 `approval_recovery.rs` 的持久状态模拟，
-  但不是真实进程 kill。
+- **E2E-E（SIGKILL 对账，WP10-AC35）** 已执行并通过（2026-11-29，宿主 L2）：用例
+  `sigkill_after_nested_injection_recovers` 与 `instruction_overlays_are_never_persisted`
+  均通过，验证 SIGKILL 后的 JSONL 完整性以及重启后按需子目录 overlay 不重放。
+
+同轮宿主 L2 验证 WP10-AC26 与 WP10-AC36 全部通过：
+
+| 编号 | `product_e2e` 用例 | 宿主 L2 结果 |
+| --- | --- | --- |
+| WP10-AC26 | `init_end_to_end_writes_and_respects_deny` | 通过 |
+| WP10-AC35 | `sigkill_after_nested_injection_recovers` | 通过 |
+| WP10-AC36 | `print_mode_context_and_init_paths` | 通过 |
+
+真实 `kiana` 二进制的离线文本 print 冒烟另有 4 项通过。受信项目列出 `AGENTS.md`，
+未受信项目的 `/context all` 显示跳过诊断，`--no-context-files` 清空指令清单及诊断，
+非法参数返回退出码 `1` 和 `Usage: /context [all]`。
 
 ## 3.1 回归运行记录（2026-11-11）
 

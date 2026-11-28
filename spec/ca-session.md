@@ -1631,6 +1631,14 @@ try {
 
 #### 2.3.14 prompt / steer / followUp / 自定义消息
 
+项目指令按需加载在会话事件循环中完成。从 `read` 开始事件按工具调用 ID 暂存路径，结束事件消费该记录。成功读取实际路径位于 cwd 下的普通文件时，按祖先到叶的顺序检查 cwd 以下未处理的目录。资源加载器每批计算独立预算。会话用实际路径去重，初始集合来自根指令快照。
+
+每份新指令以 `Contents of {path}:\n\n{content}` 构造临时 user 消息，正文采用配置的转义方式。指令 overlay 与 recall 使用独立存储，附加到请求副本，且不写入会话文件。recall 随 run 更新，指令 overlay 跨 run 保留。资源重载成功后清除指令 overlay、目录缓存、按需文件和诊断及待处理读取路径，再用新的根指令播种路径集合。
+
+会话构建 `SubagentParentContext.project_context` 时，从资源加载器的系统提示视图渲染项目指令快照。子代理将其追加到系统提示，`omitClaudeMd: true` 时省略整段。内置 `explore`、`plan`、`reviewer` 使用该标志。按需子目录 overlay 留在父会话。
+
+`/init` 走正常的提示模板展开与工具权限流程。会话优先匹配已加载的同名模板，其后使用内置 `builtin:init`。
+
 `prompt(text, options?)`（完整顺序）：
 
 ```
@@ -2071,6 +2079,10 @@ excludeFromContext: options?.excludeFromContext}`；
 `text = contentText(content,"")` 非空才收集。
 
 #### 2.3.21 统计、上下文用量、导出
+
+面板命令 `/context` 和 `/context all` 共用会话的 `context_command` 格式化器。空闲时用下一次请求的用量估算和 `instruction_snapshot()` 生成纯文本。后者合并资源加载器的根指令和当前会话的按需指令及诊断。摘要按路径、已载入字节、估算 token、来源和适用的导入父路径列出指令。参数 `all` 追加请求分段和已有指令诊断。无效参数返回 `Usage: /context [all]`。流式回复或压缩期间返回 `Context report is unavailable while the session is busy`。
+
+文本 print 模式经 `panel_commands::execute_headless` 输出本地报告，无需发起模型请求。JSON print 路径按普通提示处理该输入。
 
 `getSessionStats(): SessionStats`：遍历 `getEntries()`：
 - `usage` 条目 → `addUsageToTotals(entry.usage)`；

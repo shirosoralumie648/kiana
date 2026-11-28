@@ -1,0 +1,129 @@
+# 项目指令
+
+Kiana 在系统提示中加入 `AGENTS.md` 等项目指令。可以用它记录构建、检查和测试命令，以及需要跨文件理解的仓库结构。子目录指令随文件访问按需加入当前会话。[持久记忆](memory.md) 则负责跨会话保存和召回。
+
+## 快速开始
+
+1. 在仓库根目录添加 `AGENTS.md`，或在交互模式输入 `/init`，让模型分析仓库并起草。
+2. 在受信项目中启动 Kiana。可用 `--approve` 信任本次运行，或用交互命令 `/trust` 保存决定。默认跳过未受信项目的项目和子目录指令。
+3. 输入 `/context` 检查已加载文件，输入 `/context all` 查看请求分段与诊断。修改文件或设置后用 `/reload` 重载。
+
+## 加载顺序
+
+| 层 | 加载位置与规则 |
+| --- | --- |
+| managed | 先加载显式设置的 `instructions.managedFile`。相对路径以 cwd 解析，排除规则与项目信任门均不作用于此文件。 |
+| user | 检查 `<agentDir>`（默认 `~/.kiana/agent`）。 |
+| project | 从文件系统根目录沿祖先链到 cwd，祖先在前，cwd 最后。Git 根以上的指令也可能加载。 |
+| additional | 当 `instructions.additionalDirectories` 为 `true` 时，按 `--add-dir` 顺序检查各目录顶层候选，每个目录取一个。 |
+
+默认候选依次为 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`。user 和 project 每个目录取第一个可读且未排除的候选，再按配置顺序追加该目录下可读且未排除的 `instructions.projectFiles`。linked worktree 位于主仓库内部时，worktree 根的主候选会遮蔽主仓库根的同名候选。
+
+`--no-context-files`（`-nc`）或 `instructions.enabled: false` 关闭所有层的自动发现、导入和子目录按需加载。`--add-dir` 的工具权限语义独立于指令发现。[CLI 参考](cli.md#扩展资源)
+
+## 设置与默认值
+
+在 settings JSON 的 `instructions` 对象中配置。下表列出完整键名。整数取非负值，需在平台的 `usize` 范围内。
+
+| 键 | JSON 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `instructions.enabled` | 布尔值 | `true` | 启用指令发现。 |
+| `instructions.files` | 字符串数组 | `["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]` | 逐目录选择候选。每项为纯文件名。 |
+| `instructions.projectFiles` | 字符串数组 | `[]` | 在 user、project 和按需子目录的主候选之后检查这些相对路径。可包含子目录，按路径分量消去 `.` 和 `..` 后须留在所在目录内。 |
+| `instructions.managedFile` | 字符串或 `null` | `null` | 显式管理指令路径，空字符串也表示未指定。 |
+| `instructions.exclude` | 字符串数组 | `[]` | globset 排除模式，匹配候选路径、可用的 cwd 相对路径和 realpath。 |
+| `instructions.requireTrust` | 布尔值 | `true` | project 层和按需子目录要求项目信任。设为 `false` 可关闭这道信任门。 |
+| `instructions.maxBytes` | 非负整数 | `32768` | 每批指令的总字节预算，`0` 表示不限。 |
+| `instructions.maxFileBytes` | 非负整数 | `4194304` | 单文件字节上限，`0` 表示不限。 |
+| `instructions.escape` | 字符串枚举 | `"xml"` | 支持 `"xml"` 和 `"off"`。 |
+| `instructions.imports` | 布尔值 | `true` | 处理文件中的导入。 |
+| `instructions.maxImportDepth` | 非负整数 | `5` | 根文件深度为 `0`，直接导入为 `1`。`0` 关闭导入。 |
+| `instructions.maxImportFiles` | 非负整数 | `64` | 每批成功导入的文件数上限，`0` 表示不限。 |
+| `instructions.includeSubdirectories` | 布尔值 | `true` | 允许成功的 `read` 触发子目录指令发现。 |
+| `instructions.additionalDirectories` | 布尔值 | `false` | 启用 `--add-dir` 目录顶层候选发现。 |
+
+未知键会被忽略。类型错误的字段回退到默认值，路径数组中类型正确但不符合路径规则的元素会被逐项跳过。
+
+`exclude` 使用 globset 的 `literal_separator(false)` 规则，例如 `vendor/**` 或 `**/node_modules/**`。它作用于 user、project、additional 和按需子目录的候选发现，以及这些层各自支持的额外文件。由 `@` 引用的导入目标使用下文的允许根规则。设置 `"projectFiles": [".kiana/AGENTS.md"]` 可追加目录内的该文件，缺省时此列表为空。
+
+预算以有损解码并去除 BOM 后的 UTF-8 字节数计算，在导入展开后按加载顺序扣减。每个文件先应用单文件上限，再应用剩余总预算。两次都沿 UTF-8 字符边界截断，并按本次截断前的字节数生成诊断。字符放不下时，回退留下的余额可供下一份文件使用。总预算用完后跳过其余文件，诊断最多列出五个路径。
+
+默认 `"xml"` 对系统提示中的路径做 XML 转义，并把正文中区分大小写的 `</project_instructions` 改为 `&lt;/project_instructions`，保留其余 Markdown。子目录 overlay 的正文应用同一规则。若原有配置依赖无截断、无转义的旧提示视图，可合并以下设置。[设置参考](settings.md#instructions)
+
+```json
+{
+  "instructions": {
+    "maxBytes": 0,
+    "maxFileBytes": 0,
+    "escape": "off"
+  }
+}
+```
+
+## 导入其他文件
+
+用 `@路径` 引用具体文件，例如 `@./docs/build.md` 或 `@./docs/build\ notes.md#setup`。`@` 须位于行首或空白后，路径以 `.`、`/`、`~`、字母或数字开头。裸空白结束路径，`\ ` 表示路径中的空格，`#` 及其后缀会去掉。相对路径以声明导入的文件所在目录解析，`~/` 展开为用户主目录。
+
+扫描跳过反引号行内代码、反引号或波浪号围栏代码块、HTML 注释和识别出的 HTML 标签及块。导入按出现顺序作深度优先展开，紧跟父文件，并在截断前扫描完整正文。加载器以 realpath 检测递归环和重复文件。未找到的文件会跳过，目录、URL 与越界路径会产生诊断。导入仅解析具体路径，不展开 glob。
+
+允许根包括最近含 `.git` 的祖先目录（找不到时用 cwd）、cwd、`<agentDir>`、`--add-dir` 的目录及管理文件所在目录。即使关闭了 `instructions.additionalDirectories`，`--add-dir` 仍提供导入根。项目被信任门跳过时，项目根和 cwd 不作为单独的导入根。加载器将允许根和目标解析为实际路径，只读取实际位置落在允许根内的普通文件。符号链接指向根外会被拒绝，Git 根以上的祖先指令也须遵守这条规则。
+
+## 子目录与子代理
+
+内置 `read` 成功读取 cwd 下的普通文件后，按祖先到叶目录的顺序检查 cwd 以下尚未处理的目录。例如读取 `src/ui/view.rs` 会检查 `src/` 与 `src/ui/`。`grep`、`ls`、`find`、失败的读取与解析后位于 cwd 外的文件均不会触发。每批子目录指令重新计算预算，并继续应用信任门和排除规则。按需发现的主候选与额外文件的 realpath 须位于 cwd 内，文件正文中的导入按允许根单独检查。
+
+每个实际路径在两次重载之间只创建一条临时 user 消息，格式为 `Contents of {path}:\n\n{content}`。消息跨 run 附加到后续请求，保留在当前会话内存中，不写入会话文件。`/reload` 清除子目录缓存和 overlay，下一次成功读取可以重新发现。
+
+子代理默认继承父会话已加载的系统提示指令快照。按需子目录 overlay 留在父会话。子代理定义设 `omitClaudeMd: true` 时省略整段继承的指令，内置 `explore`、`plan`、`reviewer` 默认如此。[子代理](subagents.md#父上下文快照)
+
+## `/init` 与 `/context`
+
+| 输入 | 行为 |
+| --- | --- |
+| `/init` | 展开内置 prompt 模板，要求模型分析仓库，记录常用命令、单测运行方式和整体架构，并创建 `AGENTS.md`。已有 `AGENTS.md` 时模板要求提出改进建议。模板写文件依赖模型和正常的工具权限。 |
+| `/context` | 在空闲会话显示 `Context Usage`。有已加载指令时列出 `Instruction Files (N)`，包含路径、字节、估算 token、来源及适用的导入父文件。 |
+| `/context all` | 追加 `Segments` 以及非空的 `Instruction diagnostics (N)`，包括已发现的子目录指令诊断。 |
+
+`/init` 在交互、SDK 的模板展开路径和 print 模式可用。已加载的同名 `init.md` 模板优先，例如 `<agentDir>/prompts/init.md`。内置模板要求新文件以如下内容开头。
+
+```markdown
+# AGENTS.md
+
+This file provides guidance to Kiana (and other coding agents) when working with code in this repository.
+```
+
+```bash
+kiana --print "/context"
+kiana --print "/context all"
+kiana --print "/init"
+```
+
+文本 print 模式在本地生成 `/context` 报告，写入 stdout，无需请求模型。上下文估算仍需要已选模型。JSON print 模式把 `/context` 作为普通提示提交。`--print "/init"` 展开模板并走模型请求流程。
+
+`/context` 列表中的来源标记为 `managed`、`user`、`project`、`additional`、`import` 或 `subdirectory`。cwd 内的文件以相对路径显示。
+
+## 故障排查
+
+交互模式的 `/reload` 资源面板在有根指令诊断时显示 `[Instruction issues]`。用 `/context all` 同时查看当前会话积累的子目录诊断。查找未加载文件时，先检查信任状态、候选顺序和排除模式。
+
+| 情况 | 文案 |
+| --- | --- |
+| 配置块类型错误 | `Invalid instructions value; using default` |
+| 字段值无效并回退默认值 | `Invalid instructions.{key} value; using default` |
+| 路径数组中的无效路径 | `Ignored instruction file pattern {path:?} in instructions.{key}` |
+| 排除模式无效 | `Invalid instruction exclude pattern {pattern}: {error}` |
+| 未受信项目跳过候选 | `Project instructions skipped because the project is not trusted: {path}` |
+| 读取失败 | `Instruction file could not be read: {path}` |
+| 管理文件读取失败 | `Managed instructions file could not be read: {path}` |
+| 追加目录不可用 | `Additional instruction directory not found: {source_dir}` |
+| 导入被拒绝 | `Import {import} in {parent_path} rejected: {reason}` |
+| 导入深度超限 | `Import depth limit ({limit}) exceeded at {parent_path}; skipped {import}` |
+| 导入数量达到上限 | `Import limit ({limit}) reached; skipped {skipped} import(s) from {parent_path}` |
+| 导入有环 | `Import cycle detected: {cycle}` |
+| 单文件截断 | `Loaded only {loaded} of {total} bytes from {path} under the {budget}-byte per-file instruction budget` |
+| 总预算截断 | `Loaded only {loaded} of {total} bytes from {path} under the {budget}-byte project instruction budget` |
+| 总预算耗尽 | `Project instruction budget exhausted ({budget} bytes); skipped {count} file(s): {paths}` |
+| `/context` 参数无效 | `Usage: /context [all]` |
+| 会话正在流式回复或压缩 | `Context report is unavailable while the session is busy` |
+
+导入拒绝原因包括 `outside allowed roots`、`path is a directory`、`unresolvable path` 和 `URL imports are not supported`。环路径用 ` -> ` 连接。预算耗尽且跳过超过五个文件时，路径列表带有 `, ...and {n} more` 后缀。

@@ -3816,6 +3816,8 @@ else                          → dialog.showProgress(event.message)
 - 成功：`"Reloaded keybindings, extensions, skills, prompts, themes, and context files"`，若保存了项目信任则追加 `"; saved project trust"`
 - 失败：`Reload failed: ${msg}`
 
+成功重载时，会话重建根指令快照并清除子目录指令缓存与请求 overlay。有根指令诊断时，资源面板显示 `[Instruction issues]`。
+
 #### 2.50.14 `/export` `/import` `/share` `/bug` `/copy` `/name`
 
 - `handleExportCommand(text)`：`getPathCommandArgument(text, "/export")`；成功 `Session exported to: ${path}`；失败 `Failed to export session: ${msg}`。
@@ -4181,10 +4183,12 @@ addLoadedSection(name, collapsedBody, expandedBody = collapsedBody, color = "mdH
 
 `contextFiles` 组成顺序（**决定渲染顺序**）：`systemPromptSource`（若有）→ `getAppendSystemPromptSources()` → `getAgentsFiles().agentsFiles`。
 
-**诊断章节（showDiagnostics 时，顺序固定）**：`[Skill conflicts]`、`[Prompt conflicts]`、`[Extension issues]`、`[Theme conflicts]`，每节：
+**诊断章节（showDiagnostics 时，顺序固定）**：`[Instruction issues]`、`[Skill conflicts]`、`[Prompt conflicts]`、`[Extension issues]`、`[Theme conflicts]`，每节：
 ```
 ThemedText(() => `${theme.fg("warning", `[${name}]`)}\n${formatDiagnostics(list, sourceInfos)}`, 0, 0) + Spacer(1)
 ```
+`Instruction issues` 读取 `get_instructions().diagnostics`，空列表时省略整节。
+
 `Extension issues` 的诊断来源**按序拼接**：`extensionsResult.errors` → `extensionsResult.warnings` → `extensionRunner.getCommandDiagnostics()` → `getBuiltInCommandConflictDiagnostics(extensionRunner)` → `extensionRunner.getShortcutDiagnostics()`。
 
 **`formatDiagnostics(diagnostics, sourceInfos)`**（**逐字**）：先按 `d.collision.name` 分组（仅 `d.type === "collision" && d.collision`），其余进 `otherDiagnostics`：
@@ -5451,7 +5455,16 @@ sortMode === "recent" → 过滤但保持输入顺序
 
 参数切片长度（**逐字**）：`/model ` → `slice(7)`；`/thinking ` → `slice(10)`；`/bug` → `slice("/bug".length)`；`/login ` → `slice(7)`；`/compact ` → `slice(9)`。
 
-`/todos` 在内建命令处理之后由面板命令分派，处理成功后清空编辑器，优先于 Bash 与普通消息。
+面板命令在内建命令之后分派，优先于 Bash 与普通消息。
+
+| 输入 | 交互分派 |
+|---|---|
+| `/todos` | 显示计划步骤，处理成功后清空编辑器。 |
+| `/context`、`/context all` | 从会话面板分派获取纯文本报告并写入聊天区。无效参数或会话忙时显示警告。 |
+
+`/context all` 的报告包含请求分段和已有指令诊断。参数错误显示 `Usage: /context [all]`。流式回复或压缩期间显示 `Context report is unavailable while the session is busy`。文本 print 使用同一会话格式化器。
+
+普通会话输入中的 `/init` 进入提示模板展开路径。加载的同名模板优先，模型写文件遵循工具权限。
 
 **bash 模式**：`isExcluded = text.startsWith("!!")`；`command = isExcluded ? text.slice(2).trim() : text.slice(1).trim()`；非空时：
 - `session.isBashRunning` → `showWarning("A bash command is already running. Press Esc to cancel it first.")`，并把原文本**放回编辑器**；return。

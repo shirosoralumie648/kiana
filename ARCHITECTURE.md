@@ -1311,6 +1311,8 @@ footer_data_provider.rs    `core/footer-data-provider.ts`：`FooterDataProvider`
 index.rs                   再导出面。
 lib.rs                     对应 ca-resources：包管理、资源加载、skills、prompt 模板、系统提示、MCP 配置。
 loader/context_files.rs    `load_context_file_from_dir` / `load_project_context_files` / `find_shadowed_context_file`。
+loader/instruction_imports.rs 指令导入扫描、允许根、深度优先展开与 realpath 去重。
+loader/instructions.rs     指令设置、分层与按需发现、预算、转义视图和诊断。
 loader/mod.rs              `core/resource-loader.ts`（1322 行）：`DefaultResourceLoader` / `ResourceLoader` trait / reload 步骤机。
 loader/source_info_map.rs  `find_source_info_for_path` / `get_default_source_info_for_path` / `merge_paths`。
 loader/themes.rs           `load_themes` / `load_themes_from_dir` / `load_theme_from_file`（调 `kiana-theme`）。
@@ -1329,6 +1331,7 @@ package/resolve.rs         `resolve` / `resolve_package_sources` / dedupe / `to_
 package/settings_io.rs     settings 里的 source 增删与规范化。
 package/types.rs           `PathMetadata`（`kiana_core::source_info::PathMetadata` 的 re-export）/ `ResolvedResource` / `ResolvedPaths` / `ProgressEvent`。
 prompts/args.rs            `parse_command_args`。
+prompts/builtin.rs         提供 `/init` 内置提示模板的合成来源。
 prompts/expand.rs          `expand_prompt_template`。
 prompts/mod.rs             `core/prompt-templates.ts`：`PromptTemplate` / `load_prompt_templates`。
 prompts/substitute.rs      `substitute_args`（手写状态机，不用 regex；见 `ca-resources.md` §8.4）。
@@ -1397,6 +1400,7 @@ agent_session/             core/agent-session.ts（4458 行）对应的会话目
   hooks.rs                 管理会话的 hook 运行器、事件输入、附加上下文与审计记录。
   navigation.rs            提供会话树导航、统计、上下文、导出和替换会话上下文。
   nested_host.rs           会话内部状态辅助类型和嵌套工具调用宿主。
+  nested_instructions.rs   成功 read 后发现子目录指令，维护会话内的去重和请求 overlay。
   permissions_api.rs       管理权限模式、权限规则、工作区目录、memory 和配置诊断。
   plan_artifacts.rs        刷新命令和技能定义，处理计划、artifact 与工具结果预算。
   post_run.rs              协调会话运行后的重试、压缩、队列检查与 settle 边界。
@@ -1425,6 +1429,7 @@ agent_session/             core/agent-session.ts（4458 行）对应的会话目
   work_stages.rs           执行声明式 Work 阶段，管理阶段预算并收尾。
 agent_session_runtime.rs   core/agent-session-runtime.ts：new/switch/fork/import/dispose。
 agent_session_services.rs  core/agent-session-services.ts。
+context_command.rs         为 TUI 和文本 print 渲染 `/context [all]` 报告。
 index.rs                   core/index.ts 的会话层再导出面。
 lib.rs                     对应 ca-session：AgentSession、AgentSessionRuntime/Services、SDK 工厂。
 sdk.rs                     core/sdk.ts：createAgentSession（依赖 AgentSession，故放在此 crate 而非 kiana-resources）。
@@ -2120,6 +2125,7 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 全部精确 pin（`=x.y.z`），2026-10-26 用 `cargo info` 校验并由 `cargo check --workspace` 实际解析。
 未被任何 crate 引用的条目是惰性的（Cargo 不解析），保留它们是为了后续阶段不必临时选版本。
 - WP05（shell runtime）无新增依赖；下方 pin 表无变化。
+- WP10 项目指令复用已固定的 `globset`、`dirs` 和 `url`，无需增加第三方 pin。
 - WP17 MCP 治理复用 `kiana-sandbox` 的环境白名单。§2.2 列有 `kiana-mcp` 和 `kiana-config` 到 `kiana-sandbox` 的内部依赖边，第三方 pin 表无变化。
 
 | crate | 版本 | 特性 |

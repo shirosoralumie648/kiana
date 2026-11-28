@@ -203,9 +203,9 @@ kiana --no-mcp
 | `--deny <rule>` | 规则文本 | 追加拒绝规则；可重复；deny 永远优先 |
 | `--ask <rule>` | 规则文本 | 追加询问规则，可重复。`deny` 永远优先 |
 | `--yes`, `-y` | 无 | print/json 无头模式把无 UI 的 `Ask` 当作 Allow once；不是 bypass，`Deny` 仍优先 |
-| `--add-dir <dir>` | 目录 | 追加可写工作区根；可重复 |
-| `--approve`, `-a` | 无 | 本次运行信任项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及项目目录和祖先目录的指令文件。不写 `trust.json` |
-| `--no-approve`, `-na` | 无 | 本次运行忽略项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及项目目录和祖先目录的指令文件。不写 `trust.json` |
+| `--add-dir <dir>` | 目录 | 追加可写工作区根和指令导入允许根。可重复，指令发现规则见下文 |
+| `--approve`, `-a` | 无 | 本次运行信任项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及项目、祖先与按需子目录指令。不写 `trust.json` |
+| `--no-approve`, `-na` | 无 | 本次运行忽略项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及默认信任门下的项目、祖先与按需子目录指令。不写 `trust.json` |
 
 模式行为：
 
@@ -294,11 +294,11 @@ kiana --add-dir ../shared-lib
 | `--skill <path>` | skill 文件或目录 | 追加 skill；可重复 |
 | `--no-skills`, `-ns` | 无 | 关闭 skills 发现与加载 |
 | `--prompt-template <path>` | prompt 模板文件或目录 | 追加 prompt template；可重复 |
-| `--no-prompt-templates`, `-np` | 无 | 关闭 prompt template 发现与加载 |
+| `--no-prompt-templates`, `-np` | 无 | 关闭 prompt template 自动发现。显式 `--prompt-template` 和内置 `/init` 仍可用 |
 | `--theme <path>` | 主题文件或目录 | 追加主题；可重复 |
 | `--use-theme <name[/name]>` | 主题名 | 本次运行的初始交互主题 |
 | `--no-themes` | 无 | 关闭主题发现与加载 |
-| `--no-context-files`, `-nc` | 无 | 关闭 `AGENTS.md` 与 `CLAUDE.md` 的发现与加载 |
+| `--no-context-files`, `-nc` | 无 | 关闭所有层的项目指令发现、导入与按需子目录加载 |
 | `--system-prompt <text>` | 文本或已存在文件的内容 | 替换默认 system prompt |
 | `--append-system-prompt <text>` | 文本或已存在文件的内容 | 追加到 system prompt；可重复 |
 
@@ -321,6 +321,7 @@ kiana --add-dir ../shared-lib
   `.kiana/APPEND_SYSTEM.md` 或全局 `<agentDir>/APPEND_SYSTEM.md`（存在时）。
 - 资源路径也可以写进 settings 的 `extensions` / `skills` / `prompts` / `themes` / `packages`
   键；详见 [设置](settings.md)。
+- `--add-dir` 可重复传入目录。设置 `instructions.additionalDirectories: true` 后，Kiana 在 cwd 祖先链之后按传入顺序检查这些目录的顶层候选。该设置默认为 `false`，`--add-dir` 仍可提供导入允许根。加上 `--no-context-files` 会关闭指令发现和导入，工具仍可按权限访问追加目录。[项目指令](project-instructions.md)
 
 示例：
 
@@ -345,13 +346,16 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 ### text
 
-- stdout 只写最后一条 assistant 消息的 text 块，每块后追加换行。
+- `kiana --print "/context"` 在 stdout 输出上下文摘要，`kiana --print "/context all"` 还显示请求分段和指令诊断。会话需有可用模型用于估算，报告本身无需请求模型。
+- `kiana --print "/init"` 展开提示模板，让模型分析仓库并创建 `AGENTS.md`，工具执行受当前权限限制。
+- 普通提示的 stdout 只写最后一条 assistant 消息的 text 块，每块后追加换行。
 - 诊断、警告、错误写 stderr。
 - 最后一条 assistant 的 `stopReason` 为 `error` / `aborted` 时退出 `1`；`length` 或本地预算 cap
   也会在写出文本后退出 `1`。
 
 ### json
 
+- `/context` 在 JSON print 模式按普通提示提交。
 - stdout 是 JSON Lines：先写一行原始会话头对象，再写完整事件流（每行一个 JSON 对象）。
 - 诊断写 stderr。
 - 退出码只反映 prompt 执行本身是否失败：assistant 以 `error` 结束仍可能是 `0`，需要读取事件里的

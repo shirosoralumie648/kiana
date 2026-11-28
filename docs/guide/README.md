@@ -66,6 +66,7 @@ kiana --help
 | [MCP 服务器](mcp.md) | 用 `kiana mcp` 管理 MCP 服务器、`mcp.json` 的字段与作用域、stdio 与 Streamable HTTP 两种传输、OAuth 登录，以及 MCP 子进程的沙箱与环境变量规则。 |
 | [Skills 与扩展](skills-and-extensions.md) | Markdown 技能、prompt 模板、主题，以及扩展与包的安装、启用、禁用和排查；`kiana install` 如何把包写进 settings。 |
 | [子代理](subagents.md) | 子代理运行时与定义加载协议、权限收窄、工作区隔离和后台任务边界。**内建 `task` 工具默认不激活，需 `--tools +task` 或 `defaultTools` 显式启用。** |
+| [项目指令](project-instructions.md) | `AGENTS.md` 的加载顺序、设置、导入与子目录行为，以及 `/init`、`/context`。 |
 | [持久记忆](memory.md) | 记忆的作用域与目录、启用方式、`memory` 工具协议、写入/召回/审计流程、遗忘清理与隐私边界。**默认关闭，需 `KIANA_MEMORY=1`。** |
 | [IDE 集成](ide.md) | 通过 `~/.kiana/ide/*.lock` 发现编辑器、建立 MCP Streamable HTTP 连接、发送 `ide/contextUpdate` 与处理 diff 通知。**当前仅包含 kiana 侧客户端，需外部 IDE 插件配合。** |
 

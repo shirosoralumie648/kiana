@@ -340,6 +340,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `enableSkillCommands` | bool | `true` | 把 skills 注册为 `/skill:<name>` 命令 |
 | `defaultTools` | string[] | — | 默认工具选择。纯工具名列表替换内置默认（`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`）；纯 `+name` / `-name` 列表在继承列表上增删 |
 | `codemode` | object | 见下表 | codemode 工具描述与内联预算 |
+| `instructions` | object | 见下表 | 项目指令的加载与提示视图 |
 
 ### 其他
 
@@ -380,6 +381,27 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `skills`（对象形式） | `skills`（数组形式） | 非空的 `customDirectories` 数组替换 `skills`，否则移除旧对象。`enableSkillCommands`、`activationTtlSeconds` 和 `activationTtl` 分别填入缺失的顶层 `enableSkillCommands`、`skillActivationTtlSeconds` 和 `skillActivationTtl`。 |
 
 ## 嵌套键参考
+
+### `instructions`
+
+资源加载器通过 `Settings::raw("instructions")` 读取此配置块。字段缺省时使用下表默认值，无法解析的字段生成诊断并回退。加载顺序、导入边界与迁移示例见[项目指令](project-instructions.md)。
+
+| 键 | JSON 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | 布尔值 | `true` | 启用指令发现。 |
+| `files` | 字符串数组 | `["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]` | 逐目录选择候选。每项为纯文件名。 |
+| `projectFiles` | 字符串数组 | `[]` | 在 user、project 和按需子目录的主候选之后检查这些相对路径。可包含子目录，按路径分量消去 `.` 和 `..` 后须留在所在目录内。 |
+| `managedFile` | 字符串或 `null` | `null` | 显式管理指令路径，空字符串也表示未指定。 |
+| `exclude` | 字符串数组 | `[]` | globset 排除模式，匹配候选路径、可用的 cwd 相对路径和 realpath。 |
+| `requireTrust` | 布尔值 | `true` | project 层和按需子目录要求项目信任。设为 `false` 可关闭这道信任门。 |
+| `maxBytes` | 非负整数 | `32768` | 每批指令的总字节预算，`0` 表示不限。 |
+| `maxFileBytes` | 非负整数 | `4194304` | 单文件字节上限，`0` 表示不限。 |
+| `escape` | 字符串枚举 | `"xml"` | 支持 `"xml"` 和 `"off"`。 |
+| `imports` | 布尔值 | `true` | 处理文件中的导入。 |
+| `maxImportDepth` | 非负整数 | `5` | 根文件深度为 `0`，直接导入为 `1`。`0` 关闭导入。 |
+| `maxImportFiles` | 非负整数 | `64` | 每批成功导入的文件数上限，`0` 表示不限。 |
+| `includeSubdirectories` | 布尔值 | `true` | 允许成功的 `read` 触发子目录指令发现。 |
+| `additionalDirectories` | 布尔值 | `false` | 启用 `--add-dir` 目录顶层候选发现。 |
 
 ### `planning`
 

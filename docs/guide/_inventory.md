@@ -20,6 +20,7 @@
 状态标记：
 
 - `[VERIFIED]`：已用 `--help`、实际运行命令或源码行核对。
+- `[DONE]`：已实现并有回归用例覆盖。
 - `[PARTIAL]`：能力存在，但有明确边界、未接线部分或仅部分路径生效。
 - `[NOT IMPLEMENTED]`：代码/文档明确说明尚未实现，写作时不得写成已完成。
 - `[UNVERIFIED]`：无法从当前代码或帮助文本确认；用户文档不得据此下结论。
@@ -128,7 +129,7 @@
 | `--permission-mode <mode>` | `read-only` / `default` / `accept-edits` / `bypass` | 无默认；未给时沿用 settings/env | `--help`；`args.rs:460-495` |
 | `--allow <rule>` | 权限规则 | 可多次使用 | `--help` |
 | `--deny <rule>` | 权限规则 | 可多次使用 | `--help` |
-| `--add-dir <dir>` | 目录 | 追加可写工作区根；可多次使用 | `--help` |
+| `--add-dir <dir>` | 目录 | 追加可写工作区根和指令导入允许根。开启 `instructions.additionalDirectories` 后也检查目录顶层的指令候选。可多次使用 | `--help` |
 | `--thinking <level>` | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 无默认；非法值仅警告 | `--help`；`args.rs:249-251,542-554` |
 | `--extension`, `-e <path>` | 扩展文件或 `builtin:<name>` | 可多次使用 | `--help` |
 | `--no-extensions`, `-ne` | 无 | 关闭扩展发现与内建扩展；显式 `-e` 仍生效 | `--help` |
@@ -140,7 +141,7 @@
 | `--theme <path>` | 主题文件或目录 | 可多次使用 | `--help` |
 | `--use-theme <name[/name]>` | 主题名；`name[/name]` 形式 | 本次运行的初始交互主题 | `--help` |
 | `--no-themes` | 无 | 关闭主题发现与加载 | `--help` |
-| `--no-context-files`, `-nc` | 无 | 关闭 `AGENTS.md` 与 `CLAUDE.md` 发现与加载 | `--help` |
+| `--no-context-files`, `-nc` | 无 | 关闭所有层的项目指令发现、导入与按需子目录加载 | `--help` |
 | `--export <file> [output]` | 输入会话文件；可选输出路径 | 导出为 HTML 后退出；输出路径取自 `--export <file>` 后的第一个位置参数（`parsed.messages.first()`） | `--help`；`crates/kiana-coding-agent/src/app.rs:360-380` |
 | `--list-models [search]` | 可选搜索串 | 列出可用模型；搜索串不能以 `-`/`@` 开头，否则退化为无搜索 | `--help`；`args.rs:616-623` |
 | `--verbose` | 无 | 强制 verbose 启动，覆盖 `quietStartup` setting | `--help` |
@@ -231,6 +232,8 @@
 | `/permissions` | `[VERIFIED]` | TUI 权限面板：Allow/Ask/Deny/Workspace，规则增删、模式切换、工作区目录管理；`--print` 文本模式输出权限文本 | `crates/kiana-interactive/src/interactive_mode/commands/panels.rs`；`crates/kiana-session/src/panel_commands.rs` |
 | `/queue` | `[VERIFIED]` | TUI 中按条目编辑或删除引导和跟进消息，可操作等待压缩结束的本地条目 | `crates/kiana-interactive/src/interactive_mode/commands/queue.rs` |
 | `/tasks` | `[VERIFIED]` | 后台任务按状态分组，宽屏联动详情，窄屏可用 Tab 切换。支持筛选、刷新、取消和查看输出。`--print` 输出任务清单 | 同上 |
+| `/context [all]` | `[VERIFIED]` | TUI 与文本 print 模式显示上下文占用及指令清单。`all` 追加请求分段和指令诊断 | `crates/kiana-session/src/context_command.rs` |
+| `/init` | `[VERIFIED]` | 内置提示模板，要求模型分析仓库并创建 `AGENTS.md`。已加载的同名模板优先 | `crates/kiana-resources/src/prompts/builtin.rs` |
 | `/debug` | `[INTERNAL]` | 调试命令；在分派表中，但**不在** 25 项内建表，也不进自动补全 | `commands/mod.rs:1111-1115`；`commands/misc.rs:328` |
 | `/mcp` | `[VERIFIED]` | 扩展已加载时打开实时管理器，并处理 login/logout/reconnect 子命令。未加载时无参命令展示服务器配置 | `crates/kiana-builtin-extensions/src/mcp/index.rs:4227`；`commands/panels.rs` |
 | `/llama` | `[VERIFIED]` | 由内建 `llama.cpp` 扩展注册；仅交互模式可用（非 TUI 模式会提示） | `crates/kiana-builtin-extensions/src/llama/index.rs:652`；`crates/kiana-builtin-extensions/src/index.rs:73-79` |
@@ -536,11 +539,11 @@
 
 ### 5.4 schema 之外、但运行期会读取的顶层键
 
-这些键不在 `Settings::known_keys()` 的 58 项中，但通过 `Settings::raw` / `extra` 被读取。
-写作时必须说明“不是 schema 声明的类型化键”，不要把它们混进 §5.1。
+这些扩展键通过 `Settings::raw` / `extra` 被读取。§5.1 列出 schema 声明的类型化键。
 
 | 键 | 形状 / 用途 | 来源 |
 | --- | --- | --- |
+| `instructions.*` | `instructions` 对象控制分层发现、信任、排除、预算、导入、转义与子目录加载。[完整键表与默认值](project-instructions.md#设置与默认值) | `crates/kiana-resources/src/loader/instructions.rs` |
 | `permissions` | 权限对象；字段见 §5.5 | `crates/kiana-permissions/src/policy.rs:758-800`；`crates/kiana-coding-agent/src/app.rs:2443` |
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }`；见 hooks 文档 | `crates/kiana-hooks/src/lib.rs:36-90`；`crates/kiana-session/src/agent_session/setup.rs:287-305` |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | `crates/kiana-coding-agent/src/app.rs:2588-2630` |
@@ -681,6 +684,7 @@ settings 的 `hooks` 键（§5.4）。
 
 | 文档 | 用途 |
 | --- | --- |
+| [`docs/guide/project-instructions.md`](project-instructions.md) | WP10 项目指令的配置、命令与排查指南 |
 | `docs/START_HERE.md` | 整体心智模型、仓库地图、阅读路线 |
 | `docs/ARCHITECTURE_OVERVIEW.md` | 架构导览 |
 | `ARCHITECTURE.md` | crate 划分、依赖边、共享约定、决策记录 |
@@ -730,7 +734,9 @@ settings 的 `hooks` 键（§5.4）。
 
 ### 8.2 W11a：子代理
 
-- `[PARTIAL]` 子代理 skills 正文与 `CLAUDE.md` 未注入；运行时只列出技能名与 `omit_claude_md`。
+- `[DONE]` 子代理继承父会话的系统提示指令快照。内置 `explore`、`plan`、`reviewer` 默认以 `omitClaudeMd: true` 省略这段指令。
+  来源为 `crates/kiana-session/src/agent_session/subagent.rs`、`subagent/runtime.rs` 与 `tests/subagent_instructions.rs`。
+- `[PARTIAL]` 子代理仍只列出 skill 名称，正文未注入。
   来源：`pass-5-phase-12.md` §三.5；`integration-audit.md` §7.8。
 - `[PARTIAL]` `NeedsApproval` 在 headless runner 中会变成 failed tool result；交互式审批未接 UI。
   来源：`pass-5-phase-12.md` §三.2；`integration-audit.md` §7.8。

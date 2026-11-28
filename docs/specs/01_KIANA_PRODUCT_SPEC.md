@@ -143,6 +143,14 @@ Allow multiple explicitly selected Work IDs in a cross-project comparison, with 
 
 At least for test/debug: `revision_id`, ordered message role, source entry IDs, digests, inclusion reason, exclusion reason at high level, token estimate, policy version, profile/agent identity, actual final provider payload digest. Redact secrets, do not archive credentials or raw private documents by default. Bounded retention.
 
+### 4.5 Repository instructions
+
+Load explicit managed instructions first, then user instructions, project instructions from the filesystem root to the working directory, and enabled `--add-dir` sources. Default project trust gates both project and on-demand subdirectory instructions. `--no-context-files` disables instruction discovery and imports across all layers. Configuration controls candidate names, exclusions, import containment and limits, and decoded byte budgets.
+
+A successful `read` may discover instructions along the file's ancestor chain below the working directory. Attach each newly discovered instruction file as a request-only user message retained in session memory until resource reload. Child agents inherit the parent's loaded system-prompt instruction snapshot. Definitions with `omitClaudeMd: true`, including built-in `explore`, `plan`, and `reviewer`, skip that snapshot.
+
+`/init` expands a prompt asking the model to create or suggest improvements to `AGENTS.md`. A loaded template named `init` takes precedence. File writes use the normal tool permissions. In interactive and text print modes, `/context` reports estimated context usage and loaded instruction files. `/context all` adds request segments and instruction diagnostics. The interactive reload resource panel shows root instruction diagnostics under `[Instruction issues]`. See the [project instructions guide](../guide/project-instructions.md).
+
 ## 5. Permission and isolation requirements
 
 1. Permission mode is explicit; historical TS parity must be measured before changing default semantics, but the product must not silently expose credential directories or host environment to model tools.

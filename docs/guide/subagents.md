@@ -148,7 +148,7 @@ You are a read-only code review subagent. Report concrete problems with file pat
 | `background` | bool | `false` | 已解析，但不会自动转成后台任务（见“后台任务与通知”） |
 | `isolation` | `shared`/`worktree`/`cow-clone` | `shared` | 工作区隔离模式 |
 | `initialPrompt` | string | 无 | 子会话 transcript 为空时先写入的文本 |
-| `omitClaudeMd` | bool | `false` | 只暴露标志；`spawn_subagent` 没有组装 CLAUDE.md/user context，是否注入由调用方决定 |
+| `omitClaudeMd` | bool | `false` | 设为 `true` 时省略从父会话继承的项目指令。内置 `explore`、`plan`、`reviewer` 默认开启此标志 |
 
 接受的值和别名：
 
@@ -203,6 +203,7 @@ frontmatter 解析器是手写的 YAML 子集：支持 map、sequence、行内�
 - `allowed_tools`：`ToolPermissionSet::all()`；真正的收窄发生在与子代理定义求交时。
 - `permission_policy` / `permission_mode`：取当前权限引擎的策略与模式；父会话的“总是允许”记录**不**复制。
 - `model`：父会话当前模型；`model: inherit` 使用它。
+- `project_context` 是父会话系统提示指令的快照。子代理默认将其追加到自己的系统提示，`omitClaudeMd: true` 时跳过整段。按需子目录指令保留在父会话的请求 overlay 中。[项目指令](project-instructions.md#子目录与子代理)
 - `provider_capabilities`：默认全 false；`AgentSession` 当前没有声明 prompt cache 能力。
 
 ### 入口方法
@@ -384,7 +385,7 @@ Work 是宿主 opt-in 的结构化委派协议（`docs/adr/work-orchestration.md
 | 隔离子代理的文件验收结果不符合预期 | `spawn_subagent` 的自动验收使用父会话 cwd 作为文件检查根目录 | 宿主自行用子代理工作区调用 `evaluate_acceptance`，不要依赖自动验收的相对路径 |
 | 真实模型下行为与测试不同 | 现有测试使用 faux provider；真实 provider 未做端到端冒烟 | 先在测试环境验证模型解析、usage 与 stop reason；平台目前只验证 Linux x86_64 |
 
-本页事实核对自 `crates/kiana-session/src/subagent/`、`crates/kiana-session/src/agent_definition/mod.rs`、`crates/kiana-session/src/agent_session/subagent.rs`（`spawn_subagent` / `spawn_named_subagent` / `resume_subagent`）、`crates/kiana-session/src/background/` 与 `crates/kiana-session/src/continuity.rs`。`effort`、`mcpServers`、`hooks`、`skills` 正文、`memory`、`background`、`omitClaudeMd` 的“已解析但未消费”状态来自上述源码，不是推测。
+本页事实核对自 `crates/kiana-session/src/subagent/`、`crates/kiana-session/src/agent_definition/mod.rs`、`crates/kiana-session/src/agent_session/subagent.rs`（`spawn_subagent` / `spawn_named_subagent` / `resume_subagent`）、`crates/kiana-session/src/background/` 与 `crates/kiana-session/src/continuity.rs`。`effort`、`mcpServers`、`hooks`、`skills` 正文、`memory`、`background` 的“已解析但未消费”状态来自上述源码，不是推测。
 
 ## 相关页面
 

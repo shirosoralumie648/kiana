@@ -825,7 +825,7 @@ const SYSTEM_PROMPT_SECTION_NAME = /^[a-z][a-z0-9_-]*$/;
 "Project-specific instructions and guidelines:"
 + 每个文件：`\n\n<project_instructions path="${path}">\n${content}\n</project_instructions>`
 ```
-（`join("\n\n")`，故首行与第一个标签之间是空行；path 不转义。）
+（`join("\n\n")`，故首行与第一个标签之间是空行。渲染器直接使用调用方提供的路径和正文。WP10 加载器按 §2.11.8 生成提示视图。）
 
 #### 2.8.4 `buildRules(selectedTools, toolGuidelines, promptGuidelines)`（内部）
 
@@ -2367,6 +2367,8 @@ function resolvePromptInput(input: string | undefined, description: string): str
 
 #### 2.11.6 `loadContextFileFromDir(dir)`
 
+§2.11.6–2.11.8 先记录 TS 基线和兼容 API 的候选发现规则。Kiana 会话使用 §2.11.8 的 WP10 加载管线。
+
 候选文件（**顺序固定，逐字含大小写变体**）：
 ```
 AGENTS.override.md
@@ -2412,6 +2414,18 @@ return worktreeContextFile ? join(mainRepoRoot, basename(worktreeContextFile.pat
 **顺序**：全局（agentDir）→ 根祖先 → … → cwd 自身（最近的最后）。
 `seenPaths` 用**原始路径**（未 canonicalize），同一文件经不同路径（符号链接）可能重复加载。
 
+##### Kiana 会话的项目指令管线（WP10）
+
+`DefaultResourceLoader` 从 `Settings::raw("instructions")` 解析配置。字段类型、默认值和稳定诊断文案见[项目指令指南](../docs/guide/project-instructions.md)。`requireTrust` 默认为 `true`，信任门作用于 project 祖先链和按需子目录，managed、user 和 additional 层可独立加载。
+
+加载顺序以管理文件开头，接着是 user、从文件系统根到 cwd 的 project 祖先链，最后按 CLI 顺序读取启用的 additional 目录。user、project 和按需子目录先选首个可读的 `files` 候选，再按序检查 `projectFiles`。additional 层只选各追加目录顶层的主候选。根文件按原始路径去重。嵌套 linked worktree 沿用同名主候选遮蔽规则。`exclude` 使用 globset 检查候选路径、cwd 相对路径和 realpath，管理文件绕过该规则，导入目标使用允许根判断。
+
+`instruction_imports.rs` 在截断前扫描 `@路径`，跳过代码、HTML 注释和识别出的 HTML 标签及块，按深度优先顺序跟在父文件后。允许根为最近含 `.git` 的祖先（缺省为 cwd）、cwd、agent 目录、传入的额外目录和管理文件所在目录。项目被信任门跳过时，项目根与 cwd 不单独加入允许根。实际导入目标须为 realpath 落在某个允许根内的普通文件。导入用 realpath 检测递归环并去重，深度与成功导入数上限按加载批次计。
+
+预算根据去 BOM 后的有损 UTF-8 解码结果计数，按顺序先应用 `maxFileBytes`，再扣减 `maxBytes`。截断回退到字符边界，总预算用光后汇总跳过的文件。`get_instructions()` 返回未转义正文、来源、导入父路径、字节计数、截断状态、深度和诊断。`get_agents_files()` 返回系统提示视图，默认转义属性中的路径并中和正文的 `</project_instructions` 前缀。`load_nested_instructions()` 对 cwd 下的目录独立执行加载并为每批重算预算。会话在成功 `read` 后调用，见 [ca-session](ca-session.md)。
+
+内置 `/init` 由 `prompts/builtin.rs` 提供，使用合成来源 `builtin:init`。会话将它作为已加载模板之后的同名回退。
+
 #### 2.11.9 `DefaultResourceLoaderOptions`（全部字段）
 
 ```ts
@@ -2441,6 +2455,8 @@ return worktreeContextFile ? join(mainRepoRoot, basename(worktreeContextFile.pat
   appendSystemPromptOverride?: (base: string[]) => string[];
 }
 ```
+
+Kiana 的 Rust 选项另有 `additional_instruction_dirs: Vec<String>`，CLI 传入 `--add-dir` 列表。
 
 构造函数：
 - `cwd = resolvePath(options.cwd)`、`agentDir = resolvePath(options.agentDir)`。
@@ -2537,8 +2553,11 @@ for p of [...primary, ...additional]:
     lastThemePaths = themePaths; updateThemesFromPaths(...)
     同上追加 {type:"error", message:"Theme path does not exist", path:resolved}
     （**注意主题路径诊断不检查 isLocalPath**）
-24. agentsFiles = { agentsFiles: noContextFiles ? [] : loadProjectContextFiles({cwd, agentDir}) }
+24. TS 基线：agentsFiles = { agentsFiles: noContextFiles ? [] : loadProjectContextFiles({cwd, agentDir}) }
     this.agentsFiles = (agentsFilesOverride?.(agentsFiles) ?? agentsFiles).agentsFiles
+    Kiana 解析 instructions，启用发现时缓存 WP10 原文和诊断，再派生提示视图。
+    noContextFiles 或 instructions.enabled=false 时，原文和发现诊断为空。
+    agentsFilesOverride 仍可应用于派生的提示视图。
 25. systemPromptSource = this.systemPromptSource ?? discoverSystemPromptFile()
     baseSystemPrompt = resolvePromptInput(systemPromptSource, "system prompt")
     this.systemPrompt = systemPromptOverride ? systemPromptOverride(baseSystemPrompt) : baseSystemPrompt
@@ -4226,7 +4245,8 @@ curl -fsSL https://kiana.dev/install.sh | sh                 // 其它
 | 主题读取失败 | `failed to read theme path` / `failed to read theme directory` / `failed to load theme` | warning |
 | 系统提示读取失败 | `Warning: Could not read system prompt file ${input}: ${error}` | stderr yellow |
 | 追加提示读取失败 | `Warning: Could not read append system prompt file ${input}: ${error}` | stderr yellow |
-| 上下文文件读取失败 | `Warning: Could not read ${filePath}: ${error}` | stderr yellow |
+| 旧版上下文发现 API 读取失败 | `Warning: Could not read ${filePath}: ${error}` | stderr yellow |
+| WP10 指令配置、读取、导入和预算 | 见[指令诊断文案](../docs/guide/project-instructions.md#故障排查) | `ResourceDiagnostic` warning |
 | 技能 | 见 §2.6 全部诊断 | — |
 | 提示模板 | 见 §2.7 | — |
 
@@ -4243,9 +4263,9 @@ curl -fsSL https://kiana.dev/install.sh | sh                 // 其它
     <message>
   <message>                             // 无 path 时只有一行
 ```
-区块标题：`[Skill conflicts]`、`[Prompt conflicts]`、`[Extension issues]`、`[Theme conflicts]`，
+区块标题：`[Instruction issues]`、`[Skill conflicts]`、`[Prompt conflicts]`、`[Extension issues]`、`[Theme conflicts]`，
 均为 `theme.fg("warning", …)`，每个区块后跟一个 `Spacer(1)`。
-无 `path` 的诊断只输出缩进 2 空格的 message。
+无 `path` 的诊断只输出缩进 2 空格的 message。`[Instruction issues]` 读取根指令快照的非空诊断。`/context all` 还包含按需子目录诊断。
 
 ### 3.4 崩溃提示与通知
 
@@ -4343,7 +4363,7 @@ If this looks like a kiana bug, /bug sends a report to the developers.
 | `<cwd>/.kiana/skills|prompts|themes|extensions/` | project 资源 | 仅信任时自动发现 |
 | `<cwd>/.agents/skills/` 及祖先到 git 根 | project 资源 | **仅信任时**；`mode="agents"` |
 | `<home>/.agents/skills/` | user 资源 | 总是 |
-| `AGENTS.override.md`/`AGENTS.md`/`AGENTS.MD`/`CLAUDE.md`/`CLAUDE.MD` | 上下文文件 | 每个目录取第一个命中的 |
+| `AGENTS.override.md`/`AGENTS.md`/`AGENTS.MD`/`CLAUDE.md`/`CLAUDE.MD` | 默认指令候选 | 每目录取首个可读且未排除的主候选。完整分层、额外文件和导入规则见 §2.11.8 |
 | `SKILL.md` | 技能根 | 阻止递归 |
 | `<managedRoot>/` | managed 安装 | `KIANA_MANAGED_INSTALL_ROOT` |
 | `<managedRoot>/managed-install.json` | managed 标记 | 见 4.3 |
@@ -5405,6 +5425,10 @@ update 检查、并发限制、错误消息等；转写时以本节 + §2.10 的
 19. `should prefer AGENTS.override.md within each directory while preserving ancestor layering`
 20. `should ignore context file candidates that are directories`
 21. `should skip context file discovery when noContextFiles is true`
+
+Kiana 的 WP10 回归由 `instructions_config`、`instructions_loader` 和 `instructions_imports` 额外覆盖配置容错、分层与信任、关闭发现、预算、转义和导入边界。
+
+**系统提示文件**
 22. `should discover SYSTEM.md from cwd/.kiana`
 23. `should skip project resources that require trust when project is not trusted`
 24. `should discover APPEND_SYSTEM.md`
@@ -5800,6 +5824,8 @@ kiana/crates/kiana-resources/
       mod.rs                   # DefaultResourceLoader / ResourceLoader trait / reload 步骤机
       context_files.rs         # load_context_file_from_dir / load_project_context_files /
                                # find_shadowed_context_file
+      instruction_imports.rs  # @ 导入扫描、realpath 允许根与深度优先展开
+      instructions.rs         # 项目指令设置、分层与按需加载、预算及提示视图
       warnings.rs              # HOST_PROVIDED_EXTENSION_PACKAGES / describe_package_install_failure /
                                # format_package_install_warning / omit_replaced_extensions
       themes.rs                # load_themes / load_themes_from_dir / load_theme_from_file（调 kiana-tui）
@@ -5887,7 +5913,10 @@ pub trait ResourceLoader: Send + Sync {
     fn get_skills(&self) -> SkillsResult;
     fn get_prompts(&self) -> PromptsResult;
     fn get_themes(&self) -> ThemesResult;
-    fn get_agents_files(&self) -> Vec<ContextFile>;
+    fn get_agents_files(&self) -> AgentsFilesResult;
+    fn get_instructions(&self) -> InstructionsResult;
+    fn load_nested_instructions(&self, dirs: &[PathBuf]) -> InstructionsResult;
+    fn instruction_escape(&self) -> InstructionEscape;
     fn get_system_prompt(&self) -> Option<&str>;
     fn get_system_prompt_source(&self) -> Option<&str>;
     fn get_append_system_prompt(&self) -> &[String];
@@ -6346,9 +6375,7 @@ Rust 侧建议统一封装 `js_error_message(&dyn Error, fallback: &str) -> Stri
    未显式传 `appendSystemPrompt` 时，`appendSources` 来自 `discoverAppendSystemPromptFile()`（0 或 1 项）。
    `resolvePromptInput` 的返回值恒为 `string`（读失败时回退输入本身），因此 `baseAppend` 的
    `.filter(s => s !== undefined)` 在 TS 里不会真的过滤掉任何东西。
-3. **`loadProjectContextFiles` 的去重**：`seenPaths` 存**原始路径**（未 canonicalize），
-   只有 `isShadowed` 判定里用 `join(canonicalizePath(currentDir), basename(contextFile.path))`。
-   即「同一文件经符号链接出现两次」**会**被加载两次（正文已提一句，此处明确**不要**改成 canonicalize 去重）。
+3. **项目指令去重**使用两套路径键。兼容 API 与 WP10 根指令发现用原始路径去重，因此符号链接别名可能分别进入根文件列表。worktree 遮蔽规范化目录后拼接文件名。WP10 的导入和按需子目录使用 realpath 去重。
 4. **`DefaultResourceLoader` 的 `getExtensions()` 返回的是同一对象引用**（`this.extensionsResult`），
    不是拷贝；`getSkills()`/`getPrompts()`/`getThemes()` 同理返回 `{skills, diagnostics}` 引用。
    Rust 侧若要 `Clone` 才能在 API 上等价，需要明确记录「TS 是共享可变，Rust 是拷贝」这一差异
