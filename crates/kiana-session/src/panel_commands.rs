@@ -390,9 +390,7 @@ fn format_work_verification(decision: &crate::subagent::WorkAcceptanceDecision) 
     ));
     lines.push(format!(
         "  evidence: {} verified, {} mismatch, {} unverifiable",
-        decision.evidence_verified,
-        decision.evidence_mismatches,
-        decision.evidence_unverifiable
+        decision.evidence_verified, decision.evidence_mismatches, decision.evidence_unverifiable
     ));
     for reason in &decision.reasons {
         lines.push(format!("  reason: {}", sanitize_status_text(reason)));

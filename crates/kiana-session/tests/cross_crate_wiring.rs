@@ -10,7 +10,6 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use kiana_permissions::PermissionMode;
 use indexmap::IndexMap;
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
@@ -20,6 +19,7 @@ use kiana_core::source_info::{
     SourceScope, SyntheticSourceInfoOptions, create_synthetic_source_info,
 };
 use kiana_ext_api::system_prompt::Skill;
+use kiana_permissions::PermissionMode;
 use kiana_resources::loader::SkillsResult;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session_core::session_manager::SessionEntry;
@@ -75,7 +75,9 @@ async fn skill_tool_is_registered_and_loads_the_skill_body() {
             ..Default::default()
         })
         .await;
-        harness.session.set_permission_mode(PermissionMode::BypassPermissions);
+        harness
+            .session
+            .set_permission_mode(PermissionMode::BypassPermissions);
 
         assert!(
             harness

@@ -578,7 +578,8 @@ pub(super) fn filter_snapshots_to_entries(
         if !include.contains(entry.id()) {
             continue;
         }
-        let kiana_session_core::session_manager::SessionEntry::Message(message_entry) = entry else {
+        let kiana_session_core::session_manager::SessionEntry::Message(message_entry) = entry
+        else {
             continue;
         };
         let AgentMessage::Standard(Message::Assistant(assistant)) = &message_entry.message else {

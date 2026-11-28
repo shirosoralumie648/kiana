@@ -137,6 +137,7 @@ use kiana_config::settings::env::{EffectiveEnv, EnvSnapshot};
 use kiana_config::settings::layers::{ConfigLayer, ConfigLayerSource, ConfigLayers, MergedConfig};
 use kiana_config::settings::schema::SteeringMode;
 use kiana_core::artifact_store::ArtifactStore;
+use kiana_core::file_read_cache::FileReadSnapshot;
 use kiana_core::mcp_servers::is_mcp_tool_name;
 use kiana_core::shell::ShellCwdState;
 use kiana_core::source_info::{
@@ -225,7 +226,6 @@ use kiana_tools::index::{
     WriteToolOptions, create_all_tool_definitions_for_model, should_expose_apply_patch,
     wrap_agent_tool_with_output_budget,
 };
-use kiana_core::file_read_cache::FileReadSnapshot;
 use kiana_tools::read::ReadStateRegistry;
 use kiana_tools::shell_snapshot::ShellSnapshot;
 use serde::{Deserialize, Serialize};

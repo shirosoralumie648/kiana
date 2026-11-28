@@ -9,8 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kiana_agent_core::types::{
     AgentTool, AgentToolError, AgentToolResult, AgentToolUpdateCallback,
@@ -59,7 +59,10 @@ impl NestedToolScope {
 
     fn permission_denied(tool: &str, reason: impl Into<String>) -> AgentToolError {
         AgentToolError {
-            message: format!("Permission denied for nested tool `{tool}`: {}", reason.into()),
+            message: format!(
+                "Permission denied for nested tool `{tool}`: {}",
+                reason.into()
+            ),
             name: Some("PermissionDenied".to_string()),
             stack: None,
         }
@@ -84,9 +87,8 @@ impl NestedToolDispatcher for NestedToolScope {
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Pin<
         Box<
-            dyn std::future::Future<
-                    Output = Result<AgentToolResult<JsonValue>, AgentToolError>,
-                > + Send
+            dyn std::future::Future<Output = Result<AgentToolResult<JsonValue>, AgentToolError>>
+                + Send
                 + 'a,
         >,
     > {
@@ -157,7 +159,7 @@ mod tests {
     use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRule, RuleDecision};
 
     use super::*;
-    use crate::subagent::canonical_tool::{CanonicalToolId, ToolPermissionSet, ToolPattern};
+    use crate::subagent::canonical_tool::{CanonicalToolId, ToolPattern, ToolPermissionSet};
     use crate::subagent::permissions::{SubagentApprovalMode, SubagentPermissionContext};
 
     struct EchoTool {

@@ -2587,7 +2587,10 @@ export default function(kiana) {
                 ),
             )
             .await;
-            assert!(timed_out.is_err(), "first exec should be dropped on timeout");
+            assert!(
+                timed_out.is_err(),
+                "first exec should be dropped on timeout"
+            );
         }
         // 等原 JS 延迟回调和 `setTimeout` 触发，确认已注销登记不会再回调。
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -2618,8 +2621,7 @@ export default function(kiana) {
             String::from_utf8_lossy(&second_chunks.lock().unwrap()),
             "second-ok"
         );
-        let first_text =
-            String::from_utf8_lossy(&cancelled_chunks.lock().unwrap()).into_owned();
+        let first_text = String::from_utf8_lossy(&cancelled_chunks.lock().unwrap()).into_owned();
         assert!(
             !first_text.contains("after-timeout") && !first_text.contains("after-drop-replay"),
             "late onData must be ignored after drop, got: {first_text:?}"

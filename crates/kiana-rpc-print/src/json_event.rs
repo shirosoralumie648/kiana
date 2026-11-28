@@ -362,7 +362,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod event_type_tests {
     use super::event_type_from_value;

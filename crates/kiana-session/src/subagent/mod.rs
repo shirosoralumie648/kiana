@@ -16,8 +16,8 @@
 //! `AgentSession::prepare_subagent()` / `AgentSession::resume_subagent()`。
 
 pub mod canonical_tool;
-pub mod nested_scope;
 pub mod isolation;
+pub mod nested_scope;
 pub mod permissions;
 pub mod result;
 pub mod runner;
@@ -43,6 +43,7 @@ pub use isolation::{
     ownership_record_path, repository_root, sweep_ownership_records,
     sweep_ownership_records_with_keep, workspace_has_changes, workspace_has_ownership_record,
 };
+pub use nested_scope::NestedToolScope;
 pub use permissions::{
     SubagentApprovalMode, SubagentPermissionContext, SubagentPermissionDecision, stricter_mode,
 };
@@ -64,7 +65,6 @@ pub use transcript::{
     SUBAGENT_LINK_CUSTOM_TYPE, SUBAGENT_SPAWNED_CUSTOM_TYPE, SubagentLink, SubagentTranscript,
     TranscriptError, record_spawn_in_parent,
 };
-pub use nested_scope::NestedToolScope;
 pub use verify::{
     EvidenceVerdict, EvidenceVerification, WorkAcceptanceDecision, WorkVerdict, WorkVerification,
     verify_work,

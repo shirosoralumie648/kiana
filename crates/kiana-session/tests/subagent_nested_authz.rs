@@ -13,16 +13,12 @@ use kiana_agent_core::types::{AgentToolError, AgentToolResult, BoxFuture};
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message, faux_tool_call,
 };
-use kiana_ai::types::{
-    JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock,
-};
+use kiana_ai::types::{JsonObject, JsonValue, StopReason, TextContent, TextKind, UserContentBlock};
 use kiana_ext_api::tool_types::ToolDefinitionExecute;
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_permissions::{PermissionRule, RuleDecision};
 use kiana_session::agent_definition::builtin_agent_definitions;
-use kiana_session::subagent::{
-    SubagentRuntimeOptions, ToolPattern, ToolSelection, WorkOptions,
-};
+use kiana_session::subagent::{SubagentRuntimeOptions, ToolPattern, ToolSelection, WorkOptions};
 use serde_json::json;
 
 struct EchoExecute;
@@ -97,10 +93,7 @@ fn tool_call_message(name: &str) -> FauxResponseStep {
 async fn a_subagent_cannot_use_ctx_execute_tool_to_escape_its_toolset() {
     run(async {
         let harness = create_harness(HarnessOptions {
-            initial_active_tool_names: Some(vec![
-                "nested_probe".to_string(),
-                "echo".to_string(),
-            ]),
+            initial_active_tool_names: Some(vec!["nested_probe".to_string(), "echo".to_string()]),
             extension_factories: vec![factory(|kiana| {
                 let mut echo = simple_tool_definition("echo", "echo", None);
                 echo.execute = Arc::new(EchoExecute);
@@ -113,20 +106,23 @@ async fn a_subagent_cannot_use_ctx_execute_tool_to_escape_its_toolset() {
         })
         .await;
         // 外层探针工具本身需要一次显式允许；嵌套的 echo 不在 allow 集合中。
-        harness.session.set_permission_rules(vec![PermissionRule::tool(
-            "nested_probe",
-            RuleDecision::Allow,
-        )]);
+        harness
+            .session
+            .set_permission_rules(vec![PermissionRule::tool(
+                "nested_probe",
+                RuleDecision::Allow,
+            )]);
         let mut definition = builtin_agent_definitions()
             .into_iter()
             .find(|definition| definition.name == "general-purpose")
             .expect("general-purpose");
-        definition.tools = Some(ToolSelection::Tools(vec![ToolPattern::new(
-            "nested_probe",
-        )]));
+        definition.tools = Some(ToolSelection::Tools(vec![ToolPattern::new("nested_probe")]));
         definition.disallowed_tools = vec![ToolPattern::new("echo")];
 
-        harness.set_responses(vec![tool_call_message("nested_probe"), faux_text_response("done")]);
+        harness.set_responses(vec![
+            tool_call_message("nested_probe"),
+            faux_text_response("done"),
+        ]);
         let outcome = harness
             .session
             .spawn_subagent_with_work(
@@ -156,10 +152,7 @@ async fn a_subagent_cannot_use_ctx_execute_tool_to_escape_its_toolset() {
 async fn an_allowed_nested_tool_still_executes() {
     run(async {
         let harness = create_harness(HarnessOptions {
-            initial_active_tool_names: Some(vec![
-                "nested_probe".to_string(),
-                "echo".to_string(),
-            ]),
+            initial_active_tool_names: Some(vec!["nested_probe".to_string(), "echo".to_string()]),
             extension_factories: vec![factory(|kiana| {
                 let mut echo = simple_tool_definition("echo", "echo", None);
                 echo.execute = Arc::new(EchoExecute);
@@ -184,7 +177,10 @@ async fn an_allowed_nested_tool_still_executes() {
             ToolPattern::new("echo"),
         ]));
 
-        harness.set_responses(vec![tool_call_message("nested_probe"), faux_text_response("done")]);
+        harness.set_responses(vec![
+            tool_call_message("nested_probe"),
+            faux_text_response("done"),
+        ]);
         let outcome = harness
             .session
             .spawn_subagent_with_work(

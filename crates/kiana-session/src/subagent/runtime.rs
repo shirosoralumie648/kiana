@@ -1083,10 +1083,8 @@ impl SubagentRuntime {
         );
         // APR-02：批准后的执行阶段记录。dispatch 在工具调用前写，result 在返回后写；
         // 进程在这两步之间崩溃时，恢复路径据此判定 outcome_unknown，不自动重放。
-        let mut approved_execution: Option<(
-            crate::approval_broker::ApprovalBrokerHandle,
-            String,
-        )> = None;
+        let mut approved_execution: Option<(crate::approval_broker::ApprovalBrokerHandle, String)> =
+            None;
         match self.permissions.evaluate(&request) {
             SubagentPermissionDecision::Allow { .. } => {}
             SubagentPermissionDecision::Deny { reason } => {
@@ -1158,9 +1156,8 @@ impl SubagentRuntime {
                         if let SubagentPermissionDecision::Deny { reason } =
                             self.permissions.evaluate(&request)
                         {
-                            let message = format!(
-                                "approval re-evaluation denied `{tool_name}`: {reason}"
-                            );
+                            let message =
+                                format!("approval re-evaluation denied `{tool_name}`: {reason}");
                             self.fail(message.clone());
                             return Err(SubagentError::PermissionDenied {
                                 tool: tool_name.to_string(),
@@ -1254,7 +1251,11 @@ impl SubagentRuntime {
         })
         .await;
         if let Some((broker, approval_id)) = approved_execution {
-            let status = if result.is_ok() { "succeeded" } else { "failed" };
+            let status = if result.is_ok() {
+                "succeeded"
+            } else {
+                "failed"
+            };
             if let Err(error) = broker.record_execution(
                 &approval_id,
                 "result",

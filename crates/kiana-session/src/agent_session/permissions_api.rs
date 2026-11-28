@@ -19,7 +19,9 @@ impl AgentSession {
     pub fn permission_evaluator(
         &self,
     ) -> Arc<
-        dyn Fn(&kiana_permissions::PermissionRequest) -> Option<kiana_permissions::PermissionDecision>
+        dyn Fn(
+                &kiana_permissions::PermissionRequest,
+            ) -> Option<kiana_permissions::PermissionDecision>
             + Send
             + Sync,
     > {

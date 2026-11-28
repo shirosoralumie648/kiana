@@ -3175,12 +3175,18 @@ mod tests {
         assert_eq!(forked.runs.len(), 1, "runs snapshot is copied");
         assert_eq!(forked.owner_conversation_id, "session-fork");
         for run in forked.runs.values() {
-            assert_eq!(run.work_id, forked.work_id, "forked run must belong to the new Work");
+            assert_eq!(
+                run.work_id, forked.work_id,
+                "forked run must belong to the new Work"
+            );
             assert_eq!(
                 run.parent_session_id, "session-fork",
                 "forked run must belong to the new owner conversation"
             );
-            assert_eq!(run.resumed_from, None, "forked runs must not keep a resume anchor");
+            assert_eq!(
+                run.resumed_from, None,
+                "forked runs must not keep a resume anchor"
+            );
         }
 
         // 运行中的 Work 不能 fork（否则会出现第二个 running 权威）。

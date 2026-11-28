@@ -310,24 +310,21 @@ async fn a_failed_release_after_finish_is_repaired_by_recovery() {
             &self,
             parent_session_id: &str,
             work_id: crate::subagent::WorkId,
-        ) -> Result<Option<crate::subagent::WorkRecord>, crate::subagent::WorkStoreError>
-        {
+        ) -> Result<Option<crate::subagent::WorkRecord>, crate::subagent::WorkStoreError> {
             self.inner.load(parent_session_id, work_id).await
         }
 
         async fn list_recoverable(
             &self,
             parent_session_id: &str,
-        ) -> Result<Vec<crate::subagent::WorkRecord>, crate::subagent::WorkStoreError>
-        {
+        ) -> Result<Vec<crate::subagent::WorkRecord>, crate::subagent::WorkStoreError> {
             self.inner.list_recoverable(parent_session_id).await
         }
 
         async fn list_for_session(
             &self,
             parent_session_id: &str,
-        ) -> Result<Vec<crate::subagent::WorkRecord>, crate::subagent::WorkStoreError>
-        {
+        ) -> Result<Vec<crate::subagent::WorkRecord>, crate::subagent::WorkStoreError> {
             self.inner.list_for_session(parent_session_id).await
         }
     }
@@ -687,8 +684,7 @@ fn sweep_keep_set_keeps_the_current_workspace_owner_pid() {
     );
 
     // 有后继的 anchor 不再保留（finding 5 的上界）。
-    let mut successor =
-        sweep_test_record(2, None, WorkRecovery::Fail).with_resumed_from(WorkId(1));
+    let mut successor = sweep_test_record(2, None, WorkRecovery::Fail).with_resumed_from(WorkId(1));
     let result = WorkResult::failure(&successor.request, "done", 100, 200);
     terminalize(&mut successor, result);
     let keep = AgentSession::sweep_keep_pids(&[anchor, successor]);
@@ -738,8 +734,7 @@ fn sweep_keep_set_includes_resumable_interrupted_records() {
     let mut anchor = sweep_test_record(5, Some(55), WorkRecovery::Resume);
     let result = WorkResult::failure(&anchor.request, "done", 100, 200);
     terminalize(&mut anchor, result);
-    let successor =
-        sweep_test_record(6, None, WorkRecovery::Resume).with_resumed_from(WorkId(5));
+    let successor = sweep_test_record(6, None, WorkRecovery::Resume).with_resumed_from(WorkId(5));
 
     let keep =
         AgentSession::sweep_keep_pids(&[running, resumable, dead, finished, anchor, successor]);
@@ -765,8 +760,7 @@ fn permission_card_request_marks_dangerous_commands() {
         &serde_json::json!({"command": "git status"}),
         "/workspace",
     );
-    let card =
-        build_permission_card_request(&safe, "default mode asks".to_string(), Vec::new());
+    let card = build_permission_card_request(&safe, "default mode asks".to_string(), Vec::new());
     assert!(!card.dangerous);
 }
 
@@ -819,11 +813,10 @@ fn normalize_prompt_snippet_uses_js_whitespace_class() {
 /// 而不是静默成功。
 #[tokio::test]
 async fn provider_registration_error_throws_like_ts() {
-    let runtime = ModelRuntime::create(
-        kiana_config::models::runtime::CreateModelRuntimeOptions::default(),
-    )
-    .await
-    .expect("model runtime");
+    let runtime =
+        ModelRuntime::create(kiana_config::models::runtime::CreateModelRuntimeOptions::default())
+            .await
+            .expect("model runtime");
     let config = kiana_config::models::composer::ProviderConfigInput {
         stream_simple: Some(Arc::new(
             |_model: &Model,
@@ -972,26 +965,23 @@ async fn request_policy_writes_budget_and_cache_breakpoints() {
 #[test]
 fn request_policy_rejects_vision_for_a_text_model() {
     let model = policy_model();
-    let context =
-        kiana_ai::types::TranscriptContext::from_normalized(kiana_ai::types::Context {
-            system_prompt: None,
-            messages: vec![kiana_ai::types::Message::User(
-                kiana_ai::types::UserMessage {
-                    role: kiana_ai::types::UserRole::User,
-                    content: kiana_ai::types::UserContent::Blocks(vec![
-                        kiana_ai::types::UserContentBlock::Image(
-                            kiana_ai::types::ImageContent {
-                                kind_image: kiana_ai::types::ImageKind::Image,
-                                data: "AAAA".to_string(),
-                                mime_type: "image/png".to_string(),
-                            },
-                        ),
-                    ]),
-                    timestamp: 0,
-                },
-            )],
-            tools: None,
-        });
+    let context = kiana_ai::types::TranscriptContext::from_normalized(kiana_ai::types::Context {
+        system_prompt: None,
+        messages: vec![kiana_ai::types::Message::User(
+            kiana_ai::types::UserMessage {
+                role: kiana_ai::types::UserRole::User,
+                content: kiana_ai::types::UserContent::Blocks(vec![
+                    kiana_ai::types::UserContentBlock::Image(kiana_ai::types::ImageContent {
+                        kind_image: kiana_ai::types::ImageKind::Image,
+                        data: "AAAA".to_string(),
+                        mime_type: "image/png".to_string(),
+                    }),
+                ]),
+                timestamp: 0,
+            },
+        )],
+        tools: None,
+    });
     let mut options = kiana_ai::types::SimpleStreamOptions::default();
     let error = apply_session_request_policy(&model, &context, &mut options)
         .expect_err("vision must be rejected");

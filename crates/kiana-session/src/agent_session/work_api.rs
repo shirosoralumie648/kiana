@@ -306,10 +306,9 @@ impl AgentSession {
             .evidence
             .iter()
             .filter(|item| {
-                evidence
-                    .evidence
-                    .iter()
-                    .any(|checked| checked.seq == item.seq && checked.verdict == EvidenceVerdict::Verified)
+                evidence.evidence.iter().any(|checked| {
+                    checked.seq == item.seq && checked.verdict == EvidenceVerdict::Verified
+                })
             })
             .filter_map(evidence_as_execution)
             .collect();
@@ -326,7 +325,8 @@ impl AgentSession {
             AcceptanceStatus::Unverified => WorkVerdict::Unverified,
         };
         if verdict == WorkVerdict::Unverified {
-            reasons.push("acceptance criteria could not be decided from independent evidence".into());
+            reasons
+                .push("acceptance criteria could not be decided from independent evidence".into());
         }
         let decision = WorkAcceptanceDecision {
             verdict,
@@ -410,10 +410,11 @@ impl AgentSession {
             "decidedAtMs": now_ms().max(0) as u64,
             "source": "kiana.work.user_acceptance",
         });
-        self.core.with_session_mut(|manager| {
-            manager.append_custom_entry("kiana.work.user_acceptance", Some(data))
-        })
-        .map_err(|error| format!("failed to write user-acceptance audit entry: {error}"))?;
+        self.core
+            .with_session_mut(|manager| {
+                manager.append_custom_entry("kiana.work.user_acceptance", Some(data))
+            })
+            .map_err(|error| format!("failed to write user-acceptance audit entry: {error}"))?;
         let header = store
             .set_work_state(
                 &session_id,
@@ -449,10 +450,11 @@ impl AgentSession {
             "decidedAtMs": now_ms().max(0) as u64,
             "source": "kiana.work.verification",
         });
-        self.core.with_session_mut(|manager| {
-            manager.append_custom_entry("kiana.work.verification", Some(data))
-        })
-        .map_err(|error| format!("failed to write verification audit entry: {error}"))?;
+        self.core
+            .with_session_mut(|manager| {
+                manager.append_custom_entry("kiana.work.verification", Some(data))
+            })
+            .map_err(|error| format!("failed to write verification audit entry: {error}"))?;
         Ok(())
     }
 

@@ -379,9 +379,7 @@ pub trait AgentSessionFacade: Send + Sync {
 
     /// `session.bashPermissionRefusal(command)`：用户 bash 也要经过同一权限判定。
     async fn bash_permission_refusal(&self, command: &str) -> Option<String> {
-        self.agent_session()
-            .bash_permission_refusal(command)
-            .await
+        self.agent_session().bash_permission_refusal(command).await
     }
 
     /// `session.executeBash(command, undefined, options)`。

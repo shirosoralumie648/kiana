@@ -235,12 +235,9 @@ impl AgentSession {
                         if view.status
                             == crate::approval_broker::ApprovalStatus::ApprovedPendingExecution
                         {
-                            let executions = crate::approval_broker::fold_executions(
-                                &self.core.branch(),
-                            );
-                            if let Some(facts) =
-                                executions.get(&view.record.approval_id)
-                            {
+                            let executions =
+                                crate::approval_broker::fold_executions(&self.core.branch());
+                            if let Some(facts) = executions.get(&view.record.approval_id) {
                                 let unresolved = (facts.dispatched && !facts.result_recorded)
                                     || facts.result_recorded;
                                 if unresolved && !facts.outcome_unknown {

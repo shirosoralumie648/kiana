@@ -647,7 +647,11 @@ mod session_manager_session_file_creation {
 
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.ends_with('\n'));
-        assert_eq!(text.lines().count(), 3, "header + first + second must be separate lines: {text}");
+        assert_eq!(
+            text.lines().count(),
+            3,
+            "header + first + second must be separate lines: {text}"
+        );
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].contains("\"type\":\"session\""));
         assert!(lines[1].contains("\"content\":\"hi\""));

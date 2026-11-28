@@ -2433,8 +2433,7 @@ async fn create_runtime_factory(
                 Arc<
                     dyn Fn(
                             &kiana_permissions::PermissionRequest,
-                        )
-                            -> Option<kiana_permissions::PermissionDecision>
+                        ) -> Option<kiana_permissions::PermissionDecision>
                         + Send
                         + Sync,
                 >,

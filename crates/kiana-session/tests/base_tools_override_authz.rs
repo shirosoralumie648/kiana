@@ -5,8 +5,8 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use kiana_agent_core::types::{
@@ -28,10 +28,7 @@ impl AgentToolExecute for CountingTool {
         _params: serde_json::Value,
         _signal: Option<&'a tokio_util::sync::CancellationToken>,
         _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
-    ) -> BoxFuture<
-        'a,
-        Result<AgentToolResult<serde_json::Value>, AgentToolError>,
-    > {
+    ) -> BoxFuture<'a, Result<AgentToolResult<serde_json::Value>, AgentToolError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             Ok(AgentToolResult {
@@ -116,8 +113,7 @@ async fn builtin_read_inside_the_workspace_still_runs() {
         })
         .await;
         std::fs::write(
-            std::path::Path::new(harness.session.session_manager().get_cwd())
-                .join("inside.txt"),
+            std::path::Path::new(harness.session.session_manager().get_cwd()).join("inside.txt"),
             "visible",
         )
         .expect("fixture");

@@ -827,12 +827,8 @@ pub fn work_context_attachment_with_header(
         WorkState::Running { .. } => "running",
         WorkState::Terminal { result, .. } => result.terminal.status(),
     };
-    let mut text = work_header_attachment_inner(
-        header,
-        record.work_id,
-        status,
-        &record.request.profile,
-    );
+    let mut text =
+        work_header_attachment_inner(header, record.work_id, status, &record.request.profile);
     append_run_state(&mut text, record);
     text.push_str("</work-context>");
     text

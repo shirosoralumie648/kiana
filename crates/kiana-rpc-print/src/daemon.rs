@@ -650,7 +650,12 @@ mod tests {
                 "{volatile}"
             );
         }
-        for durable in ["agent_end", "message_end", "tool_execution_end", "queue_update"] {
+        for durable in [
+            "agent_end",
+            "message_end",
+            "tool_execution_end",
+            "queue_update",
+        ] {
             assert_eq!(
                 channel_for_event_type(durable),
                 EventChannel::Durable,

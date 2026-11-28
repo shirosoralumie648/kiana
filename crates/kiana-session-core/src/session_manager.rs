@@ -64,9 +64,9 @@
 //! `SessionManager` 的构造/追加/投影/树遍历 → 会话发现（`list*`）。
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -79,11 +79,11 @@ use kiana_ai::utils::abort::AbortScope;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::session_writer_lease::{SessionWriterLease, SessionWriterLeaseError};
 use crate::messages::{
     convert_to_llm, create_branch_summary_message, create_compaction_summary_message,
     create_custom_message, js_date_time,
 };
+use crate::session_writer_lease::{SessionWriterLease, SessionWriterLeaseError};
 
 /// 当前会话文件版本。
 ///
@@ -5136,16 +5136,11 @@ impl SessionManager {
         {
             return Ok(());
         }
-        let lease = SessionWriterLease::acquire(Path::new(&session_file)).map_err(|error| {
-            match error {
-                SessionWriterLeaseError::Busy { path } => {
-                    SessionManagerError::SessionBusy { path }
-                }
-                SessionWriterLeaseError::Io { error, path } => {
-                    node_fs_error(error, "open", &path)
-                }
-            }
-        })?;
+        let lease =
+            SessionWriterLease::acquire(Path::new(&session_file)).map_err(|error| match error {
+                SessionWriterLeaseError::Busy { path } => SessionManagerError::SessionBusy { path },
+                SessionWriterLeaseError::Io { error, path } => node_fs_error(error, "open", &path),
+            })?;
         self.writer_lease = Some(lease);
         // 上次观察属于旧文件；写入前必须重新 stat。
         self.file_identity = None;
@@ -5174,30 +5169,19 @@ impl SessionManager {
                 Ok(())
             }
             (Some(SessionFileIdentity::Absent), SessionFileIdentity::Absent) => Ok(()),
-            (
-                Some(SessionFileIdentity::Absent),
-                identity @ SessionFileIdentity::Present { .. },
-            ) => {
+            (Some(SessionFileIdentity::Absent), identity @ SessionFileIdentity::Present { .. }) => {
                 self.adopt_entries_from_disk(&session_file)?;
                 self.file_identity = Some(identity);
                 Ok(())
             }
             (Some(SessionFileIdentity::Present { .. }), SessionFileIdentity::Absent) => {
-                Err(SessionManagerError::SessionFileMissing {
-                    path: session_file,
-                })
+                Err(SessionManagerError::SessionFileMissing { path: session_file })
             }
-            (
-                Some(previous),
-                identity @ SessionFileIdentity::Present { .. },
-            ) => {
+            (Some(previous), identity @ SessionFileIdentity::Present { .. }) => {
                 if previous == identity {
                     return Ok(());
                 }
-                if matches!(
-                    identity,
-                    SessionFileIdentity::Present { len: 0, .. }
-                ) {
+                if matches!(identity, SessionFileIdentity::Present { len: 0, .. }) {
                     return Err(SessionManagerError::SessionFileConflict {
                         path: session_file,
                         reason: "file was truncated to zero bytes".to_string(),
@@ -5247,10 +5231,7 @@ impl SessionManager {
     }
 
     /// 写入成功后刷新文件身份；路径消失视为冲突。
-    fn update_file_identity_after_write(
-        &mut self,
-        path: &str,
-    ) -> Result<(), SessionManagerError> {
+    fn update_file_identity_after_write(&mut self, path: &str) -> Result<(), SessionManagerError> {
         let identity = stat_session_file(path)?;
         if matches!(identity, SessionFileIdentity::Absent) {
             return Err(SessionManagerError::SessionFileMissing {

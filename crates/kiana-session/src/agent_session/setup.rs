@@ -33,7 +33,10 @@ pub(crate) fn session_auth_context(env: &EffectiveEnv) -> Arc<dyn AuthContext> {
 
 const WORKSPACE_DIRECTORY_KEYS: [&str; 3] = ["addDirs", "workspaceRoots", "additionalDirectories"];
 
-pub(super) fn workspace_paths(cwd: &Path, permissions: &JsonValue) -> impl Iterator<Item = PathBuf> {
+pub(super) fn workspace_paths(
+    cwd: &Path,
+    permissions: &JsonValue,
+) -> impl Iterator<Item = PathBuf> {
     WORKSPACE_DIRECTORY_KEYS
         .iter()
         .filter_map(|key| permissions.get(key).and_then(JsonValue::as_array))

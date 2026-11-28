@@ -33,7 +33,8 @@ pub(super) enum DeferredSettledAction {
 /// 工具名匹配器（`allowedTools` / `excludedTools`）。
 pub(super) type ToolNameMatcher = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// `ctx.getSystemPromptOptions()` 的动作。
-pub(super) type GetSystemPromptOptionsAction = Arc<dyn Fn() -> BuildSystemPromptOptions + Send + Sync>;
+pub(super) type GetSystemPromptOptionsAction =
+    Arc<dyn Fn() -> BuildSystemPromptOptions + Send + Sync>;
 /// `ctx.executeTool()` 的动作。
 pub(super) type ExecuteToolAction = Arc<
     dyn Fn(
@@ -48,7 +49,8 @@ pub(super) type ExecuteToolAction = Arc<
 /// `ctx.tools` 的动作。
 pub(super) type GetCallableToolsAction = Arc<dyn Fn() -> Vec<AgentTool> + Send + Sync>;
 /// 扩展注册原生 provider 的动作。
-pub(super) type RegisterNativeProviderAction = Arc<dyn Fn(Arc<dyn kiana_ai::models::Provider>) + Send + Sync>;
+pub(super) type RegisterNativeProviderAction =
+    Arc<dyn Fn(Arc<dyn kiana_ai::models::Provider>) + Send + Sync>;
 /// `executeBash` 的流式输出回调。
 pub(super) type BashChunkCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -259,7 +261,8 @@ impl NestedToolCallHost for SessionNestedHost {
                     .execute(
                         &tool_call.id,
                         &tool_call.name,
-                        serde_json::to_value(&tool_call.arguments).unwrap_or(serde_json::Value::Null),
+                        serde_json::to_value(&tool_call.arguments)
+                            .unwrap_or(serde_json::Value::Null),
                         signal.as_ref(),
                         None,
                     )
@@ -305,8 +308,8 @@ impl NestedToolCallHost for SessionNestedHost {
             // before/after 钩子与模型发起的调用共享同一实现（带 `parentToolCallId`）。
             let before_core = self.core.clone();
             let before_parent = parent.clone();
-            let before_tool_call: Option<kiana_agent_core::types::BeforeToolCallFn> =
-                Some(Arc::new(move |context, _signal| {
+            let before_tool_call: Option<kiana_agent_core::types::BeforeToolCallFn> = Some(
+                Arc::new(move |context, _signal| {
                     let core = before_core.clone();
                     let parent = before_parent.clone();
                     Box::pin(async move {
@@ -329,7 +332,8 @@ impl NestedToolCallHost for SessionNestedHost {
                             }),
                         }
                     })
-                }));
+                }),
+            );
             let after_core = self.core.clone();
             let after_parent = parent.clone();
             let after_tool_call: Option<kiana_agent_core::types::AfterToolCallFn> =

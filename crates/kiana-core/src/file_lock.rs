@@ -52,12 +52,10 @@ impl FileLock {
                 .open(&path)?;
             loop {
                 // SAFETY: `fd` 来自仍然存活的 `file`；`flock` 只操作该 fd。
-                let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                let result =
+                    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
                 if result == 0 {
-                    return Ok(Some(Self {
-                        path,
-                        _file: file,
-                    }));
+                    return Ok(Some(Self { path, _file: file }));
                 }
                 let error = io::Error::last_os_error();
                 match error.raw_os_error() {
@@ -108,7 +106,9 @@ mod tests {
     fn second_open_description_conflicts_and_release_unblocks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.lock");
-        let first = FileLock::try_acquire_exclusive(&path).unwrap().expect("first lock");
+        let first = FileLock::try_acquire_exclusive(&path)
+            .unwrap()
+            .expect("first lock");
         // `flock` 绑定 open file description：同一进程的第二次 open 也会冲突。
         assert!(FileLock::try_acquire_exclusive(&path).unwrap().is_none());
         drop(first);

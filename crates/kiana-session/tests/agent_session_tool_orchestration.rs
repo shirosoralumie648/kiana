@@ -8,7 +8,6 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use kiana_permissions::PermissionMode;
 use indexmap::IndexMap;
 use kiana_agent_core::types::{AgentMessage, AgentToolError, BoxFuture};
 use kiana_ai::providers::faux::{
@@ -19,6 +18,7 @@ use kiana_ext_api::tool_types::{
     PrepareLoadoutFn, ToolDefinitionExecute, ToolExposure, ToolLoadoutChanges,
 };
 use kiana_ext_api::types::ExtensionApi;
+use kiana_permissions::PermissionMode;
 use kiana_session::agent_session::PromptOptions;
 use kiana_session_core::session_manager::SessionEntry;
 use serde_json::json;
@@ -235,7 +235,9 @@ async fn supports_tools_that_call_other_tools_through_the_extension_api() {
             ..Default::default()
         })
         .await;
-        harness.session.set_permission_mode(PermissionMode::BypassPermissions);
+        harness
+            .session
+            .set_permission_mode(PermissionMode::BypassPermissions);
         harness.session.bind_extensions(Default::default()).await;
 
         assert_eq!(
