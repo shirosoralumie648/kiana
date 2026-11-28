@@ -204,8 +204,8 @@ kiana --no-mcp
 | `--ask <rule>` | 规则文本 | 追加询问规则，可重复。`deny` 永远优先 |
 | `--yes`, `-y` | 无 | print/json 无头模式把无 UI 的 `Ask` 当作 Allow once；不是 bypass，`Deny` 仍优先 |
 | `--add-dir <dir>` | 目录 | 追加可写工作区根；可重复 |
-| `--approve`, `-a` | 无 | 本次运行信任项目本地文件 |
-| `--no-approve`, `-na` | 无 | 本次运行忽略项目本地文件 |
+| `--approve`, `-a` | 无 | 本次运行信任项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及项目目录和祖先目录的指令文件。不写 `trust.json` |
+| `--no-approve`, `-na` | 无 | 本次运行忽略项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及项目目录和祖先目录的指令文件。不写 `trust.json` |
 
 模式行为：
 

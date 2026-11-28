@@ -583,20 +583,31 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 2. 项目里没有需要信任的资源 → 视为受信；
 3. 扩展的 `project_trust` 事件；
 4. `trust.json` 中该目录（或最近父目录）的已保存决定；
-5. `defaultProjectTrust`：`always` / `never` / `ask`；
-6. 没有交互 UI 时按不受信处理；有 UI 时弹出选择器。
+5. `defaultProjectTrust` 为 `always` 或 `never` 时直接采用，`ask` 时继续；
+6. 没有交互 UI 时按不受信处理；
+7. 有 UI 时弹出选择器。选择持久化选项时保存决定，取消选择时按不受信处理。
 
 各状态的影响：
 
-| 状态 | 项目设置 | `settings.local.json` | 项目 MCP / 扩展资源 |
-| --- | --- | --- | --- |
-| 受信 | 参与设置合并，可写入 | 参与设置合并，可写入 | 读取 |
-| 不受信 | 忽略；写入报错 | 忽略；写入报错 | 忽略 |
+| 状态 | 项目设置 | `settings.local.json` | 项目 MCP / 扩展资源 | 项目 agents / 指令文件 |
+| --- | --- | --- | --- | --- |
+| 受信 | 参与设置合并，可写入 | 参与设置合并，可写入 | 读取 | 读取 |
+| 不受信 | 忽略；写入报错 | 忽略；写入报错 | 忽略 | 忽略 |
 
 - `--approve` / `--no-approve`：只影响本次进程，不写 `trust.json`。
 - `/trust`：把选择写入 `<agentDir>/trust.json`，选择器提示需重启 kiana 后生效。
 - `trust.json` 是扁平对象，键为目录路径，值为 `true`、`false` 或 `null`；最近的父目录决定会被继承。
 - 不受信项目最危险的情形是项目设置里的 `permissions.mode: bypass` 或 `settings.local.json` 中的授权；当前实现会在读取与写入两侧都跳过/拒绝。
+
+### 什么会让项目需要信任
+
+满足任一条件即触发项目信任判定。
+
+- `<cwd>/.kiana/` 下存在 `settings.json`、`mcp.json`、`extensions`、`skills`、`prompts`、`themes`、`SYSTEM.md`、`APPEND_SYSTEM.md` 或 `agents`。条目存在即可触发（文件或目录均可）。
+- 从 `<cwd>` 逐级向上到根目录，任一级存在 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md` 或 `CLAUDE.MD` 文件。
+- `<cwd>` 或任一祖先目录存在项目级 `.agents/skills`。用户主目录下的 `.agents/skills` 属于用户级技能，单凭它不会触发判定。
+
+`settings.local.json` 只在项目受信后读取，单独存在时不会触发判定。没有命令行覆盖且没有触发项时，第 2 步直接判为受信，跳过 `trust.json`，因此文件损坏也不影响启动。
 
 ## 限制与排查
 

@@ -335,6 +335,19 @@ print("exit", proc.wait())
 - **信号退出码只覆盖 Unix 的 `SIGTERM` / `SIGHUP`**；当前验证平台是 Linux x86_64。
 - `--mode` 非法时输出 `Error: Invalid mode "<value>". Valid values: text, json, rpc`；缺值时输出 `Error: --mode requires text, json, or rpc`，两者都退出 `1`。
 
+### 项目信任
+
+- **无头模式没有交互 UI**。需要信任的项目在没有命令行覆盖、扩展决定或已保存决定时，`defaultProjectTrust` 的默认值 `ask` 会按不受信处理。
+- 未受信项目的下列**告警只写一次 stderr**，包括 `--mode json` 和 `--mode rpc`。stdout 与退出码均不受影响，正常完成时仍退出 `0`。
+
+  ```text
+  Warning: This project is not trusted. Project resources (including .kiana settings, agents, hooks, MCP servers, and instruction files) are ignored. Use --approve to trust it for this run, or /trust in interactive mode to save a decision.
+  ```
+
+- `--approve` **信任项目**，`--no-approve` **强制忽略项目资源**。两者只影响本次运行，都不写 `trust.json`。
+- **未受信时忽略项目资源**，包括项目 `.kiana` 设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md`，以及项目目录和祖先目录的指令文件。
+- 项目没有[需要信任的资源](settings.md#什么会让项目需要信任)时**跳过告警**。`--help` 和 `--list-models` 也不会输出这条告警。
+
 ## 相关页面
 
 - [CLI 参考](cli.md)：全部 flag、子命令、环境变量和通用退出码。

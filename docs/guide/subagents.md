@@ -35,7 +35,9 @@ use kiana_session::agent_definition::AgentDefinitionLoader;
 use kiana_session::subagent::SubagentRuntimeOptions;
 
 let cwd = std::env::current_dir().expect("current dir");
-let report = AgentDefinitionLoader::with_default_roots(&cwd).load();
+// 生产路径使用 SettingsManager::is_project_trusted() 的最终值。
+let project_trusted = true;
+let report = AgentDefinitionLoader::with_default_roots(&cwd, project_trusted).load();
 for error in &report.errors {
     eprintln!("agent definition error: {error}");
 }
@@ -73,7 +75,7 @@ let outcome = session
     .await?;
 ```
 
-`spawn_named_subagent` 从默认目录（用户、项目、策略，加上内置定义）按名字查找；名字不存在时错误信息会列出可用名字。内置定义始终包含 `general-purpose`、`explore`、`plan`、`reviewer`。
+`spawn_named_subagent` 从默认目录（用户、项目、策略，加上内置定义）按名字查找。项目目录仅在项目受信任时参与查找。名字不存在时错误信息会列出可用名字。内置定义始终包含 `general-purpose`、`explore`、`plan`、`reviewer`。
 
 ## 定义子代理
 
@@ -86,7 +88,7 @@ let outcome = session
 | `builtin` | 代码内置 | 总是 | `general-purpose`、`explore`、`plan`、`reviewer` |
 | `plugin` | 宿主调用 `AgentDefinitionLoader::add_plugin_dir` | 否 | 插件目录 |
 | `user` | `<agentDir>/agents`（默认 `~/.kiana/agent/agents`） | 是 | 用户级定义 |
-| `project` | `<cwd>/.kiana/agents` | 是 | 项目级定义 |
+| `project` | `<cwd>/.kiana/agents` | 仅项目受信任时 | 项目级定义 |
 | `policy` | `/etc/kiana/agents` | 仅 Unix | 系统策略目录 |
 | `flag` | 宿主调用 `add_flag_json` | 否 | 代码保留了 `--agents <json>` 形状的库入口（未在 `--help` 中列出，Kiana 核心不解析；可能作为扩展 flag 暂存） |
 
@@ -94,8 +96,8 @@ let outcome = session
 
 补充：
 
-- `AgentDefinitionLoader::with_default_roots(cwd)` 只加入 `user`、`project`、`policy` 三个目录，并始终包含 `builtin`。
-- 默认加载器**不检查项目信任状态**：`<cwd>/.kiana/agents` 只要存在就会被读取。
+- `AgentDefinitionLoader::with_default_roots(cwd, project_trusted)` 始终包含 `builtin`，加入 `user` 和适用平台的 `policy` 目录。只有 `project_trusted` 为 `true` 时才加入 `<cwd>/.kiana/agents`。
+- 调用方负责判定项目信任并把结果传给加载器。生产路径使用 `SettingsManager::is_project_trusted()`，未受信时跳过项目 agents。
 - 单个文件解析失败只记录到 `AgentDefinitionLoadReport::errors`，不会中止整个目录。
 - 单个文件上限 1 MiB。
 - 加载器不做文件监听；重新加载需要再次调用 `load()`。
@@ -368,7 +370,7 @@ Work 是宿主 opt-in 的结构化委派协议（`docs/adr/work-orchestration.md
 | --- | --- | --- |
 | 在 TUI/CLI 里模型没有 `task` 工具 | `task` 是 opt-in，默认工具集不包含它 | 启动时加 `--tools +task`，或在 `defaultTools` 中加入 `task`；没有独立的子代理 CLI 子命令 |
 | `kiana --agents ...` 没有加载子代理 | Kiana 核心不解析 `--agents`；只有 `AgentDefinitionLoader::add_flag_json` 这个库入口 | 改用 Markdown 定义文件，或由宿主调用库 API；不要依赖 `--agents` |
-| 定义文件没有被加载 | 加载器只在宿主调用 `load()`/`spawn_named_subagent` 时读取；项目目录也不受信任检查影响 | 确认路径是 `<agentDir>/agents` 或 `<cwd>/.kiana/agents`；检查 `AgentDefinitionLoadReport::errors` |
+| 定义文件没有被加载 | 加载器只在宿主调用 `load()`/`spawn_named_subagent` 时读取。未受信时跳过 `<cwd>/.kiana/agents` | 检查定义文件路径及 `AgentDefinitionLoadReport::errors`。项目未受信时用 `--approve` 启动或在交互模式执行 `/trust` |
 | 定义文件报 unknown frontmatter field | 解析器只接受上表字段，且大小写敏感 | 删除或改正字段名；多行 `|`/`>` 也要改成单行/行内写法 |
 | `spawn_named_subagent` 报 unknown subagent | 名字不存在或来源目录没有加载 | 错误信息会列出可用名字；内置 `general-purpose`/`explore`/`plan`/`reviewer` 始终可用 |
 | 子代理没有工具或工具比预期少 | 有效工具 = 父工具表 ∩ `tools` − `disallowedTools`；`tools: []` 是空集 | 检查父会话的 `--tools`/`--exclude-tools`、exposure 和子代理定义 |

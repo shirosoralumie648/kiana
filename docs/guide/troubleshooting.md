@@ -320,6 +320,7 @@ kiana --no-mcp
 
 - `kiana mcp list` 会真实连接每个启用的服务器；服务器无响应时命令会变慢。禁用的条目不会连接。
 - 项目未受信任时，输出会附带：`<cwd>/.kiana/mcp.json is ignored because the project is not trusted. Start kiana in the project to trust it.` 用 `--approve` 启动或执行 `/trust`。
+- 项目未受信任时，项目 agents 和指令文件也会被忽略。用 `--approve` 启动或在交互模式执行 `/trust`。
 - `kiana mcp list` 在会话之外运行，不会安装会话级的默认 MCP 沙箱；它显示 `connected` 不代表会话内一定能启动 stdio 服务器。若会话内失败而 `mcp list` 正常，优先检查沙箱后端（`command -v bwrap`）。
 - 配置写入位置：全局 `<agentDir>/mcp.json`；项目 `.kiana/mcp.json`（仅在项目受信任时读取）。`-l/--local` 让 `add`/`remove` 操作项目文件。
 
@@ -455,7 +456,9 @@ cat ~/.kiana/ide/<port>.lock
 | 项目设置 | `<cwd>/.kiana/settings.json` | 项目受信任时读取 |
 | 项目本地设置 | `<cwd>/.kiana/settings.local.json` | 参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键不读取；仅项目受信任时加载 |
 | 凭据 | `<agentDir>/auth.json` | 含密钥，不要公开 |
-| 项目信任 | `<agentDir>/trust.json` | 目录 → 信任决定 |
+| 项目信任 | `<agentDir>/trust.json`、`<agentDir>/trust.json.lock` | 目录 → 信任决定。读写前获取目录锁，遇锁占用最多尝试 10 次（含首次），间隔 20 ms，仍未取到锁则报错中止 |
+| 项目 agents | `<cwd>/.kiana/agents` | 仅项目受信任时加载 |
+| 项目指令 | `<cwd>/.kiana/SYSTEM.md`、`<cwd>/.kiana/APPEND_SYSTEM.md`，以及 `<cwd>` 和各祖先目录的 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` | 仅项目受信任时加载 |
 | 模型配置/缓存 | `<agentDir>/models.json`、`<agentDir>/models-store.json` | 后者是动态目录缓存 |
 | MCP 配置 | `<agentDir>/mcp.json`；`<cwd>/.kiana/mcp.json` | 项目文件仅在受信任时读取 |
 | 会话 | `<agentDir>/sessions/--<cwd>--/<timestamp>_<session-id>.jsonl` | 追加式 JSONL；目录名由 cwd 派生 |
@@ -562,6 +565,8 @@ println!("{:?} dropped={} kept={}", outcome.strategy, outcome.dropped_lines, out
 - `kiana doctor` 只做本地只读检查，不发起网络请求，也不验证模型/provider 的连通性；后者仍用 `kiana auth check` 与 `kiana --list-models`，MCP 用 `kiana mcp list`。
 - daemon token 只打印到 stderr，不持久化、不轮换；生产部署需要额外的认证与 TLS 代理。
 - `.kiana/settings.local.json` 作为 local 配置层参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键（`theme`、`defaultModel` 等）不从该文件读取，且仅在项目受信任时加载。
+- **项目 agents 或指令未加载**。检查项目是否受信。用 `--approve` 启动，或在交互模式执行 `/trust` 后重启。
+- **`trust.json.lock` 被占用**。可能有另一个 kiana 进程正在读取或写入信任决定。等待当前操作完成后重试。若持续失败，确认是否仍有进程在读写，再检查是否有残留锁。
 
 ## 相关页面
 
