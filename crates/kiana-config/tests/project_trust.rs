@@ -416,3 +416,371 @@ async fn ui_selection_propagates_trust_store_write_failure() {
     fs::remove_dir_all(&lock_path).unwrap();
     assert_eq!(store.get(&cwd).unwrap(), None);
 }
+
+/// agents-only 项目：只有 `.kiana/agents/x.md`，没有 settings.json。
+fn project_agents_only(temp_dir: &TempDir) -> String {
+    let cwd = temp_dir.path().join("project");
+    let agents = cwd.join(".kiana").join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(agents.join("x.md"), "# 模拟项目代理").unwrap();
+    path_string(&cwd)
+}
+
+#[tokio::test]
+async fn agents_only_project_follows_the_seven_step_order() {
+    let temp_dir = TempDir::new().unwrap();
+    let cwd = project_agents_only(&temp_dir);
+    let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+
+    for (decision, default) in [
+        (true, DefaultProjectTrust::Never),
+        (false, DefaultProjectTrust::Always),
+    ] {
+        let mut options = base_options(cwd.clone(), store.clone());
+        options.trust_override = Some(decision);
+        options.default_project_trust = Some(default);
+        assert_eq!(
+            resolve_project_trusted(options).await,
+            Ok(decision),
+            "override must win for cwd {cwd}"
+        );
+    }
+
+    let mut options = base_options(cwd.clone(), store.clone());
+    options.default_project_trust = Some(DefaultProjectTrust::Never);
+    assert_eq!(
+        resolve_project_trusted(options).await,
+        Ok(false),
+        "agents must trigger the trust check for cwd {cwd}"
+    );
+
+    let mut options = base_options(cwd.clone(), store.clone());
+    options.default_project_trust = Some(DefaultProjectTrust::Ask);
+    assert_eq!(
+        resolve_project_trusted(options).await,
+        Ok(false),
+        "Ask without UI must deny cwd {cwd}"
+    );
+
+    let mut options = base_options(cwd.clone(), store.clone());
+    options.emit_project_trust = Some(Arc::new(StaticEmitter {
+        outcome: EmitProjectTrustResult {
+            result: Some(ProjectTrustEventOutcome {
+                trusted: "yes".to_string(),
+                remember: Some(true),
+            }),
+            errors: Vec::new(),
+        },
+    }));
+    assert_eq!(
+        resolve_project_trusted(options).await,
+        Ok(true),
+        "extension must grant trust for cwd {cwd}"
+    );
+    assert_eq!(
+        store.get(&cwd),
+        Ok(Some(true)),
+        "extension must persist trust for cwd {cwd}"
+    );
+}
+
+#[tokio::test]
+async fn stored_decision_wins_over_defaults_for_agents_only_projects() {
+    let temp_dir = TempDir::new().unwrap();
+    let cwd = project_agents_only(&temp_dir);
+    let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+
+    for (decision, default) in [
+        (true, DefaultProjectTrust::Never),
+        (false, DefaultProjectTrust::Always),
+    ] {
+        store.set(&cwd, Some(decision)).unwrap();
+        let mut options = base_options(cwd.clone(), store.clone());
+        options.default_project_trust = Some(default);
+        assert_eq!(
+            resolve_project_trusted(options).await,
+            Ok(decision),
+            "stored decision must win for cwd {cwd}"
+        );
+        assert_eq!(
+            store.get(&cwd),
+            Ok(Some(decision)),
+            "stored decision must be preserved for cwd {cwd}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inherits_parent_decision_and_trust_parent_writes_parent_removing_child() {
+    use kiana_config::trust::manager::{get_project_trust_parent_path, normalize_cwd};
+
+    {
+        let temp_dir = TempDir::new().unwrap();
+        let parent = temp_dir.path().join("trusted-parent");
+        let child = parent.join("project");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(parent.join("AGENTS.md"), "# 父目录指令\n").unwrap();
+        let cwd = path_string(&child);
+        let parent_string = path_string(&parent);
+        let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+        store.set(&parent_string, Some(false)).unwrap();
+
+        let entry = store
+            .get_entry(&cwd)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing inherited entry for cwd {cwd}"));
+        assert_eq!(
+            entry.path,
+            normalize_cwd(&parent_string),
+            "unexpected inherited path for cwd {cwd}"
+        );
+        assert!(
+            !entry.decision,
+            "expected an inherited denial for cwd {cwd}, got {entry:?}"
+        );
+        assert_eq!(
+            store.get(&cwd),
+            Ok(Some(false)),
+            "child must inherit the parent denial for cwd {cwd}"
+        );
+
+        let mut options = base_options(cwd.clone(), store);
+        options.default_project_trust = Some(DefaultProjectTrust::Always);
+        assert_eq!(
+            resolve_project_trusted(options).await,
+            Ok(false),
+            "inherited denial must override Always for cwd {cwd}"
+        );
+    }
+
+    // 使用空白存储和默认 Ask，让判定进入选择器。
+    let temp_dir = TempDir::new().unwrap();
+    let parent = temp_dir.path().join("trusted-parent");
+    let child = parent.join("project");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(parent.join("AGENTS.md"), "# 父目录指令\n").unwrap();
+    let cwd = path_string(&child);
+    let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+    let parent_label = format!(
+        "Trust parent folder ({})",
+        get_project_trust_parent_path(&cwd).unwrap()
+    );
+    let ui = Arc::new(RecordingUi {
+        selected: Some(parent_label.clone()),
+        ..Default::default()
+    });
+    let mut options = base_options(cwd.clone(), store.clone());
+    options.project_trust_context = ProjectTrustContext {
+        has_ui: true,
+        ui: Some(ui.clone()),
+    };
+    assert_eq!(
+        resolve_project_trusted(options).await,
+        Ok(true),
+        "trusting the parent must grant trust for cwd {cwd}"
+    );
+    {
+        let calls = ui.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "unexpected UI calls for cwd {cwd}: {calls:?}"
+        );
+        assert!(
+            calls[0].1.contains(&parent_label),
+            "missing parent option {parent_label:?} for cwd {cwd}: {calls:?}"
+        );
+    }
+
+    let written = fs::read_to_string(store.trust_path()).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&written)
+        .unwrap_or_else(|error| panic!("invalid trust.json for cwd {cwd}: {error}; {written:?}"));
+    let object = parsed
+        .as_object()
+        .unwrap_or_else(|| panic!("expected a trust.json object for cwd {cwd}: {written:?}"));
+    let parent_key = normalize_cwd(&path_string(&parent));
+    let child_key = normalize_cwd(&cwd);
+    assert_eq!(
+        object.get(&parent_key),
+        Some(&serde_json::Value::Bool(true)),
+        "missing persisted trust for parent {parent_key} of cwd {cwd}: {written:?}"
+    );
+    assert!(
+        !object.contains_key(&child_key),
+        "unexpected child key for cwd {cwd}: {written:?}"
+    );
+    assert!(
+        !written.contains(&format!("\"{child_key}\"")),
+        "unexpected child key in trust.json for cwd {cwd}: {written:?}"
+    );
+
+    let entry = store
+        .get_entry(&cwd)
+        .unwrap()
+        .unwrap_or_else(|| panic!("missing inherited entry for cwd {cwd}: {written:?}"));
+    assert_eq!(
+        entry.path, parent_key,
+        "unexpected inherited path for cwd {cwd}: {written:?}"
+    );
+    assert!(
+        entry.decision,
+        "expected inherited trust for cwd {cwd}, got {entry:?}: {written:?}"
+    );
+    assert_eq!(
+        store.get(&cwd),
+        Ok(Some(true)),
+        "child must inherit persisted parent trust for cwd {cwd}: {written:?}"
+    );
+
+    store.set(&cwd, Some(false)).unwrap();
+    let mut options = base_options(cwd.clone(), store);
+    options.default_project_trust = Some(DefaultProjectTrust::Always);
+    assert_eq!(
+        resolve_project_trusted(options).await,
+        Ok(false),
+        "nearest child denial must win for cwd {cwd}"
+    );
+}
+
+#[tokio::test]
+async fn session_only_selection_leaves_no_trust_file() {
+    for (label, decision) in [
+        ("Trust (this session only)", true),
+        ("Do not trust (this session only)", false),
+    ] {
+        let temp_dir = TempDir::new().unwrap();
+        let cwd = project_agents_only(&temp_dir);
+        let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+        let ui = Arc::new(RecordingUi {
+            selected: Some(label.to_string()),
+            ..Default::default()
+        });
+        let mut options = base_options(cwd.clone(), store.clone());
+        options.project_trust_context = ProjectTrustContext {
+            has_ui: true,
+            ui: Some(ui.clone()),
+        };
+
+        assert_eq!(
+            resolve_project_trusted(options).await,
+            Ok(decision),
+            "unexpected session decision for {label:?} in cwd {cwd}"
+        );
+        let calls = ui.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "unexpected UI calls for cwd {cwd}: {calls:?}"
+        );
+        assert!(
+            calls[0].1.iter().any(|option| option == label),
+            "missing session option {label:?} for cwd {cwd}: {calls:?}"
+        );
+        assert!(
+            !Path::new(store.trust_path()).exists(),
+            "{label:?} created trust file {} for cwd {cwd}",
+            store.trust_path()
+        );
+        assert_eq!(
+            store.get(&cwd),
+            Ok(None),
+            "{label:?} must not persist a decision for cwd {cwd}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn trust_file_bytes_stay_stable_after_persisted_trust() {
+    use kiana_config::trust::manager::normalize_cwd;
+
+    let temp_dir = TempDir::new().unwrap();
+    let cwd = project_agents_only(&temp_dir);
+    let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+    let ui = Arc::new(RecordingUi {
+        selected: Some("Trust".to_string()),
+        ..Default::default()
+    });
+    let mut options = base_options(cwd.clone(), store.clone());
+    options.project_trust_context = ProjectTrustContext {
+        has_ui: true,
+        ui: Some(ui),
+    };
+
+    assert_eq!(
+        resolve_project_trusted(options).await,
+        Ok(true),
+        "selecting Trust must grant trust for cwd {cwd}"
+    );
+    let written = fs::read_to_string(store.trust_path()).unwrap();
+    assert_eq!(
+        written,
+        format!("{{\n  \"{}\": true\n}}\n", normalize_cwd(&cwd)),
+        "trust.json bytes changed for cwd {cwd}"
+    );
+    assert_eq!(
+        store.get(&cwd),
+        Ok(Some(true)),
+        "selecting Trust must persist trust for cwd {cwd}: {written:?}"
+    );
+}
+
+#[tokio::test]
+async fn extension_event_applies_and_remembers_for_agents_only_projects() {
+    let temp_dir = TempDir::new().unwrap();
+    let cwd = project_agents_only(&temp_dir);
+    let store = ProjectTrustStore::new(&agent_dir(&temp_dir));
+
+    for (trusted, remember, decision) in [("yes", true, true), ("no", false, false)] {
+        let mut options = base_options(cwd.clone(), store.clone());
+        options.emit_project_trust = Some(Arc::new(StaticEmitter {
+            outcome: EmitProjectTrustResult {
+                result: Some(ProjectTrustEventOutcome {
+                    trusted: trusted.to_string(),
+                    remember: Some(remember),
+                }),
+                errors: Vec::new(),
+            },
+        }));
+        assert_eq!(
+            resolve_project_trusted(options).await,
+            Ok(decision),
+            "unexpected extension decision for {trusted:?} in cwd {cwd}"
+        );
+        assert_eq!(
+            store.get(&cwd),
+            Ok(Some(true)),
+            "unexpected stored decision after {trusted:?} in cwd {cwd}"
+        );
+    }
+
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let messages_in_callback = Arc::clone(&messages);
+    let mut options = base_options(cwd.clone(), store);
+    options.emit_project_trust = Some(Arc::new(StaticEmitter {
+        outcome: EmitProjectTrustResult {
+            result: None,
+            errors: vec![ProjectTrustEventError {
+                extension_path: "/ext/index.ts".to_string(),
+                error: "boom".to_string(),
+            }],
+        },
+    }));
+    options.on_extension_error = Some(Arc::new(move |message: &str| {
+        messages_in_callback
+            .lock()
+            .unwrap()
+            .push(message.to_string());
+    }));
+    options.default_project_trust = Some(DefaultProjectTrust::Ask);
+
+    assert_eq!(
+        resolve_project_trusted(options).await,
+        Ok(true),
+        "extension without a result must fall back to stored trust for cwd {cwd}"
+    );
+    assert_eq!(
+        *messages.lock().unwrap(),
+        ["Extension \"/ext/index.ts\" project_trust error: boom"],
+        "unexpected extension error callback for cwd {cwd}"
+    );
+}
