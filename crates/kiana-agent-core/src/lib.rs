@@ -126,7 +126,7 @@ pub use budget::{
 pub use context_report::{
     CondensationConfig, CondensationEvent, CondensationPhase, ContextReport, ContextReportOptions,
     ContextSegment, ContextSegmentKind, build_context_report, build_context_report_with,
-    observe_condensation,
+    observe_condensation, observe_condensation_with_signal,
 };
 pub use identity::default_agent_identity;
 pub use loop_guard::{

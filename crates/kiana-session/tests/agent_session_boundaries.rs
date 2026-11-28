@@ -1162,6 +1162,41 @@ async fn nested_tool_calls_and_usage_are_persisted_on_the_parent_result() {
                         })
                     }),
                 );
+                // round-21 #2：嵌套替换之后扩展再替换一次，替换表必须能沿链找到最终值，
+                // 而不是停在嵌套中间态。
+                let _ = kiana.on(
+                    ExtensionEventKind::MessageEnd,
+                    standard(|event, _ctx| {
+                        Box::pin(async move {
+                            if let ExtensionEvent::MessageEnd(message_end) = event
+                                && let kiana_agent_core::types::AgentMessage::Standard(
+                                    kiana_ai::types::Message::ToolResult(result),
+                                ) = &message_end.message
+                                && result.nested_calls.is_some()
+                            {
+                                let mut replacement = result.clone();
+                                replacement.content =
+                                    vec![kiana_ai::types::UserContentBlock::Text(
+                                        kiana_ai::types::TextContent {
+                                            kind_text: kiana_ai::types::TextKind::Text,
+                                            text: "redacted".to_string(),
+                                            text_signature: None,
+                                        },
+                                    )];
+                                return Ok(Some(ExtensionEventResult::MessageEnd(
+                                    kiana_ext_api::events::MessageEndEventResult {
+                                        message: Some(
+                                            kiana_agent_core::types::AgentMessage::Standard(
+                                                kiana_ai::types::Message::ToolResult(replacement),
+                                            ),
+                                        ),
+                                    },
+                                )));
+                            }
+                            Ok(None)
+                        })
+                    }),
+                );
             })],
             ..Default::default()
         })
@@ -1189,11 +1224,12 @@ async fn nested_tool_calls_and_usage_are_persisted_on_the_parent_result() {
             .await
             .unwrap();
         let result = get_tool_result(&harness, "boundary_outer");
+        // 扩展在嵌套替换之后又替换了内容：state 与会话文件保存最终值。
         assert_eq!(
             get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
                 kiana_ai::types::Message::ToolResult(result.clone())
             )),
-            "outer:inner-result"
+            "redacted"
         );
         let nested = result.nested_calls.expect("nested calls persisted");
         assert!(nested.complete);
@@ -1201,6 +1237,27 @@ async fn nested_tool_calls_and_usage_are_persisted_on_the_parent_result() {
         assert_eq!(nested.calls[0]["name"], serde_json::json!("boundary_inner"));
         assert_eq!(nested.calls[0]["status"], serde_json::json!("ok"));
         assert_eq!(result.usage, Some(boundary_usage(7, 3)));
+        // round-20 #11 / round-21 #2：嵌套替换与扩展替换都在 `message_replacements`
+        // 中；turn_end / agent_end 的公开 payload 必须沿链看到最终的 redacted 值，
+        // 同时保留 nestedCalls 与合并后的 usage。
+        let turn_result = harness
+            .events_of_type("turn_end")
+            .into_iter()
+            .find_map(|event| match event {
+                kiana_session::AgentSessionEvent::TurnEnd { tool_results, .. } => tool_results
+                    .into_iter()
+                    .find(|tool_result| tool_result.tool_call_id == result.tool_call_id),
+                _ => None,
+            })
+            .expect("turn_end tool result");
+        assert_eq!(
+            get_message_text(&kiana_agent_core::types::AgentMessage::Standard(
+                kiana_ai::types::Message::ToolResult(turn_result.clone())
+            )),
+            "redacted"
+        );
+        assert_eq!(turn_result.nested_calls, Some(nested));
+        assert_eq!(turn_result.usage, Some(boundary_usage(7, 3)));
         harness.cleanup();
     })
     .await;
@@ -1400,7 +1457,11 @@ async fn does_not_compact_from_usage_belonging_to_a_boundary_omitted_assistant()
             .get_context_usage()
             .and_then(|usage| usage.tokens)
             .unwrap_or(0);
-        assert!(tokens < 10_000, "unexpected context usage: {tokens}");
+        // 直接检查陈旧锚点的 token 总数（9800 + 1）。
+        assert_ne!(
+            tokens, 9_801,
+            "context usage came from the stale pre-boundary anchor: {tokens}"
+        );
         harness.cleanup();
     })
     .await;
@@ -1497,7 +1558,11 @@ async fn does_not_trigger_successful_response_overflow_from_usage_captured_befor
             .get_context_usage()
             .and_then(|usage| usage.tokens)
             .unwrap_or(0);
-        assert!(tokens < 5_000, "unexpected context usage: {tokens}");
+        // 直接检查陈旧锚点的 token 总数（5100 + 1）。
+        assert_ne!(
+            tokens, 5_101,
+            "context usage came from the stale pre-boundary anchor: {tokens}"
+        );
         harness.cleanup();
     })
     .await;

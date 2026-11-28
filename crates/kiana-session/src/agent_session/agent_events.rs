@@ -428,8 +428,9 @@ impl Core {
             }
             other => other,
         };
-        // 第 9 周：collector / OTel 看到替换后的消息（与扩展和监听者一致）。
-        self.observe_run_telemetry(&event).await;
+        if !matches!(event, AgentEvent::MessageEnd { .. }) {
+            self.observe_run_telemetry(&event).await;
+        }
         // run 启动期间请求的 abort 在这里生效（before_agent_start 期间）。
         if matches!(event, AgentEvent::AgentStart)
             && self.agent_run_abort_requested.load(Ordering::SeqCst)
@@ -485,6 +486,16 @@ impl Core {
                 lock(&self.nested_result_replacements).remove(&result.tool_call_id)
         {
             let replacement = AgentMessage::Standard(Message::ToolResult(updated.clone()));
+            // `turn_end` / `agent_end` / 扩展边界通过这张表把 agent-core 手里的旧值映射
+            // 成实际写进 state 与会话文件的值；嵌套 `ctx.executeTool()` 的 usage 与
+            // nestedCalls 也必须在这里登记，否则边界 payload 看不到它们。
+            lock(&self.message_replacements).insert(
+                message_key(message),
+                MessageReplacement {
+                    original: message.clone(),
+                    replacement: replacement.clone(),
+                },
+            );
             self.replace_agent_message(message, replacement);
             event = AgentEvent::MessageEnd {
                 message: AgentMessage::Standard(Message::ToolResult(updated)),
@@ -508,10 +519,28 @@ impl Core {
         {
             // TS `_replaceMessageInPlace`：后续请求、agent_end 与监听者都看到替换后的消息。
             self.replace_agent_message(message, replacement.clone());
-            lock(&self.message_replacements).insert(message_key(message), replacement.clone());
+            lock(&self.message_replacements).insert(
+                message_key(message),
+                MessageReplacement {
+                    original: message.clone(),
+                    replacement: replacement.clone(),
+                },
+            );
         }
         if matches!(event, AgentEvent::AgentEnd { .. }) {
             lock(&self.message_replacements).clear();
+        }
+        // 第 9 周：collector / OTel 必须看到替换后的消息（与扩展、监听者、会话文件一致）。
+        // 放在 `message_end` 替换之后：遥测里的 usage/cost/stop_reason 与持久化值同源。
+        if matches!(event, AgentEvent::MessageEnd { .. }) {
+            if let Some(replacement) = &replaced_message {
+                self.observe_run_telemetry(&AgentEvent::MessageEnd {
+                    message: replacement.clone(),
+                })
+                .await;
+            } else {
+                self.observe_run_telemetry(&event).await;
+            }
         }
         let public_event = match &event {
             AgentEvent::AgentEnd { messages } => {
@@ -551,16 +580,37 @@ impl Core {
             if !self.is_pending_memory_context(&final_message) {
                 // InterruptedPrompt 的重放：原 user 消息已经是一条 canonical entry，这里
                 // 只建立消息键到原 entry id 的映射，绝不 append 新 user entry。
-                let replay_entry_id = if final_message.role() == "user" {
+                let replay = if final_message.role() == "user" {
+                    // seed 记录的是扩展替换**之前**的 canonical user 消息键；替换后的
+                    // `message_end` 值可能已经不同，因此两个键都要接受。
                     let key = message_key(&final_message);
+                    let original_key = message_key(message);
                     let seed = lock(&self.replay_seed);
                     seed.as_ref()
-                        .filter(|seed| seed.message_key == key)
-                        .map(|seed| seed.entry_id.clone())
+                        .filter(|seed| seed.message_key == key || seed.message_key == original_key)
+                        .map(|seed| (seed.entry_id.clone(), seed.message.clone()))
                 } else {
                     None
                 };
-                if let Some(replay_entry_id) = replay_entry_id {
+                if let Some((replay_entry_id, seed_message)) = replay {
+                    // 扩展替换后的 user 消息不能只存在于 agent state：追加一条
+                    // `context_edit` 让会话投影、刷新与恢复都使用替换值（分支里仍然只有
+                    // 一条 user entry，不会产生重复 prompt）。
+                    if seed_message != final_message
+                        && let Some(content) = Self::editable_message_content(&final_message)
+                    {
+                        let result = self.with_session_mut(|manager| {
+                            manager.append_context_edit(
+                                &replay_entry_id,
+                                Some(ContextEditReplacement { content }),
+                            )
+                        });
+                        if let Err(error) = result {
+                            self.record_persistence_error(&error);
+                            self.agent.abort();
+                            return;
+                        }
+                    }
                     lock(&self.replay_seed).take();
                     entry_id = Some(replay_entry_id);
                 } else if final_message.role() == "custom" {
@@ -605,7 +655,9 @@ impl Core {
                 }
             }
             if let Some(entry_id) = entry_id {
-                lock(&self.entry_ids_by_message).insert(message_key(&final_message), entry_id);
+                let mut ids = lock(&self.entry_ids_by_message);
+                ids.insert(message_key(message), entry_id.clone());
+                ids.insert(message_key(&final_message), entry_id);
             }
             if let Some(assistant) = as_assistant(&final_message) {
                 *lock(&self.last_assistant_message) = Some(assistant.clone());
@@ -635,30 +687,47 @@ impl Core {
 
     /// 把 run 内记录的消息替换应用到一组快照消息（对应 TS 原地替换后的可见性）。
     fn apply_message_replacements(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
-        let replacements = lock(&self.message_replacements);
-        if replacements.is_empty() {
+        if lock(&self.message_replacements).is_empty() {
             return messages;
         }
         messages
             .into_iter()
-            .map(|message| {
-                replacements
-                    .get(&message_key(&message))
-                    .cloned()
-                    .unwrap_or(message)
-            })
+            .map(|message| self.effective_message(&message))
             .collect()
     }
 
     /// 单条消息的有效值：扩展 `message_end` 的替换（TS 的原地改对象在 Rust 里是值替换）。
     ///
     /// agent-core 的循环仍持有替换前的值（`turn_end.message`、`agent_end.messages` 等），
-    /// 这里按替换表的键做一次映射，让边界派发与公开事件看到与 TS 相同的对象内容。
+    /// 这里沿替换链查找最终值（嵌套 tool result 的替换 → 扩展替换是两跳）。命中不到时，
+    /// assistant 消息按 toolCall 身份兜底：`prepareArguments` 在 `message_end` 之后改写参数，
+    /// 内容键已经和替换登记时不同。
     fn effective_message(&self, message: &AgentMessage) -> AgentMessage {
-        lock(&self.message_replacements)
-            .get(&message_key(message))
-            .cloned()
-            .unwrap_or_else(|| message.clone())
+        let replacements = lock(&self.message_replacements);
+        if replacements.is_empty() {
+            return message.clone();
+        }
+        let key = message_key(message);
+        let mut prepared = None;
+        let mut current = message;
+        if !replacements.contains_key(&key)
+            && let Some(entry) = replacements.values().rev().find(|entry| {
+                entry.replacement != *message
+                    && Self::same_assistant_tool_calls(&entry.original, message)
+            })
+        {
+            let mut replacement = entry.replacement.clone();
+            Self::merge_tool_call_arguments(&mut replacement, message, &entry.original);
+            current = prepared.insert(replacement);
+        }
+        let mut visited = HashSet::new();
+        while let Some((key, entry)) = replacements.get_key_value(&message_key(current)) {
+            if !visited.insert(key) {
+                break;
+            }
+            current = &entry.replacement;
+        }
+        current.clone()
     }
 
     /// 用替换消息更新 agent 状态（对应 TS 的 `_replaceMessageInPlace`）。
@@ -860,9 +929,14 @@ impl Core {
         }
         for entry in self.branch().iter().rev() {
             if let SessionEntry::Message(entry_message) = entry
-                && message_key(&entry_message.message) == key
+                && (message_key(&entry_message.message) == key
+                    || Self::same_assistant_tool_calls(&entry_message.message, message))
             {
-                return Some(entry.id().to_string());
+                let id = entry.id().to_string();
+                // 工具参数被 `prepareArguments` 就地改写后，消息键与落盘时不同；按
+                // toolCall id 命中的条目同样缓存到改写后的键上，后续边界查询直接命中。
+                lock(&self.entry_ids_by_message).insert(key, id.clone());
+                return Some(id);
             }
         }
         let messages = self.agent.messages();
@@ -882,6 +956,77 @@ impl Core {
             }
         }
         None
+    }
+
+    /// 重放 user 消息中可写进 `context_edit` 的 content。
+    fn editable_message_content(message: &AgentMessage) -> Option<serde_json::Value> {
+        let content = match message {
+            AgentMessage::Standard(Message::User(user)) => {
+                serde_json::to_value(&user.content).ok()?
+            }
+            AgentMessage::Custom(object) => object.get("content")?.clone(),
+            _ => return None,
+        };
+        (content.is_string() || content.is_array()).then_some(content)
+    }
+
+    /// 按 toolCall id 合并实际改写的参数，保留其他调用的扩展编辑。
+    fn merge_tool_call_arguments(
+        target: &mut AgentMessage,
+        source: &AgentMessage,
+        original: &AgentMessage,
+    ) {
+        let (
+            AgentMessage::Standard(Message::Assistant(target)),
+            AgentMessage::Standard(Message::Assistant(source)),
+            AgentMessage::Standard(Message::Assistant(original)),
+        ) = (target, source, original)
+        else {
+            return;
+        };
+        use kiana_ai::types::AssistantContentBlock::ToolCall;
+        for (source, original) in source.content.iter().zip(&original.content) {
+            if let (ToolCall(source), ToolCall(original)) = (source, original)
+                && source.id == original.id
+                && source.arguments != original.arguments
+                && let Some(ToolCall(target)) = target
+                    .content
+                    .iter_mut()
+                    .find(|block| matches!(block, ToolCall(call) if call.id == source.id))
+            {
+                target.arguments = source.arguments.clone();
+            }
+        }
+    }
+
+    /// 两条 assistant 消息是否是同一轮输出的“同一身份”。
+    ///
+    /// `prepareArguments` 会在 `message_end` 之后原地改写 toolCall 参数，导致消息键变化，
+    /// 但 toolCall id 序列、timestamp 与内容块结构不变。持久化条目只可能是改写前的值，
+    /// 边界查询靠这个判据把它找回来。
+    fn same_assistant_tool_calls(left: &AgentMessage, right: &AgentMessage) -> bool {
+        let (
+            AgentMessage::Standard(Message::Assistant(left)),
+            AgentMessage::Standard(Message::Assistant(right)),
+        ) = (left, right)
+        else {
+            return false;
+        };
+        if left.timestamp != right.timestamp {
+            return false;
+        }
+        let ids = |message: &kiana_ai::types::AssistantMessage| -> Vec<String> {
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    kiana_ai::types::AssistantContentBlock::ToolCall(call) => Some(call.id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let left_ids = ids(left);
+        !left_ids.is_empty() && left_ids == ids(right)
     }
 
     pub(super) fn find_last_assistant_message(&self) -> Option<AssistantMessage> {

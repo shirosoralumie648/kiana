@@ -4798,3 +4798,103 @@ async fn assert_aborted_batch_completes_tool_pairs(mode: ToolExecutionMode) {
             if tool_results.len() == 3
     ));
 }
+
+/// round-20 #13 / round-21 #14：`tool_execution_update` 必须在工具仍在运行时送达。
+///
+/// sink 的 future 本身要等测试放行才完成；旧实现把 update future 收集到 `execute()`
+/// 返回后才 await，工具会永远等不到放行而超时。测试因此必须让“派发 future 被 poll”
+/// 成为工具返回的前提，而不是只依赖 sink 同步入队。
+#[tokio::test]
+async fn tool_execution_updates_are_dispatched_while_the_tool_is_still_running() {
+    let release = Arc::new(Notify::new());
+    let update_started = Arc::new(Notify::new());
+    let update_gate = Arc::new(Notify::new());
+    let update_done = Arc::new(Notify::new());
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let release_for_tool = release.clone();
+    let finished_for_tool = finished.clone();
+    let tool = agent_tool(
+        "slow",
+        echo_schema(),
+        Arc::new(move |_id, _params, _signal, on_update| {
+            let release = release_for_tool.clone();
+            let finished = finished_for_tool.clone();
+            Box::pin(async move {
+                if let Some(on_update) = on_update {
+                    on_update(result_with_text("partial"));
+                }
+                release.notified().await;
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(result_with_text("done"))
+            })
+        }),
+    );
+
+    let sink: AgentEventSink = {
+        let update_started = update_started.clone();
+        let update_gate = update_gate.clone();
+        let update_done = update_done.clone();
+        Arc::new(move |event| {
+            let is_update = matches!(event, AgentEvent::ToolExecutionUpdate { .. });
+            let update_started = update_started.clone();
+            let update_gate = update_gate.clone();
+            let update_done = update_done.clone();
+            Box::pin(async move {
+                if is_update {
+                    update_started.notify_one();
+                    update_gate.notified().await;
+                    update_done.notify_one();
+                }
+            })
+        })
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_fn = calls.clone();
+    let stream_fn = stream_fn_with(move |_model, _context, _options| {
+        if calls_for_fn.fetch_add(1, Ordering::SeqCst) == 0 {
+            done_stream(create_assistant_message(
+                vec![AssistantContentBlock::ToolCall(tool_call(
+                    "tool-1",
+                    "slow",
+                    serde_json::json!({ "value": "x" }),
+                ))],
+                StopReason::ToolUse,
+            ))
+        } else {
+            done_stream(create_assistant_message(
+                vec![text_block("done")],
+                StopReason::Stop,
+            ))
+        }
+    });
+
+    let run = run_agent_loop(
+        vec![create_user_message("go")],
+        AgentContext {
+            messages: Vec::new(),
+            tools: Some(vec![tool]),
+        },
+        base_config(),
+        sink,
+        None,
+        Some(stream_fn),
+    );
+    let controller = async {
+        tokio::time::timeout(Duration::from_secs(2), update_started.notified())
+            .await
+            .expect("update future must be polled while the tool runs");
+        update_gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), update_done.notified())
+            .await
+            .expect("update must be delivered before execute() returns");
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::SeqCst),
+            "sink completed only after the tool was released"
+        );
+        release.notify_one();
+    };
+    let (outcome, ()) = tokio::join!(run, controller);
+    assert!(outcome.is_ok(), "run failed: {outcome:?}");
+}

@@ -81,7 +81,7 @@ use kiana_agent_core::agent::{Agent, AgentError, AgentListener, Subscription};
 pub use kiana_agent_core::agent::{PendingMessageId, PendingMessageKind};
 use kiana_agent_core::agent_loop::{RunToolCallOptions, run_tool_call};
 use kiana_agent_core::context_report::{
-    CondensationConfig, CondensationEvent, CondensationPhase, observe_condensation,
+    CondensationConfig, CondensationEvent, CondensationPhase, observe_condensation_with_signal,
 };
 use kiana_agent_core::types::{
     AfterToolCallContext, AfterToolCallResult, AgentContext, AgentEvent, AgentLoopTurnUpdate,
@@ -414,6 +414,17 @@ use nested_host::{
     ToolDefinitionEntry, ToolNameMatcher,
 };
 
+/// run 内的一次 `message_end` 替换。
+///
+/// 保留 `original` 是因为 `prepareArguments` 会在 `message_end` 之后就地改写 assistant
+/// 的 toolCall 参数，之后按内容键查不到这条替换；`same_assistant_tool_calls` 用原始值
+/// 做身份兜底。`replacement` 可能仍会被下一次替换继续映射（嵌套结果 → 扩展替换）。
+#[derive(Clone)]
+struct MessageReplacement {
+    original: AgentMessage,
+    replacement: AgentMessage,
+}
+
 /// 会话核心状态。所有字段都是 `Send + Sync`，因此 [`Agent`] 钩子用 `Weak<Core>` 引用它。
 ///
 /// 字段按功能分组（运行状态原子量 / 队列与待写消息 / 取消令牌 / 消息身份与替换 /
@@ -605,6 +616,8 @@ pub(crate) struct Core {
     // 这些槽位“有值”同时表示对应操作正在进行（`is_compacting` 就依赖这一点）。
     /// 手动 `compact()` 的取消令牌。
     compaction_abort: Mutex<Option<CancellationToken>>,
+    /// 手动压缩提交后的观测令牌。观测期间压缩已结束，仍可单独取消。
+    condensation_abort: Mutex<Option<Arc<CancellationToken>>>,
     /// 自动压缩的取消令牌。用 `Arc` 是为了在 finally 里按指针比较，只清除本次压缩
     /// 自己登记的令牌，不误清并发/后续的另一次压缩。
     auto_compaction_abort: Mutex<Option<Arc<CancellationToken>>>,
@@ -627,7 +640,7 @@ pub(crate) struct Core {
     /// 已派发过 `turn_end` 边界的消息键，防止 `finish_turn` 钩子与事件监听重复派发。
     boundary_dispatched_messages: Mutex<HashSet<String>>,
     /// run 内扩展 `message_end` 返回的替换消息（键为替换前消息的内容键）。
-    message_replacements: Mutex<IndexMap<String, AgentMessage>>,
+    message_replacements: Mutex<IndexMap<String, MessageReplacement>>,
     /// 最近一条 assistant 消息：`message_end` 持久化时写入，`handle_post_agent_run`
     /// 取走并据此决定重试/压缩。只消费一次。
     last_assistant_message: Mutex<Option<AssistantMessage>>,

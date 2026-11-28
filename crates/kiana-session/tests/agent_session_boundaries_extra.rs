@@ -9,8 +9,10 @@ mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
+use kiana_agent_core::context_report::{CondensationConfig, CondensationPhase};
 use kiana_agent_core::types::{AgentMessage, AgentTool, AgentToolError, AgentToolExecute};
 use kiana_ai::providers::faux::{
     FauxAssistantMessageOptions, FauxResponseStep, faux_assistant_message,
@@ -28,6 +30,66 @@ use kiana_session_core::session_manager::{
     ContextEditReplacement, SessionEntry, SessionMessageType,
 };
 use serde_json::json;
+
+#[tokio::test]
+async fn manual_compaction_observation_can_be_aborted_after_commit() {
+    run(async {
+        let harness = create_harness(HarnessOptions::default()).await;
+        harness
+            .settings_manager
+            .apply_overrides(settings_from_json(json!({
+                "compaction": { "keepRecentTokens": 1 }
+            })));
+        harness.append_session_message(AgentMessage::Standard(Message::User(
+            kiana_ai::types::UserMessage {
+                role: kiana_ai::types::UserRole::User,
+                content: UserContent::Text("large prompt\n".repeat(400)),
+                timestamp: 1,
+            },
+        )));
+        harness.append_session_message(AgentMessage::Standard(Message::Assistant(
+            faux_assistant_message("large response\n".repeat(400), Default::default()),
+        )));
+        harness.set_responses(vec![faux_text_response("short summary")]);
+        let before = harness.session.context_tokens();
+        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+        let ended_tx = Mutex::new(Some(ended_tx));
+        let unsubscribe = harness.session.subscribe(Arc::new(move |event| {
+            if matches!(
+                event,
+                AgentSessionEvent::CompactionEnd { aborted: false, .. }
+            ) && let Some(ended_tx) = ended_tx.lock().unwrap().take()
+            {
+                let _ = ended_tx.send(());
+            }
+        }));
+        let compact = harness.session.compact_with_condensation_options(
+            None,
+            Some(CondensationConfig::default().with_settle(Duration::from_secs(30))),
+        );
+        let abort = async {
+            ended_rx.await.expect("compaction end");
+            assert!(!harness.session.is_compacting());
+            assert!(harness.session.context_tokens() < before);
+            harness.session.abort().await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(compact, abort)
+        })
+        .await
+        .expect("abort should interrupt the condensation wait");
+        result.expect("compaction was already committed");
+        let event = harness
+            .session
+            .last_condensation()
+            .expect("condensation event");
+        assert_eq!(event.phase, CondensationPhase::Failed);
+        assert_eq!(event.error.as_deref(), Some("compaction cancelled"));
+        unsubscribe();
+        harness.cleanup();
+    })
+    .await;
+}
 
 // ============================================================================
 // 辅助
@@ -1320,4 +1382,177 @@ async fn keeps_omissions_and_does_not_retry_when_recovery_compaction_fails() {
 #[allow(dead_code)]
 fn _unused(_: CompactionEntryDraft, _: SessionMessageType, _: &AgentTool) {
     let _ = ExtensionEventKind::TurnStart;
+}
+
+/// round-20 #5：`prepareArguments` 在 `message_end` 之后就地改写参数，扩展的
+/// `turn_end` 边界仍必须能解析到落盘的 assistant entry，并看到改写后的参数。
+#[tokio::test]
+async fn turn_end_boundary_resolves_the_entry_after_prepare_arguments_rewrites() {
+    struct EchoTool;
+    impl AgentToolExecute for EchoTool {
+        fn execute<'a>(
+            &'a self,
+            _tool_call_id: &'a str,
+            _params: serde_json::Value,
+            _signal: Option<&'a tokio_util::sync::CancellationToken>,
+            _on_update: Option<kiana_agent_core::types::AgentToolUpdateCallback>,
+        ) -> kiana_agent_core::types::BoxFuture<
+            'a,
+            Result<kiana_agent_core::types::AgentToolResult<serde_json::Value>, AgentToolError>,
+        > {
+            Box::pin(async move {
+                Ok(kiana_agent_core::types::AgentToolResult {
+                    content: Vec::new(),
+                    details: serde_json::json!({}),
+                    structured_content: None,
+                    usage: None,
+                    is_error: None,
+                    terminate: None,
+                })
+            })
+        }
+    }
+
+    run(async {
+        let seen: Arc<Mutex<Option<(String, serde_json::Value, bool)>>> =
+            Arc::new(Mutex::new(None));
+        let seen_for_handler = seen.clone();
+        let tool = AgentTool {
+            name: "rewrite_me".to_string(),
+            label: "rewrite_me".to_string(),
+            description: "rewrites its arguments".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"]
+            }),
+            constrained_sampling: None,
+            output_schema: None,
+            prepare_arguments: Some(Arc::new(|args: &mut serde_json::Value| {
+                args["value"] = json!("mutated");
+                None
+            })),
+            execution_mode: None,
+            replay: None,
+            execute: Arc::new(EchoTool),
+        };
+        let harness = create_harness(HarnessOptions {
+            tools: Some(vec![tool]),
+            extension_factories: vec![factory(move |kiana| {
+                let seen = seen_for_handler.clone();
+                let _ = kiana.on(
+                    ExtensionEventKind::TurnEnd,
+                    standard(move |event, _ctx| {
+                        let seen = seen.clone();
+                        Box::pin(async move {
+                            if let ExtensionEvent::TurnEnd(turn) = event
+                                && let AgentMessage::Standard(Message::Assistant(assistant)) =
+                                    &turn.message
+                            {
+                                let arguments =
+                                    assistant.content.iter().find_map(|block| match block {
+                                        kiana_ai::types::AssistantContentBlock::ToolCall(call) => {
+                                            Some(serde_json::Value::Object(
+                                                call.arguments.clone().into_iter().collect(),
+                                            ))
+                                        }
+                                        _ => None,
+                                    });
+                                // 第二个 turn 是纯文本收尾；只记录带工具调用的那一个。
+                                if let Some(arguments) = arguments {
+                                    let has_extension_edit =
+                                        assistant.content.iter().any(|block| {
+                                            matches!(
+                                                block,
+                                                kiana_ai::types::AssistantContentBlock::Text(text)
+                                                    if text.text.contains("extension-edit")
+                                            )
+                                        });
+                                    *seen.lock().unwrap() = Some((
+                                        turn.message_entry_id.clone(),
+                                        arguments,
+                                        has_extension_edit,
+                                    ));
+                                }
+                            }
+                            Ok(None)
+                        })
+                    }),
+                );
+                let _ = kiana.on(
+                    ExtensionEventKind::MessageEnd,
+                    standard(|event, _ctx| {
+                        Box::pin(async move {
+                            if let ExtensionEvent::MessageEnd(message_end) = event
+                                && let AgentMessage::Standard(Message::Assistant(assistant)) =
+                                    &message_end.message
+                                && assistant.content.iter().any(|block| {
+                                    matches!(
+                                        block,
+                                        kiana_ai::types::AssistantContentBlock::ToolCall(_)
+                                    )
+                                })
+                            {
+                                let mut replacement = assistant.clone();
+                                replacement.content.push(
+                                    kiana_ai::types::AssistantContentBlock::Text(
+                                        kiana_ai::types::TextContent {
+                                            kind_text: kiana_ai::types::TextKind::Text,
+                                            text: " extension-edit".to_string(),
+                                            text_signature: None,
+                                        },
+                                    ),
+                                );
+                                return Ok(Some(ExtensionEventResult::MessageEnd(
+                                    kiana_ext_api::events::MessageEndEventResult {
+                                        message: Some(AgentMessage::Standard(Message::Assistant(
+                                            replacement,
+                                        ))),
+                                    },
+                                )));
+                            }
+                            Ok(None)
+                        })
+                    }),
+                );
+            })],
+            ..Default::default()
+        })
+        .await;
+        harness.session.bind_extensions(Default::default()).await;
+        harness.set_responses(vec![
+            FauxResponseStep::Message(faux_assistant_message(
+                kiana_ai::providers::faux::faux_tool_call(
+                    "rewrite_me",
+                    kiana_ai::types::JsonObject::from([("value".to_string(), json!("original"))]),
+                ),
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                },
+            )),
+            faux_text_response("done"),
+        ]);
+        harness
+            .session
+            .prompt("go".to_string(), PromptOptions::default())
+            .await
+            .unwrap();
+        let (entry_id, arguments, has_extension_edit) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("turn_end boundary observed");
+        assert!(
+            !entry_id.is_empty(),
+            "turn_end must resolve the persisted assistant entry"
+        );
+        assert_eq!(arguments, json!({"value": "mutated"}));
+        assert!(
+            has_extension_edit,
+            "extension message_end edit must survive prepareArguments"
+        );
+        harness.cleanup();
+    })
+    .await;
 }

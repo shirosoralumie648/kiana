@@ -26,6 +26,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use tokio_util::sync::CancellationToken;
+
 use kiana_ai::types::{
     AssistantContentBlock, AssistantMessage, Message, Model, SystemMessage, UserContent,
     UserMessage, UserRole,
@@ -514,13 +516,30 @@ impl CondensationConfig {
     }
 }
 
-/// 等待一次手工压缩收敛。
+/// 等待一次手工压缩收敛（不响应取消）。
 ///
 /// `current_tokens` 每次轮询都会被调用一次；返回 `None` 表示 token 数暂时不可用（继续等）。
 pub async fn observe_condensation<F, Fut>(
     baseline_tokens: u64,
+    current_tokens: F,
+    config: CondensationConfig,
+) -> CondensationEvent
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<u64>>,
+{
+    observe_condensation_with_signal(baseline_tokens, current_tokens, config, None).await
+}
+
+/// 与 [`observe_condensation`] 相同，但可被 [`CancellationToken`] 打断。
+///
+/// 取消时返回 `Failed`（`error` 为 `"compaction cancelled"`），而不是继续轮询到 settle
+/// 或 90s 超时——会话 teardown 不能被收敛等待拖住。
+pub async fn observe_condensation_with_signal<F, Fut>(
+    baseline_tokens: u64,
     mut current_tokens: F,
     config: CondensationConfig,
+    signal: Option<&CancellationToken>,
 ) -> CondensationEvent
 where
     F: FnMut() -> Fut,
@@ -533,27 +552,30 @@ where
     let mut lowest = baseline_tokens;
     let mut stable_since: Option<tokio::time::Instant> = None;
 
-    loop {
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            let saved = baseline_tokens.saturating_sub(lowest);
-            return CondensationEvent {
-                phase: CondensationPhase::Failed,
-                before_tokens: baseline_tokens,
-                after_tokens: lowest,
-                saved_tokens: saved,
-                elapsed_ms: elapsed.as_millis() as u64,
-                error: Some(format!(
-                    "condensation did not settle within {} ms",
-                    config.timeout_ms
-                )),
-            };
+    let cancelled = async {
+        match signal {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancelled);
+    let error = loop {
+        if started.elapsed() >= timeout {
+            break format!(
+                "condensation did not settle within {} ms",
+                config.timeout_ms
+            );
         }
 
         // 只有「当前观测 == 历史最低」才算稳定；从最低点回升说明还在变化，必须重新计时。
         // 读取失败（None）不改变稳定状态，也不伪造一次稳定观测。
         let mut at_lowest = false;
-        if let Some(observed) = current_tokens().await {
+        let observed = tokio::select! {
+            biased;
+            _ = &mut cancelled => break "compaction cancelled".to_string(),
+            observed = async { current_tokens().await } => observed,
+        };
+        if let Some(observed) = observed {
             if observed < lowest {
                 lowest = observed;
                 stable_since = None;
@@ -587,7 +609,19 @@ where
         if remaining.is_zero() {
             continue;
         }
-        tokio::time::sleep(poll.min(remaining)).await;
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => break "compaction cancelled".to_string(),
+            _ = tokio::time::sleep(poll.min(remaining)) => {}
+        }
+    };
+    CondensationEvent {
+        phase: CondensationPhase::Failed,
+        before_tokens: baseline_tokens,
+        after_tokens: lowest,
+        saved_tokens: baseline_tokens.saturating_sub(lowest),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        error: Some(error),
     }
 }
 

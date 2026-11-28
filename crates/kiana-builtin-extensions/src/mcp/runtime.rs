@@ -929,6 +929,8 @@ struct ConnectionInner {
     stderr_tail: Mutex<Option<String>>,
     oauth_provider: Option<Arc<McpAuthProvider>>,
     auth_provider: Option<Arc<dyn AuthProvider>>,
+    /// 工具刷新通知的单调代次。领取代次与应用结果共用同一把锁。
+    tools_refresh_generation: Mutex<u64>,
 }
 
 /// 一个配置好的服务器。调用发现连接已断开时懒重连。
@@ -1178,6 +1180,7 @@ impl McpServerConnection {
                 stderr_tail: Mutex::new(None),
                 oauth_provider,
                 auth_provider,
+                tools_refresh_generation: Mutex::new(0),
             }),
             fields,
         }
@@ -1691,8 +1694,24 @@ impl McpServerConnection {
                     inner,
                     fields,
                 };
+                let generation = {
+                    let mut generation = connection
+                        .inner
+                        .tools_refresh_generation
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if connection.closed()
+                        || connection
+                            .current_client()
+                            .is_some_and(|current| !transport_ptr_eq(&current, &client))
+                    {
+                        return Ok(());
+                    }
+                    *generation += 1;
+                    *generation
+                };
                 tokio::spawn(async move {
-                    connection.refresh_tools(client).await;
+                    connection.refresh_tools(client, generation).await;
                 });
                 Ok(())
             }),
@@ -1765,6 +1784,11 @@ impl McpServerConnection {
         };
         // tools/list / prompts/list 期间连接可能被 close() 或服务器断开：写状态前再确认一次，避免把已失效的
         // 连接标成 connected。
+        let generation = self
+            .inner
+            .tools_refresh_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.closed() {
             return Err(McpTransportError::new("shut down while connecting"));
         }
@@ -1792,6 +1816,7 @@ impl McpServerConnection {
         );
         self.set_state(ServerState::Connected);
         self.set_error(None);
+        drop(generation);
         (self.inner.on_tools)(self);
         self.changed();
         Ok(())
@@ -1843,22 +1868,41 @@ impl McpServerConnection {
 
     /// `notifications/tools/list_changed` 的处理：重新 `tools/list`。
     ///
-    /// 成功时先校验客户端仍是当前客户端且连接未关闭，再替换工具列表并触发 `on_tools`；
-    /// 失败只写入 `error`（`Failed to refresh tools: ...`），不改变 state，也不关闭连接。
-    /// 请求结束后（除非成功结果因连接已切换而提前返回）调用一次 `changed()`，让 UI 有机会展示。
-    async fn refresh_tools(&self, client: Arc<McpClient>) {
-        match client.list_tools(&McpRequestOptions::new()).await {
-            Ok(tools) => {
-                // 请求期间可能已重连/关闭：旧连接的列表不能覆盖新状态。
-                if !self.is_current_client(&client) || self.closed() {
-                    return;
+    /// 只有当前客户端的最新刷新可以更新工具或错误。回调在释放锁后触发。
+    async fn refresh_tools(&self, client: Arc<McpClient>, generation: u64) {
+        let result = client.list_tools(&McpRequestOptions::new()).await;
+        let tools_changed = {
+            let latest = self
+                .inner
+                .tools_refresh_generation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = self
+                .inner
+                .client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *latest != generation
+                || self.closed()
+                || !current
+                    .as_ref()
+                    .is_some_and(|current| transport_ptr_eq(current, &client))
+            {
+                return;
+            }
+            match result {
+                Ok(tools) => {
+                    self.set_tools(tools);
+                    true
                 }
-                self.set_tools(tools);
-                (self.inner.on_tools)(self);
+                Err(error) => {
+                    self.set_error(Some(format!("Failed to refresh tools: {error}")));
+                    false
+                }
             }
-            Err(error) => {
-                self.set_error(Some(format!("Failed to refresh tools: {error}")));
-            }
+        };
+        if tools_changed {
+            (self.inner.on_tools)(self);
         }
         self.changed();
     }
@@ -1891,7 +1935,14 @@ impl McpServerConnection {
     /// 建连拖住）→ 最后等 OAuth provider 的后台刷新落盘。可重复调用；关闭后 `get_client`
     /// 一律失败。
     pub async fn close(&self) {
-        self.inner.shutdown.cancel();
+        {
+            let _generation = self
+                .inner
+                .tools_refresh_generation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.inner.shutdown.cancel();
+        }
         self.set_state(ServerState::Closed);
         self.changed();
         let client = self.current_client();

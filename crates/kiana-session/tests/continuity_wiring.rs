@@ -11,6 +11,10 @@ use kiana_ai::types::{
     TextKind, ToolCall, ToolCallKind, Usage, UsageCost, UserContent, UserContentBlock, UserMessage,
     UserRole,
 };
+use kiana_ext_api::events::{
+    ExtensionEvent, ExtensionEventKind, ExtensionEventResult, MessageEndEventResult,
+};
+use kiana_ext_api::types::ExtensionApi;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session_core::recovery::{RecoveryClass, RecoveryContinuation};
 use kiana_session_core::session_manager::SessionManager;
@@ -656,6 +660,91 @@ async fn interrupted_prompt_replays_once_without_a_new_user_entry() {
                 .any(|message| message.role() == "assistant"),
             "the replayed prompt was answered"
         );
+        harness.cleanup();
+    })
+    .await;
+}
+
+/// round-20 #8：扩展在 `message_end` 改写重放用的 user 消息后，seed 仍必须被消费，
+/// 不能追加第二条 canonical user entry。
+#[tokio::test]
+async fn interrupted_prompt_replay_survives_a_message_end_user_replacement() {
+    run(async {
+        let manager = manager_with(vec![user_message("finish the task", 1)]);
+        let harness = create_harness(HarnessOptions {
+            session_manager: Some(manager),
+            extension_factories: vec![factory(|kiana: Arc<dyn ExtensionApi>| {
+                let _ =
+                    kiana.on(
+                        ExtensionEventKind::MessageEnd,
+                        standard(move |event, _ctx| {
+                            Box::pin(async move {
+                                if let ExtensionEvent::MessageEnd(message_end) = event
+                                    && let kiana_agent_core::AgentMessage::Standard(Message::User(
+                                        user,
+                                    )) = &message_end.message
+                                {
+                                    let mut replacement = user.clone();
+                                    replacement.content =
+                                        UserContent::Text("rewritten replay prompt".to_string());
+                                    return Ok(Some(ExtensionEventResult::MessageEnd(
+                                        MessageEndEventResult {
+                                            message: Some(
+                                                kiana_agent_core::AgentMessage::Standard(
+                                                    Message::User(replacement),
+                                                ),
+                                            ),
+                                        },
+                                    )));
+                                }
+                                Ok(None)
+                            })
+                        }),
+                    );
+            })],
+            ..Default::default()
+        })
+        .await;
+        harness.set_responses(vec![faux_text_response("finished")]);
+        assert!(
+            harness
+                .session
+                .resume_recovery_continuation()
+                .await
+                .expect("replay"),
+            "first call replays"
+        );
+        let users = harness
+            .session
+            .session_manager()
+            .get_branch(None)
+            .iter()
+            .filter(|entry| match entry {
+                kiana_session_core::session_manager::SessionEntry::Message(message) => {
+                    message.message.role() == "user"
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            users, 1,
+            "replacement must not append a duplicate user entry"
+        );
+        // round-21 #10：替换值必须落进会话投影（context_edit），刷新/恢复后不能回到原文。
+        let context = harness
+            .session
+            .with_session_manager_mut(|manager| manager.build_session_context());
+        let user_text = context
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                kiana_agent_core::AgentMessage::Standard(Message::User(user)) => Some(
+                    kiana_ai::utils::text::content_text_user_content(&user.content, "\n"),
+                ),
+                _ => None,
+            })
+            .expect("replayed user message");
+        assert_eq!(user_text, "rewritten replay prompt");
         harness.cleanup();
     })
     .await;

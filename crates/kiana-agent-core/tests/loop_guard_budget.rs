@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use indexmap::IndexMap;
 use kiana_agent_core::agent_loop::{AgentEventSink, AgentLoopError, run_agent_loop};
@@ -11,10 +12,14 @@ use kiana_agent_core::budget::{
 };
 use kiana_agent_core::context_report::{
     CondensationPhase, ContextReportOptions, build_context_report, observe_condensation,
+    observe_condensation_with_signal,
 };
-use kiana_agent_core::loop_guard::{LoopDetectorKind, LoopGuard, LoopGuardConfig};
+use kiana_agent_core::loop_guard::{
+    LoopDetectorKind, LoopGuard, LoopGuardConfig, LoopGuardOutcome,
+};
 use kiana_agent_core::types::{
-    AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool, AgentToolResult, StreamFn,
+    AgentContext, AgentEvent, AgentLoopConfig, AgentLoopTurnUpdate, AgentMessage, AgentTool,
+    AgentToolResult, StreamFn,
 };
 use kiana_ai::event_stream::create_assistant_message_event_stream;
 use kiana_ai::types::{
@@ -24,6 +29,7 @@ use kiana_ai::types::{
 };
 use kiana_ai::utils::transcript::{get_current_tools, normalize_context};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
 // 测试夹具
@@ -294,11 +300,13 @@ fn last_message_text(context: &TranscriptContext) -> String {
 fn tool_result_messages(events: &[AgentEvent]) -> usize {
     events
         .iter()
-        .filter(|event| match event {
-            AgentEvent::MessageEnd {
-                message: AgentMessage::Standard(Message::ToolResult(_)),
-            } => true,
-            _ => false,
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::MessageEnd {
+                    message: AgentMessage::Standard(Message::ToolResult(_)),
+                }
+            )
         })
         .count()
 }
@@ -829,4 +837,420 @@ async fn manual_condensation_timeout_is_failed() {
     assert_eq!(event.phase, CondensationPhase::Failed);
     assert_eq!(event.saved_tokens, 0);
     assert!(event.error.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// round-20 回归
+// ---------------------------------------------------------------------------
+
+/// round-20 #1/#15：budget final turn 的合成 tool result 必须成对发 `message_start` /
+/// `message_end`（否则 state / 会话文件只看到没有回复的 assistant(tool_calls)），并且
+/// `finishTurn` 不能因为预算收尾被跳过。
+#[tokio::test]
+async fn force_final_synthetic_results_are_persisted_and_finish_turn_runs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let context = AgentContext {
+        messages: Vec::new(),
+        tools: Some(vec![bash_tool(
+            calls.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+        )]),
+    };
+    let budget = budget_handle(BudgetConfig::new().with_max_tokens(100));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let finished_for = finished.clone();
+    let mut config = base_config().with_budget(budget.clone());
+    config.finish_turn = Some(Arc::new(move |_turn, _signal| {
+        let finished = finished_for.clone();
+        Box::pin(async move {
+            finished.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+    }));
+    let script: Script = Arc::new(Mutex::new(VecDeque::from(vec![
+        assistant(
+            vec![tool_call("bash", json!({"command": "step 1"}))],
+            StopReason::ToolUse,
+            150,
+        ),
+        assistant(
+            vec![tool_call("bash", json!({"command": "step 2"}))],
+            StopReason::ToolUse,
+            5,
+        ),
+    ])));
+    let requests: Requests = Arc::new(Mutex::new(Vec::new()));
+    let stream_fn = scripted_stream(script, requests);
+    let (result, events) = run(context, config, stream_fn).await;
+    let messages = result.expect("capped run succeeds");
+
+    // 历史工具只执行一次；final turn 的工具调用没有执行。
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(finished.load(Ordering::SeqCst), 2);
+
+    let tool_result_ends: Vec<kiana_ai::types::ToolResultMessage> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::MessageEnd {
+                message: AgentMessage::Standard(Message::ToolResult(result)),
+            } => Some(result.clone()),
+            _ => None,
+        })
+        .collect();
+    // 1 条实际执行结果 + 1 条预算合成结果。
+    assert_eq!(tool_result_ends.len(), 2, "{tool_result_ends:?}");
+    let synthetic = tool_result_ends
+        .iter()
+        .find(|result| result.is_error)
+        .expect("synthetic failure result");
+    assert!(
+        tool_result_ends
+            .iter()
+            .any(|result| result.tool_call_id == synthetic.tool_call_id)
+    );
+    let text = kiana_ai::utils::text::content_text_user(&synthetic.content, "\n");
+    assert!(text.contains("budget is exhausted"), "{text}");
+    // 返回值（agent_end.messages）与事件保持一致。
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        AgentMessage::Standard(Message::ToolResult(result)) if result.is_error
+    )));
+}
+
+/// round-20 #9：`prepareNextTurn` 恢复的工具列表不能让 final turn 重新带上工具；
+/// `declareToolChanges` 必须记录 `toolsRemoved`。
+#[tokio::test]
+async fn prepare_next_turn_cannot_restore_tools_for_the_budget_final_turn() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_prepare = calls.clone();
+    let context = AgentContext {
+        messages: Vec::new(),
+        tools: Some(vec![bash_tool(
+            calls.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+        )]),
+    };
+    let budget = budget_handle(BudgetConfig::new().with_max_tokens(100));
+    let mut config = base_config().with_budget(budget);
+    config.prepare_next_turn = Some(Arc::new(move |turn| {
+        let tools = vec![bash_tool(
+            calls_for_prepare.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+        )];
+        Box::pin(async move {
+            Some(AgentLoopTurnUpdate {
+                context: Some(AgentContext {
+                    messages: turn.context.messages,
+                    tools: Some(tools),
+                }),
+                ..Default::default()
+            })
+        })
+    }));
+    let script: Script = Arc::new(Mutex::new(VecDeque::from(vec![
+        assistant(
+            vec![tool_call("bash", json!({"command": "step 1"}))],
+            StopReason::ToolUse,
+            150,
+        ),
+        assistant(vec![text_block("final answer")], StopReason::Stop, 5),
+    ])));
+    let requests: Requests = Arc::new(Mutex::new(Vec::new()));
+    let stream_fn = scripted_stream(script, requests.clone());
+    let (result, _events) = run(context, config, stream_fn).await;
+    assert!(result.is_ok());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].as_context();
+    assert!(
+        get_current_tools(&second.messages).is_empty(),
+        "final turn must not see tools"
+    );
+    let removed = second.messages.iter().any(|message| match message {
+        Message::System(system) => system
+            .tools_removed
+            .as_ref()
+            .is_some_and(|tools| tools.iter().any(|tool| tool.name == "bash")),
+        _ => false,
+    });
+    assert!(removed, "declareToolChanges must record toolsRemoved");
+}
+
+/// round-20 #3 / round-21 #1、#6：预算在请求前停止时，已 drain 的 steering 消息必须
+/// 写入 transcript（而不是回填粘性的 steering 队列，导致自动 continuation 死循环）。
+#[tokio::test]
+async fn budget_stop_persists_already_drained_steering_messages() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_for = polls.clone();
+    let mut config =
+        base_config().with_budget(budget_handle(BudgetConfig::new().with_max_turns(1)));
+    config.get_steering_messages = Some(Arc::new(move || {
+        let index = polls_for.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            // 第一次（run 开始前）为空；第一次请求结束后才返回 steering。
+            if index == 0 {
+                Vec::new()
+            } else {
+                vec![user_message("steer me")]
+            }
+        })
+    }));
+    let script: Script = Arc::new(Mutex::new(VecDeque::from(vec![assistant(
+        vec![text_block("done")],
+        StopReason::Stop,
+        1,
+    )])));
+    let requests: Requests = Arc::new(Mutex::new(Vec::new()));
+    let (result, events) = run(
+        context_with_tools(),
+        config,
+        scripted_stream(script, requests),
+    )
+    .await;
+    let messages = result.expect("capped run succeeds");
+    let persisted = messages.iter().rev().find_map(|message| match message {
+        AgentMessage::Standard(Message::User(user)) => Some(
+            kiana_ai::utils::text::content_text_user_content(&user.content, "\n"),
+        ),
+        _ => None,
+    });
+    assert_eq!(
+        persisted.as_deref(),
+        Some("steer me"),
+        "steering message must be persisted instead of disappearing"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::MessageEnd {
+            message: AgentMessage::Standard(Message::User(user)),
+        } if kiana_ai::utils::text::content_text_user_content(&user.content, "\n")
+            == "steer me"
+    )));
+}
+
+fn context_with_tools() -> AgentContext {
+    AgentContext {
+        messages: Vec::new(),
+        tools: None,
+    }
+}
+
+/// round-20 #4/#6：guard 硬停要为 open tool calls 补合成结果；下一次 run 必须重置
+/// `stopped` 与历史，而不是让后续每个 prompt 都失败。
+#[tokio::test]
+async fn loop_guard_stop_emits_synthetic_results_and_resets_between_runs() {
+    let guard: kiana_agent_core::loop_guard::LoopGuardHandle =
+        Arc::new(Mutex::new(LoopGuard::new(LoopGuardConfig {
+            soft_tool_calls_per_turn: 1,
+            hard_tool_call_multiplier: 1,
+            ..Default::default()
+        })));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let context = AgentContext {
+        messages: Vec::new(),
+        tools: Some(vec![bash_tool(
+            calls.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+        )]),
+    };
+    let config = base_config().with_loop_guard(guard.clone());
+    let script: Script = Arc::new(Mutex::new(VecDeque::from(vec![assistant(
+        vec![tool_call("bash", json!({"command": "loop"}))],
+        StopReason::ToolUse,
+        1,
+    )])));
+    let requests: Requests = Arc::new(Mutex::new(Vec::new()));
+    let (result, events) = run(context, config, scripted_stream(script, requests)).await;
+    match result {
+        Err(AgentLoopError::LoopDetected(detection)) => {
+            assert_eq!(detection.kind, LoopDetectorKind::TurnToolCallLimit);
+        }
+        other => panic!("expected loop detection, got {other:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "tool must not execute");
+    let ended_tool_results: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::MessageEnd {
+                message: AgentMessage::Standard(Message::ToolResult(result)),
+            } => Some(result.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended_tool_results.len(), 1);
+    assert!(ended_tool_results[0].is_error);
+    let text = kiana_ai::utils::text::content_text_user(&ended_tool_results[0].content, "\n");
+    assert!(text.contains("loop guard stopped this run"), "{text}");
+
+    // 同一 guard 句柄的下一次 run：reset 之后正常完成。
+    let second_script: Script = Arc::new(Mutex::new(VecDeque::from(vec![assistant(
+        vec![text_block("fresh run")],
+        StopReason::Stop,
+        1,
+    )])));
+    let second_requests: Requests = Arc::new(Mutex::new(Vec::new()));
+    let second_config = base_config().with_loop_guard(guard.clone());
+    let (second_result, _) = run(
+        AgentContext {
+            messages: Vec::new(),
+            tools: None,
+        },
+        second_config,
+        scripted_stream(second_script, second_requests),
+    )
+    .await;
+    assert!(second_result.is_ok(), "{second_result:?}");
+    assert!(guard.lock().unwrap().stopped().is_none());
+}
+
+/// round-20 #10 / round-21 #5：手工压缩的收敛等待必须响应**等待期间**的取消，而不是
+/// 只检查进入时的状态，更不是轮询到 settle/timeout。
+#[tokio::test]
+async fn observe_condensation_can_be_cancelled_while_waiting() {
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let event = tokio::time::timeout(
+        Duration::from_secs(1),
+        observe_condensation_with_signal(
+            1_000,
+            || async { Some(900) },
+            kiana_agent_core::context_report::CondensationConfig::default()
+                .with_settle(std::time::Duration::from_secs(10)),
+            Some(&token),
+        ),
+    )
+    .await
+    .expect("cancellation must interrupt the wait");
+    assert_eq!(event.phase, CondensationPhase::Failed);
+    assert_eq!(event.error.as_deref(), Some("compaction cancelled"));
+}
+
+/// round-20 #2 / round-21 #9：流结束但没有提交结果时，`result()` 永远 pending；取消必须
+/// 能打断它，并用一条 `aborted` assistant 消息正常收尾（闭合 message_start、走
+/// `finishTurn` 与 turn_end/agent_end），而不是留下未闭合的 assistant start。
+#[tokio::test]
+async fn a_stream_without_a_result_can_be_cancelled() {
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let stream_fn: StreamFn = Arc::new(|_model, _context, _options| {
+        Box::pin(async move {
+            let stream = create_assistant_message_event_stream();
+            // 先发一个 start partial，再结束但不提交结果。
+            let _ = stream.push(AssistantMessageEvent::Start {
+                partial: Box::new(assistant(vec![text_block("partial")], StopReason::Stop, 1)),
+            });
+            stream.end_without_result();
+            Ok(stream)
+        })
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = events.clone();
+    let sink: AgentEventSink = Arc::new(move |event| {
+        sink_events.lock().unwrap().push(event);
+        Box::pin(async {})
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_agent_loop(
+            vec![user_message("go")],
+            AgentContext {
+                messages: Vec::new(),
+                tools: None,
+            },
+            base_config(),
+            sink,
+            Some(token),
+            Some(stream_fn),
+        ),
+    )
+    .await
+    .expect("the run must not hang on a result that never arrives");
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let events = events.lock().unwrap();
+    let starts = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::MessageStart {
+                    message: AgentMessage::Standard(Message::Assistant(_))
+                }
+            )
+        })
+        .count();
+    let ends = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::MessageEnd {
+                    message: AgentMessage::Standard(Message::Assistant(_))
+                }
+            )
+        })
+        .count();
+    assert_eq!(starts, ends, "assistant message_start must be closed");
+    let aborted = events.iter().rev().find_map(|event| match event {
+        AgentEvent::MessageEnd {
+            message: AgentMessage::Standard(Message::Assistant(assistant)),
+        } => Some(assistant.clone()),
+        _ => None,
+    });
+    let aborted = aborted.expect("aborted assistant message_end");
+    assert_eq!(aborted.stop_reason, StopReason::Aborted);
+    assert_eq!(aborted.error_message.as_deref(), Some("Request aborted"));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TurnEnd { .. })),
+        "aborted run must still emit turn_end"
+    );
+}
+
+/// round-20 #12：被取消而未执行的调用不能留下过期的 `pending_result`。
+#[test]
+fn discarding_a_pending_result_prevents_stale_matches() {
+    let mut config = LoopGuardConfig::default();
+    config.thresholds.insert(
+        LoopDetectorKind::ShellStagnation,
+        kiana_agent_core::loop_guard::DetectorThreshold::new(1, 2),
+    );
+    let mut guard = LoopGuard::new(config);
+    let arguments: IndexMap<String, Value> = match json!({"command": "echo hi"}) {
+        Value::Object(map) => map.into_iter().collect(),
+        _ => unreachable!(),
+    };
+    let mut skipped = tool_call("bash", json!({"command": "echo hi"}));
+    let AssistantContentBlock::ToolCall(call) = &mut skipped else {
+        unreachable!();
+    };
+    call.id = "call-skipped".to_owned();
+    let assistant = assistant(
+        vec![tool_call("bash", json!({"command": "echo hi"})), skipped],
+        StopReason::ToolUse,
+        1,
+    );
+    assert_eq!(
+        guard.observe_assistant(&assistant),
+        LoopGuardOutcome::Continue
+    );
+    guard.discard_pending_result("call-skipped", "bash", &arguments);
+    // 若按 FIFO 丢弃第一条，此结果会错误归入第二条并触发停滞提醒。
+    assert_eq!(
+        guard.observe_tool_result("bash", &arguments, "output", false),
+        LoopGuardOutcome::Continue
+    );
+    // 已跳过的记录没有待匹配结果，因此后续重复结果也不能误触发提醒。
+    assert_eq!(
+        guard.observe_tool_result("bash", &arguments, "output", false),
+        LoopGuardOutcome::Continue
+    );
 }

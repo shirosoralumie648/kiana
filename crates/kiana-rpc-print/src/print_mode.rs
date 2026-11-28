@@ -81,6 +81,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
+use kiana_agent_core::budget::BudgetStopReason;
 use kiana_agent_core::types::JsonObject;
 use kiana_ai::types::{AssistantContentBlock, ImageContent, Message, StopReason};
 use kiana_ext_api::LocalBoxFuture;
@@ -816,26 +817,78 @@ async fn try_body(
 
     shared.clear_projection_failed();
 
-    // (6) 文本输出块：TS 只按 `lastMessage?.role === "assistant"` 判定。
-    let exit_code = if mode == PrintOutputMode::Text {
+    if mode == PrintOutputMode::Text {
         let session = current_session(session_slot);
-        let state_messages = session.messages();
-        match state_messages.last() {
-            Some(message) if message.role() == "assistant" => match message {
-                AgentMessage::Custom(object) => custom_assistant_exit_code(object, io, errors)?,
-                AgentMessage::Standard(Message::Assistant(assistant)) => {
-                    standard_assistant_exit_code(assistant, io, errors)
-                }
-                // `role() == "assistant"` 的标准消息只可能是 assistant。
-                _ => 0,
-            },
-            _ => 0,
-        }
-    } else {
-        0
-    };
+        return text_exit_code(
+            &session.messages(),
+            budget_stop_reason(&session),
+            io,
+            errors,
+        );
+    }
+    Ok(0)
+}
 
-    Ok(exit_code)
+fn text_exit_code(
+    messages: &[AgentMessage],
+    stop_reason: Option<BudgetStopReason>,
+    io: &Arc<dyn RawStdout>,
+    errors: &Arc<dyn PrintErrorSink>,
+) -> Result<i32, String> {
+    let target = match stop_reason {
+        // final turn 文本后面可能还有补写的工具结果。
+        Some(BudgetStopReason::TokenCapped | BudgetStopReason::CostCapped) => messages
+            .iter()
+            .rev()
+            .find(|message| message.role() == "assistant"),
+        // 轮次与时间上限在请求发起前截停，本轮没有新的 assistant 文本。
+        Some(BudgetStopReason::TurnCapped | BudgetStopReason::TimeCapped) => None,
+        None => messages
+            .last()
+            .filter(|message| message.role() == "assistant"),
+    };
+    let message_exit = match target {
+        Some(AgentMessage::Custom(object)) => custom_assistant_exit_code(object, io, errors)?,
+        Some(AgentMessage::Standard(Message::Assistant(assistant))) => {
+            standard_assistant_exit_code(assistant, io, errors)
+        }
+        _ => 0,
+    };
+    if message_exit != 0 {
+        return Ok(message_exit);
+    }
+    Ok(budget_stop_exit_code(stop_reason, errors))
+}
+
+/// 读取生产会话的预算停止原因。
+fn budget_stop_reason(session: &Arc<dyn PrintSession>) -> Option<BudgetStopReason> {
+    // 只用 `PrintSession::agent()`：这是 trait 上明确的“生产适配器才有”的接缝，
+    // 测试替身默认返回 `None`，不应为了读预算而触碰 `agent_session()`。
+    let budget = session.agent().and_then(|agent| agent.budget())?;
+    let controller = budget
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    controller.stop_reason()
+}
+
+/// 预算停止原因对应的文本退出码（无停止原因时为 0）。
+fn budget_stop_exit_code(
+    reason: Option<BudgetStopReason>,
+    errors: &Arc<dyn PrintErrorSink>,
+) -> i32 {
+    let Some(reason) = reason else {
+        return 0;
+    };
+    let kind = match reason {
+        BudgetStopReason::TurnCapped => "turn",
+        BudgetStopReason::TokenCapped => "token",
+        BudgetStopReason::CostCapped => "cost",
+        BudgetStopReason::TimeCapped => "wall-clock",
+    };
+    errors.write_line(&format!(
+        "Request stopped: the {kind} budget was exhausted."
+    ));
+    1
 }
 
 /// 标准 assistant 消息的文本分支（TS `assistantMsg.stopReason` 等）。
@@ -1354,6 +1407,95 @@ mod tests {
     fn bounds_are_send_sync() {
         assert_trait_bounds::<AgentSessionPrintSession>();
         assert_host_bounds::<LocalPrintRuntimeHost>();
+    }
+
+    struct CollectingSink(Mutex<Vec<String>>);
+
+    impl PrintErrorSink for CollectingSink {
+        fn write_line(&self, text: &str) {
+            self.0.lock().unwrap().push(text.to_string());
+        }
+    }
+
+    impl RawStdout for CollectingSink {
+        fn write_raw(&self, text: &str) {
+            self.0.lock().unwrap().push(text.to_string());
+        }
+
+        fn wait_for_backpressure(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn flush(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn take_over(&self) {}
+    }
+
+    /// 请求发起前的预算停止应报错，也不应打印前一轮的 assistant 文本。
+    #[test]
+    fn budget_stop_without_an_assistant_message_exits_one_with_the_documented_error() {
+        let messages = [AgentMessage::Standard(Message::Assistant(
+            kiana_ai::providers::faux::faux_assistant_message("previous turn", Default::default()),
+        ))];
+        for (reason, kind) in [
+            (BudgetStopReason::TurnCapped, "turn"),
+            (BudgetStopReason::TimeCapped, "wall-clock"),
+        ] {
+            let stdout = Arc::new(CollectingSink(Mutex::new(Vec::new())));
+            let stderr = Arc::new(CollectingSink(Mutex::new(Vec::new())));
+            let io: Arc<dyn RawStdout> = stdout.clone();
+            let errors: Arc<dyn PrintErrorSink> = stderr.clone();
+            assert_eq!(text_exit_code(&messages, Some(reason), &io, &errors), Ok(1));
+            assert!(stdout.0.lock().unwrap().is_empty());
+            assert_eq!(
+                stderr.0.lock().unwrap().as_slice(),
+                [format!("Request stopped: the {kind} budget was exhausted.")]
+            );
+        }
+    }
+
+    #[test]
+    fn budget_final_turn_prints_text_followed_by_a_synthetic_tool_result() {
+        for (reason, stop, kind) in [
+            (
+                BudgetStopReason::TokenCapped,
+                StopReason::TokenCapped,
+                "token",
+            ),
+            (BudgetStopReason::CostCapped, StopReason::CostCapped, "cost"),
+        ] {
+            let mut assistant =
+                kiana_ai::providers::faux::faux_assistant_message("final text", Default::default());
+            assistant.stop_reason = stop;
+            let tool_result = kiana_ai::types::ToolResultMessage {
+                role: kiana_ai::types::ToolResultRole::ToolResult,
+                tool_call_id: "skipped".to_string(),
+                tool_name: "read".to_string(),
+                content: Vec::new(),
+                details: None,
+                usage: None,
+                nested_calls: None,
+                is_error: true,
+                timestamp: 0,
+                duration_ms: None,
+            };
+            let messages = [
+                AgentMessage::Standard(Message::Assistant(assistant)),
+                AgentMessage::Standard(Message::ToolResult(tool_result)),
+            ];
+            let stdout = Arc::new(CollectingSink(Mutex::new(Vec::new())));
+            let stderr = Arc::new(CollectingSink(Mutex::new(Vec::new())));
+            let io: Arc<dyn RawStdout> = stdout.clone();
+            let errors: Arc<dyn PrintErrorSink> = stderr.clone();
+            assert_eq!(text_exit_code(&messages, Some(reason), &io, &errors), Ok(1));
+            assert_eq!(stdout.0.lock().unwrap().as_slice(), ["final text\n"]);
+            assert_eq!(
+                stderr.0.lock().unwrap().as_slice(),
+                [format!("Request stopped: the {kind} budget was exhausted.")]
+            );
+        }
     }
 
     #[test]

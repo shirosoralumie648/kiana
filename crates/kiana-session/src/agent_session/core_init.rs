@@ -400,6 +400,7 @@ impl Core {
             pending_custom_messages: Mutex::new(Vec::new()),
             pending_bash_messages: Mutex::new(Vec::new()),
             compaction_abort: Mutex::new(None),
+            condensation_abort: Mutex::new(None),
             auto_compaction_abort: Mutex::new(None),
             branch_summary_abort: Mutex::new(None),
             retry_abort: Mutex::new(None),

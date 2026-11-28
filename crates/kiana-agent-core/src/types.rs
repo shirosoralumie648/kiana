@@ -332,10 +332,9 @@ pub struct AgentToolCallOutcome {
 /// `AgentToolUpdateCallback<T>`：工具流式回报。
 ///
 /// 工具可以在 `execute` 运行期间多次调用它，每次携带一份 `AgentToolResult`。agent loop 会
-/// 把每次调用转成一条 `tool_execution_update` 事件（见 [`AgentEvent::ToolExecutionUpdate`]）：
-/// 事件 future 先被收集，等 `execute()` 返回后再统一 await，与 TS 的
-/// `updateEvents.push(Promise.resolve(onUpdate(partial)))` 一致。`Send + Sync` 是回调跨任务
-/// 传递的要求。
+/// 把每次调用转成一条 `tool_execution_update` 事件（见 [`AgentEvent::ToolExecutionUpdate`]），
+/// 并在工具仍在运行时按提交顺序 await 派发（与 `execute()` 并发推进），使宿主能实时看到
+/// 进度。`Send + Sync` 是回调跨任务传递的要求。
 pub type AgentToolUpdateCallback = std::sync::Arc<dyn Fn(AgentToolResult<JsonValue>) + Send + Sync>;
 
 /// `ToolExecutionMode`。

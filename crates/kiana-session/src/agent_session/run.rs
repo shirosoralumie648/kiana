@@ -660,6 +660,9 @@ impl Core {
         if let Some(token) = lock(&self.compaction_abort).as_ref() {
             token.cancel();
         }
+        if let Some(token) = lock(&self.condensation_abort).as_ref() {
+            token.cancel();
+        }
         if let Some(token) = lock(&self.auto_compaction_abort).as_ref() {
             token.cancel();
         }
@@ -1012,6 +1015,9 @@ impl Core {
                 estimated_tokens_after: Some(estimated_tokens_after),
                 ..compaction
             };
+            // 先登记观测令牌，确保清理压缩状态和派发结束事件期间也可取消。
+            let observation_token = Arc::new(token.clone());
+            *lock(&self.condensation_abort) = Some(Arc::clone(&observation_token));
             self.clear_manual_compaction_state();
             self.emit(AgentSessionEvent::CompactionEnd {
                 reason: CompactionReason::Manual,
@@ -1027,7 +1033,7 @@ impl Core {
             // 先做一次同步检查：压缩已提交且历史不会再变，若 token 没有下降（小会话的
             // 摘要可能比原文更长），没有必要空等 90s 超时；直接报 Failed。
             let after_tokens = self.estimate_messages_tokens();
-            let condensation = if after_tokens >= baseline_tokens {
+            let condensation = if after_tokens >= baseline_tokens && !observation_token.is_cancelled() {
                 CondensationEvent {
                     phase: CondensationPhase::Failed,
                     before_tokens: baseline_tokens,
@@ -1039,15 +1045,20 @@ impl Core {
                     )),
                 }
             } else {
-                observe_condensation(
+                observe_condensation_with_signal(
                     baseline_tokens,
                     || async { Some(self.estimate_messages_tokens()) },
                     condensation_config.unwrap_or_default(),
+                    Some(&observation_token),
                 )
                 .await
             };
             *lock(&self.last_condensation) = Some(condensation.clone());
             self.emit(AgentSessionEvent::Condensation { event: condensation });
+            let mut slot = lock(&self.condensation_abort);
+            if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &observation_token)) {
+                slot.take();
+            }
             Ok(result)
         }
         .await;

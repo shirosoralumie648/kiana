@@ -238,6 +238,8 @@ impl LoopGuardOutcome {
 #[derive(Debug, Clone)]
 struct ToolCallRecord {
     key: String,
+    /// 产生这条记录的 toolCall id（`observe_assistant` 路径有值）。
+    tool_call_id: Option<String>,
     read_target: Option<String>,
     shell: bool,
     output_hash: Option<String>,
@@ -320,6 +322,41 @@ impl LoopGuard {
         self.pending_reminder.take()
     }
 
+    /// 丢弃一次永远不会执行的工具调用的待匹配结果。
+    ///
+    /// 工具批次被取消（或 guard 跳过执行）时，`observe_assistant` 已经为每个调用登记了
+    /// `pending_result`；不清理的话，后续同名同参调用的结果会被匹配到这条过期的历史记录
+    /// 上。同一批里可能有多个同名同参调用，必须按 `tool_call_id` 精确删除——按 FIFO 删除
+    /// 会把已执行调用的位置丢掉，导致结果归因到错误记录。记录保留在 `history` 中
+    /// （`result_seen` 仍为 false），只是不再等待结果。
+    pub fn discard_pending_result(
+        &mut self,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: &indexmap::IndexMap<String, JsonValue>,
+    ) {
+        let key = repeat_key(tool_name, arguments);
+        let position = {
+            let Some(positions) = self.pending_result.get(&key) else {
+                return;
+            };
+            positions.iter().copied().find(|position| {
+                self.history
+                    .get(*position)
+                    .is_some_and(|record| record.tool_call_id.as_deref() == Some(tool_call_id))
+            })
+        };
+        let Some(position) = position else {
+            return;
+        };
+        if let Some(positions) = self.pending_result.get_mut(&key) {
+            positions.retain(|candidate| *candidate != position);
+            if positions.is_empty() {
+                self.pending_result.remove(&key);
+            }
+        }
+    }
+
     /// 清空会话历史（保留配置与已停状态）。
     pub fn clear_history(&mut self) {
         self.history.clear();
@@ -357,7 +394,8 @@ impl LoopGuard {
         self.turn_tool_calls = tool_calls.len() as u32;
 
         for call in &tool_calls {
-            let outcome_for_call = self.observe_tool_call(&call.name, &call.arguments);
+            let outcome_for_call =
+                self.observe_tool_call_with_id(&call.name, &call.arguments, Some(&call.id));
             outcome = outcome.merge(outcome_for_call);
             if matches!(outcome, LoopGuardOutcome::Stop(_)) {
                 return outcome;
@@ -443,6 +481,15 @@ impl LoopGuard {
         tool_name: &str,
         arguments: &indexmap::IndexMap<String, JsonValue>,
     ) -> LoopGuardOutcome {
+        self.observe_tool_call_with_id(tool_name, arguments, None)
+    }
+
+    fn observe_tool_call_with_id(
+        &mut self,
+        tool_name: &str,
+        arguments: &indexmap::IndexMap<String, JsonValue>,
+        tool_call_id: Option<&str>,
+    ) -> LoopGuardOutcome {
         if !self.config.enabled {
             return LoopGuardOutcome::Continue;
         }
@@ -453,6 +500,7 @@ impl LoopGuard {
         let key = repeat_key(tool_name, arguments);
         let record = ToolCallRecord {
             key: key.clone(),
+            tool_call_id: tool_call_id.map(str::to_string),
             read_target: read_target(tool_name, arguments),
             shell: is_shell_tool(tool_name),
             output_hash: None,

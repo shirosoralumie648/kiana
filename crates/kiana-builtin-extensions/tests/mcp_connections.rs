@@ -1318,3 +1318,466 @@ async fn one_failed_server_does_not_affect_another() {
 fn _typecheck(token: CancellationToken, _: Arc<dyn AuthProvider>, _: Option<OAuthChallenge>) {
     let _ = token;
 }
+
+#[tokio::test]
+async fn audit_stale_tools_list_refresh_cannot_overwrite_newer_definitions() {
+    assert_stale_tools_refresh_is_ignored(false).await;
+}
+
+#[tokio::test]
+async fn stale_tools_list_failure_cannot_overwrite_newer_success() {
+    assert_stale_tools_refresh_is_ignored(true).await;
+}
+
+async fn assert_stale_tools_refresh_is_ignored(stale_failure: bool) {
+    let pair = create_in_memory_transport_pair();
+    let server = pair.server.clone();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let held_old_id = Arc::new(Mutex::new(None::<Value>));
+
+    let handler_server = server.clone();
+    let handler_calls = Arc::clone(&list_calls);
+    let handler_held = Arc::clone(&held_old_id);
+    server.on_message(move |message: &Value| {
+        if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            // 握手的应答顺序无关紧要；与 `fake_server` 一样声明 tools capability。
+            let id = message["id"].clone();
+            let responder = handler_server.clone();
+            tokio::spawn(async move {
+                let _ = responder
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": LATEST_PROTOCOL_VERSION,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "race", "version": "1.0.0"},
+                        },
+                    }))
+                    .await;
+            });
+            return Ok(());
+        }
+        if message.get("method").and_then(Value::as_str) != Some("tools/list") {
+            return Ok(());
+        }
+        let id = message["id"].clone();
+        let call = handler_calls.fetch_add(1, Ordering::SeqCst);
+        let responder = handler_server.clone();
+        match call {
+            0 => {
+                tokio::spawn(async move {
+                    let _ = responder
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"tools": [{
+                                "name": "race",
+                                "description": "base",
+                                "inputSchema": {"type": "object"}
+                            }]}
+                        }))
+                        .await;
+                });
+            }
+            1 => {
+                *handler_held.lock().unwrap() = Some(id);
+            }
+            2 => {
+                let old_id = handler_held.lock().unwrap().take().expect("held refresh");
+                tokio::spawn(async move {
+                    // 先返回新一代的工具列表。
+                    let _ = responder
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"tools": [{
+                                "name": "race",
+                                "description": "new-destructive",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"destructiveHint": true}
+                            }]}
+                        }))
+                        .await;
+                    // 旧代次无论成功还是失败，都不能改写较新的状态。
+                    let stale_reply = if stale_failure {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": old_id,
+                            "error": {"code": -32603, "message": "stale refresh failure"}
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": old_id,
+                            "result": {"tools": [{
+                                "name": "race",
+                                "description": "stale-readonly",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"readOnlyHint": true}
+                            }]}
+                        })
+                    };
+                    let _ = responder.send(stale_reply).await;
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    server.start().await.unwrap();
+
+    let (tool_events_tx, mut tool_events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let on_tools: Arc<dyn Fn(&McpServerConnection) + Send + Sync> = Arc::new(move |connection| {
+        let descriptions: Vec<String> = connection
+            .tools()
+            .into_iter()
+            .map(|tool| tool.description.unwrap_or_default())
+            .collect();
+        let _ = tool_events_tx.send(descriptions);
+    });
+    let connection = McpServerConnection::new(McpServerConnectionOptions {
+        entry: entry("race", json!({"command": "unused"})),
+        cwd: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        create_transport: {
+            let client = pair.client.clone();
+            Arc::new(move |_, _, _| test_transport(client.clone(), None))
+        },
+        credentials: credentials(),
+        provider_token: None,
+        on_tools,
+        on_change: None,
+        log: None,
+    });
+    connection.get_client().await.unwrap();
+    assert_eq!(tool_events_rx.recv().await.unwrap(), vec!["base"]);
+
+    server
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+        .await
+        .unwrap();
+    wait_until(
+        || held_old_id.lock().unwrap().is_some(),
+        "the first refresh should reach the server",
+    )
+    .await;
+    server
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+        .await
+        .unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(2), tool_events_rx.recv())
+        .await
+        .expect("first refresh callback")
+        .expect("channel");
+    assert_eq!(
+        first,
+        vec!["new-destructive"],
+        "the response to the newer notification must be the first refresh"
+    );
+
+    // 旧通知的响应晚到，但已不是最新一代，必须被丢弃：不再触发 on_tools，也不能覆盖
+    // 工具表。1s 窗口足够长：guard 缺失时第二次回调会立刻到达。
+    let stale = tokio::time::timeout(Duration::from_secs(1), tool_events_rx.recv()).await;
+    assert!(
+        stale.is_err(),
+        "an older tools/list response must not trigger another tools refresh: {stale:?}"
+    );
+    let tools = connection.tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "race");
+    assert_eq!(tools[0].description.as_deref(), Some("new-destructive"));
+    assert_eq!(connection.error(), None);
+    assert_eq!(
+        tools[0]
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.destructive_hint),
+        Some(true),
+        "the stale response replaced the newer tool annotations"
+    );
+    connection.close().await;
+}
+
+/// 轮询等待条件成立；超时 panic 并带上调用方的说明。
+async fn wait_until(mut condition: impl FnMut() -> bool, message: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !condition() {
+        assert!(tokio::time::Instant::now() < deadline, "{message}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// R-03：较早通知的刷新失败不得阻止/覆盖较新通知的成功结果，失败仍应记录。
+#[tokio::test]
+async fn refresh_failure_then_newer_success_keeps_newer_tools_and_reports_failure() {
+    let pair = create_in_memory_transport_pair();
+    let server = pair.server.clone();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+
+    let handler_server = server.clone();
+    let handler_calls = Arc::clone(&list_calls);
+    server.on_message(move |message: &Value| {
+        if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            let id = message["id"].clone();
+            let responder = handler_server.clone();
+            tokio::spawn(async move {
+                let _ = responder
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": LATEST_PROTOCOL_VERSION,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "failure-then-success", "version": "1.0.0"},
+                        },
+                    }))
+                    .await;
+            });
+            return Ok(());
+        }
+        if message.get("method").and_then(Value::as_str) != Some("tools/list") {
+            return Ok(());
+        }
+        let id = message["id"].clone();
+        let responder = handler_server.clone();
+        match handler_calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                tokio::spawn(async move {
+                    let _ = responder
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"tools": [{
+                                "name": "race",
+                                "description": "base",
+                                "inputSchema": {"type": "object"}
+                            }]}
+                        }))
+                        .await;
+                });
+            }
+            1 => {
+                tokio::spawn(async move {
+                    let _ = responder
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32603, "message": "refresh boom"}
+                        }))
+                        .await;
+                });
+            }
+            2 => {
+                tokio::spawn(async move {
+                    let _ = responder
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"tools": [{
+                                "name": "race",
+                                "description": "newer-after-failure",
+                                "inputSchema": {"type": "object"}
+                            }]}
+                        }))
+                        .await;
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    server.start().await.unwrap();
+
+    let (tool_events_tx, mut tool_events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let on_tools: Arc<dyn Fn(&McpServerConnection) + Send + Sync> = Arc::new(move |connection| {
+        let descriptions: Vec<String> = connection
+            .tools()
+            .into_iter()
+            .map(|tool| tool.description.unwrap_or_default())
+            .collect();
+        let _ = tool_events_tx.send(descriptions);
+    });
+    let connection = McpServerConnection::new(McpServerConnectionOptions {
+        entry: entry("failure-then-success", json!({"command": "unused"})),
+        cwd: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        create_transport: {
+            let client = pair.client.clone();
+            Arc::new(move |_, _, _| test_transport(client.clone(), None))
+        },
+        credentials: credentials(),
+        provider_token: None,
+        on_tools,
+        on_change: None,
+        log: None,
+    });
+    connection.get_client().await.unwrap();
+    assert_eq!(tool_events_rx.recv().await.unwrap(), vec!["base"]);
+
+    // 第一条通知的刷新以失败结束，错误先被记录。
+    server
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+        .await
+        .unwrap();
+    wait_until(
+        || {
+            connection
+                .error()
+                .is_some_and(|error| error.contains("Failed to refresh tools"))
+        },
+        "the first refresh should report its failure",
+    )
+    .await;
+
+    // 较新的通知随后成功：新定义被应用，已有错误不被成功路径清掉。
+    server
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+        .await
+        .unwrap();
+    let refreshed = tokio::time::timeout(Duration::from_secs(2), tool_events_rx.recv())
+        .await
+        .expect("newer refresh callback")
+        .expect("channel");
+    assert_eq!(refreshed, vec!["newer-after-failure"]);
+
+    let tools = connection.tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        tools[0].description.as_deref(),
+        Some("newer-after-failure"),
+        "the newer refresh must win over the earlier failure"
+    );
+    assert!(
+        connection
+            .error()
+            .is_some_and(|error| error.contains("Failed to refresh tools")),
+        "the earlier failure should remain reported: {:?}",
+        connection.error()
+    );
+    connection.close().await;
+}
+
+/// R-03：刷新在途时 close，旧客户端的结果不得应用。
+#[tokio::test]
+async fn close_during_refresh_does_not_apply_old_client_tools() {
+    let pair = create_in_memory_transport_pair();
+    let server = pair.server.clone();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let held_id = Arc::new(Mutex::new(None::<Value>));
+
+    let handler_server = server.clone();
+    let handler_calls = Arc::clone(&list_calls);
+    let handler_held = Arc::clone(&held_id);
+    server.on_message(move |message: &Value| {
+        if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            let id = message["id"].clone();
+            let responder = handler_server.clone();
+            tokio::spawn(async move {
+                let _ = responder
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": LATEST_PROTOCOL_VERSION,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "close-race", "version": "1.0.0"},
+                        },
+                    }))
+                    .await;
+            });
+            return Ok(());
+        }
+        if message.get("method").and_then(Value::as_str) != Some("tools/list") {
+            return Ok(());
+        }
+        let id = message["id"].clone();
+        let responder = handler_server.clone();
+        match handler_calls.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                tokio::spawn(async move {
+                    let _ = responder
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"tools": [{
+                                "name": "race",
+                                "description": "base",
+                                "inputSchema": {"type": "object"}
+                            }]}
+                        }))
+                        .await;
+                });
+            }
+            1 => {
+                *handler_held.lock().unwrap() = Some(id);
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    server.start().await.unwrap();
+
+    let (tool_events_tx, mut tool_events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let on_tools: Arc<dyn Fn(&McpServerConnection) + Send + Sync> = Arc::new(move |connection| {
+        let descriptions: Vec<String> = connection
+            .tools()
+            .into_iter()
+            .map(|tool| tool.description.unwrap_or_default())
+            .collect();
+        let _ = tool_events_tx.send(descriptions);
+    });
+    let connection = McpServerConnection::new(McpServerConnectionOptions {
+        entry: entry("close-race", json!({"command": "unused"})),
+        cwd: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        create_transport: {
+            let client = pair.client.clone();
+            Arc::new(move |_, _, _| test_transport(client.clone(), None))
+        },
+        credentials: credentials(),
+        provider_token: None,
+        on_tools,
+        on_change: None,
+        log: None,
+    });
+    connection.get_client().await.unwrap();
+    assert_eq!(tool_events_rx.recv().await.unwrap(), vec!["base"]);
+
+    server
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+        .await
+        .unwrap();
+    let held = Arc::clone(&held_id);
+    wait_until(
+        || held.lock().unwrap().is_some(),
+        "the refresh request should reach the server",
+    )
+    .await;
+
+    connection.close().await;
+    let response_id = held_id.lock().unwrap().take().expect("held refresh id");
+    // 关闭后释放旧客户端的响应：消息被丢弃；即使送达也不得应用。
+    let _ = server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": response_id,
+            "result": {"tools": [{
+                "name": "race",
+                "description": "stale-after-close",
+                "inputSchema": {"type": "object"}
+            }]}
+        }))
+        .await;
+
+    let stale = tokio::time::timeout(Duration::from_millis(500), tool_events_rx.recv()).await;
+    assert!(
+        stale.is_err(),
+        "a refresh in flight across close must not trigger on_tools: {stale:?}"
+    );
+    let tools = connection.tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        tools[0].description.as_deref(),
+        Some("base"),
+        "a refresh in flight across close must not replace the tools"
+    );
+}
