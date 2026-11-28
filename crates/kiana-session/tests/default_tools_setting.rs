@@ -148,6 +148,9 @@ async fn uses_the_configured_list_as_the_initial_builtin_selection() {
         assert_eq!(
             all,
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "bash",
                 "edit",
                 "find",
@@ -156,6 +159,7 @@ async fn uses_the_configured_list_as_the_initial_builtin_selection() {
                 "powershell",
                 "read",
                 "task",
+                "update_plan",
                 "write"
             ]
         );
@@ -214,13 +218,17 @@ async fn activates_an_inactive_extension_tool_with_plus_name() {
         assert_eq!(
             active_names(&session),
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "bash",
                 "edit",
                 "find",
                 "grep",
                 "inactive_tool",
                 "ls",
-                "read"
+                "read",
+                "update_plan"
             ]
         );
         session.dispose();
@@ -344,6 +352,9 @@ async fn applies_plus_and_minus_tool_options_to_the_default_selection() {
         assert_eq!(
             active_names(&session),
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "active_tool",
                 "bash",
                 "edit",
@@ -351,7 +362,8 @@ async fn applies_plus_and_minus_tool_options_to_the_default_selection() {
                 "grep",
                 "inactive_tool",
                 "ls",
-                "read"
+                "read",
+                "update_plan"
             ]
         );
         session.dispose();
@@ -461,6 +473,9 @@ async fn applies_through_service_based_session_creation() {
         assert_eq!(
             all,
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "bash",
                 "edit",
                 "find",
@@ -469,6 +484,7 @@ async fn applies_through_service_based_session_creation() {
                 "powershell",
                 "read",
                 "task",
+                "update_plan",
                 "write"
             ]
         );
@@ -709,6 +725,9 @@ async fn resume_uses_default_tools_when_the_transcript_records_no_loadout() {
         assert_eq!(
             active_names(&session),
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "active_tool",
                 "bash",
                 "edit",
@@ -716,6 +735,7 @@ async fn resume_uses_default_tools_when_the_transcript_records_no_loadout() {
                 "grep",
                 "ls",
                 "read",
+                "update_plan",
                 "write"
             ]
         );
@@ -798,8 +818,20 @@ async fn reload_activates_only_tools_newly_added_to_default_tools() {
         let fixture = FileFixture::new();
         let session = fixture.create_session(ToolOptions::default()).await;
         assert_eq!(
-            session.get_active_tool_names(),
-            vec!["read", "bash", "edit", "write", "grep", "find", "ls"]
+            active_names(&session),
+            vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
+                "bash",
+                "edit",
+                "find",
+                "grep",
+                "ls",
+                "read",
+                "update_plan",
+                "write"
+            ]
         );
         session.set_active_tools_by_name(vec![
             "read".to_string(),
@@ -892,12 +924,16 @@ async fn reload_keeps_explicit_tool_options() {
         assert_eq!(
             active_names(&excluded),
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "bash",
                 "edit",
                 "find",
                 "inactive_tool",
                 "ls",
                 "read",
+                "update_plan",
                 "write"
             ]
         );

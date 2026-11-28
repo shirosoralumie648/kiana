@@ -1262,6 +1262,37 @@
       "items": {},
       "description": "deniedMcpServers 的兼容拼写。"
     },
+    "http": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "caFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clientCert": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clientKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clientKeyPassphrase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "description": "HTTP 额外信任根证书和 mTLS 客户端证书设置。"
+    },
     "planning": {
       "type": "object",
       "additionalProperties": false,
@@ -1382,6 +1413,68 @@
       },
       "uniqueItems": true,
       "description": "用户设置中已批准的 hook 内容哈希。"
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "bubblewrap",
+            "landlock",
+            "seatbelt",
+            "none"
+          ]
+        },
+        "bwrapPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filesystem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "protectDefaults": {
+              "type": "boolean"
+            },
+            "readOnlySubpaths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "writableRoots": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "read-only",
+            "workspace-write",
+            "danger-full-access"
+          ]
+        },
+        "network": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "description": "沙箱模式、后端、文件系统访问权限和网络设置。"
     }
   }
 }

@@ -62,12 +62,16 @@ async fn filters_builtin_and_extension_tools_from_available_and_active_tools() {
         assert_eq!(
             active,
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "bash",
                 "dynamic_tool",
                 "edit",
                 "find",
                 "grep",
                 "ls",
+                "update_plan",
                 "write"
             ]
         );

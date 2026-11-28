@@ -52,7 +52,7 @@ async fn work_checkpoint_isolates_compaction_between_works() {
             provider: Some("mock-provider".to_string()),
             models: Some(vec![kiana_ai::providers::faux::FauxModelDefinition {
                 id: "mock-1".to_string(),
-                context_window: Some(8_000),
+                context_window: Some(12_000),
                 max_tokens: Some(100),
                 ..Default::default()
             }]),
@@ -103,7 +103,7 @@ async fn work_checkpoint_isolates_compaction_between_works() {
         harness
             .session
             .prompt(
-                format!("current-token-999 {}", "filler ".repeat(2600)),
+                format!("current-token-999 {}", "filler ".repeat(4200)),
                 PromptOptions::default(),
             )
             .await

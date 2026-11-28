@@ -1319,7 +1319,8 @@ async fn settles_the_active_response_before_session_replacement() {
             host.runtime.session().session_file().as_deref(),
             Some(first_session_file.as_str())
         );
-        // 替换前旧会话已结算：中断的工具调用留下持久化的 toolResult，而不是悬空。
+        // 替换前旧会话已结算：中断的工具调用留下持久化的 toolResult，而不是悬空，
+        // 且已取消的 run 不再发起额外的模型回合（04d604b）。
         let outgoing_file = outgoing.session_file().expect("outgoing file");
         let roles: Vec<String> = SessionManager::open(&outgoing_file, None, None)
             .expect("open outgoing")
@@ -1330,10 +1331,7 @@ async fn settles_the_active_response_before_session_replacement() {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            roles,
-            vec!["system", "user", "assistant", "toolResult", "assistant"]
-        );
+        assert_eq!(roles, vec!["system", "user", "assistant", "toolResult"]);
         host.dispose().await;
     })
     .await;

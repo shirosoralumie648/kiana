@@ -337,17 +337,43 @@ impl Core {
     }
 
     fn is_default_tool_enabled(&self, name: &String) -> bool {
-        self.uses_default_tools
-            && self.is_allowed_tool(name)
-            && kiana_config::settings::tools::apply_tool_modifiers(
-                std::slice::from_ref(name),
-                &self.default_tool_modifiers,
-            )
-            .contains(name)
+        if !self.uses_default_tools || !self.is_allowed_tool(name) {
+            return false;
+        }
+        let configured = self.settings_manager.get_settings().default_tools;
+        let mut active = match configured.as_deref() {
+            None => vec![name.clone()],
+            Some(entries)
+                if !entries.is_empty()
+                    && entries
+                        .iter()
+                        .all(|entry| kiana_config::settings::tools::is_tool_modifier(entry)) =>
+            {
+                kiana_config::settings::tools::apply_tool_modifiers(
+                    std::slice::from_ref(name),
+                    entries,
+                )
+            }
+            Some(entries) => {
+                if entries.contains(name) {
+                    vec![name.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        active = kiana_config::settings::tools::apply_tool_modifiers(
+            &active,
+            &self.default_tool_modifiers,
+        );
+        active.contains(name)
     }
 
     fn queue_default_tool(&self, name: &String) {
-        if self.runner().is_none() && self.is_default_tool_enabled(name) {
+        if self.runner().is_none()
+            && lock(&self.tool_registry).is_empty()
+            && self.is_default_tool_enabled(name)
+        {
             lock(&self.pending_tool_names).insert(name.clone());
         }
     }

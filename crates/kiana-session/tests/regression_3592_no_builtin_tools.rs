@@ -116,6 +116,9 @@ async fn keeps_extension_tools_active_when_builtin_defaults_are_disabled() {
         assert_eq!(
             all,
             vec![
+                "AskUserQuestion",
+                "EnterPlanMode",
+                "ExitPlanMode",
                 "bash",
                 "dynamic_tool",
                 "edit",
@@ -125,6 +128,7 @@ async fn keeps_extension_tools_active_when_builtin_defaults_are_disabled() {
                 "powershell",
                 "read",
                 "task",
+                "update_plan",
                 "write"
             ]
         );
