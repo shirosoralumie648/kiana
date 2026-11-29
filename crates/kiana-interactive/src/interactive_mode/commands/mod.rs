@@ -63,8 +63,14 @@ pub mod panels;
 pub mod permissions;
 mod plan;
 mod queue;
+#[doc(hidden)]
+pub mod release_notes;
+mod rewind;
 pub mod session;
 pub mod settings;
+mod side;
+#[doc(hidden)]
+pub mod stats;
 pub mod tasks;
 pub mod thinking;
 
@@ -206,13 +212,6 @@ pub(crate) struct SelectorCreation {
 /// 把具体组件装箱成 [`SharedComponent`]（保持同一份堆分配）。
 pub(crate) fn shared_component<T: Component + 'static>(component: T) -> SharedComponent {
     Rc::new(RefCell::new(component))
-}
-
-/// `Date.now()`（毫秒）。
-///
-/// 返回 `f64` 以对齐 TS 的 `number`；`handle_escape` 的 500 ms 双击判定依赖它。
-pub(crate) fn now_millis() -> f64 {
-    kiana_ai::model_catalog::now_epoch_millis() as f64
 }
 
 impl InteractiveMode {
@@ -729,10 +728,15 @@ impl InteractiveMode {
     /// 2. bash 正在运行：只中止 bash，不退出 bash 模式。
     /// 3. bash 模式（`is_bash_mode` 为真，由 `onChange` 与 bash 分派共同维护）：清空文本、
     ///    退出模式、更新边框色。
-    /// 4. 编辑器为空（JS `trim` 语义）：按 `doubleEscapeAction` 判定双击。两次 Escape
-    ///    间隔严格小于 500 ms 才触发；触发后把时间戳归零，避免第三次立即再次触发。
-    ///    `Tree` 打开树选择器，`Fork`（`_` 分支）打开用户消息选择器，`None` 不做任何事。
+    /// 4. 空编辑器且未压缩、未打开选择器时，按 `doubleEscapeAction` 判定双击。
+    ///    500 ms 内触发 `Tree`、`Fork` 或 `Rewind`，消耗这一次双击。 `None` 不触发。
     fn handle_escape(&mut self) {
+        use kiana_config::settings::schema::DoubleEscapeAction;
+
+        let last_escape = self.inner.borrow_mut().last_escape_time.take();
+        if self.inner.borrow().active_selector_token.is_some() {
+            return;
+        }
         if self.session().is_streaming() {
             self.restore_queued_messages_to_editor(true, None);
         } else if self.session().is_bash_running() {
@@ -741,24 +745,33 @@ impl InteractiveMode {
             self.inner.borrow().editor.set_text("");
             self.inner.borrow_mut().is_bash_mode = false;
             self.update_editor_border_color();
-        } else if js_trim(&self.inner.borrow().editor.get_text()).is_empty() {
+        } else if !self.session().is_compacting()
+            && js_trim(&self.inner.borrow().editor.get_text()).is_empty()
+        {
             let action = self.settings_manager().get_double_escape_action();
-            if action != kiana_config::settings::schema::DoubleEscapeAction::None {
-                let now = now_millis();
-                let last_escape_time = self.inner.borrow().last_escape_time;
-                if now - last_escape_time < 500.0 {
-                    match action {
-                        kiana_config::settings::schema::DoubleEscapeAction::Tree => {
-                            self.show_tree_selector(None);
-                        }
-                        _ => self.show_user_message_selector(),
-                    }
-                    self.inner.borrow_mut().last_escape_time = 0.0;
-                } else {
-                    self.inner.borrow_mut().last_escape_time = now;
+            if action == DoubleEscapeAction::None {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if last_escape.is_some_and(|last| {
+                now.duration_since(last) <= std::time::Duration::from_millis(500)
+            }) {
+                match action {
+                    DoubleEscapeAction::Tree => self.show_tree_selector(None),
+                    DoubleEscapeAction::Fork => self.show_user_message_selector(),
+                    DoubleEscapeAction::Rewind => self.show_rewind_selector(),
+                    DoubleEscapeAction::None => {}
                 }
+            } else {
+                self.inner.borrow_mut().last_escape_time = Some(now);
             }
         }
+    }
+
+    /// Exercise Escape with the same clock as the input handler.
+    #[doc(hidden)]
+    pub fn test_handle_escape(&mut self) {
+        self.handle_escape();
     }
 
     /// `cycleThinkingLevel()`：在当前模型可用的 thinking 级别里循环到下一个。
@@ -1033,6 +1046,49 @@ impl InteractiveMode {
             self.handle_session_command();
             self.clear_editor();
             return;
+        }
+        if let Some(command) = text.strip_prefix('/') {
+            let (name, args) = command
+                .split_once(is_js_whitespace)
+                .unwrap_or((command, ""));
+            let args = js_trim(args);
+            match kiana_core::slash_commands::canonical_slash_command_name(name) {
+                "rewind" => {
+                    self.clear_editor();
+                    self.handle_rewind_command(args);
+                    return;
+                }
+                "undo" => {
+                    self.clear_editor();
+                    self.handle_undo_command(args);
+                    return;
+                }
+                "side" => {
+                    self.handle_side_command(args);
+                    return;
+                }
+                "sessions" if args.split_whitespace().next() == Some("purge") => {
+                    self.clear_editor();
+                    self.handle_sessions_purge(args);
+                    return;
+                }
+                "cost" => {
+                    self.clear_editor();
+                    self.handle_cost_command(args);
+                    return;
+                }
+                "stats" => {
+                    self.clear_editor();
+                    self.handle_stats_command(args);
+                    return;
+                }
+                "release-notes" => {
+                    self.clear_editor();
+                    self.handle_release_notes_command(args);
+                    return;
+                }
+                _ => {}
+            }
         }
         // `/diff` 是 Kiana 原生新增命令（位于内建表 `session` 之后）。
         // 参数是可选路径过滤；按 UTF-16 code unit 切片，与其余命令的参数语义一致。

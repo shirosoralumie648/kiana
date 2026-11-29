@@ -1,0 +1,17 @@
+---
+source: crates/kiana-interactive/tests/stats_command.rs
+expression: output
+---
+Sessions: 3
+Messages: 6
+Tokens: 45
+Cost: $0.375
+Streak: 2 day(s) current, 2 longest
+Skipped corrupt files: 1
+Longest session: c (1 ms, 2 messages)
+Models
+  openai/small  30 tokens  $0.250
+  openai/big  15 tokens  $0.125
+Daily activity
+  1970-01-02  2 message(s)
+  1970-01-03  4 message(s)

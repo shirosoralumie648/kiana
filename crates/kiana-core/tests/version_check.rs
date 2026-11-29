@@ -66,10 +66,7 @@ impl EnvGuard {
         let agent_dir = tempfile::tempdir().unwrap();
         // SAFETY: callers hold TEST_LOCK throughout the lifetime of this guard.
         unsafe { std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir.path()) };
-        Self {
-            saved,
-            agent_dir: agent_dir,
-        }
+        Self { saved, agent_dir }
     }
 }
 

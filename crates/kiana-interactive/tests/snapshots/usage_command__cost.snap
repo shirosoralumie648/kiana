@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/usage_command.rs
+expression: "actual.join(\"\\n\")"
+---
+Cost
+Total: $0.125
+Tokens: 13 (11 input, 2 output, 0 cache read, 0 cache write)
+  anthropic/test: $0.125 (13 tokens)

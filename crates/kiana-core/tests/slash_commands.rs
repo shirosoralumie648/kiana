@@ -1,13 +1,13 @@
 //! `core/slash-commands.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
-//! `tests/fixtures/builtin_slash_commands.json` 固定全部 36 项的名称、描述、参数提示与顺序，
-//! 包括 TS 参考实现的 24 项、`config`、`doctor`、`diff`、`plan`、`memory`、`fast` 和六个 WP20 集成命令。
+//! `tests/fixtures/builtin_slash_commands.json` 固定全部 40 项的名称、描述、参数提示与顺序，
+//! 包括 TS 参考实现的 24 项、`config`、`doctor`、`diff`、`plan`、`memory`、`fast`、四个 WP14/WP19 命令和六个 WP20 集成命令。
 //!
 //! TS: `packages/coding-agent/src/core/slash-commands.ts`。
 
 use kiana_core::slash_commands::{
     BUILTIN_SLASH_COMMANDS, BuiltinSlashCommand, SlashCommandInfo, SlashCommandSource,
-    builtin_slash_commands,
+    builtin_slash_commands, canonical_slash_command_name,
 };
 use kiana_core::source_info::{SourceInfo, SourceOrigin, SourceScope};
 use serde::Deserialize;
@@ -20,7 +20,7 @@ fn builtin_table_matches_the_ts_golden_fixture() {
     let expected: Vec<BuiltinSlashCommand> =
         Vec::deserialize(kiana_json::parse(FIXTURE).expect("fixture JSON"))
             .expect("fixture is a BuiltinSlashCommand array");
-    assert_eq!(expected.len(), 36);
+    assert_eq!(expected.len(), 40);
     assert_eq!(&*BUILTIN_SLASH_COMMANDS, &expected);
     assert_eq!(builtin_slash_commands(), expected.as_slice());
 }
@@ -29,7 +29,7 @@ fn builtin_table_matches_the_ts_golden_fixture() {
 fn serialization_round_trips_the_fixture() {
     let fixture: serde_json::Value = kiana_json::parse(FIXTURE).expect("fixture");
     let serialized = serde_json::to_value(&*BUILTIN_SLASH_COMMANDS).expect("serialize");
-    assert_eq!(serialized.as_array().expect("array of commands").len(), 36);
+    assert_eq!(serialized.as_array().expect("array of commands").len(), 40);
     assert_eq!(serialized, fixture);
 }
 
@@ -117,4 +117,36 @@ fn slash_command_source_uses_the_ts_literals() {
             json!(literal)
         );
     }
+}
+
+#[test]
+fn stats_registered() {
+    let names: Vec<_> = builtin_slash_commands()
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    assert!(
+        names
+            .windows(3)
+            .any(|names| names == ["diff", "stats", "release-notes"])
+    );
+    assert!(builtin_slash_commands().iter().any(|command| {
+        command.name == "stats"
+            && command
+                .argument_hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("--json")
+    }));
+}
+
+#[test]
+fn checkpoint_alias_uses_the_rewind_entry() {
+    assert_eq!(canonical_slash_command_name("checkpoint"), "rewind");
+    assert_eq!(canonical_slash_command_name("unknown"), "unknown");
+    assert!(
+        !builtin_slash_commands()
+            .iter()
+            .any(|command| command.name == "checkpoint")
+    );
 }

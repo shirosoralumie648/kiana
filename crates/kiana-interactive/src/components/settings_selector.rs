@@ -2013,6 +2013,7 @@ impl SettingsSelectorComponent {
                     "tree".to_string(),
                     "fork".to_string(),
                     "none".to_string(),
+                    "rewind".to_string(),
                 ]),
                 submenu: None,
             },

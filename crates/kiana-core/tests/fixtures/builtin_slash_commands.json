@@ -59,9 +59,28 @@
   "description": "Show session info and stats"
  },
  {
+  "name": "rewind",
+  "description": "Rewind code or conversation to an earlier turn",
+  "argumentHint": "[list|show]"
+ },
+ {
+  "name": "undo",
+  "description": "Rewind the most recent user turn"
+ },
+ {
   "name": "diff",
   "description": "Show all workspace changes since the session baseline",
   "argumentHint": "[path]"
+ },
+ {
+  "name": "stats",
+  "description": "Show usage statistics across sessions",
+  "argumentHint": "[--days N] [--since DATE] [--until DATE] [--model MODEL] [--project PROJECT] [--no-cache] [--json]"
+ },
+ {
+  "name": "release-notes",
+  "description": "Show release notes",
+  "argumentHint": "[version|all] [--json]"
  },
  {
   "name": "ide",

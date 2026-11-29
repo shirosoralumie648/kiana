@@ -1,4 +1,4 @@
-//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（36 项，顺序即 UI 顺序）与
+//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（40 项，顺序即 UI 顺序）与
 //! `SlashCommandInfo` / `SlashCommandSource` / `BuiltinSlashCommand`。
 //!
 //! `SlashCommandInfo.sourceInfo` 是 [`crate::source_info::SourceInfo`]，`quit` 的描述含
@@ -9,8 +9,8 @@
 //!
 //! ## 逐字性
 //!
-//! 表里 36 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序）。
-//! 其中 24 项来自 TS 表，`config`、`doctor`、`diff`、`plan`、`memory`、`fast` 和下文的六个集成命令是 Kiana 原生命令。
+//! 表里 40 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序）。
+//! 其中 24 项来自 TS 表，`config`、`doctor`、`diff`、`plan`、`memory`、`fast`、`rewind`、`undo`、`stats`、`release-notes` 和下文的六个集成命令是 Kiana 原生命令。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
 //!
@@ -28,7 +28,7 @@
 //! - [`SlashCommandInfo`] 是扩展 API `getCommands()` 的返回元素；`kiana-rpc-print` 把它
 //!   再导出为 `RpcSlashCommand`，camelCase 字段名是跨进程契约。`description` 为 `None`
 //!   时整个键被省略（`skip_serializing_if`）。
-//! - 改 36 项表中任何 `name` / `description` / `argument_hint` 都会让
+//! - 改 40 项表中任何 `name` / `description` / `argument_hint` 都会让
 //!   `crates/kiana-core/tests/slash_commands.rs` 与 fixture 的逐项对比失败。
 
 use std::sync::LazyLock;
@@ -99,11 +99,12 @@ fn command_with_hint(name: &str, description: &str, hint: &str) -> BuiltinSlashC
     }
 }
 
-/// 内置斜杠命令（36 项，顺序即 UI 顺序）。TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
+/// 内置斜杠命令（40 项，顺序即 UI 顺序）。TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
 ///
 /// `/diff` 展示自会话起点以来的工作区
 /// 改动，实现在 `kiana-interactive` 的 `commands/diff.rs`，排在 `session` 之后。
-/// 六个集成命令紧接在 `diff` 后面。
+/// `rewind` 和 `undo` 紧接在 `session` 后面。
+/// `stats` 和 `release-notes` 排在 `diff` 之后、六个集成命令之前。
 /// `/config` 复用设置选择器，`/doctor` 实现在 `kiana-interactive` 的 `commands/doctor.rs`，
 /// 两者排在 `settings` 之后。`/plan` 排在 `hotkeys` 之后，`/memory` 排在 `compact`
 /// 之后，`/fast` 紧跟 `/memory`。其余条目保持 TS 顺序。
@@ -145,9 +146,25 @@ pub static BUILTIN_SLASH_COMMANDS: LazyLock<Vec<BuiltinSlashCommand>> = LazyLock
         command("name", "Set session display name"),
         command("session", "Show session info and stats"),
         command_with_hint(
+            "rewind",
+            "Rewind code or conversation to an earlier turn",
+            "[list|show]",
+        ),
+        command("undo", "Rewind the most recent user turn"),
+        command_with_hint(
             "diff",
             "Show all workspace changes since the session baseline",
             "[path]",
+        ),
+        command_with_hint(
+            "stats",
+            "Show usage statistics across sessions",
+            "[--days N] [--since DATE] [--until DATE] [--model MODEL] [--project PROJECT] [--no-cache] [--json]",
+        ),
+        command_with_hint(
+            "release-notes",
+            "Show release notes",
+            "[version|all] [--json]",
         ),
         command_with_hint(
             "ide",
@@ -203,7 +220,7 @@ pub static BUILTIN_SLASH_COMMANDS: LazyLock<Vec<BuiltinSlashCommand>> = LazyLock
             "reload",
             "Reload keybindings, extensions, skills, prompts, themes, and context files",
         ),
-        // 唯一在运行期拼描述的一项：`Quit ${APP_NAME}`（其余 35 项是固定文案）。
+        // 唯一在运行期拼描述的一项：`Quit ${APP_NAME}`（其余 39 项是固定文案）。
         command("quit", &format!("Quit {}", crate::config::APP_NAME)),
     ]
 });
@@ -216,17 +233,25 @@ pub fn builtin_slash_commands() -> &'static [BuiltinSlashCommand] {
     BUILTIN_SLASH_COMMANDS.as_slice()
 }
 
+/// Resolve aliases before dispatch without adding duplicate help entries.
+pub fn canonical_slash_command_name(name: &str) -> &str {
+    match name {
+        "checkpoint" => "rewind",
+        _ => name,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn table_has_the_36_builtin_entries_in_order() {
+    fn table_has_the_40_builtin_entries_in_order() {
         let names: Vec<&str> = builtin_slash_commands()
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names.len(), 36);
+        assert_eq!(names.len(), 40);
         assert!(
             builtin_slash_commands()
                 .iter()
@@ -249,7 +274,11 @@ mod tests {
                 "copy",
                 "name",
                 "session",
+                "rewind",
+                "undo",
                 "diff",
+                "stats",
+                "release-notes",
                 "ide",
                 "review",
                 "commit",
@@ -288,7 +317,15 @@ mod tests {
                 ("model", Some("<provider/model>")),
                 ("thinking", Some("<level>")),
                 ("bug", Some("<description>")),
+                ("rewind", Some("[list|show]")),
                 ("diff", Some("[path]")),
+                (
+                    "stats",
+                    Some(
+                        "[--days N] [--since DATE] [--until DATE] [--model MODEL] [--project PROJECT] [--no-cache] [--json]"
+                    )
+                ),
+                ("release-notes", Some("[version|all] [--json]")),
                 (
                     "ide",
                     Some("status [--json] | connect | disconnect | reconnect")

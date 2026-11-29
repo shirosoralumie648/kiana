@@ -965,3 +965,207 @@ fn tree_filter_mode(
         TreeFilterMode::All => crate::components::tree_selector::FilterMode::All,
     }
 }
+
+pub(crate) fn format_cost_lines(
+    summary: &kiana_session_core::usage_summary::UsageSummary,
+) -> Vec<String> {
+    let fixed = kiana_ai::model_catalog::js_to_fixed;
+    let mut lines = vec![
+        "Cost".to_owned(),
+        format!("Total: ${}", fixed(summary.total_cost_usd, 3)),
+        format!(
+            "Tokens: {} ({} input, {} output, {} cache read, {} cache write)",
+            format_tokens(summary.total_tokens),
+            format_tokens(summary.input_tokens),
+            format_tokens(summary.output_tokens),
+            format_tokens(summary.cache_read_tokens),
+            format_tokens(summary.cache_write_tokens),
+        ),
+    ];
+    lines.extend(summary.models.iter().map(|entry| {
+        format!(
+            "  {}: ${} ({} tokens)",
+            entry.model,
+            fixed(entry.cost_usd, 3),
+            format_tokens(number_to_u64(entry.tokens))
+        )
+    }));
+    if summary.cache_waste_cost > 0.0 {
+        lines.push(format!(
+            "Cache Re-billed: ${}",
+            fixed(summary.cache_waste_cost, 3)
+        ));
+    }
+    if let Some(remaining) = summary.budget_remaining {
+        lines.push(format!("Budget remaining: ${}", fixed(remaining, 3)));
+    }
+    lines
+}
+
+impl InteractiveMode {
+    pub(super) fn handle_cost_command(&mut self, args: &str) {
+        if !args.is_empty() {
+            self.show_warning("Usage: /cost");
+            return;
+        }
+        let lines = format_cost_lines(&self.usage_summary());
+        let chat = Rc::clone(&self.inner.borrow().chat_container);
+        {
+            let mut chat = chat.borrow_mut();
+            chat.add_child(Box::new(Spacer::new()));
+            chat.add_child(Box::new(ThemedText::with_padding(
+                Box::new(move || {
+                    lines
+                        .iter()
+                        .map(|line| fg(ThemeColor::Dim, line))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }),
+                1,
+                0,
+            )));
+        }
+        self.request_render();
+    }
+
+    fn usage_summary(&self) -> kiana_session_core::usage_summary::UsageSummary {
+        let session = self.session();
+        let budget_remaining = session.agent().budget().and_then(|handle| {
+            kiana_agent_core::budget::with_budget(&handle, |budget| {
+                budget
+                    .config()
+                    .max_cost_usd
+                    .filter(|_| !budget.cost_unknown())
+                    .map(|maximum| (maximum - budget.cost_usd()).max(0.0))
+            })
+        });
+        kiana_session_core::usage_summary::UsageSummary::from_entries(
+            &self.session_manager().get_entries(),
+            &RuntimePriceSource(session.model_runtime()),
+            budget_remaining,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn test_usage_summary(&self) -> kiana_session_core::usage_summary::UsageSummary {
+        self.usage_summary()
+    }
+
+    pub(super) fn handle_sessions_purge(&mut self, args: &str) {
+        use kiana_session_core::session_retention::SessionRetentionSettings;
+
+        let args: Vec<_> = args.split_whitespace().collect();
+        let override_dry_run = match args.as_slice() {
+            ["purge"] => None,
+            ["purge", "--apply"] => Some(false),
+            ["purge", "--dry-run"] => Some(true),
+            _ => {
+                self.show_warning("Usage: /sessions purge [--apply|--dry-run]");
+                return;
+            }
+        };
+        let settings = self.settings_manager();
+        let configured = settings.get_session_retention_settings();
+        let retention = SessionRetentionSettings {
+            cleanup_period_days: configured.cleanup_period_days,
+            max_sessions_per_project: configured.max_sessions_per_project,
+            dry_run: override_dry_run.unwrap_or(configured.dry_run),
+            trash_first: configured.trash_first,
+            keep_named: configured.keep_named,
+        };
+        let sessions_dir = settings.agent_dir().join("sessions");
+        let weak = self.downgrade();
+        tokio::task::spawn_local(async move {
+            if let Some(inner) = weak.upgrade() {
+                InteractiveMode { inner }.run_sessions_purge(&sessions_dir, &retention);
+            }
+        });
+    }
+
+    fn run_sessions_purge(
+        &mut self,
+        sessions: &std::path::Path,
+        retention: &kiana_session_core::session_retention::SessionRetentionSettings,
+    ) {
+        use kiana_session_core::session_maintenance::{
+            MaintenanceError, apply_session_retention_with_cancel,
+            plan_session_retention_with_cancel,
+        };
+        use kiana_tui::tui::TuiInputListenerResult;
+        use tokio_util::sync::CancellationToken;
+
+        let cancel = CancellationToken::new();
+        let mut ui = self.inner.borrow().ui.clone();
+        let listener = ui.add_input_listener(Box::new({
+            let cancel = cancel.clone();
+            move |data| {
+                let keys = kiana_tui::keybindings::get_keybindings();
+                if keys.matches(data, "tui.select.cancel") || keys.matches(data, "app.clear") {
+                    cancel.cancel();
+                }
+                Some(TuiInputListenerResult {
+                    consume: Some(true),
+                    data: None,
+                })
+            }
+        }));
+        self.show_panel_text("Scanning session retention. Press Esc to cancel.");
+
+        // The retention engine is synchronous. Pump terminal input between its
+        // filesystem operations so Escape can cancel on the same LocalSet.
+        let last_poll = std::cell::Cell::new(None::<std::time::Instant>);
+        let ui_for_poll = std::cell::RefCell::new(ui.clone());
+        let check_cancel = || {
+            if last_poll
+                .get()
+                .is_none_or(|time| time.elapsed() >= std::time::Duration::from_millis(10))
+            {
+                last_poll.set(Some(std::time::Instant::now()));
+                ui_for_poll.borrow_mut().pump_events();
+            }
+            cancel.is_cancelled()
+        };
+        let session = self.session();
+        let mut active = std::collections::HashSet::from([session.session_id()]);
+        if let Some(side) = session.side_session_state() {
+            active.insert(side.parent_session_id);
+        }
+        let result = plan_session_retention_with_cancel(
+            sessions,
+            retention,
+            now_epoch_millis(),
+            &active,
+            check_cancel,
+        )
+        .and_then(|plan| {
+            let summary =
+                apply_session_retention_with_cancel(sessions, &plan, retention, check_cancel)?;
+            Ok((plan.disabled, summary))
+        });
+
+        ui.remove_input_listener(listener);
+        match result {
+            Ok((true, _)) => self.show_panel_text("Session retention is disabled."),
+            Ok((_, summary)) if summary.cancelled => self.show_panel_text(&format!(
+                "Session purge cancelled. Moved {} of {} candidate(s).", summary.removed, summary.planned
+            )),
+            Ok((_, summary)) if retention.dry_run => self.show_panel_text(&format!(
+                "Session purge dry run. {} candidate(s). Use /sessions purge --apply to proceed.", summary.planned
+            )),
+            Ok((_, summary)) => self.show_panel_text(&format!(
+                "Session purge completed. Moved {} of {} candidate(s). Skipped {} busy and {} changed.",
+                summary.removed, summary.planned, summary.skipped_busy, summary.skipped_changed
+            )),
+            Err(MaintenanceError::Busy(_)) => self.show_panel_text("Session purge skipped. Another maintenance run holds the lock."),
+            Err(MaintenanceError::Cancelled) => self.show_panel_text("Session purge cancelled. Moved 0 sessions."),
+            Err(error) => self.show_error(&error.to_string()),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn test_format_cost_lines(
+    summary: &kiana_session_core::usage_summary::UsageSummary,
+) -> Vec<String> {
+    format_cost_lines(summary)
+}

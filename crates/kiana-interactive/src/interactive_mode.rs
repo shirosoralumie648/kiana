@@ -171,6 +171,9 @@ pub mod render;
 pub mod render_core_host;
 pub mod resources;
 pub mod session;
+mod side_state;
+#[doc(hidden)]
+pub mod update_prompt;
 
 // ---------------------------------------------------------------------------
 // 模块级类型与常量（TS 210–452 行）
@@ -998,7 +1001,8 @@ pub(crate) struct InteractiveModeInner {
     pub(crate) transcript_translator: Rc<RefCell<Translator>>,
     pub(crate) empty_state_visible: Rc<Cell<bool>>,
     pub(crate) last_sigint_time: f64,
-    pub(crate) last_escape_time: f64,
+    pub(crate) last_escape_time: Option<tokio::time::Instant>,
+    pub(crate) side_ui: Option<side_state::SideUiState>,
     pub(crate) changelog_markdown: Option<String>,
     pub(crate) startup_notices_shown: bool,
     pub(crate) anthropic_subscription_warning_shown: bool,
@@ -1159,6 +1163,43 @@ fn current_process_cwd() -> String {
     std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".to_string())
+}
+
+/// Serialize first-install reports across processes and publish the stamp only
+/// once the server accepts the report.
+async fn report_install_once<F: Future<Output = bool>>(
+    agent_dir: &std::path::Path,
+    version: &str,
+    send: impl FnOnce() -> F,
+) {
+    use std::io::Write;
+
+    let stamp = agent_dir.join(".install-telemetry-sent");
+    let sent = || std::fs::read_to_string(&stamp).is_ok_and(|value| value.trim_end() == version);
+    if sent() || std::fs::create_dir_all(agent_dir).is_err() {
+        return;
+    }
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(agent_dir.join(".install-telemetry.lock"))
+    else {
+        return;
+    };
+    if lock.try_lock().is_err() || sent() {
+        return;
+    }
+    if send().await
+        && let Ok(mut file) = tempfile::NamedTempFile::new_in(agent_dir)
+        && file
+            .write_all(version.as_bytes())
+            .and_then(|()| file.as_file().sync_all())
+            .is_ok()
+    {
+        let _ = file.persist(stamp);
+    }
 }
 
 /// `encodeURIComponent(value)`。
@@ -1872,7 +1913,8 @@ impl InteractiveMode {
             transcript_translator,
             empty_state_visible: Rc::new(Cell::new(false)),
             last_sigint_time: 0.0,
-            last_escape_time: 0.0,
+            last_escape_time: None,
+            side_ui: None,
             changelog_markdown: None,
             startup_notices_shown: false,
             anthropic_subscription_warning_shown: false,
@@ -2362,6 +2404,21 @@ impl InteractiveMode {
         )
     }
 
+    const EXTRA_INTERACTIVE_COMMANDS: &[(&str, &str, Option<&str>)] = &[
+        ("queue", "Edit or delete individual queued messages", None),
+        ("cost", "Show session usage and cost", None),
+        (
+            "side",
+            "Open, discard, or save a tool-free side conversation",
+            Some("[exit|save]"),
+        ),
+        (
+            "sessions",
+            "Preview or apply session retention",
+            Some("purge [--apply|--dry-run]"),
+        ),
+    ];
+
     /// `getBuiltInCommandConflictDiagnostics(extensionRunner)`。
     ///
     /// 把与内置斜杠命令重名的扩展命令转成 `Warning` 级资源诊断：扩展命令没有别名时
@@ -2379,12 +2436,18 @@ impl InteractiveMode {
                     .iter()
                     .map(|command| command.name.to_string()),
             )
-            .chain(std::iter::once("queue".to_owned()))
+            .chain(
+                Self::EXTRA_INTERACTIVE_COMMANDS
+                    .iter()
+                    .map(|(name, _, _)| (*name).to_owned()),
+            )
             .collect();
         extension_runner
             .get_registered_commands()
             .into_iter()
-            .filter(|command| builtin_names.contains(&command.name))
+            .filter(|command| {
+                builtin_names.contains(kiana_core::slash_commands::canonical_slash_command_name(&command.name))
+            })
             .map(|command| {
                 let message = if command.invocation_name == command.name {
                     format!(
@@ -2454,10 +2517,16 @@ impl InteractiveMode {
             },
         ));
 
-        slash_commands.push(SlashCommand::new("queue").with_description(description(
-            "queue",
-            "Edit or delete individual queued messages",
-        )));
+        slash_commands.extend(Self::EXTRA_INTERACTIVE_COMMANDS.iter().map(
+            |&(name, fallback, hint)| {
+                let mut slash =
+                    SlashCommand::new(name).with_description(description(name, fallback));
+                if let Some(hint) = hint {
+                    slash = slash.with_argument_hint(hint);
+                }
+                slash
+            },
+        ));
 
         // `/model <prefix>`
         if let Some(model_command) = slash_commands.iter_mut().find(|c| c.name == "model") {
@@ -2576,7 +2645,11 @@ impl InteractiveMode {
         let extension_commands: Vec<SlashCommand> = extension_runner
             .get_registered_commands()
             .into_iter()
-            .filter(|command| !builtin_command_names.contains(&command.name))
+            .filter(|command| {
+                !builtin_command_names.contains(
+                    kiana_core::slash_commands::canonical_slash_command_name(&command.name),
+                )
+            })
             .map(|command| {
                 let mut slash = SlashCommand::new(command.invocation_name.clone());
                 // TS 无条件调用 `prefixAutocompleteDescription(cmd.description, cmd.sourceInfo)`：
@@ -3018,6 +3091,7 @@ impl InteractiveMode {
         self.register_signal_handlers();
         let changelog = self.get_changelog_for_display();
         self.inner.borrow_mut().changelog_markdown = changelog;
+        self.report_install_telemetry(VERSION);
 
         // 2. Model scope（`--models` 时打印到 stdout）
         let scoped_models: Vec<ScopedModel> = self.session().scoped_models();
@@ -3366,8 +3440,8 @@ impl InteractiveMode {
             });
         }
 
-        // 版本检查
-        {
+        // The core version check handles offline policy, source builds, and its 20 h cache.
+        if self.settings_manager().get_updates_settings().check != Some(false) {
             let version = self.inner.borrow().version.clone();
             let weak = self.downgrade();
             tokio::task::spawn_local(async move {
@@ -3375,7 +3449,7 @@ impl InteractiveMode {
                 if let Some(release) = release
                     && let Some(inner) = weak.upgrade()
                 {
-                    InteractiveMode { inner }.show_new_version_notification(release);
+                    InteractiveMode { inner }.show_update_prompt(&version, release);
                 }
             });
         }
@@ -3618,7 +3692,7 @@ impl InteractiveMode {
     /// 只在会话还没有任何消息时可能返回内容（恢复已有会话不展示 changelog）。返回 `None`
     /// 的两种情况：设置里没有记录过版本（全新安装），或没有比记录版本更新的条目。
     ///
-    /// **有副作用**：前一种情况会把当前版本写回设置并触发一次安装遥测（fire-and-forget）；
+    /// **有副作用**：前一种情况会把当前版本写回设置；
     /// 后一种情况只返回 `None`，不写设置也不上报。因此同一版本的后续启动不会再返回内容。
     pub(crate) fn get_changelog_for_display(&self) -> Option<String> {
         let session = self.session();
@@ -3630,9 +3704,8 @@ impl InteractiveMode {
         let changelog_path = get_changelog_path();
         let entries = parse_changelog(&changelog_path);
         let Some(last_version) = last_version.filter(|version| !version.is_empty()) else {
-            // 全新安装：记录版本、发送遥测、不显示 changelog
+            // 全新安装：记录版本，不显示 changelog
             settings_manager.set_last_changelog_version(VERSION.to_string());
-            self.report_install_telemetry(VERSION);
             return None;
         };
         let new_entries = get_new_entries(&entries, &last_version);
@@ -3640,7 +3713,6 @@ impl InteractiveMode {
             return None;
         }
         settings_manager.set_last_changelog_version(VERSION.to_string());
-        self.report_install_telemetry(VERSION);
         Some(
             new_entries
                 .iter()
@@ -3650,30 +3722,32 @@ impl InteractiveMode {
         )
     }
 
-    /// `reportInstallTelemetry(version)`（fire-and-forget）。
-    ///
-    /// 不发送的情况：`KIANA_OFFLINE` 为真、设置里关闭了安装遥测，或取不到
-    /// `api/report-install` 的基址。请求在 `spawn_local` 里发出，5 秒超时，响应被丢弃。
+    /// Record one successful report per installed version, independently of changelog display.
     pub(crate) fn report_install_telemetry(&self, version: &str) {
-        if env_is_truthy("KIANA_OFFLINE") {
-            return;
-        }
-        if !kiana_config::defaults::is_install_telemetry_enabled(&self.settings_manager()) {
+        let settings = self.settings_manager();
+        if env_is_truthy("KIANA_OFFLINE")
+            || !kiana_config::defaults::is_install_telemetry_enabled(&settings)
+        {
             return;
         }
         let Some(report_url) = kiana_core::config::get_api_url("api/report-install") else {
             return;
         };
-        let url = format!("{report_url}?version={}", encode_uri_component(version));
-        let user_agent = kiana_core::changelog::get_kiana_user_agent(version);
+        let agent_dir = settings.agent_dir();
+        let version = version.to_owned();
+        let url = format!("{report_url}?version={}", encode_uri_component(&version));
+        let user_agent = kiana_core::changelog::get_kiana_user_agent(&version);
         tokio::task::spawn_local(async move {
-            let client = shared_http_client();
-            let _ = client
-                .get(url)
-                .header("User-Agent", user_agent)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await;
+            report_install_once(&agent_dir, &version, || async {
+                shared_http_client()
+                    .get(url)
+                    .header("User-Agent", user_agent)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+            })
+            .await;
         });
     }
 
@@ -4052,6 +4126,23 @@ mod tests {
     }
 
     /// `interactive-mode-bug-report-hint.test.ts` case 2。
+    #[tokio::test(flavor = "current_thread")]
+    async fn install_reporting_retries_failure_and_stamps_success_per_version() {
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let stamp = agent_dir.path().join(".install-telemetry-sent");
+
+        super::report_install_once(agent_dir.path(), "1.2.9", || async { false }).await;
+        assert!(!stamp.exists());
+        super::report_install_once(agent_dir.path(), "1.2.9", || async { true }).await;
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "1.2.9");
+        super::report_install_once(agent_dir.path(), "1.2.9", || async {
+            panic!("the stamped release must not be reported again")
+        })
+        .await;
+        super::report_install_once(agent_dir.path(), "1.2.10", || async { true }).await;
+        assert_eq!(std::fs::read_to_string(stamp).unwrap(), "1.2.10");
+    }
+
     #[test]
     fn does_not_suggest_reports_for_retryable_provider_failures() {
         let failures = [

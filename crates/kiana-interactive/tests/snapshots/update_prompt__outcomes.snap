@@ -1,0 +1,7 @@
+---
+source: crates/kiana-interactive/tests/update_prompt.rs
+expression: "test_update_prompt_outcomes(dir.path(), version).unwrap()"
+---
+Update now → Update("1.2.10")
+Not now → Later
+Don't remind → Dismiss("1.2.10")

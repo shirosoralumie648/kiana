@@ -1654,6 +1654,16 @@ impl InteractiveMode {
         self.request_render();
     }
 
+    /// Refresh transcript state when entering or leaving a side conversation.
+    pub(crate) fn render_side_session_state(&mut self) {
+        self.inner.borrow_mut().render_core_host.clear();
+        self.rebuild_chat_from_messages();
+        self.refresh_todo_panel();
+        self.update_terminal_title();
+        self.update_editor_border_color();
+        self.request_render();
+    }
+
     /// `rebuildChatFromMessages()`。
     ///
     /// “整体替换”语义的实现样板：先 `clear()` 聊天容器，再按上下文条目重建。

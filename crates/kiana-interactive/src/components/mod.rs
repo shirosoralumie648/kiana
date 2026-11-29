@@ -50,6 +50,7 @@ pub mod oauth_selector;
 pub(crate) mod panel_opening;
 pub mod permissions_dialog;
 pub mod radius_login_selector;
+pub mod rewind_selector;
 pub mod scoped_models_selector;
 pub mod session_selector;
 pub mod session_selector_search;

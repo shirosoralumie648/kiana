@@ -1,0 +1,17 @@
+---
+source: crates/kiana-interactive/tests/release_notes_command.rs
+expression: "format!(\"Current\\n{current}\\n\\nAll\\n{}\", run(\"all\"))"
+---
+Current
+## 1.2.10 - 2026-11-20
+
+Current release.
+
+All
+## 1.2.9
+
+Earlier release.
+
+## 1.2.10 - 2026-11-20
+
+Current release.
