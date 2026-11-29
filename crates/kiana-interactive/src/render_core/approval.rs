@@ -30,8 +30,12 @@
 //! `riskLevel/explanation/reasoning/risk` 结构；交互结果参考第 1 周已落地的
 //! `ApprovalDecision`。没有复制其代码。
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use kiana_core::artifact_store::redact_secrets;
+use kiana_session::work_d4::Decision;
 use kiana_tui::text::{truncate_to_width, wrap_text_with_ansi};
 use kiana_tui::tui::Component;
 
@@ -220,6 +224,177 @@ impl ApprovalRequest {
     }
 }
 
+/// 已提交的 Work 审批在界面上需要的最小上下文。
+#[derive(Clone)]
+pub struct WorkApprovalMetadata {
+    pub work_uid: String,
+    pub run_id: String,
+    pub decision_seq: u64,
+    pub binding_digest: String,
+    pub effect_summary: String,
+    pub trust_label: String,
+    pub egress_target: Option<String>,
+}
+
+/// Work 卡片仅接收宿主生成的摘要和危险标记。
+#[derive(Clone)]
+pub struct WorkApprovalRequest {
+    pub metadata: WorkApprovalMetadata,
+    pub dangerous: bool,
+}
+
+/// 卡片展示时捕获的决定绑定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkApprovalBinding {
+    pub work_uid: String,
+    pub run_id: String,
+    pub decision_seq: u64,
+    pub binding_digest: String,
+}
+
+impl From<&WorkApprovalMetadata> for WorkApprovalBinding {
+    fn from(metadata: &WorkApprovalMetadata) -> Self {
+        Self {
+            work_uid: metadata.work_uid.clone(),
+            run_id: metadata.run_id.clone(),
+            decision_seq: metadata.decision_seq,
+            binding_digest: metadata.binding_digest.clone(),
+        }
+    }
+}
+
+/// Work 审批的本地收据，供调用者提交相应的决定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkApprovalReceipt {
+    pub binding: WorkApprovalBinding,
+    pub decision: Decision,
+}
+
+/// Work 卡片沿用一次性批准选项和现有卡片的渲染方式。
+#[derive(Clone, Debug)]
+pub struct WorkApprovalCard(ApprovalCard);
+
+impl WorkApprovalCard {
+    pub fn render_lines(&self, width: usize) -> Vec<String> {
+        self.0.render_lines(width)
+    }
+
+    pub fn focused_suggestion(&self) -> Option<&ApprovalSuggestion> {
+        self.0.focused_suggestion()
+    }
+
+    pub fn handle_key(&mut self, key: ApprovalKey) -> ApprovalOutcome {
+        if self.0.dangerous && key == ApprovalKey::Enter {
+            return ApprovalOutcome::Ignored;
+        }
+        self.0.handle_key(key)
+    }
+
+    pub fn confirm_dangerous(&self) -> Option<ApprovalDecision> {
+        self.0.confirm_dangerous()
+    }
+}
+
+/// 用户只能决定队首；宿主可按原绑定移除已取消或过期的任意卡片。
+#[derive(Default)]
+pub struct WorkApprovalQueue {
+    pending: VecDeque<(WorkApprovalBinding, WorkApprovalCard)>,
+}
+
+impl WorkApprovalQueue {
+    pub fn push(&mut self, request: &WorkApprovalRequest, translator: &Translator) {
+        let binding = WorkApprovalBinding::from(&request.metadata);
+        if !self.pending.iter().any(|(queued, _)| *queued == binding) {
+            self.pending.push_back((
+                binding,
+                ApprovalCard::build_work_localized(request, translator),
+            ));
+        }
+    }
+
+    pub fn front(&self) -> Option<(&WorkApprovalBinding, &WorkApprovalCard)> {
+        self.pending.front().map(|(binding, card)| (binding, card))
+    }
+
+    pub fn handle_key(
+        &mut self,
+        binding: &WorkApprovalBinding,
+        key: ApprovalKey,
+    ) -> ApprovalOutcome {
+        match self.pending.front_mut() {
+            Some((front, card)) if front == binding => card.handle_key(key),
+            _ => ApprovalOutcome::Ignored,
+        }
+    }
+
+    pub fn resolve(
+        &mut self,
+        binding: &WorkApprovalBinding,
+        decision: Decision,
+    ) -> Option<WorkApprovalReceipt> {
+        let (binding, _) = match decision {
+            Decision::ApproveOnce | Decision::Deny => {
+                self.pending.front().filter(|(front, _)| front == binding)?;
+                self.pending.pop_front()?
+            }
+            Decision::Expire | Decision::Cancel => {
+                let index = self
+                    .pending
+                    .iter()
+                    .position(|(queued, _)| queued == binding)?;
+                self.pending.remove(index)?
+            }
+        };
+        Some(WorkApprovalReceipt { binding, decision })
+    }
+}
+
+fn work_approval_text(text: &str) -> String {
+    static SENSITIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?ix)
+            \b(?:[\w-]*(?:authorization|cookie)|bearer)\b
+            | \b[\w-]*(?:token|secret|password|passwd|credentials?|(?:api|private|access)[-_]?key)["']?\s*[:=/]
+            | (?:--|[?&])[\w-]*(?:token|secret|password|credentials?|key)\b
+            | \b(?:github_pat_|gh[ours]_)[a-z0-9_]{16,}\b
+            | ://[^\s/]*@ | ://[^\s]*[?\x23]
+            "#,
+        )
+        .expect("valid Work approval redaction pattern")
+    });
+    let (redacted, changed) = redact_secrets(text);
+    if changed || SENSITIVE.is_match(text) || text.chars().any(char::is_control) {
+        "[REDACTED]".to_string()
+    } else {
+        redacted
+    }
+}
+
+fn work_egress_target(target: &str) -> Option<String> {
+    let url = if target.contains("://") {
+        url::Url::parse(target).ok()?
+    } else {
+        url::Url::parse(&format!("https://{target}")).ok()?
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let path = url.path();
+    // 百分号编码可能隐藏凭据字段，只展示可直接检查的路径。
+    let path = work_approval_text(path);
+    let path = if path.contains('%') || path == "[REDACTED]" {
+        "/[REDACTED]"
+    } else {
+        &path
+    };
+    Some(format!("{}{path}", work_approval_text(&authority)))
+}
+
 /// `approval.*` 语言包驱动的建议列表（顺序与 [`ApprovalRequest::suggestions`] 一致）。
 fn localized_suggestions(
     request: &ApprovalRequest,
@@ -355,6 +530,34 @@ impl ApprovalCard {
         card.suggestions = localized_suggestions(request, translator);
         card.translator = Some(translator.clone());
         card
+    }
+
+    /// 从经提交的 Work 摘要构造一次性审批卡片。
+    pub fn build_work_localized(
+        request: &WorkApprovalRequest,
+        translator: &Translator,
+    ) -> WorkApprovalCard {
+        let options = ApprovalRequest::new("Work approval", serde_json::Value::Null)
+            .with_always_scopes(Vec::new())
+            .with_dangerous(request.dangerous);
+        let mut card = Self::build_localized(&options, translator);
+        let metadata = &request.metadata;
+        card.title = "Work approval".to_string();
+        card.body = vec![
+            format!("Work: {}", work_approval_text(&metadata.work_uid)),
+            format!("Run: {}", work_approval_text(&metadata.run_id)),
+            format!("Decision sequence: {}", metadata.decision_seq),
+            format!("Trust: {}", work_approval_text(&metadata.trust_label)),
+            format!("Effect: {}", work_approval_text(&metadata.effect_summary)),
+        ];
+        if let Some(target) = metadata
+            .egress_target
+            .as_deref()
+            .and_then(work_egress_target)
+        {
+            card.body.push(format!("Egress: {target}"));
+        }
+        WorkApprovalCard(card)
     }
 
     /// 用新的翻译器重译固定文案（标题/原因/风险/建议标签）。

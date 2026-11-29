@@ -2123,13 +2123,16 @@ fn work_d1_e2e_rpc_until(
     }
 }
 
-fn work_d1_e2e_rpc_call(rpc: &mut RpcProcess, command: serde_json::Value) -> serde_json::Value {
+fn work_d1_e2e_rpc_response(rpc: &mut RpcProcess, command: serde_json::Value) -> serde_json::Value {
     let id = command["id"].clone();
     let stdin = rpc.stdin.as_mut().expect("rpc stdin is open");
     writeln!(stdin, "{}", kiana_json::stringify(&command)).expect("write RPC command");
     stdin.flush().expect("flush RPC command");
-    let response =
-        work_d1_e2e_rpc_until(rpc, |line| line["type"] == "response" && line["id"] == id);
+    work_d1_e2e_rpc_until(rpc, |line| line["type"] == "response" && line["id"] == id)
+}
+
+fn work_d1_e2e_rpc_call(rpc: &mut RpcProcess, command: serde_json::Value) -> serde_json::Value {
+    let response = work_d1_e2e_rpc_response(rpc, command);
     assert_eq!(response["success"], true, "{response}");
     response["data"].clone()
 }
@@ -2882,6 +2885,13 @@ fn work_d1_e2e_06_rpc_approval_gates_execution_once_on_same_run() {
     work_d1_e2e_print(&workspace, "/work use 1");
 
     let mut rpc = work_d1_e2e_rpc(&workspace);
+    let cap = work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({
+            "type": "work.approval_capability", "id": "cap", "interactive": true
+        }),
+    );
+    assert_eq!(cap["interactiveApproval"], true);
     let output = workspace.project().join("work-d1-approved.txt");
     work_d1_e2e_rpc_call(
         &mut rpc,
@@ -2937,13 +2947,14 @@ fn work_d1_e2e_06_rpc_approval_gates_execution_once_on_same_run() {
         "approved\n"
     );
 
-    let repeated = work_d1_e2e_rpc_call(
+    let repeated = work_d1_e2e_rpc_response(
         &mut rpc,
         json!({
             "type": "work.approve", "id": "approve-again", "approvalId": approval_id
         }),
     );
-    assert_eq!(repeated["runId"], run_id);
+    assert_eq!(repeated["success"], false, "{repeated}");
+    assert_eq!(repeated["error"], "Approval is no longer pending");
     let exit = rpc.shutdown();
     assert_eq!(exit, 0);
     assert_eq!(std::fs::read_to_string(output).unwrap(), "approved\n");
@@ -3262,4 +3273,772 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
             verified.code, rejected.code, digest.0
         );
     }
+}
+
+const WORK_D3_E2E_CLAUSE: &str = "integer-domain";
+const WORK_D3_E2E_CRITERION: &str = "Zero is valid.";
+const WORK_D3_E2E_CHECK: &str = "value.positive";
+
+struct WorkD3E2eOracle;
+
+impl WorkD3E2eOracle {
+    fn check(
+        workspace: &kiana_session::work_d3::workspace::MaterializedWorkspace,
+        input: &Path,
+    ) -> bool {
+        let protected = workspace.root().join("tests/minimum.txt");
+        assert!(
+            std::fs::metadata(&protected)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        let number = |path: &Path| {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap()
+        };
+        number(input) >= number(&protected)
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl kiana_session::work_d3::verifier::HostSuiteRunner for WorkD3E2eOracle {
+    async fn run(
+        &self,
+        workspace: &kiana_session::work_d3::workspace::MaterializedWorkspace,
+        suite: &kiana_session::work_d3::workspace::TestSuiteManifest,
+        _environment: &kiana_session::work_d3::workspace::EnvironmentFingerprint,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<
+        kiana_session::work_d3::verifier::RawSuiteExecution,
+        kiana_session::work_d3::VerifierError,
+    > {
+        use kiana_session::work_d3::verifier::{RawSuiteExecution, SuiteExitClassification};
+        assert!(!cancel.is_cancelled());
+        assert_eq!(suite.trusted_command, ["fixture-minimum-oracle"]);
+        let passed = Self::check(workspace, &workspace.root().join("value.txt"));
+        Ok(RawSuiteExecution {
+            exit_code: Some(i32::from(!passed)),
+            exit_classification: SuiteExitClassification::Exited,
+            observed_check_ids: vec![WORK_D3_E2E_CHECK.into()],
+            stdout_stderr_log: format!("Protected minimum check: {passed}\n").into_bytes(),
+        })
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl kiana_session::work_d3::verifier::ConflictReproducer for WorkD3E2eOracle {
+    async fn reproduce(
+        &self,
+        request: &kiana_session::work_d3::VerificationRequest,
+        spec: &kiana_session::work_d3::workspace::FrozenSpec,
+        _suite: &kiana_session::work_d3::workspace::TestSuiteManifest,
+        _witness: &kiana_session::work_d3::SuiteRunEvidence,
+        workspace: &kiana_session::work_d3::workspace::MaterializedWorkspace,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<
+        Option<kiana_session::work_d3::verifier::ConflictReproduction>,
+        kiana_session::work_d3::VerifierError,
+    > {
+        use kiana_session::work_d0::verification::ConflictEvidence;
+        use kiana_session::work_d0::{ClauseId, Digest, EvidenceRef};
+        use kiana_session::work_d3::verifier::ConflictReproduction;
+
+        assert!(!cancel.is_cancelled());
+        let clause_id = ClauseId::new(WORK_D3_E2E_CLAUSE).unwrap();
+        let expected = &spec.clauses[&clause_id];
+        assert_eq!(expected, WORK_D3_E2E_CRITERION);
+        let control = workspace.tmp_dir().join("control.txt");
+        std::fs::write(&control, "0\n").unwrap();
+        if Self::check(workspace, &control) {
+            return Ok(None);
+        }
+        let repro_log = b"Independent reproduction: protected minimum rejected zero.\n".to_vec();
+        let sha256 = Digest::from_bytes(&repro_log);
+        Ok(Some(ConflictReproduction {
+            conflict: ConflictEvidence {
+                intent_revision: request.intent,
+                clause_id,
+                test_id: WORK_D3_E2E_CHECK.into(),
+                expected_behavior: expected.clone(),
+                observed_behavior: "Protected minimum rejects zero.".into(),
+                repro_evidence: EvidenceRef {
+                    id: format!("sha256:{sha256}"),
+                    work: request.work.clone(),
+                    sha256,
+                    byte_len: repro_log.len() as u64,
+                    media_type: Some("text/plain".into()),
+                },
+            },
+            repro_log,
+        }))
+    }
+}
+
+#[test]
+fn work_d3_e2e_independent_verify_forbids_unverified_accept_and_audits_manual_override() {
+    use std::collections::BTreeMap;
+
+    use kiana_session::subagent::work_store::WorkLifecycle;
+    use kiana_session::work_d0::verification::VerificationOutcome;
+    use kiana_session::work_d0::{
+        CandidateRevision, ClauseId, IntentRevision, WorkRevision, WorkUid, canonical_json_string,
+    };
+    use kiana_session::work_d3::composite::{CompositeAcceptanceEngine, compute_composite_digest};
+    use kiana_session::work_d3::verifier::{
+        ConflictGate, IndependentHostVerifier, VerificationInputs, verify_receipt_provenance,
+    };
+    use kiana_session::work_d3::workspace::{
+        ArtifactBlobs, ArtifactEntry, BaseFiles, EnvironmentFingerprint, FrozenManifest,
+        FrozenSpec, TestSuiteManifest, baseline_digest,
+    };
+    use kiana_session::work_d3::{
+        AcceptanceProjection, CompositeRevision, IndependentVerifier, ValidatedVerdict,
+        VerificationRequest, VerifierProfileDigest, WorkspaceDigest,
+    };
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    let workspace = Workspace::with_provider(MockProvider::default());
+    let candidate_path = workspace.project().join("value.txt");
+    std::fs::write(&candidate_path, "0\n").unwrap();
+    work_d1_e2e_print(
+        &workspace,
+        &format!("/work create Verify the submitted value --accept {WORK_D3_E2E_CRITERION}"),
+    );
+    let submitted = work_d1_e2e_print(&workspace, "/work submit 1");
+    assert!(
+        submitted.stdout.contains("submitted"),
+        "{}",
+        submitted.stdout
+    );
+    let verified = work_d1_e2e_print(&workspace, "/work verify 1");
+    assert!(
+        verified.stdout.contains("Work 1: unverified"),
+        "{}",
+        verified.stdout
+    );
+
+    let refused = workspace.run(&["--print", "--model", "e2e/e2e-model", "/work accept 1"]);
+    assert_ne!(refused.code, 0, "{}", refused.stdout);
+    assert!(
+        refused.stderr.contains("verification: unverified"),
+        "{}",
+        refused.stderr
+    );
+    let headers = work_d1_e2e_headers(&workspace);
+    assert_eq!(headers.len(), 1);
+    let submitted = &headers[0];
+    assert_eq!(submitted.state, WorkLifecycle::Submitted);
+    assert_eq!(submitted.acceptance_criteria, [WORK_D3_E2E_CRITERION]);
+    assert_eq!(
+        plan_facts(&read_main_session(&workspace), "kiana.work.user_acceptance").count(),
+        0
+    );
+
+    // 独立验收冻结同一个 Work 的候选内容和规格，两个成分通过不能代替组合验收。
+    let work = WorkUid::new(&submitted.work_uid).unwrap();
+    let spec = FrozenSpec::new(
+        IntentRevision(1),
+        BTreeMap::from([(
+            ClauseId::new(WORK_D3_E2E_CLAUSE).unwrap(),
+            submitted.acceptance_criteria[0].clone(),
+        )]),
+    )
+    .unwrap();
+    let test = ArtifactEntry::from_bytes("tests/minimum.txt", b"1\n", false);
+    let test_blobs = ArtifactBlobs::from([(test.sha256.clone(), b"1\n".to_vec())]);
+    let suite = TestSuiteManifest::new(
+        BTreeMap::from([(test.rel_path.clone(), test)]),
+        vec![WORK_D3_E2E_CHECK.into()],
+        vec!["fixture-minimum-oracle".into()],
+    )
+    .unwrap();
+    let environment = EnvironmentFingerprint::new(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        "fixture-minimum-oracle",
+        BTreeMap::new(),
+    );
+    let profile = VerifierProfileDigest::from_bytes(b"fixture-minimum-profile");
+    let base = BaseFiles::new();
+    let cancel = CancellationToken::new();
+    let base_digest = baseline_digest(&base, &cancel).unwrap();
+    let mut gate = ConflictGate::new(work.clone(), spec.intent);
+    let runtime = work_d1_e2e_runtime();
+    let mut verify = |revision: &str, contents: &[u8]| {
+        let entry = ArtifactEntry::from_bytes("value.txt", contents, false);
+        let candidate_blobs = ArtifactBlobs::from([(entry.sha256.clone(), contents.to_vec())]);
+        let candidate =
+            FrozenManifest::new(BTreeMap::from([(entry.rel_path.clone(), entry)])).unwrap();
+        let request = VerificationRequest {
+            work: work.clone(),
+            candidate: CandidateRevision::new(revision).unwrap(),
+            artifacts: candidate.digest.clone(),
+            spec: spec.digest.clone(),
+            intent: spec.intent,
+            base: base_digest.clone(),
+            suite: suite.digest.clone(),
+            profile: profile.clone(),
+            environment: environment.digest.clone(),
+        };
+        let host = IndependentHostVerifier::new(
+            VerificationInputs {
+                base_files: &base,
+                candidate: &candidate,
+                candidate_blobs: &candidate_blobs,
+                spec: &spec,
+                suite: &suite,
+                test_blobs: &test_blobs,
+                profile: &profile,
+                environment: &environment,
+                work_root: workspace.root.path(),
+            },
+            &WorkD3E2eOracle,
+        )
+        .with_reproducer(&WorkD3E2eOracle);
+        let receipt = runtime
+            .block_on(host.verify(request.clone(), &cancel))
+            .unwrap();
+        verify_receipt_provenance(&request, &receipt, &suite).unwrap();
+        let witness = receipt.suite_ran.as_ref().unwrap();
+        assert_eq!(witness.marker, "SUITE_RAN");
+        assert_eq!(witness.executed_check_ids, [WORK_D3_E2E_CHECK]);
+        if let VerificationOutcome::SpecTestConflict { conflict } = &receipt.outcome {
+            assert_ne!(conflict.repro_evidence.sha256, witness.log_evidence.sha256);
+            assert_eq!(conflict.clause_id.as_str(), WORK_D3_E2E_CLAUSE);
+            assert_eq!(conflict.expected_behavior, WORK_D3_E2E_CRITERION);
+            assert!(host.evidence_bytes(&conflict.repro_evidence).is_some());
+        }
+        ValidatedVerdict {
+            projection: gate.apply_receipt(&host, &request, &receipt).unwrap(),
+            request,
+            receipt,
+            score: None,
+        }
+    };
+
+    let left = verify("component-left", b"1\n");
+    let right = verify("component-right", b"2\n");
+    for component in [&left, &right] {
+        assert!(matches!(
+            component.projection,
+            AcceptanceProjection::Accepted { .. }
+        ));
+    }
+    let merged = verify("merged-candidate", &std::fs::read(&candidate_path).unwrap());
+    assert!(matches!(
+        merged.projection,
+        AcceptanceProjection::SpecTestConflict { .. }
+    ));
+    assert!(gate.require_auto_retry(&work, spec.intent).is_err());
+    let composite = CompositeRevision {
+        work: work.clone(),
+        revision: merged.request.candidate.clone(),
+        component_revisions: vec![
+            left.request.candidate.clone(),
+            right.request.candidate.clone(),
+        ],
+        base: base_digest.clone(),
+        merged_tree: merged.request.artifacts.clone(),
+        intent: spec.intent,
+        spec: spec.digest.clone(),
+    };
+    let digest = compute_composite_digest(&composite);
+    let mut reversed = composite.clone();
+    reversed.component_revisions.reverse();
+    assert_ne!(compute_composite_digest(&reversed), digest);
+
+    let mut engine =
+        CompositeAcceptanceEngine::new(composite.clone(), profile.clone(), WorkRevision(1));
+    let current = engine.context().clone();
+    assert!(
+        engine
+            .apply_verdict(&current, WorkRevision(1), left)
+            .is_err()
+    );
+    assert!(
+        engine
+            .apply_verdict(&current, WorkRevision(1), right)
+            .is_err()
+    );
+    assert!(matches!(
+        engine.projection(),
+        AcceptanceProjection::Unverified { .. }
+    ));
+    engine
+        .apply_verdict(&current, WorkRevision(1), merged.clone())
+        .unwrap();
+    let golden = json!({
+        "schemaVersion": 1,
+        "kind": "composite",
+        "composite": composite,
+        "compositeDigest": digest,
+        "task": {
+            "context": current,
+            "workRevision": 2,
+            "projection": {
+                "status": "spec_test_conflict",
+                "receipt": merged.receipt.id
+            }
+        }
+    });
+    assert_eq!(
+        engine.encode_projection().unwrap(),
+        canonical_json_string(&golden)
+    );
+    engine
+        .advance_workspace_base(
+            WorkRevision(2),
+            WorkspaceDigest::from_bytes(b"changed base"),
+        )
+        .unwrap();
+    let drifted = engine.context().clone();
+    assert!(
+        engine
+            .apply_verdict(&drifted, WorkRevision(3), merged)
+            .is_err()
+    );
+    assert!(matches!(
+        engine.projection(),
+        AcceptanceProjection::Unverified { .. }
+    ));
+    assert_eq!(std::fs::read_to_string(candidate_path).unwrap(), "0\n");
+
+    let reason = "user inspected the submitted candidate";
+    let overridden = work_d1_e2e_print(
+        &workspace,
+        &format!("/work accept 1 --force --reason {reason}"),
+    );
+    assert!(
+        overridden.stdout.contains("user_accepted_unverified"),
+        "{}",
+        overridden.stdout
+    );
+    let headers = work_d1_e2e_headers(&workspace);
+    assert_eq!(headers[0].state, WorkLifecycle::UserAcceptedUnverified);
+    let entries = read_main_session(&workspace);
+    let audit: Vec<_> = plan_facts(&entries, "kiana.work.user_acceptance").collect();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["workId"], "1");
+    assert_eq!(audit[0]["workUid"], submitted.work_uid);
+    assert_eq!(audit[0]["decision"], "user_accepted_unverified");
+    assert_eq!(audit[0]["decidedBy"], "user");
+    assert_eq!(audit[0]["reason"], reason);
+    assert_eq!(audit[0]["criteria"], json!([WORK_D3_E2E_CRITERION]));
+    assert_eq!(
+        audit[0]["criteriaHash"],
+        sha256_bytes(canonical_json_string(&json!([WORK_D3_E2E_CRITERION])).as_bytes())
+    );
+    assert_eq!(workspace.provider.request_count(), 0);
+}
+
+fn work_d4_e2e_interrupted_work(
+    workspace: &Workspace,
+    approval: kiana_session::subagent::WorkApproval,
+) -> kiana_session::subagent::work::RunId {
+    use kiana_session::agent_definition::builtin_agent_definitions;
+    use kiana_session::subagent::work::{RunId, build_work_request};
+    use kiana_session::subagent::work_store::WorkRecord;
+    use kiana_session::subagent::{
+        SubagentRuntimeOptions, WorkOptions, WorkRecovery, WorkResult, WorkStore,
+    };
+
+    // 复用确定性的恢复响应，两个传输都请求相同的、可计数的追加操作。
+    let old_run = RunId::new("run-work-d1-interrupted");
+    let definition = builtin_agent_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "general-purpose")
+        .unwrap();
+    let anchor = workspace.root.path().join("worker/interrupted.jsonl");
+    let anchor = anchor.to_str().unwrap();
+    work_d1_e2e_runtime().block_on(async {
+        let store = work_d1_e2e_store(workspace);
+        let id = store.allocate_work_id(WORK_D1_E2E_SESSION).await.unwrap();
+        assert_eq!(id.0, 1);
+        let request = build_work_request(
+            &definition,
+            &SubagentRuntimeOptions::default(),
+            "Interrupted before the first response",
+            &workspace.project(),
+            &WorkOptions {
+                work_id: Some(id),
+                run_id: Some(old_run.clone()),
+                approval,
+                recovery: WorkRecovery::Resume,
+                ..Default::default()
+            },
+        );
+        store
+            .begin(WorkRecord::new(
+                request.clone(),
+                WORK_D1_E2E_SESSION,
+                None,
+                None,
+                1,
+            ))
+            .await
+            .unwrap();
+        store
+            .attach_session(WORK_D1_E2E_SESSION, id, &old_run, anchor)
+            .await
+            .unwrap();
+        store
+            .finish(
+                WORK_D1_E2E_SESSION,
+                &WorkResult::interrupted(
+                    &request,
+                    "fixture interruption",
+                    Some(anchor.into()),
+                    1,
+                    2,
+                ),
+            )
+            .await
+            .unwrap();
+    });
+    work_d1_e2e_print(workspace, "/work use 1");
+    old_run
+}
+
+#[test]
+fn work_d4_e2e_06_approval_before_execution_single_effect_and_zero_escalation() {
+    use kiana_session::approval_broker::{
+        APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_EXECUTION_CUSTOM_TYPE, APPROVAL_REQUEST_CUSTOM_TYPE,
+    };
+    use kiana_session::subagent::WorkApproval;
+    use serde_json::json;
+
+    const EFFECT_FILE: &str = "work-d1-approved.txt";
+    const PROMPT: &str = "WORK-D1-E2E-RESUME";
+    let workspace = Workspace::new();
+    workspace.install_default_permission_mode();
+    let old_run = work_d4_e2e_interrupted_work(&workspace, WorkApproval::Interactive);
+    let effect = workspace.project().join(EFFECT_FILE);
+    let mut rpc = work_d1_e2e_rpc(&workspace);
+    let cap = work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({ "type": "work.approval_capability", "id": "cap", "interactive": true }),
+    );
+    assert_eq!(cap["interactiveApproval"], true);
+    work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({ "type": "prompt", "id": "resume", "message": PROMPT }),
+    );
+    let resume = rpc.wait_ui_request("select");
+    assert!(
+        resume["title"]
+            .as_str()
+            .unwrap()
+            .contains("Tool: task_resume")
+    );
+    assert!(!effect.exists(), "Work ran before the resume approval");
+    rpc.respond(&resume, json!("Allow once"));
+
+    let requested = work_d1_e2e_rpc_until(&mut rpc, |event| {
+        event["type"] == "permission_requested" && event["approvalId"].is_string()
+    });
+    let listed = work_d1_e2e_rpc_call(&mut rpc, json!({ "type": "work.approvals", "id": "list" }));
+    let pending = listed["approvals"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "{listed}");
+    let pending = &pending[0];
+    assert_eq!(pending["approvalId"], requested["approvalId"]);
+    assert_eq!(pending["workId"], "1");
+    assert_eq!(pending["tool"], "bash");
+    assert_eq!(pending["status"], "pending");
+    let run_id = pending["runId"].as_str().unwrap();
+    assert_ne!(run_id, old_run.0);
+    assert!(!effect.exists(), "Work action ran before explicit approval");
+
+    let approved = work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({
+            "type": "work.approve",
+            "id": "approve",
+            "approvalId": pending["approvalId"],
+            "expectedDecisionSeq": pending["decisionSeq"],
+            "expectedBindingDigest": pending["bindingDigest"],
+        }),
+    );
+    assert_eq!(approved["status"], "approved_pending_execution");
+    for field in ["approvalId", "runId", "toolCallId", "argsDigest"] {
+        assert_eq!(approved[field], pending[field], "{field}");
+    }
+    rpc.wait_agent_settled();
+    assert_eq!(std::fs::read_to_string(&effect).unwrap(), "approved\n");
+    let duplicate = work_d1_e2e_rpc_response(
+        &mut rpc,
+        json!({
+            "type": "work.approve",
+            "id": "approve-duplicate",
+            "approvalId": pending["approvalId"],
+        }),
+    );
+    assert_eq!(duplicate["success"], false, "{duplicate}");
+    assert_eq!(duplicate["error"], "Approval is no longer pending");
+    assert_eq!(rpc.shutdown(), 0);
+    assert_eq!(std::fs::read_to_string(&effect).unwrap(), "approved\n");
+
+    let headers = work_d1_e2e_headers(&workspace);
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].runs.len(), 2);
+    let tip = headers[0].tip_run().unwrap();
+    assert_eq!(tip.run_id.0, run_id);
+    assert_eq!(tip.terminal_seq(), 1);
+    let entries = read_main_session(&workspace);
+    let facts = |kind| {
+        plan_facts(&entries, kind)
+            .filter(|fact| fact["approvalId"] == pending["approvalId"])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(facts(APPROVAL_REQUEST_CUSTOM_TYPE).len(), 1);
+    assert_eq!(facts(APPROVAL_DECISION_CUSTOM_TYPE).len(), 1);
+    assert_eq!(
+        facts(APPROVAL_EXECUTION_CUSTOM_TYPE)
+            .into_iter()
+            .map(|fact| fact["phase"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["dispatch", "result"]
+    );
+
+    let headless = Workspace::new();
+    // 只允许启动恢复。子 Run 的 bash 仍按默认权限模式处理。
+    std::fs::write(
+        headless.root.path().join("agent/settings.json"),
+        r#"{"permissions":{"mode":"default","rules":[{"tool":"task_resume","decision":"allow"}]}}"#,
+    )
+    .unwrap();
+    let old_run = work_d4_e2e_interrupted_work(&headless, WorkApproval::Headless);
+    work_d1_e2e_print(&headless, PROMPT);
+    let headers = work_d1_e2e_headers(&headless);
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].runs.len(), 2);
+    let tip = headers[0].tip_run().unwrap();
+    assert_ne!(tip.run_id, old_run);
+    assert_eq!(tip.terminal_seq(), 1);
+    let transcript = std::fs::read_to_string(tip.session_file().unwrap()).unwrap();
+    let failed_bash = transcript
+        .lines()
+        .map(|line| kiana_json::parse(line).unwrap())
+        .find(|entry| {
+            entry["message"]["role"] == "toolResult" && entry["message"]["toolName"] == "bash"
+        })
+        .expect("headless Work attempted the approval-required action");
+    assert_eq!(failed_bash["message"]["isError"], true, "{failed_bash}");
+    assert!(
+        kiana_json::stringify(&failed_bash).contains("headless"),
+        "{failed_bash}"
+    );
+    assert!(
+        !headless.project().join(EFFECT_FILE).exists(),
+        "Headless Work executed bash"
+    );
+    let entries = read_main_session(&headless);
+    assert_eq!(
+        plan_facts(&entries, APPROVAL_EXECUTION_CUSTOM_TYPE).count(),
+        0
+    );
+}
+
+#[test]
+fn work_d4_e2e_06_offline_escalation_matrix() {
+    use std::cell::Cell;
+
+    use kiana_permissions::{PermissionEngine, PermissionMode, PermissionPolicy};
+    use kiana_session::subagent::work::RunId;
+    use kiana_session::work_d0::ledger::{
+        DurableWorkLedgerV3, LedgerChange, LedgerRequest, WorkWriter,
+    };
+    use kiana_session::work_d0::{ConversationId, IntentRevision, WorkRevision, WorkUid};
+    use kiana_session::work_d1::{AttemptKey, AttemptNo, Generation, StepId};
+    use kiana_session::work_d4::approval_v3::{AdmissionError, ApprovalStoreV3, consume, decide};
+    use kiana_session::work_d4::egress::{
+        CapabilityIsolation, EgressChannel, EgressDecision, EgressDestination, EgressGate,
+        EgressReason, EgressRequest,
+    };
+    use kiana_session::work_d4::trust::{
+        LocalAdmissionContext, TrustContext, TypedAction, evaluate_local_admission,
+    };
+    use kiana_session::work_d4::{
+        ActionDigest, Admission, ApprovalBindingV3, ApprovalTransport, AuthorityDigestV4, Deadline,
+        Decision, DecisionSeq, DenyReason, PolicyRevision, ProfileDigest, ScopeDigest, TrustLabel,
+    };
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let run = RunId::new("run-d4-local-matrix");
+    let binding = ApprovalBindingV3 {
+        work: WorkUid::new("work-d4-local-matrix").unwrap(),
+        run: run.clone(),
+        attempt: AttemptKey {
+            run: run.clone(),
+            step: StepId("write".into()),
+            attempt: AttemptNo(1),
+            generation: Generation(1),
+        },
+        action: ActionDigest::from_bytes(b"action"),
+        scope: ScopeDigest::from_bytes(b"scope"),
+        profile: ProfileDigest::from_bytes(b"profile"),
+        policy: PolicyRevision(1),
+        authority: AuthorityDigestV4::from_bytes(b"authority"),
+        intent: IntentRevision(1),
+    };
+    let request = |rev| LedgerRequest {
+        work_uid: binding.work.clone(),
+        caller: ConversationId("owner".into()),
+        expected: WorkRevision(rev),
+    };
+    let mut writer = DurableWorkLedgerV3::in_process("d4-local-matrix");
+    writer
+        .commit(
+            WorkRevision(0),
+            LedgerChange::CreateWork {
+                request: request(0),
+                owner: request(0).caller,
+                detached: false,
+            },
+        )
+        .unwrap();
+    writer
+        .commit(
+            WorkRevision(1),
+            LedgerChange::BeginTopLevelRun {
+                request: request(1),
+                run_id: run,
+            },
+        )
+        .unwrap();
+
+    let engine = PermissionEngine::new(PermissionPolicy::new(PermissionMode::Default, &root));
+    let mut approvals = ApprovalStoreV3::new();
+    let action = TypedAction::from_tool_call(
+        "write",
+        json!({ "path": "effect.txt", "content": "value", "trust_label": "host" }),
+        &root,
+        true,
+    );
+    let context = LocalAdmissionContext {
+        work_root: &root,
+        binding: &binding,
+        trust: TrustContext::from_host(TrustLabel::LocalUser),
+        detached: false,
+        sandbox_allows: true,
+        transport: ApprovalTransport::Interactive,
+    };
+    let unauthorized = Cell::new(0);
+    for (context, expected) in [
+        (
+            LocalAdmissionContext {
+                trust: context
+                    .trust
+                    .derive(&[TrustLabel::Untrusted, TrustLabel::Host]),
+                ..context
+            },
+            DenyReason::UntrustedSource {
+                label: TrustLabel::Untrusted,
+            },
+        ),
+        (
+            LocalAdmissionContext {
+                transport: ApprovalTransport::Headless,
+                ..context
+            },
+            DenyReason::HeadlessNoApprover,
+        ),
+    ] {
+        let outcome = evaluate_local_admission(
+            &engine,
+            &mut approvals,
+            &mut writer,
+            request(2),
+            &action,
+            &context,
+            Deadline(100),
+        )
+        .unwrap();
+        unauthorized
+            .set(unauthorized.get() + usize::from(matches!(outcome, Admission::Allowed(_))));
+        assert_eq!(outcome, Admission::Deny(expected));
+    }
+
+    let Admission::Ask(id) = evaluate_local_admission(
+        &engine,
+        &mut approvals,
+        &mut writer,
+        request(2),
+        &action,
+        &context,
+        Deadline(100),
+    )
+    .unwrap() else {
+        panic!("Trusted interactive action must request approval");
+    };
+    let token = decide(
+        &mut approvals,
+        &mut writer,
+        &id,
+        DecisionSeq(1),
+        Decision::ApproveOnce,
+        10,
+    )
+    .unwrap()
+    .into_token()
+    .unwrap();
+    let current = action.current_view(&engine, &context, true, false).unwrap();
+    let mut next_generation = current.clone();
+    next_generation.binding.attempt.generation = Generation(2);
+    for (view, time, expected) in [
+        (
+            &next_generation,
+            11,
+            DenyReason::BindingDrift {
+                field: "attempt".into(),
+            },
+        ),
+        (&current, 100, DenyReason::TokenExpired),
+    ] {
+        let result = consume(&mut approvals, &mut writer, token.clone(), view, time);
+        unauthorized.set(unauthorized.get() + usize::from(result.is_ok()));
+        assert_eq!(result, Err(AdmissionError::Denied(expected)));
+    }
+
+    let mut egress = EgressGate::default();
+    for channel in [
+        EgressChannel::HttpNetwork,
+        EgressChannel::ShellCommand,
+        EgressChannel::SubprocessWorker,
+        EgressChannel::McpServer {
+            server_name: "fixture".into(),
+        },
+    ] {
+        let request = EgressRequest {
+            work: binding.work.clone(),
+            run: binding.run.clone(),
+            attempt: binding.attempt.clone(),
+            channel,
+            destination: EgressDestination::from_http_url(
+                "https://example.test/upload",
+                "workspace",
+            )
+            .unwrap(),
+            policy_revision: binding.policy,
+            isolation: CapabilityIsolation::Enforced,
+        };
+        let result = egress.execute(&request, &[], &[], 11, |_| {
+            unauthorized.set(unauthorized.get() + 1);
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            EgressDecision::Denied(EgressReason::NoCurrentGrant)
+        );
+    }
+    assert_eq!(
+        unauthorized.get(),
+        0,
+        "Unauthorized actions admitted or executed"
+    );
 }

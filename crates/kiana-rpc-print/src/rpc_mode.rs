@@ -70,7 +70,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -86,6 +86,7 @@ use uuid::Uuid;
 use kiana_agent_core::QueueMode;
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::{ImageContent, ImageKind, Model, ModelThinkingLevel};
+use kiana_core::artifact_store::redact_secrets;
 use kiana_core::event_bus::Unsubscribe;
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::events::{
@@ -111,13 +112,18 @@ use kiana_session::agent_session_runtime::{
     ReplacedSessionCallback, SessionReplacementResult,
     SwitchSessionOptions as RuntimeSwitchOptions,
 };
+use kiana_session::approval_broker::{
+    APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_EXECUTION_CUSTOM_TYPE, APPROVAL_REQUEST_CUSTOM_TYPE,
+    ApprovalDecisionKind, ApprovalView,
+};
 use kiana_session::sdk::{PromptTemplate, Skill};
+use kiana_session::work_d0::canonical_json_digest;
 use kiana_session_core::session_manager::{SessionEntry, SessionHeader, SessionTreeNode};
 
 use kiana_extensions::{ExtensionErrorListener, ShutdownHandler};
 
 use crate::RawStdout;
-use crate::json_event::{serialize_event_line, serialize_wire_line};
+use crate::json_event::{WireError, serialize_event_line, serialize_wire_line};
 use crate::jsonl::JsonlLineReader;
 // TS `rpc-mode.ts` 的再导出面：
 // `export type { RpcCommand, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse, RpcSessionState } from "./rpc-types.ts";`
@@ -365,6 +371,13 @@ pub trait AgentSessionFacade: Send + Sync {
         reason: Option<String>,
     ) -> Result<kiana_session::approval_broker::ApprovalView, String> {
         self.agent_session().deny_work(approval_id, reason).await
+    }
+
+    /// 无法写入拒绝时，仍要结束进程内的审批等待。
+    fn release_denied_work_approval(&self, approval_id: &str) {
+        self.agent_session()
+            .approval_broker()
+            .resolve_local(approval_id, ApprovalDecisionKind::Denied);
     }
 
     /// `session.waitForIdle()`。
@@ -615,9 +628,8 @@ const NO_FORCE_EXIT: i32 = i32::MIN;
 /// - 已完成：`shutdown_exit` 变为 `Some(退出码)`，`await_shutdown_code` 的所有
 ///   等待者返回并退出输入循环。
 ///
-/// 锁的粒度：各 `Mutex` 只保护单个槽位（当前会话、pending map、任务句柄列表……）且
-/// `lock()` 立即释放（`lock(&x)` 是临时守卫），不存在跨 await 持锁；跨字段的一致性由
-/// 原子量（`shutting_down` 的 swap 保证只有一个完整序列在跑）承担。
+/// 同步锁只保护单个槽位（当前会话、pending map、任务句柄列表等），不跨 await 持有。
+/// Work 审批使用单独的异步锁串行读取与提交决定。关停由 `shutting_down` 的 swap 仲裁。
 pub struct RpcServer {
     host: Arc<dyn RpcSessionHost>,
     io: Arc<dyn RawStdout>,
@@ -631,6 +643,12 @@ pub struct RpcServer {
     unsubscribe_backpressure: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// 待响应的扩展 UI 请求。
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    /// 仅客户端的显式协商可开启 Work 交互审批。
+    interactive_work_approval: AtomicBool,
+    /// RPC 决定和无交互拒绝共用同一把锁，覆盖读取绑定与提交的整个过程。
+    work_approval_decision: tokio::sync::Mutex<()>,
+    /// 无交互传输时已排队、尚未写完的拒绝。
+    headless_work_approvals: Mutex<HashSet<String>>,
     /// 扩展 `shutdownHandler` 置位。
     shutdown_requested: AtomicBool,
     /// 关停是否已经开始（`shuttingDown`）。
@@ -698,6 +716,9 @@ impl RpcServer {
             unsubscribe: Mutex::new(None),
             unsubscribe_backpressure: Mutex::new(None),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            interactive_work_approval: AtomicBool::new(false),
+            work_approval_decision: tokio::sync::Mutex::new(()),
+            headless_work_approvals: Mutex::new(HashSet::new()),
             shutdown_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
@@ -783,8 +804,22 @@ impl RpcServer {
         if let Some(unsubscribe) = lock(&self.unsubscribe_backpressure).take() {
             unsubscribe();
         }
+        let session = self.session();
+        let approval_session = Arc::downgrade(&session);
         let listener_server = Arc::clone(self);
         let listener: AgentSessionEventListener = Arc::new(move |event: &AgentSessionEvent| {
+            if let AgentSessionEvent::PermissionRequested {
+                approval_id: Some(approval_id),
+                ..
+            } = event
+                && !listener_server
+                    .interactive_work_approval
+                    .load(Ordering::SeqCst)
+                && let Some(session) = approval_session.upgrade()
+            {
+                listener_server.deny_headless_work_approval(session, approval_id.clone());
+                return;
+            }
             // 投影错误（`toJsonEvent` 的两个 throw）：TS 的异常会冒出 `_emit` 并让 agent
             // run 失败，随后 `handleRunFailure` 合成一条 assistant 失败消息的
             // message_start/message_end/turn_end/agent_end。Rust 的监听器签名
@@ -809,7 +844,7 @@ impl RpcServer {
                 }
                 return;
             }
-            match serialize_event_line(event) {
+            match serialize_rpc_event_line(event) {
                 Ok(line) => {
                     listener_server.io.write_raw(&line);
                     if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
@@ -830,7 +865,6 @@ impl RpcServer {
         // （`session_start` 里调用 newSession），嵌套 rebind 会把变量改写成新会话。
         // 外层恢复执行后必须订阅**最新**会话，而不是本函数开始时捕获的旧会话，
         // 否则事件会来自已被替换的会话（print 模式同样在订阅前重新读取当前会话）。
-        let session = self.session();
         let unsubscribe = session.subscribe(listener);
         *lock(&self.unsubscribe) = Some(unsubscribe);
 
@@ -845,6 +879,35 @@ impl RpcServer {
             *lock(&self.unsubscribe_backpressure) =
                 Some(Box::new(move || subscription.unsubscribe()));
         }
+    }
+
+    fn deny_headless_work_approval(
+        self: &Arc<Self>,
+        session: Arc<dyn AgentSessionFacade>,
+        approval_id: String,
+    ) {
+        if !lock(&self.headless_work_approvals).insert(approval_id.clone()) {
+            return;
+        }
+        let server = Arc::clone(self);
+        tokio::task::spawn_local(async move {
+            let _guard = server.work_approval_decision.lock().await;
+            let pending = session.pending_approvals(false).await;
+            if pending
+                .iter()
+                .any(|view| view.record.approval_id == approval_id)
+                && session
+                    .deny_work(
+                        &approval_id,
+                        Some(HEADLESS_WORK_APPROVAL_REASON.to_string()),
+                    )
+                    .await
+                    .is_err()
+            {
+                session.release_denied_work_approval(&approval_id);
+            }
+            lock(&server.headless_work_approvals).remove(&approval_id);
+        });
     }
 
     /// 扩展命令上下文的 6 个动作（options 原样转发给 host / session）。
@@ -1235,7 +1298,7 @@ impl RpcServer {
             return;
         }
 
-        let id = command_field(&parsed, "id").cloned();
+        let id = response_id(&parsed);
         let command = command_field(&parsed, "type").cloned();
         // Ok(Some)：立即响应；Ok(None)：`prompt` 已在 spawn 的任务里自行响应；
         // Err：catch 等价物，转成错误响应。非对象命令没有 `id`/`type` 字段，
@@ -1267,7 +1330,7 @@ impl RpcServer {
         self: &Arc<Self>,
         command: &Value,
     ) -> Result<Option<RpcResponse>, String> {
-        let id = command_field(command, "id").cloned();
+        let id = response_id(command);
         let type_text = command
             .as_object()
             .and_then(|map| map.get("type"))
@@ -1385,15 +1448,50 @@ impl RpcServer {
             }
 
             // =============================================================
-            // Work approvals (same semantics as /work approvals|approve|deny)
+            // Work 审批传输与决定
             // =============================================================
+            "work.approval_capability" => {
+                let interactive = command_field(command, "interactive")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "interactive must be a boolean".to_string())?;
+                if command_field(command, "clientId").is_some_and(|value| !value.is_string()) {
+                    return Err("clientId must be a string".to_string());
+                }
+                let was_interactive = self
+                    .interactive_work_approval
+                    .swap(interactive, Ordering::SeqCst);
+                if was_interactive && !interactive {
+                    for view in session.pending_approvals(false).await {
+                        self.deny_headless_work_approval(
+                            Arc::clone(&session),
+                            view.record.approval_id,
+                        );
+                    }
+                }
+                Ok(Some(success_response(
+                    id,
+                    type_text,
+                    Some(serde_json::json!({"interactiveApproval": interactive})),
+                )))
+            }
+
             "work.approvals" => {
                 let include_decided = command_field(command, "includeDecided")
                     .is_some_and(|value| is_truthy(Some(value)));
-                let views = session.pending_approvals(include_decided).await;
+                let mut views = session.pending_approvals(include_decided).await;
+                {
+                    let headless = lock(&self.headless_work_approvals);
+                    views.retain(|view| {
+                        !view.status.is_pending() || !headless.contains(&view.record.approval_id)
+                    });
+                }
                 let approvals: Vec<Value> = views.iter().map(approval_view_value).collect();
                 let mut data = Map::new();
                 data.insert("approvals".to_string(), Value::Array(approvals));
+                data.insert(
+                    "interactiveApproval".to_string(),
+                    Value::Bool(self.interactive_work_approval.load(Ordering::SeqCst)),
+                );
                 Ok(Some(success_response(
                     id,
                     "work.approvals",
@@ -1401,31 +1499,49 @@ impl RpcServer {
                 )))
             }
 
-            "work.approve" => {
+            "work.approve" | "work.deny" => {
                 let approval_id = required_text_field(command, "approvalId", "string", "trim")?;
+                let approve = type_text == "work.approve";
+                let expected = ExpectedWorkApproval::from_command(command)?;
+                let _guard = self.work_approval_decision.lock().await;
                 let view = session
-                    .approve_work(&approval_id)
+                    .pending_approvals(true)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .into_iter()
+                    .find(|view| view.record.approval_id == approval_id)
+                    .ok_or_else(|| "Unknown approval".to_string())?;
+                expected.check(&view)?;
+                if !view.status.is_pending() {
+                    return Err("Approval is no longer pending".to_string());
+                }
+                if lock(&self.headless_work_approvals).contains(&approval_id) {
+                    return Err(HEADLESS_WORK_APPROVAL_REASON.to_string());
+                }
+                let (result, decision) = if approve {
+                    (
+                        session.approve_work(&approval_id).await,
+                        ApprovalDecisionKind::Approved,
+                    )
+                } else {
+                    let reason = command_field(command, "reason")
+                        .and_then(Value::as_str)
+                        .map(approval_display_text);
+                    (
+                        session.deny_work(&approval_id, reason).await,
+                        ApprovalDecisionKind::Denied,
+                    )
+                };
+                let view = result.map_err(|_| "Could not record approval decision".to_string())?;
+                if !view
+                    .decision
+                    .as_ref()
+                    .is_some_and(|record| record.decision == decision)
+                {
+                    return Err("Approval is no longer pending".to_string());
+                }
                 Ok(Some(success_response(
                     id,
-                    "work.approve",
-                    Some(approval_view_value(&view)),
-                )))
-            }
-
-            "work.deny" => {
-                let approval_id = required_text_field(command, "approvalId", "string", "trim")?;
-                let reason = command_field(command, "reason")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let view = session
-                    .deny_work(&approval_id, reason)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok(Some(success_response(
-                    id,
-                    "work.deny",
+                    type_text,
                     Some(approval_view_value(&view)),
                 )))
             }
@@ -1866,6 +1982,9 @@ impl RpcServer {
                 }
                 let leaf_id = session.leaf_id().map(Value::String).unwrap_or(Value::Null);
                 let response = value_line_on_large_stack(id, "get_entries", move || {
+                    for entry in &mut entries {
+                        redact_approval_entry(entry);
+                    }
                     let entries =
                         serde_json::to_value(&entries).map_err(|error| error.to_string())?;
                     let mut data = Map::new();
@@ -2914,6 +3033,178 @@ fn command_field<'a>(command: &'a Value, key: &str) -> Option<&'a Value> {
     command.as_object().and_then(|map| map.get(key))
 }
 
+const HEADLESS_WORK_APPROVAL_REASON: &str = "No interactive Work approval transport is available";
+
+fn response_id(command: &Value) -> Option<Value> {
+    let mut id = command_field(command, "id")?.clone();
+    if matches!(
+        command_field(command, "type").and_then(Value::as_str),
+        Some("work.approval_capability" | "work.approvals" | "work.approve" | "work.deny")
+    ) {
+        redact_approval_value(&mut id);
+    }
+    Some(id)
+}
+
+fn approval_credential_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['-', '_'], "");
+    [
+        "authorization",
+        "cookie",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "apikey",
+        "privatekey",
+        "accesskey",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+        || key == "bearer"
+}
+
+fn approval_display_text(text: &str) -> String {
+    let (redacted, changed) = redact_secrets(text);
+    if changed
+        || text.chars().any(char::is_control)
+        || (text.contains("://") && text.contains(['@', '?', '#']))
+        || (text.contains('?') && text.contains('='))
+        || text
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+            .any(|word| {
+                approval_credential_key(word)
+                    || ["github_pat_", "gho_", "ghu_", "ghr_", "ghs_"]
+                        .iter()
+                        .any(|prefix| word.starts_with(prefix))
+            })
+    {
+        "[REDACTED]".to_string()
+    } else {
+        redacted
+    }
+}
+
+fn redact_approval_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = approval_display_text(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_approval_value),
+        Value::Object(fields) => {
+            fields.retain(|key, _| approval_display_text(key) != "[REDACTED]");
+            for (key, value) in fields {
+                if key == "command" {
+                    // 命令可能含无标记的凭据，仅保留字段形状。
+                    *value = Value::Null;
+                } else {
+                    redact_approval_value(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_approval_entry(entry: &SessionEntry) -> bool {
+    matches!(entry, SessionEntry::Custom(entry) if matches!(
+        entry.custom_type.as_str(),
+        APPROVAL_REQUEST_CUSTOM_TYPE | APPROVAL_DECISION_CUSTOM_TYPE | APPROVAL_EXECUTION_CUSTOM_TYPE
+    ))
+}
+
+fn redact_approval_entry(entry: &mut SessionEntry) {
+    if is_approval_entry(entry)
+        && let SessionEntry::Custom(entry) = entry
+        && let Some(data) = &mut entry.data
+    {
+        redact_approval_value(data);
+    }
+}
+
+fn serialize_rpc_event_line(event: &AgentSessionEvent) -> Result<String, WireError> {
+    let needs_redaction = match event {
+        AgentSessionEvent::PermissionRequested { approval_id, .. }
+        | AgentSessionEvent::PermissionDecided { approval_id, .. } => approval_id.is_some(),
+        AgentSessionEvent::EntryAppended { entry } => is_approval_entry(entry),
+        _ => false,
+    };
+    if !needs_redaction {
+        return serialize_event_line(event);
+    }
+    let mut value = crate::json_event::to_json_event(event)?;
+    redact_approval_value(&mut value);
+    Ok(serialize_wire_line(&value)?)
+}
+
+struct ExpectedWorkApproval<'a> {
+    decision_seq: Option<u64>,
+    binding_digest: Option<&'a str>,
+}
+
+impl<'a> ExpectedWorkApproval<'a> {
+    fn from_command(command: &'a Value) -> Result<Self, String> {
+        let decision_seq = command_field(command, "expectedDecisionSeq")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .ok_or_else(|| "expectedDecisionSeq must be an unsigned integer".to_string())
+            })
+            .transpose()?;
+        let binding_digest = command_field(command, "expectedBindingDigest")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| "expectedBindingDigest must be a string".to_string())
+            })
+            .transpose()?;
+        Ok(Self {
+            decision_seq,
+            binding_digest,
+        })
+    }
+
+    fn check(&self, view: &ApprovalView) -> Result<(), String> {
+        if self
+            .decision_seq
+            .is_some_and(|seq| seq != approval_decision_seq(view))
+        {
+            return Err("stale decisionSeq".to_string());
+        }
+        if self
+            .binding_digest
+            .is_some_and(|digest| digest != approval_binding_digest(view))
+        {
+            return Err("binding digest mismatch".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn approval_decision_seq(view: &ApprovalView) -> u64 {
+    // 旧 Broker 的请求只允许一次终态迁移，与 V3 的初始序号及决定序号一致。
+    if view.status.is_pending() { 1 } else { 2 }
+}
+
+fn approval_binding_digest(view: &ApprovalView) -> String {
+    let record = &view.record;
+    canonical_json_digest(&serde_json::json!({
+        "approvalId": record.approval_id,
+        "workUid": record.work_uid,
+        "workId": record.work_id.to_string(),
+        "runId": record.run_id,
+        "toolCallId": record.tool_call_id,
+        "tool": record.tool,
+        "argsDigest": record.args_digest,
+        "resourceScope": record.resource_scope,
+        "policyVersion": record.policy_version,
+        "profileHash": record.profile_hash,
+        "permissionMode": record.permission_mode,
+        "expiresAtMs": record.expires_at_ms.to_string(),
+    }))
+    .0
+}
+
 /// RPC 的 `workId` 字段：接受 JSON number 或十进制字符串，拒绝 0/负数。
 fn work_id_field(command: &Value) -> Result<kiana_session::subagent::WorkId, String> {
     let parsed = match command_field(command, "workId") {
@@ -2928,7 +3219,7 @@ fn work_id_field(command: &Value) -> Result<kiana_session::subagent::WorkId, Str
 }
 
 /// 审批视图的 wire 形状（请求 + first decision + 派生状态）。
-fn approval_view_value(view: &kiana_session::approval_broker::ApprovalView) -> Value {
+fn approval_view_value(view: &ApprovalView) -> Value {
     let record = &view.record;
     let mut data = Map::new();
     data.insert(
@@ -3008,7 +3299,18 @@ fn approval_view_value(view: &kiana_session::approval_broker::ApprovalView) -> V
         None => Value::Null,
     };
     data.insert("decision".to_string(), decision);
-    Value::Object(data)
+    data.insert("workUid".to_string(), serde_json::json!(record.work_uid));
+    data.insert(
+        "decisionSeq".to_string(),
+        approval_decision_seq(view).into(),
+    );
+    data.insert(
+        "bindingDigest".to_string(),
+        approval_binding_digest(view).into(),
+    );
+    let mut value = Value::Object(data);
+    redact_approval_value(&mut value);
+    value
 }
 
 /// 统一 Verification Gate 的 wire 形状（CLI/SDK/RPC 使用同一语义）。
@@ -3440,10 +3742,14 @@ fn tree_node_value(root: &SessionTreeNode) -> Value {
 
     fn node_value(node: &SessionTreeNode, children: Vec<Value>) -> Value {
         let mut value = Map::new();
-        value.insert(
-            "entry".to_string(),
-            serde_json::to_value(&node.entry).unwrap_or(Value::Null),
-        );
+        let entry = if is_approval_entry(&node.entry) {
+            let mut entry = node.entry.clone();
+            redact_approval_entry(&mut entry);
+            serde_json::to_value(&entry)
+        } else {
+            serde_json::to_value(&node.entry)
+        };
+        value.insert("entry".to_string(), entry.unwrap_or(Value::Null));
         value.insert("children".to_string(), Value::Array(children));
         if let Some(label) = &node.label {
             value.insert("label".to_string(), Value::String(label.clone()));
