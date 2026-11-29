@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "nextWorkId": "3",
+  "records": {  },
+  "works": { "1": {
+      "workUid": "legacy-duplicate", "workId": "1", "conversationId": "legacy-owner",
+      "ownerConversationId": "legacy-owner", "objective": "Check the fixture",
+      "constraints": [], "acceptanceCriteria": [], "defaultProfile": "worker",
+      "state": "open", "createdAtMs": 100, "updatedAtMs": 200,
+      "createdBy": "delegate",
+      "runs": {}
+    }, "2": {
+      "workUid": "legacy-duplicate", "workId": "2", "conversationId": "legacy-owner",
+      "ownerConversationId": "legacy-owner", "objective": "Check the fixture",
+      "constraints": [], "acceptanceCriteria": [], "defaultProfile": "worker",
+      "state": "open", "createdAtMs": 100, "updatedAtMs": 200,
+      "createdBy": "delegate",
+      "runs": {}
+    } }
+}

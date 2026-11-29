@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "nextWorkId": "2",
+  "records": { "1": {
+      "version": 1, "protocol": 1, "workId": "1", "runId": "run-terminal",
+      "parentSessionId": "legacy-owner",
+      "request": {
+        "protocol": 1, "workId": "1", "runId": "run-terminal",
+        "profile": "worker", "prompt": "Check the fixture",
+        "mode": "task", "approval": "headless", "recovery": "fail",
+        "acceptancePolicy": "report_only", "depth": 0, "readOnly": false, "resumable": false
+      },
+      "state": {
+        "status": "terminal", "terminalSeq": 1,
+        "result": {
+          "protocol": 1, "workId": "1", "runId": "run-terminal",
+          "terminal": { "status": "success" },
+          "usage": { "inputTokens": 1, "outputTokens": 1, "cacheReadTokens": 0, "cacheWriteTokens": 0, "totalTokens": 2, "cost": 0, "toolCalls": 0 },
+          "acceptance": { "policy": "report_only", "report": { "leaves": [], "status": "passed", "unchecked": [] } },
+          "startedAtMs": 100, "finishedAtMs": 200
+        }
+      }, "attempts": 1, "createdAtMs": 100, "updatedAtMs": 200
+    } },
+  "works": { "1": {
+      "workUid": "legacy-terminal", "workId": "1", "conversationId": "legacy-owner",
+      "ownerConversationId": "legacy-owner", "objective": "Check the fixture",
+      "constraints": [], "acceptanceCriteria": [], "defaultProfile": "worker",
+      "state": "accepted", "createdAtMs": 100, "updatedAtMs": 200,
+      "createdBy": "delegate",
+      "runs": { "run-terminal": {
+      "version": 1, "protocol": 1, "workId": "1", "runId": "run-terminal",
+      "parentSessionId": "legacy-owner",
+      "request": {
+        "protocol": 1, "workId": "1", "runId": "run-terminal",
+        "profile": "worker", "prompt": "Check the fixture",
+        "mode": "task", "approval": "headless", "recovery": "fail",
+        "acceptancePolicy": "report_only", "depth": 0, "readOnly": false, "resumable": false
+      },
+      "state": {
+        "status": "terminal", "terminalSeq": 1,
+        "result": {
+          "protocol": 1, "workId": "1", "runId": "run-terminal",
+          "terminal": { "status": "success" },
+          "usage": { "inputTokens": 1, "outputTokens": 1, "cacheReadTokens": 0, "cacheWriteTokens": 0, "totalTokens": 2, "cost": 0, "toolCalls": 0 },
+          "acceptance": { "policy": "report_only", "report": { "leaves": [], "status": "passed", "unchecked": [] } },
+          "startedAtMs": 100, "finishedAtMs": 200
+        }
+      }, "attempts": 1, "createdAtMs": 100, "updatedAtMs": 200
+    } }
+    } }
+}

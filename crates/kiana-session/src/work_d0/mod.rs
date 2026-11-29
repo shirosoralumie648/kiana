@@ -8,7 +8,13 @@
 //! - `extensions`（S4）：四组只读/提案扩展 trait 与一致性测试替身；
 //! - `verification`（S5）：`VerificationOutcome`、`VerificationRecord`、wire golden 与写权守卫。
 
+pub mod extensions;
+pub mod intent;
+pub mod ledger;
+pub mod migration;
+pub mod observation;
 pub mod types;
+pub mod verification;
 
 pub use types::{
     ArchiveId, CandidateRevision, ClauseId, CommitError, CommitReceipt, ConfirmationRef,

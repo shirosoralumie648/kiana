@@ -1,0 +1,34 @@
+{
+  "version": 2,
+  "nextWorkId": "2",
+  "records": { "1": {
+      "version": 1, "protocol": 1, "workId": "1", "runId": "run-active",
+      "parentSessionId": "legacy-owner",
+      "request": {
+        "protocol": 1, "workId": "1", "runId": "run-active",
+        "profile": "worker", "prompt": "Check the fixture",
+        "mode": "task", "approval": "headless", "recovery": "fail",
+        "acceptancePolicy": "report_only", "depth": 0, "readOnly": false, "resumable": false
+      },
+      "state": { "status": "running", "sessionFile": "/fixture/child.jsonl" }, "attempts": 1, "createdAtMs": 100, "updatedAtMs": 200
+    } },
+  "works": { "1": {
+      "workUid": "legacy-running", "workId": "1", "conversationId": "legacy-owner",
+      "ownerConversationId": "legacy-owner", "objective": "Check the fixture",
+      "constraints": [], "acceptanceCriteria": [], "defaultProfile": "worker",
+      "state": "running", "createdAtMs": 100, "updatedAtMs": 200,
+      "createdBy": "delegate",
+      "activeRunId": "run-active",
+      "runs": { "run-active": {
+      "version": 1, "protocol": 1, "workId": "1", "runId": "run-active",
+      "parentSessionId": "legacy-owner",
+      "request": {
+        "protocol": 1, "workId": "1", "runId": "run-active",
+        "profile": "worker", "prompt": "Check the fixture",
+        "mode": "task", "approval": "headless", "recovery": "fail",
+        "acceptancePolicy": "report_only", "depth": 0, "readOnly": false, "resumable": false
+      },
+      "state": { "status": "running", "sessionFile": "/fixture/child.jsonl" }, "attempts": 1, "createdAtMs": 100, "updatedAtMs": 200
+    } }
+    } }
+}

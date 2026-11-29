@@ -1,0 +1,1 @@
+{"schema_version":1,"work":"work-42","candidate":"candidate-7","intent":3,"outcome":{"kind":"failed","evidence":{"id":"evidence-fail","work":"work-42","sha256":"51280dabfbc880cdc5f92cc2f4f22c8032de5aba401c3268250a11eeb2df1f73","byteLen":4}}}

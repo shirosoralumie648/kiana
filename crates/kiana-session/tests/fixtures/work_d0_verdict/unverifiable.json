@@ -1,0 +1,1 @@
+{"schema_version":1,"work":"work-42","candidate":"candidate-7","intent":3,"outcome":{"kind":"unverifiable","gap":{"code":"check_unavailable","detail":"Required check \"smoke\" was unavailable.\n原因：环境缺失","missing_checks":["smoke","integration"]}}}
