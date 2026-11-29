@@ -8,7 +8,12 @@
 //! - `profiles`（S4）：非编码结构化交付 profile 与显式人工确认 `UserAcceptedUnverified` 投影；
 //! - `composite`（S5）：单 Work 内 composite / diverged 独立验收与工作区漂移防线。
 
+pub mod composite;
+pub mod incumbent;
+pub mod profiles;
 pub mod types;
+pub mod verifier;
+pub mod workspace;
 
 pub use types::{
     AcceptanceProjection, ArtifactManifestDigest, CompositeRevision, DecisionId, DivergedCandidate,
