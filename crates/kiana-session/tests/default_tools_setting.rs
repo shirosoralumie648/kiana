@@ -501,6 +501,8 @@ async fn applies_through_service_based_session_creation() {
 
             loop_guard: None,
             budget_config: None,
+            budget_overrides: None,
+            loop_guard_overrides: None,
         })
         .await
         .expect("session");

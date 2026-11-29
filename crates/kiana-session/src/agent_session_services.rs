@@ -38,6 +38,7 @@
 //! 另实现了 kiana-config 的 `DiagnosticLike`，可与 settings 诊断共用同一去重函数。
 #![allow(clippy::result_large_err)]
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
@@ -180,6 +181,89 @@ pub struct CreateAgentSessionServicesOptions {
     pub resource_loader_reload_options: Option<ResourceLoaderReloadOptions>,
 }
 
+/// 显式指定的预算上限。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BudgetOverrides {
+    pub max_turns: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    pub max_wall_clock_ms: Option<u64>,
+}
+
+impl BudgetOverrides {
+    /// 是否未指定任何预算上限。
+    pub fn is_empty(&self) -> bool {
+        self.max_turns.is_none()
+            && self.max_tokens.is_none()
+            && self.max_cost_usd.is_none()
+            && self.max_wall_clock_ms.is_none()
+    }
+}
+
+/// 按 CLI、会话、设置的优先级逐项合并预算上限。有上限时才启用预算。
+pub fn merge_budget_config(
+    settings_base: Option<BudgetConfig>,
+    session: Option<BudgetConfig>,
+    cli_overrides: Option<&BudgetOverrides>,
+) -> Option<BudgetConfig> {
+    let mut config = settings_base.unwrap_or_default();
+    if let Some(session) = session {
+        config.max_turns = session.max_turns.or(config.max_turns);
+        config.max_tokens = session.max_tokens.or(config.max_tokens);
+        config.max_cost_usd = session.max_cost_usd.or(config.max_cost_usd);
+        config.max_wall_clock_ms = session.max_wall_clock_ms.or(config.max_wall_clock_ms);
+        // 会话使用默认比例时沿用设置，定制比例优先。
+        if session.warn_ratios != BudgetConfig::default().warn_ratios {
+            config.warn_ratios = session.warn_ratios;
+        }
+    }
+    if let Some(cli) = cli_overrides {
+        config.max_turns = cli.max_turns.or(config.max_turns);
+        config.max_tokens = cli.max_tokens.or(config.max_tokens);
+        config.max_cost_usd = cli.max_cost_usd.or(config.max_cost_usd);
+        config.max_wall_clock_ms = cli.max_wall_clock_ms.or(config.max_wall_clock_ms);
+    }
+    config.is_enabled().then_some(config)
+}
+
+/// 显式指定的循环保护字段。布尔字段保留显式的 `false`。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoopGuardOverrides {
+    pub enabled: Option<bool>,
+    pub stop_on_detection: Option<bool>,
+    /// 指定时替换阈值表。
+    pub thresholds: Option<BTreeMap<LoopDetectorKind, DetectorThreshold>>,
+    pub soft_tool_calls_per_turn: Option<u32>,
+    pub hard_tool_call_multiplier: Option<u32>,
+    pub global_window: Option<usize>,
+}
+
+/// 从设置或默认值出发，依次应用会话和 CLI 字段。禁用时仍保留合并后的配置。
+pub fn merge_loop_guard_config(
+    settings_base: Option<LoopGuardConfig>,
+    session: Option<&LoopGuardOverrides>,
+    cli_overrides: Option<&LoopGuardOverrides>,
+) -> Option<LoopGuardConfig> {
+    let mut config = settings_base.unwrap_or_default();
+    for overrides in [session, cli_overrides].into_iter().flatten() {
+        config.enabled = overrides.enabled.unwrap_or(config.enabled);
+        config.stop_on_detection = overrides
+            .stop_on_detection
+            .unwrap_or(config.stop_on_detection);
+        if let Some(thresholds) = &overrides.thresholds {
+            config.thresholds.clone_from(thresholds);
+        }
+        config.soft_tool_calls_per_turn = overrides
+            .soft_tool_calls_per_turn
+            .unwrap_or(config.soft_tool_calls_per_turn);
+        config.hard_tool_call_multiplier = overrides
+            .hard_tool_call_multiplier
+            .unwrap_or(config.hard_tool_call_multiplier);
+        config.global_window = overrides.global_window.unwrap_or(config.global_window);
+    }
+    Some(config)
+}
+
 /// 从已创建服务构造 `AgentSession` 的输入。
 ///
 /// TS: `agent-session-services.ts#CreateAgentSessionFromServicesOptions`
@@ -204,15 +288,14 @@ pub struct CreateAgentSessionFromServicesOptions {
     pub no_tools: Option<NoTools>,
     /// SDK 自定义工具。
     pub custom_tools: Vec<kiana_extensions::ToolDefinition>,
-    /// 显式 loop guard；`None` 时从 `settings.loopGuard` 读取（缺省启用保守默认值）。
-    ///
-    /// 显式传入优先于 settings：CLI 可以据此强制启用/关闭（传一个 `enabled: false`
-    /// 的 handle 即关闭）。
+    /// 会话提供的循环保护句柄，优先于设置。
     pub loop_guard: Option<LoopGuardHandle>,
-    /// 显式预算；`None` 时从 `settings.budget` 读取（缺省不设 cap）。
-    ///
-    /// 显式传入优先于 settings，供 CLI 的 `--max-turns` 等覆盖使用。
+    /// 会话提供的预算配置，仅覆盖设置中对应的上限。
     pub budget_config: Option<BudgetConfig>,
+    /// CLI 预算字段覆盖，缺省为 `None`。
+    pub budget_overrides: Option<BudgetOverrides>,
+    /// CLI 循环保护字段覆盖，缺省为 `None`。
+    pub loop_guard_overrides: Option<LoopGuardOverrides>,
 }
 
 /// 一个有效 session cwd 的连贯运行时服务。
@@ -505,16 +588,37 @@ pub async fn create_agent_session_from_services_with_memory_override(
     options: CreateAgentSessionFromServicesOptions,
     memory_enabled_override: Option<bool>,
 ) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
-    // 第 8 周：shipped CLI 走这条桥。settings 是 CLI 的配置入口；显式选项（来自
-    // CLI flag）优先。loop guard 默认启用保守阈值（只 Warn，不 Stop），预算只在用户
-    // 配置了 cap 时启用。
     let settings = options.services.settings_manager.get_settings();
-    let loop_guard = options
-        .loop_guard
-        .or_else(|| loop_guard_from_settings_or_default(&settings));
-    let budget_config = options
-        .budget_config
-        .or_else(|| budget_config_from_settings(&settings));
+    let loop_overrides = options
+        .loop_guard_overrides
+        .as_ref()
+        .filter(|overrides| **overrides != LoopGuardOverrides::default());
+    let loop_guard = match (options.loop_guard, loop_overrides) {
+        (Some(guard), None) => Some(guard),
+        (guard, overrides) => {
+            let base = guard
+                .as_ref()
+                .map(|guard| {
+                    guard
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .config()
+                        .clone()
+                })
+                .or_else(|| loop_guard_config_from_settings(&settings));
+            // 仅通过设置禁用时沿用无句柄的行为，显式禁用则保留配置。
+            let keep_disabled_handle = guard.is_some()
+                || overrides.is_some_and(|overrides| overrides.enabled == Some(false));
+            merge_loop_guard_config(base, None, overrides)
+                .filter(|config| config.enabled || keep_disabled_handle)
+                .map(|config| Arc::new(Mutex::new(LoopGuard::new(config))))
+        }
+    };
+    let budget_config = merge_budget_config(
+        budget_config_from_settings(&settings),
+        options.budget_config,
+        options.budget_overrides.as_ref(),
+    );
     let session_options = CreateAgentSessionOptions {
         cwd: Some(options.services.cwd.clone()),
         agent_dir: Some(options.services.agent_dir.clone()),
@@ -538,34 +642,19 @@ pub async fn create_agent_session_from_services_with_memory_override(
     create_agent_session_with_env(session_options, options.services.effective_env).await
 }
 
-/// 读取 `settings.loopGuard`；键缺省时返回保守默认 guard。
+/// 读取 `settings.loopGuard`，保留显式的开关和阈值。
 ///
-/// 支持字段（camelCase）：`enabled`、`stopOnDetection`、`softToolCallsPerTurn`、
+/// 支持 `enabled`、`stopOnDetection`、`softToolCallsPerTurn`、
 /// `hardToolCallMultiplier`、`globalWindow`、`thresholds`（
-/// `{ consecutiveToolCalls: { reminderAt, stopAt }, ... }`）。未知字段忽略，类型不符
-/// 时回退到默认值——loop guard 是保护层，不因配置畸形而拒绝启动会话。
-fn loop_guard_from_settings_or_default(
+/// `{ consecutiveToolCalls: { reminderAt, stopAt }, ... }`）和连续工具调用的简写 `stopAt`。
+/// 未知字段忽略，类型不符时用默认值。
+fn loop_guard_config_from_settings(
     settings: &kiana_config::settings::schema::Settings,
-) -> Option<LoopGuardHandle> {
-    let default_guard = || {
-        Some(Arc::new(Mutex::new(LoopGuard::new(
-            LoopGuardConfig::default(),
-        )))) as Option<LoopGuardHandle>
-    };
-    let Some(value) = settings.extra.get("loopGuard") else {
-        return default_guard();
-    };
-    // 类型不符（例如字符串/null）按“未配置”处理：loop guard 是保护层，配置畸形时
-    // 退回保守默认值而不是静默关闭。
-    let Some(object) = value.as_object() else {
-        return default_guard();
-    };
+) -> Option<LoopGuardConfig> {
+    let object = settings.extra.get("loopGuard")?.as_object()?;
     let mut config = LoopGuardConfig::default();
     if let Some(enabled) = object.get("enabled").and_then(serde_json::Value::as_bool) {
         config.enabled = enabled;
-    }
-    if !config.enabled {
-        return None;
     }
     if let Some(stop) = object
         .get("stopOnDetection")
@@ -591,6 +680,17 @@ fn loop_guard_from_settings_or_default(
     {
         config.global_window = value as usize;
     }
+    if let Some(stop_at) = object
+        .get("stopAt")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+    {
+        let kind = LoopDetectorKind::ConsecutiveToolCalls;
+        let reminder_at = config.thresholds[&kind].reminder_at;
+        config
+            .thresholds
+            .insert(kind, DetectorThreshold::new(reminder_at, stop_at));
+    }
     if let Some(thresholds) = object
         .get("thresholds")
         .and_then(serde_json::Value::as_object)
@@ -610,7 +710,7 @@ fn loop_guard_from_settings_or_default(
             }
         }
     }
-    Some(Arc::new(Mutex::new(LoopGuard::new(config))))
+    Some(config)
 }
 
 /// settings 的检测器名（camelCase）→ 枚举。未知名字忽略。
@@ -633,7 +733,7 @@ fn loop_detector_kind_from_str(name: &str) -> Option<LoopDetectorKind> {
     })
 }
 
-/// 读取 `settings.budget`。没有配置任何 cap 时返回 `None`（预算不启用）。
+/// 读取 `settings.budget`，由合并结果决定是否启用预算。
 fn budget_config_from_settings(
     settings: &kiana_config::settings::schema::Settings,
 ) -> Option<BudgetConfig> {
@@ -664,7 +764,7 @@ fn budget_config_from_settings(
             config.warn_ratios = ratios;
         }
     }
-    config.is_enabled().then_some(config)
+    Some(config)
 }
 
 /// 进程 cwd（`process.cwd()`）。

@@ -96,6 +96,8 @@ async fn services_build_runtime_after_env() {
             custom_tools: Vec::new(),
             loop_guard: None,
             budget_config: None,
+            budget_overrides: None,
+            loop_guard_overrides: None,
         })
         .await
         .expect("create from services");

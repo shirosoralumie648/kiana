@@ -3111,6 +3111,8 @@ async fn create_runtime_factory(
             custom_tools: Vec::new(),
             loop_guard: built.loop_guard,
             budget_config: built.budget_config,
+            budget_overrides: None,
+            loop_guard_overrides: None,
         },
         captures.parsed.memory,
     )

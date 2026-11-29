@@ -237,6 +237,8 @@ async fn fixture(resources: Resources) -> Fixture {
 
                     loop_guard: None,
                     budget_config: None,
+                    budget_overrides: None,
+                    loop_guard_overrides: None,
                 })
                 .await
                 .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;

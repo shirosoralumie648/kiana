@@ -344,6 +344,8 @@ async fn services_fixture(
         custom_tools: Vec::new(),
         loop_guard: None,
         budget_config: None,
+        budget_overrides: None,
+        loop_guard_overrides: None,
     })
     .await
     .expect("create session");
@@ -449,6 +451,8 @@ async fn services_path_honors_an_explicit_loop_guard_override() {
             custom_tools: Vec::new(),
             loop_guard: Some(Arc::clone(&explicit)),
             budget_config: None,
+            budget_overrides: None,
+            loop_guard_overrides: None,
         })
         .await
         .expect("create session");

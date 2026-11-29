@@ -2381,6 +2381,8 @@ async fn run_kiana_coding_agent(
 
             loop_guard: None,
             budget_config: None,
+            budget_overrides: None,
+            loop_guard_overrides: None,
         })
         .await
         .map_err(|error| HarnessError::new(error.to_string()))?;
