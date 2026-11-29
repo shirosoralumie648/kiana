@@ -81,6 +81,10 @@ use kiana_agent_core::AgentMessage;
 use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
 use kiana_agent_core::types::JsonObject;
 use kiana_ai::types::{AssistantContentBlock, ImageContent, Message, StopReason};
+use kiana_core::slash_commands::{
+    CommandMetadata, HeadlessPolicy, WORK_READ_SUBCOMMANDS, WORK_WRITE_SUBCOMMANDS,
+    builtin_command_metadata, builtin_slash_commands, lookup_command_metadata,
+};
 use kiana_ext_api::LocalBoxFuture;
 use kiana_ext_api::types::{
     ExtensionCommandContextActions, ExtensionError, ExtensionMode, ForkOptions,
@@ -105,13 +109,23 @@ use kiana_session::integrations::commands::{
     IntegrationCommandOutcome, execute_integration_command, is_integration_command,
 };
 use kiana_session::integrations::git::SystemGitRunner;
-use kiana_session::{AgentSession, AgentSessionEvent, panel_commands};
+use kiana_session::{AgentSession, AgentSessionEvent, panel_commands, readonly_commands};
 use kiana_session_core::session_manager::SessionHeader;
+use kiana_session_core::work_protocol::{
+    TRANSPORT_VERSION,
+    envelope::Request,
+    errors::{ErrorCode, ProtocolError},
+};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::RawStdout;
 use crate::json_event::{serialize_event_line, serialize_wire_line};
 use crate::last_message::LastMessageWriter;
+use crate::v3_control::{
+    live_adapter::LiveAdapter,
+    traits::{ForegroundSource, ReadData},
+};
 
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -325,6 +339,11 @@ pub trait PrintRuntimeHost: Send + Sync {
     /// `runtimeHost.session`。
     fn session(&self) -> Arc<dyn PrintSession>;
 
+    /// Runs read-only diagnostics. The host supplies stdout bytes and the exit code.
+    async fn doctor_report(&self, _args: &str) -> Option<Result<(String, i32), String>> {
+        None
+    }
+
     /// `runtimeHost.setRebindSession(cb)`；回调忽略传入的会话，重新读取 [`session`](Self::session)。
     fn set_rebind_session(
         &self,
@@ -477,15 +496,29 @@ fn local_runtime() -> Rc<AgentSessionRuntime> {
         .expect("run_print_mode must be driven on the thread that installed the runtime")
 }
 
-/// 生产 [`PrintRuntimeHost`]：零大小的 `Send + Sync` 句柄，方法回查线程本地 runtime。
-struct LocalPrintRuntimeHost;
+/// Host callback injected by `kiana-coding-agent` so `kiana -p "/doctor ..."` shares the exact
+/// renderer and exit codes of `kiana doctor`.
+pub type DoctorReportHook =
+    Arc<dyn Fn(String) -> LocalBoxFuture<'static, Result<(String, i32), String>> + Send + Sync>;
+
+/// 生产 [`PrintRuntimeHost`]：方法回查线程本地 runtime，并可选转发 `/doctor` 宿主回调。
+struct LocalPrintRuntimeHost {
+    doctor_hook: Option<DoctorReportHook>,
+}
 
 pub(crate) fn local_print_host(
     runtime: AgentSessionRuntime,
 ) -> (LocalRuntimeGuard, Arc<dyn PrintRuntimeHost>) {
+    local_print_host_with_doctor(runtime, None)
+}
+
+fn local_print_host_with_doctor(
+    runtime: AgentSessionRuntime,
+    doctor_hook: Option<DoctorReportHook>,
+) -> (LocalRuntimeGuard, Arc<dyn PrintRuntimeHost>) {
     (
         LocalRuntimeGuard::install(Rc::new(runtime)),
-        Arc::new(LocalPrintRuntimeHost),
+        Arc::new(LocalPrintRuntimeHost { doctor_hook }),
     )
 }
 
@@ -631,6 +664,11 @@ impl PrintRuntimeHost for LocalPrintRuntimeHost {
     async fn dispose(&self) {
         local_runtime().dispose().await;
     }
+
+    async fn doctor_report(&self, args: &str) -> Option<Result<(String, i32), String>> {
+        let hook = self.doctor_hook.as_ref()?;
+        Some(hook(args.to_owned()).await)
+    }
 }
 
 /// 扩展侧 `NewSessionOptions` -> 运行时输入（`withSession` 原样转换，见 regression #2860）。
@@ -760,7 +798,18 @@ pub async fn run_print_mode_with_last_message(
     io: Arc<dyn RawStdout>,
     last_message: Option<LastMessageWriter>,
 ) -> i32 {
-    let (_guard, host) = local_print_host(runtime);
+    run_print_mode_with_last_message_and_doctor(runtime, options, io, last_message, None).await
+}
+
+/// 生产入口，额外注入 `/doctor` 宿主回调，供 `kiana -p "/doctor ..."` 与 `kiana doctor` 逐字节对齐。
+pub async fn run_print_mode_with_last_message_and_doctor(
+    runtime: AgentSessionRuntime,
+    options: PrintModeOptions,
+    io: Arc<dyn RawStdout>,
+    last_message: Option<LastMessageWriter>,
+    doctor_hook: Option<DoctorReportHook>,
+) -> i32 {
+    let (_guard, host) = local_print_host_with_doctor(runtime, doctor_hook);
     run_print_mode_impl(
         host,
         options,
@@ -863,13 +912,184 @@ async fn run_print_mode_impl(
                 .invoke(text, images, last_message.as_mut(), None)
                 .await?;
         }
-        if mode == PrintOutputMode::Text && !run.last_was_panel() {
+        if mode == PrintOutputMode::Text && !run.last_was_local_command() {
             exit_code = run.text_exit()?.max(exit_code);
         }
         Ok(exit_code)
     }
     .await;
     run.finish(exit).await
+}
+
+fn help_text(query: &str) -> String {
+    let search = query.trim_start_matches('/').to_lowercase();
+    let mut lines: Vec<_> = builtin_command_metadata()
+        .iter()
+        .filter_map(|metadata| {
+            let name = metadata.name;
+            let description = if metadata.is_panel {
+                panel_commands::PANEL_COMMANDS
+                    .iter()
+                    .find(|command| command.name == name)?
+                    .description
+            } else {
+                &builtin_slash_commands()
+                    .iter()
+                    .find(|command| command.name == name)?
+                    .description
+            };
+            (search.is_empty()
+                || name.contains(&search)
+                || metadata.aliases.iter().any(|alias| alias.contains(&search))
+                || description.to_lowercase().contains(&search))
+            .then_some((name, description))
+        })
+        .collect();
+    lines.sort_unstable_by_key(|(name, _)| *name);
+    if lines.is_empty() {
+        return format!(
+            "No commands match \"{}\"",
+            panel_commands::sanitize_status_text(query)
+        );
+    }
+    lines
+        .into_iter()
+        .map(|(name, description)| format!("/{name}  {description}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn readonly_text_command(
+    session: &dyn PrintSession,
+    name: &str,
+    args: &str,
+) -> Result<String, String> {
+    if name == "help" {
+        return Ok(help_text(args));
+    }
+    let agent_session = session.agent_session();
+    readonly_commands::execute_named(&agent_session, name, args)
+        .unwrap_or_else(|| Err(format!("No text handler is registered for /{name}")))
+}
+
+fn work_write_subcommand(args: &str, workbench_enabled: bool) -> Option<&str> {
+    // Always refuse approval and bare acceptance bypasses in non-interactive mode (WP15-AC21 / G7).
+    const ALWAYS_FORBIDDEN_HEADLESS_WORK: &[&str] = &["approve", "deny", "accept", "reject"];
+    // Under workbench mode, refuse all state-changing subcommands in non-interactive print mode.
+    const LEGACY_WORK_WRITES: &[&str] = &["archive", "clear", "legacy", "reject"];
+    let subcommand = args.split_whitespace().next()?;
+    if ALWAYS_FORBIDDEN_HEADLESS_WORK.contains(&subcommand) {
+        return Some(subcommand);
+    }
+    (workbench_enabled
+        && (WORK_WRITE_SUBCOMMANDS.contains(&subcommand)
+            || LEGACY_WORK_WRITES.contains(&subcommand)))
+    .then_some(subcommand)
+}
+
+fn valid_doctor_headless_args(args: &str) -> bool {
+    args.split_whitespace()
+        .all(|token| matches!(token, "--json" | "--offline" | "--env" | "--help" | "-h"))
+}
+
+async fn workbench_snapshot(
+    session: AgentSession,
+    args: &str,
+    cancel: &CancellationToken,
+) -> Result<Value, ProtocolError> {
+    let parts: Vec<_> = args
+        .split_whitespace()
+        .filter(|token| *token != "--json")
+        .collect();
+    let subcommand = parts.first().copied().unwrap_or("status");
+    if !WORK_READ_SUBCOMMANDS.contains(&subcommand) {
+        return Err(ProtocolError::new(ErrorCode::InvalidParams));
+    }
+
+    let source = LiveAdapter::new(session);
+    match parts.as_slice() {
+        [] | ["list" | "status" | "focus"] => {
+            let snapshot = source.snapshot(cancel).await?;
+            return Ok(match subcommand {
+                "list" => json!(snapshot.work_views),
+                "focus" => json!({"focus": snapshot.focus, "candidates": snapshot.candidates}),
+                _ => json!(snapshot),
+            });
+        }
+        ["runs", uid] => {
+            let snapshot = source.snapshot(cancel).await?;
+            let work = snapshot
+                .work_views
+                .into_iter()
+                .find(|work| work.work_uid == *uid)
+                .ok_or_else(|| ProtocolError::new(ErrorCode::NotFound))?;
+            return Ok(json!(work.run_terminal));
+        }
+        _ => {}
+    }
+    let (method, params) = match parts.as_slice() {
+        ["inbox" | "approvals"] | ["approvals", "--all"] => ("inbox.list", json!({})),
+        ["compile", uid, run] => ("compile.report", json!({"work_uid": uid, "run_id": run})),
+        [
+            command @ ("receipts" | "evidence" | "facts" | "budget" | "subpm" | "handoff"
+            | "return" | "decisions"),
+        ] => {
+            let snapshot = source.snapshot(cancel).await?;
+            let uid = match snapshot.focus {
+                kiana_session_core::work_protocol::foreground::FocusResolution::Applied(slot) => {
+                    slot.work_uid
+                }
+                _ => snapshot
+                    .work_views
+                    .first()
+                    .map(|work| work.work_uid.clone())
+                    .ok_or_else(|| ProtocolError::new(ErrorCode::NotFound))?,
+            };
+            let method = match *command {
+                "receipts" => "receipts.list",
+                "evidence" => "evidence.list",
+                "facts" => "facts.list",
+                "budget" => "budget.get",
+                "subpm" => "sub_pm.tree",
+                "handoff" => "handoff.get",
+                "return" => "return_view.get",
+                "decisions" => "decisions.list",
+                _ => unreachable!(),
+            };
+            (method, json!({"work_uid": uid}))
+        }
+        [command, uid] => {
+            let method = match *command {
+                "status" => "work.header",
+                "receipts" => "receipts.list",
+                "evidence" => "evidence.list",
+                "facts" => "facts.list",
+                "budget" => "budget.get",
+                "subpm" => "sub_pm.tree",
+                "handoff" => "handoff.get",
+                "return" => "return_view.get",
+                "decisions" => "decisions.list",
+                _ => return Err(ProtocolError::new(ErrorCode::InvalidParams)),
+            };
+            (method, json!({"work_uid": uid}))
+        }
+        _ => return Err(ProtocolError::new(ErrorCode::InvalidParams)),
+    };
+    let request = Request {
+        v: TRANSPORT_VERSION,
+        id: "print-work".to_owned(),
+        method: method.to_owned(),
+        params: params
+            .as_object()
+            .expect("Work read parameters are an object")
+            .clone(),
+    };
+    Ok(match source.read(&request, 0, cancel).await? {
+        ReadData::View(value) | ReadData::Counts(value) | ReadData::Detail(value, _) => value,
+        ReadData::Page(items) | ReadData::Inbox(items) => {
+            Value::Array(items.into_iter().map(|(_, value)| value).collect())
+        }
+    })
 }
 
 /// 单次打印与流式输入共用会话绑定、结果输出及信号清理。
@@ -882,7 +1102,7 @@ pub(crate) struct PrintRun {
     mode: PrintOutputMode,
     auto_approve_ask: bool,
     signal_cleanups: Vec<Box<dyn Fn()>>,
-    last_was_panel: AtomicBool,
+    last_was_local_command: AtomicBool,
 }
 
 impl PrintRun {
@@ -930,12 +1150,12 @@ impl PrintRun {
             mode,
             auto_approve_ask,
             signal_cleanups,
-            last_was_panel: AtomicBool::new(false),
+            last_was_local_command: AtomicBool::new(false),
         }
     }
 
-    fn last_was_panel(&self) -> bool {
-        self.last_was_panel.load(Ordering::SeqCst)
+    fn last_was_local_command(&self) -> bool {
+        self.last_was_local_command.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn bind(&self) -> Result<(), String> {
@@ -990,6 +1210,88 @@ impl PrintRun {
         )
     }
 
+    async fn try_headless_command(
+        &self,
+        session: &dyn PrintSession,
+        metadata: &CommandMetadata,
+        args: &str,
+        interrupt: Option<&CancellationToken>,
+    ) -> Option<Result<i32, String>> {
+        let name = metadata.name;
+        if name == "work" {
+            let workbench_enabled = session
+                .agent_session()
+                .settings_manager()
+                .get_workbench_settings()
+                .enabled;
+            if let Some(subcommand) = work_write_subcommand(args, workbench_enabled) {
+                let message = format!(
+                    "/work {subcommand} is not available in non-interactive mode. Use TUI or Desktop."
+                );
+                if self.mode == PrintOutputMode::JsonResult {
+                    let mut result = panel_result(session.session_id(), message);
+                    result.subtype = ResultSubtype::ErrorDuringExecution;
+                    self.io.write_raw(&result.to_json_line());
+                } else {
+                    self.errors.write_line(&message);
+                }
+                return Some(Ok(2));
+            }
+        }
+        if self.mode != PrintOutputMode::Text {
+            return None;
+        }
+        let unavailable = || {
+            self.errors
+                .write_line(&format!("/{name} is not available in non-interactive mode"));
+            Some(Ok(2))
+        };
+        let output = match metadata.headless_policy {
+            HeadlessPolicy::Prompt => return None,
+            HeadlessPolicy::Unsupported => return unavailable(),
+            HeadlessPolicy::Host => {
+                if !valid_doctor_headless_args(args) {
+                    return Some(Err("Usage: /doctor [--json]".to_owned()));
+                }
+                let report = self.host.doctor_report(args).await;
+                if self.shared.signal_triggered.load(Ordering::SeqCst) {
+                    return Some(Ok(0));
+                }
+                return match report {
+                    Some(Ok((stdout, exit_code))) => {
+                        self.io.write_raw(&stdout);
+                        Some(Ok(exit_code))
+                    }
+                    Some(Err(stderr)) => Some(Err(stderr)),
+                    None => unavailable(),
+                };
+            }
+            HeadlessPolicy::Text if name == "work" => {
+                let session = session.agent_session();
+                if !session.settings_manager().get_workbench_settings().enabled {
+                    return None;
+                }
+                let cancel = interrupt.cloned().unwrap_or_default();
+                workbench_snapshot(session, args, &cancel)
+                    .await
+                    .map(|snapshot| kiana_json::js_object::stringify(&snapshot))
+                    .map_err(|error| kiana_json::js_object::stringify(&json!(error)))
+            }
+            // Panel commands (including `/context` and `/agents`) delegate to `panel_commands::execute_headless`.
+            HeadlessPolicy::Text if metadata.is_panel => {
+                return None;
+            }
+            HeadlessPolicy::Text => readonly_text_command(session, name, args),
+        };
+        if self.shared.signal_triggered.load(Ordering::SeqCst) {
+            return Some(Ok(0));
+        }
+        Some(output.map(|text| {
+            self.io.write_raw(&format!("{text}\n"));
+            0
+        }))
+    }
+
     pub(crate) async fn invoke(
         &self,
         mut text: String,
@@ -1002,13 +1304,29 @@ impl PrintRun {
         }
         let session = self.session();
         session.begin_invocation();
-        self.last_was_panel.store(false, Ordering::SeqCst);
+        self.last_was_local_command.store(false, Ordering::SeqCst);
+        if self.mode != PrintOutputMode::Json
+            && let Some(slash) = text.trim().strip_prefix('/')
+        {
+            let (name, args) = slash
+                .split_once(char::is_whitespace)
+                .map_or((slash, ""), |(name, args)| (name, args.trim()));
+            if let Some(metadata) = lookup_command_metadata(name)
+                && let Some(exit) = self
+                    .try_headless_command(&*session, metadata, args, interrupt)
+                    .await
+            {
+                self.last_was_local_command.store(true, Ordering::SeqCst);
+                self.shared.clear_projection_failed();
+                return exit;
+            }
+        }
         if self.mode != PrintOutputMode::Json
             && panel_commands::is_panel_command_text(&text)
             && let Some(output) =
                 panel_commands::execute_headless(&session.agent_session(), &text).await
         {
-            self.last_was_panel.store(true, Ordering::SeqCst);
+            self.last_was_local_command.store(true, Ordering::SeqCst);
             self.shared.clear_projection_failed();
             if self.shared.signal_triggered.load(Ordering::SeqCst) {
                 return Ok(0);
@@ -1058,7 +1376,7 @@ impl PrintRun {
             }
             match outcome {
                 IntegrationCommandOutcome::Output { text, exit_code } => {
-                    self.last_was_panel.store(true, Ordering::SeqCst);
+                    self.last_was_local_command.store(true, Ordering::SeqCst);
                     self.shared.clear_projection_failed();
                     let interrupted = cancel.is_cancelled() || session.permission_interrupted();
                     let output = if interrupted { String::new() } else { text };
