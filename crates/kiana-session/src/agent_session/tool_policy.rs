@@ -6,6 +6,8 @@ use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
     ToolArguments,
 };
+use kiana_headless_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
+use kiana_headless_protocol::result::PermissionDenial;
 
 impl Core {
     // -- 工具钩子 -----------------------------------------------------------
@@ -607,10 +609,8 @@ impl Core {
                 return None;
             }
         }
-        let reason = self
-            .permission_refusal_inner(engine, request, decision)
-            .await?;
-        Some(self.permission_denied_message(request, reason).await)
+        self.permission_refusal_inner(engine, request, decision, tool_call)
+            .await
     }
 
     async fn apply_permission_hook_allow(
@@ -681,10 +681,36 @@ impl Core {
     }
 
     fn report_permission_denial(&self, request: &PermissionRequest, source: &str, reason: &str) {
+        self.report_permission_denial_with_target(
+            request,
+            source,
+            reason,
+            Some(request.target_summary()),
+        );
+    }
+
+    fn report_permission_denial_with_target(
+        &self,
+        request: &PermissionRequest,
+        source: &str,
+        reason: &str,
+        target: Option<String>,
+    ) {
+        {
+            let denial = PermissionDenial {
+                tool_name: request.tool_name.clone(),
+                reason: reason.to_owned(),
+                target: target.clone().unwrap_or_default(),
+            };
+            let mut state = lock(&self.invocation);
+            if !state.permission_denials.contains(&denial) {
+                state.permission_denials.push(denial);
+            }
+        }
         self.emit(AgentSessionEvent::PermissionDenied {
             tool_name: request.tool_name.clone(),
             reason: reason.to_owned(),
-            target: request.target_summary(),
+            target: target.unwrap_or_else(|| request.target_summary()),
         });
         self.record_permission_audit(request, source, reason);
     }
@@ -749,8 +775,9 @@ impl Core {
         engine: &PermissionEngine,
         request: &PermissionRequest,
         decision: PermissionDecision,
+        tool_call: Option<(&str, &ToolArguments)>,
     ) -> Option<String> {
-        match decision {
+        let refusal = match decision {
             PermissionDecision::Allow { .. } => None,
             PermissionDecision::Deny { reason } => {
                 self.report_permission_denial(request, "policy", &reason);
@@ -766,14 +793,22 @@ impl Core {
                     reason: reason.clone(),
                     approval_id: None,
                 });
+                let handler = lock(&self.external_permission_handler).clone();
+                if let Some(handler) = handler {
+                    return self
+                        .external_permission_refusal(
+                            handler.as_ref(),
+                            engine,
+                            request,
+                            reason,
+                            tool_call,
+                        )
+                        .await;
+                }
                 let ui_context = lock(&self.extension_ui_context).clone();
                 let Some(ui_context) = ui_context else {
-                    // `--yes`：无头模式把 `Ask` 当作“本次允许”，等效于有 UI 时点击
-                    // Allow once。它只接管“没有 UI 可问”这一种情况；`Deny` 分支在
-                    // 上面已经返回，规则、模式与灾难性命令检查都不受影响。
+                    // `--yes`：无交互式 UI 且没有外部审批处理器时，把 `Ask` 当作本次允许。
                     if self.auto_approve_ask.load(Ordering::SeqCst) {
-                        // 复用审批事件留痕：JSON 事件流会写出 permission_requested +
-                        // permission_decided，reason 标明是自动批准。
                         self.emit(AgentSessionEvent::PermissionDecided {
                             tool_name: request.tool_name.clone(),
                             decision: ApprovalDecision::AllowOnce.as_str().to_string(),
@@ -787,20 +822,14 @@ impl Core {
                     let message = format!(
                         "{prompt}\n\nNo interactive UI is available to approve this action."
                     );
-                    // 事件里只用决策原因（不含完整命令/参数），完整提示只回传给调用方。
-                    self.emit(AgentSessionEvent::PermissionDenied {
-                        tool_name: request.tool_name.clone(),
-                        reason: format!(
-                            "{reason} No interactive UI is available to approve this action."
-                        ),
-                        target,
-                    });
-                    self.record_permission_audit(
+                    // 工具收到完整提示；结果对象记录决策原因，目标留空。
+                    self.report_permission_denial_with_target(
                         request,
                         "no-interactive-ui",
                         &format!("{reason} No interactive UI is available to approve this action."),
+                        None,
                     );
-                    return Some(message);
+                    return Some(self.permission_denied_message(request, message).await);
                 };
                 // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
                 // 可以拿到完整 args 渲染 diff/命令/域名。`args` 只存在于这个请求里，
@@ -847,11 +876,7 @@ impl Core {
                         match self.persist_approval(engine, request, scope) {
                             Ok(()) => None,
                             Err(error) => {
-                                self.emit(AgentSessionEvent::PermissionDenied {
-                                    tool_name: request.tool_name.clone(),
-                                    reason: error.clone(),
-                                    target,
-                                });
+                                self.report_permission_denial(request, "persist-approval", &error);
                                 Some(error)
                             }
                         }
@@ -863,17 +888,74 @@ impl Core {
                             }
                             _ => "Permission denied by the user.".to_string(),
                         };
-                        self.record_permission_audit(request, "user-reject", &message);
-                        self.emit(AgentSessionEvent::PermissionDenied {
-                            tool_name: request.tool_name.clone(),
-                            reason: message.clone(),
-                            target,
-                        });
+                        self.report_permission_denial(request, "user-reject", &message);
                         Some(message)
                     }
                 }
             }
+        }?;
+        Some(self.permission_denied_message(request, refusal).await)
+    }
+
+    async fn external_permission_refusal(
+        &self,
+        handler: &dyn ExternalPermissionHandler,
+        engine: &PermissionEngine,
+        request: &PermissionRequest,
+        reason: String,
+        tool_call: Option<(&str, &ToolArguments)>,
+    ) -> Option<String> {
+        let prompt_request = PermissionPromptRequest {
+            tool_name: request.tool_name.clone(),
+            input: tool_call.map_or_else(|| request.args.clone(), |(_, args)| args.get()),
+            tool_use_id: tool_call.map(|(id, _)| id.to_string()),
+            permission_suggestions: Vec::new(),
+            blocked_path: request.paths.first().map(|path| path.display().to_string()),
+            decision_reason: Some(reason),
+            title: None,
+            display_name: None,
+            description: None,
+        };
+        let signal = self
+            .agent
+            .signal()
+            .unwrap_or_else(|| self.config_watch_cancel.clone());
+        let child_cancel = signal.child_token();
+        let outcome = tokio::select! {
+            biased;
+            _ = signal.cancelled() => {
+                child_cancel.cancel();
+                Err(ExternalPermissionError::Aborted)
+            }
+            outcome = handler.decide(prompt_request, child_cancel.clone()) => outcome,
+        };
+        let (reason, interrupt) = match outcome {
+            Ok(PermissionPromptOutcome::Allow {
+                updated_input: None,
+                ..
+            }) => return None,
+            Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
+                if let Some((_, args)) = tool_call {
+                    return self
+                        .apply_permission_hook_allow(engine, request, args, updated_input)
+                        .await;
+                }
+                (
+                    "Tool permission request failed: updated input cannot be applied to this tool call."
+                        .to_string(),
+                    false,
+                )
+            }
+            Ok(PermissionPromptOutcome::Deny {
+                message, interrupt, ..
+            }) => (message, interrupt),
+            Err(error) => (error.to_string(), false),
+        };
+        self.report_permission_denial(request, "external-permission", &reason);
+        if interrupt {
+            self.request_abort();
         }
+        Some(self.permission_denied_message(request, reason).await)
     }
 
     /// 扩展层的 `tool_call` 钩子。

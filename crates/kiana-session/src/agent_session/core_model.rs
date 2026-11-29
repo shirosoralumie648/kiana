@@ -5,6 +5,33 @@ use super::*;
 use kiana_config::settings::effective_default_thinking_level;
 
 impl Core {
+    pub(super) fn install_structured_output_finish_turn(self: &Arc<Self>) {
+        if self.structured_output_schema.is_none() {
+            return;
+        }
+        let core = Arc::downgrade(self);
+        let previous = self.agent.finish_turn();
+        self.agent
+            .set_finish_turn(Some(Arc::new(move |turn, signal| {
+                let core = core.clone();
+                let previous = previous.clone();
+                Box::pin(async move {
+                    let decision = match previous {
+                        Some(previous) => previous(turn, signal).await,
+                        None => None,
+                    };
+                    // 混合工具批次中，单个工具的 terminate 标记不足以结束整轮。
+                    if let Some(core) = core.upgrade() {
+                        let state = lock(&core.invocation);
+                        if state.structured_output.is_some() || state.max_retries_exceeded() {
+                            return Some(kiana_agent_core::types::AgentTurnDecision::End);
+                        }
+                    }
+                    decision
+                })
+            })));
+    }
+
     /// `_executeNestedToolCall`。
     pub(super) async fn execute_nested_tool_call(
         &self,

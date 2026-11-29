@@ -91,6 +91,8 @@ async fn create_session(in_memory: bool) -> LiveHarness {
         default_tool_modifiers: Vec::new(),
         allowed_tool_names: None,
         excluded_tool_names: None,
+        host_only_tool_names: Vec::new(),
+        structured_output_schema: None,
         base_tools_override: None,
         extension_runner_ref: None,
         session_start_event: None,

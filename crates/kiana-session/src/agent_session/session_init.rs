@@ -18,8 +18,11 @@ impl AgentSession {
     ///
     /// # Panics
     ///
-    /// 管理员策略使用更高版本的设置格式时终止构造。
+    /// 管理员策略使用更高版本的设置格式或结构化输出 schema 无效时终止构造。
     pub fn new(config: AgentSessionConfig) -> Self {
+        if let Some(schema) = &config.structured_output_schema {
+            validate_structured_output_schema(schema).unwrap_or_else(|error| panic!("{error}"));
+        }
         Self::new_with_env(config, None, false).unwrap_or_else(|error| panic!("{error}"))
     }
 
@@ -45,6 +48,7 @@ impl AgentSession {
                 return Err(error);
             }
         };
+        core.install_structured_output_finish_turn();
         core.install_agent_hooks();
         core.bind_prompt_executor();
         core.initialize_memory_runtime();

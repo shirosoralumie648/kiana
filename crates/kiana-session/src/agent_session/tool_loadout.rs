@@ -49,7 +49,23 @@ impl Core {
         }
     }
 
+    pub(super) fn is_host_only_tool(&self, name: &str) -> bool {
+        let alias = self.allowlist_alias(name);
+        let names = lock(&self.host_only_tool_names);
+        names.contains(name) || alias.as_ref().is_some_and(|alias| names.contains(alias))
+    }
+
+    pub(super) fn is_reserved_tool(&self, name: &str) -> bool {
+        name == STRUCTURED_OUTPUT_TOOL_NAME && self.structured_output_schema.is_some()
+    }
+
     pub(super) fn is_allowed_tool(&self, name: &str) -> bool {
+        if self.is_host_only_tool(name) {
+            return false;
+        }
+        if self.is_reserved_tool(name) {
+            return true;
+        }
         let alias = self.allowlist_alias(name);
         if let Some(excluded) = &self.excluded_tools
             && (excluded(name) || alias.as_deref().is_some_and(|alias| excluded(alias)))
@@ -164,7 +180,10 @@ impl Core {
     fn apply_tool_loadout(&self, tool_names: &[String]) -> Vec<AgentTool> {
         let mut seen = HashSet::new();
         let mut tools: Vec<AgentTool> = Vec::new();
-        for name in tool_names {
+        let reserved = self
+            .is_reserved_tool(STRUCTURED_OUTPUT_TOOL_NAME)
+            .then(|| STRUCTURED_OUTPUT_TOOL_NAME.to_string());
+        for name in tool_names.iter().chain(reserved.iter()) {
             // 调用方可能仍传配置里的 `edit`；注册表键是当前实际名字。
             let name = self.canonical_tool_name(name);
             if !seen.insert(name.clone()) {
@@ -172,6 +191,7 @@ impl Core {
             }
             let tool = lock(&self.tool_registry).get(&name).cloned();
             if let Some(tool) = tool
+                && !self.is_host_only_tool(&name)
                 && self.tool_exposure(&name) != ToolExposure::Hidden
                 && self.is_activatable(&name)
             {

@@ -766,6 +766,10 @@ pub struct AgentSessionConfig {
     pub allowed_tool_names: Option<Vec<String>>,
     /// `--exclude-tools` 拒绝列表。
     pub excluded_tool_names: Option<Vec<String>>,
+    /// 仅供宿主调用的工具名，缺省为空。
+    pub host_only_tool_names: Vec<String>,
+    /// 本会话的结构化输出契约，缺省为 `None`，仅保存在内存中。
+    pub structured_output_schema: Option<JsonValue>,
     /// 覆盖基础工具。
     pub base_tools_override: Option<IndexMap<String, AgentTool>>,
     /// 可变 runner 引用（供 Agent 钩子读取当前 runner）。

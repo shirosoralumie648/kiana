@@ -2,12 +2,46 @@
 //! 交互、RPC 和会话内部模块用这些方法读取会话状态。
 
 use super::*;
+use kiana_agent_core::AgentToolResult;
 use kiana_config::cache::warmer::CacheWarmingStatus;
+use kiana_headless_protocol::result::PermissionDenial;
 use kiana_resources::loader::instructions::InstructionsResult;
 use session_thread::{unregister_core, unregister_loader};
 
 impl AgentSession {
     // -- 公开访问器 ---------------------------------------------------------
+
+    /// 清除上一次宿主调用的输出、失败计数及权限拒绝记录。
+    pub fn begin_invocation(&self) {
+        *lock(&self.core.invocation) = structured_output::InvocationState::default();
+    }
+
+    pub fn structured_output(&self) -> Option<JsonValue> {
+        lock(&self.core.invocation).structured_output.clone()
+    }
+
+    pub fn structured_output_schema(&self) -> Option<JsonValue> {
+        self.core.structured_output_schema.clone()
+    }
+
+    pub fn structured_output_invalid_attempts(&self) -> u32 {
+        lock(&self.core.invocation).invalid_attempts
+    }
+
+    pub fn structured_output_max_retries_exceeded(&self) -> bool {
+        lock(&self.core.invocation).max_retries_exceeded()
+    }
+
+    pub fn permission_denials(&self) -> Vec<PermissionDenial> {
+        lock(&self.core.invocation).permission_denials.clone()
+    }
+
+    pub fn set_external_permission_handler(
+        &self,
+        handler: Option<Arc<dyn ExternalPermissionHandler>>,
+    ) {
+        *lock(&self.core.external_permission_handler) = handler;
+    }
 
     /// `modelRuntime`。
     pub fn model_runtime(&self) -> &ModelRuntime {
@@ -309,6 +343,48 @@ impl AgentSession {
         lock(&self.core.tool_definitions)
             .get(name)
             .map(|entry| entry.definition.clone())
+    }
+
+    /// 更新宿主专用工具名单，并立即重建模型端的工具清单。
+    pub fn set_host_only_tool_names(&self, names: Vec<String>) {
+        *lock(&self.core.host_only_tool_names) = names.into_iter().collect();
+        self.core.refresh_tool_registry(None, false);
+    }
+
+    /// 列出宿主可查找的 MCP 工具，包括宿主专用工具。
+    pub fn list_mcp_tool_names(&self) -> Vec<String> {
+        self.core.flush_pending_tool_refresh();
+        let mut names: Vec<_> = lock(&self.core.tool_definitions)
+            .keys()
+            .filter(|name| is_mcp_tool_name(name))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// 直接调用注册的工具定义，供宿主执行 MCP 权限回调等操作。
+    pub async fn execute_tool_for_host(
+        &self,
+        name: &str,
+        args: JsonValue,
+        signal: Option<CancellationToken>,
+    ) -> Result<AgentToolResult<JsonValue>, AgentSessionError> {
+        let definition = self
+            .get_tool_definition(name)
+            .ok_or_else(|| AgentSessionError::Other(format!("Tool not found: {name}")))?;
+        let call_id = uuid::Uuid::new_v4().to_string();
+        definition
+            .execute
+            .execute(
+                &call_id,
+                args,
+                signal.as_ref(),
+                None,
+                kiana_tools::definition::missing_tool_context(),
+            )
+            .await
+            .map_err(|error| AgentSessionError::Other(error.message))
     }
 
     /// `setActiveToolsByName(toolNames)`。

@@ -828,6 +828,8 @@ pub async fn faux_session(options: FauxSessionOptions) -> FauxFixture {
         no_tools: None,
         tools: options.tools,
         exclude_tools: None,
+        host_only_tool_names: Vec::new(),
+        structured_output_schema: None,
         custom_tools: options.custom_tools,
         resource_loader: Some(loader),
         session_manager: Some(session_manager),

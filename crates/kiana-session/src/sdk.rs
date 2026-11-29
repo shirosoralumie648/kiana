@@ -120,6 +120,13 @@ use crate::continuity::ContinuityOptions;
 // Re-exports（镜像 sdk.ts 的再导出面）
 // ============================================================================
 
+pub use crate::agent_session::{
+    ExternalPermissionError, ExternalPermissionFuture, ExternalPermissionHandler,
+    STRUCTURED_OUTPUT_DESCRIPTION, STRUCTURED_OUTPUT_MAX_ATTEMPTS,
+    STRUCTURED_OUTPUT_MAX_RETRIES_ERROR, STRUCTURED_OUTPUT_PROMPT_SNIPPET,
+    STRUCTURED_OUTPUT_REMINDER, STRUCTURED_OUTPUT_SUCCESS_TEXT, STRUCTURED_OUTPUT_TOOL_NAME,
+    validate_structured_output_schema,
+};
 pub use crate::agent_session_runtime::*;
 
 pub use kiana_core::slash_commands::{SlashCommandInfo, SlashCommandSource};
@@ -204,6 +211,10 @@ pub struct CreateAgentSessionOptions {
     pub tools: Option<Vec<String>>,
     /// 工具名/模式拒绝列表。
     pub exclude_tools: Option<Vec<String>>,
+    /// 仅供宿主调用的工具名。
+    pub host_only_tool_names: Vec<String>,
+    /// 本会话的结构化输出契约，仅保存在内存中。
+    pub structured_output_schema: Option<Value>,
     /// 额外注册的自定义工具。
     pub custom_tools: Vec<ToolDefinition>,
     /// 资源加载器；缺省新建 `DefaultResourceLoader` 并 reload。
@@ -327,6 +338,8 @@ pub(crate) async fn create_agent_session_with_env(
         no_tools,
         tools,
         exclude_tools,
+        host_only_tool_names,
+        structured_output_schema,
         custom_tools,
         resource_loader: resource_loader_option,
         session_manager: session_manager_option,
@@ -336,6 +349,10 @@ pub(crate) async fn create_agent_session_with_env(
         budget_config,
         memory_enabled_override,
     } = options;
+
+    if let Some(schema) = &structured_output_schema {
+        validate_structured_output_schema(schema).map_err(CreateAgentSessionError::Other)?;
+    }
 
     // A1-A6：基础对象。cwd / agentDir 的三态决定 auth.json 与 models.json 是否交给
     // ModelRuntime 自定义解析（spec：只有显式传入 agentDir 才传路径）。
@@ -873,6 +890,8 @@ pub(crate) async fn create_agent_session_with_env(
         default_tool_modifiers: tool_modifiers.unwrap_or_default(),
         allowed_tool_names,
         excluded_tool_names,
+        host_only_tool_names,
+        structured_output_schema,
         base_tools_override: None,
         extension_runner_ref: Some(Arc::clone(&extension_runner_ref)),
         session_start_event,

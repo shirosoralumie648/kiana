@@ -14,6 +14,7 @@ impl Core {
             .collect();
         definitions
             .into_iter()
+            .filter(|(name, _)| !self.is_host_only_tool(name))
             .map(|(name, entry)| ToolInfo {
                 exposure: self.tool_exposure(&name),
                 name: entry.definition.name.clone(),
@@ -73,10 +74,10 @@ impl Core {
             .unwrap_or_default();
         let mut all_custom_tools: Vec<RegisteredTool> = registered_tools
             .into_iter()
-            .filter(|tool| self.is_allowed_tool(&tool.definition.name))
+            .filter(|tool| self.should_register_tool(&tool.definition.name))
             .collect();
         for definition in &self.custom_tools {
-            if self.is_allowed_tool(&definition.name) {
+            if self.should_register_tool(&definition.name) {
                 all_custom_tools.push(RegisteredTool {
                     definition: definition.clone(),
                     source_info: create_synthetic_source_info(
@@ -95,7 +96,7 @@ impl Core {
         // 没有技能定义时不注册 `skill` 工具：避免给每个无技能会话的系统提示/tools
         // schema 增加无用的 token（也保持既有会话快照稳定）。
         if !lock(&self.skill_definitions).is_empty()
-            && self.is_allowed_tool(SKILL_TOOL_NAME)
+            && self.should_register_tool(SKILL_TOOL_NAME)
             && !all_custom_tools
                 .iter()
                 .any(|tool| tool.definition.name == SKILL_TOOL_NAME)
@@ -115,7 +116,7 @@ impl Core {
 
         let mut definition_registry: IndexMap<String, ToolDefinitionEntry> = IndexMap::new();
         for (name, definition) in lock(&self.base_tool_definitions).iter() {
-            if self.is_allowed_tool(name) {
+            if self.should_register_tool(name) && !self.is_reserved_tool(&definition.name) {
                 // 表的键用模型可见名字（apply_patch 替换 edit 时不能再用键 `edit`），
                 // 否则 `tool_exposure` / `is_declarable` 等按名字查找会落空。
                 let visible_name = definition.name.clone();
@@ -143,16 +144,45 @@ impl Core {
                 },
             );
         }
+        let structured_output = self.structured_output_schema.as_ref().map(|schema| {
+            let definition = structured_output::create_structured_output_definition(
+                schema,
+                lock(&self.self_ref).clone(),
+            );
+            definition_registry.insert(
+                definition.name.clone(),
+                ToolDefinitionEntry {
+                    definition: definition.clone(),
+                    source_info: create_synthetic_source_info(
+                        &format!("{BUILTIN_PATH_PREFIX}{STRUCTURED_OUTPUT_TOOL_NAME}"),
+                        kiana_core::source_info::SyntheticSourceInfoOptions {
+                            source: "builtin".to_string(),
+                            ..Default::default()
+                        },
+                    ),
+                },
+            );
+            definition
+        });
         *lock(&self.tool_definitions) = definition_registry.clone();
         *lock(&self.tool_prompt_snippets) = definition_registry
             .values()
+            .filter(|entry| !self.is_host_only_tool(&entry.definition.name))
             .filter_map(|entry| {
+                // 会话会持久化系统提示和工具声明。schema 只在发送模型请求时加入。
+                if self.is_reserved_tool(&entry.definition.name) {
+                    return Some((
+                        entry.definition.name.clone(),
+                        STRUCTURED_OUTPUT_PROMPT_SNIPPET.to_string(),
+                    ));
+                }
                 Self::normalize_prompt_snippet(entry.definition.prompt_snippet.as_ref())
                     .map(|snippet| (entry.definition.name.clone(), snippet))
             })
             .collect();
         *lock(&self.tool_prompt_guidelines) = definition_registry
             .values()
+            .filter(|entry| !self.is_host_only_tool(&entry.definition.name))
             .filter_map(|entry| {
                 let guidelines =
                     Self::normalize_prompt_guidelines(entry.definition.prompt_guidelines.as_ref());
@@ -180,6 +210,7 @@ impl Core {
         };
         // 必须在 `wrap_registered_tools` 之后套：扩展包装负责工具上下文与注册，
         // 输出预算层是执行后的纯文本适配器，重复套会重复落盘。
+        all_custom_tools.retain(|tool| self.is_allowed_tool(&tool.definition.name));
         let wrapped_extension_tools: Vec<AgentTool> =
             wrap_registered_tools(&all_custom_tools, &runner)
                 .into_iter()
@@ -188,7 +219,9 @@ impl Core {
                 .collect();
         let builtin_registered: Vec<RegisteredTool> = lock(&self.base_tool_definitions)
             .iter()
-            .filter(|(name, _)| self.is_allowed_tool(name))
+            .filter(|(name, definition)| {
+                self.is_allowed_tool(name) && !self.is_reserved_tool(&definition.name)
+            })
             .map(|(_, definition)| RegisteredTool {
                 definition: definition.clone(),
                 source_info: create_synthetic_source_info(
@@ -240,6 +273,13 @@ impl Core {
         for tool in &wrapped_extension_tools {
             registry.insert(tool.name.clone(), tool.clone());
         }
+        if let Some(mut definition) = structured_output
+            && self.is_allowed_tool(&definition.name)
+        {
+            definition.description = STRUCTURED_OUTPUT_DESCRIPTION.to_string();
+            let tool = kiana_tools::definition::wrap_tool_definition(definition, None);
+            registry.insert(tool.name.clone(), tool);
+        }
         *lock(&self.tool_registry) = registry;
 
         let had_active_tool_names = active_tool_names.is_some();
@@ -280,6 +320,10 @@ impl Core {
         let mut seen = HashSet::new();
         next_active_tool_names.retain(|name| seen.insert(name.clone()));
         self.set_active_tools(&next_active_tool_names);
+    }
+
+    fn should_register_tool(&self, name: &str) -> bool {
+        !self.is_reserved_tool(name) && (self.is_allowed_tool(name) || self.is_host_only_tool(name))
     }
 
     /// `prepareNextTurn` 钩子：turn 之间先做阈值压缩检查，再跑前一层 prepare 钩子，
@@ -357,9 +401,17 @@ impl Core {
             None => messages,
         };
         let hidden = lock(&self.hidden_declarations).clone();
-        if hidden.is_empty() {
+        let host_only = lock(&self.host_only_tool_names).clone();
+        let structured_output_description = self
+            .structured_output_schema
+            .as_ref()
+            .map(structured_output::structured_output_description);
+        if hidden.is_empty() && host_only.is_empty() && structured_output_description.is_none() {
             return transformed;
         }
+        let visible = |name: &str| {
+            !hidden.contains(name) && !host_only.contains(name) && !self.is_host_only_tool(name)
+        };
         transformed
             .into_iter()
             .map(|message| match message {
@@ -367,10 +419,18 @@ impl Core {
                     if system.tools_added.is_some() || system.tools_removed.is_some() =>
                 {
                     if let Some(added) = system.tools_added.as_mut() {
-                        added.retain(|tool| !hidden.contains(&tool.name));
+                        added.retain(|tool| visible(&tool.name));
+                        if let Some(description) = &structured_output_description {
+                            for tool in added
+                                .iter_mut()
+                                .filter(|tool| self.is_reserved_tool(&tool.name))
+                            {
+                                tool.description.clone_from(description);
+                            }
+                        }
                     }
                     if let Some(removed) = system.tools_removed.as_mut() {
-                        removed.retain(|tool| !hidden.contains(&tool.name));
+                        removed.retain(|tool| visible(&tool.name));
                     }
                     if system.tools_added.as_ref().is_some_and(Vec::is_empty) {
                         system.tools_added = None;

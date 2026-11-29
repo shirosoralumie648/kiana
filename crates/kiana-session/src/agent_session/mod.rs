@@ -268,7 +268,14 @@ pub use session_thread::{
     run_on_session_thread, run_on_session_thread_blocking, spawn_on_session_thread,
 };
 
+pub mod structured_output;
 mod tool_registry;
+pub use structured_output::{
+    STRUCTURED_OUTPUT_DESCRIPTION, STRUCTURED_OUTPUT_MAX_ATTEMPTS,
+    STRUCTURED_OUTPUT_MAX_RETRIES_ERROR, STRUCTURED_OUTPUT_PROMPT_SNIPPET,
+    STRUCTURED_OUTPUT_REMINDER, STRUCTURED_OUTPUT_SUCCESS_TEXT, STRUCTURED_OUTPUT_TOOL_NAME,
+    validate_structured_output_schema,
+};
 
 mod types;
 pub use types::*;
@@ -483,6 +490,9 @@ pub(crate) struct Core {
     allowed_tools: Option<ToolNameMatcher>,
     allowlist_filters_mcp: bool,
     excluded_tools: Option<ToolNameMatcher>,
+    host_only_tool_names: Mutex<HashSet<String>>,
+    structured_output_schema: Option<JsonValue>,
+    invocation: Mutex<structured_output::InvocationState>,
     base_tools_override: Option<IndexMap<String, AgentTool>>,
     session_start_event: SessionStartEvent,
     extension_runner_ref: Option<Arc<Mutex<Option<Arc<ExtensionRunner>>>>>,
@@ -533,10 +543,9 @@ pub(crate) struct Core {
     nested_instructions: Mutex<nested_instructions::NestedInstructionState>,
     /// settings/env 是否显式关闭了权限检查（`permissions.off`）。
     permissions_disabled: bool,
-    /// CLI `--yes`：无交互式 UI 时把 `Ask` 当作 `Allow once`。
-    ///
-    /// 只影响 `Ask` 的“没有 UI”回退分支；`Deny` 决策、规则与权限模式完全不受影响。
+    /// CLI `--yes`：没有外部审批处理器时自动批准 `Ask`。
     auto_approve_ask: AtomicBool,
+    external_permission_handler: Mutex<Option<Arc<dyn ExternalPermissionHandler>>>,
     /// `--add-dir` 追加的可写根。即使权限层关闭也保留：它同时进入沙箱策略。
     additional_writable_roots: Mutex<Vec<PathBuf>>,
     /// 会话初始化时取得的配置层栈，记录工作区根的来源及已持久化的目录编辑。

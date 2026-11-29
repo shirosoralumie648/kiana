@@ -692,6 +692,8 @@ pub async fn create_harness(options: HarnessOptions) -> Harness {
         default_tool_modifiers: Vec::new(),
         allowed_tool_names: options.allowed_tool_names.clone(),
         excluded_tool_names: options.excluded_tool_names.clone(),
+        host_only_tool_names: Vec::new(),
+        structured_output_schema: None,
         base_tools_override: tool_map,
         extension_runner_ref: Some(Arc::clone(&extension_runner_ref)),
         session_start_event: None,
