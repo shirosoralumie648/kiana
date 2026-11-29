@@ -2406,7 +2406,6 @@ impl InteractiveMode {
 
     const EXTRA_INTERACTIVE_COMMANDS: &[(&str, &str, Option<&str>)] = &[
         ("queue", "Edit or delete individual queued messages", None),
-        ("cost", "Show session usage and cost", None),
         (
             "side",
             "Open, discard, or save a tool-free side conversation",

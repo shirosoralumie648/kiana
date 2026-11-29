@@ -63,6 +63,7 @@ pub mod agent_session_services;
 pub mod approval_broker;
 pub mod background;
 pub mod checkpoint;
+pub mod command_registry;
 pub mod context_command;
 pub mod context_shadow;
 pub mod continuity;
@@ -76,6 +77,7 @@ pub mod memory_config;
 pub mod memory_wiring;
 pub mod panel_commands;
 mod permission_audit;
+pub mod readonly_commands;
 pub mod sdk;
 pub mod subagent;
 pub mod work_context;
@@ -88,3 +90,16 @@ pub mod work_d4;
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;
 pub use memory_admin::{AuditRecord, MemoryScope};
+
+pub use agent_session::PendingMessageKind as QueuedDeliveryMode;
+
+/// A drained user message with the content needed to restore it in an editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedUserEntry {
+    pub id: String,
+    pub text: String,
+    pub images: Vec<kiana_ai::types::ImageContent>,
+    pub mode: QueuedDeliveryMode,
+}
+
+pub type QueuedUserMessageSnapshot = QueuedUserEntry;

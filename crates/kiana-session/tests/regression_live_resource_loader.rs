@@ -64,7 +64,7 @@ async fn reloading_the_resource_loader_directly_refreshes_prompt_templates() {
                 .map(|template| template.name)
                 .collect()
         };
-        assert_eq!(names(&session), ["one", "init"]);
+        assert_eq!(names(&session), ["one", "init", "review"]);
 
         // 宿主直接调用公开 accessor 的 reload（不经过 AgentSession::reload）。
         std::fs::write(prompts_dir.join("two.md"), "# Two\n\nsecond template\n")
@@ -77,7 +77,7 @@ async fn reloading_the_resource_loader_directly_refreshes_prompt_templates() {
 
         assert_eq!(
             names(&session),
-            ["one", "two", "init"],
+            ["one", "two", "init", "review"],
             "prompt templates must be read from the live resource loader"
         );
         session.dispose();

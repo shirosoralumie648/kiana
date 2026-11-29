@@ -68,6 +68,7 @@ use crate::agent_definition::{
 use crate::agent_session::sandbox_config::{SandboxBackend, SandboxMode, SandboxStatus};
 use crate::agent_session::{PlanStep, PlanStepStatus};
 use crate::background::BackgroundTaskRecord;
+use crate::command_registry::HeadlessPolicy;
 
 /// 面板命令的元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +112,7 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         name: "work",
         description: "Create, inspect, run, verify, close or switch Work",
         argument_hint: Some(
-            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/verify/accept/reject/close/fork <id> | approvals [--all] | approve/deny <approvalId>",
+            "list | create <objective> [--accept <criterion>] | use <id> | status [id] | runs <id> | submit/verify/close/fork <id> | rework <id> [reason] | approvals [--all] | approve/deny <approvalId>",
         ),
         tui: false,
     },
@@ -145,7 +146,10 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
 pub const SANDBOX_COMMAND_USAGE: &str = "Usage: /sandbox [status | mode <auto|read-only|workspace-write|danger-full-access> | backend <auto|bubblewrap|landlock|seatbelt|none> | reset]";
 
 /// `/work` 的用法错误文本（print 模式写 stderr，TUI 显示在状态区）。
-pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | accept <id> [--force --reason <text>] | reject <id> | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
+pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
+
+const WORK_ACCEPTANCE_GUIDANCE: &str =
+    "Only AcceptanceGate decides acceptance. Use /work rework <id> [reason] to request changes.";
 
 /// `/restore` 的用法错误文本。
 pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [list | [<sha>] [confirm]]";
@@ -172,7 +176,8 @@ pub fn panel_command_names() -> impl Iterator<Item = &'static str> {
     PANEL_COMMANDS.iter().map(|command| command.name)
 }
 
-/// headless 文本回退入口。
+/// Text panel dispatch with the legacy Work fallback when `workbench.enabled=false`.
+/// Callers that need typed Work errors use [`execute_work_headless`].
 ///
 /// 返回 `None` 表示这条文本不是面板命令（调用方继续原有的 `prompt` 流程）；
 /// `Some(Ok(text))` 是可直接写入 stdout 的文本，`Some(Err(message))` 是命令错误。
@@ -196,6 +201,20 @@ pub async fn execute_headless(
             crate::agent_session::side::SIDE_INTERACTIVE_ONLY.to_string()
         ));
     }
+    if name == "context"
+        && args != "--json"
+        && (!args.is_empty()
+            || session.is_streaming()
+            || session.is_compacting()
+            || session
+                .get_context_usage()
+                .is_some_and(|usage| usage.tokens.is_some()))
+    {
+        return Some(crate::context_command::execute_context(session, args));
+    }
+    if let Some(result) = crate::readonly_commands::execute_named(session, name, args) {
+        return Some(result);
+    }
     if !is_panel_command(name) {
         return None;
     }
@@ -203,13 +222,24 @@ pub async fn execute_headless(
         return Some(execute_sandbox(session, args));
     }
     if name == "work" {
+        let settings = session.settings_manager();
+        if settings
+            .resolved()
+            .value()
+            .pointer("/workbench/enabled")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Some(
+                execute_work_headless(session, args)
+                    .await
+                    .map_err(|error| error.to_string()),
+            );
+        }
         return Some(execute_work(session, args).await);
     }
     if name == "restore" {
         return Some(execute_restore(session, args));
-    }
-    if name == "context" {
-        return Some(crate::context_command::execute_context(session, args));
     }
     if !args.is_empty() {
         return Some(Err(format!("Usage: /{name}")));
@@ -407,17 +437,142 @@ fn format_todos(session: &AgentSession) -> String {
     lines.join("\n")
 }
 
-/// `/work` 的 headless 实现：`list` / `use <id>` / `clear` / 无参数显示状态。
-///
-/// `use` 必须能在本会话账本里读到该 Work；没有账本时明确报错，避免用户以为
-/// 切换成功但下一次请求其实没有作用域。
+#[derive(Clone, Copy)]
+enum WorkDispatch {
+    Read,
+    ReadUnavailable,
+    Write,
+}
+
+fn work_dispatch(subcommand: &str) -> Option<WorkDispatch> {
+    match subcommand {
+        "list" | "status" | "runs" | "focus" | "approvals" => Some(WorkDispatch::Read),
+        "receipts" | "evidence" | "facts" | "budget" | "compile" | "subpm" | "handoff"
+        | "inbox" | "return" | "decisions" => Some(WorkDispatch::ReadUnavailable),
+        "create" | "use" | "submit" | "verify" | "rework" | "acceptance" | "close" | "archive"
+        | "fork" | "plan" | "contract" | "pause" | "resume" | "run-now" | "accept" | "reject"
+        | "abandon" | "approve" | "deny" | "board" | "memory" | "pin" | "unpin" | "link"
+        | "schedule" | "profile" | "workspace" | "portfolio" | "grants" | "recovery"
+        | "connector" | "audit" | "model" | "integration" | "clear" | "legacy" => {
+            Some(WorkDispatch::Write)
+        }
+        _ => None,
+    }
+}
+
+/// Classifies a Work command from its argument string (the part after `/work`).
+pub fn work_headless_policy(args: &str) -> Option<HeadlessPolicy> {
+    match work_dispatch(args.split_whitespace().next().unwrap_or("status"))? {
+        WorkDispatch::Read | WorkDispatch::ReadUnavailable => Some(HeadlessPolicy::Text),
+        WorkDispatch::Write => Some(HeadlessPolicy::Unsupported),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HeadlessWorkError {
+    #[error("/work {subcommand} is not available in non-interactive mode. {guidance}")]
+    Unsupported {
+        subcommand: String,
+        guidance: &'static str,
+    },
+    #[error("The /work {subcommand} read view is not connected in this session.")]
+    ReadUnavailable { subcommand: String },
+    #[error("{0}")]
+    Command(String),
+}
+
+impl HeadlessWorkError {
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Unsupported { .. } | Self::ReadUnavailable { .. } => 2,
+            Self::Command(_) => 1,
+        }
+    }
+}
+
+/// Strict headless Work dispatch. Rejects writes before consulting the session or ledger.
+pub async fn execute_work_headless(
+    session: &AgentSession,
+    args: &str,
+) -> Result<String, HeadlessWorkError> {
+    let subcommand = args.split_whitespace().next().unwrap_or("status");
+    match work_dispatch(subcommand) {
+        Some(WorkDispatch::Read) => {
+            let parts: Vec<_> = args.split_whitespace().collect();
+            execute_work_read(session, &parts)
+                .await
+                .map_err(HeadlessWorkError::Command)
+        }
+        Some(WorkDispatch::ReadUnavailable) => Err(HeadlessWorkError::ReadUnavailable {
+            subcommand: subcommand.to_string(),
+        }),
+        Some(WorkDispatch::Write) => {
+            let guidance = match subcommand {
+                "accept" | "reject" => WORK_ACCEPTANCE_GUIDANCE,
+                _ => "Use the TUI or Desktop to make changes.",
+            };
+            Err(HeadlessWorkError::Unsupported {
+                subcommand: subcommand.to_string(),
+                guidance,
+            })
+        }
+        None => Err(HeadlessWorkError::Command(WORK_COMMAND_USAGE.to_string())),
+    }
+}
+
+async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<String, String> {
+    match parts {
+        [] | ["status"] => format_work_status(session).await,
+        ["list"] => format_work_list(session).await,
+        ["status", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let headers = session.work_headers().await?;
+            let header = headers
+                .into_iter()
+                .find(|header| header.work_id == work_id)
+                .ok_or_else(|| format!("Work {} was not found in this session.", work_id.0))?;
+            Ok(format_work_header(&header, session.active_work()))
+        }
+        ["runs", raw] => {
+            let work_id = parse_work_id(raw)?;
+            let runs = session.work_runs(work_id).await?;
+            if runs.is_empty() {
+                return Ok(format!("Work {} has no runs.", work_id.0));
+            }
+            let mut lines = vec![format!("Runs for work {} ({}):", work_id.0, runs.len())];
+            for run in &runs {
+                lines.push(format!(
+                    "  {}  {}  attempts={}  {}",
+                    run.run_id.0,
+                    work_status(run),
+                    run.attempts,
+                    work_summary(run)
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        ["focus"] => Ok(match session.active_work() {
+            Some(id) => format!("Active work: {}", id.0),
+            None => "Active work: (none)".to_string(),
+        }),
+        ["approvals"] => format_work_approvals(session, false).await,
+        ["approvals", "--all"] => format_work_approvals(session, true).await,
+        _ => Err(WORK_COMMAND_USAGE.to_string()),
+    }
+}
+
+/// Interactive and legacy Work dispatch. The strict headless path only calls the read handler.
 pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, String> {
     use crate::subagent::WorkStore as _;
 
     let parts: Vec<&str> = args.split_whitespace().collect();
+    if matches!(
+        work_dispatch(parts.first().copied().unwrap_or("status")),
+        Some(WorkDispatch::Read)
+    ) {
+        return execute_work_read(session, &parts).await;
+    }
     match parts.as_slice() {
-        [] => format_work_status(session).await,
-        ["list"] => format_work_list(session).await,
         ["create", rest @ ..] => {
             let (objective, criteria) = parse_work_create(rest)?;
             let header = session.create_work(objective, criteria).await?;
@@ -453,34 +608,6 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
             session.set_active_work(Some(work_id));
             Ok(format!("Active work: {}", work_id.0))
         }
-        ["status"] => format_work_status(session).await,
-        ["status", raw] => {
-            let work_id = parse_work_id(raw)?;
-            let headers = session.work_headers().await?;
-            let header = headers
-                .into_iter()
-                .find(|header| header.work_id == work_id)
-                .ok_or_else(|| format!("Work {} was not found in this session.", work_id.0))?;
-            Ok(format_work_header(&header, session.active_work()))
-        }
-        ["runs", raw] => {
-            let work_id = parse_work_id(raw)?;
-            let runs = session.work_runs(work_id).await?;
-            if runs.is_empty() {
-                return Ok(format!("Work {} has no runs.", work_id.0));
-            }
-            let mut lines = vec![format!("Runs for work {} ({}):", work_id.0, runs.len())];
-            for run in &runs {
-                lines.push(format!(
-                    "  {}  {}  attempts={}  {}",
-                    run.run_id.0,
-                    work_status(run),
-                    run.attempts,
-                    work_summary(run)
-                ));
-            }
-            Ok(lines.join("\n"))
-        }
         ["submit", raw] => {
             let work_id = parse_work_id(raw)?;
             let header = session.submit_work(work_id).await?;
@@ -491,36 +618,14 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
             let decision = session.verify_work(work_id).await?;
             Ok(format_work_verification(&decision))
         }
-        ["accept", raw, rest @ ..] => {
+        [command @ ("accept" | "reject"), ..] => Err(format!(
+            "Usage error: /work {command} was removed. {WORK_ACCEPTANCE_GUIDANCE}"
+        )),
+        ["rework", raw, reason @ ..] => {
             let work_id = parse_work_id(raw)?;
-            let (force, reason) = parse_accept_options(rest)?;
-            if force {
-                let reason = reason.ok_or_else(|| WORK_COMMAND_USAGE.to_string())?;
-                let header = session.force_accept_work(work_id, reason).await?;
-                Ok(format!(
-                    "Work {}: {} (user override; not independently verified)",
-                    work_id.0,
-                    header.state.as_str()
-                ))
-            } else {
-                let decision = session.verify_work(work_id).await?;
-                if decision.verdict == crate::subagent::WorkVerdict::Accepted {
-                    Ok(format_work_verification(&decision))
-                } else {
-                    Err(format!(
-                        "Work {} verification: {} ({}). Use /work accept {} --force --reason <text> to record a user override.",
-                        work_id.0,
-                        decision.verdict.as_str(),
-                        decision.reasons.join("; "),
-                        work_id.0
-                    ))
-                }
-            }
-        }
-        ["reject", raw] => {
-            let work_id = parse_work_id(raw)?;
-            let header = session.finish_work_verification(work_id, false).await?;
-            Ok(format!("Work {}: {}", work_id.0, header.state.as_str()))
+            let reason = (!reason.is_empty()).then(|| reason.join(" "));
+            session.request_work_rework(work_id, reason).await?;
+            Ok(format!("Work {}: rework requested", work_id.0))
         }
         ["close", raw] => {
             let work_id = parse_work_id(raw)?;
@@ -543,8 +648,6 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
                 header.work_uid
             ))
         }
-        ["approvals"] => format_work_approvals(session, false).await,
-        ["approvals", "--all"] => format_work_approvals(session, true).await,
         ["approve", raw] => {
             let view = session.approve_work(raw).await?;
             Ok(format!(
@@ -585,26 +688,7 @@ fn parse_deny_reason(rest: &[&str]) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// 解析 `accept <id> [--force --reason <text>]`。
-fn parse_accept_options(rest: &[&str]) -> Result<(bool, Option<String>), String> {
-    if rest.is_empty() {
-        return Ok((false, None));
-    }
-    let Some(after_force) = rest.strip_prefix(&["--force"]) else {
-        return Err(WORK_COMMAND_USAGE.to_string());
-    };
-    if after_force.is_empty() {
-        return Ok((true, None));
-    }
-    let Some(reason) = after_force.strip_prefix(&["--reason"]) else {
-        return Err(WORK_COMMAND_USAGE.to_string());
-    };
-    let reason = reason.join(" ");
-    let reason = reason.trim();
-    Ok((true, (!reason.is_empty()).then(|| reason.to_string())))
-}
-
-/// `/work verify` 与 `/work accept` 的稳定文本输出。
+/// Stable verification output for `/work verify`.
 fn format_work_verification(decision: &crate::subagent::WorkAcceptanceDecision) -> String {
     let mut lines = vec![format!(
         "Work {}: {}",

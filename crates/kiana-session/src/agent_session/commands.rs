@@ -9,7 +9,10 @@ impl Core {
     pub(super) fn prompt_templates_snapshot(&self) -> Vec<PromptTemplate> {
         self.refresh_command_sources_from_loader();
         let mut prompts = lock(&self.commands).prompts.clone();
-        for builtin in kiana_resources::prompts::builtin_prompt_templates() {
+        let cwd = lock(&self.session_manager).get_cwd().to_owned();
+        for builtin in
+            kiana_resources::prompts::builtin_prompt_templates_for_dir(std::path::Path::new(&cwd))
+        {
             if !prompts.iter().any(|prompt| prompt.name == builtin.name) {
                 prompts.push(builtin);
             }

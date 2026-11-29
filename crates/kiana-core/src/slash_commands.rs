@@ -1,4 +1,4 @@
-//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（40 项，顺序即 UI 顺序）与
+//! `core/slash-commands.ts`：`BUILTIN_SLASH_COMMANDS`（51 项，顺序即 UI 顺序）与
 //! `SlashCommandInfo` / `SlashCommandSource` / `BuiltinSlashCommand`。
 //!
 //! `SlashCommandInfo.sourceInfo` 是 [`crate::source_info::SourceInfo`]，`quit` 的描述含
@@ -9,7 +9,7 @@
 //!
 //! ## 逐字性
 //!
-//! 表里 40 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序）。
+//! 表里 51 项的 `name` / `description` / `argumentHint` 是当前稳定契约（顺序即 UI 顺序）。
 //! 其中 24 项来自 TS 表，`config`、`doctor`、`diff`、`plan`、`memory`、`fast`、`rewind`、`undo`、`stats`、`release-notes` 和下文的六个集成命令是 Kiana 原生命令。
 //! `quit` 的 description 是 `Quit ${APP_NAME}`，在**首次访问**时运行期拼接（`APP_NAME` 可由
 //! `package.json.kianaConfig.name` 覆盖，虽然当前取值是 `"kiana"`）。
@@ -28,7 +28,7 @@
 //! - [`SlashCommandInfo`] 是扩展 API `getCommands()` 的返回元素；`kiana-rpc-print` 把它
 //!   再导出为 `RpcSlashCommand`，camelCase 字段名是跨进程契约。`description` 为 `None`
 //!   时整个键被省略（`skip_serializing_if`）。
-//! - 改 40 项表中任何 `name` / `description` / `argument_hint` 都会让
+//! - 改 51 项表中任何 `name` / `description` / `argument_hint` 都会让
 //!   `crates/kiana-core/tests/slash_commands.rs` 与 fixture 的逐项对比失败。
 
 use std::sync::LazyLock;
@@ -83,147 +83,437 @@ pub struct BuiltinSlashCommand {
     pub argument_hint: Option<String>,
 }
 
-fn command(name: &str, description: &str) -> BuiltinSlashCommand {
-    BuiltinSlashCommand {
-        name: name.to_string(),
-        description: description.to_string(),
-        argument_hint: None,
+/// How text print mode dispatches a registered slash command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessPolicy {
+    Text,
+    Host,
+    Unsupported,
+    Prompt,
+}
+
+/// Surfaces on which a command is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandSurface {
+    Tui,
+    Headless,
+    Both,
+}
+
+impl CommandSurface {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tui => "tui",
+            Self::Headless => "headless",
+            Self::Both => "both",
+        }
     }
 }
 
-fn command_with_hint(name: &str, description: &str, hint: &str) -> BuiltinSlashCommand {
-    BuiltinSlashCommand {
-        name: name.to_string(),
-        description: description.to_string(),
-        argument_hint: Some(hint.to_string()),
+/// Dispatch metadata kept outside the RPC-visible builtin command shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandMetadata {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub headless_policy: HeadlessPolicy,
+    pub surface: CommandSurface,
+    pub is_panel: bool,
+}
+
+use HeadlessPolicy::{Host, Prompt, Text, Unsupported};
+
+impl CommandMetadata {
+    const fn new(
+        name: &'static str,
+        aliases: &'static [&'static str],
+        headless_policy: HeadlessPolicy,
+        is_panel: bool,
+    ) -> Self {
+        let surface = match headless_policy {
+            Unsupported => CommandSurface::Tui,
+            Text | Host | Prompt => CommandSurface::Both,
+        };
+        Self {
+            name,
+            aliases,
+            headless_policy,
+            surface,
+            is_panel,
+        }
     }
 }
 
-/// 内置斜杠命令（40 项，顺序即 UI 顺序）。TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
-///
-/// `/diff` 展示自会话起点以来的工作区
-/// 改动，实现在 `kiana-interactive` 的 `commands/diff.rs`，排在 `session` 之后。
-/// `rewind` 和 `undo` 紧接在 `session` 后面。
-/// `stats` 和 `release-notes` 排在 `diff` 之后、六个集成命令之前。
-/// `/config` 复用设置选择器，`/doctor` 实现在 `kiana-interactive` 的 `commands/doctor.rs`，
-/// 两者排在 `settings` 之后。`/plan` 排在 `hotkeys` 之后，`/memory` 排在 `compact`
-/// 之后，`/fast` 紧跟 `/memory`。其余条目保持 TS 顺序。
-///
-/// `LazyLock`：`quit` 的描述由 `format!` 在运行期分配 `String`（[`crate::config::APP_NAME`]
-/// 是编译期常量，但拼接结果无法放进 const/static 初始化器）。
-///
-/// 首次解引用时构造，`LazyLock` 保证多线程下只初始化一次；之后内容不可变（对外只暴露
-/// 共享引用，没有获取 `&mut Vec` 的入口），因此调用方可以安全地长期持有其切片。
-pub static BUILTIN_SLASH_COMMANDS: LazyLock<Vec<BuiltinSlashCommand>> = LazyLock::new(|| {
-    // 顺序就是 UI 顺序；`tests/slash_commands.rs` 按名字逐项断言，调整顺序属于用户可见变更。
-    vec![
-        command("settings", "Open settings menu"),
-        command("config", "Open the configuration panel (same as /settings)"),
-        command("doctor", "Run read-only environment diagnostics"),
-        command_with_hint(
-            "model",
-            "Select model (opens selector UI)",
-            "<provider/model>",
-        ),
-        command("tree", "Navigate session tree (switch branches)"),
-        command_with_hint("thinking", "Set thinking level", "<level>"),
-        command("scoped-models", "Enable/disable models for Ctrl+P cycling"),
-        command(
-            "export",
-            "Export session (HTML default, or specify path: .html/.jsonl)",
-        ),
-        command("import", "Import and resume a session from a JSONL file"),
-        command(
-            "share",
-            "Share session via a Radius artifact or a GitHub gist",
-        ),
-        command_with_hint(
-            "bug",
-            "Report a bug to the Kiana developers",
-            "<description>",
-        ),
-        command("copy", "Copy last agent message to clipboard"),
-        command("name", "Set session display name"),
-        command("session", "Show session info and stats"),
-        command_with_hint(
-            "rewind",
+struct CommandRegistration {
+    metadata: CommandMetadata,
+    presentation: Option<(&'static str, Option<&'static str>)>,
+}
+
+const fn builtin(
+    name: &'static str,
+    description: &'static str,
+    argument_hint: Option<&'static str>,
+    policy: HeadlessPolicy,
+) -> CommandRegistration {
+    CommandRegistration {
+        metadata: CommandMetadata::new(name, &[], policy, false),
+        presentation: Some((description, argument_hint)),
+    }
+}
+
+const fn panel(name: &'static str) -> CommandRegistration {
+    CommandRegistration {
+        metadata: CommandMetadata::new(name, &[], Text, true),
+        presentation: None,
+    }
+}
+
+// WP15 originally budgeted 25 + 13 = 38 builtins. Stage A/B/C-2 added
+// config, doctor, diff, plan, memory, fast, rewind, undo, stats, release-notes,
+// and six WP20 commands including review before this pass brought the total to 51.
+// The builtin order is also the UI order. Panel descriptions live with their
+// existing handlers in kiana-session. Extensions register /mcp independently.
+const COMMANDS: &[CommandRegistration] = &[
+    builtin("settings", "Open settings menu", None, Prompt),
+    builtin(
+        "config",
+        "Open the configuration panel (same as /settings)",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "doctor",
+        "Run read-only environment diagnostics",
+        None,
+        Host,
+    ),
+    builtin(
+        "model",
+        "Select model (opens selector UI)",
+        Some("<provider/model>"),
+        Prompt,
+    ),
+    builtin(
+        "tree",
+        "Navigate session tree (switch branches)",
+        None,
+        Prompt,
+    ),
+    builtin("thinking", "Set thinking level", Some("<level>"), Prompt),
+    builtin(
+        "scoped-models",
+        "Enable/disable models for Ctrl+P cycling",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "export",
+        "Export session (HTML default, or specify path: .html/.jsonl)",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "import",
+        "Import and resume a session from a JSONL file",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "share",
+        "Share session via a Radius artifact or a GitHub gist",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "bug",
+        "Report a bug to the Kiana developers",
+        Some("<description>"),
+        Prompt,
+    ),
+    builtin("copy", "Copy last agent message to clipboard", None, Prompt),
+    builtin("name", "Set session display name", None, Prompt),
+    builtin("session", "Show session info and stats", None, Prompt),
+    CommandRegistration {
+        metadata: CommandMetadata::new("rewind", &["checkpoint"], Unsupported, false),
+        presentation: Some((
             "Rewind code or conversation to an earlier turn",
-            "[list|show]",
-        ),
-        command("undo", "Rewind the most recent user turn"),
-        command_with_hint(
-            "diff",
-            "Show all workspace changes since the session baseline",
-            "[path]",
-        ),
-        command_with_hint(
-            "stats",
-            "Show usage statistics across sessions",
+            Some("[list|show]"),
+        )),
+    },
+    builtin(
+        "undo",
+        "Rewind the most recent user turn",
+        None,
+        Unsupported,
+    ),
+    builtin(
+        "diff",
+        "Show all workspace changes since the session baseline",
+        Some("[path]"),
+        Prompt,
+    ),
+    builtin(
+        "stats",
+        "Show usage statistics across sessions",
+        Some(
             "[--days N] [--since DATE] [--until DATE] [--model MODEL] [--project PROJECT] [--no-cache] [--json]",
         ),
-        command_with_hint(
-            "release-notes",
-            "Show release notes",
-            "[version|all] [--json]",
-        ),
-        command_with_hint(
-            "ide",
-            "Inspect or manage the IDE connection",
-            "status [--json] | connect | disconnect | reconnect",
-        ),
-        command_with_hint(
-            "review",
-            "Review changes with a read-only reviewer",
+        Prompt,
+    ),
+    builtin(
+        "release-notes",
+        "Show release notes",
+        Some("[version|all] [--json]"),
+        Prompt,
+    ),
+    builtin(
+        "ide",
+        "Inspect or manage the IDE connection",
+        Some("status [--json] | connect | disconnect | reconnect"),
+        Prompt,
+    ),
+    builtin(
+        "review",
+        "Review changes with a read-only reviewer",
+        Some(
             "[--scope uncommitted|base:<ref>|commit:<sha>|path:<spec>] [--effort low|medium|high] [--fix] [--gate]",
         ),
-        command("commit", "Prepare a Git commit"),
-        command_with_hint(
-            "pr",
-            "Prepare or update a GitHub pull request",
-            "[--dry-run]",
-        ),
-        command_with_hint(
-            "worktree",
-            "Create, list, or remove managed Git worktrees",
-            "create [name] | list | remove <name> [--force]",
-        ),
-        command_with_hint(
-            "security-review",
-            "Review changes for high-confidence security issues",
-            "[--scope ...] [--effort ...] [--fix] [--gate]",
-        ),
-        command("changelog", "Show changelog entries"),
-        command("hotkeys", "Show all keyboard shortcuts"),
-        command_with_hint(
-            "plan",
-            "Enter, inspect, approve, or exit plan mode",
-            "[prompt|status|edit|approve|off]",
-        ),
-        command("fork", "Create a new fork from a previous user message"),
-        command(
-            "clone",
-            "Duplicate the current session at the current position",
-        ),
-        command("trust", "Save project trust decision for future sessions"),
-        command_with_hint("login", "Configure provider authentication", "<provider>"),
-        command("logout", "Remove provider authentication"),
-        command("new", "Start a new session"),
-        command("compact", "Manually compact the session context"),
-        command_with_hint(
-            "memory",
-            "Show, edit, and rebuild persistent memory",
-            "[status|list|show|edit|rebuild|audit]",
-        ),
-        command_with_hint("fast", "Toggle or inspect fast mode", "[on|off]"),
-        command("resume", "Resume a different session"),
-        command(
-            "reload",
-            "Reload keybindings, extensions, skills, prompts, themes, and context files",
-        ),
-        // 唯一在运行期拼描述的一项：`Quit ${APP_NAME}`（其余 39 项是固定文案）。
-        command("quit", &format!("Quit {}", crate::config::APP_NAME)),
-    ]
+        Prompt,
+    ),
+    builtin("commit", "Prepare a Git commit", None, Prompt),
+    builtin(
+        "pr",
+        "Prepare or update a GitHub pull request",
+        Some("[--dry-run]"),
+        Prompt,
+    ),
+    builtin(
+        "worktree",
+        "Create, list, or remove managed Git worktrees",
+        Some("create [name] | list | remove <name> [--force]"),
+        Prompt,
+    ),
+    builtin(
+        "security-review",
+        "Review changes for high-confidence security issues",
+        Some("[--scope ...] [--effort ...] [--fix] [--gate]"),
+        Prompt,
+    ),
+    builtin("changelog", "Show changelog entries", None, Prompt),
+    builtin("hotkeys", "Show all keyboard shortcuts", None, Prompt),
+    builtin(
+        "plan",
+        "Enter, inspect, approve, or exit plan mode",
+        Some("[prompt|status|edit|approve|off]"),
+        Prompt,
+    ),
+    builtin(
+        "fork",
+        "Create a new fork from a previous user message",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "clone",
+        "Duplicate the current session at the current position",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "trust",
+        "Save project trust decision for future sessions",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "login",
+        "Configure provider authentication",
+        Some("<provider>"),
+        Prompt,
+    ),
+    builtin("logout", "Remove provider authentication", None, Prompt),
+    builtin("new", "Start a new session", None, Prompt),
+    builtin(
+        "compact",
+        "Manually compact the session context",
+        None,
+        Prompt,
+    ),
+    builtin(
+        "memory",
+        "Show, edit, and rebuild persistent memory",
+        Some("[status|list|show|edit|rebuild|audit]"),
+        Prompt,
+    ),
+    builtin(
+        "fast",
+        "Toggle or inspect fast mode",
+        Some("[on|off]"),
+        Prompt,
+    ),
+    builtin("resume", "Resume a different session", None, Prompt),
+    builtin(
+        "reload",
+        "Reload keybindings, extensions, skills, prompts, themes, and context files",
+        None,
+        Prompt,
+    ),
+    builtin("quit", "Quit", None, Prompt),
+    builtin(
+        "help",
+        "Show help and available slash commands",
+        Some("[query]"),
+        Text,
+    ),
+    builtin(
+        "status",
+        "Show session status, model, and config files",
+        Some("[--json]"),
+        Text,
+    ),
+    builtin(
+        "cost",
+        "Show session token usage and cost breakdown",
+        Some("[--json]"),
+        Text,
+    ),
+    builtin(
+        "usage",
+        "Show session token bucket and cache hit summary",
+        Some("[--json]"),
+        Text,
+    ),
+    builtin(
+        "autocompact",
+        "Show or toggle automatic context compaction",
+        Some("[on|off]"),
+        Text,
+    ),
+    builtin(
+        "init",
+        "Generate or refine AGENTS.md project instructions",
+        Some("[instructions]"),
+        Prompt,
+    ),
+    builtin(
+        "skills",
+        "Inspect loaded skills and diagnostics",
+        None,
+        Unsupported,
+    ),
+    builtin(
+        "hooks",
+        "Inspect configured hooks and policy status",
+        None,
+        Unsupported,
+    ),
+    builtin(
+        "theme",
+        "Preview and switch color themes",
+        Some("[name]"),
+        Unsupported,
+    ),
+    panel("permissions"),
+    panel("sandbox"),
+    panel("tasks"),
+    panel("work"),
+    panel("restore"),
+    panel("todos"),
+    panel("agents"),
+    panel("context"),
+    CommandRegistration {
+        metadata: CommandMetadata::new("queue", &[], Unsupported, false),
+        presentation: None,
+    },
+];
+
+/// Builtin descriptions and argument hints in UI order.
+pub static BUILTIN_SLASH_COMMANDS: LazyLock<Vec<BuiltinSlashCommand>> = LazyLock::new(|| {
+    COMMANDS
+        .iter()
+        .filter_map(|entry| {
+            let (description, hint) = entry.presentation?;
+            let name = entry.metadata.name;
+            Some(BuiltinSlashCommand {
+                name: name.to_owned(),
+                description: if name == "quit" {
+                    format!("{description} {}", crate::config::APP_NAME)
+                } else {
+                    description.to_owned()
+                },
+                argument_hint: hint.map(str::to_owned),
+            })
+        })
+        .collect()
 });
+
+/// Registered builtin, panel, and interactive-only command metadata.
+pub fn builtin_command_metadata() -> &'static [CommandMetadata] {
+    static METADATA: LazyLock<Vec<CommandMetadata>> =
+        LazyLock::new(|| COMMANDS.iter().map(|entry| entry.metadata).collect());
+    &METADATA
+}
+
+/// Finds a canonical command or alias, without the leading slash.
+pub fn lookup_command_metadata(name: &str) -> Option<&'static CommandMetadata> {
+    builtin_command_metadata()
+        .iter()
+        .find(|entry| entry.name == name || entry.aliases.contains(&name))
+}
+
+/// Read-only Work commands.
+pub const WORK_READ_SUBCOMMANDS: &[&str] = &[
+    "list",
+    "status",
+    "runs",
+    "receipts",
+    "evidence",
+    "facts",
+    "budget",
+    "compile",
+    "subpm",
+    "handoff",
+    "inbox",
+    "return",
+    "focus",
+    "approvals",
+    "decisions",
+];
+
+/// Work commands that require an interactive surface.
+pub const WORK_WRITE_SUBCOMMANDS: &[&str] = &[
+    "create",
+    "use",
+    "submit",
+    "verify",
+    "rework",
+    "acceptance",
+    "close",
+    "fork",
+    "plan",
+    "contract",
+    "pause",
+    "resume",
+    "run-now",
+    "accept",
+    "abandon",
+    "approve",
+    "deny",
+    "board",
+    "memory",
+    "pin",
+    "unpin",
+    "link",
+    "schedule",
+    "profile",
+    "workspace",
+    "portfolio",
+    "grants",
+    "recovery",
+    "connector",
+    "audit",
+    "model",
+    "integration",
+];
 
 /// 内置斜杠命令表的只读视图（`LazyLock` 首次访问时构建）。
 /// TS: `slash-commands.ts#BUILTIN_SLASH_COMMANDS`。
@@ -235,10 +525,7 @@ pub fn builtin_slash_commands() -> &'static [BuiltinSlashCommand] {
 
 /// Resolve aliases before dispatch without adding duplicate help entries.
 pub fn canonical_slash_command_name(name: &str) -> &str {
-    match name {
-        "checkpoint" => "rewind",
-        _ => name,
-    }
+    lookup_command_metadata(name).map_or(name, |entry| entry.name)
 }
 
 #[cfg(test)]
@@ -246,12 +533,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_has_the_40_builtin_entries_in_order() {
+    fn table_has_the_51_builtin_entries_in_order() {
         let names: Vec<&str> = builtin_slash_commands()
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names.len(), 40);
+        assert_eq!(names.len(), 51);
         assert!(
             builtin_slash_commands()
                 .iter()
@@ -300,6 +587,17 @@ mod tests {
                 "resume",
                 "reload",
                 "quit",
+                "help",
+                "status",
+                "cost",
+                "usage",
+                "context",
+                "autocompact",
+                "init",
+                "agents",
+                "skills",
+                "hooks",
+                "theme",
             ]
         );
     }
@@ -349,6 +647,14 @@ mod tests {
                 ("login", Some("<provider>")),
                 ("memory", Some("[status|list|show|edit|rebuild|audit]")),
                 ("fast", Some("[on|off]")),
+                ("help", Some("[query]")),
+                ("status", Some("[--json]")),
+                ("cost", Some("[--json]")),
+                ("usage", Some("[--json]")),
+                ("context", Some("[--json]")),
+                ("autocompact", Some("[on|off]")),
+                ("init", Some("[instructions]")),
+                ("theme", Some("[name]")),
             ]
         );
     }

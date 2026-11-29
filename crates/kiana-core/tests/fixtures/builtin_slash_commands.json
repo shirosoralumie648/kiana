@@ -174,5 +174,48 @@
  {
   "name": "quit",
   "description": "Quit kiana"
+ },
+ {
+  "name": "help",
+  "description": "Show help and available slash commands",
+  "argumentHint": "[query]"
+ },
+ {
+  "name": "status",
+  "description": "Show session status, model, and config files",
+  "argumentHint": "[--json]"
+ },
+ {
+  "name": "cost",
+  "description": "Show session token usage and cost breakdown",
+  "argumentHint": "[--json]"
+ },
+ {
+  "name": "usage",
+  "description": "Show session token bucket and cache hit summary",
+  "argumentHint": "[--json]"
+ },
+ {
+  "name": "autocompact",
+  "description": "Show or toggle automatic context compaction",
+  "argumentHint": "[on|off]"
+ },
+ {
+  "name": "init",
+  "description": "Generate or refine AGENTS.md project instructions",
+  "argumentHint": "[instructions]"
+ },
+ {
+  "name": "skills",
+  "description": "Inspect loaded skills and diagnostics"
+ },
+ {
+  "name": "hooks",
+  "description": "Inspect configured hooks and policy status"
+ },
+ {
+  "name": "theme",
+  "description": "Preview and switch color themes",
+  "argumentHint": "[name]"
  }
 ]

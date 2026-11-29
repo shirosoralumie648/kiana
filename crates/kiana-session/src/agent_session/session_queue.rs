@@ -2,6 +2,23 @@
 //! 交互、RPC 和扩展通过这些方法向会话提交输入。
 
 use super::*;
+use crate::{QueuedDeliveryMode, QueuedUserEntry, QueuedUserMessageSnapshot};
+
+fn queued_images(message: &AgentMessage) -> Vec<ImageContent> {
+    let AgentMessage::Standard(Message::User(user)) = message else {
+        return Vec::new();
+    };
+    let UserContent::Blocks(blocks) = &user.content else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            UserContentBlock::Image(image) => Some(image.clone()),
+            _ => None,
+        })
+        .collect()
+}
 
 impl AgentSession {
     // -- 队列 ---------------------------------------------------------------
@@ -64,6 +81,43 @@ impl AgentSession {
     /// `clearQueue()`。
     pub fn clear_queue(&self) -> (Vec<String>, Vec<String>) {
         self.core.clear_queue()
+    }
+
+    /// Atomically clears both agent queues and returns tracked messages in delivery order.
+    pub fn clear_queue_with_attachments(&self) -> (Vec<QueuedUserEntry>, Vec<QueuedUserEntry>) {
+        let (steering, follow_up) =
+            self.core
+                .agent
+                .clear_and_collect_tracked_messages(|id, message| {
+                    (
+                        format!("{id:?}"),
+                        agent_message_text(message),
+                        queued_images(message),
+                    )
+                });
+        let with_mode = |entries: Vec<_>, mode| {
+            entries
+                .into_iter()
+                .map(|(id, text, images)| QueuedUserEntry {
+                    id,
+                    text,
+                    images,
+                    mode,
+                })
+                .collect()
+        };
+        self.core.emit_queue_update();
+        (
+            with_mode(steering, QueuedDeliveryMode::Steering),
+            with_mode(follow_up, QueuedDeliveryMode::FollowUp),
+        )
+    }
+
+    /// Drains all editable agent messages, steering first and then follow-up.
+    pub fn drain_all_queued_with_attachments(&self) -> Vec<QueuedUserMessageSnapshot> {
+        let (mut steering, follow_up) = self.clear_queue_with_attachments();
+        steering.extend(follow_up);
+        steering
     }
 
     /// `get pendingMessageCount()`。
@@ -163,5 +217,81 @@ impl AgentSession {
         self.core
             .prompt_with_replay_session(text, options, Some(session_id))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk::{CreateAgentSessionOptions, NoTools, create_agent_session};
+
+    #[tokio::test]
+    async fn drains_tracked_queue_content_with_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session = create_agent_session(CreateAgentSessionOptions {
+                    cwd: Some(cwd.to_string()),
+                    agent_dir: Some(cwd.to_string()),
+                    session_manager: Some(SessionManager::in_memory(cwd, None, None).unwrap()),
+                    settings_manager: Some(SettingsManager::in_memory(Default::default())),
+                    no_tools: Some(NoTools::All),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .session;
+                let image = ImageContent {
+                    data: "aGVsbG8=".to_string(),
+                    mime_type: "image/png".to_string(),
+                    ..ImageContent::default()
+                };
+                let text = "First\n[paste #1 +11 lines]\n[Image #1]";
+                session
+                    .steer(text.to_string(), Some(vec![image.clone()]), None)
+                    .await
+                    .unwrap();
+                session
+                    .steer("Second".to_string(), None, None)
+                    .await
+                    .unwrap();
+                session
+                    .follow_up("Third".to_string(), Some(vec![image.clone()]), None)
+                    .await
+                    .unwrap();
+                let (pending_steering, pending_follow_up) = session.queued_user_messages();
+
+                let (steering, follow_up) = session.clear_queue_with_attachments();
+                assert_eq!(steering.len(), 2);
+                assert_eq!(follow_up.len(), 1);
+                assert_eq!(steering[0].id, format!("{:?}", pending_steering[0].id));
+                assert_eq!(steering[0].text, text);
+                assert_eq!(steering[0].images, [image.clone()]);
+                assert_eq!(steering[0].mode, QueuedDeliveryMode::Steering);
+                assert_eq!(steering[1].text, "Second");
+                assert!(steering[1].images.is_empty());
+                assert_eq!(follow_up[0].id, format!("{:?}", pending_follow_up[0].id));
+                assert_eq!(follow_up[0].text, "Third");
+                assert_eq!(follow_up[0].images, [image]);
+                assert_eq!(follow_up[0].mode, QueuedDeliveryMode::FollowUp);
+                assert_eq!(session.pending_message_count(), 0);
+                assert!(session.drain_all_queued_with_attachments().is_empty());
+
+                session
+                    .follow_up("Follow up".to_string(), None, None)
+                    .await
+                    .unwrap();
+                session
+                    .steer("Steer".to_string(), None, None)
+                    .await
+                    .unwrap();
+                let drained = session.drain_all_queued_with_attachments();
+                assert_eq!(drained[0].text, "Steer");
+                assert_eq!(drained[1].text, "Follow up");
+                assert!(session.drain_all_queued_with_attachments().is_empty());
+                session.dispose();
+            })
+            .await;
     }
 }

@@ -2,6 +2,7 @@
 //! 会话调用方通过这些方法操作 Work，启动恢复用它们终态化记录。
 
 use super::*;
+use kiana_session_core::work_protocol::commands::WorkCommand;
 use work_lifecycle::{evidence_as_execution, git_workspace_revision};
 
 impl AgentSession {
@@ -111,7 +112,9 @@ impl AgentSession {
         Ok(header)
     }
 
-    /// 独立验证结论：通过 → `accepted`，失败 → `rejected`。
+    /// Internal migration and legacy protocol adapter for already decided verification outcomes.
+    /// User-facing commands must use the AcceptanceGate or a review change request.
+    #[doc(hidden)]
     pub async fn finish_work_verification(
         &self,
         work_id: crate::subagent::WorkId,
@@ -137,6 +140,47 @@ impl AgentSession {
             .map_err(|error| error.to_string())?;
         self.core.invalidate_work_scope();
         Ok(header)
+    }
+
+    /// Records a user review change request against a Work owned by this session.
+    pub async fn request_work_rework(
+        &self,
+        work_id: crate::subagent::WorkId,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        let store = self
+            .durable_work_store()
+            .ok_or_else(|| "Work ledger is not enabled for this session.".to_string())?;
+        let session_id = self.session_id();
+        let header = store
+            .load_work(&session_id, work_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Work {} was not found in this session.", work_id.0))?;
+        if header.reference_only || header.owner_conversation_id != session_id {
+            return Err(format!("Work {} is read-only in this session.", work_id.0));
+        }
+
+        let data = serde_json::json!({
+            "command": WorkCommand::ReviewRequestChange.as_str(),
+            "workId": work_id.0.to_string(),
+            "workUid": header.work_uid,
+            "reason": reason,
+            "requestedBy": "user",
+        });
+        let entry = self.core.with_session_mut(|manager| {
+            if manager.get_session_id() != session_id {
+                return Err("The session changed while requesting Work rework.".to_string());
+            }
+            let id = manager
+                .append_custom_entry("kiana.work.rework_requested", Some(data))
+                .map_err(|error| format!("failed to record Work rework request: {error}"))?;
+            Ok(manager.get_entry(&id).cloned())
+        })?;
+        if let Some(entry) = entry {
+            self.core.emit(AgentSessionEvent::EntryAppended { entry });
+        }
+        Ok(())
     }
 
     /// 统一 Verification Gate（VER-01 / VER-02）。
