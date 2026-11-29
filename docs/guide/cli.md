@@ -6,6 +6,8 @@
 
 第一次使用请先看 [快速开始](getting-started.md)。
 
+WP13 的无头行为适用于已接入该契约的二进制。见 [无头模式与接入状态](headless.md)。
+
 ## 常用命令
 
 ```bash
@@ -33,15 +35,16 @@ kiana [options] [--] [@files...] [messages...]
 
 | 模式 | 进入条件 | stdout 内容 |
 | --- | --- | --- |
-| Interactive（交互） | stdin 和 stdout 都是 TTY，且没有 `-p` / `--mode json` / `--mode rpc` | TUI 界面 |
-| Print（文本一次性） | 给了 `-p` / `--print`，或 stdin/stdout 任一不是 TTY，或检测到管道 stdin | 最终 assistant 文本 |
-| JSON | `--mode json` | 每行一个 JSON 对象 |
+| Interactive（交互） | stdin 和 stdout 都是 TTY，且没有选择无头模式 | TUI 界面 |
+| Print（文本） | 有效输出为 `text`，且满足任一无头条件（`-p`、隐含无头模式的参数，或 stdin/stdout 任一不是 TTY） | 最终 assistant 文本 |
+| JSON 结果 | `--output-format json` | 每条提示一行 `result` |
+| JSON 事件流 | `--output-format stream-json`，或未显式指定输出格式时使用 `--mode json` | 会话头、事件、控制消息与逐提示 `result` |
 | RPC | `--mode rpc`，或使用 `kiana-rpc` 二进制 | RPC 协议字节 |
 
 补充约定：
 
 - `--mode text` 只是“输出模式为文本”，不会强制非交互；是否为交互仍取决于 TTY 与 `-p`。
-- 管道 stdin 会被读取；如果此时原本是交互模式，会自动降级为 Print。
+- 在默认的文本输入下，管道 stdin 会作为初始提示的一部分，并使运行进入无头模式。
 - `kiana-rpc` 等价于在参数前追加 `--mode rpc`。用户再传 `--mode text|json` 会覆盖它；需要 RPC 的
   调用方不应再传 `--mode`。`kiana-rpc --help` 与 `kiana --help` 相同。
 
@@ -58,7 +61,7 @@ kiana [options] [--] [@files...] [messages...]
 
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
-| `--settings <file-or-json>` | 文件路径、内联 JSON 对象或 `-` | 相对路径以当前目录为准。用位置参数提供提示词时可从管道 stdin 载入设置。stdin 只能用于配置、提示词或 RPC 其中一项 |
+| `--settings <file-or-json>` | 文件路径、内联 JSON 对象或 `-` | 相对路径以当前目录为准。用位置参数提供提示词时可从管道 stdin 载入设置。stdin 只能用于配置、提示词或协议（流式输入、RPC）其中一项 |
 | `--config <key=value>` | 点分键路径，可带数组下标 | 按 JSON 字面量解析值，解析失败时用字符串。`key:=value` 按原样取字符串，例如 `--config 'theme:=123'` |
 | `--config-json <json>` | JSON 对象 | 将对象合并到本次运行的 CLI 配置层 |
 | `--profile <name>` | 配置档名 | 选择 `profiles` 中的配置档，优先于 `KIANA_PROFILE`。未知名称退出 `1` |
@@ -206,7 +209,7 @@ kiana --no-mcp
 | `--allow <rule>` | 规则文本 | 追加允许规则；可重复 |
 | `--deny <rule>` | 规则文本 | 追加拒绝规则；可重复；deny 永远优先 |
 | `--ask <rule>` | 规则文本 | 追加询问规则，可重复。`deny` 永远优先 |
-| `--yes`, `-y` | 无 | print/json 无头模式把无 UI 的 `Ask` 当作 Allow once；不是 bypass，`Deny` 仍优先 |
+| `--yes`, `-y` | 无 | 无头模式下把没有外部回调或 UI 处理的 `Ask` 当作 Allow once，`Deny` 照常生效 |
 | `--add-dir <dir>` | 目录 | 追加可写工作区根和指令导入允许根。可重复，指令发现规则见下文 |
 | `--approve`, `-a` | 无 | 本次运行信任项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及项目、祖先与按需子目录指令。不写 `trust.json` |
 | `--no-approve`, `-na` | 无 | 本次运行忽略项目设置（含 `settings.local.json`）、agents、hooks、MCP、扩展、技能（含项目级 `.agents/skills`）、提示词、主题、`SYSTEM.md`、`APPEND_SYSTEM.md` 及默认信任门下的项目、祖先与按需子目录指令。不写 `trust.json` |
@@ -276,9 +279,9 @@ kiana --add-dir ../shared-lib
   其中 flag 与实际输入一致，详情包含诊断 code。解析丢弃整条规则且没有 Error 诊断时，只打印
   `Invalid --allow rule "..."` 形式的错误。`--print` 等无头模式遇到这些启动错误时退出码为 `1`。
   可恢复的 Warning 可以保留收紧后的规则，详见 [规则诊断](permissions.md#规则诊断)。
-- print/json 模式没有审批 UI，`Ask` 默认按拒绝处理。`--yes` / `-y` 把这种“没有 UI 可问”的
-  `Ask` 当作 Allow once（会写 `permission_decided` 审计事件）；它不是 bypass：`Deny` 规则、
-  灾难性命令检查与权限模式仍然生效。详见[无头模式](headless.md#自动批准--yes)。
+- `Ask` 由外部回调、审批 UI、`--yes` 按顺序处理，均不可用时拒绝。`--yes` 的 Allow once
+  会写入 `permission_decided` 审计事件。权限规则及模式仍先于这些审批选项生效。
+  见 [外部权限回调](headless.md#外部权限回调)。
 - settings 的 `permissions.disableBypassPermissionsMode` 可以禁止 `bypass`；managed 策略还可以
   限制可用的 allow 规则和 MCP 服务器列表。
 
@@ -352,9 +355,17 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
-| `--print`, `-p` | 无 | 非交互模式：处理 prompt 后退出 |
-| `--mode <mode>` | `text`（默认）/ `json` / `rpc` | 输出模式 |
+| `--print`, `-p` | 无 | 进入非交互模式 |
+| `--mode <mode>` | `text`（默认）/ `json` / `rpc` | `json` 是 `stream-json` 输出的旧入口，`rpc` 启动独立协议 |
+| `--output-format <format>` | `text` / `json` / `stream-json` | 显式值优先于 `--mode json`，两者均省略时默认为 `text` |
+| `--input-format <format>` | `text`（默认）/ `stream-json` | `stream-json` 要求有效输出为 `stream-json`，与位置提示和 `@file` 互斥 |
+| `--json-schema <schema-or-file>` | 内联 JSON 对象 / `@path` / 文件路径 | 默认无 schema。只支持 `json` 或 `stream-json` 输出，启动时校验 |
+| `--permission-prompt-tool <tool>` | `stdio` / `mcp__<server>__<tool>` | 默认无外部回调。回调优先于 UI 和 `--yes`。`stdio` 要求 `--input-format stream-json`，MCP 形式要求工具已配置且可用 |
+| `-o <file>`, `--output-last-message <file>` | 文件路径 | 默认不写文件。启动时绑定目标，仅成功轮写入 |
 | `--export <file> [output]` | 输入会话文件；可选输出路径 | 导出 HTML 后退出；不进入会话 |
+
+从 `--output-format` 到 `-o/--output-last-message` 的五个选项都隐含非交互，且与
+`--mode rpc` 互斥。取值或组合校验失败时退出 `1`。
 
 ### text
 
@@ -367,11 +378,14 @@ kiana --append-system-prompt ./APPEND_SYSTEM.md
 
 ### json
 
-- `/context` 在 JSON print 模式按普通提示提交。
-- stdout 是 JSON Lines：先写一行原始会话头对象，再写完整事件流（每行一个 JSON 对象）。
-- 诊断写 stderr。
-- 退出码只反映 prompt 执行本身是否失败：assistant 以 `error` 结束仍可能是 `0`，需要读取事件里的
-  `stopReason` / 错误信息。
+- 每条提示只向 stdout 写一行 `result`。`/context`、`/permissions` 等可本地执行的面板命令
+  把文本放入成功结果。
+
+### stream-json
+
+- stdout 依次写出可用的会话头、会话事件及每条提示的 `result`。stdio 权限回调的控制消息也在此流传输。
+- 两种 JSON 输出均将诊断写到 stderr，正常结束时按最后一条 `result.is_error` 返回 `0` 或 `1`。
+  见 [结果对象](headless.md#结果对象)。
 
 ### rpc
 
@@ -447,19 +461,20 @@ curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
 - `--offline` 关闭启动期与后台网络操作（包括模型目录刷新）；显式命令如 `kiana update --models`
   仍可打开网络。web 工具等运行期网络访问仍取决于权限、沙箱与网络环境。
 
-### 代码接受但 `--help` 未列出的选项
+## 预算与循环保护
 
-以下选项能在源码中核对（`crates/kiana-coding-agent/src/cli/args.rs`），但**没有**出现在
-`kiana --help` 中，属于内部/非稳定接口，不建议写进脚本：
-
-| Flag | 取值 | 效果 |
+| Flag | 取值 | 效果和缺省行为 |
 | --- | --- | --- |
-| `--max-turns <n>` | 正整数 | 覆盖 `settings.budget.maxTurns` |
-| `--max-tokens <n>` | 正整数 | 覆盖累计 token 预算 |
-| `--max-cost-usd <usd>` | 正数 | 覆盖累计费用预算 |
-| `--max-wall-clock-ms <ms>` | 正整数 | 覆盖墙钟预算 |
-| `--no-loop-guard` | 无 | 关闭 loop guard |
-| `--loop-guard-stop` | 无 | loop guard 命中即硬停 |
+| `--max-turns <n>` | 正整数 | 覆盖 `budget.maxTurns`，未配置则无轮数上限 |
+| `--max-tokens <n>` | 正整数 | 覆盖 `budget.maxTokens`，未配置则无 token 上限 |
+| `--max-cost-usd <usd>` | 正有限数 | 覆盖 `budget.maxCostUsd`，未配置则无成本上限 |
+| `--max-wall-clock-ms <ms>` | 正整数，毫秒 | 覆盖 `budget.maxWallClockMs`，未配置则无墙钟时间上限 |
+| `--no-loop-guard` | 无 | 将 `loopGuard.enabled` 设为 `false`，未配置时默认为 `true` |
+| `--loop-guard-stop` | 无 | 将 `loopGuard.stopOnDetection` 设为 `true`，未配置时默认为 `false` |
+
+预算和循环保护均按 **CLI > 会话（session）> settings > 内置默认值** 逐字段合并。
+四项预算可同时设置。两个循环保护开关也可同时设置，此时 `enabled = false`，停止策略不会触发。
+这六个选项本身不选择运行模式。见 [预算与循环保护](headless.md#预算与循环保护)。
 
 ## 子命令
 
@@ -759,7 +774,7 @@ kiana mcp remove myserver
 | 退出码 | 典型场景 |
 | --- | --- |
 | `0` | 成功；`--help` / `--version` / `--list-models` 成功；`--export` 成功；`auth check` 为 `ready`；daemon 收到 SIGINT 正常退出 |
-| `1` | 用法错误；缺少安装 source；非交互模式没有可用模型；`auth check` 为 `not_ready`；`auth print-*` 取不到凭据；print 模式的请求错误/中止/截断/预算耗尽；会话错误；包安装或更新失败；`mcp list` 有服务器失败；`--export` 失败 |
+| `1` | 用法错误；缺少安装 source；非交互模式没有可用模型；`auth check` 为 `not_ready`；`auth print-*` 取不到凭据；文本模式的请求错误/中止/截断/预算耗尽；JSON 输出的最终结果报错；会话错误；包安装或更新失败；`mcp list` 有服务器失败；`--export` 失败 |
 | `2` | `auth check` 为 `invalid`，新认证命令的用法错误，或 `--fallback-model` 缺值 |
 | `129` | Print/JSON 模式收到 SIGHUP（Unix） |
 | `143` | Print/JSON 模式收到 SIGTERM（Unix） |
@@ -769,7 +784,9 @@ kiana mcp remove myserver
 
 - Print/JSON 模式的信号处理只覆盖 SIGHUP/SIGTERM，退出码固定为 `129`/`143`，信号路径不等待
   输出队列冲刷。
-- `--mode json` 的退出码只看 prompt 是否抛错；assistant 以 `error` 结束可能仍是 `0`，需要看事件。
+- WP13 更改了 `--mode json` 的退出行为。最后一条 `result.is_error` 为 `true` 时退出 `1`，
+  为 `false` 时正常退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。
+  见 [无头退出码](headless.md#退出码)。
 - `kiana mcp list` 在任一服务器连接失败时退出 `1`（即使部分服务器正常）。
 - `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。
 
@@ -777,11 +794,13 @@ kiana mcp remove myserver
 
 ### stdin
 
-- stdin 不是 TTY 时会被读尽并 `trim()`；空内容按没有输入处理。
+- 使用文本输入且 stdin 不是 TTY 时，读尽并 `trim()`。空内容按没有输入处理。
 - 初始消息的拼接顺序固定为：管道 stdin → `@file` 展开文本 → 第一条位置消息。三者用空字符串
   直接拼接，没有自动分隔符，需要分隔时请自己加换行。
 - 管道 stdin 会把交互模式降级为 Print。
-- `@file` 参数在非 RPC 模式下展开为文件内容；图片文件作为图片附件。RPC 模式拒绝 `@file`。
+- 文本输入下 `@file` 展开为文件内容，图片文件作为图片附件。RPC 和流式输入均拒绝 `@file`。
+- `--input-format stream-json` 逐行读取用户和控制消息，stdin 专供协议使用。
+  见 [流式输入](headless.md#流式输入)。
 - `--` 之后的所有 token 都按消息或 `@file` 处理，适合以 `-` 开头的 prompt。
 
 ### stdout

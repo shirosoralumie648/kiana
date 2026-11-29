@@ -1,8 +1,10 @@
-# 无头模式（`-p`、`--mode json`、RPC）
+# 无头模式与 Rust SDK
 
-本页讲什么：怎样在脚本、CI 和编辑器插件里非交互地运行 kiana。内容包括 `-p` / `--print` 的文本输出、`--mode json` 的 JSONL 事件流、`--mode rpc` 的 JSONL 命令协议，以及 stdin、`@file`、退出码和管道注意事项。flag 的完整清单见 [CLI 参考](cli.md)。
+脚本、CI 和编辑器插件可以用文本、JSONL 或 RPC 非交互地运行 Kiana。完整参数见 [CLI 参考](cli.md)。
 
-> 版本说明：`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），由 `crates/kiana-core/src/config.rs` 的 `VERSION` 在编译期取自 `CARGO_PKG_VERSION`。`v0.1.0-alpha` 只是本地产物目录名，不是 git tag。
+> **WP13 接入状态**。下文描述冻结的契约。基线 `6b46bd1` 已有参数解析、协议类型、SDK 和会话组件，
+> CLI 主入口仍使用旧版 print/JSON 路径。新输出格式、`result` 与退出码、流式输入、外部审批、
+> 结构化输出及末条消息写入以完成 WP13 接入的二进制为准。该基线的循环保护选项仍覆盖整份配置。
 
 ## 快速开始
 
@@ -30,34 +32,28 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 
 ## 模式是怎么选的
 
-启动时按固定优先级选择运行模式（`crates/kiana-coding-agent/src/app.rs` 的 `resolve_app_mode`）：
+显式 `--output-format text|json|stream-json` 优先于旧的 `--mode json`，后者映射为
+`stream-json`。两者均省略时，无头输出默认为 `text`。
 
-| 优先级 | 条件 | 模式 |
-| --- | --- | --- |
-| 1 | `--mode rpc` | RPC |
-| 2 | `--mode json` | JSON |
-| 3 | `--print` / `-p`，或 stdin 不是 TTY，或 stdout 不是 TTY | Print（文本） |
-| 4 | 以上都不满足 | Interactive（交互 TUI） |
+| 有效输出 | stdout |
+| --- | --- |
+| `text` | 最后一条 assistant 消息的文本块 |
+| `json` | 每条已处理的提示一行 `result`，省略会话头和事件。可本地执行的面板命令（如 `/permissions`）把文本放进成功结果 |
+| `stream-json` | 可用的会话头、会话事件、控制消息，以及每条已处理提示对应的一行 `result` |
+| `--mode rpc` | 独立的 RPC 命令响应和会话事件 |
 
-几个容易踩的边界：
+- `--output-format`、`--input-format`、`--json-schema`、`--permission-prompt-tool` 和
+  `-o/--output-last-message` 都隐含非交互，并与 `--mode rpc` 互斥。
+- 指定 `-p/--print`，或 stdin、stdout 任一不是 TTY 时，也进入无头模式。仅指定 `--mode text` 且两者
+  均为 TTY 时，仍可进入 TUI。
+- 两种 JSON 输出都以 LF 分隔紧凑的 JSON 对象，每条记录结尾恰好一个 LF。日志和诊断写入 stderr。
+- `--serve` 使用独立的入口。见 [Daemon 事件服务](daemon.md)。
 
-- `--mode text` 只是“输出模式为文本”，**不会**强制非交互。终端里单独运行 `kiana --mode text` 仍然进入交互模式；要一次性运行请加 `-p`，或让 stdin/stdout 不是 TTY。
-- 管道 stdin 会把原本的交互模式自动降级为 Print。
-- `--mode rpc` 优先于 `--print`；`--serve` 是另一条独立路径，见 [Daemon 事件服务](daemon.md)。
-
-三种非交互模式的输出面：
-
-| 模式 | stdout | stderr | 典型退出码 |
-| --- | --- | --- | --- |
-| Print（`text`） | 最后一条 assistant 消息的 text 块 | 诊断、错误、警告 | `0` / `1` / `143` / `129` |
-| JSON（`--mode json`） | 一行会话头 + 每行一个事件对象 | 诊断、错误、警告 | `0` / `1` / `143` / `129` |
-| RPC（`--mode rpc`） | `response`、会话事件、`extension_ui_request` | 诊断、扩展错误、警告 | `0` / `143` / `129` |
-
-## 输入：stdin 与 `@file`
+## 文本输入
 
 ### stdin
 
-- 只在**非 RPC** 模式下读取；RPC 的 stdin 是命令通道，不是提示词。
+- `--input-format text` 是默认值。流式输入和 RPC 各自使用 stdin 作为协议通道。
 - stdin 是 TTY 时不读取；不是 TTY 时读尽整个流并做 JS 语义的 `trim()`。
 - 空内容按“没有 stdin 输入”处理。
 - 初始消息的拼接顺序固定为：**管道 stdin → `@file` 展开文本 → 第一条位置消息**。三者用空字符串直接拼接，不自动插入换行。
@@ -80,7 +76,101 @@ kiana @prompt.md @image.png "这张图和文档有什么关系？"
 | RPC 模式 | 直接拒绝，stderr 输出 `Error: @file arguments are not supported in RPC mode`，退出 `1` |
 | `--` 之后 | `--` 后的 `@...` 仍按文件参数处理，其余 token 按消息处理 |
 
-## Print 模式的输出与退出码
+## 流式输入
+
+`--input-format stream-json` 要求有效输出为 `stream-json`，可通过
+`--output-format stream-json` 或 `--mode json` 选择。stdin 按 UTF-8 JSONL 逐行读取，
+位置提示和 `@file` 参数均与这种输入方式冲突。
+
+```bash
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"用一句话介绍 Kiana"}}' \
+  | kiana --input-format stream-json --output-format stream-json
+```
+
+| 输入 `type` | 内容与行为 |
+| --- | --- |
+| `user` | `message.role` 必须是 `user`。`message.content` 可以是字符串或 `{"type":"text","text":"..."}` 块的数组 |
+| `control_request` | 带字符串 `request_id` 和 `request.subtype`，宿主可发送 `interrupt` 或 `end_session` |
+| `control_response` | 用响应信封中的 `request_id` 匹配未决的 stdio 权限请求 |
+| `keep_alive` | 保活记录 `{"type":"keep_alive"}`，无需响应 |
+
+空白行和未知消息类型会跳过。解析使用 `kiana-json` 的严格 JSON 语义。控制消息信封接受
+`requestId` 作为 `request_id` 的别名。缺少尾随 LF 的最后一行在 EOF 时也会读取。
+
+用户消息按 FIFO 执行。在途提示执行期间收到的用户消息只入队，每条处理完成后各写一行
+`result`。控制消息可以在本轮执行期间处理。以下是宿主发出的两种请求和对应的成功确认。
+
+```jsonl
+{"type":"control_request","request_id":"ctl_1","request":{"subtype":"interrupt"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"ctl_1"}}
+{"type":"control_request","request_id":"ctl_2","request":{"subtype":"end_session"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"ctl_2"}}
+```
+
+- `interrupt` 中止在途提示，先写 `error_during_execution`（`stop_reason: "aborted"`），再回
+  `success`，随后继续接收输入。空闲时直接确认。
+- `end_session` 中止在途提示，写出本轮结果后确认并退出。空闲时确认并退出。
+- EOF 结束输入。已收到的用户消息按 FIFO 收尾，未决 stdio 审批按取消拒绝。已完成的最后一条
+  `result` 决定正常退出码，空输入退出 `0`。如果宿主需要继续审批，应保持 stdin 开启。
+
+输入错误写 stderr 并退出 `1`，此前已写出的记录仍可读取。
+
+| 错误 | stderr |
+| --- | --- |
+| 无法解析 JSON | `Error parsing streaming input line: {line}: {error}` |
+| 角色不是 `user` | `Error: Expected message role 'user', got '{role}'` |
+| 控制请求缺少 `request` | `Error: Missing request on control_request` |
+| 图片或其他非文本内容 | `Error: stream-json input only supports text content.` |
+| 同时传了位置提示或 `@file` | `Error: --input-format=stream-json cannot be combined with positional prompt arguments.` |
+
+## 结果对象
+
+`--output-format json` 和 `stream-json` 共用 `kiana-headless-protocol` 的 `ResultObject`。
+下面是成功与成本预算耗尽的两条完整记录，键序与线上输出一致。
+
+```jsonl
+{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"019...","num_turns":2,"total_cost_usd":0.12,"usage":{"input":10,"output":20,"cacheRead":0,"cacheWrite":0,"totalTokens":30,"cost":0.12},"stop_reason":"stop","permission_denials":[],"structured_output":null}
+{"type":"result","subtype":"error_budget","is_error":true,"result":"...","session_id":"019...","num_turns":3,"total_cost_usd":2.03,"usage":{"input":10,"output":20,"cacheRead":0,"cacheWrite":0,"totalTokens":30,"cost":2.03},"stop_reason":"costCapped","permission_denials":[],"structured_output":null,"budget":{"kind":"cost","limit":2,"used":2.03}}
+```
+
+| 字段（固定顺序） | 含义 |
+| --- | --- |
+| `type` | 固定为 `result` |
+| `subtype` | `success`、`error_during_execution`、`error_budget` 或 `error_max_structured_output_retries` |
+| `is_error` | 当且仅当 `subtype` 不是 `success` 时为 `true` |
+| `result` | 最后一条 assistant 的文本去除首尾空白，无文本为 `""` |
+| `session_id` | 当前会话 ID |
+| `num_turns` | 本次调用新增的 assistant 消息数 |
+| `total_cost_usd` | 本次调用的成本增量，单位为美元 |
+| `usage` | 本次调用的用量增量，键序为 `input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens`、`cost`，其中 `cost` 等于 `total_cost_usd` |
+| `stop_reason` | 最后一条 assistant 的停止原因，没有 assistant 时为 `null`。取值为 `pending`、`stop`、`length`、`toolUse`、`error`、`aborted`、`deferred`、`turnCapped`、`tokenCapped`、`costCapped`、`timeCapped`。若终态仍为 `pending`，保留该值并报告执行错误 |
+| `permission_denials` | 本次调用中被规则、hook、审批或取消拒绝的调用，按发生顺序去重。每项键序为 `tool_name`、`reason`、`target`，无目标时 `target` 为 `""` |
+| `structured_output` | 成功提交的结构化参数对象，其他情况为 `null` |
+| `budget` | 仅预算耗尽时在末尾追加。键序为 `kind`、`limit`、`used`，`kind` 为 `turn`、`token`、`cost` 或 `wallClock` |
+
+续接会话时，用量统计仍只覆盖本次调用。流式输入的每条用户消息各自计算增量。
+数字由 `kiana-json` 按 JS 格式输出，整数省去 `.0`，非有限的成本或预算数值输出为 `0`。
+在 `stream-json` 中可通过相关事件读取模型错误详情。
+字段边界见 [ADR-018](../implementation/kiana-v1/ADR-018-HEADLESS-CONTRACT.md)。
+
+## 退出码
+
+**WP13 兼容性变更**。旧版 `--mode json` 在模型报错而 prompt 正常返回时仍会退出 `0`。
+WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json` 正常结束时
+统一按最后一条已写出的 `result.is_error` 决定退出码。多轮调用中，每轮成败仍应逐条读取。
+
+| 场景 | 退出码 | JSON 结果 |
+| --- | --- | --- |
+| 最后一条结果是 `success` | `0` | `is_error: false` |
+| 最后一条结果是 `error_during_execution`，包括执行异常、模型错误、中止或截断 | `1` | `is_error: true` |
+| 最后一条结果是 `error_budget` | `1` | `is_error: true`，附 `budget` |
+| 最后一条结果是 `error_max_structured_output_retries` | `1` | `is_error: true` |
+| 流式输入未收到用户消息并正常结束 | `0` | 无 |
+| 启动、参数或输入行校验失败 | `1` | 本次错误无结果行，保留此前输出 |
+| 末条消息文件写入失败 | `1` | 已写出的结果保留 |
+| Unix `SIGTERM` / `SIGHUP` | `143` / `129` | 信号路径直接退出，无新增结果，也不等待输出队列冲刷 |
+
+### 文本输出与诊断
 
 文本模式只检查会话中的**最后一条**消息：
 
@@ -94,23 +184,79 @@ kiana @prompt.md @image.png "这张图和文档有什么关系？"
 | 本地预算耗尽（turn / token / cost / wall-clock） | 已生成的 text 块照常输出 | `Request stopped: the <kind> budget was exhausted.` | `1` |
 | 执行 prompt 时抛错 | 可能已有部分输出 | 错误文本 | `1` |
 
-JSON 模式不同：assistant 以 `error` 结束**不会**改变退出码，错误只出现在事件流的 `stopReason` / `errorMessage` 里；只有宿主或执行路径抛错才返回 `1`（已用连接失败的运行核对：事件流包含 `"stopReason":"error"`，进程仍退出 `0`）。
+### 预算与循环保护
 
-Print / JSON 模式的信号处理：
-
-| 信号 | 退出码 | 说明 |
+| Flag | 取值 | 覆盖的配置字段 |
 | --- | --- | --- |
-| `SIGTERM` | `143` | 只处理 Unix；信号路径不等待输出队列冲刷 |
-| `SIGHUP` | `129` | 只处理 Unix |
+| `--max-turns <n>` | 正整数 | `budget.maxTurns` |
+| `--max-tokens <n>` | 正整数 | `budget.maxTokens` |
+| `--max-cost-usd <n>` | 正有限数 | `budget.maxCostUsd` |
+| `--max-wall-clock-ms <n>` | 正整数，毫秒 | `budget.maxWallClockMs` |
+| `--no-loop-guard` | 无值 | `loopGuard.enabled = false` |
+| `--loop-guard-stop` | 无值 | `loopGuard.stopOnDetection = true` |
+
+两个配置对象都按 **CLI > 会话（session）> settings > 内置默认值** 逐字段合并。
+例如 settings 同时设置 `maxTokens` 和 `maxCostUsd` 时，`--max-turns 5` 只设置轮数上限。
+所有来源均未提供上限时预算关闭。循环保护默认启用，`stopOnDetection` 默认为 `false`，
+可按检测器阈值停止。`--loop-guard-stop` 让已启用的保护在检测到循环时立即停止。
+同时指定两个开关时，`enabled = false`，因此不会执行循环检测。
+
+轮数、令牌、美元成本、墙钟时间四类上限触发时，分别以 `turnCapped`、`tokenCapped`、
+`costCapped`、`timeCapped` 报告预算耗尽。`budget.limit` 和 `budget.used` 使用相应上限的单位。
+
+## 外部权限回调
+
+权限引擎或 hook 直接拒绝的调用不会进入审批。对 `Ask` 的处理顺序为 **外部回调 > 审批 UI >
+`--yes` > 无 UI 时拒绝**。外部回调拒绝、出错或取消时，当前请求按拒绝处理。
+
+### stdio
+
+`--permission-prompt-tool stdio` 要求 `--input-format stream-json`。Kiana 把
+`can_use_tool` 请求和事件写入同一个 stdout 流，宿主在 stdin 上用相同的 `request_id` 返回
+`control_response`。请求体必须包含 `subtype`、`tool_name` 和 `input`，还可以包含
+`tool_use_id`、`permission_suggestions`、`blocked_path`、`decision_reason`、`title`、
+`display_name` 和 `description`。
+
+```jsonl
+{"type":"control_request","request_id":"req_1","request":{"subtype":"can_use_tool","tool_name":"write","input":{"path":"note.txt","content":"hello"}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"behavior":"allow","updatedInput":{},"updatedPermissions":[],"toolUseID":null}}}
+```
+
+`allow` 必须提供对象 `updatedInput`。空对象沿用原参数，非空对象提供更新后的参数。
+`updatedPermissions` 可以随响应传入，运行时当前忽略该字段。拒绝和回调失败有两种响应格式。
+
+```jsonl
+{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"behavior":"deny","message":"宿主拒绝此次写入","interrupt":true}}}
+{"type":"control_response","response":{"subtype":"error","request_id":"req_1","error":"审批服务不可用"}}
+```
+
+`deny` 的 `interrupt: true` 会中止本轮，省略时默认 `false`。回调失败的拒绝原因为
+`Tool permission request failed: {error}`。审批被中止时，Kiana 可发出
+`{"type":"control_cancel_request","request_id":"req_1"}`，以
+`Permission prompt was aborted.` 拒绝该请求，并忽略迟到的响应。
+
+### MCP
+
+`--permission-prompt-tool mcp__<server>__<tool>` 选择一个已配置的 MCP 工具（例如
+`mcp__approvals__decide`）。Kiana 把它设为仅宿主可调用的工具，从模型可见工具中隐藏，并通过
+`execute_tool_for_host` 调用。MCP 工具接收 `{tool_name, input, tool_use_id?}`，返回恰好一个文本块，
+块中的字符串是与 stdio 相同的 `allow` 或 `deny` 决策对象。
+
+- 找不到工具时退出 `1`，stderr 为
+  `Error: MCP tool {name} (passed via --permission-prompt-tool) not found. Available MCP tools: {list or none}`。
+- 工具类型有误时退出 `1`，stderr 为
+  `Error: tool {name} (passed via --permission-prompt-tool) must be an MCP tool`。
+- 返回块类型或数量有误时拒绝，原因为
+  `Permission prompt tool returned an invalid result. Expected a single text block param with type="text" and a string text value.`。
+  JSON 或决策字段无效时，以 `Tool permission request failed: {error}` 拒绝。
 
 ## 自动批准（`--yes`）
 
 print/json 模式不绑定交互式 UI。默认情况下，权限层返回 `Ask` 的工具调用会被 fail-closed 拒绝，
 工具结果里的提示是 `No interactive UI is available to approve this action.`。
 
-`--yes`（别名 `-y`）只改变这一种情况：把**没有 UI 可问的 `Ask`** 当作本次允许（Allow once），
-等效于有人在场时点了一次 Allow once。它只在 `-p` / `--mode json` 路径生效；交互模式和 RPC 有
-自己的审批通道，`--yes` 在那里不起作用。
+`--yes`（别名 `-y`）在文本和 JSON 无头模式中把没有外部回调或 UI 处理的 `Ask` 当作本次允许
+（Allow once）。交互模式和 RPC 使用各自的审批通道。
 
 ```bash
 kiana --no-session -p --yes "运行 cargo check 并修复明显的编译错误"
@@ -169,6 +315,48 @@ kiana --print "/sandbox status"
 
 这条面板命令打印本次运行的请求模式、实际模式和后端，以及平台与可用性。[沙箱](sandbox.md)
 
+## 结构化输出
+
+`--json-schema` 接受内联 JSON、`@path` 或文件路径，并要求有效输出为 `json` 或 `stream-json`。
+启动时检查顶层对象、schema 关键字、正则和本地 `$ref`，拒绝远程引用。读取或校验失败时退出
+`1`，诊断写入 stderr。
+
+```bash
+kiana --output-format json \
+  --json-schema '{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}' \
+  '用一句话介绍 Kiana' | jq '.structured_output'
+```
+
+Kiana 为本次运行注册保留的合成工具 `StructuredOutput`。模型通过它提交对象，参数由运行时按
+schema 校验。有效调用结束本轮，并把参数写入成功结果的 `structured_output`。
+
+- 参数不合 schema 时，工具返回 `Output does not match required schema: {path}: {message}, ...`。
+  每轮最多接受 5 次无效调用，第 5 次触发终止。
+- 模型在未提交结果时停止，Kiana 最多追加 5 轮提醒。达到任一上限仍没有有效输出时，
+  返回 `error_max_structured_output_retries`，退出 `1`，并报告
+  `Error: Failed to provide valid structured output after 5 attempts`。
+- schema 只在本次运行的会话配置中生效。会话文件不保存 schema，恢复会话时需重新传入
+  `--json-schema` 才会注册工具。
+
+## 写出最后一条消息
+
+`-o <FILE>` 或 `--output-last-message <FILE>` 在启动时绑定目标文件。已有文件在打开时保留
+原内容。在 Unix 上，打开使用 `O_NOFOLLOW`，新建文件的请求权限为 `0600`。目标必须是普通文件，
+符号链接、多个硬链接、目录、FIFO 和设备会被拒绝。写入前后核对路径指向的设备号和 inode，
+并检查硬链接，已替换的路径会报错。
+
+仅成功轮覆盖文件。使用去除首尾空白的最后一条 assistant 文本。无文本时取
+`structured_output` 的紧凑 JSON。写入不追加换行。两者都没有时截断为 0 字节，并在 stderr 写
+`Warning: no last agent message; wrote empty content to {path}`。失败、中止和预算耗尽的轮次
+保留已有内容。
+
+打开或写入失败均退出 `1`，stderr 分别报告 `Error: Failed to open --output-last-message file {path}: {detail}`
+或 `Error: Failed to write --output-last-message file {path}: {detail}`。
+
+```bash
+kiana -p -o answer.txt '用一句话介绍 Kiana'
+```
+
 ## JSON 事件流（`--mode json`）
 
 ```bash
@@ -178,7 +366,8 @@ kiana --mode json --no-session -p "列出顶层目录" > events.jsonl
 - stdout 是 **JSON Lines**：每行一个完整 JSON 对象，以 LF 分隔，不是 JSON 数组。
 - 有会话头时，第一行是原始会话头对象，例如：
   `{"type":"session","version":3,"id":"...","timestamp":"2026-11-08T10:50:03.993Z","cwd":"/repo"}`
-- 之后是该次运行的全部 `AgentSessionEvent`，每行一个。事件至少包含 `type` 字段。
+- 之后是 `AgentSessionEvent` 和启用时的外部审批控制消息。每条处理完成的提示追加一条
+  `result`。所有记录均包含 `type` 字段。
 - `message_update` 是投影后的记录：没有 `message` 键，也没有内层 `partial` 键；标准消息通常带 `usage`，并一定带 `assistantMessageEvent`。内层 `assistantMessageEvent.type` 可能为：
   `start`、`text_start`、`text_delta`、`text_end`、`thinking_start`、`thinking_delta`、`thinking_end`、`toolcall_start`、`toolcall_delta`、`toolcall_end`、`done`、`error`。
 - stdout 被协议占用后，普通日志和诊断走 stderr；不要把它们混进 JSON 解析。
@@ -199,11 +388,11 @@ kiana --mode json --no-session -p "列出顶层目录" > events.jsonl
 ```bash
 # 只取最终的 assistant 文本
 kiana --mode json --no-session -p "回答问题" \
-  | jq -r 'select(.type=="message_end" and .message.role=="assistant") | .message.content[]? | select(.type=="text") | .text'
+  | jq -r 'select(.type=="result" and .is_error==false) | .result'
 
 # 查看是否发生错误
 kiana --mode json --no-session -p "回答问题" \
-  | jq -c 'select(.type=="message_end" and .message.role=="assistant" and .message.stopReason=="error")'
+  | jq -c 'select(.type=="result" and .is_error)'
 
 # 只看工具调用
 kiana --mode json --no-session -p "列出文件" \
@@ -212,9 +401,33 @@ kiana --mode json --no-session -p "列出文件" \
 
 注意：`message_start` 里会出现完整的 system prompt，体积可能很大；做日志采集时建议先按 `type` 过滤。
 
+## Rust SDK
+
+workspace 内的 `kiana-sdk` 启动 `kiana` 子进程，使用 `stream-json` 输入和输出。默认从
+`PATH` 查找可执行文件，可通过 `KianaOptions.executable` 指定路径。调用端可在 Tokio
+运行时内连接并复用同一会话。
+
+```rust
+use kiana_sdk::{KianaClient, KianaOptions, SdkError};
+
+#[tokio::main]
+async fn main() -> Result<(), SdkError> {
+    let session = KianaClient::connect(KianaOptions::default()).await?;
+    let mut query = session.query("用一句话介绍 Kiana").await?;
+    println!("{}", query.result().await?.result);
+    session.close().await
+}
+```
+
+`Query::next_event()` 可逐条读取 `ProtocolEvent`，`Query::result()` 读到并缓存本轮结果。
+用 `ResultObject::is_error()` 判断本轮成败。配置 `KianaOptions.permission_handler` 后，
+SDK 通过 stdio 调用 `PermissionHandler::decide`，并把审批取消传给回调的
+`CancellationToken`。`KianaSession::interrupt()` 中止当前查询，`close()` 请求结束会话并等待子进程退出。
+[SDK 源码](../../crates/kiana-sdk/src/lib.rs)
+
 ## RPC 模式（`--mode rpc`）
 
-RPC 供编辑器插件、SDK 和长生命周期脚本使用：进程保持运行，stdin 收 JSONL 命令，stdout 写 JSONL 记录。
+RPC 供编辑器插件和长生命周期脚本使用。进程保持运行，stdin 接收 JSONL 命令，stdout 写 JSONL 记录。
 
 ### `kiana-rpc` 与 `kiana --mode rpc` 的区别
 
@@ -343,11 +556,11 @@ print("exit", proc.wait())
 
 ## 限制与排查
 
-- **无头模式没有交互审批**。print/json 模式不绑定 UI 上下文；需要审批的工具调用默认会被拒绝，工具结果中的提示是 `No interactive UI is available to approve this action.`。可以加 `--yes` 把这种 `Ask` 当作 Allow once（见[自动批准（`--yes`）](#自动批准--yes)），或在启动时用 `--allow` 规则 / `--permission-mode` 预先放行。规则语法与风险说明见 [权限与审批](permissions.md)。
+- 工具需要审批时，使用外部回调或 `--yes` 处理 `Ask`。无回调、UI 或自动批准时，工具结果会提示
+  `No interactive UI is available to approve this action.`。[外部权限回调](#外部权限回调)
 - **非交互模式需要可用模型**。解析不到模型时会在执行 prompt 前以 `1` 退出。
 - **`--mode text` 不等于 `--print`**。脚本里请显式使用 `-p`，或保证 stdin/stdout 不是 TTY。
 - **`--help` / `--list-models` 与 `--print` 或 `--mode` 同用时**，stdout 已被协议占用，帮助文本会写到 stderr，stdout 为空。需要干净帮助请单独运行 `kiana --help`。
-- **JSON 模式的退出码不反映模型错误**。请解析事件中的 `stopReason` / `errorMessage`；只依赖退出码会把失败的运行当成成功。
 - **文本模式只输出最后一条 assistant 消息**。中间的工具调用、思考块、前几轮消息都不会出现在 stdout。
 - **RPC 模式不接受 `@file`**，且 stdin 是命令通道，管道内容不会作为提示词。
 - **信号退出码只覆盖 Unix 的 `SIGTERM` / `SIGHUP`**；当前验证平台是 Linux x86_64。

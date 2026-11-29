@@ -1,7 +1,7 @@
 # kiana 架构（TypeScript → Rust 全量重写）
 
 本文是 `/home/ctyun/code/kiana_rev/kiana`（TypeScript，11 个包、252+202 个源文件、约 19 万行 src）
-到 `/home/ctyun/code/kiana_rev/kiana`（Cargo workspace，33 个 crate）的架构定稿。
+到 `/home/ctyun/code/kiana_rev/kiana`（Cargo workspace，35 个 crate）的架构定稿。
 
 - 目标：**以参考项目的最佳设计和实际效果为准**——对齐公开 API 语义、错误消息、事件顺序、
   线格式、落盘格式、默认值与超时、确定性指纹；历史 TS 移植只作参考，参考行为不是最佳设计时以当前设计为准。
@@ -10,7 +10,7 @@
   crate 划分、依赖方向、共享约定、模块树、二进制、实施顺序与所有权边界。
 - 骨架期（2026-10-26）：30 个 crate 全部可 `cargo check --workspace --all-targets`（0 warning）、
   `cargo clippy --workspace --all-targets` 无问题、`cargo fmt --check` 通过；
-  当前为 33 个 crate（新增 `kiana-hooks`、`kiana-memory`、`kiana-lsp`），workspace 全量回归由各波
+  当前为 35 个 crate（以根 `Cargo.toml` 的 `workspace.members` 为准），workspace 全量回归由各波
   wire agent 统一执行；跨 crate 的核心类型已在骨架里完整定义（见 §4.9 的清单），
   后续并行实现按这些类型编码。
 
@@ -42,6 +42,8 @@
 | （无 TS 对应，新增） | `kiana-json` | 本文 §3.2 |
 | （无 TS 对应，新增） | `kiana-permissions` | 本 crate 模块文档 |
 | （无 TS 对应，新增） | `kiana-sandbox` | 本 crate 模块文档 |
+| （WP13 原生协议） | `kiana-headless-protocol` | Headless JSONL 与 SDK 共用的线协议 |
+| （WP13 原生客户端） | `kiana-sdk` | Rust 子进程客户端 |
 | （无 TS 对应，新增） | `kiana-hooks` | `docs/history/porting/plan.md` §五 |
 | （无 TS 对应，新增） | `kiana-memory` | `docs/history/porting/plan.md` §五 |
 | （无 TS 对应，新增） | `kiana-lsp` | `docs/plans/plan/WP16-tools-web-media.md` |
@@ -79,12 +81,12 @@
 
 ### 2.1 分层（按最长路径）
 
-33 个 workspace crate 的常规内部依赖构成 DAG。下图按最长依赖路径分层，测试依赖另见 §2.2。
+35 个 workspace crate 的常规内部依赖构成 DAG。下图按最长依赖路径分层，测试依赖另见 §2.2。
 
 ```
 L 0  kiana-env         kiana-json       kiana-memory      kiana-sandbox
-L 1  kiana-codemode    kiana-lsp        kiana-mcp         kiana-telemetry  kiana-tui
-L 2  kiana-ai          kiana-chord
+L 1  kiana-codemode    kiana-lsp        kiana-mcp         kiana-telemetry  kiana-tui  kiana-headless-protocol
+L 2  kiana-ai          kiana-chord      kiana-sdk
 L 3  kiana-agent-core  kiana-durable
 L 4  kiana-core        kiana-env-client
 L 5  kiana-permissions kiana-session-core
@@ -106,6 +108,8 @@ L15  kiana-evals
 kiana-ai            -> kiana-json, kiana-telemetry
 kiana-chord         -> kiana-json, kiana-telemetry
 kiana-codemode      -> kiana-json
+kiana-headless-protocol -> kiana-json
+kiana-sdk           -> kiana-headless-protocol, kiana-json
 kiana-lsp           -> kiana-json
 kiana-mcp           -> kiana-json, kiana-sandbox
 kiana-tui           -> kiana-json
@@ -129,18 +133,20 @@ kiana-builtin-extensions -> kiana-agent-core, kiana-ai, kiana-codemode, kiana-co
 kiana-resources     -> kiana-agent-core, kiana-ai, kiana-config, kiana-core, kiana-ext-api, kiana-extensions, kiana-json,
                     kiana-permissions, kiana-session-core, kiana-theme, kiana-tui
 kiana-session       -> kiana-agent-core, kiana-ai, kiana-chord, kiana-compaction, kiana-config, kiana-core, kiana-durable,
-                    kiana-export, kiana-ext-api, kiana-extensions, kiana-hooks, kiana-json, kiana-memory, kiana-permissions,
-                    kiana-resources, kiana-sandbox, kiana-session-core, kiana-telemetry, kiana-theme, kiana-tools, kiana-tui
+                    kiana-export, kiana-ext-api, kiana-extensions, kiana-headless-protocol, kiana-hooks, kiana-json,
+                    kiana-memory, kiana-permissions, kiana-resources, kiana-sandbox, kiana-session-core,
+                    kiana-telemetry, kiana-theme, kiana-tools, kiana-tui
 kiana-hooks         -> kiana-json, kiana-permissions
 kiana-memory        -> （无 workspace 依赖）
 kiana-interactive   -> kiana-agent-core, kiana-ai, kiana-builtin-extensions, kiana-config, kiana-core, kiana-export, kiana-ext-api,
                     kiana-extensions, kiana-json, kiana-permissions, kiana-resources, kiana-session, kiana-session-core,
                     kiana-theme, kiana-tools, kiana-tui, kiana-ui-kit
 kiana-rpc-print     -> kiana-agent-core, kiana-ai, kiana-compaction, kiana-config, kiana-core, kiana-ext-api, kiana-extensions,
-                    kiana-json, kiana-session, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
+                    kiana-headless-protocol, kiana-json, kiana-session, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
 kiana-coding-agent  -> kiana-agent-core, kiana-ai, kiana-builtin-extensions, kiana-compaction, kiana-config, kiana-core,
-                    kiana-durable, kiana-export, kiana-ext-api, kiana-extensions, kiana-interactive, kiana-json, kiana-permissions,
-                    kiana-resources, kiana-rpc-print, kiana-sandbox, kiana-session, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
+                    kiana-durable, kiana-export, kiana-ext-api, kiana-extensions, kiana-headless-protocol,
+                    kiana-interactive, kiana-json, kiana-permissions, kiana-resources, kiana-rpc-print,
+                    kiana-sandbox, kiana-session, kiana-session-core, kiana-theme, kiana-tools, kiana-tui
 kiana-evals         -> kiana-agent-core, kiana-ai, kiana-coding-agent, kiana-json, kiana-sandbox
 kiana-env           -> （无）
 kiana-json          -> （无）
@@ -438,6 +444,11 @@ TS 里“JSON 数字/键序/字符串语义”散落在 `ai/src/utils/{json-pars
 8. **禁止** `serde_json::json!` 产生会写出的对象（它的键序是插入序，但嵌套 builder 容易漏
    `sort_js_keys`）；测试里可以用。
 
+Headless 的 `result`、`control_*` 和 `kiana-sdk` 的线协议 JSON 均通过 `kiana-json` 编码。
+JSONL 复用 `kiana_headless_protocol::jsonl::serialize_json_line`，SDK 传给 `--json-schema`
+的 argv JSON 也经 `normalize_numbers` 和 `stringify`。结果字段及固定键序见
+[ADR-018](docs/implementation/kiana-v1/ADR-018-HEADLESS-CONTRACT.md)。
+
 关键测试（骨架已包含）：`kiana-json` 的 6 条（整数键序、`1e21`、`1e-7`、`-0`、NaN→null、`deep_equal`）。
 
 ### 4.4 日志
@@ -654,6 +665,37 @@ js_object.rs  JS 对象键序与 `JSON.stringify` 等价输出。
 js_parse.rs   `JSON.parse` 等价入口，以及「带修复」解析的分层。
 js_string.rs  JS 的 `String(v)`、truthiness 与 typeof。
 lib.rs        共享 JS 语义 JSON 层。
+```
+
+#### `kiana-headless-protocol`（WP13）
+
+共享协议叶子 crate。唯一的 workspace 内部依赖是 `kiana-json`。常规第三方依赖复用
+`serde`、`serde_json`、`indexmap`、`thiserror` 和 `tokio`。
+
+```text
+crates/kiana-headless-protocol/src/
+  lib.rs          模块入口和协议校验错误。
+  result.rs       result 字段、枚举、固定键序和编解码。
+  control.rs      控制请求、响应、取消及请求 ID 别名。
+  permission.rs   stdio/MCP 审批请求与决定。
+  stream_input.rs stream-json 输入行解析与校验。
+  jsonl.rs        JSONL 序列化和增量读取。
+```
+
+#### `kiana-sdk`（WP13）
+
+通过 stdin/stdout 驱动 `kiana` 子进程。workspace 内部直接依赖仅有
+`kiana-headless-protocol` 与 `kiana-json`，依赖闭包中没有 `kiana-coding-agent`、
+`kiana-session`、`kiana-ai` 或 `kiana-tools`。
+
+```text
+crates/kiana-sdk/src/
+  lib.rs         公共入口与协议类型再导出。
+  client.rs      KianaClient、KianaOptions 和 KianaSession。
+  query.rs       Query 与 ProtocolEvent。
+  permission.rs PermissionHandler、审批回调与取消。
+  process.rs    子进程传输、分派与回收。
+  error.rs      SdkError。
 ```
 
 #### `kiana-telemetry`（阶段 0，7 文件）
@@ -2208,6 +2250,7 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 - WP05（shell runtime）无新增依赖；下方 pin 表无变化。
 - WP08 / WP11 / WP16 / WP18 的运行期第三方新增 pin 数为零。WP16 复用 workspace 的 `ignore` 和 `filetime`，PDF 渲染使用外部运行时 Poppler（`pdfinfo`、`pdftoppm`）。WP18 的 TLS 测试复用 workspace 与 `Cargo.lock` 已固定的 `tokio-rustls`。
 - WP10 项目指令复用已固定的 `globset`、`dirs` 和 `url`，无需增加第三方 pin。
+- WP13 的 `kiana-headless-protocol` 和 `kiana-sdk` 新增第三方 crate 数为零。两者复用现有 workspace pin，包括异步 I/O 的 `tokio` 与 SDK 在 Unix 上使用的 `libc`。
 - WP17 MCP 治理复用 `kiana-sandbox` 的环境白名单。§2.2 列有 `kiana-mcp` 和 `kiana-config` 到 `kiana-sandbox` 的内部依赖边，第三方 pin 表无变化。
 
 | crate | 版本 | 特性 |
@@ -2319,7 +2362,7 @@ cargo test -p kiana-tui --features x11,native                 # 6 passed（nativ
 > 以免默认构建掩盖 feature 门控里的 dead code/未用依赖。
 
 骨架规模（2026-10-26 快照）：30 个 crate、756 个 `.rs` 文件、10,516 行（含注释与契约类型）；
-当前 workspace 包含 33 个 crate（新增 `kiana-hooks`、`kiana-memory`、`kiana-lsp`）。
+当前 workspace 包含 35 个 crate。
 骨架期已实现的跨 crate 契约约 6,800 行（`kiana-json` 约 2,300、`kiana-telemetry` 766、`kiana-ai` 的 `types.rs`/`error.rs`/
 `event_stream.rs`/`http/` 1,630、`kiana-tui` 的 `tui.rs`/`terminal_colors.rs`/`colors.rs`/`native/`
 约 1,100、`kiana-chord` 的 `wire.rs`/`errors.rs` 686、`kiana-mcp` 的 `jsonrpc.rs` 333、

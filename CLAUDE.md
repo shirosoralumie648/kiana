@@ -5,7 +5,7 @@
 
 Kiana 是 Work-Centric Heterogeneous Agent Platform 的 Rust 实现（Work / Agent / Run /
 Context / Event 五抽象）。Pi/TypeScript 实现仅作为历史资料（ADR-015、ADR-016）。
-workspace 含 32 个 crate、5 个二进制目标，edition 2024，`rust-version = "1.97"`。
+workspace 含 35 个 crate、5 个二进制目标，edition 2024，`rust-version = "1.97"`。
 
 ## 先读哪份文档
 
@@ -45,6 +45,8 @@ python3 scripts/comment_audit.py
    一致；已持久化数据仍必须迁移、版本化、可回滚。
 2. **`TS 源：packages/...` 注释只是历史溯源**（ADR-016），不构成行为或结构约束。重写相关代码时可以删除或改写；拆分、重构时不需要保持与 TS 文件的对应关系。
 3. **JSON 不要直接用 `serde_json` 序列化**。凡是写入磁盘、发给模型或进入协议流的 JSON，必须走 `kiana-json`（`stringify`、`format_js_number`、`sort_js_keys`），保证输出字节稳定（数字格式、键序、转义）；已落盘的数据依赖这些格式，修改格式须走版本化迁移。见 `ARCHITECTURE.md` §4.3。
+   `kiana-headless-protocol` 的 `result`、`control_*` 与 `kiana-sdk` 写出的协议行和 schema
+   参数遵守同一约定。结果键序见 [ADR-018](docs/implementation/kiana-v1/ADR-018-HEADLESS-CONTRACT.md)。
 4. **单线程事件循环**：主程序运行在 `tokio::task::LocalSet` 上，rquickjs 与部分会话状态是
    `!Send`。出现 `spawn_local`、`Rc`、`RefCell` 是设计使然，不要改造成多线程。
 5. **取消用 `CancellationToken`**，沿调用链显式传递；不要用轮询或超时替代取消语义。
