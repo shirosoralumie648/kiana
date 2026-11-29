@@ -1,0 +1,21 @@
+---
+source: crates/kiana-interactive/tests/decisions.rs
+expression: output
+---
+PM decisions · Read-only
+Decision ≠ Execution
+Routing: PmWorkers
+Routing reason: Independent checks
+LocalRepair · generation 4 · scope: parser.rs
+GoalContract · intent_revision: 5
+objective: Keep the parser compatible
+must_not compat · r5: Change the input format
+IntentEdit · tombstone retired · r4
+IntentEdit · expected revision 4 · Replace retired with must_not compat: Change the input format
+d-7 · Done · Work w-2 · round 3
+reason_code: choose_smaller_scope
+Repair only the parser
+selected_refs: candidate/1
+evidence_refs: ev-1
+decided_at_ms: 100
+Quote to input · Steer from input

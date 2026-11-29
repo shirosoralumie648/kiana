@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/plan.rs
+expression: output
+---
+Plan frontier · Work work-1 · graph_rev: 10 · graph_hash: graph-hash
+Nodes: 1/2 complete · 0 blocked
+node-1 · Analyze · Complete · prerequisites: — · child_work_uid: — · graph_rev: 10 · graph_hash: graph-hash
+node-2 · Implement · Ready · prerequisites: node-1 · child_work_uid: child · graph_rev: 10 · graph_hash: graph-hash

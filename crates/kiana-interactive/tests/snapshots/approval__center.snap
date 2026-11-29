@@ -1,0 +1,11 @@
+---
+source: crates/kiana-interactive/tests/approval.rs
+expression: overlay
+---
+Approval center · F5
+Approval decides execution permission only. Acceptance is decided separately.
+> 1. Pending · decision_seq: 0 · 600000 ms remaining
+v View full binding · e Inspect arguments
+Focus: Deny
+Decisions: allow_once, allow_always, deny
+Allow always · Choose scope: session

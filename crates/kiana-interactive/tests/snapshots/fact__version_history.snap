@@ -1,0 +1,17 @@
+---
+source: crates/kiana-interactive/tests/fact.rs
+expression: output
+---
+Facts · Version history
+f-5 · v1 · Historical
+Confidence (evidence grounding): Inferred
+evidence_refs: ev-1
+Historical version. Use the current version as evidence.
+f-5 · v2 · Current
+Confidence (evidence grounding): Observed
+evidence_refs: ev-2
+f-5 · v3 · Unknown
+Confidence (evidence grounding): Unknown
+evidence_refs: ev-3
+UnknownReason: EventGap
+NeedsReview: Recover missing evidence

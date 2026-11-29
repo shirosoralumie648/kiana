@@ -1,0 +1,12 @@
+---
+source: crates/kiana-interactive/tests/acceptance.rs
+expression: output
+---
+Acceptance gate
+Verdict: SpecTestConflict
+GateOutcome: SpecTestConflict
+submission_seq: 30
+SpecTestConflict · User adjudication required
+frozen_clause_refs: frozen-clause/12
+reproduction_evidence_refs (read-only): evidence/repro/3
+Review the frozen clauses and reproduction evidence, then choose whether to revise the contract or correct the tests.

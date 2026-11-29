@@ -1,0 +1,14 @@
+---
+source: crates/kiana-interactive/tests/evidence.rs
+expression: output
+---
+Evidence · Read-only
+evidence_id: ev-7
+status: Available
+verdict: Verified
+path: evidence/check.txt
+sha256 prefix: 28af27ddf776
+manifest_ref: manifest-7
+CaptureStatus: Captured
+observed_version: rev-12
+source_version: rev-11

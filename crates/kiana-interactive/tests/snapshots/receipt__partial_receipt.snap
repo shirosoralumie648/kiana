@@ -1,0 +1,23 @@
+---
+source: crates/kiana-interactive/tests/receipt.rs
+expression: view.render()
+---
+Receipt
+receipt_id: receipt-7
+work_uid: work-1
+run_id: run-2
+status: Partial
+objective: Inspect coverage
+summary: Two fixtures checked
+artifact_refs: artifact/1
+evidence_refs: evidence/2
+unknowns: Windows coverage
+limitations: Only Linux tested
+started_at_ms: 1000
+finished_at_ms: 1100
+conclusion_kind: PartiallyDelivered
+source_version: rev-12
+as_of_seq: 71
+fact: Two fixtures passed
+assumption: Input shape is stable
+unverified: Windows behavior
