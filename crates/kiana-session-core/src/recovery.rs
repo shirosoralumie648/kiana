@@ -33,6 +33,9 @@
 //!   分离）；
 //! - `reference_project/ClaudeCode/src/utils/conversationRecovery.ts` 的
 //!   `deserializeMessagesWithInterruptDetection`（尾部 user 重放与 interrupted turn）。
+//!
+//! Work recovery uses [`plan_work_recovery`] to plan against approval, execution,
+//! ledger, and transcript facts. The owning runtime applies its fenced actions.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +48,25 @@ use kiana_ai::types::{
 use serde::{Deserialize, Serialize};
 
 use crate::session_manager::{SessionEntry, SessionManager, SessionManagerError};
+
+mod checkpoint;
+mod effects;
+mod facts;
+mod planner;
+mod proposal;
+mod retry_gate;
+
+pub use checkpoint::*;
+pub use effects::*;
+pub use facts::*;
+pub use planner::plan_work_recovery;
+pub use proposal::*;
+pub use retry_gate::*;
+
+fn json_string(value: &(impl Serialize + ?Sized)) -> String {
+    let value = serde_json::to_value(value).expect("recovery data is JSON-serializable");
+    kiana_json::js_object::stringify(&value)
+}
 
 /// 合成错误文本的默认长度上限（字符数）。
 pub const DEFAULT_RECOVERY_ERROR_MAX_CHARS: usize = 512;

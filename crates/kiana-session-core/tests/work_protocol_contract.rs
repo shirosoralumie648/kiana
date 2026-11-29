@@ -1445,7 +1445,31 @@ fn legacy_manifest_agrees_with_rpc_sources_and_goldens() {
             primary
         })
         .collect();
-    assert_eq!(surface["work_dispatch"], json!(work_methods));
+    let active_work_dispatch: Vec<_> = surface["work_dispatch"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|name| {
+            let method = name.as_str().unwrap();
+            manifest()["methods"][method]["disabled"].as_bool() != Some(true)
+        })
+        .cloned()
+        .collect();
+    assert_eq!(Value::Array(active_work_dispatch), json!(work_methods));
+    for disabled in surface["work_dispatch"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|name| {
+            let method = name.as_str()?;
+            (manifest()["methods"][method]["disabled"].as_bool() == Some(true)).then_some(method)
+        })
+    {
+        assert!(
+            !work_methods.contains(&disabled),
+            "disabled legacy method {disabled} must not have an active work dispatch arm"
+        );
+    }
     assert_eq!(aliases, [("work.deny", "work.approve")]);
     for (alias, primary) in aliases {
         assert_eq!(surface["aliases"][alias], primary);

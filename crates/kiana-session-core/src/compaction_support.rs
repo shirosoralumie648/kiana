@@ -57,8 +57,8 @@ impl HistorySnapshot {
 fn serialize_entries(entries: &[SessionEntry]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for entry in entries {
-        if let Ok(line) = serde_json::to_vec(entry) {
-            bytes.extend_from_slice(&line);
+        if let Ok(value) = serde_json::to_value(entry) {
+            bytes.extend_from_slice(kiana_json::js_object::stringify(&value).as_bytes());
         }
         bytes.push(b'\n');
     }
