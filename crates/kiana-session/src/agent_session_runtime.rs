@@ -57,6 +57,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use kiana_agent_core::SessionTelemetry;
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::{Message, UserContent, UserContentBlock};
 use kiana_ext_api::events::{
@@ -73,8 +74,46 @@ use kiana_session_core::session_cwd::{
 use kiana_session_core::session_manager::{
     NewSessionOptions, SessionEntry, SessionManager, SessionManagerError,
 };
+use tokio::task::{JoinHandle, LocalSet};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::agent_session::AgentSession;
+
+pub(crate) struct TelemetryExportLoop {
+    stop_for_flush: CancellationToken,
+    task: JoinHandle<()>,
+    _cancel_on_drop: DropGuard,
+}
+
+impl TelemetryExportLoop {
+    pub(crate) fn start(local: &LocalSet, telemetry: Arc<SessionTelemetry>) -> Self {
+        let cancellation = CancellationToken::new();
+        let stop_for_flush = CancellationToken::new();
+        let task = local.spawn_local({
+            let cancellation = cancellation.clone();
+            let stop_for_flush = stop_for_flush.clone();
+            async move {
+                tokio::select! {
+                    biased;
+                    // Graceful shutdown leaves pending records for the final flush.
+                    // Dropping the owner uses the loop's cancellation path instead.
+                    _ = stop_for_flush.cancelled() => {}
+                    _ = telemetry.run_export_loop(&cancellation) => {}
+                }
+            }
+        });
+        Self {
+            stop_for_flush,
+            task,
+            _cancel_on_drop: cancellation.drop_guard(),
+        }
+    }
+
+    pub(crate) async fn stop_for_flush(self) {
+        self.stop_for_flush.cancel();
+        let _ = self.task.await;
+    }
+}
 
 // ============================================================================
 // 类型
@@ -389,6 +428,7 @@ impl AgentSessionRuntime {
         diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
         model_fallback_message: Option<String>,
     ) -> Self {
+        session.start_telemetry_export_loop();
         AgentSessionRuntime {
             state: Mutex::new(RuntimeState {
                 session,
@@ -454,6 +494,7 @@ impl AgentSessionRuntime {
     // -- 内部 ---------------------------------------------------------------
 
     fn apply(&self, result: CreateAgentSessionRuntimeResult) {
+        result.session.start_telemetry_export_loop();
         // 锁内整体覆盖，是替换流程中“切换到新会话”的唯一落点；此后 getter 返回新会话。
         let mut state = lock(&self.state);
         state.session = result.session;
@@ -563,8 +604,7 @@ impl AgentSessionRuntime {
         if let Some(callback) = callback {
             callback();
         }
-        // 第 9 周：在 tokio runtime 退出前冲刷遥测（不可达 exporter 不影响会话退出）。
-        session.flush_telemetry().await;
+        session.finish_telemetry().await;
         session.dispose();
         // 打断 CacheWarmer 与会话的引用环（见 sdk.rs#CACHE_WARMER_SESSIONS）。
         crate::sdk::release_cache_warmer_session(&session.session_id());
@@ -1183,11 +1223,16 @@ impl AgentSessionRuntime {
         if let Some(callback) = callback {
             callback();
         }
-        // 第 9 周：在 tokio runtime 退出前冲刷遥测（不可达 exporter 不影响会话退出）。
-        session.flush_telemetry().await;
+        session.finish_telemetry().await;
         session.dispose();
         // 打断 CacheWarmer 与会话的引用环（见 sdk.rs#CACHE_WARMER_SESSIONS）。
         crate::sdk::release_cache_warmer_session(&session.session_id());
+    }
+}
+
+impl Drop for AgentSessionRuntime {
+    fn drop(&mut self) {
+        self.session().cancel_telemetry();
     }
 }
 

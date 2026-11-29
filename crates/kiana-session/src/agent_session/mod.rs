@@ -746,6 +746,7 @@ pub(crate) struct Core {
     last_context_revision: Mutex<Option<crate::work_context::ContextRevision>>,
     /// 第 9 周：会话级 OTel 埋点（无 exporter 时为内存 context，仍可测试）。
     telemetry: Arc<SessionTelemetry>,
+    telemetry_lifecycle: Mutex<Option<core_init::TelemetryLifecycle>>,
     /// 当前 run 的 collector（TUI/评测汇总）；每个 run 新建。
     run_collector: Mutex<Option<Arc<AgentRunCollector>>>,
     /// 当前 run / turn 的 span 句柄。
@@ -879,6 +880,7 @@ mod session_init;
 mod session_queue;
 mod startup_recovery;
 mod subagent;
+pub mod telemetry_settings;
 mod tool_bridge;
 mod tool_loadout;
 mod tool_policy;

@@ -2,8 +2,69 @@
 //! 会话内部通过这些方法读取状态、维护上下文证明并派发会话事件。
 
 use super::*;
+use crate::agent_session_runtime::TelemetryExportLoop;
+use crate::logging_bridge::SessionLogBridge;
 use crate::memory_config::resolve_memory_settings_for_session;
+use kiana_config::logging::LogSinkGuard;
 use kiana_config::settings::ConfigLayersError;
+use kiana_telemetry::otel::{OtlpExporter, OtlpSignal};
+
+pub(super) struct TelemetryLifecycle {
+    export_enabled: bool,
+    log_sink: Option<LogSinkGuard>,
+    export_loop: Option<TelemetryExportLoop>,
+}
+
+fn otlp_environment_configured() -> bool {
+    ["", "TRACES_", "METRICS_", "LOGS_"]
+        .into_iter()
+        .any(|signal| {
+            ["ENDPOINT", "PROTOCOL", "HEADERS", "TIMEOUT"]
+                .into_iter()
+                .any(|field| {
+                    std::env::var_os(format!("OTEL_EXPORTER_OTLP_{signal}{field}")).is_some()
+                })
+        })
+}
+
+impl AgentSession {
+    pub(crate) fn start_telemetry_export_loop(&self) {
+        let mut lifecycle = lock(&self.core.telemetry_lifecycle);
+        if let Some(lifecycle) = lifecycle.as_mut()
+            && lifecycle.export_enabled
+            && lifecycle.export_loop.is_none()
+            && let Some(local) = session_thread::session_local_set()
+        {
+            lifecycle.export_loop = Some(TelemetryExportLoop::start(
+                &local,
+                Arc::clone(&self.core.telemetry),
+            ));
+        }
+    }
+
+    pub(crate) async fn finish_telemetry(&self) {
+        let lifecycle = lock(&self.core.telemetry_lifecycle).take();
+        if let Some(TelemetryLifecycle {
+            export_enabled,
+            export_loop,
+            log_sink,
+        }) = lifecycle
+        {
+            drop(log_sink);
+            if let Some(export_loop) = export_loop {
+                export_loop.stop_for_flush().await;
+            }
+            if export_enabled {
+                self.flush_telemetry().await;
+            }
+        }
+    }
+
+    pub(crate) fn cancel_telemetry(&self) {
+        let lifecycle = lock(&self.core.telemetry_lifecycle).take();
+        drop(lifecycle);
+    }
+}
 
 impl Core {
     pub(crate) fn check_policy_version(
@@ -60,7 +121,8 @@ impl Core {
             memory_writes.as_ref(),
         );
         let output_language = output_language_from(output_language, &effective_config);
-        let continuity_setting = settings_manager.get_settings().raw("continuity");
+        let settings = settings_manager.get_settings();
+        let continuity_setting = settings.raw("continuity");
         let mut continuity_options = match continuity_options {
             Some(options) => Some(options.with_env_overrides()),
             None if continuity_disabled => None,
@@ -344,18 +406,34 @@ impl Core {
             diagnostics: config_diagnostics,
         };
 
-        // 第 9 周：OTLP exporter 从环境变量构造；没有 endpoint 时遥测保持内存模式。
-        // 宿主/测试可以通过 `AgentSessionConfig::telemetry` 注入实例。
-        let telemetry = telemetry_override.unwrap_or_else(|| {
-            let exporter = kiana_telemetry::OtlpExporter::from_env()
-                .ok()
-                .flatten()
-                .map(Arc::new);
-            Arc::new(match exporter {
-                Some(exporter) => SessionTelemetry::new().with_exporter(exporter),
-                None => SessionTelemetry::new(),
-            })
-        });
+        let otlp_settings = telemetry_settings::from_settings(&settings);
+        let telemetry_enabled = otlp_settings.enabled
+            && !std::env::var("KIANA_TELEMETRY").is_ok_and(|value| value.trim() == "0");
+        let (telemetry, export_enabled) = if let Some(telemetry) = telemetry_override {
+            (telemetry, telemetry_enabled)
+        } else {
+            let exporter = (telemetry_enabled
+                && (settings.telemetry.is_some() || otlp_environment_configured()))
+            .then(|| OtlpExporter::from_settings(&otlp_settings).ok())
+            .flatten()
+            .filter(|exporter| {
+                OtlpSignal::ALL
+                    .into_iter()
+                    .any(|signal| exporter.signal_config(signal).enabled)
+            });
+            match exporter {
+                Some(exporter) => (
+                    Arc::new(SessionTelemetry::new().with_exporter(Arc::new(exporter))),
+                    true,
+                ),
+                None => (
+                    Arc::new(SessionTelemetry::new().with_capture(otlp_settings.content_capture())),
+                    false,
+                ),
+            }
+        };
+        let log_sink = (telemetry_enabled && telemetry_settings::log_bridge_enabled(&settings))
+            .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));
 
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
         Ok(Core {
@@ -497,6 +575,11 @@ impl Core {
             last_condensation: Mutex::new(None),
             last_context_revision: Mutex::new(None),
             telemetry,
+            telemetry_lifecycle: Mutex::new(Some(TelemetryLifecycle {
+                export_enabled,
+                log_sink,
+                export_loop: None,
+            })),
             run_collector: Mutex::new(None),
             agent_run_span: Mutex::new(None),
             turn_span: Mutex::new(None),

@@ -1,0 +1,36 @@
+---
+source: crates/kiana-session/tests/telemetry_settings.rs
+expression: "kiana_json::js_object::stringify_pretty(&value, 2)"
+---
+{
+  "enabled": true,
+  "offline": false,
+  "traces": {
+    "endpoint": null,
+    "protocol": null,
+    "headers": null,
+    "timeoutMs": null,
+    "maxQueuedPerSignal": null
+  },
+  "metrics": {
+    "endpoint": null,
+    "protocol": null,
+    "headers": null,
+    "timeoutMs": null,
+    "maxQueuedPerSignal": null
+  },
+  "logs": {
+    "endpoint": null,
+    "protocol": null,
+    "headers": null,
+    "timeoutMs": null,
+    "maxQueuedPerSignal": null
+  },
+  "serviceName": "kiana",
+  "environment": null,
+  "includeHostname": false,
+  "contentCapture": false,
+  "contentCaptureMaxChars": 4096,
+  "maxQueuedPerSignal": 2048,
+  "exportIntervalMs": 30000
+}

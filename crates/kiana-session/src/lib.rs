@@ -70,6 +70,7 @@ pub(crate) mod durable_store;
 pub mod execution;
 pub mod index;
 pub mod integrations;
+pub mod logging_bridge;
 pub mod memory_admin;
 pub mod memory_config;
 pub mod memory_wiring;

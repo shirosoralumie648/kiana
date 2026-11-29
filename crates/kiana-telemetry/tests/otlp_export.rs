@@ -35,7 +35,7 @@ fn options(name: &str, attributes: SpanAttributes) -> SpanOptions {
 
 /// 构造 root(agent) + chat + tool 三个 span，模拟一次完整会话。
 async fn build_session_trace(telemetry: &InMemoryTelemetryContext) -> Vec<StoredSpan> {
-    let _root = telemetry
+    telemetry
         .start_span_typed(
             options(
                 "invoke_agent kiana",
@@ -305,13 +305,12 @@ async fn unreachable_exporter_does_not_block_the_agent_path() {
 
     // exporter 的失败不影响后续 agent 工作。
     let produced = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        let span = telemetry
+        telemetry
             .start_span_typed(options("agent continues", SpanAttributes::new()), |_| {
                 Box::pin(async { 42 })
             })
             .await
-            .expect("span");
-        span
+            .expect("span")
     })
     .await
     .expect("agent path did not block");

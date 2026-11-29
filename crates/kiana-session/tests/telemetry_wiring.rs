@@ -4,6 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
+use common::telemetry::{INVALID_HEADER, spawn_collector};
 use common::*;
 use indexmap::IndexMap;
 use kiana_agent_core::SessionTelemetry;
@@ -12,65 +13,6 @@ use kiana_ai::types::StopReason;
 use kiana_session::agent_session::PromptOptions;
 use kiana_telemetry::otel::{OtlpConfig, OtlpExporter, OtlpProtocol};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-
-struct CapturedRequest {
-    path: String,
-    #[allow(dead_code)]
-    body: Vec<u8>,
-}
-
-async fn spawn_collector(expected: usize) -> (String, mpsc::Receiver<CapturedRequest>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind collector");
-    let address = listener.local_addr().expect("local addr");
-    let (sender, receiver) = mpsc::channel(expected.max(1));
-    tokio::spawn(async move {
-        for _ in 0..expected {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                let read = socket.read(&mut chunk).await.expect("read");
-                assert!(read > 0, "collector connection closed");
-                buffer.extend_from_slice(&chunk[..read]);
-                if let Some(index) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break index + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-            let mut lines = headers.lines();
-            let path = lines
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or_default()
-                .to_string();
-            let content_length = lines
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let mut body = buffer[header_end..].to_vec();
-            while body.len() < content_length {
-                let read = socket.read(&mut chunk).await.expect("read body");
-                assert!(read > 0, "collector body closed");
-                body.extend_from_slice(&chunk[..read]);
-            }
-            body.truncate(content_length);
-            let _ = sender.send(CapturedRequest { path, body }).await;
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-                )
-                .await;
-            let _ = socket.shutdown().await;
-        }
-    });
-    (format!("http://{address}"), receiver)
-}
 
 fn bash_step(command: &str) -> FauxResponseStep {
     let mut args = IndexMap::new();
@@ -150,10 +92,14 @@ async fn session_spans_have_a_root_and_nested_children() {
 #[tokio::test]
 async fn flush_exports_traces_logs_and_metrics() {
     run(async {
-        let (endpoint, mut requests) = spawn_collector(3).await;
-        let exporter =
-            OtlpExporter::new(OtlpConfig::new(endpoint).with_protocol(OtlpProtocol::HttpJson))
-                .expect("exporter");
+        let mut collector = spawn_collector().await;
+        let mut config = OtlpConfig::default().with_protocol(OtlpProtocol::HttpJson);
+        if let Some(collector) = &collector {
+            config.endpoint.clone_from(&collector.endpoint);
+        } else {
+            config = config.with_header(INVALID_HEADER, "invalid");
+        }
+        let exporter = OtlpExporter::new(config).expect("exporter");
         let telemetry = Arc::new(SessionTelemetry::new().with_exporter(Arc::new(exporter)));
         let harness = create_harness(HarnessOptions {
             telemetry: Some(Arc::clone(&telemetry)),
@@ -175,24 +121,24 @@ async fn flush_exports_traces_logs_and_metrics() {
             "API calls must buffer a structured log"
         );
         let outcome = telemetry.flush().await;
-        assert!(outcome.is_success(), "{outcome:?}");
-        assert!(outcome.exported_spans > 0);
-        assert!(outcome.exported_logs > 0);
-        assert!(outcome.exported_metrics > 0);
-
-        let mut paths = Vec::new();
-        for _ in 0..3 {
-            paths.push(requests.recv().await.expect("collector request").path);
+        assert_eq!(outcome.attempted_requests, 3);
+        if let Some(collector) = &mut collector {
+            assert!(outcome.is_success(), "{outcome:?}");
+            assert!(outcome.exported_spans > 0);
+            assert!(outcome.exported_logs > 0);
+            assert!(outcome.exported_metrics > 0);
+            let mut paths: Vec<_> = collector
+                .take_requests()
+                .into_iter()
+                .map(|request| request.path)
+                .collect();
+            paths.sort();
+            assert_eq!(paths, ["/v1/logs", "/v1/metrics", "/v1/traces"]);
+        } else {
+            assert_eq!(outcome.failures.len(), 3, "{outcome:?}");
+            assert!(telemetry.recorded_logs().is_empty());
+            assert_eq!(telemetry.flush().await.attempted_requests, 0);
         }
-        paths.sort();
-        assert_eq!(
-            paths,
-            vec![
-                "/v1/logs".to_string(),
-                "/v1/metrics".to_string(),
-                "/v1/traces".to_string()
-            ]
-        );
         harness.cleanup();
     })
     .await;

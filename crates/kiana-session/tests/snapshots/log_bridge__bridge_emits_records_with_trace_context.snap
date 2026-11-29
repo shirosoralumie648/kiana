@@ -1,0 +1,82 @@
+---
+source: crates/kiana-session/tests/log_bridge.rs
+expression: "kiana_json::js_object::stringify_pretty(&Value::Array(snapshot), 2)"
+---
+[
+  {
+    "timeUnixNano": "<unix nanos>",
+    "observedTimeUnixNano": "<unix nanos>",
+    "severityNumber": 17,
+    "severityText": "ERROR",
+    "body": {
+      "stringValue": "error message"
+    },
+    "attributes": [
+      {
+        "key": "log.target",
+        "value": {
+          "stringValue": "kiana::telemetry_test"
+        }
+      }
+    ],
+    "traceId": "<active trace>",
+    "spanId": "<active turn>"
+  },
+  {
+    "timeUnixNano": "<unix nanos>",
+    "observedTimeUnixNano": "<unix nanos>",
+    "severityNumber": 13,
+    "severityText": "WARN",
+    "body": {
+      "stringValue": "warn message"
+    },
+    "attributes": [
+      {
+        "key": "log.target",
+        "value": {
+          "stringValue": "kiana::telemetry_test"
+        }
+      }
+    ],
+    "traceId": "<active trace>",
+    "spanId": "<active turn>"
+  },
+  {
+    "timeUnixNano": "<unix nanos>",
+    "observedTimeUnixNano": "<unix nanos>",
+    "severityNumber": 9,
+    "severityText": "INFO",
+    "body": {
+      "stringValue": "info\nmessage"
+    },
+    "attributes": [
+      {
+        "key": "log.target",
+        "value": {
+          "stringValue": "kiana::telemetry_test"
+        }
+      }
+    ],
+    "traceId": "<active trace>",
+    "spanId": "<active turn>"
+  },
+  {
+    "timeUnixNano": "<unix nanos>",
+    "observedTimeUnixNano": "<unix nanos>",
+    "severityNumber": 5,
+    "severityText": "DEBUG",
+    "body": {
+      "stringValue": "debug message"
+    },
+    "attributes": [
+      {
+        "key": "log.target",
+        "value": {
+          "stringValue": "kiana::telemetry_test"
+        }
+      }
+    ],
+    "traceId": "<active trace>",
+    "spanId": "<active turn>"
+  }
+]

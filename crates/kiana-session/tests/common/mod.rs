@@ -5,6 +5,8 @@
 //! 辅助函数（与 `kiana-session-core/tests/common/mod.rs` 的先例一致）。
 #![allow(dead_code)]
 
+pub mod telemetry;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
