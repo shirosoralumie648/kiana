@@ -459,7 +459,16 @@ impl Core {
         &self,
         trigger: BeforeAgentStartTrigger,
     ) -> Result<Vec<AgentMessage>, AgentSessionError> {
-        let last_assistant = self.find_last_assistant_message();
+        let last_assistant = if self.active_work_id().is_some() {
+            self.scoped_request_projection()
+                .1
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| as_assistant(message).cloned())
+        } else {
+            self.find_last_assistant_message()
+        };
         if let Some(last_assistant) = last_assistant {
             self.check_compaction(&last_assistant, false).await?;
         }

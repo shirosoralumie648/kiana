@@ -609,7 +609,10 @@ fn result_budget_all_four_caps_mapping() {
             assert_eq!(result["budget"]["kind"], kind);
             assert_eq!(result["budget"]["limit"].as_f64(), Some(limit));
             assert_eq!(result["budget"]["used"].as_f64(), Some(used));
-            assert_eq!(result.as_object().unwrap().keys().next_back().unwrap(), "budget");
+            assert_eq!(
+                result.as_object().unwrap().keys().next_back().unwrap(),
+                "budget"
+            );
         }
     });
 }

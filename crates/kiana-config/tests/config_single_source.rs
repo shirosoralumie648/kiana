@@ -97,6 +97,9 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("alwaysThinkingEnabled", false, always_thinking_enabled),
         key_case!("tools", {"read": {"lineNumbers": false}}, tools),
         key_case!("web", {"fetch": {"proxy": "none"}}, web),
+        key_case!("ide", {"autoConnect": false}, ide),
+        key_case!("git", {"statusContext": {"enabled": false}}, git),
+        key_case!("review", {"defaultEffort": "low"}, review),
         key_case!("defaultThinkingLevel", "high", default_thinking_level),
         key_case!(
             "modelThinkingLevels",

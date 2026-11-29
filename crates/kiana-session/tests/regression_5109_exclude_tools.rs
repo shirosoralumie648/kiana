@@ -72,6 +72,11 @@ async fn filters_builtin_and_extension_tools_from_available_and_active_tools() {
                 "grep",
                 "ls",
                 "notebook_edit",
+                "task",
+                "task_interrupt",
+                "task_resume",
+                "task_send",
+                "task_wait",
                 "update_plan",
                 "write"
             ]

@@ -308,23 +308,26 @@ impl Core {
         let mut boundary_timestamp: Option<i64> = compaction_entry.as_ref().map(|entry| {
             kiana_ai::model_catalog::js_date_parse(&entry.timestamp).unwrap_or(f64::NAN) as i64
         });
-        if boundary_timestamp.is_none() {
+        self.refresh_work_scope().await;
+        let current_projection = self.projection();
+        let applied_scope = self
+            .resolve_scope_sync(&current_projection)
+            .ok()
+            .filter(|scope| scope.status == crate::work_context::ScopeStatus::Applied);
+        if boundary_timestamp.is_none()
+            && let Some(scope) = &applied_scope
+        {
             // P2-A：Applied 作用域的压缩边界是 checkpoint（custom entry），不是 Compaction。
-            self.refresh_work_scope().await;
-            if let Ok(scope) = self.resolve_scope_sync(&self.projection())
-                && scope.status == crate::work_context::ScopeStatus::Applied
-            {
-                boundary_timestamp = scope
-                    .work_id
-                    .and_then(|work_id| {
-                        crate::work_context::latest_work_checkpoint(
-                            &early_branch,
-                            work_id,
-                            scope.work_uid.as_deref(),
-                        )
-                    })
-                    .map(|(_, checkpoint)| checkpoint.created_at_ms as i64);
-            }
+            boundary_timestamp = scope
+                .work_id
+                .and_then(|work_id| {
+                    crate::work_context::latest_work_checkpoint(
+                        &early_branch,
+                        work_id,
+                        scope.work_uid.as_deref(),
+                    )
+                })
+                .map(|(_, checkpoint)| checkpoint.created_at_ms as i64);
         }
         let assistant_is_from_before_compaction =
             boundary_timestamp.is_some_and(|boundary| assistant_message.timestamp <= boundary);
@@ -332,10 +335,16 @@ impl Core {
             return Ok(false);
         }
 
-        let current_projection = self.projection();
         let assistant_agent_message =
             AgentMessage::Standard(Message::Assistant(assistant_message.clone()));
         let assistant_entry_id = self.find_persisted_message_entry_id(&assistant_agent_message);
+        if let Some(scope) = &applied_scope
+            && let Some(entry_id) = &assistant_entry_id
+            && !scope.included_entry_ids.iter().any(|id| id == entry_id)
+        {
+            // 属于其他 Work 或已被当前 Work checkpoint 覆盖的历史回复，不得触发当前 Work 压缩。
+            return Ok(false);
+        }
         let assistant_is_projected = assistant_entry_id.as_ref().is_none_or(|entry_id| {
             current_projection.entries.iter().any(|entry| {
                 entry.source_entry.id() == entry_id
@@ -430,13 +439,25 @@ impl Core {
         }
 
         // Case 3：阈值压缩，不重试。
+        // Applied 作用域下必须按当前 Work 的投影估算，禁止用全分支 projection 让其他
+        // Work 的消息或 context_edit 推高当前 Work 的阈值。
         let projection = current_projection;
         let has_context_edits = projection
             .entries
             .iter()
             .any(|entry| entry.source_entry.kind() == "context_edit");
         let direct_context_tokens = calculate_context_tokens(&assistant_message.usage);
-        let context_tokens = if has_context_edits {
+        let context_tokens = if let Some(scope) = &applied_scope {
+            if has_context_edits
+                || !assistant_is_projected
+                || assistant_message.stop_reason == StopReason::Error
+                || direct_context_tokens == 0
+            {
+                estimate_context_tokens(&scope.messages).tokens
+            } else {
+                direct_context_tokens
+            }
+        } else if has_context_edits || !assistant_is_projected {
             estimate_projected_context_tokens(&projection, &branch).tokens
         } else if assistant_message.stop_reason == StopReason::Error || direct_context_tokens == 0 {
             let messages = self.agent.messages();

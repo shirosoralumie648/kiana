@@ -39,8 +39,8 @@ fn every_known_key_has_typed_schema() {
     // Document any future intentionally untyped settings here.
     const UNTYPED_KEYS: &[&str] = &[];
 
-    assert_eq!(Settings::known_keys().len(), 77);
-    assert_eq!(SettingsInput::known_keys().len(), 79);
+    assert_eq!(Settings::known_keys().len(), 80);
+    assert_eq!(SettingsInput::known_keys().len(), 82);
     for (name, keys, field_schema) in [
         (
             "Settings",

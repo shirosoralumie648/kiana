@@ -14,13 +14,21 @@ use kiana_session::panel_commands::{PlanCommand, parse_plan_command};
 use serde_json::json;
 
 const CONTROL: &[&str] = &["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
+const TASK_FAMILY: &[&str] = &[
+    "task",
+    "task_interrupt",
+    "task_resume",
+    "task_send",
+    "task_wait",
+];
 const TASK_UNAVAILABLE: &str = "planning.task_tools_unavailable";
 
-fn assert_names(mut actual: Vec<String>, planning: &[&str]) {
+fn assert_names(mut actual: Vec<String>, extra: &[&str]) {
     let mut expected = DEFAULT_TOOL_NAMES.to_vec();
     expected.push("notebook_edit");
-    expected.extend_from_slice(planning);
+    expected.extend_from_slice(extra);
     expected.sort_unstable();
+    expected.dedup();
     actual.sort_unstable();
     assert_eq!(actual, expected);
 }
@@ -52,7 +60,12 @@ async fn plan_tool_exposure_matrix() {
             } else {
                 CONTROL
             };
-            let expected = [control, extra].concat();
+            let task_family: &[&str] = if excluded == Some("task") {
+                &[]
+            } else {
+                TASK_FAMILY
+            };
+            let expected = [control, task_family, extra].concat();
             for _ in 0..3 {
                 assert_names(session.get_active_tool_names(), &expected);
                 let registered: Vec<_> = session

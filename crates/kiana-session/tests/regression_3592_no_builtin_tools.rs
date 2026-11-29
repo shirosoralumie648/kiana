@@ -130,6 +130,10 @@ async fn keeps_extension_tools_active_when_builtin_defaults_are_disabled() {
                 "powershell",
                 "read",
                 "task",
+                "task_interrupt",
+                "task_resume",
+                "task_send",
+                "task_wait",
                 "update_plan",
                 "write"
             ]
