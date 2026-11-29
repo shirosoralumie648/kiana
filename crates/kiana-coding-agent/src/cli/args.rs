@@ -98,6 +98,21 @@ impl std::fmt::Display for Mode {
     }
 }
 
+/// 无头运行的输出格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    Json,
+    StreamJson,
+}
+
+/// 无头运行的输入格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFormat {
+    Text,
+    StreamJson,
+}
+
 /// `listModels?: string | true` 的 Rust 表达。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListModelsArg {
@@ -164,6 +179,16 @@ pub struct Args {
     /// `--mode`（重复出现时后者覆盖前者；`kiana-rpc` 入口依赖这一点，让用户传入的
     /// `--mode` 覆盖它强制添加的 `rpc`）。
     pub mode: Option<Mode>,
+    /// `--output-format`。
+    pub output_format: Option<OutputFormat>,
+    /// `--input-format`。
+    pub input_format: Option<InputFormat>,
+    /// `--json-schema` 的原始参数。
+    pub json_schema: Option<String>,
+    /// `--permission-prompt-tool`。
+    pub permission_prompt_tool: Option<String>,
+    /// `-o` / `--output-last-message`。
+    pub output_last_message: Option<String>,
     /// `--name` / `-n`。
     pub name: Option<String>,
     /// `--no-session`。
@@ -288,6 +313,23 @@ pub struct Args {
 }
 
 impl Args {
+    /// 显式输出格式优先于旧的 JSON 模式。
+    pub fn effective_output_format(&self) -> OutputFormat {
+        self.output_format.unwrap_or(match self.mode {
+            Some(Mode::Json) => OutputFormat::StreamJson,
+            _ => OutputFormat::Text,
+        })
+    }
+
+    /// 任一无头选项都隐含非交互运行。
+    pub fn implies_non_interactive(&self) -> bool {
+        self.output_format.is_some()
+            || self.input_format.is_some()
+            || self.json_schema.is_some()
+            || self.permission_prompt_tool.is_some()
+            || self.output_last_message.is_some()
+    }
+
     /// Sandbox settings supplied by dedicated flags for this invocation.
     pub fn sandbox_cli_overlay(&self) -> Option<Value> {
         if self.no_sandbox {
@@ -369,6 +411,67 @@ fn push_warning(result: &mut Args, message: impl Into<String>) {
         kind: DiagnosticKind::Warning,
         message: message.into(),
     });
+}
+
+fn option_value<'a>(
+    inline: Option<&'a str>,
+    args: &'a [String],
+    index: &mut usize,
+) -> Option<&'a str> {
+    inline.or_else(|| {
+        let next = args.get(*index + 1).filter(|next| !next.starts_with('-'))?;
+        *index += 1;
+        Some(next.as_str())
+    })
+}
+
+fn validate_headless_combinations(result: &mut Args) {
+    let rpc = result.mode == Some(Mode::Rpc);
+    let output = result.effective_output_format();
+    let stream_input = result.input_format == Some(InputFormat::StreamJson);
+
+    for (invalid, message) in [
+        (
+            rpc && result.output_format.is_some(),
+            "--output-format cannot be used with --mode rpc.",
+        ),
+        (
+            rpc && result.input_format.is_some(),
+            "--input-format cannot be used with --mode rpc.",
+        ),
+        (
+            rpc && result.permission_prompt_tool.is_some(),
+            "--permission-prompt-tool cannot be used with --mode rpc.",
+        ),
+        (
+            rpc && result.output_last_message.is_some(),
+            "-o/--output-last-message cannot be used with --mode rpc.",
+        ),
+        (
+            rpc && result.json_schema.is_some(),
+            "--json-schema requires output-format json or stream-json.",
+        ),
+        (
+            stream_input && output != OutputFormat::StreamJson,
+            "--input-format=stream-json requires output-format=stream-json.",
+        ),
+        (
+            result.permission_prompt_tool.as_deref() == Some("stdio") && !stream_input,
+            "--permission-prompt-tool stdio requires --input-format=stream-json.",
+        ),
+        (
+            !rpc && result.json_schema.is_some() && output == OutputFormat::Text,
+            "--json-schema requires output-format json or stream-json.",
+        ),
+        (
+            stream_input && (!result.messages.is_empty() || !result.file_args.is_empty()),
+            "--input-format=stream-json cannot be combined with positional prompt arguments.",
+        ),
+    ] {
+        if invalid {
+            push_error(result, message);
+        }
+    }
 }
 
 pub(crate) const PLAN_ALIAS_DEPRECATION: &str = "--permission-mode plan is deprecated; use --plan";
@@ -485,6 +588,7 @@ fn split_list(value: &str) -> Vec<String> {
 ///   `--name requires a value` 错误（`reports_missing_value`）。
 /// - `--mode` / `--use-theme` / `--tui-mode` 是“缺值即 error 且不消费下一项”的
 ///   选项；`--mode` 的下一项即使以 `-` 开头也不会被当作值消费。
+/// - 无头选项支持 `--flag=value`；分离取值时，缺值不会消费后续以 `-` 开头的选项。
 /// - `--name` / `-n` 没有这种保护：只要还有下一项就消费，哪怕它是 `--foo`
 ///   （`audit_name_consumes_a_leading_dash_value`）。
 /// - `--print` 只把“不以 `@` 开头且（不以 `-` 开头或以 `---` 开头）”的下一项当
@@ -838,17 +942,62 @@ pub fn parse_args(args: &[String]) -> Args {
             result.offline = true;
         } else if let Some(file) = arg.strip_prefix('@') {
             result.file_args.push(file.to_string());
-        } else if let Some(long) = arg.strip_prefix("--") {
-            let (name, inline_value) = long
+        } else if arg.starts_with("--") || arg == "-o" || arg.starts_with("-o=") {
+            let (flag, inline_value) = arg
                 .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
+                .map_or((arg, None), |(name, value)| (name, Some(value)));
+            let name = flag.strip_prefix("--").unwrap_or("output-last-message");
             match name {
+                "output-format" => match option_value(inline_value, args, &mut i) {
+                    Some("text") => result.output_format = Some(OutputFormat::Text),
+                    Some("json") => result.output_format = Some(OutputFormat::Json),
+                    Some("stream-json") => result.output_format = Some(OutputFormat::StreamJson),
+                    Some(value) => push_error(
+                        &mut result,
+                        format!(
+                            "Invalid output format \"{value}\". Valid values: text, json, stream-json"
+                        ),
+                    ),
+                    None => push_error(
+                        &mut result,
+                        "--output-format requires text, json, or stream-json",
+                    ),
+                },
+                "input-format" => match option_value(inline_value, args, &mut i) {
+                    Some("text") => result.input_format = Some(InputFormat::Text),
+                    Some("stream-json") => result.input_format = Some(InputFormat::StreamJson),
+                    Some(value) => push_error(
+                        &mut result,
+                        format!(
+                            "Invalid input format \"{value}\". Valid values: text, stream-json"
+                        ),
+                    ),
+                    None => push_error(&mut result, "--input-format requires text or stream-json"),
+                },
+                "json-schema" | "permission-prompt-tool" | "output-last-message" => {
+                    let (target, missing) = match name {
+                        "json-schema" => {
+                            (&mut result.json_schema, "--json-schema requires a value")
+                        }
+                        "permission-prompt-tool" => (
+                            &mut result.permission_prompt_tool,
+                            "--permission-prompt-tool requires a value",
+                        ),
+                        _ => (
+                            &mut result.output_last_message,
+                            "-o/--output-last-message requires a value",
+                        ),
+                    };
+                    if let Some(value) =
+                        option_value(inline_value, args, &mut i).filter(|value| !value.is_empty())
+                    {
+                        *target = Some(value.to_owned());
+                    } else {
+                        push_error(&mut result, missing);
+                    }
+                }
                 "sandbox" | "sandbox-backend" => {
-                    let value = inline_value.or_else(|| {
-                        let next = args.get(i + 1).filter(|next| !next.starts_with('-'))?;
-                        i += 1;
-                        Some(next.as_str())
-                    });
+                    let value = option_value(inline_value, args, &mut i);
                     let (target, allowed, expected) = if name == "sandbox" {
                         (
                             &mut result.sandbox,
@@ -882,11 +1031,7 @@ pub fn parse_args(args: &[String]) -> Args {
                     }
                 }
                 "planning" | "plans-dir" => {
-                    let value = inline_value.or_else(|| {
-                        let next = args.get(i + 1).filter(|next| !next.starts_with('-'))?;
-                        i += 1;
-                        Some(next.as_str())
-                    });
+                    let value = option_value(inline_value, args, &mut i);
                     if name == "planning" {
                         match value {
                             Some(value) => match parse_planning_mode(value) {
@@ -999,6 +1144,7 @@ pub fn parse_args(args: &[String]) -> Args {
         }
     }
 
+    validate_headless_combinations(&mut result);
     result
 }
 
@@ -1052,6 +1198,23 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
   --mode <mode>                  Output mode: text (default), json, or rpc
   --print, -p                    Non-interactive mode: process prompt and exit
+  --output-format <format>       Set headless output to text (default), json, or stream-json
+  --input-format <format>        Set headless input to text (default) or stream-json
+                                 Stream-json input requires stream-json output
+  --json-schema <schema|file>    Validate structured output with inline JSON, @path, or a file
+                                 Requires json or stream-json output
+  --permission-prompt-tool <tool>
+                                 Handle permission prompts with stdio or mcp__<server>__<tool>
+                                 Stdio requires stream-json input
+  -o, --output-last-message <file>
+                                 Write the last assistant message to a file on success
+  --max-turns <n>                Limit assistant turns (default: unlimited)
+  --max-tokens <n>               Limit cumulative tokens (default: unlimited)
+  --max-cost-usd <usd>           Limit cumulative cost in USD (default: unlimited)
+  --max-wall-clock-ms <ms>       Limit elapsed time in milliseconds (default: unlimited)
+  --no-loop-guard                Disable loop detection (default: enabled)
+  --loop-guard-stop              Stop on first detection (default: warn before stopping)
+                                 Budgets and loop guard use CLI > session > settings.
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
   --session <path|id>            Use specific session file or partial UUID

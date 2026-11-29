@@ -27,6 +27,23 @@ Options:
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
   --mode <mode>                  Output mode: text (default), json, or rpc
   --print, -p                    Non-interactive mode: process prompt and exit
+  --output-format <format>       Set headless output to text (default), json, or stream-json
+  --input-format <format>        Set headless input to text (default) or stream-json
+                                 Stream-json input requires stream-json output
+  --json-schema <schema|file>    Validate structured output with inline JSON, @path, or a file
+                                 Requires json or stream-json output
+  --permission-prompt-tool <tool>
+                                 Handle permission prompts with stdio or mcp__<server>__<tool>
+                                 Stdio requires stream-json input
+  -o, --output-last-message <file>
+                                 Write the last assistant message to a file on success
+  --max-turns <n>                Limit assistant turns (default: unlimited)
+  --max-tokens <n>               Limit cumulative tokens (default: unlimited)
+  --max-cost-usd <usd>           Limit cumulative cost in USD (default: unlimited)
+  --max-wall-clock-ms <ms>       Limit elapsed time in milliseconds (default: unlimited)
+  --no-loop-guard                Disable loop detection (default: enabled)
+  --loop-guard-stop              Stop on first detection (default: warn before stopping)
+                                 Budgets and loop guard use CLI > session > settings.
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
   --session <path|id>            Use specific session file or partial UUID

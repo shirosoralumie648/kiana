@@ -3,10 +3,11 @@
 //! 标题保持原文（snake_case 形式），describe 分块用注释保留。
 
 use kiana_coding_agent::cli::args::{
-    Args, Diagnostic, DiagnosticKind, ListModelsArg, Mode, VALID_THINKING_LEVELS,
-    help_text_with_style, is_valid_thinking_level, normalize_session_name, parse_args,
-    print_help_with_style,
+    Args, Diagnostic, DiagnosticKind, InputFormat, ListModelsArg, Mode, OutputFormat,
+    VALID_THINKING_LEVELS, help_text_with_style, is_valid_thinking_level, normalize_session_name,
+    parse_args, print_help_with_style,
 };
+use kiana_coding_agent::cli::json_schema::load_and_validate_json_schema;
 use kiana_coding_agent::cli::setup::{Output, Style};
 use kiana_config::settings::TuiMode;
 use kiana_config::settings::cli_overrides::{CliConfigInput, CliConfigSource};
@@ -266,6 +267,367 @@ fn parses_mode_rpc() {
     let result = parse(&["--mode", "rpc"]);
     assert_eq!(result.mode, Some(Mode::Rpc));
     assert_eq!(result.diagnostics, Vec::<Diagnostic>::new());
+}
+
+#[test]
+fn args_accepts_output_format_values() {
+    let defaults = parse(&[]);
+    assert_eq!(defaults.output_format, None);
+    assert_eq!(defaults.effective_output_format(), OutputFormat::Text);
+    assert!(!defaults.implies_non_interactive());
+
+    let legacy = parse(&["--mode", "json"]);
+    assert_eq!(legacy.effective_output_format(), OutputFormat::StreamJson);
+    assert!(!legacy.implies_non_interactive());
+
+    for (value, expected) in [
+        ("text", OutputFormat::Text),
+        ("json", OutputFormat::Json),
+        ("stream-json", OutputFormat::StreamJson),
+    ] {
+        let inline = format!("--output-format={value}");
+        for args in [
+            ["--mode", "json", "--output-format", value].as_slice(),
+            [inline.as_str(), "--mode", "json"].as_slice(),
+        ] {
+            let result = parse(args);
+            assert!(result.diagnostics.is_empty(), "{args:?}");
+            assert!(result.unknown_flags.is_empty(), "{args:?}");
+            assert_eq!(result.output_format, Some(expected));
+            assert_eq!(result.effective_output_format(), expected);
+            assert!(result.implies_non_interactive());
+        }
+    }
+}
+
+#[test]
+fn args_rejects_output_format_value() {
+    for args in [
+        ["--output-format", "xml"].as_slice(),
+        ["--output-format=xml"].as_slice(),
+    ] {
+        let result = parse(args);
+        assert_eq!(result.output_format, None);
+        assert_eq!(
+            result.diagnostics,
+            [error(
+                "Invalid output format \"xml\". Valid values: text, json, stream-json"
+            )]
+        );
+    }
+
+    let result = parse(&["--output-format", "--help"]);
+    assert!(result.help);
+    assert_eq!(
+        result.diagnostics,
+        [error("--output-format requires text, json, or stream-json")]
+    );
+}
+
+#[test]
+fn args_accepts_input_format_values() {
+    assert_eq!(parse(&[]).input_format, None);
+    for (value, expected) in [
+        ("text", InputFormat::Text),
+        ("stream-json", InputFormat::StreamJson),
+    ] {
+        let inline = format!("--input-format={value}");
+        for args in [
+            ["--input-format", value, "--mode", "json"].as_slice(),
+            [inline.as_str(), "--mode", "json"].as_slice(),
+        ] {
+            let result = parse(args);
+            assert!(result.diagnostics.is_empty(), "{args:?}");
+            assert!(result.unknown_flags.is_empty(), "{args:?}");
+            assert_eq!(result.input_format, Some(expected));
+            assert!(result.implies_non_interactive());
+        }
+    }
+}
+
+#[test]
+fn args_rejects_input_format_value() {
+    for args in [
+        ["--input-format", "xml"].as_slice(),
+        ["--input-format=xml"].as_slice(),
+    ] {
+        let result = parse(args);
+        assert_eq!(result.input_format, None);
+        assert_eq!(
+            result.diagnostics,
+            [error(
+                "Invalid input format \"xml\". Valid values: text, stream-json"
+            )]
+        );
+    }
+
+    let result = parse(&["--input-format"]);
+    assert_eq!(
+        result.diagnostics,
+        [error("--input-format requires text or stream-json")]
+    );
+}
+
+#[test]
+fn args_rejects_invalid_headless_combinations() {
+    for (args, message) in [
+        (
+            ["--input-format=stream-json", "--output-format=text"].as_slice(),
+            "--input-format=stream-json requires output-format=stream-json.",
+        ),
+        (
+            &["--input-format=stream-json"],
+            "--input-format=stream-json requires output-format=stream-json.",
+        ),
+        (
+            &["--input-format=text", "--permission-prompt-tool=stdio"],
+            "--permission-prompt-tool stdio requires --input-format=stream-json.",
+        ),
+        (
+            &["--json-schema={}", "--output-format=text"],
+            "--json-schema requires output-format json or stream-json.",
+        ),
+        (
+            &["--mode", "rpc", "--output-format=json"],
+            "--output-format cannot be used with --mode rpc.",
+        ),
+        (
+            &["--mode", "rpc", "--input-format=text"],
+            "--input-format cannot be used with --mode rpc.",
+        ),
+        (
+            &["--mode", "rpc", "--permission-prompt-tool=mcp__x__y"],
+            "--permission-prompt-tool cannot be used with --mode rpc.",
+        ),
+        (
+            &["--mode", "rpc", "-o", "last.txt"],
+            "-o/--output-last-message cannot be used with --mode rpc.",
+        ),
+        (
+            &["--mode", "rpc", "--json-schema", "{}"],
+            "--json-schema requires output-format json or stream-json.",
+        ),
+        (
+            &[
+                "--input-format=stream-json",
+                "--output-format=stream-json",
+                "prompt",
+            ],
+            "--input-format=stream-json cannot be combined with positional prompt arguments.",
+        ),
+        (
+            &[
+                "--input-format=stream-json",
+                "--output-format=stream-json",
+                "--",
+                "@prompt.md",
+            ],
+            "--input-format=stream-json cannot be combined with positional prompt arguments.",
+        ),
+    ] {
+        assert_eq!(parse(args).diagnostics, [error(message)], "{args:?}");
+    }
+    assert_eq!(
+        parse(&["--mode", "rpc", "--output-format=json", "--json-schema={}"]).diagnostics,
+        [
+            error("--output-format cannot be used with --mode rpc."),
+            error("--json-schema requires output-format json or stream-json."),
+        ]
+    );
+
+    let valid = parse(&[
+        "--input-format",
+        "stream-json",
+        "--output-format=stream-json",
+        "--permission-prompt-tool=stdio",
+        "--json-schema",
+        "@schema.json",
+    ]);
+    assert!(valid.diagnostics.is_empty());
+    assert!(valid.file_args.is_empty());
+    assert_eq!(valid.json_schema.as_deref(), Some("@schema.json"));
+
+    let schema_only = parse(&["--mode", "json", "--json-schema={}"]);
+    assert!(schema_only.diagnostics.is_empty());
+    assert!(schema_only.implies_non_interactive());
+
+    for args in [
+        ["--json-schema"].as_slice(),
+        ["--json-schema", ""].as_slice(),
+        ["--json-schema="].as_slice(),
+    ] {
+        assert_eq!(
+            parse(args).diagnostics,
+            [error("--json-schema requires a value")]
+        );
+    }
+}
+
+#[test]
+fn permission_prompt_tool_and_last_message_arg_validation() {
+    let defaults = parse(&[]);
+    assert_eq!(defaults.permission_prompt_tool, None);
+    assert_eq!(defaults.output_last_message, None);
+    let stdio = parse(&["--permission-prompt-tool", "stdio"]);
+    assert_eq!(
+        stdio.diagnostics,
+        [error(
+            "--permission-prompt-tool stdio requires --input-format=stream-json."
+        )]
+    );
+
+    for (flag, message) in [
+        (
+            "--permission-prompt-tool",
+            "--permission-prompt-tool requires a value",
+        ),
+        ("-o", "-o/--output-last-message requires a value"),
+        (
+            "--output-last-message",
+            "-o/--output-last-message requires a value",
+        ),
+    ] {
+        let inline = format!("{flag}=");
+        for args in [[flag].as_slice(), &[flag, ""], &[inline.as_str()]] {
+            assert_eq!(parse(args).diagnostics, [error(message)], "{args:?}");
+        }
+    }
+
+    let mcp = parse(&["--permission-prompt-tool", "mcp__x__y"]);
+    assert!(mcp.diagnostics.is_empty());
+    assert_eq!(mcp.effective_output_format(), OutputFormat::Text);
+    assert_eq!(mcp.permission_prompt_tool.as_deref(), Some("mcp__x__y"));
+    assert!(mcp.implies_non_interactive());
+
+    for args in [
+        ["-o", "last.txt"].as_slice(),
+        &["-o=last.txt"],
+        &["--output-last-message", "last.txt"],
+        &["--output-last-message=last.txt"],
+    ] {
+        let result = parse(args);
+        assert!(result.diagnostics.is_empty(), "{args:?}");
+        assert!(result.unknown_flags.is_empty(), "{args:?}");
+        assert_eq!(result.output_last_message.as_deref(), Some("last.txt"));
+        assert!(result.implies_non_interactive());
+    }
+}
+
+#[test]
+fn json_schema_inline_and_file() {
+    let source =
+        r#"  {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}"#;
+    let expected = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+    });
+    assert_eq!(load_and_validate_json_schema(source).unwrap(), expected);
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("schema.json");
+    std::fs::write(&path, source).unwrap();
+    let at_path = format!("@{}", path.display());
+    assert_eq!(
+        load_and_validate_json_schema(path.to_str().unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(load_and_validate_json_schema(&at_path).unwrap(), expected);
+
+    let bad_json = "{";
+    std::fs::write(&path, bad_json).unwrap();
+    let detail = kiana_json::js_parse::parse(bad_json).unwrap_err();
+    for spec in [bad_json, &at_path] {
+        assert_eq!(
+            load_and_validate_json_schema(spec).unwrap_err(),
+            format!("Failed to parse --json-schema: {detail}")
+        );
+    }
+
+    let missing = directory.path().join("missing.json");
+    let detail = std::fs::read_to_string(&missing).unwrap_err();
+    for spec in [
+        missing.to_str().unwrap(),
+        &format!("@{}", missing.display()),
+    ] {
+        assert_eq!(
+            load_and_validate_json_schema(spec).unwrap_err(),
+            format!(
+                "Failed to read --json-schema file {}: {detail}",
+                missing.display()
+            )
+        );
+    }
+}
+
+#[test]
+fn json_schema_rejects_non_object() {
+    for spec in ["[]", "null", "false", "42", r#""text""#] {
+        assert_eq!(
+            load_and_validate_json_schema(spec).unwrap_err(),
+            "--json-schema must be a JSON object"
+        );
+    }
+}
+
+#[test]
+fn json_schema_rejects_bad_regex() {
+    for spec in [
+        r#"{"pattern":"["}"#,
+        r#"{"$defs":{"unused":{"patternProperties":{"[":true}}}}"#,
+    ] {
+        assert_eq!(
+            load_and_validate_json_schema(spec).unwrap_err(),
+            "Invalid JSON schema: Invalid regular expression: /[/u: Unterminated character class"
+        );
+    }
+    assert!(load_and_validate_json_schema(r#"{"pattern":"^(?=a)(a)\\1$"}"#).is_ok());
+}
+
+#[test]
+fn json_schema_rejects_remote_ref() {
+    for spec in [
+        r#"{"$ref":"https://example.com/schema.json"}"#,
+        r#"{"$defs":{"unused":{"$ref":"other.json#/properties/name"}}}"#,
+    ] {
+        assert_eq!(
+            load_and_validate_json_schema(spec).unwrap_err(),
+            "Invalid JSON schema: only local $ref is supported"
+        );
+    }
+    assert_eq!(
+        load_and_validate_json_schema(r##"{"$ref":"#/$defs/missing"}"##).unwrap_err(),
+        "Invalid JSON schema: unresolved local $ref \"#/$defs/missing\""
+    );
+    assert!(load_and_validate_json_schema(
+        r##"{"$ref":"#/$defs/a~1b~0c","$defs":{"a/b~c":{"$ref":"#"}},"const":{"$ref":"literal"}}"##
+    ).is_ok());
+}
+
+#[test]
+fn json_schema_rejects_invalid_keywords() {
+    for spec in [
+        r#"{"type":"invalid"}"#,
+        r#"{"type":["string","string"]}"#,
+        r#"{"properties":{"answer":{"required":"answer"}}}"#,
+        r#"{"required":["answer",42]}"#,
+        r#"{"enum":"answer"}"#,
+        r#"{"pattern":42}"#,
+        r#"{"allOf":[null]}"#,
+        r#"{"properties":[]}"#,
+        r#"{"items":{"multipleOf":0}}"#,
+        r#"{"maxItems":-1}"#,
+    ] {
+        assert!(
+            load_and_validate_json_schema(spec)
+                .unwrap_err()
+                .starts_with("Invalid JSON schema: "),
+            "{spec}"
+        );
+    }
+    assert!(load_and_validate_json_schema(
+        r#"{"properties":{"answer":{"type":["string","null"],"enum":["yes",null]}},"required":[],"additionalProperties":false}"#
+    ).is_ok());
 }
 
 #[test]
