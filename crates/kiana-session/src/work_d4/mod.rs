@@ -7,6 +7,8 @@
 //! - `egress`（S3）：默认拒绝本地 egress、重定向重授与副作用对账。
 
 pub mod approval_v3;
+pub mod egress;
+pub mod recovery;
 pub mod trust;
 pub mod types;
 
