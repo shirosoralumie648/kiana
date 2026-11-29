@@ -7,6 +7,10 @@
 //! - `sync_mast`（S3）：`SyncPlan` 等待图死锁检测与 MAST 在线探针；
 //! - `repair`（S4）：ALAS 最小子图修复、staging、四道 fence CAS 与迟到回执去重。
 
+pub mod graph;
+pub mod repair;
+pub mod routing;
+pub mod sync_mast;
 pub mod types;
 
 pub use types::{
