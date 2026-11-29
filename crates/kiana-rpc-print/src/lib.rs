@@ -60,6 +60,7 @@ pub mod event_feed;
 pub mod index;
 pub mod json_event;
 pub mod jsonl;
+pub mod last_message;
 pub mod print_mode;
 pub mod rpc_client;
 pub mod rpc_mode;
