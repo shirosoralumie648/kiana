@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const INIT_PROMPT_PREFIX: &str = "Please analyze this codebase and create an AGENTS.md file";
+const INIT_PROMPT_PREFIX: &str = "Please analyze this codebase and draft an AGENTS.md file";
 
 /// 本地 mock provider：按请求顺序返回固定文本，并保留完整请求体。
 #[derive(Default)]
@@ -223,7 +223,7 @@ fn response_for(body: &serde_json::Value, seq: usize) -> String {
             other => other.to_string(),
         })
         .unwrap_or_default();
-    if prompt.contains("create an AGENTS.md file") {
+    if prompt.contains(INIT_PROMPT_PREFIX) {
         return tool_sse(
             seq,
             "write",
@@ -1117,9 +1117,9 @@ fn e2e_d_verify_never_accepts_without_evidence_and_records_user_override() {
     );
 
     let accepted = workspace.run(&session_args("e2e-d", &["/work accept 1"]));
-    assert_ne!(accepted.code, 0, "accept without evidence must fail");
+    assert_eq!(accepted.code, 2, "bare /work accept is removed in headless");
     assert!(
-        accepted.stderr.contains("verification: unverified"),
+        accepted.stderr.contains("TUI or Desktop") || accepted.stderr.contains("AcceptanceGate"),
         "{}",
         accepted.stderr
     );
@@ -1128,20 +1128,25 @@ fn e2e_d_verify_never_accepts_without_evidence_and_records_user_override() {
         "e2e-d",
         &["/work accept 1 --force --reason user inspected the workspace manually"],
     ));
-    overridden.assert_success();
+    assert_eq!(
+        overridden.code, 2,
+        "bare /work accept --force is removed in headless"
+    );
+
+    let rework = workspace.run(&session_args(
+        "e2e-d",
+        &["/work rework 1 user requested artifact verification"],
+    ));
+    rework.assert_success();
     assert!(
-        overridden.stdout.contains("user_accepted_unverified"),
+        rework.stdout.contains("rework requested"),
         "{}",
-        overridden.stdout
+        rework.stdout
     );
 
     let state = workspace.run(&session_args("e2e-d", &["/work status 1"]));
     state.assert_success();
-    assert!(
-        state.stdout.contains("user_accepted_unverified"),
-        "{}",
-        state.stdout
-    );
+    assert!(state.stdout.contains("submitted"), "{}", state.stdout);
 
     let session_text: String = workspace
         .session_files()
@@ -1149,12 +1154,16 @@ fn e2e_d_verify_never_accepts_without_evidence_and_records_user_override() {
         .filter_map(|file| std::fs::read_to_string(file).ok())
         .collect();
     assert!(
-        session_text.contains("kiana.work.user_acceptance"),
-        "user override must be audited in the session JSONL"
+        !session_text.contains("kiana.work.user_acceptance"),
+        "bare /work accept must never write user_acceptance bypass"
     );
     assert!(
-        session_text.contains("user inspected the workspace manually"),
-        "override reason must be recorded"
+        session_text.contains("kiana.work.rework_requested"),
+        "rework request must be audited in the session JSONL"
+    );
+    assert!(
+        session_text.contains("user requested artifact verification"),
+        "rework reason must be recorded"
     );
     println!(
         "E2E-D evidence: verify_exit={} accept_exit={} override_exit={} session_sha256={}",
@@ -3423,9 +3432,9 @@ fn work_d3_e2e_independent_verify_forbids_unverified_accept_and_audits_manual_ov
     );
 
     let refused = workspace.run(&["--print", "--model", "e2e/e2e-model", "/work accept 1"]);
-    assert_ne!(refused.code, 0, "{}", refused.stdout);
+    assert_eq!(refused.code, 2, "{}", refused.stdout);
     assert!(
-        refused.stderr.contains("verification: unverified"),
+        refused.stderr.contains("TUI or Desktop") || refused.stderr.contains("AcceptanceGate"),
         "{}",
         refused.stderr
     );
@@ -3608,31 +3617,33 @@ fn work_d3_e2e_independent_verify_forbids_unverified_accept_and_audits_manual_ov
     ));
     assert_eq!(std::fs::read_to_string(candidate_path).unwrap(), "0\n");
 
-    let reason = "user inspected the submitted candidate";
-    let overridden = work_d1_e2e_print(
-        &workspace,
+    let reason = "user requested follow-up evidence";
+    let refused_force = workspace.run(&[
+        "--print",
+        "--model",
+        "e2e/e2e-model",
         &format!("/work accept 1 --force --reason {reason}"),
-    );
+    ]);
+    assert_eq!(refused_force.code, 2, "{}", refused_force.stdout);
+    let rework = work_d1_e2e_print(&workspace, &format!("/work rework 1 {reason}"));
     assert!(
-        overridden.stdout.contains("user_accepted_unverified"),
+        rework.stdout.contains("rework requested"),
         "{}",
-        overridden.stdout
+        rework.stdout
     );
     let headers = work_d1_e2e_headers(&workspace);
-    assert_eq!(headers[0].state, WorkLifecycle::UserAcceptedUnverified);
+    assert_eq!(headers[0].state, WorkLifecycle::Submitted);
     let entries = read_main_session(&workspace);
-    let audit: Vec<_> = plan_facts(&entries, "kiana.work.user_acceptance").collect();
+    assert_eq!(
+        plan_facts(&entries, "kiana.work.user_acceptance").count(),
+        0
+    );
+    let audit: Vec<_> = plan_facts(&entries, "kiana.work.rework_requested").collect();
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0]["workId"], "1");
     assert_eq!(audit[0]["workUid"], submitted.work_uid);
-    assert_eq!(audit[0]["decision"], "user_accepted_unverified");
-    assert_eq!(audit[0]["decidedBy"], "user");
+    assert_eq!(audit[0]["command"], "review.request_change");
     assert_eq!(audit[0]["reason"], reason);
-    assert_eq!(audit[0]["criteria"], json!([WORK_D3_E2E_CRITERION]));
-    assert_eq!(
-        audit[0]["criteriaHash"],
-        sha256_bytes(canonical_json_string(&json!([WORK_D3_E2E_CRITERION])).as_bytes())
-    );
     assert_eq!(workspace.provider.request_count(), 0);
 }
 

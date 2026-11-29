@@ -195,11 +195,71 @@ fn render_json_report_with_config(
         config.insert("watch".to_owned(), watch);
         config.insert("audit".to_owned(), audit);
     }
-    kiana_json::stringify(&json!({
+    let mut report = json!({
         "ok": !summary_has_failure(checks),
         "checks": rows,
         "config": config,
-    }))
+    });
+    let mut homes = vec![expand_tilde_path("~")];
+    homes.extend(
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(non_empty_env),
+    );
+    homes.sort_unstable_by_key(|home| std::cmp::Reverse(home.len()));
+    for home in homes {
+        let path = Path::new(&home);
+        if path.is_absolute() && path.parent().is_some() {
+            redact_home(&mut report, home.trim_end_matches(['/', '\\']));
+        }
+    }
+    kiana_json::js_object::stringify(&report)
+}
+
+fn redact_home(value: &mut Value, home: &str) {
+    match value {
+        Value::String(text) => *text = redact_home_in_text(text, home),
+        Value::Array(values) => values.iter_mut().for_each(|value| redact_home(value, home)),
+        Value::Object(entries) => entries
+            .values_mut()
+            .for_each(|value| redact_home(value, home)),
+        _ => {}
+    }
+}
+
+fn is_path_segment_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.')
+}
+
+fn redact_home_in_text(text: &str, home: &str) -> String {
+    if home.is_empty() || !text.contains(home) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(home) {
+        let start = cursor + rel;
+        let end = start + home.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_path_segment_char(ch) && ch != '/' && ch != '\\');
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| ch == '/' || ch == '\\' || !is_path_segment_char(ch));
+        if before_ok && after_ok {
+            out.push_str(&text[cursor..start]);
+            out.push('~');
+            cursor = end;
+        } else {
+            let next_char_len = text[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[cursor..start + next_char_len]);
+            cursor = start + next_char_len;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,7 +1264,162 @@ async fn collect_checks_with_offline(agent_dir: &Path, cwd: &Path, offline: bool
         &probe_updates_with_offline(agent_dir, &config_layers, offline).await,
     ));
     checks.push(classify_telemetry(&snapshot));
+    checks.push(probe_work_protocol_fixture());
     checks
+}
+
+fn probe_work_protocol_fixture() -> Check {
+    const NAME: &str = "work_protocol_fixture";
+    match validate_work_protocol_fixture() {
+        Ok(detail) => Check::ok(NAME, detail),
+        Err(detail) => Check::fail(
+            NAME,
+            detail,
+            "verify the installation's protocol/manifest.json and golden fixtures",
+        ),
+    }
+}
+
+fn validate_work_protocol_fixture() -> Result<&'static str, &'static str> {
+    use std::collections::BTreeSet;
+
+    use kiana_session_core::work_protocol::{MANIFEST_JSON, commands::WorkCommand, manifest};
+
+    serde_json::from_str::<Value>(MANIFEST_JSON)
+        .map_err(|_| "invalid embedded protocol manifest")?;
+    let embedded = manifest();
+    let partitions = embedded["read_partitions"]
+        .as_object()
+        .ok_or("missing protocol read partitions")?;
+    let mut read_methods = BTreeSet::new();
+    for (partition, methods) in partitions {
+        for method in methods
+            .as_array()
+            .ok_or("invalid protocol read partition")?
+        {
+            let name = method.as_str().ok_or("invalid protocol read method")?;
+            let spec = &embedded["methods"][name];
+            if !read_methods.insert(name)
+                || spec["partition"].as_str() != Some(partition.as_str())
+                || spec["access"] != "read"
+                || spec["since"] != 3
+            {
+                return Err("invalid protocol read method registration");
+            }
+        }
+    }
+    let commands = embedded["enums"]["WorkCommand"]
+        .as_array()
+        .ok_or("missing work.command names")?;
+    if embedded["schema_version"] != 3
+        || embedded["read_partition_count"] != 17
+        || embedded["read_method_count"] != 19
+        || partitions.len() != 17
+        || read_methods.len() != 19
+        || commands.len() != 31
+        || !commands.iter().map(Value::as_str).eq(WorkCommand::ALL
+            .iter()
+            .map(|command| Some(command.as_str())))
+    {
+        return Err("unexpected v3 protocol manifest shape");
+    }
+
+    let package = kiana_core::config::get_package_dir().join("protocol");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol");
+    let Some(protocol) = [package, workspace].into_iter().find(|root| root.exists()) else {
+        return Ok("embedded v3 manifest validated (golden fixtures are not installed)");
+    };
+    let installed: Value = serde_json::from_slice(
+        &std::fs::read(protocol.join("manifest.json"))
+            .map_err(|_| "unreadable protocol manifest")?,
+    )
+    .map_err(|_| "invalid protocol manifest JSON")?;
+    if &installed != embedded {
+        return Err("installed protocol manifest differs from the embedded manifest");
+    }
+
+    let fixture_dir = protocol.join("fixtures");
+    if !fixture_dir.exists() {
+        return Ok("v3 manifest validated (golden fixtures are not installed)");
+    }
+    let replay = embedded["fixtures"]
+        .as_object()
+        .ok_or("missing replay fixtures in protocol manifest")?;
+    for entry in replay.values() {
+        for field in ["input", "expected"] {
+            let path = entry[field].as_str().ok_or("invalid replay fixture path")?;
+            if !protocol.join(path).is_file() {
+                return Err("a replay fixture from the protocol manifest is missing");
+            }
+        }
+    }
+    for path in [
+        "methods/methods.jsonl",
+        "methods/events.jsonl",
+        "ui-contract/errors.json",
+        "ui-contract/recovery.json",
+    ] {
+        if !fixture_dir.join(path).is_file() {
+            return Err("a protocol method, event, or UI fixture is missing");
+        }
+    }
+    validate_fixture_directory(&fixture_dir, &fixture_dir.join("replay/truncated.jsonl"))?;
+    Ok("v3 manifest and golden fixture JSON validated")
+}
+
+fn validate_fixture_directory(dir: &Path, truncated: &Path) -> Result<(), &'static str> {
+    for entry in std::fs::read_dir(dir).map_err(|_| "unreadable protocol fixture directory")? {
+        let entry = entry.map_err(|_| "unreadable protocol fixture entry")?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|_| "unreadable protocol fixture entry")?;
+        if kind.is_dir() {
+            validate_fixture_directory(&path, truncated)?;
+            continue;
+        }
+        if !kind.is_file()
+            && matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("json" | "jsonl")
+            )
+        {
+            return Err("protocol JSON fixtures must be regular files");
+        }
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("json") => {
+                let bytes = std::fs::read(&path).map_err(|_| "unreadable protocol JSON fixture")?;
+                serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|_| "invalid protocol JSON fixture")?;
+            }
+            Some("jsonl") => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|_| "unreadable protocol JSONL fixture")?;
+                let lines = if path == truncated {
+                    // This replay case must end with an intentionally incomplete frame.
+                    let (complete, tail) =
+                        text.rsplit_once('\n').ok_or("missing truncated frame")?;
+                    if !serde_json::from_str::<Value>(tail).is_err_and(|error| error.is_eof())
+                        || tail.trim().is_empty()
+                    {
+                        return Err("invalid truncated replay fixture");
+                    }
+                    complete
+                } else {
+                    &text
+                };
+                if lines.trim().is_empty()
+                    || lines
+                        .lines()
+                        .any(|line| serde_json::from_str::<Value>(line).is_err())
+                {
+                    return Err("invalid protocol JSONL fixture");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1559,7 +1774,21 @@ pub fn is_doctor_command(args: &[String]) -> bool {
 
 /// 执行 `kiana doctor`。调用方必须先用 [`is_doctor_command`] 判断。
 pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i32> {
-    let rest = args.get(1..).unwrap_or_default();
+    match render_headless_doctor(args.get(1..).unwrap_or_default()).await {
+        Ok((report, code)) => {
+            output.write_stdout(&report);
+            Ok(code)
+        }
+        Err(error) => {
+            output.write_line_stderr(&error);
+            Ok(1)
+        }
+    }
+}
+
+/// Render doctor with arguments after the command name. Success contains the exact stdout bytes
+/// and exit code (including failed health checks). Usage errors are returned for stderr.
+pub async fn render_headless_doctor(rest: &[String]) -> Result<(String, i32), String> {
     let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
     let show_environment = rest.iter().any(|arg| arg == "--env");
     if (!help || show_environment)
@@ -1570,17 +1799,15 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
             )
         })
     {
-        output.write_line_stderr(&format!("Error: unknown doctor argument: {unknown}"));
-        output.write_line_stderr(DOCTOR_USAGE);
-        return Ok(1);
+        return Err(format!(
+            "Error: unknown doctor argument: {unknown}\n{DOCTOR_USAGE}"
+        ));
     }
     if help {
-        output.write_line_stdout(DOCTOR_HELP);
-        return Ok(0);
+        return Ok((format!("{DOCTOR_HELP}\n"), 0));
     }
     if show_environment {
-        output.write_stdout(&render_environment(&diagnostic_env_snapshot()));
-        return Ok(0);
+        return Ok((render_environment(&diagnostic_env_snapshot()), 0));
     }
 
     let agent_dir = get_agent_dir();
@@ -1606,9 +1833,10 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
         }
         report
     };
-    output.write_line_stdout(&report);
-    Ok(exit_code(&checks))
+    Ok((format!("{report}\n"), exit_code(&checks)))
 }
+
+pub use render_headless_doctor as run_doctor_for_headless;
 
 // ---------------------------------------------------------------------------
 // 测试

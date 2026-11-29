@@ -307,10 +307,10 @@ fn render_context_entries(
     let mut rendered = String::new();
     // 最近 50 条，保持时间顺序；超过上限时保留最新尾部。
     for entry in entries.iter().rev().take(50).rev() {
-        let Ok(json) = serde_json::to_string(entry) else {
+        let Ok(value) = serde_json::to_value(entry) else {
             continue;
         };
-        rendered.push_str(&json);
+        rendered.push_str(&kiana_json::js_object::stringify(&value));
         rendered.push('\n');
         if rendered.len() > max_bytes {
             let mut cut = max_bytes;

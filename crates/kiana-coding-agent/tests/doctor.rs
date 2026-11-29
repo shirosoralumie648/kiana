@@ -32,6 +32,7 @@ fn package_root() -> PathBuf {
 fn create_workspace() -> PathBuf {
     let root = tempfile::tempdir().expect("temp dir").keep();
     fs::create_dir_all(root.join("agent")).expect("agent dir");
+    fs::create_dir_all(root.join("home")).expect("home dir");
     fs::create_dir_all(root.join("project")).expect("project dir");
     root
 }
@@ -56,7 +57,8 @@ fn run_doctor_with_sandbox_env(
         .current_dir(root.join("project"))
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", root)
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
         .env("KIANA_CODING_AGENT_DIR", root.join("agent"))
         .env("KIANA_PACKAGE_DIR", package_root())
         .env("KIANA_SKIP_VERSION_CHECK", "1")
@@ -325,9 +327,10 @@ fn doctor_json_reports_checks_and_respects_mode_priority() {
     let report = kiana_json::parse(&json.stdout).unwrap();
     assert_eq!(report["ok"], true);
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 13);
+    assert_eq!(checks.len(), 14);
     assert_eq!(checks[11]["name"], "updates");
     assert_eq!(checks[12]["name"], "telemetry");
+    assert_eq!(checks[13]["name"], "work_protocol_fixture");
     assert_eq!(report["config"]["audit"]["status"], "warn");
     assert!(
         report["config"]["audit"]["detail"]

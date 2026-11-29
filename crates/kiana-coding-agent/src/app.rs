@@ -120,7 +120,7 @@ use kiana_rpc_print::mcp_permission::{
 use kiana_rpc_print::stdio_control::StdioControl;
 use kiana_rpc_print::{
     HeadlessStreamOptions, PrintModeOptions, PrintOutputMode, global_raw_stdout,
-    run_headless_stream_mode, run_print_mode_with_last_message, run_rpc_mode,
+    run_headless_stream_mode, run_print_mode_with_last_message_and_doctor, run_rpc_mode,
 };
 use kiana_sandbox::{SandboxManager, SandboxPolicy};
 use kiana_session::agent_session::{AgentSession, ScopedModel as SessionScopedModel};
@@ -241,10 +241,49 @@ pub struct MainOptions {
 /// 退出前还会 `await` 一次 `Output::process().flush()`；若嵌入方自行结束进程，应保持
 /// 同样的冲刷纪律（见 `kiana_core::output_guard` 的模块文档：raw stdout 队列不冲刷
 /// 就可能丢失未写出的字节）。
+fn parse_headless_doctor_args(args: &[String]) -> Option<Vec<String>> {
+    let mut has_print = false;
+    let mut prompt: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" | "--print" => has_print = true,
+            "--no-session" => {}
+            "--mode" => {
+                if args.get(i + 1).map(String::as_str) != Some("text") {
+                    return None;
+                }
+                i += 1;
+            }
+            arg if arg.starts_with('-') => return None,
+            arg => {
+                if prompt.is_some() {
+                    return None;
+                }
+                prompt = Some(arg);
+            }
+        }
+        i += 1;
+    }
+    if !has_print {
+        return None;
+    }
+    let mut words = prompt?.split_whitespace();
+    let command = words.next().filter(|word| *word == "/doctor")?;
+    Some(
+        std::iter::once(command)
+            .chain(words)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
     // Doctor returns before loading configuration or writing to an installed logger.
-    if crate::doctor::is_doctor_command(&args) {
-        return match crate::doctor::run_doctor_command(&args, &Output::process()).await {
+    let print_doctor = parse_headless_doctor_args(&args);
+    if crate::doctor::is_doctor_command(&args) || print_doctor.is_some() {
+        let doctor_args = print_doctor.as_deref().unwrap_or(&args);
+        return match crate::doctor::run_doctor_command(doctor_args, &Output::process()).await {
             Ok(code) => code,
             Err(exit) => exit.code,
         };
@@ -1317,7 +1356,15 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                 )
                 .await
             } else {
-                run_print_mode_with_last_message(
+                let doctor_hook: kiana_rpc_print::DoctorReportHook =
+                    Arc::new(|doctor_args: String| {
+                        Box::pin(async move {
+                            let mut argv = vec!["doctor".to_owned()];
+                            argv.extend(doctor_args.split_whitespace().map(str::to_owned));
+                            crate::doctor::run_doctor_for_headless(&argv).await
+                        })
+                    });
+                run_print_mode_with_last_message_and_doctor(
                     runtime,
                     PrintModeOptions {
                         mode,
@@ -1328,6 +1375,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                     },
                     io,
                     last_message,
+                    Some(doctor_hook),
                 )
                 .await
             };

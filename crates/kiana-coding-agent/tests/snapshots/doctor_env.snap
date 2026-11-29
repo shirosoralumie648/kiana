@@ -59,6 +59,7 @@ GOOGLE_CLOUD_LOCATION Credential unset -
 GOOGLE_CLOUD_PROJECT Credential unset -
 GROQ_API_KEY Credential unset -
 HF_TOKEN Credential unset -
+KIANA_A11Y B unset -
 KIANA_API_BASE_URL A unset -
 KIANA_BACKGROUND_CONCURRENCY A default 8
 KIANA_BWRAP A unset -

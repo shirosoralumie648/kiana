@@ -68,7 +68,7 @@ pub(crate) fn tui_keybindings_manager() -> kiana_tui::keybindings::KeybindingsMa
         kiana_config::keybindings::KeybindingsManager::create(kiana_core::config::get_agent_dir());
     kiana_tui::keybindings::KeybindingsManager::new(
         kiana_config::keybindings::keybindings().clone(),
-        app_manager.get_user_bindings(),
+        app_manager.get_resolved_bindings(),
     )
 }
 

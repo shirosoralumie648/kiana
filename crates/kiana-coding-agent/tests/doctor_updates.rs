@@ -126,6 +126,7 @@ async fn check_order_and_count() {
             "logging",
             "updates",
             "telemetry",
+            "work_protocol_fixture",
         ]
     );
 }

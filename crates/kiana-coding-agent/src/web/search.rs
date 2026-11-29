@@ -1021,7 +1021,7 @@ mod tests {
         super::super::http::WebHttpResponse {
             status,
             headers: vec![("content-type".to_string(), "application/json".to_string())],
-            body: serde_json::to_vec(&value).expect("json"),
+            body: kiana_json::js_object::stringify(&value).into_bytes(),
             final_url: String::new(),
         }
     }

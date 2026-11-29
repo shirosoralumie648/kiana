@@ -458,7 +458,7 @@ pub async fn try_create_startup_tui(
     // `new KeybindingsManager(KEYBINDINGS, userBindings)` 一致。
     let tui_manager = kiana_tui::keybindings::KeybindingsManager::new(
         kiana_config::keybindings::keybindings().clone(),
-        app_manager.get_user_bindings(),
+        app_manager.get_resolved_bindings(),
     );
     kiana_tui::keybindings::set_keybindings(tui_manager);
 

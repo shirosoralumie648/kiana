@@ -492,9 +492,39 @@
       "properties": {
         "locale": {
           "type": "string"
+        },
+        "paste": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": true
+            },
+            "maxChars": {
+              "type": "number",
+              "default": 1000
+            },
+            "maxLines": {
+              "type": "number",
+              "default": 10
+            }
+          },
+          "default": {
+            "enabled": true,
+            "maxLines": 10,
+            "maxChars": 1000
+          }
         }
       },
-      "description": "交互界面的语言设置。"
+      "default": {
+        "paste": {
+          "enabled": true,
+          "maxLines": 10,
+          "maxChars": 1000
+        }
+      },
+      "description": "交互界面的语言和粘贴折叠设置。"
     },
     "notifications": {
       "type": "object",
@@ -503,12 +533,152 @@
         "enabled": {
           "type": "boolean",
           "default": true
+        },
+        "osc9": {
+          "type": "boolean",
+          "default": false
         }
       },
       "default": {
-        "enabled": true
+        "enabled": true,
+        "osc9": false
       },
-      "description": "控制终端桌面通知。"
+      "description": "控制终端通知和可选的 OSC 9 通道。"
+    },
+    "workbench": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "readonly": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "default": {
+        "enabled": false,
+        "readonly": false
+      },
+      "description": "启用工作台并控制只读模式。"
+    },
+    "diff": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "contextLines": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "default": 3
+        },
+        "showLineNumbers": {
+          "type": "boolean",
+          "default": true
+        },
+        "syntaxHighlight": {
+          "type": "boolean",
+          "default": false
+        },
+        "wordLevel": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "default": {
+        "syntaxHighlight": false,
+        "wordLevel": false,
+        "contextLines": 3,
+        "showLineNumbers": true
+      },
+      "description": "差异视图的高亮、上下文和行号设置。"
+    },
+    "statusLine": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "includeOps": {
+          "type": "boolean",
+          "default": false
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "refreshIntervalMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "default": 2000
+        },
+        "timeoutMs": {
+          "type": "number",
+          "default": 5000
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "none",
+            "items",
+            "command"
+          ],
+          "default": "none"
+        }
+      },
+      "default": {
+        "type": "none",
+        "items": [],
+        "command": null,
+        "timeoutMs": 5000,
+        "refreshIntervalMs": 2000,
+        "includeOps": false
+      },
+      "description": "状态栏条目、命令及刷新设置。"
+    },
+    "terminalTitle": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "template": {
+          "type": "string",
+          "default": "{app} - {model} - {cwd}"
+        }
+      },
+      "default": {
+        "enabled": true,
+        "template": "{app} - {model} - {cwd}"
+      },
+      "description": "终端标题和标题模板。"
+    },
+    "accessibility": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "linearMode": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "default": {
+        "linearMode": false
+      },
+      "description": "交互界面的线性阅读模式。"
     },
     "enabledModels": {
       "type": "array",

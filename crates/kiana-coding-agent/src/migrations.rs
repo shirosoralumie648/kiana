@@ -47,8 +47,7 @@
 //!   `KIANA_CODING_AGENT_DIR`；`bin/` 经 `get_bin_dir()` 派生）；项目级路径来自
 //!   [`run_migrations`] 的 `cwd` 参数（`<cwd>/.kiana`）。测试据此把迁移重定向到临时目录。
 //! - 文件语义刻意复刻 Node：解析走 `kiana-json` 的宽松 `JSON.parse`，写出走其
-//!   `JSON.stringify(value, null, 2)` 等价物；不要改成 `serde_json::to_string_pretty`
-//!   （数字格式与整数键顺序都不同）。
+//!   `JSON.stringify(value, null, 2)` 等价物，以保留 Node 的数字格式与整数键顺序。
 //! - 迁移只移动/重写文件，不校验迁移后的配置是否可用；非法值留给后续加载器按各自规则
 //!   丢弃（例如 keybindings 的非法值在 `KeybindingsManager` 加载时被丢弃）。
 //! - 本模块的文件 IO 全部同步执行；异步的只有弃用警告展示函数（需要等待按键）。
