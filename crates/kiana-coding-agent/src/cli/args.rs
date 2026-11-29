@@ -1189,7 +1189,10 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   {app} auth <command>            Print credentials or check provider readiness
   {app} mcp <command>             Manage MCP servers
   {app} memory <command>          Show, edit, and rebuild persistent memory
-  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory
+  {app} sessions <command>        List, diagnose, repair, or purge sessions
+  {app} stats                     Show session activity and usage statistics
+  {app} protocol migrate          Migrate or roll back host event logs
+  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)

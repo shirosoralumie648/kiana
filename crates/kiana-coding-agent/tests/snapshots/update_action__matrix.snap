@@ -1,0 +1,12 @@
+---
+source: crates/kiana-coding-agent/tests/update_action.rs
+assertion_line: 11
+expression: "rows.join(\"\\n\")"
+---
+standalone: kiana update --self
+npm: npm install -g @earendil-works/kiana-coding-agent@1.2.3-rc.1+build.2
+bun: bun add -g @earendil-works/kiana-coding-agent@1.2.3-rc.1+build.2
+pnpm: pnpm add -g @earendil-works/kiana-coding-agent@1.2.3-rc.1+build.2
+vite-plus: vp install -g @earendil-works/kiana-coding-agent@1.2.3-rc.1+build.2
+brew: brew upgrade kiana
+other: https://github.com/shirosoralumie648/kiana/releases

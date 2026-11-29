@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "version": "v1.0.1",
+  "artifacts": {
+    "kiana-v1.0.1-linux-x86_64.tar.gz": "a9f5f49479ed080fc3a017d517ae52b8706dff33ff2547b34f32e4d6ff65b493",
+    "kiana-v1.0.1-macos-aarch64.tar.gz": "ade755d8007732373918f78f5c20d01e5ce208926f617cdf71c77246a9363100",
+    "kiana-v1.0.1-macos-x86_64.tar.gz": "6d0cfdc1964caa5888f36d631f259b7ca9c309a641215b064f0339d5e2639a3a",
+    "kiana-v1.0.1-windows-x86_64.zip": "eeefe6dce87e2901b4e55538c19dd5ea4b581f46d8fe2b6897ebdca97b48441e"
+  }
+}

@@ -1,0 +1,6 @@
+---
+source: crates/kiana-coding-agent/tests/sessions_cli.rs
+assertion_line: 25
+expression: "kiana_json::js_object::stringify(&report)"
+---
+[{"id":"s1","title":"fixture","updatedAt":"2026-01-01T00:00:00.000Z","messages":2,"sizeBytes":718,"health":"ok","path":"$PROJECT/session.jsonl"}]

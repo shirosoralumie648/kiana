@@ -128,7 +128,8 @@ expression: config_text
   ],
   "watch": {
     "status": "warn",
-    "detail": "config watcher is not running (no heartbeat)"
+    "detail": "config watcher is not running (no heartbeat)",
+    "hint": "start a session to refresh the config watcher"
   },
   "audit": {
     "status": "ok",

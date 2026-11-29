@@ -1,0 +1,6 @@
+Usage: kiana sessions <command>
+
+  list [--all] [--json]                 List sessions for this project or all projects
+  doctor [path | --all]                 Diagnose sessions without writing
+  repair [path] [--apply | --dry-run]   Preview or repair session files
+  purge [--apply | --dry-run]           Preview or apply configured session retention

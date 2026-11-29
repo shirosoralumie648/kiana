@@ -1,0 +1,330 @@
+mod ops_support;
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::time::Duration;
+
+use filetime::{FileTime, set_file_mtime};
+use kiana_core::file_lock::FileLock;
+use ops_support::{Workspace, code, json_output, session};
+
+const DATE: &str = "2026-01-01T00:00:00.000Z";
+
+#[test]
+fn sessions_list_json_is_stable() {
+    let workspace = Workspace::new();
+    let path = workspace.project_sessions().join("session.jsonl");
+    session(&path, "s1", DATE, 1);
+    set_file_mtime(&path, FileTime::from_unix_time(1_767_225_600, 0)).unwrap();
+    let first = workspace.run(&["sessions", "list", "--json"]);
+    let second = workspace.run(&["sessions", "list", "--json"]);
+    code(&first, 0);
+    assert_eq!(first.stdout, second.stdout);
+    let mut report = json_output(&first);
+    report[0]["path"] = "$PROJECT/session.jsonl".into();
+    insta::assert_snapshot!("list_json", kiana_json::js_object::stringify(&report));
+}
+
+#[test]
+fn sessions_list_all_isolates_corrupt_and_unreadable_files() {
+    let w = Workspace::new();
+    let dir = w.project_sessions();
+    session(&dir.join("ok.jsonl"), "s1", DATE, 3);
+    let second = w.agent.join("sessions/--secondary--");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("bad.jsonl"), b"junk").unwrap();
+    fs::write(second.join("empty.jsonl"), b"").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(second.join("missing"), second.join("unreadable.jsonl")).unwrap();
+    assert_eq!(
+        json_output(&w.run(&["sessions", "list", "--json"]))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let all = json_output(&w.run(&["sessions", "list", "--all", "--json"]));
+    let health: Vec<_> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["health"].as_str().unwrap())
+        .collect();
+    for expected in ["ok", "fail", "empty"] {
+        assert!(health.contains(&expected));
+    }
+    #[cfg(unix)]
+    assert!(health.contains(&"unreadable"));
+}
+
+#[test]
+fn sessions_doctor_and_repair_respect_read_only_and_backup_contracts() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("s.jsonl");
+    session(&path, "s1", DATE, 3);
+    writeln!(OpenOptions::new().append(true).open(&path).unwrap(), "{{").unwrap();
+    let original = fs::read(&path).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let path_arg = path.to_str().unwrap();
+    let doctor = w.run(&["sessions", "doctor", path_arg]);
+    code(&doctor, 0);
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("WARN"));
+    let dry = w.run(&["sessions", "repair", path_arg]);
+    code(&dry, 0);
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("RemovedMalformedLines"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    let backups = || {
+        fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".bak-")
+            })
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    assert!(backups().is_empty());
+    code(
+        &w.run(&["sessions", "repair", path_arg, "--apply", "--dry-run"]),
+        1,
+    );
+    code(&w.run(&["sessions", "repair", path_arg, "--apply"]), 0);
+    let backup = backups();
+    assert_eq!(backup.len(), 1);
+    assert_eq!(fs::read(&backup[0]).unwrap(), original);
+    let repaired = fs::read(&path).unwrap();
+    code(&w.run(&["sessions", "repair", path_arg, "--apply"]), 0);
+    assert_eq!(backups(), backup);
+    assert_eq!(fs::read(&path).unwrap(), repaired);
+}
+
+#[test]
+fn sessions_doctor_fails_on_bad_file_or_missing_path() {
+    let w = Workspace::new();
+    let bad = w.cwd.join("bad.jsonl");
+    fs::write(&bad, [0xff, 0xfe]).unwrap();
+    for path in [bad, w.cwd.join("missing")] {
+        code(&w.run(&["sessions", "doctor", path.to_str().unwrap()]), 1);
+    }
+}
+
+#[test]
+fn sessions_repair_refuses_active_writer() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("active.jsonl");
+    let mut original = session(&path, "s1", DATE, 3);
+    original.extend(b"{\n");
+    fs::write(&path, &original).unwrap();
+    let lease =
+        kiana_session_core::session_writer_lease::SessionWriterLease::acquire(&path).unwrap();
+    code(
+        &w.run(&["sessions", "repair", path.to_str().unwrap(), "--apply"]),
+        1,
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    drop(lease);
+}
+
+#[test]
+fn sessions_commands_skip_invalid_settings_and_migration() {
+    let w = Workspace::new();
+    let path = w.project_sessions().join("legacy.jsonl");
+    let original = session(&path, "old", DATE, 1);
+    fs::write(w.agent.join("settings.json"), "{").unwrap();
+    code(&w.run(&["sessions", "list"]), 0);
+    code(&w.run(&["sessions", "doctor"]), 0);
+    code(&w.run(&["sessions", "repair"]), 0);
+    code(&w.run(&["sessions", "purge", "--apply"]), 1);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(!w.agent.join("logs").exists());
+}
+
+#[test]
+fn sessions_subcommand_help() {
+    let w = Workspace::new();
+    let output = w.run(&["sessions", "--help"]);
+    code(&output, 0);
+    assert_eq!(output.stdout, include_bytes!("golden/sessions_help.txt"));
+    code(&w.run(&["sessions", "wrong"]), 1);
+    assert_eq!(w.run(&["sessions", "list"]).stdout, b"No sessions\n");
+}
+
+fn old_session(workspace: &Workspace, name: &str) -> std::path::PathBuf {
+    let path = workspace.project_sessions().join(format!("{name}.jsonl"));
+    session(&path, name, DATE, 3);
+    set_file_mtime(&path, FileTime::from_unix_time(1_000, 0)).unwrap();
+    path
+}
+
+#[test]
+fn sessions_purge_applies_retention_and_keeps_named_sessions() {
+    let w = Workspace::new();
+    let old = old_session(&w, "old");
+    let keep = old_session(&w, "keep");
+    let original = fs::read(&old).unwrap();
+    fs::write(
+        w.agent.join("settings.json"),
+        r#"{"sessionRetention":{"cleanupPeriodDays":1,"keepNamed":["keep"]}}"#,
+    )
+    .unwrap();
+    let dry = w.run(&["sessions", "purge"]);
+    code(&dry, 0);
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("Would purge"));
+    assert_eq!(fs::read(&old).unwrap(), original);
+    let applied = w.run(&["sessions", "purge", "--apply"]);
+    code(&applied, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&applied.stdout)
+            .lines()
+            .filter(|line| line.starts_with("Moved "))
+            .count(),
+        1
+    );
+    assert!(!old.exists());
+    assert!(keep.exists());
+    let root = w.agent.join("sessions");
+    let archived = fs::read_dir(root.join(".trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read(archived.join(old.strip_prefix(root).unwrap())).unwrap(),
+        original
+    );
+    let list = json_output(&w.run(&["sessions", "list", "--all", "--json"]));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    code(&w.run(&["sessions", "purge", "--apply"]), 0);
+}
+
+#[test]
+fn sessions_purge_locked_returns_quickly() {
+    let w = Workspace::new();
+    let old = old_session(&w, "old");
+    let _lock = FileLock::try_acquire_exclusive(w.agent.join("sessions/.maintenance.lock"))
+        .unwrap()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let skipped = w.run(&["sessions", "purge", "--apply"]);
+    code(&skipped, 0);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("skipped"));
+    assert!(old.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_purge_crash_preserves_every_session() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let w = Workspace::new();
+    let initial: Vec<_> = (0..100)
+        .map(|index| {
+            let path = old_session(&w, &format!("s-{index:03}"));
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let mut child = w
+        .command()
+        .args(["sessions", "purge", "--apply"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader_thread = std::thread::spawn(move || {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        send.send(line).unwrap();
+    });
+    let line = receive.recv_timeout(Duration::from_secs(10));
+    let _ = child.kill();
+    child.wait().unwrap();
+    reader_thread.join().unwrap();
+    assert!(line.unwrap().starts_with("Moved "));
+    let root = w.agent.join("sessions");
+    let archive = fs::read_dir(root.join(".trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for (path, bytes) in initial {
+        let archived = archive.join(path.strip_prefix(&root).unwrap());
+        assert_ne!(path.exists(), archived.exists());
+        assert_eq!(
+            fs::read(if path.exists() { path } else { archived }).unwrap(),
+            bytes
+        );
+    }
+    code(&w.run(&["sessions", "purge", "--apply"]), 0);
+}
+
+#[test]
+fn headless_does_not_enable_checkpoints() {
+    let w = Workspace::new();
+    code(&w.run(&["--mode", "rpc", "--no-session"]), 0);
+    assert!(!w.agent.join("continuity/checkpoints").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interactive_app_mode_requests_checkpoints_only() {
+    use kiana_coding_agent::app::default_interactive_continuity;
+    use kiana_config::trust::project_trust::AppMode;
+    use std::process::Stdio;
+
+    let w = Workspace::new();
+    let interactive =
+        default_interactive_continuity(AppMode::Interactive, false, false, false, &w.agent)
+            .expect("interactive mode must default to checkpoints_only");
+    assert!(interactive.checkpoints);
+    assert!(!interactive.execution);
+    assert!(!interactive.background);
+    assert!(!interactive.work);
+    assert!(!interactive.acceptance);
+    assert_eq!(interactive.state_dir, w.agent.join("continuity"));
+    assert!(default_interactive_continuity(AppMode::Rpc, false, false, false, &w.agent).is_none());
+    assert!(
+        default_interactive_continuity(AppMode::Print, false, false, false, &w.agent).is_none()
+    );
+    assert!(default_interactive_continuity(AppMode::Json, false, false, false, &w.agent).is_none());
+    assert!(
+        default_interactive_continuity(AppMode::Interactive, true, false, false, &w.agent)
+            .is_none()
+    );
+
+    let mut kiana = w.command();
+    kiana.args(["--no-session"]);
+    let mut pty = std::process::Command::new("script");
+    pty.args(["-q", "-e", "-c"])
+        .arg(format!(
+            "'{}' --no-session",
+            env!("CARGO_BIN_EXE_kiana").replace('\'', "'\\''")
+        ))
+        .arg("/dev/null")
+        .current_dir(&w.cwd)
+        .env_clear()
+        .envs(
+            kiana
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .env("KIANA_STARTUP_BENCHMARK", "1")
+        .stdin(Stdio::null());
+    let output = ops_support::run(&mut pty);
+    code(&output, 0);
+    let continuity = w.agent.join("continuity");
+    for dir in ["executions", "background", "work", "acceptance"] {
+        assert!(!continuity.join(dir).exists());
+    }
+}

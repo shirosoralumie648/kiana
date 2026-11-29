@@ -148,19 +148,36 @@ pub fn render_report(checks: &[Check], layers: &ConfigLayerView) -> String {
 
 /// 渲染单行 JSON 报告，末尾不带换行。
 pub fn render_json_report(checks: &[Check], layers: &ConfigLayerView) -> String {
-    let audit = checks
+    render_json_report_with_config(checks, layers, &[])
+}
+
+fn render_json_report_with_config(
+    checks: &[Check],
+    layers: &ConfigLayerView,
+    config_checks: &[Check],
+) -> String {
+    let config_status = |check: &Check| {
+        if config_checks.is_empty() || check.hint.is_none() {
+            json!({ "status": check.status.json_label(), "detail": check.detail })
+        } else {
+            json!({ "status": check.status.json_label(), "detail": check.detail, "hint": check.hint })
+        }
+    };
+    let audit = config_checks
         .iter()
+        .chain(checks)
         .find(|check| check.name == CONFIG_AUDIT_CHECK)
         .map_or_else(
             || json!({ "status": "warn", "detail": "config audit check was not collected" }),
-            |check| json!({ "status": check.status.json_label(), "detail": check.detail }),
+            config_status,
         );
-    let watch = checks
+    let watch = config_checks
         .iter()
+        .chain(checks)
         .find(|check| check.name == CONFIG_WATCH_CHECK)
         .map_or_else(
             || json!({ "status": "warn", "detail": "config watch check was not collected" }),
-            |check| json!({ "status": check.status.json_label(), "detail": check.detail }),
+            config_status,
         );
     let rows: Vec<_> = checks
         .iter()
@@ -1123,6 +1140,10 @@ fn free_bytes(_path: &Path) -> Option<u64> {
 
 /// 按固定顺序收集所有检查。`agent_dir` 与 `cwd` 由调用方解析后传入，便于测试。
 pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
+    collect_checks_with_offline(agent_dir, cwd, false).await
+}
+
+async fn collect_checks_with_offline(agent_dir: &Path, cwd: &Path, offline: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     checks.push(version_check());
     checks.push(evaluate_terminal(&TerminalInfo::detect()));
@@ -1172,6 +1193,192 @@ pub async fn collect_checks(agent_dir: &Path, cwd: &Path) -> Vec<Check> {
     let log_info = PathInfo::probe(&log_dir);
     checks.push(evaluate_logging(&log_info, level, invalid_level));
 
+    let snapshot = crate::ops_status::OpsStatusSnapshot::collect(
+        agent_dir,
+        &session_dir,
+        &config_layers,
+        offline,
+        None,
+    );
+    checks.push(classify(
+        &probe_updates_with_offline(agent_dir, &config_layers, offline).await,
+    ));
+    checks.push(classify_telemetry(&snapshot));
+    checks
+}
+
+#[derive(Debug)]
+pub struct UpdateProbe {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub network_error: Option<String>,
+    pub skipped: Option<String>,
+    pub install_writable: std::io::Result<()>,
+}
+
+pub fn classify(probe: &UpdateProbe) -> Check {
+    if let Err(error) = &probe.install_writable {
+        return Check::fail(
+            "updates",
+            format!("install directory is not writable: {error}"),
+            "check the install directory permissions or ask the package manager to update Kiana",
+        );
+    }
+    let current = &probe.current_version;
+    if let Some(error) = &probe.network_error {
+        return Check::warn(
+            "updates",
+            format!(
+                "current {current}; version check failed: {}",
+                one_line(error)
+            ),
+            "check your network connection and try again",
+        );
+    }
+    if let Some(reason) = &probe.skipped {
+        return Check::ok("updates", format!("current {current}; skipped ({reason})"));
+    }
+    if let Some(latest) = &probe.latest_version {
+        return Check::ok("updates", format!("current {current}; latest {latest}"));
+    }
+    Check::ok(
+        "updates",
+        format!("current {current}; no latest version reported"),
+    )
+}
+
+pub async fn probe_updates(agent_dir: &Path, layers: &ConfigLayers) -> UpdateProbe {
+    probe_updates_with_offline(agent_dir, layers, false).await
+}
+
+async fn probe_updates_with_offline(
+    agent_dir: &Path,
+    layers: &ConfigLayers,
+    offline: bool,
+) -> UpdateProbe {
+    use kiana_core::changelog::{
+        VersionCheckOptions, format_version_check_error, get_latest_kiana_version,
+        is_version_check_configured,
+    };
+    use kiana_core::config::VERSION;
+    use kiana_core::updates::{VersionCache, VersionCheckPolicy, should_skip_version_check};
+    let install_writable = crate::install_context::process_install_root().map_or(Ok(()), |root| {
+        if PathInfo::probe(&root).writable == Writability::NotWritable {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                root.display().to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    let mut probe = UpdateProbe {
+        current_version: VERSION.to_owned(),
+        latest_version: None,
+        network_error: None,
+        skipped: None,
+        install_writable,
+    };
+    let offline_env = std::env::var_os("KIANA_OFFLINE");
+    let skip = std::env::var("KIANA_SKIP_VERSION_CHECK").ok();
+    let source_build = std::env::var("KIANA_SOURCE_BUILD").ok();
+    let source_build = source_build.as_deref().is_some_and(|flag| {
+        ["1", "true", "yes", "on"]
+            .iter()
+            .any(|truthy| flag.trim().eq_ignore_ascii_case(truthy))
+    }) || std::env::current_exe().is_ok_and(|exe| {
+        exe.ancestors()
+            .skip(1)
+            .take(2)
+            .any(|dir| dir.join(".fingerprint").is_dir())
+    });
+    let check_enabled = layers
+        .resolve()
+        .ok()
+        .and_then(|merged| {
+            merged
+                .value()
+                .pointer("/updates/check")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true);
+    let policy = VersionCheckPolicy {
+        offline,
+        offline_env: offline_env.as_deref(),
+        skip_env: skip.as_deref(),
+        is_source_build: source_build,
+        api_base_url: is_version_check_configured().then_some("configured"),
+        check_enabled,
+        ..VersionCheckPolicy::default()
+    };
+    if let Some(reason) = should_skip_version_check(&policy) {
+        use kiana_core::updates::VersionCheckSkipReason::*;
+        probe.skipped = Some(
+            match reason {
+                Offline => "offline",
+                EnvDisabled => "environment",
+                SourceBuild => "source build",
+                Unconfigured => "unconfigured",
+                ConfigDisabled => "settings",
+            }
+            .to_owned(),
+        );
+        return probe;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if let Ok(Some(cache)) = VersionCache::load(agent_dir)
+        && cache.is_fresh(now_ms)
+    {
+        probe.latest_version = crate::self_update::action::normalize_version(&cache.latest_version)
+            .ok()
+            .map(str::to_owned);
+        return probe;
+    }
+    let options = VersionCheckOptions {
+        timeout_ms: Some(3_000),
+        retry: Some(false),
+    };
+    match get_latest_kiana_version(VERSION, &options).await {
+        Ok(latest) => {
+            probe.latest_version = latest
+                .as_deref()
+                .and_then(|version| crate::self_update::action::normalize_version(version).ok())
+                .map(str::to_owned);
+        }
+        Err(error) => probe.network_error = Some(format_version_check_error(&error)),
+    }
+    probe
+}
+
+pub fn classify_telemetry(snapshot: &crate::ops_status::OpsStatusSnapshot) -> Check {
+    let telemetry = &snapshot.telemetry;
+    if let Some(error) = &telemetry.last_error {
+        return Check::warn(
+            "telemetry",
+            one_line(error),
+            "check the telemetry exporter configuration",
+        );
+    }
+    if let Some(reason) = &telemetry.disabled_reason {
+        return Check::warn(
+            "telemetry",
+            format!("disabled ({reason})"),
+            "check telemetry settings if you expected exports",
+        );
+    }
+    if telemetry.enabled {
+        Check::ok("telemetry", "enabled")
+    } else {
+        Check::warn("telemetry", "disabled", "check the telemetry settings")
+    }
+}
+
+/// Configuration diagnostics included in the report's config section.
+pub fn collect_config_checks(agent_dir: &Path) -> Vec<Check> {
+    let mut checks = Vec::with_capacity(2);
     let audit = audit::inspect(agent_dir);
     checks.push(match audit.status {
         AuditStatus::Ok => Check::ok(CONFIG_AUDIT_CHECK, audit.detail),
@@ -1341,6 +1548,7 @@ the rolling log setup, and the configuration audit log. Secrets are never printe
 
 --env lists registered environment variables, their origins, and masked values.
 --json prints the check results as a single JSON object.
+--offline skips network checks.
 
 Exit code: 0 for --env or when every check is OK or WARN, 1 when any check FAILs.";
 
@@ -1355,9 +1563,12 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
     let help = rest.iter().any(|arg| arg == "--help" || arg == "-h");
     let show_environment = rest.iter().any(|arg| arg == "--env");
     if (!help || show_environment)
-        && let Some(unknown) = rest
-            .iter()
-            .find(|arg| !matches!(arg.as_str(), "" | "--env" | "--json" | "--help" | "-h"))
+        && let Some(unknown) = rest.iter().find(|arg| {
+            !matches!(
+                arg.as_str(),
+                "" | "--env" | "--json" | "--offline" | "--help" | "-h"
+            )
+        })
     {
         output.write_line_stderr(&format!("Error: unknown doctor argument: {unknown}"));
         output.write_line_stderr(DOCTOR_USAGE);
@@ -1374,12 +1585,26 @@ pub async fn run_doctor_command(args: &[String], output: &Output) -> CliResult<i
 
     let agent_dir = get_agent_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let checks = collect_checks(&agent_dir, &cwd).await;
+    let offline = rest.iter().any(|arg| arg == "--offline");
+    let checks = collect_checks_with_offline(&agent_dir, &cwd, offline).await;
     let layers = collect_config_layers(&cwd);
+    let config_checks = collect_config_checks(&agent_dir);
     let report = if rest.iter().any(|arg| arg == "--json") {
-        render_json_report(&checks, &layers)
+        render_json_report_with_config(&checks, &layers, &config_checks)
     } else {
-        render_report(&checks, &layers)
+        let mut report = render_report(&checks, &layers);
+        for check in config_checks {
+            report.push_str(&format!(
+                "\n{}{}: {}",
+                check.status.prefix(),
+                check.name,
+                check.detail
+            ));
+            if let Some(hint) = check.hint {
+                report.push_str(&format!("\n       hint: {hint}"));
+            }
+        }
+        report
     };
     output.write_line_stdout(&report);
     Ok(exit_code(&checks))

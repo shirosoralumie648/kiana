@@ -193,6 +193,7 @@ pub enum UpdateTarget {
 pub struct PackageCommandOptions {
     /// 子命令。
     pub command: PackageCommand,
+    pub native_update: crate::self_update::SelfUpdateOptions,
     /// 位置参数（源）；空串表示“提供了但按 JS 假值视为没有值”。
     pub source: Option<String>,
     /// update 的目标；`command == Update` 时恒为 `Some`（默认 `SelfOnly`），否则为 `None`。
@@ -1142,7 +1143,7 @@ pub fn render_package_command_help(command: PackageCommand) -> String {
             kiana_core::config::CONFIG_DIR_NAME,
         ),
         PackageCommand::Update => format!(
-            "{}\n  {usage}\n\nUpdate kiana, installed packages, or model catalogs.\n\nOptions:\n  --self                  Update kiana only (default when no target is given)\n  --extensions            Update installed packages only\n  --models                Refresh model catalogs only\n  --all                   Update kiana and installed packages\n  --extension <source>    Update one package only\n  -a, --approve           Trust project-local files for this command\n  -na, --no-approve       Ignore project-local files for this command\n  --force                 Reinstall kiana even if the current version is latest\n\nShort forms:\n  {APP_NAME} update                Update kiana only\n  {APP_NAME} update --all          Update kiana and all extensions\n  {APP_NAME} update --models       Refresh model catalogs only\n  {APP_NAME} update <source>       Update one package\n  {APP_NAME} update kiana             Update kiana only (self works as alias to kiana)\n\n",
+            "{}\n  {usage}\n\nUpdate kiana, installed packages, or model catalogs.\n\nOptions:\n  --self                  Update kiana only (default when no target is given)\n  --check                 Check for a standalone update (exit 10 if available)\n  --yes                   Apply a standalone update without prompting\n  --dry-run               Preview a standalone update without writing\n  --json                  Print standalone update results as JSON\n  --install-root <path>   Override the standalone install root\n  --manifest <location>   Override the release manifest (path or URL)\n  --extensions            Update installed packages only\n  --models                Refresh model catalogs only\n  --all                   Update kiana and installed packages\n  --extension <source>    Update one package only\n  -a, --approve           Trust project-local files for this command\n  -na, --no-approve       Ignore project-local files for this command\n  --force                 Reinstall kiana even if the current version is latest\n\nShort forms:\n  {APP_NAME} update                Update kiana only\n  {APP_NAME} update --all          Update kiana and all extensions\n  {APP_NAME} update --models       Refresh model catalogs only\n  {APP_NAME} update <source>       Update one package\n  {APP_NAME} update kiana             Update kiana only (self works as alias to kiana)\n\n",
             style.bold("Usage:"),
         ),
         PackageCommand::List => format!(
@@ -1224,6 +1225,7 @@ pub fn parse_package_command(args: &[String]) -> Option<PackageCommandOptions> {
     let mut conflicting_options: Option<String> = None;
     let mut source: Option<String> = None;
     let mut self_flag = false;
+    let mut native_update = crate::self_update::SelfUpdateOptions::default();
     let mut extensions_flag = false;
     let mut models_flag = false;
     let mut all_flag = false;
@@ -1256,6 +1258,42 @@ pub fn parse_package_command(args: &[String]) -> Option<PackageCommandOptions> {
             }
             index += 1;
             continue;
+        }
+        if command == PackageCommand::Update {
+            match argument.as_str() {
+                "--check" => native_update.check = true,
+                "--yes" => native_update.yes = true,
+                "--dry-run" => native_update.dry_run = true,
+                "--json" => native_update.json = true,
+                "--install-root" | "--manifest" => {
+                    if let Some(value) = rest
+                        .get(index + 1)
+                        .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    {
+                        let duplicate = if argument == "--install-root" {
+                            native_update.install_root.replace(value.into()).is_some()
+                        } else {
+                            native_update.manifest.replace(value.clone()).is_some()
+                        };
+                        if duplicate {
+                            conflicting_options.get_or_insert_with(|| {
+                                format!("{argument} can only be provided once")
+                            });
+                        }
+                        index += 1;
+                    } else {
+                        missing_option_value.get_or_insert_with(|| argument.clone());
+                    }
+                }
+                _ => {}
+            }
+            if matches!(
+                argument.as_str(),
+                "--check" | "--yes" | "--dry-run" | "--json" | "--install-root" | "--manifest"
+            ) {
+                index += 1;
+                continue;
+            }
         }
         if argument == "--extensions" {
             if command == PackageCommand::Update {
@@ -1437,8 +1475,28 @@ pub fn parse_package_command(args: &[String]) -> Option<PackageCommandOptions> {
         }
     }
 
+    if native_update.has_flags() {
+        if !self_flag || update_target != Some(UpdateTarget::SelfOnly) || force {
+            conflicting_options.get_or_insert_with(|| "Standalone update options require --self and cannot be combined with --force or other update targets".to_string());
+        }
+        for (conflict, message) in [
+            (
+                native_update.check && native_update.yes,
+                "--check cannot be combined with --yes",
+            ),
+            (
+                native_update.dry_run && native_update.yes,
+                "--dry-run cannot be combined with --yes",
+            ),
+        ] {
+            if conflict {
+                conflicting_options.get_or_insert_with(|| message.to_string());
+            }
+        }
+    }
     Some(PackageCommandOptions {
         command,
+        native_update,
         source,
         update_target,
         show_extensions_skipped_note,
@@ -2310,6 +2368,18 @@ async fn handle_config_command_inner(
 // handlePackageCommand
 // ---------------------------------------------------------------------------
 
+pub(crate) fn is_native_update(args: &[String]) -> bool {
+    parse_package_command(args).is_some_and(|options| routes_to_native(&options))
+}
+
+fn routes_to_native(options: &PackageCommandOptions) -> bool {
+    options.command == PackageCommand::Update
+        && (options.native_update.is_explicitly_native()
+            || (options.update_target == Some(UpdateTarget::SelfOnly)
+                && crate::install_context::process_install_root().is_some()
+                && !matches!(get_active_managed_install_root(), Ok(Some(_)) | Err(_))))
+}
+
 /// `handlePackageCommand(args, runtimeOptions)`：处理 `install`/`remove`/`uninstall`/
 /// `update`/`list`。
 ///
@@ -2372,6 +2442,39 @@ pub async fn handle_package_command(
     if let Some(conflicting_options) = &options.conflicting_options {
         output.write_line_stderr(&style.red(conflicting_options));
         output.write_line_stderr(&style.dim(&format!("Usage: {usage}")));
+        return PackageCommandOutcome::FAILED;
+    }
+
+    if routes_to_native(&options) {
+        if options.force {
+            output.write_line_stderr("--force is only supported for package-manager updates.");
+            return PackageCommandOutcome::FAILED;
+        }
+        let configured = if options.native_update.manifest.is_none() {
+            let settings = SettingsManager::create_with_policy_and_options(
+                &runtime.cwd,
+                &runtime.agent_dir,
+                kiana_config::settings::load_policy::SettingsLoadPolicy {
+                    read_only: true,
+                    ..Default::default()
+                },
+                SettingsManagerCreateOptions {
+                    project_trusted: Some(false),
+                },
+            );
+            settings.get_updates_settings().manifest_url
+        } else {
+            None
+        };
+        let exit_code =
+            crate::self_update::run(&options.native_update, configured.as_deref(), &output).await;
+        return PackageCommandOutcome {
+            handled: true,
+            exit_code,
+        };
+    }
+    if options.native_update.has_flags() {
+        output.write_line_stderr("Standalone update options require a standalone installation.");
         return PackageCommandOutcome::FAILED;
     }
 

@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kiana_coding_agent::doctor::{CheckStatus, collect_checks, exit_code, render_json_report};
+use kiana_coding_agent::doctor::{
+    CheckStatus, collect_config_checks, exit_code, render_json_report,
+};
 use kiana_config::logging::timestamp_now;
 use kiana_config::settings::ConfigLayerView;
 use kiana_config::settings::watch::{heartbeat_path, write_heartbeat};
@@ -262,8 +264,8 @@ fn doctor_rejects_unknown_arguments() {
     assert!(result.stderr.contains("Usage: kiana doctor [--help]"));
 }
 
-#[tokio::test]
-async fn doctor_reports_config_audit_warn() {
+#[test]
+fn doctor_reports_config_audit_warn() {
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
     let cwd = root.path().join("project");
@@ -273,7 +275,7 @@ async fn doctor_reports_config_audit_warn() {
     let audit = agent.join("audit");
     fs::write(&audit, "audit directory blocked").unwrap();
 
-    let checks = collect_checks(&agent, &cwd).await;
+    let checks = collect_config_checks(&agent);
     let check = checks
         .iter()
         .find(|check| check.name == "config.audit")
@@ -289,15 +291,15 @@ async fn doctor_reports_config_audit_warn() {
     );
 }
 
-#[tokio::test]
-async fn doctor_reports_missing_config_audit_as_ok() {
+#[test]
+fn doctor_reports_missing_config_audit_as_ok() {
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
     let cwd = root.path().join("project");
     fs::create_dir(&agent).unwrap();
     fs::create_dir(&cwd).unwrap();
 
-    let checks = collect_checks(&agent, &cwd).await;
+    let checks = collect_config_checks(&agent);
     let check = checks
         .iter()
         .find(|check| check.name == "config.audit")
@@ -324,11 +326,16 @@ fn doctor_json_reports_checks_and_respects_mode_priority() {
     assert_eq!(report["ok"], true);
     let checks = report["checks"].as_array().unwrap();
     assert_eq!(checks.len(), 13);
-    assert_eq!(checks[11]["name"], "config.audit");
-    assert_eq!(checks[11]["status"], "warn");
+    assert_eq!(checks[11]["name"], "updates");
+    assert_eq!(checks[12]["name"], "telemetry");
     assert_eq!(report["config"]["audit"]["status"], "warn");
-    assert_eq!(report["config"]["audit"]["detail"], checks[11]["detail"]);
-    assert_eq!(checks[12]["name"], "config.watch");
+    assert!(
+        report["config"]["audit"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("audit")
+    );
+    assert!(report["config"]["watch"]["status"].is_string());
 
     let env = run_doctor(&root, &["doctor", "--json", "--env"], "env-before-json");
     assert_eq!(env.code, 0, "{}", env.stderr);
@@ -353,11 +360,9 @@ fn doctor_reports_config_watch_from_heartbeat() {
         let result = run_doctor(&root, &["doctor", "--json"], name);
         assert_eq!(result.code, 0, "{name}: {}", result.stderr);
         let report = kiana_json::parse(&result.stdout).unwrap();
-        let check = &report["checks"][12];
-        assert_eq!(check["name"], "config.watch");
+        let check = &report["config"]["watch"];
         assert_eq!(check["status"], status, "{name}");
-        assert_eq!(report["config"]["watch"]["status"], status, "{name}");
-        assert_eq!(report["config"]["watch"]["detail"], check["detail"]);
+        assert!(check["detail"].is_string());
         report
     };
 
@@ -376,7 +381,7 @@ fn doctor_reports_config_watch_from_heartbeat() {
     write_heartbeat(&agent, past, past).unwrap();
     let stale = check_watch("watch-stale", "warn");
     assert_eq!(
-        stale["checks"][12]["hint"],
+        stale["config"]["watch"]["hint"],
         "start a session to refresh the config watcher"
     );
 }

@@ -1,0 +1,6 @@
+---
+source: crates/kiana-coding-agent/tests/self_update.rs
+assertion_line: 27
+expression: "String::from_utf8_lossy(&output.stdout)"
+---
+{"status":"update_available","currentVersion":"1.0.0","latestVersion":"1.0.1","error":null,"warnings":[]}

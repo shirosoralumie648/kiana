@@ -1,0 +1,6 @@
+---
+source: crates/kiana-coding-agent/tests/ops_status.rs
+assertion_line: 30
+expression: "snapshot(true).to_json().replace('\\\\', \"/\")"
+---
+{"version":"<version>","installMethod":"standalone","telemetry":{"enabled":false,"lastExportAt":null,"lastError":null,"disabledReason":"offline"},"updates":{"latestVersion":null,"lastCheckedAt":null,"dismissedVersion":null,"status":"offline"},"paths":{"agentDir":"agent","logPath":"agent/logs/kiana.log","sessionsDir":"agent/sessions"},"configFingerprint":"sha256:062ccf2c530d2d41216a74c572c7d856f8e0e3100f45d6fb98173740b66125c9","sessionId":null}

@@ -107,11 +107,18 @@ pub mod cron;
 pub mod doctor;
 pub mod git_tools;
 pub mod ide;
+pub mod install_context;
+pub mod install_telemetry;
 pub mod memory_cli;
 pub mod migrations;
+pub mod ops_status;
 pub mod package_manager_cli;
+pub mod protocol_cli;
 pub mod sdk_exports;
+pub mod self_update;
+pub mod sessions_cli;
 pub mod source_resolver;
+pub mod stats_cli;
 pub mod web;
 
 // `index.ts#main` / `MainOptions`。
@@ -121,3 +128,15 @@ pub use cli::setup::{CliExit, Output, Style, setup_cli};
 // `index.ts` 的全量 SDK 再导出面。
 // 上面的显式再导出（`main`/`MainOptions` 等）优先于这里的 glob，二者不会冲突。
 pub use crate::sdk_exports::*;
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    use sha2::{Digest, Sha256};
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("writing to a string succeeds");
+    }
+    hex
+}

@@ -132,7 +132,7 @@ use kiana_session::agent_session_runtime::{
 use kiana_session::agent_session_services::{
     AgentSessionRuntimeDiagnostic, BudgetOverrides, CreateAgentSessionFromServicesOptions,
     CreateAgentSessionServicesOptions, LoopGuardOverrides, SessionRuntimeExtensions,
-    create_agent_session_from_services_with_extensions, create_agent_session_services,
+    create_agent_session_from_services_with_continuity_default, create_agent_session_services,
 };
 use kiana_session::integrations::git::{
     SystemGitRunner, collect_git_status_snapshot, format_git_status_prompt,
@@ -248,6 +248,63 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
             Ok(code) => code,
             Err(exit) => exit.code,
         };
+    }
+    let output = Output::process();
+    match args.first().map(String::as_str) {
+        Some("sessions") if args.get(1).is_none_or(|arg| arg != "purge") => {
+            return crate::sessions_cli::run_read_only(
+                &args[1..],
+                &process_cwd(),
+                &get_agent_dir(),
+                &output,
+            );
+        }
+        Some("sessions") => {
+            let cwd = process_cwd();
+            let agent_dir = get_agent_dir();
+            let settings = SettingsManager::create_with_policy_and_options(
+                &cwd,
+                &agent_dir.to_string_lossy(),
+                SettingsLoadPolicy {
+                    read_only: true,
+                    ..SettingsLoadPolicy::default()
+                },
+                SettingsManagerCreateOptions::default(),
+            );
+            return crate::sessions_cli::purge(
+                &args[2..],
+                &agent_dir,
+                &settings,
+                &output,
+                &CancellationToken::new(),
+            );
+        }
+        Some("stats") => {
+            return match crate::stats_cli::run(
+                &args[1..],
+                &get_agent_dir(),
+                &output,
+                &CancellationToken::new(),
+            ) {
+                Ok(code) => code,
+                Err(exit) => exit.code,
+            };
+        }
+        Some("protocol") => return crate::protocol_cli::run(&args[1..], &get_agent_dir(), &output),
+        Some("update") if crate::package_manager_cli::is_native_update(&args) => {
+            return handle_package_command(
+                &args,
+                PackageCommandRuntimeOptions {
+                    cwd: process_cwd(),
+                    agent_dir: get_agent_dir().to_string_lossy().into_owned(),
+                    extension_factories: Vec::new(),
+                    output,
+                },
+            )
+            .await
+            .exit_code;
+        }
+        _ => {}
     }
     let code = match run_main(args, options).await {
         Ok(code) => code,
@@ -1168,6 +1225,21 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         return result;
     }
 
+    if !no_config {
+        crate::install_telemetry::report_install(Path::new(&agent_dir), &settings_manager, VERSION)
+            .await;
+        // Interactive startup already records this version on a fresh session. Record it
+        // before handing off so the legacy changelog hook cannot send a duplicate first-run ping.
+        if app_mode == AppMode::Interactive
+            && session.messages().is_empty()
+            && settings_manager
+                .get_last_changelog_version()
+                .is_none_or(|version| version.is_empty())
+        {
+            settings_manager.set_last_changelog_version(VERSION.to_owned());
+        }
+    }
+
     // 43. 分发。
     //
     // 三条分支的退出清理不同：Interactive 不接管 stdout；Print/Json 分支在返回前停止
@@ -1185,13 +1257,13 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                 InteractiveModeOptions {
                     migrated_providers: Some(migrations.migrated_auth_providers.clone()),
                     startup_diagnostics: Some(startup_diagnostics),
-                    doctor_checks: Some(
-                        crate::doctor::collect_checks(
-                            std::path::Path::new(&agent_dir),
-                            std::path::Path::new(&session_cwd),
-                        )
-                        .await,
-                    ),
+                    doctor_checks: Some({
+                        let agent = Path::new(&agent_dir);
+                        let mut checks =
+                            crate::doctor::collect_checks(agent, Path::new(&session_cwd)).await;
+                        checks.extend(crate::doctor::collect_config_checks(agent));
+                        checks
+                    }),
                     model_fallback_message,
                     auto_trust_on_reload_cwd,
                     initial_message: initial.initial_message,
@@ -2745,6 +2817,19 @@ fn integration_tool_factory(
 }
 
 /// TS `createRuntime` 函数体。
+/// 默认 continuity 策略：仅纯交互模式启用 `checkpoints_only`，headless/serve/help/list-models 保持关闭。
+pub fn default_interactive_continuity(
+    app_mode: AppMode,
+    serve: bool,
+    help: bool,
+    has_list_models: bool,
+    agent_dir: &Path,
+) -> Option<kiana_session::continuity::ContinuityOptions> {
+    (app_mode == AppMode::Interactive && !serve && !help && !has_list_models).then(|| {
+        kiana_session::continuity::ContinuityOptions::checkpoints_only(agent_dir.join("continuity"))
+    })
+}
+
 async fn create_runtime_factory(
     options: CreateAgentSessionRuntimeFactoryOptions,
     captures: CreateRuntimeCaptures,
@@ -3275,7 +3360,14 @@ async fn create_runtime_factory(
     } else {
         None
     };
-    let created = create_agent_session_from_services_with_extensions(
+    let continuity_default = default_interactive_continuity(
+        captures.app_mode,
+        captures.parsed.serve,
+        captures.parsed.help,
+        captures.parsed.list_models.is_some(),
+        Path::new(&agent_dir),
+    );
+    let created = create_agent_session_from_services_with_continuity_default(
         CreateAgentSessionFromServicesOptions {
             services,
             session_manager,
@@ -3309,6 +3401,7 @@ async fn create_runtime_factory(
             ide_runtime: Some(ide_runtime),
             git_status_snapshot,
         },
+        continuity_default,
     )
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;

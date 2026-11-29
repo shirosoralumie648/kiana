@@ -124,7 +124,7 @@ jobs:
           BIN_DIR="target/${TARGET}/release"
           STAGE="dist/kiana-${TAG}-${PLATFORM}"
           mkdir -p "$STAGE"
-          cp "$BIN_DIR/kiana" "$BIN_DIR/kiana-rpc" "$STAGE/"
+          cp "$BIN_DIR/kiana" "$BIN_DIR/kiana-rpc" crates/kiana-coding-agent/CHANGELOG.md "$STAGE/"
           chmod +x "$STAGE/kiana" "$STAGE/kiana-rpc"
           # profile.release already sets strip = true; strip explicitly as well so
           # the published artifacts stay stripped if that profile ever changes.
@@ -144,6 +144,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
           Copy-Item "target/${env:TARGET}/release/kiana.exe" "dist/$stage/kiana.exe"
           Copy-Item "target/${env:TARGET}/release/kiana-rpc.exe" "dist/$stage/kiana-rpc.exe"
+          Copy-Item "crates/kiana-coding-agent/CHANGELOG.md" "dist/$stage/CHANGELOG.md"
           # profile.release sets strip = true; MSVC runners have no GNU strip, so
           # there is no extra strip step here.
           Push-Location dist
@@ -167,6 +168,9 @@ jobs:
       # softprops/action-gh-release creates/updates the release with GITHUB_TOKEN.
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - name: Download all platform archives
         uses: actions/download-artifact@v4
         with:
@@ -182,6 +186,26 @@ jobs:
           # output of `shasum -a 256` / `Get-FileHash` with the matching line.
           sha256sum kiana-*.tar.gz kiana-*.zip > SHA256SUMS
           cat SHA256SUMS
+      - name: Build and verify release manifest
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cp crates/kiana-coding-agent/CHANGELOG.md dist/CHANGELOG.md
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path("dist")
+          artifacts = {}
+          for line in (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+              digest, name = line.split()
+              artifacts[name] = digest
+          manifest = {"schemaVersion": 1, "version": os.environ["TAG"], "artifacts": artifacts}
+          (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PYTHON
+          python3 scripts/check_release_artifacts.py dist
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
@@ -195,3 +219,5 @@ jobs:
             dist/kiana-*.tar.gz
             dist/kiana-*.zip
             dist/SHA256SUMS
+            dist/manifest.json
+            dist/CHANGELOG.md

@@ -1,0 +1,11 @@
+---
+source: crates/kiana-coding-agent/tests/doctor_updates.rs
+assertion_line: 30
+expression: "checks.iter().map(|check|\nformat!(\"{} {}\\n{}\", check.status.label(), check.detail,\ncheck.hint.as_deref().unwrap_or(\"\"))).collect::<Vec<_>>().join(\"\\n\")"
+---
+OK current 1.0.0; latest 1.0.1
+
+WARN current 1.0.0; version check failed: HTTP 500
+check your network connection and try again
+FAIL install directory is not writable: locked
+check the install directory permissions or ask the package manager to update Kiana

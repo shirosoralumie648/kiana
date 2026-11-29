@@ -15,7 +15,10 @@ Commands:
   kiana auth <command>            Print credentials or check provider readiness
   kiana mcp <command>             Manage MCP servers
   kiana memory <command>          Show, edit, and rebuild persistent memory
-  kiana <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory
+  kiana sessions <command>        List, diagnose, repair, or purge sessions
+  kiana stats                     Show session activity and usage statistics
+  kiana protocol migrate          Migrate or roll back host event logs
+  kiana <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol
 
 Options:
   --provider <name>              Provider to search for --model (requires --model)

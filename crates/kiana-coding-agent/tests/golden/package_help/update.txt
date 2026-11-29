@@ -5,6 +5,12 @@ Update kiana, installed packages, or model catalogs.
 
 Options:
   --self                  Update kiana only (default when no target is given)
+  --check                 Check for a standalone update (exit 10 if available)
+  --yes                   Apply a standalone update without prompting
+  --dry-run               Preview a standalone update without writing
+  --json                  Print standalone update results as JSON
+  --install-root <path>   Override the standalone install root
+  --manifest <location>   Override the release manifest (path or URL)
   --extensions            Update installed packages only
   --models                Refresh model catalogs only
   --all                   Update kiana and installed packages
