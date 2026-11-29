@@ -171,6 +171,7 @@ pub mod markdown;
 pub mod native;
 pub mod oklab;
 pub mod program_status;
+pub mod sanitizer;
 pub mod stdin;
 pub mod terminal;
 pub mod terminal_colors;

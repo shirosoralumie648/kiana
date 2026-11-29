@@ -39,7 +39,9 @@ pub mod builtin;
 pub mod expand;
 pub mod substitute;
 
-pub use builtin::builtin_prompt_templates;
+pub use builtin::{
+    builtin_prompt_templates, builtin_prompt_templates_for_dir, init_prompt_for_dir, review_prompt,
+};
 
 use kiana_core::diagnostics::ResourceDiagnostic;
 use kiana_core::frontmatter::parse_frontmatter;

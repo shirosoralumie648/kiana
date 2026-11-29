@@ -1,0 +1,8 @@
+---
+source: crates/kiana-ui-kit/tests/diff_golden.rs
+expression: output
+---
+<ESC>[38;2;234;127;129m-alpha <ESC>[7mold<ESC>[27m tail<ESC>[39m
+<ESC>[38;2;234;127;129m-beta <ESC>[7mbefore<ESC>[27m tail<ESC>[39m
+<ESC>[38;2;104;183;141m+alpha <ESC>[7mnew<ESC>[27m tail<ESC>[39m
+<ESC>[38;2;104;183;141m+beta <ESC>[7mafter<ESC>[27m tail<ESC>[39m

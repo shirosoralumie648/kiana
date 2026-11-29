@@ -1235,6 +1235,122 @@ pub struct ThemeInfo {
     pub path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeSource {
+    Builtin,
+    Custom(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableTheme {
+    pub name: String,
+    pub source: ThemeSource,
+}
+
+impl AvailableTheme {
+    /// Resolve a selectable theme without changing the currently applied theme.
+    pub fn resolve(&self, mode: Option<TerminalColorMode>) -> Result<Arc<Theme>, ThemeError> {
+        match &self.source {
+            ThemeSource::Builtin if self.name == SYSTEM_THEME_NAME => {
+                create_system_theme(mode).map(Arc::new)
+            }
+            ThemeSource::Builtin => {
+                let theme = builtin_themes()
+                    .get(&self.name)
+                    .ok_or_else(|| ThemeError::new(format!("Theme not found: {}", self.name)))?;
+                create_theme(theme, mode, None).map(Arc::new)
+            }
+            ThemeSource::Custom(path) => load_custom_theme(path, mode, true),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemePathDiagnostic {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableThemes {
+    pub themes: Vec<AvailableTheme>,
+    pub diagnostics: Vec<ThemePathDiagnostic>,
+}
+
+/// List builtins and custom themes from the configured files or directories.
+/// Builtins and earlier paths take precedence when names repeat.
+pub fn list_available_themes(theme_paths: &[PathBuf]) -> AvailableThemes {
+    let mut result = AvailableThemes {
+        themes: ["dark", "light", SYSTEM_THEME_NAME]
+            .into_iter()
+            .map(|name| AvailableTheme {
+                name: name.to_string(),
+                source: ThemeSource::Builtin,
+            })
+            .collect(),
+        diagnostics: Vec::new(),
+    };
+    let mut seen: HashSet<_> = result
+        .themes
+        .iter()
+        .map(|theme| theme.name.clone())
+        .collect();
+    for path in theme_paths {
+        let mut files = Vec::new();
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => match std::fs::read_dir(path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => {
+                                let path = entry.path();
+                                if path.extension().is_some_and(|ext| ext == "json") {
+                                    files.push(path);
+                                }
+                            }
+                            Err(error) => result.add_diagnostic(path, error),
+                        }
+                    }
+                    files.sort();
+                }
+                Err(error) => result.add_diagnostic(path, error),
+            },
+            Ok(metadata) if metadata.is_file() => files.push(path.clone()),
+            Ok(_) => result.add_diagnostic(path, "expected a theme file or directory"),
+            Err(error) => result.add_diagnostic(path, error),
+        }
+        for file in files {
+            let theme = match load_custom_theme(&file, None, true) {
+                Ok(theme) => theme,
+                Err(error) => {
+                    result.add_diagnostic(&file, error);
+                    continue;
+                }
+            };
+            let Some(name) = theme.name().filter(|name| !name.is_empty()) else {
+                result.add_diagnostic(&file, "theme name is empty");
+                continue;
+            };
+            if seen.insert(name.to_string()) {
+                result.themes.push(AvailableTheme {
+                    name: name.to_string(),
+                    source: ThemeSource::Custom(file),
+                });
+            }
+        }
+    }
+    result
+}
+
+impl AvailableThemes {
+    fn add_diagnostic(&mut self, path: &Path, error: impl std::fmt::Display) {
+        self.diagnostics.push(ThemePathDiagnostic {
+            path: path.to_path_buf(),
+            message: format!("themePaths: {error}"),
+        });
+    }
+}
+
 /// TS: `getAvailableThemes()`。
 ///
 /// 等价于 [`get_available_themes_with_paths`] 的 name 列（包括同样的 panic 行为）。
@@ -1460,15 +1576,51 @@ fn node_error_code_and_description(error: &std::io::Error) -> Option<(&'static s
 ///
 /// 非 BMP 字符作为非法 token 时，V8 的消息里是单独的高代理项（如 `'\ud83d'`）；这里用
 /// U+FFFD 表示。Node 把该消息写成 UTF-8 时同样编码成 EF BF BD，因此输出逐字节一致（当前稳定契约）。
-fn parse_theme_json_content(label: &str, content: &str) -> Result<ThemeJson, ThemeError> {
+fn parse_theme_document(label: &str, content: &str) -> Result<serde_json::Value, ThemeError> {
     let content = kiana_core::text::strip_bom(content);
-    let json = kiana_json::js_parse::parse(&content).map_err(|error| {
+    kiana_json::js_parse::parse(&content).map_err(|error| {
         ThemeError::new(format!(
             "Failed to parse theme {label}: SyntaxError: {}",
             error.message
         ))
-    })?;
-    parse_theme_json(label, &json)
+    })
+}
+
+#[cfg(test)]
+fn parse_theme_json_content(label: &str, content: &str) -> Result<ThemeJson, ThemeError> {
+    parse_theme_json(label, &parse_theme_document(label, content)?)
+}
+
+fn parse_custom_theme(label: &str, content: &str, validate: bool) -> Result<ThemeJson, ThemeError> {
+    static DARK_PALETTE: OnceLock<IndexMap<ThemeToken, ThemeColorValue>> = OnceLock::new();
+    let mut document = parse_theme_document(label, content)?;
+    if let Some(colors) = document
+        .get_mut("colors")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let defaults = DARK_PALETTE.get_or_init(|| {
+            resolve_theme_colors_for_create(&builtin_themes()["dark"].raw)
+                .expect("the builtin dark palette resolves")
+        });
+        for (token, descriptor) in ThemeToken::ALL.iter().zip(THEME_TOKENS) {
+            // Explicit token fallbacks continue to use the custom palette.
+            if descriptor.fallback.is_none()
+                && !colors.contains_key(token.as_str())
+                && let Some(color) = defaults.get(token)
+            {
+                let value = match color {
+                    ThemeColorValue::Str(value) => serde_json::Value::String(value.clone()),
+                    ThemeColorValue::Index(index) => serde_json::Value::from(*index),
+                };
+                colors.insert(token.as_str().to_string(), value);
+            }
+        }
+    }
+    if validate {
+        crate::theme_schema::validate_theme_json(label, &document)
+    } else {
+        parse_theme_json(label, &document)
+    }
 }
 
 /// TS: `loadThemeJson(name)` —— 内置 → 已注册（有/无 sourcePath）→ 自定义目录。
@@ -1496,7 +1648,7 @@ fn load_theme_json(name: &str) -> Result<ThemeJson, ThemeError> {
     if let Some(theme) = registered {
         if let Some(source_path) = theme.source_path().map(Path::to_path_buf) {
             let content = read_theme_file_text(&source_path)?;
-            return parse_theme_json_content(&source_path.to_string_lossy(), &content);
+            return parse_custom_theme(&source_path.to_string_lossy(), &content, false);
         }
         return Err(ThemeError::new(format!(
             "Theme \"{name}\" does not have a source path for export"
@@ -1508,7 +1660,7 @@ fn load_theme_json(name: &str) -> Result<ThemeJson, ThemeError> {
         return Err(ThemeError::new(format!("Theme not found: {name}")));
     }
     let content = read_theme_file_text(&theme_path)?;
-    parse_theme_json_content(name, &content)
+    parse_custom_theme(name, &content, false)
 }
 
 /// TS: `createTheme(themeJson, mode?, sourcePath?)`。
@@ -1585,8 +1737,23 @@ pub fn load_theme_from_path(
     theme_path: &Path,
     mode: Option<TerminalColorMode>,
 ) -> Result<Arc<Theme>, ThemeError> {
+    load_custom_theme(theme_path, mode, false)
+}
+
+fn load_custom_theme(
+    theme_path: &Path,
+    mode: Option<TerminalColorMode>,
+    validate: bool,
+) -> Result<Arc<Theme>, ThemeError> {
+    if validate
+        && !std::fs::metadata(theme_path)
+            .map_err(|error| node_fs_read_error(theme_path, &error))?
+            .is_file()
+    {
+        return Err(ThemeError::new("expected a regular theme file"));
+    }
     let content = read_theme_file_text(theme_path)?;
-    let theme_json = parse_theme_json_content(&theme_path.to_string_lossy(), &content)?;
+    let theme_json = parse_custom_theme(&theme_path.to_string_lossy(), &content, validate)?;
     Ok(Arc::new(create_theme(
         &theme_json,
         mode,

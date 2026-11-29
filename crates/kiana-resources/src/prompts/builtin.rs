@@ -1,46 +1,91 @@
-//! 提供随程序分发的提示模板。会话把它们放在已加载的模板之后，同名时优先使用已加载的版本。
+//! Prompt templates shipped with Kiana. User templates with the same name take precedence.
+
+use std::path::Path;
 
 use kiana_core::source_info::{SyntheticSourceInfoOptions, create_synthetic_source_info};
 
 use super::PromptTemplate;
+use super::substitute::substitute_args;
 
-const INIT_PROMPT: &str = r#"Please analyze this codebase and create an AGENTS.md file, which will be given to future instances of Kiana to operate in this repository.
+const INIT_PROMPT: &str = include_str!("builtin/init.md");
+const REVIEW_PROMPT: &str = include_str!("builtin/review.md");
+const REVIEW_LIST: &str =
+    "Run `gh pr list` to show open pull requests and ask which one to review.";
+const REVIEW_SELECT: &str = "Identify the requested pull request, then use `gh pr view <selector>` and `gh pr diff <selector>` for metadata and changes. Ask for clarification if the selector is ambiguous.";
+const REVIEW_NUMBER: &str =
+    "Run `gh pr view $ARGUMENTS` for metadata and `gh pr diff $ARGUMENTS` for changes.";
 
-What to add:
-1. Commands that will be commonly used, such as how to build, lint, and run tests. Include the necessary commands to develop in this codebase, such as how to run a single test.
-2. High-level code architecture and structure so that future instances can be productive more quickly. Focus on the "big picture" architecture that requires reading multiple files to understand.
+fn init_template(cwd: &Path) -> String {
+    let task = if cwd.join("AGENTS.md").is_file() {
+        "improve the existing AGENTS.md file, preserving guidance that still applies"
+    } else {
+        "draft an AGENTS.md file"
+    };
+    INIT_PROMPT.replace("{{task}}", task)
+}
 
-Usage notes:
-- If there's already an AGENTS.md, suggest improvements to it.
-- When you make the initial AGENTS.md, do not repeat yourself and do not include obvious instructions like "Provide helpful error messages to users", "Write unit tests for all new utilities", "Never include sensitive information (API keys, tokens) in code or commits".
-- Avoid listing every component or file structure that can be easily discovered.
-- Don't include generic development practices.
-- If there are Cursor rules (in .cursor/rules/ or .cursorrules) or Copilot rules (in .github/copilot-instructions.md), make sure to include the important parts.
-- If there is a README.md, make sure to include the important parts.
-- Do not make up information such as "Common Development Tasks", "Tips for Development", "Support and Documentation" unless this is expressly included in other files that you read.
-- Be sure to prefix the file with the following text:
+/// Expand the init prompt for a repository without modifying its guidance files.
+pub fn init_prompt_for_dir(cwd: &Path, args: &str) -> String {
+    substitute_args(&init_template(cwd), &[args.to_owned()])
+}
 
-```markdown
-# AGENTS.md
+/// Expand read-only review instructions, with commands for a numeric PR selector.
+pub fn review_prompt(args: &str) -> String {
+    let selector = args.trim();
+    let workflow = if selector.is_empty() {
+        REVIEW_LIST
+    } else if selector.bytes().all(|byte| byte.is_ascii_digit()) {
+        REVIEW_NUMBER
+    } else {
+        REVIEW_SELECT
+    };
+    // Substitute the raw text once. Only a decimal selector can enter command examples.
+    let workflow = substitute_args(workflow, &[selector.to_owned()]);
+    substitute_args(
+        &REVIEW_PROMPT.replace("{{workflow}}", &workflow),
+        &[args.to_owned()],
+    )
+}
 
-This file provides guidance to Kiana (and other coding agents) when working with code in this repository.
-```"#;
-
-/// 返回内置模板及其合成来源信息，无需读取磁盘。
+/// Return builtin templates using the process working directory.
 pub fn builtin_prompt_templates() -> Vec<PromptTemplate> {
-    let path = "builtin:init";
-    vec![PromptTemplate {
-        name: "init".to_string(),
-        description: "Initialize an AGENTS.md file with codebase documentation".to_string(),
-        argument_hint: None,
-        content: INIT_PROMPT.to_string(),
-        source_info: create_synthetic_source_info(
-            path,
-            SyntheticSourceInfoOptions {
-                source: "builtin".to_string(),
-                ..Default::default()
-            },
+    let cwd = std::env::current_dir().unwrap_or_default();
+    builtin_prompt_templates_for_dir(&cwd)
+}
+
+/// Return builtin templates for hosts that track a workspace directory explicitly.
+pub fn builtin_prompt_templates_for_dir(cwd: &Path) -> Vec<PromptTemplate> {
+    [
+        (
+            "init",
+            "Initialize an AGENTS.md file with codebase documentation",
+            None,
+            init_template(cwd),
         ),
-        file_path: path.to_string(),
-    }]
+        (
+            "review",
+            "Review a pull request or local code changes",
+            Some("[pull request]"),
+            REVIEW_PROMPT.replace("{{workflow}}", REVIEW_SELECT),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, description, argument_hint, content)| {
+        let path = format!("builtin:{name}");
+        PromptTemplate {
+            name: name.to_string(),
+            description: description.to_string(),
+            argument_hint: argument_hint.map(str::to_string),
+            content,
+            source_info: create_synthetic_source_info(
+                &path,
+                SyntheticSourceInfoOptions {
+                    source: "builtin".to_string(),
+                    ..Default::default()
+                },
+            ),
+            file_path: path,
+        }
+    })
+    .collect()
 }

@@ -120,8 +120,9 @@
 //! - 括号粘贴只收到开始序列 `ESC[200~`、没有结束序列 `ESC[201~` 时，`is_in_paste` 会保持
 //!   为真，后续输入全部并入粘贴缓冲，直到结束序列到达。
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -152,6 +153,43 @@ use crate::tui::{
     CURSOR_MARKER, Component, Focusable, NoopTimer, Timer, TuiMouseButton, TuiMouseEvent,
     TuiMouseEventResult, TuiMouseEventType, monotonic_clock, render_fake_cursor,
 };
+
+pub mod paste_store;
+
+pub use paste_store::PasteStore;
+
+/// Collapse a paste when either threshold is exceeded. Characters are counted in UTF-16 units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteCollapseConfig {
+    pub enabled: bool,
+    pub max_lines: i64,
+    pub max_chars: u64,
+}
+
+impl Default for PasteCollapseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_lines: 10,
+            max_chars: 1000,
+        }
+    }
+}
+
+/// Image data corresponding to an editor attachment marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorImageAttachment {
+    pub mime_type: String,
+    pub data: String,
+}
+
+pub type EditorImageSubmitCallback = Box<dyn FnMut(&str, &[EditorImageAttachment])>;
+
+#[derive(Debug, Clone)]
+enum PasteContent {
+    Inline(String),
+    Stored { store: Rc<PasteStore>, key: String },
+}
 
 // ============================================================================
 // UTF-16 辅助（JS `string.length` / `slice` / `indexOf` 语义）
@@ -622,11 +660,13 @@ pub struct EditorState {
 }
 
 /// 撤销快照：编辑器文本 + paste registry。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct EditorSnapshot {
     state: EditorState,
-    pastes: BTreeMap<u64, String>,
+    pastes: BTreeMap<u64, PasteContent>,
     paste_counter: u64,
+    images: BTreeMap<u64, Rc<EditorImageAttachment>>,
+    image_counter: u64,
 }
 
 /// 一条布局行（TS `LayoutLine`）。
@@ -899,8 +939,13 @@ pub struct Editor {
     autocomplete_request_id: u64,
 
     // --- paste 跟踪 ---
-    pastes: BTreeMap<u64, String>,
+    pastes: BTreeMap<u64, PasteContent>,
     paste_counter: u64,
+    paste_collapse: PasteCollapseConfig,
+    paste_store: Option<Rc<PasteStore>>,
+    images: BTreeMap<u64, Rc<EditorImageAttachment>>,
+    image_counter: u64,
+    on_submit_with_images: Option<EditorImageSubmitCallback>,
 
     // --- 括号粘贴缓冲 ---
     paste_buffer: String,
@@ -1005,6 +1050,11 @@ impl Editor {
             autocomplete_request_id: 0,
             pastes: BTreeMap::new(),
             paste_counter: 0,
+            paste_collapse: PasteCollapseConfig::default(),
+            paste_store: None,
+            images: BTreeMap::new(),
+            image_counter: 0,
+            on_submit_with_images: None,
             paste_buffer: String::new(),
             is_in_paste: false,
             history: Vec::new(),
@@ -1158,6 +1208,85 @@ impl Editor {
     /// 时可见（见模块文档第 7 条）。
     pub fn get_expanded_text(&self) -> String {
         self.expand_paste_markers(&self.get_text())
+    }
+
+    /// Apply paste thresholds and return a diagnostic when a limit was clamped.
+    pub fn set_paste_collapse_config(
+        &mut self,
+        mut config: PasteCollapseConfig,
+    ) -> Option<&'static str> {
+        let diagnostic = if config.max_lines <= 0 {
+            Some("ui.paste.maxLines must be positive; using 1")
+        } else if config.max_chars == 0 {
+            Some("ui.paste.maxChars must be positive; using 1")
+        } else {
+            None
+        };
+        config.max_lines = config.max_lines.max(1);
+        config.max_chars = config.max_chars.max(1);
+        self.paste_collapse = config;
+        diagnostic
+    }
+
+    /// Set the store for future collapsed pastes. Existing markers keep their own store.
+    pub fn set_paste_store(&mut self, store: Option<Rc<PasteStore>>) {
+        self.paste_store = store;
+    }
+
+    /// Look up a persistent key to save alongside a draft's display text.
+    pub fn stored_paste_key(&self, id: u64) -> Option<&str> {
+        match self.pastes.get(&id)? {
+            PasteContent::Stored { key, .. } => Some(key),
+            PasteContent::Inline(_) => None,
+        }
+    }
+
+    /// Reassociate a paste marker with a saved content key after restoring a draft.
+    pub fn register_stored_paste(&mut self, id: u64, key: String) -> bool {
+        let Some(store) = self.paste_store.clone() else {
+            return false;
+        };
+        if id == 0 || id == u64::MAX || self.pastes.contains_key(&id) {
+            return false;
+        }
+        self.pastes.insert(id, PasteContent::Stored { store, key });
+        self.paste_counter = self.paste_counter.max(id);
+        true
+    }
+
+    /// Insert an attachment marker as one undoable edit and return its identifier.
+    pub fn insert_image_attachment(&mut self, attachment: EditorImageAttachment) -> u64 {
+        self.cancel_autocomplete();
+        self.exit_history_browsing();
+        self.last_action = None;
+        self.push_undo_snapshot();
+        self.image_counter += 1;
+        let id = self.image_counter;
+        self.images.insert(id, Rc::new(attachment));
+        self.insert_text_at_cursor_internal(&format!("[Image #{id}]"));
+        id
+    }
+
+    /// Return registered images whose markers are still present, in insertion order.
+    pub fn get_image_attachments(&self) -> Vec<EditorImageAttachment> {
+        static IMAGE_MARKER: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\[Image #([1-9][0-9]*)\]").expect("image marker regex"));
+        if self.images.is_empty() {
+            return Vec::new();
+        }
+        let text = self.get_text();
+        let ids: BTreeSet<_> = IMAGE_MARKER
+            .captures_iter(&text)
+            .filter_map(|capture| capture[1].parse::<u64>().ok())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.images.get(&id).map(|image| image.as_ref().clone()))
+            .collect()
+    }
+
+    /// Install an attachment-aware submit callback in place of the text-only callback.
+    pub fn set_on_submit_with_images(&mut self, callback: Option<EditorImageSubmitCallback>) {
+        self.on_submit_with_images = callback;
     }
 
     /// 行副本（`getLines()`）；修改返回值不影响编辑器。
@@ -1350,6 +1479,8 @@ impl Editor {
         }
         self.pastes.clear();
         self.paste_counter = 0;
+        self.images.clear();
+        self.image_counter = 0;
         self.set_text_internal(&normalized, CursorPlacement::End);
     }
 
@@ -2428,6 +2559,10 @@ impl Editor {
         self.cancel_autocomplete();
         let result = trim_js(&self.expand_paste_markers(&self.state.lines.join("\n"))).to_string();
 
+        let images = self
+            .on_submit_with_images
+            .as_ref()
+            .map(|_| self.get_image_attachments());
         self.state = EditorState {
             lines: vec![String::new()],
             cursor_line: 0,
@@ -2435,13 +2570,17 @@ impl Editor {
         };
         self.pastes.clear();
         self.paste_counter = 0;
+        self.images.clear();
+        self.image_counter = 0;
         self.exit_history_browsing();
         self.scroll_offset = 0;
         self.undo_stack.clear();
         self.last_action = None;
 
         self.emit_change();
-        if let Some(callback) = &mut self.on_submit {
+        if let (Some(callback), Some(images)) = (&mut self.on_submit_with_images, images) {
+            callback(&result, &images);
+        } else if let Some(callback) = &mut self.on_submit {
             callback(&result);
         }
     }
@@ -2523,20 +2662,34 @@ impl Editor {
             }
         }
 
-        let pasted_lines: Vec<&str> = filtered_text.split('\n').collect();
-        let total_chars = utf16_len(&filtered_text);
-        if pasted_lines.len() > 10 || total_chars > 1000 {
-            self.paste_counter += 1;
-            let paste_id = self.paste_counter;
-            self.pastes.insert(paste_id, filtered_text.clone());
-
-            let marker = if pasted_lines.len() > 10 {
-                format!("[paste #{paste_id} +{} lines]", pasted_lines.len())
-            } else {
-                format!("[paste #{paste_id} {total_chars} chars]")
-            };
-            self.insert_text_at_cursor_internal(&marker);
-            return;
+        let config = self.paste_collapse;
+        if config.enabled {
+            let lines = filtered_text.split('\n').count();
+            let chars = utf16_len(&filtered_text);
+            let over_line_limit = lines as u64 > config.max_lines as u64;
+            if over_line_limit || chars as u64 > config.max_chars {
+                let Some(next_id) = self.paste_counter.checked_add(1) else {
+                    self.insert_text_at_cursor_internal(&filtered_text);
+                    return;
+                };
+                self.paste_counter = next_id;
+                let paste_id = self.paste_counter;
+                let marker = if over_line_limit {
+                    format!("[paste #{paste_id} +{lines} lines]")
+                } else {
+                    format!("[paste #{paste_id} {chars} chars]")
+                };
+                let content = match &self.paste_store {
+                    Some(store) => PasteContent::Stored {
+                        store: Rc::clone(store),
+                        key: store.store(&filtered_text),
+                    },
+                    None => PasteContent::Inline(filtered_text),
+                };
+                self.pastes.insert(paste_id, content);
+                self.insert_text_at_cursor_internal(&marker);
+                return;
+            }
         }
 
         self.insert_text_at_cursor_internal(&filtered_text);
@@ -2554,8 +2707,20 @@ impl Editor {
             let Ok(regex) = Regex::new(&pattern) else {
                 continue;
             };
+            if !regex.is_match(&result) {
+                continue;
+            }
+            let content = match paste_content {
+                PasteContent::Inline(content) => Cow::Borrowed(content.as_str()),
+                PasteContent::Stored { store, key } => {
+                    let Some(content) = store.read(key) else {
+                        continue;
+                    };
+                    Cow::Owned(content)
+                }
+            };
             result = regex
-                .replace_all(&result, regex::NoExpand(paste_content))
+                .replace_all(&result, regex::NoExpand(&content))
                 .into_owned();
         }
         result
@@ -3679,6 +3844,8 @@ impl Editor {
             state: self.state.clone(),
             pastes: self.pastes.clone(),
             paste_counter: self.paste_counter,
+            images: self.images.clone(),
+            image_counter: self.image_counter,
         };
         self.undo_stack.push(&snapshot);
     }
@@ -3695,6 +3862,8 @@ impl Editor {
         self.state = snapshot.state;
         self.pastes = snapshot.pastes;
         self.paste_counter = snapshot.paste_counter;
+        self.images = snapshot.images;
+        self.image_counter = snapshot.image_counter;
         self.last_action = None;
         self.preferred_visual_col = None;
         self.emit_change();

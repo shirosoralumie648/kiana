@@ -345,16 +345,9 @@ pub fn node_set_timeout_ms(ms: f64) -> u64 {
 pub fn format_terminal_notification(title: &str, body: &str) -> String {
     format!(
         "\x1b]9;{}: {}\x07",
-        strip_terminal_control(title),
-        strip_terminal_control(body)
+        crate::sanitizer::sanitize_single_line(title),
+        crate::sanitizer::sanitize_single_line(body)
     )
-}
-
-/// 去掉 C0/C1 控制字符（含 `ESC` 与 `BEL`），保留其余字符。
-fn strip_terminal_control(text: &str) -> String {
-    text.chars()
-        .filter(|character| !character.is_control())
-        .collect()
 }
 
 /// stdout 写入钩子：接管时写 stderr，未接管时写真实 stdout。
@@ -1390,6 +1383,15 @@ impl ProcessTerminal {
     }
 }
 
+impl Drop for ProcessTerminal {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.input_handler.is_some() {
+            crate::terminal_colors::Terminal::stop(self);
+            let _ = crate::sanitizer::restore_terminal(&mut self.output);
+        }
+    }
+}
+
 impl crate::terminal_colors::Terminal for ProcessTerminal {
     fn poll_input(&mut self) -> bool {
         ProcessTerminal::poll_input(self)
@@ -1521,6 +1523,7 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
             let _ = self.output.write_all(sequence.as_bytes());
             let _ = self.output.flush();
         }
+        self.set_raw_mode(self.was_raw);
     }
 
     fn drain_input(
@@ -1675,6 +1678,7 @@ impl crate::terminal_colors::Terminal for ProcessTerminal {
 
     fn set_title(&mut self, title: &str) {
         // OSC 0;title BEL - set terminal window title.
+        let title = crate::sanitizer::sanitize_single_line(title);
         self.write_raw(&format!("\x1b]0;{title}\x07"));
     }
 

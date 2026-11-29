@@ -25,6 +25,7 @@
 
 use std::sync::Arc;
 
+use crate::sanitizer::{SanitizeOptions, sanitize};
 use crate::text::{
     apply_background_to_line, flatten_lines, trim_js, visible_width, wrap_text_with_ansi,
 };
@@ -48,6 +49,7 @@ pub struct Text {
     padding_y: usize,
     /// 自定义背景函数；`None` 时用空格补到整宽。
     custom_bg_fn: Option<StyleFn>,
+    sanitizer: Option<SanitizeOptions>,
     /// 上次渲染的原文，与 `cached_width`、`cached_lines` 一起构成缓存。
     cached_text: Option<String>,
     /// 上次渲染的宽度。
@@ -93,10 +95,18 @@ impl Text {
             padding_x,
             padding_y,
             custom_bg_fn,
+            sanitizer: None,
             cached_text: None,
             cached_width: None,
             cached_lines: None,
         }
+    }
+
+    /// Sanitize the source of a text component before wrapping and applying UI styling.
+    pub fn with_sanitizer(mut self, options: SanitizeOptions) -> Self {
+        self.sanitizer = Some(options);
+        self.invalidate();
+        self
     }
 
     /// `setText(text)`。
@@ -149,8 +159,11 @@ impl Component for Text {
             return lines.clone();
         }
 
+        let sanitized = self.sanitizer.map(|options| sanitize(&self.text, options));
+        let text = sanitized.as_deref().unwrap_or(&self.text);
+
         // 没有实际文本时什么都不渲染（返回空数组，而不是 [""]）。
-        if self.text.is_empty() || trim_js(&self.text).is_empty() {
+        if text.is_empty() || trim_js(text).is_empty() {
             self.cached_text = Some(self.text.clone());
             self.cached_width = Some(width);
             self.cached_lines = Some(Vec::new());
@@ -158,7 +171,7 @@ impl Component for Text {
         }
 
         // tab → 3 个空格。
-        let normalized_text = self.text.replace('\t', "   ");
+        let normalized_text = text.replace('\t', "   ");
 
         // 宽度不足时收窄左右留白，保证内容与留白放得下。
         let padding_x = self.padding_x.min(width.saturating_sub(1) / 2);

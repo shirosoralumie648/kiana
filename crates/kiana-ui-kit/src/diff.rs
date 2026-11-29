@@ -108,6 +108,437 @@ pub struct RenderDiffOptions {
     pub file_path: Option<String>,
 }
 
+#[path = "diff_word.rs"]
+mod diff_word;
+
+use std::ops::Range;
+
+use kiana_tui::sanitizer::{SanitizeOptions, is_bidi_control, sanitize};
+
+/// Options for numbered and unified diffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigurableDiffOptions {
+    pub file_path: Option<String>,
+    pub syntax_highlight: bool,
+    pub word_level: bool,
+    pub context_lines: usize,
+    pub show_line_numbers: bool,
+    /// Maximum number of rendered bytes per page, excluding status and truncation markers.
+    pub max_bytes: Option<usize>,
+    pub no_color: bool,
+}
+
+impl Default for ConfigurableDiffOptions {
+    fn default() -> Self {
+        Self {
+            file_path: None,
+            syntax_highlight: false,
+            word_level: false,
+            context_lines: 3,
+            show_line_numbers: true,
+            max_bytes: None,
+            no_color: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedDiffPage {
+    pub text: String,
+    /// Line count after context elision, before pagination.
+    pub total_lines: usize,
+    /// Supply this offset to render the next page.
+    pub next_line: Option<usize>,
+}
+
+/// Render the first page. Default options retain the legacy rendering for numbered diffs.
+pub fn render_diff_with_options(diff_text: &str, options: &ConfigurableDiffOptions) -> String {
+    render_diff_page(diff_text, options, 0).text
+}
+
+/// Render one page starting at a zero-based display line offset.
+pub fn render_diff_page(
+    diff_text: &str,
+    options: &ConfigurableDiffOptions,
+    start_line: usize,
+) -> RenderedDiffPage {
+    let no_color = options.no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let default_style = !options.syntax_highlight
+        && !options.word_level
+        && options.context_lines == 3
+        && options.show_line_numbers
+        && options.max_bytes.is_none()
+        && !no_color;
+    let mut rows = parse_display_rows(diff_text, options);
+    if default_style && start_line == 0 && rows.iter().all(|row| !row.special) {
+        return RenderedDiffPage {
+            text: render_diff(diff_text, None),
+            total_lines: rows.len(),
+            next_line: None,
+        };
+    }
+    if options.context_lines != 3 {
+        rows = trim_context(rows, options.context_lines);
+    }
+    if options.word_level && !no_color {
+        mark_changed_words(&mut rows);
+    }
+
+    let total_lines = rows.len();
+    let start_line = start_line.min(total_lines);
+    let max_bytes = options.max_bytes.unwrap_or(usize::MAX);
+    let mut output = String::new();
+    let mut end_line = start_line;
+    for row in &rows[start_line..] {
+        let line = row.render(options, no_color);
+        let separator = usize::from(end_line > start_line);
+        if line.len().saturating_add(separator) > max_bytes.saturating_sub(output.len()) {
+            if end_line == start_line {
+                // An oversized line must still advance the page. Keep its visible prefix.
+                output = sanitize(
+                    &row.plain_text(options.show_line_numbers),
+                    SanitizeOptions {
+                        max_line_bytes: max_bytes,
+                        ..SanitizeOptions::default()
+                    },
+                );
+                end_line += 1;
+            }
+            break;
+        }
+        if separator != 0 {
+            output.push('\n');
+        }
+        output.push_str(&line);
+        end_line += 1;
+    }
+    let next_line = (end_line < total_lines).then_some(end_line);
+    if options.max_bytes.is_some()
+        && end_line > start_line
+        && (start_line > 0 || next_line.is_some())
+    {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        use std::fmt::Write;
+        let _ = write!(
+            output,
+            "Lines {}–{end_line} of {total_lines}",
+            start_line + 1
+        );
+    }
+    RenderedDiffPage {
+        text: output,
+        total_lines,
+        next_line,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Context,
+    Removed,
+    Added,
+    Plain,
+}
+
+impl RowKind {
+    fn color(self) -> ThemeColor {
+        match self {
+            Self::Removed => ThemeColor::ToolDiffRemoved,
+            Self::Added => ThemeColor::ToolDiffAdded,
+            Self::Context | Self::Plain => ThemeColor::ToolDiffContext,
+        }
+    }
+}
+
+struct DiffRow {
+    kind: RowKind,
+    prefix: String,
+    number: String,
+    text: String,
+    language: Option<&'static str>,
+    changed: Vec<Range<usize>>,
+    special: bool,
+}
+
+impl DiffRow {
+    fn plain(text: impl Into<String>, special: bool) -> Self {
+        Self {
+            kind: RowKind::Plain,
+            prefix: String::new(),
+            number: String::new(),
+            text: text.into(),
+            language: None,
+            changed: Vec::new(),
+            special,
+        }
+    }
+
+    fn prefix(&self, show_line_numbers: bool) -> String {
+        if self.kind == RowKind::Plain {
+            String::new()
+        } else if show_line_numbers {
+            format!("{}{} ", self.prefix, self.number)
+        } else {
+            self.prefix.clone()
+        }
+    }
+
+    fn plain_text(&self, show_line_numbers: bool) -> String {
+        format!("{}{}", self.prefix(show_line_numbers), self.text)
+    }
+
+    fn render(&self, options: &ConfigurableDiffOptions, no_color: bool) -> String {
+        if no_color || (self.kind == RowKind::Plain && self.special) {
+            return self.plain_text(options.show_line_numbers);
+        }
+        let prefix = self.prefix(options.show_line_numbers);
+        let code = match self.language.filter(|_| options.syntax_highlight) {
+            Some(language) => kiana_theme::highlight_code(&self.text, Some(language))
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
+            None => self.text.clone(),
+        };
+        let code = diff_word::highlight_changes(code, &self.changed);
+        match kiana_theme::current_theme() {
+            Some(theme) if options.syntax_highlight && self.language.is_some() => {
+                let row_fg = theme.get_fg_ansi(self.kind.color());
+                let restored = code.replace("\x1b[39m", &row_fg);
+                let restored = restored.strip_suffix(&row_fg).unwrap_or(&restored);
+                format!("{row_fg}{prefix}{restored}\x1b[39m")
+            }
+            Some(theme) => theme.fg(self.kind.color(), &format!("{prefix}{code}")),
+            None => format!("{prefix}{code}"),
+        }
+    }
+}
+
+struct Hunk {
+    old: usize,
+    new: usize,
+    old_left: usize,
+    new_left: usize,
+}
+
+impl Hunk {
+    fn parse(line: &str) -> Option<Self> {
+        static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$")
+                .expect("unified hunk header")
+        });
+        let captures = HEADER.captures(line)?;
+        Some(Self {
+            old: captures[1].parse().ok()?,
+            new: captures[3].parse().ok()?,
+            old_left: captures
+                .get(2)
+                .map_or(Some(1), |m| m.as_str().parse().ok())?,
+            new_left: captures
+                .get(4)
+                .map_or(Some(1), |m| m.as_str().parse().ok())?,
+        })
+    }
+
+    fn take_line(&mut self, sign: char) -> Option<usize> {
+        let number = match sign {
+            '-' if self.old_left > 0 => self.old,
+            '+' | ' ' if self.new_left > 0 => self.new,
+            _ => return None,
+        };
+        if sign != '+' {
+            self.old_left = self.old_left.checked_sub(1)?;
+            self.old = self.old.saturating_add(1);
+        }
+        if sign != '-' {
+            self.new_left -= 1;
+            self.new = self.new.saturating_add(1);
+        }
+        Some(number)
+    }
+}
+
+fn parse_display_rows(diff: &str, options: &ConfigurableDiffOptions) -> Vec<DiffRow> {
+    if diff.contains('\0') {
+        return vec![DiffRow::plain("Binary file", true)];
+    }
+    let configured_language = options
+        .file_path
+        .as_deref()
+        .and_then(kiana_theme::get_language_from_path);
+    let mut language = configured_language;
+    let mut unified = false;
+    let mut binary_patch = false;
+    let mut hunk = None;
+    let mut invalid_hunk = false;
+    let mut file_start = 0;
+    let mut rows = Vec::new();
+
+    for raw in diff.split('\n') {
+        let line = sanitize(raw, SanitizeOptions::default());
+        let sanitized = raw
+            .chars()
+            .any(|ch| (ch.is_control() && !matches!(ch, '\r' | '\t')) || is_bidi_control(ch));
+        let line = line.as_str();
+        if line.starts_with("diff --git ") {
+            unified = true;
+            binary_patch = false;
+            hunk = None;
+            invalid_hunk = false;
+            file_start = rows.len();
+            language = configured_language;
+            rows.push(DiffRow::plain(line, sanitized));
+        } else if binary_patch {
+            continue;
+        } else if line == "GIT binary patch"
+            || line == "Binary file"
+            || line.starts_with("Binary files ")
+            || line.starts_with("Binary file ")
+        {
+            rows.truncate(file_start);
+            rows.push(DiffRow::plain("Binary file", true));
+            binary_patch = true;
+        } else if line.starts_with("@@") {
+            unified = true;
+            hunk = Hunk::parse(line);
+            invalid_hunk = hunk.is_none();
+            rows.push(DiffRow::plain(line, invalid_hunk || sanitized));
+        } else if invalid_hunk {
+            rows.push(DiffRow::plain(line, true));
+        } else if let Some((sign, number)) = line
+            .chars()
+            .next()
+            .and_then(|sign| Some((sign, hunk.as_mut()?.take_line(sign)?)))
+        {
+            rows.push(display_row(
+                sign,
+                number.to_string(),
+                &line[1..],
+                language,
+                sanitized,
+            ));
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            let path = path.split('\t').next().unwrap_or(path);
+            if path != "/dev/null" {
+                language =
+                    configured_language.or_else(|| kiana_theme::get_language_from_path(path));
+            }
+            rows.push(DiffRow::plain(line, sanitized));
+        } else if let Some(path) = line.strip_prefix("--- ") {
+            if path != "/dev/null" {
+                let path = path.split('\t').next().unwrap_or(path);
+                language =
+                    configured_language.or_else(|| kiana_theme::get_language_from_path(path));
+            }
+            rows.push(DiffRow::plain(line, sanitized));
+        } else if !unified && line.trim() == "..." {
+            rows.push(DiffRow::plain(line, sanitized));
+        } else if !unified && let Some(parsed) = parse_diff_line(line) {
+            rows.push(display_row(
+                parsed.prefix,
+                parsed.line_num,
+                &parsed.content,
+                language,
+                sanitized,
+            ));
+        } else {
+            rows.push(DiffRow::plain(line, sanitized));
+        }
+    }
+    rows
+}
+
+fn display_row(
+    sign: char,
+    number: String,
+    text: &str,
+    language: Option<&'static str>,
+    special: bool,
+) -> DiffRow {
+    let (kind, prefix) = match sign {
+        '-' => (RowKind::Removed, "-"),
+        '+' => (RowKind::Added, "+"),
+        _ => (RowKind::Context, " "),
+    };
+    DiffRow {
+        kind,
+        prefix: prefix.to_string(),
+        number,
+        text: replace_tabs(text),
+        language,
+        changed: Vec::new(),
+        special,
+    }
+}
+
+fn is_change(row: &DiffRow) -> bool {
+    matches!(row.kind, RowKind::Removed | RowKind::Added)
+}
+
+fn trim_context(rows: Vec<DiffRow>, context: usize) -> Vec<DiffRow> {
+    let mut result = Vec::new();
+    let mut rows = rows.into_iter().peekable();
+    while let Some(row) = rows.next() {
+        if row.kind != RowKind::Context {
+            result.push(row);
+            continue;
+        }
+        let after_change = result.last().is_some_and(is_change);
+        let mut run = vec![row];
+        while rows.peek().is_some_and(|row| row.kind == RowKind::Context) {
+            run.extend(rows.next());
+        }
+        let before_change = rows.peek().is_some_and(is_change);
+        if !before_change && !after_change {
+            result.extend(run);
+            continue;
+        }
+        let first = if after_change {
+            context.min(run.len())
+        } else {
+            0
+        };
+        let last = if before_change {
+            run.len().saturating_sub(context).max(first)
+        } else {
+            run.len()
+        };
+        if first == last {
+            result.extend(run);
+        } else {
+            let tail = run.split_off(last);
+            run.truncate(first);
+            result.extend(run);
+            result.push(DiffRow::plain("...", false));
+            result.extend(tail);
+        }
+    }
+    result
+}
+
+fn mark_changed_words(rows: &mut [DiffRow]) {
+    let mut i = 0;
+    while i < rows.len() {
+        let start = i;
+        while i < rows.len() && rows[i].kind == RowKind::Removed {
+            i += 1;
+        }
+        if start == i {
+            i += 1;
+            continue;
+        }
+        let mid = i;
+        while i < rows.len() && rows[i].kind == RowKind::Added {
+            i += 1;
+        }
+        let (removed, added) = rows[start..i].split_at_mut(mid - start);
+        for (old, new) in removed.iter_mut().zip(added) {
+            (old.changed, new.changed) = diff_word::changed_words(&old.text, &new.text);
+        }
+    }
+}
+
 /// `parseDiffLine(line)`：提取 prefix / lineNum / content。
 ///
 /// 正则逐字：`^([+-\s])(\s*\d*)\s(.*)$`（JS `\s`/`\d`/`.` 语义见模块文档）。三个捕获组：

@@ -1,0 +1,5 @@
+---
+source: crates/kiana-ui-kit/tests/diff_golden.rs
+expression: output
+---
+<ESC>[38;2;104;183;141m+1 <ESC>[38;2;105;173;208mlet<ESC>[38;2;104;183;141m value = <ESC>[38;2;222;141;90m"hello"<ESC>[38;2;104;183;141m; <ESC>[38;2;157;165;169m// note<ESC>[39m

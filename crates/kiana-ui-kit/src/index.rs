@@ -17,7 +17,10 @@
 pub use crate::auth_url::AuthUrlComponent;
 pub use crate::bordered_loader::{BorderedLoader, BorderedLoaderOptions};
 pub use crate::countdown_timer::CountdownTimer;
-pub use crate::diff::{RenderDiffOptions, render_diff};
+pub use crate::diff::{
+    ConfigurableDiffOptions, RenderDiffOptions, RenderedDiffPage, render_diff, render_diff_page,
+    render_diff_with_options,
+};
 pub use crate::dynamic_border::DynamicBorder;
 pub use crate::keybinding_hints::{
     KeyTextFormatOptions, format_key_text, key_display_text, key_hint, key_text, raw_key_hint,

@@ -74,6 +74,13 @@ pub fn expand_prompt_template(text: &str, templates: &[PromptTemplate]) -> Strin
         // 也没有任何诊断或标记；调用方若要区分"未命中"，只能对比输入输出是否相同。
         return text.to_string();
     };
+    if template.source_info.source == "builtin" {
+        match template.file_path.as_str() {
+            "builtin:init" => return substitute_args(&template.content, &[args_string.to_owned()]),
+            "builtin:review" => return super::builtin::review_prompt(args_string),
+            _ => {}
+        }
+    }
     let args = parse_command_args(args_string);
     substitute_args(&template.content, &args)
 }

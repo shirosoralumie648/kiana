@@ -60,6 +60,7 @@ use std::sync::Arc;
 use crate::latex::{RenderLatexOptions, render_latex};
 use crate::markdown::latex_ext::trim_partial_closing_fences;
 use crate::markdown::{Lexer, Token};
+use crate::sanitizer::{SanitizeOptions, is_safe_markdown_hyperlink, sanitize};
 use crate::terminal_image::{get_capabilities, hyperlink, is_image_line};
 use crate::text::{
     apply_background_to_line, flatten_lines, trim_js, visible_width, wrap_text_with_ansi,
@@ -455,7 +456,7 @@ impl Markdown {
                     let styled_link = (self.theme.link)(&(self.theme.underline)(&link_text));
                     // 终端支持 OSC 8 时把文本包成超链接；否则在没有“文字 == URL”时
                     // 追加 ` (href)`。比较前去掉 `mailto:`，避免自动链接的邮箱重复显示。
-                    if get_capabilities().hyperlinks {
+                    if get_capabilities().hyperlinks && is_safe_markdown_hyperlink(href) {
                         result.push_str(&hyperlink(&styled_link, href));
                     } else {
                         let href_for_comparison = href.strip_prefix("mailto:").unwrap_or(href);
@@ -726,11 +727,17 @@ impl Component for Markdown {
         let content_width = width
             .saturating_sub(self.padding_x.saturating_mul(2))
             .max(1);
+        // 先对原始未信任文本消毒（剔除裸 CSI/OSC/DCS/bidi），再交给变换函数（如 Mermaid 着色器），
+        // 避免把未消毒控制序列送进变换器，同时保留受信任变换器产出的白名单 SGR 配色。
+        let sanitized_source = sanitize(
+            &self.text.replace("\r\n", "\n").replace('\r', "\n"),
+            SanitizeOptions::default(),
+        );
         // 变换函数拿到的是内容宽度（已扣除左右 padding），不是终端总宽度；
         // `caches_transformed_markdown_by_source_and_available_width` 用 80/2 → 76 锁定。
         let text = match &self.options.transform {
-            Some(transform) => transform(&self.text, content_width),
-            None => self.text.clone(),
+            Some(transform) => transform(&sanitized_source, content_width),
+            None => sanitized_source,
         };
 
         // 没有实际文本时不渲染；空结果同样写入缓存，避免重复 transform。
@@ -742,7 +749,14 @@ impl Component for Markdown {
         }
 
         // 制表符统一替换为 3 个空格（在 token 化之前完成，因此后续宽度计算看到的都是空格）。
-        let normalized_text = text.replace('\t', "   ");
+        let normalized_text = sanitize(
+            &text.replace("\r\n", "\n").replace('\r', "\n"),
+            SanitizeOptions {
+                allow_sgr: self.options.transform.is_some(),
+                ..SanitizeOptions::default()
+            },
+        )
+        .replace('\t', "   ");
 
         // 解析（token 缓存只依赖源文本）：宽度不进键，文本相同就复用 token 树。
         let tokens_rc: Rc<TokenCache> = match &self.cached_tokens {

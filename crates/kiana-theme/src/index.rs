@@ -57,6 +57,9 @@ pub use crate::theme::{
     set_theme_instance, set_theme_json_validator, stop_theme_watcher, terminal_color_scheme,
     terminal_colors, terminal_colors_pending, theme,
 };
+pub use crate::theme::{
+    AvailableTheme, AvailableThemes, ThemePathDiagnostic, ThemeSource, list_available_themes,
+};
 
 // ---------------------------------------------------------------------------
 // theme-controller.ts
