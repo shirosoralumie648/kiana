@@ -77,7 +77,7 @@ use std::io::IsTerminal;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use indexmap::{IndexMap, IndexSet};
 use kiana_ai::types::{AssistantMessage, ImageContent, Model, ModelThinkingLevel};
@@ -107,12 +107,14 @@ use kiana_theme::theme_controller::{
     InteractiveThemeController, ThemeControllerOptions, ThemeHost,
 };
 use kiana_theme::theme_tokens::ThemeColor;
-use kiana_theme::{get_editor_theme, get_markdown_theme, set_registered_themes};
+use kiana_theme::{get_editor_theme, get_markdown_theme};
 use kiana_tui::autocomplete::{
     ArgumentCompletionsFuture, AutocompleteItem, AutocompleteProvider,
     CombinedAutocompleteProvider, CommandEntry, SlashCommand,
 };
-use kiana_tui::components::editor::EditorTui;
+use kiana_tui::components::editor::{
+    EditorImageAttachment, EditorTui, PasteCollapseConfig, PasteStore,
+};
 use kiana_tui::components::markdown::MarkdownTheme;
 use kiana_tui::components::scroll_view::ScrollView;
 use kiana_tui::components::spacer::Spacer;
@@ -172,6 +174,7 @@ pub mod render_core_host;
 pub mod resources;
 pub mod session;
 mod side_state;
+mod status_line;
 #[doc(hidden)]
 pub mod update_prompt;
 
@@ -198,7 +201,13 @@ pub(crate) type BorderColorFn = Box<dyn Fn(&str) -> String + Send + Sync>;
 pub(crate) type AutocompleteProviderBuilder = Rc<dyn Fn() -> Option<Box<dyn AutocompleteProvider>>>;
 
 /// `onInputCallback?: (text: string) => void`。
-pub(crate) type InputCallback = Box<dyn FnMut(&str)>;
+pub(crate) type InputCallback = Box<dyn FnOnce(UserInput)>;
+
+#[derive(Default)]
+pub(crate) struct UserInput {
+    pub text: String,
+    pub images: Vec<kiana_ai::types::ImageContent>,
+}
 
 /// 当前活动编辑器（TS `interface ActiveEditor extends EditorComponent`）。
 ///
@@ -262,6 +271,25 @@ impl ActiveEditor {
             ActiveEditor::Default { handle, .. } => handle.borrow().get_expanded_text(),
             ActiveEditor::Custom { handle, .. } => handle.borrow().get_expanded_text(),
         }
+    }
+
+    pub(crate) fn with_attachment_editor<T>(
+        &self,
+        f: impl FnOnce(&mut CustomEditor) -> T,
+    ) -> Option<T> {
+        match self {
+            Self::Default { handle, .. } => Some(f(&mut handle.borrow_mut())),
+            Self::Custom { handle, .. } => handle
+                .borrow_mut()
+                .as_any_mut()?
+                .downcast_mut::<CustomEditor>()
+                .map(f),
+        }
+    }
+
+    pub(crate) fn get_image_attachments(&self) -> Vec<EditorImageAttachment> {
+        self.with_attachment_editor(|editor| editor.get_image_attachments())
+            .unwrap_or_default()
     }
 
     /// `addToHistory(text)`。
@@ -344,11 +372,12 @@ impl ActiveEditor {
 }
 
 /// 某个模式在压缩期间排队的消息（TS `CompactionQueuedMessage`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompactionQueuedMessage {
     pub id: kiana_session::agent_session::PendingMessageId,
     /// 文本。
     pub text: String,
+    pub images: Vec<kiana_ai::types::ImageContent>,
     /// `"steer" | "followUp"`。
     pub mode: CompactionQueueMode,
 }
@@ -979,6 +1008,7 @@ pub(crate) struct InteractiveModeInner {
 
     // --- footer ---
     pub(crate) footer: Rc<RefCell<FooterComponent>>,
+    status_line: status_line::StatusLineRuntime,
     pub(crate) footer_data_provider: Arc<FooterDataProvider>,
 
     // --- 基础状态 ---
@@ -986,7 +1016,7 @@ pub(crate) struct InteractiveModeInner {
     pub(crate) version: String,
     pub(crate) is_initialized: bool,
     pub(crate) on_input_callback: Option<InputCallback>,
-    pub(crate) pending_user_inputs: Vec<String>,
+    pub(crate) pending_user_inputs: Vec<UserInput>,
     pub(crate) active_status_indicator: Option<Box<dyn StatusIndicator>>,
     pub(crate) active_working_indicator_embedded: bool,
     pub(crate) idle_status: IdleStatus,
@@ -1748,6 +1778,19 @@ impl InteractiveMode {
             },
         )));
         let editor_container = new_container();
+        {
+            let paste = settings_manager.get_paste_settings();
+            let mut editor = default_editor.borrow_mut();
+            editor.set_paste_collapse_config(PasteCollapseConfig {
+                enabled: paste.enabled,
+                max_lines: i64::try_from(paste.max_lines).unwrap_or(i64::MAX),
+                max_chars: u64::try_from(i64::try_from(paste.max_chars).unwrap_or(i64::MAX))
+                    .expect("validated paste limit is positive"),
+            });
+            editor.set_paste_store(Some(Rc::new(PasteStore::new(
+                settings_manager.agent_dir().join("paste-cache"),
+            ))));
+        }
         let (editor_proxy, editor_address) = DefaultEditorProxy::new(Rc::clone(&default_editor));
         editor_container.borrow_mut().add_child(editor_proxy);
         let editor = ActiveEditor::Default {
@@ -1777,7 +1820,7 @@ impl InteractiveMode {
         let output_pad = usize::try_from(settings_manager.get_output_pad()).unwrap_or(0);
 
         // (10) 注册资源加载器里的主题
-        let _ = set_registered_themes(session.resource_loader().get_themes().themes);
+        commands::theme::register_session_themes(&session);
 
         // (11) 主题控制器（TS 在构造器最后一步创建）
         let theme_controller = {
@@ -1895,6 +1938,7 @@ impl InteractiveMode {
             active_selector_token: None,
             active_selector_dispose: None,
             footer,
+            status_line: Default::default(),
             footer_data_provider,
             keybindings,
             version: VERSION.to_string(),
@@ -3303,6 +3347,13 @@ impl InteractiveMode {
         // 9. 托管工具安装完成后才启用真正的按键处理
         self.setup_key_handlers();
         self.setup_editor_submit_handler();
+        for diagnostic in self
+            .settings_manager()
+            .get_paste_settings_with_diagnostics()
+            .1
+        {
+            self.show_warning(&diagnostic.message);
+        }
         self.inner.borrow().composer_ready.set(true);
         self.inner.borrow_mut().ui.request_render(false);
 
@@ -3350,6 +3401,14 @@ impl InteractiveMode {
 
         // 14. footer 的可用 provider 计数
         self.update_available_provider_count();
+        for diagnostic in self
+            .settings_manager()
+            .get_status_line_settings_with_diagnostics()
+            .1
+        {
+            self.show_warning(&diagnostic.message);
+        }
+        self.refresh_status_line();
 
         // 15. 先 flush 完整启动状态，再加载剩余的语法高亮
         self.inner.borrow_mut().ui.render_now(false);
@@ -3386,6 +3445,7 @@ impl InteractiveMode {
         {
             let weak = self.downgrade();
             tokio::task::spawn_local(async move {
+                let mut status_tick = Instant::now();
                 loop {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     let Some(inner) = weak.upgrade() else {
@@ -3416,6 +3476,12 @@ impl InteractiveMode {
                         inner.ui.clone()
                     };
                     ui.pump_events();
+                    if status_tick.elapsed() >= Duration::from_millis(100)
+                        && inner.borrow().is_initialized
+                    {
+                        status_tick = Instant::now();
+                        InteractiveMode { inner }.refresh_status_line();
+                    }
                 }
             });
         }
@@ -3595,7 +3661,10 @@ impl InteractiveMode {
         }
 
         loop {
-            let user_input = self.get_user_input().await;
+            let UserInput {
+                text: user_input,
+                images,
+            } = self.get_user_input().await;
             // 第 12 周渲染核心（实验开关）：提交后先显示乐观气泡；回显由 MessageStart
             // 的 user 分支消费，150s 无回显由 10ms 循环 tick 转为可重试错误。
             if !self.is_extension_command(&user_input) {
@@ -3603,7 +3672,15 @@ impl InteractiveMode {
             }
             self.update_pending_messages_display();
             let session = self.session();
-            let result = session.prompt(user_input, PromptOptions::default()).await;
+            let result = session
+                .prompt(
+                    user_input,
+                    PromptOptions {
+                        images: (!images.is_empty()).then_some(images),
+                        ..Default::default()
+                    },
+                )
+                .await;
             if let Err(error) = result {
                 let message = prompt_error_message(&error);
                 if self.note_pending_user_error(&message) {
@@ -3882,14 +3959,32 @@ impl InteractiveMode {
 
     /// `updateTerminalTitle()`。
     pub(crate) fn update_terminal_title(&mut self) {
-        let cwd_basename = path_basename(self.session_manager().get_cwd());
-        let session_name = self
-            .session_manager()
-            .get_session_name()
-            .filter(|name| !name.is_empty());
-        let title = match session_name {
-            Some(name) => format!("{APP_TITLE} - {name} - {cwd_basename}"),
-            None => format!("{APP_TITLE} - {cwd_basename}"),
+        let settings = self.settings_manager();
+        let title_settings = settings.get_terminal_title_settings();
+        if !title_settings.enabled {
+            return;
+        }
+        let manager = self.session_manager();
+        let cwd = manager.get_cwd();
+        let cwd_basename = path_basename(cwd);
+        let custom_template = settings
+            .get_settings()
+            .terminal_title
+            .and_then(|settings| settings.template);
+        let title = if let Some(template) = custom_template {
+            let model = self.session().model();
+            let title = crate::components::status_line_setup::expand_title(
+                &template,
+                APP_TITLE,
+                model.as_ref().map_or("unknown", |model| model.id.as_str()),
+                cwd,
+            );
+            kiana_session::panel_commands::sanitize_status_text(&title)
+        } else {
+            match manager.get_session_name().filter(|name| !name.is_empty()) {
+                Some(name) => format!("{APP_TITLE} - {name} - {cwd_basename}"),
+                None => format!("{APP_TITLE} - {cwd_basename}"),
+            }
         };
         self.inner
             .borrow_mut()
@@ -3918,6 +4013,7 @@ impl InteractiveMode {
     /// （原因见函数内 #5724 注释）。
     pub fn stop_with(&mut self, fullscreen_exit_output: FullscreenExitOutput) {
         self.dispose_active_selector();
+        self.inner.borrow_mut().status_line.cancel();
         if self.settings_manager().get_show_terminal_progress() {
             self.inner
                 .borrow()

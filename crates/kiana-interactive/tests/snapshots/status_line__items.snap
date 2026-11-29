@@ -1,0 +1,7 @@
+---
+source: crates/kiana-interactive/tests/status_line.rs
+expression: text
+---
+  faux-1 · Medium                                                                        Workspace
+  <cwd>                                                            ▱▱▱▱▱▱ Context 0.0%/128k (auto)
+  0.0% · faux-1 · Updates disabled · Telemetry off · Policy local

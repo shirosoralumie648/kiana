@@ -272,3 +272,27 @@ pub(crate) fn clean_text(value: &str) -> String {
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
 }
+
+/// Read-only projection of the same effective hook listing used by the configuration view.
+pub(crate) fn inspection_rows(session: &AgentSession) -> Vec<String> {
+    let rows: Vec<_> = session
+        .hook_listing_snapshot()
+        .events
+        .into_iter()
+        .flat_map(|(event, entries)| {
+            entries.into_iter().map(move |entry| {
+                clean_text(&format!(
+                    "{} · {} · {}",
+                    event.as_str(),
+                    entry.matcher.as_deref().unwrap_or("*"),
+                    entry.display_text,
+                ))
+            })
+        })
+        .collect();
+    if rows.is_empty() {
+        vec!["No hooks found".to_owned()]
+    } else {
+        rows
+    }
+}

@@ -187,8 +187,7 @@ impl InteractiveMode {
         {
             expandable.set_expanded(self.inner.borrow().tool_output_expanded);
         }
-        let themes = self.session().resource_loader().get_themes().themes;
-        let _ = kiana_theme::set_registered_themes(themes);
+        super::commands::theme::register_session_themes(&self.session());
         self.apply_runtime_settings();
         self.apply_theme_from_settings();
         self.setup_autocomplete_provider();

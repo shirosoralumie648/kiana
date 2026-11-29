@@ -82,7 +82,10 @@ use std::sync::{Arc, Mutex};
 
 use kiana_config::keybindings::{AppKeybinding, KeybindingsManager};
 use kiana_theme::theme_tokens::{ThemeBg, ThemeColor};
-use kiana_tui::components::editor::{Editor, EditorOptions, EditorTheme, EditorTui};
+use kiana_tui::components::editor::{
+    Editor, EditorImageAttachment, EditorImageSubmitCallback, EditorOptions, EditorTheme,
+    EditorTui, PasteCollapseConfig, PasteStore,
+};
 use kiana_tui::editor_component::{
     AutocompleteProviderObject, EditorBorderColor, EditorComponent, EditorTextCallback,
 };
@@ -115,6 +118,10 @@ pub struct CustomEditor {
     action_handlers: Vec<(AppKeybinding, Box<dyn FnMut()>)>,
     on_escape: Option<Box<dyn FnMut()>>,
     on_ctrl_d: Option<Box<dyn FnMut()>>,
+    paste_config: PasteCollapseConfig,
+    paste_store: Option<Rc<PasteStore>>,
+    next_restored_paste: u64,
+    image_submit: Option<Rc<std::cell::RefCell<EditorImageSubmitCallback>>>,
     on_paste_image: Option<Box<dyn FnMut()>>,
     /// 扩展快捷键处理器：返回 true 表示已处理。
     on_extension_shortcut: Option<ExtensionShortcutHandler>,
@@ -158,6 +165,10 @@ impl CustomEditor {
             action_handlers: Vec::new(),
             on_escape: None,
             on_ctrl_d: None,
+            paste_config: PasteCollapseConfig::default(),
+            paste_store: None,
+            next_restored_paste: 1,
+            image_submit: None,
             on_paste_image: None,
             on_extension_shortcut: None,
             working_status_indicator: None,
@@ -198,7 +209,9 @@ impl CustomEditor {
         }
         claimed.extend(bindings.get_keys("tui.input.newLine"));
         let mut submit = Vec::new();
-        if self.editor.on_submit.is_some() && !self.editor.disable_submit {
+        if (self.editor.on_submit.is_some() || self.image_submit.is_some())
+            && !self.editor.disable_submit
+        {
             submit.extend(
                 bindings
                     .get_keys("tui.input.submit")
@@ -262,6 +275,167 @@ impl CustomEditor {
         self.set_action_handler(action, handler);
     }
 
+    pub fn set_paste_collapse_config(
+        &mut self,
+        config: PasteCollapseConfig,
+    ) -> Option<&'static str> {
+        self.paste_config = PasteCollapseConfig {
+            enabled: config.enabled,
+            max_lines: config.max_lines.max(1),
+            max_chars: config.max_chars.max(1),
+        };
+        self.editor.set_paste_collapse_config(config)
+    }
+
+    pub fn set_paste_store(&mut self, store: Option<Rc<PasteStore>>) {
+        self.editor.set_paste_store(store.clone());
+        self.paste_store = store;
+    }
+
+    pub fn insert_image_attachment(&mut self, image: EditorImageAttachment) -> u64 {
+        self.editor.insert_image_attachment(image)
+    }
+
+    pub fn get_image_attachments(&self) -> Vec<EditorImageAttachment> {
+        self.editor.get_image_attachments()
+    }
+
+    pub fn set_on_submit_with_images(&mut self, callback: Option<EditorImageSubmitCallback>) {
+        self.image_submit = callback.map(|callback| Rc::new(std::cell::RefCell::new(callback)));
+        self.editor
+            .set_on_submit_with_images(self.image_submit.clone().map(|callback| {
+                Box::new(move |text: &str, images: &[EditorImageAttachment]| {
+                    callback.borrow_mut()(text, images);
+                }) as EditorImageSubmitCallback
+            }));
+    }
+
+    pub(crate) fn submit_with_images(&self, text: &str, images: &[EditorImageAttachment]) -> bool {
+        if let Some(callback) = &self.image_submit {
+            callback.borrow_mut()(text, images);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn insert_restored_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let line_count = text.split('\n').count();
+        let char_count = text.encode_utf16().count();
+        let config = &self.paste_config;
+        let line_limit = usize::try_from(config.max_lines).unwrap_or(usize::MAX);
+        let char_limit = usize::try_from(config.max_chars).unwrap_or(usize::MAX);
+        if config.enabled
+            && (line_count > line_limit || char_count > char_limit)
+            && let Some(store) = &self.paste_store
+        {
+            let key = store.store(text);
+            let id = self.next_restored_paste;
+            self.next_restored_paste = id.saturating_add(1);
+            if self.editor.register_stored_paste(id, key) {
+                let size = if line_count > line_limit {
+                    format!("+{line_count} lines")
+                } else {
+                    format!("{char_count} chars")
+                };
+                self.editor
+                    .insert_text_at_cursor(&format!("[paste #{id} {size}]"));
+                return;
+            }
+        }
+        self.editor.insert_text_at_cursor(text);
+    }
+
+    pub(crate) fn insert_restored_message(
+        &mut self,
+        text: &str,
+        images: &[kiana_ai::types::ImageContent],
+    ) -> bool {
+        use std::sync::LazyLock;
+        static MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\[Image #([1-9][0-9]*)\]").expect("image marker regex")
+        });
+        static BASE64: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)?$")
+                .expect("base64 regex")
+        });
+        if images.is_empty() {
+            self.insert_restored_text(text);
+            return false;
+        }
+        let markers: std::collections::BTreeSet<_> = MARKER
+            .captures_iter(text)
+            .filter_map(|marker| marker[1].parse::<u64>().ok())
+            .collect();
+        let mut assignments: std::collections::BTreeMap<_, _> = markers
+            .into_iter()
+            .zip(images.iter())
+            .map(|(id, image)| (id, (image, None)))
+            .collect();
+        let mut invalid = false;
+        let mut position = 0;
+        for marker in MARKER.captures_iter(text) {
+            let span = marker.get(0).expect("whole marker");
+            let Some((image, inserted)) = marker[1]
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| assignments.get_mut(&id))
+            else {
+                continue;
+            };
+            self.insert_restored_text(&text[position..span.start()]);
+            if image.data.is_empty() || !BASE64.is_match(&image.data) {
+                invalid = true;
+                self.editor.insert_text_at_cursor(span.as_str());
+            } else if let Some(id) = inserted {
+                self.editor.insert_text_at_cursor(&format!("[Image #{id}]"));
+            } else {
+                *inserted = Some(self.insert_image_attachment(EditorImageAttachment {
+                    mime_type: image.mime_type.clone(),
+                    data: image.data.clone(),
+                }));
+            }
+            position = span.end();
+        }
+        self.insert_restored_text(&text[position..]);
+        for image in &images[assignments.len()..] {
+            if !text.is_empty() || self.get_cursor().1 != 0 {
+                self.editor.insert_text_at_cursor(" ");
+            }
+            if !image.data.is_empty() && BASE64.is_match(&image.data) {
+                self.insert_image_attachment(EditorImageAttachment {
+                    mime_type: image.mime_type.clone(),
+                    data: image.data.clone(),
+                });
+            } else {
+                invalid = true;
+                self.editor.insert_text_at_cursor("[Image unavailable]");
+            }
+        }
+        invalid
+    }
+
+    pub(crate) fn move_to_restored_boundary(&mut self, boundary: (usize, usize)) {
+        let bindings = kiana_tui::keybindings::get_keybindings();
+        let candidates = ["\x1b[D", "\x1bOD", "\x02"];
+        let Some(left) = candidates
+            .into_iter()
+            .find(|key| bindings.matches(key, "tui.editor.cursorLeft"))
+        else {
+            return;
+        };
+        while self.editor.get_cursor() > boundary {
+            let previous = self.editor.get_cursor();
+            self.editor.handle_input_data(left);
+            if self.editor.get_cursor() >= previous {
+                break;
+            }
+        }
+    }
+
     /// TS `onSubmit`（与 `EditorComponent::set_on_submit` 等价）。
     pub fn set_on_submit(&mut self, callback: Option<EditorTextCallback>) {
         self.editor.on_submit = callback;
@@ -305,6 +479,22 @@ impl CustomEditor {
     /// 编辑器一致）。这里的目标动作处理器同样在调用时回查 `source`，避免复制后源对象更新
     /// 而目标仍指向旧处理器。
     pub fn copy_handlers_from(&mut self, source: &Rc<std::cell::RefCell<CustomEditor>>) {
+        let (config, store, has_submit) = {
+            let source = source.borrow();
+            (
+                source.paste_config,
+                source.paste_store.clone(),
+                source.image_submit.is_some(),
+            )
+        };
+        self.set_paste_collapse_config(config);
+        self.set_paste_store(store);
+        if self.image_submit.is_none() && has_submit {
+            let source = Rc::clone(source);
+            self.set_on_submit_with_images(Some(Box::new(move |text, images| {
+                source.borrow().submit_with_images(text, images);
+            })));
+        }
         if self.on_escape.is_none() {
             let source = Rc::clone(source);
             self.on_escape = Some(Box::new(move || {

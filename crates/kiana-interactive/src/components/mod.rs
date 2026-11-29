@@ -68,3 +68,9 @@ pub mod tree_selector;
 pub mod trust_selector;
 pub mod user_message;
 pub mod user_message_selector;
+
+pub(crate) mod agents_dialog;
+pub(crate) mod help_dialog;
+pub(crate) mod skills_dialog;
+pub(crate) mod status_dialog;
+pub(crate) mod status_line_setup;

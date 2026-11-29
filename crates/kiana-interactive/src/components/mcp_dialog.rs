@@ -251,6 +251,37 @@ impl McpDialogSnapshot {
         }
     }
 
+    pub(crate) fn load_for_inspection(options: LoadMcpConfigOptions) -> Self {
+        let mut snapshot = Self::load(options);
+        for path in [&snapshot.global_config, &snapshot.project_config]
+            .into_iter()
+            .flatten()
+        {
+            let Ok(source) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let Ok(config) = kiana_json::parse(&source) else {
+                continue;
+            };
+            let entries = config
+                .get("mcpServers")
+                .and_then(serde_json::Value::as_object);
+            for (name, value) in entries.into_iter().flatten() {
+                let Some(transport) = value.get("type").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if !matches!(transport, "stdio" | "http" | "streamable-http") {
+                    snapshot.errors.push(format!(
+                        "{} · {} (unknown) · tools: unknown",
+                        kiana_session::panel_commands::sanitize_status_text(name),
+                        kiana_session::panel_commands::sanitize_status_text(transport),
+                    ));
+                }
+            }
+        }
+        snapshot
+    }
+
     /// 用现有的配置读取 API 载入全局 + 项目 `mcp.json`。
     ///
     /// 这是面板唯一会读文件的地方；`project_trusted = false` 时项目文件不会被读取
@@ -614,7 +645,11 @@ impl McpDialog {
 
     /// 当前服务器可用的动作（详情页的顺序；不在详情页时按列表选中行计算）。
     pub fn current_actions(&self) -> Vec<McpServerAction> {
-        self.active_row().map(server_actions).unwrap_or_default()
+        if self.configuration_only {
+            Vec::new()
+        } else {
+            self.active_row().map(server_actions).unwrap_or_default()
+        }
     }
 
     /// 按名字查一行。
@@ -935,10 +970,10 @@ impl McpDialog {
             return;
         }
         match key {
-            "e" => self.toggle_active(),
+            "e" if !self.configuration_only => self.toggle_active(),
             "l" if !self.configuration_only => self.sign_in_active(),
             "o" if !self.configuration_only => self.sign_out_active(),
-            "r" => self.refresh(),
+            "r" if !self.configuration_only => self.refresh(),
             "t" if !self.configuration_only => self.open_tools_active(),
             _ => {}
         }
@@ -968,7 +1003,9 @@ impl McpDialog {
                 }
                 _ => None,
             };
-            self.execute_action(action);
+            if !self.configuration_only {
+                self.execute_action(action);
+            }
             return;
         }
         if Self::is_cancel(key) {
@@ -977,10 +1014,10 @@ impl McpDialog {
             return;
         }
         match key {
-            "e" => self.toggle_active(),
+            "e" if !self.configuration_only => self.toggle_active(),
             "l" if !self.configuration_only => self.sign_in_active(),
             "o" if !self.configuration_only => self.sign_out_active(),
-            "r" => self.refresh(),
+            "r" if !self.configuration_only => self.refresh(),
             "t" if !self.configuration_only => self.open_tools_active(),
             _ => {}
         }
@@ -1059,7 +1096,9 @@ impl McpDialog {
                 lines.push(fg(ThemeColor::Error, &format!("  {error}")));
             }
         }
-        if self.snapshot.servers.is_empty() {
+        if self.snapshot.servers.is_empty() && self.configuration_only {
+            lines.push(fg(ThemeColor::Dim, "No MCP servers found"));
+        } else if self.snapshot.servers.is_empty() {
             let message = match (
                 self.snapshot.global_config.as_deref(),
                 self.snapshot.project_config.as_deref(),
@@ -1095,10 +1134,8 @@ impl McpDialog {
         }
         lines.push(fg(
             ThemeColor::Dim,
-            if self.configuration_only && self.snapshot.servers.is_empty() {
-                "r refresh · Esc close"
-            } else if self.configuration_only {
-                "↑↓ choose · Enter details · e toggle · r refresh · Esc close"
+            if self.configuration_only {
+                "↑↓ choose · Enter details · Esc close"
             } else {
                 "↑↓ choose · Enter details · e toggle · l sign in · o sign out · r refresh · Esc close"
             },
@@ -1128,7 +1165,9 @@ impl McpDialog {
         }
         lines.push(label_value("state", state_text(row)));
         lines.push(label_value("exposure", row.exposure.as_str()));
-        if !self.configuration_only {
+        if self.configuration_only {
+            lines.push(label_value("tools", "unknown"));
+        } else {
             lines.push(label_value("tools", &row.tool_count().to_string()));
         }
         if row.status.is_some() {
@@ -1143,6 +1182,10 @@ impl McpDialog {
             for line in error.lines() {
                 lines.push(fg(ThemeColor::Error, &format!("  {line}")));
             }
+        }
+        if self.configuration_only {
+            lines.push(fg(ThemeColor::Dim, "Esc back"));
+            return lines;
         }
         lines.push(String::new());
         lines.push(bold("Actions"));
@@ -1177,10 +1220,6 @@ impl McpDialog {
             lines.push(fg(
                 ThemeColor::Dim,
                 "Live status and tools require the MCP extension.",
-            ));
-            lines.push(fg(
-                ThemeColor::Dim,
-                "Changes apply when a session with the MCP extension loads this configuration.",
             ));
         }
     }
@@ -1230,6 +1269,12 @@ impl McpDialog {
 impl Component for McpDialog {
     fn render(&mut self, width: usize) -> Vec<String> {
         let width = width.max(1);
+        if self.configuration_only
+            && self.snapshot.servers.is_empty()
+            && self.snapshot.errors.is_empty()
+        {
+            return vec![truncate_to_width_default("No MCP servers found", width)];
+        }
         let body = match &self.view {
             McpDialogView::ServerList => self.render_list(),
             McpDialogView::ServerDetail { name, selected } => self.render_detail(name, *selected),
@@ -1343,7 +1388,12 @@ fn render_row(
         fg(ThemeColor::Dim, &padded)
     };
     let description = if configuration_only {
-        format!("{} · {}", state_text(row), scope_text(row))
+        format!(
+            "{} · {} · tools: unknown · {}",
+            row.transport,
+            state_text(row),
+            scope_text(row)
+        )
     } else {
         format!(
             "{} · {} · {}",

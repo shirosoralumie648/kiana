@@ -1626,7 +1626,7 @@ impl InteractiveMode {
     /// 回调只发送一次（`sender.take()`），重复提交的文本走 `pending_user_inputs`。
     /// 若发送端在等待期间被丢弃（如模式销毁），`await` 返回 `Err`，此处按空串
     /// 处理而不是 panic。
-    pub(crate) async fn get_user_input(&mut self) -> String {
+    pub(crate) async fn get_user_input(&mut self) -> super::UserInput {
         let queued = {
             let mut inner = self.inner.borrow_mut();
             if inner.pending_user_inputs.is_empty() {
@@ -1638,12 +1638,9 @@ impl InteractiveMode {
         if let Some(queued) = queued {
             return queued;
         }
-        let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
-        let mut sender = Some(sender);
-        self.inner.borrow_mut().on_input_callback = Some(Box::new(move |text: &str| {
-            if let Some(sender) = sender.take() {
-                let _ = sender.send(text.to_string());
-            }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.inner.borrow_mut().on_input_callback = Some(Box::new(move |input| {
+            let _ = sender.send(input);
         }));
         receiver.await.unwrap_or_default()
     }
@@ -1776,31 +1773,62 @@ impl InteractiveMode {
         abort: bool,
         current_text: Option<String>,
     ) -> usize {
-        let (steering, follow_up) = self.clear_all_queues();
-        let mut all_queued: Vec<String> = steering;
-        all_queued.extend(follow_up);
-        if all_queued.is_empty() {
-            // 没有排队内容时仍要刷新展示（清掉残余显示），abort 语义照常生效。
-            self.update_pending_messages_display();
-            if abort {
-                let session = self.session();
-                tokio::task::spawn_local(async move { session.abort().await });
-            }
-            return 0;
-        }
-        let queued_text = all_queued.join("\n\n");
-        let current_text = current_text.unwrap_or_else(|| self.inner.borrow().editor.get_text());
-        let combined: Vec<String> = [queued_text, current_text]
+        let mut queued: Vec<_> = self
+            .session()
+            .drain_all_queued_with_attachments()
             .into_iter()
-            .filter(|text| !text.trim().is_empty())
+            .map(|message| (message.text, message.images))
             .collect();
-        self.inner.borrow().editor.set_text(&combined.join("\n\n"));
+        queued.extend(
+            std::mem::take(&mut self.inner.borrow_mut().compaction_queued_messages)
+                .into_iter()
+                .map(|message| (message.text, message.images)),
+        );
+        let count = queued.len();
+        if count != 0 {
+            let mut invalid_images = false;
+            {
+                let inner = self.inner.borrow();
+                let current = current_text.unwrap_or_else(|| inner.editor.get_expanded_text());
+                let draft_images =
+                    super::input::prompt_images(inner.editor.get_image_attachments());
+                if inner
+                    .editor
+                    .with_attachment_editor(|editor| {
+                        editor.set_text("");
+                        for (index, (text, images)) in queued.iter().enumerate() {
+                            if index != 0 {
+                                editor.insert_text_at_cursor("\n\n");
+                            }
+                            invalid_images |= editor.insert_restored_message(text, images);
+                        }
+                        let boundary = editor.get_cursor();
+                        if !current.trim().is_empty() {
+                            editor.insert_text_at_cursor("\n\n");
+                            invalid_images |=
+                                editor.insert_restored_message(&current, &draft_images);
+                            editor.move_to_restored_boundary(boundary);
+                        }
+                    })
+                    .is_none()
+                {
+                    let mut texts: Vec<_> = queued.into_iter().map(|(text, _)| text).collect();
+                    if !current.trim().is_empty() {
+                        texts.push(current);
+                    }
+                    inner.editor.set_text(&texts.join("\n\n"));
+                }
+            }
+            if invalid_images {
+                self.show_warning("A queued image could not be restored. Its marker was retained.");
+            }
+        }
         self.update_pending_messages_display();
         if abort {
             let session = self.session();
             tokio::task::spawn_local(async move { session.abort().await });
         }
-        all_queued.len()
+        count
     }
 
     /// `queueCompactionMessage(text, mode)`。
@@ -1811,6 +1839,7 @@ impl InteractiveMode {
         &mut self,
         text: &str,
         mode: super::CompactionQueueMode,
+        images: Vec<kiana_ai::types::ImageContent>,
     ) {
         self.inner
             .borrow_mut()
@@ -1818,6 +1847,7 @@ impl InteractiveMode {
             .push(super::CompactionQueuedMessage {
                 id: kiana_session::agent_session::PendingMessageId::next(),
                 text: text.to_string(),
+                images,
                 mode,
             });
         // TS: `this.editor.addToHistory?.(text)`（活动编辑器，可能是扩展编辑器）。
@@ -1879,18 +1909,25 @@ impl InteractiveMode {
                 if self.session().session_id() != session_id {
                     return;
                 }
+                let images = (!message.images.is_empty()).then(|| message.images.clone());
                 let result = if self.is_extension_command(&message.text) {
                     session
-                        .prompt(message.text.clone(), Default::default())
+                        .prompt(
+                            message.text.clone(),
+                            PromptOptions {
+                                images,
+                                ..Default::default()
+                            },
+                        )
                         .await
                 } else if message.mode == super::CompactionQueueMode::FollowUp {
                     session
-                        .follow_up(message.text.clone(), None, None)
+                        .follow_up(message.text.clone(), images, None)
                         .await
                         .map(|_| ())
                 } else {
                     session
-                        .steer(message.text.clone(), None, None)
+                        .steer(message.text.clone(), images, None)
                         .await
                         .map(|_| ())
                 };
@@ -1924,6 +1961,7 @@ impl InteractiveMode {
                 }
             };
             let options = PromptOptions {
+                images: (!message.images.is_empty()).then(|| message.images.clone()),
                 streaming_behavior: Some(streaming_behavior),
                 preflight_result: Some(Arc::new(move |disposition| {
                     if let Some(tx) = acknowledge_on_accept.lock().unwrap().take() {
@@ -2034,7 +2072,10 @@ impl InteractiveMode {
         self.inner
             .borrow_mut()
             .pending_user_inputs
-            .push(text.to_string());
+            .push(super::UserInput {
+                text: text.to_string(),
+                images: Vec::new(),
+            });
     }
 
     /// 排队输入数量（测试用）。
@@ -2044,7 +2085,14 @@ impl InteractiveMode {
 
     /// `getUserInput()` 的测试接缝。
     pub async fn test_get_user_input(&mut self) -> String {
-        self.get_user_input().await
+        self.get_user_input().await.text
+    }
+
+    pub async fn test_get_user_input_with_images(
+        &mut self,
+    ) -> (String, Vec<kiana_ai::types::ImageContent>) {
+        let input = self.get_user_input().await;
+        (input.text, input.images)
     }
 
     /// 把工具组件挂到 chat（测试用；`addToolComponentToChat` 的接缝）。
@@ -2066,6 +2114,7 @@ impl InteractiveMode {
             } else {
                 super::CompactionQueueMode::Steer
             },
+            Vec::new(),
         );
     }
 

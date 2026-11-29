@@ -1,0 +1,6 @@
+---
+source: crates/kiana-interactive/tests/skills_dialog.rs
+expression: "rows.join(\"\\n\")"
+---
+read-docs · user · enabled
+run-checks · user · disabled

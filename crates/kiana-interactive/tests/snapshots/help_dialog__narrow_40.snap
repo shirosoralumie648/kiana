@@ -1,0 +1,17 @@
+---
+source: crates/kiana-interactive/tests/help_dialog.rs
+expression: snapshot_text(&commands)
+---
+Help · Commands
+Filter:
+/agents  List available subagent defini[0m…[0m
+/autocompact  Show or toggle automatic [0m…[0m
+/bug  Report a bug to the Kiana develop[0m…[0m
+/changelog  Show changelog entries
+/clone  Duplicate the current session a[0m…[0m
+/commit  Prepare a Git commit
+/compact  Manually compact the session [0m…[0m
+/config  Open the configuration panel ([0m…[0m
+/context  Show context window usage
+/copy  Copy last agent message to clipb[0m…[0m
+Tab switch · ↑↓ scroll · Esc close

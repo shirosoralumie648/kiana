@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/agents_dialog.rs
+expression: text
+---
+Agents
+auditor · user · model inherit · tools read, grep
+writer · user · model faux-2 · tools write
+Esc close

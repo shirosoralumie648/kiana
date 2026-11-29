@@ -48,12 +48,14 @@
 //!   状态读取，不参与生产路径。
 
 pub mod auth;
+mod autocompact;
 pub mod bash_compact;
 mod copy_code;
 pub mod diff;
 pub mod doctor;
 pub mod export_import_share;
 pub mod fast;
+mod help;
 mod hooks;
 pub mod mcp;
 pub mod memory;
@@ -71,7 +73,9 @@ pub mod settings;
 mod side;
 #[doc(hidden)]
 pub mod stats;
+mod status;
 pub mod tasks;
+pub(super) mod theme;
 pub mod thinking;
 
 use std::cell::RefCell;
@@ -384,10 +388,15 @@ impl InteractiveMode {
     /// 当前编辑器槽位内容的渲染文本（测试断言用）。
     #[doc(hidden)]
     pub fn test_selector_render_text(&self) -> String {
+        self.test_selector_render_at(80)
+    }
+
+    #[doc(hidden)]
+    pub fn test_selector_render_at(&self, width: usize) -> String {
         let container = Rc::clone(&self.inner.borrow().editor_container);
         let mut container = container.borrow_mut();
         match container.children.last_mut() {
-            Some(child) => child.render(80).join("\n"),
+            Some(child) => child.render(width).join("\n"),
             None => String::new(),
         }
     }
@@ -885,11 +894,22 @@ impl InteractiveMode {
     /// 调度，不重复做这些事。
     pub(crate) fn setup_editor_submit_handler(&mut self) {
         let weak = self.downgrade();
-        self.default_editor()
+        let editor = self.default_editor();
+        editor
             .borrow_mut()
             .set_on_submit(Some(Box::new(move |text: &str| {
-                let text = text.to_string();
+                let text = text.to_owned();
                 run_after_dispatch(&weak, move |mode| mode.dispatch_submit(&text));
+            })));
+        let weak = self.downgrade();
+        editor
+            .borrow_mut()
+            .set_on_submit_with_images(Some(Box::new(move |text, images| {
+                let text = text.to_owned();
+                let images = super::input::prompt_images(images.to_vec());
+                run_after_dispatch(&weak, move |mode| {
+                    mode.dispatch_submit_with_images(&text, images)
+                });
             })));
     }
 
@@ -913,6 +933,14 @@ impl InteractiveMode {
     /// - 压缩/流式分支里的 `session.prompt` 错误被 `let _` 丢弃；普通消息放入
     ///   `pending_user_inputs` 或交给 `on_input_callback`。
     fn dispatch_submit(&mut self, text: &str) {
+        self.dispatch_submit_with_images(text, Vec::new());
+    }
+
+    fn dispatch_submit_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<kiana_ai::types::ImageContent>,
+    ) {
         let text = js_trim(text);
         if text.is_empty() {
             return;
@@ -1072,9 +1100,26 @@ impl InteractiveMode {
                     self.handle_sessions_purge(args);
                     return;
                 }
-                "cost" => {
+                "help" => {
                     self.clear_editor();
-                    self.handle_cost_command(args);
+                    self.show_help_dialog(args);
+                    return;
+                }
+                "autocompact" => {
+                    self.clear_editor();
+                    self.handle_autocompact_command(args);
+                    return;
+                }
+                name @ ("status" | "cost" | "usage" | "context")
+                    if args != "all" || name != "context" =>
+                {
+                    self.clear_editor();
+                    self.handle_status_command(name, args);
+                    return;
+                }
+                "theme" => {
+                    self.clear_editor();
+                    self.handle_theme_command(args);
                     return;
                 }
                 "stats" => {
@@ -1110,7 +1155,7 @@ impl InteractiveMode {
             .split_whitespace()
             .next()
             .and_then(|word| word.strip_prefix('/'))
-            .is_some_and(is_integration_command)
+            .is_some_and(|name| name != "review" && is_integration_command(name))
         {
             self.clear_editor();
             let weak = self.downgrade();
@@ -1140,8 +1185,12 @@ impl InteractiveMode {
                         mode.show_panel_text(&text);
                     }
                     IntegrationCommandOutcome::Output { text, .. } => mode.show_error(&text),
-                    IntegrationCommandOutcome::Prompt { text } => mode.dispatch_prompt(&text),
-                    IntegrationCommandOutcome::NotHandled => mode.dispatch_prompt(&input),
+                    IntegrationCommandOutcome::Prompt { text } => {
+                        mode.dispatch_prompt(&text, Vec::new())
+                    }
+                    IntegrationCommandOutcome::NotHandled => {
+                        mode.dispatch_prompt(&input, Vec::new())
+                    }
                 }
             });
             return;
@@ -1345,10 +1394,11 @@ impl InteractiveMode {
             }
         }
 
-        self.dispatch_prompt(text);
+        self.dispatch_prompt(text, images);
     }
 
-    fn dispatch_prompt(&mut self, text: &str) {
+    fn dispatch_prompt(&mut self, text: &str, images: Vec<kiana_ai::types::ImageContent>) {
+        let images = (!images.is_empty()).then_some(images);
         // 阶段 3：压缩进行中。扩展命令绕过队列立即 `prompt`（TS 语义），普通文本以 steer
         // 模式入队；压缩结束后由 `flush_compaction_queue` 取走并提交。两条路径都先把原文
         // 加入编辑器历史并清空编辑器。
@@ -1359,10 +1409,22 @@ impl InteractiveMode {
                 let session = self.session();
                 let text = text.to_string();
                 tokio::task::spawn_local(async move {
-                    let _ = session.prompt(text, Default::default()).await;
+                    let _ = session
+                        .prompt(
+                            text,
+                            kiana_session::agent_session::PromptOptions {
+                                images,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
                 });
             } else {
-                self.queue_compaction_message(text, super::CompactionQueueMode::Steer);
+                self.queue_compaction_message(
+                    text,
+                    super::CompactionQueueMode::Steer,
+                    images.unwrap_or_default(),
+                );
             }
             return;
         }
@@ -1383,6 +1445,7 @@ impl InteractiveMode {
                             streaming_behavior: Some(
                                 kiana_ext_api::events::StreamingBehavior::Steer,
                             ),
+                            images,
                             ..Default::default()
                         },
                     )
@@ -1402,13 +1465,14 @@ impl InteractiveMode {
         // 编辑器已在调用回调前清空）。
         self.flush_pending_bash_components();
         let callback = self.inner.borrow_mut().on_input_callback.take();
-        if let Some(mut callback) = callback {
-            callback(text);
+        let input = super::UserInput {
+            text: text.to_owned(),
+            images: images.unwrap_or_default(),
+        };
+        if let Some(callback) = callback {
+            callback(input);
         } else {
-            self.inner
-                .borrow_mut()
-                .pending_user_inputs
-                .push(text.to_string());
+            self.inner.borrow_mut().pending_user_inputs.push(input);
         }
         self.inner.borrow().editor.add_to_history(text);
     }

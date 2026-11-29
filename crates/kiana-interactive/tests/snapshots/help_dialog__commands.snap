@@ -1,0 +1,65 @@
+---
+source: crates/kiana-interactive/tests/help_dialog.rs
+expression: snapshot_text(&commands)
+---
+Help · Commands
+Filter:
+/agents  List available subagent definitions, sources, and trust status
+/autocompact  Show or toggle automatic context compaction
+/bug  Report a bug to the Kiana developers
+/changelog  Show changelog entries
+/clone  Duplicate the current session at the current position
+/commit  Prepare a Git commit
+/compact  Manually compact the session context
+/config  Open the configuration panel (same as /settings)
+/context  Show context window usage
+/copy  Copy last agent message to clipboard
+/cost  Show session token usage and cost breakdown
+/diff  Show all workspace changes since the session baseline
+/doctor  Run read-only environment diagnostics
+/export  Export session (HTML default, or specify path: .html/.jsonl)
+/fast  Toggle or inspect fast mode
+/fork  Create a new fork from a previous user message
+/help  Show help and available slash commands
+/hooks  Inspect configured hooks and policy status
+/hotkeys  Show all keyboard shortcuts
+/ide  Inspect or manage the IDE connection
+/import  Import and resume a session from a JSONL file
+/init  Generate or refine AGENTS.md project instructions
+/login  Configure provider authentication
+/logout  Remove provider authentication
+/memory  Show, edit, and rebuild persistent memory
+/model  Select model (opens selector UI)
+/name  Set session display name
+/new  Start a new session
+/permissions  Inspect and edit permission rules and workspace directories
+/plan  Enter, inspect, approve, or exit plan mode
+/pr  Prepare or update a GitHub pull request
+/queue  Inspect and edit queued messages
+/quit  Quit kiana
+/release-notes  Show release notes
+/reload  Reload keybindings, extensions, skills, prompts, themes, and context f[0m…[0m
+/restore  List, preview, or restore checkpoints (requires explicit confirmation)
+/resume  Resume a different session
+/review  Review changes with a read-only reviewer
+/rewind  Rewind code or conversation to an earlier turn
+/sandbox  Inspect or override sandbox mode and backend for this session
+/scoped-models  Enable/disable models for Ctrl+P cycling
+/security-review  Review changes for high-confidence security issues
+/session  Show session info and stats
+/settings  Open settings menu
+/share  Share session via a Radius artifact or a GitHub gist
+/skills  Inspect loaded skills and diagnostics
+/stats  Show usage statistics across sessions
+/status  Show session status, model, and config files
+/tasks  List and cancel background tasks
+/theme  Preview and switch color themes
+/thinking  Set thinking level
+/todos  Show the session plan
+/tree  Navigate session tree (switch branches)
+/trust  Save project trust decision for future sessions
+/undo  Rewind the most recent user turn
+/usage  Show session token bucket and cache hit summary
+/work  Create, inspect, run, verify, close or switch Work
+/worktree  Create, list, or remove managed Git worktrees
+Tab switch · ↑↓ scroll · Esc close

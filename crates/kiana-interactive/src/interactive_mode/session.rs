@@ -192,16 +192,19 @@ impl InteractiveMode {
 
         let editor_padding_x = settings_manager.get_editor_padding_x();
         let autocomplete_max_visible = settings_manager.get_autocomplete_max_visible();
+        let paste = settings_manager.get_paste_settings();
         {
             let inner = self.inner.borrow();
-            inner
-                .default_editor
-                .borrow_mut()
-                .set_padding_x(editor_padding_x);
-            inner
-                .default_editor
-                .borrow_mut()
-                .set_autocomplete_max_visible(autocomplete_max_visible);
+            let mut default_editor = inner.default_editor.borrow_mut();
+            default_editor.set_padding_x(editor_padding_x);
+            default_editor.set_autocomplete_max_visible(autocomplete_max_visible);
+            default_editor.set_paste_collapse_config(super::PasteCollapseConfig {
+                enabled: paste.enabled,
+                max_lines: i64::try_from(paste.max_lines).unwrap_or(i64::MAX),
+                max_chars: u64::try_from(i64::try_from(paste.max_chars).unwrap_or(i64::MAX))
+                    .expect("validated paste limit is positive"),
+            });
+            drop(default_editor);
             // 仅当活动编辑器不是默认编辑器时才走 `editor` 槽更新：`ActiveEditor::Default`
             // 的句柄就是 `default_editor` 同一实例，已在上面更新过（对应 TS 的
             // `this.editor !== this.defaultEditor` 判断）。
@@ -544,8 +547,7 @@ impl InteractiveMode {
             })
             .await;
 
-        let themes = session.resource_loader().get_themes().themes;
-        let _ = kiana_theme::set_registered_themes(themes);
+        super::commands::theme::register_session_themes(&session);
         self.setup_autocomplete_provider();
 
         let extension_runner = session.extension_runner();

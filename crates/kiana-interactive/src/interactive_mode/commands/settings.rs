@@ -1154,7 +1154,7 @@ impl InteractiveMode {
     /// 返回的 future 被立即丢弃：它只用于等待终端颜色查询完成，而“发起查询”这一步在同步
     /// 部分已经执行（`kiana-theme` 的 `apply_from_settings` 文档明确丢弃 future 不会丢结果，
     /// 未就绪的查询仍留在控制器队列里）。
-    fn apply_theme_setting(&mut self, theme_setting: &str) {
+    pub(super) fn apply_theme_setting(&mut self, theme_setting: &str) {
         let controller = self.inner.borrow_mut().theme_controller.take();
         let Some(mut controller) = controller else {
             return;

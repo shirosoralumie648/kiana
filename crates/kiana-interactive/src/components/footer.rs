@@ -474,6 +474,8 @@ pub struct FooterComponent {
     footer_data: Arc<dyn ReadonlyFooterDataProvider>,
     permission_mode: Option<PermissionMode>,
     translator: Option<Translator>,
+    settings: Option<kiana_config::settings::SettingsManager>,
+    command_status: Vec<String>,
 }
 
 impl FooterComponent {
@@ -485,12 +487,15 @@ impl FooterComponent {
     /// 数据源。
     pub fn new(session: AgentSession, footer_data: Arc<dyn ReadonlyFooterDataProvider>) -> Self {
         let permission_mode = session.permission_mode();
+        let settings = session.settings_manager();
         FooterComponent {
             auto_compact_enabled: true,
             session: Box::new(session),
             footer_data,
             permission_mode,
             translator: None,
+            settings: Some(settings),
+            command_status: Vec::new(),
         }
     }
 
@@ -510,6 +515,8 @@ impl FooterComponent {
             footer_data,
             permission_mode: None,
             translator: None,
+            settings: None,
+            command_status: Vec::new(),
         }
     }
 
@@ -518,6 +525,8 @@ impl FooterComponent {
     /// 会话 rebind 时同步重读权限模式，避免 footer 继续显示旧会话的模式。
     pub fn set_session(&mut self, session: AgentSession) {
         self.permission_mode = session.permission_mode();
+        self.settings = Some(session.settings_manager());
+        self.command_status.clear();
         self.session = Box::new(session);
     }
 
@@ -547,6 +556,10 @@ impl FooterComponent {
     /// `setAutoCompactEnabled(enabled)`。
     pub fn set_auto_compact_enabled(&mut self, enabled: bool) {
         self.auto_compact_enabled = enabled;
+    }
+
+    pub(crate) fn set_command_status(&mut self, lines: Vec<String>) {
+        self.command_status = lines;
     }
 
     /// 当前 auto-compact 标记。
@@ -882,6 +895,51 @@ impl Component for FooterComponent {
                     &fg(ThemeColor::Dim, "..."),
                     false,
                 ));
+            }
+        }
+
+        if let Some(settings) = &self.settings {
+            use kiana_config::settings::schema::StatusLineType;
+            let config = settings.get_status_line_settings();
+            match config.kind {
+                StatusLineType::None => {}
+                StatusLineType::Items => {
+                    let mut items = config
+                        .items
+                        .iter()
+                        .filter_map(|item| match item.as_str() {
+                            "model" => model.as_ref().map(|model| model.id.clone()),
+                            "git-branch" => branch.clone(),
+                            "context-used" => context_usage
+                                .as_ref()
+                                .and_then(|usage| usage.percent)
+                                .filter(|percent| percent.is_finite())
+                                .map(|percent| format!("{percent:.1}%"))
+                                .or_else(|| Some("Context unknown".to_owned())),
+                            "ops" if config.include_ops => {
+                                Some(super::status_line_setup::ops_badge(settings))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if config.include_ops && !config.items.iter().any(|item| item == "ops") {
+                        items.push(super::status_line_setup::ops_badge(settings));
+                    }
+                    if !items.is_empty() {
+                        lines.push(status_row(
+                            &sanitize_status_text(&items.join(" · ")),
+                            "",
+                            width,
+                        ));
+                    }
+                }
+                StatusLineType::Command => {
+                    lines.extend(
+                        self.command_status
+                            .iter()
+                            .map(|line| status_row(line, "", width)),
+                    );
+                }
             }
         }
 

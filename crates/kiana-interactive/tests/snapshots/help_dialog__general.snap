@@ -1,0 +1,28 @@
+---
+source: crates/kiana-interactive/tests/help_dialog.rs
+expression: general
+---
+Help · General
+Version: 0.1.0
+Model: faux/faux-1
+Cwd: <cwd>
+Docs: docs/guide/interactive-mode.md
+Workbench shortcuts
+f2  /work board
+f4  /work inbox
+f5  /work approvals
+f6  /work receipts
+f7  /work evidence
+f8  /work budget
+f9  /work decisions
+f10  /work memory
+alt+1  /work use
+alt+2  /work use
+alt+3  /work use
+alt+4  /work use
+alt+5  /work use
+alt+6  /work use
+alt+7  /work use
+alt+8  /work use
+alt+9  /work use
+Tab switch · ↑↓ scroll · Esc close

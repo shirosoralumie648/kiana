@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use kiana_theme::ThemeColor;
 use kiana_tui::components::spacer::Spacer;
-use kiana_ui_kit::diff::render_diff;
+use kiana_ui_kit::diff::{ConfigurableDiffOptions, render_diff, render_diff_with_options};
 use kiana_ui_kit::dynamic_border::DynamicBorder;
 use kiana_ui_kit::themed_text::ThemedText;
 
@@ -342,7 +342,17 @@ impl InteractiveMode {
             Ok(diff) if diff.files.is_empty() => {
                 Box::new(|| fg(ThemeColor::Muted, "No uncommitted changes."))
             }
-            Ok(diff) => Box::new(move || render_session_diff(&diff)),
+            Ok(diff) => {
+                let settings = self.settings_manager().get_diff_settings();
+                let options = ConfigurableDiffOptions {
+                    syntax_highlight: settings.syntax_highlight,
+                    word_level: settings.word_level,
+                    context_lines: usize::try_from(settings.context_lines).unwrap_or(usize::MAX),
+                    show_line_numbers: settings.show_line_numbers,
+                    ..Default::default()
+                };
+                Box::new(move || render_session_diff(&diff, &options))
+            }
             Err(error) => {
                 let message = error.to_string();
                 Box::new(move || fg(ThemeColor::Error, &message))
@@ -365,7 +375,7 @@ impl InteractiveMode {
 ///
 /// patch 交给 `kiana_ui_kit::diff::render_diff` 着色（与工具编辑结果使用同一实现），
 /// 这里不重复实现任何 diff 语法高亮。
-fn render_session_diff(diff: &SessionDiff) -> String {
+fn render_session_diff(diff: &SessionDiff, options: &ConfigurableDiffOptions) -> String {
     let mut output = String::new();
     output.push_str(&bold(&fg(ThemeColor::Accent, "Session Changes")));
     output.push('\n');
@@ -378,7 +388,20 @@ fn render_session_diff(diff: &SessionDiff) -> String {
             output.push_str(&fg(ThemeColor::Muted, "Binary file not shown."));
             output.push('\n');
         } else if !file.patch.is_empty() {
-            output.push_str(&render_diff(file.patch.trim_end_matches('\n'), None));
+            let patch = file.patch.trim_end_matches('\n');
+            if *options == ConfigurableDiffOptions::default()
+                && std::env::var_os("NO_COLOR").is_none()
+            {
+                output.push_str(&render_diff(patch, None));
+            } else {
+                output.push_str(&render_diff_with_options(
+                    patch,
+                    &ConfigurableDiffOptions {
+                        file_path: Some(file.path.clone()),
+                        ..options.clone()
+                    },
+                ));
+            }
             output.push('\n');
         }
         if let Some(note) = &file.note {

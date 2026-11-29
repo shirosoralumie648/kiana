@@ -149,7 +149,8 @@ async fn mcp_without_extension_stays_out_of_the_message_queue() {
                 .contains("sample-mcp --stdio")
         );
         mode.test_ui_handle_input("e");
-        assert_eq!(config_enabled(&config_path), Some(false));
+        // WP15-AC26: fallback `/mcp` without the MCP extension is strictly read-only.
+        assert_eq!(config_enabled(&config_path), None);
         mode.test_ui_handle_input("\x1b");
         mode.test_ui_handle_input("\x1b");
         common::yield_tasks(5).await;

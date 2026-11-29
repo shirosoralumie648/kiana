@@ -1,0 +1,14 @@
+---
+source: crates/kiana-interactive/tests/mcp_panel.rs
+expression: text
+---
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+MCP servers (2)
+Config errors:
+  <agent>/mcp.json: server "gamma" needs either "command" (stdio) or "url" (streamable HTTP)
+  gamma · custom-protocol (unknown) · tools: unknown
+→ · alpha     alpha-server · configured · tools: unknown · global
+  · beta      https://example.test · configured · tools: unknown · global
+↑↓ choose · Enter details · Esc close
+Live status and tools require the MCP extension.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

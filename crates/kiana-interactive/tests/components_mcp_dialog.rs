@@ -160,7 +160,7 @@ fn escape(dialog: &mut McpDialog) {
 }
 
 #[test]
-fn configuration_view_exposes_only_configuration_controls() {
+fn configuration_view_exposes_readonly_details() {
     let _guard = setup();
     let configured = server("local", McpServerScope::Global, true, None, &[]);
     let mut dialog = McpDialog::configuration_only(McpDialogOptions {
@@ -179,11 +179,9 @@ fn configuration_view_exposes_only_configuration_controls() {
     }
     let details = joined(&mut dialog, 100);
     assert!(details.contains("npx local"));
-    assert!(!details.contains("tools:"));
-    assert_eq!(
-        dialog.current_actions(),
-        [McpServerAction::Disable, McpServerAction::Back]
-    );
+    assert!(details.contains("tools: unknown"));
+    assert!(dialog.current_actions().is_empty());
+    assert!(!details.contains("Actions"));
 }
 
 // ---------------------------------------------------------------------------
@@ -837,4 +835,31 @@ fn refresh_callback_and_snapshot_replacement_preserve_selection() {
         &[],
     )]));
     assert_eq!(dialog.view(), &McpDialogView::ServerList);
+}
+
+#[test]
+fn configuration_inspection_never_calls_toggle() {
+    let _theme = setup();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mcp.json"),
+        r#"{"mcpServers":{"example":{"command":"sample"}}}"#,
+    )
+    .unwrap();
+    let snapshot = McpDialogSnapshot::load_for_inspection(LoadMcpConfigOptions {
+        agent_dir: dir.path().to_path_buf(),
+        cwd: dir.path().to_path_buf(),
+        project_trusted: false,
+    });
+    let mut dialog = McpDialog::configuration_only(McpDialogOptions {
+        snapshot,
+        callbacks: McpDialogCallbacks {
+            on_toggle: Box::new(|_, _| panic!("inspection may never invoke a writer")),
+            ..Default::default()
+        },
+    });
+    for input in ["e", "\r", "e", "\r"] {
+        dialog.handle_input(input);
+    }
+    assert!(dialog.row("example").unwrap().enabled);
 }

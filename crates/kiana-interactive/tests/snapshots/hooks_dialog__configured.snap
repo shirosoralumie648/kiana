@@ -1,0 +1,7 @@
+---
+source: crates/kiana-interactive/tests/hooks_dialog.rs
+expression: text
+---
+Hooks
+PreToolUse · Bash · echo inspect
+Esc close

@@ -1,0 +1,5 @@
+---
+source: crates/kiana-interactive/tests/mcp_panel.rs
+expression: strip_terminal_sequences(&mode.test_selector_render_text())
+---
+No MCP servers found

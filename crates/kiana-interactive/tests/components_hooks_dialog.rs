@@ -288,20 +288,31 @@ async fn toggle_disable_all_hooks_persists() {
         let session = mode.session();
         let before = session.hook_audit_records().len();
         let mut expected = kiana_json::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+        // InteractiveMode `/hooks` opens the read-only inspection panel (WP15-AC26).
         mode.test_set_editor_text("/hooks");
         mode.test_dispatch_submit("/hooks");
         assert!(mode.test_has_active_selector());
         assert_eq!(mode.test_editor_text(), "");
+        mode.test_ui_handle_input("\x1b");
+        common::yield_tasks(5).await;
+        assert!(!mode.test_has_active_selector());
+
+        // Direct `HooksDialog` still preserves the WP06 toggle-all-hooks persistence path.
+        let mut dialog = HooksDialog::new(session.clone(), || {});
         assert!(
-            mode.test_selector_render_text()
+            dialog
+                .render(100)
+                .join("\n")
                 .contains("Disable all hooks: off")
         );
 
         for disabled in [true, false] {
-            mode.test_ui_handle_input("d");
+            dialog.handle_input("d");
             let label = if disabled { "on" } else { "off" };
             assert!(
-                mode.test_selector_render_text()
+                dialog
+                    .render(100)
+                    .join("\n")
                     .contains(&format!("Disable all hooks: {label}"))
             );
             expected["disableAllHooks"] = json!(disabled);
@@ -312,9 +323,6 @@ async fn toggle_disable_all_hooks_persists() {
                 before + usize::from(!disabled)
             );
         }
-        mode.test_ui_handle_input("\x1b");
-        common::yield_tasks(5).await;
-        assert!(!mode.test_has_active_selector());
         assert_eq!(mode.test_pending_user_input_count(), 0);
         mode.session().dispose();
     })

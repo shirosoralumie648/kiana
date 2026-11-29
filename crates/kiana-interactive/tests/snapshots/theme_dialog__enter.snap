@@ -1,0 +1,17 @@
+---
+source: crates/kiana-interactive/tests/theme_dialog.rs
+expression: snapshot_text(&entered)
+---
+────────────────────────────────────────────────────────────────────────────────
+→ dark        (builtin)
+  light       (builtin)
+  system      (builtin)
+  custom      (custom)
+
+Preview
+@@ -1 +1 @@
+-old line
++new line
+Markdown · inline code
+Tool output · command completed
+────────────────────────────────────────────────────────────────────────────────

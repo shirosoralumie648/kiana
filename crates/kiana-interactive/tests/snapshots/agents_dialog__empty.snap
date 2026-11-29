@@ -1,0 +1,5 @@
+---
+source: crates/kiana-interactive/tests/agents_dialog.rs
+expression: mode.test_selector_render_text()
+---
+No agents found

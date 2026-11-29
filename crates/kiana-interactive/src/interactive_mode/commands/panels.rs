@@ -51,6 +51,55 @@ impl InteractiveMode {
             self.show_warning("Usage: /permissions");
             return true;
         }
+        if text == "/agents" {
+            let session = self.session();
+            let settings = self.settings_manager();
+            let manager = session.session_manager();
+            use kiana_session::agent_definition::{
+                AgentDefinitionLoader, AgentDefinitionRoot, AgentDefinitionSource,
+            };
+            let mut loader =
+                AgentDefinitionLoader::new().with_cli_definitions(session.cli_agent_definitions());
+            loader.add_root(AgentDefinitionRoot::new(
+                AgentDefinitionSource::User,
+                settings.agent_dir().join("agents"),
+            ));
+            if settings.is_project_trusted() {
+                loader.add_root(AgentDefinitionRoot::new(
+                    AgentDefinitionSource::Project,
+                    std::path::Path::new(manager.get_cwd()).join(".kiana/agents"),
+                ));
+            }
+            #[cfg(unix)]
+            loader.add_root(AgentDefinitionRoot::new(
+                AgentDefinitionSource::Policy,
+                "/etc/kiana/agents",
+            ));
+            let report = loader.load();
+            self.show_inspection(
+                "Agents",
+                crate::components::agents_dialog::agent_rows(report),
+            );
+            return true;
+        }
+        if text == "/skills" {
+            let skills = self.session().resource_loader().get_skills();
+            let mut rows = crate::components::skills_dialog::skill_rows(skills);
+            rows.extend(crate::components::skills_dialog::skill_path_diagnostics(
+                &self.settings_manager(),
+                self.session_manager().get_cwd(),
+            ));
+            self.show_inspection("Skills", rows);
+            return true;
+        }
+        if text.starts_with("/agents ") || text.starts_with("/skills ") {
+            self.show_warning(if text.starts_with("/agents ") {
+                "Usage: /agents"
+            } else {
+                "Usage: /skills"
+            });
+            return true;
+        }
         if text == "/hooks" {
             self.show_hooks_selector();
             return true;

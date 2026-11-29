@@ -1,0 +1,13 @@
+---
+source: crates/kiana-interactive/tests/status_dialog.rs
+expression: actual
+---
+Usage
+Input: 0
+Output: 0
+Cache read: 0
+Cache write: 0
+Total: 0
+Cache hit rate: n/a
+Context: 0.0%
+Esc close

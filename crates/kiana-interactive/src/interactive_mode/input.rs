@@ -37,10 +37,13 @@
 
 use std::rc::Rc;
 
+use kiana_ai::types::{ImageContent, ImageKind};
 use kiana_core::clipboard::ClipboardTestIo;
 use kiana_core::image_process::{
     ClipboardImage, extension_for_image_mime_type, read_clipboard_image_with,
 };
+
+use kiana_tui::components::editor::EditorImageAttachment;
 
 use crate::external_editor::{
     ExternalEditorOptions, ExternalEditorResult, edit_in_external_editor,
@@ -212,6 +215,59 @@ pub async fn clipboard_paste_text(
     paste_image_or_text(source, temp_dir).await
 }
 
+pub(super) fn prompt_images(images: Vec<EditorImageAttachment>) -> Vec<ImageContent> {
+    images
+        .into_iter()
+        .map(|image| ImageContent {
+            kind_image: ImageKind::Image,
+            data: image.data,
+            mime_type: image.mime_type,
+        })
+        .collect()
+}
+
+fn prepare_clipboard_attachment(
+    image: ClipboardImage,
+    auto_resize: bool,
+    limits: kiana_core::image_process::ImageResizeOptions,
+) -> Result<EditorImageAttachment, &'static str> {
+    use kiana_core::image_process::{ProcessImageOptions, ProcessImageResult};
+    if extension_for_image_mime_type(&image.mime_type).is_none() {
+        return Err("Clipboard image format is unsupported.");
+    }
+    let encoded_size = image.bytes.len().div_ceil(3).saturating_mul(4);
+    if !auto_resize && u64::try_from(encoded_size).unwrap_or(u64::MAX) >= limits.max_bytes {
+        return Err(
+            "Clipboard image exceeds the size limit. Enable images.autoResize to resize it.",
+        );
+    }
+    let result = kiana_core::image_process::process_image(
+        &image.bytes,
+        &image.mime_type,
+        Some(ProcessImageOptions {
+            auto_resize_images: Some(true),
+            resize_options: Some(limits),
+        }),
+    );
+    match result {
+        ProcessImageResult::Ok {
+            data, mime_type, ..
+        } if auto_resize => Ok(EditorImageAttachment { data, mime_type }),
+        ProcessImageResult::Ok {
+            data, mime_type, ..
+        } if mime_type == image.mime_type
+            && data.len() == encoded_size
+            && kiana_tui::terminal_image::base64_decode(&data) == image.bytes =>
+        {
+            Ok(EditorImageAttachment { data, mime_type })
+        }
+        ProcessImageResult::Ok { .. } => {
+            Err("Clipboard image exceeds the size limit. Enable images.autoResize to resize it.")
+        }
+        ProcessImageResult::Err { .. } => Err("Could not decode or resize the clipboard image."),
+    }
+}
+
 impl InteractiveMode {
     /// `handleStartupSubmit(text)`。
     ///
@@ -365,16 +421,69 @@ impl InteractiveMode {
             return;
         }
 
-        let temp_dir = std::env::temp_dir();
-        match paste_image_or_text(source, &temp_dir).await {
-            Ok(Some(text)) => {
-                self.inner.borrow().editor.insert_text_at_cursor(&text);
-                self.request_render();
+        let image =
+            tokio::time::timeout(std::time::Duration::from_secs(2), source.read_image()).await;
+        match image {
+            Ok(Ok(Some(image))) => {
+                let settings = self.settings_manager();
+                if settings.get_block_images() {
+                    self.show_warning("Images are disabled by images.blockImages.");
+                    return;
+                }
+                let auto_resize = settings.get_image_auto_resize();
+                let defaults = kiana_core::image_process::ImageResizeOptions::default();
+                let limits = self
+                    .session()
+                    .model()
+                    .and_then(|model| model.input_limits)
+                    .and_then(|limits| limits.images)
+                    .and_then(|limits| limits.resize)
+                    .map_or(defaults, |limits| {
+                        kiana_core::image_process::ImageResizeOptions {
+                            max_width: limits.max_width.map_or(defaults.max_width, |value| {
+                                u32::try_from(value).unwrap_or(u32::MAX)
+                            }),
+                            max_height: limits.max_height.map_or(defaults.max_height, |value| {
+                                u32::try_from(value).unwrap_or(u32::MAX)
+                            }),
+                            max_bytes: limits.max_bytes.unwrap_or(defaults.max_bytes),
+                            jpeg_quality: limits.jpeg_quality,
+                        }
+                    });
+                let result = tokio::task::spawn_blocking(move || {
+                    prepare_clipboard_attachment(image, auto_resize, limits)
+                })
+                .await;
+                match result {
+                    Ok(Ok(image)) => {
+                        let inserted = self
+                            .inner
+                            .borrow()
+                            .editor
+                            .with_attachment_editor(|editor| editor.insert_image_attachment(image))
+                            .is_some();
+                        if inserted {
+                            self.request_render();
+                        } else {
+                            self.show_warning(
+                                "The current editor does not support image attachments.",
+                            );
+                        }
+                    }
+                    Ok(Err(message)) => self.show_warning(message),
+                    Err(_) => self.show_warning("Could not process the clipboard image."),
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
-                self.show_error(&format!("Failed to paste from clipboard: {error}"));
-            }
+            Ok(Ok(None)) => match source.read_text().await {
+                Ok(Some(text)) => {
+                    self.inner.borrow().editor.insert_text_at_cursor(&text);
+                    self.request_render();
+                }
+                Ok(None) => {}
+                Err(error) => self.show_error(&format!("Failed to paste from clipboard: {error}")),
+            },
+            Ok(Err(error)) => self.show_error(&format!("Failed to paste from clipboard: {error}")),
+            Err(_) => self.show_error("Timed out reading the clipboard image."),
         }
     }
 
@@ -401,20 +510,31 @@ impl InteractiveMode {
         if text.is_empty() || self.handle_unavailable_mcp_command(&text) {
             return;
         }
+        let attachments = self.inner.borrow().editor.get_image_attachments();
         let is_compacting = self.session().is_compacting();
         if is_compacting {
+            let images = prompt_images(attachments);
             if self.is_extension_command(&text) {
                 // TS: `this.editor.addToHistory?.(text)`（活动编辑器）。
                 self.inner.borrow().editor.add_to_history(&text);
                 self.inner.borrow().editor.set_text("");
                 let session = self.session();
-                let _ = session.prompt(text, Default::default()).await;
+                let _ = session
+                    .prompt(
+                        text,
+                        kiana_session::agent_session::PromptOptions {
+                            images: (!images.is_empty()).then_some(images),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
             } else {
-                self.queue_compaction_message(&text, CompactionQueueMode::FollowUp);
+                self.queue_compaction_message(&text, CompactionQueueMode::FollowUp, images);
             }
             return;
         }
         if self.session().is_streaming() {
+            let images = prompt_images(attachments);
             self.inner.borrow().editor.add_to_history(&text);
             self.inner.borrow().editor.set_text("");
             let session = self.session();
@@ -425,6 +545,7 @@ impl InteractiveMode {
                         streaming_behavior: Some(
                             kiana_ext_api::events::StreamingBehavior::FollowUp,
                         ),
+                        images: (!images.is_empty()).then_some(images),
                         ..Default::default()
                     },
                 )
@@ -434,6 +555,14 @@ impl InteractiveMode {
         } else {
             // TS: `else if (this.editor.onSubmit) { this.editor.setText(""); this.editor.onSubmit(text); }`
             // —— 没有提交处理器时**不清空**编辑器（否则输入被静默丢弃）。
+            let submitted = self
+                .default_editor()
+                .borrow()
+                .submit_with_images(&text, &attachments);
+            if submitted {
+                self.inner.borrow().editor.set_text("");
+                return;
+            }
             let callback = {
                 let editor_handle = self.default_editor();
                 let mut editor_handle = editor_handle.borrow_mut();
@@ -562,6 +691,10 @@ impl InteractiveMode {
     /// 当前编辑器文本。
     pub fn test_editor_text(&self) -> String {
         self.inner.borrow().editor.get_text()
+    }
+
+    pub fn test_editor_cursor(&self) -> (usize, usize) {
+        self.default_editor().borrow().get_cursor()
     }
 
     /// 设置编辑器文本。

@@ -84,9 +84,9 @@ impl ThemeSelectorComponent {
     /// 跳过定位，`SelectList` 保持默认的 0 号项。`max_visible = 10`。
     pub fn new(
         current_theme: &str,
-        mut on_select: impl FnMut(&str) + 'static,
+        on_select: impl FnMut(&str) + 'static,
         on_cancel: impl FnMut() + 'static,
-        mut on_preview: impl FnMut(&str) + 'static,
+        on_preview: impl FnMut(&str) + 'static,
     ) -> Self {
         let themes = get_available_themes();
         let items: Vec<SelectItem> = themes
@@ -102,12 +102,40 @@ impl ThemeSelectorComponent {
             })
             .collect();
 
+        Self::from_items(
+            current_theme,
+            items,
+            false,
+            on_select,
+            on_cancel,
+            on_preview,
+        )
+    }
+
+    pub(crate) fn with_preview(
+        current_theme: &str,
+        items: Vec<SelectItem>,
+        on_select: impl FnMut(&str) + 'static,
+        on_cancel: impl FnMut() + 'static,
+        on_preview: impl FnMut(&str) + 'static,
+    ) -> Self {
+        Self::from_items(current_theme, items, true, on_select, on_cancel, on_preview)
+    }
+
+    fn from_items(
+        current_theme: &str,
+        items: Vec<SelectItem>,
+        preview: bool,
+        mut on_select: impl FnMut(&str) + 'static,
+        on_cancel: impl FnMut() + 'static,
+        mut on_preview: impl FnMut(&str) + 'static,
+    ) -> Self {
+        let current_index = items.iter().position(|item| item.value == current_theme);
         let mut container = Container::new();
         container.add_child(Box::new(DynamicBorder::default()));
 
         let mut select_list =
             SelectList::new(items, 10, kiana_theme::get_select_list_theme(), layout());
-        let current_index = themes.iter().position(|name| name == current_theme);
         if let Some(current_index) = current_index {
             select_list.set_selected_index(current_index as isize);
         }
@@ -119,6 +147,9 @@ impl ThemeSelectorComponent {
 
         let select_list = Rc::new(RefCell::new(select_list));
         container.add_child(Box::new(ListProxy(Rc::clone(&select_list))));
+        if preview {
+            container.add_child(Box::new(ThemePreview));
+        }
         container.add_child(Box::new(DynamicBorder::default()));
 
         ThemeSelectorComponent {
@@ -170,5 +201,34 @@ impl Component for ThemeSelectorComponent {
 
     fn invalidate(&mut self) {
         self.container.invalidate();
+    }
+}
+
+struct ThemePreview;
+
+impl Component for ThemePreview {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        use kiana_theme::{THEME, ThemeColor};
+        use kiana_tui::components::markdown::Markdown;
+        use kiana_tui::text::truncate_to_width;
+        let mut lines = vec![String::new(), "Preview".to_owned()];
+        let diff = kiana_ui_kit::diff::render_diff("@@ -1 +1 @@\n-old line\n+new line", None);
+        lines.extend(diff.lines().map(str::to_owned));
+        let mut markdown = Markdown::new(
+            "**Markdown** · `inline code`",
+            0,
+            0,
+            kiana_theme::get_markdown_theme(),
+        );
+        lines.extend(markdown.render(width));
+        lines.push(
+            THEME
+                .fg(ThemeColor::ToolOutput, "Tool output · command completed")
+                .unwrap_or_else(|_| "Tool output · command completed".to_owned()),
+        );
+        lines
+            .into_iter()
+            .map(|line| truncate_to_width(&line, width, "…", false))
+            .collect()
     }
 }

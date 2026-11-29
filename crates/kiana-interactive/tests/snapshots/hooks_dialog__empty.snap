@@ -1,0 +1,5 @@
+---
+source: crates/kiana-interactive/tests/hooks_dialog.rs
+expression: "snapshot(json!({})).await"
+---
+No hooks found
