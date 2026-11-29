@@ -964,12 +964,18 @@ pub(crate) async fn create_agent_session_with_env(
         // 已写入、Work 尚未 begin”的崩溃窗口，不会把已完成的后台 Work 误报成
         // interrupted。恢复失败时仍执行 background sweep（普通后台任务不依赖 Work
         // 账本），但 workspace sweep 必须跳过。
-        let recovered = session.recover_work().await;
+        // Keep the recovery state machine off the SDK caller's stack. This also
+        // keeps embedding create_agent_session in other async SDK entry points small.
+        let recovery_cancel = tokio_util::sync::CancellationToken::new();
+        let recovered = Box::pin(session.run_work_recovery(
+            crate::agent_session::recovery_protocol::RecoveryTrigger::Startup {
+                process_lost: true,
+            },
+            &recovery_cancel,
+        ))
+        .await;
         let recovered_ok = match recovered {
-            Ok(outcome) => {
-                session.record_work_recovery(Ok(outcome));
-                true
-            }
+            Ok(_) => true,
             Err(error) => {
                 session.record_continuity_diagnostic(format!("work recovery failed: {error}"));
                 session.record_continuity_diagnostic(

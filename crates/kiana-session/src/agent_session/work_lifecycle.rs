@@ -258,6 +258,33 @@ impl AgentSession {
         }
     }
 
+    pub(super) fn work_resume_binding(
+        &self,
+        definition: &crate::agent_definition::AgentDefinition,
+    ) -> kiana_session_core::recovery::ResumeBinding {
+        let parent = self.subagent_parent_context();
+        let effective = crate::subagent::ToolPermissionSet::resolve(
+            &parent.allowed_tools,
+            parent.tools.canonical_ids(),
+            definition.tools.as_ref(),
+        );
+        let mut tools = parent
+            .tools
+            .filter(&effective, &definition.disallowed_tools)
+            .all();
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
+        let schemas: Vec<_> = tools
+            .iter()
+            .map(|tool| (&tool.name, &tool.parameters, &tool.output_schema))
+            .collect();
+        kiana_session_core::recovery::ResumeBinding {
+            profile_hash: crate::subagent::work::compute_profile_hash(definition),
+            tool_schema_hash: crate::approval_broker::args_digest(&serde_json::json!(schemas)),
+            binary_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            contract_sha256: None,
+        }
+    }
+
     /// Work 生命周期：登记 → `begin`（Running）→ 事件 → 准备运行时 →
     /// `attach_session` → 运行 → `finish`（Terminal）。
     ///
@@ -267,7 +294,7 @@ impl AgentSession {
     pub(super) async fn run_work_lifecycle(
         &self,
         request: crate::subagent::WorkRequest,
-        record: crate::subagent::WorkRecord,
+        mut record: crate::subagent::WorkRecord,
         prompt: String,
         cancel: Option<tokio_util::sync::CancellationToken>,
         work_options: crate::subagent::WorkOptions,
@@ -290,6 +317,7 @@ impl AgentSession {
             .store
             .as_ref()
             .map(|_| WorkLiveGuard::register(&parent_session_id, request.work_id, &request.run_id));
+        record.recovery_binding = Some(self.work_resume_binding(launch.definition()));
         let resumed_from = record.resumed_from;
         if let Some(store) = &work_options.store {
             match store

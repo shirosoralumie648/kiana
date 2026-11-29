@@ -35,7 +35,7 @@ pub const LEGACY_SCOPE_CUSTOM_TYPE: &str = "kiana.work.legacy";
 pub const WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE: &str = "kiana.work.context_checkpoint";
 
 /// 上下文策略版本；策略变化时必须递增，revision 里如实记录。
-pub const WORK_CONTEXT_POLICY_VERSION: u32 = 2;
+pub const WORK_CONTEXT_POLICY_VERSION: u32 = 3;
 
 /// `append_custom_entry` 的 data：workId 写成十进制字符串（与 durable 账本一致，
 /// 避免 > 2^53 的 WorkId 在 JS 数字语义下舍入）；`null` 表示清除选择。
@@ -171,44 +171,178 @@ pub fn work_checkpoint(entry: &SessionEntry) -> Option<WorkContextCheckpoint> {
             .get("createdAtMs")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0),
-        policy_version: data
-            .get("policyVersion")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(1) as u32,
+        policy_version: u32::try_from(
+            data.get("policyVersion")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1),
+        )
+        .ok()?,
     })
 }
 
-/// checkpoint 是否属于当前 Work。
-///
-/// 严格规则：双方都有 uid 时必须相等；只有一方有 uid 时不匹配（陈旧/跨 fork 数据），
-/// 双方都没有 uid 时才退回比较数字 id。
-fn checkpoint_matches(
-    checkpoint: &WorkContextCheckpoint,
-    active: WorkId,
-    work_uid: Option<&str>,
-) -> bool {
-    match (checkpoint.work_uid.as_deref(), work_uid) {
-        (Some(left), Some(right)) => left == right,
-        (Some(_), None) | (None, Some(_)) => false,
-        (None, None) => checkpoint.work_id == active.0.to_string(),
-    }
+pub use kiana_session_core::recovery::WorkContextCheckpointV3;
+use kiana_session_core::recovery::{
+    RECOVERY_REPLAY_SCHEMA_VERSION, TranscriptEntryFact, UnboundCheckpointHint,
+    WORK_CHECKPOINT_POLICY_VERSION, WorkContextCheckpointV2, covered_entries_digest,
+};
+
+pub(crate) fn transcript_entry_fact(entry: &SessionEntry) -> TranscriptEntryFact {
+    let bytes = kiana_session_core::session_manager::entry_json_string(entry);
+    TranscriptEntryFact::from_bytes(entry.id().to_string(), bytes.as_bytes())
 }
 
-/// 分支里属于当前 Work 的最新 checkpoint（entry id + 载荷）。
+/// Bind coverage in branch order, independent of the order supplied by the compactor.
+pub fn bind_work_checkpoint(
+    checkpoint: &WorkContextCheckpoint,
+    run_id: Option<&str>,
+    history: &[SessionEntry],
+) -> Option<WorkContextCheckpointV3> {
+    let work_uid = checkpoint.work_uid.as_ref()?.clone();
+    let requested: std::collections::HashSet<_> = checkpoint.covered_entry_ids.iter().collect();
+    let covered: Vec<_> = history
+        .iter()
+        .filter(|entry| requested.contains(&entry.id().to_string()))
+        .map(transcript_entry_fact)
+        .collect();
+    if covered.len() != requested.len() {
+        return None;
+    }
+    let base_entry_id = covered.first()?.entry_id.clone();
+    Some(WorkContextCheckpointV3 {
+        work_uid,
+        work_id: checkpoint.work_id.clone(),
+        // A focused foreground turn can compact an Open Work before any delegated Run exists.
+        run_id: run_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("foreground:{base_entry_id}")),
+        base_entry_id,
+        covered_entry_ids: covered.iter().map(|entry| entry.entry_id.clone()).collect(),
+        covered_digest: covered_entries_digest(&covered),
+        summary: checkpoint.summary.clone(),
+        created_at_ms: checkpoint.created_at_ms,
+        policy_version: WORK_CHECKPOINT_POLICY_VERSION,
+        replay_schema_version: RECOVERY_REPLAY_SCHEMA_VERSION,
+    })
+}
+
+pub fn checkpoint_v3_data(checkpoint: &WorkContextCheckpointV3) -> JsonValue {
+    serde_json::json!({
+        "workUid": checkpoint.work_uid,
+        "workId": checkpoint.work_id,
+        "runId": checkpoint.run_id,
+        "baseEntryId": checkpoint.base_entry_id,
+        "coveredEntryIds": checkpoint.covered_entry_ids,
+        "coveredDigest": checkpoint.covered_digest,
+        "summary": checkpoint.summary,
+        "createdAtMs": checkpoint.created_at_ms,
+        "policyVersion": checkpoint.policy_version,
+        "replaySchemaVersion": checkpoint.replay_schema_version,
+    })
+}
+
+pub fn work_checkpoint_v3(entry: &SessionEntry) -> Option<WorkContextCheckpointV3> {
+    let legacy = work_checkpoint(entry)?;
+    if legacy.policy_version != WORK_CHECKPOINT_POLICY_VERSION {
+        return None;
+    }
+    let SessionEntry::Custom(custom) = entry else {
+        return None;
+    };
+    let data = custom.data.as_ref()?;
+    let base_entry_id = data.get("baseEntryId")?.as_str()?.to_owned();
+    let run_id = data.get("runId")?.as_str()?.to_owned();
+    if run_id.is_empty() {
+        return None;
+    }
+    Some(WorkContextCheckpointV3 {
+        work_uid: legacy.work_uid?,
+        work_id: legacy.work_id,
+        run_id,
+        base_entry_id,
+        covered_entry_ids: data
+            .get("coveredEntryIds")?
+            .as_array()?
+            .iter()
+            .map(|id| id.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+        covered_digest: data.get("coveredDigest")?.as_str()?.to_owned(),
+        summary: legacy.summary,
+        created_at_ms: legacy.created_at_ms,
+        policy_version: legacy.policy_version,
+        replay_schema_version: u32::try_from(data.get("replaySchemaVersion")?.as_u64()?).ok()?,
+    })
+}
+
+pub fn unbound_work_checkpoint_hint(
+    history: &[SessionEntry],
+    active: WorkId,
+    work_uid: Option<&str>,
+) -> Option<UnboundCheckpointHint> {
+    let id = active.0.to_string();
+    history.iter().enumerate().rev().find_map(|(at, entry)| {
+        let checkpoint = work_checkpoint(entry)?;
+        if checkpoint.policy_version > 2
+            || checkpoint.work_id != id
+            || checkpoint
+                .work_uid
+                .as_deref()
+                .is_some_and(|uid| Some(uid) != work_uid)
+            || checkpoint.covered_entry_ids.is_empty()
+        {
+            return None;
+        }
+        let entries: std::collections::HashSet<_> =
+            history[..at].iter().map(SessionEntry::id).collect();
+        if !checkpoint
+            .covered_entry_ids
+            .iter()
+            .all(|id| entries.contains(id.as_str()))
+        {
+            return None;
+        }
+        Some(UnboundCheckpointHint {
+            checkpoint: WorkContextCheckpointV2 {
+                covered_entry_ids: checkpoint.covered_entry_ids,
+                summary: checkpoint.summary,
+            },
+            unbound: true,
+        })
+    })
+}
+
+/// Return a verified v3 baseline. Legacy summaries are exposed separately as hints.
 pub fn latest_work_checkpoint(
     history: &[SessionEntry],
     active: WorkId,
     work_uid: Option<&str>,
 ) -> Option<(String, WorkContextCheckpoint)> {
-    let mut found = None;
-    for entry in history {
-        if let Some(checkpoint) = work_checkpoint(entry)
-            && checkpoint_matches(&checkpoint, active, work_uid)
-        {
-            found = Some((entry.id().to_string(), checkpoint));
+    let work_uid = work_uid?;
+    let work_id = active.0.to_string();
+    for (at, entry) in history.iter().enumerate().rev() {
+        let SessionEntry::Custom(custom) = entry else {
+            continue;
+        };
+        if custom.custom_type != WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE {
+            continue;
         }
+        let Some(data) = custom.data.as_ref() else {
+            continue;
+        };
+        let version = data.get("policyVersion").and_then(JsonValue::as_u64);
+        if version.is_some_and(|version| version <= 2)
+            || (data.get("workUid").and_then(JsonValue::as_str) != Some(work_uid)
+                && data.get("workId").and_then(JsonValue::as_str) != Some(work_id.as_str()))
+        {
+            continue;
+        }
+        let metadata = work_checkpoint(entry)?;
+        let checkpoint = work_checkpoint_v3(entry)?;
+        let facts: Vec<_> = history[..at].iter().map(transcript_entry_fact).collect();
+        return checkpoint
+            .validates(work_uid, &work_id, &facts)
+            .then(|| (entry.id().to_string(), metadata));
     }
-    found
+    None
 }
 
 /// checkpoint 对应的基线消息（compactionSummary 角色，不提升为 system）。
@@ -374,34 +508,11 @@ pub fn scope_projection(
     let Some(active) = active_work_id else {
         return unscoped_projection(projection);
     };
-    // 无 history 时只能按数字 id 匹配 checkpoint（uid 校验由 resolve_scope 路径负责）。
-    let mut checkpoint: Option<(String, WorkContextCheckpoint)> = None;
-    for projected in &projection.entries {
-        if let Some(candidate) = work_checkpoint(&projected.source_entry)
-            && candidate.work_id == active.0.to_string()
-        {
-            checkpoint = Some((projected.source_entry.id().to_string(), candidate));
-        }
-    }
-    let covered: std::collections::HashSet<&str> = checkpoint
-        .as_ref()
-        .map(|(_, checkpoint)| {
-            checkpoint
-                .covered_entry_ids
-                .iter()
-                .map(String::as_str)
-                .collect()
-        })
-        .unwrap_or_default();
     let mut focus: Option<WorkId> = None;
     let mut saw_marker = false;
     let mut messages = Vec::new();
     let mut included_entry_ids = Vec::new();
     let mut excluded_entries = 0usize;
-    if let Some((checkpoint_id, checkpoint_value)) = &checkpoint {
-        messages.push(checkpoint_message(checkpoint_value));
-        included_entry_ids.push(checkpoint_id.clone());
-    }
     for projected in &projection.entries {
         if let Some(marker) = focus_work_id(&projected.source_entry) {
             saw_marker = true;
@@ -412,15 +523,6 @@ pub fn scope_projection(
             continue;
         }
         let entry_id = projected.source_entry.id().to_string();
-        if covered.contains(entry_id.as_str()) {
-            excluded_entries = excluded_entries.saturating_add(1);
-            continue;
-        }
-        // checkpoint 已吸收旧压缩摘要，避免与基线重复。
-        if checkpoint.is_some() && matches!(&projected.source_entry, SessionEntry::Compaction(_)) {
-            excluded_entries = excluded_entries.saturating_add(1);
-            continue;
-        }
         let always_keep = projected
             .messages
             .iter()
@@ -432,7 +534,7 @@ pub fn scope_projection(
             excluded_entries = excluded_entries.saturating_add(1);
         }
     }
-    if !saw_marker && checkpoint.is_none() {
+    if !saw_marker {
         // 标记被压缩裁剪或来自旧会话：完整投影最安全；revision 记录退化事实。
         let mut unscoped = unscoped_projection(projection);
         unscoped.work_id = Some(active);
@@ -560,19 +662,21 @@ pub fn resolve_scope(
                 None
             };
             let work_uid = resolved_header
-                .as_ref()
-                .map(|header| header.work_uid.as_str());
+                .map(|header| header.work_uid)
+                .unwrap_or_else(|| {
+                    // Focus-only sessions have no ledger UID. Bind their checkpoints to
+                    // the conversation as well as the numeric focus to avoid cross-session reuse.
+                    format!("focus:{}:{}", input.conversation_id, active.0)
+                });
             let mut scoped =
-                scope_projection_with_history_for(projection, history, active, work_uid);
+                scope_projection_with_history_for(projection, history, active, Some(&work_uid));
             if !scoped.marker_found {
                 return degraded(format!(
                     "focus marker for work {} is missing from the branch history",
                     active.0
                 ));
             }
-            if let Some(header) = resolved_header {
-                scoped.work_uid = Some(header.work_uid);
-            }
+            scoped.work_uid = Some(work_uid);
             scoped.status = ScopeStatus::Applied;
             Ok(scoped)
         }

@@ -61,16 +61,13 @@ impl AgentSession {
         // 子代理工作区回收统一延迟到 `recover_work` 之后由 sdk 带着完整 keep-set
         // 扫描（`AgentSession::sweep_subagent_workspaces`）。没有 Work 账本时不能用
         // 空 keep-set 扫描共享目录：别的会话里崩溃遗留的可恢复 worktree 会被误删。
-        // 恢复的 canonical 修复（InterruptedTurn 的合成结果）写进了 session manager；
-        // Agent 的历史是构造前由 SDK 从旧投影装入的，这里重建一次消息视图。其余分类
-        // 只修请求视图（孤儿 tool result 从本次请求移除，但会话文件保留）。
-        if core.recovery_needs_refresh() {
-            core.refresh_finalized_context_with_recovery();
-        }
         let session = AgentSession {
             core: Arc::clone(&core),
             resource_loader_id,
         };
+        if let Err(error) = recovery_protocol::RecoveryEngine::new(&session).initialize_chat() {
+            session.record_continuity_diagnostic(error.to_string());
+        }
         // task 工具的执行桥：持有 Core 的 Weak，避免 Core → delegator → AgentSession
         // 的循环引用；真正的执行在 `run_on_session_thread` 上驱动。
         *lock(&core.task_delegator) = Some(Arc::new(SessionTaskDelegator {

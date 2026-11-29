@@ -233,9 +233,11 @@ fn integration_command_names_are_ordered_and_disjoint_from_panels() {
     let names: Vec<_> = builtins.iter().map(|item| item.name.as_str()).collect();
     let index = names.iter().position(|name| *name == "diff").unwrap();
     assert_eq!(
-        &names[index..index + 8],
+        &names[index..index + 10],
         [
             "diff",
+            "stats",
+            "release-notes",
             "ide",
             "review",
             "commit",

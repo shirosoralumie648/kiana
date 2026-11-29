@@ -730,11 +730,18 @@ impl Core {
                             created_at_ms: now_ms().max(0) as u64,
                             policy_version: crate::work_context::WORK_CONTEXT_POLICY_VERSION,
                         };
+                        let data = match self.bind_work_checkpoint(manager, &checkpoint) {
+                            Ok(data) => data,
+                            Err(error) => {
+                                transaction.rollback(manager);
+                                return Err(error);
+                            }
+                        };
                         match append_work_checkpoint_transactional(
                             manager,
                             &after_edits,
                             crate::work_context::WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE,
-                            crate::work_context::checkpoint_data(&checkpoint),
+                            data,
                         ) {
                             Ok(id) => {
                                 transaction.record(&id);

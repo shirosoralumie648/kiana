@@ -29,6 +29,9 @@ impl AgentSession {
             .map_err(|error| error.to_string())?;
         let now = crate::subagent::work::WorkClock::now_ms(&crate::subagent::work::SystemWorkClock);
         let header = WorkHeader {
+            revision: 1,
+            owner_epoch: 1,
+            reconciliation: Vec::new(),
             work_uid: crate::subagent::work_store::new_work_uid(),
             work_id,
             conversation_id: session_id.clone(),
@@ -58,6 +61,34 @@ impl AgentSession {
             // 新建 Work 后确定性关闭 LegacyChat（D4：legacy 仅显式且不遮蔽新 Work）。
             self.set_work_legacy(false);
         }
+        Ok(header)
+    }
+
+    /// Resolve an uncertain Run under the current revision and ownership generation.
+    pub async fn resolve_reconciliation(
+        &self,
+        work_uid: &str,
+        resolution: crate::subagent::work_store::ReconciliationResolution,
+        expected_revision: u64,
+        expected_owner_epoch: u64,
+    ) -> Result<crate::subagent::work_store::WorkHeader, crate::subagent::WorkStoreError> {
+        use crate::subagent::WorkStoreError;
+        if let Some(refusal) = self.execution_refusal() {
+            return Err(WorkStoreError::new(refusal));
+        }
+        let store = self
+            .durable_work_store()
+            .ok_or_else(|| WorkStoreError::new("Work ledger unavailable"))?;
+        let header = store
+            .resolve_reconciliation(
+                &self.session_id(),
+                work_uid,
+                resolution,
+                expected_revision,
+                expected_owner_epoch,
+            )
+            .await?;
+        self.core.invalidate_work_scope();
         Ok(header)
     }
 
@@ -226,7 +257,7 @@ impl AgentSession {
         let criteria_hash = crate::subagent::result::sha256_json(&serde_json::json!(criteria));
         let mut reasons: Vec<String> = Vec::new();
 
-        let Some(record) = header.runs.values().max_by_key(|run| run.updated_at_ms) else {
+        let Some(record) = header.tip_run() else {
             reasons.push("work has no runs; a claim without execution cannot be verified".into());
             return Ok(WorkAcceptanceDecision {
                 work_id,
@@ -431,7 +462,7 @@ impl AgentSession {
                 header.state.as_str()
             ));
         }
-        let run = header.runs.values().max_by_key(|run| run.updated_at_ms);
+        let run = header.tip_run();
         let data = serde_json::json!({
             "workId": work_id.0.to_string(),
             "workUid": header.work_uid,

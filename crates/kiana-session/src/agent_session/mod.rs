@@ -207,7 +207,7 @@ use kiana_session_core::nested_tool_calls::{
     LocalFuture, NestedToolCallHost, NestedToolCallRunner, NestedToolExecutionEvent,
 };
 use kiana_session_core::recovery::{
-    RecoveryClass, RecoveryContinuation, RecoveryPlan, plan_manager_recovery, repair_request_view,
+    RecoveryClass, RecoveryContinuation, RecoveryPlan, repair_request_view,
 };
 use kiana_session_core::session_manager::{
     CompactionEntry, ContextEditReplacement, FileEntry, ReadonlySessionManager, SessionEntry,
@@ -453,6 +453,7 @@ struct WorkScopeSnapshot {
     store_present: bool,
     ledger_error: Option<String>,
     headers: Vec<crate::work_context::WorkScopeHeader>,
+    checkpoint_runs: HashMap<String, String>,
 }
 
 /// 可在运行期整体替换的配置快照（外部配置变更后重建）。
@@ -526,6 +527,8 @@ pub(crate) struct Core {
     /// `None` 表示本会话没有 durable Work 账本或尚未执行恢复；`Some(Ok(report))`
     /// 是成功（空报告表示没有遗留 Work）；`Some(Err(_))` 是恢复失败。宿主据此
     /// 区分“无可恢复”和“恢复失败”。
+    recovery_lock: tokio::sync::Mutex<()>,
+    recovery_report: Mutex<Option<recovery_protocol::RecoveryReport>>,
     work_recovery: Mutex<Option<Result<Option<crate::subagent::WorkRecoveryReport>, String>>>,
     /// 会话打开时的恢复计划（只读分类；`InterruptedTurn` 已在构造前应用 canonical 修复）。
     initial_recovery: Mutex<Option<RecoveryPlan>>,
@@ -869,6 +872,7 @@ use plan_artifacts::{
 pub use plan_state::{PlanStep, PlanStepStatus};
 mod post_run;
 mod recovery_api;
+pub mod recovery_protocol;
 mod request;
 pub mod rewind;
 pub mod side;

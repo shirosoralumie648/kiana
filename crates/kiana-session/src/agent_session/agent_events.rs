@@ -1084,16 +1084,9 @@ impl Core {
         // 每次重建 finalized 视图都重新分类并应用请求视图修复。只在会话打开时修一次会
         // 让树导航/压缩之后的刷新把未修复的 canonical 投影重新灌回 agent 历史，孤儿/
         // 重复 tool_result 会重新进入请求视图（wire-E §6.9）。
-        let plan = self.with_session(plan_manager_recovery);
+        let plan = recovery_protocol::protected_transcript_plan(&self.branch());
         let messages = repair_request_view(&projection.messages, &plan).messages;
         self.agent.set_messages(messages);
-    }
-
-    /// 会话打开时的分类是否需要刷新消息视图（Clean 不需要）。
-    pub(super) fn recovery_needs_refresh(&self) -> bool {
-        lock(&self.initial_recovery)
-            .as_ref()
-            .is_some_and(|plan| plan.classification.class != RecoveryClass::Clean)
     }
 
     /// 该 entry id 是否已经**派发过**重放（canonical 里的 `kiana.recovery-replay` 标记）。

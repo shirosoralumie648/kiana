@@ -5,6 +5,52 @@ use super::*;
 use crate::background::DEFAULT_BACKGROUND_RETENTION_MS;
 
 impl AgentSession {
+    /// Run the same recovery protocol used during startup after reconnect or resume.
+    pub async fn run_work_recovery(
+        &self,
+        trigger: recovery_protocol::RecoveryTrigger,
+        cancel: &CancellationToken,
+    ) -> Result<recovery_protocol::RecoveryReport, recovery_protocol::RecoveryError> {
+        let outcome = recovery_protocol::RecoveryEngine::new(self)
+            .run_session(trigger, cancel)
+            .await?;
+        self.record_work_recovery(Ok(outcome.work));
+        Ok(outcome.report)
+    }
+
+    pub async fn preview_work_recovery(
+        &self,
+        trigger: recovery_protocol::RecoveryTrigger,
+    ) -> Result<recovery_protocol::WorkRecoveryPlan, recovery_protocol::RecoveryError> {
+        recovery_protocol::RecoveryEngine::new(self)
+            .preview_session(trigger)
+            .await
+    }
+
+    pub async fn decide_recovery_proposal(
+        &self,
+        decision: recovery_protocol::RecoveryDecision,
+    ) -> Result<recovery_protocol::ProposalState, recovery_protocol::RecoveryError> {
+        recovery_protocol::RecoveryEngine::new(self)
+            .decide(decision)
+            .await
+    }
+
+    pub async fn clear_recovery_dead_letter(
+        &self,
+        work_uid: &str,
+        decider: recovery_protocol::Decider,
+    ) -> Result<bool, recovery_protocol::RecoveryError> {
+        recovery_protocol::RecoveryEngine::new(self)
+            .clear_dead_letter(work_uid, decider)
+            .await
+    }
+
+    /// The latest redacted, structured report for status and context consumers.
+    pub fn latest_recovery_report(&self) -> Option<recovery_protocol::RecoveryReport> {
+        lock(&self.core.recovery_report).clone()
+    }
+
     // -- 第 11 周后半：恢复 / 连续性 ----------------------------------------
 
     /// 会话打开时的恢复分类（`None` 表示没有可用的分类结果）。
@@ -32,7 +78,7 @@ impl AgentSession {
     ///
     /// - `InterruptedPrompt::ReplayUser`：按 `entry_id` 去重（canonical 里的
     ///   `kiana.recovery-replay` 标记），用原 user 消息启动一次 run，不新增 user entry；
-    /// - `InterruptedTurn::SyntheticToolResults`：合成结果已经由构造期修复写进
+    /// - `InterruptedTurn::SyntheticToolResults`：合成结果已经由恢复引擎写进
     ///   canonical，下一次正常 prompt 会带上它们，因此这里返回 `Ok(false)`（不额外发请求）。
     ///
     /// 返回 `true` 表示确实重放了一次。continuation 只交付一次：调用后

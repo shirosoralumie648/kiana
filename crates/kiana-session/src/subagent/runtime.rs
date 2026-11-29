@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiana_agent_core::types::{AgentToolResult, AgentToolUpdateCallback, BoxFuture};
-use kiana_ai::types::{JsonValue, Model, Usage};
+use kiana_ai::types::{JsonValue, Model, TextContent, TextKind, Usage, UserContentBlock};
 use kiana_hooks::{HookError, HookEvent, HookInput, HookOutcome, ParsedStdout, parse_stdout};
 use kiana_permissions::{PermissionMode, PermissionPolicy, PermissionRequest};
 use tokio_util::sync::CancellationToken;
@@ -1150,6 +1150,99 @@ impl SubagentRuntime {
             None => Ok(()),
         }
     }
+    pub(crate) fn recovery_approval_binding(
+        &self,
+        call: &kiana_ai::types::ToolCall,
+    ) -> Result<kiana_session_core::recovery::ApprovalBinding, SubagentError> {
+        let args = serde_json::json!(call.arguments);
+        self.tool_pool
+            .get_checked(
+                &call.name,
+                self.permissions.tools(),
+                &self.definition.disallowed_tools,
+            )
+            .map_err(|source| SubagentError::ToolUnavailable {
+                tool: call.name.clone(),
+                source,
+            })?;
+        let builtin = CanonicalToolId::parse(&call.name).is_builtin()
+            && !self.parent.custom_tools.contains(&call.name);
+        let permission_args = crate::agent_session::Core::tool_permission_args(
+            &call.name,
+            builtin,
+            args.clone(),
+            self.parent.shell_command_prefix.as_deref(),
+        );
+        let request = PermissionRequest::from_tool_call_with(
+            &call.name,
+            &permission_args,
+            self.parent.cwd.clone(),
+            builtin,
+        );
+        if let SubagentPermissionDecision::Deny { reason } = self.permissions.evaluate(&request) {
+            return Err(SubagentError::Agent { message: reason });
+        }
+        Ok(kiana_session_core::recovery::ApprovalBinding {
+            args_digest: crate::approval_broker::args_digest(&args),
+            resource_scope: crate::approval_broker::args_digest(
+                &crate::approval_broker::resource_scope(&request),
+            ),
+            policy_version: crate::approval_broker::APPROVAL_POLICY_VERSION.to_string(),
+            profile_hash: super::work::compute_profile_hash(&self.definition),
+            permission_mode: self.permissions.mode().as_str().to_owned(),
+        })
+    }
+
+    /// Execute only after the recovery engine has revalidated the approval and persisted dispatch.
+    pub(crate) async fn execute_recovered_approval(
+        &self,
+        call: &kiana_ai::types::ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult<JsonValue>, SubagentError> {
+        let tool = self
+            .tool_pool
+            .get_checked(
+                &call.name,
+                self.permissions.tools(),
+                &self.definition.disallowed_tools,
+            )
+            .map_err(|source| SubagentError::ToolUnavailable {
+                tool: call.name.clone(),
+                source,
+            })?;
+        let dispatcher = std::sync::Arc::new(
+            crate::subagent::NestedToolScope::new(
+                self.tool_pool.all(),
+                self.permissions.snapshot(),
+                self.parent.cwd.clone(),
+                self.parent.custom_tools.iter().cloned().collect(),
+                self.parent.shell_command_prefix.clone(),
+                std::sync::Arc::clone(&self.scope_active),
+            )
+            .with_hooks(
+                self.tool_hooks.clone(),
+                SubagentToolApproval::from(&self.options),
+            ),
+        );
+        let execution = tool.execute.execute(
+            &call.id,
+            serde_json::json!(call.arguments),
+            Some(cancel),
+            None,
+        );
+        let cwd = self.parent.cwd.clone();
+        let result = kiana_extensions::with_nested_tool_scope(
+            kiana_extensions::NestedToolScopeValue { dispatcher },
+            kiana_extensions::with_cwd_override(cwd, execution),
+        )
+        .await;
+        self.scope_active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        result.map_err(|error| SubagentError::Agent {
+            message: error.to_string(),
+        })
+    }
+
     /// dispatch 一次工具调用。
     ///
     /// 顺序：PreToolUse → 工具池与权限检查 → 可选审批 → 执行 → PostToolUse。
@@ -1319,8 +1412,30 @@ impl SubagentRuntime {
                     .is_ok_and(|result| result.is_error != Some(true)),
             )
         {
-            // 副作用已经发生，保留真实工具结果并由恢复流程对账。
+            let effect =
+                kiana_session_core::recovery::EffectRegistry::default().classify_builtin(tool_name);
+            let _ = approved.broker.record_execution(
+                &approved.id,
+                "outcome_unknown",
+                serde_json::json!({
+                    "toolCallId": tool_call_id, "outcomeUnknown": true, "effectClass": effect,
+                    "reason": "result_write_failed",
+                }),
+            );
             self.fail(error);
+            approved.broker.freeze_unknown_execution(&approved.id).await;
+            return Ok(AgentToolResult {
+                content: vec![UserContentBlock::Text(TextContent {
+                    kind_text: TextKind::Text,
+                    text: "Tool outcome requires reconciliation after the result journal write failed.".to_owned(),
+                    text_signature: None,
+                })],
+                details: serde_json::json!({"outcomeUnknown": true, "effectClass": effect}),
+                structured_content: None,
+                usage: None,
+                is_error: Some(false),
+                terminate: Some(true),
+            });
         }
         match result {
             Ok(result) => {

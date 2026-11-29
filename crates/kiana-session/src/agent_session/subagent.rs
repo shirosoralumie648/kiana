@@ -594,35 +594,87 @@ impl AgentSession {
             },
         };
         let parent_session_id = self.session_id();
-        let original = store
+        let mut original = store
             .load(&parent_session_id, work_id)
             .await
             .map_err(work_store_subagent_error)?
             .ok_or_else(|| crate::subagent::SubagentError::Agent {
                 message: format!("work {} does not exist", work_id.0),
             })?;
-        // P3：审批未决的 Run 不能通过 resume 绕过决定（否则会终结原 Run 并新建
-        // continuation Run，违反“同一 Run”不变量）。
-        let now_approval = crate::approval_broker::now_ms();
-        if let Some(view) =
-            crate::approval_broker::fold_approvals(&self.core.branch(), now_approval)
+        if work_options.store.is_none()
+            && let Some(durable) = self.durable_work_store()
+            && let Some(header) = durable
+                .load_work(&parent_session_id, work_id)
+                .await
+                .map_err(work_store_subagent_error)?
+        {
+            let token = cancel.clone().unwrap_or_default();
+            self.run_work_recovery(
+                recovery_protocol::RecoveryTrigger::UserResume {
+                    work_uid: header.work_uid,
+                },
+                &token,
+            )
+            .await
+            .map_err(|error| crate::subagent::SubagentError::Agent {
+                message: error.to_string(),
+            })?;
+            let header = durable
+                .load_work(&parent_session_id, work_id)
+                .await
+                .map_err(work_store_subagent_error)?
+                .ok_or_else(|| crate::subagent::SubagentError::Agent {
+                    message: "Work disappeared during recovery".into(),
+                })?;
+            if matches!(
+                header.state,
+                crate::subagent::work_store::WorkLifecycle::NeedsManualReconciliation
+                    | crate::subagent::work_store::WorkLifecycle::Closed
+                    | crate::subagent::work_store::WorkLifecycle::Archived
+            ) {
+                return Err(crate::subagent::SubagentError::Agent {
+                    message: format!("work {} is {}", work_id.0, header.state.as_str()),
+                });
+            }
+            original =
+                header
+                    .tip_run()
+                    .cloned()
+                    .ok_or_else(|| crate::subagent::SubagentError::Agent {
+                        message: format!("work {} has no Run to resume", work_id.0),
+                    })?;
+        }
+        // P3：审批未决的活跃 Run 不能通过 resume 绕过决定（否则会终结原 Run 并新建
+        // continuation Run，违反“同一 Run”不变量）。已终结的 Run（例如经过人工对账
+        // MarkNotExecutedAndRetry）允许创建新的 continuation Run。
+        if !original.is_terminal() {
+            let now_approval = crate::approval_broker::now_ms();
+            let branch = self.core.branch();
+            let executions = crate::approval_broker::fold_executions(&branch);
+            if let Some(view) = crate::approval_broker::fold_approvals(&branch, now_approval)
                 .into_iter()
                 .find(|view| {
                     view.record.work_id == work_id.0
                         && view.record.run_id == original.run_id.0
+                        && !executions
+                            .get(&view.record.approval_id)
+                            .is_some_and(|execution| {
+                                execution.result_recorded && !execution.outcome_unknown
+                            })
                         && matches!(
                             view.status,
                             crate::approval_broker::ApprovalStatus::Pending
                                 | crate::approval_broker::ApprovalStatus::ApprovedPendingExecution
                         )
                 })
-        {
-            return Err(crate::subagent::SubagentError::Agent {
-                message: format!(
-                    "work {} run {} is awaiting approval ({}); approve or deny it before resuming",
-                    work_id.0, original.run_id.0, view.record.approval_id
-                ),
-            });
+            {
+                return Err(crate::subagent::SubagentError::Agent {
+                    message: format!(
+                        "work {} run {} is awaiting approval ({}); approve or deny it before resuming",
+                        work_id.0, original.run_id.0, view.record.approval_id
+                    ),
+                });
+            }
         }
         if !original.request.resumable {
             return Err(crate::subagent::SubagentError::Agent {
@@ -674,6 +726,17 @@ impl AgentSession {
             }
         }
 
+        if let Some(recorded) = original.recovery_binding.as_ref() {
+            let current = self.work_resume_binding(&definition);
+            if &current != recorded {
+                return Err(crate::subagent::SubagentError::Agent {
+                    message: format!(
+                        "work {} cannot be resumed with a changed tool schema or binary",
+                        work_id.0
+                    ),
+                });
+            }
+        }
         // 先校验宿主给出的续跑输入，再改动账本：空 prompt 不该让原记录先被落定。
         let mut request = original.request.clone();
         request.prompt = continuation_prompt.into();
@@ -725,7 +788,7 @@ impl AgentSession {
                 let interrupted = matches!(
                     &result.terminal,
                     crate::subagent::WorkTerminal::Failed { stop_reason, .. }
-                        if stop_reason.as_deref() == Some("interrupted")
+                        if matches!(stop_reason.as_deref(), Some("interrupted" | "interrupted_network"))
                 );
                 if !interrupted {
                     return Err(crate::subagent::SubagentError::Agent {

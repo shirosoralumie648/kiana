@@ -281,13 +281,50 @@ impl Core {
             "data": data,
         });
         self.with_session_mut(|manager| {
-            manager.append_custom_entry(
+            let transaction = CommitTransaction::begin(manager);
+            let result = manager.append_custom_entry(
                 crate::approval_broker::APPROVAL_EXECUTION_CUSTOM_TYPE,
                 Some(payload),
-            )
+            );
+            if result.is_err() {
+                transaction.rollback(manager);
+            }
+            result
         })
         .map(|_| ())
         .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn freeze_unknown_approval_execution(&self, approval_id: &str) {
+        use crate::subagent::work_store::WorkLifecycle;
+        let Some(store) = self.approval_store() else {
+            return;
+        };
+        let Some(view) = crate::approval_broker::fold_approvals(
+            &self.branch(),
+            crate::approval_broker::now_ms(),
+        )
+        .into_iter()
+        .find(|view| view.record.approval_id == approval_id) else {
+            return;
+        };
+        let work_id = crate::subagent::WorkId(view.record.work_id);
+        if let Ok(Some(header)) = store.load_work(&self.session_id(), work_id).await
+            && let Some(run) = header
+                .active_run()
+                .filter(|run| run.run_id.0 == view.record.run_id)
+        {
+            let binding = recovery_protocol::run_binding(&header, run);
+            if store
+                .freeze_recovery(&self.session_id(), &binding, header.revision)
+                .await
+                .is_ok()
+            {
+                self.invalidate_work_scope();
+            } else if header.state != WorkLifecycle::NeedsManualReconciliation {
+                self.record_persistence_error("could not freeze Work with an unknown tool outcome");
+            }
+        }
     }
 
     pub(crate) async fn begin_approval(
@@ -493,6 +530,58 @@ impl Core {
             Some("approval expired".to_string()),
         )
         .await
+    }
+
+    /// 仅持久化审批过期决定（不直接覆盖 Work 终态，交由恢复引擎以 CAS 保留 `session_file` 落定）。
+    pub(crate) fn record_approval_expired_decision(
+        &self,
+        approval_id: &str,
+    ) -> Result<(), AgentSessionError> {
+        use crate::approval_broker::{
+            APPROVAL_DECISION_CUSTOM_TYPE, ApprovalDecisionKind, ApprovalDecisionRecord,
+        };
+
+        let now = crate::approval_broker::now_ms();
+        let branch = self.branch();
+        let Some(view) = crate::approval_broker::fold_approvals(&branch, now)
+            .into_iter()
+            .find(|view| view.record.approval_id == approval_id)
+        else {
+            return Err(AgentSessionError::other(format!(
+                "unknown approval {approval_id}"
+            )));
+        };
+        if let Some(existing) = view.decision {
+            self.approval_broker_handle()
+                .resolve_local(approval_id, existing.decision);
+            return Ok(());
+        }
+        let reason = Some("approval expired".to_string());
+        let decision_record = ApprovalDecisionRecord {
+            approval_id: approval_id.to_string(),
+            decision: ApprovalDecisionKind::Expired,
+            decided_by: "policy".to_string(),
+            decided_at_ms: now,
+            reason: reason.clone(),
+        };
+        let data = crate::approval_broker::decision_data(&decision_record);
+        self.with_session_mut(|manager| {
+            manager
+                .append_custom_entry(APPROVAL_DECISION_CUSTOM_TYPE, Some(data))
+                .map(|_| ())
+                .map_err(|error| AgentSessionError::other(error.to_string()))
+        })?;
+        self.approval_broker_handle()
+            .resolve_local(approval_id, ApprovalDecisionKind::Expired);
+        self.emit(AgentSessionEvent::PermissionDecided {
+            tool_name: view.record.tool.clone(),
+            decision: ApprovalDecisionKind::Expired.as_str().to_string(),
+            scope: None,
+            reason,
+            target: view.record.tool,
+            approval_id: Some(approval_id.to_string()),
+        });
+        Ok(())
     }
 
     /// 把 `AllowAlways` 写入对应作用域，并把规则立即加入当前引擎。

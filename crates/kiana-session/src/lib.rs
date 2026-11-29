@@ -103,3 +103,8 @@ pub struct QueuedUserEntry {
 }
 
 pub type QueuedUserMessageSnapshot = QueuedUserEntry;
+
+pub use agent_session::recovery_protocol::{
+    AppliedRecovery, RecoveryEngine, RecoveryError, RecoveryReport, RecoveryTrigger,
+};
+pub use subagent::work_store::{ReconciliationFact, ReconciliationResolution};

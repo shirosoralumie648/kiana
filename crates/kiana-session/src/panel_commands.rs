@@ -531,7 +531,7 @@ async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<Str
                 .into_iter()
                 .find(|header| header.work_id == work_id)
                 .ok_or_else(|| format!("Work {} was not found in this session.", work_id.0))?;
-            Ok(format_work_header(&header, session.active_work()))
+            Ok(format_work_header_status(session, &header))
         }
         ["runs", raw] => {
             let work_id = parse_work_id(raw)?;
@@ -961,13 +961,48 @@ async fn format_work_status(session: &AgentSession) -> Result<String, String> {
         ));
     };
     match store.load_work(&session.session_id(), work_id).await {
-        Ok(Some(header)) => Ok(format_work_header(&header, Some(work_id))),
+        Ok(Some(header)) => Ok(format_work_header_status(session, &header)),
         Ok(None) => Ok(format!(
             "Active work: {} (record not found in this session)",
             work_id.0
         )),
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn format_work_header_status(
+    session: &AgentSession,
+    header: &crate::subagent::work_store::WorkHeader,
+) -> String {
+    use kiana_session_core::recovery::ProposalState;
+
+    let mut status = format_work_header(header, session.active_work());
+    let engine = crate::RecoveryEngine::new(session);
+    let proposals = engine
+        .proposals()
+        .into_iter()
+        .filter(|proposal| {
+            proposal.binding.work_uid == header.work_uid && proposal.state == ProposalState::Pending
+        })
+        .count();
+    let late_results = engine.late_results(&header.work_uid).len();
+    if proposals > 0 || late_results > 0 {
+        status.push_str(&format!(
+            "\n  recovery proposals pending: {proposals}\n  late results archived: {late_results}"
+        ));
+    }
+    if let Some(run) = header.tip_run()
+        && let Some(letter) = engine
+            .recovery_state(&header.work_uid, &run.run_id.0)
+            .guard
+            .dead_letter()
+    {
+        status.push_str(&format!(
+            "\n  recovery dead letter after {} attempts",
+            letter.attempts
+        ));
+    }
+    status
 }
 
 async fn format_work_list(session: &AgentSession) -> Result<String, String> {

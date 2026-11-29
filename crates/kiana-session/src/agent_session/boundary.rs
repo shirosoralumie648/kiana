@@ -153,10 +153,11 @@ impl Core {
                             created_at_ms: now_ms().max(0) as u64,
                             policy_version: crate::work_context::WORK_CONTEXT_POLICY_VERSION,
                         };
+                        let data = self.bind_work_checkpoint(manager, &checkpoint)?;
                         manager
                             .append_custom_entry(
                                 crate::work_context::WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE,
-                                Some(crate::work_context::checkpoint_data(&checkpoint)),
+                                Some(data),
                             )
                             .map_err(|error| AgentSessionError::other(error.to_string()))?
                     } else {

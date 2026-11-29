@@ -591,6 +591,23 @@ impl AgentSession {
             timed_out.load(std::sync::atomic::Ordering::SeqCst),
             parent_cancelled,
         );
+        if work_options.store.is_some()
+            && let Some(path) = result.session_file.as_deref()
+            && std::path::Path::new(path).is_file()
+        {
+            let recorded = (|| -> Result<(), String> {
+                let mut manager =
+                    SessionManager::open(path, None, None).map_err(|error| error.to_string())?;
+                let data = serde_json::to_value(&result).map_err(|error| error.to_string())?;
+                manager
+                    .append_custom_entry(recovery_protocol::RECOVERY_RUN_COMPLETION, Some(data))
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })();
+            if let Err(message) = recorded {
+                return Err(crate::subagent::SubagentError::Agent { message });
+            }
+        }
         // 事件是提交的投影（Phase 3）：先做终态 CAS，只有真的写入（或没有账本）
         // 才投影 Acceptance/Terminal。CAS 失败时 Work 仍是 Running，投影 Terminal
         // 会让事件流与权威记录分叉。

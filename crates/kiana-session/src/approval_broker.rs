@@ -219,7 +219,14 @@ pub fn fold_approvals(entries: &[SessionEntry], now: u64) -> Vec<ApprovalView> {
     let mut order: Vec<String> = Vec::new();
     let mut requests: HashMap<String, ApprovalRecord> = HashMap::new();
     let mut decisions: HashMap<String, ApprovalDecisionRecord> = HashMap::new();
+    let mut recovery_expired = std::collections::HashSet::new();
     for entry in entries {
+        if let SessionEntry::Custom(custom) = entry
+            && custom.custom_type == crate::agent_session::recovery_protocol::RECOVERY_EXPIRY
+            && let Some(id) = custom.data.as_ref().and_then(JsonValue::as_str)
+        {
+            recovery_expired.insert(id);
+        }
         if let Some(request) = parse_request(entry)
             && !requests.contains_key(&request.approval_id)
         {
@@ -239,6 +246,11 @@ pub fn fold_approvals(entries: &[SessionEntry], now: u64) -> Vec<ApprovalView> {
             let decision = decisions.remove(&approval_id);
             let status = match &decision {
                 Some(decision) => match decision.decision {
+                    ApprovalDecisionKind::Approved
+                        if recovery_expired.contains(approval_id.as_str()) =>
+                    {
+                        ApprovalStatus::Expired
+                    }
                     ApprovalDecisionKind::Approved => ApprovalStatus::ApprovedPendingExecution,
                     ApprovalDecisionKind::Denied => ApprovalStatus::Denied,
                     ApprovalDecisionKind::Expired => ApprovalStatus::Expired,
@@ -443,6 +455,12 @@ impl ApprovalBrokerHandle {
             return Err("session is not available for approval execution record".to_string());
         };
         core.record_approval_execution(approval_id, phase, data)
+    }
+
+    pub(crate) async fn freeze_unknown_execution(&self, approval_id: &str) {
+        if let Some(core) = crate::agent_session::lookup_core(self.registry_id) {
+            core.freeze_unknown_approval_execution(approval_id).await;
+        }
     }
 
     /// 发起一次审批并等待决定/过期/取消。

@@ -181,6 +181,7 @@ fn encode_header(header: &WorkHeader) -> Result<JsonValue, BoxError> {
     if let Some(id) = object.get_mut("legacyResumedFrom") {
         work_id_to_string(id);
     }
+    rewrite_ledger_numbers(&mut value, &LedgerNumbers::StringifyUnsafe)?;
     Ok(value)
 }
 
@@ -202,7 +203,21 @@ fn decode_header(value: &JsonValue) -> Result<WorkHeader, serde_json::Error> {
         }
     }
     object.insert("runs".to_owned(), JsonValue::Object(Map::new()));
+    rewrite_ledger_numbers(&mut value, &LedgerNumbers::ParseUnsafe)?;
     let mut header: WorkHeader = serde_json::from_value(value)?;
+    if runs.values().any(|run| run.run_seq == 0) {
+        let mut legacy: Vec<_> = runs.values_mut().collect();
+        legacy.sort_by_key(|run| {
+            (
+                Some(&run.run_id) == header.active_run_id.as_ref(),
+                run.created_at_ms,
+                run.run_id.clone(),
+            )
+        });
+        for (index, run) in legacy.into_iter().enumerate() {
+            run.run_seq = index as u64 + 1;
+        }
+    }
     header.runs = runs;
     Ok(header)
 }
@@ -339,7 +354,9 @@ fn begin_record(
         works_mut(value)?.insert(key, encode_header(&header)?);
         mirror_tip(value, &header)?;
         bump_next_work_id(value, record.work_id.0)?;
-        return Ok(WorkBegin::Started(record.clone()));
+        return Ok(WorkBegin::Started(
+            header.active_run().expect("new run").clone(),
+        ));
     };
 
     let mut header = decode_header(&stored).map_err(boxed_json)?;
@@ -389,7 +406,13 @@ fn begin_record(
     // 可追加 Run 的情形：零 Run 的新 Work、显式 resume 同一 Work、或宿主向一个
     // 没有活动 Run 且仍可运行的 Work 继续委派（多 Run/多 Agent 的 v2 语义）。
     let can_append = (header.runs.is_empty() && header.state == WorkLifecycle::Open)
-        || record.resumed_from == Some(record.work_id)
+        || (record.resumed_from == Some(record.work_id)
+            && !matches!(
+                header.state,
+                WorkLifecycle::NeedsManualReconciliation
+                    | WorkLifecycle::Closed
+                    | WorkLifecycle::Archived
+            ))
         || (header.active_run().is_none() && header.state.accepts_new_run());
     if !can_append {
         let tip = header.tip_run().cloned().ok_or_else(|| -> BoxError {
@@ -400,10 +423,28 @@ fn begin_record(
         })?;
         return Ok(WorkBegin::Existing(tip));
     }
+    let mut record = record.clone();
+    record.run_seq = header
+        .runs
+        .values()
+        .map(|run| run.run_seq)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| std::io::Error::other("run sequence exhausted"))?;
+    if let Some(fact) = header.reconciliation.last()
+        && let ReconciliationResolution::MarkNotExecutedAndRetry { .. } = &fact.resolution
+        && header
+            .tip_run()
+            .is_some_and(|tip| tip.run_id == fact.run_id)
+    {
+        record.retried_from = Some(fact.run_id.clone());
+    }
     header.runs.insert(record.run_id.0.clone(), record.clone());
     header.active_run_id = Some(record.run_id.clone());
     header.state = WorkLifecycle::Running;
     header.updated_at_ms = record.updated_at_ms;
+    header.revision += 1;
     works_mut(value)?.insert(key, encode_header(&header)?);
     mirror_tip(value, &header)?;
     bump_next_work_id(value, record.work_id.0)?;
@@ -435,7 +476,8 @@ fn finish_record(
         return Ok(WorkFinish::Missing);
     };
     let run_matches = run_id.is_none_or(|run_id| run.run_id == *run_id);
-    if !run_matches || run.is_terminal() {
+    if !run_matches || run.is_terminal() || header.state == WorkLifecycle::NeedsManualReconciliation
+    {
         return Ok(WorkFinish::NotApplied(run.clone()));
     }
     run.state = WorkState::Terminal {
@@ -454,6 +496,7 @@ fn finish_record(
         header.state = WorkLifecycle::Submitted;
     }
     header.updated_at_ms = updated_at_ms;
+    header.revision += 1;
     works_mut(value)?.insert(key, encode_header(&header)?);
     mirror_tip(value, &header)?;
     Ok(WorkFinish::Finished(finished))
@@ -485,6 +528,7 @@ fn attach_session_in_works(
     record.updated_at_ms = updated_at_ms;
     let updated = record.clone();
     header.updated_at_ms = updated_at_ms;
+    header.revision += 1;
     works_mut(value)?.insert(key, encode_header(&header)?);
     mirror_tip(value, &header)?;
     Ok(Some(updated))
@@ -523,6 +567,7 @@ fn release_resume_in_works(
     record.resumed_from = None;
     record.updated_at_ms = updated_at_ms;
     header.updated_at_ms = updated_at_ms;
+    header.revision += 1;
     works_mut(value)?.insert(key, encode_header(&header)?);
     mirror_tip(value, &header)?;
     Ok(true)
@@ -586,7 +631,13 @@ fn rewrite_ledger_numbers(
     let Some(object) = value.as_object_mut() else {
         return Ok(());
     };
-    for key in ["createdAtMs", "updatedAtMs"] {
+    for key in [
+        "createdAtMs",
+        "updatedAtMs",
+        "revision",
+        "ownerEpoch",
+        "runSeq",
+    ] {
         if let Some(field) = object.get_mut(key) {
             rewrite_ledger_number(field, mode)?;
         }
@@ -594,6 +645,16 @@ fn rewrite_ledger_numbers(
     if let Some(request) = object.get_mut("request").and_then(JsonValue::as_object_mut) {
         for key in ["tokenBudget", "timeoutSeconds", "maxCalls"] {
             if let Some(field) = request.get_mut(key) {
+                rewrite_ledger_number(field, mode)?;
+            }
+        }
+    }
+    if let Some(reconciliation) = object
+        .get_mut("reconciliation")
+        .and_then(JsonValue::as_array_mut)
+    {
+        for item in reconciliation {
+            if let Some(field) = item.get_mut("resolvedAtMs") {
                 rewrite_ledger_number(field, mode)?;
             }
         }
@@ -785,6 +846,14 @@ pub struct WorkRecord {
     pub state: WorkState,
     /// 已尝试次数（含未来的显式恢复）。
     pub attempts: u32,
+    /// Monotonic append position within the Work.
+    #[serde(default)]
+    pub run_seq: u64,
+    /// The reconciled Run that this explicitly authorized retry follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried_from: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_binding: Option<kiana_session_core::recovery::ResumeBinding>,
     /// 创建时间（Unix 毫秒）。
     pub created_at_ms: u64,
     /// 更新时间（Unix 毫秒）。
@@ -828,6 +897,9 @@ impl WorkRecord {
             request,
             state: WorkState::Running { session_file: None },
             attempts: 1,
+            run_seq: 0,
+            retried_from: None,
+            recovery_binding: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             pid,
@@ -978,6 +1050,16 @@ impl WorkLifecycle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkHeader {
+    /// Monotonic version of the durable Work record.
+    #[serde(default)]
+    pub revision: u64,
+    /// Ownership generation. Current ledgers have a single immutable owner.
+    #[serde(default = "initial_owner_epoch")]
+    pub owner_epoch: u64,
+    /// Human resolutions are retained even after another Run starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconciliation: Vec<ReconciliationFact>,
+
     /// 全局稳定身份（跨会话/fork/import 不变）。
     pub work_uid: String,
     /// 会话内数字身份；同一 Work 的所有 Run 共享。
@@ -1024,6 +1106,33 @@ pub struct WorkHeader {
     pub runs: BTreeMap<String, WorkRecord>,
 }
 
+const fn initial_owner_epoch() -> u64 {
+    1
+}
+
+/// A durable human determination about an uncertain Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "resolution")]
+pub enum ReconciliationResolution {
+    MarkExecuted {
+        evidence: Vec<kiana_session_core::recovery::EvidenceLocator>,
+    },
+    MarkNotExecutedAndRetry {
+        reason: String,
+    },
+    Abandon {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconciliationFact {
+    pub run_id: RunId,
+    pub resolved_at_ms: u64,
+    pub resolution: ReconciliationResolution,
+}
+
 /// 生成新的全局 Work uid。
 pub fn new_work_uid() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -1038,8 +1147,13 @@ impl WorkHeader {
             WorkLifecycle::Running
         };
         let mut runs = BTreeMap::new();
-        runs.insert(record.run_id.0.clone(), record.clone());
+        let mut first = record.clone();
+        first.run_seq = 1;
+        runs.insert(record.run_id.0.clone(), first);
         Self {
+            revision: 1,
+            owner_epoch: initial_owner_epoch(),
+            reconciliation: Vec::new(),
             // v1 没有 uid；用会话 + workId 生成确定性占位符，保证迁移前后读到的
             // uid 一致（迁移时不需要额外写入才能稳定）。
             work_uid: format!("legacy:{}:{}", record.parent_session_id, record.work_id.0),
@@ -1071,7 +1185,7 @@ impl WorkHeader {
         header
     }
 
-    /// 选择一个 tip run：活动 Run 优先，否则 finishedAt 最大的终态 Run。
+    /// Select the active Run, or the last appended terminal Run.
     pub fn tip_run(&self) -> Option<&WorkRecord> {
         if let Some(active) = &self.active_run_id
             && let Some(run) = self.runs.get(&active.0)
@@ -1082,11 +1196,7 @@ impl WorkHeader {
         self.runs
             .values()
             .filter(|run| run.is_terminal())
-            .max_by_key(|run| {
-                run.terminal_result()
-                    .map(|result| result.finished_at_ms)
-                    .unwrap_or(run.updated_at_ms)
-            })
+            .max_by_key(|run| run.run_seq)
     }
 
     /// 当前是否有一个非终态 Run。
@@ -1248,6 +1358,15 @@ enum WorkOp {
         next: WorkLifecycle,
         updated_at_ms: u64,
     },
+    Recover {
+        owner: String,
+        work_uid: String,
+        run_id: RunId,
+        expected_revision: u64,
+        expected_owner_epoch: u64,
+        mutation: RecoveryMutation,
+        updated_at_ms: u64,
+    },
     /// fork_copy：复制 header + runs 到本会话，生成新 workUid。
     Fork {
         source: WorkId,
@@ -1255,6 +1374,12 @@ enum WorkOp {
         fork_uid: Option<String>,
         updated_at_ms: u64,
     },
+}
+
+enum RecoveryMutation {
+    Freeze,
+    Finalize(Box<WorkResult>),
+    Resolve(ReconciliationResolution),
 }
 
 impl WorkOp {
@@ -1270,6 +1395,7 @@ impl WorkOp {
             Self::BeginRun(_) => "begin_run",
             Self::SetState { .. } => "set_state",
             Self::Fork { .. } => "fork",
+            Self::Recover { .. } => "recover",
         }
     }
 
@@ -1291,6 +1417,7 @@ impl WorkOp {
             Self::BeginRun(record) => Some((record.work_id, Some(record.run_id.clone()))),
             Self::SetState { work_id, .. } => Some((*work_id, None)),
             Self::Fork { source, .. } => Some((*source, None)),
+            Self::Recover { .. } => None,
         }
     }
 }
@@ -1427,7 +1554,7 @@ impl SessionChange for WorkChange {
                     ))));
                 };
                 let mut header = decode_header(&stored).map_err(boxed_json)?;
-                if header.owner_conversation_id != *owner {
+                if !header.is_writable_by(owner) {
                     return Err(Box::new(std::io::Error::other(format!(
                         "work {} is owned by conversation `{}`; `{owner}` cannot write it",
                         work_id.0, header.owner_conversation_id
@@ -1460,7 +1587,103 @@ impl SessionChange for WorkChange {
                 }
                 header.state = *next;
                 header.updated_at_ms = *updated_at_ms;
+                header.revision += 1;
                 works_mut(value)?.insert(key, encode_header(&header)?);
+                Ok(Box::new(header))
+            }
+            WorkOp::Recover {
+                owner,
+                work_uid,
+                run_id,
+                expected_revision,
+                expected_owner_epoch,
+                mutation,
+                updated_at_ms,
+            } => {
+                ensure_works_migrated(value)?;
+                let mut header = works_of(value)
+                    .into_iter()
+                    .flat_map(|works| works.values())
+                    .find(|stored| {
+                        stored.get("workUid").and_then(JsonValue::as_str) == Some(work_uid)
+                    })
+                    .map(decode_header)
+                    .transpose()
+                    .map_err(boxed_json)?
+                    .ok_or_else(|| std::io::Error::other("unknown work uid"))?;
+                if !header.is_writable_by(owner)
+                    || header.revision != *expected_revision
+                    || header.owner_epoch != *expected_owner_epoch
+                    || header.tip_run().is_none_or(|tip| tip.run_id != *run_id)
+                {
+                    return Err(std::io::Error::other(
+                        "stale revision, owner epoch, or recovery run",
+                    )
+                    .into());
+                }
+                match mutation {
+                    RecoveryMutation::Freeze => {
+                        if header.state == WorkLifecycle::NeedsManualReconciliation {
+                            return Ok(Box::new(header));
+                        }
+                        if header.state.is_final() {
+                            return Err(
+                                std::io::Error::other("cannot freeze finalized work").into()
+                            );
+                        }
+                        header.state = WorkLifecycle::NeedsManualReconciliation;
+                    }
+                    RecoveryMutation::Finalize(result) => {
+                        return Ok(Box::new(finish_record(
+                            value,
+                            header.work_id,
+                            Some(run_id),
+                            result,
+                            *updated_at_ms,
+                        )?));
+                    }
+                    RecoveryMutation::Resolve(resolution) => {
+                        if header.state != WorkLifecycle::NeedsManualReconciliation {
+                            return Err(
+                                std::io::Error::other("work does not need reconciliation").into()
+                            );
+                        }
+                        let run = header.runs.get_mut(&run_id.0).expect("tip exists");
+                        if !run.is_terminal() {
+                            let result = WorkResult::interrupted(
+                                &run.request,
+                                "work interrupted: resolved by user",
+                                run.session_file().map(str::to_owned),
+                                run.created_at_ms,
+                                *updated_at_ms,
+                            );
+                            run.state = WorkState::Terminal {
+                                result: Box::new(result),
+                                terminal_seq: 1,
+                            };
+                            run.updated_at_ms = *updated_at_ms;
+                        }
+                        header.active_run_id = None;
+                        header.state = match resolution {
+                            ReconciliationResolution::MarkExecuted { .. } => {
+                                WorkLifecycle::Submitted
+                            }
+                            ReconciliationResolution::MarkNotExecutedAndRetry { .. } => {
+                                WorkLifecycle::Open
+                            }
+                            ReconciliationResolution::Abandon { .. } => WorkLifecycle::Closed,
+                        };
+                        header.reconciliation.push(ReconciliationFact {
+                            run_id: run_id.clone(),
+                            resolved_at_ms: *updated_at_ms,
+                            resolution: resolution.clone(),
+                        });
+                    }
+                }
+                header.revision += 1;
+                header.updated_at_ms = *updated_at_ms;
+                works_mut(value)?.insert(header.work_id.0.to_string(), encode_header(&header)?);
+                mirror_tip(value, &header)?;
                 Ok(Box::new(header))
             }
             WorkOp::Fork {
@@ -1512,6 +1735,8 @@ impl SessionChange for WorkChange {
                 forked.detached = false;
                 forked.forked_from = Some(source_header.work_uid.clone());
                 forked.active_run_id = None;
+                forked.revision = 1;
+                forked.owner_epoch = initial_owner_epoch();
                 forked.legacy_resumed_from = None;
                 forked.created_by = "fork".to_string();
                 forked.created_at_ms = *updated_at_ms;
@@ -1742,6 +1967,95 @@ impl DurableWorkStore {
         downcast::<WorkHeader>(value)
     }
 
+    pub async fn resolve_reconciliation(
+        &self,
+        owner: &str,
+        work_uid: &str,
+        resolution: ReconciliationResolution,
+        expected_revision: u64,
+        expected_owner_epoch: u64,
+    ) -> Result<WorkHeader, WorkStoreError> {
+        let header = self
+            .list_work_headers(owner)
+            .await?
+            .into_iter()
+            .find(|header| header.work_uid == work_uid)
+            .ok_or_else(|| WorkStoreError::new("unknown work uid"))?;
+        let run = header
+            .tip_run()
+            .ok_or_else(|| WorkStoreError::new("work has no Run"))?;
+        self.recover(
+            owner,
+            work_uid,
+            &run.run_id,
+            expected_revision,
+            expected_owner_epoch,
+            RecoveryMutation::Resolve(resolution),
+        )
+        .await
+    }
+
+    pub(crate) async fn freeze_recovery(
+        &self,
+        owner: &str,
+        binding: &kiana_session_core::recovery::ProposalBinding,
+        revision: u64,
+    ) -> Result<WorkHeader, WorkStoreError> {
+        self.recover(
+            owner,
+            &binding.work_uid,
+            &RunId::new(&binding.run_id),
+            revision,
+            binding.epoch,
+            RecoveryMutation::Freeze,
+        )
+        .await
+    }
+
+    pub(crate) async fn finish_recovery(
+        &self,
+        owner: &str,
+        binding: &kiana_session_core::recovery::ProposalBinding,
+        revision: u64,
+        result: WorkResult,
+    ) -> Result<WorkFinish, WorkStoreError> {
+        self.recover(
+            owner,
+            &binding.work_uid,
+            &RunId::new(&binding.run_id),
+            revision,
+            binding.epoch,
+            RecoveryMutation::Finalize(Box::new(result)),
+        )
+        .await
+    }
+
+    async fn recover<T: 'static>(
+        &self,
+        owner: &str,
+        work_uid: &str,
+        run_id: &RunId,
+        expected_revision: u64,
+        expected_owner_epoch: u64,
+        mutation: RecoveryMutation,
+    ) -> Result<T, WorkStoreError> {
+        downcast(
+            self.commit(
+                owner,
+                WorkOp::Recover {
+                    owner: owner.to_owned(),
+                    work_uid: work_uid.to_owned(),
+                    run_id: run_id.clone(),
+                    expected_revision,
+                    expected_owner_epoch,
+                    mutation,
+                    updated_at_ms: self.clock.now_ms(),
+                },
+            )
+            .await?,
+        )
+    }
+
     /// fork_copy：复制一个已结束的 Work，生成新的 workUid。
     pub async fn fork_work(
         &self,
@@ -1835,7 +2149,7 @@ impl DurableWorkStore {
         Ok(headers)
     }
 
-    /// 列出某个 Work 的全部 Run（按开始时间升序）。
+    /// List Runs in ledger append order.
     pub async fn list_work_runs(
         &self,
         parent_session_id: &str,
@@ -1845,7 +2159,7 @@ impl DurableWorkStore {
             return Ok(Vec::new());
         };
         let mut runs: Vec<WorkRecord> = header.runs.into_values().collect();
-        runs.sort_by_key(|run| (run.created_at_ms, run.run_id.0.clone()));
+        runs.sort_by_key(|run| run.run_seq);
         Ok(runs)
     }
 
@@ -3029,6 +3343,9 @@ mod tests {
     }
     fn v2_header(work_id: i64, owner: &str) -> WorkHeader {
         WorkHeader {
+            revision: 1,
+            owner_epoch: 1,
+            reconciliation: Vec::new(),
             work_uid: new_work_uid(),
             work_id: WorkId(work_id),
             conversation_id: owner.to_string(),

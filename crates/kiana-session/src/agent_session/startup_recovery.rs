@@ -77,7 +77,7 @@ impl AgentSession {
     }
 
     /// 只读取子会话 JSONL 第一行（session header）里的 cwd。
-    fn session_header_cwd(path: &std::path::Path) -> Option<String> {
+    pub(super) fn session_header_cwd(path: &std::path::Path) -> Option<String> {
         use std::io::{BufRead, BufReader, Read};
 
         const HEADER_LIMIT_BYTES: u64 = 64 * 1024;
@@ -193,178 +193,79 @@ impl AgentSession {
         })
     }
 
-    /// 启动时 sweep 本会话遗留的 Work。
-    ///
-    /// - 默认 `recovery=fail`：把崩溃遗留的 Running 记录落定为
-    ///   `Failed { stopReason: "interrupted" }`，保留 `sessionFile` 供审计。
-    /// - `recovery=resume`：不自动重放，返回 `resumable` 列表并保持 Running；
-    ///   由宿主显式决定是否继续（Phase 1b 的 `resume_work`）。
-    /// - pid 仍存活或进程内活任务登记表命中的记录跳过。
+    /// Compatibility report for hosts that use the original startup entry point.
     pub async fn recover_work(
         &self,
     ) -> Result<Option<crate::subagent::WorkRecoveryReport>, crate::subagent::WorkStoreError> {
+        super::recovery_protocol::RecoveryEngine::new(self)
+            .run_session(
+                super::recovery_protocol::RecoveryTrigger::Startup { process_lost: true },
+                &CancellationToken::new(),
+            )
+            .await
+            .map(|applied| applied.work)
+            .map_err(|error| crate::subagent::WorkStoreError::new(error.to_string()))
+    }
+
+    pub(super) async fn reconcile_legacy_work(
+        &self,
+        headers: &[crate::subagent::work_store::WorkHeader],
+        live: &HashSet<crate::subagent::WorkId>,
+        protected: &HashSet<crate::subagent::WorkId>,
+        report: &mut crate::subagent::WorkRecoveryReport,
+        cancel: &CancellationToken,
+    ) -> Result<(), super::recovery_protocol::RecoveryError> {
+        use super::recovery_protocol::RecoveryError;
         use crate::subagent::work::{SystemWorkClock, WorkClock, WorkResult, WorkStore as _};
-        use crate::subagent::work_store::work_is_live;
+        use crate::subagent::work_store::WorkLifecycle;
 
         let Some(store) = self.durable_work_store() else {
-            return Ok(None);
+            return Ok(());
         };
         let parent_session_id = self.session_id();
-        let records = store.list_recoverable(&parent_session_id).await?;
         let now = SystemWorkClock.now_ms();
-        // P3：审批事实先于 RecoveryPlan 的终态化。未决审批保留非终态；已拒绝/过期
-        // 让同一个 Run 落定；已批准未执行的保持 `awaiting_approval` 可见，不自动重放。
-        let approvals = crate::approval_broker::fold_approvals(&self.core.branch(), now);
-        let mut report = crate::subagent::WorkRecoveryReport::default();
-        for record in records {
-            // 能读到账本就证明本进程持有该会话的目录租约，另一个存活进程没有在写；
-            // 因此只有本进程的活登记才算“仍在运行”。用 `kill(pid, 0)` 会因 pid 复用
-            // 把崩溃的 Work 永久当成活的。
-            let alive = record.pid == Some(std::process::id())
-                && work_is_live(&parent_session_id, record.work_id, &record.run_id);
-            if alive {
+        for header in headers {
+            if cancel.is_cancelled() {
+                return Err(RecoveryError::Cancelled);
+            }
+            if !header.is_writable_by(&parent_session_id) {
+                continue;
+            }
+            let Some(record) = header.active_run() else {
+                continue;
+            };
+            if live.contains(&record.work_id) {
                 report.skipped_live.push(record.work_id);
                 continue;
             }
-            if let Some(view) = approvals.iter().find(|view| {
-                view.record.work_id == record.work_id.0 && view.record.run_id == record.run_id.0
-            }) {
-                match view.status {
-                    crate::approval_broker::ApprovalStatus::Pending
-                    | crate::approval_broker::ApprovalStatus::ApprovedPendingExecution => {
-                        if view.status
-                            == crate::approval_broker::ApprovalStatus::ApprovedPendingExecution
-                        {
-                            let executions =
-                                crate::approval_broker::fold_executions(&self.core.branch());
-                            if let Some(facts) = executions.get(&view.record.approval_id) {
-                                let unresolved = (facts.dispatched && !facts.result_recorded)
-                                    || facts.result_recorded;
-                                if unresolved && !facts.outcome_unknown {
-                                    // APR-02：已批准且执行阶段事实不完整。禁止自动重放：
-                                    // 写 outcome_unknown，把 Work 置为需要人工对账。
-                                    let recorded = self.core.record_approval_execution(
-                                        &view.record.approval_id,
-                                        "outcome_unknown",
-                                        serde_json::json!({
-                                            "reason": "process lost around approval execution",
-                                            "toolCallId": view.record.tool_call_id,
-                                            "dispatched": facts.dispatched,
-                                            "resultRecorded": facts.result_recorded,
-                                        }),
-                                    );
-                                    if recorded.is_ok()
-                                        && store
-                                            .set_work_state(
-                                                &parent_session_id,
-                                                record.work_id,
-                                                &[
-                                                    crate::subagent::work_store::WorkLifecycle::AwaitingApproval,
-                                                    crate::subagent::work_store::WorkLifecycle::Running,
-                                                ],
-                                                crate::subagent::work_store::WorkLifecycle::NeedsManualReconciliation,
-                                            )
-                                            .await
-                                            .is_ok()
-                                    {
-                                        self.core.invalidate_work_scope();
-                                        report.needs_reconciliation.push(record.work_id);
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        report.awaiting_approval.push(record.work_id);
-                        continue;
-                    }
-                    crate::approval_broker::ApprovalStatus::Denied
-                    | crate::approval_broker::ApprovalStatus::Expired => {
-                        // 纯派生的过期（尚无 decision 事实）先补写 expired 决定；
-                        // 已有决定（拒绝或另一进程的过期）直接对账 Run 终态。
-                        if view.decision.is_none()
-                            && self
-                                .core
-                                .expire_approval(&view.record.approval_id)
-                                .await
-                                .is_ok()
-                        {
-                            report.terminalized.push(record.work_id);
-                            continue;
-                        }
-                        let stop_reason =
-                            if view.status == crate::approval_broker::ApprovalStatus::Expired {
-                                "approval_expired"
-                            } else {
-                                "approval_denied"
-                            };
-                        let result = crate::subagent::WorkResult {
-                            protocol: crate::subagent::WORK_PROTOCOL_VERSION,
-                            work_id: record.work_id,
-                            run_id: Some(record.run_id.clone()),
-                            terminal: crate::subagent::WorkTerminal::Failed {
-                                error: format!(
-                                    "work {} run {} failed: {stop_reason}",
-                                    record.work_id.0, record.run_id.0
-                                ),
-                                stop_reason: Some(stop_reason.to_string()),
-                            },
-                            usage: crate::subagent::WorkUsage::default(),
-                            acceptance: None,
-                            evidence: Vec::new(),
-                            session_file: record.session_file().map(str::to_string),
-                            isolation: None,
-                            review_gate: None,
-                            started_at_ms: record.created_at_ms,
-                            finished_at_ms: now,
-                        };
-                        if store.finish(&parent_session_id, &result).await.is_ok() {
-                            report.terminalized.push(record.work_id);
-                        }
-                        continue;
-                    }
+            if header.state == WorkLifecycle::NeedsManualReconciliation {
+                if !report.needs_reconciliation.contains(&record.work_id) {
+                    report.needs_reconciliation.push(record.work_id);
                 }
+                continue;
             }
-            match record.request.recovery {
-                crate::subagent::WorkRecovery::Fail => {
-                    let result = WorkResult::interrupted(
-                        &record.request,
-                        "work interrupted: process lost",
-                        record.session_file().map(str::to_string),
-                        record.created_at_ms,
-                        now,
-                    );
-                    if Self::terminalize_recovered_work(&store, &parent_session_id, &record, result)
-                        .await?
-                    {
-                        report.terminalized.push(record.work_id);
-                    }
-                }
-                crate::subagent::WorkRecovery::Resume => {
-                    // Phase 1b 的显式恢复要求 `sessionFile` 存在。崩溃发生在
-                    // `attach_session` 之前的记录没有 transcript，永远无法 resume；
-                    // 留在账本里只会让宿主反复拿到不可执行的 id，按中断落定。
-                    if record.request.resumable && record.session_file().is_some() {
-                        report.resumable.push(record.work_id);
-                    } else {
-                        let result = WorkResult::interrupted(
-                            &record.request,
-                            "work interrupted: process lost and no resumable session file",
-                            record.session_file().map(str::to_string),
-                            record.created_at_ms,
-                            now,
-                        );
-                        if Self::terminalize_recovered_work(
-                            &store,
-                            &parent_session_id,
-                            &record,
-                            result,
-                        )
-                        .await?
-                        {
-                            report.terminalized.push(record.work_id);
-                        }
-                    }
-                }
+            if protected.contains(&record.work_id) {
+                continue;
+            }
+            if record.request.recovery == crate::subagent::WorkRecovery::Resume
+                && record.request.resumable
+                && record.session_file().is_some()
+            {
+                report.resumable.push(record.work_id);
+                continue;
+            }
+            let result = WorkResult::interrupted(
+                &record.request,
+                "work interrupted: process lost",
+                record.session_file().map(str::to_owned),
+                record.created_at_ms,
+                now,
+            );
+            if Self::terminalize_recovered_work(&store, &parent_session_id, record, result)
+                .await
+                .map_err(|error| RecoveryError::Storage(error.to_string()))?
+            {
+                report.terminalized.push(record.work_id);
             }
         }
         // 修补“finish 已提交、release_resume 尚未提交”之间崩溃留下的后继。释放放在
@@ -378,7 +279,13 @@ impl AgentSession {
         // 同一 lineage 只有一个可恢复记录。其余终态都必须归还，否则原记录永久不可
         // 重试。
         loop {
-            let all_records = store.list_for_session(&parent_session_id).await?;
+            if cancel.is_cancelled() {
+                return Err(RecoveryError::Cancelled);
+            }
+            let all_records = store
+                .list_for_session(&parent_session_id)
+                .await
+                .map_err(|error| RecoveryError::Storage(error.to_string()))?;
             let mut released_any = false;
             for record in &all_records {
                 if !record.is_terminal()
@@ -389,7 +296,8 @@ impl AgentSession {
                 }
                 if store
                     .release_resume(&parent_session_id, record.work_id, &record.run_id)
-                    .await?
+                    .await
+                    .map_err(|error| RecoveryError::Storage(error.to_string()))?
                 {
                     released_any = true;
                 }
@@ -398,12 +306,7 @@ impl AgentSession {
                 break;
             }
         }
-        // 后台 Work 的两条账在这里对齐：Work 记录是权威状态，task 记录只是本次
-        // attempt 的输出/通知载体。对账必须在 background sweep 之前，否则 sweep 会
-        // 把“Work 已成功、task 记录尚未 finish”的崩溃窗口误报成 interrupted。
-        self.reconcile_background_work(&store, &parent_session_id)
-            .await;
-        Ok(Some(report))
+        Ok(())
     }
 
     /// 启动恢复的后台对账：把 Work 账本的权威终态写回对应的后台 attempt。
@@ -415,7 +318,7 @@ impl AgentSession {
     /// 仍在运行的记录（本进程活登记命中）不碰。`recovery=resume` 留下的可恢复
     /// Running 记录没有执行者：本次 attempt 以 `process_lost` 关闭，宿主之后仍可用
     /// `resume_work` 开一个新的前台 Work。
-    async fn reconcile_background_work(
+    pub(super) async fn reconcile_background_work(
         &self,
         store: &crate::subagent::DurableWorkStore,
         parent_session_id: &str,

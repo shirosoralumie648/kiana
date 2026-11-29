@@ -154,24 +154,6 @@ impl Core {
                     .err()
             })
         });
-        // 恢复分类先于任何修复。只对 InterruptedTurn 写 canonical（合成 failed tool
-        // result + turn 标记）；InterruptedPrompt/DegradedHistory 只影响请求视图。
-        // 分类结果保存在 Core 上供宿主读取 continuation；执行权被拒时只分类不应用。
-        let initial_recovery = plan_manager_recovery(&session_manager);
-        let recovery_diagnostic = if execution_refusal.is_some() {
-            None
-        } else {
-            match initial_recovery.classification.class {
-                RecoveryClass::InterruptedTurn => {
-                    match initial_recovery.apply(&mut session_manager) {
-                        Ok(_) => None,
-                        Err(error) => Some(format!("session recovery repair failed: {error}")),
-                    }
-                }
-                _ => None,
-            }
-        };
-        let pending_recovery = initial_recovery.continuation();
         // plan / plan-mode 状态从会话里的 `plan-mode` 自定义条目恢复（最新的生效）。
         let plan_state = plan_state_from_entries(&session_manager.get_branch(None));
         let snapshot = Arc::new(SessionSnapshot::new(&session_manager));
@@ -363,9 +345,6 @@ impl Core {
         }
         config_diagnostics_tail.extend(memory_resolution.diagnostics.iter().cloned());
         config_diagnostics_tail.extend(memory_diagnostics);
-        if let Some(diagnostic) = recovery_diagnostic {
-            config_diagnostics_tail.push(diagnostic);
-        }
         if let Some(refusal) = &execution_refusal {
             config_diagnostics_tail.push(format!("execution ownership: {refusal}"));
         }
@@ -489,9 +468,11 @@ impl Core {
             pending_checkpoints: Mutex::new(Vec::new()),
             side_session: Mutex::new(None),
             isolation_state_dirs: Mutex::new(std::collections::BTreeSet::new()),
+            recovery_lock: tokio::sync::Mutex::new(()),
+            recovery_report: Mutex::new(None),
             work_recovery: Mutex::new(None),
-            initial_recovery: Mutex::new(Some(initial_recovery)),
-            pending_recovery: Mutex::new(pending_recovery),
+            initial_recovery: Mutex::new(None),
+            pending_recovery: Mutex::new(None),
             replay_seed: Mutex::new(None),
             execution_refusal,
             run_sequence: AtomicU64::new(1),
@@ -737,6 +718,12 @@ impl Core {
             snapshot.store_present = true;
             match store.list_work_headers(&self.session_id()).await {
                 Ok(headers) => {
+                    snapshot.checkpoint_runs = headers
+                        .iter()
+                        .filter_map(|header| {
+                            Some((header.work_uid.clone(), header.tip_run()?.run_id.0.clone()))
+                        })
+                        .collect();
                     snapshot.headers = headers
                         .into_iter()
                         .map(|header| crate::work_context::WorkScopeHeader {
@@ -789,6 +776,22 @@ impl Core {
             work_enabled,
         };
         crate::work_context::resolve_scope(projection, &branch, &input)
+    }
+
+    pub(super) fn bind_work_checkpoint(
+        &self,
+        manager: &SessionManager,
+        checkpoint: &crate::work_context::WorkContextCheckpoint,
+    ) -> Result<JsonValue, AgentSessionError> {
+        let scope = lock(&self.work_scope);
+        let run_id = checkpoint
+            .work_uid
+            .as_ref()
+            .and_then(|uid| scope.checkpoint_runs.get(uid))
+            .map(String::as_str);
+        crate::work_context::bind_work_checkpoint(checkpoint, run_id, &manager.get_branch(None))
+            .map(|checkpoint| crate::work_context::checkpoint_v3_data(&checkpoint))
+            .ok_or_else(|| AgentSessionError::other("cannot bind work checkpoint to transcript"))
     }
 
     /// Applied 作用域下的压缩输入： (previous_summary, prior_covered, include_ids)。
