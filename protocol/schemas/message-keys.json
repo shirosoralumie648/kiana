@@ -1,0 +1,434 @@
+{
+  "WorkCommand": {
+    "plan.approve": "work_command.plan_approve",
+    "plan.reject": "work_command.plan_reject",
+    "plan.change_goal": "work_command.plan_change_goal",
+    "plan.force_accept": "work_command.plan_force_accept",
+    "run.pause": "work_command.run_pause",
+    "run.resume": "work_command.run_resume",
+    "run.cancel": "work_command.run_cancel",
+    "run.steer": "work_command.run_steer",
+    "acceptance.submit": "work_command.acceptance_submit",
+    "acceptance.prove": "work_command.acceptance_prove",
+    "acceptance.replan": "work_command.acceptance_replan",
+    "acceptance.close_or_reconcile": "work_command.acceptance_close_or_reconcile",
+    "acceptance.accept_unverified": "work_command.acceptance_accept_unverified",
+    "budget.topup_temporary": "work_command.budget_topup_temporary",
+    "budget.topup_permanent": "work_command.budget_topup_permanent",
+    "budget.accept_partial": "work_command.budget_accept_partial",
+    "budget.wait": "work_command.budget_wait",
+    "context.expand": "work_command.context_expand",
+    "context.recompile": "work_command.context_recompile",
+    "fact.correct": "work_command.fact_correct",
+    "work.archive": "work_command.work_archive",
+    "work.deadline.set": "work_command.work_deadline_set",
+    "work.visibility.change": "work_command.work_visibility_change",
+    "memory.candidate.promote": "work_command.memory_candidate_promote",
+    "memory.candidate.discard": "work_command.memory_candidate_discard",
+    "review.continue": "work_command.review_continue",
+    "review.request_evidence": "work_command.review_request_evidence",
+    "review.request_change": "work_command.review_request_change",
+    "review.replan": "work_command.review_replan",
+    "review.revoke": "work_command.review_revoke",
+    "review.reassign": "work_command.review_reassign"
+  },
+  "WriteState": {
+    "held": "write_state.held",
+    "committed": "write_state.committed",
+    "failed": "write_state.failed",
+    "unknown": "write_state.unknown"
+  },
+  "ApprovalState": {
+    "Pending": "approval_state.pending",
+    "ApprovedPendingExecution": "approval_state.approved_pending_execution",
+    "Executing": "approval_state.executing",
+    "Executed": "approval_state.executed",
+    "Failed": "approval_state.failed",
+    "Denied": "approval_state.denied",
+    "Expired": "approval_state.expired",
+    "Invalidated": "approval_state.invalidated",
+    "OutcomeUnknown": "approval_state.outcome_unknown"
+  },
+  "ApprovalDecision": {
+    "allow_once": "approval_decision.allow_once",
+    "allow_always": "approval_decision.allow_always",
+    "deny": "approval_decision.deny"
+  },
+  "RiskLevel": {
+    "low": "risk_level.low",
+    "medium": "risk_level.medium",
+    "high": "risk_level.high",
+    "critical": "risk_level.critical"
+  },
+  "Reversibility": {
+    "ReadOnly": "reversibility.read_only",
+    "Reversible": "reversibility.reversible",
+    "Irreversible": "reversibility.irreversible",
+    "Unknown": "reversibility.unknown"
+  },
+  "RecoveryAction": {
+    "Resume": "recovery_action.resume",
+    "RetryStep": "recovery_action.retry_step",
+    "MarkExecuted": "recovery_action.mark_executed",
+    "MarkNotExecutedAndRetry": "recovery_action.mark_not_executed_and_retry",
+    "Abandon": "recovery_action.abandon",
+    "RestoreWorkspace": "recovery_action.restore_workspace",
+    "ReviewLateResult": "recovery_action.review_late_result",
+    "Defer": "recovery_action.defer",
+    "Escalate": "recovery_action.escalate"
+  },
+  "AttentionOutcome": {
+    "answer": "attention_outcome.answer",
+    "later": "attention_outcome.later",
+    "delegate": "attention_outcome.delegate",
+    "proceed": "attention_outcome.proceed",
+    "decline": "attention_outcome.decline"
+  },
+  "NotificationFact": {
+    "seen": "notification_fact.seen",
+    "dismissed": "notification_fact.dismissed",
+    "acted": "notification_fact.acted"
+  },
+  "EventKind": {
+    "event": "event_kind.event"
+  },
+  "ErrorCode": {
+    "E_ALREADY_INITIALIZED": "error_code.e_already_initialized",
+    "E_BACKPRESSURE": "error_code.e_backpressure",
+    "E_BUSY": "error_code.e_busy",
+    "E_CAPABILITY_DENIED": "error_code.e_capability_denied",
+    "E_CAPACITY": "error_code.e_capacity",
+    "E_CONFLICT": "error_code.e_conflict",
+    "E_DEPRECATED_METHOD": "error_code.e_deprecated_method",
+    "E_FEATURE_DEFERRED": "error_code.e_feature_deferred",
+    "E_FOCUS_REPAIR_REQUIRED": "error_code.e_focus_repair_required",
+    "E_HANDOFF_INCOMPLETE": "error_code.e_handoff_incomplete",
+    "E_IDEMPOTENCY_EXPIRED": "error_code.e_idempotency_expired",
+    "E_IDEMPOTENCY_MISMATCH": "error_code.e_idempotency_mismatch",
+    "E_INVALID": "error_code.e_invalid",
+    "E_INVALID_PARAMS": "error_code.e_invalid_params",
+    "E_LINE_TOO_LONG": "error_code.e_line_too_long",
+    "E_METHOD_NOT_FOUND": "error_code.e_method_not_found",
+    "E_NOT_FOUND": "error_code.e_not_found",
+    "E_NOT_IMPLEMENTED": "error_code.e_not_implemented",
+    "E_NOT_INITIALIZED": "error_code.e_not_initialized",
+    "E_PROTOCOL_VERSION": "error_code.e_protocol_version",
+    "E_RATE_LIMITED": "error_code.e_rate_limited",
+    "E_RESYNC_REQUIRED": "error_code.e_resync_required",
+    "E_RETENTION_EXPIRED": "error_code.e_retention_expired",
+    "E_SEQ_GAP": "error_code.e_seq_gap",
+    "E_SESSION_BUSY": "error_code.e_session_busy",
+    "E_STALE_CLAIM": "error_code.e_stale_claim",
+    "E_TIMEOUT": "error_code.e_timeout",
+    "E_TOKEN_INVALID": "error_code.e_token_invalid",
+    "E_UI_REQUEST_GONE": "error_code.e_ui_request_gone",
+    "E_UNSUPPORTED_SCHEMA": "error_code.e_unsupported_schema"
+  },
+  "UiState": {
+    "empty": "ui_state.empty",
+    "error": "ui_state.error",
+    "offline": "ui_state.offline",
+    "expired": "ui_state.expired",
+    "conflict": "ui_state.conflict"
+  },
+  "EmptyReason": {
+    "no_work": "empty.no_work",
+    "work_disabled": "empty.work_disabled",
+    "no_permission": "empty.no_permission",
+    "offline": "empty.offline",
+    "filtered_empty": "empty.filtered_empty"
+  },
+  "FocusKind": {
+    "none": "focus_kind.none",
+    "applied": "focus_kind.applied",
+    "required": "focus_kind.required",
+    "repair_required": "focus_kind.repair_required"
+  },
+  "WorkLifecycle": {
+    "Open": "work_lifecycle.open",
+    "Running": "work_lifecycle.running",
+    "AwaitingApproval": "work_lifecycle.awaiting_approval",
+    "Submitted": "work_lifecycle.submitted",
+    "Accepted": "work_lifecycle.accepted",
+    "UserAcceptedUnverified": "work_lifecycle.user_accepted_unverified",
+    "NeedsManualReconciliation": "work_lifecycle.needs_manual_reconciliation",
+    "Rejected": "work_lifecycle.rejected",
+    "Closed": "work_lifecycle.closed",
+    "Archived": "work_lifecycle.archived"
+  },
+  "RunState": {
+    "Pending": "run_state.pending",
+    "Running": "run_state.running",
+    "AwaitingApproval": "run_state.awaiting_approval",
+    "Terminal": "run_state.terminal"
+  },
+  "TerminalOutcome": {
+    "Success": "terminal_outcome.success",
+    "Failed": "terminal_outcome.failed",
+    "TimedOut": "terminal_outcome.timed_out",
+    "Cancelled": "terminal_outcome.cancelled",
+    "Interrupted": "terminal_outcome.interrupted"
+  },
+  "ReceiptStatus": {
+    "Completed": "receipt_status.completed",
+    "Partial": "receipt_status.partial",
+    "Failed": "receipt_status.failed",
+    "Cancelled": "receipt_status.cancelled",
+    "Interrupted": "receipt_status.interrupted"
+  },
+  "Verdict": {
+    "Passed": "verdict.passed",
+    "Failed": "verdict.failed",
+    "Unverified": "verdict.unverified",
+    "Unverifiable": "verdict.unverifiable",
+    "UserAcceptedUnverified": "verdict.user_accepted_unverified",
+    "SpecTestConflict": "verdict.spec_test_conflict"
+  },
+  "GateOutcome": {
+    "Accept": "gate_outcome.accept",
+    "Reject": "gate_outcome.reject",
+    "StaySubmitted": "gate_outcome.stay_submitted",
+    "Superseded": "gate_outcome.superseded",
+    "NeedsManualReconciliation": "gate_outcome.needs_manual_reconciliation",
+    "SpecTestConflict": "gate_outcome.spec_test_conflict"
+  },
+  "RoutingStrategy": {
+    "SingleAgent": "routing_strategy.single_agent",
+    "PmWorkers": "routing_strategy.pm_workers"
+  },
+  "ForegroundEventType": {
+    "focus_changed": "foreground_event_type.focus_changed",
+    "entry_appended": "foreground_event_type.entry_appended",
+    "inbox_added": "foreground_event_type.inbox_added",
+    "inbox_read": "foreground_event_type.inbox_read",
+    "receipt_status_changed": "foreground_event_type.receipt_status_changed"
+  },
+  "ReplayState": {
+    "awaiting_snapshot": "replay_state.awaiting_snapshot",
+    "current": "replay_state.current",
+    "resnapshot_required": "replay_state.resnapshot_required",
+    "offline": "replay_state.offline"
+  },
+  "ReplayEffect": {
+    "applied": "replay_effect.applied",
+    "ignored": "replay_effect.ignored",
+    "heartbeat": "replay_effect.heartbeat"
+  },
+  "ForegroundEvent": {
+    "focus_changed": "foreground_event.focus_changed",
+    "entry_appended": "foreground_event.entry_appended",
+    "inbox_added": "foreground_event.inbox_added",
+    "inbox_read": "foreground_event.inbox_read",
+    "receipt_status_changed": "foreground_event.receipt_status_changed"
+  },
+  "DynamicWorkEvent": {
+    "routing_changed": "dynamic_work_event.routing_changed",
+    "local_repair": "dynamic_work_event.local_repair",
+    "deadlock_detected": "dynamic_work_event.deadlock_detected",
+    "failure_event": "dynamic_work_event.failure_event"
+  },
+  "Capability": {
+    "read": "capability.read",
+    "control": "capability.control",
+    "administer": "capability.administer"
+  },
+  "ClientPurpose": {
+    "tui": "client_purpose.tui",
+    "desktop": "client_purpose.desktop",
+    "headless": "client_purpose.headless",
+    "daemon-rpc": "client_purpose.daemon-rpc",
+    "extension": "client_purpose.extension",
+    "test": "client_purpose.test"
+  },
+  "ConnectorState": {
+    "deferred": "connector_state.deferred",
+    "disabled": "connector_state.disabled"
+  },
+  "MustNotChangeKind": {
+    "active": "must_not_change_kind.active",
+    "tombstone": "must_not_change_kind.tombstone"
+  },
+  "PlanNodeState": {
+    "Pending": "plan_node_state.pending",
+    "Ready": "plan_node_state.ready",
+    "Running": "plan_node_state.running",
+    "Blocked": "plan_node_state.blocked",
+    "Submitted": "plan_node_state.submitted",
+    "Complete": "plan_node_state.complete",
+    "Cancelled": "plan_node_state.cancelled"
+  },
+  "EvidenceStatus": {
+    "Available": "evidence_status.available",
+    "Moved": "evidence_status.moved",
+    "Stale": "evidence_status.stale",
+    "Missing": "evidence_status.missing"
+  },
+  "EvidenceVerdict": {
+    "Verified": "evidence_verdict.verified",
+    "Failed": "evidence_verdict.failed",
+    "Unverifiable": "evidence_verdict.unverifiable"
+  },
+  "FactState": {
+    "Current": "fact_state.current",
+    "Historical": "fact_state.historical",
+    "Unknown": "fact_state.unknown"
+  },
+  "AcceptanceReason": {
+    "CriteriaMissing": "acceptance_reason.criteria_missing",
+    "CriteriaNotEvaluable": "acceptance_reason.criteria_not_evaluable",
+    "CriteriaChanged": "acceptance_reason.criteria_changed",
+    "TestSourceModified": "acceptance_reason.test_source_modified",
+    "TestSourceChanged": "acceptance_reason.test_source_changed",
+    "TestSourceUnavailable": "acceptance_reason.test_source_unavailable",
+    "TestWeakened": "acceptance_reason.test_weakened",
+    "ArtifactChanged": "acceptance_reason.artifact_changed",
+    "ArtifactDiverged": "acceptance_reason.artifact_diverged",
+    "EnvironmentDrift": "acceptance_reason.environment_drift",
+    "RunnerUntrusted": "acceptance_reason.runner_untrusted",
+    "EvidenceMismatch": "acceptance_reason.evidence_mismatch",
+    "TestsFailed": "acceptance_reason.tests_failed",
+    "TestsFlaky": "acceptance_reason.tests_flaky",
+    "NoPatchControlFailed": "acceptance_reason.no_patch_control_failed",
+    "VerifierDisagreement": "acceptance_reason.verifier_disagreement",
+    "VerifierLimited": "acceptance_reason.verifier_limited",
+    "JudgeUnparseable": "acceptance_reason.judge_unparseable",
+    "BudgetExhausted": "acceptance_reason.budget_exhausted",
+    "SubmissionBudgetExhausted": "acceptance_reason.submission_budget_exhausted",
+    "Stale": "acceptance_reason.stale",
+    "Superseded": "acceptance_reason.superseded",
+    "PolicyBlock": "acceptance_reason.policy_block",
+    "CannotComplete": "acceptance_reason.cannot_complete",
+    "Disputed": "acceptance_reason.disputed",
+    "LegacyRecord": "acceptance_reason.legacy_record"
+  },
+  "FindingSeverity": {
+    "P0": "finding_severity.p0",
+    "P1": "finding_severity.p1",
+    "P2": "finding_severity.p2",
+    "P3": "finding_severity.p3"
+  },
+  "AcceptanceDecider": {
+    "Gate": "acceptance_decider.gate",
+    "UserOverride": "acceptance_decider.user_override",
+    "ManualReconciliation": "acceptance_decider.manual_reconciliation"
+  },
+  "InboxKind": {
+    "approval": "inbox_kind.approval",
+    "attention": "inbox_kind.attention",
+    "acceptance": "inbox_kind.acceptance",
+    "notification": "inbox_kind.notification"
+  },
+  "BudgetThreshold": {
+    "normal": "budget_threshold.normal",
+    "half": "budget_threshold.half",
+    "near_limit": "budget_threshold.near_limit",
+    "exhausted": "budget_threshold.exhausted"
+  },
+  "MemoryCandidateState": {
+    "Proposed": "memory_candidate_state.proposed",
+    "Promoted": "memory_candidate_state.promoted",
+    "Discarded": "memory_candidate_state.discarded",
+    "Invalidated": "memory_candidate_state.invalidated"
+  },
+  "CompileStrategy": {
+    "C1": "compile_strategy.c1",
+    "C2_ReFold": "compile_strategy.c2_re_fold",
+    "C3_SCH": "compile_strategy.c3_sch"
+  },
+  "CompileItemState": {
+    "Fresh": "compile_item_state.fresh",
+    "Patched": "compile_item_state.patched",
+    "Suppressed": "compile_item_state.suppressed",
+    "Failed": "compile_item_state.failed",
+    "Unknown": "compile_item_state.unknown"
+  },
+  "DetailKind": {
+    "return_view": "detail_kind.return_view",
+    "handoff": "detail_kind.handoff",
+    "approval": "detail_kind.approval",
+    "evidence": "detail_kind.evidence",
+    "plan_diff": "detail_kind.plan_diff",
+    "fact": "detail_kind.fact",
+    "budget": "detail_kind.budget",
+    "compile_report": "detail_kind.compile_report",
+    "audit": "detail_kind.audit",
+    "receipt": "detail_kind.receipt"
+  },
+  "PreviewRequest": {
+    "text": "preview_request.text",
+    "diff": "preview_request.diff",
+    "image": "preview_request.image",
+    "pdf": "preview_request.pdf"
+  },
+  "PreviewResponse": {
+    "text": "preview_response.text",
+    "diff": "preview_response.diff",
+    "image": "preview_response.image",
+    "pdf": "preview_response.pdf",
+    "too_large": "preview_response.too_large",
+    "unsupported": "preview_response.unsupported"
+  },
+  "DetailView": {
+    "return_view": "detail_view.return_view",
+    "handoff": "detail_view.handoff",
+    "approval": "detail_view.approval",
+    "evidence": "detail_view.evidence",
+    "plan_diff": "detail_view.plan_diff",
+    "fact": "detail_view.fact",
+    "budget": "detail_view.budget",
+    "compile_report": "detail_view.compile_report",
+    "audit": "detail_view.audit",
+    "receipt": "detail_view.receipt"
+  },
+  "LinkResolution": {
+    "Valid": "link_resolution.valid",
+    "Superseded": "link_resolution.superseded",
+    "Expired": "link_resolution.expired",
+    "Forbidden": "link_resolution.forbidden",
+    "NotFound": "link_resolution.not_found"
+  },
+  "FocusResolution": {
+    "none": "focus_resolution.none",
+    "applied": "focus_resolution.applied",
+    "required": "focus_resolution.required",
+    "repair_required": "focus_resolution.repair_required"
+  },
+  "UiErrorReason": {
+    "unsupported_state": "state.unsupported",
+    "no_work": "empty.no_work",
+    "work_disabled": "empty.work_disabled",
+    "no_permission": "empty.no_permission",
+    "offline": "empty.offline",
+    "filtered_empty": "empty.filtered_empty",
+    "already_initialized": "err.already_initialized",
+    "backpressure": "err.backpressure",
+    "busy": "err.busy",
+    "capability_denied": "err.capability_denied",
+    "capacity": "err.capacity",
+    "conflict": "err.conflict",
+    "deprecated_method": "err.deprecated_method",
+    "feature_deferred": "err.feature_deferred",
+    "focus_repair_required": "err.focus_repair_required",
+    "handoff_incomplete": "err.handoff_incomplete",
+    "idempotency_expired": "err.idempotency_expired",
+    "idempotency_mismatch": "err.idempotency_mismatch",
+    "invalid": "err.invalid",
+    "invalid_params": "err.invalid_params",
+    "line_too_long": "err.line_too_long",
+    "method_not_found": "err.method_not_found",
+    "not_found": "err.not_found",
+    "not_implemented": "err.not_implemented",
+    "not_initialized": "err.not_initialized",
+    "protocol_version": "err.protocol_version",
+    "rate_limited": "err.rate_limited",
+    "resync_required": "err.resync_required",
+    "retention_expired": "err.retention_expired",
+    "seq_gap": "err.seq_gap",
+    "session_busy": "err.session_busy",
+    "stale_claim": "err.stale_claim",
+    "timeout": "err.timeout",
+    "token_invalid": "err.token_invalid",
+    "ui_request_gone": "err.ui_request_gone",
+    "unsupported_schema": "err.unsupported_schema"
+  }
+}
