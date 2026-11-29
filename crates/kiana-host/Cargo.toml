@@ -1,0 +1,26 @@
+[package]
+name = "kiana-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "WP21 控制面宿主二进制：stdio JSONL、多客户端协议 v3 分发与进程生命周期。"
+
+[dependencies]
+kiana-coding-agent = { workspace = true }
+kiana-config = { workspace = true }
+kiana-core = { workspace = true }
+kiana-json = { workspace = true }
+kiana-rpc-print = { workspace = true }
+kiana-session = { workspace = true }
+kiana-session-core = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -114,6 +114,8 @@
 pub mod cache_stats;
 /// 第 6 周：压缩提交事务（字节级快照 + 内存回滚）。
 pub mod compaction_support;
+/// WP19-S6：会话成本、时长与增删行统计契约。
+pub mod cost_summary;
 /// TS: session-manager.ts#SessionManager
 pub mod index;
 /// TS: messages.ts#convertToLlm
@@ -126,13 +128,25 @@ pub mod recovery;
 pub mod session_cwd;
 /// TS: session-export.ts#serializeSessionBranch
 pub mod session_export;
+/// WP14-S7：会话留存计划与 `.trash` 清理引擎。
+pub mod session_maintenance;
 /// TS: session-manager.ts#SessionManager
 pub mod session_manager;
+/// WP14-S1：会话留存策略配置类型与校验。
+pub mod session_retention;
 
 pub mod session_writer_lease;
+/// WP19-S14：跨会话统计扫描与聚合。
+pub mod stats;
+/// WP19-S14：跨会话统计缓存。
+pub mod stats_cache;
+/// WP19-S7：单会话用量汇总契约。
+pub mod usage_summary;
 /// TS: usage-totals.ts#combineUsage
 pub mod usage_totals;
 /// TS: virtual-models.ts#getBranchSelection
 pub mod virtual_models;
+/// WP21 v2：控制面协议 v3 线格式、投影、信封与状态机。
+pub mod work_protocol;
 
 pub use index::*;

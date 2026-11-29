@@ -36,6 +36,7 @@ members = [
     "crates/kiana-lsp",
     "crates/kiana-headless-protocol",
     "crates/kiana-sdk",
+    "crates/kiana-host",
 ]
 
 [workspace.package]
@@ -84,6 +85,7 @@ kiana-builtin-extensions = { path = "crates/kiana-builtin-extensions" }
 kiana-interactive = { path = "crates/kiana-interactive" }
 kiana-rpc-print = { path = "crates/kiana-rpc-print" }
 kiana-coding-agent = { path = "crates/kiana-coding-agent" }
+kiana-host = { path = "crates/kiana-host" }
 kiana-evals = { path = "crates/kiana-evals" }
 kiana-hooks = { path = "crates/kiana-hooks" }
 kiana-memory = { path = "crates/kiana-memory" }

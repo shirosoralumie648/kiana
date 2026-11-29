@@ -126,6 +126,7 @@ pub mod output_files;
 pub mod output_guard;
 pub mod paths;
 pub mod process;
+pub mod release_notes;
 pub mod shell;
 pub mod slash_commands;
 pub mod sleep;
@@ -134,6 +135,7 @@ pub mod syntax_highlight;
 pub mod text;
 pub mod timings;
 pub mod tools_manager;
+pub mod updates;
 pub mod zip;
 
 // 模块树与 `ARCHITECTURE.md` §5 的 33 个文件一一对应（32 个 `pub mod` + 本文件）。

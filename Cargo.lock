@@ -2658,6 +2658,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3003,6 +3004,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiana-host"
+version = "0.1.0"
+dependencies = [
+ "kiana-coding-agent",
+ "kiana-config",
+ "kiana-core",
+ "kiana-json",
+ "kiana-rpc-print",
+ "kiana-session",
+ "kiana-session-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "kiana-interactive"
 version = "0.1.0"
 dependencies = [
@@ -3281,6 +3302,7 @@ name = "kiana-session-core"
 version = "0.1.0"
 dependencies = [
  "indexmap",
+ "insta",
  "kiana-agent-core",
  "kiana-ai",
  "kiana-core",
@@ -3300,10 +3322,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "indexmap",
+ "insta",
  "kiana-json",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",

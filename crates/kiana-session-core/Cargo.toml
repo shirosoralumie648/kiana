@@ -20,5 +20,6 @@ kiana-core = { workspace = true }
 kiana-json = { workspace = true }
 
 [dev-dependencies]
+insta = { workspace = true }
 tempfile = { workspace = true }
 tokio-util = { workspace = true }
