@@ -85,6 +85,7 @@ pub mod program_status_reporter;
 pub mod render_core;
 pub mod session_share;
 pub mod tui_renderer;
+pub mod workbench;
 
 // --- 公开面 ---
 // `components/index.ts` 的全量再导出（含 kiana-ui-kit 的 9 个共用小件）。
