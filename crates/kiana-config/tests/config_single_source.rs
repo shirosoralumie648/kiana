@@ -169,8 +169,13 @@ async fn all_typed_keys_come_from_merged_layers() {
             terminal
         ),
         key_case!("images", {"autoResize": false, "blockImages": true}, images),
-        key_case!("ui", {"locale": "zh-CN"}, ui),
-        key_case!("notifications", {"enabled": false}, notifications),
+        key_case!("ui", {"locale": "zh-CN", "paste": {"maxLines": 5}}, ui),
+        key_case!("notifications", {"enabled": false, "osc9": true}, notifications),
+        key_case!("workbench", {"enabled": true, "readonly": true}, workbench),
+        key_case!("diff", {"wordLevel": true, "contextLines": 2}, diff),
+        key_case!("statusLine", {"type": "items", "items": ["model"], "includeOps": true}, status_line),
+        key_case!("terminalTitle", {"template": "{app} · {model}"}, terminal_title),
+        key_case!("accessibility", {"linearMode": true}, accessibility),
         key_case!(
             "enabledModels",
             ["local-provider/local-model"],

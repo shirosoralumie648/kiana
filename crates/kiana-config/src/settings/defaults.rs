@@ -28,13 +28,58 @@ use indexmap::IndexMap;
 use kiana_ai::utils::retry::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
 
 use crate::settings::schema::{
-    BranchSummarySettings, CacheWarmingMode, CheckpointRetentionSettings, CodemodeMode,
-    CodemodeSettings, CompactionSettings, DefaultProjectTrust, DoubleEscapeAction,
-    FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines, ImageSettings,
-    MarkdownSettings, MermaidRenderingMode, NotificationsSettings, ProviderRetrySettings,
-    QuietStartup, RetrySettings, SessionRetentionSettings, SessionShareDestination, Settings,
-    SteeringMode, TerminalSettings, TransportSetting, TreeFilterMode, TuiMode, WarningSettings,
+    AccessibilitySettings, BranchSummarySettings, CacheWarmingMode, CheckpointRetentionSettings,
+    CodemodeMode, CodemodeSettings, CompactionSettings, DefaultProjectTrust, DiffSettings,
+    DoubleEscapeAction, FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines,
+    ImageSettings, MarkdownSettings, MermaidRenderingMode, NotificationsSettings, PasteSettings,
+    ProviderRetrySettings, QuietStartup, RetrySettings, SessionRetentionSettings,
+    SessionShareDestination, Settings, StatusLineSettings, StatusLineType, SteeringMode,
+    TerminalSettings, TerminalTitleSettings, TransportSetting, TreeFilterMode, TuiMode,
+    WarningSettings, WorkbenchSettings,
 };
+
+impl Default for PasteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_lines: 10,
+            max_chars: 1000,
+        }
+    }
+}
+
+impl Default for DiffSettings {
+    fn default() -> Self {
+        Self {
+            syntax_highlight: false,
+            word_level: false,
+            context_lines: 3,
+            show_line_numbers: true,
+        }
+    }
+}
+
+impl Default for StatusLineSettings {
+    fn default() -> Self {
+        Self {
+            kind: StatusLineType::None,
+            items: Vec::new(),
+            command: None,
+            timeout_ms: 5000,
+            refresh_interval_ms: 2000,
+            include_ops: false,
+        }
+    }
+}
+
+impl Default for TerminalTitleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            template: "{app} - {model} - {cwd}".to_owned(),
+        }
+    }
+}
 
 impl Default for SessionRetentionSettings {
     fn default() -> Self {
@@ -115,10 +160,12 @@ pub struct TerminalDefaults {
 }
 
 /// `SETTINGS_DEFAULTS.notifications`。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct NotificationsDefaults {
     /// `notifications.enabled`：桌面通知默认开启。
     pub enabled: bool,
+    /// `notifications.osc9` opts into OSC 9 delivery.
+    pub osc9: bool,
 }
 
 /// `SETTINGS_DEFAULTS.images`。
@@ -244,7 +291,10 @@ pub const SETTINGS_DEFAULTS: SettingsDefaults = SettingsDefaults {
         clear_on_shrink: false,
         show_terminal_progress: false,
     },
-    notifications: NotificationsDefaults { enabled: true },
+    notifications: NotificationsDefaults {
+        enabled: true,
+        osc9: false,
+    },
     images: ImageDefaults {
         auto_resize: true,
         block_images: false,
@@ -281,6 +331,22 @@ impl Default for SettingsDefaults {
 }
 
 impl SettingsDefaults {
+    /// Include defaults applied by WP15 getters in the published schema.
+    pub(super) fn schema_value(&self) -> serde_json::Value {
+        use serde_json::json;
+
+        let mut value = serde_json::to_value(self.to_settings())
+            .expect("settings defaults serialize to a JSON object");
+        value["workbench"] = json!(WorkbenchSettings::default());
+        value["ui"] = json!({"paste": PasteSettings::default()});
+        value["diff"] = json!(DiffSettings::default());
+        value["statusLine"] = json!(StatusLineSettings::default());
+        value["terminalTitle"] = json!(TerminalTitleSettings::default());
+        value["notifications"] = json!(self.notifications);
+        value["accessibility"] = json!(AccessibilitySettings::default());
+        value
+    }
+
     /// 将 Builtin 层的数值与键序归一化为 kiana-json 的磁盘读取语义。
     pub(super) fn builtin_value(&self) -> serde_json::Value {
         let value = serde_json::to_value(self.to_settings())
@@ -359,7 +425,7 @@ impl SettingsDefaults {
             }),
             notifications: Some(NotificationsSettings {
                 enabled: Some(self.notifications.enabled),
-                extra: IndexMap::new(),
+                ..NotificationsSettings::default()
             }),
             double_escape_action: Some(self.double_escape_action),
             tree_filter_mode: Some(self.tree_filter_mode),

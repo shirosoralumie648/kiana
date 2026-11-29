@@ -145,6 +145,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::settings::audit::{ACTOR_CLI, AuditAction, AuditResult, ConfigAuditEntry};
+pub use crate::settings::defaults::NotificationsDefaults as EffectiveNotificationsSettings;
 use crate::settings::defaults::SETTINGS_DEFAULTS;
 use crate::settings::env::EnvSnapshot;
 pub use crate::settings::layer_view::{ConfigLayerView, ConfigLayerViewEntry};
@@ -159,6 +160,11 @@ use crate::settings::profiles::{ProfileCatalog, ProfileError};
 pub use crate::settings::profiles::{ProfileSelector, ProfileSelectorOrigin};
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
 // 下游可以写 `kiana_config::settings::Settings`（与 TS 同名），也可以走 `settings::schema`。
+pub use crate::settings::schema::{
+    AccessibilitySettings, AccessibilitySettingsInput, DiffSettings, DiffSettingsInput,
+    PasteSettings, PasteSettingsInput, StatusLineSettings, StatusLineSettingsInput, StatusLineType,
+    TerminalTitleSettings, TerminalTitleSettingsInput, WorkbenchSettings, WorkbenchSettingsInput,
+};
 pub use crate::settings::schema::{
     BranchSummarySettings, CacheWarmingMode, CheckpointRetentionSettings, CodemodeMode,
     CodemodeSettings, CompactionModelOverride, CompactionSettings, CredentialsSettings,
@@ -783,10 +789,48 @@ impl_settings_merge!(ImageSettings {
 
 impl_settings_merge!(UiSettings {
     locale: "locale": (scalar),
+    paste: "paste": (object PasteSettingsInput),
 });
 
 impl_settings_merge!(NotificationsSettings {
     enabled: "enabled": (scalar),
+    osc9: "osc9": (scalar),
+});
+
+impl_settings_merge!(WorkbenchSettingsInput {
+    enabled: "enabled": (scalar),
+    readonly: "readonly": (scalar),
+});
+
+impl_settings_merge!(PasteSettingsInput {
+    enabled: "enabled": (scalar),
+    max_lines: "maxLines": (scalar),
+    max_chars: "maxChars": (scalar),
+});
+
+impl_settings_merge!(DiffSettingsInput {
+    syntax_highlight: "syntaxHighlight": (scalar),
+    word_level: "wordLevel": (scalar),
+    context_lines: "contextLines": (scalar),
+    show_line_numbers: "showLineNumbers": (scalar),
+});
+
+impl_settings_merge!(StatusLineSettingsInput {
+    kind: "type": (scalar),
+    items: "items": (scalar),
+    command: "command": (scalar),
+    timeout_ms: "timeoutMs": (scalar),
+    refresh_interval_ms: "refreshIntervalMs": (scalar),
+    include_ops: "includeOps": (scalar),
+});
+
+impl_settings_merge!(TerminalTitleSettingsInput {
+    enabled: "enabled": (scalar),
+    template: "template": (scalar),
+});
+
+impl_settings_merge!(AccessibilitySettingsInput {
+    linear_mode: "linearMode": (scalar),
 });
 
 impl_settings_merge!(ThinkingBudgetsSettings {
@@ -859,6 +903,11 @@ impl_settings_merge!(Settings {
     images: "images": (object ImageSettings),
     ui: "ui": (object UiSettings),
     notifications: "notifications": (object NotificationsSettings),
+    workbench: "workbench": (object WorkbenchSettingsInput),
+    diff: "diff": (object DiffSettingsInput),
+    status_line: "statusLine": (object StatusLineSettingsInput),
+    terminal_title: "terminalTitle": (object TerminalTitleSettingsInput),
+    accessibility: "accessibility": (object AccessibilitySettingsInput),
     enabled_models: "enabledModels": (scalar),
     default_tools: "defaultTools": (scalar),
     double_escape_action: "doubleEscapeAction": (scalar),
@@ -1151,6 +1200,15 @@ impl ManagerState {
             if let Some(git) = self.raw_object_setting("git") {
                 settings.extra.shift_remove("git");
                 settings.git = deserialize_merged(git, "git", &mut settings.extra);
+            }
+            // A higher layer can explicitly clear an inherited status-line command.
+            if let Some(status_line) = &mut settings.status_line
+                && self
+                    .raw_object_setting("statusLine")
+                    .is_some_and(|raw| raw.get("command") == Some(&Value::Null))
+            {
+                status_line.command = None;
+                status_line.extra.insert("command".to_owned(), Value::Null);
             }
             settings
         })
@@ -2215,6 +2273,144 @@ impl SettingsManager {
     /// 从最近一次成功解析的有效配置生成的类型化设置（深拷贝）。
     pub fn get_settings(&self) -> Settings {
         self.read_state().settings().clone()
+    }
+
+    /// Read the effective workbench mode. Read-only applies only to an enabled workbench.
+    pub fn get_workbench_settings(&self) -> WorkbenchSettings {
+        self.with_settings(|settings| {
+            let Some(input) = &settings.workbench else {
+                return WorkbenchSettings::default();
+            };
+            let enabled = input.enabled.unwrap_or_default();
+            WorkbenchSettings {
+                enabled,
+                readonly: enabled && input.readonly.unwrap_or_default(),
+            }
+        })
+    }
+
+    /// Read paste folding settings with validated thresholds.
+    pub fn get_paste_settings(&self) -> PasteSettings {
+        self.get_paste_settings_with_diagnostics().0
+    }
+
+    /// Read paste folding settings and any warnings from the same settings snapshot.
+    pub fn get_paste_settings_with_diagnostics(&self) -> (PasteSettings, Vec<SettingsDiagnostic>) {
+        self.with_settings(|settings| {
+            let mut effective = PasteSettings::default();
+            let mut diagnostics = Vec::new();
+            if let Some(input) = settings.ui.as_ref().and_then(|ui| ui.paste.as_ref()) {
+                effective.enabled = input.enabled.unwrap_or(effective.enabled);
+                effective.max_lines = bounded_setting_integer(
+                    input.raw("maxLines").as_ref(),
+                    "ui.paste.maxLines",
+                    effective.max_lines,
+                    1,
+                    u64::MAX,
+                    &mut diagnostics,
+                );
+                effective.max_chars = bounded_setting_integer(
+                    input.raw("maxChars").as_ref(),
+                    "ui.paste.maxChars",
+                    effective.max_chars,
+                    1,
+                    u64::MAX,
+                    &mut diagnostics,
+                );
+            }
+            (effective, diagnostics)
+        })
+    }
+
+    /// Read effective diff rendering settings.
+    pub fn get_diff_settings(&self) -> DiffSettings {
+        self.with_settings(|settings| {
+            let mut effective = DiffSettings::default();
+            if let Some(input) = &settings.diff {
+                effective.syntax_highlight =
+                    input.syntax_highlight.unwrap_or(effective.syntax_highlight);
+                effective.word_level = input.word_level.unwrap_or(effective.word_level);
+                effective.context_lines = input.context_lines.unwrap_or(effective.context_lines);
+                effective.show_line_numbers = input
+                    .show_line_numbers
+                    .unwrap_or(effective.show_line_numbers);
+            }
+            effective
+        })
+    }
+
+    /// Read effective status line settings with a validated command timeout.
+    pub fn get_status_line_settings(&self) -> StatusLineSettings {
+        self.get_status_line_settings_with_diagnostics().0
+    }
+
+    /// Read status line settings and any warnings from the same settings snapshot.
+    pub fn get_status_line_settings_with_diagnostics(
+        &self,
+    ) -> (StatusLineSettings, Vec<SettingsDiagnostic>) {
+        self.with_settings(|settings| {
+            let mut effective = StatusLineSettings::default();
+            let mut diagnostics = Vec::new();
+            if let Some(input) = &settings.status_line {
+                effective.command.clone_from(&input.command);
+                effective.kind = input.kind.unwrap_or(effective.kind);
+                effective.items = input.items.clone().unwrap_or_default();
+                effective.timeout_ms = bounded_setting_integer(
+                    input.raw("timeoutMs").as_ref(),
+                    "statusLine.timeoutMs",
+                    effective.timeout_ms,
+                    100,
+                    30_000,
+                    &mut diagnostics,
+                );
+                effective.refresh_interval_ms = input
+                    .refresh_interval_ms
+                    .unwrap_or(effective.refresh_interval_ms);
+                effective.include_ops = input.include_ops.unwrap_or(effective.include_ops);
+            }
+            (effective, diagnostics)
+        })
+    }
+
+    /// Read the effective terminal title switch and template.
+    pub fn get_terminal_title_settings(&self) -> TerminalTitleSettings {
+        self.with_settings(|settings| {
+            let mut effective = TerminalTitleSettings::default();
+            if let Some(input) = &settings.terminal_title {
+                effective.enabled = input.enabled.unwrap_or(effective.enabled);
+                if let Some(template) = &input.template {
+                    effective.template.clone_from(template);
+                }
+            }
+            effective
+        })
+    }
+
+    /// Read effective accessibility settings, including the process override.
+    pub fn get_accessibility_settings(&self) -> AccessibilitySettings {
+        self.get_accessibility_settings_with_env(std::env::var("KIANA_A11Y").ok().as_deref())
+    }
+
+    /// Apply an explicit `KIANA_A11Y` value, or use settings when the variable is absent.
+    pub fn get_accessibility_settings_with_env(
+        &self,
+        value: Option<&str>,
+    ) -> AccessibilitySettings {
+        let linear_mode = match value {
+            Some(value) => {
+                value == "1"
+                    || value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("yes")
+            }
+            None => self.with_settings(|settings| {
+                settings
+                    .accessibility
+                    .as_ref()
+                    .and_then(|input| input.linear_mode)
+                    .unwrap_or_default()
+            }),
+        };
+        AccessibilitySettings { linear_mode }
     }
 
     /// Read the effective session retention settings with defaults applied.
@@ -4914,17 +5110,25 @@ impl SettingsManager {
 
     /// `getNotificationsEnabled()`：是否向终端发送桌面通知（默认开启）。
     pub fn get_notifications_enabled(&self) -> bool {
+        self.get_notifications_settings().enabled
+    }
+
+    /// Read the notification switch and OSC 9 opt-in independently.
+    pub fn get_notifications_settings(&self) -> EffectiveNotificationsSettings {
         self.with_settings(|settings| {
-            nested_boolean_setting(
-                settings,
-                &["notifications"],
-                "enabled",
-                settings
-                    .notifications
-                    .as_ref()
-                    .and_then(|notifications| notifications.enabled),
-                SETTINGS_DEFAULTS.notifications.enabled,
-            )
+            let notifications = settings.notifications.as_ref();
+            EffectiveNotificationsSettings {
+                enabled: nested_boolean_setting(
+                    settings,
+                    &["notifications"],
+                    "enabled",
+                    notifications.and_then(|input| input.enabled),
+                    SETTINGS_DEFAULTS.notifications.enabled,
+                ),
+                osc9: notifications
+                    .and_then(|input| input.osc9)
+                    .unwrap_or(SETTINGS_DEFAULTS.notifications.osc9),
+            }
         })
     }
 
@@ -6112,6 +6316,39 @@ fn boolean_setting(settings: &Settings, key: &str, typed: Option<bool>, default:
 }
 
 /// `settings[path...][key] ?? default`。
+fn bounded_setting_integer(
+    raw: Option<&Value>,
+    path: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+    diagnostics: &mut Vec<SettingsDiagnostic>,
+) -> u64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    let (effective, warning) = match raw.as_f64() {
+        Some(value) if value.is_finite() => {
+            let effective = value.trunc().clamp(min as f64, max as f64) as u64;
+            let saturated = max == u64::MAX && value >= max as f64;
+            let warning = (value != effective as f64 || saturated)
+                .then(|| format!("{path} adjusted to {effective}"));
+            (effective, warning)
+        }
+        _ => (
+            default,
+            Some(format!("{path} expects a number. Using {default}")),
+        ),
+    };
+    if let Some(message) = warning {
+        diagnostics.push(SettingsDiagnostic {
+            kind: DiagnosticKind::Warning,
+            message,
+        });
+    }
+    effective
+}
+
 fn nested_boolean_setting(
     settings: &Settings,
     path: &[&str],

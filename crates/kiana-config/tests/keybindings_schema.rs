@@ -158,20 +158,25 @@ fn keybinding_value_schema_matches_the_ts_union_shape() {
 }
 
 #[test]
-fn whole_schema_matches_the_typescript_golden() {
+fn legacy_schema_matches_the_typescript_golden() {
     // `JSON.stringify(KeybindingsSchema, null, 2)` 的逐字节输出：
     // 覆盖属性顺序、描述、模式与 additionalProperties。
     let expected = read_fixture("keybindings_schema.json");
-    let actual = kiana_json::js_object::stringify_pretty(&keybindings_schema(), 2);
+    let mut legacy_schema = keybindings_schema();
+    legacy_schema["properties"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|id, _| !id.starts_with("app.work."));
+    let actual = kiana_json::js_object::stringify_pretty(&legacy_schema, 2);
     assert_eq!(actual, expected);
     assert_eq!(&*KEYBINDINGS_SCHEMA, &keybindings_schema());
 }
 
 #[test]
-fn schema_has_ninety_three_properties_in_keybindings_order() {
-    let schema = read_fixture_json("keybindings_schema.json");
+fn schema_has_all_properties_in_keybindings_order() {
+    let schema = keybindings_schema();
     let properties = schema["properties"].as_object().unwrap();
-    assert_eq!(properties.len(), 93);
+    assert_eq!(properties.len(), keybindings().len() + 1);
     let keys: Vec<&str> = properties.keys().map(String::as_str).collect();
     assert_eq!(keys[0], "$schema");
     let expected: Vec<&str> = keybindings().keys().map(String::as_str).collect();

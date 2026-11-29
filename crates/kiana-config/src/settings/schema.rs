@@ -873,22 +873,124 @@ settings_object! {
 settings_object! {
     /// `UiSettingsSchema`：TUI 界面相关设置。
     ///
-    /// 目前只有 `locale`（界面语言标识，如 `"en"` / `"zh-CN"`）；字符串内容不做
+    /// `locale`（界面语言标识，如 `"en"` / `"zh-CN"`）的字符串内容不做
     /// 白名单校验，由 `/settings` 与 i18n 层自行解释。旧键 `language` 不在 schema
     /// 里，`SettingsManager::get_ui_locale` 会在 `ui.locale` 缺失时回退读取它。
     pub struct UiSettings {
         locale: String = "locale",
+        paste: PasteSettingsInput = "paste",
     }
 }
 
 settings_object! {
-    /// `NotificationsSettingsSchema`：桌面通知（终端 OSC 9）开关。
-    ///
-    /// 目前只有 `enabled`：关闭后回合结束与后台任务完成都不再向终端写通知序列。
-    /// 通知只是本地终端转义序列，不经过网络，因此与 `KIANA_OFFLINE` 无关。
+    /// Notification settings, including the opt-in OSC 9 channel.
     pub struct NotificationsSettings {
         enabled: bool = "enabled",
+        osc9: bool = "osc9",
     }
+}
+
+settings_object! {
+    pub struct WorkbenchSettingsInput {
+        enabled: bool = "enabled",
+        readonly: bool = "readonly",
+    }
+}
+
+settings_object! {
+    pub struct PasteSettingsInput {
+        enabled: bool = "enabled",
+        max_lines: f64 = "maxLines",
+        max_chars: f64 = "maxChars",
+    }
+}
+
+settings_object! {
+    pub struct DiffSettingsInput {
+        syntax_highlight: bool = "syntaxHighlight",
+        word_level: bool = "wordLevel",
+        context_lines: u64 = "contextLines",
+        show_line_numbers: bool = "showLineNumbers",
+    }
+}
+
+settings_enum! {
+    pub enum StatusLineType {
+        None = "none",
+        Items = "items",
+        Command = "command",
+    }
+}
+
+settings_object! {
+    pub struct StatusLineSettingsInput {
+        kind: StatusLineType = "type",
+        items: Vec<String> = "items",
+        command: String = "command" => FieldSchema::nullable_string(),
+        timeout_ms: f64 = "timeoutMs",
+        refresh_interval_ms: u64 = "refreshIntervalMs",
+        include_ops: bool = "includeOps",
+    }
+}
+
+settings_object! {
+    pub struct TerminalTitleSettingsInput {
+        enabled: bool = "enabled",
+        template: String = "template",
+    }
+}
+
+settings_object! {
+    pub struct AccessibilitySettingsInput {
+        linear_mode: bool = "linearMode",
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct WorkbenchSettings {
+    pub enabled: bool,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteSettings {
+    pub enabled: bool,
+    pub max_lines: u64,
+    pub max_chars: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSettings {
+    pub syntax_highlight: bool,
+    pub word_level: bool,
+    pub context_lines: u64,
+    pub show_line_numbers: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusLineSettings {
+    #[serde(rename = "type")]
+    pub kind: StatusLineType,
+    pub items: Vec<String>,
+    pub command: Option<String>,
+    pub timeout_ms: u64,
+    pub refresh_interval_ms: u64,
+    pub include_ops: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TerminalTitleSettings {
+    pub enabled: bool,
+    pub template: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessibilitySettings {
+    pub linear_mode: bool,
 }
 
 settings_object! {
@@ -1451,6 +1553,11 @@ settings_object! {
         session_retention: SessionRetentionSettingsInput = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
         telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
         updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),
+        workbench: WorkbenchSettingsInput = "workbench",
+        diff: DiffSettingsInput = "diff",
+        status_line: StatusLineSettingsInput = "statusLine",
+        terminal_title: TerminalTitleSettingsInput = "terminalTitle",
+        accessibility: AccessibilitySettingsInput = "accessibility",
     }
 }
 
@@ -1547,6 +1654,11 @@ settings_object! {
         session_retention: SessionRetentionSettings = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
         telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
         updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),
+        workbench: WorkbenchSettingsInput = "workbench",
+        diff: DiffSettingsInput = "diff",
+        status_line: StatusLineSettingsInput = "statusLine",
+        terminal_title: TerminalTitleSettingsInput = "terminalTitle",
+        accessibility: AccessibilitySettingsInput = "accessibility",
     }
 }
 

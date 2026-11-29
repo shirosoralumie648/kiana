@@ -11,8 +11,8 @@ use serde_json::{Map, Value, json};
 use super::defaults::SettingsDefaults;
 use super::schema::{MAX_SAFE_INTEGER, Settings, SettingsInput};
 use super::strict::{
-    FieldKind, FieldSchema, PERMISSION_MODES, SettingsRecord, continuity_schema, cron_schema,
-    permission_rule_schema, permissions_schema, strict_permissions_schema,
+    FieldConstraint, FieldKind, FieldSchema, PERMISSION_MODES, SettingsRecord, continuity_schema,
+    cron_schema, permission_rule_schema, permissions_schema, strict_permissions_schema,
 };
 
 /// 顶层字段约束的来源。
@@ -164,8 +164,13 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
             SchemaFieldMeta::typed("enableSkillCommands", "启用技能斜杠命令。"),
             SchemaFieldMeta::typed("terminal", "终端图片、颜色、链接和渲染设置。"),
             SchemaFieldMeta::typed("images", "控制发给模型的图片及其尺寸。"),
-            SchemaFieldMeta::typed("ui", "交互界面的语言设置。"),
-            SchemaFieldMeta::typed("notifications", "控制终端桌面通知。"),
+            SchemaFieldMeta::typed("ui", "交互界面的语言和粘贴折叠设置。"),
+            SchemaFieldMeta::typed("notifications", "控制终端通知和可选的 OSC 9 通道。"),
+            SchemaFieldMeta::typed("workbench", "启用工作台并控制只读模式。"),
+            SchemaFieldMeta::typed("diff", "差异视图的高亮、上下文和行号设置。"),
+            SchemaFieldMeta::typed("statusLine", "状态栏条目、命令及刷新设置。"),
+            SchemaFieldMeta::typed("terminalTitle", "终端标题和标题模板。"),
+            SchemaFieldMeta::typed("accessibility", "交互界面的线性阅读模式。"),
             SchemaFieldMeta::typed("enabledModels", "限定模型选择器和切换命令中的模型。"),
             SchemaFieldMeta::typed("defaultTools", "默认启用的工具，可用加减前缀调整低层列表。"),
             SchemaFieldMeta::typed("doubleEscapeAction", "连按两次 Escape 的动作。"),
@@ -274,8 +279,7 @@ pub fn settings_schema_fields() -> &'static [SchemaFieldMeta] {
 
 /// 生成设置文件的 draft 2020-12 JSON Schema。默认值仅来自静态设置。
 pub fn generate_settings_schema() -> Value {
-    let defaults = serde_json::to_value(SettingsDefaults::default().to_settings())
-        .expect("static settings defaults serialize to a JSON value");
+    let defaults = SettingsDefaults::default().schema_value();
     let properties = settings_schema_fields()
         .iter()
         .map(|field| {
@@ -307,6 +311,9 @@ fn json_field(schema: &FieldSchema, default: Option<&Value>) -> Value {
     let mut property = match &schema.kind {
         FieldKind::Any => json!({}),
         FieldKind::Bool => json!({ "type": "boolean" }),
+        FieldKind::String if schema.constraint == Some(FieldConstraint::Nullable) => {
+            json!({ "type": ["string", "null"] })
+        }
         FieldKind::String => json!({ "type": "string" }),
         FieldKind::Number => json!({ "type": "number" }),
         FieldKind::Object | FieldKind::RequiredObject(_) => {

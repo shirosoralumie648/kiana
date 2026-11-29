@@ -10,9 +10,8 @@
 //! ## 结构
 //!
 //! - `KEYBINDING_NAME_MIGRATIONS`：59 个旧键名 → 命名空间 id（§2.27.4）。
-//! - [`keybindings`] / [`app_keybindings`]：TS `KEYBINDINGS`（47 个 TUI id + 4 个平台覆盖 +
-//!   45 个 `app.*`，共 92）与未导出的 `APP_KEYBINDINGS`（45）。二者在首次访问时按
-//!   `process.platform` / `process.env` 求值一次（`LazyLock`，对应 TS 的模块级 `const`）。
+//! - [`keybindings`] / [`app_keybindings`]：平台相关默认键位，保留原有 TUI 与应用动作顺序，
+//!   并追加工作台键位。二者在首次访问时按 `process.platform` / `process.env` 求值一次。
 //! - [`migrate_keybindings_config`] / `order_keybindings_config`：纯函数（case 1–2 直接测它们，
 //!   **不写文件**；真正的 `keybindings.json` 重写在 `ca-cli` 的 `runMigrations`）。
 //! - [`KeybindingsManager`]：**包裹**（而非继承）`kiana_tui::keybindings::KeybindingsManager`，
@@ -40,16 +39,15 @@
 //! ## 设计原因与模块边界
 //!
 //! `kiana-tui` 的 `tui_keybindings()` 只提供 47 个 `tui.*` id，也不读取 `keybindings.json`。
-//! 应用层还需要 43 个 `app.*` id、旧配置的改名兼容与「改文件后重新加载」，本模块因此做三件事：
+//! 应用层还需要 `app.*` id、旧配置的改名兼容与「改文件后重新加载」，本模块因此做三件事：
 //!
 //! 1. 组合默认表：`build_keybindings` 以 TUI 表为基底，在原位置覆盖 4 个平台相关的 TUI
-//!    默认键，再追加 45 个 `app.*`，得到 `KEYBINDINGS`（共 92 项）。顺序固定为
-//!    「TUI 47 项原序 → app 43 项原序」，测试
+//!    默认键，再追加应用动作。顺序固定为「TUI 47 项原序 → 原有应用动作 → 工作台动作」，测试
 //!    `keybindings_is_tui_defaults_then_overrides_then_app_keybindings` 逐项锁定。
 //! 2. 解析用户配置：读取 `<agentDir>/keybindings.json`，经 [`migrate_keybindings_config`]
 //!    改名与重排，再逐值校验，得到 [`KeybindingsConfig`]。
-//! 3. 包装运行时管理器：[`KeybindingsManager`] 持有 `kiana_tui` 的管理器，把匹配、解析与
-//!    冲突检测委托给它，自己只负责「默认表 + 文件路径 + 重载」。
+//! 3. 包装运行时管理器：[`KeybindingsManager`] 解析工作台冲突和降级命令，再将键位匹配
+//!    委托给 `kiana_tui` 的管理器。
 //!
 //! 平台判定与默认表构造在**首次访问时求值一次**（[`keybindings`] / [`app_keybindings`]
 //! 内部的 `LazyLock`），之后修改环境变量不会重建默认表；需要指定平台/环境时用
@@ -94,6 +92,8 @@ use kiana_core::config::get_agent_dir;
 use kiana_core::text::strip_bom;
 use serde_json::Value;
 
+use crate::logging::{self, LogLevel};
+
 pub use kiana_tui::keybindings::{
     KeyIdList, Keybinding, KeybindingConflict, KeybindingDefinition, KeybindingDefinitions,
     KeybindingsConfig,
@@ -109,6 +109,66 @@ pub use kiana_tui::keys::KeyId;
 /// `CustomEditor::set_action_handler` 用它登记应用动作名，按键时再用
 /// `matches(data, action)` 查表。
 pub type AppKeybinding = &'static str;
+
+/// Escape consumers in descending priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeTarget {
+    ApprovalOrOverlay,
+    Selector,
+    AppInterrupt,
+}
+
+pub const ESCAPE_PRIORITY: [EscapeTarget; 3] = [
+    EscapeTarget::ApprovalOrOverlay,
+    EscapeTarget::Selector,
+    EscapeTarget::AppInterrupt,
+];
+
+/// A Workbench action and the slash command available for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkKeybinding {
+    pub id: AppKeybinding,
+    pub default_chord: &'static str,
+    pub slash_equivalent: &'static str,
+}
+
+impl WorkKeybinding {
+    const fn new(
+        id: AppKeybinding,
+        default_chord: &'static str,
+        slash_equivalent: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            default_chord,
+            slash_equivalent,
+        }
+    }
+}
+
+const WORK_KEYBINDINGS: [WorkKeybinding; 17] = [
+    WorkKeybinding::new("app.work.board", "f2", "/work board"),
+    WorkKeybinding::new("app.work.inbox", "f4", "/work inbox"),
+    WorkKeybinding::new("app.work.approvals", "f5", "/work approvals"),
+    WorkKeybinding::new("app.work.receipts", "f6", "/work receipts"),
+    WorkKeybinding::new("app.work.evidence", "f7", "/work evidence"),
+    WorkKeybinding::new("app.work.budget", "f8", "/work budget"),
+    WorkKeybinding::new("app.work.decisions", "f9", "/work decisions"),
+    WorkKeybinding::new("app.work.memory", "f10", "/work memory"),
+    WorkKeybinding::new("app.work.focus.1", "alt+1", "/work use"),
+    WorkKeybinding::new("app.work.focus.2", "alt+2", "/work use"),
+    WorkKeybinding::new("app.work.focus.3", "alt+3", "/work use"),
+    WorkKeybinding::new("app.work.focus.4", "alt+4", "/work use"),
+    WorkKeybinding::new("app.work.focus.5", "alt+5", "/work use"),
+    WorkKeybinding::new("app.work.focus.6", "alt+6", "/work use"),
+    WorkKeybinding::new("app.work.focus.7", "alt+7", "/work use"),
+    WorkKeybinding::new("app.work.focus.8", "alt+8", "/work use"),
+    WorkKeybinding::new("app.work.focus.9", "alt+9", "/work use"),
+];
+
+pub fn work_keybinding_slash_equivalents() -> &'static [WorkKeybinding] {
+    &WORK_KEYBINDINGS
+}
 
 /// TS `AppKeybindings = { [K in AppKeybinding]: true }`。
 ///
@@ -195,7 +255,7 @@ fn platform_for_os(os: &str) -> &'static str {
 }
 
 // =============================================================================
-// APP_KEYBINDINGS（43 项，TS 未导出）
+// APP_KEYBINDINGS
 // =============================================================================
 
 /// 单个键：`KeyId`。
@@ -208,7 +268,7 @@ fn many(keys: &[&str]) -> KeyIdList {
     KeyIdList::Many(keys.iter().map(|key| (*key).to_string()).collect())
 }
 
-/// 按给定平台/Windows 键位判定构造 TS 的模块级 `APP_KEYBINDINGS`（43 项，顺序逐字）。
+/// 按给定平台和 Windows 键位判定构造应用默认键位。
 ///
 /// 两个平台开关含义不同，不能合并：
 /// - `windows_keybindings` 含 WSL（`use_windows_keybindings` 的结果），决定
@@ -408,15 +468,22 @@ fn app_keybindings_for(platform: &str, windows_keybindings: bool) -> KeybindingD
         one("shift+ctrl+o"),
         "Tree filter: cycle backward",
     );
+    for binding in work_keybinding_slash_equivalents() {
+        add(
+            binding.id,
+            one(binding.default_chord),
+            &format!("Workbench ({})", binding.slash_equivalent),
+        );
+    }
 
     table
 }
 
-/// TS 模块级 `APP_KEYBINDINGS`（43 项；按当前进程的 `process.platform` / `process.env` 求值一次）。
+/// 应用默认键位，按当前进程的 `process.platform` / `process.env` 求值一次。
 ///
 /// 返回共享的静态表：首次调用时读取平台与环境（`LazyLock`），之后即使环境变量变化也不会
 /// 重建。TS 里这个常量未导出、只能经 `KEYBINDINGS` 间接访问；Rust 侧把它作为公开函数，
-/// 测试也直接用它校验 43 个 `app.*` 项。只需要完整默认表时用 [`keybindings`]。
+/// 只需要完整默认表时用 [`keybindings`]。
 pub fn app_keybindings() -> &'static KeybindingDefinitions {
     static APP_KEYBINDINGS_STATIC: LazyLock<KeybindingDefinitions> = LazyLock::new(|| {
         let platform = process_platform();
@@ -427,7 +494,7 @@ pub fn app_keybindings() -> &'static KeybindingDefinitions {
 }
 
 // =============================================================================
-// KEYBINDINGS（TUI 47 + 4 覆盖 + APP 45 = 92）
+// KEYBINDINGS
 // =============================================================================
 
 /// 构造 TS 的 `KEYBINDINGS`：`TUI_KEYBINDINGS` 原序，4 个覆盖**在原位置**生效
@@ -478,8 +545,7 @@ fn build_keybindings(platform: &str, windows_keybindings: bool) -> KeybindingDef
         },
     );
 
-    // 阶段 3：追加 43 个 `app.*`。这些 id 与 TUI id 不重名，因此最终顺序是
-    // 「47 个 tui.* → 43 个 app.*」，与 TS 对象展开的顺序一致。
+    // 阶段 3：追加应用动作，保持原有动作顺序。
     for (id, definition) in app_keybindings_for(platform, windows_keybindings) {
         table.insert(id, definition);
     }
@@ -499,7 +565,7 @@ fn set_default_keys(table: &mut KeybindingDefinitions, id: &str, default_keys: K
 
 /// TS `KEYBINDINGS`：按当前进程的 `process.platform` / `process.env` 在首次访问时求值一次。
 ///
-/// 返回 92 项（47 个 TUI + 45 个 `app.*`）的共享静态表，顺序见模块文档。首次访问后表即固定；
+/// 返回 TUI 和应用默认键位的共享静态表，顺序见模块文档。首次访问后表即固定；
 /// 调用方包括 `schema.rs`（属性顺序）、[`KeybindingsManager::new`]（默认表）以及
 /// `kiana-interactive`（克隆后装入 `kiana_tui` 的全局单例）。返回的是引用，需要修改时
 /// 必须先 `clone()`。
@@ -897,6 +963,81 @@ fn key_id_list_from_value(value: &Value) -> Option<KeyIdList> {
     }
 }
 
+fn canonical_chord(chord: &str) -> String {
+    let chord = chord.to_ascii_lowercase();
+    let mut base = chord.as_str();
+    let mut parts = Vec::new();
+    while let Some((modifier, rest)) = base.split_once('+') {
+        if !key_id::MODIFIERS.contains(&modifier) {
+            break;
+        }
+        parts.push(modifier);
+        base = rest;
+    }
+    parts.sort_unstable();
+    parts.push(match base {
+        "esc" => "escape",
+        "return" => "enter",
+        _ => base,
+    });
+    parts.join("+")
+}
+
+fn resolve_work_bindings(user_bindings: &KeybindingsConfig) -> (KeybindingsConfig, Vec<String>) {
+    let definitions = keybindings();
+    let mut diagnostics = user_bindings
+        .keys()
+        .filter(|id| !definitions.contains_key(*id))
+        .map(|id| format!("Unknown keybinding action {id:?} ignored"))
+        .collect::<Vec<_>>();
+    let mut claims: IndexMap<String, Vec<&str>> = IndexMap::new();
+    let requested_keys = |id: &str| {
+        user_bindings
+            .get(id)
+            .unwrap_or(&definitions[id].default_keys)
+            .normalize()
+    };
+    for id in definitions.keys() {
+        for chord in requested_keys(id) {
+            claims.entry(canonical_chord(&chord)).or_default().push(id);
+        }
+    }
+
+    let mut effective = user_bindings.clone();
+    for work in work_keybinding_slash_equivalents() {
+        let keys = requested_keys(work.id);
+        let explicit = user_bindings.contains_key(work.id);
+        // Existing actions always keep their chords. An explicit work binding takes
+        // precedence over an implicit work binding. Competing explicit work bindings
+        // both fall back to their slash commands.
+        let collision = keys.iter().find_map(|chord| {
+            claims[&canonical_chord(chord)]
+                .iter()
+                .copied()
+                .find(|&other| {
+                    other != work.id
+                        && (!other.starts_with("app.work.")
+                            || !explicit
+                            || user_bindings.contains_key(other))
+                })
+                .map(|other| (chord, other))
+        });
+        let reason = if let Some((chord, other)) = collision {
+            format!("{chord:?} is claimed by {other:?}")
+        } else if keys.is_empty() {
+            "its shortcut is unbound".to_owned()
+        } else {
+            continue;
+        };
+        effective.insert(work.id.to_owned(), KeyIdList::Many(Vec::new()));
+        diagnostics.push(format!(
+            "Keybinding {:?} is unavailable because {reason}. Use {}.",
+            work.id, work.slash_equivalent,
+        ));
+    }
+    (effective, diagnostics)
+}
+
 // =============================================================================
 // KeybindingsManager
 // =============================================================================
@@ -907,14 +1048,13 @@ fn key_id_list_from_value(value: &Value) -> Option<KeyIdList> {
 /// `create` 时读取文件（内存中先迁移旧名，文件本身**不**改写——重写在 `ca-cli` 的
 /// `runMigrations`）；`reload()` 重新读取。
 ///
-/// 状态分工：`inner` 保存默认定义、用户绑定、解析后的每个 id 的键以及冲突列表；
-/// `config_path` 只被 [`KeybindingsManager::reload`] 使用，`None` 表示不可重载。
-/// 类型本身没有共享可变状态（`reload` 要求 `&mut self`），`Clone` 是深拷贝——克隆体与
-/// 原体之后的修改互不影响。匹配、解析与冲突检测全部委托给 `inner`，本类型只负责
-/// 「默认表 + 文件路径」。
+/// `inner` 使用工作台冲突处理后的键位。`user_bindings` 保留用户配置以供查询；
+/// `config_path` 供 [`KeybindingsManager::reload`] 读取文件。克隆体各自维护状态。
 #[derive(Debug, Clone)]
 pub struct KeybindingsManager {
     inner: kiana_tui::keybindings::KeybindingsManager,
+    user_bindings: KeybindingsConfig,
+    diagnostics: Vec<String>,
     config_path: Option<PathBuf>,
 }
 
@@ -929,11 +1069,15 @@ impl KeybindingsManager {
     /// 因此返回后 `get_resolved_bindings()` / `get_conflicts()` 已可用。`config_path` 仅
     /// 保存给 [`KeybindingsManager::reload`]，`None` 时重载是 no-op。
     pub fn new(user_bindings: KeybindingsConfig, config_path: Option<PathBuf>) -> Self {
+        let user_bindings = js_own_property_order_map(user_bindings);
+        let (effective, diagnostics) = resolve_work_bindings(&user_bindings);
         KeybindingsManager {
             inner: kiana_tui::keybindings::KeybindingsManager::new(
                 keybindings().clone(),
-                js_own_property_order_map(user_bindings),
+                effective,
             ),
+            user_bindings,
+            diagnostics,
             config_path,
         }
     }
@@ -946,7 +1090,9 @@ impl KeybindingsManager {
     pub fn create(agent_dir: impl AsRef<Path>) -> Self {
         let config_path = agent_dir.as_ref().join("keybindings.json");
         let user_bindings = Self::load_from_file(&config_path);
-        Self::new(user_bindings, Some(config_path))
+        let manager = Self::new(user_bindings, Some(config_path));
+        manager.log_diagnostics();
+        manager
     }
 
     /// `static create()`（默认 `getAgentDir()`）。
@@ -967,11 +1113,12 @@ impl KeybindingsManager {
         };
         let user_bindings = Self::load_from_file(config_path);
         self.set_user_bindings(user_bindings);
+        self.log_diagnostics();
     }
 
     /// `getEffectiveConfig()`：等价于 `getResolvedBindings()`。
     ///
-    /// 返回全部 92 个已定义 id 的最终绑定：用户覆盖优先，`Many(vec![])` 表示显式解绑。
+    /// 返回全部已定义 id 的最终绑定，`Many(vec![])` 表示没有生效的键位。
     /// `kiana-interactive` 把它交给扩展 runner 查询快捷键，并用于生成 `/hotkeys` 文案
     /// （`handle_hotkeys_command` 生成的 Keyboard Shortcuts 列表）。
     pub fn get_effective_config(&self) -> KeybindingsConfig {
@@ -1005,6 +1152,27 @@ impl KeybindingsManager {
     /// 返回解析后的键列表**副本**；未知 id 与被显式空列表解绑的 id 都返回空 `Vec`。
     pub fn get_keys(&self, keybinding: &str) -> Vec<KeyId> {
         self.inner.get_keys(keybinding)
+    }
+
+    /// Return the slash command for a Workbench action that has no effective shortcut.
+    pub fn work_slash_fallback(&self, id: &str) -> Option<&'static str> {
+        let binding = work_keybinding_slash_equivalents()
+            .iter()
+            .find(|binding| binding.id == id)?;
+        self.get_keys(id)
+            .is_empty()
+            .then_some(binding.slash_equivalent)
+    }
+
+    /// Diagnostics from the latest resolution of the user config.
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
+    }
+
+    fn log_diagnostics(&self) {
+        for diagnostic in self.diagnostics() {
+            logging::log(LogLevel::Warn, "keybindings", diagnostic);
+        }
     }
 
     /// `getDefinition(keybinding)`。
@@ -1049,10 +1217,13 @@ impl KeybindingsManager {
     /// `setUserBindings(config)`：与构造器一样先把键序归一成 JS 对象的枚举序。
     ///
     /// 是整体替换而非合并：新配置中没出现的 id 会回退到默认键；替换后立即重建解析结果
-    /// 与冲突列表。未知 id 会被静默忽略。
+    /// 与冲突列表。未知 id 不参与键位解析，诊断可由 [`Self::diagnostics`] 读取。
     pub fn set_user_bindings(&mut self, user_bindings: KeybindingsConfig) {
-        self.inner
-            .set_user_bindings(js_own_property_order_map(user_bindings));
+        let user_bindings = js_own_property_order_map(user_bindings);
+        let (effective, diagnostics) = resolve_work_bindings(&user_bindings);
+        self.inner.set_user_bindings(effective);
+        self.user_bindings = user_bindings;
+        self.diagnostics = diagnostics;
     }
 
     /// `getUserBindings()`。
@@ -1060,7 +1231,7 @@ impl KeybindingsManager {
     /// 返回当前用户绑定的副本（不是与默认值合并后的结果），键序已归一成 JS 对象枚举序；
     /// 修改返回值不影响管理器。
     pub fn get_user_bindings(&self) -> KeybindingsConfig {
-        self.inner.get_user_bindings()
+        self.user_bindings.clone()
     }
 
     /// `getResolvedBindings()`。
@@ -1117,8 +1288,8 @@ mod tests {
 
     #[test]
     fn default_tables_have_expected_sizes() {
-        assert_eq!(app_keybindings().len(), 45);
-        assert_eq!(keybindings().len(), 92);
+        assert_eq!(app_keybindings().len(), 45 + WORK_KEYBINDINGS.len());
+        assert_eq!(keybindings().len(), 92 + WORK_KEYBINDINGS.len());
     }
 
     #[test]

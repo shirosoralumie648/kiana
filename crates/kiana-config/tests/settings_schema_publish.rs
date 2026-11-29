@@ -114,7 +114,19 @@ fn schema_covers_exact_known_keys() {
 
 #[test]
 fn schema_covers_static_defaults() {
-    let defaults = serde_json::to_value(SETTINGS_DEFAULTS.to_settings()).unwrap();
+    let mut defaults = serde_json::to_value(SETTINGS_DEFAULTS.to_settings()).unwrap();
+    defaults["workbench"] = json!({"enabled": false, "readonly": false});
+    defaults["ui"] = json!({"paste": {"enabled": true, "maxLines": 10, "maxChars": 1000}});
+    defaults["diff"] = json!({
+        "syntaxHighlight": false, "wordLevel": false, "contextLines": 3, "showLineNumbers": true
+    });
+    defaults["statusLine"] = json!({
+        "type": "none", "items": [], "command": null, "timeoutMs": 5000,
+        "refreshIntervalMs": 2000, "includeOps": false
+    });
+    defaults["terminalTitle"] = json!({"enabled": true, "template": "{app} - {model} - {cwd}"});
+    defaults["notifications"]["osc9"] = json!(false);
+    defaults["accessibility"] = json!({"linearMode": false});
     assert_defaults(&generate_settings_schema(), Some(&defaults), "");
 }
 

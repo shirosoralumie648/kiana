@@ -163,6 +163,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     credential("GOOGLE_CLOUD_PROJECT"),
     credential("GROQ_API_KEY"),
     credential("HF_TOKEN"),
+    EnvVarSpec::new("KIANA_A11Y", EnvClass::B).with_settings_key(Some("accessibility.linearMode")),
     EnvVarSpec::new("KIANA_AI_VERSION", EnvClass::Internal).without_wiring(),
     fallback("KIANA_API_BASE_URL", None),
     EnvVarSpec::new("KIANA_ATTRIBUTION", EnvClass::Internal).without_wiring(),

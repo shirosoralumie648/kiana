@@ -13,10 +13,10 @@
 //! 这里生成的是 **TypeBox 对象本身的 JSON 值**（尚未经过 `scripts/generate-schemas.ts` 的
 //! `addDefinitions` 去重/`$ref` 替换、也还没有 `$schema`/`$id`/`$comment` 外壳）。
 //! 键序与 `JSON.stringify(KeybindingsSchema)` 一致：
-//! `type` → `properties` → `additionalProperties`；属性顺序为 `$schema` + 90 个键位 id。
+//! `type` → `properties` → `additionalProperties`；属性顺序为 `$schema` 后接所有键位 id。
 //!
 //! 后续阶段若序列化该 schema，必须走 `kiana_json::js_object::stringify_pretty(value, 2)`
-//! （§4.8 的 `JSON.stringify(..., null, 2)`），不要用 `serde_json::to_string_pretty`。
+//! （§4.8 的 `JSON.stringify(..., null, 2)`）。
 //!
 //! `KeybindingValueSchema` 按 §2.26 从 [`super::key_id`] 再导出。
 //!
@@ -24,8 +24,7 @@
 //!
 //! 键位集合、顺序与描述全部来自父模块的 [`keybindings`]，按定义表渲染成 TypeBox 形态的 JSON。
 //! 当前仓库中的调用方只有本文件的单元测试与 `tests/keybindings_schema.rs`，后者用
-//! `tests/fixtures/keybindings_schema.json`（TS 生成）做逐字节比对——所以属性顺序、
-//! 描述文本与嵌套结构都是冻结契约，不能排序、去重或改写。
+//! `tests/fixtures/keybindings_schema.json`（TS 生成）逐字节验证原有属性、描述和嵌套结构。
 //!
 //! ## 构建流程
 //!
@@ -36,14 +35,14 @@
 //!    其中 `additionalProperties` 是联合的**完整副本**而非 `$ref`。
 //!
 //! TypeBox 的 `Type.Optional` 标记本身不序列化到 JSON；生成物中也没有 `required` 数组，
-//! 按 JSON Schema 语义这 90 个键位属性都是可选的。
+//! 按 JSON Schema 语义所有键位属性都是可选的。
 //!
 //! ## 注意事项
 //!
 //! - 输出与平台无关：当前平台分支只改 [`keybindings`] 中各项的 `default_keys`，本文件
 //!   只读 id 与 `description`。
 //! - 描述取自 `KeybindingDefinition::description`；为 `None` 时调用点用
-//!   `unwrap_or_default()` 写成空串（当前 90 个定义都是 `Some`，该分支不会触发）。
+//!   `unwrap_or_default()` 写成空串。
 //! - [`KEY_ID_SCHEMA`] / [`KEYBINDING_VALUE_SCHEMA`] 由本文件 `pub use` 转发，
 //!   `keybindings::schema::*` 与 `keybindings::key_id::*` 指向同一份静态值。
 
@@ -112,13 +111,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_has_ninety_three_properties_in_keybindings_order() {
+    fn schema_has_all_properties_in_keybindings_order() {
         let schema = keybindings_schema();
         let properties = schema
             .get("properties")
             .and_then(Value::as_object)
             .expect("properties");
-        assert_eq!(properties.len(), 93);
+        assert_eq!(properties.len(), keybindings().len() + 1);
         let keys: Vec<&str> = properties.keys().map(String::as_str).collect();
         assert_eq!(keys[0], "$schema");
         let expected: Vec<&str> = keybindings().keys().map(String::as_str).collect();
