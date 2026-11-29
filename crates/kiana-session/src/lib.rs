@@ -69,6 +69,7 @@ pub mod continuity;
 pub(crate) mod durable_store;
 pub mod execution;
 pub mod index;
+pub mod integrations;
 pub mod memory_admin;
 pub mod memory_config;
 pub mod memory_wiring;
@@ -79,6 +80,8 @@ pub mod subagent;
 pub mod work_context;
 pub mod work_d0;
 pub mod work_d1;
+pub mod work_d2;
+pub mod work_d4;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;
