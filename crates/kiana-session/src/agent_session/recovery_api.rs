@@ -113,6 +113,9 @@ impl AgentSession {
     /// checkpoint manager（restore / prune 入口）；连续性关闭或 checkpoint 未启用时
     /// 返回 `None`。
     pub fn checkpoint_manager(&self) -> Option<&crate::checkpoint::CheckpointManager> {
+        if self.core.side_active() {
+            return None;
+        }
         self.core
             .continuity
             .as_ref()
@@ -124,15 +127,49 @@ impl AgentSession {
     pub fn restore_checkpoint(
         &self,
     ) -> Result<Option<crate::checkpoint::RestoreReport>, crate::checkpoint::CheckpointError> {
-        let Some(continuity) = &self.core.continuity else {
-            return Ok(None);
-        };
-        let Some(manager) = continuity.checkpoint_manager() else {
+        let Some(manager) = self.checkpoint_manager() else {
             return Ok(None);
         };
         let workdir = Path::new(&self.core.cwd);
         let ledger = manager.ledger(workdir)?;
         manager.restore(workdir, None, &ledger).map(Some)
+    }
+
+    /// List the workspace's checkpoints, subject to the configured display limit.
+    pub fn list_checkpoints(
+        &self,
+    ) -> Result<Vec<crate::checkpoint::CheckpointListEntry>, crate::checkpoint::CheckpointError>
+    {
+        let Some(manager) = self.checkpoint_manager() else {
+            return Ok(Vec::new());
+        };
+        let limit = self.core.continuity.as_ref().map(|runtime| {
+            runtime
+                .options()
+                .checkpoint_retention
+                .max_checkpoints_per_session
+        });
+        manager.list_checkpoints(&self.core.cwd, limit)
+    }
+
+    /// Restore a particular checkpoint by its full SHA or an unambiguous prefix.
+    pub fn restore_checkpoint_at(
+        &self,
+        prefix: &str,
+    ) -> Result<Option<crate::checkpoint::RestoreReport>, rewind::RewindError> {
+        self.check_rewind_ready()?;
+        let Some(manager) = self.checkpoint_manager() else {
+            return Ok(None);
+        };
+        let workdir = Path::new(&self.core.cwd);
+        let checkpoint = manager.resolve_checkpoint(workdir, prefix)?;
+        let ledger = manager.ledger(workdir)?;
+        let mut report = manager.restore(workdir, Some(&checkpoint.commit_sha), &ledger)?;
+        report.checkpoint.commit = checkpoint.commit_sha;
+        report.checkpoint.tree = checkpoint.tree_sha;
+        report.checkpoint.last_touch_ms = checkpoint.created_at_ms;
+        report.checkpoint.snapshots = checkpoint.snapshots;
+        Ok(Some(report))
     }
 
     /// 后台任务管理器；连续性关闭或后台任务未启用时返回 `None`。

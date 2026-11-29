@@ -295,6 +295,9 @@ impl AgentSession {
 
     /// `getActiveToolNames()`。
     pub fn get_active_tool_names(&self) -> Vec<String> {
+        if self.core.side_active() {
+            return Vec::new();
+        }
         self.core.get_active_tool_names()
     }
 
@@ -364,6 +367,9 @@ impl AgentSession {
 
     /// `getCallableToolNames()`。
     pub fn get_callable_tool_names(&self) -> Vec<String> {
+        if self.core.side_active() {
+            return Vec::new();
+        }
         self.core
             .get_callable_tools()
             .into_iter()
@@ -378,6 +384,9 @@ impl AgentSession {
 
     /// `getToolDefinition(name)`。
     pub fn get_tool_definition(&self, name: &str) -> Option<ToolDefinition> {
+        if self.core.side_active() {
+            return None;
+        }
         // TS 的 `refreshTools()` 立即重建注册表；Rust 的刷新推迟到读取点（避开扩展派发期
         // 的重入），因此这里与 `getAllTools`/`getActiveToolNames` 一样先冲刷。
         self.core.flush_pending_tool_refresh();
@@ -411,6 +420,9 @@ impl AgentSession {
         args: JsonValue,
         signal: Option<CancellationToken>,
     ) -> Result<AgentToolResult<JsonValue>, AgentSessionError> {
+        if self.core.side_active() {
+            return Err(AgentSessionError::other(side::SIDE_TOOLS_DENIED));
+        }
         let definition = self
             .get_tool_definition(name)
             .ok_or_else(|| AgentSessionError::Other(format!("Tool not found: {name}")))?;
@@ -430,7 +442,9 @@ impl AgentSession {
 
     /// `setActiveToolsByName(toolNames)`。
     pub fn set_active_tools_by_name(&self, tool_names: Vec<String>) {
-        self.core.set_active_tools_by_name(&tool_names);
+        if !self.core.side_active() {
+            self.core.set_active_tools_by_name(&tool_names);
+        }
     }
 
     /// `get isCompacting()`。
@@ -507,6 +521,9 @@ impl AgentSession {
 
     /// `get sessionManager()`（返回当前状态的快照管理器）。
     pub fn session_manager(&self) -> Arc<dyn ReadonlySessionManager> {
+        if let Some(side) = lock(&self.core.side_session).as_ref() {
+            return Arc::clone(&side.snapshot) as Arc<dyn ReadonlySessionManager>;
+        }
         Arc::clone(&self.core.snapshot) as Arc<dyn ReadonlySessionManager>
     }
 

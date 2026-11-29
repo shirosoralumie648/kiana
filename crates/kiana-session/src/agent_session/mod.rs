@@ -513,6 +513,8 @@ pub(crate) struct Core {
     output_language: Option<String>,
     /// 第 11 周后半的连续性运行时；默认关闭。
     continuity: Option<Arc<ContinuityRuntime>>,
+    pending_checkpoints: Mutex<Vec<checkpoint_mapping::PendingCheckpoint>>,
+    side_session: Mutex<Option<side::ActiveSideSession>>,
     /// 本会话准备子代理时见过的自定义隔离状态目录。
     ///
     /// `IsolationOptions.state_dir` 是逐次调用参数，启动 sweep 必须知道它才能回收
@@ -839,6 +841,7 @@ use approval::{
 mod bash_api;
 mod boundary;
 mod builtin_tools;
+pub mod checkpoint_mapping;
 mod commands;
 mod compaction;
 mod config_watch;
@@ -866,6 +869,8 @@ pub use plan_state::{PlanStep, PlanStepStatus};
 mod post_run;
 mod recovery_api;
 mod request;
+pub mod rewind;
+pub mod side;
 pub(crate) use request::set_fast_mode_request_option;
 mod run;
 mod session_admin;

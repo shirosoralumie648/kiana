@@ -799,6 +799,23 @@ pub struct AgentSessionConfig {
     pub telemetry: Option<Arc<SessionTelemetry>>,
 }
 
+impl AgentSessionConfig {
+    /// Apply a host's continuity default while preserving existing struct literal callers.
+    pub fn with_continuity_default(mut self, default: Option<ContinuityOptions>) -> Self {
+        if self.continuity.is_none()
+            && !self.continuity_disabled
+            && self
+                .settings_manager
+                .get_settings()
+                .raw("continuity")
+                .is_none()
+        {
+            self.continuity = default.and_then(ContinuityOptions::resolve_default);
+        }
+        self
+    }
+}
+
 // ============================================================================
 // Errors
 // ============================================================================

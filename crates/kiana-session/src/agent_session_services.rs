@@ -620,6 +620,15 @@ pub async fn create_agent_session_from_services_with_extensions(
     options: CreateAgentSessionFromServicesOptions,
     extensions: SessionRuntimeExtensions,
 ) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
+    create_agent_session_from_services_with_continuity_default(options, extensions, None).await
+}
+
+/// Create a session with a host-provided continuity fallback (for example, interactive checkpoints).
+pub async fn create_agent_session_from_services_with_continuity_default(
+    options: CreateAgentSessionFromServicesOptions,
+    extensions: SessionRuntimeExtensions,
+    continuity_default: Option<crate::continuity::ContinuityOptions>,
+) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
     let settings = options.services.settings_manager.get_settings();
     let loop_overrides = options
         .loop_guard_overrides
@@ -674,6 +683,7 @@ pub async fn create_agent_session_from_services_with_extensions(
         loop_guard,
         budget_config,
         memory_enabled_override: extensions.memory_enabled_override,
+        continuity_default,
         ..Default::default()
     };
     create_agent_session_with_env(session_options, options.services.effective_env).await

@@ -183,6 +183,23 @@ pub struct CheckpointMetadata {
     pub parent_ino: Option<u64>,
 }
 
+/// A checkpoint on the current workspace's snapshot chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointListEntry {
+    /// Git's unambiguous abbreviated commit id.
+    pub short_sha: String,
+    /// Full commit id.
+    pub commit_sha: String,
+    /// Full tree id for this snapshot.
+    pub tree_sha: String,
+    /// Commit timestamp in Unix milliseconds, at Git's second precision.
+    pub created_at_ms: u64,
+    /// Commit subject.
+    pub summary: String,
+    /// Snapshot count when this commit was created.
+    pub snapshots: u64,
+}
+
 /// checkpoint 错误。
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointError {
@@ -211,6 +228,12 @@ pub enum CheckpointError {
     /// commit 格式非法。
     #[error("invalid checkpoint commit: {0}")]
     InvalidCommit(String),
+    /// The requested prefix matches multiple checkpoints in this workspace.
+    #[error("ambiguous checkpoint prefix {prefix}: {candidates:?}")]
+    AmbiguousCommit {
+        prefix: String,
+        candidates: Vec<String>,
+    },
     /// checkpoint 含嵌套 git repo / gitlink。
     #[error("checkpoint contains nested git repositories: {paths:?}")]
     NestedRepository {
@@ -350,6 +373,94 @@ impl CheckpointManager {
         let workdir = canonical_workdir(workdir.as_ref())?;
         let paths = self.project_paths(&workdir);
         read_metadata(&paths.metadata)
+    }
+
+    /// List checkpoints newest first. `None` and zero both mean unlimited.
+    pub fn list_checkpoints(
+        &self,
+        workdir: impl AsRef<Path>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CheckpointListEntry>, CheckpointError> {
+        let workdir = canonical_workdir(workdir.as_ref())?;
+        let paths = self.project_paths(&workdir);
+        let Some(metadata) = read_metadata(&paths.metadata)? else {
+            return Ok(Vec::new());
+        };
+        if !paths.git_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let git = GitRunner {
+            manager: self,
+            paths: &paths,
+            workdir: &workdir,
+        };
+        let reference = git.run_allow_status(
+            &["show-ref", "--verify", "--quiet", &paths.ref_name],
+            &[0, 1],
+        )?;
+        if !reference.status.success() {
+            return Ok(Vec::new());
+        }
+        let mut args = vec![
+            "log",
+            "--topo-order",
+            "--format=%H%x09%h%x09%T%x09%ct%x09%s",
+        ];
+        let max_count;
+        if let Some(limit) = limit.filter(|limit| *limit > 0) {
+            max_count = format!("--max-count={}", limit.min(i32::MAX as usize));
+            args.push(&max_count);
+        }
+        args.extend([paths.ref_name.as_str(), "--"]);
+        let output = git.run(&args)?;
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let mut fields = line.splitn(5, '\t');
+                let commit_sha = fields.next().unwrap_or_default();
+                let short_sha = fields.next().unwrap_or_default();
+                let tree_sha = fields.next().unwrap_or_default();
+                let timestamp = fields.next().and_then(|field| field.parse::<u64>().ok());
+                let (Some(timestamp), Some(summary)) = (timestamp, fields.next()) else {
+                    return Err(CheckpointError::Metadata(
+                        "invalid checkpoint log entry".into(),
+                    ));
+                };
+                Ok(CheckpointListEntry {
+                    short_sha: short_sha.to_owned(),
+                    commit_sha: commit_sha.to_owned(),
+                    tree_sha: tree_sha.to_owned(),
+                    created_at_ms: timestamp.saturating_mul(1000),
+                    summary: summary.to_owned(),
+                    snapshots: metadata.snapshots.saturating_sub(index as u64),
+                })
+            })
+            .collect()
+    }
+
+    /// Resolve a full SHA or unique hexadecimal prefix on this workspace's checkpoint chain.
+    pub fn resolve_checkpoint(
+        &self,
+        workdir: impl AsRef<Path>,
+        prefix: &str,
+    ) -> Result<CheckpointListEntry, CheckpointError> {
+        let prefix = validate_commit(prefix)?.to_ascii_lowercase();
+        let history = self.list_checkpoints(workdir, None)?;
+        let mut matches = history
+            .into_iter()
+            .filter(|entry| entry.commit_sha.starts_with(&prefix));
+        let first = matches
+            .next()
+            .ok_or_else(|| CheckpointError::InvalidCommit(prefix.clone()))?;
+        if let Some(second) = matches.next() {
+            let candidates = [first.commit_sha, second.commit_sha]
+                .into_iter()
+                .chain(matches.map(|entry| entry.commit_sha))
+                .collect();
+            return Err(CheckpointError::AmbiguousCommit { prefix, candidates });
+        }
+        Ok(first)
     }
 
     /// 打开 workdir 的 agent-write ledger。

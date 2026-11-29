@@ -21,6 +21,9 @@ impl Core {
         context: BeforeToolCallContext,
         parent_tool_call_id: Option<String>,
     ) -> Option<BeforeToolCallResult> {
+        if self.side_active() {
+            return Some(blocked_tool_result(side::SIDE_TOOLS_DENIED.to_string()));
+        }
         let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
         if let Some(reason) = self.safety_floor_refusal(&request).await {
             self.record_touched_paths(&request);
@@ -85,12 +88,17 @@ impl Core {
         let Some(continuity) = &self.continuity else {
             return;
         };
+        let session_id = self.session_id();
         let turn_id = format!(
-            "{}:{}",
+            "{session_id}:{}:{}",
             self.run_sequence.load(Ordering::SeqCst),
             self.turn_index.load(Ordering::SeqCst)
         );
-        continuity.checkpoint_before_tool(Path::new(&self.cwd), &turn_id, &context.tool_call.name);
+        if let Some(crate::checkpoint::CheckpointOutcome::Created(metadata)) = continuity
+            .checkpoint_before_tool(Path::new(&self.cwd), &turn_id, &context.tool_call.name)
+        {
+            self.queue_checkpoint_mapping(session_id, metadata, &context.tool_call);
+        }
     }
 
     /// 工具完成后的账本与验收采集（continuity 关闭时是 no-op）。
@@ -126,6 +134,9 @@ impl Core {
     /// 后由 agent 的 MessageEnd 持久化为 `kiana.background-task` 自定义条目，因此父会话
     /// 之后的轮次仍能在 canonical 里看到它。
     pub(super) fn take_background_notification_messages(&self) -> Vec<CustomMessage> {
+        if self.side_active() {
+            return Vec::new();
+        }
         let Some(continuity) = &self.continuity else {
             return Vec::new();
         };
@@ -326,6 +337,9 @@ impl Core {
         args: JsonValue,
         hook_allowed: bool,
     ) -> Option<String> {
+        if self.side_active() {
+            return Some(side::SIDE_TOOLS_DENIED.to_string());
+        }
         let mut request = self.tool_permission_request(tool_name, args);
         if request.builtin && request.cwd != Path::new(&self.cwd) {
             // 扩展直调可能执行会话工具或同名的独立工具，两种执行目录的路径都需检查。
@@ -534,6 +548,9 @@ impl Core {
     ///
     /// 返回拒绝/未确认时的提示文本。
     pub(super) async fn bash_refusal(&self, command: &str, cwd: &Path) -> Option<String> {
+        if self.side_active() {
+            return Some(side::SIDE_TOOLS_DENIED.to_string());
+        }
         if self
             .sandbox_manager()
             .as_deref()
@@ -1308,6 +1325,9 @@ impl Core {
         signal: Option<&CancellationToken>,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult<JsonValue>, AgentToolError> {
+        if self.side_active() {
+            return Err(direct_tool_error(side::SIDE_TOOLS_DENIED.to_string()));
+        }
         let args = ToolArguments::new(params.clone());
         let allow = self
             .run_pre_tool_hook(tool_name, tool_call_id, &args)

@@ -117,8 +117,8 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
     },
     PanelCommandInfo {
         name: "restore",
-        description: "Preview or restore the latest checkpoint (requires explicit confirmation)",
-        argument_hint: Some("confirm"),
+        description: "List, preview, or restore checkpoints (requires explicit confirmation)",
+        argument_hint: Some("list | [<sha>] [confirm]"),
         tui: false,
     },
     PanelCommandInfo {
@@ -148,7 +148,7 @@ pub const SANDBOX_COMMAND_USAGE: &str = "Usage: /sandbox [status | mode <auto|re
 pub const WORK_COMMAND_USAGE: &str = "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | accept <id> [--force --reason <text>] | reject <id> | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]";
 
 /// `/restore` 的用法错误文本。
-pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [confirm]";
+pub const RESTORE_COMMAND_USAGE: &str = "Usage: /restore [list | [<sha>] [confirm]]";
 
 /// 命令名是否是面板命令（不含前导 `/`；精确匹配，大小写敏感）。
 pub fn is_panel_command(name: &str) -> bool {
@@ -162,7 +162,8 @@ pub fn is_panel_command(name: &str) -> bool {
 pub fn is_panel_command_text(text: &str) -> bool {
     let text = text.trim();
     let name = text.split_whitespace().next().unwrap_or("");
-    name.strip_prefix('/').is_some_and(is_panel_command)
+    name == "/side"
+        || name.strip_prefix('/').is_some_and(is_panel_command)
         || matches!(parse_plan_command(text), Some(Err(_)))
 }
 
@@ -190,6 +191,11 @@ pub async fn execute_headless(
         return Some(Err(usage.to_string()));
     }
     let name = name.strip_prefix('/')?;
+    if name == "side" {
+        return Some(Err(
+            crate::agent_session::side::SIDE_INTERACTIVE_ONLY.to_string()
+        ));
+    }
     if !is_panel_command(name) {
         return None;
     }
@@ -756,14 +762,44 @@ fn format_work_header(
 /// `/restore`：不带参数只预览；只有显式 `confirm` 才写工作区（W-05 的确认门槛）。
 pub fn execute_restore(session: &AgentSession, args: &str) -> Result<String, String> {
     let parts: Vec<&str> = args.split_whitespace().collect();
-    if !matches!(parts.as_slice(), [] | ["confirm"]) {
-        return Err(RESTORE_COMMAND_USAGE.to_string());
-    }
+    let (prefix, confirm) = match parts.as_slice() {
+        [] | ["list"] => (None, false),
+        ["confirm"] => (None, true),
+        [sha] | [sha, "confirm"]
+            if !sha.is_empty()
+                && sha.len() <= 64
+                && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            (Some(*sha), parts.len() == 2)
+        }
+        _ => return Err(RESTORE_COMMAND_USAGE.to_string()),
+    };
     let Some(manager) = session.checkpoint_manager() else {
         return Ok("Checkpoints are not enabled for this session.".to_string());
     };
     let cwd = session.session_manager().get_cwd().to_string();
     match parts.as_slice() {
+        ["list"] => {
+            let checkpoints = session
+                .list_checkpoints()
+                .map_err(|error| error.to_string())?;
+            if checkpoints.is_empty() {
+                return Ok("No checkpoint is available for this workspace.".to_string());
+            }
+            Ok(checkpoints
+                .into_iter()
+                .map(|entry| {
+                    format!(
+                        "{}  {}  {} snapshots  {}",
+                        entry.short_sha,
+                        entry.created_at_ms,
+                        entry.snapshots,
+                        sanitize_status_text(&entry.summary)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
         [] => {
             let latest = manager
                 .latest_checkpoint(&cwd)
@@ -776,13 +812,26 @@ pub fn execute_restore(session: &AgentSession, args: &str) -> Result<String, Str
                 metadata.commit, metadata.snapshots, metadata.last_touch_ms
             ))
         }
-        ["confirm"] => match session
-            .restore_checkpoint()
-            .map_err(|error| error.to_string())?
-        {
+        _ if confirm => match if let Some(prefix) = prefix {
+            session
+                .restore_checkpoint_at(prefix)
+                .map_err(|error| error.to_string())?
+        } else {
+            session
+                .check_rewind_ready()
+                .map_err(|error| error.to_string())?;
+            session
+                .restore_checkpoint()
+                .map_err(|error| error.to_string())?
+        } {
             Some(report) => {
                 let mut lines = vec![
-                    "Restored the latest checkpoint.".to_string(),
+                    if prefix.is_some() {
+                        "Restored the selected checkpoint."
+                    } else {
+                        "Restored the latest checkpoint."
+                    }
+                    .to_string(),
                     format!("  checkpoint: {}", report.checkpoint.commit),
                     format!("  restored files: {}", report.restored.len()),
                 ];
@@ -802,7 +851,18 @@ pub fn execute_restore(session: &AgentSession, args: &str) -> Result<String, Str
             }
             None => Ok("No checkpoint is available for this workspace.".to_string()),
         },
-        _ => unreachable!("validated above"),
+        _ => {
+            let checkpoint = manager
+                .resolve_checkpoint(&cwd, prefix.expect("validated prefix"))
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Checkpoint: {}\n  snapshots: {}\n  created: {}\nRun `/restore {} confirm` to restore it. Files edited by the user are skipped.",
+                checkpoint.commit_sha,
+                checkpoint.snapshots,
+                checkpoint.created_at_ms,
+                checkpoint.short_sha
+            ))
+        }
     }
 }
 

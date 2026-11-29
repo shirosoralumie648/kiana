@@ -60,16 +60,15 @@ impl Core {
             memory_writes.as_ref(),
         );
         let output_language = output_language_from(output_language, &effective_config);
-        // 连续性接线默认关闭；KIANA_CONTINUITY=1 时才创建状态目录与执行 claim。
-        let mut continuity_options = if continuity_disabled {
-            // settings 显式关闭：环境变量只是部署侧的额外开关，不能把它重新打开。
-            None
-        } else {
-            match continuity_options {
-                // settings 是生产开关；部署侧环境变量仍可单独关闭各能力（kill-switch）。
-                Some(options) => Some(options.with_env_overrides()),
-                None => ContinuityOptions::from_env(),
+        let continuity_setting = settings_manager.get_settings().raw("continuity");
+        let mut continuity_options = match continuity_options {
+            Some(options) => Some(options.with_env_overrides()),
+            None if continuity_disabled => None,
+            None if continuity_setting.is_some() => {
+                ContinuityOptions::from_settings(continuity_setting.as_ref())
+                    .map(ContinuityOptions::with_env_overrides)
             }
+            None => ContinuityOptions::from_env(),
         };
         // 在创建连续性运行时前注入 settings 校验后的后台并发上限与输出保留期。
         if let Some(options) = continuity_options.as_mut() {
@@ -409,6 +408,8 @@ impl Core {
             memory_resolution,
             output_language,
             continuity,
+            pending_checkpoints: Mutex::new(Vec::new()),
+            side_session: Mutex::new(None),
             isolation_state_dirs: Mutex::new(std::collections::BTreeSet::new()),
             work_recovery: Mutex::new(None),
             initial_recovery: Mutex::new(Some(initial_recovery)),
@@ -1020,6 +1021,7 @@ impl Core {
             *will_retry = self.will_retry_fast_mode(message);
         }
         if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
+            self.flush_checkpoint_mappings();
             *lock(&self.fallback_turn) = post_run::FallbackTurn::default();
             lock(&self.last_fast_mode_request).take();
             lock(&self.fast_mode_retry).take();

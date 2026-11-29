@@ -114,7 +114,7 @@ use crate::agent_session::{
     AgentSession, AgentSessionConfig, Core, ScopedModel, load_session_effective_env,
     session_auth_context, set_fast_mode_request_option,
 };
-use crate::continuity::ContinuityOptions;
+use crate::continuity::{CheckpointRetentionSettings, ContinuityOptions};
 
 // ============================================================================
 // Re-exports（镜像 sdk.ts 的再导出面）
@@ -193,6 +193,10 @@ pub enum NoTools {
 /// 不重新发现），用于把多个入口的配置拼到同一套服务上。
 #[derive(Default)]
 pub struct CreateAgentSessionOptions {
+    /// Explicit continuity configuration. Takes precedence over settings.
+    pub continuity: Option<ContinuityOptions>,
+    /// Host-supplied fallback when continuity settings are absent.
+    pub continuity_default: Option<ContinuityOptions>,
     /// 项目本地发现的工作目录。默认 `sessionManager?.getCwd() ?? process.cwd()`。
     pub cwd: Option<String>,
     /// 全局配置目录。默认 `getAgentDir()`。
@@ -335,6 +339,8 @@ pub(crate) async fn create_agent_session_with_env(
     ensure_default_stream_fn();
 
     let CreateAgentSessionOptions {
+        continuity,
+        continuity_default,
         cwd: cwd_option,
         agent_dir: agent_dir_option,
         model_runtime: model_runtime_option,
@@ -431,6 +437,9 @@ pub(crate) async fn create_agent_session_with_env(
             loader
         }
     };
+    let continuity_setting = settings_manager.get_settings().raw("continuity");
+    CheckpointRetentionSettings::from_settings(continuity_setting.as_ref())
+        .map_err(CreateAgentSessionError::Other)?;
     let warn_prebuilt_runtime = model_runtime_option.is_some() && services_env.is_none();
     let effective_env =
         services_env.unwrap_or_else(|| load_session_effective_env(&settings_manager, &cwd));
@@ -876,12 +885,6 @@ pub(crate) async fn create_agent_session_with_env(
     // J35：AgentSession。到此为止所有零件都已就绪：Agent（带钩子）、两个管理器、
     // 资源加载器、CacheWarmer。构造内部会装入扩展 runner（G 组闭包因此可用）并按
     // initial_active_tool_names 注入工具——这解释了 H32 里 Agent 的 tools 为何为空。
-    // 第 11 周后半：settings `continuity` 键是生产开关（环境变量保留为部署侧覆盖）。
-    // 两者都缺省时关闭；显式 `continuity: false` 也会关闭。
-    let continuity_setting = settings_manager.get_settings().raw("continuity");
-    let continuity_disabled =
-        ContinuityOptions::settings_disable_continuity(continuity_setting.as_ref());
-    let continuity = ContinuityOptions::from_settings(continuity_setting.as_ref());
     let session_config = AgentSessionConfig {
         agent,
         session_manager,
@@ -909,9 +912,10 @@ pub(crate) async fn create_agent_session_with_env(
         memory_writes: None,
         output_language: None,
         continuity,
-        continuity_disabled,
+        continuity_disabled: false,
         telemetry: None,
-    };
+    }
+    .with_continuity_default(continuity_default);
     let session =
         AgentSession::new_with_env(session_config, Some(effective_env), warn_prebuilt_runtime)?;
     if !cli_agent_definitions.is_empty() {

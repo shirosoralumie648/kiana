@@ -46,7 +46,7 @@
 //! `BackgroundTaskManager::sweep` 能按持久记录恢复或 terminalize。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiana_ai::types::JsonValue;
@@ -59,13 +59,76 @@ use crate::background::{
     BackgroundDiagnostic, BackgroundTaskManager, BackgroundTaskOptions, DurableTaskJournal,
     configure_background_concurrency, effective_background_concurrency, resolve_background_limits,
 };
-use crate::checkpoint::{CheckpointManager, CheckpointOptions};
+use crate::checkpoint::{CheckpointManager, CheckpointOptions, CheckpointOutcome, RetentionPolicy};
 use crate::execution::{
     ExecutionController, ExecutionLease, ExecutionStatus, FileExecutionStore, RecoverResult,
     claim_is_live,
 };
 use crate::subagent::result::ReceiptStatus;
 use crate::subagent::work_store::DurableWorkStore;
+
+const MILLIS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// Checkpoint maintenance and display settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointRetentionSettings {
+    /// Age limit in days. Zero disables checkpoint maintenance.
+    pub retention_days: u64,
+    /// Maximum checkpoint storage in bytes.
+    pub max_bytes: u64,
+    /// Maximum number of entries to display. Zero means unlimited.
+    pub max_checkpoints_per_session: usize,
+}
+
+impl Default for CheckpointRetentionSettings {
+    fn default() -> Self {
+        let policy = RetentionPolicy::default();
+        Self {
+            retention_days: policy.retention_ms / MILLIS_PER_DAY,
+            max_bytes: policy.max_total_bytes,
+            max_checkpoints_per_session: 100,
+        }
+    }
+}
+
+impl CheckpointRetentionSettings {
+    /// Parse `checkpointRetention` from the raw `continuity` settings value.
+    pub fn from_settings(continuity: Option<&JsonValue>) -> Result<Self, String> {
+        let defaults = Self::default();
+        let Some(value) = continuity.and_then(|value| value.get("checkpointRetention")) else {
+            return Ok(defaults);
+        };
+        let object = value
+            .as_object()
+            .ok_or_else(|| "continuity.checkpointRetention must be an object".to_string())?;
+        let integer = |key: &str, default, min, max| match object.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .filter(|value| (min..=max).contains(value))
+                .ok_or_else(|| {
+                    format!(
+                        "continuity.checkpointRetention.{key} must be an integer in {min}..={max}"
+                    )
+                }),
+        };
+        Ok(Self {
+            retention_days: integer(
+                "retentionDays",
+                defaults.retention_days,
+                0,
+                u64::MAX / MILLIS_PER_DAY,
+            )?,
+            max_bytes: integer("maxBytes", defaults.max_bytes, 1, u64::MAX)?,
+            max_checkpoints_per_session: integer(
+                "maxCheckpointsPerSession",
+                defaults.max_checkpoints_per_session as u64,
+                0,
+                usize::MAX as u64,
+            )? as usize,
+        })
+    }
+}
 
 /// 连续性接线的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +139,8 @@ pub struct ContinuityOptions {
     pub execution: bool,
     /// 启用私有 git checkpoint 与 agent-write ledger。
     pub checkpoints: bool,
+    /// Checkpoint maintenance and display policy.
+    pub checkpoint_retention: CheckpointRetentionSettings,
     /// 启用后台任务管理器。
     pub background: bool,
     /// `background.maxConcurrency` 的已解析值，`None` 表示未配置（默认 8）。
@@ -99,6 +164,7 @@ impl ContinuityOptions {
             state_dir: state_dir.into(),
             execution: true,
             checkpoints: true,
+            checkpoint_retention: CheckpointRetentionSettings::default(),
             background: true,
             background_max_concurrency: None,
             background_retention_ms: None,
@@ -106,6 +172,37 @@ impl ContinuityOptions {
             acceptance: true,
             max_execution_attempts: crate::execution::DEFAULT_MAX_EXECUTION_ATTEMPTS,
         }
+    }
+
+    /// Enable checkpoints and the agent-write ledger for an interactive fallback.
+    pub fn checkpoints_only(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            execution: false,
+            background: false,
+            work: false,
+            acceptance: false,
+            ..Self::new(state_dir)
+        }
+    }
+
+    pub(crate) fn resolve_default(mut default: Self) -> Option<Self> {
+        if [
+            "KIANA_CONTINUITY",
+            "KIANA_CONTINUITY_EXECUTION",
+            "KIANA_CONTINUITY_CHECKPOINTS",
+            "KIANA_CONTINUITY_BACKGROUND",
+            "KIANA_CONTINUITY_WORK",
+            "KIANA_CONTINUITY_ACCEPTANCE",
+        ]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some())
+        {
+            return Self::from_env();
+        }
+        if let Some(dir) = std::env::var_os("KIANA_CONTINUITY_DIR").filter(|dir| !dir.is_empty()) {
+            default.state_dir = dir.into();
+        }
+        Some(default)
     }
 
     /// 从环境变量读取。
@@ -155,6 +252,7 @@ impl ContinuityOptions {
             state_dir,
             execution: features.execution,
             checkpoints: features.checkpoints,
+            checkpoint_retention: CheckpointRetentionSettings::default(),
             background: features.background,
             background_max_concurrency: None,
             background_retention_ms: None,
@@ -249,7 +347,10 @@ impl ContinuityOptions {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| kiana_core::config::get_agent_dir().join("continuity"));
-        Some(Self::from_features(state_dir, features))
+        let mut options = Self::from_features(state_dir, features);
+        options.checkpoint_retention =
+            CheckpointRetentionSettings::from_settings(Some(value)).ok()?;
+        Some(options)
     }
 
     fn execution_dir(&self) -> PathBuf {
@@ -344,6 +445,7 @@ pub struct ContinuityRuntime {
     options: ContinuityOptions,
     execution: Option<Arc<ExecutionController<FileExecutionStore>>>,
     execution_lease: Mutex<Option<ExecutionLease<FileExecutionStore>>>,
+    side_active: AtomicBool,
     checkpoints: Option<CheckpointManager>,
     background: Option<Arc<BackgroundTaskManager>>,
     background_journal: Option<Arc<DurableTaskJournal>>,
@@ -422,6 +524,7 @@ impl ContinuityRuntime {
             acceptance: options.acceptance,
             execution,
             execution_lease: Mutex::new(None),
+            side_active: AtomicBool::new(false),
             checkpoints,
             background,
             background_journal,
@@ -530,7 +633,7 @@ impl ContinuityRuntime {
     /// [`Self::finish_run`] 释放 claim，因此后续 run 在这里重新获取。与参照实现一致，
     /// claim 的生命周期是 per-turn 而不是 per-process：run 之间不阻止其他进程接手。
     pub fn begin_run(&self, session_id: &str) -> Result<(), String> {
-        if self.execution.is_none() {
+        if self.execution.is_none() || self.side_active.load(Ordering::SeqCst) {
             return Ok(());
         }
         {
@@ -550,6 +653,9 @@ impl ContinuityRuntime {
     /// 成功、失败、取消都走这里；进程正常退出（dispose）不走这里，而是
     /// [`Self::shutdown`] 的 clean shutdown（保留 claim、不消耗 attempt）。
     pub fn finish_run(&self, status: ExecutionStatus, reason: Option<String>) {
+        if self.side_active.load(Ordering::SeqCst) {
+            return;
+        }
         let mut guard = self
             .execution_lease
             .lock()
@@ -565,6 +671,11 @@ impl ContinuityRuntime {
         }
     }
 
+    /// Side turns share the agent but must leave the parent's execution claim alone.
+    pub(crate) fn set_side_active(&self, active: bool) {
+        self.side_active.store(active, Ordering::SeqCst);
+    }
+
     /// 当前是否持有一个未结算的 execution lease（测试/诊断）。
     pub fn holds_execution_lease(&self) -> bool {
         self.execution_lease
@@ -573,7 +684,7 @@ impl ContinuityRuntime {
             .is_some()
     }
 
-    /// 按默认 [`RetentionPolicy`](crate::checkpoint::RetentionPolicy) 清理 checkpoint。
+    /// 按配置的保留策略清理 checkpoint。
     ///
     /// 权限错误（例如只读状态目录）只记诊断，不阻止会话启动；`too_broad` 之类的单项目
     /// 拒绝也由 `prune` 内部保留并报告。
@@ -581,7 +692,15 @@ impl ContinuityRuntime {
         let Some(manager) = &self.checkpoints else {
             return;
         };
-        match manager.prune(&crate::checkpoint::RetentionPolicy::default()) {
+        let retention = self.options.checkpoint_retention;
+        if retention.retention_days == 0 {
+            return;
+        }
+        let policy = RetentionPolicy {
+            retention_ms: retention.retention_days.saturating_mul(MILLIS_PER_DAY),
+            max_total_bytes: retention.max_bytes,
+        };
+        match manager.prune(&policy) {
             Ok(report) => {
                 if !report.removed_projects.is_empty()
                     || report.removed_ledger_entries > 0
@@ -722,14 +841,20 @@ impl ContinuityRuntime {
     }
 
     /// mutating tool 之前的 checkpoint（每 turn/目录最多一次）。
-    pub fn checkpoint_before_tool(&self, workdir: &Path, turn_id: &str, tool_name: &str) {
-        let Some(manager) = &self.checkpoints else {
-            return;
-        };
+    pub fn checkpoint_before_tool(
+        &self,
+        workdir: &Path,
+        turn_id: &str,
+        tool_name: &str,
+    ) -> Option<CheckpointOutcome> {
+        let manager = self.checkpoints.as_ref()?;
         match crate::checkpoint::ensure_checkpoint_before_tool(manager, workdir, turn_id, tool_name)
         {
-            Ok(_) => {}
-            Err(error) => self.push_diagnostic(format!("checkpoint failed: {error}")),
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.push_diagnostic(format!("checkpoint failed: {error}"));
+                None
+            }
         }
     }
 
