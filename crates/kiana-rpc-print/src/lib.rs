@@ -61,10 +61,12 @@ pub mod index;
 pub mod json_event;
 pub mod jsonl;
 pub mod last_message;
+pub mod mcp_permission;
 pub mod print_mode;
 pub mod rpc_client;
 pub mod rpc_mode;
 pub mod rpc_types;
+pub mod stdio_control;
 
 /// 进程信号接缝（`process.on`/`process.off` 的 `sigaction` + self-pipe 实现）。
 ///
