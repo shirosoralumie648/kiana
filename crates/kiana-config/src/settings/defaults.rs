@@ -28,13 +28,35 @@ use indexmap::IndexMap;
 use kiana_ai::utils::retry::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
 
 use crate::settings::schema::{
-    BranchSummarySettings, CacheWarmingMode, CodemodeMode, CodemodeSettings, CompactionSettings,
-    DefaultProjectTrust, DoubleEscapeAction, FullscreenExitOutput, FullscreenScrollbar,
-    FullscreenWheelScrollLines, ImageSettings, MarkdownSettings, MermaidRenderingMode,
-    NotificationsSettings, ProviderRetrySettings, QuietStartup, RetrySettings,
-    SessionShareDestination, Settings, SteeringMode, TerminalSettings, TransportSetting,
-    TreeFilterMode, TuiMode, WarningSettings,
+    BranchSummarySettings, CacheWarmingMode, CheckpointRetentionSettings, CodemodeMode,
+    CodemodeSettings, CompactionSettings, DefaultProjectTrust, DoubleEscapeAction,
+    FullscreenExitOutput, FullscreenScrollbar, FullscreenWheelScrollLines, ImageSettings,
+    MarkdownSettings, MermaidRenderingMode, NotificationsSettings, ProviderRetrySettings,
+    QuietStartup, RetrySettings, SessionRetentionSettings, SessionShareDestination, Settings,
+    SteeringMode, TerminalSettings, TransportSetting, TreeFilterMode, TuiMode, WarningSettings,
 };
+
+impl Default for SessionRetentionSettings {
+    fn default() -> Self {
+        Self {
+            cleanup_period_days: 30,
+            max_sessions_per_project: 500,
+            dry_run: true,
+            trash_first: true,
+            keep_named: Vec::new(),
+        }
+    }
+}
+
+impl Default for CheckpointRetentionSettings {
+    fn default() -> Self {
+        Self {
+            retention_days: 30,
+            max_bytes: 1_073_741_824,
+            max_checkpoints_per_session: 100,
+        }
+    }
+}
 
 /// `SETTINGS_DEFAULTS.compaction`。
 #[derive(Debug, Clone, Copy, PartialEq)]

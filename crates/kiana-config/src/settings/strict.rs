@@ -680,10 +680,25 @@ pub(super) fn continuity_schema() -> FieldSchema {
             ("dir", FieldSchema::string()),
             ("execution", FieldSchema::boolean()),
             ("checkpoints", FieldSchema::boolean()),
+            ("checkpointRetention", checkpoint_retention_schema()),
             ("background", FieldSchema::boolean()),
             ("work", FieldSchema::boolean()),
             ("acceptance", FieldSchema::boolean()),
         ]),
+    ])
+}
+
+pub(super) fn checkpoint_retention_schema() -> FieldSchema {
+    FieldSchema::object_open([
+        (
+            "retentionDays",
+            FieldSchema::unsigned_integer(0, u64::from(u32::MAX)),
+        ),
+        ("maxBytes", FieldSchema::unsigned_integer(1, u64::MAX)),
+        (
+            "maxCheckpointsPerSession",
+            FieldSchema::unsigned_integer(0, u64::from(u32::MAX)),
+        ),
     ])
 }
 
@@ -869,13 +884,26 @@ pub(super) fn validate_known_schema(
     value: &Value,
     schema: &FieldSchema,
 ) -> Result<(), (String, String)> {
-    match visit_issues(
-        value,
-        schema,
-        "",
-        ValidationMode::Known,
-        &mut |path, issue| ControlFlow::Break((path.to_owned(), issue.message)),
-    ) {
+    validate_schema(value, schema, "", ValidationMode::Known)
+}
+
+pub(super) fn validate_closed_schema(
+    value: &Value,
+    schema: &FieldSchema,
+    path: &str,
+) -> Result<(), (String, String)> {
+    validate_schema(value, schema, path, ValidationMode::Strict)
+}
+
+fn validate_schema(
+    value: &Value,
+    schema: &FieldSchema,
+    path: &str,
+    mode: ValidationMode,
+) -> Result<(), (String, String)> {
+    match visit_issues(value, schema, path, mode, &mut |path, issue| {
+        ControlFlow::Break((path.to_owned(), issue.message))
+    }) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }

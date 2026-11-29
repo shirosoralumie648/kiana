@@ -529,7 +529,8 @@
       "enum": [
         "fork",
         "tree",
-        "none"
+        "none",
+        "rewind"
       ],
       "default": "tree",
       "description": "连按两次 Escape 的动作。"
@@ -1108,6 +1109,27 @@
             },
             "background": {
               "type": "boolean"
+            },
+            "checkpointRetention": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "maxBytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 18446744073709552000
+                },
+                "maxCheckpointsPerSession": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                },
+                "retentionDays": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                }
+              }
             },
             "checkpoints": {
               "type": "boolean"
@@ -1898,6 +1920,176 @@
         }
       },
       "description": "审查力度、范围、门禁和修复设置。"
+    },
+    "sessionRetention": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cleanupPeriodDays": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "dryRun": {
+          "type": "boolean"
+        },
+        "keepNamed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "maxSessionsPerProject": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "trashFirst": {
+          "type": "boolean"
+        }
+      },
+      "description": "会话保留、试运行及回收站设置。"
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contentCapture": {
+          "type": "boolean"
+        },
+        "contentCaptureMaxChars": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709552000
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "environment": {
+          "type": "string"
+        },
+        "exportIntervalMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709552000
+        },
+        "includeHostname": {
+          "type": "boolean"
+        },
+        "logs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bridge": {
+              "type": "boolean"
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "maxQueuedPerSignal": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "protocol": {
+              "type": "string"
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "maxQueuedPerSignal": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "protocol": {
+              "type": "string"
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            }
+          }
+        },
+        "traces": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "maxQueuedPerSignal": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "protocol": {
+              "type": "string"
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            }
+          }
+        }
+      },
+      "description": "OpenTelemetry 导出及内容采集设置。"
+    },
+    "updates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowSelfUpdate": {
+          "type": "boolean"
+        },
+        "autoPrompt": {
+          "type": "boolean"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "check": {
+          "type": "boolean"
+        },
+        "dismissedVersion": {
+          "type": "string"
+        },
+        "manifestUrl": {
+          "type": "string"
+        }
+      },
+      "description": "版本检查及自更新设置。"
     }
   }
 }

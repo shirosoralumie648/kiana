@@ -74,7 +74,8 @@ use super::integrations::{GitSettingsInput, IdeSettingsInput, ReviewSettingsInpu
 use super::planning::{PlanningSettingsInput, planning_schema};
 use super::sandbox::SandboxSettings;
 use super::strict::{
-    FieldSchema, SettingsRecord, credentials_schema, http_schema, validate_known_schema,
+    FieldSchema, SettingsRecord, checkpoint_retention_schema, credentials_schema, http_schema,
+    validate_closed_schema, validate_known_schema,
 };
 
 /// `ModelThinkingLevelSchema` 派生的类型（`"off" | "minimal" | "low" | "medium" | "high" |
@@ -110,6 +111,12 @@ impl FieldTypeSchema for TextVerbositySetting {
 impl FieldTypeSchema for u64 {
     fn schema() -> FieldSchema {
         FieldSchema::non_negative_safe_integer()
+    }
+}
+
+impl FieldTypeSchema for usize {
+    fn schema() -> FieldSchema {
+        FieldSchema::unsigned_integer(0, usize::MAX as u64)
     }
 }
 
@@ -476,11 +483,12 @@ settings_enum! {
 }
 
 settings_enum! {
-    /// `doubleEscapeAction`：`"fork" | "tree" | "none"`。
+    /// `doubleEscapeAction`：`"fork" | "tree" | "none" | "rewind"`。
     pub enum DoubleEscapeAction {
         Fork = "fork",
         Tree = "tree",
         None = "none",
+        Rewind = "rewind",
     }
 }
 
@@ -1230,12 +1238,133 @@ pub(super) fn normalized_hook_trust(value: &Value) -> Option<Value> {
 }
 
 settings_object! {
+    @object
+    /// User-supplied session retention overrides.
+    pub struct SessionRetentionSettingsInput [] {
+        cleanup_period_days: u32 = "cleanupPeriodDays" => FieldSchema::unsigned_integer(0, u64::from(u32::MAX)),
+        max_sessions_per_project: u32 = "maxSessionsPerProject" => FieldSchema::unsigned_integer(1, u64::from(u32::MAX)),
+        dry_run: bool = "dryRun",
+        trash_first: bool = "trashFirst",
+        keep_named: Vec<String> = "keepNamed",
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionRetentionSettingsInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        validate_session_retention(&value).map_err(D::Error::custom)?;
+        let Value::Object(fields) = value else {
+            unreachable!("validated session retention is an object");
+        };
+        Ok(Self::from_map(fields.into_iter().collect()))
+    }
+}
+
+/// Session retention settings with defaults applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "SessionRetentionSettingsInput")]
+pub struct SessionRetentionSettings {
+    /// Zero disables session retention.
+    pub cleanup_period_days: u32,
+    pub max_sessions_per_project: u32,
+    pub dry_run: bool,
+    pub trash_first: bool,
+    pub keep_named: Vec<String>,
+}
+
+impl From<SessionRetentionSettingsInput> for SessionRetentionSettings {
+    fn from(input: SessionRetentionSettingsInput) -> Self {
+        let defaults = Self::default();
+        Self {
+            cleanup_period_days: input
+                .cleanup_period_days
+                .unwrap_or(defaults.cleanup_period_days),
+            max_sessions_per_project: input
+                .max_sessions_per_project
+                .unwrap_or(defaults.max_sessions_per_project),
+            dry_run: input.dry_run.unwrap_or(defaults.dry_run),
+            trash_first: input.trash_first.unwrap_or(defaults.trash_first),
+            keep_named: input.keep_named.unwrap_or(defaults.keep_named),
+        }
+    }
+}
+
+/// Checkpoint retention settings with defaults applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CheckpointRetentionSettings {
+    /// Zero disables checkpoint cleanup.
+    pub retention_days: u32,
+    pub max_bytes: u64,
+    /// Zero leaves the checkpoint list unlimited.
+    pub max_checkpoints_per_session: u32,
+}
+
+/// Read `checkpointRetention` from an optional `continuity` setting.
+pub fn parse_checkpoint_retention(
+    continuity: Option<&Value>,
+) -> Result<CheckpointRetentionSettings, SettingsSchemaError> {
+    let Some(value) = checkpoint_retention_value(continuity) else {
+        return Ok(CheckpointRetentionSettings::default());
+    };
+    validate_checkpoint_retention(value)?;
+    CheckpointRetentionSettings::deserialize(value)
+        .map_err(|error| SettingsSchemaError::new(CHECKPOINT_RETENTION_PATH, error.to_string()))
+}
+
+macro_rules! otlp_signal_settings {
+    ($name:ident { $($extra:tt)* }) => {
+        settings_object! {
+            pub struct $name {
+                $($extra)*
+                endpoint: String = "endpoint",
+                protocol: String = "protocol",
+                timeout_ms: u64 = "timeoutMs" => FieldSchema::unsigned_integer(0, u64::MAX),
+                headers: IndexMap<String, String> = "headers",
+                max_queued_per_signal: usize = "maxQueuedPerSignal",
+            }
+        }
+    };
+}
+
+otlp_signal_settings!(OtlpSignalSettingsInput {});
+otlp_signal_settings!(OtlpLogsSignalSettingsInput {
+    bridge: bool = "bridge",
+});
+
+settings_object! {
+    /// OpenTelemetry settings read from the merged configuration.
+    pub struct TelemetrySettingsInput {
+        enabled: bool = "enabled",
+        export_interval_ms: u64 = "exportIntervalMs" => FieldSchema::unsigned_integer(0, u64::MAX),
+        content_capture: bool = "contentCapture",
+        content_capture_max_chars: usize = "contentCaptureMaxChars",
+        include_hostname: bool = "includeHostname",
+        environment: String = "environment",
+        traces: OtlpSignalSettingsInput = "traces" => closed_object::<OtlpSignalSettingsInput>(),
+        metrics: OtlpSignalSettingsInput = "metrics" => closed_object::<OtlpSignalSettingsInput>(),
+        logs: OtlpLogsSignalSettingsInput = "logs" => closed_object::<OtlpLogsSignalSettingsInput>(),
+    }
+}
+
+settings_object! {
+    /// Update checks and self-update settings read from the merged configuration.
+    pub struct UpdatesSettingsInput {
+        check: bool = "check",
+        channel: String = "channel",
+        dismissed_version: String = "dismissedVersion",
+        auto_prompt: bool = "autoPrompt",
+        manifest_url: String = "manifestUrl",
+        allow_self_update: bool = "allowSelfUpdate",
+    }
+}
+
+settings_object! {
     top_level
     /// `SettingsInput = Static<typeof SettingsSchema>`：settings.json 的原始形状。
     ///
     /// 保留迁移前的字段形状（`queueMode`、`websockets`、`retry.maxDelayMs`、对象形式的
-    /// `skills`）。运行期加载在迁移后反序列化成 [`Settings`]；当前仓库内只有
-    /// `tests/config_schemas.rs` 直接使用本类型。
+    /// `skills`）。运行期加载在迁移后反序列化成 [`Settings`]。
     pub struct SettingsInput {
         schema: String = "$schema",
         last_changelog_version: String = "lastChangelogVersion",
@@ -1319,6 +1448,9 @@ settings_object! {
         ide: IdeSettingsInput = "ide" => closed_object::<IdeSettingsInput>(),
         git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
         review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
+        session_retention: SessionRetentionSettingsInput = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
+        telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
+        updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),
     }
 }
 
@@ -1412,6 +1544,9 @@ settings_object! {
         ide: IdeSettingsInput = "ide" => closed_object::<IdeSettingsInput>(),
         git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
         review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
+        session_retention: SessionRetentionSettings = "sessionRetention" => closed_object::<SessionRetentionSettingsInput>(),
+        telemetry: TelemetrySettingsInput = "telemetry" => closed_object::<TelemetrySettingsInput>(),
+        updates: UpdatesSettingsInput = "updates" => closed_object::<UpdatesSettingsInput>(),
     }
 }
 
@@ -1497,10 +1632,41 @@ pub fn settings_schema_accepts(value: &Value) -> bool {
 
 /// 校验原始 settings 输入，保留对拓展字段和迁移前字段的兼容。
 ///
-/// 顶层必须是对象，各级对象中的未知键被忽略。返回首个已知字段错误。
+/// 顶层必须是对象。保留对未知键的兼容，但 `sessionRetention` 拒绝未知字段。
 pub fn validate_settings_schema(value: &Value) -> Result<(), SettingsSchemaError> {
     validate_known_schema(value, &SettingsInput::schema())
-        .map_err(|(path, message)| SettingsSchemaError::new(path, message))
+        .map_err(|(path, message)| SettingsSchemaError::new(path, message))?;
+    if let Some(retention) = value.get("sessionRetention") {
+        validate_session_retention(retention)?;
+    }
+    if let Some(retention) = checkpoint_retention_value(value.get("continuity")) {
+        validate_checkpoint_retention(retention)?;
+    }
+    Ok(())
+}
+
+fn validate_session_retention(value: &Value) -> Result<(), SettingsSchemaError> {
+    validate_closed_schema(
+        value,
+        &closed_object::<SessionRetentionSettingsInput>(),
+        "sessionRetention",
+    )
+    .map_err(|(path, message)| SettingsSchemaError::new(path, message))
+}
+
+const CHECKPOINT_RETENTION_PATH: &str = "continuity.checkpointRetention";
+
+fn checkpoint_retention_value(continuity: Option<&Value>) -> Option<&Value> {
+    continuity.and_then(|value| value.get("checkpointRetention"))
+}
+
+fn validate_checkpoint_retention(value: &Value) -> Result<(), SettingsSchemaError> {
+    validate_closed_schema(
+        value,
+        &checkpoint_retention_schema(),
+        CHECKPOINT_RETENTION_PATH,
+    )
+    .map_err(|(path, message)| SettingsSchemaError::new(path, message))
 }
 
 /// 发布 schema 与严格校验共用的顶层设置元数据。
@@ -1511,7 +1677,7 @@ pub mod schema_meta {
     use serde_json::{Value, json};
 
     use crate::settings::defaults::SETTINGS_DEFAULTS;
-    use crate::settings::strict::typed_field_json_schema;
+    use crate::settings::strict::{continuity_schema, typed_field_json_schema};
     use crate::settings::{base_schema_meta, planning, sandbox};
 
     use super::{CredentialsStoreMode, FieldTypeSchema, TEXT_VERBOSITY_VALUES};
@@ -1582,6 +1748,24 @@ pub mod schema_meta {
         },
     ];
 
+    const SESSION_AND_OPS_SETTINGS: [SchemaFieldMeta; 3] = [
+        SchemaFieldMeta {
+            key: "sessionRetention",
+            description: "会话保留、试运行及回收站设置。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "telemetry",
+            description: "OpenTelemetry 导出及内容采集设置。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "updates",
+            description: "版本检查及自更新设置。",
+            ..PLANNING
+        },
+    ];
+
     pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 7] = [
         SchemaFieldMeta {
             key: "fallbackModels",
@@ -1636,6 +1820,7 @@ pub mod schema_meta {
                 .chain([SANDBOX])
                 .chain(MODEL_AND_TOOL_SETTINGS)
                 .chain(INTEGRATION_SETTINGS)
+                .chain(SESSION_AND_OPS_SETTINGS)
                 .collect()
         });
         &FIELDS
@@ -1644,6 +1829,10 @@ pub mod schema_meta {
     /// 生成完整的 JSON Schema。
     pub fn generate_settings_schema() -> Value {
         let mut schema = base_schema_meta::generate_settings_schema();
+        let continuity = &mut schema["properties"]["continuity"];
+        let mut property = typed_field_json_schema(&continuity_schema());
+        property["description"] = continuity["description"].take();
+        *continuity = property;
         let properties = super::HttpSettings::known_keys()
             .iter()
             .map(|&key| (key.to_owned(), json!({"type": ["string", "null"]})))
@@ -1687,6 +1876,7 @@ pub mod schema_meta {
         for field in MODEL_AND_TOOL_SETTINGS
             .into_iter()
             .chain(INTEGRATION_SETTINGS)
+            .chain(SESSION_AND_OPS_SETTINGS)
         {
             let field_schema = super::SettingsInput::field_schema(field.key)
                 .expect("published setting must have an input field schema");

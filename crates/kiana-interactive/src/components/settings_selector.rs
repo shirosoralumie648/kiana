@@ -759,6 +759,7 @@ fn double_escape_action_str(value: DoubleEscapeAction) -> &'static str {
         DoubleEscapeAction::Fork => "fork",
         DoubleEscapeAction::Tree => "tree",
         DoubleEscapeAction::None => "none",
+        DoubleEscapeAction::Rewind => "rewind",
     }
 }
 
@@ -2523,6 +2524,7 @@ impl SettingsSelectorComponent {
                     (callbacks.on_double_escape_action_change)(match new_value {
                         "fork" => DoubleEscapeAction::Fork,
                         "none" => DoubleEscapeAction::None,
+                        "rewind" => DoubleEscapeAction::Rewind,
                         _ => DoubleEscapeAction::Tree,
                     });
                 }

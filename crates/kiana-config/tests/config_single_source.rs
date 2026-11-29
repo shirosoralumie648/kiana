@@ -100,6 +100,9 @@ async fn all_typed_keys_come_from_merged_layers() {
         key_case!("ide", {"autoConnect": false}, ide),
         key_case!("git", {"statusContext": {"enabled": false}}, git),
         key_case!("review", {"defaultEffort": "low"}, review),
+        key_case!("sessionRetention", {"cleanupPeriodDays": 7}, session_retention),
+        key_case!("telemetry", {"traces": {"timeoutMs": 3000}}, telemetry),
+        key_case!("updates", {"check": false, "channel": "stable"}, updates),
         key_case!("defaultThinkingLevel", "high", default_thinking_level),
         key_case!(
             "modelThinkingLevels",
@@ -174,7 +177,7 @@ async fn all_typed_keys_come_from_merged_layers() {
             enabled_models
         ),
         key_case!("defaultTools", ["read", "grep"], default_tools),
-        key_case!("doubleEscapeAction", "fork", double_escape_action),
+        key_case!("doubleEscapeAction", "rewind", double_escape_action),
         key_case!("treeFilterMode", "no-tools", tree_filter_mode),
         key_case!("thinkingBudgets", {"low": 1024}, thinking_budgets),
         key_case!("editorPaddingX", 2, editor_padding_x),

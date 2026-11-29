@@ -237,6 +237,7 @@ static ENV_REGISTRY: &[EnvVarSpec] = &[
     EnvVarSpec::new("KIANA_SESSION_ID", EnvClass::Internal),
     fallback("KIANA_SHARE_VIEWER_URL", None),
     EnvVarSpec::new("KIANA_SKIP_VERSION_CHECK", EnvClass::B),
+    EnvVarSpec::new("KIANA_SOURCE_BUILD", EnvClass::B),
     EnvVarSpec::new("KIANA_STARTUP_BENCHMARK", EnvClass::Internal),
     EnvVarSpec::new("KIANA_TELEMETRY", EnvClass::B)
         .with_settings_key(Some("enableInstallTelemetry")),

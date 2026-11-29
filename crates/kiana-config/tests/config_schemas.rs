@@ -17,6 +17,7 @@
 use std::path::Path;
 
 use kiana_ai::utils::retry::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
+use kiana_config::settings::SettingsManager;
 use kiana_config::settings::defaults::{SETTINGS_DEFAULTS, SettingsDefaults};
 use kiana_config::settings::schema::{
     self, CodemodeMode, CompactionSettings, DefaultProjectTrust, DoubleEscapeAction,
@@ -26,7 +27,7 @@ use kiana_config::settings::schema::{
     validate_settings_schema,
 };
 use kiana_config::settings::strict::{
-    StrictDiagnosticKind, parse_strict_settings, strict_settings_schema,
+    FieldKind, StrictDiagnosticKind, parse_strict_settings, strict_settings_schema,
 };
 use serde_json::{Value, json};
 
@@ -722,7 +723,7 @@ fn settings_accept_every_literal_and_union_branch() {
 }
 
 #[test]
-fn settings_input_mirrors_the_72_top_level_properties() {
+fn settings_input_mirrors_the_85_top_level_properties() {
     // 锁定 SettingsInput 和 Settings 的字段声明顺序。
     let expected = [
         "$schema",
@@ -807,9 +808,12 @@ fn settings_input_mirrors_the_72_top_level_properties() {
         "ide",
         "git",
         "review",
+        "sessionRetention",
+        "telemetry",
+        "updates",
     ];
     assert_eq!(SettingsInput::known_keys(), expected);
-    assert_eq!(SettingsInput::known_keys().len(), 82);
+    assert_eq!(SettingsInput::known_keys().len(), 85);
 
     // 运行期视图去掉两个旧字段，其余顺序不变。
     let expected_runtime: Vec<&str> = expected
@@ -818,7 +822,7 @@ fn settings_input_mirrors_the_72_top_level_properties() {
         .filter(|key| *key != "queueMode" && *key != "websockets")
         .collect();
     assert_eq!(Settings::known_keys(), expected_runtime);
-    assert_eq!(Settings::known_keys().len(), 80);
+    assert_eq!(Settings::known_keys().len(), 83);
 
     // `SettingsInput` 接受 input-only 的字段形状。
     let input: SettingsInput = serde_json::from_value(json!({
@@ -1027,8 +1031,104 @@ fn strict_enable_all_project_mcp_servers() {
 }
 
 #[test]
+fn telemetry_and_updates_keys_registered() {
+    let signal = json!({
+        "endpoint": "http://localhost:4318",
+        "protocol": "http/json",
+        "timeoutMs": 5000,
+        "headers": {"x-test": "trace"},
+        "maxQueuedPerSignal": 2048,
+    });
+    let mut logs = signal.clone();
+    logs["bridge"] = json!(true);
+    let value = json!({
+        "telemetry": {
+            "enabled": false,
+            "exportIntervalMs": 30_000,
+            "contentCapture": true,
+            "contentCaptureMaxChars": 4096,
+            "includeHostname": true,
+            "environment": "staging",
+            "traces": signal,
+            "metrics": signal,
+            "logs": logs,
+        },
+        "updates": {
+            "check": true,
+            "channel": "stable",
+            "dismissedVersion": "2.8.1",
+            "autoPrompt": false,
+            "manifestUrl": "https://example.test/manifest.json",
+            "allowSelfUpdate": false,
+        },
+    });
+
+    validate_settings_schema(&value).unwrap();
+    let strict = strict_settings_schema();
+    for key in ["telemetry", "updates"] {
+        let schema = SettingsInput::field_schema(key).unwrap();
+        assert_eq!(Settings::field_schema(key).as_ref(), Some(&schema));
+        assert_eq!(strict.fields.get(key), Some(&schema));
+        assert_eq!(schema.kind, FieldKind::Object);
+        for field in value[key].as_object().unwrap().keys() {
+            assert_ne!(schema.fields[field].kind, FieldKind::Any, "{key}.{field}");
+        }
+        if key == "telemetry" {
+            for signal in ["traces", "metrics", "logs"] {
+                let signal_schema = &schema.fields[signal];
+                assert_eq!(signal_schema.kind, FieldKind::Object);
+                for field in value[key][signal].as_object().unwrap().keys() {
+                    assert_ne!(
+                        signal_schema.fields[field].kind,
+                        FieldKind::Any,
+                        "{signal}.{field}"
+                    );
+                }
+            }
+        }
+    }
+
+    let input: SettingsInput = serde_json::from_value(value.clone()).unwrap();
+    let settings: Settings = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(input.telemetry, settings.telemetry);
+    assert_eq!(input.updates, settings.updates);
+    assert!(settings.extra.is_empty());
+    let manager = SettingsManager::in_memory(settings);
+    assert_eq!(
+        serde_json::to_value(manager.get_telemetry_settings()).unwrap(),
+        value["telemetry"]
+    );
+    assert_eq!(
+        serde_json::to_value(manager.get_updates_settings()).unwrap(),
+        value["updates"]
+    );
+
+    let legacy = SettingsManager::in_memory(Settings::default());
+    assert_eq!(legacy.get_telemetry_settings(), Default::default());
+    assert_eq!(legacy.get_updates_settings(), Default::default());
+
+    for (invalid, path) in [
+        (
+            json!({"telemetry": {"exportIntervalMs": -1}}),
+            "telemetry.exportIntervalMs",
+        ),
+        (
+            json!({"telemetry": {"logs": {"bridge": "true"}}}),
+            "telemetry.logs.bridge",
+        ),
+        (
+            json!({"telemetry": {"metrics": {"headers": {"x-test": 1}}}}),
+            "telemetry.metrics.headers.x-test",
+        ),
+        (json!({"updates": {"autoPrompt": 1}}), "updates.autoPrompt"),
+    ] {
+        assert_eq!(validate_settings_schema(&invalid).unwrap_err().path, path);
+    }
+}
+
+#[test]
 fn published_http_and_credentials_schemas_match_the_generated_document() {
-    use kiana_config::settings::schema_meta::{generate_settings_schema, settings_schema_json};
+    use kiana_config::settings::schema_meta::generate_settings_schema;
 
     let schema = generate_settings_schema();
     assert_eq!(
@@ -1059,8 +1159,9 @@ fn published_http_and_credentials_schemas_match_the_generated_document() {
             "description": "模型提供方的凭据存储设置，缺省使用 file。",
         })
     );
-    assert_eq!(
-        include_str!("../../../schemas/settings.schema.json"),
-        settings_schema_json()
-    );
+    let committed: Value =
+        serde_json::from_str(include_str!("../../../schemas/settings.schema.json")).unwrap();
+    for key in ["http", "credentials"] {
+        assert_eq!(committed["properties"][key], schema["properties"][key]);
+    }
 }

@@ -160,15 +160,17 @@ pub use crate::settings::profiles::{ProfileSelector, ProfileSelectorOrigin};
 // `settings-manager.ts` 的 `export type { ... } from "./settings-schema.ts"` 面：
 // 下游可以写 `kiana_config::settings::Settings`（与 TS 同名），也可以走 `settings::schema`。
 pub use crate::settings::schema::{
-    BranchSummarySettings, CacheWarmingMode, CodemodeMode, CodemodeSettings,
-    CompactionModelOverride, CompactionSettings, CredentialsSettings, CredentialsStoreMode,
-    DefaultProjectTrust, DoubleEscapeAction, FullscreenExitOutput, FullscreenScrollbar,
-    FullscreenWheelScrollLines, HttpSettings, ImageSettings, MarkdownSettings,
-    MermaidRenderingMode, ModelThinkingLevel, NotificationsSettings, PackageSource,
-    ProviderRetrySettings, QuietStartup, RetrySettings, SessionShareDestination, Settings,
-    SteeringMode, TerminalImagesSetting, TerminalSettings, TextVerbositySetting,
-    ThinkingBudgetsSettings, TimeoutSetting, ToolsSettings, TransportSetting, TreeFilterMode,
-    TuiMode, UiSettings, WarningSettings, WebSettings,
+    BranchSummarySettings, CacheWarmingMode, CheckpointRetentionSettings, CodemodeMode,
+    CodemodeSettings, CompactionModelOverride, CompactionSettings, CredentialsSettings,
+    CredentialsStoreMode, DefaultProjectTrust, DoubleEscapeAction, FullscreenExitOutput,
+    FullscreenScrollbar, FullscreenWheelScrollLines, HttpSettings, ImageSettings, MarkdownSettings,
+    MermaidRenderingMode, ModelThinkingLevel, NotificationsSettings, OtlpLogsSignalSettingsInput,
+    OtlpSignalSettingsInput, PackageSource, ProviderRetrySettings, QuietStartup, RetrySettings,
+    SessionRetentionSettings, SessionRetentionSettingsInput, SessionShareDestination, Settings,
+    SteeringMode, TelemetrySettingsInput, TerminalImagesSetting, TerminalSettings,
+    TextVerbositySetting, ThinkingBudgetsSettings, TimeoutSetting, ToolsSettings, TransportSetting,
+    TreeFilterMode, TuiMode, UiSettings, UpdatesSettingsInput, WarningSettings, WebSettings,
+    parse_checkpoint_retention,
 };
 use crate::settings::tools::{apply_tool_modifiers, is_tool_modifier, resolve_default_tools};
 use crate::settings::versioning::{
@@ -897,6 +899,9 @@ impl_settings_merge!(Settings {
     ide: "ide": (typed_json_object),
     git: "git": (typed_json_object),
     review: "review": (typed_json_object),
+    session_retention: "sessionRetention": (typed_json_object),
+    telemetry: "telemetry": (typed_json_object),
+    updates: "updates": (typed_json_object),
 });
 
 /// `deepMergeSettings(base, overrides)`：project/overrides 优先，嵌套对象递归合并。
@@ -2210,6 +2215,21 @@ impl SettingsManager {
     /// 从最近一次成功解析的有效配置生成的类型化设置（深拷贝）。
     pub fn get_settings(&self) -> Settings {
         self.read_state().settings().clone()
+    }
+
+    /// Read the effective session retention settings with defaults applied.
+    pub fn get_session_retention_settings(&self) -> SessionRetentionSettings {
+        self.with_settings(|settings| settings.session_retention.clone().unwrap_or_default())
+    }
+
+    /// Read the merged telemetry overrides.
+    pub fn get_telemetry_settings(&self) -> TelemetrySettingsInput {
+        self.with_settings(|settings| settings.telemetry.clone().unwrap_or_default())
+    }
+
+    /// Read the merged update overrides.
+    pub fn get_updates_settings(&self) -> UpdatesSettingsInput {
+        self.with_settings(|settings| settings.updates.clone().unwrap_or_default())
     }
 
     /// Read the effective sandbox settings with validation and defaults applied.
