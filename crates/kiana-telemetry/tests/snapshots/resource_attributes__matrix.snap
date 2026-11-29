@@ -1,0 +1,10 @@
+---
+source: crates/kiana-telemetry/tests/resource_attributes.rs
+expression: "matrix.join(\"\\n\")"
+---
+traces hostname=false service.name, service.version, telemetry.sdk.name, telemetry.sdk.language, deployment.environment
+traces hostname=true service.name, service.version, telemetry.sdk.name, telemetry.sdk.language, deployment.environment
+metrics hostname=false service.name, service.version, telemetry.sdk.name, telemetry.sdk.language, deployment.environment
+metrics hostname=true service.name, service.version, telemetry.sdk.name, telemetry.sdk.language, deployment.environment
+logs hostname=false service.name, service.version, telemetry.sdk.name, telemetry.sdk.language, deployment.environment
+logs hostname=true service.name, service.version, telemetry.sdk.name, telemetry.sdk.language, deployment.environment, host.name

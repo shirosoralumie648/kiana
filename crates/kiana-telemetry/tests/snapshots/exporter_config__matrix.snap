@@ -1,0 +1,16 @@
+---
+source: crates/kiana-telemetry/tests/exporter_config.rs
+expression: "snapshot.join(\"\\n\")"
+---
+traces specific https://specific.example/custom http/json 100 {"x-layer": "specific", "x-other": "1"}
+traces generic https://generic.example/base/v1/traces http/protobuf 200 {"x-layer": "generic"}
+traces settings https://settings.example/base/v1/traces http/protobuf 300 {"x-layer": "settings"}
+traces default http://localhost:4318/v1/traces http/protobuf 5000 {}
+metrics specific https://specific.example/custom http/json 100 {"x-layer": "specific", "x-other": "1"}
+metrics generic https://generic.example/base/v1/metrics http/protobuf 200 {"x-layer": "generic"}
+metrics settings https://settings.example/base/v1/metrics http/protobuf 300 {"x-layer": "settings"}
+metrics default http://localhost:4318/v1/metrics http/protobuf 5000 {}
+logs specific https://specific.example/custom http/json 100 {"x-layer": "specific", "x-other": "1"}
+logs generic https://generic.example/base/v1/logs http/protobuf 200 {"x-layer": "generic"}
+logs settings https://settings.example/base/v1/logs http/protobuf 300 {"x-layer": "settings"}
+logs default http://localhost:4318/v1/logs http/protobuf 5000 {}

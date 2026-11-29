@@ -41,7 +41,53 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::index::{SpanAttributes, TelemetryAttributeDefinition, TelemetryContext};
+use crate::index::{
+    AttributeValue, MetricKind, SpanAttributes, TelemetryAttributeDefinition, TelemetryContext,
+};
+use crate::memory::RecordedTelemetryMeasurement;
+
+pub const TELEMETRY_DROPPED: &str = "kiana.telemetry.dropped";
+
+/// Why a telemetry record was discarded before completing export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    QueueFull,
+    Cancelled,
+}
+
+impl DropReason {
+    pub(crate) const ALL: [Self; 2] = [Self::QueueFull, Self::Cancelled];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+pub(crate) fn dropped_measurement(
+    signal: &str,
+    reason: DropReason,
+    count: u64,
+) -> RecordedTelemetryMeasurement {
+    RecordedTelemetryMeasurement {
+        kind: MetricKind::Counter,
+        name: TELEMETRY_DROPPED.into(),
+        description: None,
+        unit: None,
+        boundaries: None,
+        value: count as f64,
+        attributes: IndexMap::from([
+            ("signal".into(), AttributeValue::String(signal.into())),
+            (
+                "reason".into(),
+                AttributeValue::String(reason.as_str().into()),
+            ),
+        ]),
+        context: None,
+    }
+}
 
 /// `InstrumentOptions`：创建仪器时携带的元数据（schema 中同名字段的运行时形态）。
 ///

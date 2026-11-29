@@ -1,89 +1,32 @@
-//! OTLP 导出器：HTTP/JSON、HTTP/protobuf 与 gRPC（http2）三种传输。
-//!
-//! # 传输
-//!
-//! - `http/json`：`POST {endpoint}/v1/{signal}`，`Content-Type: application/json`；
-//! - `http/protobuf`：同一路径，`Content-Type: application/x-protobuf`，正文是
-//!   [`super::proto`] 的手写编码；
-//! - `grpc`：`POST {endpoint}/opentelemetry.proto.collector.<signal>.v1.<Service>/Export`，
-//!   `Content-Type: application/grpc+proto`，正文为 5 字节 gRPC 帧。明文 `http://` 使用
-//!   HTTP/2 prior knowledge（h2c）；`https://` 走 ALPN。
-//!
-//! # 失败语义
-//!
-//! 导出失败只返回 [`OtlpError`]，**不会 panic、也不会影响 agent 主流程**。调用方可以：
-//!
-//! - 用 [`OtlpExporter::export_*`] 拿到 `Result` 并记录；
-//! - 用 `*_best_effort` 版本把失败折叠进 [`ExportOutcome::failures`]。
-//!
-//! # 缓冲与 flush
-//!
-//! `enqueue_*` 把数据放进进程内缓冲；`flush` 在 shutdown 前发送。SDK 初始化前的早期事件
-//! 可以先 enqueue，等 exporter 就绪后统一 flush。缓冲只在内存中，不落盘。
-//!
-//! # 环境变量
-//!
-//! [`OtlpConfig::from_env`] 读取标准变量：`OTEL_EXPORTER_OTLP_ENDPOINT`、
-//! `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`、`OTEL_EXPORTER_OTLP_PROTOCOL`、
-//! `OTEL_EXPORTER_OTLP_HEADERS`、`OTEL_SERVICE_NAME`。没有任何 endpoint 时返回 `None`
-//! （遥测整体关闭）。
+//! Bounded OTLP export over HTTP/JSON, HTTP/protobuf, and gRPC.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
+use crate::ContentCapture;
 use crate::index::StoredSpan;
 use crate::memory::RecordedTelemetryMeasurement;
+use crate::metrics::{DropReason, dropped_measurement};
 
-use super::convert::{metrics_request, trace_request};
-use super::proto::{encode_logs_request, encode_metrics_request, encode_trace_request, grpc_frame};
-use super::types::{
-    AnyValue, ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest,
-    LogRecord, SeverityNumber,
+pub use super::convert::log_record;
+use super::convert::{
+    logs_request, metrics_request_with_resource, resource, trace_request_with_resource,
 };
-
-/// OTLP 传输协议。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OtlpProtocol {
-    /// gRPC（HTTP/2 + protobuf）。
-    #[serde(rename = "grpc")]
-    Grpc,
-    /// OTLP/HTTP + JSON。
-    #[serde(rename = "http/json")]
-    HttpJson,
-    /// OTLP/HTTP + protobuf。
-    #[serde(rename = "http/protobuf")]
-    HttpProtobuf,
-}
-
-impl OtlpProtocol {
-    /// 稳定字面量（与 `OTEL_EXPORTER_OTLP_PROTOCOL` 一致）。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OtlpProtocol::Grpc => "grpc",
-            OtlpProtocol::HttpJson => "http/json",
-            OtlpProtocol::HttpProtobuf => "http/protobuf",
-        }
-    }
-
-    /// 从环境变量字面量解析；未知值回落到 `http/protobuf`（OTel 默认）。
-    pub fn from_str_or_default(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "grpc" => OtlpProtocol::Grpc,
-            "http/json" | "http_json" | "json" => OtlpProtocol::HttpJson,
-            "http/protobuf" | "http_protobuf" | "protobuf" => OtlpProtocol::HttpProtobuf,
-            _ => OtlpProtocol::HttpProtobuf,
-        }
-    }
-}
-
-impl std::fmt::Display for OtlpProtocol {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
+use super::proto::{encode_logs_request, encode_metrics_request, encode_trace_request, grpc_frame};
+pub use super::settings::OtlpProtocol;
+use super::settings::{
+    OtlpSignal, OtlpSignalConfig, ResolvedSignalConfig, TelemetrySettings, parse_headers,
+    resolve_signal,
+};
+use super::types::{
+    ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest, LogRecord,
+    Resource,
+};
 
 /// 导出器配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,40 +95,7 @@ impl OtlpConfig {
     /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 优先于通用 endpoint。需要分别为 logs/metrics
     /// 配置不同地址时，请直接构造配置（本类型只保留一个 endpoint）。
     pub fn from_env() -> Option<Self> {
-        let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-            })?;
-        let protocol = std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL")
-            .map(|value| OtlpProtocol::from_str_or_default(&value))
-            .unwrap_or(OtlpProtocol::HttpProtobuf);
-        let service_name = std::env::var("OTEL_SERVICE_NAME")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "kiana".to_string());
-        let mut headers = IndexMap::new();
-        if let Ok(raw) = std::env::var("OTEL_EXPORTER_OTLP_HEADERS") {
-            for entry in raw.split(',') {
-                if let Some((key, value)) = entry.split_once('=') {
-                    let key = key.trim();
-                    let value = value.trim();
-                    if !key.is_empty() && !value.is_empty() {
-                        headers.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
-        }
-        Some(OtlpConfig {
-            endpoint,
-            protocol,
-            timeout_ms: 5_000,
-            headers,
-            service_name,
-        })
+        legacy_env_config(&|key| std::env::var(key).ok())
     }
 
     /// 某个 signal 的 HTTP URL（补 `/v1/{signal}`，已带则不重复）。
@@ -286,381 +196,626 @@ impl ExportOutcome {
     }
 }
 
-#[derive(Debug, Default)]
-struct Buffer {
-    spans: Vec<StoredSpan>,
-    logs: Vec<LogRecord>,
-    metrics: Vec<RecordedTelemetryMeasurement>,
-    shutdown: bool,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// OTLP 导出器。可 clone（内部共享同一个缓冲）。
-#[derive(Debug, Clone)]
+struct Pending<T> {
+    sender: mpsc::Sender<T>,
+    receiver: Mutex<mpsc::Receiver<T>>,
+}
+
+impl<T> Pending<T> {
+    fn new(capacity: usize) -> Self {
+        let (sender, receiver) = mpsc::channel(capacity);
+        Self {
+            sender,
+            receiver: Mutex::new(receiver),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sender.max_capacity() - self.sender.capacity()
+    }
+
+    fn take(&self) -> Vec<T> {
+        let mut receiver = lock(&self.receiver);
+        // Read a fixed batch. Concurrent producers can continue filling the next batch.
+        (0..receiver.len())
+            .map_while(|_| receiver.try_recv().ok())
+            .collect()
+    }
+
+    fn close(&self) {
+        lock(&self.receiver).close();
+    }
+}
+
+#[derive(Default)]
+struct DropCounter {
+    total: AtomicU64,
+    pending: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Transport {
+    config: ResolvedSignalConfig,
+    resource: Resource,
+}
+
+struct Shared {
+    transports: [Transport; 3],
+    client: reqwest::Client,
+    h2c: Option<reqwest::Client>,
+    spans: Pending<StoredSpan>,
+    metrics: Pending<RecordedTelemetryMeasurement>,
+    logs: Pending<LogRecord>,
+    drops: [[DropCounter; 2]; 3],
+    last_export_error: Mutex<Option<String>>,
+    flush_lock: tokio::sync::Mutex<()>,
+    closed: AtomicBool,
+    capture: ContentCapture,
+    export_interval: Duration,
+}
+
+/// A cloneable exporter with independent signal settings and shared bounded queues.
+#[derive(Clone)]
 pub struct OtlpExporter {
     config: OtlpConfig,
-    client: reqwest::Client,
-    buffer: Arc<Mutex<Buffer>>,
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for OtlpExporter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OtlpExporter")
+            .field("transports", &self.shared.transports)
+            .finish_non_exhaustive()
+    }
+}
+
+fn legacy_env_config(env: &impl Fn(&str) -> Option<String>) -> Option<OtlpConfig> {
+    let signal = OtlpSignal::ALL.into_iter().find(|signal| {
+        env(&format!(
+            "OTEL_EXPORTER_OTLP_{}_ENDPOINT",
+            signal.env_name()
+        ))
+        .is_some()
+    });
+    let specific = |field| {
+        signal.and_then(|signal| env(&format!("OTEL_EXPORTER_OTLP_{}_{field}", signal.env_name())))
+    };
+    let endpoint = specific("ENDPOINT").or_else(|| env("OTEL_EXPORTER_OTLP_ENDPOINT"))?;
+    let field = |name| specific(name).or_else(|| env(&format!("OTEL_EXPORTER_OTLP_{name}")));
+    let default = OtlpConfig::default();
+    Some(OtlpConfig {
+        endpoint,
+        protocol: field("PROTOCOL")
+            .as_deref()
+            .map(OtlpProtocol::from_str_or_default)
+            .unwrap_or(default.protocol),
+        timeout_ms: field("TIMEOUT")
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(default.timeout_ms),
+        headers: field("HEADERS")
+            .map(|raw| parse_headers(&raw))
+            .unwrap_or_default(),
+        service_name: env("OTEL_SERVICE_NAME")
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(default.service_name),
+    })
 }
 
 impl OtlpExporter {
-    /// 构造导出器。超时/HTTP 客户端构建失败返回错误（不会 panic）。
+    /// Construct an exporter using one explicit configuration for all signals.
     pub fn new(config: OtlpConfig) -> Result<Self, OtlpError> {
-        let mut builder =
-            reqwest::Client::builder().timeout(Duration::from_millis(config.timeout_ms.max(1)));
-        if config.protocol == OtlpProtocol::Grpc && config.endpoint.starts_with("http://") {
-            // 明文 collector 用 h2c（HTTP/2 prior knowledge）。
-            builder = builder.http2_prior_knowledge();
-        }
-        let client = builder
-            .build()
-            .map_err(|error| OtlpError::transport(format!("build HTTP client: {error}")))?;
-        Ok(OtlpExporter {
-            config,
-            client,
-            buffer: Arc::new(Mutex::new(Buffer::default())),
+        let signal = OtlpSignalConfig {
+            endpoint: Some(config.endpoint.clone()),
+            protocol: Some(config.protocol.as_str().to_owned()),
+            headers: Some(config.headers.clone()),
+            timeout_ms: Some(config.timeout_ms.max(1)),
+            ..OtlpSignalConfig::default()
+        };
+        let settings = TelemetrySettings {
+            traces: signal.clone(),
+            metrics: signal.clone(),
+            logs: signal,
+            service_name: config.service_name.clone(),
+            ..TelemetrySettings::default()
+        };
+        Self::build(config, &settings, |key| {
+            if key.starts_with("OTEL_EXPORTER_OTLP_") || key == "OTEL_SERVICE_NAME" {
+                return None;
+            }
+            std::env::var(key).ok()
         })
     }
 
-    /// 从环境变量构造；未配置 endpoint 时返回 `Ok(None)`。
+    /// Construct an exporter when an OTLP endpoint was explicitly set in the environment.
     pub fn from_env() -> Result<Option<Self>, OtlpError> {
-        match OtlpConfig::from_env() {
-            Some(config) => Self::new(config).map(Some),
-            None => Ok(None),
-        }
+        let env = |key: &str| std::env::var(key).ok();
+        legacy_env_config(&env)
+            .map(|config| Self::build(config, &TelemetrySettings::default(), env))
+            .transpose()
     }
 
-    /// 配置引用。
+    /// Construct an exporter using settings and the process environment.
+    pub fn from_settings(settings: &TelemetrySettings) -> Result<Self, OtlpError> {
+        Self::from_settings_with_env(settings, |key| std::env::var(key).ok())
+    }
+
+    /// Construct an exporter with a caller-provided environment lookup.
+    pub fn from_settings_with_env(
+        settings: &TelemetrySettings,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, OtlpError> {
+        let config = OtlpConfig {
+            service_name: settings.service_name.clone(),
+            ..OtlpConfig::default()
+        };
+        Self::build(config, settings, env)
+    }
+
+    fn build(
+        config: OtlpConfig,
+        settings: &TelemetrySettings,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, OtlpError> {
+        let service_name = env("OTEL_SERVICE_NAME")
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| settings.service_name.clone());
+        let transports = OtlpSignal::ALL.map(|signal| Transport {
+            config: resolve_signal(settings, signal, &env),
+            resource: resource(
+                &service_name,
+                env!("CARGO_PKG_VERSION"),
+                settings.environment.as_deref(),
+                signal,
+                settings.include_hostname,
+            ),
+        });
+        let build_client = |h2c| {
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+            if h2c {
+                builder = builder.http2_prior_knowledge();
+            }
+            builder
+                .build()
+                .map_err(|error| OtlpError::transport(format!("build HTTP client: {error}")))
+        };
+        let h2c = transports
+            .iter()
+            .any(|transport| {
+                transport.config.enabled
+                    && transport.config.protocol == OtlpProtocol::Grpc
+                    && is_cleartext(&transport.config.endpoint)
+            })
+            .then(|| build_client(true))
+            .transpose()?;
+
+        Ok(Self {
+            config,
+            shared: Arc::new(Shared {
+                spans: Pending::new(
+                    transports[OtlpSignal::Traces as usize]
+                        .config
+                        .max_queued_per_signal,
+                ),
+                metrics: Pending::new(
+                    transports[OtlpSignal::Metrics as usize]
+                        .config
+                        .max_queued_per_signal,
+                ),
+                logs: Pending::new(
+                    transports[OtlpSignal::Logs as usize]
+                        .config
+                        .max_queued_per_signal,
+                ),
+                transports,
+                client: build_client(false)?,
+                h2c,
+                drops: Default::default(),
+                last_export_error: Mutex::new(None),
+                flush_lock: tokio::sync::Mutex::new(()),
+                closed: AtomicBool::new(false),
+                capture: settings.capture_with_env(&env),
+                export_interval: Duration::from_millis(
+                    settings.export_interval_ms.clamp(1_000, 600_000),
+                ),
+            }),
+        })
+    }
+
+    /// Legacy shared configuration supplied at construction.
     pub fn config(&self) -> &OtlpConfig {
         &self.config
     }
 
-    /// 当前缓冲数量 `(spans, logs, metrics)`。
+    pub fn signal_config(&self, signal: OtlpSignal) -> &ResolvedSignalConfig {
+        &self.shared.transports[signal as usize].config
+    }
+
+    pub fn content_capture(&self) -> ContentCapture {
+        self.shared.capture
+    }
+
+    pub fn export_interval(&self) -> Duration {
+        self.shared.export_interval
+    }
+
+    /// Most recent failed export, including the affected signal.
+    pub fn last_export_error(&self) -> Option<String> {
+        lock(&self.shared.last_export_error).clone()
+    }
+
+    /// Current buffered counts in (spans, logs, metrics) order.
     pub fn buffered(&self) -> (usize, usize, usize) {
-        let buffer = self
-            .buffer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (buffer.spans.len(), buffer.logs.len(), buffer.metrics.len())
+        (
+            self.shared.spans.len(),
+            self.shared.logs.len(),
+            self.shared.metrics.len(),
+        )
     }
 
-    /// 缓冲一批 span（SDK 初始化前可调用）。
+    pub fn try_enqueue_span(&self, span: StoredSpan) -> bool {
+        self.try_enqueue(OtlpSignal::Traces, &self.shared.spans, span)
+    }
+
+    pub fn try_enqueue_metric(&self, measurement: RecordedTelemetryMeasurement) -> bool {
+        self.try_enqueue(OtlpSignal::Metrics, &self.shared.metrics, measurement)
+    }
+
+    pub fn try_enqueue_log(&self, log: LogRecord) -> bool {
+        self.try_enqueue(OtlpSignal::Logs, &self.shared.logs, log)
+    }
+
+    fn try_enqueue<T>(&self, signal: OtlpSignal, queue: &Pending<T>, item: T) -> bool {
+        if self.shared.closed.load(Ordering::Acquire) || !self.signal_config(signal).enabled {
+            return false;
+        }
+        match queue.sender.try_send(item) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.note_dropped(signal, DropReason::QueueFull, 1);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
     pub fn enqueue_spans(&self, spans: impl IntoIterator<Item = StoredSpan>) -> usize {
-        let mut buffer = self
-            .buffer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = buffer.spans.len();
-        buffer.spans.extend(spans);
-        buffer.spans.len() - before
+        spans
+            .into_iter()
+            .map(|span| usize::from(self.try_enqueue_span(span)))
+            .sum()
     }
 
-    /// 缓冲一批日志。
     pub fn enqueue_logs(&self, logs: impl IntoIterator<Item = LogRecord>) -> usize {
-        let mut buffer = self
-            .buffer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = buffer.logs.len();
-        buffer.logs.extend(logs);
-        buffer.logs.len() - before
+        logs.into_iter()
+            .map(|log| usize::from(self.try_enqueue_log(log)))
+            .sum()
     }
 
-    /// 缓冲一批测量。
     pub fn enqueue_metrics(
         &self,
         measurements: impl IntoIterator<Item = RecordedTelemetryMeasurement>,
     ) -> usize {
-        let mut buffer = self
-            .buffer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = buffer.metrics.len();
-        buffer.metrics.extend(measurements);
-        buffer.metrics.len() - before
+        measurements
+            .into_iter()
+            .map(|metric| usize::from(self.try_enqueue_metric(metric)))
+            .sum()
     }
 
-    /// 发送一批 span（不经过缓冲）。
+    pub fn dropped_count(&self, signal: OtlpSignal, reason: DropReason) -> u64 {
+        self.shared.drops[signal as usize][reason as usize]
+            .total
+            .load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn note_dropped(&self, signal: OtlpSignal, reason: DropReason, count: usize) {
+        let counter = &self.shared.drops[signal as usize][reason as usize];
+        counter.total.fetch_add(count as u64, Ordering::Relaxed);
+        counter.pending.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    fn drain_drop_measurements(&self) -> impl Iterator<Item = RecordedTelemetryMeasurement> {
+        OtlpSignal::ALL.into_iter().flat_map(move |signal| {
+            DropReason::ALL.into_iter().filter_map(move |reason| {
+                let count = self.shared.drops[signal as usize][reason as usize]
+                    .pending
+                    .swap(0, Ordering::Relaxed);
+                (count > 0).then(|| dropped_measurement(signal.as_str(), reason, count))
+            })
+        })
+    }
+
+    /// Discard queued records and count them as cancelled.
+    pub fn discard_pending(&self) {
+        for (signal, count) in [
+            (OtlpSignal::Traces, self.shared.spans.take().len()),
+            (OtlpSignal::Metrics, self.shared.metrics.take().len()),
+            (OtlpSignal::Logs, self.shared.logs.take().len()),
+        ] {
+            self.note_dropped(signal, DropReason::Cancelled, count);
+        }
+    }
+
     pub async fn export_spans(&self, spans: &[StoredSpan]) -> Result<ExportOutcome, OtlpError> {
-        let request = trace_request(&self.config.service_name, spans);
-        self.send_trace(&request).await?;
-        Ok(ExportOutcome {
-            attempted_requests: 1,
-            exported_spans: spans.len(),
-            ..ExportOutcome::default()
-        })
+        self.send_spans(spans).await.into_result()
     }
 
-    /// 发送一批日志。
     pub async fn export_logs(&self, logs: &[LogRecord]) -> Result<ExportOutcome, OtlpError> {
-        let request = ExportLogsServiceRequest {
-            resource_logs: vec![super::types::ResourceLogs {
-                resource: Some(super::convert::resource(&self.config.service_name)),
-                scope_logs: vec![super::types::ScopeLogs {
-                    scope: Some(super::types::InstrumentationScope {
-                        name: super::convert::INSTRUMENTATION_SCOPE.to_string(),
-                        version: None,
-                    }),
-                    log_records: logs.to_vec(),
-                }],
-            }],
-        };
-        self.send_logs(&request).await?;
-        Ok(ExportOutcome {
-            attempted_requests: 1,
-            exported_logs: logs.len(),
-            ..ExportOutcome::default()
-        })
+        self.send_logs(logs).await.into_result()
     }
 
-    /// 发送一批原始测量。
     pub async fn export_metrics(
         &self,
         measurements: &[RecordedTelemetryMeasurement],
     ) -> Result<ExportOutcome, OtlpError> {
-        let request = metrics_request(&self.config.service_name, measurements);
-        self.send_metrics(&request).await?;
-        Ok(ExportOutcome {
-            attempted_requests: 1,
-            exported_metrics: measurements.len(),
-            ..ExportOutcome::default()
-        })
+        self.send_metrics(measurements).await.into_result()
     }
 
-    /// span 导出的 best-effort 版本：失败折叠进返回值，绝不 panic。
     pub async fn export_spans_best_effort(&self, spans: &[StoredSpan]) -> ExportOutcome {
-        match self.export_spans(spans).await {
-            Ok(outcome) => outcome,
-            Err(error) => ExportOutcome {
-                attempted_requests: 1,
-                failures: vec![error.message],
-                ..ExportOutcome::default()
-            },
-        }
+        self.send_spans(spans).await.outcome
     }
 
-    /// 发送缓冲中的全部数据；返回汇总。单个 signal 失败不影响其它 signal。
-    pub async fn flush(&self) -> ExportOutcome {
-        let (spans, logs, metrics) = {
-            let mut buffer = self
-                .buffer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                std::mem::take(&mut buffer.spans),
-                std::mem::take(&mut buffer.logs),
-                std::mem::take(&mut buffer.metrics),
+    async fn send_spans(&self, spans: &[StoredSpan]) -> BatchResult {
+        self.export_batch(OtlpSignal::Traces, spans.len(), |transport| {
+            let request = trace_request_with_resource(transport.resource.clone(), spans);
+            encode(
+                transport.config.protocol,
+                || encode_trace_body(&request),
+                || encode_trace_request(&request),
             )
-        };
-        let mut outcome = ExportOutcome::default();
-        if !spans.is_empty() {
-            match self.export_spans(&spans).await {
-                Ok(result) => outcome.merge(result),
-                Err(error) => {
-                    outcome.attempted_requests += 1;
-                    outcome.failures.push(error.message);
-                }
-            }
-        }
-        if !logs.is_empty() {
-            match self.export_logs(&logs).await {
-                Ok(result) => outcome.merge(result),
-                Err(error) => {
-                    outcome.attempted_requests += 1;
-                    outcome.failures.push(error.message);
-                }
-            }
-        }
-        if !metrics.is_empty() {
-            match self.export_metrics(&metrics).await {
-                Ok(result) => outcome.merge(result),
-                Err(error) => {
-                    outcome.attempted_requests += 1;
-                    outcome.failures.push(error.message);
-                }
-            }
-        }
+        })
+        .await
+    }
+
+    async fn send_logs(&self, logs: &[LogRecord]) -> BatchResult {
+        self.export_batch(OtlpSignal::Logs, logs.len(), |transport| {
+            let request = logs_request(transport.resource.clone(), logs);
+            encode(
+                transport.config.protocol,
+                || encode_logs_body(&request),
+                || encode_logs_request(&request),
+            )
+        })
+        .await
+    }
+
+    async fn send_metrics(&self, measurements: &[RecordedTelemetryMeasurement]) -> BatchResult {
+        self.export_batch(OtlpSignal::Metrics, measurements.len(), |transport| {
+            let request = metrics_request_with_resource(transport.resource.clone(), measurements);
+            encode(
+                transport.config.protocol,
+                || encode_metrics_body(&request),
+                || encode_metrics_request(&request),
+            )
+        })
+        .await
+    }
+
+    /// Drain a batch from each queue and send the signals concurrently.
+    pub async fn flush(&self) -> ExportOutcome {
+        let _flush = self.shared.flush_lock.lock().await;
+        let spans = self.shared.spans.take();
+        let logs = self.shared.logs.take();
+        let mut metrics = self.shared.metrics.take();
+        metrics.extend(self.drain_drop_measurements());
+
+        let (traces, metrics, logs) = tokio::join!(
+            self.send_spans(&spans),
+            self.send_metrics(&metrics),
+            self.send_logs(&logs),
+        );
+        let mut outcome = traces.outcome;
+        outcome.merge(metrics.outcome);
+        outcome.merge(logs.outcome);
         outcome
     }
 
-    /// shutdown：先 flush（失败不传播），再标记关闭。重复调用安全。
+    /// Stop taking new queue entries and flush pending records.
     pub async fn shutdown(&self) -> ExportOutcome {
-        let already_closed = {
-            let mut buffer = self
-                .buffer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let already = buffer.shutdown;
-            buffer.shutdown = true;
-            already
-        };
-        if already_closed {
+        if self.shared.closed.swap(true, Ordering::AcqRel) {
             return ExportOutcome::default();
         }
+        self.shared.spans.close();
+        self.shared.metrics.close();
+        self.shared.logs.close();
         self.flush().await
     }
 
-    async fn send_trace(&self, request: &ExportTraceServiceRequest) -> Result<(), OtlpError> {
-        match self.config.protocol {
-            OtlpProtocol::HttpJson => {
-                let body = serde_json::to_vec(request)
-                    .map_err(|error| OtlpError::transport(format!("encode OTLP JSON: {error}")))?;
-                self.post(
-                    self.config.signal_url("traces"),
-                    "application/json",
-                    body,
-                    false,
-                )
-                .await
-            }
-            OtlpProtocol::HttpProtobuf => {
-                self.post(
-                    self.config.signal_url("traces"),
-                    "application/x-protobuf",
-                    encode_trace_request(request),
-                    false,
-                )
-                .await
-            }
-            OtlpProtocol::Grpc => {
-                self.post(
-                    self.config.grpc_url("traces"),
-                    "application/grpc+proto",
-                    grpc_frame(&encode_trace_request(request)),
-                    true,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn send_logs(&self, request: &ExportLogsServiceRequest) -> Result<(), OtlpError> {
-        match self.config.protocol {
-            OtlpProtocol::HttpJson => {
-                let body = serde_json::to_vec(request)
-                    .map_err(|error| OtlpError::transport(format!("encode OTLP JSON: {error}")))?;
-                self.post(
-                    self.config.signal_url("logs"),
-                    "application/json",
-                    body,
-                    false,
-                )
-                .await
-            }
-            OtlpProtocol::HttpProtobuf => {
-                self.post(
-                    self.config.signal_url("logs"),
-                    "application/x-protobuf",
-                    encode_logs_request(request),
-                    false,
-                )
-                .await
-            }
-            OtlpProtocol::Grpc => {
-                self.post(
-                    self.config.grpc_url("logs"),
-                    "application/grpc+proto",
-                    grpc_frame(&encode_logs_request(request)),
-                    true,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn send_metrics(&self, request: &ExportMetricsServiceRequest) -> Result<(), OtlpError> {
-        match self.config.protocol {
-            OtlpProtocol::HttpJson => {
-                let body = serde_json::to_vec(request)
-                    .map_err(|error| OtlpError::transport(format!("encode OTLP JSON: {error}")))?;
-                self.post(
-                    self.config.signal_url("metrics"),
-                    "application/json",
-                    body,
-                    false,
-                )
-                .await
-            }
-            OtlpProtocol::HttpProtobuf => {
-                self.post(
-                    self.config.signal_url("metrics"),
-                    "application/x-protobuf",
-                    encode_metrics_request(request),
-                    false,
-                )
-                .await
-            }
-            OtlpProtocol::Grpc => {
-                self.post(
-                    self.config.grpc_url("metrics"),
-                    "application/grpc+proto",
-                    grpc_frame(&encode_metrics_request(request)),
-                    true,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn post(
+    async fn export_batch(
         &self,
-        url: String,
-        content_type: &str,
-        body: Vec<u8>,
-        grpc: bool,
-    ) -> Result<(), OtlpError> {
-        let mut request = self
-            .client
-            .post(&url)
+        signal: OtlpSignal,
+        count: usize,
+        body: impl FnOnce(&Transport) -> Vec<u8>,
+    ) -> BatchResult {
+        let transport = &self.shared.transports[signal as usize];
+        let mut result = BatchResult::default();
+        if count == 0 || !transport.config.enabled {
+            return result;
+        }
+
+        let mut pending = InFlight {
+            exporter: self,
+            signal,
+            count,
+        };
+        let body = body(transport);
+        let mut failure = None;
+        if body.is_empty() && transport.config.protocol == OtlpProtocol::HttpJson {
+            failure = Some(OtlpError::transport("encode OTLP JSON"));
+        } else {
+            for attempt in 0..2 {
+                result.outcome.attempted_requests += 1;
+                match self.post(&transport.config, &body).await {
+                    Ok(()) => {
+                        failure = None;
+                        break;
+                    }
+                    Err(error) => {
+                        let retry = error.retryable && attempt == 0;
+                        failure = Some(error.error);
+                        if !retry {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        pending.count = 0;
+        if let Some(mut error) = failure {
+            error.message = format!("{}: {}", signal.as_str(), error.message);
+            let description = error.to_string();
+            *lock(&self.shared.last_export_error) = Some(description.clone());
+            result.outcome.failures.push(description);
+            result.error = Some(error);
+        } else {
+            match signal {
+                OtlpSignal::Traces => result.outcome.exported_spans = count,
+                OtlpSignal::Metrics => result.outcome.exported_metrics = count,
+                OtlpSignal::Logs => result.outcome.exported_logs = count,
+            }
+        }
+        result
+    }
+
+    async fn post(&self, config: &ResolvedSignalConfig, body: &[u8]) -> Result<(), AttemptError> {
+        let content_type = match config.protocol {
+            OtlpProtocol::HttpJson => "application/json",
+            OtlpProtocol::HttpProtobuf => "application/x-protobuf",
+            OtlpProtocol::Grpc => "application/grpc+proto",
+        };
+        let grpc = config.protocol == OtlpProtocol::Grpc;
+        let client = match &self.shared.h2c {
+            Some(client) if grpc && is_cleartext(&config.endpoint) => client,
+            _ => &self.shared.client,
+        };
+        let mut request = client
+            .post(&config.endpoint)
+            .timeout(Duration::from_millis(config.timeout_ms))
             .header("content-type", content_type)
             .header("user-agent", "kiana-telemetry")
-            .body(body);
+            .body(body.to_vec());
         if grpc {
             request = request.header("te", "trailers");
         }
-        for (key, value) in &self.config.headers {
+        for (key, value) in &config.headers {
             request = request.header(key.as_str(), value.as_str());
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| OtlpError::transport(format!("{url}: {error}")))?;
+        let response = request.send().await.map_err(|error| {
+            let retryable = error.is_timeout();
+            let message = if retryable {
+                "request timeout".to_owned()
+            } else {
+                error.without_url().to_string()
+            };
+            AttemptError {
+                retryable,
+                error: OtlpError::transport(message),
+            }
+        })?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            let snippet: String = body.chars().take(512).collect();
-            return Err(OtlpError::http(status.as_u16(), snippet));
+            return Err(AttemptError {
+                retryable: status.as_u16() == 500,
+                error: OtlpError::http(
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or("collector error"),
+                ),
+            });
         }
         if grpc
             && let Some(grpc_status) = response.headers().get("grpc-status")
             && grpc_status.to_str().ok() != Some("0")
         {
-            return Err(OtlpError::transport(format!(
-                "gRPC status {}",
-                grpc_status.to_str().unwrap_or("<invalid>")
-            )));
+            return Err(AttemptError {
+                retryable: false,
+                error: OtlpError::transport(format!(
+                    "gRPC status {}",
+                    grpc_status.to_str().unwrap_or("<invalid>")
+                )),
+            });
         }
         Ok(())
     }
 }
 
-/// 构造一条 INFO 日志记录。
-pub fn log_record(
-    body: impl Into<String>,
-    attributes: Vec<super::types::KeyValue>,
-    trace_id: Option<String>,
-    span_id: Option<String>,
-) -> LogRecord {
-    let now = super::convert::now_unix_nanos().to_string();
-    LogRecord {
-        time_unix_nano: now.clone(),
-        observed_time_unix_nano: now,
-        severity_number: SeverityNumber::Info,
-        severity_text: "INFO".to_string(),
-        body: Some(AnyValue::StringValue(body.into())),
-        attributes,
-        trace_id,
-        span_id,
+fn is_cleartext(endpoint: &str) -> bool {
+    endpoint
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+}
+
+#[derive(Default)]
+struct BatchResult {
+    outcome: ExportOutcome,
+    error: Option<OtlpError>,
+}
+
+impl BatchResult {
+    fn into_result(self) -> Result<ExportOutcome, OtlpError> {
+        self.error.map_or(Ok(self.outcome), Err)
     }
+}
+
+struct AttemptError {
+    error: OtlpError,
+    retryable: bool,
+}
+
+struct InFlight<'a> {
+    exporter: &'a OtlpExporter,
+    signal: OtlpSignal,
+    count: usize,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.exporter
+                .note_dropped(self.signal, DropReason::Cancelled, self.count);
+        }
+    }
+}
+
+fn encode(
+    protocol: OtlpProtocol,
+    json: impl FnOnce() -> Vec<u8>,
+    protobuf: impl FnOnce() -> Vec<u8>,
+) -> Vec<u8> {
+    match protocol {
+        OtlpProtocol::HttpJson => json(),
+        OtlpProtocol::HttpProtobuf => protobuf(),
+        OtlpProtocol::Grpc => grpc_frame(&protobuf()),
+    }
+}
+
+fn encode_json(request: &impl Serialize) -> Vec<u8> {
+    serde_json::to_value(request)
+        .map(|value| kiana_json::js_object::stringify(&value).into_bytes())
+        .unwrap_or_default()
+}
+
+#[doc(hidden)]
+pub fn encode_trace_body(request: &ExportTraceServiceRequest) -> Vec<u8> {
+    encode_json(request)
+}
+
+#[doc(hidden)]
+pub fn encode_metrics_body(request: &ExportMetricsServiceRequest) -> Vec<u8> {
+    encode_json(request)
+}
+
+#[doc(hidden)]
+pub fn encode_logs_body(request: &ExportLogsServiceRequest) -> Vec<u8> {
+    encode_json(request)
 }
 
 #[cfg(test)]

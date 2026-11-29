@@ -284,6 +284,44 @@ impl SeverityNumber {
     }
 }
 
+mod log_severity {
+    use super::SeverityNumber;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(severity: &SeverityNumber, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_i32(severity.as_i32())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<SeverityNumber, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireSeverity {
+            Number(i32),
+            Legacy(SeverityNumber),
+        }
+
+        match WireSeverity::deserialize(deserializer)? {
+            WireSeverity::Legacy(severity) => Ok(severity),
+            WireSeverity::Number(number) => match number {
+                0 => Ok(SeverityNumber::Unspecified),
+                1 => Ok(SeverityNumber::Trace),
+                5 => Ok(SeverityNumber::Debug),
+                9 => Ok(SeverityNumber::Info),
+                13 => Ok(SeverityNumber::Warn),
+                17 => Ok(SeverityNumber::Error),
+                21 => Ok(SeverityNumber::Fatal),
+                _ => Err(serde::de::Error::custom("unsupported OTLP severity number")),
+            },
+        }
+    }
+}
+
 /// `LogRecord`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -293,6 +331,7 @@ pub struct LogRecord {
     /// 观察时间（纳秒，字符串）。
     pub observed_time_unix_nano: String,
     /// severity。
+    #[serde(with = "log_severity")]
     pub severity_number: SeverityNumber,
     /// severity 文本。
     pub severity_text: String,

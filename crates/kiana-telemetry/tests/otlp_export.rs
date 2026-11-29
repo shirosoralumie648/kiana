@@ -12,17 +12,10 @@ use kiana_telemetry::memory::RecordedTelemetryMeasurement;
 use kiana_telemetry::otel::{ExportTraceServiceRequest, OtlpConfig, OtlpExporter, OtlpProtocol};
 use kiana_telemetry::{ContentCapture, InMemoryTelemetryContext};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+mod common;
 
-struct CapturedRequest {
-    #[allow(dead_code)]
-    method: String,
-    path: String,
-    content_type: String,
-    body: Vec<u8>,
-}
+use common::collector::spawn_collector;
 
 fn attributes(pairs: &[(&str, AttributeValue)]) -> SpanAttributes {
     let mut attributes = IndexMap::new();
@@ -38,79 +31,6 @@ fn options(name: &str, attributes: SpanAttributes) -> SpanOptions {
         attributes: Some(attributes),
         links: None,
     }
-}
-
-/// 启动一个本地 collector，接收 `expected` 个请求后退出。
-async fn spawn_collector(expected: usize) -> (String, mpsc::Receiver<CapturedRequest>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind collector");
-    let address = listener.local_addr().expect("local addr");
-    let (sender, receiver) = mpsc::channel(expected.max(1));
-    tokio::spawn(async move {
-        for _ in 0..expected {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let request = read_request(&mut socket).await;
-            let _ = sender.send(request).await;
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-                )
-                .await;
-            let _ = socket.shutdown().await;
-        }
-    });
-    (format!("http://{address}"), receiver)
-}
-
-async fn read_request(socket: &mut tokio::net::TcpStream) -> CapturedRequest {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        let read = socket.read(&mut chunk).await.expect("read request");
-        assert!(read > 0, "connection closed before headers");
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(index) = find_subsequence(&buffer, b"\r\n\r\n") {
-            break index + 4;
-        }
-    };
-    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-    let mut lines = headers.lines();
-    let request_line = lines.next().unwrap_or_default();
-    let mut request_parts = request_line.split_whitespace();
-    let method = request_parts.next().unwrap_or_default().to_string();
-    let path = request_parts.next().unwrap_or_default().to_string();
-    let mut content_type = String::new();
-    let mut content_length = 0usize;
-    for line in lines {
-        if let Some((key, value)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("content-type") {
-                content_type = value.trim().to_string();
-            }
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-    let mut body = buffer[header_end..].to_vec();
-    while body.len() < content_length {
-        let read = socket.read(&mut chunk).await.expect("read body");
-        assert!(read > 0, "connection closed before body");
-        body.extend_from_slice(&chunk[..read]);
-    }
-    body.truncate(content_length);
-    CapturedRequest {
-        method,
-        path,
-        content_type,
-        body,
-    }
-}
-
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 /// 构造 root(agent) + chat + tool 三个 span，模拟一次完整会话。
@@ -338,8 +258,8 @@ async fn logs_and_metrics_are_exported_to_their_own_paths() {
     );
     assert_eq!(exported["sum"]["isMonotonic"], Value::Bool(true));
     assert_eq!(
-        exported["sum"]["dataPoints"][0]["asDouble"],
-        Value::from(42.0)
+        exported["sum"]["dataPoints"][0]["asDouble"].as_f64(),
+        Some(42.0)
     );
 }
 

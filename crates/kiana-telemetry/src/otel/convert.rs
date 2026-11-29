@@ -23,11 +23,13 @@ use crate::index::{AttributeValue, SpanAttributes, SpanStatus, StoredSpan};
 use crate::memory::RecordedTelemetryMeasurement;
 use crate::w3c::TraceId;
 
+use super::settings::OtlpSignal;
 use super::types::{
-    AggregationTemporality, AnyValue, ArrayValue, Event as OtlpEvent, ExportMetricsServiceRequest,
-    ExportTraceServiceRequest, Gauge, Histogram as OtlpHistogram, HistogramDataPoint,
-    InstrumentationScope, KeyValue, KvlistValue, Metric, NumberDataPoint, Resource,
-    ResourceMetrics, ResourceSpans, ScopeMetrics, ScopeSpans, Span, SpanKind, Status, StatusCode,
+    AggregationTemporality, AnyValue, ArrayValue, Event as OtlpEvent, ExportLogsServiceRequest,
+    ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge, Histogram as OtlpHistogram,
+    HistogramDataPoint, InstrumentationScope, KeyValue, KvlistValue, LogRecord, Metric,
+    NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs,
+    ScopeMetrics, ScopeSpans, SeverityNumber, Span, SpanKind, Status, StatusCode,
 };
 
 /// SDK scope 名。
@@ -165,23 +167,43 @@ pub fn attributes(attributes: &SpanAttributes) -> Vec<KeyValue> {
 }
 
 /// 资源属性。
-pub fn resource(service_name: &str) -> Resource {
-    Resource {
-        attributes: vec![
-            KeyValue {
-                key: "service.name".into(),
-                value: AnyValue::StringValue(service_name.to_string()),
-            },
-            KeyValue {
-                key: "telemetry.sdk.name".into(),
-                value: AnyValue::StringValue(INSTRUMENTATION_SCOPE.to_string()),
-            },
-            KeyValue {
-                key: "telemetry.sdk.language".into(),
-                value: AnyValue::StringValue("rust".into()),
-            },
-        ],
+pub fn resource(
+    service_name: &str,
+    service_version: &str,
+    environment: Option<&str>,
+    signal: OtlpSignal,
+    include_hostname: bool,
+) -> Resource {
+    let mut attributes = vec![
+        string_key_value("service.name", service_name),
+        string_key_value("service.version", service_version),
+        string_key_value("telemetry.sdk.name", INSTRUMENTATION_SCOPE),
+        string_key_value("telemetry.sdk.language", "rust"),
+    ];
+    if let Some(environment) = environment {
+        attributes.push(string_key_value("deployment.environment", environment));
     }
+    if signal == OtlpSignal::Logs && include_hostname {
+        let hostname = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                #[cfg(unix)]
+                {
+                    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+                        .ok()?;
+                    (!hostname.trim().is_empty()).then(|| hostname.trim().to_owned())
+                }
+                #[cfg(not(unix))]
+                None
+            });
+        if let Some(hostname) = hostname {
+            attributes.push(string_key_value("host.name", hostname));
+        }
+    }
+    Resource { attributes }
 }
 
 fn scope() -> InstrumentationScope {
@@ -239,9 +261,25 @@ pub fn span(stored: &StoredSpan) -> Span {
 
 /// 一组 `StoredSpan` → `ExportTraceServiceRequest`（一个 resource/scope）。
 pub fn trace_request(service_name: &str, spans: &[StoredSpan]) -> ExportTraceServiceRequest {
+    trace_request_with_resource(
+        resource(
+            service_name,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            OtlpSignal::Traces,
+            false,
+        ),
+        spans,
+    )
+}
+
+pub(super) fn trace_request_with_resource(
+    resource: Resource,
+    spans: &[StoredSpan],
+) -> ExportTraceServiceRequest {
     ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
-            resource: Some(resource(service_name)),
+            resource: Some(resource),
             scope_spans: vec![ScopeSpans {
                 scope: Some(scope()),
                 spans: spans.iter().map(span).collect(),
@@ -287,6 +325,22 @@ fn histogram_point(measurement: &RecordedTelemetryMeasurement) -> HistogramDataP
 /// `Histogram`。测量本身没有时间戳，数据点时间取导出时刻的 UNIX 纳秒。
 pub fn metrics_request(
     service_name: &str,
+    measurements: &[RecordedTelemetryMeasurement],
+) -> ExportMetricsServiceRequest {
+    metrics_request_with_resource(
+        resource(
+            service_name,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            OtlpSignal::Metrics,
+            false,
+        ),
+        measurements,
+    )
+}
+
+pub(super) fn metrics_request_with_resource(
+    resource: Resource,
     measurements: &[RecordedTelemetryMeasurement],
 ) -> ExportMetricsServiceRequest {
     #[derive(Default)]
@@ -356,13 +410,64 @@ pub fn metrics_request(
 
     ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {
-            resource: Some(resource(service_name)),
+            resource: Some(resource),
             scope_metrics: vec![ScopeMetrics {
                 scope: Some(scope()),
                 metrics,
             }],
         }],
     }
+}
+
+pub(super) fn logs_request(resource: Resource, logs: &[LogRecord]) -> ExportLogsServiceRequest {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(resource),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(scope()),
+                log_records: logs.to_vec(),
+            }],
+        }],
+    }
+}
+
+/// Creates a log record with an optional body and trace correlation.
+pub fn log_record_with_severity(
+    severity: SeverityNumber,
+    severity_text: &str,
+    body: Option<String>,
+    attributes: Vec<KeyValue>,
+    trace_id: Option<String>,
+    span_id: Option<String>,
+) -> LogRecord {
+    let now = now_unix_nanos().to_string();
+    LogRecord {
+        time_unix_nano: now.clone(),
+        observed_time_unix_nano: now,
+        severity_number: severity,
+        severity_text: severity_text.to_owned(),
+        body: body.map(AnyValue::StringValue),
+        attributes,
+        trace_id,
+        span_id,
+    }
+}
+
+/// Creates an INFO log record from explicitly supplied content.
+pub fn log_record(
+    body: impl Into<String>,
+    attributes: Vec<KeyValue>,
+    trace_id: Option<String>,
+    span_id: Option<String>,
+) -> LogRecord {
+    log_record_with_severity(
+        SeverityNumber::Info,
+        "INFO",
+        Some(body.into()),
+        attributes,
+        trace_id,
+        span_id,
+    )
 }
 
 /// 构造一个字符串属性（供 session/log helper 使用）。

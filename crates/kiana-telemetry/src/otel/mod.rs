@@ -15,14 +15,22 @@
 pub mod convert;
 pub mod exporter;
 pub mod proto;
+pub mod settings;
 pub mod types;
 
 pub use convert::{
     INSTRUMENTATION_SCOPE, attribute_value, attributes, derive_span_id, derive_trace_id,
-    double_key_value, gauge_metric, int_key_value, kvlist_key_value, metrics_request,
-    now_unix_nanos, resource, span, string_key_value, trace_request,
+    double_key_value, gauge_metric, int_key_value, kvlist_key_value, log_record,
+    log_record_with_severity, metrics_request, now_unix_nanos, resource, span, string_key_value,
+    trace_request,
 };
-pub use exporter::{ExportOutcome, OtlpConfig, OtlpError, OtlpExporter, OtlpProtocol, log_record};
+pub use exporter::{ExportOutcome, OtlpConfig, OtlpError, OtlpExporter};
+#[doc(hidden)]
+pub use exporter::{encode_logs_body, encode_metrics_body, encode_trace_body};
+pub use settings::{
+    OtlpProtocol, OtlpSignal, OtlpSignalConfig, ResolvedSignalConfig, TelemetrySettings,
+    resolve_signal,
+};
 pub use types::{
     AggregationTemporality, AnyValue, ArrayValue, Event, ExportLogsServiceRequest,
     ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge, Histogram, HistogramDataPoint,

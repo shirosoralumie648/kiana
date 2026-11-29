@@ -1,48 +1,60 @@
 //! 内容捕获开关（GenAI 语义约定）。
 //!
-//! Prompt、tool 参数/结果默认**不记录**：遥测是诊断，不应把用户内容写进 trace/log。
-//! 只有显式设置
-//!
-//! ```text
-//! OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
-//! ```
-//!
-//! 才允许捕获。变量值大小写不敏感，只有 `true`（去掉首尾空白）打开；其它值、
-//! 空串、未设置一律关闭。这与 OpenTelemetry GenAI 语义约定的环境变量一致。
-//!
-//! `ContentCapture` 是纯值类型，调用方可以在启动时解析一次并传给 `SessionTelemetry`；
-//! 测试也可以构造 `ContentCapture::enabled()` 而不改进程环境。
+//! Content stays out of telemetry by default. The legacy GenAI environment
+//! variable takes precedence over settings when present.
+
+use crate::index::{AttributeValue, SpanAttributes};
 
 /// 内容捕获环境变量名。
 pub const CAPTURE_MESSAGE_CONTENT_ENV: &str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT";
 
 /// 内容捕获开关。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub const DEFAULT_CONTENT_CAPTURE_MAX_CHARS: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentCapture {
     enabled: bool,
+    max_chars: usize,
+}
+
+impl Default for ContentCapture {
+    fn default() -> Self {
+        Self::disabled()
+    }
 }
 
 impl ContentCapture {
-    /// 默认关闭。
     pub fn disabled() -> Self {
-        ContentCapture { enabled: false }
+        Self::from_settings(false, DEFAULT_CONTENT_CAPTURE_MAX_CHARS, None)
     }
 
-    /// 显式打开。
     pub fn enabled() -> Self {
-        ContentCapture { enabled: true }
+        Self::from_settings(true, DEFAULT_CONTENT_CAPTURE_MAX_CHARS, None)
     }
 
-    /// 从环境变量解析。
     pub fn from_env() -> Self {
-        ContentCapture::from_value(std::env::var(CAPTURE_MESSAGE_CONTENT_ENV).ok().as_deref())
+        Self::from_value(std::env::var(CAPTURE_MESSAGE_CONTENT_ENV).ok().as_deref())
     }
 
-    /// 从字符串值解析（`true` 大小写不敏感；其它值关闭）。
     pub fn from_value(value: Option<&str>) -> Self {
-        match value {
-            Some(value) if value.trim().eq_ignore_ascii_case("true") => ContentCapture::enabled(),
-            _ => ContentCapture::disabled(),
+        Self::from_settings(false, DEFAULT_CONTENT_CAPTURE_MAX_CHARS, value)
+    }
+
+    pub fn from_settings(enabled: bool, max_chars: usize, legacy_env: Option<&str>) -> Self {
+        Self {
+            enabled: legacy_env.map_or(enabled, |value| value.trim().eq_ignore_ascii_case("true")),
+            max_chars,
+        }
+    }
+
+    /// Captures at most the configured number of Unicode scalar values.
+    pub fn capture(self, value: &str) -> Option<(&str, bool)> {
+        if !self.enabled {
+            return None;
+        }
+        match value.char_indices().nth(self.max_chars) {
+            Some((end, _)) => Some((&value[..end], true)),
+            None => Some((value, false)),
         }
     }
 
@@ -51,18 +63,63 @@ impl ContentCapture {
         self.enabled
     }
 
-    /// 开启时返回内容本身，关闭时返回 `None`。
-    pub fn maybe(self, value: &str) -> Option<&str> {
-        if self.enabled { Some(value) } else { None }
+    /// Apply the capture policy to known message, tool, and file content attributes.
+    pub fn filter_attributes(self, attributes: &mut SpanAttributes) {
+        let mut truncated = false;
+        attributes.retain(|key, value| {
+            if !matches!(
+                key.as_str(),
+                "gen_ai.input.messages"
+                    | "gen_ai.output.messages"
+                    | "gen_ai.tool.call.arguments"
+                    | "gen_ai.tool.call.result"
+                    | "kiana.file.content"
+            ) {
+                return true;
+            }
+            if !self.enabled {
+                return false;
+            }
+            match value {
+                AttributeValue::String(content) => {
+                    if let Some((prefix, true)) = self.capture(content) {
+                        let end = prefix.len();
+                        content.truncate(end);
+                        truncated = true;
+                    }
+                }
+                AttributeValue::StringArray(contents) => {
+                    let mut remaining = self.max_chars;
+                    contents.retain_mut(|content| {
+                        if remaining == 0 {
+                            truncated = true;
+                            return false;
+                        }
+                        if let Some((end, _)) = content.char_indices().nth(remaining) {
+                            content.truncate(end);
+                            truncated = true;
+                            remaining = 0;
+                        } else {
+                            remaining -= content.chars().count();
+                        }
+                        true
+                    });
+                }
+                _ => return false,
+            }
+            true
+        });
+        if truncated {
+            attributes.insert("truncated".into(), AttributeValue::Boolean(true));
+        }
     }
 
-    /// 开启时返回内容的克隆，关闭时返回 `None`。
+    pub fn maybe(self, value: &str) -> Option<&str> {
+        self.capture(value).map(|(content, _)| content)
+    }
+
     pub fn maybe_string(self, value: &str) -> Option<String> {
-        if self.enabled {
-            Some(value.to_string())
-        } else {
-            None
-        }
+        self.maybe(value).map(str::to_owned)
     }
 }
 

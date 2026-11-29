@@ -34,8 +34,12 @@
 use std::sync::{Arc, Mutex};
 
 use kiana_ai::types::Usage;
+use kiana_telemetry::metrics::DropReason;
 use kiana_telemetry::names;
-use kiana_telemetry::otel::{ExportOutcome, LogRecord, OtlpExporter, SeverityNumber};
+use kiana_telemetry::otel::{
+    ExportOutcome, LogRecord, OtlpExporter, OtlpSignal, SeverityNumber, derive_span_id,
+    derive_trace_id, log_record_with_severity,
+};
 use kiana_telemetry::{
     AttributeValue, ContentCapture, InMemoryTelemetryContext, SpanAttributes, SpanOptions,
     SpanStatus, StatusError, TelemetryContext, TelemetryContextExt, TelemetryError,
@@ -43,6 +47,7 @@ use kiana_telemetry::{
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::run_collector::ToolStatus;
 
@@ -278,14 +283,16 @@ pub struct SessionTelemetry {
     memory: Option<Arc<InMemoryTelemetryContext>>,
     exporter: Option<Arc<OtlpExporter>>,
     capture: ContentCapture,
+    capture_overridden: bool,
+    export_lock: tokio::sync::Mutex<()>,
     /// 当前 agent run 的根 span（chat/tool/turn 等子 span 的父上下文）。
     active_root: Mutex<Option<Arc<dyn TelemetrySpan>>>,
     /// 当前 turn 的 span（优先于根 span 作为父上下文）。
     active_turn: Mutex<Option<Arc<dyn TelemetrySpan>>>,
     /// 当前 run 的 W3C trace context（bash `TRACEPARENT`、日志关联）。
     trace_context: Mutex<Option<kiana_telemetry::w3c::TraceContext>>,
-    /// 待导出的日志记录（flush 时交给 exporter）。
-    logs: Mutex<Vec<LogRecord>>,
+    /// Shares the default memory context or buffers logs for a custom context.
+    log_buffer: InMemoryTelemetryContext,
 }
 
 impl std::fmt::Debug for SessionTelemetry {
@@ -310,13 +317,15 @@ impl SessionTelemetry {
         let memory = Arc::new(InMemoryTelemetryContext::new());
         SessionTelemetry {
             context: memory.clone(),
-            memory: Some(memory),
+            memory: Some(memory.clone()),
             exporter: None,
             capture: ContentCapture::from_env(),
+            capture_overridden: false,
+            export_lock: tokio::sync::Mutex::new(()),
             active_root: Mutex::new(None),
             active_turn: Mutex::new(None),
             trace_context: Mutex::new(None),
-            logs: Mutex::new(Vec::new()),
+            log_buffer: memory.as_ref().clone(),
         }
     }
 
@@ -327,21 +336,28 @@ impl SessionTelemetry {
             memory: None,
             exporter: None,
             capture: ContentCapture::from_env(),
+            capture_overridden: false,
+            export_lock: tokio::sync::Mutex::new(()),
             active_root: Mutex::new(None),
             active_turn: Mutex::new(None),
             trace_context: Mutex::new(None),
-            logs: Mutex::new(Vec::new()),
+            log_buffer: InMemoryTelemetryContext::new(),
         }
     }
 
     /// 设置内容捕获（测试或显式开启）。
     pub fn with_capture(mut self, capture: ContentCapture) -> Self {
         self.capture = capture;
+        self.capture_overridden = true;
         self
     }
 
     /// 设置 OTLP 导出器；`flush` 时使用。
     pub fn with_exporter(mut self, exporter: Arc<OtlpExporter>) -> Self {
+        if !self.capture_overridden {
+            self.capture = exporter.content_capture();
+        }
+        self.log_buffer.bind_exporter(exporter.clone());
         self.exporter = Some(exporter);
         self
     }
@@ -388,8 +404,13 @@ impl SessionTelemetry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let id = span.span().span_context_id();
-        let derived = kiana_telemetry::w3c::TraceId::from_hex(&id.trace_id)
-            .zip(kiana_telemetry::w3c::SpanId::from_hex(&id.span_id));
+        let derived = if id.trace_id.is_empty() || id.span_id.is_empty() {
+            None
+        } else {
+            kiana_telemetry::w3c::TraceId::from_hex(&derive_trace_id(&id.trace_id)).zip(
+                kiana_telemetry::w3c::SpanId::from_hex(&derive_span_id(&id.span_id)),
+            )
+        };
         *self
             .trace_context
             .lock()
@@ -403,8 +424,6 @@ impl SessionTelemetry {
                 },
                 tracestate: None,
             },
-            // 内存适配器的 span id 不是 W3C hex：生成独立 root，仍保证同一次 run 内
-            // 所有 bash 子进程共享同一个 trace id。
             None => kiana_telemetry::w3c::TraceContext::new_root(),
         });
         Ok(span)
@@ -449,8 +468,7 @@ impl SessionTelemetry {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    /// 当前 trace 的 W3C 父上下文（根 span 的 trace/span id 能表示为标准 hex 时使用，
-    /// 否则回落到独立生成的 root；bash 的 `TRACEPARENT` 与日志关联都用它）。
+    /// W3C context for the run root, using the same IDs as its exported span.
     pub fn current_trace_context(&self) -> Option<kiana_telemetry::w3c::TraceContext> {
         self.trace_context
             .lock()
@@ -500,49 +518,45 @@ impl SessionTelemetry {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    /// 追加一条结构化日志；`flush()` 时随 traces/metrics 一起导出。
-    ///
-    /// 日志带上当前 trace/span id（可从 `current_trace_context` 推导）；缓冲上限 1024，
-    /// 超出时丢弃最旧记录，避免长会话常驻内存无界增长。
+    /// Record a structured log with the current turn or run span as its parent.
     pub fn record_log(
         &self,
         severity: SeverityNumber,
         severity_text: &str,
         body: impl Into<String>,
-        attributes: SpanAttributes,
+        mut attributes: SpanAttributes,
     ) {
-        let trace = self.current_trace_context();
-        let record = {
-            let mut record = kiana_telemetry::otel::log_record(
-                body,
-                kiana_telemetry::otel::attributes(&attributes),
-                trace
-                    .as_ref()
-                    .map(|trace| trace.traceparent.trace_id.to_hex()),
-                trace
-                    .as_ref()
-                    .map(|trace| trace.traceparent.span_id.to_hex()),
-            );
-            record.severity_number = severity;
-            record.severity_text = severity_text.to_string();
-            record
-        };
-        let mut logs = self
-            .logs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if logs.len() >= 1024 {
-            logs.remove(0);
-        }
-        logs.push(record);
+        let parent = self.active_parent().map(|span| span.span_context_id());
+        let trace_id = parent
+            .as_ref()
+            .filter(|id| !id.trace_id.is_empty())
+            .map(|id| derive_trace_id(&id.trace_id));
+        let span_id = parent
+            .as_ref()
+            .filter(|id| !id.span_id.is_empty())
+            .map(|id| derive_span_id(&id.span_id));
+        self.capture.filter_attributes(&mut attributes);
+        let body = self.capture.is_enabled().then(|| {
+            let mut body = body.into();
+            if let Some((prefix, true)) = self.capture.capture(&body) {
+                body.truncate(prefix.len());
+                attributes.insert("truncated".into(), AttributeValue::Boolean(true));
+            }
+            body
+        });
+        self.log_buffer.record_log(log_record_with_severity(
+            severity,
+            severity_text,
+            body,
+            kiana_telemetry::otel::attributes(&attributes),
+            trace_id,
+            span_id,
+        ));
     }
 
-    /// 当前缓冲的日志（诊断/测试）。
+    /// Snapshot the pending logs for diagnostics.
     pub fn recorded_logs(&self) -> Vec<LogRecord> {
-        self.logs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.log_buffer.get_logs()
     }
 
     fn metrics(&self) -> Option<Arc<dyn TelemetryMetrics>> {
@@ -949,17 +963,18 @@ impl SessionTelemetry {
             return;
         }
         let mut attributes = SpanAttributes::new();
-        if let Some(prompt) = prompt {
-            attributes.insert(
-                "gen_ai.input.messages".into(),
-                AttributeValue::String(prompt.to_string()),
-            );
-        }
-        if let Some(tool_arguments) = tool_arguments {
-            attributes.insert(
-                "gen_ai.tool.call.arguments".into(),
-                AttributeValue::String(tool_arguments.to_string()),
-            );
+        for (key, content) in [
+            ("gen_ai.input.messages", prompt),
+            ("gen_ai.tool.call.arguments", tool_arguments),
+        ] {
+            if let Some((content, truncated)) =
+                content.and_then(|value| self.capture.capture(value))
+            {
+                attributes.insert(key.into(), AttributeValue::String(content.to_owned()));
+                if truncated {
+                    attributes.insert("truncated".into(), AttributeValue::Boolean(true));
+                }
+            }
         }
         if !attributes.is_empty() {
             span.span().set_attributes(attributes);
@@ -987,33 +1002,74 @@ impl SessionTelemetry {
             .collect()
     }
 
-    /// 把内部记录交给 exporter 并 flush。没有 exporter 时是 no-op。
+    /// Drain pending telemetry into the exporter and flush it.
     pub async fn flush(&self) -> ExportOutcome {
         let Some(exporter) = &self.exporter else {
             return ExportOutcome::default();
         };
-        let spans = self.recorded_spans().await;
-        if !spans.is_empty() {
-            exporter.enqueue_spans(spans);
-        }
-        // 指标在内存 TelemetryMetrics 里累积；flush 时转交 exporter，否则 /v1/metrics 永远
-        // 没有数据。日志同理（record_log 缓冲）。
+        let _flush = self.export_lock.lock().await;
         if let Some(memory) = &self.memory {
-            let metrics = memory.get_metrics();
-            if !metrics.is_empty() {
-                exporter.enqueue_metrics(metrics);
+            for mut span in memory.drain_spans() {
+                self.capture.filter_attributes(&mut span.attributes);
+                for event in &mut span.events {
+                    self.capture.filter_attributes(&mut event.attributes);
+                }
+                for link in &mut span.links {
+                    if let Some(attributes) = &mut link.attributes {
+                        self.capture.filter_attributes(attributes);
+                    }
+                }
+                exporter.try_enqueue_span(span);
+            }
+            exporter.enqueue_metrics(memory.drain_metrics());
+        }
+        exporter.enqueue_logs(self.log_buffer.drain_logs());
+        exporter.flush().await
+    }
+
+    #[doc(hidden)]
+    pub async fn export_tick(&self) {
+        self.flush().await;
+    }
+
+    /// Drive periodic exports on the caller's runtime until cancellation.
+    /// The first tick runs after one full configured interval.
+    pub async fn run_export_loop(&self, cancellation: &CancellationToken) {
+        let Some(exporter) = &self.exporter else {
+            return;
+        };
+        let period = exporter.export_interval();
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break,
+                _ = async {
+                    interval.tick().await;
+                    self.export_tick().await;
+                } => {}
             }
         }
-        let logs = std::mem::take(
-            &mut *self
-                .logs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        if !logs.is_empty() {
-            exporter.enqueue_logs(logs);
+
+        if let Some(memory) = &self.memory {
+            exporter.note_dropped(
+                OtlpSignal::Traces,
+                DropReason::Cancelled,
+                memory.drain_spans().len(),
+            );
+            exporter.note_dropped(
+                OtlpSignal::Metrics,
+                DropReason::Cancelled,
+                memory.drain_metrics().len(),
+            );
         }
-        exporter.flush().await
+        exporter.note_dropped(
+            OtlpSignal::Logs,
+            DropReason::Cancelled,
+            self.log_buffer.drain_logs().len(),
+        );
+        exporter.discard_pending();
     }
 }
 
@@ -1183,6 +1239,163 @@ mod tests {
         let telemetry = SessionTelemetry::new();
         let outcome = telemetry.flush().await;
         assert_eq!(outcome, ExportOutcome::default());
+    }
+
+    #[tokio::test]
+    async fn drain_flush_consumes_all_signals_once() {
+        let exporter = Arc::new(
+            OtlpExporter::from_settings_with_env(
+                &kiana_telemetry::otel::TelemetrySettings::default(),
+                |key| (key == "OTEL_EXPORTER_OTLP_HEADERS").then(|| "invalid header=value".into()),
+            )
+            .unwrap(),
+        );
+        let telemetry = SessionTelemetry::new().with_exporter(exporter);
+        let root = telemetry.begin_agent_run("test").await.unwrap();
+        telemetry.record_counter(names::SESSION_TURNS, 1.0, SpanAttributes::new());
+        telemetry.record_log(
+            SeverityNumber::Info,
+            "INFO",
+            "private body",
+            SpanAttributes::new(),
+        );
+        let logs = telemetry.recorded_logs();
+        assert!(logs[0].body.is_none());
+        assert_eq!(
+            logs[0].trace_id,
+            telemetry
+                .current_trace_context()
+                .map(|ctx| ctx.traceparent.trace_id.to_hex())
+        );
+        assert_eq!(
+            logs[0].span_id,
+            telemetry
+                .current_trace_context()
+                .map(|ctx| ctx.traceparent.span_id.to_hex())
+        );
+
+        // The first tick consumes metrics/logs while the root is still open.
+        assert_eq!(telemetry.flush().await.attempted_requests, 2);
+        assert!(telemetry.memory().unwrap().get_metrics().is_empty());
+        assert!(telemetry.recorded_logs().is_empty());
+        root.finish().await;
+        assert_eq!(telemetry.recorded_spans().await.len(), 1);
+        telemetry.export_tick().await;
+        assert!(telemetry.recorded_spans().await.is_empty());
+        assert_eq!(telemetry.flush().await.attempted_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_loop_discards_pending_records_on_local_set() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let exporter = Arc::new(
+                    OtlpExporter::from_settings_with_env(
+                        &kiana_telemetry::otel::TelemetrySettings::default(),
+                        |_| None,
+                    )
+                    .unwrap(),
+                );
+                let telemetry =
+                    std::rc::Rc::new(SessionTelemetry::new().with_exporter(exporter.clone()));
+                let root = telemetry.begin_agent_run("cancel-test").await.unwrap();
+                root.finish().await;
+                telemetry.record_log(
+                    SeverityNumber::Warn,
+                    "WARN",
+                    "pending",
+                    SpanAttributes::new(),
+                );
+                telemetry.record_counter(names::SESSION_TURNS, 1.0, SpanAttributes::new());
+                let cancellation = CancellationToken::new();
+                let runner = tokio::task::spawn_local({
+                    let telemetry = telemetry.clone();
+                    let cancellation = cancellation.clone();
+                    async move { telemetry.run_export_loop(&cancellation).await }
+                });
+                tokio::task::yield_now().await;
+                cancellation.cancel();
+                tokio::time::timeout(std::time::Duration::from_secs(2), runner)
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                for signal in OtlpSignal::ALL {
+                    assert_eq!(exporter.dropped_count(signal, DropReason::Cancelled), 1);
+                }
+                assert_eq!(exporter.last_export_error(), None);
+                assert_eq!(exporter.buffered(), (0, 0, 0));
+                assert!(telemetry.recorded_spans().await.is_empty());
+                assert!(telemetry.memory().unwrap().get_metrics().is_empty());
+                assert!(telemetry.recorded_logs().is_empty());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interval_fires_at_configured_period() {
+        let settings = kiana_telemetry::otel::TelemetrySettings {
+            export_interval_ms: 1_000,
+            ..Default::default()
+        };
+        let exporter = Arc::new(
+            OtlpExporter::from_settings_with_env(&settings, |key| {
+                (key == "OTEL_EXPORTER_OTLP_HEADERS").then(|| "invalid header=value".into())
+            })
+            .unwrap(),
+        );
+        let telemetry = Arc::new(SessionTelemetry::new().with_exporter(exporter));
+        telemetry.record_counter(names::SESSION_TURNS, 1.0, SpanAttributes::new());
+        let cancellation = CancellationToken::new();
+        let runner = tokio::spawn({
+            let telemetry = telemetry.clone();
+            let cancellation = cancellation.clone();
+            async move { telemetry.run_export_loop(&cancellation).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(999)).await;
+        assert_eq!(telemetry.memory().unwrap().get_metrics().len(), 1);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(telemetry.memory().unwrap().get_metrics().is_empty());
+        cancellation.cancel();
+        runner.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_capture_truncates_spans_and_logs() {
+        let telemetry =
+            SessionTelemetry::new().with_capture(ContentCapture::from_settings(true, 2, None));
+        let root = telemetry.begin_agent_run("capture-test").await.unwrap();
+        telemetry.set_content_attributes(&root, Some("🦀🐙🐚"), Some("abcd"));
+        telemetry.record_log(
+            SeverityNumber::Error,
+            "ERROR",
+            "🦀🐙🐚",
+            SpanAttributes::new(),
+        );
+        root.finish().await;
+        let spans = telemetry.recorded_spans().await;
+        assert_eq!(
+            spans[0].attributes["gen_ai.input.messages"],
+            AttributeValue::String("🦀🐙".into())
+        );
+        assert_eq!(
+            spans[0].attributes["gen_ai.tool.call.arguments"],
+            AttributeValue::String("ab".into())
+        );
+        assert_eq!(
+            spans[0].attributes["truncated"],
+            AttributeValue::Boolean(true)
+        );
+        let logs = telemetry.recorded_logs();
+        assert_eq!(
+            logs[0].body,
+            Some(kiana_telemetry::otel::AnyValue::StringValue("🦀🐙".into()))
+        );
+        assert_eq!(logs[0].severity_number.as_i32(), 17);
+        assert!(logs[0].attributes.iter().any(|kv| kv.key == "truncated"
+            && kv.value == kiana_telemetry::otel::AnyValue::BoolValue(true)));
     }
 
     #[test]

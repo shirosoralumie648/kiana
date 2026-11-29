@@ -1,0 +1,5 @@
+---
+source: crates/kiana-telemetry/tests/otlp_json_stability.rs
+expression: logs
+---
+{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"wp19-test"}},{"key":"service.version","value":{"stringValue":"0.1.0"}},{"key":"telemetry.sdk.name","value":{"stringValue":"kiana-telemetry"}},{"key":"telemetry.sdk.language","value":{"stringValue":"rust"}}]},"scopeLogs":[{"scope":{"name":"kiana-telemetry"},"logRecords":[{"timeUnixNano":"1700000000000001000","observedTimeUnixNano":"1700000000000001000","severityNumber":13,"severityText":"WARN","body":{"stringValue":"line 1\nline 2"},"attributes":[],"traceId":"0123456789abcdef0123456789abcdef","spanId":"0123456789abcdef"}]}]}]}
