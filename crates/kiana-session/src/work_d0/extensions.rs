@@ -1,7 +1,7 @@
 //! WP-D0 扩展从宿主取得只读快照，返回投影或提案。宿主持有账本写入权，负责校验并提交提案。
 //! 需要编码时，先将这些类型映射为 JSON 值，再使用 [`super::types::canonical_json_string`]。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::types::{
@@ -96,7 +96,7 @@ pub trait FailureProbe {
 }
 
 /// Work 内稳定的步骤身份。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StepId(pub String);
 

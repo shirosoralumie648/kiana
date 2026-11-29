@@ -248,6 +248,10 @@ use helpers::{
 mod provider_config;
 pub use provider_config::ExportThemeOptions;
 
+pub mod external_permission;
+pub use external_permission::{
+    ExternalPermissionError, ExternalPermissionFuture, ExternalPermissionHandler,
+};
 mod replaced_context;
 pub mod sandbox_config;
 use sandbox_config::{
