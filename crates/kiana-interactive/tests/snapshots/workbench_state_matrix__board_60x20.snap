@@ -1,0 +1,14 @@
+---
+source: crates/kiana-interactive/tests/workbench_state_matrix.rs
+assertion_line: 178
+expression: text
+---
+Workbench
+Focus · w_01
+Inbox · 0 unread
+Focus · [Timeline] · Context · Inbox
+Timeline
+L1 Run        │ L2 Receipt    │ L3 Gate       │ L4 Work
+Not generated │ Not generated │ Unverified /  │ Running
+· Running     │ · No receipt  │ StaySubmitted │
+Timeline cursor · e_00

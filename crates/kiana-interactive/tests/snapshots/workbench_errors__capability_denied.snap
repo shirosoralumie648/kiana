@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/workbench_errors.rs
+assertion_line: 74
+expression: rendered
+---
+error · capability_denied · error_code.e_capability_denied
+Action · action.request_access · auth.status
+Trace ID · tr_123

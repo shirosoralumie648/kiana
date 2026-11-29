@@ -1,0 +1,10 @@
+---
+source: crates/kiana-interactive/tests/workbench_errors.rs
+assertion_line: 74
+expression: rendered
+---
+error · rate_limited · error_code.e_rate_limited
+Details · 1000
+Retry after 1000 ms
+Action · action.retry · retry
+Trace ID · tr_123

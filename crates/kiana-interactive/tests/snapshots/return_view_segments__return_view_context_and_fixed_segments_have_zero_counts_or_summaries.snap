@@ -1,0 +1,18 @@
+---
+source: crates/kiana-interactive/tests/return_view_segments.rs
+assertion_line: 146
+expression: rendered
+---
+Return to work-2
+Objective · Ship change
+Last decision · d-9 · retest
+① Unseen receipts
+r-10 · Partial
+r-4 · Failed
+② Acceptance obligations
+Unverified / StaySubmitted · EnvironmentDrift · acceptance.update_test smoke-suite
+③ Environment diff
+e-1 · Stale · Observed tree-v1 · Source tree-v2
+e-2 · Missing · Observed refs-v1 · Source refs-v3
+④ Stale facts
+f-4 · v2 · Historical · Review required

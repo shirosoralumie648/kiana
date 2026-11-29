@@ -1,0 +1,9 @@
+---
+source: crates/kiana-interactive/tests/workbench_errors.rs
+assertion_line: 74
+expression: rendered
+---
+error · unsupported_schema · error_code.e_unsupported_schema
+Action · action.check_protocol · hello
+Docs · https://example.test/protocol
+Trace ID · tr_123

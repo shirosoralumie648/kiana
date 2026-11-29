@@ -1,0 +1,8 @@
+---
+source: crates/kiana-interactive/tests/workbench_errors.rs
+assertion_line: 74
+expression: rendered
+---
+error · resync_required · error_code.e_resync_required
+Action · action.reload_snapshot · foreground.snapshot
+Trace ID · tr_123

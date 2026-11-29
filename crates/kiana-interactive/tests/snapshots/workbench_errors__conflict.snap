@@ -1,0 +1,9 @@
+---
+source: crates/kiana-interactive/tests/workbench_errors.rs
+assertion_line: 74
+expression: rendered
+---
+conflict · focus_epoch_mismatch · error_code.e_conflict
+Details · {"work_uid":"w_1","focus_epoch":9,"owner_client_id":"tui-02"}
+Action · action.view_current · /work status
+Trace ID · tr_123
