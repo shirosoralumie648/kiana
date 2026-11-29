@@ -953,6 +953,7 @@ impl Core {
         };
         self.report_permission_denial(request, "external-permission", &reason);
         if interrupt {
+            lock(&self.invocation).permission_interrupted = true;
             self.request_abort();
         }
         Some(self.permission_denied_message(request, reason).await)

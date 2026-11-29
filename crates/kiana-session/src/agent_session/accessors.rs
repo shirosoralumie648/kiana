@@ -36,6 +36,14 @@ impl AgentSession {
         lock(&self.core.invocation).permission_denials.clone()
     }
 
+    pub fn permission_interrupted(&self) -> bool {
+        lock(&self.core.invocation).permission_interrupted
+    }
+
+    pub fn last_invocation_stop_reason(&self) -> Option<StopReason> {
+        lock(&self.core.invocation).last_stop_reason
+    }
+
     pub fn set_external_permission_handler(
         &self,
         handler: Option<Arc<dyn ExternalPermissionHandler>>,

@@ -675,6 +675,7 @@ impl Core {
                 ids.insert(message_key(&final_message), entry_id);
             }
             if let Some(assistant) = as_assistant(&final_message) {
+                lock(&self.invocation).last_stop_reason = Some(assistant.stop_reason);
                 *lock(&self.last_assistant_message) = Some(assistant.clone());
                 if assistant.stop_reason != StopReason::Error
                     && assistant.stop_reason != StopReason::Length

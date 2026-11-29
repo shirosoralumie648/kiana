@@ -174,6 +174,12 @@ impl StreamInput<'_> {
         }
     }
 
+    fn abort_permissions(&self) {
+        if let Some(control) = &self.stdio_control {
+            control.abort_pending();
+        }
+    }
+
     fn close(&self) {
         self.input_closed.cancel();
         self.cancel_permissions();
@@ -309,7 +315,7 @@ fn abort_prompt(run: &PrintRun, input: &StreamInput<'_>, interrupt: &Cancellatio
     if !interrupt.is_cancelled() {
         interrupt.cancel();
         run.session().request_abort();
-        input.cancel_permissions();
+        input.abort_permissions();
     }
 }
 

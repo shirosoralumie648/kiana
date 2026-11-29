@@ -24,6 +24,8 @@ pub const STRUCTURED_OUTPUT_MAX_RETRIES_ERROR: &str =
 #[derive(Default)]
 pub(super) struct InvocationState {
     pub(super) permission_denials: Vec<PermissionDenial>,
+    pub(super) permission_interrupted: bool,
+    pub(super) last_stop_reason: Option<StopReason>,
     pub(super) structured_output: Option<JsonValue>,
     pub(super) invalid_attempts: u32,
 }

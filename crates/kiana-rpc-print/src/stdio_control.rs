@@ -55,10 +55,29 @@ impl StdioControl {
         drop(sender);
     }
 
+    fn remove_pending(&self, request_id: &str) -> bool {
+        self.inner
+            .pending
+            .lock()
+            .unwrap()
+            .remove(request_id)
+            .is_some()
+    }
+
     /// 输入结束时唤醒所有正在等待宿主审批的调用。
     pub fn cancel_all(&self) {
         let pending = std::mem::take(&mut *self.inner.pending.lock().unwrap());
         drop(pending);
+    }
+
+    /// 会话中断时取消所有挂起审批，并为每条请求精确发送一次 `control_cancel_request`。
+    pub fn abort_pending(&self) {
+        let pending = std::mem::take(&mut *self.inner.pending.lock().unwrap());
+        for (request_id, sender) in pending {
+            drop(sender);
+            let line = ControlCancelRequest { request_id }.to_json_line();
+            let _ = (self.inner.write_line)(line);
+        }
     }
 
     pub fn send_control_response(&self, response: &ControlResponse) -> io::Result<()> {
@@ -69,11 +88,18 @@ impl StdioControl {
 struct PendingRequest<'a> {
     control: &'a StdioControl,
     request_id: &'a str,
+    cancel: CancellationToken,
 }
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.control.cancel_request(self.request_id);
+        if self.control.remove_pending(self.request_id) && self.cancel.is_cancelled() {
+            let line = ControlCancelRequest {
+                request_id: self.request_id.to_owned(),
+            }
+            .to_json_line();
+            let _ = (self.control.inner.write_line)(line);
+        }
     }
 }
 
@@ -99,6 +125,7 @@ impl ExternalPermissionHandler for StdioControl {
             let pending = PendingRequest {
                 control: self,
                 request_id: &request.request_id,
+                cancel: cancel.clone(),
             };
             (self.inner.write_line)(request.to_json_line())
                 .map_err(|error| ExternalPermissionError::RequestFailed(error.to_string()))?;
@@ -107,10 +134,6 @@ impl ExternalPermissionHandler for StdioControl {
                 biased;
                 _ = cancel.cancelled() => {
                     drop(pending);
-                    let line = ControlCancelRequest {
-                        request_id: request.request_id,
-                    }.to_json_line();
-                    let _ = (self.inner.write_line)(line);
                     return Err(ExternalPermissionError::Aborted);
                 }
                 result = receiver => result.map_err(|_| ExternalPermissionError::Aborted)?,

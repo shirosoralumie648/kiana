@@ -253,6 +253,10 @@ pub trait PrintSession: Send + Sync {
         Vec::new()
     }
 
+    fn permission_interrupted(&self) -> bool {
+        false
+    }
+
     fn structured_output(&self) -> Option<serde_json::Value> {
         None
     }
@@ -512,8 +516,30 @@ impl PrintSession for AgentSessionPrintSession {
         self.0.get_last_assistant_text()
     }
 
+    fn last_stop_reason(&self) -> Option<StopReason> {
+        self.0.last_invocation_stop_reason().or_else(|| {
+            self.messages()
+                .iter()
+                .rev()
+                .find(|message| message.role() == "assistant")
+                .and_then(|message| match message {
+                    AgentMessage::Standard(Message::Assistant(assistant)) => {
+                        Some(assistant.stop_reason)
+                    }
+                    AgentMessage::Custom(object) => {
+                        serde_json::from_value(object.get("stopReason")?.clone()).ok()
+                    }
+                    _ => None,
+                })
+        })
+    }
+
     fn permission_denials(&self) -> Vec<PermissionDenial> {
         self.0.permission_denials()
+    }
+
+    fn permission_interrupted(&self) -> bool {
+        self.0.permission_interrupted()
     }
 
     fn structured_output(&self) -> Option<serde_json::Value> {
@@ -833,7 +859,7 @@ async fn run_print_mode_impl(
                 .invoke(text, images, last_message.as_mut(), None)
                 .await?;
         }
-        if mode == PrintOutputMode::Text {
+        if mode == PrintOutputMode::Text && !run.last_was_panel() {
             exit_code = run.text_exit()?.max(exit_code);
         }
         Ok(exit_code)
@@ -852,6 +878,7 @@ pub(crate) struct PrintRun {
     mode: PrintOutputMode,
     auto_approve_ask: bool,
     signal_cleanups: Vec<Box<dyn Fn()>>,
+    last_was_panel: AtomicBool,
 }
 
 impl PrintRun {
@@ -899,7 +926,12 @@ impl PrintRun {
             mode,
             auto_approve_ask,
             signal_cleanups,
+            last_was_panel: AtomicBool::new(false),
         }
+    }
+
+    fn last_was_panel(&self) -> bool {
+        self.last_was_panel.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn bind(&self) -> Result<(), String> {
@@ -966,16 +998,19 @@ impl PrintRun {
         }
         let session = self.session();
         session.begin_invocation();
+        self.last_was_panel.store(false, Ordering::SeqCst);
         if self.mode != PrintOutputMode::Json
             && panel_commands::is_panel_command_text(&text)
             && let Some(output) =
                 panel_commands::execute_headless(&session.agent_session(), &text).await
         {
+            self.last_was_panel.store(true, Ordering::SeqCst);
             self.shared.clear_projection_failed();
             if self.shared.signal_triggered.load(Ordering::SeqCst) {
                 return Ok(0);
             }
-            let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled);
+            let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled)
+                || session.permission_interrupted();
             let output = if interrupted { String::new() } else { output? };
             let mut result = panel_result(session.session_id(), output);
             if interrupted {
@@ -1184,7 +1219,8 @@ impl InvocationTerminal {
         reminders: u32,
         prompt_error: bool,
     ) -> Self {
-        let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled);
+        let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled)
+            || session.permission_interrupted();
         let mut stop_reason = session.last_stop_reason();
         let mut budget = None;
         if interrupted {

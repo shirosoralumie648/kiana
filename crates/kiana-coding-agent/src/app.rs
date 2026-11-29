@@ -56,15 +56,14 @@
 //! - 本文件只做编排；会话、模型、资源加载的语义分别由 `kiana-session`、
 //!   `kiana-config`、`kiana-resources` 实现。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use kiana_agent_core::budget::BudgetConfig;
-use kiana_agent_core::loop_guard::{LoopGuard, LoopGuardConfig};
 use std::time::Duration;
 
 use kiana_ai::auth::types::AuthOperationOptions;
@@ -100,26 +99,38 @@ use kiana_core::http_dispatcher::{
 };
 use kiana_core::output_guard;
 use kiana_core::timings::{TimingLabel, print_timings, reset_timings, time};
-use kiana_ext_api::types::{ExtensionFlag, InlineExtension};
+use kiana_ext_api::events::{
+    ExtensionEvent, ExtensionEventKind, ExtensionHandler, SessionEvent, SessionShutdownEvent,
+    SessionShutdownEventType, SessionShutdownReason, SessionStartEvent, SessionStartEventType,
+    SessionStartReason,
+};
+use kiana_ext_api::types::{ExtensionFlag, ExtensionMode, InlineExtension};
 use kiana_interactive::{InteractiveMode, InteractiveModeOptions};
 use kiana_permissions::{
     PermissionEngine, PermissionFlags, PermissionMode, PermissionRule, RuleDecision,
     RuleDiagnostic, RuleDisposition, RuleSeverity, parse_rule_spec,
 };
 use kiana_resources::loader::{DefaultResourceLoaderOptions, ResourceLoaderReloadOptions};
+use kiana_rpc_print::last_message::LastMessageWriter;
+use kiana_rpc_print::mcp_permission::{
+    McpPermissionHandler, McpPermissionHost, McpPermissionStartupError, McpResultBlock,
+    McpToolLookup,
+};
+use kiana_rpc_print::stdio_control::StdioControl;
 use kiana_rpc_print::{
-    PrintModeOptions, PrintOutputMode, global_raw_stdout, run_print_mode, run_rpc_mode,
+    HeadlessStreamOptions, PrintModeOptions, PrintOutputMode, global_raw_stdout,
+    run_headless_stream_mode, run_print_mode_with_last_message, run_rpc_mode,
 };
 use kiana_sandbox::{SandboxManager, SandboxPolicy};
-use kiana_session::agent_session::ScopedModel as SessionScopedModel;
+use kiana_session::agent_session::{AgentSession, ScopedModel as SessionScopedModel};
 use kiana_session::agent_session_runtime::{
     AgentSessionRuntimeError, CreateAgentSessionRuntimeFactory,
     CreateAgentSessionRuntimeFactoryOptions, CreateAgentSessionRuntimeResult,
     create_agent_session_runtime,
 };
 use kiana_session::agent_session_services::{
-    AgentSessionRuntimeDiagnostic, CreateAgentSessionFromServicesOptions,
-    CreateAgentSessionServicesOptions, SessionRuntimeExtensions,
+    AgentSessionRuntimeDiagnostic, BudgetOverrides, CreateAgentSessionFromServicesOptions,
+    CreateAgentSessionServicesOptions, LoopGuardOverrides, SessionRuntimeExtensions,
     create_agent_session_from_services_with_extensions, create_agent_session_services,
 };
 use kiana_session::sdk::NoTools;
@@ -136,8 +147,9 @@ use crate::cron::{
 };
 
 use crate::cli::args::{
-    Args, DiagnosticKind as ArgsDiagnosticKind, ListModelsArg, Mode, PLAN_ALIAS_DEPRECATION,
-    normalize_session_name, parse_args, planning_mode_from_env, print_help, settings_stdin_policy,
+    Args, DiagnosticKind as ArgsDiagnosticKind, InputFormat, ListModelsArg, Mode, OutputFormat,
+    PLAN_ALIAS_DEPRECATION, normalize_session_name, parse_args, planning_mode_from_env, print_help,
+    settings_stdin_policy,
 };
 use crate::cli::auth_check::{
     AuthCheckOptions, AuthCheckReason, AuthCheckResult, AuthCheckStatus, check_provider_auth,
@@ -157,6 +169,7 @@ use crate::cli::config_cli::{ConfigCommandOutcome, handle_settings_config_comman
 use crate::cli::credential_print::resolve_credential_for_print;
 use crate::cli::file_processor::{ProcessFileOptions, process_file_arguments};
 use crate::cli::initial_message::{InitialMessageInput, build_initial_message};
+use crate::cli::json_schema::load_and_validate_json_schema;
 use crate::cli::list_models::list_models;
 use crate::cli::project_trust::{
     ProjectTrustAdapter, ProjectTrustEmitterAdapter, ProjectTrustOptions,
@@ -551,6 +564,41 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         }
     }
 
+    // 在创建会话之前校验结构化输出和审批参数，并绑定末条消息文件。
+    let mcp_permission_tool = parsed
+        .permission_prompt_tool
+        .as_deref()
+        .filter(|name| *name != "stdio");
+    if let Some(name) = mcp_permission_tool
+        && !name.starts_with("mcp__")
+    {
+        let error = McpPermissionStartupError::NotMcp { name: name.into() };
+        output.write_line_stderr(&error.to_string());
+        return Ok(1);
+    }
+    let structured_output_schema = parsed
+        .json_schema
+        .as_deref()
+        .map(load_and_validate_json_schema)
+        .transpose()
+        .map_err(|error| {
+            output.write_line_stderr(&format!("Error: {error}"));
+            CliExit::new(1)
+        })?;
+    let last_message = parsed
+        .output_last_message
+        .as_deref()
+        .map(|path| LastMessageWriter::open(Path::new(path)))
+        .transpose()
+        .map_err(|error| {
+            output.write_line_stderr(&error.error_line());
+            CliExit::new(1)
+        })?;
+    let mcp_permission_session = mcp_permission_tool.map(|_| {
+        prepare_mcp_extension(&mut extension_factories);
+        Arc::new(Mutex::new(None))
+    });
+
     // 14. 模式判定与 stdout 接管。
     //
     // `--help`/`--list-models`（且未显式指定 mode、未加 `--print`）保留真实 stdout：
@@ -804,6 +852,8 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                 let resolved_skill_paths = resolved_skill_paths.clone();
                 let resolved_prompt_template_paths = resolved_prompt_template_paths.clone();
                 let resolved_theme_paths = resolved_theme_paths.clone();
+                let structured_output_schema = structured_output_schema.clone();
+                let mcp_permission_session = mcp_permission_session.clone();
                 Box::pin(async move {
                     create_runtime_factory(
                         factory_options,
@@ -825,6 +875,8 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                             app_mode,
                             trust_prompt_mode,
                             headless_plan,
+                            structured_output_schema,
+                            mcp_permission_session,
                         },
                     )
                     .await
@@ -927,9 +979,10 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         return Ok(0);
     }
 
-    // 33. 读取管道 stdin（RPC 除外）。
+    // 33. 只有文本输入模式可以把管道内容用作初始消息。
+    let stream_input = parsed.input_format == Some(InputFormat::StreamJson);
     let mut stdin_content = None;
-    if app_mode != AppMode::Rpc && !settings_from_stdin {
+    if app_mode != AppMode::Rpc && !stream_input && !settings_from_stdin {
         match read_piped_stdin().await {
             // TS: `promptConfirm` 的 `rl.close()` 已经关闭 stdin；之后调用 `readPipedStdin`
             // 时 `end` 不会再触发，promise 永不 resolve，Node 事件循环耗尽后静默退出 0。
@@ -1159,18 +1212,44 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         }
         AppMode::Print | AppMode::Json => {
             print_timings();
-            let exit_code = run_print_mode(
-                runtime,
-                PrintModeOptions {
-                    mode: to_print_output_mode(app_mode),
-                    messages: parsed.messages.clone(),
-                    initial_message: initial.initial_message,
-                    initial_images: initial.initial_images,
-                    auto_approve_ask: parsed.yes,
-                },
-                global_raw_stdout(),
-            )
-            .await;
+            let mode = to_print_output_mode(&parsed, app_mode);
+            let io = global_raw_stdout();
+            let exit_code = if stream_input {
+                let stdio_control = (parsed.permission_prompt_tool.as_deref() == Some("stdio"))
+                    .then(|| {
+                        let io = Arc::clone(&io);
+                        StdioControl::new(Arc::new(move |line| {
+                            io.write_raw(&line);
+                            Ok(())
+                        }))
+                    });
+                run_headless_stream_mode(
+                    runtime,
+                    HeadlessStreamOptions {
+                        mode,
+                        auto_approve_ask: parsed.yes,
+                        stdio_control,
+                        last_message,
+                    },
+                    tokio::io::stdin(),
+                    io,
+                )
+                .await
+            } else {
+                run_print_mode_with_last_message(
+                    runtime,
+                    PrintModeOptions {
+                        mode,
+                        messages: parsed.messages,
+                        initial_message: initial.initial_message,
+                        initial_images: initial.initial_images,
+                        auto_approve_ask: parsed.yes,
+                    },
+                    io,
+                    last_message,
+                )
+                .await
+            };
             stop_theme_watcher();
             output_guard::restore_stdout();
             Ok(exit_code)
@@ -1345,12 +1424,13 @@ fn allows_legacy_auth_migration(agent_dir: &Path) -> bool {
 /// TTY 判定由调用方传入，便于测试；stdin 或 stdout 任一被重定向都会退化为非交互的
 /// 打印模式（stdin 重定向还可能带初始消息，见第 33 步）。
 fn resolve_app_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> AppMode {
-    match parsed.mode {
-        Some(Mode::Rpc) => return AppMode::Rpc,
-        Some(Mode::Json) => return AppMode::Json,
-        _ => {}
+    if parsed.mode == Some(Mode::Rpc) {
+        return AppMode::Rpc;
     }
-    if parsed.print || !stdin_is_tty || !stdout_is_tty {
+    if parsed.effective_output_format() != OutputFormat::Text {
+        return AppMode::Json;
+    }
+    if parsed.print || parsed.implies_non_interactive() || !stdin_is_tty || !stdout_is_tty {
         return AppMode::Print;
     }
     AppMode::Interactive
@@ -1367,11 +1447,13 @@ fn app_mode_label(mode: AppMode) -> &'static str {
 }
 
 /// `toPrintOutputMode(appMode)`。
-fn to_print_output_mode(app_mode: AppMode) -> PrintOutputMode {
-    if app_mode == AppMode::Json {
-        PrintOutputMode::Json
-    } else {
-        PrintOutputMode::Text
+fn to_print_output_mode(parsed: &Args, app_mode: AppMode) -> PrintOutputMode {
+    match parsed.output_format {
+        Some(OutputFormat::Text) => PrintOutputMode::Text,
+        Some(OutputFormat::Json) => PrintOutputMode::JsonResult,
+        Some(OutputFormat::StreamJson) => PrintOutputMode::Json,
+        None if app_mode == AppMode::Json => PrintOutputMode::Json,
+        None => PrintOutputMode::Text,
     }
 }
 
@@ -2379,11 +2461,6 @@ struct BuiltSessionOptions {
     exclude_tools: Option<Vec<String>>,
     no_tools: Option<NoTools>,
     cli_thinking_from_model: bool,
-    /// CLI 显式预算（`--max-turns` 等）；`None` 时交给 settings。
-    budget_config: Option<BudgetConfig>,
-    /// CLI 显式 loop guard（`--no-loop-guard` / `--loop-guard-stop`）；`None` 时交给
-    /// settings（缺省启用保守默认值）。
-    loop_guard: Option<kiana_agent_core::loop_guard::LoopGuardHandle>,
     diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
 }
 
@@ -2516,31 +2593,6 @@ fn build_session_options(
         None
     };
 
-    // CLI 预算/loop guard 覆盖：只在显式给了相关 flag 时构造，否则保持 `None`，
-    // 由 `create_agent_session_from_services` 读取 settings。
-    let mut budget_config = BudgetConfig::new();
-    budget_config.max_turns = parsed.max_turns;
-    budget_config.max_tokens = parsed.max_tokens;
-    budget_config.max_cost_usd = parsed.max_cost_usd;
-    budget_config.max_wall_clock_ms = parsed.max_wall_clock_ms;
-    let budget_config = budget_config.is_enabled().then_some(budget_config);
-
-    let loop_guard = if parsed.no_loop_guard {
-        Some(Arc::new(Mutex::new(LoopGuard::new(LoopGuardConfig {
-            enabled: false,
-            ..Default::default()
-        })))
-            as kiana_agent_core::loop_guard::LoopGuardHandle)
-    } else if parsed.loop_guard_stop {
-        Some(Arc::new(Mutex::new(LoopGuard::new(LoopGuardConfig {
-            stop_on_detection: true,
-            ..Default::default()
-        })))
-            as kiana_agent_core::loop_guard::LoopGuardHandle)
-    } else {
-        None
-    };
-
     BuiltSessionOptions {
         model,
         thinking_level,
@@ -2549,8 +2601,6 @@ fn build_session_options(
         exclude_tools: parsed.exclude_tools.clone(),
         no_tools,
         cli_thinking_from_model,
-        budget_config,
-        loop_guard,
         diagnostics,
     }
 }
@@ -2637,6 +2687,8 @@ struct CreateRuntimeCaptures {
     app_mode: AppMode,
     trust_prompt_mode: AppMode,
     headless_plan: bool,
+    structured_output_schema: Option<serde_json::Value>,
+    mcp_permission_session: Option<McpPermissionSession>,
 }
 
 /// TS `createRuntime` 函数体。
@@ -3102,11 +3154,16 @@ async fn create_runtime_factory(
         None => Vec::new(),
     };
     let services_for_result = services.clone();
+    let mcp_permission_tool = captures
+        .parsed
+        .permission_prompt_tool
+        .as_deref()
+        .filter(|name| name.starts_with("mcp__"));
     let created = create_agent_session_from_services_with_extensions(
         CreateAgentSessionFromServicesOptions {
             services,
             session_manager,
-            session_start_event,
+            session_start_event: session_start_event.clone(),
             model: built.model,
             thinking_level: built.thinking_level,
             scoped_models: built.scoped_models,
@@ -3114,14 +3171,25 @@ async fn create_runtime_factory(
             exclude_tools: built.exclude_tools,
             no_tools: built.no_tools,
             custom_tools: Vec::new(),
-            loop_guard: built.loop_guard,
-            budget_config: built.budget_config,
-            budget_overrides: None,
-            loop_guard_overrides: None,
+            loop_guard: None,
+            budget_config: None,
+            budget_overrides: Some(BudgetOverrides {
+                max_turns: captures.parsed.max_turns,
+                max_tokens: captures.parsed.max_tokens,
+                max_cost_usd: captures.parsed.max_cost_usd,
+                max_wall_clock_ms: captures.parsed.max_wall_clock_ms,
+            }),
+            loop_guard_overrides: Some(LoopGuardOverrides {
+                enabled: captures.parsed.no_loop_guard.then_some(false),
+                stop_on_detection: captures.parsed.loop_guard_stop.then_some(true),
+                ..Default::default()
+            }),
         },
         SessionRuntimeExtensions {
             memory_enabled_override: captures.parsed.memory,
             cli_agent_definitions,
+            structured_output_schema: captures.structured_output_schema,
+            host_only_tool_names: mcp_permission_tool.into_iter().map(str::to_owned).collect(),
             ..Default::default()
         },
     )
@@ -3166,6 +3234,38 @@ async fn create_runtime_factory(
         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
         Some(created.session.permission_evaluator());
 
+    if let (Some(name), Some(owner)) = (mcp_permission_tool, captures.mcp_permission_session) {
+        let session = Arc::new(created.session.clone());
+        let handler = McpPermissionHandler::new(
+            name,
+            Arc::new(SessionMcpPermissionHost(Arc::downgrade(&session))),
+        );
+        discover_mcp_permission_tool(&session, session_start_event, captures.app_mode).await;
+        if let Err(error) = handler.validate_tool_target() {
+            let message = error.to_string();
+            // MCP 连接可能仍在派发工具通知。先关连接，再使扩展上下文失效。
+            kiana_extensions::runner::emit_session_shutdown_event(
+                &session.extension_runner(),
+                SessionShutdownEvent {
+                    event_type: SessionShutdownEventType::SessionShutdown,
+                    reason: SessionShutdownReason::Quit,
+                    target_session_file: None,
+                },
+            )
+            .await;
+            session.dispose();
+            return Err(AgentSessionRuntimeError::Other(
+                message
+                    .strip_prefix("Error: ")
+                    .unwrap_or(&message)
+                    .to_owned(),
+            ));
+        }
+        // 每次替换会话都经此工厂。打印层只有在提供 stdio handler 时才覆盖。
+        session.set_external_permission_handler(Some(Arc::new(handler)));
+        *owner.lock().unwrap_or_else(|error| error.into_inner()) = Some(session);
+    }
+
     Ok(CreateAgentSessionRuntimeResult {
         session: created.session,
         extensions_result: created.extensions_result,
@@ -3173,6 +3273,186 @@ async fn create_runtime_factory(
         services: services_for_result,
         diagnostics,
     })
+}
+
+/// 工厂持有会话强引用。审批处理器只保留弱引用，避免和会话形成循环。
+type McpPermissionSession = Arc<Mutex<Option<Arc<AgentSession>>>>;
+
+struct SessionMcpPermissionHost(Weak<AgentSession>);
+
+impl McpPermissionHost for SessionMcpPermissionHost {
+    fn resolve_tool_kind(&self, name: &str) -> McpToolLookup {
+        let Some(session) = self.0.upgrade() else {
+            return McpToolLookup::NotFound {
+                available_mcp_tools: Vec::new(),
+            };
+        };
+        if session.get_tool_definition(name).is_some() {
+            return if kiana_core::mcp_servers::is_mcp_tool_name(name) {
+                McpToolLookup::FoundMcp
+            } else {
+                McpToolLookup::FoundNonMcp
+            };
+        }
+        McpToolLookup::NotFound {
+            available_mcp_tools: session.list_mcp_tool_names(),
+        }
+    }
+
+    fn execute_mcp_tool(
+        &self,
+        name: String,
+        args: serde_json::Value,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> kiana_ext_api::BoxFuture<'_, Result<Vec<McpResultBlock>, String>> {
+        Box::pin(async move {
+            let session = self.0.upgrade().ok_or("MCP session ended")?;
+            session
+                .execute_tool_for_host(&name, args, Some(cancel))
+                .await
+                .map(|result| result.content)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// 让内置 MCP 在打印层绑定前完成启动校验，同一扩展实例只处理一次启动事件。
+fn prepare_mcp_extension(extensions: &mut [InlineExtension]) {
+    for extension in extensions {
+        if let InlineExtension::Named { name, factory, .. } = extension
+            && name == "mcp"
+        {
+            let original = Arc::clone(factory);
+            #[allow(clippy::arc_with_non_send_sync)]
+            let wrapped: kiana_ext_api::ExtensionFactory =
+                Arc::new(move |api| original(Arc::new(EarlyMcpExtensionApi(api))));
+            *factory = wrapped;
+            break;
+        }
+    }
+}
+
+async fn discover_mcp_permission_tool(
+    session: &AgentSession,
+    event: Option<SessionStartEvent>,
+    app_mode: AppMode,
+) {
+    let runner = session.extension_runner();
+    let Some((start, command)) = runner.with_extensions(|extensions| {
+        let mcp = extensions
+            .iter()
+            .find(|extension| extension.path == "builtin:mcp")?;
+        let ExtensionHandler::Standard(start) = mcp.handlers.get("session_start")?.first()? else {
+            return None;
+        };
+        Some((
+            Arc::clone(start),
+            Arc::clone(&mcp.commands.get("mcp")?.handler),
+        ))
+    }) else {
+        return;
+    };
+    let mode = if app_mode == AppMode::Json {
+        ExtensionMode::Json
+    } else {
+        ExtensionMode::Print
+    };
+    runner.set_ui_context(None, mode);
+    let start_event = event.unwrap_or(SessionStartEvent {
+        event_type: SessionStartEventType::SessionStart,
+        reason: SessionStartReason::Startup,
+        previous_session_file: None,
+    });
+    let event = ExtensionEvent::Session(SessionEvent::Start(start_event));
+    if start(event, runner.create_context()).await.is_ok() {
+        // 无 UI 的 /mcp 状态命令等待所有已启动的连接，包括间接暴露的工具。
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            command(String::new(), runner.create_command_context()),
+        )
+        .await;
+    }
+}
+
+struct EarlyMcpExtensionApi(Arc<dyn kiana_ext_api::ExtensionApi>);
+
+macro_rules! forward_mcp_extension_api {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
+        $(
+            fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                self.0.$name($($arg),*)
+            }
+        )*
+    };
+}
+
+impl kiana_ext_api::ExtensionApi for EarlyMcpExtensionApi {
+    fn on(
+        &self,
+        kind: ExtensionEventKind,
+        handler: ExtensionHandler,
+    ) -> kiana_core::event_bus::Unsubscribe {
+        let handler = match (kind, handler) {
+            (ExtensionEventKind::SessionStart, ExtensionHandler::Standard(start)) => {
+                let started = Cell::new(false);
+                #[allow(clippy::arc_with_non_send_sync)]
+                let start: kiana_ext_api::events::ExtensionHandlerFn =
+                    Arc::new(move |event, ctx| {
+                        if started.replace(true) {
+                            Box::pin(async { Ok(None) })
+                        } else {
+                            start(event, ctx)
+                        }
+                    });
+                ExtensionHandler::Standard(start)
+            }
+            (_, handler) => handler,
+        };
+        self.0.on(kind, handler)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        command: &'a str,
+        args: &'a [String],
+        options: Option<kiana_ext_api::ExecOptions>,
+    ) -> kiana_ext_api::LocalBoxFuture<'a, kiana_ext_api::ExecResult> {
+        self.0.exec(command, args, options)
+    }
+
+    forward_mcp_extension_api! {
+        fn register_tool(tool: kiana_ext_api::tool_types::ToolDefinition);
+        fn register_command(name: &str, options: kiana_ext_api::types::RegisterCommandOptions);
+        fn register_shortcut(shortcut: &str, options: kiana_ext_api::types::RegisterShortcutOptions);
+        fn register_flag(name: &str, options: kiana_ext_api::types::RegisterFlagOptions);
+        fn get_flag(name: &str) -> Option<kiana_ext_api::types::FlagValue>;
+        fn register_message_renderer(custom_type: &str, renderer: kiana_ext_api::MessageRenderer);
+        fn register_markdown_transformer(transformer: kiana_ext_api::MarkdownTransformer);
+        fn register_entry_renderer(custom_type: &str, renderer: kiana_ext_api::EntryRenderer);
+        fn register_tool_renderer(resolver: kiana_ext_api::ToolRendererResolver);
+        fn send_message(options: kiana_ext_api::types::SendMessageOptions);
+        fn send_user_message(content: kiana_ai::types::UserContent, options: Option<kiana_ext_api::types::SendUserMessageOptions>);
+        fn append_entry(custom_type: &str, data: Option<serde_json::Value>);
+        fn set_session_name(name: &str);
+        fn get_session_name() -> Option<String>;
+        fn set_label(entry_id: &str, label: Option<&str>);
+        fn get_active_tools() -> Vec<String>;
+        fn get_all_tools() -> Vec<kiana_ext_api::ToolInfo>;
+        fn get_settings() -> kiana_config::settings::Settings;
+        fn set_active_tools(tool_names: Vec<String>);
+        fn get_commands() -> Vec<kiana_core::slash_commands::SlashCommandInfo>;
+        fn set_model(model: Model) -> kiana_ext_api::LocalBoxFuture<'static, bool>;
+        fn get_thinking_level() -> kiana_agent_core::ThinkingLevel;
+        fn set_thinking_level(level: kiana_agent_core::ThinkingLevel);
+        fn register_provider(registration: kiana_ext_api::types::ProviderRegistration);
+        fn unregister_provider(name: &str);
+        fn register_mcp_server(name: &str, config: kiana_core::mcp_servers::McpServerConfig);
+        fn unregister_mcp_server(name: &str);
+        fn get_mcp_servers() -> Vec<kiana_core::mcp_servers::RegisteredMcpServer>;
+        fn register_virtual_model(definition: kiana_ext_api::ExtensionVirtualModel);
+        fn unregister_virtual_model(provider: &str, id: &str);
+        fn events() -> Arc<dyn kiana_core::event_bus::EventBus>;
+    }
 }
 
 const HEADLESS_PLAN_WARNING: &str = "warning: --plan uses advisory mode in headless sessions";
@@ -3839,9 +4119,37 @@ mod tests {
 
     #[test]
     fn print_output_mode_maps_json_only() {
-        assert_eq!(to_print_output_mode(AppMode::Json), PrintOutputMode::Json);
-        assert_eq!(to_print_output_mode(AppMode::Print), PrintOutputMode::Text);
-        assert_eq!(to_print_output_mode(AppMode::Rpc), PrintOutputMode::Text);
+        for (format, app_mode, output_mode) in [
+            (None, AppMode::Json, PrintOutputMode::Json),
+            (
+                Some(OutputFormat::Text),
+                AppMode::Print,
+                PrintOutputMode::Text,
+            ),
+            (
+                Some(OutputFormat::Json),
+                AppMode::Json,
+                PrintOutputMode::JsonResult,
+            ),
+            (
+                Some(OutputFormat::StreamJson),
+                AppMode::Json,
+                PrintOutputMode::Json,
+            ),
+        ] {
+            let parsed = args_with(|args| {
+                args.mode = Some(Mode::Json);
+                args.output_format = format;
+            });
+            assert_eq!(resolve_app_mode(&parsed, true, true), app_mode);
+            assert_eq!(to_print_output_mode(&parsed, app_mode), output_mode);
+        }
+        let schema = args_with(|args| args.json_schema = Some("{}".into()));
+        assert_eq!(resolve_app_mode(&schema, true, true), AppMode::Print);
+        assert_eq!(
+            to_print_output_mode(&Args::default(), AppMode::Rpc),
+            PrintOutputMode::Text
+        );
     }
 
     /// TS: `if (!parsed.fork) return;` —— 显式空 `--fork ''` 不参与冲突校验。
