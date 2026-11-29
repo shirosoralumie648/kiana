@@ -1,0 +1,1 @@
+{"type":"result","subtype":"error_budget","is_error":true,"result":"...","session_id":"019...","num_turns":3,"total_cost_usd":2.03,"usage":{"input":10,"output":20,"cacheRead":0,"cacheWrite":0,"totalTokens":30,"cost":2.03},"stop_reason":"costCapped","permission_denials":[],"structured_output":null,"budget":{"kind":"cost","limit":2,"used":2.03}}
