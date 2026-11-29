@@ -533,12 +533,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_has_the_51_builtin_entries_in_order() {
+    fn table_has_the_49_builtin_entries_in_order() {
         let names: Vec<&str> = builtin_slash_commands()
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names.len(), 51);
+        assert_eq!(names.len(), 49);
         assert!(
             builtin_slash_commands()
                 .iter()
@@ -591,10 +591,8 @@ mod tests {
                 "status",
                 "cost",
                 "usage",
-                "context",
                 "autocompact",
                 "init",
-                "agents",
                 "skills",
                 "hooks",
                 "theme",
@@ -651,7 +649,6 @@ mod tests {
                 ("status", Some("[--json]")),
                 ("cost", Some("[--json]")),
                 ("usage", Some("[--json]")),
-                ("context", Some("[--json]")),
                 ("autocompact", Some("[on|off]")),
                 ("init", Some("[instructions]")),
                 ("theme", Some("[name]")),

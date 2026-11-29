@@ -113,7 +113,7 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
     assert_eq!(usage.code, 1);
     assert_eq!(
         usage.stderr_text().trim(),
-        "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | accept <id> [--force --reason <text>] | reject <id> | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]"
+        "Usage: /work [list | create <objective> [--accept <criterion>]... | use <id> | status [id] | runs <id> | submit <id> | verify <id> | rework <id> [reason] | close <id> | archive <id> | fork <id> | approvals [--all] | approve <approvalId> | deny <approvalId> [--reason <text>] | legacy on|off | clear]"
     );
 }
 
