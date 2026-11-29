@@ -169,6 +169,9 @@ fn handle_connection(
 
 /// 按请求内容脚本化响应：第一次请求返回 tool call，工具结果之后返回文本。
 fn response_for(body: &serde_json::Value, seq: usize) -> String {
+    if let Some(response) = work_d1_e2e_response(body, seq) {
+        return response;
+    }
     if let Some(response) = plan_response(body, seq) {
         return response;
     }
@@ -1906,4 +1909,1357 @@ fn resume_after_kill_during_plan_approval() {
     assert_eq!(plan_facts(&entries, PLAN_STATE).next_back(), Some(before));
     assert_eq!(plan_facts(&entries, PLAN_REQUESTED).count(), 1);
     assert_eq!(plan_facts(&entries, PLAN_RESOLVED).count(), 0);
+}
+
+const WORK_D1_E2E_SESSION: &str = "e2e-session";
+const WORK_D1_E2E_ARTIFACT: &str = "work-d1-artifact.txt";
+const WORK_D1_E2E_CRITERION: &str = "file:work-d1-artifact.txt exists";
+const WORK_D1_E2E_COMPACTION_SUMMARY: &str = "WORK-D1-E2E-A-CHECKPOINT";
+
+fn work_d1_e2e_response(body: &serde_json::Value, seq: usize) -> Option<String> {
+    use serde_json::json;
+
+    let messages = body["messages"].as_array()?;
+    let (index, prompt) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            let content = message["content"].as_str().or_else(|| {
+                message["content"]
+                    .as_array()?
+                    .iter()
+                    .find_map(|block| block["text"].as_str())
+            })?;
+            (message["role"] == "user"
+                && !content.starts_with("<work-context ")
+                && !content.starts_with("Background task "))
+            .then_some((index, content))
+        })?;
+    if prompt.contains("WORK-D1-E2E-COMPACT-A")
+        && messages.iter().any(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .to_string()
+                    .contains("context summarization assistant")
+        })
+    {
+        return Some(text_sse(WORK_D1_E2E_COMPACTION_SUMMARY));
+    }
+    if !prompt.starts_with("WORK-D1-E2E-") {
+        return None;
+    }
+    if prompt.starts_with("WORK-D1-E2E-COMPACT-A-2 ") {
+        // 固定第二轮的 provider 用量，跨过 2,000 token 的自动压缩阈值。
+        let chunk = json!({
+            "id": "chatcmpl-work-d1-compaction",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "e2e-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "work-d1 turn complete"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3000, "completion_tokens": 1, "total_tokens": 3001}
+        });
+        return Some(format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            kiana_json::stringify(&chunk)
+        ));
+    }
+    if messages[index + 1..]
+        .iter()
+        .any(|message| message["role"] == "tool")
+    {
+        return Some(text_sse("work-d1 tool turn complete"));
+    }
+
+    let (tool, args) = match prompt {
+        "WORK-D1-E2E-FOREGROUND" | "WORK-D1-E2E-BACKGROUND" => (
+            "task",
+            json!({
+                "description": "work-d1 deterministic delegate",
+                "prompt": "WORK-D1-E2E-CHILD-READ",
+                "subagent_type": "general-purpose",
+                "run_in_background": prompt == "WORK-D1-E2E-BACKGROUND",
+                "acceptance_criteria": [WORK_D1_E2E_CRITERION],
+            }),
+        ),
+        "WORK-D1-E2E-CHILD-READ" => ("read", json!({"path": WORK_D1_E2E_ARTIFACT})),
+        "WORK-D1-E2E-RESUME" => (
+            "task_resume",
+            json!({
+                "work_id": 1, "run_id": "run-work-d1-interrupted", "generation": 1,
+                "prompt": "WORK-D1-E2E-APPROVAL-CHILD"
+            }),
+        ),
+        "WORK-D1-E2E-APPROVAL-CHILD" => (
+            "bash",
+            json!({"command": "printf 'approved\\n' >> work-d1-approved.txt"}),
+        ),
+        _ => {
+            if let Some(run_id) = prompt.strip_prefix("WORK-D1-E2E-WAIT ") {
+                return Some(tool_sse(
+                    seq,
+                    "task_wait",
+                    json!({"work_id": 1, "run_id": run_id, "generation": 1, "timeout_ms": 10000}),
+                ));
+            }
+            return Some(text_sse("work-d1 turn complete"));
+        }
+    };
+    Some(tool_sse(seq, tool, args))
+}
+
+fn work_d1_e2e_print(workspace: &Workspace, prompt: &str) -> ChildResult {
+    let result = workspace.run(&["--print", "--model", "e2e/e2e-model", prompt]);
+    result.assert_success();
+    result
+}
+
+fn work_d1_e2e_store(
+    workspace: &Workspace,
+) -> kiana_session::subagent::work_store::DurableWorkStore {
+    kiana_session::subagent::work_store::DurableWorkStore::new(
+        workspace.root.path().join("continuity/work"),
+    )
+}
+
+fn work_d1_e2e_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("create fixture runtime")
+}
+
+fn work_d1_e2e_headers(
+    workspace: &Workspace,
+) -> Vec<kiana_session::subagent::work_store::WorkHeader> {
+    work_d1_e2e_runtime()
+        .block_on(work_d1_e2e_store(workspace).list_work_headers(WORK_D1_E2E_SESSION))
+        .expect("read persisted Works")
+}
+
+fn work_d1_e2e_timeline(workspace: &Workspace) -> Vec<u8> {
+    std::fs::read(workspace.root.path().join("session.jsonl")).expect("read timeline")
+}
+
+fn work_d1_e2e_tool_details(workspace: &Workspace, tool: &str) -> Vec<serde_json::Value> {
+    read_main_session(workspace)
+        .into_iter()
+        .filter_map(|entry| {
+            let message = &entry["message"];
+            (message["role"] == "toolResult" && message["toolName"] == tool)
+                .then(|| message["details"].clone())
+        })
+        .collect()
+}
+
+fn work_d1_e2e_artifact(workspace: &Workspace) {
+    std::fs::write(
+        workspace.project().join(WORK_D1_E2E_ARTIFACT),
+        "fixture evidence\n",
+    )
+    .expect("write acceptance artifact");
+}
+
+fn work_d1_e2e_rpc(workspace: &Workspace) -> RpcProcess {
+    let mut child = workspace
+        .command_for(
+            env!("CARGO_BIN_EXE_kiana"),
+            &["--mode", "rpc", "--model", "e2e/e2e-model"],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kiana --mode rpc");
+    let stdin = child.stdin.take().expect("rpc stdin");
+    let stdout = child.stdout.take().expect("rpc stdout");
+    let stderr = child.stderr.take().expect("rpc stderr");
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let captured = Arc::clone(&stderr_text);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let mut captured = captured.lock().unwrap();
+            captured.push_str(&line);
+            captured.push('\n');
+        }
+    });
+    RpcProcess {
+        child,
+        stdin: Some(stdin),
+        lines,
+        stderr: stderr_text,
+    }
+}
+
+fn work_d1_e2e_rpc_until(
+    rpc: &mut RpcProcess,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut last = serde_json::Value::Null;
+    loop {
+        let line = rpc.lines.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!(
+                "RPC did not produce the expected record ({error}); last record: {last}; stderr: {}",
+                rpc.stderr.lock().unwrap()
+            ));
+        last = kiana_json::parse(&line)
+            .unwrap_or_else(|error| panic!("Invalid RPC line: {error}: {line}"));
+        if predicate(&last) {
+            return last;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "RPC deadline exceeded; last record: {last}"
+        );
+    }
+}
+
+fn work_d1_e2e_rpc_call(rpc: &mut RpcProcess, command: serde_json::Value) -> serde_json::Value {
+    let id = command["id"].clone();
+    let stdin = rpc.stdin.as_mut().expect("rpc stdin is open");
+    writeln!(stdin, "{}", kiana_json::stringify(&command)).expect("write RPC command");
+    stdin.flush().expect("flush RPC command");
+    let response =
+        work_d1_e2e_rpc_until(rpc, |line| line["type"] == "response" && line["id"] == id);
+    assert_eq!(response["success"], true, "{response}");
+    response["data"].clone()
+}
+
+#[test]
+fn work_d1_e2e_01_zero_run_works_persist_across_restart() {
+    // 面板与账本读取都无需模型请求。
+    let workspace = Workspace::with_provider(MockProvider::default());
+    for (id, objective, criterion) in [
+        (1, "persist Work Alpha", "file:alpha.txt exists"),
+        (2, "persist Work Bravo", "file:bravo.txt exists"),
+    ] {
+        let create = work_d1_e2e_print(
+            &workspace,
+            &format!("/work create {objective} --accept {criterion}"),
+        );
+        assert!(
+            create
+                .stdout
+                .contains(&format!("Created work {id} ({objective})")),
+            "{}",
+            create.stdout
+        );
+    }
+    let before = work_d1_e2e_headers(&workspace);
+    assert_eq!(before.len(), 2);
+    assert_ne!(before[0].work_uid, before[1].work_uid);
+    let first_list = work_d1_e2e_print(&workspace, "/work list");
+    let restarted = work_d1_e2e_print(&workspace, "/work list");
+    assert_eq!(restarted.stdout, first_list.stdout);
+    let after = work_d1_e2e_headers(&workspace);
+    for (index, (objective, criterion)) in [
+        ("persist Work Alpha", "file:alpha.txt exists"),
+        ("persist Work Bravo", "file:bravo.txt exists"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = (index + 1) as i64;
+        assert!(
+            restarted
+                .stdout
+                .contains(&format!("[{id}] open  runs=0  \"{objective}\"")),
+            "{}",
+            restarted.stdout
+        );
+        assert_eq!(after[index].work_id.0, id);
+        assert_eq!(after[index].work_uid, before[index].work_uid);
+        assert_eq!(after[index].objective, objective);
+        assert_eq!(after[index].acceptance_criteria, [criterion]);
+        assert!(after[index].runs.is_empty());
+    }
+    println!(
+        "E2E-01 exit={} work_uids={:?}",
+        restarted.code,
+        [&after[0].work_uid, &after[1].work_uid]
+    );
+}
+
+#[test]
+fn work_d1_e2e_02_foreground_delegation_and_dynamic_routing_fallback() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use kiana_session::work_d1::graph::{PlanGraph, PlanStep, validate_plan_graph};
+    use kiana_session::work_d1::routing::{
+        BudgetQuote, Calibration, DegradationReason, GraphRoutingSummary, choose_topology,
+    };
+    use kiana_session::work_d1::{CalibrationId, PathScope, PlanRevision, StepId, Topology};
+
+    let workspace = Workspace::new();
+    work_d1_e2e_artifact(&workspace);
+    work_d1_e2e_print(
+        &workspace,
+        &format!("/work create foreground delegation --accept {WORK_D1_E2E_CRITERION}"),
+    );
+    let before = work_d1_e2e_headers(&workspace);
+    work_d1_e2e_print(&workspace, "/work use 1");
+    let turn = work_d1_e2e_print(&workspace, "WORK-D1-E2E-FOREGROUND");
+    let requests = workspace.provider.taken();
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .expect("provider tool catalog")
+            .iter()
+            .any(|tool| tool["function"]["name"] == "task"),
+        "task must be active by default"
+    );
+    let details = work_d1_e2e_tool_details(&workspace, "task");
+    assert_eq!(details.len(), 1);
+    let after = work_d1_e2e_headers(&workspace);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].work_uid, before[0].work_uid);
+    assert_eq!(after[0].runs.len(), 1);
+    let run = after[0].tip_run().expect("persisted delegated run");
+    assert_eq!(details[0]["workId"].as_f64(), Some(1.0));
+    assert_eq!(details[0]["runId"], run.run_id.0);
+    assert_eq!(details[0]["persisted"], true);
+    assert_eq!(details[0]["status"], "success");
+    assert_eq!(details[0]["degradationReason"], "default_serial");
+    assert_eq!(after[0].state.as_str(), "submitted");
+
+    // 产品 task 当前记录串行；用验图与生产选择器检查校准后的升级与回退。
+    let route = |paths: [&str; 3], parallel_ms| {
+        let graph = validate_plan_graph(PlanGraph {
+            revision: PlanRevision(1),
+            steps: paths
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    (
+                        StepId(format!("step-{index}")),
+                        PlanStep {
+                            deps: BTreeSet::new(),
+                            external_deps: BTreeSet::new(),
+                            produces: BTreeSet::new(),
+                            reads: PathScope::from_paths([] as [&str; 0]).unwrap(),
+                            writes: PathScope::from_paths([path]).unwrap(),
+                            policy_ref: None,
+                            estimated_cost: None,
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+            resolved_external_deps: BTreeSet::new(),
+        })
+        .expect("validate routing fixture");
+        let width = graph.compatible_ready_width(&BTreeSet::new());
+        choose_topology(
+            &GraphRoutingSummary {
+                plan_revision: graph.revision(),
+                ready_steps: width.ready_steps.len(),
+                compatible_width: width.width,
+                coupling_bps: u32::from(width.coupling_bps),
+                serial_critical_path_ms: Some(300),
+                parallel_critical_path_ms: Some(parallel_ms),
+                has_unknown_path_scope: false,
+            },
+            &BudgetQuote {
+                remaining_tokens: 1000,
+                remaining_cost_micros: 1000,
+                remaining_wall_clock_ms: 1000,
+                verification_reserve_tokens: 100,
+                estimated_pm_overhead_tokens: 20,
+                estimated_worker_slot_tokens: 100,
+                estimated_overhead_ms: 5,
+                permissions_allow_delegation: true,
+            },
+            Some(&Calibration {
+                id: CalibrationId::new("work-d1-e2e").unwrap(),
+                max_coupling_bps: 1000,
+                min_net_gain_ms: 25,
+                coordination_ms: 5,
+                isolation_ms: 5,
+                merge_ms: 5,
+                wait_ms: 5,
+                shared_acceptance_ms: 5,
+                verified: true,
+            }),
+        )
+    };
+    let upgrade = route(["a.txt", "b.txt", "c.txt"], 200);
+    assert!(matches!(upgrade.topology, Topology::PmWorkers { slots, .. } if slots.get() == 2));
+    assert_eq!(upgrade.net_gain_ms, Some(70));
+    let coupled = route(["a.txt", "a.txt", "c.txt"], 200);
+    let low_gain = route(["a.txt", "b.txt", "c.txt"], 260);
+    for (decision, reason) in [
+        (coupled, DegradationReason::CouplingAboveThreshold),
+        (low_gain, DegradationReason::NonPositiveNetGain),
+    ] {
+        assert_eq!(decision.topology, Topology::SingleAgent);
+        assert_eq!(decision.reason, reason);
+        assert_eq!(
+            (decision.pm_budget_tokens, decision.worker_budget_tokens),
+            (0, 0)
+        );
+        println!(
+            "E2E-02 exit={} run={} upgrade_gain_ms=70 fallback={}",
+            turn.code,
+            run.run_id.0,
+            reason.as_str()
+        );
+    }
+}
+
+#[test]
+fn work_d1_e2e_03_cross_work_isolation_a_b_a_and_digest_recomputation() {
+    use kiana_session::work_d0::{canonical_json_digest, canonical_json_string};
+    use serde_json::json;
+
+    let workspace = Workspace::new();
+    work_d1_e2e_print(
+        &workspace,
+        "/work create isolation Alpha --accept file:alpha.txt exists",
+    );
+    work_d1_e2e_print(
+        &workspace,
+        "/work create isolation Bravo --accept file:bravo.txt exists",
+    );
+    let before = json!(work_d1_e2e_headers(&workspace));
+    let mut timeline = work_d1_e2e_timeline(&workspace);
+    for (id, prompt) in [
+        (1, "WORK-D1-E2E-isolation-A-secret"),
+        (2, "WORK-D1-E2E-isolation-B-secret"),
+        (1, "WORK-D1-E2E-isolation-A-followup"),
+    ] {
+        let focus = work_d1_e2e_print(&workspace, &format!("/work use {id}"));
+        assert_eq!(focus.stdout.trim(), format!("Active work: {id}"));
+        work_d1_e2e_print(&workspace, prompt);
+        let after = work_d1_e2e_timeline(&workspace);
+        assert!(
+            after.starts_with(&timeline),
+            "Previous timeline bytes were rewritten"
+        );
+        assert!(
+            after.len() > timeline.len(),
+            "The new turn was not appended"
+        );
+        timeline = after;
+    }
+    let timeline = String::from_utf8(timeline).expect("UTF-8 timeline");
+    assert!(timeline.contains("WORK-D1-E2E-isolation-A-secret"));
+    assert!(timeline.contains("WORK-D1-E2E-isolation-B-secret"));
+
+    let requests = workspace.provider.taken();
+    assert_eq!(requests.len(), 3);
+    let ledger = json!(work_d1_e2e_headers(&workspace));
+    assert_eq!(
+        ledger, before,
+        "Ordinary prompts must preserve the zero-Run Work headers"
+    );
+    for (index, (work, own, other, title, foreign_title)) in [
+        (
+            0,
+            "WORK-D1-E2E-isolation-A-secret",
+            "WORK-D1-E2E-isolation-B-secret",
+            "isolation Alpha",
+            "isolation Bravo",
+        ),
+        (
+            1,
+            "WORK-D1-E2E-isolation-B-secret",
+            "WORK-D1-E2E-isolation-A-secret",
+            "isolation Bravo",
+            "isolation Alpha",
+        ),
+        (
+            0,
+            "WORK-D1-E2E-isolation-A-secret",
+            "WORK-D1-E2E-isolation-B-secret",
+            "isolation Alpha",
+            "isolation Bravo",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = canonical_json_string(&requests[index]);
+        assert!(body.contains(own) && body.contains(title), "{body}");
+        assert!(
+            !body.contains(other) && !body.contains(foreign_title),
+            "{body}"
+        );
+        if index == 2 {
+            assert!(body.contains("WORK-D1-E2E-isolation-A-followup"), "{body}");
+        }
+        let request_digest = canonical_json_digest(&requests[index]);
+        let ledger_digest = canonical_json_digest(&ledger[work]);
+        assert_eq!(request_digest.0, sha256_bytes(body.as_bytes()));
+        assert_eq!(
+            ledger_digest.0,
+            sha256_bytes(canonical_json_string(&before[work]).as_bytes())
+        );
+        println!(
+            "E2E-03 turn={} request_sha256={} ledger_sha256={}",
+            index + 1,
+            request_digest.0,
+            ledger_digest.0
+        );
+    }
+}
+
+#[test]
+fn work_d1_e2e_04_compaction_keeps_work_scoped_without_full_history_fallback() {
+    use kiana_session::work_context::WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE;
+
+    let workspace = Workspace::new();
+    std::fs::write(
+        workspace.root.path().join("agent/settings.json"),
+        r#"{"compaction":{"enabled":true,"reserveTokens":30000,"keepRecentTokens":256}}"#,
+    )
+    .expect("set deterministic compaction threshold");
+    work_d1_e2e_print(
+        &workspace,
+        "/work create compact-side-A --accept file:alpha.txt exists",
+    );
+    work_d1_e2e_print(
+        &workspace,
+        "/work create compact-side-B --accept file:bravo.txt exists",
+    );
+    work_d1_e2e_print(&workspace, "/work use 2");
+    work_d1_e2e_print(&workspace, "WORK-D1-E2E-COMPACT-B-SECRET");
+    work_d1_e2e_print(&workspace, "/work use 1");
+    let padding = " repeated scope token".repeat(100);
+    for turn in 1..=3 {
+        work_d1_e2e_print(
+            &workspace,
+            &format!("WORK-D1-E2E-COMPACT-A-{turn}{padding}"),
+        );
+    }
+    let before = work_d1_e2e_timeline(&workspace);
+    let entries = read_main_session(&workspace);
+    let checkpoints: Vec<_> = plan_facts(&entries, WORK_CONTEXT_CHECKPOINT_CUSTOM_TYPE).collect();
+    assert!(
+        !checkpoints.is_empty(),
+        "Threshold must create a durable Work checkpoint"
+    );
+    let a_uid = &work_d1_e2e_headers(&workspace)[0].work_uid;
+    let covered: Vec<_> = checkpoints
+        .iter()
+        .flat_map(|checkpoint| {
+            assert_eq!(checkpoint["workId"], "1");
+            assert_eq!(checkpoint["workUid"], *a_uid);
+            assert!(
+                checkpoint["summary"]
+                    .to_string()
+                    .contains(WORK_D1_E2E_COMPACTION_SUMMARY)
+            );
+            checkpoint["coveredEntryIds"]
+                .as_array()
+                .expect("covered entry IDs")
+        })
+        .collect();
+    let user_entry = |marker: &str| {
+        entries
+            .iter()
+            .find(|entry| {
+                entry["message"]["role"] == "user"
+                    && entry["message"]["content"].to_string().contains(marker)
+            })
+            .unwrap_or_else(|| panic!("Missing user entry for {marker}"))
+    };
+    assert!(covered.contains(&&user_entry("WORK-D1-E2E-COMPACT-A-1")["id"]));
+    assert!(!covered.contains(&&user_entry("WORK-D1-E2E-COMPACT-B-SECRET")["id"]));
+    assert!(entries.iter().all(|entry| entry["type"] != "compaction"));
+
+    work_d1_e2e_print(&workspace, "WORK-D1-E2E-COMPACT-A-FINAL");
+    assert!(work_d1_e2e_timeline(&workspace).starts_with(&before));
+    let requests = workspace.provider.taken();
+    let body = requests
+        .last()
+        .expect("post-compaction request")
+        .to_string();
+    assert!(
+        body.contains("WORK-D1-E2E-COMPACT-A-FINAL") && body.contains("compact-side-A"),
+        "{body}"
+    );
+    assert!(body.contains(WORK_D1_E2E_COMPACTION_SUMMARY), "{body}");
+    assert!(!body.contains("WORK-D1-E2E-COMPACT-A-1"), "{body}");
+    let summaries: Vec<_> = requests
+        .iter()
+        .skip(1)
+        .filter(|request| {
+            let body = request.to_string();
+            assert!(
+                !body.contains("WORK-D1-E2E-COMPACT-B-SECRET") && !body.contains("compact-side-B"),
+                "{body}"
+            );
+            body.contains("context summarization assistant")
+        })
+        .collect();
+    assert!(
+        !summaries.is_empty(),
+        "Expected a real summarization model request"
+    );
+    println!(
+        "E2E-04 checkpoints={} summary_requests={} final_request_sha256={}",
+        checkpoints.len(),
+        summaries.len(),
+        sha256_bytes(body.as_bytes())
+    );
+}
+
+#[test]
+fn work_d1_e2e_05_background_task_cycle_local_repair_and_late_receipt_dedup() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use kiana_session::background::durable::DurableTaskJournal;
+    use kiana_session::background::journal::{BackgroundTaskJournal, BackgroundTaskStatus};
+    use kiana_session::work_d0::ledger::{
+        DurableWorkLedgerV3, LedgerChange, LedgerRequest, WorkWriter,
+    };
+    use kiana_session::work_d0::{ConversationId, Digest, IntentRevision, WorkRevision, WorkUid};
+    use kiana_session::work_d1::repair::{
+        AcceptedArtifact, AttemptReceipt, LateReceiptReason, ReceiptDisposition, RepairDraft,
+        RepairFence, RepairState, RepairStep, StagedRepair, StagedWrite, commit_repair,
+        compute_repair_closure, verify_repair_draft,
+    };
+    use kiana_session::work_d1::sync_mast::{SyncPlan, WaitFor, WorkflowView, find_wait_cycle};
+    use kiana_session::work_d1::{
+        ArtifactId, AttemptKey, AttemptNo, Generation, PathScope, PlanRevision, ReservationId,
+        StepId, WorkspaceDigest,
+    };
+    use serde_json::json;
+
+    let workspace = Workspace::new();
+    work_d1_e2e_artifact(&workspace);
+    work_d1_e2e_print(
+        &workspace,
+        &format!("/work create background repair --accept {WORK_D1_E2E_CRITERION}"),
+    );
+    work_d1_e2e_print(&workspace, "/work use 1");
+    let mut rpc = work_d1_e2e_rpc(&workspace);
+    work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({
+            "type": "prompt", "id": "start-background", "message": "WORK-D1-E2E-BACKGROUND"
+        }),
+    );
+    let queued = work_d1_e2e_rpc_until(&mut rpc, |line| {
+        line["type"] == "tool_execution_end" && line["toolName"] == "task"
+    });
+    assert_eq!(queued["isError"], false, "{queued}");
+    let details = &queued["result"]["details"];
+    assert_eq!(details["status"], "background", "{queued}");
+    assert_eq!(details["persisted"], true, "{queued}");
+    let task_id = details["taskId"].as_str().expect("queued task id");
+    let run_id = details["runId"].as_str().expect("queued run id");
+    rpc.wait_agent_settled();
+    work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({
+            "type": "prompt", "id": "wait-background", "message": format!("WORK-D1-E2E-WAIT {run_id}")
+        }),
+    );
+    let waited = work_d1_e2e_rpc_until(&mut rpc, |line| {
+        line["type"] == "tool_execution_end" && line["toolName"] == "task_wait"
+    });
+    assert_eq!(waited["isError"], false, "{waited}");
+    assert_eq!(
+        waited["result"]["details"]["status"], "terminal",
+        "{waited}"
+    );
+    assert_eq!(
+        waited["result"]["details"]["terminalStatus"], "success",
+        "{waited}"
+    );
+    assert_eq!(waited["result"]["details"]["runId"], run_id, "{waited}");
+    rpc.wait_agent_settled();
+    let exit = rpc.shutdown();
+    assert_eq!(exit, 0);
+    let task_panel = work_d1_e2e_print(&workspace, "/tasks");
+    assert!(
+        task_panel.stdout.contains("[completed]") && task_panel.stdout.contains(task_id),
+        "{}",
+        task_panel.stdout
+    );
+    let journal = DurableTaskJournal::new(workspace.root.path().join("continuity/background"));
+    let records = work_d1_e2e_runtime()
+        .block_on(journal.list_for_session(WORK_D1_E2E_SESSION))
+        .expect("read real background journal");
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.task_id, task_id);
+    assert_eq!(record.run_id.as_deref(), Some(run_id));
+    assert_eq!(record.work_id, Some(1));
+    assert_eq!(record.status, BackgroundTaskStatus::Completed);
+    assert_eq!(record.terminal_seq, 1);
+    assert!(record.notified);
+    drop(journal);
+    // 两次重启后消费同一终态投递，时间线中只保留一个通知。
+    for turn in 1..=2 {
+        work_d1_e2e_print(
+            &workspace,
+            &format!("WORK-D1-E2E-DRAIN-NOTIFICATIONS-{turn}"),
+        );
+        let entries = read_main_session(&workspace);
+        let notifications: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry["customType"] == "kiana.background-task"
+                    && entry["details"]["taskId"] == task_id
+            })
+            .collect();
+        assert_eq!(
+            notifications.len(),
+            1,
+            "Expected a single terminal notification for {task_id}"
+        );
+        assert_eq!(
+            notifications[0]["details"]["terminalSeq"].as_f64(),
+            Some(1.0)
+        );
+    }
+
+    // 在验收 fixture 中注入同代次等待环，并把修复试验绑定到实际 Work/Run 身份。
+    let headers = work_d1_e2e_headers(&workspace);
+    let header = &headers[0];
+    assert_eq!(header.runs.len(), 1);
+    let terminal = header.tip_run().expect("background run");
+    assert_eq!(terminal.run_id.0, run_id);
+    assert_eq!(terminal.terminal_seq(), 1);
+    let a = StepId("a".into());
+    let b = StepId("b".into());
+    let independent = StepId("independent".into());
+    let generation = Generation(1);
+    let revision = PlanRevision(1);
+    let external = WaitFor::External {
+        key: "bounded-check".into(),
+        deadline_ms: 100,
+    };
+    let milestone = |producer: &StepId| WaitFor::Milestone {
+        producer: producer.clone(),
+        generation,
+    };
+    let view = WorkflowView {
+        current_generation: generation,
+        known_steps: BTreeSet::from([a.clone(), b.clone(), independent.clone()]),
+        ..Default::default()
+    };
+    let mut plan = SyncPlan {
+        revision,
+        waits: BTreeMap::from([
+            (a.clone(), vec![milestone(&b), external]),
+            (b.clone(), vec![milestone(&a)]),
+        ]),
+    };
+    let cycle = vec![a.clone(), b.clone()];
+    assert_eq!(find_wait_cycle(&plan, &view), Some(cycle.clone()));
+    plan.waits.get_mut(&a).unwrap().reverse();
+    assert_eq!(find_wait_cycle(&plan, &view), Some(cycle.clone()));
+
+    let artifact = ArtifactId::new("accepted").unwrap();
+    let artifact_bytes = std::fs::read(workspace.project().join(WORK_D1_E2E_ARTIFACT)).unwrap();
+    let protected = Digest::from_bytes(&artifact_bytes);
+    let scope = |path: &str| PathScope::from_paths([path]).unwrap();
+    let step = |path: &str| RepairStep {
+        required_dependencies: BTreeSet::new(),
+        writes: scope(path),
+        accepted_artifacts: BTreeMap::new(),
+    };
+    let mut independent_step = step(WORK_D1_E2E_ARTIFACT);
+    independent_step.accepted_artifacts.insert(
+        artifact.clone(),
+        AcceptedArtifact {
+            path: WORK_D1_E2E_ARTIFACT.into(),
+            digest: protected.clone(),
+        },
+    );
+    let steps = BTreeMap::from([
+        (a.clone(), step("repair/a")),
+        (b.clone(), step("repair/b")),
+        (independent.clone(), independent_step.clone()),
+    ]);
+    let seeds: BTreeSet<_> = cycle.iter().cloned().collect();
+    let closure = compute_repair_closure(&steps, &seeds).expect("compute local repair closure");
+    assert_eq!(closure.affected, seeds);
+    assert_eq!(
+        closure.protected,
+        BTreeMap::from([(artifact, protected.clone())])
+    );
+
+    let mut writer = DurableWorkLedgerV3::in_process("work-d1-product-e2e-repair");
+    let owner = ConversationId::new(WORK_D1_E2E_SESSION).unwrap();
+    let mut request = LedgerRequest {
+        work_uid: WorkUid::new(&header.work_uid).unwrap(),
+        caller: owner.clone(),
+        expected: WorkRevision::ZERO,
+    };
+    request.expected = writer
+        .commit(
+            request.expected,
+            LedgerChange::CreateWork {
+                request: request.clone(),
+                owner,
+                detached: false,
+            },
+        )
+        .expect("create fixture Work in v3 ledger")
+        .revision;
+    let reservation = ReservationId::new("repair-budget").unwrap();
+    let mut repair = RepairState::new(
+        request,
+        RepairFence {
+            plan: revision,
+            intent: IntentRevision(1),
+            workspace: WorkspaceDigest::from_bytes(&artifact_bytes),
+            generation,
+        },
+        steps.clone(),
+        BTreeMap::from([(WORK_D1_E2E_ARTIFACT.into(), protected.clone())]),
+        BTreeSet::from([reservation.clone()]),
+    );
+    let old = AttemptKey {
+        run: terminal.run_id.clone(),
+        step: a.clone(),
+        attempt: AttemptNo(1),
+        generation,
+    };
+    let independent_attempt = AttemptKey {
+        step: independent.clone(),
+        ..old.clone()
+    };
+    assert!(repair.receipts().activate(old.clone()));
+    assert!(repair.receipts().activate(independent_attempt.clone()));
+    repair.receipts().isolate_attempt(&old);
+    let repaired_digest = Digest::from_bytes(b"repaired output");
+    let update_b = RepairStep {
+        required_dependencies: BTreeSet::from([a.clone()]),
+        ..step("repair/b")
+    };
+    let staged = StagedRepair {
+        step_updates: BTreeMap::from([(b.clone(), update_b.clone())]),
+        writes: BTreeMap::from([(
+            "repair/a/result".into(),
+            StagedWrite {
+                step: a.clone(),
+                digest: Some(repaired_digest.clone()),
+            },
+        )]),
+    };
+    let draft = RepairDraft {
+        expected: repair.fence().clone(),
+        affected: closure.affected,
+        protected: closure.protected,
+        write_scope: scope("repair"),
+        reservation,
+        repair_id: "cycle-repair".into(),
+    };
+    let verified =
+        verify_repair_draft(&repair, &seeds, draft, staged).expect("verify scoped repair");
+    let committed =
+        commit_repair(&mut repair, &mut writer, verified.clone()).expect("commit scoped repair");
+    let replay = commit_repair(&mut repair, &mut writer, verified).expect("replay repair commit");
+    assert!(replay.already_committed);
+    assert_eq!(replay.receipt, committed.receipt);
+    assert_eq!(repair.steps()[&a], steps[&a]);
+    assert_eq!(repair.steps()[&b], update_b);
+    assert_eq!(repair.steps()[&independent], independent_step);
+    assert_eq!(repair.workspace()[WORK_D1_E2E_ARTIFACT], protected);
+    assert_eq!(repair.workspace()["repair/a/result"], repaired_digest);
+    let new = AttemptKey {
+        attempt: AttemptNo(2),
+        generation: repair.fence().generation,
+        ..old.clone()
+    };
+    let receipts = repair.receipts();
+    assert_eq!(
+        receipts.active_attempt(&independent),
+        Some(&independent_attempt)
+    );
+    assert!(receipts.activate(new.clone()));
+    let receipt = AttemptReceipt {
+        attempt_key: new,
+        terminal_seq: record.terminal_seq,
+        effect_key: format!("{task_id}:{}", record.terminal_seq),
+        outcome: "completed".into(),
+    };
+    assert_eq!(
+        receipts.record_receipt(receipt.clone()),
+        ReceiptDisposition::Advanced
+    );
+    assert_eq!(
+        receipts.record_receipt(AttemptReceipt {
+            attempt_key: old,
+            terminal_seq: 2,
+            ..receipt.clone()
+        }),
+        ReceiptDisposition::Audited(LateReceiptReason::InactiveAttempt)
+    );
+    assert_eq!(
+        receipts.record_receipt(receipt.clone()),
+        ReceiptDisposition::Audited(LateReceiptReason::NonMonotonicSequence)
+    );
+    assert_eq!(receipts.latest_receipt(&a), Some(&receipt));
+    assert_eq!(receipts.late_receipts_audit().len(), 2);
+    println!(
+        "E2E-05 exit={exit} run={run_id} cycle={cycle:?} write=repair/a/result receipt_key={}",
+        receipt.effect_key
+    );
+}
+
+#[test]
+fn work_d1_e2e_06_rpc_approval_gates_execution_once_on_same_run() {
+    use kiana_session::agent_definition::builtin_agent_definitions;
+    use kiana_session::approval_broker::{
+        APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_EXECUTION_CUSTOM_TYPE, APPROVAL_REQUEST_CUSTOM_TYPE,
+    };
+    use kiana_session::subagent::work::{RunId, build_work_request};
+    use kiana_session::subagent::work_store::WorkRecord;
+    use kiana_session::subagent::{
+        SubagentRuntimeOptions, WorkApproval, WorkOptions, WorkRecovery, WorkResult, WorkStore,
+    };
+    use serde_json::json;
+
+    let workspace = Workspace::new();
+    workspace.install_default_permission_mode();
+    let definition = builtin_agent_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "general-purpose")
+        .expect("builtin agent");
+    let anchor = workspace.root.path().join("worker/interrupted.jsonl");
+    let anchor = anchor.to_str().expect("UTF-8 fixture path");
+    let old_run = RunId::new("run-work-d1-interrupted");
+    // 测试注入已中断的 Interactive Work，真实 task_resume 创建待审批的 Run。
+    work_d1_e2e_runtime().block_on(async {
+        let store = work_d1_e2e_store(&workspace);
+        let id = store.allocate_work_id(WORK_D1_E2E_SESSION).await.unwrap();
+        assert_eq!(id.0, 1);
+        let request = build_work_request(
+            &definition,
+            &SubagentRuntimeOptions::default(),
+            "Interrupted before the first response",
+            &workspace.project(),
+            &WorkOptions {
+                work_id: Some(id),
+                run_id: Some(old_run.clone()),
+                approval: WorkApproval::Interactive,
+                recovery: WorkRecovery::Resume,
+                ..Default::default()
+            },
+        );
+        store
+            .begin(WorkRecord::new(
+                request.clone(),
+                WORK_D1_E2E_SESSION,
+                None,
+                None,
+                1,
+            ))
+            .await
+            .expect("persist interrupted Work fixture");
+        store
+            .attach_session(WORK_D1_E2E_SESSION, id, &old_run, anchor)
+            .await
+            .expect("persist worker session anchor");
+        store
+            .finish(
+                WORK_D1_E2E_SESSION,
+                &WorkResult::interrupted(
+                    &request,
+                    "fixture interruption",
+                    Some(anchor.into()),
+                    1,
+                    2,
+                ),
+            )
+            .await
+            .expect("terminalize interrupted fixture");
+    });
+    work_d1_e2e_print(&workspace, "/work use 1");
+
+    let mut rpc = work_d1_e2e_rpc(&workspace);
+    let output = workspace.project().join("work-d1-approved.txt");
+    work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({
+            "type": "prompt", "id": "resume", "message": "WORK-D1-E2E-RESUME"
+        }),
+    );
+    let task_resume_prompt = rpc.wait_ui_request("select");
+    assert!(
+        task_resume_prompt["title"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Tool: task_resume"),
+        "expected task_resume approval prompt, got: {task_resume_prompt}"
+    );
+    assert!(
+        !output.exists(),
+        "The write-capable tool executed before task_resume approval"
+    );
+    rpc.respond(&task_resume_prompt, json!("Allow once"));
+    let event = work_d1_e2e_rpc_until(&mut rpc, |line| {
+        line["type"] == "permission_requested" && line["approvalId"].is_string()
+    });
+    let approval_id = event["approvalId"].as_str().unwrap();
+    let listed = work_d1_e2e_rpc_call(&mut rpc, json!({"type": "work.approvals", "id": "pending"}));
+    let approvals = listed["approvals"].as_array().expect("pending approvals");
+    assert_eq!(approvals.len(), 1, "{listed}");
+    let pending = &approvals[0];
+    assert_eq!(pending["approvalId"], approval_id);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["workId"], "1");
+    assert_eq!(pending["tool"], "bash");
+    let run_id = pending["runId"].as_str().expect("approval run id");
+    assert_ne!(run_id, old_run.0);
+    assert!(
+        !output.exists(),
+        "The write-capable tool executed before approval"
+    );
+
+    let approved = work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({
+            "type": "work.approve", "id": "approve", "approvalId": approval_id
+        }),
+    );
+    assert_eq!(approved["status"], "approved_pending_execution");
+    assert_eq!(approved["runId"], run_id);
+    assert_eq!(approved["toolCallId"], pending["toolCallId"]);
+    assert_eq!(approved["argsDigest"], pending["argsDigest"]);
+    rpc.wait_agent_settled();
+    assert_eq!(
+        std::fs::read_to_string(&output).expect("approved append"),
+        "approved\n"
+    );
+
+    let repeated = work_d1_e2e_rpc_call(
+        &mut rpc,
+        json!({
+            "type": "work.approve", "id": "approve-again", "approvalId": approval_id
+        }),
+    );
+    assert_eq!(repeated["runId"], run_id);
+    let exit = rpc.shutdown();
+    assert_eq!(exit, 0);
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "approved\n");
+
+    let headers = work_d1_e2e_headers(&workspace);
+    assert_eq!(headers.len(), 1);
+    assert_eq!(
+        headers[0].runs.len(),
+        2,
+        "Expected the recovery anchor and one approved Run"
+    );
+    let resumed = headers[0].tip_run().unwrap();
+    assert_eq!(resumed.run_id.0, run_id);
+    assert_eq!(resumed.terminal_seq(), 1);
+    let details = work_d1_e2e_tool_details(&workspace, "task_resume");
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0]["runId"], run_id);
+    assert_eq!(details[0]["status"], "success");
+
+    let entries = read_main_session(&workspace);
+    let facts = |kind| {
+        plan_facts(&entries, kind)
+            .filter(|fact| fact["approvalId"] == approval_id)
+            .collect::<Vec<_>>()
+    };
+    let requests = facts(APPROVAL_REQUEST_CUSTOM_TYPE);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["runId"], run_id);
+    assert_eq!(facts(APPROVAL_DECISION_CUSTOM_TYPE).len(), 1);
+    let phases: Vec<_> = facts(APPROVAL_EXECUTION_CUSTOM_TYPE)
+        .into_iter()
+        .map(|fact| fact["phase"].as_str().expect("execution phase"))
+        .collect();
+    assert_eq!(phases, ["dispatch", "result"]);
+    println!("E2E-06 exit={exit} approval={approval_id} run={run_id} phases={phases:?}");
+}
+
+fn work_d1_e2e_verifiable_workspace(workspace: &Workspace) {
+    // 固定的空树和提交由测试写入临时目录，供产品用真实 Git 读取工作区版本。
+    const COMMIT: &str = "9901da2735467d73002b108af50c9562dc674523";
+    let git = workspace.project().join(".git");
+    std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+    std::fs::write(git.join("HEAD"), format!("{COMMIT}\n")).unwrap();
+    for (id, encoded) in [
+        (
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "789c2b294a4d55306000000a2c0201",
+        ),
+        (
+            COMMIT,
+            concat!(
+                "789c8dcd4d0ac230108661d739c5ec0b320ed39080889b7a8ffc7cc5406325a4d2e32b3d81effa8137",
+                "adb5964e17e5536f00697432e6645552b4883eb0658c1a6797ad17e7e608a8673561ebcfb5d124135d",
+                "21b8630ff5bde05c5e9fb0947c23a6817f99741c3afeb1e651f6be35982f90be2ddb",
+            ),
+        ),
+    ] {
+        let directory = git.join("objects").join(&id[..2]);
+        std::fs::create_dir_all(&directory).unwrap();
+        let bytes: Vec<u8> = (0..encoded.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).unwrap())
+            .collect();
+        std::fs::write(directory.join(&id[2..]), bytes).unwrap();
+    }
+}
+
+#[test]
+fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
+    use kiana_session::agent_definition::builtin_agent_definitions;
+    use kiana_session::subagent::work::{RunId, WorkEvidence, WorkUsage, build_work_request};
+    use kiana_session::subagent::work_store::{WorkFinish, WorkRecord};
+    use kiana_session::subagent::{
+        SubagentRuntimeOptions, WorkId, WorkOptions, WorkResult, WorkStore, WorkTerminal,
+    };
+    use kiana_session::work_d0::canonical_json_string;
+    use kiana_session::work_d1::routing::PreregisteredEvalSpec;
+    use serde_json::json;
+
+    let cli = Workspace::with_provider(MockProvider::default());
+    let project_agents = cli.project().join(".kiana/agents");
+    std::fs::create_dir_all(&project_agents).unwrap();
+    std::fs::write(
+        project_agents.join("project-auditor.md"),
+        "---\ndescription: Project auditor\n---\nInspect the project.\n",
+    )
+    .unwrap();
+    let definition = json!({
+        "d1-auditor": {"description": "D1 auditor", "prompt": "Inspect the evidence.",
+            "tools": ["read"], "effort": "high"}
+    });
+    let inline = kiana_json::stringify(&definition);
+    let file = cli.root.path().join("cli-agents.json");
+    std::fs::write(&file, &inline).unwrap();
+    let file_arg = format!("@{}", file.display());
+    for input in [inline.as_str(), file_arg.as_str()] {
+        let panel = cli.run(&["--print", "--no-approve", "--agents", input, "/agents"]);
+        panel.assert_success();
+        assert!(
+            panel
+                .stdout
+                .contains("[cli] d1-auditor  model: inherit  effort: high"),
+            "{}",
+            panel.stdout
+        );
+        assert!(
+            panel
+                .stdout
+                .contains("[project] project-auditor  unloaded: project not trusted"),
+            "{}",
+            panel.stdout
+        );
+    }
+    let trusted = cli.run(&["--print", "--approve", "--agents", &file_arg, "/agents"]);
+    trusted.assert_success();
+    assert!(
+        trusted.stdout.contains("[cli] d1-auditor"),
+        "{}",
+        trusted.stdout
+    );
+    assert!(
+        trusted.stdout.contains("[project] project-auditor  model:"),
+        "{}",
+        trusted.stdout
+    );
+    let invalid = kiana_json::stringify(&json!({
+        "d1-auditor": {"description": "D1 auditor", "prompt": "Inspect.",
+            "mcpServers": [{"inline-probe": {"command": "unused"}}]}
+    }));
+    let rejected = cli.run(&["--print", "--agents", &invalid, "/agents"]);
+    assert_eq!(rejected.code, 1, "{}\n{}", rejected.stdout, rejected.stderr);
+    assert!(
+        rejected.stderr.contains("--agents")
+            && rejected
+                .stderr
+                .contains("inline mcpServers definitions are not allowed"),
+        "{}",
+        rejected.stderr
+    );
+
+    // 两臂共用一份预算和验证条件；固定任务顺序参与预注册摘要。
+    let fixture = json!({
+        "tasks": (1..=24).map(|id| format!("private-fixture-{id:02}")).collect::<Vec<_>>(),
+        "k": 3,
+        "shared": {
+            "budget": {
+                "tokens": "40000", "costMicros": "200000", "wallClockMs": "60000",
+                "verificationReserveTokens": "4000"
+            },
+            "verifierId": "independent-verifier-v1", "endpointId": "fixture-endpoint-v1"
+        },
+        "o1": {"kind": "pm_workers", "slots": 2, "calibration": "work-d1-e2e"},
+        "o0m": {"kind": "single_agent"},
+        "thresholds": {"maxFallbackBps": 2000, "minNetGainMs": "175"}
+    });
+    let read_spec = |value: &serde_json::Value| -> PreregisteredEvalSpec {
+        serde_json::from_value(value.clone()).expect("decode preregistration fixture")
+    };
+    let spec = read_spec(&fixture);
+    spec.validate().expect("valid paired preregistration");
+    assert_eq!(spec.tasks().len(), 24);
+    assert_eq!(spec.k(), 3);
+    assert_eq!(
+        spec.shared().budget.tokens - spec.shared().budget.verification_reserve_tokens,
+        36_000
+    );
+    assert_eq!(spec.shared().budget.wall_clock_ms, 60_000);
+    assert_eq!(spec.thresholds().max_fallback_bps, 2000);
+    assert_eq!(spec.thresholds().min_net_gain_ms, 175);
+    assert_eq!(json!(spec), fixture);
+    let digest = spec.digest().expect("hash preregistration fixture");
+    assert_eq!(
+        digest.0,
+        "27df7ddd16164fec70ed2612d170777a2f427e432248542ced5a62097e5dd181"
+    );
+    assert_eq!(
+        digest.0,
+        sha256_bytes(canonical_json_string(&fixture).as_bytes())
+    );
+    assert_eq!(read_spec(&json!(spec)).digest().unwrap(), digest);
+    let mut reordered = fixture.clone();
+    reordered["tasks"].as_array_mut().unwrap().swap(0, 1);
+    assert_ne!(read_spec(&reordered).digest().unwrap(), digest);
+    for (pointer, value) in [
+        ("/tasks", json!(vec!["fixture"; 19])),
+        ("/tasks", json!(vec!["fixture"; 31])),
+        ("/k", json!(2)),
+        ("/o1", fixture["o0m"].clone()),
+        ("/o0m", fixture["o1"].clone()),
+        ("/shared/budget/verificationReserveTokens", json!("40000")),
+        ("/thresholds/maxFallbackBps", json!(10001)),
+        ("/thresholds/minNetGainMs", json!("0")),
+    ] {
+        let mut invalid = fixture.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            read_spec(&invalid).digest().is_err(),
+            "Invalid preregistration accepted: {pointer}"
+        );
+    }
+
+    let workspace = Workspace::with_provider(MockProvider::default());
+    work_d1_e2e_verifiable_workspace(&workspace);
+    work_d1_e2e_artifact(&workspace);
+    for objective in [
+        "verify valid evidence",
+        "verify altered evidence",
+        "verify missing evidence",
+    ] {
+        work_d1_e2e_print(
+            &workspace,
+            &format!("/work create {objective} --accept {WORK_D1_E2E_CRITERION}"),
+        );
+    }
+
+    // 通过账本接口注入完整、被篡改和缺少原文的回执。三个 Run 使用同一验收条件。
+    let definition = builtin_agent_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "general-purpose")
+        .expect("builtin agent");
+    let arguments = json!({"path": WORK_D1_E2E_ARTIFACT});
+    let original_output = json!("fixture evidence\n");
+    let args_sha256 = sha256_bytes(kiana_json::stringify(&arguments).as_bytes());
+    let output_sha256 = sha256_bytes(kiana_json::stringify(&original_output).as_bytes());
+    work_d1_e2e_runtime().block_on(async {
+        let store = work_d1_e2e_store(&workspace);
+        for (id, output) in [
+            (1, Some(original_output)),
+            (2, Some(json!("altered fixture output"))),
+            (3, None),
+        ] {
+            let request = build_work_request(
+                &definition,
+                &SubagentRuntimeOptions::default(),
+                "Inspect the persisted artifact",
+                &workspace.project(),
+                &WorkOptions {
+                    work_id: Some(WorkId(id)),
+                    run_id: Some(RunId::new(format!("run-work-d1-verify-{id}"))),
+                    ..Default::default()
+                },
+            );
+            let result = WorkResult {
+                protocol: request.protocol,
+                work_id: request.work_id,
+                run_id: Some(request.run_id.clone()),
+                terminal: WorkTerminal::Success { output: None },
+                usage: WorkUsage::default(),
+                acceptance: None,
+                evidence: vec![WorkEvidence {
+                    seq: 1,
+                    tool: "read".into(),
+                    tool_call_id: Some(format!("verify-read-{id}")),
+                    args_sha256: args_sha256.clone(),
+                    output_sha256: output_sha256.clone(),
+                    arguments: Some(arguments.clone()),
+                    output,
+                    status: "succeeded".into(),
+                }],
+                session_file: None,
+                isolation: None,
+                review_gate: None,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+            };
+            store
+                .begin(WorkRecord::new(request, WORK_D1_E2E_SESSION, None, None, 1))
+                .await
+                .expect("persist verification fixture Run");
+            assert!(matches!(
+                store
+                    .finish(WORK_D1_E2E_SESSION, &result)
+                    .await
+                    .expect("finish fixture Run"),
+                WorkFinish::Finished(_)
+            ));
+        }
+    });
+
+    for (id, verdict, counts) in [
+        (1, "accepted", "1 verified, 0 mismatch, 0 unverifiable"),
+        (2, "rejected", "0 verified, 1 mismatch, 0 unverifiable"),
+        (3, "unverified", "0 verified, 0 mismatch, 1 unverifiable"),
+    ] {
+        let verified = work_d1_e2e_print(&workspace, &format!("/work verify {id}"));
+        assert_eq!(
+            verified.stdout.lines().next(),
+            Some(format!("Work {id}: {verdict}").as_str()),
+            "{}",
+            verified.stdout
+        );
+        assert!(
+            verified.stdout.contains(&format!("evidence: {counts}")),
+            "{}",
+            verified.stdout
+        );
+        assert!(verified.stdout.contains("run: run-"), "{}", verified.stdout);
+        if id == 1 {
+            assert!(
+                verified.stdout.contains("workspace: git:"),
+                "{}",
+                verified.stdout
+            );
+        }
+        if id == 3 {
+            assert!(
+                verified
+                    .stdout
+                    .contains("no complete, re-checkable tool evidence"),
+                "{}",
+                verified.stdout
+            );
+        }
+        println!(
+            "E2E-07 work={id} verify_exit={} verdict={verdict} cli_invalid_exit={} preregistration_sha256={}",
+            verified.code, rejected.code, digest.0
+        );
+    }
 }
