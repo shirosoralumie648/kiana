@@ -53,6 +53,83 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 `/rewind`、`/checkpoint`、`/undo` 与 `/side`（含 `/side exit` 和 `/side save`）仅支持交互模式。
 自动化与无头场景应使用 `/restore` 或已公开的会话恢复 API。[会话回退说明](sessions.md#回退与旁路会话)
 
+## 无头斜杠命令
+
+在 `--print` / `-p` 的文本输出模式中，Kiana 根据命令元数据分发。完整命令表见
+[交互模式](interactive-mode.md#斜杠命令)。
+
+| 策略 | 行为和退出码 | 示例 |
+| --- | --- | --- |
+| `Text` | 本地命令成功时写 stdout 并退出 `0`，参数或执行错误写 stderr 并退出 `1`。只读快照不会调用模型 | `/help`、`/status`、`/cost`、`/usage`、`/context`、`/autocompact`、`/agents` |
+| `Host` | 调用宿主 hook，透传报告和退出码。宿主未提供 hook 时写 stderr，退出 `2` | `/doctor` |
+| `Unsupported` | stderr 指出该命令在非交互模式不可用，退出 `2`。不调用模型 | `/rewind`（别名 `/checkpoint`）、`/undo`、`/skills`、`/hooks`、`/theme`、`/queue`，以及下述受限的 Work 子命令 |
+| `Prompt` | 继续检查既有集成命令，或进入常规提示处理。提示可执行已注册扩展、展开模板或调用模型，成功退出 `0`，失败退出 `1` | `/init [instructions]`、`/review`（集成审查）、未知斜杠输入 |
+
+`/mcp` 由已注册的 MCP 扩展优先处理。扩展缺席时按普通提示发送给模型。
+配置回退面板属于 [交互模式](interactive-mode.md#资源面板扩展与模板)。
+
+`--mode json`（`stream-json`）与 `--output-format json`（内部 `json-result`）对
+`/help`、`/status`、`/doctor --json` 等跳过上述文本策略分发，继续走提示处理。
+`json-result` 保留旧会话面板的本地分发（例如 `/permissions` 与 `/context`），输出封装在
+`result` 中，并保留下面的 Work 写入拒绝。结构化斜杠命令输出应将 `--json` 写在提示字符串内，
+例如 `kiana -p "/status --json"`。
+
+### 帮助与会话快照
+
+`kiana -p "/help [query]"` 中的 `[query]` 为可选搜索词。无参时列出按名称排序的
+49 个内建命令和 8 个会话面板命令。搜索按名称、别名或描述匹配，忽略大小写。
+`/queue` 和扩展命令不在这份列表中。无匹配时打印 `No commands match "foo"`（以
+`foo` 为例），退出 `0`，整个过程不调用模型。
+
+`/status`、`/cost`、`/usage` 和 `/context` 在文本模式就地读取现有会话数据，模型调用次数为
+零。命令带 `--json` 时，stdout 写一行紧凑 JSON，键顺序如下：
+
+| 命令 | JSON 键顺序 |
+| --- | --- |
+| `/status --json` | `version`、`model`、`provider`、`sessionId`、`cwd`、`permissionMode`、`configFiles` |
+| `/cost --json` | `totalCostUsd`、`breakdown`。每条 `breakdown` 项依次为 `key`、`cost`、`tokens` |
+| `/usage --json` | `input`、`output`、`cacheRead`、`cacheWrite`、`total`、`cacheHitRate`、`contextPercent` |
+| `/context --json` | `tokens`、`contextWindow`、`percent`、`remaining`、`messageCount`、`toolResultCount` |
+
+`configFiles` 依次包含 `global`、`project`，有会话文件时追加 `sessionFile`。无选定模型时
+`model` 和 `provider` 为 `null`。空会话成本为 `0`，明细为空，缓存命中率为 `n/a`。
+上下文用量未知时，文本显示 `unknown`，对应的 JSON 字段可为 `null`。上下文窗口为 `0` 时
+`percent` 为 `null`。有 token 和窗口值时，`remaining` 至少为 `0`。
+
+`/autocompact [on|off]` 无参时报告当前 `auto-compact: on` 或 `auto-compact: off`。
+`on`、`off` 将 `compaction.enabled` 持久化到用户设置文件，并报告保存后的有效值。
+旧配置缺省为 `on`。非法参数或写入失败退出 `1`，整个命令不调用模型。
+
+### Doctor JSON
+
+`kiana doctor --json`、`kiana -p "/doctor --json"` 和
+`kiana --no-session -p "/doctor --json"` 使用同一个诊断入口。在检查值相同的环境下，
+stdout 逐字节一致。第 14 项为 `work_protocol_fixture`，用于校验 Work 协议的 golden fixture。
+检查含 `fail` 时退出 `1`，其余正常报告退出 `0`。非法参数写 stderr 并退出 `1`。
+见 [CLI 诊断](cli.md#诊断)。
+
+### Work 读取与写入
+
+启用 `workbench.enabled: true` 后，文本模式的 `/work` 使用只读快照分发。成功时将
+JSON 作为文本写入 stdout，退出 `0`。无参默认等同 `status`。读子命令为
+`list`、`status`、`runs`、`receipts`、`evidence`、`facts`、`budget`、`compile`、
+`subpm`、`handoff`、`inbox`、`return`、`focus`、`approvals`、`decisions`。
+例如，`/work list` 列出 Work，`/work status <work_uid>` 查看指定 Work。无效参数或查询
+失败时写 stderr 并退出 `1`。
+
+工作台模式拒绝 `create`、`use`、`submit`、`verify`、`rework`、`acceptance`、`close`、
+`fork`、`plan`、`contract`、`pause`、`resume`、`run-now`、`accept`、`abandon`、
+`approve`、`deny`、`board`、`memory`、`pin`、`unpin`、`link`、`schedule`、
+`profile`、`workspace`、`portfolio`、`grants`、`recovery`、`connector`、`audit`、
+`model`、`integration`，以及旧子命令 `archive`、`clear`、`legacy`、`reject`。
+拒绝发生在写入前，退出 `2` 并提示改用 TUI 或 Desktop。模型调用次数为零，Work、活动焦点和
+设置均无变更。
+
+默认 `workbench.enabled: false` 时保留旧版文本和兼容操作（例如 `list`、`status`、
+`create`、`use`）。在文本和 `json-result` 中，`/work approve`、`/work deny` 与
+已移除的裸 `/work accept`、`/work reject` 一律退出 `2`，不受工作台开关影响。
+见 [G7 迁移说明](interactive-mode.md#g7-破坏性变更与迁移)。
+
 ## 文本输入
 
 ### stdin
@@ -180,6 +257,7 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 
 | 命令 | 退出码 |
 | --- | --- |
+| `kiana doctor --json` | 检查均为 `ok` 或 `warn` 时退出 `0`，含 `fail` 时退出 `1` |
 | `kiana stats --json` | 成功为 `0`。非法日期范围，例如 `--since` 晚于 `--until`，退出 `2` 并返回 `error.code="invalid_range"` |
 | `kiana update --self --json` | 原生更新检查无更新或安装成功为 `0`，使用 `--check` 发现更新为 `10`，下载、校验或替换失败为 `1` |
 

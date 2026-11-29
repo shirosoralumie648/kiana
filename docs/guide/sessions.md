@@ -584,7 +584,7 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 - **`/import` 需要交互确认**；在 print/RPC 模式没有这个斜杠命令。
 - **`/share` 依赖外部条件**：Radius 登录或 `gh` 登录；查看器链接还需要 `KIANA_SHARE_VIEWER_URL` 或
   `KIANA_API_BASE_URL`。
-- **没有 `/help` 斜杠命令**：查看帮助用 `kiana --help` 或 `kiana <command> --help`。
+- **`/help` 交互与无头帮助**：TUI 可用 `/help` 打开交互帮助对话框，无头文本模式可用 `/help [query]`；CLI 选项见 `kiana --help` 或 `kiana <command> --help`。
 
 ### 常见错误
 

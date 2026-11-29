@@ -97,50 +97,93 @@ WP19 的交互更新提示在发现新版本时提供三个选项。
 
 ## 斜杠命令
 
-在编辑器中输入 `/` 会打开命令补全。下表列出常用内建斜杠命令。
+在编辑器中输入 `/` 会打开命令补全。命令元数据登记了 49 个内建命令、8 个会话面板命令和
+`/queue`，共 58 个。下表按登记顺序列出这 58 个命令。具体的文本模式分发见 [无头斜杠命令](headless.md#无头斜杠命令)。
 
-| 命令 | 参数 | 作用 | 说明 |
-| --- | --- | --- | --- |
-| `/settings` | — | 打开设置面板 | 语言等设置的写入位置见 [设置（settings）](settings.md) |
-| `/config` | — | 打开配置面板 | 与 `/settings` 相同 |
-| `/doctor` | — | 运行只读环境诊断 | — |
-| `/model` | `[provider/model]` | 打开模型选择器；参数精确命中时直接切换 | `Enter` 应用到会话，`Ctrl+S` 保存默认模型及其思考档位 |
-| `/tree` | — | 浏览会话树、切换分支 | — |
-| `/thinking` | `[level]` | 打开思考等级选择器，或直接设置等级 | 完整级别为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，实际可用值取决于当前模型；未知值会报错并列出可用等级 |
-| `/fast` | `[on\|off]` | 查看或切换本会话的快速模式 | 模型须支持快速模式；冷却中会显示剩余时间 |
-| `/scoped-models` | — | 启用/禁用 `Ctrl+P` 循环使用的模型 | 选择结果可持久化到 `enabledModels` |
-| `/export` | `[path]` | 导出当前会话 | 路径以 `.jsonl` 结尾时导出 JSONL，其余情况导出 HTML；省略路径时由导出模块生成默认文件名 |
-| `/import` | `<path.jsonl>` | 从 JSONL 导入并恢复会话 | 会先确认是否替换当前会话 |
-| `/share` | — | 分享当前会话 | 目的地由 `sessionShareDestination` 决定（`auto` / `gist` / `radius`） |
-| `/bug` | `[description]` | 向 Kiana developers 报告 bug | — |
-| `/copy` | `[code]` | 复制最后一条助手回复，或选择代码块 | `/copy code` 按回复和块序号列出围栏代码。用方向键选择，Enter 复制，Esc 取消。两种方式使用同一剪贴板，Linux 本地命令失败时可回退到 OSC 52 |
-| `/name` | `[name]` | 设置会话显示名 | 省略名称时显示当前名称；没有名称时提示 `Usage: /name <name>` |
-| `/session` | — | 显示会话信息与统计 | — |
-| `/diff` | `[path]` | 显示相对当前 HEAD 的工作区改动 | Kiana 原生新增命令。只读；先列文件清单与增删行数，再逐文件展示 unified diff。基线为 `HEAD`（尚无提交时对比空树），因此包含已暂存、未暂存与 untracked 改动；会话期间产生的 commit 已包含在 `HEAD` 中，不单独展示。带 `path` 时只显示该路径（相对当前工作目录）。非 git 工作区提示仅支持 git 工作区 |
-| `/changelog` | — | 显示 changelog 条目 | — |
-| `/hotkeys` | — | 显示当前键位下的快捷键表 | 全屏对话搜索、匹配跳转、前后提示词跳转和会话选择器预览按使用场景列出。这些操作解绑后会显示 `Unbound`。表末列出扩展快捷键 |
-| `/plan` | `[prompt\|status\|edit\|approve\|off]` | 进入或管理计划模式 | 见下文 |
-| `/fork` | — | 从之前的用户消息创建 fork | 打开用户消息选择器 |
-| `/clone` | — | 在当前点复制整个会话 | — |
-| `/trust` | — | 保存项目信任决定 | 写入 `trust.json`；提示重启 kiana 后生效 |
-| `/login` | `[provider]` | 配置 provider 认证 | 打开认证方式与 provider 选择器 |
-| `/logout` | — | 移除 provider 认证 | 打开 OAuth 登出选择器 |
-| `/new` | — | 开始新会话 | — |
-| `/compact` | `[instructions]` | 手动压缩上下文 | 可附带自定义压缩指令 |
-| `/memory` | `[status\|list\|show\|edit\|rebuild\|audit]` | 查看或管理持久记忆 | 无参显示状态。[持久记忆](memory.md) |
-| `/resume` | — | 恢复另一个会话 | 打开会话选择器 |
-| `/reload` | — | 重载键位、扩展、skills、prompts、主题与上下文文件 | 成功后清除按需子目录指令缓存和 overlay。流式回复或压缩进行中会被拒绝 |
-| `/quit` | — | 退出 kiana | — |
+| 命令 | 参数 | 作用 |
+| --- | --- | --- |
+| `/settings` | — | 打开设置面板。语言等设置的写入位置见 [设置](settings.md) |
+| `/config` | — | 打开与 `/settings` 相同的面板 |
+| `/doctor` | `[--json]`（无头文本） | TUI 显示宿主提供的只读诊断。见 [CLI 诊断](cli.md#诊断) |
+| `/model` | `[provider/model]` | 打开模型选择器，或按精确匹配的参数直接切换。选择器中按 `Enter` 应用到会话，按 `Ctrl+S` 保存默认模型及其思考档位 |
+| `/tree` | — | 浏览会话树，切换分支 |
+| `/thinking` | `[level]` | 选择或设置思考档位，支持的值取决于模型。完整档位为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
+| `/scoped-models` | — | 配置 `Ctrl+P` 循环使用的模型，可保存到 `enabledModels` |
+| `/export` | `[path]` | 导出会话。指定 `.jsonl` 路径时导出 JSONL，其余情况导出 HTML。省略路径时自动生成文件名 |
+| `/import` | `<path.jsonl>` | 从 JSONL 导入并恢复会话，替换当前会话前会询问确认 |
+| `/share` | — | 分享会话，目的地由 `sessionShareDestination` 决定 |
+| `/bug` | `[description]` | 向 Kiana 开发者报告问题 |
+| `/copy` | `[code]` | 复制最后一条助手回复。用 `/copy code` 选择代码块。Linux 本地剪贴板命令失败时可回退到 OSC 52 |
+| `/name` | `[name]` | 设置或显示当前会话名称。无名称时显示 `Usage: /name <name>` |
+| `/session` | — | 显示会话信息与统计 |
+| `/rewind` | `[list\|show]` | 打开回退选择器，可选择回退代码、对话或两者。别名为 `/checkpoint` |
+| `/undo` | — | 回退上一轮的代码与对话 |
+| `/diff` | `[path]` | 在 Git 工作区查看文件清单、增删行数和 unified diff。基线为当前 `HEAD`，包含暂存、未暂存和未跟踪文件。无提交时对比空树。可按相对路径筛选 |
+| `/stats` | `[--days N] [--since DATE] [--until DATE] [--model MODEL] [--project PROJECT] [--no-cache] [--json]` | 查看本地会话活动、模型 token 用量与连续活跃天数 |
+| `/release-notes` | `[version\|all] [--json]` | 默认查看当前版本，也可查看指定版本或全部版本。缺少本地 CHANGELOG 时使用可用的发布说明 |
+| `/ide` | `status [--json] \| connect \| disconnect \| reconnect` | 查看或管理 IDE 连接 |
+| `/review` | `[--scope uncommitted\|base:<ref>\|commit:<sha>\|path:<spec>] [--effort low\|medium\|high] [--fix] [--gate]` | 在 TUI 中调用代码审查。PR 编号的提示模板用法见下文 |
+| `/commit` | — | 准备 Git 提交 |
+| `/pr` | `[--dry-run]` | 准备或更新 GitHub pull request |
+| `/worktree` | `create [name] \| list \| remove <name> [--force]` | 创建、列出或删除受管理的 Git worktree |
+| `/security-review` | `[--scope ...] [--effort ...] [--fix] [--gate]` | 审查高置信度的安全问题 |
+| `/changelog` | — | 显示 changelog 条目 |
+| `/hotkeys` | — | 显示当前生效的快捷键，包括全屏对话搜索与跳转、会话选择器预览和扩展快捷键。已解绑的操作显示 `Unbound` |
+| `/plan` | `[prompt\|status\|edit\|approve\|off]` | 进入或管理计划模式 |
+| `/fork` | — | 从选中的历史用户消息创建 fork |
+| `/clone` | — | 在当前点复制整个会话 |
+| `/trust` | — | 保存项目信任决定到 `trust.json`，重启后生效 |
+| `/login` | `[provider]` | 配置 provider 认证 |
+| `/logout` | — | 打开 OAuth 登出选择器 |
+| `/new` | — | 开始新会话 |
+| `/compact` | `[instructions]` | 手动压缩上下文，可附带自定义指令 |
+| `/memory` | `[status\|list\|show\|edit\|rebuild\|audit]` | 查看或管理 [持久记忆](memory.md)，无参显示状态 |
+| `/fast` | `[on\|off]` | 查看或切换本会话的快速模式，取决于模型是否支持 |
+| `/resume` | — | 打开会话选择器 |
+| `/reload` | — | 重载键位、扩展、skills、prompts、主题和上下文文件。会话须空闲。成功后清除按需子目录指令缓存和 overlay |
+| `/quit` | — | 退出 Kiana |
+| `/help` | `[query]` | 打开交互帮助对话框（General / Commands 两页）；无头文本模式列出斜杠命令 |
+| `/status` | `[--json]` | 查看版本、模型、会话、工作目录、权限模式与配置路径 |
+| `/cost` | `[--json]` | 查看会话成本；`--json` 输出结构化快照 |
+| `/usage` | `[--json]` | 查看会话 token 分桶、缓存命中率和上下文占用 |
+| `/autocompact` | `[on\|off]` | 查询或持久化 `compaction.enabled` |
+| `/init` | `[instructions]` | 生成或改进项目指令的提示模板 |
+| `/skills` | — | 打开只读 skills 面板，查看已加载 skill 的来源、启用状态与诊断 |
+| `/hooks` | — | 打开只读 hooks 面板，查看事件、匹配器、命令与策略状态 |
+| `/theme` | `[name]` | 打开主题实时预览选择器，或按名称应用主题 |
+| `/permissions` | — | 打开权限面板。Workspace 页显示目录来源，可编辑有写权限的目录 |
+| `/sandbox` | `[status\|mode <mode>\|backend <backend>\|reset]` | 查看或调整当前会话的沙箱，用 `reset` 清除会话覆盖。见 [沙箱](sandbox.md) |
+| `/tasks` | — | 打开 [后台任务面板](#后台任务面板)，筛选、刷新、取消任务或查看输出 |
+| `/work` | `[list\|status ...\|runs ...\|...]` | 查看 Work 或执行 Work 操作。见 [Work 工作台](#work-工作台) |
+| `/restore` | `[list\|[<sha>] [confirm]]` | 列出、预览或恢复 checkpoint。恢复须显式传入 `confirm` |
+| `/todos` | — | 显示当前会话的计划步骤与完成数 |
+| `/agents` | — | 打开只读 agents 面板，查看 subagent 定义、来源、模型、工具与信任状态 |
+| `/context` | `[all\|--json]` | 查看上下文用量与指令文件。用 `all` 查看请求分段和指令诊断，用 `--json` 获取只读快照 |
+| `/queue` | — | 编辑或删除一条待发消息 |
 
-### 回退、旁路会话与运维命令
+### 交互帮助
 
-| 命令 | 行为 |
-| --- | --- |
-| `/rewind` / `/checkpoint` | 打开回退选择器，选择仅代码、仅对话、两者或取消。追加 `list` 列出 checkpoint |
-| `/undo` | 回退上一轮的代码与对话 |
-| `/side` | 为当前对话开一个禁用工具的旁路会话。`/side exit` 丢弃它，`/side save` 保留它并返回主会话 |
-| `/stats` | 查看本地会话活动、模型 token 和连续活跃天数。可传 `--json` 或加日期过滤 |
-| `/release-notes [version\|all] [--json]` | 默认显示当前版本说明，也可查看指定版本或全部。缺少本地 CHANGELOG 时使用可用的发布说明回退 |
+`/help` 对话框默认打开 **General** 页，列出版本、模型、工作目录、文档路径以及
+工作台快捷键和对应斜杠命令。按 `Tab` 切换到 **Commands** 页，按名称浏览命令和说明，
+按 `Esc` 关闭。在 40 列终端中，说明按字符边界截断，命令名完整保留。无头文本模式见
+[无头文本帮助](headless.md#帮助与会话快照)。启动选项用 `kiana --help` 查看。
+
+### 会话快照和提示模板
+
+- 可在 TUI 和无头文本模式中使用 `/status`、`/cost`、`/usage`、`/context [all|--json]`
+  和 `/autocompact [on|off]`。TUI 中也可在 `/settings` 切换 `Auto-compact`。
+- `/init [instructions]` 将补充要求传入提示模板，引导模型起草或改进 `AGENTS.md`，
+  并说明 `AGENTS.override.md` 的优先级。模板展开只生成提示，后续工具写入遵循会话权限。
+  已加载的同名模板优先。见 [项目指令](project-instructions.md)。
+- 内置 `/review [pr]` 提示模板为数字 PR 编号生成 `gh pr view <pr>` 和
+  `gh pr diff <pr>` 的只读审查指令。无参时提示用 `gh pr list` 选择 PR，
+  缺少 `gh` 时可根据本地 `git diff` 审查。当前 TUI 和无头文本模式优先进入集成审查，
+  使用表中的 `--scope` 等选项。模板可通过常规提示路径展开，例如 `--mode json`。
+
+### 回退与旁路会话
+
+`/side` 为当前对话开一个禁用工具的旁路会话。`/side exit` 丢弃旁路，
+`/side save` 保留旁路并返回主会话。
 
 会话必须空闲才能回退或进入旁路。设置 `"doubleEscapeAction": "rewind"` 后，空编辑器在
 500 ms 内连按两次 `Esc` 可打开回退选择器。详见 [会话回退说明](sessions.md#回退与旁路会话)。
@@ -153,38 +196,71 @@ WP19 的交互更新提示在发现新版本时提供三个选项。
 - `/plan approve` 对当前计划走与 `ExitPlanMode` 相同的审批路径。即使排除了 `update_plan`，仍可审批已有计划。
 - `/plan off` 离开计划模式并恢复进入前的权限。严格模式要求通过审批退出。
 
-### 面板命令
+### 资源面板、扩展与模板
 
-在交互模式中，可以直接输入以下面板命令。
+`/agents`、`/skills` 和 `/hooks` 在 TUI 中均为只读资源面板，分别列出 subagent 定义、
+skill 来源与诊断以及 hooks 配置和策略状态。
 
-| 命令 | 参数 | 作用 | 说明 |
-| --- | --- | --- | --- |
-| `/permissions` | — | 打开权限面板 | Workspace 页可增删持久化的目录；列表标明来源，只读目录会说明原因。[权限与作用域](permissions.md) |
-| `/sandbox` | `[status\|mode <mode>\|backend <backend>\|reset]` | 查看或调整当前会话的沙箱 | 本次会话的覆盖用 `reset` 清除。[沙箱](sandbox.md) |
-| `/memory` | `[status\|list\|show\|edit\|rebuild\|audit]` | 在面板中查看记忆状态、条目或审计，也可编辑条目和重建索引 | 默认显示状态。[持久记忆](memory.md) |
-| `/fast` | `[on\|off]` | 查看或切换快速模式 | 会话级状态，支持情况取决于当前模型 |
-| `/queue` | — | 编辑或删除单条待发消息 | 先选消息，再选编辑或删除。 |
-| `/context` | 可选 `all` | 在聊天区显示上下文占用与指令文件 | `/context all` 追加请求分段和指令诊断。会话空闲时可用。 |
-| `/todos` | — | 显示当前会话的计划步骤 | 标题为 `Plan (完成数/总数)`，列表标出每步状态。 |
-| `/tasks` | — | 打开后台任务面板 | 按状态分组查看 agent、shell 和 monitor，支持筛选、刷新、取消和查看输出。[操作说明](#后台任务面板) |
-| `/mcp` | — | 打开 MCP 管理面板 | 扩展已加载时显示当前会话的连接状态和发现的工具。未加载时可查看配置，更改的启用状态在以后加载扩展时生效。 |
-
-还可使用扩展命令和提示模板。
+`/mcp` 由 MCP 扩展优先处理，支持查看实时连接和工具，以及登录、登出、重连或调整工具暴露范围。
+扩展未加载时，无参 `/mcp` 打开只读配置面板，带参数会提示操作需要扩展。
 
 | 命令 | 来源 | 说明 |
 | --- | --- | --- |
-| `/mcp` | 内建 MCP 扩展 | 无参打开实时管理器，也可用子命令登录、登出、重连或调整工具暴露范围 |
-| `/llama` | 内建 `llama.cpp` 扩展 | 仅交互模式可用；`--no-extensions` 会连同其它内建扩展一起关闭 |
-| `/skill:<name> [args]` | skills | 仅当 `enableSkillCommands` 为真时注册；`/skill:deactivate <name>` 或 `/skill:off <name>` 显式停用 |
-| `/init` | 内置 prompt 模板 | 让模型分析仓库并创建 `AGENTS.md`。已加载的同名模板优先，写入遵循正常权限规则。[项目指令](project-instructions.md) |
-| `/<template-name> [args]` | prompt templates | 名称精确匹配、大小写敏感；未命中时按普通输入处理 |
+| `/llama` | 内建 `llama.cpp` 扩展 | 交互模式入口，可用 `--no-extensions` 关闭内建扩展 |
+| `/skill:<name> [args]` | skills | `enableSkillCommands` 为真时注册。用 `/skill:deactivate <name>` 或 `/skill:off <name>` 停用 |
+| `/<template-name> [args]` | prompt templates | 名称精确匹配，区分大小写。未命中时按普通输入处理 |
 | `/debug` | 内部调试命令 | 自动补全隐藏此命令。执行后把当前渲染行与会话消息写入 `<agentDir>/kiana-debug.log` |
 
-注意：
+### Work 工作台
 
-- 本仓库**没有** `/help` 斜杠命令。查看帮助请运行 `kiana --help` 或 `kiana <command> --help`。
-- `/settings`、`/tree`、`/session`、`/hotkeys`、`/fork`、`/trust`、`/logout`、`/new`、`/resume`、`/quit` 等命令只匹配精确文本，带参数时不会按该命令处理（`/model`、`/thinking`、`/export`、`/import`、`/bug`、`/name`、`/login`、`/compact`、`/diff`、`/copy` 支持参数）。
-- 压缩或流式回复期间，普通命令的排队规则见下一节。
+`workbench.enabled: true` 在当前版本启用 [无头 Work 快照](headless.md#work-读取与写入)。
+以下是 WP15 的交互工作台行为。当前已登记键位和斜杠等价命令，内联完成条、备用屏工作台及键位动作
+待接入。TUI 已有的 `/work` 入口以聊天区文本显示结果。
+
+交互工作台开启后，聊天中的内联完成条会分别显示四层事实：
+
+| 层 | 显示内容 |
+| --- | --- |
+| Run terminal | 本次运行的终态 |
+| `ReceiptStatus` | 回执的完整性与可用状态 |
+| `Verdict` + `GateOutcome` | 验收裁决及 AcceptanceGate 处理结果 |
+| `WorkLifecycle` | Work 自身的生命周期状态 |
+
+缺少数据的层显示 `Unknown`。四层各有状态，界面禁止合并成单一的 `Done`。
+`F2` 打开备用屏三栏工作台，可浏览 Work 列表、选中 Work 的详情和相关行动入口。
+
+| 动作 ID | 默认键位 | 斜杠等价命令 |
+| --- | --- | --- |
+| `app.work.board` | `f2` | `/work board` |
+| `app.work.inbox` | `f4` | `/work inbox` |
+| `app.work.approvals` | `f5` | `/work approvals` |
+| `app.work.receipts` | `f6` | `/work receipts` |
+| `app.work.evidence` | `f7` | `/work evidence` |
+| `app.work.budget` | `f8` | `/work budget` |
+| `app.work.decisions` | `f9` | `/work decisions` |
+| `app.work.memory` | `f10` | `/work memory` |
+| `app.work.focus.1` | `alt+1` | `/work use <id>` |
+| `app.work.focus.2` | `alt+2` | `/work use <id>` |
+| `app.work.focus.3` | `alt+3` | `/work use <id>` |
+| `app.work.focus.4` | `alt+4` | `/work use <id>` |
+| `app.work.focus.5` | `alt+5` | `/work use <id>` |
+| `app.work.focus.6` | `alt+6` | `/work use <id>` |
+| `app.work.focus.7` | `alt+7` | `/work use <id>` |
+| `app.work.focus.8` | `alt+8` | `/work use <id>` |
+| `app.work.focus.9` | `alt+9` | `/work use <id>` |
+
+键位解析会保留已有动作占用的键，报告工作台键位冲突并提示对应的斜杠命令。
+终端拦截功能键或 Alt 组合键时也可用表中的等价入口，具体可用范围取决于当前版本的接入状态。
+`Esc` 的优先顺序为 `ApprovalOrOverlay > Selector > AppInterrupt`，即审批卡或覆盖层先处理，
+其次是选择器，最后才是中断当前操作。`Ctrl+T` 继续切换 thinking 块的显示。
+
+#### G7 破坏性变更与迁移
+
+裸 `/work accept` 和 `/work reject` 已移除。验收裁决统一由 AcceptanceGate 作出，
+v3 客户端可通过 `work.command` 的 `acceptance.*` 动作提交验收操作。要求修改时，在当前的
+兼容 TUI 路径（`workbench.enabled: false`）用 `/work rework <id> [reason]`。该命令记录
+`review.request_change` 请求，保留当前生命周期状态。
+在无头文本模式调用已移除的命令会退出 `2`。
 
 ### 会话选择器（`/resume`）
 
@@ -240,9 +316,19 @@ WP19 的交互更新提示在发现新版本时提供三个选项。
 
 - 空闲时按 `Alt+Enter` 与按 `Enter` 相同，立即提交。
 - `/queue` 可以单独编辑或删除一条引导或跟进消息，包括等待压缩结束的本地消息。编辑会保留该条的位置和类型。操作期间条目若已交给模型或离开本地队列，界面会提示它已不在待发队列。
-- 批量取回排队消息：`Alt+Up`（Windows/WSL 键位为 `Alt+Q`）。它清空 Steering 与 Follow-up 队列，把内容用空行连接后写回编辑器，排队区底部同时提示 `/queue` 和当前批量取回快捷键。
+- 批量取回排队消息：`Alt+Up`（Windows/WSL 键位为 `Alt+Q`）。它清空 Steering、Follow-up 和本地压缩队列，把压缩队列中的条目并入对应的 Steering 或 Follow-up 分组。取回的文本以空行连接并放在编辑器原有文字之前，同时恢复排队消息附带的图片与折叠粘贴标记及原始内容。排队区底部同时提示 `/queue` 和当前批量取回快捷键。
 - 压缩进行中提交的消息进入本地压缩队列（按提交方式分为 Steer / Follow-up），压缩结束后重放；状态行提示 `Queued message for after compaction`。
 - `steeringMode` 与 `followUpMode` 的取值均为 `one-at-a-time`（默认，一次一条）或 `all`（一次全部）。
+
+## 粘贴与图片附件
+
+剪贴板粘贴使用 `Ctrl+V`，Windows/WSL 使用 `Alt+V`。长文本默认在超过 10 行或 1000 字符时
+折叠成 `[paste #N ...]`，提交时展开。编辑器已接入 `ui.paste` 开关/阈值与持久化 `PasteStore`：
+按内容哈希复用文件，以原子写入保存原文字节，恢复草稿时可用保存的内容键重新关联折叠标记；
+原文缺失或损坏时保留标记并记录警告，目录不可写时回退到内存。见 [粘贴设置](settings.md#ui)。
+
+图片附件用 `[Image #N]` 标记关联内存中的图片，按插入顺序随消息提交，删除标记即可
+移除附件，整条路径无需临时文件。
 
 ## 审批卡与模态
 
@@ -325,6 +411,16 @@ kiana --no-themes
 - 在 `/settings` 的 `Theme` 子菜单中可以选择固定主题，或选择 `automatic`：为浅色与深色终端分别指定主题，设置值保存为 `light/dark` 形式。
 - 主题加载失败会回退到 `system`，并在界面中给出错误信息。
 
+`/theme` 选择器用方向键实时预览 diff、Markdown 与工具输出的配色。
+`Enter` 应用并保存 `theme`，`Esc` 恢复打开选择器时的主题。`/theme <name>` 可按名称直接应用，
+无效名称会报错并保留当前主题。也可以在 `/settings` → `Theme` 选择主题。
+
+### 状态行与终端标题
+
+`statusLine` 定义附加页脚的显示方式，可按顺序显示内置条目，也可在受信项目运行命令。
+命令配置包含超时和刷新间隔（开启 `includeOps` 时在 stdin 附加 `ops` 数据）。`terminalTitle`
+定义标题开关和模板，可使用 `{app}`、`{model}`、`{cwd}` 占位符。见 [状态栏和标题设置](settings.md#statusline)。
+
 ### TUI 模式
 
 | 模式 | 行为 |
@@ -364,7 +460,7 @@ kiana --no-themes
 
 ## 快捷键
 
-以下是主编辑器与常用上下文中的默认键位；`/hotkeys` 会按当前生效配置渲染同样的表格。完整键位 id 有 90 个（47 个 `tui.*` + 43 个 `app.*`）。
+以下是主编辑器与常用上下文中的默认键位；`/hotkeys` 会按当前生效配置渲染同样的表格。工作台注册的键位见上面的 [Work 工作台](#work-工作台)。
 
 ### 编辑器与全局
 
@@ -428,7 +524,6 @@ kiana --no-themes
 
 ## 限制与排查
 
-- **没有 `/help`**：本仓库没有实现该斜杠命令，请使用 `kiana --help`。
 - **界面语言覆盖不完整**：`ui.locale` 可读，内置语言包只有 `en` 与 `zh`；其他语言回退英文，且旧界面仍有英文常量。`/settings` 的 `Language` 项会写入 `ui.locale` 并立即重新加载翻译器，但覆盖范围有限，详见 [国际化（i18n）](i18n.md)。
 - **审批风险解释未接线**：只有状态机与单元测试，没有生产调用点；当前卡片不会显示加载态、真实模型风险分析或超时隐藏行为。
 - **`Ctrl+Enter` 依赖终端**：部分终端不发送该序列；此时危险动作只能拒绝，或在支持的情况下改用其它终端。
@@ -437,7 +532,7 @@ kiana --no-themes
 - **`/share` 需要外部服务与凭据**：gist 与 Radius 的真实网络路径当前未做冒烟验证（未验证）。
 - **平台范围**：当前只在 Linux x86_64 上构建与验证；macOS/Windows 的键位与终端行为未实测。
 - **没有“新帧写端”开关**：第 12 周的 `FrameWriter` / `TranscriptLedger` 是独立实验实现，没有生产调用点；默认 TUI 写端只有 `Regular` / `Fullscreen` 两种，没有任何环境变量能把输出切换到帧写端。`KIANA_NEXT_RENDER_CORE` 只控制乐观待发消息队列（默认开启；`0` / `false` / `no` / `off` 关闭），不等于“整条新渲染核心已启用”。
-- **完成通知依赖终端支持**：回合结束与后台任务完成会发送 OSC 9 桌面通知（`notifications.enabled`，默认开启，可在 `/settings` 的 `Desktop notifications` 关闭）。iTerm2、kitty、WezTerm、Windows Terminal 等支持该序列，其它终端会忽略；用户主动打断的回合不发送。后台任务的完成记录要等到**下一次运行开始时**才注入会话，因此对应通知也在那时到达，而不是任务结算的瞬间。
+- **完成通知依赖终端支持**：回合结束与后台任务完成会发送 OSC 9 桌面通知（当前由 `notifications.enabled` 控制，默认开启，可在 `/settings` 的 `Desktop notifications` 关闭。WP15 的 `notifications.osc9` 开关接入情况见 [通知设置](settings.md#notifications)）。iTerm2、kitty、WezTerm、Windows Terminal 等支持该序列，其它终端会忽略；用户主动打断的回合不发送。后台任务的完成记录要等到**下一次运行开始时**才注入会话，因此对应通知也在那时到达，而不是任务结算的瞬间。
 
 ## 相关页面
 

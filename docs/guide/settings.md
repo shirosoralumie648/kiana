@@ -311,7 +311,12 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `collapseChangelog` | bool | `false` | 更新后显示精简 changelog |
 | `terminal` | object | 见下表 | 终端显示能力与图片设置 |
 | `images` | object | 见下表 | 图片发送行为 |
-| `ui` | object | 见下表 | 界面语言 |
+| `ui` | object | 见下表 | 界面语言和粘贴折叠 |
+| `workbench` | object | 见下表 | Work 工作台开关和只读模式 |
+| `diff` | object | 见下表 | 差异渲染 |
+| `statusLine` | object | 见下表 | 附加页脚状态栏 |
+| `terminalTitle` | object | 见下表 | 终端标题 |
+| `accessibility` | object | 见下表 | 线性阅读模式 |
 | `notifications` | object | 见下表 | 桌面通知开关 |
 | `markdown` | object | 见下表 | Markdown 渲染 |
 | `warnings` | object | 见下表 | 单项警告开关 |
@@ -607,16 +612,88 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `locale` | string | — | 界面语言标识；缺失时回退旧键 `language`，再回退 `"en"` |
+| `paste.enabled` | bool | `true` | 超过任一阈值时折叠粘贴。设为 `false` 时直接插入全文 |
+| `paste.maxLines` | number | `10` | 折叠前允许的行数 |
+| `paste.maxChars` | number | `1000` | 折叠前允许的字符数 |
 
 模型回答语言的优先级从高到低为显式会话参数、合并设置的顶层 `output_language`、`ui.outputLanguage`、`ui.output_language`，最后是 `EnvDefault` 层的 `KIANA_OUTPUT_LANGUAGE`。空串或全空白的语言值会被跳过。**本次有意调整了优先级**。例如设置文件指定 `ui.outputLanguage=zh` 且进程环境给出 `KIANA_OUTPUT_LANGUAGE=fr` 时，现在使用 `zh`，旧版使用 `fr`。
 
 界面语言由 `ui.locale` 控制。`/settings` 的 `Language` 项会写入该键并立即重载翻译器，内置语言包为 en/zh。详见 [国际化（i18n）](i18n.md)。
 
+`ui.paste` 为对象。`maxLines`、`maxChars` 先截去小数，再钳制为至少 `1`，
+极大值饱和到 `u64::MAX`。调整值会记录诊断，非数值回退默认值。省略 `ui.paste` 时保留
+10 行、1000 字符和原有折叠标记格式。交互模式已接入 `ui.paste` 与持久化 `PasteStore`。
+见 [粘贴与图片附件](interactive-mode.md#粘贴与图片附件)。
+
+### `workbench`
+
+| 嵌套键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | 启用 WP15 工作台模式。当前对无头 Work 分发生效 |
+| `readonly` | bool | `false` | 工作台的只读开关。只有 `enabled: true` 时才读取其有效值 |
+
+省略 `workbench` 时保留旧版界面与无头 Work 兼容路径，G7 与审批相关的拒绝规则仍然生效。
+见 [Work 工作台](interactive-mode.md#work-工作台) 和 [无头 Work](headless.md#work-读取与写入)。
+
+### `diff`
+
+| 嵌套键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `syntaxHighlight` | bool | `false` | 按语言和当前主题着色 |
+| `wordLevel` | bool | `false` | 标出行内词级变化 |
+| `contextLines` | integer | `3` | 每组变更保留的上下文行数 |
+| `showLineNumbers` | bool | `true` | 显示行号 |
+
+`contextLines` 在 schema 中允许 `0` 至 `9007199254740991`，设置读取器直接使用有效整数，
+无额外钳制。默认值保留原有 diff 样式。这组键已可加载，当前 TUI 的 diff 入口仍使用原有渲染参数。
+
+### `statusLine`
+
+| 嵌套键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `type` | string 枚举 | `"none"` | `"none"` 保留原有页脚，`"items"` 显示条目，`"command"` 显示命令输出 |
+| `items` | string[] | `[]` | 按数组顺序显示，例如 `model`、`git-branch`、`context-used` |
+| `command` | string 或 `null` | `null` | `"command"` 模式所用命令，须为非空字符串 |
+| `timeoutMs` | number | `5000` | 命令超时毫秒数。截去小数，钳制到 `[100, 30000]` |
+| `refreshIntervalMs` | integer | `2000` | 命令刷新间隔，单位为毫秒。仅命令模式使用 |
+| `includeOps` | bool | `false` | 在命令的 stdin JSON 中附加 `ops` 运维数据 |
+
+`timeoutMs` 调整时会记录诊断，非数值回退默认值。`refreshIntervalMs` 在 schema 中允许
+`0` 至 `9007199254740991`，设置读取器无额外钳制。
+
+WP15 的命令模式要求当前目录在项目信任存储中的有效决定为 `true`。命令从 stdin 接收
+`model`、`provider`、`cwd`、`sessionId`、`contextUsedPercent`（开启 `includeOps` 时附加 `ops`），
+页脚显示 stdout 的前三条非空行。超时或失败时保留上次成功的输出。
+
+### `terminalTitle`
+
+| 嵌套键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | 开启终端标题更新 |
+| `template` | string | `"{app} - {model} - {cwd}"` | 标题模板，支持应用名、模型和工作目录占位符 |
+
+两个键均可省略，TUI 按配置更新终端标题。
+
+### `accessibility`
+
+| 嵌套键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `linearMode` | bool | `false` | WP15 线性阅读布局 |
+
+进程环境变量 `KIANA_A11Y` 属于 Class B。变量存在时覆盖 `accessibility.linearMode`，
+`1`、`true`、`yes`（不区分大小写）开启，其余值（含空字符串）关闭。变量未设置时使用合并后的
+JSON 配置。省略该配置且不设置环境变量时保留默认布局。当前已注册环境变量并提供配置读取器，
+线性布局待接入，现有读屏入口仍为 `KIANA_SCREEN_READER`。见 [CLI 环境变量](cli.md#环境变量)。
+
 ### `notifications`
 
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | bool | `true` | 回合结束或后台任务完成时向终端发送 OSC 9 桌面通知；用户主动打断的回合不发送。仅支持 OSC 9 的终端（iTerm2、kitty、WezTerm、Windows Terminal 等）会真正弹出通知，其它终端忽略该序列。通知只是本地转义序列，不经过网络，与 `KIANA_OFFLINE` 无关 |
+| `enabled` | bool | `true` | 通知总开关。当前 TUI 用它控制回合结束与后台任务完成的 OSC 9 通知 |
+| `osc9` | bool | `false` | WP15 的 OSC 9 独立通道开关，须显式启用。当前 TUI 发送路径尚未读取此键 |
+
+旧配置可继续通过 `notifications.enabled` 控制实际通知。用户主动打断的回合不发送完成通知。
+OSC 9 由支持该序列的终端本地处理，与 `KIANA_OFFLINE` 无关。
 
 ### `thinkingBudgets`
 
@@ -684,7 +761,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 `http://localhost:4318`，通用 HTTP 基址按信号补齐路径，信号专用端点环境变量按原值使用。
 [OTLP 环境变量](cli.md#环境变量)
 
-### `updates` 与 `statusLine.includeOps`
+### `updates`
 
 | 键 | 作用 |
 | --- | --- |
@@ -693,7 +770,6 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | `updates.source` | 更新源的交付要求。Wave C-1 尚无该可用设置键，类型化输入提供 `updates.manifestUrl` |
 | `updates.manifestUrl` | 原生发布清单 URL，随原生自更新接线生效 |
 | `updates.autoPrompt` / `updates.dismissedVersion` | 控制交互升级提示并记录已忽略版本 |
-| `statusLine.includeOps` | 默认 `false`。启用后在状态行命令的 stdin JSON 中追加 `ops` 对象，随 WP15/WP19 接线生效 |
 
 更新源与签名前置见 [发布流程](../release/release-process.md#7-自更新闭环)。
 
@@ -741,12 +817,12 @@ Work 账本、后台任务、审批 Broker 与验收记录依赖 continuity。�
 或使用部署侧覆盖 `KIANA_CONTINUITY=1`（目录可用 `KIANA_CONTINUITY_DIR` 指定）。
 启用后：
 
-- `/work list|status|runs|create|use|submit|verify|accept|reject|approvals|approve|deny` 可用；
+- `/work list|status|runs|create|use|submit|verify|rework|approvals|approve|deny` 可用；
 - `/work verify` 走统一 Verification Gate；无证据只能得到 `unverified`；
-- `/work accept --force --reason <text>` 记录为 `user_accepted_unverified`，不会伪装成
-  独立验证通过；
-- RPC 客户端可使用 `work.verify`、`work.accept`、`work.reject`、
-  `work.approvals`、`work.approve`、`work.deny`。
+- G7 收口后旧命令 `/work accept`、`/work reject` 及旧 RPC 方法 `work.verify`、`work.accept`、
+  `work.reject` 已拒绝/移除，返工改用 `/work rework <id> --reason <text>`，验收走统一工作台协议
+  （见 [无头模式 Work 读取与写入](headless.md#work-读取与写入)）；
+- RPC 客户端可使用 `work.approvals`、`work.approve`、`work.deny`。
 
 安全边界不随 continuity 改变：PermissionEngine、凭据安全地板与（显式配置的）沙箱
 仍然生效。Worker 审批默认仍是 Headless（Ask→Deny）；需要人工审批时必须显式选择

@@ -453,6 +453,16 @@ curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
 
 `kiana doctor` 运行只读环境体检，全部检查为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`。`kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，只读取进程环境和注册表中的常量默认值。凭据值显示为 `***`，未设置且没有常量默认值的项显示为 `-`。该视图正常退出码为 `0`。选项见 `kiana doctor --help`。
 
+`kiana doctor --json` 在 stdout 输出一行紧凑 JSON。顶层依次为 `ok`、`checks`、`config`。
+`checks` 固定有 14 项，每项依次为 `name`、`status`、`detail`、`hint`，其中
+`status` 为 `ok`、`warn` 或 `fail`，无修复提示时 `hint` 为 `null`。末项
+`work_protocol_fixture` 校验 Work 协议清单和 golden fixture。报告中的绝对主目录路径前缀
+（例如 `HOME`）替换为 `~`。
+
+`kiana -p "/doctor --json"` 和 `kiana --no-session -p "/doctor --json"` 都走同一诊断入口。
+探测值相同时，stdout 与 `kiana doctor --json` 逐字节一致。磁盘可用空间等探测值可能在两次
+执行间变化。详见 [无头模式的 Doctor JSON](headless.md#doctor-json)。
+
 诊断约定：
 
 - 参数错误、运行时错误和警告分别以 `Error:` / `Warning:` 前缀写 stderr。
@@ -892,6 +902,10 @@ kiana --permission-mode read-only -p "Review src/"
 | `KIANA_TELEMETRY` | 覆盖安装遥测 | 只要已定义就覆盖 settings；`1`/`true`/`yes` 为开，空串或其他值为关 |
 | `KIANA_SHARE_VIEWER_URL` | `/share` 查看器链接的 base URL | 优先使用；否则回退 `KIANA_API_BASE_URL/session/` |
 
+`KIANA_A11Y` 是 Class B 进程环境变量，覆盖 `accessibility.linearMode`。
+`1`、`true`、`yes`（不区分大小写）开启该设置，其他显式值关闭，未设置时使用 JSON 配置。
+当前线性布局待接入。见 [无障碍设置](settings.md#accessibility)。
+
 运行日志、OTLP 和更新检查还读取以下进程环境变量。
 
 | 变量 | 作用 |
@@ -974,6 +988,8 @@ OTLP 环境变量及配置文件的优先级见 [遥测设置](settings.md#telem
 ## 相关页面
 
 - [快速开始](getting-started.md)：运行产物、首次认证与第一次交互
+- [交互模式](interactive-mode.md)：TUI、斜杠命令和快捷键
+- [无头模式](headless.md)：文本斜杠命令、JSON 输出和退出码
 - [设置](settings.md)：settings 键、配置分层与项目信任
 - [权限与审批](permissions.md)：审批作用域、规则语法与持久化
 - [会话、分支与恢复](sessions.md)：会话保存、恢复、fork 与导出
