@@ -56,6 +56,18 @@ kiana --use-theme dark
 
 提示不改变会话选择逻辑：默认仍然新建会话，只有显式使用 `--continue` / `--resume` / `--session` 才会恢复旧会话。`--print`、`--mode json`、`--mode rpc` 等非交互模式不输出启动横幅，也不会显示这条提示。
 
+### 可用更新提示
+
+WP19 的交互更新提示在发现新版本时提供三个选项。
+
+| 选项 | 行为 |
+| --- | --- |
+| `Update now` | 执行当前安装方式对应的更新动作 |
+| `Not now` | 结束本次提示，下次启动仍可显示 |
+| `Don't remind` | 记录被忽略的版本，有更新版本时再提示 |
+
+详见 [自更新闭环](../release/release-process.md#7-自更新闭环)。
+
 ## 界面组成
 
 交互界面自上而下由这些区域组成：
@@ -85,7 +97,7 @@ kiana --use-theme dark
 
 ## 斜杠命令
 
-在编辑器中输入 `/` 会打开命令补全。下表列出 30 个内建斜杠命令。
+在编辑器中输入 `/` 会打开命令补全。下表列出常用内建斜杠命令。
 
 | 命令 | 参数 | 作用 | 说明 |
 | --- | --- | --- | --- |
@@ -119,6 +131,19 @@ kiana --use-theme dark
 | `/resume` | — | 恢复另一个会话 | 打开会话选择器 |
 | `/reload` | — | 重载键位、扩展、skills、prompts、主题与上下文文件 | 成功后清除按需子目录指令缓存和 overlay。流式回复或压缩进行中会被拒绝 |
 | `/quit` | — | 退出 kiana | — |
+
+### 回退、旁路会话与运维命令
+
+| 命令 | 行为 |
+| --- | --- |
+| `/rewind` / `/checkpoint` | 打开回退选择器，选择仅代码、仅对话、两者或取消。追加 `list` 列出 checkpoint |
+| `/undo` | 回退上一轮的代码与对话 |
+| `/side` | 为当前对话开一个禁用工具的旁路会话。`/side exit` 丢弃它，`/side save` 保留它并返回主会话 |
+| `/stats` | 查看本地会话活动、模型 token 和连续活跃天数。可传 `--json` 或加日期过滤 |
+| `/release-notes [version\|all] [--json]` | 默认显示当前版本说明，也可查看指定版本或全部。缺少本地 CHANGELOG 时使用可用的发布说明回退 |
+
+会话必须空闲才能回退或进入旁路。设置 `"doubleEscapeAction": "rewind"` 后，空编辑器在
+500 ms 内连按两次 `Esc` 可打开回退选择器。详见 [会话回退说明](sessions.md#回退与旁路会话)。
 
 ### `/plan`
 
@@ -365,7 +390,7 @@ kiana --no-themes
 | `Alt+Enter` | 排队 follow-up 消息（Windows/WSL 键位为 `Ctrl+Q`） |
 | `Alt+Up` | 取回排队消息到编辑器（Windows/WSL 键位为 `Alt+Q`） |
 | `Ctrl+V` | 粘贴文件路径（macOS）、图片或剪贴板文本（Windows/WSL 键位为 `Alt+V`） |
-| 连按两次 `Esc` | 执行 `doubleEscapeAction`：`tree`（默认）/ `fork` / `none`；两次按键需在 500ms 内且编辑器为空 |
+| 连按两次 `Esc` | 执行 `doubleEscapeAction`：`tree`（默认）/ `fork` / `rewind`（WP14 接线后）/ `none`。两次按键需在 500 ms 内且编辑器为空 |
 
 权限循环从 `default` 到 `accept-edits`，再进入计划模式并使用 `read-only`，退出后回到 `default`。规划关闭时跳过计划模式。严格计划模式通过审批退出。
 

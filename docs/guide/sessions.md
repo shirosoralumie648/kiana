@@ -300,7 +300,8 @@ Summarize branch?
 
 ## 连续性（continuity）：执行所有权、checkpoint 与后台任务
 
-continuity 默认**关闭**。它是一组会话级可靠性能力，不是会话保存本身：
+WP14 的启动默认值按运行模式区分。交互模式默认只启用 checkpoints（`checkpoints_only`），执行所有权、后台任务、
+Work 和验收均需显式启用。headless、`kiana exec` 与 SDK 默认关闭 continuity。
 
 - 执行所有权：同一会话同一时间只允许一个存活进程执行。
 - 私有 git checkpoint：在写文件的工具执行前备份工作区。
@@ -332,7 +333,8 @@ continuity 默认**关闭**。它是一组会话级可靠性能力，不是会�
 ```
 
 总开关只决定**未显式设置的分项**的默认值：总开关开启时五个分项默认全开（`continuity: true`
-与上面的完整对象等价）；总开关关闭或未设置时默认全关。对象里显式写出的分项值优先于默认值，
+与上面的完整对象等价）。显式关闭总开关时各分项默认全关，整个设置缺省时使用启动模式的默认值。
+对象里显式写出的分项值优先于默认值，
 所以 `{ "enabled": false, "checkpoints": true }` 只开启 checkpoint，其余分项保持关闭。
 向后兼容：对象缺省 `enabled` 仍视为整体启用，`{ "continuity": { "checkpoints": false } }`
 只关闭 checkpoint，其它分项保持开启。
@@ -340,14 +342,13 @@ continuity 默认**关闭**。它是一组会话级可靠性能力，不是会�
 环境变量同理：`KIANA_CONTINUITY` 只提供默认值（`1`/`0`）；`KIANA_CONTINUITY_EXECUTION`、
 `KIANA_CONTINUITY_CHECKPOINTS`、`KIANA_CONTINUITY_BACKGROUND`、`KIANA_CONTINUITY_WORK`、
 `KIANA_CONTINUITY_ACCEPTANCE` 是显式分项开关，真值语义与其它开关一致
-（`1`/`true`/`yes`/`on` 为真，其余为假）。显式分项值始终优先：
+（`1`/`true`/`yes`/`on` 为真，其余为假）。
 
 - `KIANA_CONTINUITY=1` 加 `KIANA_CONTINUITY_CHECKPOINTS=0`：只关闭 checkpoint；
 - 总开关未设置或为 `0`，`KIANA_CONTINUITY_CHECKPOINTS=1`：单独开启 checkpoint，其余分项仍关；
-- 总开关未启用且没有任何显式 `true` 分项时整体关闭。
+- 显式设置 `KIANA_CONTINUITY=0` 且没有任何显式 `true` 分项时整体关闭。
 
-`KIANA_CONTINUITY_DIR` 覆盖状态目录。**没有 `--continuity` CLI flag**；`continuity` 也不是
-settings schema 的 59 个类型化键之一，而是运行时读取的原始键。
+`KIANA_CONTINUITY_DIR` 覆盖状态目录。设置文件中的 `continuity` 由运行时从有效配置的原始 JSON 读取。
 
 settings 里出现 `continuity` 键时，环境变量只作为部署侧 kill-switch（只能关闭，不能重新打开
 settings 未启用的分项）；settings 显式 `continuity: false` 是整体硬关闭，环境变量不能回退打开。
@@ -390,6 +391,32 @@ settings 未启用的分项）；settings 显式 `continuity: false` 是整体�
   checkpoint，只有 `/restore confirm` 才真正写回工作区；未启用时输出
   `Checkpoints are not enabled for this session.`。没有对应 CLI flag；Rust SDK 也可用
   `AgentSession::restore_checkpoint`。
+- 新建 checkpoint 并定位到对应的用户轮次后，会话 JSONL 追加 `type: "custom"`、`customType: "kiana.checkpoint"` 的映射。
+  `data` 中的 `commitSha` 和 `turnEntryId` 关联快照与用户轮次，还记录工具调用、创建时间和可选的
+  `workId`。只读轮次或复用已有 checkpoint 时没有新增映射。
+
+### 回退与旁路会话
+
+| 命令 | 行为 |
+| --- | --- |
+| `/rewind`（别名 `/checkpoint`） | 选择历史位置，回退代码、对话或两者，也可以取消。`/rewind list` 和 `/checkpoint list` 列出 checkpoint |
+| `/undo` | 回退上一轮的代码与对话。没有可回退轮次时显示提示 |
+| `/restore list\|<short-sha> [confirm]` | `list` 仅列出 checkpoint；短 SHA 预览指定提交，附加 `confirm` 才写回。裸 `/restore` 和 `/restore confirm` 分别预览和恢复最新 checkpoint |
+| `/side` | 从当前对话位置打开独立旁路会话，共享此前的上下文，禁用全部工具 |
+| `/side exit` / `/side save` | 返回主会话，分别删除或保留独立的旁路会话文件 |
+
+回退需要会话空闲。旧会话没有 `kiana.checkpoint` 时，代码回退可退至最新 checkpoint，并显示提示。
+仅对话回退会切换当前分支位置，原分支仍可通过 `/tree` 查阅。
+
+### 会话维护与保留
+
+`sessionRetention` 根据更新时间、各项目的会话数量和保留名单生成清理计划。默认预览，
+实际清理默认将会话移入会话根目录下的 `.trash/<run-id>/`，该目录会从普通会话列表和后续扫描中排除。
+活跃写入中的会话会跳过。
+
+`kiana sessions list|doctor|repair|purge` 是会话维护 CLI 入口。用 `list` 查看会话，
+用 `doctor` 只读诊断，用 `repair` 预览修复并在确认后添加 `--apply`，用 `purge` 执行保留策略。
+详见 [保留策略设置](settings.md#sessionretention)。
 
 ### 后台任务
 
@@ -531,9 +558,11 @@ JSONL 导出会写一个新的 header（`version: 3`，不带 `parentSession`）
 | `retry.baseDelayMs` | number | `2000` | 指数退避基数 |
 | `retry.maxAgentDelayMs` | number | `60000` | 单次退避上限 |
 | `retry.provider.*` | object | 见上表 | provider 请求超时与内部重试 |
-| `doubleEscapeAction` | `tree`/`fork`/`none` | `tree` | 空编辑器双击 Esc 的动作 |
+| `doubleEscapeAction` | `tree`/`fork`/`rewind`/`none` | `tree` | 空编辑器双击 Esc 的动作 |
 | `treeFilterMode` | 见上文 | `default` | `/tree` 初始过滤模式 |
-| `continuity` | bool 或对象 | 关闭 | continuity 总开关与分项开关；总开关只提供默认值，分项可独立开启（原始键，不在 59 个类型化键内） |
+| `continuity` | bool 或对象 | 交互仅 checkpoint；headless 关闭 | 总开关提供分项默认值，显式分项可独立设置 |
+| `continuity.checkpointRetention` | object | 见设置参考 | checkpoint 清理与列表上限 |
+| `sessionRetention` | object | 见设置参考 | 会话文件清理与保留 |
 
 settings 的层级、项目信任与写入方式见 [设置（settings）](settings.md)。
 
@@ -542,7 +571,7 @@ settings 的层级、项目信任与写入方式见 [设置（settings）](setti
 ### 当前限制
 
 - **平台**：只验证 Linux x86_64；会话路径编码、checkpoint 的 `flock`/`O_NOFOLLOW` 等行为在其他平台未实测。
-- **continuity 默认关闭**；没有 `--continuity` flag，必须用 settings `continuity` 或 `KIANA_CONTINUITY=1`。
+- continuity 的分项开关通过 settings `continuity` 或 `KIANA_CONTINUITY_*` 设置。
 - **checkpoint 恢复需要 continuity**：只有写工具执行前自动快照；启用 continuity 后 TUI 与 `-p`
   文本模式可用 `/restore confirm` 恢复，未启用时没有 checkpoint。Rust `AgentSession::restore_checkpoint`
   仍可用。

@@ -45,6 +45,14 @@ kiana --no-session --offline -p "运行 cargo check 并总结错误"
 - 两种 JSON 输出都以 LF 分隔紧凑的 JSON 对象，每条记录结尾恰好一个 LF。日志和诊断写入 stderr。
 - `--serve` 使用独立的入口。见 [Daemon 事件服务](daemon.md)。
 
+## Continuity 与交互命令
+
+无头模式、Rust SDK 和 `kiana exec` 默认关闭 continuity。可在配置中显式启用所需分项。
+`/restore` 是启用 checkpoints 后可用的文本模式恢复入口。
+
+`/rewind`、`/checkpoint`、`/undo` 与 `/side`（含 `/side exit` 和 `/side save`）仅支持交互模式。
+自动化与无头场景应使用 `/restore` 或已公开的会话恢复 API。[会话回退说明](sessions.md#回退与旁路会话)
+
 ## 文本输入
 
 ### stdin
@@ -165,6 +173,17 @@ WP13 的 `--mode json`、`--output-format stream-json` 和 `--output-format json
 | 启动、参数或输入行校验失败 | `1` | 本次错误无结果行，保留此前输出 |
 | 末条消息文件写入失败 | `1` | 已写出的结果保留 |
 | Unix `SIGTERM` / `SIGHUP` | `143` / `129` | 信号路径直接退出，无新增结果，也不等待输出队列冲刷 |
+
+### 运维命令的 JSON 输出
+
+以下 WP19 CLI 契约在 Wave C-1 之后接线。
+
+| 命令 | 退出码 |
+| --- | --- |
+| `kiana stats --json` | 成功为 `0`。非法日期范围，例如 `--since` 晚于 `--until`，退出 `2` 并返回 `error.code="invalid_range"` |
+| `kiana update --self --json` | 原生更新检查无更新或安装成功为 `0`，使用 `--check` 发现更新为 `10`，下载、校验或替换失败为 `1` |
+
+[CLI 子命令](cli.md#子命令) · [原生自更新](../release/release-process.md#7-自更新闭环)
 
 ### 文本输出与诊断
 
@@ -423,7 +442,7 @@ SDK 通过 stdio 调用 `PermissionHandler::decide`，并把审批取消传给�
 
 ## RPC 模式（`--mode rpc`）
 
-RPC 供编辑器插件和长生命周期脚本使用。进程保持运行，stdin 接收 JSONL 命令，stdout 写 JSONL 记录。
+RPC 供编辑器插件和长生命周期脚本使用。进程保持运行，stdin 接收 JSONL 命令，stdout 写 JSONL 记录。以下为既有 RPC 接口，v3 控制面见 [协议参考](../protocol.md)。
 
 ### `kiana-rpc` 与 `kiana --mode rpc` 的区别
 

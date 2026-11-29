@@ -248,7 +248,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | Anonymous usage analytics | `enableAnalytics` | `true` / `false` |
 | Install telemetry | `enableInstallTelemetry` | `true` / `false` |
 | Default project trust | `defaultProjectTrust` | `Ask` / `Always trust` / `Never trust` |
-| Double-escape action | `doubleEscapeAction` | `tree` / `fork` / `none` |
+| Double-escape action | `doubleEscapeAction` | `tree` / `fork` / `none`。WP14 接线后增加 `rewind` |
 | Tree filter mode | `treeFilterMode` | `default` / `no-tools` / `user-only` / `labeled-only` / `all` |
 | Warnings | `warnings` | 子菜单：`Anthropic extra usage` 开关 |
 
@@ -286,6 +286,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `branchSummary` | object | 见下表 | 切换分支时的摘要 |
 | `retry` | object | 见下表 | 请求重试与 provider 超时 |
 | `sessionDir` | string | — | 会话存储目录；优先级 `--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > `sessionDir` > 默认目录 |
+| `sessionRetention` | object | 见下表 | 会话文件清理策略 |
 | `cacheWarming` | `off` / `streaming` / `idle` | `streaming` | 缓存预热策略 |
 | `httpProxy` | string | — | HTTP/HTTPS 代理地址；启动时从全局设置读取 |
 | `httpIdleTimeoutMs` | number 或 `"disabled"` | `300000`（5 分钟） | 等待响应头/响应体的最大空闲间隔；`disabled` 表示不限制 |
@@ -318,7 +319,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `outputPad` | number | `1` | 消息、工具输出与命令输出的水平内边距 |
 | `autocompleteMaxVisible` | number | `5` | 自动补全下拉最多可见项 |
 | `showHardwareCursor` | bool | `false` | 使用终端硬件光标；`KIANA_HARDWARE_CURSOR=1` 可作为回退 |
-| `doubleEscapeAction` | `fork` / `tree` / `none` | `tree` | 空编辑器连按两次 `Esc` 的动作 |
+| `doubleEscapeAction` | `fork` / `tree` / `rewind` / `none` | `tree` | 空编辑器连按两次 `Esc` 的动作。设置 `"doubleEscapeAction": "rewind"` 可在 WP14 TUI 路由接入后打开回退选择器 |
 | `treeFilterMode` | `default` / `no-tools` / `user-only` / `labeled-only` / `all` | `default` | 打开 `/tree` 时的默认过滤 |
 
 ### 启动、Shell 与统计
@@ -643,6 +644,59 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | `mode` | `on` / `only` | `on` | codemode 工具描述的呈现方式 |
 | `inlineBudget` | number | `3000` | 内联工具声明的 token 预算 |
 
+### `sessionRetention`
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `cleanupPeriodDays` | `30` | 将超过给定天数未更新的会话纳入清理计划。设为 `0` 禁用会话保留策略 |
+| `maxSessionsPerProject` | `500` | 每个项目按更新时间保留的最大数量，至少为 `1` |
+| `dryRun` | `true` | 默认只报告清理计划 |
+| `trashFirst` | `true` | 先将清理项移入 `.trash/<run-id>/`。关闭后实际清理会直接删除 |
+| `keepNamed` | `[]` | 按大小写敏感的会话 ID 完全匹配或标题前缀匹配保留。此规则优先于清理规则 |
+
+### `continuity.checkpointRetention`
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `retentionDays` | `30` | 清理陈旧且可确认已孤立的 checkpoint 项目。设为 `0` 禁用清理 |
+| `maxBytes` | `1073741824`（1 GiB） | checkpoint 存储清理的容量目标。活动项目仍会保留 |
+| `maxCheckpointsPerSession` | `100` | 单会话 checkpoint 列表展示上限。设为 `0` 时不限 |
+
+### `telemetry`
+
+以下是 WP19 遥测配置，由会话启动时的设置映射、周期导出循环和可选滚动日志桥直接消费。
+这里的 OpenTelemetry 导出与 `enableInstallTelemetry` 控制的安装版本上报分别配置。
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `telemetry.enabled` | `true` | OTLP 导出总开关 |
+| `telemetry.traces` / `telemetry.metrics` / `telemetry.logs` | 见下文 | 分别为 trace、metric 和 log 设置导出目标与队列 |
+| `telemetry.contentCapture` | `false` | 是否采集消息内容。环境变量 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` 存在时优先 |
+| `telemetry.contentCaptureMaxChars` | `4096` | 内容采集的字符上限 |
+| `telemetry.includeHostname` | `false` | 是否在遥测资源中加入主机名 |
+| `telemetry.logs.bridge` | `false` | 将运行日志接入 OTLP logs |
+| `telemetry.exportIntervalMs` | `30000` | 周期导出间隔，范围为 1000–600000 ms |
+
+每个信号可设置 `endpoint`、`protocol`、`headers`、`timeoutMs` 和 `maxQueuedPerSignal`。
+`telemetry.{traces,metrics,logs}.maxQueuedPerSignal` 默认 2048 条，范围为 64–65536，溢出时丢弃并计数。默认协议为 `http/protobuf`，
+也可使用 `http/json` 或 `grpc`，默认超时 5000 ms。信号专用的 `OTEL_EXPORTER_OTLP_<SIGNAL>_*`
+优先于通用 `OTEL_EXPORTER_OTLP_*`，随后读取该信号的设置和默认值。默认端点基址为
+`http://localhost:4318`，通用 HTTP 基址按信号补齐路径，信号专用端点环境变量按原值使用。
+[OTLP 环境变量](cli.md#环境变量)
+
+### `updates` 与 `statusLine.includeOps`
+
+| 键 | 作用 |
+| --- | --- |
+| `updates.check` | 控制自动检查版本，默认开启。版本检查缓存有效期为 20 小时 |
+| `updates.channel` | 选择检查的发布通道 |
+| `updates.source` | 更新源的交付要求。Wave C-1 尚无该可用设置键，类型化输入提供 `updates.manifestUrl` |
+| `updates.manifestUrl` | 原生发布清单 URL，随原生自更新接线生效 |
+| `updates.autoPrompt` / `updates.dismissedVersion` | 控制交互升级提示并记录已忽略版本 |
+| `statusLine.includeOps` | 默认 `false`。启用后在状态行命令的 stdin JSON 中追加 `ops` 对象，随 WP15/WP19 接线生效 |
+
+更新源与签名前置见 [发布流程](../release/release-process.md#7-自更新闭环)。
+
 ### `packages[]`
 
 | 嵌套键 | 类型 | 说明 |
@@ -660,7 +714,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | `permissions` | object | 权限模式与规则，见下表 |
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }` | hooks 配置；事件名开放 |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭 |
-| `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, acceptance }` | continuity 增强；默认关闭 |
+| `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | WP14 启动默认值为交互仅 checkpoints，无头/SDK 关闭。显式 `false` 关闭所有分项 |
 
 其他组件也会从有效配置读取下列键。分层加载对部分键有独立校验，例如严格的管理员层会检查回答语言的类型。
 

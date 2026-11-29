@@ -632,6 +632,20 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
   主会话 worktree 由主仓库 `.kiana/worktrees/ownership/<name>.json` 的记录界定，读取时校验
   仓库和路径归属。两类记录均在状态目录内原子写入，并拒绝状态路径中的符号链接。
 
+### 4.15 会话维护、运维与控制面
+
+- **会话和 checkpoint**。会话文件维护、费用与用量汇总、统计及缓存由 `kiana-session-core` 提供。
+  `kiana-session` 负责 checkpoint 映射、工作区和对话回退、旁路会话。checkpoint 映射使用
+  `kiana.checkpoint` custom entry，沿用已有会话 schema。
+- **运维**。`kiana-core` 持有版本检查、缓存和发布说明。CLI 拥有安装方式识别、自更新和面向用户的命令入口。
+  OTLP 导出在 `kiana-telemetry`，会话层负责从有效配置映射遥测设置和接入日志桥。
+- **控制面宿主**。`kiana-host` 是根 workspace 内部成员。WP21 的宿主在单线程 `LocalSet` 上
+  使用 stdio JSONL，把 v3 路由交给 `kiana-rpc-print::v3_control`，共享
+  `kiana-session-core::work_protocol` 的类型和 `kiana-json` 出站编码。连接取消结束该连接的
+  分发，会话 Run 的取消有独立入口。宿主 stdout 只写协议帧，诊断走脱敏 stderr。
+  桌面壳使用独立 workspace，根 workspace 的 `tauri` 依赖数为零。
+  [控制面协议](docs/protocol.md) · [安全模型](SECURITY.md)
+
 ---
 
 ## 5. 每个 crate 的模块树
@@ -1231,6 +1245,8 @@ watch.rs       watch.ts。
 abort.rs             utils/abort.ts。
 ansi.rs              utils/ansi.ts。
 changelog.rs         utils/{changelog,version-check,windows-self-update,wsl,deprecation,kiana-user-agent}.ts。
+release_notes.rs     本地 CHANGELOG 的版本选择和发布说明回退。
+updates.rs           版本检查策略与 version.json 缓存。
 child_process.rs     utils/child-process.ts。
 clipboard.rs         utils/{clipboard,clipboard-command,open-browser}.ts。
 config.rs            config.ts（656 行，46 个导出）：安装方式检测与自更新命令（`detectInstallMethod`/`getSelfUpdateCommand`/`getSelfUpdateUnavailableInstruction`/`getUpdateInstruction`/`detectInstallChange`/`InstallMethod`/`SelfUpdateCommand`/`InstallChange`）、包资源路径（`getPackageDir`/`getThemesDir`/`getExportTemplateDir`/`getDocsPath`/`getExamplesPath`/`getChangelogPath`/`getReadmePath`/`getPackageJsonPath`/`getInteractiveAssetsDir`/`getBundledInteractiveAssetPath`/`findNodePackageDir`）、codemode worker 与 wasm 路径（`getQuickJSWasmPath`/`setEmbeddedQuickJSWasmPath`/`getCodemodeWorkerSpecifier`/`resolveCodemodeWorkerSpecifier`）、agent 目录族（`getAgentDir`/`getCustomThemesDir`/`getModelsPath`/`getAuthPath`/`getSettingsPath`/`getToolsDir`/`getBinDir`/`getPromptsDir`/`getSessionsDir`/`getDebugLogPath`/`expandTildePath`/`getShareViewerUrl`）、常量（`PACKAGE_NAME`/`APP_NAME`/`APP_TITLE`/`CONFIG_DIR_NAME`/`VERSION`/`ENV_AGENT_DIR`/`ENV_SESSION_DIR`/`isBunBinary`/`isBunRuntime`/`isBundledNode`）与 `normalizePath`/`resolvePath`/`canonicalizePath`。逐条语义见 `spec/ca-cli.md` §2.6。
@@ -1263,10 +1279,17 @@ tools_manager.rs     utils/tools-manager.ts。
 zip.rs               utils/zip.ts。
 ```
 
-#### `kiana-session-core`（阶段 2，10 文件）
+#### `kiana-session-core`（阶段 2，含会话维护、统计与控制面）
 
 ```
 cache_stats.rs        core/cache-stats.ts。
+cost_summary.rs       汇总会话费用。
+session_retention.rs  解析会话保留规则并生成清理计划。
+session_maintenance.rs 会话列表、诊断、修复与清理。
+stats.rs              会话活动统计和报告。
+stats_cache.rs        统计缓存、版本与恢复。
+usage_summary.rs      汇总模型和会话用量。
+work_protocol/        控制面 v3 wire、分帧、协商、读分区、回放和清洗。
 index.rs              core/index.ts 的数据层再导出面。
 lib.rs                对应 coding-agent 会话数据层。
 messages.rs           core/messages.ts。
@@ -1515,6 +1538,7 @@ agent_session/             core/agent-session.ts（4458 行）对应的会话目
   bash_api.rs              提供 Bash 执行、取消和执行结果记录。
   boundary.rs              实现 Core 的边界消息处理、挂起消息冲刷和空闲等待。
   builtin_tools.rs         维护执行策略、沙箱与会话内置工具定义，并提供配置诊断。
+  checkpoint_mapping.rs    将 checkpoint commit 与会话轮次和工具调用关联。
   commands.rs              处理技能展开、扩展命令、输入处理和消息排队。
   compaction.rs            处理上下文压缩、摘要请求认证与自动重试。
   core_init.rs             实现 Core 的构造、会话访问与工作上下文管理。
@@ -1532,6 +1556,9 @@ agent_session/             core/agent-session.ts（4458 行）对应的会话目
   post_run.rs              协调会话运行后的重试、压缩、队列检查与 settle 边界。
   provider_config.rs       定义导出主题选项，并转换扩展提供商配置与资源路径。
   recovery_api.rs          提供会话恢复分类、连续性、验收、checkpoint 和后台任务接口。
+  rewind.rs                编排代码和对话回退。
+  side.rs                  旁路会话与工具禁用。
+  telemetry_settings.rs    将有效设置映射为 OTLP 配置（WP19 接线）。
   replaced_context.rs      实现会话替换后交给扩展的命令上下文。
   request.rs               提供模型选择、上下文容量检查和 prepareRequest 请求投影。
   run.rs                   处理 prompt、Agent 运行循环、取消、手动压缩与 Bash 结果记录。
@@ -1559,6 +1586,7 @@ agent_session_services.rs  core/agent-session-services.ts。
 context_command.rs         为 TUI 和文本 print 渲染 `/context [all]` 报告。
 index.rs                   core/index.ts 的会话层再导出面。
 lib.rs                     对应 ca-session：AgentSession、AgentSessionRuntime/Services、SDK 工厂。
+logging_bridge.rs          将日志接入 OTLP logs（WP19 接线）。
 memory_config.rs           解析记忆开关、路径、限额和写入策略。
 memory_admin.rs            会话记忆的管理操作与输出格式。
 memory_wiring.rs           将存储、召回和提取绑定到会话。
@@ -1659,7 +1687,7 @@ session_share.rs                          modes/interactive/session-share.ts。
 tui_renderer.rs                           modes/interactive/tui-renderer.ts。
 ```
 
-#### `kiana-rpc-print`（阶段 7，8 文件）
+#### `kiana-rpc-print`（阶段 7，含 WP21 控制面接线）
 
 ```
 index.rs       modes/index.ts 再导出面。
@@ -1670,6 +1698,17 @@ print_mode.rs  modes/print-mode.ts。
 rpc_client.rs  modes/rpc/rpc-client.ts。
 rpc_mode.rs    modes/rpc/rpc-mode.ts。
 rpc_types.rs   modes/rpc/rpc-types.ts。
+v3_control     v3 命令分发和前台视图投影（WP21 接线）。
+```
+
+#### `kiana-host`（WP21）
+
+```
+main.rs        stdio JSONL 宿主入口（离线默认、禁止 print_stdout）。
+lib.rs         CLI 入口路由与平台守卫。
+cli.rs         `--session`/`--cwd`/`--token-env`/`--log` 解析（拒绝 `--listen`）。
+lifecycle.rs   单写锁（`E_SESSION_BUSY` 退出 4）、隔离进程组、信号/EOF/`shutdown` 5s 有界关停、stdio JSONL 与 `RpcServer` v3 路由桥接、启动时幂等协议日志迁移。
+logging.rs     脱敏 stderr 与 8 MiB × 3 异步滚动文件日志及 panic hook。
 ```
 
 #### `kiana-coding-agent`（阶段 8，含 Web 工具）
@@ -1696,6 +1735,12 @@ credential_store_factory.rs  按生效设置构造 CLI 凭据存储。
 lib.rs                   对应 ca-cli：启动编排、参数解析、CLI 子命令、迁移、SDK 导出面；二进制 `kiana` 与 `kiana-rpc`。
 main.rs                  `packages/coding-agent/src/cli.ts`（6 行；bin.kiana = dist/bundle/cli.js）——只调 `setup_cli()` 与 `app::run`。
 memory_cli.rs            `kiana memory` 独立 CLI 子命令与稳定 JSON 输出。
+sessions_cli.rs          会话列表、诊断、修复和清理（WP14 接线）。
+stats_cli.rs             本地会话统计与 JSON 输出（WP19 接线）。
+protocol_cli.rs          控制面日志迁移与回滚（WP21 接线）。
+ops_status.rs            运维状态汇总及状态行投影（WP19 接线）。
+install_context.rs       分辨安装方式和可用的更新动作（WP19 接线）。
+self_update/             原生更新清单、SHA256 校验、暂存、切换与回滚（WP19 接线）。
 migrations.rs            migrations.ts。
 package_manager_cli.rs   package-manager-cli.ts：install/remove/update/list/config（kiana config 入口）。
 sdk_exports.rs           index.ts：SDK 公共导出面（498 行，只 re-export）。
@@ -2273,6 +2318,16 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 - WP10 项目指令复用已固定的 `globset`、`dirs` 和 `url`，无需增加第三方 pin。
 - WP13 的 `kiana-headless-protocol` 和 `kiana-sdk` 新增第三方 crate 数为零。两者复用现有 workspace pin，包括异步 I/O 的 `tokio` 与 SDK 在 Unix 上使用的 `libc`。
 - WP17 MCP 治理复用 `kiana-sandbox` 的环境白名单。§2.2 列有 `kiana-mcp` 和 `kiana-config` 到 `kiana-sandbox` 的内部依赖边，第三方 pin 表无变化。
+- WP14/WP19 的测试新增 dev-only `insta = { workspace = true }` 依赖边，使用方为
+  `kiana-telemetry`、`kiana-session-core`、`kiana-interactive`。`kiana-core` 的
+  `tempfile = { workspace = true }` 也是 dev-only，使用 workspace pin `=3.27.0`。
+- `kiana-coding-agent` 直接依赖 `sha2 = { workspace = true }`，用于发布工件 SHA256 校验，
+  复用 pin `=0.11.1`。WP19 的外部版本升级、新增第三方 crate 和新增 tar/zip crate 数均为零。
+- WP21 新增内部 workspace 成员 `kiana-host`。直接内部依赖为 `kiana-coding-agent`、
+  `kiana-config`、`kiana-core`、`kiana-json`、`kiana-rpc-print`、`kiana-session` 和
+  `kiana-session-core`。其第三方运行依赖 `libc`、`serde`、`serde_json`、`thiserror`、
+  `tokio`、`tokio-util` 及开发依赖 `tempfile` 均复用根 workspace 的 pin。
+  WP21 的外部版本升级、新增第三方 crate 和根 workspace 的 `tauri` 依赖数均为零。
 
 | crate | 版本 | 特性 |
 |---|---|---|
@@ -2315,7 +2370,7 @@ TS 侧只有两个 `bin`（外加一个独立 Rust daemon、一个私有 eval CL
 | tracing | 0.1.44 | — |
 | tracing-subscriber | 0.3.20 | — |
 | notify | 8.2.1 | — |
-| tempfile | 3.20.0 | — |
+| tempfile | 3.27.0 | — |
 | dirs | 6.0.0 | — |
 | chrono | 0.4.42 | — |
 | nix | 0.30.1 | signal, process |

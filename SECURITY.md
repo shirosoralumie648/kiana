@@ -1,0 +1,44 @@
+# 安全模型
+
+## 保护范围
+
+WP21 控制面把同一 OS 用户下的进程视为互信。防护范围包括跨 OS 用户访问、跨站浏览器请求
+及 Origin 校验、误连、token 或 secret 泄漏，以及文件与归档路径穿越。同一 OS 用户下的
+恶意软件在范围之外。它可能读取该用户可访问的状态、检查进程或以该用户身份发起请求。
+[控制面协议](docs/protocol.md)
+
+## 凭据与外部文本
+
+- Secret 零泄漏是控制面不变量。secret 值只交给执行边界。卡片、快照、事件、审计、日志和错误
+  使用 `SecretUse{purpose,scope}` 等元数据。`ksh:<handle>:<nonce>` 属于内部占位符，
+  进入显示或日志前按 `ksh:` 凭据模式脱敏。
+- 外部文本在呈现前去除 ANSI 转义、OSC（含 OSC 52 剪贴板写入）和 bidi 方向控制字符。
+  通知按接收者权限裁剪，正文仅使用计数和键。深链须通过格式和权限验证，合法链接只做预选。
+- Work 读取按连接能力与资源权限校验。不可见资源和未知资源统一返回 `E_NOT_FOUND`。
+  文件访问按工作区边界校验，解包路径须限制在暂存目录内。
+- v3 文本清洗/脱敏、daemon loopback/cookie/CSRF/Origin 校验与 `kiana-host` 令牌/脱敏日志均已接入控制面。
+
+## Daemon 与 host
+
+WP21 MVP 按 R11 仅绑定 loopback，拒绝通配地址和非回环地址，传入
+`--serve-allow-remote` 也仍拒绝非回环绑定。浏览器通过有效期 60 秒、只能兑换一次的配对码
+获得带端口命名的会话 cookie，属性为 `HttpOnly; SameSite=Strict`。浏览器请求须满足
+`Origin == Host`，即 Origin 对应 daemon 的同源地址。凭据比较使用常量时间比较，
+CORS 禁用通配 Origin。
+
+本地 `kiana-host` 默认从 `--token-env`（默认 `KIANA_HOST_TOKEN`）读取令牌，未设置时每次启动新生成 32 字节随机 token。token 仅供宿主连接认证，
+stdout 仅承载协议，stderr 与滚动文件诊断均脱敏，token 不进入渲染器和日志。
+
+`--serve` 控制面 daemon 绑定阶段强制校验 loopback 地址（拒绝 `0.0.0.0` 等非回环监听），`POST /pair` 与 `POST /rpc`
+要求同源 `Origin == Host`、端口绑定 `HttpOnly; SameSite=Strict` cookie 与 `X-Kiana-Client` 头部；只读 GET/SSE/WS 路由保持兼容。
+
+## 安装与更新验证
+
+安装脚本要求目标平台归档在 `SHA256SUMS` 中有条目，并在解包前验证 SHA256。
+原生更新沿用同一强校验契约。缺失清单、缺少条目或摘要不一致时中止，旧版本仍可使用。
+安装将新版本先暂存到版本化目录，校验完成后切换 `current`，失败时保留或恢复旧入口。
+
+R8/R9 将可信发布源、签名验证与回滚作为正式更新前置。macOS 需要代码签名与公证，
+Windows 需要代码签名，签名校验失败时应拒绝安装。SHA256 只证明归档与所取清单一致。
+当前工作流产物未签名，macOS 未公证。
+[发布流程](docs/release/release-process.md#7-自更新闭环)

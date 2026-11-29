@@ -1,7 +1,6 @@
 # 快速开始
 
-本页讲什么：从 GitHub Releases 下载 `kiana` 对应平台的发布包，校验 SHA256，把它放进 `PATH`，
-完成第一次认证，然后进行第一次交互式会话、一次性 `-p` 运行，并选择常用的权限模式。
+使用安装脚本或手动校验发布包，完成第一次认证和运行。
 
 ## 版本说明
 
@@ -20,8 +19,7 @@ macOS（arm64 / x86_64）与 Windows x86_64 构建产物，但这些平台尚未
 [GitHub Releases](https://github.com/shirosoralumie648/kiana/releases)。每个平台一个压缩包，
 release 页面另附一个 `SHA256SUMS`。
 
-截至本页编写时，仓库还没有通过这个工作流发布过任何版本。第一个 release 出现之前，请使用
-[1.4 从源码构建](#14-从源码构建备选)。
+如果发布页还没有对应平台的资产，可以[从源码构建](#14-从源码构建备选)。
 
 | 平台 | 产物 | 沙箱 |
 | --- | --- | --- |
@@ -37,6 +35,39 @@ release 页面另附一个 `SHA256SUMS`。
 每个压缩包内是 `kiana`（主程序）和 `kiana-rpc`（强制以 `--mode rpc` 启动的入口，供编辑器插件
 和脚本集成使用；用法见 [CLI 参考](cli.md#输出模式)）。Windows 包内是 `kiana.exe` 与
 `kiana-rpc.exe`。
+
+### 使用安装脚本
+
+在仓库根目录运行对应平台的脚本。省略版本时使用 GitHub Releases 的最新发布，也可以指定 tag。
+
+Linux/macOS 使用 [`scripts/install.sh`](../../scripts/install.sh) 的 `--version` 参数。
+
+```bash
+bash scripts/install.sh --version v0.1.0-alpha
+export PATH="${KIANA_INSTALL_ROOT:-$HOME/.kiana}/bin:$PATH"
+kiana --version
+```
+
+Windows PowerShell 使用 [`scripts/install.ps1`](../../scripts/install.ps1) 的 `-Version` 参数。
+
+```powershell
+.\scripts\install.ps1 -Version v0.1.0-alpha
+$root = if ($env:KIANA_INSTALL_ROOT) { $env:KIANA_INSTALL_ROOT } else { Join-Path $HOME '.kiana' }
+$env:Path = "$(Join-Path $root 'bin');$env:Path"
+kiana --version
+```
+
+| 设置 | 作用 |
+| --- | --- |
+| `KIANA_INSTALL_ROOT` | 安装根目录，默认 `~/.kiana` |
+| `KIANA_INSTALL_BASE_URL` | 包含平台归档与 `SHA256SUMS` 的 HTTPS 或绝对 `file://` 目录，覆盖默认 GitHub 地址 |
+| `--version TAG` / `-Version TAG` | 选择具体版本，例如 `v0.1.0-alpha`，实际 tag 以发布页为准 |
+
+脚本先校验 `SHA256SUMS`，再将发布版本装入 `releases/<version>` 并切换 `current`。
+将安装根目录的 `bin` 加入用户 `PATH` 即可在新终端使用启动器。
+
+**签名状态（R8）**。当前发布工作流生成的 macOS 与 Windows 构建未签名，macOS 也未公证。
+正式自更新分发需要先完成平台签名与公证要求。[发布流程](../release/release-process.md#7-自更新闭环)
 
 ### 1.1 下载
 
@@ -105,8 +136,7 @@ kiana --version
 长期使用把 `export PATH="$HOME/.local/bin:$PATH"` 写进 `~/.bashrc` / `~/.zshrc`，或者把两个
 二进制放到已在 `PATH` 里的目录。之后直接运行 `kiana`。
 
-macOS 的产物没有签名和公证。通过浏览器下载时 Gatekeeper 可能拦截；确认来源和哈希无误后，
-可以用 `xattr -d com.apple.quarantine ~/.local/bin/kiana` 移除 quarantine 属性，是否这样做由你决定。
+浏览器下载的未公证 macOS 构建可能被 Gatekeeper 拦截。可以使用下文的源码构建路径。
 
 Windows PowerShell（解压后把目录加入当前会话的 `PATH`；长期使用请在“系统属性 → 环境变量”
 里把该目录加入用户 `Path`，然后重开终端）：

@@ -1,7 +1,7 @@
 # 发布流程
 
 本页讲什么：`.github/workflows/release.yml` 如何把 tag 变成 GitHub Release 资产，操作者如何发布
-一个版本，以及哪些环节尚未接入（特别是 `kiana update --self` 自更新闭环）。
+一个版本，以及原生安装、自更新和签名的交付要求。
 
 ## 1. 范围与现状
 
@@ -11,7 +11,7 @@
   的 `verify` job 负责。
 - 本工作流**尚未在真实 GitHub Actions 上运行过**。本次改动只做了 YAML 静态校验（见 §8）；
   第一次 `v*` tag push 是它的首次真实执行。非 Linux 平台能否编译也由这次执行确认。
-- 自更新闭环未实现，见 §7。
+- 原生安装、自更新入口和发布签名的状态见 §7。
 
 仓库根的 `dist/` 是本地手工产物目录，已被 `.gitignore` 忽略，与本工作流无关。
 
@@ -62,7 +62,7 @@
   Unix job 仍显式调用一次 `strip`（防止 profile 以后改动）；Windows MSVC runner 没有 GNU
   `strip`，依赖 profile 的 `strip = true`。
 - 打包布局：目录 `kiana-<tag>-<platform>/` 内含 `kiana`、`kiana-rpc`，归档名为
-  `kiana-<tag>-<platform>.tar.gz` 或 `.zip`。
+  `kiana-<tag>-<platform>.tar.gz` 或 `.zip`。发布工件还需要按 §7 打包 `CHANGELOG.md`。
 
 ## 5. 发布资产与校验
 
@@ -102,34 +102,51 @@ tag 含 `-`（如 `v0.1.0-alpha`）时自动标记为 prerelease；`generate_rel
 在编译期取自 `CARGO_PKG_VERSION`，见 [快速开始](../guide/getting-started.md#版本说明)。tag 命名
 以 workspace 包版本为准。
 
-## 7. 未实现：自更新闭环
+## 7. 自更新闭环
 
-`kiana update --self` 在 `crates/kiana-coding-agent/src/package_manager_cli.rs` 里有两条路径：
+原生安装使用平台归档、`SHA256SUMS` 和版本化安装目录。Linux/macOS 用
+[`scripts/install.sh`](../../scripts/install.sh)，Windows 用 [`scripts/install.ps1`](../../scripts/install.ps1)。
+安装脚本、工件校验器 `scripts/check_release_artifacts.py`、原生 CLI 自更新入口（`kiana update --self`）与发布工作流的
+`CHANGELOG.md` / `manifest.json` 打包校验已接入；受管包管理器安装时 `kiana update --self` 继续沿用对应包管理器路径。
 
-- 版本发现：`get_self_update_plan` 调用 `KIANA_API_BASE_URL/api/latest-version`
-  （`LatestKianaRelease`）；未配置时报 `Could not determine latest kiana version:
-  KIANA_API_BASE_URL is not configured.`。
-- 安装：managed 安装布局（`get_active_managed_install_root` 非空）走
-  `run_managed_self_update`，需要 `KIANA_INSTALLER_API_BASE` 或由 `KIANA_API_BASE_URL`
-  派生的 `api/installer/releases`，下载 `<base>/<version>/package.json` 与
-  `package-lock.json` 后执行 `npm ci`；未配置时报 `Managed updates are unavailable`。
-  其它安装方式按 `packageName@version` 走 npm/pnpm 更新，Windows 只允许 npm/pnpm。
+### 原生更新命令
 
-两条路径都面向 TS/npm 安装布局，与本工作流产出的两个独立二进制不兼容。要让自更新闭环，需要：
+```text
+kiana update --self [--check] [--yes] [--dry-run] [--json]
+                    [--install-root <path>] [--manifest <path-or-url>]
+```
 
-1. **release 清单端点**：返回版本、平台、资产 URL 与 SHA256。建议在 `KIANA_API_BASE_URL`
-   下新增，不复用 npm 的 `package.json` 契约。
-2. **Kiana-native 下载器**：在 `update --self` 的安装路径中新增按平台下载的分支，替代
-   `run_managed_self_update` 的 npm 分支与 `packageName@version` 的 npm/pnpm 安装；按
-   `target_os` / `target_arch` 选择资产，校验 SHA256 后原子替换二进制。
-3. **版本检查扩展**：`KIANA_API_BASE_URL/api/latest-version` 现在只返回
-   `LatestKianaRelease { version, packageName?, note? }`
-   （`crates/kiana-core/src/changelog.rs`）；若要走“发现新版本 → 提示升级”，需要扩展字段
-   或另建端点。
-4. **产物签名**：启用自更新前补上 macOS notarization 与 Windows 代码签名，否则默认下载执行
-   未签名二进制不可接受。
+| 参数 | 行为 |
+| --- | --- |
+| `--check` | 仅检查版本，发现可用更新时退出 `10` |
+| `--dry-run` | 预览更新计划，保持安装目录原样 |
+| `--yes` | 跳过交互确认并安装。与 `--check` 或 `--dry-run` 合用时报用法错误 |
+| `--json` | 输出机器可读结果 |
+| `--install-root` | 覆盖从当前安装推断的根目录 |
+| `--manifest` | 显式选择发布清单，供镜像或本地发布工件使用 |
 
-以上均不在本次改动内。release workflow 只负责产出可手工下载、校验和安装的资产。
+检查无更新或安装成功时退出 `0`，下载、校验或替换失败时退出 `1`。安装时必须从
+`SHA256SUMS` 找到目标平台归档的条目，并在解包前比对 SHA256。清单缺失、条目缺失或
+摘要不匹配时中止，继续使用已有版本。解包拒绝逃逸目标目录的路径。
+
+安装锁保护切换过程。先将校验通过的归档暂存并放入 `<installRoot>/releases/<version>`，
+再原子替换 `current` 指针。脚本在 Unix 上使用符号链接，在 Windows 上使用版本指针文件，
+由 `bin/kiana.cmd` 读取。切换失败时保留旧入口，二进制替换路径失败时恢复旧文件。已保留的旧版本
+可通过重新激活回滚。
+
+### 发布工件与签名前置
+
+四个平台归档都应包含 `CHANGELOG.md`。平台打包步骤应先将它复制到各平台目录，再生成归档和
+`SHA256SUMS`。[发布工作流](../../.github/workflows/release.yml)
+
+发布前使用
+[`scripts/check_release_artifacts.py`](../../scripts/check_release_artifacts.py) 检查四个归档名称、
+归档内的 CHANGELOG 和哈希，并在工件目录运行 `sha256sum -c SHA256SUMS`。
+
+R8/R9 要求正式启用原生自更新前完成 macOS 代码签名与公证、Windows 代码签名，并确定
+可信发布源、签名验证及回滚策略。当前工作流产物为未签名构建，macOS 也未公证。
+SHA256 比对验证归档与所取清单的一致性，发行者身份需要另行通过代码签名确认。
+正式签名校验失败时应拒绝安装。
 
 ## 8. 本地验证工作流
 

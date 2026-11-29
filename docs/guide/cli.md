@@ -439,7 +439,9 @@ curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
 - `--serve` 在非交互路径上会先做“必须有可用模型”的检查；没有模型时会在进入 daemon 分支前退出
   `1`（服务管理器或重定向 stdin/stdout 启动属于这一类）。
 - token 只打印到 stderr，没有轮换或持久化；默认只监听 loopback。
-- 非 loopback 部署需要自己在前面加 TLS 与认证；daemon 没有内建的多用户鉴权。
+- Wave C-1 的旧事件服务仍接受显式的非回环地址，浏览器也可通过查询参数提交 token。
+  WP21 MVP 收紧为仅回环绑定，即使传入 `--serve-allow-remote` 也拒绝非回环地址。
+  [安全边界](../../SECURITY.md#daemon-与-host)
 - 事件 replay 有界（4096），长时间断线可能出现 gap。
 
 ## 诊断
@@ -475,6 +477,41 @@ curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
 这六个选项本身不选择运行模式。见 [预算与循环保护](headless.md#预算与循环保护)。
 
 ## 子命令
+
+### `kiana sessions`
+
+```text
+kiana sessions list [--all] [--json]
+kiana sessions doctor [<file-or-directory> | --all]
+kiana sessions repair [<file-or-directory> | --all] [--dry-run | --apply]
+kiana sessions purge [--dry-run | --apply]
+```
+
+`list` 默认列当前项目，可用 `--all` 查看全部项目。`doctor` 只读诊断，遇到不可修复的损坏
+时退出 `1`。`repair` 默认只预览，`--apply` 在备份后写入。`purge` 使用
+`sessionRetention` 策略，默认预览，实际清理默认移入 `.trash/<run-id>/`。
+详见 [会话维护](sessions.md#会话维护与保留)。
+
+### `kiana stats`
+
+```text
+kiana stats [--days <n>] [--since <date>] [--until <date>]
+            [--model <model>] [--project <project>] [--no-cache] [--json]
+```
+
+统计本地会话数据，包括每日消息数、各模型 token、会话数和连续活跃天数。
+`--days` 限定最近天数，`--since` / `--until` 限定日期范围，`--model` 和 `--project`
+按模型和项目过滤。`--no-cache` 跳过缓存读写。`--json` 输出结构化结果，日期范围非法时
+退出 `2`，错误码为 `invalid_range`。
+
+### `kiana protocol migrate`
+
+```text
+kiana protocol migrate [--rollback] [--dry-run]
+```
+
+预览或迁移控制面事件日志。`--rollback` 撤销 v3 迁移，组合 `--dry-run` 可先查看涉及的文件。
+详见 [迁移与回滚](../protocol.md#迁移与回滚)。
 
 ### `kiana install`
 
@@ -560,6 +597,17 @@ kiana update npm:@foo/bar       # 更新指定包
 kiana update --extension npm:@foo/bar
 kiana update --self --force     # 强制重装 kiana
 ```
+
+原生独立二进制的自更新接口如下。
+
+```text
+kiana update --self [--check] [--yes] [--dry-run] [--json]
+                    [--install-root <path>] [--manifest <path-or-url>]
+```
+
+`--check` 只检查版本，`--dry-run` 预览计划，`--yes` 执行安装，`--json` 输出机器可读结果。
+Wave C-1 的 `update --self` 仍走包管理路径，原生分支接线及签名前置见发布流程。
+[自更新闭环](../release/release-process.md#7-自更新闭环)
 
 ### `kiana list`
 
@@ -786,7 +834,9 @@ kiana mcp remove myserver
   为 `false` 时正常退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。
   见 [无头退出码](headless.md#退出码)。
 - `kiana mcp list` 在任一服务器连接失败时退出 `1`（即使部分服务器正常）。
-- `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。
+- 包管理路径的 `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。
+- 原生 `kiana update --self --check` 发现可用更新时退出 `10`。检查无更新或安装成功退出 `0`，失败退出 `1`。
+- `kiana stats --json` 的日期范围非法时退出 `2`。
 
 ## 标准输入/输出约定
 
@@ -841,6 +891,19 @@ kiana --permission-mode read-only -p "Review src/"
 | `KIANA_OFFLINE` | 关闭启动期网络操作 | `1` / `true` / `yes`（大小写不敏感）；其他值为 false |
 | `KIANA_TELEMETRY` | 覆盖安装遥测 | 只要已定义就覆盖 settings；`1`/`true`/`yes` 为开，空串或其他值为关 |
 | `KIANA_SHARE_VIEWER_URL` | `/share` 查看器链接的 base URL | 优先使用；否则回退 `KIANA_API_BASE_URL/session/` |
+
+运行日志、OTLP 和更新检查还读取以下进程环境变量。
+
+| 变量 | 作用 |
+| --- | --- |
+| `KIANA_LOG` | 本地滚动日志级别，默认 `info`。可用 `off`、`error`、`warn`、`info`、`debug`、`trace` |
+| `KIANA_SOURCE_BUILD` | `1`、`true`、`yes`、`on` 将当前版本标为源码构建，WP19 版本检查跳过自动检查 |
+| `OTEL_EXPORTER_OTLP_{ENDPOINT,PROTOCOL,HEADERS,TIMEOUT}` | 通用 OTLP 导出设置，可通过 `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_{ENDPOINT,PROTOCOL,HEADERS,TIMEOUT}` 按信号覆盖 |
+| `OTEL_SDK_DISABLED` / `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` | `true` 禁用全部 OTLP 信号，`none` 禁用所选信号 |
+| `OTEL_SERVICE_NAME` | OTLP 资源的服务名称 |
+| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` | 显式覆盖消息内容采集开关，值为 `true` 时开启 |
+
+OTLP 环境变量及配置文件的优先级见 [遥测设置](settings.md#telemetry)。
 
 另有源码中读取、但不在上述 `--help` 段的权限变量：
 
@@ -904,7 +967,7 @@ kiana --permission-mode read-only -p "Review src/"
 | 没有配置权限却期望审批 | 默认 `workspace`：工作区内自动放行，区外/不可分析调用才询问；需要逐次询问请显式 `--permission-mode default` |
 | `--fork` / `--session-id` 报冲突 | 按“会话”一节的互斥规则去掉冲突项 |
 | `--serve` 启动失败 | 先确认有可用模型；再检查 `--serve-addr` 是否是合法的 `host:port` |
-| daemon 只能在 loopback 访问 | 默认绑定 `127.0.0.1:0`；跨主机部署需要反向代理提供 TLS 与认证 |
+| daemon 的默认监听地址 | `127.0.0.1:0`，由系统分配端口。WP21 MVP 仅支持回环访问 |
 | `--export` 默认文件名不确定 | 本页不固化默认命名；需要稳定文件名时显式传第二个位置参数 |
 | 只有 Linux x86_64 产物 | 当前未构建/验证 macOS/Windows |
 
