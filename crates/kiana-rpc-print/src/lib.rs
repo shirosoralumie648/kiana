@@ -57,6 +57,7 @@
 
 pub mod daemon;
 pub mod event_feed;
+pub mod headless_stream;
 pub mod index;
 pub mod json_event;
 pub mod jsonl;
@@ -156,6 +157,10 @@ pub fn global_raw_stdout() -> Arc<dyn RawStdout> {
 // 六个叶子模块的再导出面（TS: `modes/index.ts` 的 18 个去重名字由后续单元在 `index` 里组装；
 // 这里只暴露各文件自己的符号）。`index` 不参与 glob 再导出，避免同名冲突。
 pub use event_feed::*;
+pub use headless_stream::{
+    HeadlessStreamOptions, run_headless_stream_mode, run_headless_stream_mode_with_host,
+    run_headless_stream_mode_with_host_and_error_sink,
+};
 pub use json_event::*;
 pub use jsonl::*;
 // 这三个模块由本 crate 的后续单元实现；空桩阶段 glob 再导出会触发 unused_imports，

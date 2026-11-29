@@ -12,8 +12,8 @@
 //!   `flushRawStdout`（spec §2.3.2、§4.7），只有 RPC 的 SIGHUP 才 flush（spec §2.6.9）。
 //!
 //! 所有 `run_*_mode` / `run_with_input` future 都是 `!Send`，因此在
-//! `tokio::task::LocalSet` 里驱动。真实 OS 信号只能用 `kiana` 二进制在子进程里验证
-//! （`kiana` 由 kiana-coding-agent stage 8 提供），这些用例全部 `#[ignore]` 且仅 `cfg(unix)`。
+//! `tokio::task::LocalSet` 里驱动。真实 OS 信号在子进程里验证，这些用例全部
+//! `#[ignore]` 且仅 `cfg(unix)`。
 //!
 //! TS 对应：`shutdown()` 的 `process.exit(143/129)` 分支，见 `rpc-mode.ts`
 //! `registerSignalHandlers` 与 `print-mode.ts` 的同一逻辑。Rust 侧不调用
@@ -238,8 +238,9 @@ impl RpcSessionHost for MockHost {
 
 type RebindCallback = Arc<dyn Fn() -> LocalBoxFuture<'static, ()> + Send + Sync>;
 
-/// [`PrintRuntimeHost`] 的 mock：信号路径只调用 `dispose()`。
+/// [`PrintRuntimeHost`] 的 mock：纯信号路径只调用 `dispose()`。
 struct MockPrintHost {
+    session: Option<Arc<dyn PrintSession>>,
     dispose_calls: AtomicUsize,
     order: OrderLog,
 }
@@ -247,6 +248,7 @@ struct MockPrintHost {
 impl MockPrintHost {
     fn new(order: OrderLog) -> Self {
         Self {
+            session: None,
             dispose_calls: AtomicUsize::new(0),
             order,
         }
@@ -260,7 +262,9 @@ impl MockPrintHost {
 #[async_trait(?Send)]
 impl PrintRuntimeHost for MockPrintHost {
     fn session(&self) -> Arc<dyn PrintSession> {
-        panic!("the print signal path disposes the runtime without reading the session")
+        self.session
+            .clone()
+            .expect("the print signal path does not read the session")
     }
 
     fn set_rebind_session(&self, _callback: RebindCallback) {}
@@ -497,8 +501,17 @@ fn print_signal_seams_match_the_ts_exit_code_matrix() {
 /// 验证。断言 TS 的 `process.exit(143/129)` 语义（信号 -> 主动退出码，而不是被信号杀死）。
 #[cfg(unix)]
 mod real_os_signals {
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    use kiana_rpc_print::{
+        PrintErrorSink, PrintOutputMode, run_print_mode_with_host_and_signal_handlers,
+    };
+    use kiana_session::AgentSessionEvent;
+    use kiana_session::agent_session::{AgentSessionError, PromptOptions};
+
+    use super::*;
 
     fn kiana_binary() -> std::path::PathBuf {
         std::env::var_os("KIANA_BIN")
@@ -560,5 +573,130 @@ mod real_os_signals {
     #[ignore = "needs the `kiana` binary from kiana-coding-agent stage 8 (set KIANA_BIN)"]
     fn print_sighup_exits_with_129() {
         wait_for_signal_exit(&["--print", "hi"], libc::SIGHUP, 129);
+    }
+    const SIGNAL_CHILD: &str = "KIANA_WP13_SIGNAL_CHILD";
+
+    #[derive(Default)]
+    struct SignalSession(Mutex<Option<AgentSessionEventListener>>);
+
+    #[async_trait(?Send)]
+    impl PrintSession for SignalSession {
+        fn agent_session(&self) -> AgentSession {
+            unreachable!()
+        }
+
+        fn header_json(&self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+
+        fn subscribe(&self, listener: AgentSessionEventListener) -> AgentSessionUnsubscribe {
+            *lock(&self.0) = Some(listener);
+            Box::new(|| {})
+        }
+
+        async fn bind_extensions(&self, _bindings: ExtensionBindings) {}
+
+        async fn prompt(
+            &self,
+            _text: String,
+            _options: PromptOptions,
+        ) -> Result<(), AgentSessionError> {
+            if let Some(listener) = &*lock(&self.0) {
+                listener(&AgentSessionEvent::AgentStart);
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            panic!("signal did not arrive during the prompt");
+        }
+    }
+
+    struct ChildOutput;
+
+    impl RawStdout for ChildOutput {
+        fn write_raw(&self, text: &str) {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(text.as_bytes()).unwrap();
+            stdout.flush().unwrap();
+        }
+
+        fn wait_for_backpressure(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn flush(&self) -> BoxFuture<'_, ()> {
+            panic!("signal shutdown must not flush");
+        }
+
+        fn take_over(&self) {}
+    }
+
+    impl PrintErrorSink for ChildOutput {
+        fn write_line(&self, text: &str) {
+            eprintln!("{text}");
+        }
+    }
+
+    #[test]
+    fn headless_json_signal_child() {
+        if std::env::var_os(SIGNAL_CHILD).is_none() {
+            return;
+        }
+        let host = MockPrintHost {
+            session: Some(Arc::new(SignalSession::default())),
+            ..MockPrintHost::new(OrderLog::default())
+        };
+        let exit = run(run_print_mode_with_host_and_signal_handlers(
+            Arc::new(host),
+            PrintModeOptions {
+                mode: PrintOutputMode::Json,
+                initial_message: Some("active prompt".into()),
+                ..Default::default()
+            },
+            Arc::new(ChildOutput),
+            Arc::new(ChildOutput),
+        ));
+        panic!("signal child returned normally with {exit}");
+    }
+
+    fn assert_headless_signal(signal: libc::c_int, code: i32) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "real_os_signals::headless_json_signal_child",
+                "--nocapture",
+            ])
+            .env(SIGNAL_CHILD, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "child exited before prompt"
+            );
+            if line == "{\"type\":\"agent_start\"}\n" {
+                break;
+            }
+        }
+        send(&child, signal);
+        let mut tail = String::new();
+        reader.read_to_string(&mut tail).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        assert!(!tail.contains("\"type\":\"result\""), "{tail}");
+    }
+
+    #[test]
+    #[ignore = "sends SIGTERM to a child process"]
+    fn headless_json_sigterm_exits_without_result() {
+        assert_headless_signal(libc::SIGTERM, 143);
+    }
+
+    #[test]
+    #[ignore = "sends SIGHUP to a child process"]
+    fn headless_json_sighup_exits_without_result() {
+        assert_headless_signal(libc::SIGHUP, 129);
     }
 }

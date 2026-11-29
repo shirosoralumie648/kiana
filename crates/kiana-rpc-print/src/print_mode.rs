@@ -1,4 +1,4 @@
-//! modes/print-mode.ts：单次运行（text / json）模式。
+//! modes/print-mode.ts：单次运行与流式输入共享的输出驱动。
 //!
 //! TS 源：`packages/coding-agent/src/modes/print-mode.ts`（173 行）。规格：spec
 //! §2.3（含 §2.3.1-§2.3.3）、§1.4 不变量 1/2/3/12、§2.8、§3.2、§3.4、§4.4.2、§5.1、
@@ -14,7 +14,7 @@
 //! - 订阅在 text 模式也建立（listener 在 text 下是 no-op，与 TS 相同）。
 //! - 文本分支只写最后一条 assistant 消息的 text 块，每块后追加 `\n`；`error`/`aborted`
 //!   只写 stderr 并返回 1；`length` 先写文本再写 stderr 警告并返回 1。
-//! - 所有 JSON 记录都经 [`serialize_wire_line`] / [`serialize_event_line`]（键序修复）。
+//! - JSON 事件保留原有序列化方式，每次调用结束后追加一行 result。
 //!
 //! # 信号（Unix）
 //!
@@ -44,10 +44,10 @@
 //!    等待中的扩展（扩展可 `catch`），同样不写 stderr；扩展无法区分取消与错误属冻结类型的限制。
 //! 3. **JSON 投影错误的收场**：TS 的 listener throw 被 `Agent.runWithLifecycle` 吞掉并转换成
 //!    一条 assistant 失败消息的 message_start/message_end/turn_end/agent_end（prompt 正常
-//!    resolve、`--mode json` 退出码 0、不写 stderr）。Rust 的监听器签名
+//!    resolve、不写 stderr）。Rust 的监听器签名
 //!    `Fn(&AgentSessionEvent)` 没有错误通道，也无法让 agent loop 以“监听器失败”收场，
 //!    因此无法合成那 4 条事件、也无法让会话记录失败消息。可观察行为对齐到：畸形事件不写出、
-//!    不写 stderr、退出码 0，并抑制该 run 的后续事件直到 `agent_settled`（随后恢复正常）。
+//!    不写 stderr，并抑制该 run 的后续事件直到 `agent_settled`（随后恢复正常）。
 //!
 //! JSON 模式的 agent 级背压订阅（TS 的 `session.agent.subscribe`）通过
 //! [`PrintSession::agent`] 实现：每个 agent 事件后 `await wait_for_backpressure()`。
@@ -58,7 +58,7 @@
 //! 自定义 JSON 消息按 JS 运行时语义读取（`content` 必须是可迭代对象，见
 //! `custom_assistant_exit_code`）。
 //!
-//! 两个入口 future 都是 `!Send`（`bind_extensions` 内部 await 扩展派发，其
+//! 这些入口 future 都是 `!Send`（`bind_extensions` 内部 await 扩展派发，其
 //! `LocalBoxFuture` 不是 `Send`），调用方必须在 `tokio::task::LocalSet` 内驱动；
 //! 本模块只用 `tokio::task::spawn_local`，绝不用 `tokio::spawn`。
 //!
@@ -68,11 +68,8 @@
 //! 用全局 [`crate::GlobalRawStdout`] 调用 [`run_print_mode`]，退出码直接成为进程退出码。
 //! 本文件对应 TS 的 `print-mode.ts`（约 173 行），是 `rpc_mode.rs` 的"单次运行"孪生：
 //! 两者共享 [`crate::RawStdout`] 写出纪律、`toJsonEvent` 投影（[`crate::json_event`]）与
-//! 信号接缝（`crate::signal`，私有模块），但 print 没有协议帧、没有客户端连接，输出直接
-//! 面向进程 stdout。阅读顺序：先读本 `//!`，再看 [`PrintSession`] / [`PrintRuntimeHost`]
-//! 两个 trait（它们是测试替身的注入面），最后读 `run_print_mode_impl` 的
-//! "(2) 信号 -> (3) rebind -> (5)-(7) try -> (8) finally" 阶段注释——编号对应 TS 源
-//! `runPrintMode` 内的语句顺序，对拍 TS 时可逐编号对照。
+//! 信号接缝（`crate::signal`，私有模块）。单次和流式输入共用会话绑定、输出和清理流程，
+//! 测试可通过 [`PrintSession`] 和 [`PrintRuntimeHost`] 注入替身。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -81,7 +78,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use kiana_agent_core::AgentMessage;
-use kiana_agent_core::budget::BudgetStopReason;
+use kiana_agent_core::budget::{BudgetSnapshot, BudgetStopReason};
 use kiana_agent_core::types::JsonObject;
 use kiana_ai::types::{AssistantContentBlock, ImageContent, Message, StopReason};
 use kiana_ext_api::LocalBoxFuture;
@@ -90,9 +87,15 @@ use kiana_ext_api::types::{
     NavigateTreeOptions as ExtNavigateTreeOptions, NewSessionOptions, NewSessionResult,
     SwitchSessionOptions as ExtSwitchSessionOptions,
 };
+use kiana_headless_protocol::result::{
+    BudgetKind, PermissionDenial, ProtocolStopReason, ResultBudget, ResultObject, ResultSubtype,
+    ResultUsage,
+};
+use kiana_session::agent_session::external_permission::ExternalPermissionHandler;
 use kiana_session::agent_session::{
     AgentSessionError, AgentSessionEventListener, AgentSessionUnsubscribe, ExtensionBindings,
-    NavigateTreeOptions as SessionNavigateTreeOptions, PromptOptions, TreeNavigationResult,
+    NavigateTreeOptions as SessionNavigateTreeOptions, PromptOptions,
+    STRUCTURED_OUTPUT_MAX_ATTEMPTS, STRUCTURED_OUTPUT_REMINDER, SessionStats, TreeNavigationResult,
 };
 use kiana_session::agent_session_runtime::{
     AgentSessionRuntime, ForkSessionOptions, ForkSessionResult, NewSessionOptionsInput,
@@ -100,9 +103,11 @@ use kiana_session::agent_session_runtime::{
 };
 use kiana_session::{AgentSession, AgentSessionEvent, panel_commands};
 use kiana_session_core::session_manager::SessionHeader;
+use tokio_util::sync::CancellationToken;
 
 use crate::RawStdout;
 use crate::json_event::{serialize_event_line, serialize_wire_line};
+use crate::last_message::LastMessageWriter;
 
 /// print 模式的输出模式（TS：`mode: "text" | "json"`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,8 +115,10 @@ pub enum PrintOutputMode {
     /// 只输出最后一条 assistant 消息的 text 块。
     #[default]
     Text,
-    /// 输出会话头 + 全量 JSON 事件流。
+    /// 输出会话头、JSON 事件流及每次调用的结果。
     Json,
+    /// 每次调用只输出一行 JSON 结果。
+    JsonResult,
 }
 
 /// print 模式的选项。
@@ -135,8 +142,7 @@ pub struct PrintModeOptions {
 /// print/json 模式绑定的会话面。
 ///
 /// TS `runPrintMode` 直接持有 `AgentSession`；Rust 侧用这个 trait 把会话与宿主解耦，便于
-/// 对拍测试注入 mock。除 [`agent_session`](Self::agent_session) 外的默认方法都**逐字**委托给
-/// `agent_session()`（TS 的 `session.<method>` 调用）。
+/// 对拍测试注入 mock。旧方法默认沿用 `agent_session()`，结果聚合与控制方法提供独立默认值。
 ///
 /// 注意：`agent_session()` 可能 panic（mock 未覆盖某个被调用的方法时），mock 必须覆盖流程
 /// 实际调用的每个方法。
@@ -182,6 +188,88 @@ pub trait PrintSession: Send + Sync {
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         None
     }
+
+    fn session_id(&self) -> String {
+        String::new()
+    }
+
+    fn session_stats(&self) -> SessionStats {
+        SessionStats {
+            session_file: None,
+            session_id: self.session_id(),
+            user_messages: 0,
+            assistant_messages: 0,
+            tool_calls: 0,
+            tool_results: 0,
+            total_messages: 0,
+            tokens: Default::default(),
+            cost: 0.0,
+            context_usage: None,
+        }
+    }
+
+    fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
+        None
+    }
+
+    fn last_assistant_text(&self) -> Option<String> {
+        let messages = self.messages();
+        let assistant = messages
+            .iter()
+            .rev()
+            .filter_map(AgentMessage::as_assistant)
+            .find(|assistant| {
+                assistant.stop_reason != StopReason::Aborted || !assistant.content.is_empty()
+            })?;
+        let text: String = assistant
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let trimmed = kiana_json::js_trim(&text);
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn last_stop_reason(&self) -> Option<StopReason> {
+        self.messages()
+            .iter()
+            .rev()
+            .find(|message| message.role() == "assistant")
+            .and_then(|message| match message {
+                AgentMessage::Standard(Message::Assistant(assistant)) => {
+                    Some(assistant.stop_reason)
+                }
+                AgentMessage::Custom(object) => {
+                    serde_json::from_value(object.get("stopReason")?.clone()).ok()
+                }
+                _ => None,
+            })
+    }
+
+    fn permission_denials(&self) -> Vec<PermissionDenial> {
+        Vec::new()
+    }
+
+    fn structured_output(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    fn structured_output_enabled(&self) -> bool {
+        false
+    }
+
+    fn structured_output_max_retries_exceeded(&self) -> bool {
+        false
+    }
+
+    fn begin_invocation(&self) {}
+
+    fn request_abort(&self) {}
+
+    fn set_external_permission_handler(&self, _handler: Arc<dyn ExternalPermissionHandler>) {}
 
     /// `session.bindExtensions(bindings)`。
     async fn bind_extensions(&self, bindings: ExtensionBindings) {
@@ -268,8 +356,8 @@ pub trait PrintErrorSink: Send + Sync {
     fn write_line(&self, text: &str);
 }
 
-/// 生产 e.rror sink：`console.error` == `process.stderr.write(text + "\n")`。
-struct StderrErrorSink;
+/// 生产错误接收器：`console.error` == `process.stderr.write(text + "\n")`。
+pub(crate) struct StderrErrorSink;
 
 impl PrintErrorSink for StderrErrorSink {
     fn write_line(&self, text: &str) {
@@ -351,7 +439,7 @@ thread_local! {
 }
 
 /// 安装 runtime 的 RAII 守卫：离开 `run_print_mode` 时清除线程本地槽位。
-struct LocalRuntimeGuard;
+pub(crate) struct LocalRuntimeGuard;
 
 impl LocalRuntimeGuard {
     fn install(runtime: Rc<AgentSessionRuntime>) -> Self {
@@ -384,6 +472,15 @@ fn local_runtime() -> Rc<AgentSessionRuntime> {
 /// 生产 [`PrintRuntimeHost`]：零大小的 `Send + Sync` 句柄，方法回查线程本地 runtime。
 struct LocalPrintRuntimeHost;
 
+pub(crate) fn local_print_host(
+    runtime: AgentSessionRuntime,
+) -> (LocalRuntimeGuard, Arc<dyn PrintRuntimeHost>) {
+    (
+        LocalRuntimeGuard::install(Rc::new(runtime)),
+        Arc::new(LocalPrintRuntimeHost),
+    )
+}
+
 /// 生产 [`PrintSession`] 适配器。
 struct AgentSessionPrintSession(AgentSession);
 
@@ -395,6 +492,52 @@ impl PrintSession for AgentSessionPrintSession {
 
     fn agent(&self) -> Option<kiana_agent_core::Agent> {
         Some(self.0.agent())
+    }
+
+    fn session_id(&self) -> String {
+        self.0.session_id()
+    }
+
+    fn session_stats(&self) -> SessionStats {
+        self.0.get_session_stats()
+    }
+
+    fn budget_snapshot(&self) -> Option<BudgetSnapshot> {
+        let budget = self.agent()?.budget()?;
+        let snapshot = lock(&budget).snapshot();
+        Some(snapshot)
+    }
+
+    fn last_assistant_text(&self) -> Option<String> {
+        self.0.get_last_assistant_text()
+    }
+
+    fn permission_denials(&self) -> Vec<PermissionDenial> {
+        self.0.permission_denials()
+    }
+
+    fn structured_output(&self) -> Option<serde_json::Value> {
+        self.0.structured_output()
+    }
+
+    fn structured_output_enabled(&self) -> bool {
+        self.0.structured_output_schema().is_some()
+    }
+
+    fn structured_output_max_retries_exceeded(&self) -> bool {
+        self.0.structured_output_max_retries_exceeded()
+    }
+
+    fn begin_invocation(&self) {
+        self.0.begin_invocation();
+    }
+
+    fn request_abort(&self) {
+        self.0.request_abort();
+    }
+
+    fn set_external_permission_handler(&self, handler: Arc<dyn ExternalPermissionHandler>) {
+        self.0.set_external_permission_handler(Some(handler));
     }
 
     fn set_auto_approve_ask(&self, enabled: bool) {
@@ -504,6 +647,7 @@ fn convert_switch_session_options(options: ExtSwitchSessionOptions) -> SwitchSes
 struct SharedState {
     /// `disposed`：dispose 只执行一次（信号 + finally 竞争）。
     disposed: AtomicBool,
+    external_permission_handler: Option<Arc<dyn ExternalPermissionHandler>>,
     /// 信号路径已开始（finally 不再 flush）。
     signal_triggered: AtomicBool,
     /// `session.subscribe` 的退订句柄。
@@ -576,10 +720,26 @@ pub async fn run_print_mode(
     options: PrintModeOptions,
     io: Arc<dyn RawStdout>,
 ) -> i32 {
-    let runtime = Rc::new(runtime);
-    let _guard = LocalRuntimeGuard::install(runtime);
-    let host: Arc<dyn PrintRuntimeHost> = Arc::new(LocalPrintRuntimeHost);
-    run_print_mode_impl(host, options, io, Arc::new(StderrErrorSink), true).await
+    run_print_mode_with_last_message(runtime, options, io, None).await
+}
+
+/// 生产入口，按成功调用更新可选的末条消息文件。
+pub async fn run_print_mode_with_last_message(
+    runtime: AgentSessionRuntime,
+    options: PrintModeOptions,
+    io: Arc<dyn RawStdout>,
+    last_message: Option<LastMessageWriter>,
+) -> i32 {
+    let (_guard, host) = local_print_host(runtime);
+    run_print_mode_impl(
+        host,
+        options,
+        io,
+        Arc::new(StderrErrorSink),
+        true,
+        last_message,
+    )
+    .await
 }
 
 /// 宿主 seam：`runPrintMode(runtimeHost, options)`，供对拍测试注入 mock 宿主。
@@ -594,7 +754,7 @@ pub async fn run_print_mode_with_host(
     options: PrintModeOptions,
     io: Arc<dyn RawStdout>,
 ) -> i32 {
-    run_print_mode_impl(host, options, io, Arc::new(StderrErrorSink), false).await
+    run_print_mode_impl(host, options, io, Arc::new(StderrErrorSink), false, None).await
 }
 
 /// 带错误 sink 的隐藏入口（测试用，精确断言 stderr 行）。
@@ -605,7 +765,19 @@ pub async fn run_print_mode_with_host_and_error_sink(
     io: Arc<dyn RawStdout>,
     errors: Arc<dyn PrintErrorSink>,
 ) -> i32 {
-    run_print_mode_impl(host, options, io, errors, false).await
+    run_print_mode_with_host_and_last_message(host, options, io, errors, None).await
+}
+
+/// 带错误 sink 和可选末条消息文件的宿主入口。
+#[doc(hidden)]
+pub async fn run_print_mode_with_host_and_last_message(
+    host: Arc<dyn PrintRuntimeHost>,
+    options: PrintModeOptions,
+    io: Arc<dyn RawStdout>,
+    errors: Arc<dyn PrintErrorSink>,
+    last_message: Option<LastMessageWriter>,
+) -> i32 {
+    run_print_mode_impl(host, options, io, errors, false, last_message).await
 }
 
 /// 带错误 sink **且注册真实信号处理器**的隐藏入口。
@@ -621,212 +793,534 @@ pub async fn run_print_mode_with_host_and_signal_handlers(
     io: Arc<dyn RawStdout>,
     errors: Arc<dyn PrintErrorSink>,
 ) -> i32 {
-    run_print_mode_impl(host, options, io, errors, true).await
+    run_print_mode_impl(host, options, io, errors, true, None).await
 }
 
 async fn run_print_mode_impl(
-    // 阶段划分严格对应 TS `runPrintMode` 的语句顺序：
-    // (1) 声明共享状态（`disposed`/`unsubscribe` 等变量的 Rust 版是 `SharedState`）；
-    // (2) 注册信号处理器（先于 setRebindSession）；
-    // (3) setRebindSession；
-    // (5)-(7) try 主体（写 JSON 头 -> rebind -> 逐条 prompt -> 文本输出）；
-    // (8) finally（移除信号处理器 -> dispose（幂等）-> flush，信号路径不 flush）。
-    // catch 分支只在 `try_body` 返回 Err 时写 stderr 并置退出码 1。
     host: Arc<dyn PrintRuntimeHost>,
     options: PrintModeOptions,
     io: Arc<dyn RawStdout>,
     errors: Arc<dyn PrintErrorSink>,
     install_signal_handlers: bool,
+    mut last_message: Option<LastMessageWriter>,
 ) -> i32 {
-    let PrintModeOptions {
-        mode,
-        messages,
-        initial_message,
-        initial_images,
-        auto_approve_ask,
-    } = options;
-
-    let shared = Arc::new(SharedState::default());
-    // TS: `let session = runtimeHost.session;`（rebind 前先拿一次，供 JSON 头使用）。
-    let session_slot: Arc<Mutex<Arc<dyn PrintSession>>> = Arc::new(Mutex::new(host.session()));
-    let mut signal_cleanups: Vec<Box<dyn Fn()>> = Vec::new();
-
-    // (2) 信号处理器必须在 setRebindSession / rebindSession 之前注册。
-    if install_signal_handlers {
-        register_signal_handlers(
-            Arc::clone(&host),
-            Arc::clone(&io),
-            Arc::clone(&shared),
-            &mut signal_cleanups,
-        );
-    }
-
-    // (3) `runtimeHost.setRebindSession(async () => { await rebindSession(); })`。
-    host.set_rebind_session(make_rebind_callback(
-        Arc::clone(&host),
-        Arc::clone(&session_slot),
-        Arc::clone(&shared),
-        Arc::clone(&io),
-        Arc::clone(&errors),
-        mode,
-        auto_approve_ask,
-    ));
-
-    // (5)-(7) try / catch。
-    let exit_code = match try_body(
-        &host,
-        &session_slot,
-        &shared,
-        &io,
-        &errors,
-        mode,
-        auto_approve_ask,
-        &messages,
-        initial_message.as_deref().filter(|text| !text.is_empty()),
-        initial_images,
-    )
-    .await
-    {
-        Ok(exit_code) => exit_code,
-        Err(message) => {
-            errors.write_line(&message);
-            1
-        }
-    };
-
-    // (8) finally：先移除信号处理器，再 dispose（幂等），最后 flush（信号路径不 flush）。
-    for cleanup in signal_cleanups {
-        cleanup();
-    }
-    dispose_runtime(&host, &shared).await;
-    if !shared.signal_triggered.load(Ordering::SeqCst) {
-        io.flush().await;
-    }
-    exit_code
-}
-
-/// 文本模式的面板命令拦截。
-///
-/// `None` 表示不是面板命令（或当前是 JSON 模式），调用方继续 `prompt`；`Some(Ok(()))`
-/// 表示文本已经写出；`Some(Err(message))` 是用法的错误文本（由 `try_body` 转成
-/// stderr + 退出码 1）。
-///
-/// 只在 `PrintOutputMode::Text` 生效：JSON 模式的事件流有固定协议，写裸文本会破坏它；
-/// 非面板命令也不在这里取 `AgentSession`，保持既有 `prompt` 路径（测试替身不实现
-/// `agent_session`）。
-async fn try_panel_command(
-    session_slot: &Arc<Mutex<Arc<dyn PrintSession>>>,
-    io: &Arc<dyn RawStdout>,
-    mode: PrintOutputMode,
-    text: &str,
-) -> Option<Result<(), String>> {
-    if mode != PrintOutputMode::Text || !panel_commands::is_panel_command_text(text) {
-        return None;
-    }
-    let session = current_session(session_slot);
-    let agent_session = session.agent_session();
-    match panel_commands::execute_headless(&agent_session, text).await {
-        Some(Ok(output)) => {
-            io.write_raw(&format!("{output}\n"));
-            Some(Ok(()))
-        }
-        Some(Err(message)) => Some(Err(message)),
-        None => None,
-    }
-}
-
-/// `try` 主体（严格 TS 顺序）。
-#[allow(clippy::too_many_arguments)]
-async fn try_body(
-    host: &Arc<dyn PrintRuntimeHost>,
-    session_slot: &Arc<Mutex<Arc<dyn PrintSession>>>,
-    shared: &Arc<SharedState>,
-    io: &Arc<dyn RawStdout>,
-    errors: &Arc<dyn PrintErrorSink>,
-    mode: PrintOutputMode,
-    auto_approve_ask: bool,
-    messages: &[String],
-    initial_message: Option<&str>,
-    initial_images: Option<Vec<ImageContent>>,
-) -> Result<i32, String> {
-    // (5) JSON 模式：会话头在 rebindSession() 之前写。
-    //
-    // TS 写出的是 `session.sessionManager.getHeader()` 的原始对象：键序与未知字段来自
-    // 会话文件（v1 迁移把 `version` 追加在末尾），因此必须用 [`PrintSession::header_json`]
-    // 而不是 typed `header()`。`get_header_json()` 无 header 时返回 `null`，对应 TS 的
-    // `if (header)`（null/undefined 都跳过）。
-    if mode == PrintOutputMode::Json {
-        let session = current_session(session_slot);
-        let header = session.header_json();
-        if !header.is_null() {
-            let line = serialize_wire_line(&header).map_err(|error| error.to_string())?;
-            io.write_raw(&line);
-        }
-    }
-
-    rebind_session(
+    let run = PrintRun::new(
         host,
-        session_slot,
-        shared,
+        options.mode,
+        options.auto_approve_ask,
         io,
         errors,
-        mode,
-        auto_approve_ask,
-    )
+        install_signal_handlers,
+        None,
+    );
+    let exit = async {
+        run.bind().await?;
+        let PrintModeOptions {
+            mode,
+            messages,
+            initial_message,
+            initial_images,
+            ..
+        } = options;
+        let mut exit_code = 0;
+        let prompts = initial_message
+            .filter(|text| !text.is_empty())
+            .map(|text| (text, initial_images))
+            .into_iter()
+            .chain(messages.into_iter().map(|text| (text, None)));
+        for (text, images) in prompts {
+            exit_code = run
+                .invoke(text, images, last_message.as_mut(), None)
+                .await?;
+        }
+        if mode == PrintOutputMode::Text {
+            exit_code = run.text_exit()?.max(exit_code);
+        }
+        Ok(exit_code)
+    }
     .await;
+    run.finish(exit).await
+}
 
-    // (5) initialMessage 为空字符串时跳过（TS 的 `if (initialMessage)`）。
-    if let Some(initial_message) = initial_message {
-        // 面板命令（`/permissions`、`/tasks`）在文本模式下直接输出稳定文本，不触发
-        // 模型请求；JSON 模式仍走既有事件协议（设计文档 §6.3 的门槛）。
-        if let Some(result) = try_panel_command(session_slot, io, mode, initial_message).await {
-            result?;
-            shared.clear_projection_failed();
-        } else {
-            let session = current_session(session_slot);
-            let result = session
+/// 单次打印与流式输入共用会话绑定、结果输出及信号清理。
+pub(crate) struct PrintRun {
+    host: Arc<dyn PrintRuntimeHost>,
+    session_slot: Arc<Mutex<Arc<dyn PrintSession>>>,
+    shared: Arc<SharedState>,
+    io: Arc<dyn RawStdout>,
+    errors: Arc<dyn PrintErrorSink>,
+    mode: PrintOutputMode,
+    auto_approve_ask: bool,
+    signal_cleanups: Vec<Box<dyn Fn()>>,
+}
+
+impl PrintRun {
+    pub(crate) fn new(
+        host: Arc<dyn PrintRuntimeHost>,
+        mode: PrintOutputMode,
+        auto_approve_ask: bool,
+        io: Arc<dyn RawStdout>,
+        errors: Arc<dyn PrintErrorSink>,
+        install_signal_handlers: bool,
+        external_permission_handler: Option<Arc<dyn ExternalPermissionHandler>>,
+    ) -> Self {
+        let shared = Arc::new(SharedState {
+            external_permission_handler,
+            ..Default::default()
+        });
+        let session_slot = Arc::new(Mutex::new(host.session()));
+        let mut signal_cleanups = Vec::new();
+
+        // 信号处理器必须先于会话重绑注册。
+        if install_signal_handlers {
+            register_signal_handlers(
+                Arc::clone(&host),
+                Arc::clone(&io),
+                Arc::clone(&shared),
+                &mut signal_cleanups,
+            );
+        }
+        host.set_rebind_session(make_rebind_callback(
+            Arc::clone(&host),
+            Arc::clone(&session_slot),
+            Arc::clone(&shared),
+            Arc::clone(&io),
+            Arc::clone(&errors),
+            mode,
+            auto_approve_ask,
+        ));
+
+        Self {
+            host,
+            session_slot,
+            shared,
+            io,
+            errors,
+            mode,
+            auto_approve_ask,
+            signal_cleanups,
+        }
+    }
+
+    pub(crate) async fn bind(&self) -> Result<(), String> {
+        // 保留原始会话头的键序和未知字段，并在重绑前写出。
+        if self.mode == PrintOutputMode::Json {
+            let header = self.session().header_json();
+            if !header.is_null() {
+                let line = serialize_wire_line(&header).map_err(|error| error.to_string())?;
+                self.io.write_raw(&line);
+            }
+        }
+        rebind_session(
+            &self.host,
+            &self.session_slot,
+            &self.shared,
+            &self.io,
+            &self.errors,
+            self.mode,
+            self.auto_approve_ask,
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(crate) async fn finish(self, exit: Result<i32, String>) -> i32 {
+        let exit_code = exit.unwrap_or_else(|message| {
+            self.errors.write_line(&message);
+            1
+        });
+        // 移除信号处理器后释放会话。信号路径不刷新 stdout。
+        for cleanup in self.signal_cleanups {
+            cleanup();
+        }
+        dispose_runtime(&self.host, &self.shared).await;
+        if !self.shared.signal_triggered.load(Ordering::SeqCst) {
+            self.io.flush().await;
+        }
+        exit_code
+    }
+
+    pub(crate) fn session(&self) -> Arc<dyn PrintSession> {
+        current_session(&self.session_slot)
+    }
+
+    fn text_exit(&self) -> Result<i32, String> {
+        let session = self.session();
+        text_exit_code(
+            &session.messages(),
+            budget_stop_reason(&session),
+            &self.io,
+            &self.errors,
+        )
+    }
+
+    pub(crate) async fn invoke(
+        &self,
+        text: String,
+        images: Option<Vec<ImageContent>>,
+        last_message: Option<&mut LastMessageWriter>,
+        interrupt: Option<&CancellationToken>,
+    ) -> Result<i32, String> {
+        if self.shared.signal_triggered.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let session = self.session();
+        session.begin_invocation();
+        if self.mode != PrintOutputMode::Json
+            && panel_commands::is_panel_command_text(&text)
+            && let Some(output) =
+                panel_commands::execute_headless(&session.agent_session(), &text).await
+        {
+            self.shared.clear_projection_failed();
+            if self.shared.signal_triggered.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled);
+            let output = if interrupted { String::new() } else { output? };
+            let mut result = panel_result(session.session_id(), output);
+            if interrupted {
+                result.subtype = ResultSubtype::ErrorDuringExecution;
+                result.stop_reason = Some(ProtocolStopReason::Aborted);
+            }
+            if self.mode == PrintOutputMode::JsonResult {
+                self.io.write_raw(&result.to_json_line());
+            } else if !result.is_error() {
+                self.io.write_raw(&format!("{}\n", result.result));
+            }
+            if !result.is_error()
+                && let Some(writer) = last_message
+            {
+                write_last_message(
+                    writer,
+                    session.last_assistant_text().as_deref(),
+                    None,
+                    self.errors.as_ref(),
+                )?;
+            }
+            return Ok(i32::from(result.is_error()));
+        }
+
+        let structured = session.structured_output_enabled();
+        let baseline = (self.mode != PrintOutputMode::Text || last_message.is_some())
+            .then(|| InvocationBaseline(session.session_stats()));
+        let options = PromptOptions {
+            images,
+            ..Default::default()
+        };
+        let mut prompt_error = self.prompt(&session, text, options).await.err();
+        if baseline.is_none() && !structured && interrupt.is_none() {
+            return prompt_error.map_or(Ok(0), |error| Err(error.to_string()));
+        }
+
+        let mut reminders = 0;
+        let (session, terminal) = loop {
+            if self.shared.signal_triggered.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            let session = self.session();
+            let terminal =
+                InvocationTerminal::read(&*session, interrupt, reminders, prompt_error.is_some());
+            if !structured || prompt_error.is_some() || terminal.stops_reminders() {
+                break (session, terminal);
+            }
+            reminders += 1;
+            prompt_error = self
                 .prompt(
-                    initial_message.to_string(),
+                    &session,
+                    STRUCTURED_OUTPUT_REMINDER.to_owned(),
                     PromptOptions {
-                        images: initial_images,
+                        expand_prompt_templates: Some(false),
                         ..Default::default()
                     },
                 )
-                .await;
-            // 该次 run 结束：解除投影失败后的抑制（TS 里失败的 run 已经结束，后续 prompt
-            // 会开始新的 run）。
-            shared.clear_projection_failed();
-            result.map_err(|error| error.to_string())?;
+                .await
+                .err();
+        };
+        let subtype = terminal.subtype(prompt_error.is_some());
+        if subtype == ResultSubtype::ErrorMaxStructuredOutputRetries {
+            self.errors
+                .write_line("Error: Failed to provide valid structured output after 5 attempts");
+        }
+        if self.mode == PrintOutputMode::Text
+            && let Some(error) = prompt_error
+        {
+            return Err(error.to_string());
+        }
+
+        if let Some(baseline) = baseline {
+            let result = baseline.result(&*session, terminal, subtype);
+            if self.mode != PrintOutputMode::Text {
+                self.io.write_raw(&result.to_json_line());
+            }
+            if !result.is_error()
+                && let Some(writer) = last_message
+            {
+                write_last_message(
+                    writer,
+                    Some(&result.result),
+                    result.structured_output.as_ref(),
+                    self.errors.as_ref(),
+                )?;
+            }
+        }
+        if self.mode == PrintOutputMode::Text && interrupt.is_some() {
+            return Ok(self
+                .text_exit()?
+                .max(i32::from(subtype != ResultSubtype::Success)));
+        }
+        Ok(i32::from(subtype != ResultSubtype::Success))
+    }
+
+    async fn prompt(
+        &self,
+        session: &Arc<dyn PrintSession>,
+        text: String,
+        options: PromptOptions,
+    ) -> Result<(), AgentSessionError> {
+        let result = session.prompt(text, options).await;
+        self.shared.clear_projection_failed();
+        result
+    }
+}
+
+fn panel_result(session_id: String, output: String) -> ResultObject {
+    ResultObject {
+        subtype: ResultSubtype::Success,
+        result: output,
+        session_id,
+        num_turns: 0,
+        total_cost_usd: 0.0,
+        usage: ResultUsage::default(),
+        stop_reason: None,
+        permission_denials: Vec::new(),
+        structured_output: None,
+        budget: None,
+    }
+}
+
+fn write_last_message(
+    writer: &mut LastMessageWriter,
+    text: Option<&str>,
+    structured_output: Option<&serde_json::Value>,
+    errors: &dyn PrintErrorSink,
+) -> Result<(), String> {
+    // 工具的有效参数是对象。对提供 JSON null 的宿主也保留 Some 的语义。
+    let text = text
+        .filter(|text| !text.is_empty())
+        .or_else(|| (structured_output == Some(&serde_json::Value::Null)).then_some("null"));
+    let outcome = writer
+        .write_for_success(text, structured_output)
+        .map_err(|error| error.error_line())?;
+    if let Some(warning) = outcome.warning {
+        errors.write_line(&warning);
+    }
+    Ok(())
+}
+
+struct InvocationBaseline(SessionStats);
+
+impl InvocationBaseline {
+    fn result(
+        self,
+        session: &dyn PrintSession,
+        terminal: InvocationTerminal,
+        subtype: ResultSubtype,
+    ) -> ResultObject {
+        let after = session.session_stats();
+        let before = self.0;
+        let cost = finite_or_zero(after.cost - before.cost);
+        let count = |after, before| finite_or_zero(after - before) as u64;
+        let usage = ResultUsage {
+            input: count(after.tokens.input, before.tokens.input),
+            output: count(after.tokens.output, before.tokens.output),
+            cache_read: count(after.tokens.cache_read, before.tokens.cache_read),
+            cache_write: count(after.tokens.cache_write, before.tokens.cache_write),
+            total_tokens: count(after.tokens.total, before.tokens.total),
+            cost,
+        };
+        let mut permission_denials = Vec::new();
+        for denial in session.permission_denials() {
+            if !permission_denials.contains(&denial) {
+                permission_denials.push(denial);
+            }
+        }
+        ResultObject {
+            subtype,
+            result: session.last_assistant_text().unwrap_or_default(),
+            session_id: session.session_id(),
+            num_turns: after
+                .assistant_messages
+                .saturating_sub(before.assistant_messages),
+            total_cost_usd: cost,
+            usage,
+            stop_reason: terminal.stop_reason.map(encode_stop_reason),
+            permission_denials,
+            structured_output: if subtype == ResultSubtype::Success {
+                terminal.structured_output
+            } else {
+                None
+            },
+            budget: terminal.budget,
+        }
+    }
+}
+
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+struct InvocationTerminal {
+    stop_reason: Option<StopReason>,
+    budget: Option<ResultBudget>,
+    structured_output: Option<serde_json::Value>,
+    max_retries: bool,
+    interrupted: bool,
+}
+
+impl InvocationTerminal {
+    fn read(
+        session: &dyn PrintSession,
+        interrupt: Option<&CancellationToken>,
+        reminders: u32,
+        prompt_error: bool,
+    ) -> Self {
+        let interrupted = interrupt.is_some_and(CancellationToken::is_cancelled);
+        let mut stop_reason = session.last_stop_reason();
+        let mut budget = None;
+        if interrupted {
+            stop_reason = Some(StopReason::Aborted);
+        } else {
+            let snapshot = session.budget_snapshot();
+            if let Some(reason) = snapshot
+                .as_ref()
+                .and_then(|budget| budget.stop_reason)
+                .or_else(|| stop_reason.and_then(decode_budget_stop_reason))
+            {
+                stop_reason = Some(reason.stop_reason());
+                budget = Some(result_budget(session, reason, snapshot.as_ref()));
+            }
+        }
+        let structured_output = session.structured_output();
+        let max_retries = session.structured_output_max_retries_exceeded()
+            || (reminders == STRUCTURED_OUTPUT_MAX_ATTEMPTS
+                && !prompt_error
+                && structured_output.is_none()
+                && budget.is_none()
+                && !matches!(stop_reason, Some(StopReason::Error | StopReason::Aborted)));
+        Self {
+            stop_reason,
+            budget,
+            structured_output,
+            max_retries,
+            interrupted,
         }
     }
 
-    for message in messages {
-        if let Some(result) = try_panel_command(session_slot, io, mode, message).await {
-            result?;
-            shared.clear_projection_failed();
-            continue;
+    fn stops_reminders(&self) -> bool {
+        self.budget.is_some()
+            || self.max_retries
+            || self.structured_output.is_some()
+            || matches!(
+                self.stop_reason,
+                Some(StopReason::Error | StopReason::Aborted)
+            )
+    }
+
+    fn subtype(&self, prompt_error: bool) -> ResultSubtype {
+        if self.interrupted {
+            ResultSubtype::ErrorDuringExecution
+        } else if self.budget.is_some() {
+            ResultSubtype::ErrorBudget
+        } else if self.max_retries {
+            ResultSubtype::ErrorMaxStructuredOutputRetries
+        } else if prompt_error
+            || matches!(
+                self.stop_reason,
+                Some(
+                    StopReason::Error
+                        | StopReason::Aborted
+                        | StopReason::Length
+                        | StopReason::Pending
+                )
+            )
+        {
+            ResultSubtype::ErrorDuringExecution
+        } else {
+            ResultSubtype::Success
         }
-        // TS 的循环每轮读取变量 `session`（扩展命令可能在 prompt 期间 rebind）。
-        let session = current_session(session_slot);
-        let result = session
-            .prompt(message.clone(), PromptOptions::default())
-            .await;
-        shared.clear_projection_failed();
-        result.map_err(|error| error.to_string())?;
     }
+}
 
-    shared.clear_projection_failed();
-
-    if mode == PrintOutputMode::Text {
-        let session = current_session(session_slot);
-        return text_exit_code(
-            &session.messages(),
-            budget_stop_reason(&session),
-            io,
-            errors,
-        );
+fn encode_stop_reason(reason: StopReason) -> ProtocolStopReason {
+    match reason {
+        StopReason::Pending => ProtocolStopReason::Pending,
+        StopReason::Stop => ProtocolStopReason::Stop,
+        StopReason::Length => ProtocolStopReason::Length,
+        StopReason::ToolUse => ProtocolStopReason::ToolUse,
+        StopReason::Error => ProtocolStopReason::Error,
+        StopReason::Aborted => ProtocolStopReason::Aborted,
+        StopReason::Deferred => ProtocolStopReason::Deferred,
+        StopReason::TurnCapped => ProtocolStopReason::TurnCapped,
+        StopReason::TokenCapped => ProtocolStopReason::TokenCapped,
+        StopReason::CostCapped => ProtocolStopReason::CostCapped,
+        StopReason::TimeCapped => ProtocolStopReason::TimeCapped,
     }
-    Ok(0)
+}
+
+fn decode_budget_stop_reason(reason: StopReason) -> Option<BudgetStopReason> {
+    match reason {
+        StopReason::TurnCapped => Some(BudgetStopReason::TurnCapped),
+        StopReason::TokenCapped => Some(BudgetStopReason::TokenCapped),
+        StopReason::CostCapped => Some(BudgetStopReason::CostCapped),
+        StopReason::TimeCapped => Some(BudgetStopReason::TimeCapped),
+        _ => None,
+    }
+}
+
+fn result_budget(
+    session: &dyn PrintSession,
+    reason: BudgetStopReason,
+    snapshot: Option<&BudgetSnapshot>,
+) -> ResultBudget {
+    let config = session
+        .agent()
+        .and_then(|agent| agent.budget())
+        .map(|budget| lock(&budget).config().clone());
+    let (kind, limit, used) = match reason {
+        BudgetStopReason::TurnCapped => (
+            BudgetKind::Turn,
+            config
+                .and_then(|config| config.max_turns)
+                .map_or(0.0, |value| value as f64),
+            snapshot.map_or(0.0, |snapshot| snapshot.turns as f64),
+        ),
+        BudgetStopReason::TokenCapped => (
+            BudgetKind::Token,
+            config
+                .and_then(|config| config.max_tokens)
+                .map_or(0.0, |value| value as f64),
+            snapshot.map_or(0.0, |snapshot| snapshot.tokens as f64),
+        ),
+        BudgetStopReason::CostCapped => (
+            BudgetKind::Cost,
+            config
+                .and_then(|config| config.max_cost_usd)
+                .unwrap_or_default(),
+            snapshot.map_or(0.0, |snapshot| snapshot.cost_usd),
+        ),
+        BudgetStopReason::TimeCapped => (
+            BudgetKind::WallClock,
+            config
+                .and_then(|config| config.max_wall_clock_ms)
+                .map_or(0.0, |value| value as f64),
+            snapshot.map_or(0.0, |snapshot| snapshot.elapsed_ms as f64),
+        ),
+    };
+    ResultBudget {
+        kind,
+        limit: finite_or_zero(limit),
+        used: finite_or_zero(used),
+    }
 }
 
 fn text_exit_code(
@@ -1057,6 +1551,9 @@ async fn rebind_session(
     *lock(session_slot) = Arc::clone(&session);
     // `--yes` 是会话级开关：每次重绑后的新会话也要重新设置（扩展切换会话时同样生效）。
     session.set_auto_approve_ask(auto_approve_ask);
+    if let Some(handler) = &shared.external_permission_handler {
+        session.set_external_permission_handler(Arc::clone(handler));
+    }
     // 新订阅从干净状态开始（TS 的新 listener 也没有旧的失败状态）。
     shared.clear_projection_failed();
 
@@ -1064,7 +1561,7 @@ async fn rebind_session(
         ui_context: None,
         // TS: `mode: mode === "json" ? "json" : "print"`。
         mode: Some(match mode {
-            PrintOutputMode::Json => ExtensionMode::Json,
+            PrintOutputMode::Json | PrintOutputMode::JsonResult => ExtensionMode::Json,
             PrintOutputMode::Text => ExtensionMode::Print,
         }),
         command_context_actions: Some(make_command_context_actions(
@@ -1119,6 +1616,7 @@ async fn rebind_session(
         }
         // text 模式也订阅；listener 是 no-op（与 TS 相同的空转）。
         PrintOutputMode::Text => Arc::new(|_event: &AgentSessionEvent| {}),
+        PrintOutputMode::JsonResult => return,
     };
     // TS 的 `session` 是共享变量：`bindExtensions` 期间扩展命令可能再次 rebind，
     // 因此订阅必须读取最新会话（而不是本次 rebind 开始时的那一个）。

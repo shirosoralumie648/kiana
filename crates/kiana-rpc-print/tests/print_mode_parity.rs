@@ -671,6 +671,17 @@ fn auto_approve_ask_is_propagated_to_every_bound_session() {
     });
 }
 
+fn assert_json_result_suffix(io: &CaptureStdout, prefix: &[&str], subtypes: &[&str]) {
+    let writes = io.writes();
+    assert_eq!(writes.len(), prefix.len() + subtypes.len());
+    assert_eq!(&writes[..prefix.len()], prefix);
+    for (line, subtype) in writes[prefix.len()..].iter().zip(subtypes) {
+        let result = kiana_json::js_parse::parse(line).expect("result line");
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["subtype"], *subtype);
+    }
+}
+
 /// it: "emits session_shutdown in json mode"
 #[test]
 fn emits_session_shutdown_in_json_mode() {
@@ -701,10 +712,7 @@ fn emits_session_shutdown_in_json_mode() {
             assert_eq!(state.bindings[0].mode, Some(ExtensionMode::Json));
         }
         assert_eq!(host.state().dispose_calls, 1);
-        assert!(
-            io.writes().is_empty(),
-            "header is absent and no events were emitted"
-        );
+        assert_json_result_suffix(&io, &[], &["success"]);
         assert!(errors.lines().is_empty());
     });
 }
@@ -1265,10 +1273,17 @@ fn json_mode_writes_the_header_before_rebinding() {
         .await;
 
         assert_eq!(exit_code, 0);
-        assert_eq!(io.writes(), vec![expected_line]);
+        assert_json_result_suffix(&io, &[expected_line], &["success"]);
         assert_eq!(
             session.state().order,
-            vec!["header_json", "bind", "subscribe", "prompt"],
+            vec![
+                "header_json",
+                "bind",
+                "subscribe",
+                "prompt",
+                "messages",
+                "messages"
+            ],
             "header must be written before bindExtensions/subscribe"
         );
         assert_eq!(session.state().header_json_calls, 1);
@@ -1310,7 +1325,7 @@ fn json_mode_writes_the_raw_header_object_with_its_file_key_order() {
             .await;
 
             assert_eq!(exit_code, 0, "case {name}");
-            assert_eq!(io.writes(), vec![expected_line], "case {name}");
+            assert_json_result_suffix(&io, &[&expected_line], &["success"]);
             assert!(errors.lines().is_empty(), "case {name}");
         });
     }
@@ -1335,7 +1350,7 @@ fn json_mode_without_a_header_writes_only_events() {
         .await;
 
         assert_eq!(exit_code, 0);
-        assert_eq!(io.writes(), vec!["{\"type\":\"agent_start\"}\n"]);
+        assert_json_result_suffix(&io, &["{\"type\":\"agent_start\"}\n"], &["success"]);
         assert_eq!(session.state().header_json_calls, 1);
         assert!(errors.lines().is_empty());
     });
@@ -1372,7 +1387,7 @@ fn json_mode_serializes_events_through_the_wire_serializer() {
         .await;
 
         assert_eq!(exit_code, 0);
-        assert_eq!(io.writes(), vec![expected_line]);
+        assert_json_result_suffix(&io, &[expected_line.as_str()], &["success"]);
         assert!(errors.lines().is_empty());
     });
 }
@@ -1414,7 +1429,7 @@ fn json_mode_projection_errors_skip_the_event_and_keep_exit_zero() {
 
         assert_eq!(exit_code, 0);
         assert!(errors.lines().is_empty(), "TS writes nothing to stderr");
-        assert!(io.writes().is_empty(), "no half record is written");
+        assert_json_result_suffix(&io, &[], &["success"]);
     });
 }
 
@@ -1448,10 +1463,10 @@ fn json_mode_projection_error_suppresses_later_records_but_not_prompts() {
         .await;
 
         assert_eq!(exit_code, 0);
-        assert_eq!(
-            io.writes(),
-            vec!["{\"type\":\"agent_start\"}\n"],
-            "records before the failure are kept, later ones are not written"
+        assert_json_result_suffix(
+            &io,
+            &["{\"type\":\"agent_start\"}\n"],
+            &["success", "success"],
         );
         assert!(errors.lines().is_empty(), "TS writes nothing to stderr");
         let state = session.state();
@@ -1494,13 +1509,13 @@ fn json_mode_toolcall_start_projection_error_is_skipped() {
 
         assert_eq!(exit_code, 0);
         assert!(errors.lines().is_empty());
-        assert!(io.writes().is_empty());
+        assert_json_result_suffix(&io, &[], &["success"]);
     });
 }
 
-/// JSON 模式完全不看 stopReason：assistant error 正常返回 0。
+/// JSON 模式以最后一行 result 的错误状态决定退出码。
 #[test]
-fn json_mode_ignores_the_assistant_stop_reason() {
+fn json_mode_returns_one_on_assistant_error() {
     run(async {
         let session = MockSession::new(
             None,
@@ -1522,8 +1537,8 @@ fn json_mode_ignores_the_assistant_stop_reason() {
         )
         .await;
 
-        assert_eq!(exit_code, 0);
-        assert!(io.writes().is_empty());
+        assert_eq!(exit_code, 1);
+        assert_json_result_suffix(&io, &[], &["error_during_execution"]);
         assert!(errors.lines().is_empty());
     });
 }
