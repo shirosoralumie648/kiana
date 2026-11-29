@@ -25,26 +25,40 @@
 //! [`DaemonConfig::bind_addr`] 默认 `127.0.0.1:0`。daemon 没有内建鉴权，跨主机
 //! 暴露必须由调用方在前面加认证/反代；本模块不读取任何凭据。
 
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_util::sync::CancellationToken;
+
+use kiana_session_core::work_protocol::{
+    TRANSPORT_VERSION,
+    errors::{ErrorCode, ProtocolError},
+    framing::MAX_LINE_BYTES,
+    hello::{Capability, ClientIdentity, ClientPurpose, Limits},
+};
+use serde_json::{Value, json};
 
 use crate::event_feed::{EventChannel, EventFeed, HEARTBEAT_INTERVAL_SECS, Subscription};
+use crate::v3_control::dispatcher::{display_frame, error_frame};
+use crate::v3_control::traits::{Clock, SystemClock, wire_error};
+use crate::v3_control::{Connection, LiveAdapter, V3Dispatcher};
 
 /// daemon 配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +123,7 @@ fn json_response(value: &serde_json::Value) -> Response<ServerBody> {
 pub struct DaemonServer {
     feed: EventFeed,
     config: Arc<DaemonConfig>,
+    control: Arc<ControlPlane>,
 }
 
 impl DaemonServer {
@@ -117,33 +132,118 @@ impl DaemonServer {
         Self {
             feed,
             config: Arc::new(config),
+            control: Arc::new(ControlPlane::new(
+                DaemonControlOptions::default(),
+                Arc::new(SystemClock),
+                None,
+            )),
         }
+    }
+
+    /// Configure pairing with an injectable clock. The default service grants read access.
+    pub fn with_control_options(
+        mut self,
+        options: DaemonControlOptions,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> Self {
+        self.control = Arc::new(ControlPlane::new(options, clock, None));
+        self
+    }
+
+    /// Run domain operations on the enclosing LocalSet while HTTP connections stay Send.
+    pub fn with_live_control(
+        mut self,
+        options: DaemonControlOptions,
+        clock: Arc<dyn Clock + Send + Sync>,
+        adapter: LiveAdapter,
+    ) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<ControlRequest>(64);
+        let dispatcher = V3Dispatcher::with_clock(adapter, Arc::clone(&clock), Limits::default());
+        tokio::task::spawn_local(async move {
+            while let Some(request) = receiver.recv().await {
+                let frame = dispatcher
+                    .dispatch(&request.client, request.frame, &request.cancel)
+                    .await;
+                let _ = request.response.send(frame);
+            }
+        });
+        self.control = Arc::new(ControlPlane::new(options, clock, Some(sender)));
+        self
+    }
+
+    /// A local operator can read the code until it is used or expires.
+    pub fn pairing_code(&self) -> Option<String> {
+        let state = self.control.state.lock().unwrap();
+        state
+            .code
+            .as_ref()
+            .filter(|(_, expires)| self.control.clock.now_ms() < *expires)
+            .map(|(code, _)| code.clone())
+    }
+
+    /// Mint a replacement code for local presentation.
+    pub fn renew_pairing_code(&self) -> String {
+        let code = uuid::Uuid::new_v4().simple().to_string();
+        self.control.state.lock().unwrap().code = Some((
+            code.clone(),
+            self.control.clock.now_ms().saturating_add(PAIR_TTL_MS),
+        ));
+        code
     }
 
     /// 在已绑定的 listener 上服务，直到 listener 被关闭/任务被取消。
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
+        let address = listener.local_addr()?;
+        require_loopback(address)?;
+        let cancellation = CancellationToken::new();
+        let _cancel_connections = cancellation.clone().drop_guard();
         loop {
             let (stream, _peer) = listener.accept().await?;
             let server = self.clone();
+            let cancellation = cancellation.child_token();
             tokio::spawn(async move {
-                let _ = server.serve_connection(stream).await;
+                let _ = server.serve_connection(stream, address, cancellation).await;
             });
         }
     }
 
-    async fn serve_connection(&self, stream: TcpStream) -> Result<(), hyper::Error> {
+    async fn serve_connection(
+        &self,
+        stream: TcpStream,
+        address: SocketAddr,
+        cancellation: CancellationToken,
+    ) -> Result<(), hyper::Error> {
         let server = self.clone();
+        let _cancel_requests = cancellation.clone().drop_guard();
+        let requests = cancellation.clone();
         let service = service_fn(move |request| {
             let server = server.clone();
-            async move { Ok::<_, Infallible>(server.handle(request).await) }
+            let token = requests.child_token();
+            async move { Ok::<_, Infallible>(server.handle(request, address, token).await) }
         });
-        hyper::server::conn::http1::Builder::new()
+        let http = hyper::server::conn::http1::Builder::new()
             .serve_connection(TokioIo::new(stream), service)
-            .with_upgrades()
-            .await
+            .with_upgrades();
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Ok(()),
+            result = http => result,
+        }
     }
 
-    async fn handle(&self, request: Request<Incoming>) -> Response<ServerBody> {
+    async fn handle(
+        &self,
+        request: Request<Incoming>,
+        address: SocketAddr,
+        cancel: CancellationToken,
+    ) -> Response<ServerBody> {
+        if request.method() == Method::POST {
+            match request.uri().path() {
+                "/pair" => return self.control.pair(request, address, cancel).await,
+                "/rpc" => return self.control.rpc(request, address, cancel).await,
+                _ => {}
+            }
+        }
         if request.method() != Method::GET {
             return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
@@ -295,6 +395,525 @@ impl DaemonServer {
     }
 }
 
+const PAIR_TTL_MS: u64 = 60_000;
+const TOKEN_TTL_MS: u64 = 900_000;
+const PAIR_ATTEMPTS: usize = 5;
+
+/// Capability policy for the control endpoints. Legacy writes remain explicitly scoped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DaemonControlOptions {
+    pub serve_control: bool,
+    pub serve_allow_writes: bool,
+}
+
+impl DaemonControlOptions {
+    pub fn apply_flag(&mut self, flag: &str) -> bool {
+        match flag {
+            "--serve-control" => self.serve_control = true,
+            "--serve-allow-writes" => self.serve_allow_writes = true,
+            _ => return false,
+        }
+        true
+    }
+}
+
+type ControlClock = Arc<dyn Clock + Send + Sync>;
+
+struct ControlPlane {
+    options: DaemonControlOptions,
+    clock: ControlClock,
+    state: Mutex<PairState>,
+    dispatcher: V3Dispatcher<LiveAdapter, ControlClock>,
+    gateway: Option<mpsc::Sender<ControlRequest>>,
+}
+
+struct ControlRequest {
+    frame: Value,
+    client: Arc<Connection>,
+    cancel: CancellationToken,
+    response: oneshot::Sender<Value>,
+}
+
+struct PairedClient {
+    cookie: String,
+    connection: Arc<Connection>,
+    hello_attempts: VecDeque<u64>,
+}
+
+struct PairState {
+    code: Option<(String, u64)>,
+    attempts: VecDeque<u64>,
+    clients: HashMap<String, PairedClient>,
+}
+
+impl ControlPlane {
+    fn new(
+        options: DaemonControlOptions,
+        clock: ControlClock,
+        gateway: Option<mpsc::Sender<ControlRequest>>,
+    ) -> Self {
+        let code = uuid::Uuid::new_v4().simple().to_string();
+        let expiry = clock.now_ms().saturating_add(PAIR_TTL_MS);
+        Self {
+            options,
+            dispatcher: V3Dispatcher::with_clock(
+                LiveAdapter::dynamic(|| None),
+                Arc::clone(&clock),
+                Limits::default(),
+            ),
+            clock,
+            state: Mutex::new(PairState {
+                code: Some((code, expiry)),
+                attempts: VecDeque::new(),
+                clients: HashMap::new(),
+            }),
+            gateway,
+        }
+    }
+
+    async fn pair(
+        &self,
+        request: Request<Incoming>,
+        address: SocketAddr,
+        cancel: CancellationToken,
+    ) -> Response<ServerBody> {
+        let _guard = cancel.clone().drop_guard();
+        if !same_origin(&request, address) {
+            return token_invalid();
+        }
+        let now = self.clock.now_ms();
+        if !take_attempt(&mut self.state.lock().unwrap().attempts, now) {
+            return rpc_error(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited);
+        }
+        let body = match read_rpc_body(request.into_body(), &cancel).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        let body: Value = match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(_) => return rpc_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidParams),
+        };
+        let Some(code) = body["code"].as_str() else {
+            return rpc_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidParams);
+        };
+        let mut state = self.state.lock().unwrap();
+        let now = self.clock.now_ms();
+        let valid = state
+            .code
+            .as_ref()
+            .is_some_and(|(expected, expires)| constant_time_eq(code, expected) && now < *expires);
+        if !valid || cancel.is_cancelled() {
+            return token_invalid();
+        }
+        state.code = None;
+        state.clients.retain(|_, client| {
+            client
+                .connection
+                .expires_at_ms()
+                .is_some_and(|expiry| now < expiry)
+        });
+        let client_id = uuid::Uuid::new_v4().simple().to_string();
+        let cookie = uuid::Uuid::new_v4().simple().to_string();
+        let expires_at_ms = now.saturating_add(TOKEN_TTL_MS);
+        let legacy_write = self.options.serve_allow_writes && body["legacy"] == true;
+        if legacy_write {
+            eprintln!("daemon audit: deprecated --serve-allow-writes legacy_write=true");
+        }
+        let mut capabilities = vec![Capability::Read];
+        if self.options.serve_control || legacy_write {
+            capabilities.push(Capability::Control);
+        }
+        let connection = Arc::new(
+            Connection::new(
+                ClientIdentity {
+                    client_id: client_id.clone(),
+                    principal_id: "local".into(),
+                    tenant_id: None,
+                    purpose: ClientPurpose::DaemonRpc,
+                    expires_at_ms: Some(expires_at_ms),
+                },
+                capabilities,
+                legacy_write,
+                CancellationToken::new(),
+            )
+            .restrict_control_to_legacy(legacy_write && !self.options.serve_control),
+        );
+        state.clients.insert(
+            client_id.clone(),
+            PairedClient {
+                cookie: cookie.clone(),
+                connection,
+                hello_attempts: VecDeque::new(),
+            },
+        );
+        let mut response = json_response(&json!({
+            "v": TRANSPORT_VERSION, "id": "", "result": {"client_id": client_id, "expires_at_ms": expires_at_ms}
+        }));
+        set_session_cookie(&mut response, &cookie, address.port());
+        response.headers_mut().insert(
+            hyper::header::CACHE_CONTROL,
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
+        response
+    }
+
+    async fn rpc(
+        &self,
+        request: Request<Incoming>,
+        address: SocketAddr,
+        cancel: CancellationToken,
+    ) -> Response<ServerBody> {
+        let _guard = cancel.clone().drop_guard();
+        let Some(client_id) = one_header(&request, "x-kiana-client").map(str::to_owned) else {
+            return token_invalid();
+        };
+        if !same_origin(&request, address) {
+            return token_invalid();
+        }
+        let Some(cookie) = request_cookie(&request, address.port()) else {
+            return token_invalid();
+        };
+        let client = {
+            let state = self.state.lock().unwrap();
+            let Some(client) = state.clients.get(&client_id) else {
+                return token_invalid();
+            };
+            if !constant_time_eq(cookie, &client.cookie)
+                || client
+                    .connection
+                    .expires_at_ms()
+                    .is_none_or(|expires| self.clock.now_ms() >= expires)
+            {
+                return token_invalid();
+            }
+            Arc::clone(&client.connection)
+        };
+        if !one_header(&request, "content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        }) {
+            return rpc_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, ErrorCode::InvalidParams);
+        }
+        let stream = query_param(request.uri().query(), "stream").as_deref() == Some("1");
+        let body = match read_rpc_body(request.into_body(), &cancel).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+        let frame = match serde_json::from_slice::<Value>(&body) {
+            Ok(frame)
+                if frame["v"].as_u64() == Some(TRANSPORT_VERSION.into())
+                    && frame["schema_version"]
+                        .as_u64()
+                        .and_then(|schema| u32::try_from(schema).ok())
+                        .is_some() =>
+            {
+                frame
+            }
+            _ => return rpc_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidParams),
+        };
+        let id = frame["id"].as_str().unwrap_or_default().to_owned();
+        let method = frame["method"].as_str().unwrap_or_default();
+        let renew = method == "auth.renew";
+        if body.len() > client.limits().max_line_bytes {
+            return rpc_error(StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::LineTooLong);
+        }
+        if method == "hello" {
+            let mut state = self.state.lock().unwrap();
+            if let Some(client) = state.clients.get_mut(&client_id)
+                && !take_attempt(&mut client.hello_attempts, self.clock.now_ms())
+            {
+                return rpc_error(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited);
+            }
+        }
+        if stream && matches!(method, "auth.renew" | "auth.revoke") {
+            return rpc_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidParams);
+        }
+        let reply = if let Some(gateway) = &self.gateway {
+            let (response, result) = oneshot::channel();
+            let request = ControlRequest {
+                frame,
+                client: Arc::clone(&client),
+                cancel: cancel.clone(),
+                response,
+            };
+            match gateway.try_send(request) {
+                Ok(()) => tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return rpc_error(StatusCode::BAD_REQUEST, ErrorCode::Invalid),
+                    reply = result => reply.unwrap_or_else(|_| busy_frame(&id)),
+                },
+                Err(_) => busy_frame(&id),
+            }
+        } else {
+            self.dispatcher
+                .dispatch(&client, frame, &cancel)
+                .now_or_never()
+                .unwrap_or_else(|| busy_frame(&id))
+        };
+        if reply["error"]["code"] == "E_TOKEN_INVALID" {
+            return token_invalid();
+        }
+        if stream && reply.get("result").is_some() {
+            return self.stream_response(reply, client, cancel, _guard);
+        }
+        let status = match reply["error"]["code"].as_str() {
+            Some("E_BUSY" | "E_SESSION_BUSY") => StatusCode::SERVICE_UNAVAILABLE,
+            Some("E_INVALID_PARAMS" | "E_PROTOCOL_VERSION") => StatusCode::BAD_REQUEST,
+            Some("E_RATE_LIMITED") => StatusCode::TOO_MANY_REQUESTS,
+            _ if reply["result"]["not_modified"] == true => StatusCode::NOT_MODIFIED,
+            _ => StatusCode::OK,
+        };
+        if status == StatusCode::NOT_MODIFIED {
+            let mut response = Response::builder()
+                .status(status)
+                .body(full_body(Bytes::new()))
+                .expect("conditional response");
+            if let Some(etag) = reply["result"]["etag"]
+                .as_str()
+                .and_then(|etag| format!(r#""{etag}""#).parse().ok())
+            {
+                response.headers_mut().insert(hyper::header::ETAG, etag);
+            }
+            return response;
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            return json_status(status, &busy_frame(&id));
+        }
+        let mut response = json_status(status, &reply);
+        if renew && reply.get("result").is_some() {
+            let mut state = self.state.lock().unwrap();
+            if let Some(client) = state.clients.get_mut(&client_id) {
+                client.cookie = uuid::Uuid::new_v4().simple().to_string();
+                set_session_cookie(&mut response, &client.cookie, address.port());
+            }
+        }
+        response
+    }
+
+    fn stream_response(
+        &self,
+        reply: Value,
+        client: Arc<Connection>,
+        cancel: CancellationToken,
+        guard: tokio_util::sync::DropGuard,
+    ) -> Response<ServerBody> {
+        let mut initial = VecDeque::from([reply]);
+        if let Some(snapshot) = client.take_initial_snapshot() {
+            initial.push_back(display_frame(json!(snapshot)));
+        }
+        let subscription = client.subscription();
+        let interval = Duration::from_millis(client.limits().heartbeat_ms);
+        let mut heartbeat =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let clock = Arc::clone(&self.clock);
+        let events = futures::stream::unfold(
+            (
+                initial,
+                subscription,
+                heartbeat,
+                cancel,
+                guard,
+                clock,
+                client,
+                0,
+            ),
+            |(
+                mut initial,
+                subscription,
+                mut heartbeat,
+                cancel,
+                guard,
+                clock,
+                client,
+                mut watermark,
+            )| async move {
+                let frame = if let Some(frame) = initial.pop_front() {
+                    watermark = frame["watermark"].as_u64().unwrap_or(watermark);
+                    frame
+                } else {
+                    let subscription = subscription.as_ref()?;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return None,
+                        event = subscription.recv(&cancel) => {
+                            let event = event?;
+                            watermark = event.watermark;
+                            display_frame(json!(*event))
+                        }
+                        _ = heartbeat.tick() => {
+                            if client.expires_at_ms().is_none_or(|expiry| clock.now_ms() >= expiry) { return None }
+                            display_frame(json!(crate::v3_control::fanout::heartbeat_at(watermark, clock.now_ms())))
+                        }
+                    }
+                };
+                let line = kiana_json::js_object::stringify(&frame);
+                Some((
+                    Ok::<_, Infallible>(Frame::data(Bytes::from(format!("data: {line}\n\n")))),
+                    (
+                        initial,
+                        subscription,
+                        heartbeat,
+                        cancel,
+                        guard,
+                        clock,
+                        client,
+                        watermark,
+                    ),
+                ))
+            },
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-store")
+            .body(StreamBody::new(events).boxed_unsync())
+            .expect("control stream")
+    }
+}
+
+fn require_loopback(address: SocketAddr) -> std::io::Result<()> {
+    if address.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "daemon requires a loopback bind address",
+        ))
+    }
+}
+
+fn one_header<'a>(request: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
+    let mut values = request.headers().get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn same_origin(request: &Request<Incoming>, address: SocketAddr) -> bool {
+    let Some(origin) = one_header(request, "origin").and_then(|origin| origin.parse::<Uri>().ok())
+    else {
+        return false;
+    };
+    let Some(authority) = origin.authority() else {
+        return false;
+    };
+    let host = authority.host().trim_matches(['[', ']']);
+    let local_host = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    local_host
+        && origin.scheme_str() == Some("http")
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && authority.port_u16().unwrap_or(80) == address.port()
+        && one_header(request, "host")
+            .is_some_and(|host| authority.as_str().eq_ignore_ascii_case(host))
+}
+
+fn set_session_cookie(response: &mut Response<ServerBody>, cookie: &str, port: u16) {
+    let header = format!(
+        "{}={cookie}; HttpOnly; SameSite=Strict; Path=/",
+        cookie_name(port)
+    );
+    response.headers_mut().insert(
+        hyper::header::SET_COOKIE,
+        header.parse().expect("ASCII cookie"),
+    );
+}
+
+fn cookie_name(port: u16) -> String {
+    format!("kiana_session_{port}")
+}
+
+fn request_cookie(request: &Request<Incoming>, port: u16) -> Option<&str> {
+    let name = cookie_name(port);
+    let mut cookies = one_header(request, "cookie")?
+        .split(';')
+        .filter_map(|cookie| {
+            let (key, value) = cookie.trim().split_once('=')?;
+            (key == name).then_some(value)
+        });
+    let cookie = cookies.next()?;
+    cookies.next().is_none().then_some(cookie)
+}
+
+fn take_attempt(attempts: &mut VecDeque<u64>, now: u64) -> bool {
+    while attempts
+        .front()
+        .is_some_and(|attempt| now.saturating_sub(*attempt) >= PAIR_TTL_MS)
+    {
+        attempts.pop_front();
+    }
+    if attempts.len() >= PAIR_ATTEMPTS {
+        return false;
+    }
+    attempts.push_back(now);
+    true
+}
+
+async fn read_rpc_body(
+    mut body: Incoming,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, Box<Response<ServerBody>>> {
+    let mut bytes = Vec::new();
+    let mut oversized = false;
+    loop {
+        let frame = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Box::new(rpc_error(StatusCode::BAD_REQUEST, ErrorCode::Invalid))),
+            frame = body.frame() => frame,
+        };
+        let Some(frame) = frame else { break };
+        let frame = frame
+            .map_err(|_| Box::new(rpc_error(StatusCode::BAD_REQUEST, ErrorCode::InvalidParams)))?;
+        if let Ok(data) = frame.into_data() {
+            if oversized || bytes.len().saturating_add(data.len()) > MAX_LINE_BYTES {
+                // Consume the remaining frames without retaining them so HTTP/1 can reuse the socket.
+                oversized = true;
+                bytes = Vec::new();
+            } else {
+                bytes.extend_from_slice(&data);
+            }
+        }
+    }
+    if oversized {
+        Err(Box::new(rpc_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::LineTooLong,
+        )))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn json_status(status: StatusCode, frame: &Value) -> Response<ServerBody> {
+    let mut response = json_response(frame);
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn rpc_error(status: StatusCode, code: ErrorCode) -> Response<ServerBody> {
+    json_status(status, &error_frame("", wire_error(code)))
+}
+
+fn token_invalid() -> Response<ServerBody> {
+    rpc_error(StatusCode::FORBIDDEN, ErrorCode::TokenInvalid)
+}
+
+fn busy_frame(id: &str) -> Value {
+    error_frame(
+        id,
+        ProtocolError::with_data(ErrorCode::SessionBusy, json!({"retry_after_ms": 250})),
+    )
+}
+
 async fn forward_websocket(
     mut websocket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     subscription: Subscription,
@@ -338,7 +957,7 @@ fn is_websocket_upgrade(request: &Request<Incoming>) -> bool {
 }
 
 /// 与长度无关的逐字节比较，避免 token 校验通过提前返回泄漏前缀。
-fn constant_time_eq(provided: &str, expected: &str) -> bool {
+pub(crate) fn constant_time_eq(provided: &str, expected: &str) -> bool {
     let provided = provided.as_bytes();
     let expected = expected.as_bytes();
     let mut diff = provided.len() ^ expected.len();
@@ -407,9 +1026,13 @@ pub async fn bind_daemon(
     feed: EventFeed,
     config: DaemonConfig,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>)> {
+    require_loopback(config.bind_addr)?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     let address = listener.local_addr()?;
     let server = DaemonServer::new(feed, config);
+    if let Some(code) = server.pairing_code() {
+        eprintln!("Daemon pairing code (valid for 60 seconds): {code}");
+    }
     let handle = tokio::spawn(async move { server.serve(listener).await });
     Ok((address, handle))
 }
@@ -427,7 +1050,9 @@ impl DaemonServer {
     /// 供测试/嵌入方直接驱动一个连接（不 accept）。
     #[doc(hidden)]
     pub async fn serve_test_connection(&self, stream: TcpStream) -> Result<(), hyper::Error> {
-        self.serve_connection(stream).await
+        let address = stream.local_addr().unwrap_or(self.config.bind_addr);
+        self.serve_connection(stream, address, CancellationToken::new())
+            .await
     }
 }
 

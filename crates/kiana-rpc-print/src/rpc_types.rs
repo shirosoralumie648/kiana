@@ -24,7 +24,7 @@
 //!   crate 根的 `pub use rpc_types::*` 暴露本文件的全部公开项，`kiana-coding-agent` 的
 //!   `sdk_exports` 再把那 5 个名字暴露给 SDK 用户，因此本文件的类型是公开契约的一部分。
 //!
-//! 本文件不做任何 I/O。写出时不要直接 `serde_json::to_string`：stdout 记录须经
+//! 本文件不做任何 I/O。写出时不要直接 `serde_json 的直接字符串序列化`：stdout 记录须经
 //! [`crate::json_event::serialize_wire_line`] / [`crate::json_event::serialize_event_line`]，
 //! 需要跨进程发往子进程 stdin 的 JSON 行用 [`crate::jsonl::serialize_json_line`]（见 crate 根
 //! 的写出纪律）。这层统一负责 JS 的数字格式与字符串转义，绕过它就不再逐字节对齐 TS。
@@ -1089,7 +1089,7 @@ impl RpcExtensionUIResponse {
 #[cfg(test)]
 mod tests {
     // 测试目标：锁定 wire 字节串。序列化断言一律经 `serialize_wire_line`（与生产路径一致），
-    // 不用 `serde_json::to_string`；凡断言 wire 形状的用例都锁定**完整输出行**（含键序与
+    // 不用 `serde_json 的直接字符串序列化`；凡断言 wire 形状的用例都锁定**完整输出行**（含键序与
     // 可选键的省略），任何 serde 属性的改动（rename、skip、字段顺序）都会被检出。
     // 个别用例（如 `command_types_cover_33_literals` 只查字面量表、
     // `response_deserialization_preserves_explicit_null_presence` 也断言反序列化后的字段值）

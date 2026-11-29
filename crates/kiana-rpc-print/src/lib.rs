@@ -10,7 +10,7 @@
 //!
 //! 写出纪律（`ARCHITECTURE.md` §4.3、spec §4.4.2）：任何写到 stdout 的 JSON 记录都必须经
 //! [`serialize_wire_line`] / [`serialize_event_line`] / [`serialize_json_line`]，不得直接
-//! `serde_json::to_string`。这三个函数在 [`json_event`] / [`jsonl`] 里实现。
+//! `serde_json 的直接字符串序列化`。这三个函数在 [`json_event`] / [`jsonl`] 里实现。
 //!
 //! # 为什么需要这个 crate
 //!
@@ -68,6 +68,7 @@ pub mod rpc_client;
 pub mod rpc_mode;
 pub mod rpc_types;
 pub mod stdio_control;
+pub mod v3_control;
 
 /// 进程信号接缝（`process.on`/`process.off` 的 `sigaction` + self-pipe 实现）。
 ///

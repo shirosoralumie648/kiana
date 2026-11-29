@@ -25,7 +25,7 @@
 //!   `type` 分发（未知/缺失 -> `Unknown command: <js_string>`；顶层 `null` -> 不写任何记录）。
 //! - `success` / `error` 记录用 [`crate::rpc_types::RpcResponse`]（字段序与省略规则逐字一致）。
 //! - 所有 stdout 记录都经 [`crate::json_event::serialize_wire_line`] /
-//!   [`crate::json_event::serialize_event_line`]，绝不用 `serde_json::to_string`。
+//!   [`crate::json_event::serialize_event_line`]，绝不用 `serde_json 的直接字符串序列化`。
 //! - 关停由 stdin EOF、SIGTERM/SIGHUP、扩展 `shutdownHandler`（延迟到 `agent_settled` 或
 //!   当前命令处理完后）触发；`shutdown` 幂等，重入调用返回调用方自己的退出码。
 //! - stdin EOF 立即 `void shutdown()`（TS 的 `onInputEnd`）：最后一段完整行仍会同步进入
@@ -131,6 +131,15 @@ pub use crate::rpc_types::{
     RpcCommand, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse, RpcSessionState,
 };
 use crate::rpc_types::{RpcNotifyType, RpcWidgetPlacement};
+use crate::v3_control::dispatcher::{display_frame, error_frame};
+use crate::v3_control::legacy_projection::{deprecated_method, extension_ui_reply};
+use crate::v3_control::traits::wire_error;
+use crate::v3_control::{Connection, LiveAdapter, V3Dispatcher};
+use kiana_session_core::work_protocol::{
+    SCHEMA_VERSION,
+    errors::ErrorCode,
+    framing::{MAX_LINE_BYTES, encode_frame},
+};
 
 // ============================================================================
 // 会话门面（host seam 1）
@@ -633,6 +642,9 @@ const NO_FORCE_EXIT: i32 = i32::MIN;
 pub struct RpcServer {
     host: Arc<dyn RpcSessionHost>,
     io: Arc<dyn RawStdout>,
+    v3: V3Dispatcher<LiveAdapter>,
+    v3_connection: Connection,
+    v3_events: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 当前会话（rebind 时更新）。
     session: Mutex<Option<Arc<dyn AgentSessionFacade>>>,
     /// 会话事件订阅。
@@ -709,9 +721,29 @@ impl RpcServer {
     /// 注意：**不**调用 [`RawStdout::take_over`]（测试不得触碰进程级 stdout 状态）；
     /// 生产入口 [`run_rpc_mode`] / [`run_rpc_mode_with_host`] 在构造前接管 stdout。
     pub fn new(host: Arc<dyn RpcSessionHost>, io: Arc<dyn RawStdout>) -> Arc<Self> {
+        let stdio_token = std::env::var("KIANA_HOST_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty());
+        Self::new_with_stdio_token(host, io, stdio_token)
+    }
+
+    /// 创建服务端并显式指定 stdio `hello` 令牌（供 `kiana-host` 传入 `--token-env` 或随机令牌）。
+    pub fn new_with_stdio_token(
+        host: Arc<dyn RpcSessionHost>,
+        io: Arc<dyn RawStdout>,
+        stdio_token: Option<String>,
+    ) -> Arc<Self> {
+        let v3_host = Arc::clone(&host);
+        let v3 = V3Dispatcher::new(LiveAdapter::dynamic(move || {
+            Some(v3_host.session().agent_session())
+        }))
+        .with_stdio_token(stdio_token);
         let server = Arc::new(Self {
             host,
             io,
+            v3,
+            v3_connection: Connection::stdio(CancellationToken::new()),
+            v3_events: Mutex::new(None),
             session: Mutex::new(None),
             unsubscribe: Mutex::new(None),
             unsubscribe_backpressure: Mutex::new(None),
@@ -808,6 +840,15 @@ impl RpcServer {
         let approval_session = Arc::downgrade(&session);
         let listener_server = Arc::clone(self);
         let listener: AgentSessionEventListener = Arc::new(move |event: &AgentSessionEvent| {
+            if listener_server.v3_connection.schema() >= SCHEMA_VERSION {
+                if matches!(event, AgentSessionEvent::AgentSettled { .. }) {
+                    let server = Arc::clone(&listener_server);
+                    tokio::task::spawn_local(
+                        async move { server.check_shutdown_requested().await },
+                    );
+                }
+                return;
+            }
             if let AgentSessionEvent::PermissionRequested {
                 approval_id: Some(approval_id),
                 ..
@@ -1140,6 +1181,10 @@ impl RpcServer {
         let code = Arc::clone(&self).run_input_loop(input).await;
         // TS 的 `process.exit` 直接丢弃在途的 `handleInputLine`：关停完成后取消剩余行任务，
         // 避免它们在 `run_with_input` 返回后继续写 stdout（嵌入式调用方仍持有 io）。
+        self.v3_connection.cancellation().cancel();
+        if let Some(events) = lock(&self.v3_events).take() {
+            events.abort();
+        }
         self.abort_line_tasks();
         code
     }
@@ -1154,7 +1199,8 @@ impl RpcServer {
         // `biased` select 让关停分支优先于新输入，保证停止读 stdin 后不再派发新命令。
         let mut line_reader = JsonlLineReader::new();
         let mut chunk = vec![0u8; 64 * 1024];
-        loop {
+        let mut line_bytes = 0usize;
+        'read: loop {
             let read = tokio::select! {
                 biased;
                 // `shutdown` 在 `dispose()` 之后取消 `input_stop`（TS 的 `detachInput` +
@@ -1163,13 +1209,32 @@ impl RpcServer {
                 // 关停完成（含重入强杀）时立刻返回：TS 在 dispose/flush 之后
                 // `process.exit()`，**不等待**在途的 `handleInputLine`。
                 code = self.await_shutdown_code() => return code,
+                () = self.v3_connection.cancellation().cancelled() => break,
                 read = input.read(&mut chunk) => read,
             };
             match read {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
-                    for line in line_reader.push_bytes(&chunk[..read]) {
-                        self.spawn_line(line);
+                    for segment in chunk[..read].split_inclusive(|byte| *byte == b'\n') {
+                        let complete = segment.last() == Some(&b'\n');
+                        line_bytes += segment.len() - usize::from(complete);
+                        let possible_crlf = segment
+                            .len()
+                            .checked_sub(1 + usize::from(complete))
+                            .and_then(|index| segment.get(index))
+                            == Some(&b'\r');
+                        if line_bytes
+                            > MAX_LINE_BYTES + usize::from(possible_crlf || segment == b"\n")
+                        {
+                            self.write_v3(&error_frame("", wire_error(ErrorCode::LineTooLong)));
+                            break 'read;
+                        }
+                        for line in line_reader.push_bytes(segment) {
+                            self.spawn_line(line);
+                        }
+                        if complete {
+                            line_bytes = 0;
+                        }
                     }
                 }
             }
@@ -1179,8 +1244,15 @@ impl RpcServer {
         // 会中止在途命令，`process.exit()` 丢弃剩余任务。若关停早已被信号/扩展触发，
         // `finish_run` 会等待它（并可被重入强杀抢占）。
         for line in line_reader.finish() {
-            self.spawn_line(line);
+            if self.v3_connection.schema() == 0
+                && !kiana_json::js_parse::parse(&line).is_ok_and(|frame| frame.get("v").is_some())
+                && line_bytes <= MAX_LINE_BYTES
+                && !self.v3_connection.cancellation().is_cancelled()
+            {
+                self.spawn_line(line);
+            }
         }
+        self.v3_connection.cancellation().cancel();
         self.finish_run().await
     }
 
@@ -1266,9 +1338,22 @@ impl RpcServer {
     /// （`prompt` 的响应在其 spawn 的任务里写出，不在此列）。
     #[doc(hidden)]
     pub async fn handle_input_line(self: &Arc<Self>, line: &str) {
+        if line.len() > MAX_LINE_BYTES {
+            self.write_v3(&error_frame("", wire_error(ErrorCode::LineTooLong)));
+            self.v3_connection.cancellation().cancel();
+            return;
+        }
+        if line.is_empty() && self.v3_connection.schema() >= SCHEMA_VERSION {
+            return;
+        }
         let parsed = match kiana_json::js_parse::parse(line) {
             Ok(value) => value,
             Err(error) => {
+                if self.v3_connection.schema() >= SCHEMA_VERSION {
+                    self.write_v3(&error_frame("", wire_error(ErrorCode::InvalidParams)));
+                    self.io.wait_for_backpressure().await;
+                    return;
+                }
                 self.output(&error_response(
                     None,
                     Some(Value::String("parse".to_string())),
@@ -1279,6 +1364,30 @@ impl RpcServer {
             }
         };
 
+        if parsed.get("v").is_some() {
+            self.handle_v3(line, &parsed).await;
+            return;
+        }
+        if self.v3_connection.schema() >= SCHEMA_VERSION
+            && parsed["type"] != "extension_ui_response"
+        {
+            if !line.is_empty() {
+                let error = parsed["type"]
+                    .as_str()
+                    .and_then(deprecated_method)
+                    .unwrap_or_else(|| wire_error(ErrorCode::UnsupportedSchema));
+                self.write_v3(&error_frame(
+                    parsed["id"].as_str().unwrap_or_default(),
+                    error,
+                ));
+                self.io.wait_for_backpressure().await;
+            }
+            return;
+        }
+        self.handle_legacy(parsed).await;
+    }
+
+    async fn handle_legacy(self: &Arc<Self>, parsed: Value) {
         // 顶层 null：TS 里 `command.id` 抛 TypeError，catch 块再次访问又抛，
         // 最终是 unhandled rejection —— 不写任何记录。
         if parsed.is_null() {
@@ -1286,20 +1395,33 @@ impl RpcServer {
         }
 
         // extension_ui_response：只按 type/id 查 pending map，原样 resolve，不写记录。
-        if let Value::Object(map) = &parsed
-            && map.get("type").and_then(Value::as_str) == Some("extension_ui_response")
-        {
-            if let Some(id) = map.get("id").and_then(Value::as_str) {
-                let sender = lock(&self.pending).remove(id);
-                if let Some(sender) = sender {
-                    let _ = sender.send(parsed.clone());
-                }
+        if parsed["type"] == "extension_ui_response" {
+            if let Some((id, reply)) = extension_ui_reply(&parsed)
+                && let Some(sender) = lock(&self.pending).remove(id)
+            {
+                let _ = sender.send(reply.clone());
             }
             return;
         }
 
         let id = response_id(&parsed);
         let command = command_field(&parsed, "type").cloned();
+        if let Some(method) = command.as_ref().and_then(Value::as_str)
+            && let Some(error) = deprecated_method(method)
+        {
+            let replaced_by = error
+                .data
+                .as_deref()
+                .and_then(|data| data["replaced_by"].as_str())
+                .unwrap_or_default();
+            self.output(&error_response(
+                id,
+                command,
+                Some(format!("{} (replaced_by: {replaced_by})", error.code)),
+            ));
+            self.io.wait_for_backpressure().await;
+            return;
+        }
         // Ok(Some)：立即响应；Ok(None)：`prompt` 已在 spawn 的任务里自行响应；
         // Err：catch 等价物，转成错误响应。非对象命令没有 `id`/`type` 字段，
         // 由 `handle_command` 的 `Unknown command` 分支统一兜住。
@@ -1320,6 +1442,89 @@ impl RpcServer {
                 self.io.wait_for_backpressure().await;
             }
         }
+    }
+
+    fn write_v3(&self, frame: &Value) {
+        let line = encode_frame(frame).or_else(|code| {
+            encode_frame(&error_frame(
+                frame["id"].as_str().unwrap_or_default(),
+                wire_error(code),
+            ))
+        });
+        if let Ok(line) = line {
+            self.io.write_raw(&line);
+        }
+    }
+
+    async fn handle_v3(self: &Arc<Self>, line: &str, parsed: &Value) {
+        let cancel = self.v3_connection.cancellation().child_token();
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let limit = self.v3_connection.limits().max_line_bytes;
+        if line.len() > limit {
+            self.write_v3(&error_frame(
+                parsed["id"].as_str().unwrap_or_default(),
+                wire_error(ErrorCode::LineTooLong),
+            ));
+            self.v3_connection.cancellation().cancel();
+            return;
+        }
+        let response = self
+            .v3
+            .dispatch_line(&self.v3_connection, line.as_bytes(), &cancel)
+            .await;
+        self.write_v3(&response);
+        if let Some(snapshot) = self.v3_connection.take_initial_snapshot() {
+            self.write_v3(&display_frame(serde_json::json!(snapshot)));
+        }
+        if response.get("result").is_some() && matches!(method, "hello" | "sessions.subscribe") {
+            self.start_v3_events();
+        }
+        self.io.wait_for_backpressure().await;
+        if self.v3_connection.should_close() {
+            self.v3_connection.cancellation().cancel();
+        } else if method == "shutdown" && response.get("result").is_some() {
+            self.shutdown_requested.store(true, Ordering::SeqCst);
+            self.check_shutdown_requested().await;
+        }
+    }
+
+    fn start_v3_events(self: &Arc<Self>) {
+        let Some(subscription) = self.v3_connection.subscription() else {
+            return;
+        };
+        if let Some(previous) = lock(&self.v3_events).take() {
+            previous.abort();
+        }
+        let server = Arc::clone(self);
+        let cancel = self.v3_connection.cancellation().child_token();
+        let task = tokio::task::spawn_local(async move {
+            let interval =
+                std::time::Duration::from_millis(server.v3_connection.limits().heartbeat_ms);
+            let mut heartbeat =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    event = subscription.recv(&cancel) => match event {
+                        Some(event) => serde_json::json!(*event),
+                        None => break,
+                    },
+                    _ = heartbeat.tick() => {
+                        let _ = server.v3.tick(&cancel).await;
+                        serde_json::json!(server.v3.heartbeat())
+                    },
+                };
+                server.write_v3(&display_frame(event));
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = server.io.wait_for_backpressure() => {}
+                }
+            }
+        });
+        *lock(&self.v3_events) = Some(task);
     }
 
     /// 33 个命令的分发（TS 的 `handleCommand`）。
@@ -1543,88 +1748,6 @@ impl RpcServer {
                     id,
                     type_text,
                     Some(approval_view_value(&view)),
-                )))
-            }
-
-            // =============================================================
-            // Work verification (same semantics as /work verify|accept|reject)
-            // =============================================================
-            "work.verify" => {
-                let work_id = work_id_field(command)?;
-                let decision = session
-                    .verify_work(work_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok(Some(success_response(
-                    id,
-                    "work.verify",
-                    Some(work_decision_value(&decision)),
-                )))
-            }
-
-            "work.accept" => {
-                let work_id = work_id_field(command)?;
-                let force =
-                    command_field(command, "force").is_some_and(|value| is_truthy(Some(value)));
-                if force {
-                    // 用户覆盖必须有理由；不能把未验证的 Work 伪装成 Accepted。
-                    let reason = required_text_field(command, "reason", "string", "trim")?;
-                    if reason.trim().is_empty() {
-                        return Err("work.accept --force requires a non-empty reason".to_string());
-                    }
-                    let header = session
-                        .force_accept_work(work_id, reason)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let mut data = Map::new();
-                    data.insert("workId".to_string(), Value::String(work_id.0.to_string()));
-                    data.insert(
-                        "state".to_string(),
-                        Value::String(header.state.as_str().to_string()),
-                    );
-                    data.insert("verified".to_string(), Value::Bool(false));
-                    Ok(Some(success_response(
-                        id,
-                        "work.accept",
-                        Some(Value::Object(data)),
-                    )))
-                } else {
-                    let decision = session
-                        .verify_work(work_id)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if decision.verdict != kiana_session::subagent::WorkVerdict::Accepted {
-                        return Err(format!(
-                            "work {} verification: {} ({})",
-                            work_id.0,
-                            decision.verdict.as_str(),
-                            decision.reasons.join("; ")
-                        ));
-                    }
-                    Ok(Some(success_response(
-                        id,
-                        "work.accept",
-                        Some(work_decision_value(&decision)),
-                    )))
-                }
-            }
-
-            "work.reject" => {
-                let work_id = work_id_field(command)?;
-                let header = session
-                    .finish_work_verification(work_id, false)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let mut data = Map::new();
-                data.insert("workId".to_string(), Value::String(work_id.0.to_string()));
-                data.insert(
-                    "state".to_string(),
-                    Value::String(header.state.as_str().to_string()),
-                );
-                Ok(Some(success_response(
-                    id,
-                    "work.reject",
-                    Some(Value::Object(data)),
                 )))
             }
 
@@ -2932,6 +3055,19 @@ pub async fn run_rpc_mode(runtime: AgentSessionRuntime, io: Arc<dyn RawStdout>) 
     RpcServer::new(host, io).run().await
 }
 
+/// 用真实的 `AgentSessionRuntime` 运行 RPC 模式，并显式提供 stdio `hello` 令牌。
+pub async fn run_rpc_mode_with_token(
+    runtime: AgentSessionRuntime,
+    io: Arc<dyn RawStdout>,
+    stdio_token: Option<String>,
+) -> i32 {
+    io.take_over();
+    let host = RuntimeHostAdapter::install(runtime);
+    RpcServer::new_with_stdio_token(host, io, stdio_token)
+        .run()
+        .await
+}
+
 /// 用宿主 seam 运行 RPC 模式（测试与嵌入式调用方）。
 ///
 /// 与 [`run_rpc_mode`] 的唯一区别是宿主由调用方提供（例如测试中的 `MockHost` 与记录型
@@ -3205,19 +3341,6 @@ fn approval_binding_digest(view: &ApprovalView) -> String {
     .0
 }
 
-/// RPC 的 `workId` 字段：接受 JSON number 或十进制字符串，拒绝 0/负数。
-fn work_id_field(command: &Value) -> Result<kiana_session::subagent::WorkId, String> {
-    let parsed = match command_field(command, "workId") {
-        Some(Value::Number(number)) => number.as_i64(),
-        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
-        _ => None,
-    };
-    parsed
-        .filter(|id| *id > 0)
-        .map(kiana_session::subagent::WorkId)
-        .ok_or_else(|| "workId must be a positive integer".to_string())
-}
-
 /// 审批视图的 wire 形状（请求 + first decision + 派生状态）。
 fn approval_view_value(view: &ApprovalView) -> Value {
     let record = &view.record;
@@ -3311,76 +3434,6 @@ fn approval_view_value(view: &ApprovalView) -> Value {
     let mut value = Value::Object(data);
     redact_approval_value(&mut value);
     value
-}
-
-/// 统一 Verification Gate 的 wire 形状（CLI/SDK/RPC 使用同一语义）。
-fn work_decision_value(decision: &kiana_session::subagent::WorkAcceptanceDecision) -> Value {
-    let mut evidence = Map::new();
-    evidence.insert(
-        "verified".to_string(),
-        Value::Number(decision.evidence_verified.into()),
-    );
-    evidence.insert(
-        "mismatches".to_string(),
-        Value::Number(decision.evidence_mismatches.into()),
-    );
-    evidence.insert(
-        "unverifiable".to_string(),
-        Value::Number(decision.evidence_unverifiable.into()),
-    );
-    let mut data = Map::new();
-    data.insert(
-        "workId".to_string(),
-        Value::String(decision.work_id.0.to_string()),
-    );
-    data.insert(
-        "runId".to_string(),
-        decision
-            .run_id
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    data.insert(
-        "verdict".to_string(),
-        Value::String(decision.verdict.as_str().to_string()),
-    );
-    data.insert(
-        "criteria".to_string(),
-        Value::Array(
-            decision
-                .criteria
-                .iter()
-                .cloned()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-    data.insert(
-        "criteriaHash".to_string(),
-        Value::String(decision.criteria_hash.clone()),
-    );
-    data.insert(
-        "workspaceRevision".to_string(),
-        decision
-            .workspace_revision
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    data.insert("evidence".to_string(), Value::Object(evidence));
-    data.insert(
-        "reasons".to_string(),
-        Value::Array(
-            decision
-                .reasons
-                .iter()
-                .cloned()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-    Value::Object(data)
 }
 
 /// JS 模板字符串里的 `String(value)`（`undefined` 用 `None`）。

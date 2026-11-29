@@ -255,7 +255,7 @@ pub fn to_wire_value<T: Serialize>(value: &T) -> Result<Value, serde_json::Error
 /// [`RawStdout::write_raw`](crate::RawStdout::write_raw) 写出即可，**不要**再补换行。
 ///
 /// 错误：`serde_json` 序列化失败（与 [`to_wire_value`] 同源）。注意数字格式、字符串转义
-/// 与键序由 [`serialize_json_line`] 统一处理，绕过本函数直接 `serde_json::to_string`
+/// 与键序由 [`serialize_json_line`] 统一处理，绕过本函数直接 `serde_json 的直接字符串序列化`
 /// 会破坏与 TS 的字节级一致（`ARCHITECTURE.md` §4.3）。
 pub fn serialize_wire_line<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
     let value = to_wire_value(value)?;
