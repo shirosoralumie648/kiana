@@ -334,7 +334,7 @@ fn parse_mapping(
         if is_sequence_item(&line.text) {
             break;
         }
-        let (key, rest) = split_key(&line.text)
+        let (key, rest) = split_key(&line.text, false)
             .ok_or_else(|| FrontmatterError::new(line.number, "expected `key: value`"))?;
         if entries.iter().any(|(existing, _)| existing == &key) {
             return Err(FrontmatterError::new(
@@ -384,7 +384,7 @@ fn parse_sequence(
             }
             continue;
         }
-        if split_key(&rest).is_some() {
+        if split_key(&rest, false).is_some() {
             // `- key: value`：把这一项及其后续缩进行重组为独立 block 再解析。
             let item_indent = indent + 2;
             let mut item_lines = vec![Line {
@@ -422,8 +422,8 @@ fn parse_sequence(
     Ok(YamlValue::Seq(items))
 }
 
-/// 在引号/括号之外找第一个 `:`；要求后面是空白或行尾。
-fn split_key(text: &str) -> Option<(String, String)> {
+/// 在引号与括号之外找键的 `:`；行内映射的带引号键允许冒号后不留空白。
+fn split_key(text: &str, inline: bool) -> Option<(String, String)> {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut previous: Option<char> = None;
@@ -440,10 +440,13 @@ fn split_key(text: &str) -> Option<(String, String)> {
             ']' | '}' => depth = depth.saturating_sub(1),
             ':' if depth == 0 => {
                 let next = characters.get(index + 1).map(|(_, c)| *c);
-                if next.is_none_or(|next| next.is_whitespace()) {
-                    let key = text[..*byte_index].trim().to_string();
+                let key = text[..*byte_index].trim();
+                let quoted = inline
+                    && ((key.starts_with('"') && key.ends_with('"'))
+                        || (key.starts_with('\'') && key.ends_with('\'')));
+                if quoted || next.is_none_or(|next| next.is_whitespace()) {
                     let value_from = byte_index + character.len_utf8();
-                    return Some((key, text[value_from..].to_string()));
+                    return Some((key.to_string(), text[value_from..].to_string()));
                 }
             }
             _ => {}
@@ -516,9 +519,17 @@ fn parse_scalar_at(text: &str, line: usize, depth: usize) -> Result<YamlValue, F
             if item.is_empty() {
                 continue;
             }
-            let (key, value) = split_key(item).ok_or_else(|| {
+            let (key, value) = split_key(item, true).ok_or_else(|| {
                 FrontmatterError::new(line, "expected `key: value` in inline map")
             })?;
+            let key = if key.starts_with(['"', '\'']) {
+                match parse_scalar_at(&key, line, depth + 1)? {
+                    YamlValue::Str(key) => key,
+                    _ => unreachable!("quoted keys parse as strings"),
+                }
+            } else {
+                key
+            };
             if entries.iter().any(|(existing, _)| existing == &key) {
                 return Err(FrontmatterError::new(
                     line,

@@ -65,6 +65,7 @@ fn panel_commands_are_disjoint_from_builtins_and_extensions() {
             "work",
             "restore",
             "todos",
+            "agents",
             "context"
         ]
     );

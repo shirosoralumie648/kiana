@@ -22,7 +22,7 @@ use kiana_tools::index::{
 
 use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
 use super::*;
-use crate::subagent::task_tool::TASK_TOOL_NAME;
+use crate::subagent::task_tool::{TASK_TOOL_NAME, create_task_tool_family};
 
 const TASK_TOOLS_UNAVAILABLE: &str = "planning.task_tools_unavailable";
 
@@ -490,17 +490,23 @@ impl Core {
         engine.set_read_only_shell_config(config);
     }
 
-    /// 当前会话的 `task` 工具定义；委派桥尚未安装时返回 `None`。
-    ///
-    /// `tracking=task_tools` 将委派工具加入默认模型工具集。
-    pub(super) fn task_tool_definition(&self) -> Option<(String, ToolDefinition)> {
-        let delegator = lock(&self.task_delegator).clone()?;
-        let mut definition = crate::subagent::task_tool::create_task_tool_definition(delegator);
-        if self.settings_manager.get_planning_settings().tracking == PlanTracking::TaskTools {
-            definition.default_active = Some(self.is_default_tool_enabled(&definition.name));
-            self.queue_default_tool(&definition.name);
-        }
-        Some((definition.name.clone(), definition))
+    /// Register the delegation family independently of its initial activation.
+    pub(super) fn task_tool_definitions(&self) -> Vec<(String, ToolDefinition)> {
+        let Some(delegator) = lock(&self.task_delegator).clone() else {
+            return Vec::new();
+        };
+        let configured = self.settings_manager.get_default_tools();
+        create_task_tool_family(delegator)
+            .map(|definition| {
+                let name = definition.name.clone();
+                // The SDK has already applied explicit defaultTools to its initial selection.
+                // Keep that selection when the settings layer supplied a list.
+                if configured.is_none() {
+                    self.queue_default_tool(&name);
+                }
+                (name, definition)
+            })
+            .collect()
     }
 
     /// 用当前选项重建 `base_tool_definitions`。
@@ -516,9 +522,7 @@ impl Core {
             let mut base = lock(&self.base_tool_definitions);
             base.clear();
             base.extend(definitions);
-            if let Some((name, definition)) = self.task_tool_definition() {
-                base.insert(name, definition);
-            }
+            base.extend(self.task_tool_definitions());
         }
         if self.is_agent_run_active.load(Ordering::SeqCst) {
             self.pending_tool_refresh.store(true, Ordering::SeqCst);

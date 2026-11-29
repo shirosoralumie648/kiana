@@ -258,6 +258,7 @@ pub async fn run_subagent(
     })?;
 
     let weak = agent.downgrade();
+    runtime.notify_agent_ready(weak.clone());
     let listener_runtime = Arc::clone(&runtime);
     let listener: AgentListener = Arc::new(move |event, _signal| {
         let runtime = Arc::clone(&listener_runtime);

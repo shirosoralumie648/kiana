@@ -478,6 +478,11 @@ impl AgentSession {
             .await;
         }
 
+        if let Some(sink) = work_options.event_sink.clone() {
+            runtime.set_on_agent_ready(std::sync::Arc::new(move |agent| {
+                sink.attach_worker_agent(agent);
+            }));
+        }
         let run = self
             .run_prepared_subagent(runtime, model, prompt, Some(child_cancel))
             .await;

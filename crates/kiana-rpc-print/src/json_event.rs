@@ -97,6 +97,7 @@ use kiana_agent_core::wire_keys::reorder_usage_object;
 pub use kiana_agent_core::wire_keys::reorder_wire_keys;
 use kiana_ai::types::{AssistantContentBlock, AssistantMessageEvent, Message};
 use kiana_session::AgentSessionEvent;
+use kiana_session::subagent::{WorkEvent, WorkEventKind};
 
 use crate::jsonl::serialize_json_line;
 
@@ -271,6 +272,45 @@ pub fn serialize_event_line(event: &AgentSessionEvent) -> Result<String, WireErr
     let mut value = to_json_event(event)?;
     reorder_wire_keys(&mut value);
     Ok(serialize_json_line(&value))
+}
+
+/// Project a committed Work lifecycle event to the Work JSONL envelope.
+pub fn work_event_to_json(event: &WorkEvent) -> Value {
+    let mut value = serde_json::json!({
+        "type": "work_event",
+        "protocol": event.protocol,
+        "seq": event.seq,
+        "atMs": event.at_ms,
+        "workId": event.work_id,
+    });
+    if let Some(run_id) = &event.run_id {
+        value["runId"] = Value::String(run_id.0.clone());
+    }
+    if let Some(plan_id) = &event.plan_id {
+        value["planId"] = Value::String(plan_id.0.clone());
+    }
+    let kind = match &event.event {
+        WorkEventKind::Created => "created",
+        WorkEventKind::Started { .. } => "started",
+        WorkEventKind::AcceptanceEvaluated { .. } => "acceptance_evaluated",
+        WorkEventKind::Terminal { .. } => "terminal",
+    };
+    value["kind"] = Value::String(kind.to_string());
+    match &event.event {
+        WorkEventKind::Started { profile } => {
+            value["profile"] = Value::String(profile.clone());
+        }
+        WorkEventKind::AcceptanceEvaluated { status } | WorkEventKind::Terminal { status } => {
+            value["status"] = Value::String(status.clone());
+        }
+        WorkEventKind::Created => {}
+    }
+    kiana_json::normalize_numbers(value)
+}
+
+/// Encode a Work event as one JSONL record, including the trailing newline.
+pub fn encode_work_event(event: &WorkEvent) -> Result<String, WireError> {
+    Ok(serialize_wire_line(&work_event_to_json(event))?)
 }
 
 #[cfg(test)]

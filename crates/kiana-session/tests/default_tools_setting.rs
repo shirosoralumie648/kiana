@@ -161,6 +161,10 @@ async fn uses_the_configured_list_as_the_initial_builtin_selection() {
                 "powershell",
                 "read",
                 "task",
+                "task_interrupt",
+                "task_resume",
+                "task_send",
+                "task_wait",
                 "update_plan",
                 "write"
             ]
@@ -529,6 +533,10 @@ async fn applies_through_service_based_session_creation() {
                 "powershell",
                 "read",
                 "task",
+                "task_interrupt",
+                "task_resume",
+                "task_send",
+                "task_wait",
                 "update_plan",
                 "write"
             ]
@@ -876,6 +884,11 @@ async fn reload_activates_only_tools_newly_added_to_default_tools() {
                 "ls",
                 "notebook_edit",
                 "read",
+                "task",
+                "task_interrupt",
+                "task_resume",
+                "task_send",
+                "task_wait",
                 "update_plan",
                 "write"
             ]
@@ -981,6 +994,11 @@ async fn reload_keeps_explicit_tool_options() {
                 "ls",
                 "notebook_edit",
                 "read",
+                "task",
+                "task_interrupt",
+                "task_resume",
+                "task_send",
+                "task_wait",
                 "update_plan",
                 "write"
             ]

@@ -1,4 +1,4 @@
-//! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/restore`、`/todos`、`/context`）。
+//! 面板命令注册表与 headless 文本回退（`/permissions`、`/sandbox`、`/tasks`、`/work`、`/restore`、`/todos`、`/agents`、`/context`）。
 //!
 //! `docs/history/porting/tui-panels-design.md` §9.1 要求把面板命令的名字/描述与
 //! headless 文本集中到 `kiana-session`：
@@ -61,6 +61,10 @@ use serde::Deserialize;
 use serde::de::value::{Error as DeserializeError, StrDeserializer};
 
 use crate::AgentSession;
+use crate::agent_definition::{
+    AgentDefinitionLoadReport, AgentDefinitionLoader, AgentDefinitionSource, AgentEffort,
+    AgentModel,
+};
 use crate::agent_session::sandbox_config::{SandboxBackend, SandboxMode, SandboxStatus};
 use crate::agent_session::{PlanStep, PlanStepStatus};
 use crate::background::BackgroundTaskRecord;
@@ -122,6 +126,12 @@ pub const PANEL_COMMANDS: &[PanelCommandInfo] = &[
         description: "Show the session plan",
         argument_hint: None,
         tui: true,
+    },
+    PanelCommandInfo {
+        name: "agents",
+        description: "List available subagent definitions, sources, and trust status",
+        argument_hint: None,
+        tui: false,
     },
     PanelCommandInfo {
         name: "context",
@@ -202,8 +212,72 @@ pub async fn execute_headless(
         "permissions" => Some(Ok(format_permissions(session))),
         "tasks" => Some(format_tasks(session).await),
         "todos" => Some(Ok(format_todos(session))),
+        "agents" => {
+            let settings = session.settings_manager();
+            let report = AgentDefinitionLoader::with_configured_roots(
+                std::path::Path::new(session.session_manager().get_cwd()),
+                &settings.agent_dir(),
+                settings.is_project_trusted(),
+            )
+            .load();
+            Some(Ok(format_agents(&report)))
+        }
         _ => None,
     }
+}
+
+/// `/agents` 的定义来源与信任状态。
+pub fn format_agents(report: &AgentDefinitionLoadReport) -> String {
+    let mut lines = vec![format!("Agents ({} loaded)", report.definitions.len())];
+    for definition in &report.definitions {
+        let source = match definition.source {
+            AgentDefinitionSource::Flag => "cli",
+            source => source.as_str(),
+        };
+        let model = match &definition.model {
+            AgentModel::Inherit => "inherit".to_string(),
+            AgentModel::Named(name) => sanitize_status_text(name),
+        };
+        let effort = match definition.effort {
+            None => "default".to_string(),
+            Some(AgentEffort::Low) => "low".to_string(),
+            Some(AgentEffort::Medium) => "medium".to_string(),
+            Some(AgentEffort::High) => "high".to_string(),
+            Some(AgentEffort::XHigh) => "xhigh".to_string(),
+            Some(AgentEffort::Max) => "max".to_string(),
+            Some(AgentEffort::Tokens(tokens)) => tokens.to_string(),
+        };
+        let mcp_servers = if definition.mcp_servers.is_empty() {
+            "(none)".to_string()
+        } else {
+            definition
+                .mcp_servers
+                .iter()
+                .map(|server| sanitize_status_text(server.reference_name()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(format!(
+            "  [{source}] {}  model: {model}  effort: {effort}  background: {}  mcpServers: {mcp_servers}",
+            sanitize_status_text(&definition.name),
+            definition.background,
+        ));
+    }
+    for skipped in &report.skipped {
+        lines.push(format!(
+            "  [{}] {}  unloaded: {}",
+            skipped.source.as_str(),
+            sanitize_status_text(&skipped.name),
+            skipped.reason.as_str(),
+        ));
+    }
+    for error in &report.errors {
+        lines.push(format!(
+            "  error: {}",
+            sanitize_status_text(&error.to_string())
+        ));
+    }
+    lines.join("\n")
 }
 
 fn execute_sandbox(session: &AgentSession, args: &str) -> Result<String, String> {

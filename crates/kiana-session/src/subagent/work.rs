@@ -670,6 +670,9 @@ pub struct WorkEvent {
 pub trait WorkEventSink: Send + Sync {
     /// 接收一个事件。
     fn emit(&self, event: &WorkEvent);
+
+    /// 当子代理 `Agent` 创建完成时挂载弱句柄（供 `task_send` 投递 `steer` / `follow_up`）。
+    fn attach_worker_agent(&self, _agent: kiana_agent_core::agent::WeakAgent) {}
 }
 
 /// Work 生命周期的持久化接口。

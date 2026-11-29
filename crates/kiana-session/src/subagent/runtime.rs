@@ -400,6 +400,8 @@ pub struct SubagentRuntime {
     /// `NestedToolScope` 会被扩展上下文捕获并在延迟回调里使用；Run 结束后必须
     /// fail-closed，不能再用旧的子代理权限快照执行工具。
     scope_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 子代理 `Agent` 创建后的回调（用于将弱句柄挂回 `WorkEventSink` 以支持 `task_send`）。
+    on_agent_ready: Mutex<Option<Arc<dyn Fn(kiana_agent_core::agent::WeakAgent) + Send + Sync>>>,
 }
 
 /// 低层运行时 API 同样拒绝声明式 stages：prepare+run/resume+run 没有 Work 身份，
@@ -669,7 +671,31 @@ impl SubagentRuntime {
             adopted_isolation: false,
             prompt_cache_sharing,
             scope_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            on_agent_ready: Mutex::new(None),
         })
+    }
+
+    /// 注册子代理 `Agent` 创建后的弱句柄回调（供宿主 `task_send` 使用）。
+    pub(crate) fn set_on_agent_ready(
+        &self,
+        callback: Arc<dyn Fn(kiana_agent_core::agent::WeakAgent) + Send + Sync>,
+    ) {
+        *self
+            .on_agent_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callback);
+    }
+
+    /// 通知已注册的宿主回调子代理 `Agent` 已就绪。
+    pub(crate) fn notify_agent_ready(&self, agent: kiana_agent_core::agent::WeakAgent) {
+        let callback = self
+            .on_agent_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback(agent);
+        }
     }
 
     /// 定义。

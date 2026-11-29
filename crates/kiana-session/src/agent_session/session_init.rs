@@ -2,6 +2,7 @@
 //! 会话构造入口与扩展绑定、重载流程使用这里的装配方法。
 
 use super::*;
+use crate::subagent::task_tool::{TASK_TOOL_FAMILY, TASK_TOOL_NAME, is_delegation_tool_name};
 use kiana_config::settings::ConfigLayersError;
 use kiana_core::slash_commands::{SlashCommandInfo, SlashCommandSource};
 use kiana_tools::definition::create_tool_definition_from_agent_tool;
@@ -27,13 +28,18 @@ impl AgentSession {
     }
 
     pub(crate) fn new_with_env(
-        config: AgentSessionConfig,
+        mut config: AgentSessionConfig,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
     ) -> Result<Self, ConfigLayersError> {
         // 在宿主线程的 `LocalSet` 上下文里安装扩展派发桥（ARCHITECTURE §4.2）。构造期
         // 安装失败（调用方没有 `LocalSet`）时桥退化为同步轮询。
         let _ = bridge_local();
+        if let Some(excluded) = &mut config.excluded_tool_names
+            && helpers::create_owned_tool_matcher(excluded.clone())(TASK_TOOL_NAME)
+        {
+            excluded.extend(TASK_TOOL_FAMILY[1..].iter().map(ToString::to_string));
+        }
         let resource_loader = Arc::clone(&config.resource_loader);
         let resource_loader_id = register_loader(&resource_loader);
         let core = match Core::new(
@@ -70,6 +76,7 @@ impl AgentSession {
         *lock(&core.task_delegator) = Some(Arc::new(SessionTaskDelegator {
             core: Arc::downgrade(&core),
             resource_loader_id,
+            events: Arc::default(),
         }));
         if let Some(warmer) = &core.cache_warmer {
             let weak = Arc::downgrade(&core);
@@ -134,9 +141,7 @@ impl AgentSession {
                         .into_iter()
                         .map(|(name, definition)| (name.as_str().to_string(), definition))
                         .collect();
-                    if let Some(task) = self.core.task_tool_definition() {
-                        definitions.push(task);
-                    }
+                    definitions.extend(self.core.task_tool_definitions());
                     definitions
                 }
             };
@@ -702,9 +707,11 @@ impl AgentSession {
     /// modifiers 与 allowlist 过滤后激活。
     pub(super) fn restore_tools_from_transcript(&self, modifiers: &[String]) {
         lock(&self.core.pending_tool_names).clear();
-        let system_messages: Vec<AgentMessage> = self
-            .core
-            .branch()
+        let branch = self.core.branch();
+        let has_history = branch
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::Message(_)));
+        let system_messages: Vec<AgentMessage> = branch
             .into_iter()
             .filter_map(|entry| match entry {
                 SessionEntry::Message(entry) if entry.message.role() == "system" => {
@@ -713,7 +720,27 @@ impl AgentSession {
                 _ => None,
             })
             .collect();
-        if system_messages.is_empty() {
+        if !system_messages.iter().any(|message| {
+            matches!(message, AgentMessage::Standard(Message::System(system))
+                if system.tools_added.is_some() || system.tools_removed.is_some())
+        }) {
+            if has_history {
+                // Legacy histories without loadout metadata used the pre-family defaults.
+                let names: Vec<String> = self
+                    .core
+                    .get_active_tool_names()
+                    .into_iter()
+                    .filter(|name| {
+                        !is_delegation_tool_name(name)
+                            || self
+                                .core
+                                .initial_active_tool_names
+                                .as_ref()
+                                .is_some_and(|initial| initial.contains(name))
+                    })
+                    .collect();
+                self.core.set_active_tools(&names);
+            }
             return;
         }
         let mut mentioned: HashSet<String> = HashSet::new();
@@ -742,7 +769,16 @@ impl AgentSession {
             .map(|tool| tool.name)
             .collect();
         base.extend(new_tools);
-        let names = kiana_config::settings::tools::apply_tool_modifiers(&base, modifiers);
+        let mut names = kiana_config::settings::tools::apply_tool_modifiers(&base, modifiers);
+        if let Some(configured) = self.core.settings_manager.get_default_tools() {
+            names.retain(|name| {
+                !is_delegation_tool_name(name)
+                    || configured.contains(name)
+                    || modifiers
+                        .iter()
+                        .any(|modifier| modifier.strip_prefix('+') == Some(name))
+            });
+        }
         *lock(&self.core.pending_tool_names) = names
             .iter()
             .filter(|name| self.core.is_allowed_tool(name))

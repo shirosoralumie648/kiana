@@ -18,7 +18,7 @@
 //! | `model` | `inherit`（大小写不敏感）或模型名 | `Inherit` |
 //! | `effort` | `low`/`medium`/`high`/`xhigh`/`max` 或正整数 | 无 |
 //! | `permissionMode` | 映射到 `kiana_permissions::PermissionMode` | 继承父模式 |
-//! | `mcpServers` | 字符串引用或内联配置 | 空 |
+//! | `mcpServers` | 已配置的服务器名称引用 | 空 |
 //! | `hooks` | 原样保留为 JSON，由 hook 运行器解释 | 无 |
 //! | `skills` | 预加载技能名 | 空 |
 //! | `maxTurns` | 正整数 | 无 |
@@ -34,6 +34,7 @@
 
 pub mod frontmatter;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -56,7 +57,7 @@ pub enum AgentDefinitionSource {
     Project,
     /// 系统策略目录（Linux 默认 `/etc/kiana/agents`）。
     Policy,
-    /// 命令行 `--agents <json>`。
+    /// 命令行 `--agents <json|@file>`。
     Flag,
 }
 
@@ -158,18 +159,19 @@ impl AgentMemoryScope {
     }
 }
 
-/// MCP server 声明：引用已有 server，或内联一份配置。
+/// MCP 服务器声明。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentMcpServer {
     /// 引用名字（连接由宿主解析）。
     Reference(String),
-    /// 内联 `{ name: config }`。
-    Inline {
-        /// server 名。
-        name: String,
-        /// server 配置（与 settings 里的 MCP 配置同形）。
-        config: JsonValue,
-    },
+}
+
+impl AgentMcpServer {
+    /// 返回引用的服务器名。
+    pub fn reference_name(&self) -> &str {
+        let Self::Reference(name) = self;
+        name
+    }
 }
 
 /// 标准 workflow artifact。
@@ -298,7 +300,7 @@ pub struct AgentDefinition {
     pub stages: Option<Vec<AgentStage>>,
     /// 来源。
     pub source: AgentDefinitionSource,
-    /// 文件路径（flag/builtin 为 `None`）。
+    /// 来源文件路径（内联 CLI 定义与内置定义为 `None`）。
     pub file_path: Option<PathBuf>,
 }
 
@@ -365,7 +367,7 @@ impl AgentDefinition {
 /// 加载错误：单文件失败只进报告，不中止目录扫描。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDefinitionError {
-    /// 来源文件（目录扫描时总是有；flag 为 `None`）。
+    /// 来源文件（内联 CLI 定义为 `None`）。
     pub path: Option<PathBuf>,
     /// 名字（能解析出来时）。
     pub agent: Option<String>,
@@ -414,6 +416,46 @@ impl AgentDefinitionRoot {
     }
 }
 
+/// 定义未加载的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentDefinitionSkipReason {
+    /// 项目信任门禁尚未通过。
+    UntrustedProject,
+}
+
+impl AgentDefinitionSkipReason {
+    /// 面板与日志使用的原因文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UntrustedProject => "project not trusted",
+        }
+    }
+}
+
+/// 未读取内容的定义文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedAgentDefinition {
+    /// 文件名；跳过时不读取 frontmatter 中的名字。
+    pub name: String,
+    /// 来源。
+    pub source: AgentDefinitionSource,
+    /// 文件路径。
+    pub path: PathBuf,
+    /// 未加载的原因。
+    pub reason: AgentDefinitionSkipReason,
+}
+
+/// 同名定义的覆盖记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDefinitionOverride {
+    /// 被覆盖的名字。
+    pub name: String,
+    /// 旧定义的来源。
+    pub previous_source: AgentDefinitionSource,
+    /// 新定义的来源。
+    pub source: AgentDefinitionSource,
+}
+
 /// 一次加载的结果。
 #[derive(Debug, Clone, Default)]
 pub struct AgentDefinitionLoadReport {
@@ -421,7 +463,11 @@ pub struct AgentDefinitionLoadReport {
     pub definitions: Vec<AgentDefinition>,
     /// 单文件/单条 flag 错误。
     pub errors: Vec<AgentDefinitionError>,
-    /// 扫描过的 `.md` 文件数（含失败）。
+    /// 信任门禁跳过的定义文件。
+    pub skipped: Vec<SkippedAgentDefinition>,
+    /// 同名定义的覆盖记录。
+    pub overrides: Vec<AgentDefinitionOverride>,
+    /// 扫描的 Markdown 文件及处理的 CLI 定义数（含失败和跳过）。
     pub scanned_files: usize,
 }
 
@@ -442,8 +488,9 @@ impl AgentDefinitionLoadReport {
 pub struct AgentDefinitionLoader {
     builtins: Vec<AgentDefinition>,
     roots: Vec<AgentDefinitionRoot>,
-    flag_definitions: Vec<(String, JsonValue)>,
-    flag_errors: Vec<AgentDefinitionError>,
+    project_trusted: bool,
+    cli_definitions: Vec<Result<AgentDefinition, AgentDefinitionError>>,
+    authorized_mcp_servers: Option<HashSet<String>>,
     max_file_bytes: usize,
 }
 
@@ -454,13 +501,14 @@ impl Default for AgentDefinitionLoader {
 }
 
 impl AgentDefinitionLoader {
-    /// 空加载器（只有调用方显式添加的来源）。
+    /// 创建仅含内置定义的加载器。调用方显式添加的目录视为受信。
     pub fn new() -> Self {
         Self {
             builtins: builtin_agent_definitions(),
             roots: Vec::new(),
-            flag_definitions: Vec::new(),
-            flag_errors: Vec::new(),
+            project_trusted: true,
+            cli_definitions: Vec::new(),
+            authorized_mcp_servers: None,
             max_file_bytes: 1024 * 1024,
         }
     }
@@ -468,18 +516,31 @@ impl AgentDefinitionLoader {
     /// 含默认用户/项目/策略目录的加载器。
     /// 项目目录仅在项目受信时加载。
     pub fn with_default_roots(cwd: impl AsRef<Path>, project_trusted: bool) -> Self {
-        let mut loader = Self::new();
-        let cwd = cwd.as_ref();
+        Self::with_configured_roots(
+            cwd.as_ref(),
+            &kiana_core::config::get_agent_dir(),
+            project_trusted,
+        )
+    }
+
+    /// 使用会话设置中的用户目录与项目受信状态。
+    pub(crate) fn with_configured_roots(
+        cwd: &Path,
+        agent_dir: &Path,
+        project_trusted: bool,
+    ) -> Self {
+        let mut loader = Self {
+            project_trusted,
+            ..Self::new()
+        };
         loader.add_root(AgentDefinitionRoot::new(
             AgentDefinitionSource::User,
-            kiana_core::config::get_agent_dir().join("agents"),
+            agent_dir.join("agents"),
         ));
-        if project_trusted {
-            loader.add_root(AgentDefinitionRoot::new(
-                AgentDefinitionSource::Project,
-                cwd.join(".kiana").join("agents"),
-            ));
-        }
+        loader.add_root(AgentDefinitionRoot::new(
+            AgentDefinitionSource::Project,
+            cwd.join(".kiana").join("agents"),
+        ));
         #[cfg(unix)]
         loader.add_root(AgentDefinitionRoot::new(
             AgentDefinitionSource::Policy,
@@ -502,16 +563,41 @@ impl AgentDefinitionLoader {
     pub fn add_flag_json(&mut self, value: JsonValue) {
         match value {
             JsonValue::Object(object) => {
-                for (name, definition) in object {
-                    self.flag_definitions.push((name, definition));
-                }
+                self.cli_definitions.extend(
+                    object
+                        .into_iter()
+                        .map(|(name, value)| parse_cli_definition(&name, &value, None)),
+                );
             }
-            _ => self.flag_errors.push(AgentDefinitionError {
+            _ => self.cli_definitions.push(Err(AgentDefinitionError {
                 path: None,
                 agent: Some("--agents".to_string()),
                 message: "`--agents` must be an object keyed by agent name".to_string(),
-            }),
+            })),
         }
+    }
+
+    /// 追加由 [`parse_cli_agents_spec`] 校验过的定义，按 CLI 优先级合并。
+    pub fn with_cli_definitions(
+        mut self,
+        definitions: impl IntoIterator<Item = AgentDefinition>,
+    ) -> Self {
+        self.cli_definitions
+            .extend(definitions.into_iter().map(|mut definition| {
+                definition.source = AgentDefinitionSource::Flag;
+                Ok(definition)
+            }));
+        self
+    }
+
+    /// 使用宿主已配置且已授权的服务器名筛选引用；空名单清除全部引用。
+    /// 未提供名单时保留原始引用，供面板展示或交由宿主解析。
+    pub fn with_authorized_mcp_servers<S: Into<String>>(
+        mut self,
+        names: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.authorized_mcp_servers = Some(names.into_iter().map(Into::into).collect());
+        self
     }
 
     /// 覆盖单文件大小上限。
@@ -525,7 +611,8 @@ impl AgentDefinitionLoader {
         let mut report = AgentDefinitionLoadReport::default();
         let mut merged: IndexMap<String, AgentDefinition> = IndexMap::new();
         for definition in &self.builtins {
-            merged.insert(definition.name.clone(), definition.clone());
+            let definition = self.filter_mcp_references(definition.clone());
+            merged.insert(definition.name.clone(), definition);
         }
 
         // 固定优先级顺序：plugin < user < project < policy。roots 的添加顺序不影响
@@ -559,29 +646,34 @@ impl AgentDefinitionLoader {
                     continue;
                 }
                 report.scanned_files += 1;
+                if root.source == AgentDefinitionSource::Project && !self.project_trusted {
+                    report.skipped.push(SkippedAgentDefinition {
+                        name: agent_file_name(&path),
+                        source: root.source,
+                        path,
+                        reason: AgentDefinitionSkipReason::UntrustedProject,
+                    });
+                    continue;
+                }
                 match self.load_markdown_file(&path, root.source) {
                     Ok(definition) => {
-                        merged.insert(definition.name.clone(), definition);
+                        merge_definition(&mut merged, &mut report, definition);
                     }
                     Err(error) => report.errors.push(error),
                 }
             }
         }
 
-        for (name, value) in &self.flag_definitions {
+        for definition in &self.cli_definitions {
             report.scanned_files += 1;
-            match parse_json_definition(name, value, AgentDefinitionSource::Flag) {
+            match definition {
                 Ok(definition) => {
-                    merged.insert(definition.name.clone(), definition);
+                    let definition = self.filter_mcp_references(definition.clone());
+                    merge_definition(&mut merged, &mut report, definition);
                 }
-                Err(message) => report.errors.push(AgentDefinitionError {
-                    path: None,
-                    agent: Some(name.clone()),
-                    message,
-                }),
+                Err(error) => report.errors.push(error.clone()),
             }
         }
-        report.errors.extend(self.flag_errors.iter().cloned());
         report.definitions = merged.into_values().collect();
         report
     }
@@ -593,6 +685,12 @@ impl AgentDefinitionLoader {
         source: AgentDefinitionSource,
     ) -> Result<AgentDefinition, AgentDefinitionError> {
         let path = path.as_ref();
+        if source == AgentDefinitionSource::Project && !self.project_trusted {
+            return Err(AgentDefinitionError::at(
+                path,
+                AgentDefinitionSkipReason::UntrustedProject.as_str(),
+            ));
+        }
         let metadata = std::fs::metadata(path).map_err(|error| {
             AgentDefinitionError::at(path, format!("cannot read file metadata: {error}"))
         })?;
@@ -609,19 +707,130 @@ impl AgentDefinitionLoader {
         let text = std::fs::read_to_string(path).map_err(|error| {
             AgentDefinitionError::at(path, format!("cannot read file: {error}"))
         })?;
-        let stem = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or_default()
-            .to_string();
-        parse_markdown_definition(&text, &stem, source, Some(path)).map_err(|message| {
-            AgentDefinitionError {
-                path: Some(path.to_path_buf()),
-                agent: Some(stem),
-                message,
-            }
-        })
+        let stem = agent_file_name(path);
+        let definition =
+            parse_markdown_definition(&text, &stem, source, Some(path)).map_err(|message| {
+                AgentDefinitionError {
+                    path: Some(path.to_path_buf()),
+                    agent: Some(stem),
+                    message,
+                }
+            })?;
+        Ok(self.filter_mcp_references(definition))
     }
+
+    fn filter_mcp_references(&self, mut definition: AgentDefinition) -> AgentDefinition {
+        if let Some(authorized) = &self.authorized_mcp_servers {
+            definition
+                .mcp_servers
+                .retain(|server| authorized.contains(server.reference_name()));
+        }
+        definition
+    }
+}
+
+fn agent_file_name(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn merge_definition(
+    merged: &mut IndexMap<String, AgentDefinition>,
+    report: &mut AgentDefinitionLoadReport,
+    definition: AgentDefinition,
+) {
+    let name = definition.name.clone();
+    let source = definition.source;
+    if let Some(previous) = merged.insert(name.clone(), definition) {
+        report.overrides.push(AgentDefinitionOverride {
+            name,
+            previous_source: previous.source,
+            source,
+        });
+    }
+}
+
+/// 解析 `--agents` 的内联 JSON 或 `@path`。数组中的定义必须声明 `name`。
+pub fn parse_cli_agents_spec(spec: &str) -> Result<Vec<AgentDefinition>, AgentDefinitionError> {
+    let mut path = None;
+    let file_text;
+    let text = if let Some(file) = spec.trim_start().strip_prefix('@') {
+        if file.is_empty() {
+            return Err(cli_spec_error(None, "expected a file path after `@`"));
+        }
+        path = Some(Path::new(file));
+        file_text = std::fs::read_to_string(file)
+            .map_err(|error| cli_spec_error(path, &format!("cannot read file: {error}")))?;
+        &file_text
+    } else {
+        spec
+    };
+    let value = kiana_json::js_parse::parse(text)
+        .map_err(|error| cli_spec_error(path, &error.to_string()))?;
+    match &value {
+        JsonValue::Object(object) => object
+            .iter()
+            .map(|(name, value)| parse_cli_definition(name, value, path))
+            .collect(),
+        JsonValue::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let name = item
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        cli_spec_error(
+                            path,
+                            &format!("array item {} must have a string `name`", index + 1),
+                        )
+                    })?;
+                parse_cli_definition(name, item, path)
+            })
+            .collect(),
+        _ => Err(cli_spec_error(
+            path,
+            "expected an object keyed by agent name or an array of definitions",
+        )),
+    }
+}
+
+fn cli_spec_error(path: Option<&Path>, message: &str) -> AgentDefinitionError {
+    AgentDefinitionError {
+        path: path.map(Path::to_path_buf),
+        agent: None,
+        message: format!("`--agents`: {message}"),
+    }
+}
+
+fn parse_cli_definition(
+    name: &str,
+    value: &JsonValue,
+    path: Option<&Path>,
+) -> Result<AgentDefinition, AgentDefinitionError> {
+    let error = |message: &str| AgentDefinitionError {
+        path: path.map(Path::to_path_buf),
+        agent: Some(name.to_string()),
+        message: format!("`--agents` agent '{name}': {message}"),
+    };
+    let mut definition = parse_json_definition(name, value, AgentDefinitionSource::Flag)
+        .map_err(|message| error(&message))?;
+    for name in [name, &definition.name] {
+        if name.is_empty()
+            || name.contains(['/', '\\'])
+            || name
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(error(
+                "agent name must not be empty or contain whitespace, control characters or path separators",
+            ));
+        }
+    }
+    definition.file_path = path.map(Path::to_path_buf);
+    Ok(definition)
 }
 
 /// 解析 Markdown 定义。`fallback_name` 是文件名 stem。
@@ -661,6 +870,9 @@ pub fn parse_json_definition(
         .ok_or_else(|| "agent definition must be an object".to_string())?;
     let mut fields = Vec::new();
     for (key, value) in object {
+        if key == "hooks" {
+            continue;
+        }
         let yaml = json_to_yaml(value)?;
         fields.push((key.clone(), yaml));
     }
@@ -669,6 +881,9 @@ pub fn parse_json_definition(
         builder.prompt = value.trim().to_string();
     }
     builder.apply_fields(&fields)?;
+    if let Some(hooks) = object.get("hooks") {
+        builder.set_hooks(hooks.clone())?;
+    }
     builder.finish()
 }
 
@@ -764,11 +979,11 @@ impl DefinitionBuilder {
             match key.as_str() {
                 "name" => {
                     // 已由 parse_markdown_definition 消费；JSON 路径也允许显式覆盖。
-                    if let frontmatter::YamlValue::Str(raw) = value
-                        && !raw.trim().is_empty()
-                    {
-                        self.name = raw.trim().to_string();
+                    let name = yaml_string(value, "name")?;
+                    if name.trim().is_empty() {
+                        return Err("field `name` must be a non-empty string".to_string());
                     }
+                    self.name = name.trim().to_string();
                 }
                 "id" => {
                     let raw = yaml_string(value, "id")?;
@@ -836,7 +1051,7 @@ impl DefinitionBuilder {
                     self.mcp_servers = parse_mcp_servers(value)?;
                 }
                 "hooks" => {
-                    self.hooks = Some(value.to_json());
+                    self.set_hooks(value.to_json())?;
                 }
                 "skills" => {
                     self.skills = parse_string_list(value, "skills")?;
@@ -878,6 +1093,14 @@ impl DefinitionBuilder {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn set_hooks(&mut self, hooks: JsonValue) -> Result<(), String> {
+        if !hooks.is_object() && !hooks.is_null() {
+            return Err("field `hooks` must be an object".to_string());
+        }
+        self.hooks = Some(hooks);
         Ok(())
     }
 
@@ -1196,37 +1419,26 @@ fn parse_string_list(value: &frontmatter::YamlValue, field: &str) -> Result<Vec<
 }
 
 fn parse_mcp_servers(value: &frontmatter::YamlValue) -> Result<Vec<AgentMcpServer>, String> {
+    use frontmatter::YamlValue;
+
     let items = match value {
-        frontmatter::YamlValue::Seq(items) => items.clone(),
-        frontmatter::YamlValue::Str(raw) => {
-            return Ok(vec![AgentMcpServer::Reference(raw.trim().to_string())]);
-        }
-        frontmatter::YamlValue::Null => return Ok(Vec::new()),
-        _ => return Err("field `mcpServers` must be a list".to_string()),
+        YamlValue::Seq(items) => items.as_slice(),
+        YamlValue::Null => return Ok(Vec::new()),
+        value => std::slice::from_ref(value),
     };
-    let mut servers = Vec::new();
-    for item in items {
-        match item {
-            frontmatter::YamlValue::Str(raw) if !raw.trim().is_empty() => {
-                servers.push(AgentMcpServer::Reference(raw.trim().to_string()));
+    items
+        .iter()
+        .map(|item| match item {
+            YamlValue::Str(raw) if !raw.trim().is_empty() => {
+                Ok(AgentMcpServer::Reference(raw.trim().to_string()))
             }
-            frontmatter::YamlValue::Map(entries) => {
-                for (name, config) in entries {
-                    servers.push(AgentMcpServer::Inline {
-                        name,
-                        config: config.to_json(),
-                    });
-                }
-            }
-            _ => {
-                return Err(
-                    "field `mcpServers` items must be a server name or a `{name: config}` map"
-                        .to_string(),
-                );
-            }
-        }
-    }
-    Ok(servers)
+            YamlValue::Map(_) => Err(
+                "inline mcpServers definitions are not allowed; use a configured server reference name"
+                    .to_string(),
+            ),
+            _ => Err("field `mcpServers` requires non-empty server name references".to_string()),
+        })
+        .collect()
 }
 
 fn parse_positive_u32(value: &frontmatter::YamlValue, field: &str) -> Result<u32, String> {
@@ -1435,7 +1647,7 @@ mod tests {
              model: inherit\n\
              effort: high\n\
              permissionMode: plan\n\
-             mcpServers:\n  - slack\n  - github:\n      command: gh\n\
+             mcpServers:\n  - slack\n  - github\n\
              hooks:\n  PreToolUse:\n    - matcher: Bash\n\
              skills: pdf, docs\n\
              maxTurns: 7\n\
@@ -1713,12 +1925,6 @@ mod tests {
             untrusted
                 .roots
                 .iter()
-                .all(|root| root.source != AgentDefinitionSource::Project)
-        );
-        assert!(
-            untrusted
-                .roots
-                .iter()
                 .any(|root| root.source == AgentDefinitionSource::User)
         );
         #[cfg(unix)]
@@ -1728,7 +1934,12 @@ mod tests {
                 .iter()
                 .any(|root| root.source == AgentDefinitionSource::Policy)
         );
-        assert!(untrusted.load().get("wp07_probe").is_none());
+        let report = untrusted.load();
+        assert!(report.get("wp07_probe").is_none());
+        assert_eq!(
+            report.skipped[0].reason,
+            AgentDefinitionSkipReason::UntrustedProject
+        );
 
         let trusted = AgentDefinitionLoader::with_default_roots(cwd, true);
         let project_root = trusted

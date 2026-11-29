@@ -4,8 +4,8 @@
 //!
 //! - 工具只是入口：真正的执行仍由 [`crate::agent_session::AgentSession::spawn_named_subagent_with_work`]
 //!   与现有 `SubagentRuntime` 完成，不新建运行时；
-//! - 默认 `default_active = false`，只有 `--tools +task` / `defaultTools` 显式启用；
-//! - 子代理的工具表排除 `task`，防止递归把父会话当成子代理重入；
+//! - 新会话默认启用委派工具族，显式工具选择优先；
+//! - 子代理的工具表排除整个委派工具族；
 //! - 有 durable Work store 时写入权威 Work 账本（`profile_hash`/`parent_turn_id`），
 //!   没有时仍保留 Work 身份但结果不落账（W-05 会把产品路径收紧为必须持久化）；
 //! - `run_in_background = true` 走 W-03 的有界后台执行：立即返回 task/Work 身份，
@@ -16,18 +16,74 @@
 //! oh-my-pi 的 `task`，见 ADR-007）。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kiana_agent_core::types::{AgentToolError, AgentToolResult, BoxFuture};
 use kiana_ai::types::{TextContent, TextKind, UserContentBlock};
 use kiana_ext_api::tool_types::{ToolDefinition, ToolDefinitionExecute};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_session::AgentSession;
-use crate::subagent::work::{WorkOptions, WorkTerminal};
+use crate::subagent::work::{RunId, WorkEvent, WorkEventSink, WorkId, WorkOptions, WorkTerminal};
 
 /// `task` 工具名。
 pub const TASK_TOOL_NAME: &str = "task";
+pub const TASK_SEND_TOOL_NAME: &str = "task_send";
+pub const TASK_WAIT_TOOL_NAME: &str = "task_wait";
+pub const TASK_INTERRUPT_TOOL_NAME: &str = "task_interrupt";
+pub const TASK_RESUME_TOOL_NAME: &str = "task_resume";
+pub const TASK_TOOL_FAMILY: [&str; 5] = [
+    TASK_TOOL_NAME,
+    TASK_SEND_TOOL_NAME,
+    TASK_WAIT_TOOL_NAME,
+    TASK_INTERRUPT_TOOL_NAME,
+    TASK_RESUME_TOOL_NAME,
+];
+
+/// Bind a control operation to a run in the current conversation's Work ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskHandle {
+    pub work_id: WorkId,
+    pub run_id: RunId,
+    /// Optional attempt fence for the Work tool's run handle.
+    pub generation: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskSendMode {
+    Steer,
+    FollowUp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskControl {
+    Send { mode: TaskSendMode, message: String },
+    Wait { timeout: Duration },
+    Interrupt,
+    Resume { prompt: String },
+}
+
+/// A synchronous, best-effort sender for a consumer running on the session LocalSet.
+pub struct ChannelWorkEventSink(mpsc::UnboundedSender<WorkEvent>);
+
+impl ChannelWorkEventSink {
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<WorkEvent>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self(sender), receiver)
+    }
+
+    pub(crate) fn send(&self, event: &WorkEvent) -> bool {
+        self.0.send(event.clone()).is_ok()
+    }
+}
+
+impl WorkEventSink for ChannelWorkEventSink {
+    fn emit(&self, event: &WorkEvent) {
+        self.send(event);
+    }
+}
 
 /// 一次委派请求（模型参数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,9 +120,23 @@ pub trait TaskDelegator: Send + Sync {
         request: TaskRequest,
         cancel: Option<CancellationToken>,
     ) -> BoxFuture<'static, Result<TaskOutcome, AgentToolError>>;
+
+    fn control(
+        &self,
+        _handle: TaskHandle,
+        _operation: TaskControl,
+        _cancel: Option<CancellationToken>,
+    ) -> BoxFuture<'static, Result<TaskOutcome, AgentToolError>> {
+        Box::pin(async { Err(tool_error("task_control_unavailable")) })
+    }
+
+    fn subscribe_work_events(&self) -> Option<mpsc::UnboundedReceiver<WorkEvent>> {
+        None
+    }
 }
 
 struct TaskToolExecute {
+    name: &'static str,
     delegator: Arc<dyn TaskDelegator>,
 }
 
@@ -81,9 +151,17 @@ impl ToolDefinitionExecute for TaskToolExecute {
     ) -> BoxFuture<'a, Result<AgentToolResult<Value>, AgentToolError>> {
         let delegator = Arc::clone(&self.delegator);
         let cancel = signal.cloned();
+        let name = self.name;
         Box::pin(async move {
-            let request = parse_request(&params)?;
-            let outcome = delegator.delegate(request, cancel).await?;
+            if kiana_extensions::current_nested_tool_scope().is_some() {
+                return Err(tool_error("nested_delegation_denied"));
+            }
+            let outcome = if name == TASK_TOOL_NAME {
+                delegator.delegate(parse_request(&params)?, cancel).await?
+            } else {
+                let (handle, operation) = parse_control(name, &params)?;
+                delegator.control(handle, operation, cancel).await?
+            };
             Ok(AgentToolResult {
                 content: vec![UserContentBlock::Text(TextContent {
                     kind_text: TextKind::Text,
@@ -152,24 +230,127 @@ fn parse_request(params: &Value) -> Result<TaskRequest, AgentToolError> {
     })
 }
 
+fn parse_control(name: &str, params: &Value) -> Result<(TaskHandle, TaskControl), AgentToolError> {
+    let text = |key: &str| {
+        params[key]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| tool_error(format!("{name} requires a non-empty {key}")))
+    };
+    let work_id = params["work_id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| tool_error(format!("{name} requires a positive work_id")))?;
+    let generation = params
+        .get("generation")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| tool_error("generation must be a positive 32-bit integer"))
+        })
+        .transpose()?;
+    let handle = TaskHandle {
+        work_id: WorkId(work_id),
+        run_id: RunId(text("run_id")?),
+        generation,
+    };
+    let operation = match name {
+        TASK_SEND_TOOL_NAME => TaskControl::Send {
+            mode: match params["mode"].as_str() {
+                Some("steer") => TaskSendMode::Steer,
+                Some("follow_up") => TaskSendMode::FollowUp,
+                _ => return Err(tool_error("task_send mode must be steer or follow_up")),
+            },
+            message: text("message")?,
+        },
+        TASK_WAIT_TOOL_NAME => TaskControl::Wait {
+            timeout: Duration::from_millis(
+                params
+                    .get("timeout_ms")
+                    .map(|value| {
+                        value
+                            .as_u64()
+                            .ok_or_else(|| tool_error("timeout_ms must be a non-negative integer"))
+                    })
+                    .transpose()?
+                    .unwrap_or(30_000),
+            ),
+        },
+        TASK_INTERRUPT_TOOL_NAME => TaskControl::Interrupt,
+        TASK_RESUME_TOOL_NAME => TaskControl::Resume {
+            prompt: text("prompt")?,
+        },
+        _ => return Err(tool_error("unknown task control")),
+    };
+    Ok((handle, operation))
+}
+
 /// 构造 `task` 工具的会话级内建定义。
 pub fn create_task_tool_definition(delegator: Arc<dyn TaskDelegator>) -> ToolDefinition {
-    ToolDefinition {
-        name: TASK_TOOL_NAME.to_string(),
-        label: TASK_TOOL_NAME.to_string(),
-        description: TASK_TOOL_DESCRIPTION.to_string(),
-        prompt_snippet: Some(
-            "Delegate a self-contained task to a named subagent Worker; choose general-purpose, \
-             explore, plan, or reviewer by task nature (opt-in)"
-                .to_string(),
+    create_definition(TASK_TOOL_NAME, delegator)
+}
+
+pub(crate) fn create_task_tool_family(
+    delegator: Arc<dyn TaskDelegator>,
+) -> impl Iterator<Item = ToolDefinition> {
+    TASK_TOOL_FAMILY
+        .into_iter()
+        .map(move |name| create_definition(name, Arc::clone(&delegator)))
+}
+
+fn create_definition(name: &'static str, delegator: Arc<dyn TaskDelegator>) -> ToolDefinition {
+    let (description, parameters) = match name {
+        TASK_TOOL_NAME => (TASK_TOOL_DESCRIPTION, task_parameters_schema()),
+        TASK_SEND_TOOL_NAME => (
+            "Send steering or a follow-up message to a running delegated task.",
+            control_schema(&[
+                (
+                    "mode",
+                    json!({"type":"string","enum":["steer","follow_up"]}),
+                    true,
+                ),
+                ("message", json!({"type":"string","minLength":1}), true),
+            ]),
         ),
-        prompt_guidelines: Some(
+        TASK_WAIT_TOOL_NAME => (
+            "Wait for the delegated run to finish. A timeout leaves the run active.",
+            control_schema(&[(
+                "timeout_ms",
+                json!({
+                    "type":"integer","minimum":0,"default":30000
+                }),
+                false,
+            )]),
+        ),
+        TASK_INTERRUPT_TOOL_NAME => (
+            "Request cancellation of a delegated run.",
+            control_schema(&[]),
+        ),
+        TASK_RESUME_TOOL_NAME => (
+            "Continue an interrupted, resumable Work in a new run.",
+            control_schema(&[("prompt", json!({"type":"string","minLength":1}), true)]),
+        ),
+        _ => unreachable!("task definition requested for {name}"),
+    };
+    ToolDefinition {
+        name: name.to_string(),
+        label: name.to_string(),
+        description: description.to_string(),
+        prompt_snippet: (name == TASK_TOOL_NAME).then(|| {
+            "Delegate a self-contained task to a named subagent Worker; choose general-purpose, \
+             explore, plan, or reviewer by task nature"
+                .to_string()
+        }),
+        prompt_guidelines: (name == TASK_TOOL_NAME).then(|| {
             TASK_TOOL_GUIDELINES
                 .iter()
                 .map(|guideline| (*guideline).to_string())
-                .collect(),
-        ),
-        parameters: task_parameters_schema(),
+                .collect()
+        }),
+        parameters,
         constrained_sampling: None,
         render_shell: None,
         prepare_arguments: None,
@@ -178,13 +359,35 @@ pub fn create_task_tool_definition(delegator: Arc<dyn TaskDelegator>) -> ToolDef
         namespace: None,
         reaches_tools: None,
         annotations: None,
-        default_active: Some(false),
+        default_active: Some(true),
         prepare_loadout: None,
         execution_mode: None,
-        execute: Arc::new(TaskToolExecute { delegator }),
+        execute: Arc::new(TaskToolExecute { name, delegator }),
         render_call: None,
         render_result: None,
     }
+}
+
+fn control_schema(fields: &[(&str, Value, bool)]) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "required": ["work_id", "run_id"],
+        "properties": {
+            "work_id": {"type":"integer","minimum":1},
+            "run_id": {"type":"string","minLength":1},
+            "generation": {"type":"integer","minimum":1,"maximum":u32::MAX}
+        }
+    });
+    for (key, property, required) in fields {
+        schema["properties"][*key] = property.clone();
+        if *required {
+            schema["required"]
+                .as_array_mut()
+                .expect("required array")
+                .push(json!(key));
+        }
+    }
+    schema
 }
 
 /// 工具参数 schema（ADR-007 M0）。
@@ -233,7 +436,7 @@ const TASK_TOOL_GUIDELINES: &[&str] = &[
     "Do not delegate understanding of your own task; delegate a well-scoped piece of work",
 ];
 
-fn tool_error(message: impl Into<String>) -> AgentToolError {
+pub(crate) fn tool_error(message: impl Into<String>) -> AgentToolError {
     AgentToolError {
         message: message.into(),
         name: None,
@@ -247,13 +450,24 @@ pub async fn run_delegation(
     request: TaskRequest,
     cancel: Option<CancellationToken>,
 ) -> Result<TaskOutcome, AgentToolError> {
+    run_delegation_with_options(session, request, cancel, WorkOptions::default()).await
+}
+
+pub(crate) async fn run_delegation_with_options(
+    session: &AgentSession,
+    request: TaskRequest,
+    cancel: Option<CancellationToken>,
+    mut work_options: WorkOptions,
+) -> Result<TaskOutcome, AgentToolError> {
+    let degradation_reason = crate::work_d1::routing::DegradationReason::DefaultSerial.as_str();
     let agent = request
         .subagent_type
         .clone()
         .unwrap_or_else(|| "general-purpose".to_string());
-    let mut runtime_options = crate::subagent::SubagentRuntimeOptions::default();
-    runtime_options.acceptance_criteria = request.acceptance_criteria.clone();
-    let mut work_options = WorkOptions::default();
+    let runtime_options = crate::subagent::SubagentRuntimeOptions {
+        acceptance_criteria: request.acceptance_criteria.clone(),
+        ..Default::default()
+    };
     // P3：默认委派保持 Headless（Ask→Deny）；宿主需要审批时通过 WorkOptions
     // 显式选择 `WorkApproval::Interactive`，Broker 才有权挂起并等待决定。
     // 在 RPC/TUI 的审批传输接线前，不把“无路可批”的阻塞变成默认行为。
@@ -269,6 +483,16 @@ pub async fn run_delegation(
 
     let parent_turn_id = session.current_turn_id();
     if request.run_in_background {
+        if session.background_task_manager().is_none() {
+            return Err(tool_error(
+                "background_continuity_unavailable: background work requires continuity.background",
+            ));
+        }
+        if !persisted {
+            return Err(tool_error(
+                "work_store_unavailable: background work requires a durable work store",
+            ));
+        }
         let handle = session
             .spawn_named_subagent_with_work_in_background(
                 &agent,
@@ -278,7 +502,7 @@ pub async fn run_delegation(
                 work_options,
             )
             .await
-            .map_err(|error| tool_error(error.to_string()))?;
+            .map_err(|error| tool_error(format!("task_launch_rejected: {error}")))?;
         return Ok(TaskOutcome {
             content: format!(
                 "task {} queued in the background (agent `{agent}`, work {}, run {})",
@@ -289,6 +513,8 @@ pub async fn run_delegation(
                 "taskId": handle.task_id,
                 "workId": handle.work_id.0,
                 "runId": handle.run_id.0,
+                "generation": 1,
+                "degradationReason": degradation_reason,
                 "outputPath": handle.output_path.to_string_lossy(),
                 "agent": agent,
                 "description": request.description,
@@ -309,7 +535,7 @@ pub async fn run_delegation(
             work_options,
         )
         .await
-        .map_err(|error| tool_error(error.to_string()))?;
+        .map_err(|error| tool_error(format!("task_launch_rejected: {error}")))?;
 
     let spawn_entry = session.with_session_manager_mut(|manager| {
         crate::subagent::record_spawn_in_parent(manager, &outcome.outcome.link)
@@ -341,6 +567,8 @@ pub async fn run_delegation(
     let details = json!({
         "workId": outcome.result.work_id.0,
         "runId": outcome.result.run_id.as_ref().map(|run| run.0.clone()),
+        "generation": 1,
+        "degradationReason": degradation_reason,
         "status": outcome.result.terminal.status(),
         "terminal": outcome.result.terminal,
         "agent": agent,
@@ -401,5 +629,5 @@ fn describe_terminal(terminal: &WorkTerminal) -> (bool, String) {
 
 /// 子代理工具表过滤：`task` 不递归下发（ADR-007）。
 pub fn is_delegation_tool_name(name: &str) -> bool {
-    name == TASK_TOOL_NAME
+    TASK_TOOL_FAMILY.contains(&name)
 }

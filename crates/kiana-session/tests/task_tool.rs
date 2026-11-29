@@ -43,20 +43,20 @@ fn tool_result_text(harness: &Harness, name: &str) -> String {
 }
 
 #[tokio::test]
-async fn task_is_registered_but_inactive_by_default() {
+async fn task_is_registered_and_active_by_default() {
     run(async {
         let harness = create_harness(HarnessOptions::default()).await;
         assert!(
             harness.session.get_tool_definition("task").is_some(),
-            "task definition must exist for explicit activation"
+            "task definition must exist"
         );
         assert!(
-            !harness
+            harness
                 .session
                 .get_active_tool_names()
                 .iter()
                 .any(|name| name == "task"),
-            "task must not be active by default"
+            "task family must be active by default in new sessions (WP-D1-S5)"
         );
         harness.cleanup();
     })
