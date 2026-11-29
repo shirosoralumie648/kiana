@@ -2851,6 +2851,7 @@ dependencies = [
  "kiana-coding-agent",
  "kiana-json",
  "kiana-sandbox",
+ "kiana-session",
  "libc",
  "num-bigint 0.4.6",
  "reqwest",

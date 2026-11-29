@@ -17,6 +17,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 kiana-ai = { workspace = true }
 kiana-agent-core = { workspace = true }
+kiana-session = { workspace = true }
 kiana-coding-agent = { workspace = true }
 # 原生 task suite 的模型命令与测试命令统一走 `kiana-sandbox`。
 kiana-sandbox = { workspace = true }
