@@ -219,6 +219,7 @@ pub async fn execute_headless(
                 &settings.agent_dir(),
                 settings.is_project_trusted(),
             )
+            .with_cli_definitions(session.cli_agent_definitions())
             .load();
             Some(Ok(format_agents(&report)))
         }

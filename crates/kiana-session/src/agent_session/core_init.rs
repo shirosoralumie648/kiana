@@ -384,6 +384,9 @@ impl Core {
             host_only_tool_names: Mutex::new(host_only_tool_names.into_iter().collect()),
             structured_output_schema,
             invocation: Mutex::new(structured_output::InvocationState::default()),
+            cli_agent_definitions: Mutex::new(Vec::new()),
+            ide_runtime: Mutex::new(None),
+            git_status_snapshot: Mutex::new(None),
             base_tools_override,
             session_start_event: session_start_event.unwrap_or(SessionStartEvent {
                 event_type: kiana_ext_api::events::SessionStartEventType::SessionStart,

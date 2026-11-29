@@ -583,10 +583,42 @@ pub async fn create_agent_session_from_services(
     create_agent_session_from_services_with_memory_override(options, None).await
 }
 
+/// 从已创建服务构造会话时的扩展透传参数（WP13 / WP-D1 / WP20 共用）。
+#[derive(Default, Clone)]
+pub struct SessionRuntimeExtensions {
+    /// 本次会话的记忆开关。
+    pub memory_enabled_override: Option<bool>,
+    /// 仅供宿主调用的工具名（对模型隐藏）。
+    pub host_only_tool_names: Vec<String>,
+    /// 会话级结构化输出 schema（仅驻留内存）。
+    pub structured_output_schema: Option<serde_json::Value>,
+    /// CLI `--agents` 注入的子代理定义。
+    pub cli_agent_definitions: Vec<crate::agent_definition::AgentDefinition>,
+    /// 共享 IDE 集成运行时句柄。
+    pub ide_runtime: Option<crate::integrations::ide::IdeRuntimeHandle>,
+    /// 会话启动时捕获的 `<git_status>` 系统提示快照。
+    pub git_status_snapshot: Option<String>,
+}
+
 /// 从已创建的服务构造会话，并传入本次会话的记忆开关。
 pub async fn create_agent_session_from_services_with_memory_override(
     options: CreateAgentSessionFromServicesOptions,
     memory_enabled_override: Option<bool>,
+) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
+    create_agent_session_from_services_with_extensions(
+        options,
+        SessionRuntimeExtensions {
+            memory_enabled_override,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 从已创建的服务构造会话，并透传无头输出、CLI `--agents` 与本地集成扩展。
+pub async fn create_agent_session_from_services_with_extensions(
+    options: CreateAgentSessionFromServicesOptions,
+    extensions: SessionRuntimeExtensions,
 ) -> Result<CreateAgentSessionResult, crate::sdk::CreateAgentSessionError> {
     let settings = options.services.settings_manager.get_settings();
     let loop_overrides = options
@@ -632,11 +664,16 @@ pub async fn create_agent_session_from_services_with_memory_override(
         tools: options.tools,
         exclude_tools: options.exclude_tools,
         no_tools: options.no_tools,
+        host_only_tool_names: extensions.host_only_tool_names,
+        structured_output_schema: extensions.structured_output_schema,
+        cli_agent_definitions: extensions.cli_agent_definitions,
+        ide_runtime: extensions.ide_runtime,
+        git_status_snapshot: extensions.git_status_snapshot,
         custom_tools: options.custom_tools,
         session_start_event: options.session_start_event,
         loop_guard,
         budget_config,
-        memory_enabled_override,
+        memory_enabled_override: extensions.memory_enabled_override,
         ..Default::default()
     };
     create_agent_session_with_env(session_options, options.services.effective_env).await

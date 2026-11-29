@@ -68,6 +68,7 @@ Options:
                                  Only +name/-name entries add to or remove from the defaults
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable
                                  Applies to all tools, MCP tools included
+  --agents <json|@file>          Define subagent profiles via inline JSON or @file
   --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
   --plan                         Start the session in plan mode (advisory in headless sessions)
   --planning <mode>              Plan mode: off, advisory, approval, or strict

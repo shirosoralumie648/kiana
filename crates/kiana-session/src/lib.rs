@@ -81,6 +81,7 @@ pub mod work_context;
 pub mod work_d0;
 pub mod work_d1;
 pub mod work_d2;
+pub mod work_d3;
 pub mod work_d4;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。

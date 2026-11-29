@@ -43,6 +43,39 @@ impl AgentSession {
         *lock(&self.core.external_permission_handler) = handler;
     }
 
+    /// 读取 CLI `--agents` 注入的子代理定义列表。
+    pub fn cli_agent_definitions(&self) -> Vec<crate::agent_definition::AgentDefinition> {
+        lock(&self.core.cli_agent_definitions).clone()
+    }
+
+    /// 写入 CLI `--agents` 注入的子代理定义列表。
+    pub fn set_cli_agent_definitions(
+        &self,
+        definitions: Vec<crate::agent_definition::AgentDefinition>,
+    ) {
+        *lock(&self.core.cli_agent_definitions) = definitions;
+    }
+
+    /// 读取会话绑定的 IDE 集成运行时句柄。
+    pub fn ide_runtime(&self) -> Option<crate::integrations::ide::IdeRuntimeHandle> {
+        lock(&self.core.ide_runtime).clone()
+    }
+
+    /// 绑定会话级的 IDE 集成运行时句柄（允许先建会话后连接 IDE）。
+    pub fn set_ide_runtime(&self, runtime: Option<crate::integrations::ide::IdeRuntimeHandle>) {
+        *lock(&self.core.ide_runtime) = runtime;
+    }
+
+    /// 读取会话启动时捕获的 `<git_status>` 系统提示快照。
+    pub fn git_status_snapshot(&self) -> Option<String> {
+        lock(&self.core.git_status_snapshot).clone()
+    }
+
+    /// 写入会话启动时捕获的 `<git_status>` 系统提示快照。
+    pub fn set_git_status_snapshot(&self, snapshot: Option<String>) {
+        *lock(&self.core.git_status_snapshot) = snapshot;
+    }
+
     /// `modelRuntime`。
     pub fn model_runtime(&self) -> &ModelRuntime {
         &self.core.model_runtime

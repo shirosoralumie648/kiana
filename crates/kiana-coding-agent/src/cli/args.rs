@@ -189,6 +189,8 @@ pub struct Args {
     pub permission_prompt_tool: Option<String>,
     /// `-o` / `--output-last-message`。
     pub output_last_message: Option<String>,
+    /// `--agents <json|@file>`。
+    pub agents: Option<String>,
     /// `--name` / `-n`。
     pub name: Option<String>,
     /// `--no-session`。
@@ -974,7 +976,7 @@ pub fn parse_args(args: &[String]) -> Args {
                     ),
                     None => push_error(&mut result, "--input-format requires text or stream-json"),
                 },
-                "json-schema" | "permission-prompt-tool" | "output-last-message" => {
+                "json-schema" | "permission-prompt-tool" | "output-last-message" | "agents" => {
                     let (target, missing) = match name {
                         "json-schema" => {
                             (&mut result.json_schema, "--json-schema requires a value")
@@ -983,6 +985,7 @@ pub fn parse_args(args: &[String]) -> Args {
                             &mut result.permission_prompt_tool,
                             "--permission-prompt-tool requires a value",
                         ),
+                        "agents" => (&mut result.agents, "--agents requires a value"),
                         _ => (
                             &mut result.output_last_message,
                             "-o/--output-last-message requires a value",
@@ -1239,6 +1242,7 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
                                  Only +name/-name entries add to or remove from the defaults
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable
                                  Applies to all tools, MCP tools included
+  --agents <json|@file>          Define subagent profiles via inline JSON or @file
   --permission-mode <mode>       Permission mode: read-only, workspace, default, accept-edits, or bypass
   --plan                         Start the session in plan mode (advisory in headless sessions)
   --planning <mode>              Plan mode: off, advisory, approval, or strict

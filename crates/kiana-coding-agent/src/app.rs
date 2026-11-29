@@ -119,8 +119,8 @@ use kiana_session::agent_session_runtime::{
 };
 use kiana_session::agent_session_services::{
     AgentSessionRuntimeDiagnostic, CreateAgentSessionFromServicesOptions,
-    CreateAgentSessionServicesOptions, create_agent_session_from_services_with_memory_override,
-    create_agent_session_services,
+    CreateAgentSessionServicesOptions, SessionRuntimeExtensions,
+    create_agent_session_from_services_with_extensions, create_agent_session_services,
 };
 use kiana_session::sdk::NoTools;
 use kiana_session_core::session_cwd::{
@@ -3096,8 +3096,13 @@ async fn create_runtime_factory(
 
     // 阶段 8：创建会话本身。服务按值交给会话构造入口，
     // 因此先 clone 一份用于返回结果；会话创建失败同样以 `AgentSessionRuntimeError` 上抛。
+    let cli_agent_definitions = match captures.parsed.agents.as_deref() {
+        Some(spec) => kiana_session::agent_definition::parse_cli_agents_spec(spec)
+            .map_err(|error| AgentSessionRuntimeError::Other(error.message))?,
+        None => Vec::new(),
+    };
     let services_for_result = services.clone();
-    let created = create_agent_session_from_services_with_memory_override(
+    let created = create_agent_session_from_services_with_extensions(
         CreateAgentSessionFromServicesOptions {
             services,
             session_manager,
@@ -3114,7 +3119,11 @@ async fn create_runtime_factory(
             budget_overrides: None,
             loop_guard_overrides: None,
         },
-        captures.parsed.memory,
+        SessionRuntimeExtensions {
+            memory_enabled_override: captures.parsed.memory,
+            cli_agent_definitions,
+            ..Default::default()
+        },
     )
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;

@@ -215,6 +215,12 @@ pub struct CreateAgentSessionOptions {
     pub host_only_tool_names: Vec<String>,
     /// 本会话的结构化输出契约，仅保存在内存中。
     pub structured_output_schema: Option<Value>,
+    /// CLI `--agents` 注入的子代理定义（贯穿新建、切换与恢复）。
+    pub cli_agent_definitions: Vec<crate::agent_definition::AgentDefinition>,
+    /// 共享 IDE 集成运行时句柄（允许先建会话后连接 IDE）。
+    pub ide_runtime: Option<crate::integrations::ide::IdeRuntimeHandle>,
+    /// 会话启动时捕获的 `<git_status>` 系统提示快照。
+    pub git_status_snapshot: Option<String>,
     /// 额外注册的自定义工具。
     pub custom_tools: Vec<ToolDefinition>,
     /// 资源加载器；缺省新建 `DefaultResourceLoader` 并 reload。
@@ -340,6 +346,9 @@ pub(crate) async fn create_agent_session_with_env(
         exclude_tools,
         host_only_tool_names,
         structured_output_schema,
+        cli_agent_definitions,
+        ide_runtime,
+        git_status_snapshot,
         custom_tools,
         resource_loader: resource_loader_option,
         session_manager: session_manager_option,
@@ -905,6 +914,15 @@ pub(crate) async fn create_agent_session_with_env(
     };
     let session =
         AgentSession::new_with_env(session_config, Some(effective_env), warn_prebuilt_runtime)?;
+    if !cli_agent_definitions.is_empty() {
+        session.set_cli_agent_definitions(cli_agent_definitions);
+    }
+    if ide_runtime.is_some() {
+        session.set_ide_runtime(ide_runtime);
+    }
+    if git_status_snapshot.is_some() {
+        session.set_git_status_snapshot(git_status_snapshot);
+    }
 
     // I02：会话元数据落盘后移到 AgentSession 构造之后。AgentSession::new 先取 writer
     // lease + execution claim，再做恢复修复；元数据写入不能在 claim 之前发生，否则被

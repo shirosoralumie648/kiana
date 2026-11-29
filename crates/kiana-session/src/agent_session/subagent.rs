@@ -252,10 +252,12 @@ impl AgentSession {
         &self,
         name: &str,
     ) -> Result<crate::agent_definition::AgentDefinition, crate::subagent::SubagentError> {
-        let loader = crate::agent_definition::AgentDefinitionLoader::with_default_roots(
-            &self.core.cwd,
+        let loader = crate::agent_definition::AgentDefinitionLoader::with_configured_roots(
+            std::path::Path::new(&self.core.cwd),
+            &self.settings_manager().agent_dir(),
             self.settings_manager().is_project_trusted(),
-        );
+        )
+        .with_cli_definitions(self.cli_agent_definitions());
         let report = loader.load();
         report.get(name).cloned().ok_or_else(|| {
             let available = report
