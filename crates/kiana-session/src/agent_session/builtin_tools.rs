@@ -7,7 +7,7 @@ use kiana_agent_core::types::{
     AgentToolError, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
 };
 use kiana_config::settings::schema::FindSortSetting;
-use kiana_config::settings::{PlanTracking, ReadOnlyShellSettings};
+use kiana_config::settings::{IdeDiffTool, PlanTracking, ReadOnlyShellSettings};
 use kiana_ext_api::tool_types::{ToolDefinitionExecute, ToolExposure};
 use kiana_ext_api::types::ExtensionToolContextApi;
 use kiana_permissions::ReadOnlyShellConfig;
@@ -15,6 +15,7 @@ use kiana_tools::bash::{
     BashExecOptions, BashExecResult, BashOperationError, BashOperations,
     create_bash_tool_definition,
 };
+use kiana_tools::diff_presenter::{DiffPresentOutcome, DiffPresentRequest, DiffPresenter};
 use kiana_tools::find::{DEFAULT_MAX_SCAN_ENTRIES, FindSortOrder, PathFilter};
 use kiana_tools::index::{
     FindToolOptions, GrepToolOptions, LsToolOptions, LspToolOptions, NotebookEditToolOptions,
@@ -22,6 +23,7 @@ use kiana_tools::index::{
 
 use super::setup::{SHELL_SANDBOX_DISABLED, shell_sandbox_is_disabled};
 use super::*;
+use crate::integrations::ide::{IdeDiffOutcome, IdeDiffRequest, IdeIntegrationError};
 use crate::subagent::task_tool::{TASK_TOOL_NAME, create_task_tool_family};
 
 const TASK_TOOLS_UNAVAILABLE: &str = "planning.task_tools_unavailable";
@@ -38,6 +40,58 @@ impl BashOperations for DisabledSandboxShellOperations {
         let error: Box<dyn std::error::Error + Send + Sync> =
             Box::new(BashOperationError::new(SHELL_SANDBOX_DISABLED));
         Box::pin(std::future::ready(Err(error)))
+    }
+}
+
+struct SessionIdeDiffPresenter {
+    core: Weak<Core>,
+}
+
+#[async_trait::async_trait]
+impl DiffPresenter for SessionIdeDiffPresenter {
+    async fn present(
+        &self,
+        request: DiffPresentRequest,
+        cancel: &CancellationToken,
+    ) -> DiffPresentOutcome {
+        let unavailable = DiffPresentOutcome::Unavailable {
+            fallback_reason: "unavailable",
+        };
+        let Some(core) = self.core.upgrade() else {
+            return unavailable;
+        };
+        if request.read_only
+            || core.settings_manager.get_ide_settings().diff_tool == IdeDiffTool::Native
+        {
+            return unavailable;
+        }
+        let Some(runtime) = lock(&core.ide_runtime).clone() else {
+            return unavailable;
+        };
+        let request = IdeDiffRequest {
+            path: request.path.to_string_lossy().into_owned(),
+            old_content: request.old_content,
+            new_content: request.new_content,
+            read_only: request.read_only,
+        };
+        match runtime.open_diff(request, cancel).await {
+            Ok(IdeDiffOutcome::Accepted { content }) => DiffPresentOutcome::Accepted { content },
+            Ok(IdeDiffOutcome::Rejected) => DiffPresentOutcome::Rejected,
+            Err(IdeIntegrationError::Cancelled) => DiffPresentOutcome::Cancelled,
+            Err(IdeIntegrationError::TimedOut { .. }) => DiffPresentOutcome::Unavailable {
+                fallback_reason: "timeout",
+            },
+            Err(IdeIntegrationError::Transport(_) | IdeIntegrationError::Protocol(_)) => {
+                DiffPresentOutcome::Unavailable {
+                    fallback_reason: "transport",
+                }
+            }
+            Err(
+                IdeIntegrationError::NotConnected
+                | IdeIntegrationError::NoLockfile
+                | IdeIntegrationError::ReadOnlyDiff,
+            ) => unavailable,
+        }
     }
 }
 
@@ -279,6 +333,9 @@ impl Core {
             .as_ref()
             .and_then(LspToolOptions::from_tools_value);
         let path_filter = self.builtin_read_path_filter();
+        let diff_presenter: Arc<dyn DiffPresenter> = Arc::new(SessionIdeDiffPresenter {
+            core: lock(&self.self_ref).clone(),
+        });
         ToolsOptions {
             read: Some(ReadToolOptions {
                 auto_resize_images: self.settings_manager.get_image_auto_resize(),
@@ -288,11 +345,13 @@ impl Core {
             write: Some(WriteToolOptions {
                 read_state: Some(Arc::clone(&read_state)),
                 execution_policy: Some(Arc::clone(&execution_policy)),
+                diff_presenter: Some(Arc::clone(&diff_presenter)),
                 ..Default::default()
             }),
             edit: Some(EditToolOptions {
                 read_state: Some(Arc::clone(&read_state)),
                 execution_policy: Some(Arc::clone(&execution_policy)),
+                diff_presenter: Some(diff_presenter),
                 ..Default::default()
             }),
             notebook_edit: Some(NotebookEditToolOptions {

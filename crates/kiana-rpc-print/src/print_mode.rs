@@ -101,6 +101,10 @@ use kiana_session::agent_session_runtime::{
     AgentSessionRuntime, ForkSessionOptions, ForkSessionResult, NewSessionOptionsInput,
     ReplacedSessionCallback, SessionReplacementResult, SwitchSessionOptions,
 };
+use kiana_session::integrations::commands::{
+    IntegrationCommandOutcome, execute_integration_command, is_integration_command,
+};
+use kiana_session::integrations::git::SystemGitRunner;
 use kiana_session::{AgentSession, AgentSessionEvent, panel_commands};
 use kiana_session_core::session_manager::SessionHeader;
 use tokio_util::sync::CancellationToken;
@@ -988,7 +992,7 @@ impl PrintRun {
 
     pub(crate) async fn invoke(
         &self,
-        text: String,
+        mut text: String,
         images: Option<Vec<ImageContent>>,
         last_message: Option<&mut LastMessageWriter>,
         interrupt: Option<&CancellationToken>,
@@ -1033,6 +1037,52 @@ impl PrintRun {
                 )?;
             }
             return Ok(i32::from(result.is_error()));
+        }
+        if self.mode != PrintOutputMode::Json
+            && text
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.strip_prefix('/'))
+                .is_some_and(is_integration_command)
+        {
+            let cancel = interrupt.cloned().unwrap_or_default();
+            let outcome = execute_integration_command(
+                &session.agent_session(),
+                &text,
+                &SystemGitRunner::default(),
+                &cancel,
+            )
+            .await;
+            if self.shared.signal_triggered.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            match outcome {
+                IntegrationCommandOutcome::Output { text, exit_code } => {
+                    self.last_was_panel.store(true, Ordering::SeqCst);
+                    self.shared.clear_projection_failed();
+                    let interrupted = cancel.is_cancelled() || session.permission_interrupted();
+                    let output = if interrupted { String::new() } else { text };
+                    let mut result = panel_result(session.session_id(), output);
+                    if interrupted || exit_code != 0 {
+                        result.subtype = ResultSubtype::ErrorDuringExecution;
+                    }
+                    if interrupted {
+                        result.stop_reason = Some(ProtocolStopReason::Aborted);
+                    }
+                    if self.mode == PrintOutputMode::JsonResult {
+                        self.io.write_raw(&result.to_json_line());
+                    } else if !interrupted {
+                        if result.is_error() {
+                            self.errors.write_line(&result.result);
+                        } else {
+                            self.io.write_raw(&format!("{}\n", result.result));
+                        }
+                    }
+                    return Ok(if interrupted { 1 } else { exit_code });
+                }
+                IntegrationCommandOutcome::Prompt { text: prompt } => text = prompt,
+                IntegrationCommandOutcome::NotHandled => {}
+            }
         }
 
         let structured = session.structured_output_enabled();

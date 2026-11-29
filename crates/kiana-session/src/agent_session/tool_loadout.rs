@@ -422,6 +422,7 @@ impl Core {
         // `format_skill_definitions_for_prompt` 为空时回退到默认 `format_skills_for_prompt`
         // （老路径仍应用 8000 字符预算/250 字符上限）。
         let mut sections = IndexMap::new();
+        self.update_git_status_section(&mut sections);
         // 有定义时必须走新索引（空字符串表示“全部被 paths/disable-model-invocation
         // 隐藏”），不能回退到旧的 `format_skills_for_prompt` —— 旧格式会忽略 paths。
         let skills = match self.skill_prompt_section(skill_reader_for_tools(&valid)) {
@@ -463,6 +464,21 @@ impl Core {
         self.update_planning_section(&mut options);
         *lock(&self.base_system_prompt_options) = Some(options.clone());
         Some(options)
+    }
+
+    pub(super) fn update_git_status_section(&self, sections: &mut IndexMap<String, String>) {
+        if self
+            .settings_manager
+            .get_git_settings()
+            .status_context
+            .enabled
+            && let Some(snapshot) = lock(&self.git_status_snapshot).clone()
+            && !snapshot.trim().is_empty()
+        {
+            sections.shift_insert(0, "git_status".to_string(), snapshot);
+        } else {
+            sections.shift_remove("git_status");
+        }
     }
 
     /// `_preparePromptAndToolLoadout(options, messages)`。

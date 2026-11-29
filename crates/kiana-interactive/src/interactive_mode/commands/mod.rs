@@ -73,8 +73,13 @@ use std::rc::{Rc, Weak};
 
 use kiana_ai::types::ModelThinkingLevel;
 use kiana_json::js_trim;
+use kiana_session::integrations::commands::{
+    IntegrationCommandOutcome, execute_integration_command, is_integration_command,
+};
+use kiana_session::integrations::git::SystemGitRunner;
 use kiana_tui::layout_node::SharedComponent;
 use kiana_tui::tui::Component;
+use tokio_util::sync::CancellationToken;
 
 use crate::tui_renderer::{SharedComponentProxy, component_address};
 
@@ -1045,6 +1050,46 @@ impl InteractiveMode {
             self.clear_editor();
             return;
         }
+        if text
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.strip_prefix('/'))
+            .is_some_and(is_integration_command)
+        {
+            self.clear_editor();
+            let weak = self.downgrade();
+            let input = text.to_owned();
+            tokio::task::spawn_local(async move {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let session = InteractiveMode { inner }.session();
+                let cancel = CancellationToken::new();
+                let outcome = execute_integration_command(
+                    &session,
+                    &input,
+                    &SystemGitRunner::default(),
+                    &cancel,
+                )
+                .await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let mut mode = InteractiveMode { inner };
+                if mode.session().session_id() != session.session_id() {
+                    return;
+                }
+                match outcome {
+                    IntegrationCommandOutcome::Output { text, exit_code: 0 } => {
+                        mode.show_panel_text(&text);
+                    }
+                    IntegrationCommandOutcome::Output { text, .. } => mode.show_error(&text),
+                    IntegrationCommandOutcome::Prompt { text } => mode.dispatch_prompt(&text),
+                    IntegrationCommandOutcome::NotHandled => mode.dispatch_prompt(&input),
+                }
+            });
+            return;
+        }
         if text == "/memory" || text.starts_with("/memory ") {
             let argument = js_trim(&slice_chars(text, 8)).to_string();
             let mut mode = self.clone();
@@ -1244,6 +1289,10 @@ impl InteractiveMode {
             }
         }
 
+        self.dispatch_prompt(text);
+    }
+
+    fn dispatch_prompt(&mut self, text: &str) {
         // 阶段 3：压缩进行中。扩展命令绕过队列立即 `prompt`（TS 语义），普通文本以 steer
         // 模式入队；压缩结束后由 `flush_compaction_queue` 取走并提交。两条路径都先把原文
         // 加入编辑器历史并清空编辑器。

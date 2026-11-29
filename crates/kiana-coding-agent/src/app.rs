@@ -62,7 +62,7 @@ use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use std::time::Duration;
 
@@ -85,7 +85,8 @@ use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
 use kiana_config::settings::versioning::migrate_to_current;
 use kiana_config::settings::{
-    MigrationFileOutcome, PlanMode, ProfileSelector, SettingsManager, SettingsManagerCreateOptions,
+    IdeSettings, MigrationFileOutcome, PlanMode, ProfileSelector, SettingsManager,
+    SettingsManagerCreateOptions,
 };
 use kiana_config::trust::manager::{ProjectTrustStore, has_trust_requiring_project_resources};
 use kiana_config::trust::project_trust::{
@@ -133,6 +134,10 @@ use kiana_session::agent_session_services::{
     CreateAgentSessionServicesOptions, LoopGuardOverrides, SessionRuntimeExtensions,
     create_agent_session_from_services_with_extensions, create_agent_session_services,
 };
+use kiana_session::integrations::git::{
+    SystemGitRunner, collect_git_status_snapshot, format_git_status_prompt,
+};
+use kiana_session::integrations::ide::IdeIntegration;
 use kiana_session::sdk::NoTools;
 use kiana_session_core::session_cwd::{
     MissingSessionCwdError, format_missing_session_cwd_prompt, get_missing_session_cwd_issue,
@@ -140,6 +145,7 @@ use kiana_session_core::session_cwd::{
 use kiana_session_core::session_manager::{NewSessionOptions, SessionManager};
 use kiana_theme::{init_theme, set_theme_json_validator, stop_theme_watcher, validate_theme_json};
 use kiana_tui::set_capability_overrides;
+use tokio_util::sync::CancellationToken;
 
 use crate::credential_store_factory::build_credential_store;
 use crate::cron::{
@@ -821,6 +827,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     let resolved_theme_paths = resolve_cli_paths(&cwd, parsed.themes.as_deref());
 
     // 28. `createRuntime` 工厂。
+    let ide_runtimes = Arc::new(Mutex::new(HashMap::new()));
     let create_runtime: CreateAgentSessionRuntimeFactory = {
         let parsed = parsed.clone();
         let project_trust_by_cwd = Arc::clone(&project_trust_by_cwd);
@@ -830,6 +837,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         let profile_warning_reported = Arc::new(AtomicBool::new(startup_profile_warning.is_some()));
         let extension_factories = clone_inline_extensions(&extension_factories);
         let output = output.clone();
+        let ide_runtimes = Arc::clone(&ide_runtimes);
         // 工厂闭包捕获扩展工厂（`Arc<dyn Fn(...) -> LocalBoxFuture>`，没有 Send/Sync 超trait）；
         // 与 TS 一样只在同一个 LocalSet 线程上调用，`Arc` 只是 `CreateAgentSessionRuntimeFactory`
         // 的冻结形状（同 kiana-resources DefaultResourceLoader 的 allow）。
@@ -854,6 +862,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                 let resolved_theme_paths = resolved_theme_paths.clone();
                 let structured_output_schema = structured_output_schema.clone();
                 let mcp_permission_session = mcp_permission_session.clone();
+                let ide_runtimes = Arc::clone(&ide_runtimes);
                 Box::pin(async move {
                     create_runtime_factory(
                         factory_options,
@@ -877,6 +886,7 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
                             headless_plan,
                             structured_output_schema,
                             mcp_permission_session,
+                            ide_runtimes,
                         },
                     )
                     .await
@@ -1121,23 +1131,22 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
         None
     };
 
-    // 43. IDE 接线：发现 lockfile → MCP initialize → 推送初始 contextUpdate。
-    //
-    // IDE 是增强能力：没有 IDE 是 `Ok(None)`；连接失败只告警，不阻止会话启动。
-    // `KIANA_IDE=0/false/off` 显式关闭；离线模式跳过（连接是 loopback HTTP）。
-    if !offline_mode && ide_startup_enabled() {
-        match crate::ide::connect_for_workspace(&session_cwd).await {
-            Ok(Some(connection)) => {
-                let context = crate::ide::IdeContext {
-                    trust: settings_manager.is_project_trusted(),
-                    ..Default::default()
-                };
-                if let Err(error) = connection.client.send_context_update(&context).await {
+    // 43. 会话建好后，再用其共享的 IDE 运行时建立连接并推送初始上下文。
+    let ide_runtime = lock_map(&ide_runtimes)
+        .get(&session.session_cwd())
+        .and_then(|(_, runtime)| runtime.upgrade());
+    if !offline_mode && let Some(ide_runtime) = ide_runtime {
+        let cancel = CancellationToken::new();
+        match ide_runtime.auto_connect(&cancel).await {
+            Ok(Some(_)) => {
+                if let Err(error) = ide_runtime
+                    .send_turn_context_update(settings_manager.is_project_trusted(), &cancel)
+                    .await
+                {
                     output.write_line_stderr(&format!(
                         "Warning: failed to send IDE context update: {error}"
                     ));
                 }
-                crate::ide::install_connection(Some(connection));
             }
             Ok(None) => {}
             Err(error) => {
@@ -2689,6 +2698,50 @@ struct CreateRuntimeCaptures {
     headless_plan: bool,
     structured_output_schema: Option<serde_json::Value>,
     mcp_permission_session: Option<McpPermissionSession>,
+    ide_runtimes: IdeRuntimes,
+}
+
+type IdeRuntimes = Arc<Mutex<HashMap<String, (IdeSettings, Weak<crate::ide::IdeRuntime>)>>>;
+
+fn session_ide_runtime(
+    runtimes: &IdeRuntimes,
+    cwd: &str,
+    settings: &IdeSettings,
+) -> Arc<crate::ide::IdeRuntime> {
+    let mut runtimes = lock_map(runtimes);
+    if let Some((previous, runtime)) = runtimes.get(cwd)
+        && previous == settings
+        && let Some(runtime) = runtime.upgrade()
+    {
+        return runtime;
+    }
+    let runtime = Arc::new(crate::ide::IdeRuntime::new(
+        crate::ide::agent_ide_dir(),
+        cwd,
+        settings.clone(),
+    ));
+    runtimes.retain(|_, (_, runtime)| runtime.strong_count() > 0);
+    runtimes.insert(cwd.to_owned(), (settings.clone(), Arc::downgrade(&runtime)));
+    runtime
+}
+
+fn integration_tool_factory(
+    name: &str,
+    build: impl Fn() -> InlineExtension + 'static,
+) -> InlineExtension {
+    // 内置工厂在项目信任确定之后运行，可以读取最终生效的设置。
+    InlineExtension::Named {
+        name: name.to_owned(),
+        factory: Arc::new(move |api| {
+            let InlineExtension::Named { factory, .. } = build() else {
+                unreachable!("integration tools must use a named extension");
+            };
+            factory(api)
+        }),
+        hidden: Some(true),
+        replaceable: None,
+        builtin: Some(true),
+    }
 }
 
 /// TS `createRuntime` 函数体。
@@ -2891,7 +2944,7 @@ async fn create_runtime_factory(
             ) => Err(reason),
         }
     });
-    let extension_factories: Vec<InlineExtension> = captures
+    let mut extension_factories: Vec<InlineExtension> = captures
         .extension_factories
         .into_iter()
         .map(|extension| match &extension {
@@ -2905,6 +2958,35 @@ async fn create_runtime_factory(
             _ => extension,
         })
         .collect();
+    let ide_runtime = Arc::new(OnceLock::new());
+    extension_factories.extend([
+        integration_tool_factory("ide-tools", {
+            let settings_manager = runtime_settings_manager.clone();
+            let runtimes = Arc::clone(&captures.ide_runtimes);
+            let ide_runtime = Arc::clone(&ide_runtime);
+            let cwd = cwd.clone();
+            move || {
+                let settings = settings_manager.get_ide_settings();
+                let runtime =
+                    ide_runtime.get_or_init(|| session_ide_runtime(&runtimes, &cwd, &settings));
+                crate::ide::ide_tools_extension(
+                    runtime.clone(),
+                    settings.diagnostics.enabled,
+                    settings.diagnostics.max_summary_chars,
+                )
+            }
+        }),
+        integration_tool_factory("git-tools", {
+            let settings_manager = runtime_settings_manager.clone();
+            let cwd = PathBuf::from(&cwd);
+            move || {
+                crate::git_tools::git_tools_extension_for_cwd(
+                    cwd.clone(),
+                    &settings_manager.get_git_settings(),
+                )
+            }
+        }),
+    ]);
 
     let credential_settings = runtime_settings_manager.clone();
     let credential_agent_dir = kiana_core::paths::resolve_path(
@@ -3159,6 +3241,40 @@ async fn create_runtime_factory(
         .permission_prompt_tool
         .as_deref()
         .filter(|name| name.starts_with("mcp__"));
+    let ide_runtime = ide_runtime
+        .get_or_init(|| {
+            session_ide_runtime(
+                &captures.ide_runtimes,
+                &cwd,
+                &settings_manager.get_ide_settings(),
+            )
+        })
+        .clone();
+    let git_settings = settings_manager.get_git_settings();
+    let git_status_snapshot = if git_settings.status_context.enabled {
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_millis(100);
+        let runner = SystemGitRunner::default().with_timeout(timeout);
+        let snapshot = tokio::time::timeout(
+            timeout,
+            collect_git_status_snapshot(
+                &runner,
+                Path::new(&cwd),
+                &git_settings.status_context,
+                &cancel,
+            ),
+        )
+        .await;
+        cancel.cancel();
+        snapshot
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .as_ref()
+            .map(format_git_status_prompt)
+    } else {
+        None
+    };
     let created = create_agent_session_from_services_with_extensions(
         CreateAgentSessionFromServicesOptions {
             services,
@@ -3190,7 +3306,8 @@ async fn create_runtime_factory(
             cli_agent_definitions,
             structured_output_schema: captures.structured_output_schema,
             host_only_tool_names: mcp_permission_tool.into_iter().map(str::to_owned).collect(),
-            ..Default::default()
+            ide_runtime: Some(ide_runtime),
+            git_status_snapshot,
         },
     )
     .await
@@ -3991,17 +4108,6 @@ async fn run_daemon_mode(
     }
     handle.abort();
     Ok(0)
-}
-
-/// IDE 启动接线是否启用（`KIANA_IDE=0/false/no/off` 关闭，默认启用）。
-fn ide_startup_enabled() -> bool {
-    match std::env::var("KIANA_IDE") {
-        Ok(value) => {
-            let value = value.trim().to_ascii_lowercase();
-            !matches!(value.as_str(), "0" | "false" | "no" | "off")
-        }
-        Err(_) => true,
-    }
 }
 
 /// 生成 daemon token：优先读 `/dev/urandom`，失败时退回时间 + pid + 进程内计数器。

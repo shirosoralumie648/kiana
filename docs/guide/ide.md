@@ -1,54 +1,45 @@
 # IDE 集成
 
-本页讲什么：kiana 怎样通过 `~/.kiana/ide/*.lock` 发现本机编辑器、建立 MCP Streamable HTTP 连接、发送 `ide/contextUpdate`，以及怎样处理 `ide/diffAccepted` / `ide/diffRejected`。同时说明当前实现只完成了哪些接线、哪些能力还不能用。
+Kiana 通过锁文件发现本机 IDE，并用 MCP Streamable HTTP 连接编辑器插件。
 
 ## 快速开始
 
-前置条件：需要一个**外部 IDE 插件**在 `~/.kiana/ide/` 写入 lockfile，并在 `127.0.0.1:<port>` 上提供 MCP Streamable HTTP 端点。本仓库只包含 kiana 侧的客户端代码，不包含 VS Code / JetBrains 插件。
+外部 IDE 插件需要写入锁文件，并在 `127.0.0.1:<port>/mcp` 提供 MCP Streamable HTTP 端点。Kiana 提供客户端，插件由编辑器侧安装。
 
 ```bash
-# 默认启用：在已打开 IDE 的项目里正常启动
+# 在 IDE 已打开的项目中启动
 kiana
 
-# 关闭 IDE 集成
+# 关闭 IDE 自动连接
 KIANA_IDE=0 kiana
 
-# 自定义 lockfile 目录
+# 指定锁文件目录
 KIANA_IDE_DIR=/path/to/ide-locks kiana
 
-# 离线运行会跳过 IDE 连接
+# 跳过启动时的 IDE 连接
 kiana --offline
 ```
 
-连接是在会话创建之后、进入交互 / print / JSON / RPC / daemon 之前尝试的一次性动作。没有 IDE 时什么也不做；找到但连接失败只打印 warning，不阻止 kiana 启动。
+默认锁文件目录是 agent 目录旁的 `ide/`。agent 目录默认为 `~/.kiana/agent`，因此通常使用 `~/.kiana/ide`。非空的 `KIANA_IDE_DIR` 按原样使用，`~` 由调用方展开。将 `KIANA_IDE` 设为 `0`、`false`、`no` 或 `off` 可关闭自动连接，忽略大小写和首尾空白。两个变量均可在 `kiana --help` 的 Environment Variables 段查看。
 
-## 启动时发生了什么
+启动时找不到候选 IDE 会静默继续。连接或初始上下文推送失败时，CLI 将警告写到 stderr 并继续启动；握手超时由 `ide.initializeTimeoutMs` 控制（默认 `30000 ms`）。
 
-1. 清理 lockfile 目录：删除无法解析、pid 已死、或与当前 workspace 不匹配的 `.lock` 文件。
-2. 发现可连接的 IDE：解析 `.lock`、检查进程存活与 workspace 匹配，按文件 mtime 从新到旧排序，取第一个。
-3. `transport` 为 `ws` 时直接拒绝（未实现 WebSocket 传输）。
-4. 向 `POST http://127.0.0.1:<port>/mcp` 发送 MCP `initialize`（`protocolVersion` 为 `2024-11-05`），随后发送 `notifications/initialized`。
-5. 发送一次 `ide/contextUpdate` 通知，当前只带项目信任状态。
-6. 把连接存入进程级 `OnceLock`，供 `IdeConnection::open_diff` 与通知路由使用。
+## 连接管理
 
-启动时的判断条件：
+`IdeRuntime` 用 `RwLock` 管理可替换的连接。宿主可通过 `SessionRuntimeExtensions` 在连接启动前将运行时句柄注入 `AgentSession`，会话和工具随后使用同一个连接。
 
-| 条件 | 结果 |
+| 命令 | 行为 |
 | --- | --- |
-| `KIANA_IDE` 为 `0` / `false` / `no` / `off`（忽略大小写与首尾空白） | 跳过 |
-| `KIANA_IDE` 为其它值或空字符串 | 启用（默认启用） |
-| `--offline` 或 `KIANA_OFFLINE` 为真 | 跳过 |
-| 没有匹配的 lockfile | 静默跳过 |
-| 找到但连接 / initialize 失败 | stderr 输出 `Warning: failed to connect to IDE: ...`，继续启动 |
-| 连接成功但 `contextUpdate` 发送失败 | stderr 输出 `Warning: failed to send IDE context update: ...`，继续启动 |
+| `/ide status [--json]` | 查看当前连接和发现的锁文件。默认输出文本，`--json` 输出含 `connected`、`autoConnect`、`ide` 和 `discovered` 的 JSON。 |
+| `/ide connect` | 发现并连接 IDE，已有存活连接时复用。找不到候选时返回 `No IDE lockfile found`。 |
+| `/ide disconnect` | 断开连接。重复调用会报告 `already disconnected`。 |
+| `/ide reconnect` | 先断开旧连接，再重新发现并建立连接。IDE 重启或端口变化后可用此命令恢复。 |
 
-`KIANA_IDE` 与 `KIANA_IDE_DIR` **没有**列在 `kiana --help` 的 Environment Variables 段，但可以在 `crates/kiana-coding-agent/src/app.rs` 与 `crates/kiana-coding-agent/src/ide/startup.rs` 中核对。
+`/ide status` 通过 `scan_lockfiles` 只读扫描。它列出可解析的锁文件，包括进程已退出、属于其它工作区、缺少 PID 或传输不受支持的条目。状态查询不会握手、清理文件或显示鉴权令牌。连接失败时可检查锁文件端口、插件监听地址和令牌配置。
 
-## Lockfile 参考
+## 锁文件
 
-默认目录是 agent 目录的同级 `ide/` 子目录；默认 agent 目录为 `~/.kiana/agent`，因此默认是 `~/.kiana/ide`。`KIANA_IDE_DIR` 非空时按原样使用，**不做 `~` 展开**；空串视为未设置。
-
-文件名通常是 `<port>.lock`，例如 `45123.lock`；端口优先取文件名中的数字，文件名不是数字时回退到 JSON 的 `port`。推荐格式（camelCase，与 Claude Code 的 IDE 插件形状兼容）：
+文件名通常为 `<port>.lock`。端口优先取文件名中的数字，其次取 JSON 的 `port`。文件需要有有效的非零端口。
 
 ```json
 {
@@ -64,139 +55,59 @@ kiana --offline
 }
 ```
 
-| 字段 | 类型 | 当前用途 |
-| --- | --- | --- |
-| `workspacePath` | string | 单个 workspace 路径；与 `workspaceFolders` 合并后参与匹配 |
-| `workspaceFolders` | string[] | 打开的 workspace 目录列表 |
-| `port` | number | 文件名不是数字时作为端口回退；文件名优先 |
-| `authToken` | string | 放进 `Authorization: Bearer` 头；不写日志、不进错误文本 |
-| `ppid` | number | 进程存活检查的后备；`pid` 缺失时使用 |
-| `pid` | number | 进程存活检查的首选字段 |
-| `ideName` | string | 解析但当前不参与判断 |
-| `transport` | string | `ws` 会被拒绝；缺省、`http`、`sse` 都按 Streamable HTTP 处理 |
-| `runningInWindows` | bool | 解析但当前不参与判断 |
+- `workspacePath` 和 `workspaceFolders` 都参与工作区匹配。锁文件中的目录可以是会话工作目录本身或其父目录。路径优先使用规范化后的形式。
+- 存活检查优先用 `pid`，缺省时用 `ppid`。Unix 使用 `kill(pid, 0)`，权限不足视作存活。非 Unix 平台保守地将有 PID 的进程视作存活。
+- 旧格式每行一个工作区路径。端口有效时状态扫描仍能列出这类文件，缺少 PID 时跳过连接和清理。
+- 连接候选按锁文件修改时间从新到旧排列，时间相同按路径排序。Kiana 选择首个存活且匹配工作区的候选。`transport` 缺省为 `http`，`ws` 和其它传输会报错。
+- `ideName` 用于状态显示，缺省为 `Unknown IDE`。`runningInWindows` 是兼容字段。
 
-端口与解析规则：
+启动和手动连接路径只清理可解析且 PID 被判定已退出的锁文件。工作区匹配只用于发现和状态显示，因此其它工作区的存活锁文件会保留，其已退出进程的锁文件也可能按 PID 清理。无法解析的文件和缺少 PID 的旧格式文件会保留。扫描和清理跳过作为锁文件条目的符号链接。
 
-- 端口优先取文件名 `45123.lock` 中的数字；文件名不是数字时退回 JSON 的 `port`；两者都没有则视为无效 lockfile。
-- 旧格式（每行一个 workspace 路径，没有 JSON）仍能解析，但因为没有 `pid` / `ppid`，按当前连接条件**不会连接**。
-- 无法解析的 JSON 会尝试按旧格式解析；空文件、无端口、无法解析的文件会被清理。
+## 连接协议
 
-### 可连接条件
-
-1. `pid`（优先）或 `ppid` 对应的进程仍存活。Unix 下使用 `kill(pid, 0)`，`EPERM` 视为存活；非 Unix 平台的 `process_is_alive` 恒为 `true`。
-2. 至少一个 lockfile workspace 与当前 workspace 相同，或当前 workspace 位于该目录之下。路径先做 `canonicalize`，失败时按原样比较。
-3. 多个候选按 mtime 从新到旧排序，只连接第一个。
-
-### 清理行为
-
-启动时会删除以下 `.lock` 文件：
-
-- 无法解析或没有端口；
-- `pid` / `ppid` 已死；
-- 进程活着但 workspace 不匹配；
-- 没有 `pid` 也没有 `ppid`。
-
-清理只删除 `.lock` 文件本身，不跟随符号链接。注意：判定条件包含“workspace 不匹配”，因此多个项目共享默认 `~/.kiana/ide` 时，在项目 A 启动 kiana 可能删除项目 B 正在使用的 lockfile。需要隔离时给每个项目设置不同的 `KIANA_IDE_DIR`。
-
-## 连接与协议参考
-
-| 项 | 值 |
+| 项 | 行为 |
 | --- | --- |
 | 端点 | `POST http://127.0.0.1:<port>/mcp` |
-| 请求头 | `content-type: application/json`；`accept: application/json, text/event-stream`；有 `authToken` 时加 `Authorization: Bearer <token>` |
-| 响应 | `application/json` 或 `text/event-stream`；SSE 中逐条读取 `data:` 行，只接受 id 匹配的响应，其余无 id 消息按服务器通知收集 |
-| `initialize` 超时 | 10 秒 |
-| 通知（`notify`）超时 | 30 秒 |
-| `ide/openDiff` 请求超时 | 300 秒 |
-| 鉴权失败 | HTTP `401` / `403` 映射为 `IDE authorization failed (HTTP <status>)` |
-| 其它非 2xx | `IDE returned HTTP <status>` |
+| 请求头 | `content-type: application/json`、`accept: application/json, text/event-stream`。有 `authToken` 时发送 `Authorization: Bearer <token>`。 |
+| 握手 | 发送 MCP `initialize`，声明 `protocolVersion: "2024-11-05"`，随后发送 `notifications/initialized`。 |
+| 握手超时 | 运行时使用 `ide.initializeTimeoutMs`，默认 `30000 ms`，可设为 `10000` 等正整数毫秒值。 |
+| 响应和通知 | 接受 JSON 或 SSE。SSE 响应按请求 ID 匹配，收到的无 ID 消息交给通知路由。 |
+| 请求失败 | HTTP `401` 或 `403` 报鉴权失败。其它非 2xx 状态报告 HTTP 状态码。 |
 
-`initialize` 是幂等的：同一客户端只成功发送一次。`notify` 接受 2xx（含 `202`）。
+### 逐轮上下文
 
-## `contextUpdate`
+启用 `ide.contextSharing.enabled` 并连接 IDE 后，WP20 会话接入点在每个用户回合通过 `user_prompt_submit_hook` 之后、请求模型之前发送 `ide/contextUpdate`。通知失败时回合继续。
 
-方法名是 `ide/contextUpdate`，是一条 JSON-RPC 通知（没有 id）。payload 字段：
+插件可以用 `selection_changed` 或 `ide/selection_changed` 更新缓存。通知可带 `filePath` 和 `selection`。收到文件路径后，该路径移到最近使用列表首位，重复路径合并，最多保留 10 个。逐轮更新包含路径形式的 `openFiles`、可用时的 `currentFile` 和 `selection`，以及项目的 `trust` 状态。每个打开文件仅发送 `{path}`。选区的 `start` 和 `end` 使用从 0 开始的行号和 UTF-16 列号。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `openFiles` | array | 最多 10 个打开的文件；元素为 `{path, content?, languageId?}` |
-| `currentFile` | string? | 当前文件绝对路径 |
-| `cursor` | object? | `{line, character}`，0 起始；`character` 按 UTF-16 code unit 计 |
-| `selection` | object? | `{start, end}`，结构同 `cursor` |
-| `trust` | bool | 当前项目是否被信任 |
-| `truncated` | bool | 是否发生了文件数或字节数裁剪 |
+上下文 JSON 上限是 16 KiB。超限时裁剪列表或路径并设置 `truncated: true`。
 
-上限与裁剪：
+### 写入前确认差异
 
-- 最多 10 个文件；JSON 编码后最多 16 KiB（`MAX_CONTEXT_FILES = 10`、`MAX_CONTEXT_BYTES = 16384`）。
-- 超限时先按 UTF-8 边界截断文件内容，仍超限则从尾部丢弃文件，并把 `truncated` 置为 `true`。
-- 极端情况下（例如 `currentFile` 自身超长）会清空 `openFiles`，并把 `currentFile` 截到 1024 字节。
+`edit` 和 `write` 支持在权限检查通过后、写盘前调用宿主注入的 `DiffPresenter`。`ide.diffTool: "auto"` 允许运行时发送 `ide/openDiff`，请求带 `id`、`path`、`oldContent`、`newContent` 和 `readOnly`。`"native"` 使用常规写入流程。`apply_patch` 不调用 `openDiff`。
 
-当前实现只在启动时发送**一次** `contextUpdate`，且 `IdeContext` 只设置了 `trust`，所以实际 payload 形如：
+- IDE 可直接接受或拒绝，也可以通过 `ide/diffAccepted` 或 `ide/diffRejected` 通知按 ID 确认。接受时写入用户确认的内容。直接接受的响应若省略 `content`，则写入原提案。
+- 用户拒绝或取消时，工具停止写入并保留磁盘文件。请求和等待确认共用 300 秒上限。
+- 未连接时沿用常规权限和写入流程。超时或传输、协议错误时也走常规写入流程，并在工具结果的 `details.diffFallback` 中记录 `timeout` 或 `transport`。
 
-```json
-{"openFiles":[],"trust":true,"truncated":false}
-```
+### 诊断
 
-没有编辑器的打开/切换事件源，也没有周期性推送；编辑器状态不会持续同步给 kiana。
+宿主接入诊断扩展后，`ide.diagnostics.enabled` 控制 `ide_diagnostics` 的注册。工具通过 `ide/getDiagnostics` 查询诊断，可传 `uri` 限定单个文件，省略时查询全部。结果在 `details.files` 保留结构化数据。文本摘要最多列 20 个文件，字符上限取 `ide.diagnostics.maxSummaryChars` 和 4000 中的较小值。IDE 未连接、超时或响应格式不正确时返回工具错误。
 
-## `openDiff` 与 diff 通知
+## 设置
 
-`ide/openDiff` 请求字段：
-
-```json
-{
-  "id": "diff-1",
-  "path": "/repo/a.rs",
-  "oldContent": "...",
-  "newContent": "...",
-  "readOnly": false
-}
-```
-
-| 阶段 | 行为 |
-| --- | --- |
-| `readOnly: true` | 立即返回 `IdeError::ReadOnlyDiff`，**不发送任何请求**、不写文件 |
-| 发送请求 | 以 300 秒超时请求 `ide/openDiff` |
-| 立即结算 | 响应为 `{accepted:true, content?}` 时接受，缺 `content` 时使用 `newContent`；`{accepted:false}` 或 `{rejected:true}` 时拒绝 |
-| 等待通知 | `{pending:true}`、`{}`、`null` 都表示继续等待；最多再等 300 秒 |
-| 接受通知 | `ide/diffAccepted`，参数 `{id, content}`；`content` 是用户在 IDE 中最终确认的内容 |
-| 拒绝通知 | `ide/diffRejected`，参数 `{id}` |
-| 超时 / 传输失败 | 注销等待项并返回错误，不会留下悬挂条目 |
-
-通知路由由 `route_ide_notification` 完成，并在建立连接时通过 `HttpIdeTransport::with_notification_sink` 挂到传输上。通知从同一次 MCP 请求的 SSE 响应体中收集；当前没有单独的常驻通知连接。
-
-**当前实现限制：`IdeConnection::open_diff` 没有生产调用点。** diff broker、`ide/openDiff` 请求、`diffAccepted` / `diffRejected` 路由和超时都已实现并有单元测试，但没有任何内置工具或 TUI 路径会调用它。因此当前编辑仍然通过 `edit` / `write` / `bash` 等工具完成，不会弹出 IDE 的 diff 视图。`IdeConnection::open_diff` 目前只对嵌入方或测试可用。
-
-## 限制与排查
-
-- **只在启动时连接一次。** IDE 重启、端口变化或 lockfile 更新后不会自动重连；需要重启 kiana。
-- **没有持续上下文推送。** `contextUpdate` 只在启动时发一次，且不带打开文件；编辑器不会把光标、选区或文件内容持续同步给 kiana。
-- **`openDiff` 未接入工具。** 见上一节；不要期待编辑文件时自动出现 IDE diff。
-- **WebSocket 传输未实现。** lockfile 的 `transport` 为 `ws` 时返回 `IDE lockfile requests WebSocket transport, which is not implemented; use HTTP transport or no IDE`，应用只打印 warning，不连接。
-- **没有 pid 的 lockfile 不会连接。** 旧格式解析后也会因为没有 `pid` / `ppid` 而无法通过存活检查。
-- **清理会删除其它 workspace 的 live lockfile。** 多项目共享默认目录时尤其明显；用 `KIANA_IDE_DIR` 按项目隔离。
-- **实际启动会话时都会尝试连接。** 交互、`--print`、`--mode json/rpc`、`--serve` 都会在启动时尝试一次（`--help`、`--list-models`、`--export` 在此之前返回）；CI 或无 IDE 环境建议设置 `KIANA_IDE=0`，避免 lockfile 存在但服务不可达时最多等待 10 秒的 `initialize` 超时。
-- **没有 settings 键。** IDE 集成只能通过 `KIANA_IDE` / `KIANA_IDE_DIR` 控制，二者都不在 `kiana --help` 中。
-- **loopback HTTP，没有 TLS。** `authToken` 只通过请求头传输；不要把它写入日志或错误信息。
-- **当前验证范围是 Linux x86_64。** 非 Unix 平台的进程存活检查恒为真，行为未实测。
-
-排查表：
-
-| 现象 | 可能原因 | 处理 |
-| --- | --- | --- |
-| 完全没有连接日志 | `KIANA_IDE` 为假值、处于 offline、没有 `.lock`、或 lockfile 条件不满足 | 检查环境变量与 `~/.kiana/ide`（或 `KIANA_IDE_DIR`） |
-| `Warning: failed to connect to IDE` | IDE 服务未启动、端口错误、token 错误、`initialize` 超时 | 确认 IDE 插件监听 `127.0.0.1:<port>/mcp`，并重启 kiana |
-| 提示 WebSocket transport 未实现 | lockfile `transport` 为 `ws` | 改用 HTTP 传输的插件，或禁用 IDE 集成 |
-| 启动变慢 | lockfile 匹配但服务不可达，`initialize` 等满 10 秒 | 修复 IDE 服务，或设置 `KIANA_IDE=0` |
-| 没有 diff 弹窗 | 当前没有工具调用 `openDiff` | 使用 `edit` / `write` 工具，或等待后续接线 |
-| 其它项目的 IDE 失联 | 启动清理删除了 workspace 不匹配的 lockfile | 为每个项目设置独立的 `KIANA_IDE_DIR` |
+| JSON 键 | 类型 | 默认值 | 用途 |
+| --- | --- | --- | --- |
+| `ide.autoConnect` | 布尔值 | `true` | 控制运行时自动连接。环境变量可关闭自动连接，手动连接由命令触发。 |
+| `ide.initializeTimeoutMs` | 正整数 | `30000` | MCP 握手超时，单位为毫秒。 |
+| `ide.diffTool` | 字符串 | `"auto"` | `"auto"` 使用可用的 IDE 差异确认，`"native"` 走常规写入流程。 |
+| `ide.contextSharing.enabled` | 布尔值 | `true` | 控制逐轮上下文推送。 |
+| `ide.diagnostics.enabled` | 布尔值 | `true` | 控制宿主诊断工具的注册。 |
+| `ide.diagnostics.maxSummaryChars` | 正整数 | `4000` | 文本摘要的字符上限，运行时最高取 4000。 |
 
 ## 相关页面
 
-- [CLI 参考](cli.md)：`--offline` 与运行模式。
-- [设置（settings）](settings.md)：项目信任与设置分层。
-- [权限与审批](permissions.md)：`trust` 与工具审批的关系。
-- [内置工具](tools.md)：当前实际使用的文件编辑工具。
-- [无头模式](headless.md)：在 CI 中关闭 IDE 与其它启动期动作。
+- [IDE、Git 与审查集成](integrations.md)
+- [CLI 参考](cli.md)
+- [设置](settings.md)
+- [权限与审批](permissions.md)

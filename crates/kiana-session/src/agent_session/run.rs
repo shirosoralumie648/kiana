@@ -4,6 +4,38 @@
 use super::*;
 use kiana_agent_core::types::{PrepareRequestContext, PrepareRequestFn};
 
+use crate::integrations::ide::{IdeIntegrationError, IdeRuntimeHandle};
+
+// Agent 的取消令牌在模型运行开始时才创建。这里登记仍在提交阶段的 IDE 回合。
+static PENDING_IDE_TURNS: Mutex<Vec<(Weak<Core>, Arc<CancellationToken>)>> = Mutex::new(Vec::new());
+const PROMPT_CANCELLED: &str = "Prompt submission was cancelled";
+
+struct IdeTurnCancellation(Arc<CancellationToken>);
+
+impl IdeTurnCancellation {
+    fn new(core: &Core) -> Self {
+        let token = Arc::new(core.config_watch_cancel.child_token());
+        let weak_core = lock(&core.self_ref).clone();
+        lock(&PENDING_IDE_TURNS).push((weak_core, Arc::clone(&token)));
+        Self(token)
+    }
+}
+
+impl Drop for IdeTurnCancellation {
+    fn drop(&mut self) {
+        lock(&PENDING_IDE_TURNS).retain(|(_, token)| !Arc::ptr_eq(token, &self.0));
+    }
+}
+
+struct IdeContextUpdate<'a>(&'a Core);
+
+impl Drop for IdeContextUpdate<'_> {
+    fn drop(&mut self) {
+        self.0.is_agent_run_active.store(false, Ordering::SeqCst);
+        self.0.resolve_idle_wait_if_idle();
+    }
+}
+
 struct RewakePause<'a>(&'a HookRuntime);
 
 impl Drop for RewakePause<'_> {
@@ -69,6 +101,8 @@ impl Core {
             return Err(AgentSessionError::CompactionInProgress);
         }
         let streaming = self.is_agent_run_active.load(Ordering::SeqCst);
+        let mut ide_cancel = (!streaming && self.turn_context_runtime().is_some())
+            .then(|| IdeTurnCancellation::new(self));
         let Some((current_text, current_images)) = self
             .run_input_handlers(
                 text,
@@ -129,6 +163,12 @@ impl Core {
         if deliver_while_streaming {
             return self.queue_streaming_prompt(expanded, current_images, &options);
         }
+        if ide_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.0.is_cancelled())
+        {
+            return Err(AgentSessionError::other(PROMPT_CANCELLED));
+        }
         // P2：Work-enabled 但无焦点必须在任何持久化/压缩/provider 请求之前失败。
         self.refresh_work_scope().await;
         ensure_replay_session()?;
@@ -167,6 +207,37 @@ impl Core {
         if replay_session_id.is_some() && self.is_streaming_active() {
             return self.queue_streaming_prompt(expanded, current_images, &options);
         }
+        if let Some(runtime) = self.turn_context_runtime() {
+            let cancel = &ide_cancel
+                .get_or_insert_with(|| IdeTurnCancellation::new(self))
+                .0;
+            if cancel.is_cancelled() {
+                return Err(AgentSessionError::other(PROMPT_CANCELLED));
+            }
+            // 等待 IDE 时也允许交互入口中止本轮，并按流式规则处理并发输入。
+            if self.is_agent_run_active.swap(true, Ordering::SeqCst) {
+                return self.queue_streaming_prompt(expanded, current_images, &options);
+            }
+            let _update = IdeContextUpdate(self);
+            let trust = self.settings_manager.is_project_trusted();
+            let update = tokio::select! {
+                biased;
+                result = runtime.send_turn_context_update(trust, cancel) => result,
+                () = cancel.cancelled() => return Err(AgentSessionError::other(PROMPT_CANCELLED)),
+            };
+            if cancel.is_cancelled() || matches!(update, Err(IdeIntegrationError::Cancelled)) {
+                return Err(AgentSessionError::other(PROMPT_CANCELLED));
+            }
+            // IDE 运行时自行记录连接错误，断开或更新失败时继续提交回合。
+            ensure_replay_session()?;
+        }
+        if ide_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.0.is_cancelled())
+        {
+            return Err(AgentSessionError::other(PROMPT_CANCELLED));
+        }
+        drop(ide_cancel);
         let on_started: Option<Arc<dyn Fn() + Send + Sync>> = preflight.map(|preflight| {
             Arc::new(move || preflight(PromptDisposition::Started)) as Arc<dyn Fn() + Send + Sync>
         });
@@ -178,6 +249,19 @@ impl Core {
             on_started,
         )
         .await
+    }
+
+    fn turn_context_runtime(&self) -> Option<IdeRuntimeHandle> {
+        if self
+            .settings_manager
+            .get_ide_settings()
+            .context_sharing
+            .enabled
+        {
+            lock(&self.ide_runtime).clone()
+        } else {
+            None
+        }
     }
 
     fn bind_async_hook_dispatch(&self) {
@@ -379,12 +463,19 @@ impl Core {
         if let Some(last_assistant) = last_assistant {
             self.check_compaction(&last_assistant, false).await?;
         }
-        let selected_before = lock(&self.base_system_prompt_options)
-            .clone()
-            .map(|options| options.selected_tools)
+        let base = {
+            let mut base = lock(&self.base_system_prompt_options);
+            if let Some(options) = base.as_mut() {
+                // SDK 在构造会话之后绑定启动快照，首次请求需要同步缓存的提示词。
+                self.update_git_status_section(&mut options.sections);
+            }
+            base.clone()
+        };
+        let selected_before = base
+            .as_ref()
+            .map(|options| options.selected_tools.clone())
             .unwrap_or_default();
-        let base_options = lock(&self.base_system_prompt_options)
-            .clone()
+        let base_options = base
             .as_ref()
             .map(normalized_to_build_options)
             .unwrap_or_else(|| BuildSystemPromptOptions {
@@ -746,6 +837,11 @@ impl Core {
     }
 
     pub(super) fn request_abort(&self) {
+        for (core, token) in lock(&PENDING_IDE_TURNS).iter() {
+            if std::ptr::eq(core.as_ptr(), self) {
+                token.cancel();
+            }
+        }
         self.cancel_async_hooks();
         if self.is_agent_run_active.load(Ordering::SeqCst) {
             self.agent_run_abort_requested.store(true, Ordering::SeqCst);

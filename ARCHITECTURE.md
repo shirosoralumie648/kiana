@@ -611,6 +611,27 @@ mcp 5/1,601、env 6/1,142、evals 6/815、telemetry 6/768）。移植规则：
 - **模型回退**。`fallbackModels` 在当前运行回合内按声明顺序尝试，连续 3 次过载后选择下一可认证的候选，跳过重复和不可用项。会话下一回合从用户选择的模型开始。Durable generation 复用同一回退策略、过载判定和切换事件。两条路径向回退模型发送请求前从请求副本移除原模型的 thinking 块（含签名或 redacted 内容），保留历史消息。
 - **Fast mode**。`kiana-ai::api::fast_mode::FastModeRuntime` 表达 `Off`、`On`、`Cooldown` 三态，拒绝不支持 fast 的模型。其 429 策略在 `retry-after` 小于 20 秒时保持 fast 重试，否则进入至少 10 分钟的冷却，缺少时长时默认 30 分钟。收到 400 且消息含 `Fast mode is not enabled` 时，状态机会将本会话标为账号不可用。WP18 规定 529 交由模型回退处理。会话层 `agent_session/fast_mode.rs` 已接入 429/400/529 策略与请求注入，交互模式通过 `/fast` 暴露三态查询与切换。
 
+### 4.14 IDE、Git 与审查集成
+
+- **IDE 生命周期**。`kiana-coding-agent` 的 `IdeRuntime` 持有 `tokio::sync::RwLock<Option<IdeConnection>>`，
+  同时实现 `kiana-session::integrations::ide::IdeIntegration` 和 `kiana-tools` 的 `DiffPresenter`。
+  宿主在启动连接前，经 `SessionRuntimeExtensions` 将共享句柄注入 `AgentSession`，会话只依赖
+  `IdeRuntimeHandle` 抽象。连接可在会话存续期间替换。`/ide status` 使用独立的只读扫描。
+- **线协议与落盘 JSON**。IDE 出站 JSON-RPC 信封、上下文、差异和诊断请求统一由 `kiana-json` 编码，
+  上下文上限按同一编码计算字节数。`/ide status --json`、手动审查和 worktree ownership 记录也使用
+  `kiana-json` 的键序与数字规范化，保证同一输入的输出字节稳定。
+- **Git 子进程**。`kiana-session::integrations::git` 的共享 `GitRunner` 按 argv 启动进程，
+  移除可重定向仓库、索引或 pathspec 解释的 Git 环境变量，固定 `GIT_OPTIONAL_LOCKS=0`、
+  `GIT_TERMINAL_PROMPT=0`、`GIT_PAGER=cat` 和 `LC_ALL=C`，并关闭标准输入。Unix 端使用独立进程组，
+  超时或取消时终止进程组并回收子进程。默认超时为 5 秒，stdout 和 stderr 分别施加字节上限，
+  各自最高 8 MiB，diff 默认 100 KiB。
+- **命令与持久化**。`kiana-session` 提供 TUI 和文本 Print 共用的集成命令路由。结果为
+  `IntegrationCommandOutcome::{Output, Prompt, NotHandled}`，分别交给宿主展示并处理退出码、
+  提交到正常会话输入路径或继续分发。TUI（`kiana-interactive`）与文本/单结果 Print（`kiana-rpc-print`）均已接入该分发入口。手动 `review.json` v1 保存在会话工作目录的
+  `.kiana/reviews/<session-key>/manual/<review-id>/`，独立于 Work 阶段审查与其 gate 读取路径。
+  主会话 worktree 由主仓库 `.kiana/worktrees/ownership/<name>.json` 的记录界定，读取时校验
+  仓库和路径归属。两类记录均在状态目录内原子写入，并拒绝状态路径中的符号链接。
+
 ---
 
 ## 5. 每个 crate 的模块树
