@@ -304,6 +304,7 @@ async fn workspace_write_file_tool_rejects_writes_outside_the_workspace() {
             execution_policy: Some(Arc::clone(&policy)),
             read_state: Some(Arc::new(ReadStateRegistry::new())),
             operations: None,
+            ..Default::default()
         }),
     );
     let target = outside.path().join("escaped.txt");

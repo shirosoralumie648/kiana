@@ -1,7 +1,7 @@
 //! `core/slash-commands.ts` 的公开 API 测试（TS 无对应测试文件，按 `ARCHITECTURE.md` §4.8 第 9 条新写）。
 //!
-//! `tests/fixtures/builtin_slash_commands.json` 固定全部 30 项的名称、描述、参数提示与顺序，
-//! 包括 TS 参考实现的 24 项和 `config`、`doctor`、`diff`、`plan`、`memory`、`fast` 六个原生命令。
+//! `tests/fixtures/builtin_slash_commands.json` 固定全部 36 项的名称、描述、参数提示与顺序，
+//! 包括 TS 参考实现的 24 项、`config`、`doctor`、`diff`、`plan`、`memory`、`fast` 和六个 WP20 集成命令。
 //!
 //! TS: `packages/coding-agent/src/core/slash-commands.ts`。
 
@@ -20,7 +20,7 @@ fn builtin_table_matches_the_ts_golden_fixture() {
     let expected: Vec<BuiltinSlashCommand> =
         Vec::deserialize(kiana_json::parse(FIXTURE).expect("fixture JSON"))
             .expect("fixture is a BuiltinSlashCommand array");
-    assert_eq!(expected.len(), 30);
+    assert_eq!(expected.len(), 36);
     assert_eq!(&*BUILTIN_SLASH_COMMANDS, &expected);
     assert_eq!(builtin_slash_commands(), expected.as_slice());
 }
@@ -29,7 +29,7 @@ fn builtin_table_matches_the_ts_golden_fixture() {
 fn serialization_round_trips_the_fixture() {
     let fixture: serde_json::Value = kiana_json::parse(FIXTURE).expect("fixture");
     let serialized = serde_json::to_value(&*BUILTIN_SLASH_COMMANDS).expect("serialize");
-    assert_eq!(serialized.as_array().expect("array of commands").len(), 30);
+    assert_eq!(serialized.as_array().expect("array of commands").len(), 36);
     assert_eq!(serialized, fixture);
 }
 

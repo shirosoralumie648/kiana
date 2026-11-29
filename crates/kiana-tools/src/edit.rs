@@ -61,6 +61,7 @@ use kiana_sandbox::ExecutionPolicy;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
+use crate::diff_presenter::{DiffPresentRequest, DiffPresenter, confirm_diff};
 use crate::edit_diff::{decode_utf8, detect_line_ending, normalize_to_lf, restore_line_endings};
 use crate::file_mutation_queue::try_with_file_mutation_queue;
 use crate::index::multi_edit::{
@@ -175,6 +176,8 @@ pub struct EditToolOptions {
     pub execution_policy: Option<Arc<ExecutionPolicy>>,
     /// 读记录表。`None` 时使用进程级共享实例（与 read 工具一致）。
     pub read_state: Option<Arc<ReadStateRegistry>>,
+    /// 可选的写盘前差异确认。
+    pub diff_presenter: Option<Arc<dyn DiffPresenter>>,
 }
 
 impl std::fmt::Debug for EditToolOptions {
@@ -184,6 +187,7 @@ impl std::fmt::Debug for EditToolOptions {
             .field("operations", &self.operations.is_some())
             .field("execution_policy", &self.execution_policy.is_some())
             .field("read_state", &self.read_state.is_some())
+            .field("diff_presenter", &self.diff_presenter.is_some())
             .finish()
     }
 }
@@ -377,6 +381,7 @@ struct EditExecute {
     execution_policy: Option<Arc<ExecutionPolicy>>,
     /// 读记录表；与 read 工具共享。
     read_state: Arc<ReadStateRegistry>,
+    diff_presenter: Option<Arc<dyn DiffPresenter>>,
 }
 
 /// 统一执行策略 + realpath 归一。返回后续读写使用的真实路径。
@@ -553,6 +558,36 @@ impl ToolDefinitionExecute for EditExecute {
                     split.bom,
                     restore_line_endings(&plan.new_content, original_ending)
                 );
+                let (final_content, fallback) = if let Some(presenter) = &self.diff_presenter {
+                    let result = confirm_diff(
+                        presenter.as_ref(),
+                        DiffPresentRequest {
+                            path: real_path.clone(),
+                            old_content: raw_content,
+                            new_content: final_content,
+                            read_only: false,
+                        },
+                        signal,
+                    )
+                    .await?;
+                    throw_if_aborted()?;
+                    // 等待用户期间，外部程序可能已改写文件或替换路径。
+                    let current_path = resolve_edit_target(&policy, &absolute_path)?;
+                    let current = check_edit_gate(&self.read_state, &current_path, &path)?;
+                    if real_path != current_path
+                        || record.as_ref().map(|record| record.content_hash)
+                            != current.as_ref().map(|record| record.content_hash)
+                    {
+                        return Err(multi_edit_error(MultiEditError::FileChanged {
+                            path: path.clone(),
+                            reason: "file changed while waiting for IDE diff confirmation"
+                                .to_string(),
+                        }));
+                    }
+                    result
+                } else {
+                    (final_content, None)
+                };
                 // 写入错误原样透传；写到一半失败时文件可能已被部分覆盖（没有回滚）。
                 self.operations
                     .write_file(&real_path, &final_content)
@@ -570,9 +605,28 @@ impl ToolDefinitionExecute for EditExecute {
                 // `details` 在旧的 diff/patch/firstChangedLine 之后追加策略与逐 edit
                 // 产物；额外字段对旧渲染器是前向兼容的（它只按名读取已知字段）。
                 let mut details = serde_json::Map::new();
-                details.insert("diff".to_string(), JsonValue::String(plan.diff.clone()));
-                details.insert("patch".to_string(), JsonValue::String(plan.patch.clone()));
-                if let Some(first_changed_line) = plan.first_changed_line {
+                let (diff, patch, first_changed_line) = if self.diff_presenter.is_some() {
+                    let final_text = normalize_to_lf(&split_bom(&final_content).text);
+                    if final_text == plan.new_content {
+                        (plan.diff, plan.patch, plan.first_changed_line)
+                    } else {
+                        let diff = crate::edit_diff::generate_diff_string(
+                            &normalized_content,
+                            &final_text,
+                        );
+                        let patch = crate::edit_diff::generate_unified_patch(
+                            &path,
+                            &normalized_content,
+                            &final_text,
+                        );
+                        (diff.diff, patch, diff.first_changed_line)
+                    }
+                } else {
+                    (plan.diff, plan.patch, plan.first_changed_line)
+                };
+                details.insert("diff".to_string(), JsonValue::String(diff));
+                details.insert("patch".to_string(), JsonValue::String(patch));
+                if let Some(first_changed_line) = first_changed_line {
                     details.insert(
                         "firstChangedLine".to_string(),
                         JsonValue::Number(serde_json::Number::from(first_changed_line)),
@@ -655,6 +709,13 @@ impl ToolDefinitionExecute for EditExecute {
                     JsonValue::Number(serde_json::Number::from(plan.edits.len() as u64)),
                 );
 
+                if let Some(reason) = fallback {
+                    details.insert(
+                        "diffFallback".to_string(),
+                        JsonValue::String(reason.to_string()),
+                    );
+                }
+
                 Ok(AgentToolResult {
                     content: vec![UserContentBlock::Text(TextContent {
                         kind_text: TextKind::Text,
@@ -721,6 +782,7 @@ pub fn create_edit_tool_definition(
                 .unwrap_or_else(|| Arc::new(LocalEditOperations)),
             execution_policy: options.execution_policy,
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
+            diff_presenter: options.diff_presenter,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

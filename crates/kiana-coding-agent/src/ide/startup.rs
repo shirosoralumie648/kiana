@@ -19,56 +19,68 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use kiana_config::settings::IdeSettings;
 use serde_json::Value;
 
-use crate::ide::lockfile::{DiscoveredIde, cleanup_stale_locks, discover_ides};
-use crate::ide::protocol::{
-    DiffBroker, DiffOutcome, DiffRequest, HttpIdeTransport, IdeError, McpIdeClient,
-};
-use crate::web::ReqwestWebTransport;
+use super::lockfile::{cleanup_stale_locks, discover_ides};
+use super::protocol::{DiffBroker, IdeError};
+pub use super::runtime::IdeConnection;
+use super::runtime::{HttpIdeConnector, IdeRuntime, establish_connection};
 
-/// 进程级 diff broker：`openDiff` 的等待端与 SSE 通知接收端共用同一份登记表。
-static DIFF_BROKER: OnceLock<DiffBroker> = OnceLock::new();
+static DIFF_BROKER: OnceLock<Arc<DiffBroker>> = OnceLock::new();
+static RUNTIME: OnceLock<Arc<IdeRuntime>> = OnceLock::new();
 
-/// 启动时发现并初始化的 IDE 连接（没有 IDE 时保持 `None`）。
-static CONNECTION: OnceLock<Option<IdeConnection>> = OnceLock::new();
+fn diff_broker() -> &'static Arc<DiffBroker> {
+    DIFF_BROKER.get_or_init(Arc::default)
+}
 
-/// 进程级 diff broker。
+/// 旧启动接线与差异通知处理器共用的 broker。
 pub fn global_diff_broker() -> &'static DiffBroker {
-    DIFF_BROKER.get_or_init(DiffBroker::new)
+    diff_broker()
 }
 
-/// 记录启动时建立的连接（只写一次；重复调用忽略）。
+/// 进程级运行时；会话可以在启动连接之前获取句柄。
+pub fn global_ide_runtime(cwd: &Path) -> Arc<IdeRuntime> {
+    RUNTIME
+        .get_or_init(|| {
+            Arc::new(
+                IdeRuntime::new(agent_ide_dir(), cwd, IdeSettings::default())
+                    .with_legacy_broker(diff_broker().clone()),
+            )
+        })
+        .clone()
+}
+
+/// 兼容旧启动入口，将初始连接交给可变运行时。
 pub fn install_connection(connection: Option<IdeConnection>) {
-    let _ = CONNECTION.set(connection);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let runtime = global_ide_runtime(&cwd);
+    if let Err(connection) = runtime.try_install(connection) {
+        // 启动时通常没有其他调用；竞争时在生命周期锁下安装。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { runtime.install(connection).await });
+        } else {
+            let executor = tokio::runtime::Builder::new_current_thread().build();
+            if let Ok(executor) = executor {
+                executor.block_on(runtime.install(connection));
+            }
+        }
+    }
 }
 
-/// 读取启动时建立的连接。
-pub fn global_connection() -> Option<&'static IdeConnection> {
-    CONNECTION.get().and_then(Option::as_ref)
+/// 兼容旧的同步查询入口，返回当前连接的共享句柄。
+pub fn global_connection() -> Option<IdeConnection> {
+    RUNTIME.get()?.try_connection()
 }
 
-/// 把 MCP 服务器通知路由到 [`global_diff_broker`]；返回是否有等待者被结算。
+/// 将旧入口收到的通知交给当前连接。
 pub fn route_ide_notification(method: &str, params: &Value) -> bool {
     match method {
-        "ide/diffAccepted" => {
-            let Some(id) = params.get("id").and_then(Value::as_str) else {
-                return false;
-            };
-            let content = params
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            global_diff_broker().resolve_accepted(id, content)
-        }
-        "ide/diffRejected" => {
-            let Some(id) = params.get("id").and_then(Value::as_str) else {
-                return false;
-            };
-            global_diff_broker().resolve_rejected(id)
-        }
-        _ => false,
+        "selection_changed" | "ide/selection_changed" => global_connection()
+            .is_some_and(|connection| connection.route_notification(method, params)),
+        _ => global_diff_broker().route_notification(method, params),
     }
 }
 
@@ -85,76 +97,36 @@ pub fn agent_ide_dir() -> PathBuf {
         .join("ide")
 }
 
-/// 一个已初始化的 IDE 连接。
-pub struct IdeConnection {
-    /// 发现结果（lockfile 路径、端口、workspace）。
-    pub ide: DiscoveredIde,
-    /// 已 initialize 的 MCP 客户端。
-    pub client: McpIdeClient,
-    /// HTTP 传输（`openDiff` / `contextUpdate` 共用）。
-    pub transport: Arc<HttpIdeTransport>,
-}
-
-impl IdeConnection {
-    /// 在 IDE 里打开 diff 并等待用户接受/拒绝。
-    ///
-    /// 通知由 [`route_ide_notification`]（挂在传输的 SSE 接收端）结算；`read_only`
-    /// 请求立即返回 [`IdeError::ReadOnlyDiff`]，不会发送任何内容。
-    pub async fn open_diff(&self, request: DiffRequest) -> Result<DiffOutcome, IdeError> {
-        global_diff_broker()
-            .open_diff(self.transport.as_ref(), request)
-            .await
-    }
-}
-
 /// 使用默认 agent 目录发现并连接 IDE。
 pub async fn connect_for_workspace(
     cwd: impl AsRef<Path>,
 ) -> Result<Option<IdeConnection>, IdeError> {
-    connect_in(&agent_ide_dir(), cwd.as_ref()).await
+    let cwd = cwd.as_ref();
+    let _ = global_ide_runtime(cwd);
+    connect_in(&agent_ide_dir(), cwd).await
 }
 
-/// 指定 lockfile 目录（测试/嵌入方）。
+/// 指定 lockfile 目录，建立供旧启动入口安装的连接。
 pub async fn connect_in(ide_dir: &Path, cwd: &Path) -> Result<Option<IdeConnection>, IdeError> {
     cleanup_stale_locks(ide_dir, cwd);
     let Some(ide) = discover_ides(ide_dir, cwd).into_iter().next() else {
         return Ok(None);
     };
-    if ide
-        .lock
-        .transport
-        .as_deref()
-        .is_some_and(|transport| transport.eq_ignore_ascii_case("ws"))
-    {
-        return Err(IdeError::Transport(
-            "IDE lockfile requests WebSocket transport, which is not implemented; use HTTP transport or no IDE"
-                .to_string(),
-        ));
-    }
-    let transport = Arc::new(
-        HttpIdeTransport::new(
-            Arc::new(ReqwestWebTransport::new()),
-            ide.port,
-            ide.lock.auth_token.clone(),
-        )
-        // 同一连接上收到的 `ide/diffAccepted` / `ide/diffRejected` 直接结算 broker。
-        .with_notification_sink(Arc::new(|method, params| {
-            let _ = route_ide_notification(method, params);
-        })),
-    );
-    let client = McpIdeClient::new(transport.clone());
-    client.initialize().await?;
-    Ok(Some(IdeConnection {
+    establish_connection(
+        &HttpIdeConnector,
         ide,
-        client,
-        transport,
-    }))
+        cwd,
+        Duration::from_secs(30),
+        diff_broker().clone(),
+    )
+    .await
+    .map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ide::lockfile::IdeLockfile;
+    use crate::ide::protocol::DiffOutcome;
 
     #[tokio::test]
     async fn ide_diff_notifications_resolve_the_global_broker() {
@@ -202,19 +174,14 @@ mod tests {
     #[tokio::test]
     async fn dead_pid_lockfile_is_cleaned_instead_of_connected() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let lock = IdeLockfile {
-            workspace_path: Some("/repo".to_string()),
-            port: Some(9),
-            pid: Some(u32::MAX),
-            ppid: None,
-            transport: Some("http".to_string()),
-            ..Default::default()
-        };
-        std::fs::write(
-            temp.path().join("9.lock"),
-            serde_json::to_vec(&lock).expect("json"),
-        )
-        .expect("write lock");
+        let lock = serde_json::json!({
+            "workspacePath": "/repo",
+            "port": 9,
+            "pid": u32::MAX,
+            "transport": "http",
+        });
+        std::fs::write(temp.path().join("9.lock"), kiana_json::stringify(&lock))
+            .expect("write lock");
         let connection = connect_in(temp.path(), Path::new("/repo"))
             .await
             .expect("no error");

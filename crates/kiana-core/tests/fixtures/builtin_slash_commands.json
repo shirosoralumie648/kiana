@@ -64,6 +64,35 @@
   "argumentHint": "[path]"
  },
  {
+  "name": "ide",
+  "description": "Inspect or manage the IDE connection",
+  "argumentHint": "status [--json] | connect | disconnect | reconnect"
+ },
+ {
+  "name": "review",
+  "description": "Review changes with a read-only reviewer",
+  "argumentHint": "[--scope uncommitted|base:<ref>|commit:<sha>|path:<spec>] [--effort low|medium|high] [--fix] [--gate]"
+ },
+ {
+  "name": "commit",
+  "description": "Prepare a Git commit"
+ },
+ {
+  "name": "pr",
+  "description": "Prepare or update a GitHub pull request",
+  "argumentHint": "[--dry-run]"
+ },
+ {
+  "name": "worktree",
+  "description": "Create, list, or remove managed Git worktrees",
+  "argumentHint": "create [name] | list | remove <name> [--force]"
+ },
+ {
+  "name": "security-review",
+  "description": "Review changes for high-confidence security issues",
+  "argumentHint": "[--scope ...] [--effort ...] [--fix] [--gate]"
+ },
+ {
   "name": "changelog",
   "description": "Show changelog entries"
  },

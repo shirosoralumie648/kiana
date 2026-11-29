@@ -63,12 +63,13 @@ use kiana_sandbox::ExecutionPolicy;
 use tokio_util::sync::CancellationToken;
 
 use crate::definition::wrap_tool_definition;
+use crate::diff_presenter::{DiffPresentRequest, DiffPresenter, confirm_diff};
 use crate::file_mutation_queue::try_with_file_mutation_queue;
 use crate::path_utils::resolve_to_cwd;
 use crate::read::{
     PriorReadStatus, ReadStateRegistry, ToolOperationError, effective_cwd,
-    file_changed_since_read_error, prior_read_verification_error, read_before_write_error,
-    read_not_text_error, sandbox_denied_error, write_file_bytes,
+    file_changed_since_read_error, fingerprint_bytes, prior_read_verification_error,
+    read_before_write_error, read_not_text_error, sandbox_denied_error, write_file_bytes,
 };
 use crate::renderers::write::write_renderers;
 
@@ -150,6 +151,8 @@ pub struct WriteToolOptions {
     pub execution_policy: Option<Arc<ExecutionPolicy>>,
     /// 读记录表。`None` 时使用进程级共享实例（与 read 工具一致）。
     pub read_state: Option<Arc<ReadStateRegistry>>,
+    /// 可选的写盘前差异确认。
+    pub diff_presenter: Option<Arc<dyn DiffPresenter>>,
 }
 
 // `Option<Arc<dyn WriteOperations>>` 无法派生 `Debug`（trait object 没有 Debug 约束），
@@ -161,6 +164,7 @@ impl std::fmt::Debug for WriteToolOptions {
             .field("operations", &self.operations.is_some())
             .field("execution_policy", &self.execution_policy.is_some())
             .field("read_state", &self.read_state.is_some())
+            .field("diff_presenter", &self.diff_presenter.is_some())
             .finish()
     }
 }
@@ -242,9 +246,10 @@ struct WriteExecute {
     operations: Arc<dyn WriteOperations>,
     execution_policy: Option<Arc<ExecutionPolicy>>,
     read_state: Arc<ReadStateRegistry>,
+    diff_presenter: Option<Arc<dyn DiffPresenter>>,
 }
 
-/// 写入门禁：统一执行策略 + read-before-write。返回归一化后的真实路径。
+/// 写入门禁：返回归一化后的真实路径与现有普通文件的已验证内容指纹。
 ///
 /// 必须在 `file_mutation_queue` 的锁内调用：两个并行写同一路径时，后一个会在前一个
 /// 完成后重新检查（而不是都基于同一份旧读记录）。
@@ -252,7 +257,7 @@ fn check_write_allowed(
     policy: &ExecutionPolicy,
     read_state: &ReadStateRegistry,
     absolute_path: &Path,
-) -> Result<PathBuf, AgentToolError> {
+) -> Result<(PathBuf, Option<u64>), AgentToolError> {
     let real_path = policy
         .resolve_write_target("write", absolute_path)
         .map_err(sandbox_denied_error)?;
@@ -262,9 +267,11 @@ fn check_write_allowed(
     let existing_regular_file = std::fs::metadata(&real_path)
         .map(|metadata| metadata.is_file())
         .unwrap_or(false);
-    if existing_regular_file {
+    let prior_hash = if existing_regular_file {
         match read_state.check_prior_read(&real_path) {
-            PriorReadStatus::Fresh(record) if record.covers_all_lines() => {}
+            PriorReadStatus::Fresh(record) if record.covers_all_lines() => {
+                Some(record.content_hash)
+            }
             PriorReadStatus::Fresh(record) => {
                 return Err(crate::read::read_before_write_partial_error(
                     &real_path,
@@ -280,8 +287,10 @@ fn check_write_allowed(
             }
             PriorReadStatus::NotText => return Err(read_not_text_error(&real_path)),
         }
-    }
-    Ok(real_path)
+    } else {
+        None
+    };
+    Ok((real_path, prior_hash))
 }
 
 impl ToolDefinitionExecute for WriteExecute {
@@ -324,10 +333,53 @@ impl ToolDefinitionExecute for WriteExecute {
                 throw_if_aborted()?;
                 // 写入门禁：策略（realpath/可写根/.git/.kiana/大小写）与读记录都在锁内检查，
                 // 结论与同一策略下的 shell 一致。
-                let real_path = check_write_allowed(&policy, &self.read_state, &absolute_path)?;
+                let (real_path, prior_hash) =
+                    check_write_allowed(&policy, &self.read_state, &absolute_path)?;
                 // 目录也用真实路径推导：符号链接已在门禁里展开，避免 mkdir 与写落在不同位置。
                 let dir = dirname(&real_path);
                 throw_if_aborted()?;
+
+                let (content, fallback) = if let Some(presenter) = &self.diff_presenter {
+                    let file_changed = || {
+                        file_changed_since_read_error(
+                            &real_path,
+                            "file changed while preparing or waiting for IDE diff confirmation",
+                        )
+                    };
+                    let old_content = if let Some(expected_hash) = prior_hash {
+                        let bytes = tokio::fs::read(&real_path).await.map_err(|error| {
+                            operation_error(ToolOperationError::from_io("read", &real_path, error))
+                        })?;
+                        if fingerprint_bytes(&bytes) != expected_hash {
+                            return Err(file_changed());
+                        }
+                        crate::edit_diff::decode_utf8(&bytes)
+                    } else {
+                        String::new()
+                    };
+                    throw_if_aborted()?;
+                    let result = confirm_diff(
+                        presenter.as_ref(),
+                        DiffPresentRequest {
+                            path: real_path.clone(),
+                            old_content,
+                            new_content: content,
+                            read_only: false,
+                        },
+                        signal,
+                    )
+                    .await?;
+                    throw_if_aborted()?;
+                    // 等待用户期间可能出现新的文件或旧内容可能被外部改写。
+                    let (current_path, current_hash) =
+                        check_write_allowed(&policy, &self.read_state, &absolute_path)?;
+                    if current_path != real_path || current_hash != prior_hash {
+                        return Err(file_changed());
+                    }
+                    result
+                } else {
+                    (content, None)
+                };
 
                 self.operations.mkdir(&dir).await.map_err(operation_error)?;
                 throw_if_aborted()?;
@@ -348,7 +400,10 @@ impl ToolDefinitionExecute for WriteExecute {
                         text: format!("Successfully wrote to {path}"),
                         text_signature: None,
                     })],
-                    details: JsonValue::Null,
+                    details: fallback.map_or(
+                        JsonValue::Null,
+                        |reason| serde_json::json!({ "diffFallback": reason }),
+                    ),
                     structured_content: None,
                     usage: None,
                     is_error: None,
@@ -410,6 +465,7 @@ pub fn create_write_tool_definition(
                 .unwrap_or_else(|| Arc::new(LocalWriteOperations)),
             execution_policy: options.execution_policy,
             read_state: options.read_state.unwrap_or_else(ReadStateRegistry::global),
+            diff_presenter: options.diff_presenter,
         }),
         render_call: renderers.render_call,
         render_result: renderers.render_result,

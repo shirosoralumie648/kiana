@@ -19,20 +19,25 @@
 //! - `authToken` 只放进 `Authorization: Bearer` 头，不写日志、不进错误文本；
 //! - lockfile 的清理只删除 `.lock` 文件本身，不跟随符号链接。
 
+pub mod diagnostics;
 pub mod lockfile;
 pub mod protocol;
+pub mod runtime;
 pub mod startup;
+pub mod tools;
 
 pub use lockfile::{
-    DiscoveredIde, IdeLockfile, cleanup_stale_locks, discover_ides, process_is_alive,
-    workspace_matches,
+    DiscoveredIde, IdeLockfile, ScannedLockfile, cleanup_stale_locks, discover_ides,
+    process_is_alive, scan_lockfiles, workspace_matches,
 };
 pub use protocol::{
     ContextUpdatePayload, DiffBroker, DiffOutcome, DiffRequest, HttpIdeTransport, IdeContext,
     IdeError, IdeTransport, MAX_CONTEXT_BYTES, MAX_CONTEXT_FILES, McpIdeClient, OpenFile, Position,
     Selection, build_context_update, send_context_update,
 };
+pub use runtime::{IdeConnector, IdeRuntime};
 pub use startup::{
     IdeConnection, agent_ide_dir, connect_for_workspace, global_connection, global_diff_broker,
-    install_connection, route_ide_notification,
+    global_ide_runtime, install_connection, route_ide_notification,
 };
+pub use tools::ide_tools_extension;

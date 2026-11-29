@@ -20,11 +20,11 @@
 //! 3. 响应直接给出 `{accepted, content}` / `{rejected}` 时立即结算；
 //! 4. 否则等待 IDE 的 `ide/diffAccepted`（携带用户手工修改后的最终内容）或
 //!    `ide/diffRejected`（关闭），300s 超时；
-//! 5. 超时/传输失败会注销 channel，不会留下悬挂条目。
+//! 5. 超时、取消或传输失败都会注销等待条目。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,13 +32,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use super::super::web::http::{WebHttpRequest, WebTransport};
+use super::super::web::http::{WebHttpRequest, WebHttpResponse, WebTransport, WebTransportError};
 
 /// `contextUpdate` 最多携带的打开文件数。
 pub const MAX_CONTEXT_FILES: usize = 10;
 /// `contextUpdate` payload 的字节上限（JSON 编码后）。
 pub const MAX_CONTEXT_BYTES: usize = 16 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DIFF_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(super) fn timeout_ms(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn wire_json(value: Value) -> String {
+    kiana_json::stringify(&kiana_json::sort_js_keys(&kiana_json::normalize_numbers(
+        value,
+    )))
+}
 
 /// IDE 协议错误。错误文本绝不包含 `authToken`。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -55,6 +68,9 @@ pub enum IdeError {
     /// 等待用户操作超时。
     #[error("IDE request timed out after {0} ms")]
     Timeout(u64),
+    /// 调用方取消请求。
+    #[error("IDE request cancelled")]
+    Cancelled,
     /// readOnly diff：明确降级，不静默写。
     #[error("read-only diff is not supported; refusing to write without user confirmation")]
     ReadOnlyDiff,
@@ -134,6 +150,51 @@ pub struct ContextUpdatePayload {
     pub truncated: bool,
 }
 
+impl ContextUpdatePayload {
+    fn wire_value(&self) -> Value {
+        let open_files: Vec<_> = self
+            .open_files
+            .iter()
+            .map(|file| {
+                let mut value = json!({ "path": file.path });
+                if let Some(content) = &file.content {
+                    value["content"] = Value::String(content.clone());
+                }
+                if let Some(language_id) = &file.language_id {
+                    value["languageId"] = Value::String(language_id.clone());
+                }
+                value
+            })
+            .collect();
+        let mut value = json!({
+            "openFiles": open_files,
+            "trust": self.trust,
+            "truncated": self.truncated,
+        });
+        if let Some(path) = &self.current_file {
+            value["currentFile"] = Value::String(path.clone());
+        }
+        if let Some(cursor) = self.cursor {
+            value["cursor"] = position_value(cursor);
+        }
+        if let Some(selection) = self.selection {
+            value["selection"] = json!({
+                "start": position_value(selection.start),
+                "end": position_value(selection.end),
+            });
+        }
+        value
+    }
+
+    fn fits_budget(&self) -> bool {
+        wire_json(self.wire_value()).len() <= MAX_CONTEXT_BYTES
+    }
+}
+
+fn position_value(position: Position) -> Value {
+    json!({ "line": position.line, "character": position.character })
+}
+
 /// 构造并裁剪 contextUpdate payload。
 pub fn build_context_update(context: &IdeContext) -> ContextUpdatePayload {
     let truncated_files = context.open_files.len() > MAX_CONTEXT_FILES;
@@ -150,9 +211,7 @@ pub fn build_context_update(context: &IdeContext) -> ContextUpdatePayload {
         trust: context.trust,
         truncated: truncated_files,
     };
-    if let Ok(bytes) = serde_json::to_vec(&payload)
-        && bytes.len() <= MAX_CONTEXT_BYTES
-    {
+    if payload.fits_budget() {
         return payload;
     }
 
@@ -165,10 +224,7 @@ pub fn build_context_update(context: &IdeContext) -> ContextUpdatePayload {
                 *content = truncate_to_bytes(content, cap);
             }
         }
-        let fits = serde_json::to_vec(&payload)
-            .map(|bytes| bytes.len() <= MAX_CONTEXT_BYTES)
-            .unwrap_or(false);
-        if fits {
+        if payload.fits_budget() {
             break;
         }
         if cap > 0 {
@@ -179,10 +235,7 @@ pub fn build_context_update(context: &IdeContext) -> ContextUpdatePayload {
             break;
         }
     }
-    if serde_json::to_vec(&payload)
-        .map(|bytes| bytes.len() > MAX_CONTEXT_BYTES)
-        .unwrap_or(false)
-    {
+    if !payload.fits_budget() {
         // 极端情况下（current_file 本身超长）只保留最小骨架。
         payload.open_files.clear();
         if let Some(current) = payload.current_file.take() {
@@ -218,6 +271,9 @@ pub trait IdeTransport: Send + Sync {
 
     /// 发送通知（无 id，不等待 result）。
     async fn notify(&self, method: &str, params: Value) -> Result<(), IdeError>;
+
+    /// 停止传输持有的连接或后台工作。HTTP 每次请求独立结束。
+    fn close(&self) {}
 }
 
 /// SSE 通知接收端（`ide/diffAccepted` / `ide/diffRejected` 等）。
@@ -225,7 +281,7 @@ pub type NotificationSink = std::sync::Arc<dyn Fn(&str, &Value) + Send + Sync>;
 
 /// MCP Streamable HTTP 传输：`POST http://127.0.0.1:<port>/mcp` + bearer。
 ///
-/// 响应支持 `application/json` 与 `text/event-stream`（取第一条 `data:` 行）。
+/// 响应支持 `application/json` 与 `text/event-stream`。
 pub struct HttpIdeTransport {
     web: std::sync::Arc<dyn WebTransport>,
     endpoint: String,
@@ -289,23 +345,86 @@ impl HttpIdeTransport {
         payload: Value,
         timeout: Duration,
     ) -> Result<(u16, String, Vec<u8>), IdeError> {
-        let body = serde_json::to_vec(&payload)
-            .map_err(|error| IdeError::InvalidResponse(error.to_string()))?;
+        let body = wire_json(payload).into_bytes();
         let request = WebHttpRequest {
             method: "POST".to_string(),
             url: self.endpoint.clone(),
             headers: self.headers(),
             body: Some(body),
-            timeout_ms: Some(timeout.as_millis().min(u64::MAX as u128) as u64),
+            timeout_ms: Some(timeout_ms(timeout)),
             max_response_bytes: 4 * 1024 * 1024,
         };
         let response = self
             .web
             .execute(request)
             .await
-            .map_err(|error| IdeError::Transport(error.to_string()))?;
+            .map_err(|error| match error {
+                WebTransportError::Timeout { timeout_ms } => IdeError::Timeout(timeout_ms),
+                error => IdeError::Transport(error.to_string()),
+            })?;
         let content_type = response.content_type().unwrap_or_default();
         Ok((response.status, content_type, response.body))
+    }
+}
+
+/// 只用于固定 loopback 端点，不使用代理或跟随重定向。
+pub(super) struct LoopbackIdeHttp(reqwest::Client);
+
+impl LoopbackIdeHttp {
+    pub(super) fn new() -> Result<Self, IdeError> {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map(Self)
+            .map_err(|_| IdeError::Transport("could not create IDE HTTP client".to_string()))
+    }
+}
+
+#[async_trait]
+impl WebTransport for LoopbackIdeHttp {
+    async fn execute(&self, request: WebHttpRequest) -> Result<WebHttpResponse, WebTransportError> {
+        let mut post = self.0.post(&request.url);
+        for (name, value) in request.headers {
+            post = post.header(name, value);
+        }
+        if let Some(body) = request.body {
+            post = post.body(body);
+        }
+        if let Some(timeout) = request.timeout_ms {
+            post = post.timeout(Duration::from_millis(timeout));
+        }
+        let transport_error = |error: reqwest::Error| {
+            if error.is_timeout() {
+                WebTransportError::Timeout {
+                    timeout_ms: request.timeout_ms.unwrap_or_default(),
+                }
+            } else {
+                WebTransportError::Request("IDE HTTP connection failed".to_string())
+            }
+        };
+        let mut response = post.send().await.map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
+            .collect();
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if body.len().saturating_add(chunk.len()) > request.max_response_bytes {
+                return Err(WebTransportError::TooLarge {
+                    limit: request.max_response_bytes,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(WebHttpResponse {
+            status,
+            headers,
+            body,
+            final_url: request.url,
+        })
     }
 }
 
@@ -355,8 +474,18 @@ impl IdeTransport for HttpIdeTransport {
             "method": method,
             "params": params,
         });
-        let (status, _content_type, _body) = self.post(payload, Duration::from_secs(30)).await?;
-        if (200..=299).contains(&status) || status == 202 {
+        let (status, content_type, body) = self.post(payload, REQUEST_TIMEOUT).await?;
+        if (200..=299).contains(&status) {
+            if content_type == "text/event-stream"
+                && let Some(sink) = &self.notifications
+            {
+                for value in sse_messages(&body) {
+                    let value = value?;
+                    if let Some((method, params)) = notification(&value) {
+                        sink(method, params);
+                    }
+                }
+            }
             return Ok(());
         }
         if status == 401 || status == 403 {
@@ -378,29 +507,14 @@ fn parse_rpc_body(
     id: u64,
 ) -> Result<(Value, Vec<(String, Value)>), IdeError> {
     if content_type.eq_ignore_ascii_case("text/event-stream") {
-        let text = String::from_utf8_lossy(body);
         let mut response = None;
         let mut notifications = Vec::new();
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() {
-                continue;
-            }
-            let value: Value = serde_json::from_str(data)
-                .map_err(|error| IdeError::InvalidResponse(error.to_string()))?;
+        for value in sse_messages(body) {
+            let value = value?;
             if value.get("id").and_then(Value::as_u64) == Some(id) {
                 response = Some(value);
-                continue;
-            }
-            // 没有 id 的 JSON-RPC 消息是服务器通知；不能因为先读到响应就丢掉后面的通知。
-            if let Some(method) = value.get("method").and_then(Value::as_str) {
-                notifications.push((
-                    method.to_string(),
-                    value.get("params").cloned().unwrap_or(Value::Null),
-                ));
+            } else if let Some((method, params)) = notification(&value) {
+                notifications.push((method.to_string(), params.clone()));
             }
         }
         return match response {
@@ -420,10 +534,29 @@ fn parse_rpc_body(
     Ok((value, Vec::new()))
 }
 
+fn sse_messages(body: &[u8]) -> impl Iterator<Item = Result<Value, IdeError>> {
+    body.split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"data:"))
+        .map(|data| data.trim_ascii())
+        .filter(|data| !data.is_empty())
+        .map(|data| {
+            serde_json::from_slice(data)
+                .map_err(|error| IdeError::InvalidResponse(error.to_string()))
+        })
+}
+
+fn notification(value: &Value) -> Option<(&str, &Value)> {
+    if value.get("id").is_some() {
+        return None;
+    }
+    let method = value.get("method")?.as_str()?;
+    Some((method, value.get("params").unwrap_or(&Value::Null)))
+}
+
 /// 已初始化的 MCP 客户端。
 pub struct McpIdeClient {
     transport: std::sync::Arc<dyn IdeTransport>,
-    initialized: AtomicBool,
+    initialized: tokio::sync::Mutex<bool>,
 }
 
 impl McpIdeClient {
@@ -431,32 +564,59 @@ impl McpIdeClient {
     pub fn new(transport: std::sync::Arc<dyn IdeTransport>) -> Self {
         Self {
             transport,
-            initialized: AtomicBool::new(false),
+            initialized: tokio::sync::Mutex::new(false),
         }
     }
 
-    /// MCP `initialize` + `notifications/initialized`，幂等。
+    /// 使用默认的 30 秒超时进行 MCP 握手。
     pub async fn initialize(&self) -> Result<Value, IdeError> {
-        if self.initialized.load(Ordering::Relaxed) {
-            return Ok(Value::Null);
+        self.initialize_with_timeout(REQUEST_TIMEOUT).await
+    }
+
+    /// 参数化超时覆盖 initialize 请求和 initialized 通知。
+    pub async fn initialize_with_timeout(&self, timeout: Duration) -> Result<Value, IdeError> {
+        tokio::time::timeout(timeout, async {
+            let mut initialized = self.initialized.lock().await;
+            if *initialized {
+                return Ok(Value::Null);
+            }
+            let result = self
+                .transport
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "kiana", "version": env!("CARGO_PKG_VERSION")},
+                    }),
+                    timeout,
+                )
+                .await?;
+            self.transport
+                .notify("notifications/initialized", json!({}))
+                .await?;
+            *initialized = true;
+            Ok(result)
+        })
+        .await
+        .map_err(|_| IdeError::Timeout(timeout_ms(timeout)))?
+    }
+
+    /// 在同一 MCP 连接上发送可取消的通用请求。
+    pub async fn request_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, IdeError> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(IdeError::Cancelled),
+            result = tokio::time::timeout(
+                REQUEST_TIMEOUT,
+                self.transport.request(method, params, REQUEST_TIMEOUT),
+            ) => result.map_err(|_| IdeError::Timeout(timeout_ms(REQUEST_TIMEOUT)))?,
         }
-        let result = self
-            .transport
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "kiana", "version": env!("CARGO_PKG_VERSION")},
-                }),
-                Duration::from_secs(10),
-            )
-            .await?;
-        self.transport
-            .notify("notifications/initialized", json!({}))
-            .await?;
-        self.initialized.store(true, Ordering::Relaxed);
-        Ok(result)
     }
 
     /// 推送上下文；返回实际发送的裁剪后 payload。
@@ -464,11 +624,7 @@ impl McpIdeClient {
         &self,
         context: &IdeContext,
     ) -> Result<ContextUpdatePayload, IdeError> {
-        let payload = build_context_update(context);
-        let value = serde_json::to_value(&payload)
-            .map_err(|error| IdeError::InvalidResponse(error.to_string()))?;
-        self.transport.notify("ide/contextUpdate", value).await?;
-        Ok(payload)
+        send_context_update(self.transport.as_ref(), context).await
     }
 }
 
@@ -478,10 +634,17 @@ pub async fn send_context_update(
     context: &IdeContext,
 ) -> Result<ContextUpdatePayload, IdeError> {
     let payload = build_context_update(context);
-    let value = serde_json::to_value(&payload)
-        .map_err(|error| IdeError::InvalidResponse(error.to_string()))?;
-    transport.notify("ide/contextUpdate", value).await?;
+    notify_context_update(transport, &payload).await?;
     Ok(payload)
+}
+
+pub(super) async fn notify_context_update(
+    transport: &dyn IdeTransport,
+    payload: &ContextUpdatePayload,
+) -> Result<(), IdeError> {
+    transport
+        .notify("ide/contextUpdate", payload.wire_value())
+        .await
 }
 
 /// `ide/openDiff` 请求。
@@ -574,37 +737,59 @@ impl DiffBroker {
             return Err(IdeError::ReadOnlyDiff);
         }
         let receiver = self.register(&request.id);
-        let params = serde_json::to_value(&request)
-            .map_err(|error| IdeError::InvalidResponse(error.to_string()))?;
-        let response = transport
-            .request("ide/openDiff", params, Duration::from_secs(300))
-            .await;
-        let value = match response {
-            Ok(value) => value,
-            Err(error) => {
-                self.cancel(&request.id);
-                return Err(error);
-            }
+        let _pending = PendingDiff {
+            broker: self,
+            id: &request.id,
         };
-        match interpret_diff_response(&value, &request) {
-            Some(outcome) => {
-                self.cancel(&request.id);
-                Ok(outcome)
+        let params = json!({
+            "id": request.id,
+            "path": request.path,
+            "oldContent": request.old_content,
+            "newContent": request.new_content,
+            "readOnly": request.read_only,
+        });
+        tokio::time::timeout(DIFF_TIMEOUT, async {
+            let value = transport
+                .request("ide/openDiff", params, DIFF_TIMEOUT)
+                .await?;
+            if let Some(outcome) = interpret_diff_response(&value, &request) {
+                return Ok(outcome);
             }
-            None => match tokio::time::timeout(Duration::from_secs(300), receiver).await {
-                Ok(Ok(outcome)) => Ok(outcome),
-                Ok(Err(_)) => {
-                    self.cancel(&request.id);
-                    Err(IdeError::InvalidResponse(
-                        "diff notification channel closed".to_string(),
-                    ))
-                }
-                Err(_) => {
-                    self.cancel(&request.id);
-                    Err(IdeError::Timeout(300_000))
-                }
-            },
+            receiver.await.map_err(|_| {
+                IdeError::InvalidResponse("diff notification channel closed".to_string())
+            })
+        })
+        .await
+        .map_err(|_| IdeError::Timeout(timeout_ms(DIFF_TIMEOUT)))?
+    }
+
+    pub(super) fn route_notification(&self, method: &str, params: &Value) -> bool {
+        let Some(id) = params.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        match method {
+            "ide/diffAccepted" => {
+                let content = params
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.resolve_accepted(id, content)
+            }
+            "ide/diffRejected" => self.resolve_rejected(id),
+            _ => false,
         }
+    }
+}
+
+// future 因取消或断开被丢弃时也清理等待项。
+struct PendingDiff<'a> {
+    broker: &'a DiffBroker,
+    id: &'a str,
+}
+
+impl Drop for PendingDiff<'_> {
+    fn drop(&mut self) {
+        self.broker.cancel(self.id);
     }
 }
 
@@ -666,8 +851,8 @@ mod tests {
         let payload = build_context_update(&context);
         assert_eq!(payload.open_files.len(), MAX_CONTEXT_FILES);
         assert!(payload.truncated);
-        let bytes = serde_json::to_vec(&payload).expect("json");
-        assert!(bytes.len() <= MAX_CONTEXT_BYTES, "{} bytes", bytes.len());
+        let body = wire_json(payload.wire_value());
+        assert!(body.len() <= MAX_CONTEXT_BYTES, "{} bytes", body.len());
         assert!(payload.open_files.iter().all(|file| {
             file.content
                 .as_ref()
@@ -935,6 +1120,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_transport_writes_canonical_json_rpc_envelopes() {
+        let mock = HttpMock::new(vec![
+            WebHttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"id":1,"result":[]}"#.to_vec(),
+                final_url: String::new(),
+            },
+            WebHttpResponse {
+                status: 202,
+                headers: vec![],
+                body: vec![],
+                final_url: String::new(),
+            },
+        ]);
+        let transport = HttpIdeTransport::new(mock.clone(), 45123, None);
+        transport
+            .request(
+                "ide/getDiagnostics",
+                json!({"uri": "file:///项目/a.rs", "10": 1.0, "2": 1e-7}),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        send_context_update(
+            &transport,
+            &IdeContext {
+                open_files: vec![OpenFile {
+                    path: "/项目/a.rs".into(),
+                    ..OpenFile::default()
+                }],
+                trust: true,
+                ..IdeContext::default()
+            },
+        )
+        .await
+        .unwrap();
+        let requests = mock.requests.lock().unwrap();
+        let first = requests[0].body.as_deref().unwrap();
+        assert_eq!(
+            first,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ide/getDiagnostics","params":{"2":1e-7,"10":1,"uri":"file:///项目/a.rs"}}"#.as_bytes()
+        );
+        let second = requests[1].body.as_deref().unwrap();
+        assert_eq!(
+            second,
+            r#"{"jsonrpc":"2.0","method":"ide/contextUpdate","params":{"openFiles":[{"path":"/项目/a.rs"}],"trust":true,"truncated":false}}"#.as_bytes()
+        );
+    }
+
+    #[tokio::test]
     async fn http_transport_parses_sse_response() {
         let mock = HttpMock::new(vec![WebHttpResponse {
             status: 200,
@@ -1002,7 +1238,7 @@ mod tests {
             .await
             .expect("sent");
         assert_eq!(payload.open_files.len(), MAX_CONTEXT_FILES);
-        assert!(serde_json::to_vec(&payload).expect("json").len() <= MAX_CONTEXT_BYTES);
+        assert!(payload.fits_budget());
         let (method, params) = transport
             .last_request
             .lock()

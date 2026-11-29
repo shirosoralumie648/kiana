@@ -133,6 +133,7 @@
 pub mod bash;
 pub mod bash_executor;
 pub mod definition;
+pub mod diff_presenter;
 pub mod edit;
 pub mod edit_diff;
 pub mod file_mutation_queue;

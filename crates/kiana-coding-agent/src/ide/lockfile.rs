@@ -25,13 +25,14 @@
 //!    之下（编辑器打开的是父目录）；
 //! 3. 多个候选按 mtime 从新到旧排序，调用方取第一个。
 //!
-//! 清理会删除：无法解析的文件、dead pid 的文件、workspace 不匹配的文件。清理只
-//! `remove_file`，不会跟随符号链接写入。
+//! 清理只删除已确认 pid 不存在的锁文件；扫描和清理都跳过符号链接。
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use kiana_session::integrations::ide::{IdeDiscoveryEntry, IdeDiscoveryStatus};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -129,6 +130,9 @@ impl IdeLockfile {
                 Ok(lock)
             }
             Err(json_error) => {
+                if trimmed.starts_with(['{', '[', '"']) {
+                    return Err(format!("invalid JSON ({json_error})"));
+                }
                 // 旧格式：每行一个 workspace 路径。
                 let folders: Vec<String> = trimmed
                     .lines()
@@ -172,10 +176,27 @@ pub fn read_lockfile(path: &Path) -> Result<Option<DiscoveredIde>, LockfileError
         return Ok(None);
     };
     let port_from_name = stem.parse::<u16>().ok();
-    let contents = fs::read_to_string(path).map_err(|source| LockfileError::Read {
+    let read_error = |source| LockfileError::Read {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if !fs::symlink_metadata(path).map_err(read_error)?.is_file() {
+        return Ok(None);
+    }
+    let mut file = options.open(path).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).map_err(read_error)?;
     let parsed_port = port_from_name.unwrap_or(0);
     let mut lock =
         IdeLockfile::parse(parsed_port, &contents).map_err(|message| LockfileError::Invalid {
@@ -190,9 +211,7 @@ pub fn read_lockfile(path: &Path) -> Result<Option<DiscoveredIde>, LockfileError
         });
     }
     lock.port = Some(port);
-    let modified = fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     Ok(Some(DiscoveredIde {
         lock_path: path.to_path_buf(),
         port,
@@ -201,68 +220,94 @@ pub fn read_lockfile(path: &Path) -> Result<Option<DiscoveredIde>, LockfileError
     }))
 }
 
-/// 发现可连接的 IDE：存活 + workspace 匹配，按 mtime 从新到旧。
-pub fn discover_ides(base_dir: &Path, workspace: &Path) -> Vec<DiscoveredIde> {
+/// 状态报告中的锁文件条目，不包含鉴权信息。
+pub type ScannedLockfile = IdeDiscoveryEntry;
+
+impl DiscoveredIde {
+    pub(super) fn ide_name(&self) -> &str {
+        self.lock.ide_name.as_deref().unwrap_or("Unknown IDE")
+    }
+
+    pub(super) fn transport(&self) -> &str {
+        self.lock.transport.as_deref().unwrap_or("http")
+    }
+
+    fn status(&self, workspace: &Path) -> IdeDiscoveryStatus {
+        match self.lock.liveness_pid() {
+            None => IdeDiscoveryStatus::NoPid,
+            Some(pid) if !process_is_alive(pid) => IdeDiscoveryStatus::Stale,
+            Some(_) if !workspace_matches(&self.lock, workspace) => {
+                IdeDiscoveryStatus::UnmatchedWorkspace
+            }
+            Some(_) if !self.transport().eq_ignore_ascii_case("http") => {
+                IdeDiscoveryStatus::UnsupportedTransport
+            }
+            Some(_) => IdeDiscoveryStatus::Available,
+        }
+    }
+}
+
+fn read_locks(base_dir: &Path) -> Vec<DiscoveredIde> {
     let Ok(entries) = fs::read_dir(base_dir) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
-            continue;
-        }
-        let Ok(Some(ide)) = read_lockfile(&path) else {
-            continue;
-        };
-        if !ide_is_connectable(&ide.lock, workspace) {
-            continue;
-        }
-        found.push(ide);
-    }
-    found.sort_by_key(|ide| std::cmp::Reverse(ide.modified));
+    let mut found: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| read_lockfile(&entry.path()).ok().flatten())
+        .collect();
+    found.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.lock_path.cmp(&b.lock_path))
+    });
     found
 }
 
-/// 清理 stale lockfile；返回被删除的路径。
-///
-/// 删除条件只有两条：文件无法解析（损坏），或记录里的 pid 已不存在。**不**按
-/// workspace 过滤：同一台机器上另一个项目的 IDE 会话仍然存活，删掉它的 lockfile
-/// 会让那个窗口的 IDE 集成找不到扩展。没有 pid 的记录同样保留——无法证明已死。
-pub fn cleanup_stale_locks(base_dir: &Path, _workspace: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(base_dir) else {
-        return Vec::new();
-    };
-    let mut removed = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
-            continue;
-        }
-        let stale = match read_lockfile(&path) {
-            Ok(Some(ide)) => match ide.lock.liveness_pid() {
-                Some(pid) => !process_is_alive(pid),
-                // 没有 pid 就无法证明已死：可能是别的旧插件，保留。
-                None => false,
-            },
-            Ok(None) => false,
-            Err(_) => true,
-        };
-        if stale && fs::remove_file(&path).is_ok() {
-            removed.push(path);
-        }
-    }
-    removed
+/// 发现存活且匹配工作区的 IDE，按 mtime 从新到旧。
+pub fn discover_ides(base_dir: &Path, workspace: &Path) -> Vec<DiscoveredIde> {
+    read_locks(base_dir)
+        .into_iter()
+        .filter(|ide| {
+            matches!(
+                ide.status(workspace),
+                IdeDiscoveryStatus::Available | IdeDiscoveryStatus::UnsupportedTransport
+            )
+        })
+        .collect()
 }
 
-fn ide_is_connectable(lock: &IdeLockfile, workspace: &Path) -> bool {
-    match lock.liveness_pid() {
-        Some(pid) if !process_is_alive(pid) => return false,
-        Some(_) => {}
-        // 没有 pid 就无法证明存活；不连接，也不自动清理（可能是别的旧插件）。
-        None => return false,
-    }
-    workspace_matches(lock, workspace)
+/// 扫描所有可解析的锁文件并标记状态，按 mtime 从新到旧。
+pub fn scan_lockfiles(ide_dir: &Path, cwd: &Path) -> Vec<ScannedLockfile> {
+    read_locks(ide_dir)
+        .into_iter()
+        .map(|ide| IdeDiscoveryEntry {
+            ide_name: ide.ide_name().to_string(),
+            port: ide.port,
+            pid: ide.lock.liveness_pid(),
+            transport: ide.transport().to_ascii_lowercase(),
+            workspace_folders: ide
+                .lock
+                .workspaces()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            status: ide.status(cwd),
+            lock_path: ide.lock_path,
+        })
+        .collect()
+}
+
+/// 清理能确认 pid 已退出的锁文件，不跟随符号链接。
+pub fn cleanup_stale_locks(base_dir: &Path, _workspace: &Path) -> Vec<PathBuf> {
+    read_locks(base_dir)
+        .into_iter()
+        .filter(|ide| {
+            ide.lock
+                .liveness_pid()
+                .is_some_and(|pid| !process_is_alive(pid))
+        })
+        .filter_map(|ide| fs::remove_file(&ide.lock_path).ok().map(|()| ide.lock_path))
+        .collect()
 }
 
 /// lockfile 的任一 workspace 是否等于 `workspace`，或包含它。
@@ -417,16 +462,16 @@ mod tests {
     }
 
     #[test]
-    fn unparseable_lockfiles_are_removed_by_cleanup() {
+    fn unparseable_lockfiles_are_preserved_by_cleanup() {
         let dir = temp_dir("invalid");
         let workspace = temp_dir("ws-invalid");
-        // 空文件无法解析成任何 lock 形态：确定已损坏。
+        // 空文件无法提供存活证据，保留。
         write_lock(&dir, "42000.lock", "");
         // 旧格式（每行一个 workspace）没有 pid，无法证明已死：保留。
         write_lock(&dir, "42001.lock", "/some/workspace");
         let removed = cleanup_stale_locks(&dir, &workspace);
-        assert_eq!(removed.len(), 1, "{removed:?}");
-        assert!(!dir.join("42000.lock").exists());
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(dir.join("42000.lock").exists());
         assert!(dir.join("42001.lock").exists());
     }
 
