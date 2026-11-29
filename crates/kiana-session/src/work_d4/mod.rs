@@ -6,6 +6,8 @@
 //! - `approval_v3`（S2）：审批绑定、序号 CAS 竞争与一次性令牌原子消费；
 //! - `egress`（S3）：默认拒绝本地 egress、重定向重授与副作用对账。
 
+pub mod approval_v3;
+pub mod trust;
 pub mod types;
 
 pub use types::{
