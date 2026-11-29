@@ -1,3 +1,7 @@
-//! `kiana-host` 入口骨架（由 WP21 S8 填充）。
+#![deny(clippy::print_stdout)]
 
-fn main() {}
+fn main() -> std::process::ExitCode {
+    // SAFETY: the binary has not started any threads. Resource loading honors this setting.
+    unsafe { std::env::set_var("KIANA_OFFLINE", "1") };
+    kiana_host::run()
+}
