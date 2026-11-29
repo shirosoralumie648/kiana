@@ -17,6 +17,9 @@ use kiana_core::changelog::{
     is_newer_package_version, set_latest_version_url_for_tests,
 };
 use kiana_core::management_http::{FetchError, FetchErrorCause};
+use kiana_core::updates::{
+    VersionCheckPolicy, VersionCheckSkipReason, check_version, should_skip_version_check,
+};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -25,7 +28,9 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // `KIANA_OFFLINE`/`KIANA_SKIP_VERSION_CHECK` 之外也清掉代理变量：共享 client 首次构造时读环境，
 // 本地 wiremock 请求不应经过宿主代理。
-const ENV_KEYS: [&str; 9] = [
+const ENV_KEYS: [&str; 11] = [
+    "KIANA_SOURCE_BUILD",
+    "KIANA_CODING_AGENT_DIR",
     "KIANA_OFFLINE",
     "KIANA_SKIP_VERSION_CHECK",
     "KIANA_API_BASE_URL",
@@ -45,6 +50,7 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 struct EnvGuard {
     saved: Vec<(&'static str, Option<OsString>)>,
+    agent_dir: tempfile::TempDir,
 }
 
 impl EnvGuard {
@@ -57,7 +63,13 @@ impl EnvGuard {
             // SAFETY: 本文件所有测试持有 `TEST_LOCK`。
             unsafe { std::env::remove_var(key) };
         }
-        Self { saved }
+        let agent_dir = tempfile::tempdir().unwrap();
+        // SAFETY: callers hold TEST_LOCK throughout the lifetime of this guard.
+        unsafe { std::env::set_var("KIANA_CODING_AGENT_DIR", agent_dir.path()) };
+        Self {
+            saved,
+            agent_dir: agent_dir,
+        }
     }
 }
 
@@ -296,6 +308,7 @@ async fn returns_only_newer_versions() {
             note: None,
         })
     );
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
 }
 
 #[tokio::test]
@@ -786,4 +799,152 @@ async fn propagates_the_json_null_type_error() {
         error.to_string(),
         "Cannot read properties of null (reading 'version')"
     );
+}
+
+#[tokio::test]
+async fn offline_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    for (offline, offline_env) in [(true, None), (false, Some("0")), (false, Some("1"))] {
+        let policy = VersionCheckPolicy {
+            offline,
+            offline_env: offline_env.map(std::ffi::OsStr::new),
+            api_base_url: Some("https://example.invalid"),
+            ..VersionCheckPolicy::default()
+        };
+        assert_eq!(
+            should_skip_version_check(&policy),
+            Some(VersionCheckSkipReason::Offline)
+        );
+        assert_eq!(
+            check_version(dir.path(), 0, &policy, || async {
+                panic!("offline checks must never call the transport");
+            })
+            .await
+            .unwrap(),
+            None
+        );
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn skip_matrix_semantics() {
+    use VersionCheckSkipReason::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = VersionCheckPolicy {
+        offline_env: Some(std::ffi::OsStr::new("")),
+        api_base_url: Some("https://example.invalid"),
+        ..VersionCheckPolicy::default()
+    };
+    for (skip_env, expected) in [
+        (Some("1"), Some(EnvDisabled)),
+        (Some(" TrUe\t"), Some(EnvDisabled)),
+        (Some("YES"), Some(EnvDisabled)),
+        (Some(" on "), Some(EnvDisabled)),
+        (Some("0"), None),
+        (Some(" False "), None),
+        (Some("NO"), None),
+        (Some("off"), None),
+        (Some("maybe"), None),
+        (Some(""), None),
+        (None, None),
+    ] {
+        let policy = VersionCheckPolicy { skip_env, ..base };
+        let requests = std::cell::Cell::new(0);
+        assert_eq!(should_skip_version_check(&policy), expected, "{skip_env:?}");
+        check_version(dir.path(), 0, &policy, || async {
+            requests.set(requests.get() + 1);
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests.get(), usize::from(expected.is_none()));
+    }
+
+    for (policy, expected) in [
+        (
+            VersionCheckPolicy {
+                is_source_build: true,
+                ..base
+            },
+            SourceBuild,
+        ),
+        (
+            VersionCheckPolicy {
+                api_base_url: None,
+                ..base
+            },
+            Unconfigured,
+        ),
+        (
+            VersionCheckPolicy {
+                api_base_url: Some("  "),
+                ..base
+            },
+            Unconfigured,
+        ),
+        (
+            VersionCheckPolicy {
+                check_enabled: false,
+                ..base
+            },
+            ConfigDisabled,
+        ),
+    ] {
+        assert_eq!(should_skip_version_check(&policy), Some(expected));
+        check_version(dir.path(), 0, &policy, || async {
+            panic!("a skipped check must never call the transport");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn settings_disable_automatic_checks() {
+    let _guard = lock();
+    let env = EnvGuard::clear(&ENV_KEYS);
+    let _url = UrlGuard::none();
+    std::fs::write(
+        env.agent_dir.path().join("settings.json"),
+        "{ // update policy\n \"updates\": { \"check\": false, },\n}",
+    )
+    .unwrap();
+    set_latest_version_url_for_tests(Some("invalid URL".to_owned()));
+    assert_eq!(check_for_new_kiana_version("1.2.3").await, None);
+    assert!(!env.agent_dir.path().join("version.lock").exists());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn zero_does_not_skip() {
+    let _guard = lock();
+    let env = EnvGuard::clear(&ENV_KEYS);
+    let _url = UrlGuard::none();
+    let policy = VersionCheckPolicy {
+        api_base_url: Some("https://example.invalid"),
+        ..VersionCheckPolicy::default()
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let release = LatestKianaRelease {
+        version: "1.2.4".to_owned(),
+        ..LatestKianaRelease::default()
+    };
+    check_version(env.agent_dir.path(), now_ms, &policy, || async {
+        Ok(Some(release.clone()))
+    })
+    .await
+    .unwrap();
+    set_latest_version_url_for_tests(Some("invalid URL".to_owned()));
+    // SAFETY: the environment is serialized by TEST_LOCK.
+    unsafe { std::env::set_var("KIANA_SKIP_VERSION_CHECK", "0") };
+    assert_eq!(check_for_new_kiana_version("1.2.3").await, Some(release));
+    // SAFETY: the environment is serialized by TEST_LOCK.
+    unsafe { std::env::set_var("KIANA_OFFLINE", "0") };
+    assert_eq!(check_for_new_kiana_version("1.2.3").await, None);
 }

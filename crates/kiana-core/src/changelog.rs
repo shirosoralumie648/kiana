@@ -36,9 +36,8 @@
 //! 3. 展示前逐条调用 [`normalize_changelog_links`]，把包内相对链接改写成锁定 tag 的
 //!    GitHub 源码链接。
 //!
-//! 版本检查是独立流程：[`check_for_new_kiana_version`] → [`get_latest_kiana_release`] →
-//! `fetch_with_retry`；前者吞掉所有错误并返回 `None`，因此可安全地放在启动时的
-//! fire-and-forget 任务里（`kiana-interactive/src/interactive_mode.rs` 即如此使用）。
+//! 启动版本检查经 [`check_for_new_kiana_version`] 应用跳过规则和本地缓存，并在需要时请求 API。
+//! 传输失败返回 `None`，供启动时的 fire-and-forget 任务使用。
 //!
 //! # 注意事项
 //! - `LATEST_VERSION_URL_OVERRIDE` 是**进程级**的 `static Mutex<Option<String>>`：保存测试
@@ -67,6 +66,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::management_http::{FetchError, FetchRetryOptions, fetch_with_retry};
+use crate::updates::{self, VersionCheckPolicy};
 
 // ===========================================================================
 // changelog
@@ -620,7 +620,11 @@ fn latest_version_url() -> Option<String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
-        .or_else(|| crate::config::get_api_url("api/latest-version"))
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| {
+            let base = crate::config::get_api_base_url().filter(|base| !base.is_empty())?;
+            Some(format!("{base}/api/latest-version"))
+        })
 }
 
 /// 是否配置了版本检查端点（测试覆盖或 `KIANA_API_BASE_URL`）。
@@ -860,16 +864,23 @@ pub async fn get_latest_kiana_release(
     let Some(url) = latest_version_url() else {
         return Ok(None);
     };
+    fetch_latest_kiana_release(&url, current_version, options).await
+}
+
+async fn fetch_latest_kiana_release(
+    url: &str,
+    current_version: &str,
+    options: &VersionCheckOptions,
+) -> Result<Option<LatestKianaRelease>, FetchError> {
     let user_agent = get_kiana_user_agent(current_version);
     let client = crate::http_dispatcher::shared_http_client();
     // 请求构造器：`fetch_with_retry` 每次尝试前都会调用它。`reqwest` 的 `RequestBuilder`
     // 是一次性的，所以闭包内重新 `get` 并重新附 header，不能复用同一个 builder。
     let request = {
         let client = Arc::clone(&client);
-        let url = url.clone();
         move || {
             client
-                .get(&url)
+                .get(url)
                 .header("User-Agent", user_agent.clone())
                 .header("accept", "application/json")
         }
@@ -970,21 +981,30 @@ pub async fn get_latest_kiana_version(
         .map(|release| release.version))
 }
 
-/// `checkForNewKianaVersion(currentVersion)`：`KIANA_SKIP_VERSION_CHECK` 或任何异常 → `None`。
-///
-/// 失败模式全部归并为 `None`：跳过开关非空、离线、未配置端点、传输/JSON 解析错误、
-/// 以及“版本不比当前新”都无法由返回值区分。使用默认选项（不重试），测试断言这种调用
-/// 最多只发一次请求，适合启动时的 fire-and-forget 任务。
+/// Check for a newer release at startup, using the version cache when fresh.
 pub async fn check_for_new_kiana_version(current_version: &str) -> Option<LatestKianaRelease> {
-    if env_is_truthy("KIANA_SKIP_VERSION_CHECK") {
-        return None;
-    }
-    match get_latest_kiana_release(current_version, &VersionCheckOptions::default()).await {
-        Ok(Some(release)) if is_newer_package_version(&release.version, current_version) => {
-            Some(release)
-        }
-        _ => None,
-    }
+    let agent_dir = crate::config::get_agent_dir();
+    let offline = std::env::var_os("KIANA_OFFLINE");
+    let skip = std::env::var("KIANA_SKIP_VERSION_CHECK").ok();
+    let url = latest_version_url();
+    let policy = VersionCheckPolicy {
+        offline_env: offline.as_deref(),
+        skip_env: skip.as_deref(),
+        is_source_build: updates::is_source_build(),
+        api_base_url: url.as_deref(),
+        check_enabled: updates::settings_check_enabled(&agent_dir),
+        ..VersionCheckPolicy::default()
+    };
+    updates::check_version(&agent_dir, updates::now_ms(), &policy, || async {
+        let Some(url) = url.as_deref() else {
+            return Ok(None);
+        };
+        fetch_latest_kiana_release(url, current_version, &VersionCheckOptions::default()).await
+    })
+    .await
+    .ok()
+    .flatten()
+    .filter(|release| is_newer_package_version(&release.version, current_version))
 }
 
 /// JS 真值判定：环境变量存在且**非空**即真（`process.env.X` 是字符串，空串为假）。
