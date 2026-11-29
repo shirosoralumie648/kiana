@@ -1,0 +1,12 @@
+---
+source: crates/kiana-interactive/tests/layout_matrix.rs
+expression: "render(60, 20, LayoutMode::SingleColumn)"
+---
+Terminal L6 · 60×20
+Approval: /work approvals
+Acceptance: /work acceptance
+Review approval a-1
+Issue a decision only after checking the binding.
+Work w-37 · running
+Receipt Partial · Acceptance Unverified
+Long title 结算迁移结算迁移结算迁移结算迁移结算… [truncated]

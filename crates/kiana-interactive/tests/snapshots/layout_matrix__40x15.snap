@@ -1,0 +1,12 @@
+---
+source: crates/kiana-interactive/tests/layout_matrix.rs
+expression: "render(40, 15, LayoutMode::Minimal)"
+---
+Terminal L6 · 40×15
+Approval: /work approvals
+Acceptance: /work acceptance
+Review approval a-1
+Issue a decision only after… [truncated]
+Work w-37 · running
+Receipt Partial · Acceptance Unverified
+Long title 结算迁移结算迁移… [truncated]

@@ -1,0 +1,15 @@
+---
+source: crates/kiana-interactive/tests/a11y_linear.rs
+expression: linear
+---
+Notifications
+Work needs attention
+Footer
+Read-only
+Main content
+Work w1
+Receipt: Partial
+Dialog
+Approval pending
+Composer
+> /work approvals

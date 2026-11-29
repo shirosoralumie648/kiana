@@ -1,0 +1,12 @@
+---
+source: crates/kiana-interactive/tests/layout_matrix.rs
+expression: "render(120, 40, LayoutMode::ThreeColumn)"
+---
+Terminal L6 · 120×40
+Approval: F5 or /work approvals
+Acceptance: /work acceptance
+Review approval a-1
+Issue a decision only after checking the binding.
+Inbox                          │ Work w-37 · running                                    │ Budget
+Approval 1                     │ Receipt Partial · Acceptance Unverified                │ 15000 μUSD
+ReturnView                     │ Long title 结算迁移结算迁移结算迁移结算迁… [truncated] │ Evidence
