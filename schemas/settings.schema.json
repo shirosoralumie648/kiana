@@ -1753,6 +1753,151 @@
         }
       },
       "description": "网页抓取和搜索设置。"
+    },
+    "ide": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autoConnect": {
+          "type": "boolean"
+        },
+        "contextSharing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "diagnostics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxSummaryChars": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709552000
+            }
+          }
+        },
+        "diffTool": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "native"
+          ]
+        },
+        "initializeTimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709552000
+        }
+      },
+      "description": "IDE 连接、上下文共享、诊断和差异查看设置。"
+    },
+    "git": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "attribution": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pr": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "statusContext": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxChars": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "maxDirtyFiles": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            },
+            "recentCommits": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709552000
+            }
+          }
+        },
+        "worktree": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "branchPrefix": {
+              "type": "string"
+            },
+            "root": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      },
+      "description": "Git 状态上下文、归属信息和工作树设置。"
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaultEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "defaultScope": {
+          "type": "string"
+        },
+        "fix": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "gate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "blockOnError": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "description": "审查力度、范围、门禁和修复设置。"
     }
   }
 }

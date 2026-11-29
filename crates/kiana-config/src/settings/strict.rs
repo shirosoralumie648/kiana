@@ -25,7 +25,7 @@
 //! # 严格范围
 //!
 //! 顶层已知键来自发布 schema 共用的设置元数据表，涵盖旧版输入和管理员策略。
-//! 对 `permissions` / policy 和 `sandbox` 对象内部启用 unknown-field 检查；
+//! 对权限策略、沙箱和 IDE、Git、审查设置启用嵌套未知字段检查；
 //! 其它嵌套对象（例如 `hooks` 的事件名）保持开放，避免把合法的自定义键当成错误。
 //!
 //! 分层加载使用此校验；`SettingsManager` 仍保留宽松的反序列化行为。
@@ -351,7 +351,7 @@ pub struct FieldSchema {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FieldConstraint {
     Nullable,
-    IntegerRange(u32, u32),
+    IntegerRange(u64, u64),
 }
 
 impl FieldSchema {
@@ -392,8 +392,18 @@ impl FieldSchema {
 
     pub(super) fn bounded_integer((min, max): (u32, u32)) -> Self {
         Self {
-            constraint: Some(FieldConstraint::IntegerRange(min, max)),
+            constraint: Some(FieldConstraint::IntegerRange(
+                u64::from(min),
+                u64::from(max),
+            )),
             ..Self::number()
+        }
+    }
+
+    pub(super) fn unsigned_integer(min: u64, max: u64) -> Self {
+        Self {
+            constraint: Some(FieldConstraint::IntegerRange(min, max)),
+            ..Self::non_negative_integer()
         }
     }
 
@@ -521,10 +531,17 @@ pub fn strict_settings_schema() -> FieldSchema {
     )
 }
 
-/// Render the schema kinds used by the typed model, tool, and web settings.
+/// 渲染类型化设置使用的 JSON Schema。
 pub(super) fn typed_field_json_schema(schema: &FieldSchema) -> Value {
     use serde_json::json;
 
+    match schema.constraint {
+        Some(FieldConstraint::Nullable) => return json!({"type": ["string", "null"]}),
+        Some(FieldConstraint::IntegerRange(min, max)) => {
+            return json!({"type": "integer", "minimum": min, "maximum": max});
+        }
+        None => {}
+    }
     match &schema.kind {
         FieldKind::Bool => json!({"type": "boolean"}),
         FieldKind::String => json!({"type": "string"}),
@@ -1148,12 +1165,17 @@ fn matches_kind(schema: &FieldSchema, value: &Value) -> bool {
 }
 
 fn invalid_value_expectation(schema: &FieldSchema, value: &Value) -> Option<String> {
-    if let Some(FieldConstraint::IntegerRange(min, max)) = schema.constraint
-        && !value.as_f64().is_some_and(|number| {
-            number.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(&number)
-        })
-    {
-        return Some(format!("expected an integer between {min} and {max}"));
+    if let Some(FieldConstraint::IntegerRange(min, max)) = schema.constraint {
+        let in_range = if schema.kind == FieldKind::NonNegativeInteger {
+            value
+                .as_u64()
+                .is_some_and(|number| (min..=max).contains(&number))
+        } else {
+            value.as_f64().is_some_and(|number| {
+                number.fract() == 0.0 && (min as f64..=max as f64).contains(&number)
+            })
+        };
+        return (!in_range).then(|| format!("expected an integer between {min} and {max}"));
     }
     match &schema.kind {
         FieldKind::NonNegativeNumber if value.as_f64().is_some_and(|number| number < 0.0) => {

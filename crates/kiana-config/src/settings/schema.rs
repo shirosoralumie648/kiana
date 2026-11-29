@@ -70,6 +70,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::integrations::{GitSettingsInput, IdeSettingsInput, ReviewSettingsInput, closed_object};
 use super::planning::{PlanningSettingsInput, planning_schema};
 use super::sandbox::SandboxSettings;
 use super::strict::{
@@ -1315,6 +1316,9 @@ settings_object! {
         always_thinking_enabled: bool = "alwaysThinkingEnabled",
         tools: ToolsSettings = "tools",
         web: WebSettings = "web",
+        ide: IdeSettingsInput = "ide" => closed_object::<IdeSettingsInput>(),
+        git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
+        review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
     }
 }
 
@@ -1405,6 +1409,9 @@ settings_object! {
         always_thinking_enabled: bool = "alwaysThinkingEnabled",
         tools: ToolsSettings = "tools",
         web: WebSettings = "web",
+        ide: IdeSettingsInput = "ide" => closed_object::<IdeSettingsInput>(),
+        git: GitSettingsInput = "git" => closed_object::<GitSettingsInput>(),
+        review: ReviewSettingsInput = "review" => closed_object::<ReviewSettingsInput>(),
     }
 }
 
@@ -1557,6 +1564,24 @@ pub mod schema_meta {
         ..PLANNING
     };
 
+    const INTEGRATION_SETTINGS: [SchemaFieldMeta; 3] = [
+        SchemaFieldMeta {
+            key: "ide",
+            description: "IDE 连接、上下文共享、诊断和差异查看设置。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "git",
+            description: "Git 状态上下文、归属信息和工作树设置。",
+            ..PLANNING
+        },
+        SchemaFieldMeta {
+            key: "review",
+            description: "审查力度、范围、门禁和修复设置。",
+            ..PLANNING
+        },
+    ];
+
     pub(in crate::settings) const MODEL_AND_TOOL_SETTINGS: [SchemaFieldMeta; 7] = [
         SchemaFieldMeta {
             key: "fallbackModels",
@@ -1610,6 +1635,7 @@ pub mod schema_meta {
                 .chain(HOOK_SETTINGS)
                 .chain([SANDBOX])
                 .chain(MODEL_AND_TOOL_SETTINGS)
+                .chain(INTEGRATION_SETTINGS)
                 .collect()
         });
         &FIELDS
@@ -1658,7 +1684,10 @@ pub mod schema_meta {
         property["description"] = json!(SANDBOX.description);
         schema["properties"][SANDBOX.key] = property;
         let defaults = SETTINGS_DEFAULTS.builtin_value();
-        for field in MODEL_AND_TOOL_SETTINGS {
+        for field in MODEL_AND_TOOL_SETTINGS
+            .into_iter()
+            .chain(INTEGRATION_SETTINGS)
+        {
             let field_schema = super::SettingsInput::field_schema(field.key)
                 .expect("published setting must have an input field schema");
             let mut property = typed_field_json_schema(&field_schema);

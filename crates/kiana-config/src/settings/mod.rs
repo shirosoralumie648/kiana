@@ -84,6 +84,7 @@ pub mod deprecated;
 pub mod diagnostics;
 pub mod env;
 pub mod env_registry;
+pub mod integrations;
 pub mod key_path;
 pub mod layers;
 
@@ -108,6 +109,11 @@ pub use compaction::{CompactionModelRef, ResolvedCompactionSettings};
 pub use diagnostics::{
     DiagnosticKind, DiagnosticLike, SettingsDiagnostic, collect_settings_diagnostics,
     deduplicate_diagnostics,
+};
+pub use integrations::{
+    GitAttributionSettings, GitSettings, GitStatusContextSettings, GitWorktreeSettings,
+    IdeContextSharingSettings, IdeDiagnosticsSettings, IdeDiffTool, IdeSettings, ReviewEffort,
+    ReviewFixSettings, ReviewGateSettings, ReviewSettings,
 };
 pub use planning::{
     PlanApprovalChoice, PlanApprovalSettings, PlanContextInject, PlanContextSettings, PlanMode,
@@ -888,6 +894,9 @@ impl_settings_merge!(Settings {
     always_thinking_enabled: "alwaysThinkingEnabled": (scalar),
     tools: "tools": (typed_json_object),
     web: "web": (typed_json_object),
+    ide: "ide": (typed_json_object),
+    git: "git": (typed_json_object),
+    review: "review": (typed_json_object),
 });
 
 /// `deepMergeSettings(base, overrides)`：project/overrides 优先，嵌套对象递归合并。
@@ -1131,7 +1140,15 @@ struct EffectiveSettings {
 
 impl ManagerState {
     fn settings(&self) -> &Settings {
-        self.settings.get_or_init(|| self.resolved.to_settings())
+        self.settings.get_or_init(|| {
+            let mut settings = self.resolved.to_settings();
+            // Git 的归属和工作树字段用显式 null 清除低层设置。
+            if let Some(git) = self.raw_object_setting("git") {
+                settings.extra.shift_remove("git");
+                settings.git = deserialize_merged(git, "git", &mut settings.extra);
+            }
+            settings
+        })
     }
 
     /// 保留显式的 null，让对象读取方能据此诊断，并按“键是否存在”判断遮蔽。
@@ -2221,6 +2238,21 @@ impl SettingsManager {
             .clone()
             .unwrap_or_default()
             .resolve(directory)
+    }
+
+    /// 读取已应用默认值的 IDE 设置。
+    pub fn get_ide_settings(&self) -> IdeSettings {
+        self.with_settings(|settings| settings.ide.clone().unwrap_or_default().into())
+    }
+
+    /// 读取已应用默认值的 Git 设置。
+    pub fn get_git_settings(&self) -> GitSettings {
+        self.with_settings(|settings| settings.git.clone().unwrap_or_default().into())
+    }
+
+    /// 读取已应用默认值的审查设置。
+    pub fn get_review_settings(&self) -> ReviewSettings {
+        self.with_settings(|settings| settings.review.clone().unwrap_or_default().into())
     }
 
     /// `getGlobalSettings()`。
