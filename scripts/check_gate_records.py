@@ -24,6 +24,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+import time
 import subprocess
 import sys
 from datetime import datetime
@@ -37,19 +39,30 @@ RECORDS = BASE / "gate-records"
 GATES = ["G0", "G1", "G2", "G3", "G4"]
 STATUSES = {"PASS", "FAIL", "UNVERIFIED"}
 CI_REQUIRED_FIELDS = ("workflow", "run_id", "repository")
+SCHEMA_V2 = "kiana.gate-record/v2"
+SCOPES = ("full_workspace", "targeted", "e2e", "eval", "mixed")
+EVIDENCE_KINDS = ("command_output", "junit", "e2e_artifact", "eval_report")
+STACK_FIELDS = (
+    "model", "prompt_digest", "profile_digest", "context_policy_version",
+    "tool_schema_digest", "permission_mode", "harness_version",
+)
 TIMESTAMP_FORMATS = {
     15: ("%Y%m%dT%H%M%S",),
     19: ("%Y-%m-%dT%H-%M-%S", "%Y-%m-%dT%H:%M:%S"),
 }
 
 
+def display_path(path: Path) -> Path:
+    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+
+
 def load_json(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        fail(f"missing {path.relative_to(ROOT)}")
-    except json.JSONDecodeError as error:
-        fail(f"invalid JSON in {path.relative_to(ROOT)}: {error}")
+        fail(f"missing {display_path(path)}")
+    except (OSError, ValueError) as error:
+        fail(f"cannot read JSON in {display_path(path)}: {error}")
 
 
 def fail(message: str) -> None:
@@ -107,8 +120,9 @@ def record_sort_key(path: Path) -> tuple[str, str]:
     return "", path.name
 
 
-def latest_record(gate: str) -> tuple[Path, dict] | None:
-    path = max((RECORDS / gate).glob("*.json"), key=record_sort_key, default=None)
+def latest_record(gate: str, records_dir=None) -> tuple[Path, dict] | None:
+    records_dir = RECORDS if records_dir is None else records_dir
+    path = max((records_dir / gate).glob("*.json"), key=record_sort_key, default=None)
     return (path, load_json(path)) if path is not None else None
 
 
@@ -125,12 +139,21 @@ def validate_record(
     head_commit: str,
     head_tree: str,
     dirty: bool,
+    head_identity_digest: str | None = None,
+    now_ms: int | None = None,
+    *,
+    base: Path | None = None,
 ) -> tuple[list[str], str | None]:
     """Return (violations, certification_note).
 
     A non-PASS record is historical: it may be stale without being a violation.
     A PASS record must satisfy the full certification contract.
     """
+    if not isinstance(record, dict):
+        return ["record must be an object"], None
+    if record.get("schema") == SCHEMA_V2:
+        return validate_v2(gate, record, head_commit, head_tree, dirty,
+                           head_identity_digest, now_ms, base=base)
     problems: list[str] = []
     if record.get("schema") != "kiana.gate-record/v1":
         problems.append("schema must be kiana.gate-record/v1")
@@ -209,6 +232,160 @@ def validate_record(
     return problems, note
 
 
+def nonempty_string(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def hex_digest(value, length=64):
+    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
+
+
+def validate_v2(gate, record, head_commit, head_tree, dirty, head_identity_digest, now_ms, *, base=None):
+    base = BASE if base is None else base
+    problems = []
+    status = record.get("status")
+    if record.get("gate") not in GATES or record.get("gate") != gate:
+        problems.append(f"gate must be {gate}")
+    if status not in (*STATUSES, "BLOCKED"):
+        problems.append("invalid v2 status")
+    for name in ("commit", "tree"):
+        if not hex_digest(record.get(name), 40):
+            problems.append(f"{name} must be a 40-char lowercase hex string")
+    for name in ("identity_digest", "arm_digest", "suite_digest"):
+        if (name == "identity_digest" or record.get(name) is not None) and not hex_digest(record.get(name)):
+            problems.append(f"{name} must be a SHA-256 hex digest")
+    stack = record.get("stack_inputs")
+    prompt_key = (
+        "system_prompt_digest"
+        if isinstance(stack, dict) and "system_prompt_digest" in stack
+        else "prompt_digest"
+    )
+    required_stack = tuple(
+        prompt_key if name == "prompt_digest" else name for name in STACK_FIELDS
+    )
+    if not isinstance(stack, dict) or any(name not in stack for name in required_stack):
+        problems.append("stack_inputs must contain all seven fields")
+    else:
+        model = stack["model"]
+        if not (nonempty_string(model) or isinstance(model, dict) and model):
+            problems.append("stack_inputs.model must identify the model")
+        for name in (prompt_key, "profile_digest", "tool_schema_digest"):
+            if not hex_digest(stack[name]):
+                problems.append(f"stack_inputs.{name} must be a SHA-256 hex digest")
+        version = stack["context_policy_version"]
+        if not (type(version) is int and version >= 0 or nonempty_string(version)):
+            problems.append("invalid stack_inputs.context_policy_version")
+        for name in ("permission_mode", "harness_version"):
+            if not nonempty_string(stack[name]):
+                problems.append(f"stack_inputs.{name} must be nonempty")
+    if record.get("scope") not in SCOPES:
+        problems.append("invalid scope")
+    if not isinstance(record.get("branch"), str):
+        problems.append("branch must be a string")
+    for name in ("toolchain", "environment", "command"):
+        if not nonempty_string(record.get(name)):
+            problems.append(f"{name} must be a nonempty string")
+    if type(record.get("exit_code")) is not int:
+        problems.append("exit_code must be an integer")
+    duration = record.get("duration_ms")
+    if type(duration) is not int or duration < 0:
+        problems.append("duration_ms must be a nonnegative integer")
+    counts = record.get("counts")
+    if not isinstance(counts, dict) or any(
+        type(counts.get(name)) is not int or counts[name] < 0
+        for name in ("passed", "failed", "skipped", "flaky")
+    ):
+        problems.append("counts must contain nonnegative passed/failed/skipped/flaky integers")
+    expires = record.get("expires_at")
+    if expires is not None and (type(expires) is not int or expires < 0):
+        problems.append("expires_at must be Unix milliseconds")
+    for name, predicate in (("invalidated_by", nonempty_string), ("log_updates", lambda value: isinstance(value, dict) and bool(value))):
+        items = record.get(name)
+        if not isinstance(items, list) or not all(map(predicate, items)):
+            problems.append(f"invalid {name} list")
+
+    evidence = record.get("evidence")
+    if not isinstance(evidence, list):
+        problems.append("evidence must be a list")
+    else:
+        for item in evidence:
+            if not isinstance(item, dict) or not nonempty_string(item.get("path")) or not hex_digest(item.get("sha256")):
+                problems.append("evidence entries need path and sha256")
+                continue
+            if item.get("kind") not in EVIDENCE_KINDS:
+                problems.append("invalid evidence kind")
+            if item.get("recompute") is not None and (
+                not isinstance(item["recompute"], dict) or not nonempty_string(item["recompute"].get("command"))
+            ):
+                problems.append("evidence recompute must specify a command")
+            rel = Path(item["path"])
+            path = base / rel
+            try:
+                contained = not rel.is_absolute() and path.resolve().is_relative_to(base.resolve())
+            except (OSError, RuntimeError, ValueError):
+                contained = False
+            if not contained:
+                problems.append(f"invalid evidence path or path escapes base: {rel}")
+            elif file_sha256(path) != item["sha256"]:
+                problems.append(f"evidence hash mismatch: {rel}")
+
+    reviewer = record.get("reviewer")
+    if not isinstance(reviewer, dict):
+        problems.append("reviewer must be an object")
+    certification = record.get("certification")
+    kind = certification.get("kind") if isinstance(certification, dict) else None
+    if kind not in ("local", "ci"):
+        problems.append("certification.kind must be local or ci")
+    elif kind == "ci":
+        for field in CI_REQUIRED_FIELDS:
+            if not nonempty_string(certification.get(field)):
+                problems.append(f"CI certification is missing {field}")
+        if certification.get("sha") not in (None, "", record.get("commit")):
+            problems.append("CI certification sha differs from commit")
+    if status == "PASS":
+        if record.get("exit_code") != 0 or not isinstance(counts, dict) or counts.get("failed") != 0:
+            problems.append("PASS requires exit_code == 0 and counts.failed == 0")
+        if not evidence:
+            problems.append("PASS requires hash-verified evidence")
+        author_ctx = record.get("author_context_id")
+        author_ctx = author_ctx.strip() if isinstance(author_ctx, str) else ""
+        if not isinstance(reviewer, dict) or (
+            reviewer.get("independent") is not True or reviewer.get("verdict") != "PASS"
+            or not nonempty_string(reviewer.get("context_id"))
+            or reviewer["context_id"].strip() == author_ctx
+        ):
+            problems.append("PASS requires an independent reviewer with a distinct context_id and PASS verdict")
+    if problems:
+        return problems, None
+
+    if record["commit"] != head_commit or record["tree"] != head_tree or (
+        head_identity_digest is not None and record["identity_digest"] != head_identity_digest
+    ) or dirty:
+        return [], "STALE: commit, tree, identity, or working tree differs from HEAD"
+    if expires is not None and expires <= (now_ms if now_ms is not None else time.time_ns() // 1_000_000):
+        return [], "EXPIRED: certification validity ended"
+    if record["invalidated_by"]:
+        return [], "BLOCKED: gate record was invalidated"
+    if status == "PASS":
+        if gate in ("G0", "G4") and record["scope"] == "targeted":
+            return [], "BLOCKED: targeted scope is insufficient for this gate"
+        if kind == "local":
+            return [], "UNVERIFIED: local PASS cannot certify a gate"
+        if head_identity_digest is None:
+            return [], "UNVERIFIED: current identity digest is required for v2 certification"
+    return [], None
+
+
+def effective_status(record, note, problems):
+    if problems:
+        return "FAIL"
+    if record.get("schema") == SCHEMA_V2 and note:
+        return note.partition(":")[0]
+    if note and record.get("status") == "PASS":
+        return "UNVERIFIED"
+    return record.get("status", "UNVERIFIED")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -219,9 +396,29 @@ def main(argv: list[str] | None = None) -> int:
         help="require the specified gate to resolve to PASS (repeatable)",
     )
     parser.add_argument(
-        "--fail-on-stale", action="store_true", help="fail if any gate is marked STALE"
+        "--fail-on-stale", action="store_true", help="fail if any gate is marked STALE or EXPIRED"
     )
+    parser.add_argument("--identity-digest", help="expected current stack identity SHA-256")
+    parser.add_argument("--record", type=Path, help="verify a single record against HEAD")
+    parser.add_argument("--base", type=Path, help="v2 evidence base (defaults to the v1 evidence base)")
+    parser.add_argument("--records-dir", type=Path, help="read graph records from this directory")
     args = parser.parse_args(argv)
+    if args.identity_digest is not None and not hex_digest(args.identity_digest):
+        parser.error("--identity-digest must be a SHA-256 hex digest")
+    if args.record is not None:
+        record = load_json(args.record)
+        gate = record.get("gate") if isinstance(record, dict) else None
+        if gate not in GATES:
+            fail("record gate must be G0 through G4")
+        problems, note = validate_record(
+            gate, record, *current_git_state(), args.identity_digest, base=args.base
+        )
+        status = effective_status(record, note, problems)
+        print(note or status)
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        return {"PASS": 0, "FAIL": 1, "UNVERIFIED": 2, "BLOCKED": 2,
+                "STALE": 3, "EXPIRED": 3}[status]
 
     graph = load_json(GRAPH)
     claims = load_json(CLAIMS)
@@ -235,17 +432,21 @@ def main(argv: list[str] | None = None) -> int:
             fail(f"gate graph is missing {gate}")
 
     head_commit, head_tree, dirty = current_git_state()
+    now_ms = time.time_ns() // 1_000_000
     records: dict[str, tuple[Path, dict] | None] = {}
     problems: list[str] = []
     notes: dict[str, str] = {}
+    invalid = set()
     for gate in GATES:
-        record = latest_record(gate)
+        record = latest_record(gate, args.records_dir)
         records[gate] = record
         if record is None:
             continue
         record_problems, note = validate_record(
-            gate, record[1], head_commit, head_tree, dirty
+            gate, record[1], head_commit, head_tree, dirty, args.identity_digest, now_ms, base=args.base
         )
+        if record_problems:
+            invalid.add(gate)
         for problem in record_problems:
             problems.append(f"{gate}: {problem}")
         if note:
@@ -262,19 +463,14 @@ def main(argv: list[str] | None = None) -> int:
         if record is None:
             status[gate] = "UNVERIFIED"
             continue
-        recorded = record[1].get("status", "UNVERIFIED")
-        # A local or stale PASS is not a certification for the current tree.
-        if recorded == "PASS" and gate in notes:
-            status[gate] = "UNVERIFIED"
-        else:
-            status[gate] = recorded
+        status[gate] = effective_status(record[1], notes.get(gate), gate in invalid)
 
     for gate in dict.fromkeys(args.require_certified):
         if status[gate] != "PASS":
             problems.append(f"{gate}: --require-certified requires PASS, found {status[gate]}")
     if args.fail_on_stale:
         for gate, note in notes.items():
-            if note.startswith("STALE:"):
+            if note.startswith(("STALE:", "EXPIRED:")):
                 problems.append(f"{gate}: {note}")
 
     for claim in claims.get("claims") or []:
@@ -301,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     print("-" * 72)
     for gate in GATES:
         record = records[gate]
-        where = str(record[0].relative_to(ROOT)) if record else "(no record)"
+        where = str(display_path(record[0])) if record else "(no record)"
         suffix = f"  [{notes[gate]}]" if gate in notes else ""
         print(f"{gate:5} {status[gate]:12} {where}{suffix}")
 

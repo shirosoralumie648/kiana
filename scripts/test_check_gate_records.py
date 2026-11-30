@@ -263,5 +263,103 @@ class GateRecordTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
 
 
+    def v2_record(self, gate="G0", **overrides):
+        path = self.record(gate)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.update(
+            schema=checker.SCHEMA_V2, branch="feature", identity_digest="c" * 64,
+            stack_inputs={
+                "model": "test model", "prompt_digest": "d" * 64, "profile_digest": "e" * 64,
+                "context_policy_version": 2, "tool_schema_digest": "f" * 64,
+                "permission_mode": "read_only", "harness_version": "1.0",
+            },
+            scope="full_workspace", toolchain="test Rust", environment="test runner",
+            counts=dict(passed=1, failed=0, skipped=0, flaky=0), duration_ms=50,
+            invalidated_by=[], log_updates=[],
+        )
+        payload["evidence"][0]["kind"] = "command_output"
+        payload.update(overrides)
+        write_json(path, payload)
+        return path, payload
+
+    def test_v2_writer_and_standalone_checker(self):
+        _, record = self.v2_record()
+        out = self.records / "new.json"
+        args = [
+            "--schema-version", "2", "--gate", "G0", "--status", "PASS",
+            "--command", "verify", "--exit-code", "0", "--certification", "ci",
+            "--reviewer-json", json.dumps(REVIEWER), "--author-context-id", AUTHOR_CONTEXT,
+            "--identity-digest", "c" * 64, "--scope", "full_workspace",
+            "--stack-inputs-json", json.dumps(record["stack_inputs"]),
+            "--evidence-json", json.dumps({"path": self.evidence, "kind": "junit",
+                                          "recompute": {"command": "verify", "inputs": []}}),
+            "--log-update-json", '{"reason":"created"}', "--out", str(out),
+        ]
+        with (
+            patch.dict(os.environ, CI_ENV, clear=True),
+            patch.object(writer, "run", side_effect=[COMMIT, TREE, "feature"] * 2),
+            patch.object(writer.subprocess, "run", return_value=Mock(stdout="Rust test")),
+        ):
+            code, _, stderr = invoke(writer.main, args)
+            self.assertEqual(code, 0, stderr)
+            original = out.read_bytes()
+            self.assertEqual(invoke(writer.main, args)[0], 1)
+            self.assertEqual(out.read_bytes(), original)
+        result = json.loads(original)
+        self.assertEqual(result["schema"], checker.SCHEMA_V2)
+        self.assertEqual(result["evidence"][0]["kind"], "junit")
+        self.assertEqual(result["log_updates"], [{"reason": "created"}])
+        self.assertEqual(self.check("--record", str(out), "--identity-digest", "c" * 64)[0], 0)
+
+    def test_v2_stale_when_commit_tree_identity_or_cleanliness_disagrees(self):
+        _, record = self.v2_record()
+        for head in [
+            ("d" * 40, TREE, False, "c" * 64),
+            (COMMIT, "d" * 40, False, "c" * 64),
+            (COMMIT, TREE, False, "d" * 64),
+            (COMMIT, TREE, True, "c" * 64),
+        ]:
+            with self.subTest(head=head):
+                problems, note = checker.validate_record("G0", record, *head, now_ms=200)
+                self.assertEqual(problems, [])
+                self.assertTrue(note.startswith("STALE:"), note)
+
+    def test_v2_downgrades_pass_for_local_targeted_expired_and_invalidated(self):
+        for gate, changes, expected in [
+            ("G0", {"scope": "targeted"}, "BLOCKED"),
+            ("G4", {"scope": "targeted"}, "BLOCKED"),
+            ("G0", {"certification": {"kind": "local"}}, "UNVERIFIED"),
+            ("G0", {"expires_at": 200}, "EXPIRED"),
+            ("G0", {"invalidated_by": ["policy change"]}, "BLOCKED"),
+        ]:
+            with self.subTest(gate=gate, changes=changes):
+                _, record = self.v2_record(gate, **changes)
+                problems, note = checker.validate_record(gate, record, COMMIT, TREE, False, "c" * 64, 200)
+                self.assertEqual(problems, [])
+                self.assertEqual(checker.effective_status(record, note, problems), expected)
+
+    def test_v2_requires_expected_identity(self):
+        path, _ = self.v2_record()
+        code, output, _ = self.check("--record", str(path))
+        self.assertEqual(code, 2)
+        self.assertIn("identity digest is required", output)
+
+    def test_v2_rejects_tampered_evidence_and_same_context_reviewer(self):
+        path, record = self.v2_record(reviewer={**REVIEWER, "context_id": AUTHOR_CONTEXT})
+        (checker.BASE / self.evidence).write_text("tampered", encoding="utf-8")
+        code, _, errors = self.check("--record", str(path), "--identity-digest", "c" * 64)
+        self.assertEqual(code, 1)
+        self.assertIn("hash mismatch", errors)
+        self.assertIn("independent reviewer", errors)
+
+    def test_v2_graph_dependencies_block_and_expired_status_is_visible(self):
+        self.v2_record("G0", expires_at=0)
+        self.v2_record("G1")
+        code, stdout, _ = self.check("--identity-digest", "c" * 64, "--require-certified", "G1")
+        self.assertEqual(code, 1)
+        self.assertRegex(stdout, r"G0\s+EXPIRED")
+        self.assertRegex(stdout, r"G1\s+BLOCKED")
+
+
 if __name__ == "__main__":
     unittest.main()

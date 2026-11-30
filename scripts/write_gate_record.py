@@ -14,6 +14,9 @@ Usage:
     --reviewer-json '{"id":"reviewer","context_id":"ctx-2","independent":true,"verdict":"PASS"}' \
     [--certification ci|local] [--notes "..."]
 
+For v2 supply --identity-digest, --stack-inputs-json and --scope. Use --out
+and --base to store the record and its evidence outside the checkout.
+
 CI mode requires GITHUB_ACTIONS=true and populated GITHUB_WORKFLOW,
 GITHUB_RUN_ID and GITHUB_REPOSITORY variables.
 """
@@ -29,6 +32,9 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from check_gate_records import EVIDENCE_KINDS, SCHEMA_V2, SCOPES, validate_v2
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ROOT / "docs" / "implementation" / "kiana-v1"
@@ -49,7 +55,7 @@ def sha256(path: Path) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gate", required=True, choices=["G0", "G1", "G2", "G3", "G4"])
-    parser.add_argument("--status", required=True, choices=["PASS", "FAIL", "UNVERIFIED"])
+    parser.add_argument("--status", required=True, choices=["PASS", "FAIL", "UNVERIFIED", "BLOCKED"])
     parser.add_argument("--command", required=True)
     parser.add_argument("--exit-code", required=True, type=int)
     parser.add_argument("--passed", type=int, default=0)
@@ -62,7 +68,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--certification", choices=["local", "ci"], default="local")
     parser.add_argument("--notes", default="")
     parser.add_argument("--author-context-id", default="")
+    schema = parser.add_mutually_exclusive_group()
+    schema.add_argument("--schema", choices=("v1", "v2"))
+    schema.add_argument("--schema-version", choices=("1", "2"))
+    parser.add_argument("--identity-digest")
+    parser.add_argument("--stack-inputs-json", type=json.loads)
+    parser.add_argument("--arm-digest")
+    parser.add_argument("--suite-digest")
+    parser.add_argument("--scope", choices=SCOPES)
+    parser.add_argument("--evidence-kind", choices=EVIDENCE_KINDS)
+    parser.add_argument("--evidence-json", action="append", type=json.loads, default=[],
+                        help="evidence descriptor with path, kind, and optional recompute")
+    parser.add_argument("--expires-at", type=int)
+    parser.add_argument("--invalidated-by", action="append", default=[])
+    parser.add_argument("--log-update-json", action="append", type=json.loads, default=[])
+    parser.add_argument("--base", type=Path, help="base directory for evidence paths")
+    parser.add_argument("--out", type=Path, help="create a new record at this path")
     args = parser.parse_args(argv)
+    explicit = args.schema or (f"v{args.schema_version}" if args.schema_version else None)
+    v2_flags = any(value is not None for value in (
+        args.identity_digest, args.stack_inputs_json, args.arm_digest, args.suite_digest,
+        args.scope, args.evidence_kind, args.expires_at,
+    )) or bool(args.evidence_json or args.invalidated_by or args.log_update_json or args.status == "BLOCKED")
+    if explicit == "v1" and v2_flags:
+        parser.error("v2 fields require schema v2")
+    v2 = explicit == "v2" or v2_flags
+    if v2 and (not args.identity_digest or args.stack_inputs_json is None or args.scope is None):
+        parser.error("v2 requires --identity-digest, --stack-inputs-json and --scope")
+    base = args.base.resolve() if args.base else BASE
 
     certification = {"kind": args.certification}
     if args.certification == "ci":
@@ -121,12 +154,23 @@ def main(argv: list[str] | None = None) -> int:
         nextest = "unknown"
 
     evidence = []
-    for raw in args.evidence:
-        path = (BASE / raw).resolve()
+    descriptors = [{"path": raw} for raw in args.evidence] + args.evidence_json
+    for item in descriptors:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"].strip():
+            parser.error("evidence descriptors require a nonempty path")
+        raw = item["path"]
+        path = (base / raw).resolve()
+        if v2 and (Path(raw).is_absolute() or not path.is_relative_to(base)):
+            parser.error("v2 evidence paths must stay within the evidence base")
         if not path.is_file():
             print(f"ERROR: evidence file does not exist: {raw}", file=sys.stderr)
             return 1
-        evidence.append({"path": raw, "sha256": sha256(path)})
+        evidence_item = {"path": raw, "sha256": sha256(path)}
+        if v2:
+            evidence_item["kind"] = item.get("kind", args.evidence_kind or "command_output")
+            if "recompute" in item:
+                evidence_item["recompute"] = item["recompute"]
+        evidence.append(evidence_item)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     record = {
@@ -157,11 +201,38 @@ def main(argv: list[str] | None = None) -> int:
         "author_context_id": args.author_context_id,
         "notes": args.notes,
     }
-    directory = RECORDS / args.gate
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{stamp}-{commit[:7]}.json"
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(path.relative_to(ROOT))
+    if v2:
+        record.update(
+            schema=SCHEMA_V2, identity_digest=args.identity_digest,
+            stack_inputs=args.stack_inputs_json, arm_digest=args.arm_digest,
+            suite_digest=args.suite_digest, scope=args.scope,
+            expires_at=args.expires_at, invalidated_by=args.invalidated_by,
+            log_updates=args.log_update_json, toolchain=f"{rustc}; {nextest}",
+            environment=platform.platform(),
+        )
+        problems, _ = validate_v2(args.gate, record, commit, tree, False,
+                                  args.identity_digest, None, base=base)
+        if problems:
+            for problem in problems:
+                print(f"ERROR: {problem}", file=sys.stderr)
+            return 1
+    path = args.out or RECORDS / args.gate / f"{stamp}-{commit[:7]}.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                output.write(serialized)
+                output.close()
+                os.link(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    except (OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    resolved = path.resolve()
+    print(resolved.relative_to(ROOT) if resolved.is_relative_to(ROOT) else resolved)
     return 0
 
 

@@ -1,0 +1,109 @@
+# Copy into .github/workflows/ and provision a read-only Kiana state snapshot
+# for the workflow's dedicated runner account before dispatching. The checkout
+# must implement the WP24 strict doctor, CI check, and audit CLI contracts.
+name: Kiana Work gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      work_id:
+        description: Work ID in the staged Kiana state
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  work-gate:
+    # Use an isolated runner with Rust, Python 3.10+, and the staged Work state.
+    runs-on: [self-hosted, linux, kiana-work-gate]
+    timeout-minutes: 30
+    env:
+      WORK_ID: ${{ inputs.work_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Build the checkout
+        id: build
+        shell: bash
+        run: |
+          cargo build --locked --package kiana-coding-agent --bin kiana
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+
+      - name: Run Work gate
+        shell: bash
+        run: |
+          if [[ -z "$WORK_ID" || "$WORK_ID" == -* ]]; then
+            echo "::error::Missing or invalid Work ID"
+            exit 1
+          fi
+          if ! git_status="$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)"; then
+            echo "::error::Unable to read checkout status"
+            exit 1
+          fi
+          if [[ -n "$git_status" ]]; then
+            echo "::error::Work gate requires a clean checkout"
+            exit 1
+          fi
+          if ! kiana doctor --strict --json; then
+            echo "::error::Strict doctor failed"
+            exit 1
+          fi
+
+          # --ci emits JSON and is mutually exclusive with --json (WP24-AC14).
+          rc=0
+          kiana work check "$WORK_ID" --ci || rc=$?
+          case "$rc" in
+            0) exit 0 ;;
+            1) echo "::error::Work criteria failed" ;;
+            2) echo "::error::Work criteria could not be verified" ;;
+            3) echo "::error::Work session is busy" ;;
+            4) echo "::error::Work or session was not found" ;;
+            5) echo "::error::Invalid Work check arguments" ;;
+            6) echo "::error::Work check I/O failure" ;;
+            *) echo "::error::Unexpected Work check exit code $rc" ;;
+          esac
+          exit 1
+
+      - name: Export and verify Work audit
+        id: audit
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          if [[ -z "$WORK_ID" || "$WORK_ID" == -* ]]; then
+            echo "::error::Missing or invalid Work ID"
+            exit 1
+          fi
+          audit_dir="$(mktemp -d "$RUNNER_TEMP/kiana-work-audit.XXXXXXXX")"
+          trap 'rm -rf -- "$audit_dir"' EXIT
+          if ! kiana work audit "$WORK_ID" --out "$audit_dir/work-audit.json"; then
+            echo "::error::Work audit export failed"
+            exit 1
+          fi
+          if ! python3 scripts/check_work_audit.py "$audit_dir/work-audit.json"; then
+            echo "::error::Work audit validation failed"
+            exit 1
+          fi
+          echo "path=$audit_dir/work-audit.json" >> "$GITHUB_OUTPUT"
+          trap - EXIT
+
+      - name: Upload verified audit on gate success or failure
+        if: ${{ always() && steps.audit.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: work-audit
+          path: ${{ steps.audit.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove runner audit copy
+        if: ${{ always() && steps.audit.outcome == 'success' }}
+        shell: bash
+        env:
+          AUDIT_PATH: ${{ steps.audit.outputs.path }}
+        run: |
+          rm -- "$AUDIT_PATH"
+          rmdir -- "$(dirname -- "$AUDIT_PATH")"
