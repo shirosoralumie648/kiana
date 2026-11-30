@@ -698,8 +698,9 @@ impl FileExecutionStore {
     fn save_locked(&self, state: &ExecutionState) -> Result<(), ExecutionStoreError> {
         fs::create_dir_all(&self.dir)?;
         let path = self.state_path(&state.session_id);
-        let bytes = serde_json::to_vec_pretty(state)
+        let value = serde_json::to_value(state)
             .map_err(|error| ExecutionStoreError::Corrupt(error.to_string()))?;
+        let bytes = kiana_json::js_object::stringify_pretty(&value, 2);
         let temp = temp_path(&path);
         fs::write(&temp, bytes)?;
         fs::rename(&temp, &path)?;

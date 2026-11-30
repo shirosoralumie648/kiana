@@ -347,7 +347,9 @@ fn checkpoint_event_entry(
 
 /// 消息的稳定键（Rust 值语义下替代 TS 的对象身份）。
 fn message_key(message: &AgentMessage) -> String {
-    serde_json::to_string(message).unwrap_or_default()
+    serde_json::to_value(message)
+        .map(|value| kiana_json::js_object::stringify(&value))
+        .unwrap_or_default()
 }
 
 /// 文本消息内容块。

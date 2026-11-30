@@ -354,10 +354,7 @@ pub struct ToolReceipt {
 
 /// 仅在序列化后不超过 [`EVIDENCE_RAW_CAP_BYTES`] 时保留原始值。
 fn bounded_evidence_value(value: &JsonValue) -> Option<JsonValue> {
-    serde_json::to_vec(value)
-        .ok()
-        .filter(|bytes| bytes.len() <= EVIDENCE_RAW_CAP_BYTES)
-        .map(|_| value.clone())
+    (kiana_json::js_object::stringify(value).len() <= EVIDENCE_RAW_CAP_BYTES).then(|| value.clone())
 }
 
 /// 子代理流式 chunk（只覆盖结果累积需要的字段）。
@@ -544,8 +541,12 @@ impl ReceiptAccumulator {
 
 /// 对 JSON 值做规范化序列化后取 sha256。
 pub fn sha256_json(value: &JsonValue) -> String {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    sha256_hex(&bytes)
+    sha256_hex(kiana_json::js_object::stringify(value).as_bytes())
+}
+
+pub(crate) fn matches_json_digest(value: &JsonValue, digest: &str) -> bool {
+    // 旧凭证按原始 JSON 表示计算摘要，保留只读兼容。
+    digest == sha256_json(value) || digest == sha256_hex(value.to_string().as_bytes())
 }
 
 /// 对字节取 sha256（小写 hex）。

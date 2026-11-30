@@ -5,6 +5,7 @@ use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use kiana_config::settings::integrations::GitWorktreeSettings;
+use kiana_config::trust::manager::ProjectTrustStore;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +26,88 @@ pub enum WorktreeStatus {
 pub struct WorktreeEntry {
     pub ownership: WorkspaceOwnership,
     pub status: WorktreeStatus,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CreateWorktreeOptions {
+    pub carry_dirty: bool,
+    pub retained: bool,
+}
+
+impl Default for CreateWorktreeOptions {
+    fn default() -> Self {
+        Self {
+            carry_dirty: false,
+            retained: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SweepOptions {
+    pub dry_run: bool,
+    pub force: bool,
+    pub now_ms: u64,
+    pub stale_after_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepReason {
+    Prunable,
+    StaleOwner,
+    LiveSession,
+    Retained,
+    Recent,
+    Dirty,
+    LockUnavailable,
+    CorruptMetadata,
+    RemovalFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepEntry {
+    pub path: PathBuf,
+    pub reason: SweepReason,
+}
+
+#[derive(Debug, Default)]
+pub struct SweepReport {
+    pub removed: Vec<SweepEntry>,
+    pub would_remove: Vec<SweepEntry>,
+    pub kept: Vec<SweepEntry>,
+}
+
+pub fn inherit_project_trust(
+    store: &ProjectTrustStore,
+    repository_root: &Path,
+    worktree_path: &Path,
+) -> Result<bool, String> {
+    let root = repository_root.canonicalize().map_err(fs_error)?;
+    let path = worktree_path.canonicalize().map_err(fs_error)?;
+    let linked = detect_repository_identity(&path).map_err(|error| error.to_string())?;
+    if !linked.is_some_and(|repo| {
+        repo.is_linked_worktree && repo.checkout_root == path && repo.primary_root == root
+    }) {
+        return Err("Worktree does not belong to the parent repository".to_owned());
+    }
+    if store
+        .get(git_path(&root)?)
+        .map_err(|error| error.to_string())?
+        != Some(true)
+    {
+        return Ok(false);
+    }
+    let target = git_path(&path)?;
+    if store
+        .get_entry(target)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|entry| entry.path == target && !entry.decision)
+    {
+        return Ok(false);
+    }
+    // WP24-AC23：信任继承只读求值，不向 trust.json 为新 worktree 写入持久条目，
+    // 防止后续撤销父仓库信任后 worktree 仍残留已信任状态。
+    Ok(true)
 }
 
 pub struct ManagedWorktrees<'a> {
@@ -89,6 +172,22 @@ impl<'a> ManagedWorktrees<'a> {
         created_at_ms: u64,
         cancel: &CancellationToken,
     ) -> Result<WorkspaceOwnership, String> {
+        self.create_with_options(
+            name,
+            created_at_ms,
+            CreateWorktreeOptions::default(),
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn create_with_options(
+        &self,
+        name: Option<&str>,
+        created_at_ms: u64,
+        options: CreateWorktreeOptions,
+        cancel: &CancellationToken,
+    ) -> Result<WorkspaceOwnership, String> {
         let generated;
         let name = match name {
             Some(name) => name,
@@ -150,7 +249,7 @@ impl<'a> ManagedWorktrees<'a> {
             created_at_ms,
             pid: Some(std::process::id()),
             // 主会话显式创建的 worktree 独立于当前进程的生命周期。
-            retained: true,
+            retained: options.retained,
         };
         if path_metadata(&ownership.record_path())
             .map_err(fs_error)?
@@ -165,6 +264,7 @@ impl<'a> ManagedWorktrees<'a> {
         }
         // 预留空目录，使失败后的清理仅作用于本次创建的目录。
         fs::create_dir(&path).map_err(fs_error)?;
+        let mut branch_created = false;
         let result = async {
             self.git
                 .run(
@@ -175,6 +275,10 @@ impl<'a> ManagedWorktrees<'a> {
                 )
                 .await?
                 .checked()?;
+            branch_created = true;
+            if options.carry_dirty {
+                self.carry_dirty(&path, head, cancel).await?;
+            }
             if cancel.is_cancelled() {
                 return Err(GitError::Cancelled);
             }
@@ -183,7 +287,14 @@ impl<'a> ManagedWorktrees<'a> {
         }
         .await;
         if let Err(error) = result {
-            if let Err(cleanup) = self.rollback_create(&path, git_path).await {
+            if let Err(cleanup) = self
+                .rollback_create(
+                    &path,
+                    git_path,
+                    branch_created.then_some((refs.as_str(), head)),
+                )
+                .await
+            {
                 return Err(format!(
                     "{}; worktree cleanup failed: {cleanup}",
                     git_error(error)
@@ -192,6 +303,135 @@ impl<'a> ManagedWorktrees<'a> {
             return Err(git_error(error));
         }
         Ok(ownership)
+    }
+
+    async fn carry_dirty(
+        &self,
+        destination: &Path,
+        head: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), GitError> {
+        const CARRY_LIMIT: usize = super::git::GIT_OUTPUT_LIMIT_BYTES;
+        let patch = tempfile::NamedTempFile::new()?;
+        let patch_path = patch
+            .path()
+            .to_str()
+            .ok_or_else(|| io::Error::other("Invalid patch path"))?;
+        let patch_output = format!("--output={patch_path}");
+        for staged in [true, false] {
+            let mut diff = vec![
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--ignore-submodules=none",
+                &patch_output,
+            ];
+            if staged {
+                diff.extend(["--cached", head]);
+            }
+            diff.push("--");
+            self.git
+                .run(&self.source, &diff, 4096, cancel)
+                .await?
+                .checked()?;
+            if fs::metadata(patch.path())?.len() == 0 {
+                continue;
+            }
+            let mut apply = vec!["apply", "--whitespace=nowarn"];
+            if staged {
+                apply.push("--index");
+            }
+            apply.extend(["--", patch_path]);
+            self.git
+                .run(destination, &apply, 4096, cancel)
+                .await?
+                .checked()?;
+        }
+        let files = self
+            .git
+            .run(
+                &self.source,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                CARRY_LIMIT,
+                cancel,
+            )
+            .await?
+            .checked()?;
+        if files.truncated {
+            return Err(io::Error::other("Untracked worktree paths exceed the carry limit").into());
+        }
+        for entry in files
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            if cancel.is_cancelled() {
+                return Err(GitError::Cancelled);
+            }
+            #[cfg(unix)]
+            let relative = {
+                use std::os::unix::ffi::OsStrExt as _;
+                Path::new(std::ffi::OsStr::from_bytes(entry))
+            };
+            #[cfg(not(unix))]
+            let relative = Path::new(std::str::from_utf8(entry).map_err(io::Error::other)?);
+            if relative
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                return Err(io::Error::other("Invalid untracked worktree path").into());
+            }
+            let source = self.source.join(relative);
+            if source.starts_with(&self.root) || source.starts_with(&self.state) {
+                continue;
+            }
+            if relative.components().any(|component| matches!(component, Component::Normal(part) if part.eq_ignore_ascii_case(".git"))) {
+                return Err(io::Error::other("Invalid untracked Git metadata path").into());
+            }
+            let target = destination.join(relative);
+            if let Some(parent) = source.parent() {
+                ensure_directories(parent, false)?;
+            }
+            if let Some(parent) = target.parent() {
+                ensure_directories(parent, true)?;
+            }
+            let metadata = source.symlink_metadata()?;
+            if metadata.is_file() {
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let mut input = options.open(&source)?;
+                if !input.metadata()?.is_file() {
+                    return Err(io::Error::other("Untracked path changed during carry").into());
+                }
+                let mut output = File::create_new(&target)?;
+                io::copy(&mut input, &mut output)?;
+                output.set_permissions(metadata.permissions())?;
+            } else if metadata.is_symlink() {
+                let link = fs::read_link(source)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(link, target)?;
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(link, target)?;
+                #[cfg(not(any(unix, windows)))]
+                return Err(
+                    io::Error::other("Cannot carry symbolic links on this platform").into(),
+                );
+            } else {
+                return Err(io::Error::other("Cannot carry a non-regular untracked file").into());
+            }
+        }
+        Ok(())
     }
 
     pub async fn list(&self, cancel: &CancellationToken) -> Result<Vec<WorktreeEntry>, String> {
@@ -236,6 +476,15 @@ impl<'a> ManagedWorktrees<'a> {
         }
         let _lock = lock_directory(&directory).map_err(fs_error)?;
         let ownership = self.read_ownership(name)?.ok_or_else(missing)?;
+        self.remove_owned(&ownership, force, cancel).await
+    }
+
+    async fn remove_owned(
+        &self,
+        ownership: &WorkspaceOwnership,
+        force: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
         let path = &ownership.workspace_root;
         let status = self.status(path, cancel).await?;
         if status == WorktreeStatus::Dirty && !force {
@@ -262,6 +511,100 @@ impl<'a> ManagedWorktrees<'a> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(fs_error(error)),
         }
+    }
+
+    /// 调用方提供会话和 Work 的完整活跃引用；读取失败时传入错误以保留所有候选项。
+    pub async fn sweep_orphan_worktrees(
+        &self,
+        active_paths: Result<&[PathBuf], &str>,
+        options: SweepOptions,
+        cancel: &CancellationToken,
+    ) -> Result<SweepReport, String> {
+        let mut report = SweepReport::default();
+        let directory = self.state.join("ownership");
+        if !ensure_directories(&directory, false).map_err(fs_error)? {
+            return Ok(report);
+        }
+        let lock = lock_directory(&directory);
+        let mut records = fs::read_dir(&directory)
+            .map_err(fs_error)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(fs_error)?;
+        records.sort_unstable();
+        for record in records {
+            if cancel.is_cancelled() {
+                return Err(git_error(GitError::Cancelled));
+            }
+            if record
+                .extension()
+                .is_none_or(|extension| extension != "json")
+            {
+                continue;
+            }
+            let Some(name) = record.file_stem().and_then(|name| name.to_str()) else {
+                report.kept.push(SweepEntry {
+                    path: record,
+                    reason: SweepReason::CorruptMetadata,
+                });
+                continue;
+            };
+            let path = self.root.join(name);
+            let kept = |reason| SweepEntry {
+                path: path.clone(),
+                reason,
+            };
+            let (true, Ok(active)) = (lock.is_ok(), active_paths) else {
+                report.kept.push(kept(SweepReason::LockUnavailable));
+                continue;
+            };
+            let Ok(Some(ownership)) = self.read_ownership(name) else {
+                report.kept.push(kept(SweepReason::CorruptMetadata));
+                continue;
+            };
+            let reason = if active.iter().any(|reference| {
+                reference.starts_with(&path)
+                    || reference
+                        .canonicalize()
+                        .is_ok_and(|resolved| resolved.starts_with(&path))
+            }) || ownership
+                .pid
+                .is_some_and(|pid| cfg!(not(unix)) || crate::durable_store::process_is_alive(pid))
+            {
+                SweepReason::LiveSession
+            } else {
+                match self.status(&path, cancel).await {
+                    Err(_) => SweepReason::CorruptMetadata,
+                    Ok(WorktreeStatus::Missing) => SweepReason::Prunable,
+                    Ok(_) if ownership.retained => SweepReason::Retained,
+                    Ok(_)
+                        if options.now_ms.saturating_sub(ownership.created_at_ms)
+                            < options.stale_after_ms =>
+                    {
+                        SweepReason::Recent
+                    }
+                    Ok(WorktreeStatus::Dirty) if !options.force => SweepReason::Dirty,
+                    Ok(_) => SweepReason::StaleOwner,
+                }
+            };
+            if !matches!(reason, SweepReason::Prunable | SweepReason::StaleOwner) {
+                report.kept.push(kept(reason));
+            } else if options.dry_run {
+                report.would_remove.push(kept(reason));
+            } else if self
+                .remove_owned(&ownership, options.force, cancel)
+                .await
+                .is_ok()
+            {
+                report.removed.push(kept(reason));
+            } else {
+                report.kept.push(kept(SweepReason::RemovalFailed));
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(git_error(GitError::Cancelled));
+        }
+        Ok(report)
     }
 
     async fn status(
@@ -319,18 +662,32 @@ impl<'a> ManagedWorktrees<'a> {
             .any(|entry| entry.strip_prefix(b"worktree ") == Some(path.as_bytes())))
     }
 
-    async fn rollback_create(&self, path: &Path, git_path: &str) -> Result<(), String> {
+    async fn rollback_create(
+        &self,
+        path: &Path,
+        git_path: &str,
+        created_branch: Option<(&str, &str)>,
+    ) -> Result<(), String> {
         let rollback = CancellationToken::new();
         let args = ["worktree", "remove", "--force", "--", git_path];
         let remove = self.git.run(&self.repository, &args, 4096, &rollback);
         let removed = tokio::time::timeout(CLEANUP_TIMEOUT, remove)
             .await
             .is_ok_and(|result| result.is_ok_and(|output| output.success()));
-        if removed {
-            return Ok(());
-        }
-        if ensure_directories(path, false).map_err(fs_error)? {
+        if !removed && ensure_directories(path, false).map_err(fs_error)? {
             fs::remove_dir_all(path).map_err(fs_error)?;
+        }
+        if let Some((reference, head)) = created_branch {
+            self.git
+                .run(
+                    &self.repository,
+                    &["update-ref", "-d", reference, head],
+                    4096,
+                    &rollback,
+                )
+                .await
+                .and_then(|output| output.checked())
+                .map_err(git_error)?;
         }
         Ok(())
     }

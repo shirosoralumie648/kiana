@@ -14,7 +14,7 @@
 //! `docs/adr/work-orchestration.md` Phase 1 调研结论）。
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
@@ -2119,12 +2119,46 @@ impl DurableWorkStore {
         else {
             return Ok(Vec::new());
         };
-        records_of_ledger(&value)?;
+        Self::project_headers(parent_session_id, &value)
+    }
+
+    pub(crate) fn offline_session_path(&self, session_id: &str) -> PathBuf {
+        self.store.session_path(session_id)
+    }
+
+    pub(crate) async fn offline_headers(
+        &self,
+        session_id: &str,
+        directory: &Path,
+    ) -> Result<Vec<WorkHeader>, WorkStoreError> {
+        let directory = directory
+            .to_str()
+            .ok_or_else(|| WorkStoreError::new("Invalid ledger path"))?;
+        let storage = kiana_durable::storage::jsonl::open_node_jsonl_storage(
+            directory,
+            &**kiana_chord::context::BACKGROUND_CONTEXT,
+            kiana_durable::storage::jsonl::JsonlStorageOptions { fsync: false },
+        )
+        .await
+        .map_err(|error| WorkStoreError::new(error.to_string()))?;
+        let session = kiana_durable::session::create_session(Arc::new(storage));
+        let snapshot = session
+            .snapshot(&work_target(), &**kiana_chord::context::BACKGROUND_CONTEXT)
+            .await
+            .map_err(|error| WorkStoreError::new(error.to_string()))?;
+        snapshot.map_or_else(
+            || Ok(Vec::new()),
+            |value| Self::project_headers(session_id, &value),
+        )
+    }
+
+    fn project_headers(
+        parent_session_id: &str,
+        value: &JsonObject,
+    ) -> Result<Vec<WorkHeader>, WorkStoreError> {
+        records_of_ledger(value)?;
         let mut headers = Vec::new();
-        for stored in works_of(&value)
-            .into_iter()
-            .flat_map(|works| works.values())
-        {
+        for stored in works_of(value).into_iter().flat_map(|works| works.values()) {
             let header = decode_header(stored)
                 .map_err(|error| WorkStoreError::new(format!("decoding work header: {error}")))?;
             if header.conversation_id == parent_session_id
@@ -2136,7 +2170,7 @@ impl DurableWorkStore {
         // 旧文档尚未迁移：用 v1 记录适配，读路径不写盘。
         let work_keys: std::collections::HashSet<i64> =
             headers.iter().map(|header| header.work_id.0).collect();
-        for stored in records_of_ledger(&value)?.values() {
+        for stored in records_of_ledger(value)?.values() {
             let record = decode_record(stored)
                 .map_err(|error| WorkStoreError::new(format!("decoding work record: {error}")))?;
             if record.parent_session_id == parent_session_id

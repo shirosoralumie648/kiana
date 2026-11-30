@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::result::sha256_json;
+use super::result::matches_json_digest;
 use super::work::{WorkEvidence, WorkId, WorkResult};
 
 /// 单条证据的复核结论。
@@ -173,7 +173,7 @@ fn verify_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
     }
     match &evidence.arguments {
         Some(arguments) => {
-            if sha256_json(arguments) != evidence.args_sha256 {
+            if !matches_json_digest(arguments, &evidence.args_sha256) {
                 return verdict(
                     evidence,
                     EvidenceVerdict::Mismatch,
@@ -191,7 +191,7 @@ fn verify_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
     }
     match &evidence.output {
         Some(output) => {
-            if sha256_json(output) != evidence.output_sha256 {
+            if !matches_json_digest(output, &evidence.output_sha256) {
                 return verdict(
                     evidence,
                     EvidenceVerdict::Mismatch,

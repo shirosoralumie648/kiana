@@ -86,6 +86,7 @@ pub mod work_d1;
 pub mod work_d2;
 pub mod work_d3;
 pub mod work_d4;
+pub mod work_ops;
 
 // crate 根再导出面（`core/index.ts` 的会话层符号）。
 pub use index::*;

@@ -27,7 +27,9 @@ use std::path::{Component, Path, PathBuf};
 
 use kiana_ai::types::JsonValue;
 
-use crate::subagent::result::{ReceiptStatus, ToolReceipt, sha256_hex, sha256_json};
+use crate::subagent::result::{
+    ReceiptStatus, ToolReceipt, matches_json_digest, sha256_hex, sha256_json,
+};
 
 /// 文件检查的最大读取字节数。
 pub const ACCEPTANCE_READ_CAP_BYTES: u64 = 50_000;
@@ -182,7 +184,7 @@ impl ExecutionRecord {
         if !is_sha256(&self.receipt.args_sha256) || !is_sha256(&self.receipt.output_sha256) {
             return false;
         }
-        self.receipt.args_sha256 == sha256_json(&self.arguments)
+        matches_json_digest(&self.arguments, &self.receipt.args_sha256)
             && self.receipt.output_sha256 == sha256_hex(self.output.as_bytes())
     }
 

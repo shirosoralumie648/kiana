@@ -1379,8 +1379,9 @@ fn write_metadata(path: &Path, metadata: &CheckpointMetadata) -> Result<(), Chec
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(metadata)
+    let value = serde_json::to_value(metadata)
         .map_err(|error| CheckpointError::Metadata(error.to_string()))?;
+    let bytes = kiana_json::js_object::stringify_pretty(&value, 2);
     let temp = temp_path(path);
     fs::write(&temp, bytes)?;
     fs::rename(&temp, path)?;

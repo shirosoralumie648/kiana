@@ -281,11 +281,12 @@ impl AgentWriteLedger {
             workdir: self.workdir.to_string_lossy().into_owned(),
             entries: self.entries.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(|error| {
+        let value = serde_json::to_value(&file).map_err(|error| {
             LedgerError::Io(std::io::Error::other(format!(
                 "serialize agent-write ledger: {error}"
             )))
         })?;
+        let bytes = kiana_json::js_object::stringify_pretty(&value, 2);
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
