@@ -1755,7 +1755,8 @@ kiana doctor - read-only environment diagnostics
 Usage:
   kiana doctor [--help]
   kiana doctor --env
-  kiana doctor [--json] [--strict]
+  kiana doctor --json [--strict]
+  kiana doctor --strict
 
 Checks version/platform, terminal capabilities, settings/models/auth files, the
 session directory, free disk space, the sandbox backend, recent crash records,

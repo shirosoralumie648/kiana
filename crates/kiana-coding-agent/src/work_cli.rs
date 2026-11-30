@@ -236,7 +236,7 @@ fn transcripts(
         &cwd.to_string_lossy(),
         &agent.to_string_lossy(),
     ));
-    let custom = std::env::var_os("KIANA_SESSION_DIR")
+    let custom = std::env::var_os("KIANA_CODING_AGENT_SESSION_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
