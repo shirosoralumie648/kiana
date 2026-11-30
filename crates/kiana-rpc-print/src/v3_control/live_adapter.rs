@@ -11,7 +11,9 @@ use kiana_session::{
     },
     subagent::{
         work::{WorkEvidence, WorkResult, WorkTerminal},
-        work_store::{WorkHeader as StoredHeader, WorkLifecycle as StoredLifecycle},
+        work_store::{
+            ReconciliationResolution, WorkHeader as StoredHeader, WorkLifecycle as StoredLifecycle,
+        },
     },
     work_d0::{
         CommitError, ConversationId, WorkUid,
@@ -23,12 +25,13 @@ use kiana_session::{
     work_d2::types::ContextStrategy,
 };
 use kiana_session_core::{
+    recovery::RecoveryTrigger,
     session_manager::SessionEntry,
     work_protocol::{
-        MAX_SAFE_SEQ, SCHEMA_VERSION,
+        SCHEMA_VERSION,
         commands::{
-            ApprovalCas, ApprovalDecide, ApprovalDecision, ApprovalState, SessionPrompt,
-            WorkCommand, WorkCommandRequest, check_acceptance_key,
+            AcceptanceKey, ApprovalCas, ApprovalDecide, ApprovalDecision, ApprovalState,
+            SessionPrompt, WorkCommand, WorkCommandRequest, check_acceptance_key,
         },
         envelope::Request,
         errors::{ErrorCode, ProtocolError},
@@ -39,11 +42,12 @@ use kiana_session_core::{
             WorkForegroundView, WorkLifecycle,
         },
         partitions::{
-            AcceptanceSnapshot, BudgetNode, BudgetSnapshot, BudgetThreshold, CompileReport,
-            CompileStrategy, DetailKind, DetailReadParams, EvidenceHandle, EvidencePreview,
-            EvidencePreviewParams, EvidenceStatus, EvidenceVerdict, GoalContract, InboxItem,
-            InboxKind, MustNotChange, MustNotChangeKind, PreviewRequest, PreviewResponse,
-            ReturnView, ReturnWorkRef, SessionHeader, SessionMessage, SubPmTree, WorkHeader,
+            AcceptanceDecider, AcceptanceSnapshot, BudgetNode, BudgetSnapshot, BudgetThreshold,
+            CompileReport, CompileStrategy, DetailKind, DetailReadParams, EvidenceHandle,
+            EvidencePreview, EvidencePreviewParams, EvidenceStatus, EvidenceVerdict, GoalContract,
+            InboxItem, InboxKind, MustNotChange, MustNotChangeKind, PreviewRequest,
+            PreviewResponse, ReturnView, ReturnWorkRef, SessionHeader, SessionMessage, SubPmTree,
+            WorkHeader,
         },
         sanitize::message_key,
     },
@@ -305,11 +309,7 @@ impl LiveWork {
             .current
             .as_ref()
             .map(|work| work.revision.0)
-            .unwrap_or_else(|| {
-                self.legacy
-                    .as_ref()
-                    .map_or(0, |work| work.updated_at_ms.min(MAX_SAFE_SEQ))
-            });
+            .unwrap_or_else(|| self.legacy.as_ref().map_or(0, |work| work.revision));
         let contract_hash = digest(&json!([
             &self.uid,
             &goal,
@@ -320,7 +320,7 @@ impl LiveWork {
         WorkHeader {
             work_uid: self.uid.clone(),
             revision,
-            owner_epoch: 0,
+            owner_epoch: self.legacy.as_ref().map_or(0, |work| work.owner_epoch),
             lifecycle: self.lifecycle().into(),
             contract_hash,
             reference: self.uid.clone(),
@@ -390,6 +390,7 @@ impl LiveWork {
                 snapshot.acceptance.verdict = Some(Verdict::Unverified.into());
                 snapshot.acceptance.gate_outcome =
                     Some(GateOutcome::NeedsManualReconciliation.into());
+                snapshot.acceptance_key = self.reconciliation_acceptance_key();
             }
             WorkLifecycle::UserAcceptedUnverified => {
                 snapshot.acceptance.verdict = Some(Verdict::UserAcceptedUnverified.into());
@@ -404,9 +405,13 @@ impl LiveWork {
                         (Some("rejected"), WorkLifecycle::Rejected) => {
                             Some((Verdict::Failed, GateOutcome::Reject))
                         }
-                        (Some("unverified"), _) => {
-                            Some((Verdict::Unverified, GateOutcome::StaySubmitted))
-                        }
+                        (
+                            Some("unverified"),
+                            WorkLifecycle::Submitted
+                            | WorkLifecycle::UserAcceptedUnverified
+                            | WorkLifecycle::Running
+                            | WorkLifecycle::AwaitingApproval,
+                        ) => Some((Verdict::Unverified, GateOutcome::StaySubmitted)),
                         _ => None,
                     };
                     if let Some((verdict, outcome)) = verdict {
@@ -418,6 +423,35 @@ impl LiveWork {
             }
         }
         snapshot
+    }
+
+    /// 为进入 `NeedsManualReconciliation` 的真实 Work 派生确定性权威 `AcceptanceKey`。
+    fn reconciliation_acceptance_key(&self) -> Option<AcceptanceKey> {
+        let legacy = self.legacy.as_ref()?;
+        let tip = legacy.tip_run()?;
+        let criteria_hash = digest(&json!(legacy.acceptance_criteria));
+        let artifact_digest = digest(&json!({
+            "work_uid": legacy.work_uid,
+            "run_id": tip.run_id.0,
+            "run_seq": tip.run_seq,
+        }));
+        Some(AcceptanceKey {
+            work_uid: legacy.work_uid.clone(),
+            run_id: tip.run_id.0.clone(),
+            submission_seq: tip.run_seq,
+            epoch: legacy.owner_epoch,
+            criteria_version: 1,
+            criteria_hash,
+            base: String::new(),
+            head: String::new(),
+            artifact_digest,
+            test_source_hash: String::new(),
+            env: "local".into(),
+            runner_id: "manual_reconciliation".into(),
+            verifier_id: None,
+            policy_version: 1,
+            hash_scheme: "sha256-kiana-json".into(),
+        })
     }
 
     fn budget(&self) -> BudgetSnapshot {
@@ -864,6 +898,23 @@ impl LiveAdapter {
                     cas.decision_seq.to_string(),
                 )
             }
+            DetailKind::Audit => {
+                self.work(session, id, token).await?;
+                // 预览只生成审计报告，不执行恢复计划。
+                let plan = tokio::select! {
+                    biased;
+                    () = token.cancelled() => {
+                        check_cancelled(token)?;
+                        unreachable!("cancelled recovery audit");
+                    }
+                    plan = session.preview_work_recovery(RecoveryTrigger::UserResume {
+                        work_uid: id.clone(),
+                    }) => plan.map_err(|_| wire_error(ErrorCode::SessionBusy))?,
+                };
+                let data = value(plan.report)?;
+                let version = digest(&data);
+                (data, version)
+            }
             DetailKind::Handoff => {
                 self.work(session, id, token).await?;
                 return Err(wire_error(ErrorCode::HandoffIncomplete));
@@ -1109,7 +1160,7 @@ impl WorkCommandSink for LiveAdapter {
                 .close_work(legacy.work_id, true)
                 .await
                 .map_err(|_| wire_error(ErrorCode::Conflict))?;
-            header.revision = written.updated_at_ms.min(MAX_SAFE_SEQ);
+            header.revision = written.revision;
         }
         header.lifecycle = WorkLifecycle::Archived.into();
         Ok(committed(context, "entry_appended", header))
@@ -1179,6 +1230,79 @@ impl AcceptanceSink for LiveAdapter {
             return Err(wire_error(ErrorCode::NotFound));
         }
         let current = work.acceptance(&session.session_manager().get_branch(None));
+        if command.command == WorkCommand::AcceptanceCloseOrReconcile
+            && legacy.state == StoredLifecycle::NeedsManualReconciliation
+            && current.acceptance.spec_test_conflict.is_none()
+        {
+            let (Some(expected), Some(authoritative)) =
+                (&command.acceptance_key, &current.acceptance_key)
+            else {
+                return Err(ProtocolError::with_data(
+                    ErrorCode::Conflict,
+                    json!({"current": current}),
+                ));
+            };
+            check_acceptance_key(expected, authoritative)?;
+            if !legacy
+                .tip_run()
+                .is_some_and(|run| run.run_id.0 == authoritative.run_id)
+            {
+                return Err(wire_error(ErrorCode::Conflict));
+            }
+            let (Some(revision), Some(owner_epoch)) =
+                (command.expected_revision, command.expected_owner_epoch)
+            else {
+                return Err(wire_error(ErrorCode::InvalidParams));
+            };
+            if command.payload["confirm"] != true {
+                return Err(wire_error(ErrorCode::InvalidParams));
+            }
+            let mut detail = command.payload["detail"]
+                .as_object()
+                .cloned()
+                .ok_or_else(|| wire_error(ErrorCode::InvalidParams))?;
+            detail.insert("resolution".into(), command.payload["outcome"].clone());
+            let resolution: ReconciliationResolution =
+                serde_json::from_value(Value::Object(detail))
+                    .map_err(|_| wire_error(ErrorCode::InvalidParams))?;
+            let valid_resolution = match &resolution {
+                ReconciliationResolution::MarkExecuted { evidence } => !evidence.is_empty(),
+                ReconciliationResolution::MarkNotExecutedAndRetry { reason }
+                | ReconciliationResolution::Abandon { reason } => !reason.trim().is_empty(),
+            };
+            if !valid_resolution {
+                return Err(wire_error(ErrorCode::InvalidParams));
+            }
+            check_cancelled(context.cancellation)?;
+            let written = session
+                .resolve_reconciliation(&command.work_uid, resolution, revision, owner_epoch)
+                .await
+                .map_err(|_| wire_error(ErrorCode::Conflict))?;
+            let closed = written.state == StoredLifecycle::Closed;
+            let mut reconciled = LiveWork {
+                legacy: Some(written),
+                ..work
+            };
+            reconciled.projection.acceptance = None;
+            let mut snapshot = reconciled.acceptance(&session.session_manager().get_branch(None));
+            snapshot.acceptance_key = Some(authoritative.clone());
+            snapshot.decider = Some(AcceptanceDecider::ManualReconciliation.into());
+            let mut mutation = committed(context, "acceptance.reconciled", reconciled.header());
+            mutation.result["closed"] = json!(closed);
+            if let Some(fact) = &mut mutation.fact {
+                fact.payload = value(snapshot)?;
+            }
+            // 已消费的对账投影不能继续遮蔽账本的新状态。
+            if let Some(projection) = self
+                .projections
+                .lock()
+                .unwrap()
+                .get_mut(&(session.session_id(), command.work_uid.clone()))
+            {
+                projection.acceptance = None;
+            }
+            return Ok(mutation);
+        }
         if current.acceptance.gate_outcome == Some(GateOutcome::NeedsManualReconciliation.into())
             || current.acceptance.spec_test_conflict.is_some()
         {
@@ -1216,8 +1340,7 @@ impl AcceptanceSink for LiveAdapter {
         };
         header.revision = updated
             .map_err(|_| wire_error(ErrorCode::Conflict))?
-            .updated_at_ms
-            .min(MAX_SAFE_SEQ);
+            .revision;
         header.lifecycle = lifecycle.into();
         Ok(committed(context, event, header))
     }

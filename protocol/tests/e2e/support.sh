@@ -8,8 +8,12 @@ trap 'rm -rf -- "$e2e_work"' EXIT
 
 # Match only this run so the scripts can run concurrently under nextest.
 status=0
-timeout --signal=TERM --kill-after=5s 115s python3 "$e2e_dir/host_driver.py" "$1" "$e2e_work" || status=$?
-pattern="kiana-host.*--session $e2e_work/"
+deadline=115s
+if [[ $1 == dual_client ]]; then
+    deadline=600s
+fi
+timeout --signal=TERM --kill-after=5s "$deadline" python3 "$e2e_dir/host_driver.py" "$1" "$e2e_work" || status=$?
+pattern="kiana-host.*--(session|dual-client-fixture) $e2e_work/"
 if pgrep -af -- "$pattern"; then
     pkill -KILL -f -- "$pattern" || true
     echo "WP21 E2E left processes for $e2e_work" >&2

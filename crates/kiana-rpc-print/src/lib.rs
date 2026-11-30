@@ -56,6 +56,8 @@
 //! 客户端）-> `signal`（`process.on`/`process.off` 语义的 Unix 复刻）。
 
 pub mod daemon;
+#[doc(hidden)]
+pub mod dual_client_fixture;
 pub mod event_feed;
 pub mod headless_stream;
 pub mod index;

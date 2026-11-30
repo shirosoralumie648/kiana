@@ -171,6 +171,38 @@ impl DaemonServer {
         self
     }
 
+    // 为本地受信任的调用方签发独立的控制凭据。
+    pub(crate) fn register_local_client(&self, purpose: ClientPurpose) -> String {
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let client_id = uuid::Uuid::new_v4().simple().to_string();
+        let connection = Arc::new(Connection::new(
+            ClientIdentity {
+                client_id: client_id.clone(),
+                principal_id: "local".into(),
+                tenant_id: None,
+                purpose,
+                expires_at_ms: Some(self.control.clock.now_ms().saturating_add(TOKEN_TTL_MS)),
+            },
+            vec![Capability::Read, Capability::Control],
+            false,
+            CancellationToken::new(),
+        ));
+        self.control.state.lock().unwrap().clients.insert(
+            client_id,
+            PairedClient {
+                cookie: uuid::Uuid::new_v4().simple().to_string(),
+                bearer: Some(token.clone()),
+                connection,
+                hello_attempts: VecDeque::new(),
+            },
+        );
+        token
+    }
+
     /// A local operator can read the code until it is used or expires.
     pub fn pairing_code(&self) -> Option<String> {
         let state = self.control.state.lock().unwrap();
@@ -436,6 +468,7 @@ struct ControlRequest {
 
 struct PairedClient {
     cookie: String,
+    bearer: Option<String>,
     connection: Arc<Connection>,
     hello_attempts: VecDeque<u64>,
 }
@@ -542,6 +575,7 @@ impl ControlPlane {
             client_id.clone(),
             PairedClient {
                 cookie: cookie.clone(),
+                bearer: None,
                 connection,
                 hello_attempts: VecDeque::new(),
             },
@@ -564,30 +598,42 @@ impl ControlPlane {
         cancel: CancellationToken,
     ) -> Response<ServerBody> {
         let _guard = cancel.clone().drop_guard();
-        let Some(client_id) = one_header(&request, "x-kiana-client").map(str::to_owned) else {
-            return token_invalid();
-        };
         if !same_origin(&request, address) {
             return token_invalid();
         }
-        let Some(cookie) = request_cookie(&request, address.port()) else {
-            return token_invalid();
-        };
         let client = {
             let state = self.state.lock().unwrap();
-            let Some(client) = state.clients.get(&client_id) else {
-                return token_invalid();
+            let authorized = if request.headers().contains_key(hyper::header::AUTHORIZATION) {
+                one_header(&request, "authorization")
+                    .and_then(|header| header.strip_prefix("Bearer "))
+                    .and_then(|token| {
+                        state.clients.values().find(|client| {
+                            client
+                                .bearer
+                                .as_deref()
+                                .is_some_and(|expected| constant_time_eq(token, expected))
+                        })
+                    })
+            } else {
+                one_header(&request, "x-kiana-client")
+                    .and_then(|id| state.clients.get(id))
+                    .filter(|client| {
+                        client.bearer.is_none()
+                            && request_cookie(&request, address.port())
+                                .is_some_and(|cookie| constant_time_eq(cookie, &client.cookie))
+                    })
             };
-            if !constant_time_eq(cookie, &client.cookie)
-                || client
+            let Some(client) = authorized.filter(|client| {
+                client
                     .connection
                     .expires_at_ms()
-                    .is_none_or(|expires| self.clock.now_ms() >= expires)
-            {
+                    .is_some_and(|expires| self.clock.now_ms() < expires)
+            }) else {
                 return token_invalid();
-            }
+            };
             Arc::clone(&client.connection)
         };
+        let client_id = client.client_id();
         if !one_header(&request, "content-type").is_some_and(|value| {
             value
                 .split(';')
@@ -621,7 +667,7 @@ impl ControlPlane {
         }
         if method == "hello" {
             let mut state = self.state.lock().unwrap();
-            if let Some(client) = state.clients.get_mut(&client_id)
+            if let Some(client) = state.clients.get_mut(client_id)
                 && !take_attempt(&mut client.hello_attempts, self.clock.now_ms())
             {
                 return rpc_error(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited);
@@ -684,7 +730,9 @@ impl ControlPlane {
         let mut response = json_status(status, &reply);
         if renew && reply.get("result").is_some() {
             let mut state = self.state.lock().unwrap();
-            if let Some(client) = state.clients.get_mut(&client_id) {
+            if let Some(client) = state.clients.get_mut(client_id)
+                && client.bearer.is_none()
+            {
                 client.cookie = uuid::Uuid::new_v4().simple().to_string();
                 set_session_cookie(&mut response, &client.cookie, address.port());
             }

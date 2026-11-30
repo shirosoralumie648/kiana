@@ -2,13 +2,14 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub(crate) const DEFAULT_TOKEN_ENV: &str = "KIANA_HOST_TOKEN";
-pub(crate) const USAGE: &str =
-    "Usage: kiana-host --session <path> [--token-env <VAR>] [--log <path>] [--cwd <path>]";
+pub(crate) const USAGE: &str = "Usage: kiana-host --session <path> [--token-env <VAR>] [--log <path>] [--cwd <path>]\n       kiana-host --print-schema";
 
 pub(crate) enum Command {
     Serve(Options),
     Help,
     Version,
+    PrintSchema,
+    DualClientFixture(PathBuf),
 }
 
 pub(crate) struct Options {
@@ -24,6 +25,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     let mut cwd = None;
     let mut token_env = None;
     let mut log = None;
+    let mut fixture = None;
     let mut information = None;
     while let Some(flag) = args.next() {
         let slot = match flag.to_str() {
@@ -31,6 +33,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             Some("--cwd") => &mut cwd,
             Some("--token-env") => &mut token_env,
             Some("--log") => &mut log,
+            Some("--dual-client-fixture") => &mut fixture,
+            Some("--print-schema") => {
+                information = Some(Command::PrintSchema);
+                continue;
+            }
             Some("--help" | "-h") => {
                 information = Some(Command::Help);
                 continue;
@@ -53,6 +60,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     }
     if let Some(information) = information {
         return Ok(information);
+    }
+    if let Some(path) = fixture {
+        return Ok(Command::DualClientFixture(path.into()));
     }
     let token_env = token_env
         .unwrap_or_else(|| DEFAULT_TOKEN_ENV.into())

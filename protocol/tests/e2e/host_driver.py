@@ -257,13 +257,36 @@ def migration():
 
 
 def dual_client():
-    # The fixture runner provisions the Work/approval/acceptance records and
-    # supplies two registered v3 connections to the same server.
     fixture_path = os.environ.get("KIANA_DUAL_CLIENT_FIXTURE")
-    if not fixture_path:
-        print("SKIP: set KIANA_DUAL_CLIENT_FIXTURE to a provisioned v3 two-client fixture", file=sys.stderr)
-        raise SystemExit(77)
-    fixture = json.loads(Path(fixture_path).read_bytes())
+    if fixture_path:
+        return run_dual_client(json.loads(Path(fixture_path).read_bytes()))
+
+    path = WORK / "dual-client.json"
+    with subprocess.Popen([HOST, "--dual-client-fixture", str(path)], cwd=WORK,
+                          env=ENV, stdin=subprocess.PIPE) as server:
+        try:
+            deadline = time.monotonic() + 240
+            while True:
+                try:
+                    fixture = json.loads(path.read_bytes())
+                    break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    assert server.poll() is None, f"fixture server exited with {server.returncode}"
+                    assert time.monotonic() < deadline, "fixture server startup timed out"
+                    time.sleep(0.02)
+            run_dual_client(fixture)
+        finally:
+            server.stdin.close()
+            try:
+                server.wait(timeout=LIMIT)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=LIMIT)
+                raise
+        assert server.returncode == 0, server.returncode
+
+
+def run_dual_client(fixture):
     endpoint = fixture["endpoint"]
     url = urlsplit(endpoint)
     assert url.scheme == "http" and url.hostname in {"127.0.0.1", "::1"} and url.path == "/rpc"
@@ -276,7 +299,7 @@ def dual_client():
             connection.request(
                 "POST",
                 url.path,
-                body=json.dumps(message),
+                body=json.dumps({**message, "schema_version": 3}),
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {token}",
@@ -297,6 +320,8 @@ def dual_client():
         for role, token in zip(roles, tokens)
     ]
     assert len({identity["client_id"] for identity in identities}) == 2
+    if fixture.get("release_focus_between_rounds"):
+        assert [identity["purpose"] for identity in identities] == roles, identities
     rounds = fixture["rounds"]
     assert len(rounds) == 100
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as clients:
@@ -323,6 +348,12 @@ def dual_client():
                 winners = [reply for reply in replies if "result" in reply]
                 conflicts = [reply for reply in replies if reply.get("error", {}).get("code") == "E_CONFLICT"]
                 assert len(winners) == len(conflicts) == 1, (number, method, replies)
+                if method == "focus.use" and fixture.get("release_focus_between_rounds"):
+                    winner = replies.index(winners[0])
+                    release = request(f"release-{number}", "focus.release", {
+                        "expected_focus_epoch": winners[0]["result"]["focus_epoch"],
+                    })
+                    check_result(rpc(release, tokens[winner]))
     print("100 rounds with one winner per focus, approval and acceptance race")
 
 
