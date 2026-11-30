@@ -68,6 +68,8 @@ use crate::settings::diagnostics::{
 use crate::settings::env::EnvSnapshot;
 use crate::settings::env_registry::{EnvAliasResolver, EnvClass, env_registry};
 use crate::settings::key_path::{child_key_path, index_key_path};
+use crate::settings::managed_files;
+use crate::settings::managed_mdm::{self, MdmPolicyReader, PlatformMdmPolicyReader};
 use crate::settings::migrate_scope_value;
 use crate::settings::planning::{PlanMode, resolve_plans_directory};
 use crate::settings::profiles::ProfileError;
@@ -363,6 +365,7 @@ pub struct ConfigLayer {
     pub(super) profile_env_defined_in: HashMap<String, ConfigLayerSource>,
     // A flattened profile can carry a defaultTools base used when no lower list exists.
     default_tools_start_from_empty: bool,
+    supplemental_policy: bool,
 }
 
 enum FileLoadPurpose<'a> {
@@ -370,6 +373,16 @@ enum FileLoadPurpose<'a> {
     SettingsManager,
     Standard,
     Validation(&'a mut Sha256),
+}
+
+impl<'a> FileLoadPurpose<'a> {
+    fn for_policy(for_manager: bool, aggregate: Option<&'a mut Sha256>) -> Self {
+        match (aggregate, for_manager) {
+            (Some(aggregate), _) => Self::Validation(aggregate),
+            (None, true) => Self::SettingsManager,
+            (None, false) => Self::Standard,
+        }
+    }
 }
 
 impl ConfigLayer {
@@ -408,6 +421,7 @@ impl ConfigLayer {
             diagnostics,
             profile_env_defined_in: HashMap::new(),
             default_tools_start_from_empty: false,
+            supplemental_policy: false,
         }
     }
 
@@ -445,6 +459,14 @@ impl ConfigLayer {
     /// 该层是否为“空层”（没有文件内容）。
     pub fn is_empty(&self) -> bool {
         self.value.as_object().is_none_or(Map::is_empty)
+    }
+
+    fn is_empty_for_policy(&self) -> bool {
+        self.value.as_object().is_none_or(|object| {
+            object
+                .keys()
+                .all(|key| matches!(key.as_str(), "$schema" | "settingsVersion"))
+        })
     }
 
     /// 对本层 JSON 内容与可选标签生成 SHA-256 指纹。
@@ -576,9 +598,7 @@ impl ConfigLayer {
                 .map_err(|error| layer_parse_error(source, path, 1, 1, error.to_string()))?;
         }
         if let FileLoadPurpose::Validation(aggregate) = purpose {
-            aggregate.update(source.as_str().as_bytes());
-            aggregate.update([0u8]);
-            aggregate.update(Sha256::digest(canonical_json(&value).as_bytes()));
+            hash_validation_layer(aggregate, source, &value);
         }
         let (mut value, _) = normalize_root(Some(path), value, false);
         normalize_layer_hook_trust(source, path, &mut value, &mut diagnostics);
@@ -590,7 +610,26 @@ impl ConfigLayer {
             diagnostics,
             profile_env_defined_in: HashMap::new(),
             default_tools_start_from_empty: false,
+            supplemental_policy: false,
         })
+    }
+
+    fn into_supplemental_policy(mut self) -> Self {
+        self.supplemental_policy = true;
+        if let Ok(found) = settings_version(&self.value)
+            && found > CURRENT_SETTINGS_VERSION
+        {
+            self.diagnostics.push(diagnostic_for_source(
+                self.source,
+                StrictDiagnostic::new(
+                    self.path.clone().expect("supplemental policy has a source path"),
+                    "settingsVersion".into(),
+                    StrictDiagnosticKind::InvalidValue,
+                    format!("Policy settings use version {found}; supported version is {CURRENT_SETTINGS_VERSION}"),
+                ),
+            ));
+        }
+        self
     }
 
     pub(super) fn field_error_count(&self) -> usize {
@@ -880,6 +919,185 @@ fn describe_value(value: &Value) -> &'static str {
     }
 }
 
+pub(super) struct PolicyLoad {
+    pub base: Result<Option<ConfigLayer>, LayerLoadError>,
+    pub dropins: Vec<ConfigLayer>,
+    pub diagnostics: Vec<StrictDiagnostic>,
+}
+
+impl PolicyLoad {
+    pub(super) fn for_manager(
+        source: ConfigLayerSource,
+        path: &Path,
+        reader: &dyn MdmPolicyReader,
+    ) -> Self {
+        Self::read(source, path, reader, true, None)
+    }
+
+    fn read(
+        source: ConfigLayerSource,
+        path: &Path,
+        reader: &dyn MdmPolicyReader,
+        for_manager: bool,
+        mut aggregate: Option<&mut Sha256>,
+    ) -> Self {
+        let mode = LayerLoadMode::default_for(source);
+        let mut load = Self {
+            base: Ok(None),
+            dropins: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let probe = |source_kind, deadline, diagnostics: &mut Vec<StrictDiagnostic>| {
+            let path = managed_mdm::MdmSourceKind::path(&source_kind);
+            let result = managed_mdm::read_payload(reader, &source_kind, deadline);
+            match result {
+                Ok(Some(text)) => {
+                    let payload = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                    let parsed = ConfigLayer::parse_file_text(
+                        source,
+                        &path,
+                        &text,
+                        mode,
+                        FileLoadPurpose::for_policy(for_manager, None),
+                    );
+                    match parsed.map(ConfigLayer::into_supplemental_policy) {
+                        Ok(layer)
+                            if !payload.trim().is_empty()
+                                && !layer.is_rejected()
+                                && !layer.is_empty_for_policy() =>
+                        {
+                            Some(layer)
+                        }
+                        Ok(layer) if !layer.diagnostics.is_empty() => {
+                            diagnostics.extend(layer.diagnostics.into_iter().map(
+                                |mut diagnostic| {
+                                    diagnostic.severity = Severity::Warning;
+                                    diagnostic
+                                },
+                            ));
+                            None
+                        }
+                        Ok(_) => {
+                            diagnostics.push(policy_warning(
+                                &path,
+                                "invalid_mdm_payload",
+                                "MDM policy is empty or invalid".into(),
+                            ));
+                            None
+                        }
+                        Err(LayerLoadError::Parse(mut diagnostic)) => {
+                            diagnostic.severity = Severity::Warning;
+                            diagnostics.push(*diagnostic);
+                            None
+                        }
+                        Err(error) => {
+                            diagnostics.push(policy_warning(
+                                &path,
+                                "invalid_mdm_payload",
+                                error.to_string(),
+                            ));
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    let code = if error.kind() == std::io::ErrorKind::TimedOut {
+                        "probe_timeout"
+                    } else {
+                        "probe_failed"
+                    };
+                    diagnostics.push(policy_warning(&path, code, error.to_string()));
+                    None
+                }
+            }
+        };
+        let deadline = std::time::Instant::now()
+            + reader.timeout().min(std::time::Duration::from_millis(
+                managed_mdm::MDM_PROBE_TIMEOUT_MS,
+            ));
+        if source == ConfigLayerSource::Managed
+            && let Some(layer) = reader
+                .primary_sources()
+                .into_iter()
+                .find_map(|kind| probe(kind, deadline, &mut load.diagnostics))
+        {
+            if let Some(aggregate) = aggregate {
+                hash_validation_layer(aggregate, source, &layer.value);
+            }
+            load.base = Ok(Some(layer));
+            return load;
+        }
+        let base_purpose = FileLoadPurpose::for_policy(for_manager, aggregate.as_deref_mut());
+        load.base = ConfigLayer::load_file_inner(source, path, mode, base_purpose);
+        for directory in managed_files::directories(source, path) {
+            managed_files::read(&directory, |path, result| {
+                let purpose = FileLoadPurpose::for_policy(for_manager, aggregate.as_deref_mut());
+                let result = result
+                    .map_err(|error| LayerLoadError::Io {
+                        path: path.into(),
+                        error,
+                    })
+                    .and_then(|text| {
+                        ConfigLayer::parse_file_text(source, path, &text, mode, purpose)
+                    });
+                match result {
+                    Ok(layer) => load.dropins.push(layer.into_supplemental_policy()),
+                    Err(LayerLoadError::Parse(diagnostic)) => load.diagnostics.push(*diagnostic),
+                    Err(LayerLoadError::Io { error, .. }) => {
+                        let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            "permission_denied"
+                        } else {
+                            "dropin_read_failed"
+                        };
+                        load.diagnostics
+                            .push(policy_warning(path, code, error.to_string()));
+                    }
+                }
+            });
+        }
+        // 只在本机与文件来源均无策略且无加载/解析错误时尝试 Windows 用户来源，
+        // 避免高权限机器策略损坏时静默回退到低权限 HKCU。
+        if source == ConfigLayerSource::Managed
+            && load.diagnostics.is_empty()
+            && load
+                .base
+                .as_ref()
+                .is_ok_and(|layer| layer.as_ref().is_none_or(ConfigLayer::is_empty_for_policy))
+            && load.dropins.iter().all(ConfigLayer::is_empty_for_policy)
+            && let Some(kind) = reader.fallback_source()
+            && let Some(layer) = probe(kind, deadline, &mut load.diagnostics)
+        {
+            let had_base_file = matches!(&load.base, Ok(Some(_)));
+            if let Some(aggregate) = aggregate
+                && !had_base_file
+            {
+                hash_validation_layer(aggregate, source, &layer.value);
+            }
+            load.dropins.clear();
+            load.base = Ok(Some(layer));
+        }
+        load
+    }
+}
+
+fn policy_warning(path: &Path, code: &'static str, message: String) -> StrictDiagnostic {
+    let mut diagnostic = StrictDiagnostic::new(
+        path.to_path_buf(),
+        String::new(),
+        StrictDiagnosticKind::LayerRejected,
+        format!("{code}: {message}"),
+    );
+    diagnostic.code = code;
+    diagnostic
+}
+
+fn hash_validation_layer(aggregate: &mut Sha256, source: ConfigLayerSource, value: &Value) {
+    aggregate.update(source.as_str().as_bytes());
+    aggregate.update([0u8]);
+    aggregate.update(Sha256::digest(canonical_json(value).as_bytes()));
+}
+
 /// 会阻止发布有效配置的层栈错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigLayersError {
@@ -915,6 +1133,7 @@ pub struct ConfigLayers {
     layers: Arc<Vec<ConfigLayer>>,
     mode: MergeMode,
     planning_paths: Option<Arc<PlanningPaths>>,
+    policy_diagnostics: Arc<Vec<(ConfigLayerSource, StrictDiagnostic)>>,
 }
 
 #[derive(Debug)]
@@ -1001,6 +1220,42 @@ impl ConfigLayers {
         layers
     }
 
+    pub(super) fn set_policy_diagnostics(
+        &mut self,
+        diagnostics: Vec<(ConfigLayerSource, StrictDiagnostic)>,
+    ) {
+        self.policy_diagnostics = Arc::new(diagnostics);
+    }
+
+    pub(super) fn policy_load_diagnostics(&self) -> &[(ConfigLayerSource, StrictDiagnostic)] {
+        &self.policy_diagnostics
+    }
+
+    pub(super) fn supplemental_policy_diagnostics(
+        &self,
+    ) -> impl Iterator<Item = Cow<'_, StrictDiagnostic>> {
+        self.policy_diagnostics
+            .iter()
+            .map(|(_, diagnostic)| Cow::Borrowed(diagnostic))
+            .chain(
+                self.layers
+                    .iter()
+                    .filter(|layer| layer.supplemental_policy)
+                    .flat_map(|layer| {
+                        layer
+                            .diagnostics
+                            .iter()
+                            .map(Cow::Borrowed)
+                            .chain(invalid_permission_deny(layer).map(Cow::Owned))
+                    }),
+            )
+    }
+
+    pub(super) fn remove_policy_dropins(&mut self, source: ConfigLayerSource, base: &Path) {
+        Arc::make_mut(&mut self.layers)
+            .retain(|layer| layer.source != source || layer.path.as_deref() == Some(base));
+    }
+
     /// 追加一层。同一来源可以出现多次，按追加顺序合并（后追加的更高）。
     pub fn push(&mut self, layer: ConfigLayer) -> &mut Self {
         Arc::make_mut(&mut self.layers).push(layer);
@@ -1033,7 +1288,16 @@ impl ConfigLayers {
 
     /// 按注入路径加载存在的文件层，逐层返回加载错误。
     pub fn with_paths(cwd: &Path, paths: &ConfigPaths) -> (Self, Vec<LayerLoadError>) {
-        Self::load_filtered_with_paths(cwd, paths, |_| true, None)
+        Self::with_paths_and_mdm(cwd, paths, &PlatformMdmPolicyReader)
+    }
+
+    /// 使用注入的 MDM 探测器加载标准配置层。
+    pub fn with_paths_and_mdm(
+        cwd: &Path,
+        paths: &ConfigPaths,
+        reader: &dyn MdmPolicyReader,
+    ) -> (Self, Vec<LayerLoadError>) {
+        Self::load_filtered_with_paths(cwd, paths, |_| true, None, reader)
     }
 
     /// 同 [`Self::load_standard`]，但按来源过滤（例如项目未受信时跳过
@@ -1042,7 +1306,13 @@ impl ConfigLayers {
         cwd: &Path,
         include: impl Fn(ConfigLayerSource) -> bool,
     ) -> (Self, Vec<LayerLoadError>) {
-        Self::load_filtered_with_paths(cwd, &ConfigPaths::default(), include, None)
+        Self::load_filtered_with_paths(
+            cwd,
+            &ConfigPaths::default(),
+            include,
+            None,
+            &PlatformMdmPolicyReader,
+        )
     }
 
     /// 加载文件层及其诊断，同时计算归一化之前的原始层聚合指纹。
@@ -1060,6 +1330,7 @@ impl ConfigLayers {
             paths,
             |source| source != ConfigLayerSource::EnvDefault && include(source),
             Some(&mut aggregate),
+            &PlatformMdmPolicyReader,
         );
         (layers, errors, finish_fingerprint(aggregate))
     }
@@ -1069,6 +1340,7 @@ impl ConfigLayers {
         paths: &ConfigPaths,
         include: impl Fn(ConfigLayerSource) -> bool,
         mut aggregate: Option<&mut Sha256>,
+        reader: &dyn MdmPolicyReader,
     ) -> (Self, Vec<LayerLoadError>) {
         let mut errors = Vec::new();
         let mut layers = Self {
@@ -1089,6 +1361,25 @@ impl ConfigLayers {
             let Some(path) = source.standard_path_with(paths, cwd) else {
                 continue;
             };
+            if source.is_policy_source() {
+                let load = PolicyLoad::read(source, &path, reader, false, aggregate.as_deref_mut());
+                match load.base {
+                    Ok(Some(layer)) => {
+                        layers.push(layer);
+                    }
+                    Ok(None) => {}
+                    Err(error) => errors.push(error),
+                }
+                for layer in load.dropins {
+                    layers.push(layer);
+                }
+                Arc::make_mut(&mut layers.policy_diagnostics).extend(
+                    load.diagnostics
+                        .into_iter()
+                        .map(|diagnostic| (source, diagnostic)),
+                );
+                continue;
+            }
             let mode = LayerLoadMode::default_for(source);
             let purpose = aggregate
                 .as_deref_mut()
@@ -1114,13 +1405,18 @@ impl ConfigLayers {
 
         let mut value = Value::Object(Map::new());
         let mut merge = MergeState::default();
-        let mut diagnostics = Vec::new();
+        let mut diagnostics: Vec<_> = self
+            .policy_diagnostics
+            .iter()
+            .map(|(_, diagnostic)| diagnostic.clone())
+            .collect();
         let mut planning_validation_keys = HashSet::new();
         let mut managed_plan_mode = None;
         let mut restrictions = Vec::with_capacity(ordered.len());
         let mut applied = Vec::with_capacity(ordered.len());
         for layer in ordered {
             if layer.source.is_policy_source()
+                && !layer.supplemental_policy
                 && let Ok(found) = settings_version(&layer.value)
                 && found > CURRENT_SETTINGS_VERSION
             {
@@ -1134,16 +1430,20 @@ impl ConfigLayers {
                 });
             }
             for diagnostic in &layer.diagnostics {
-                if diagnostic.code == PLANNING_UNKNOWN_KEY && diagnostic.severity == Severity::Error
+                if !layer.supplemental_policy
+                    && diagnostic.code == PLANNING_UNKNOWN_KEY
+                    && diagnostic.severity == Severity::Error
                 {
                     return Err(ConfigLayersError::UnknownPolicyPlanningKey(Box::new(
                         diagnostic.clone(),
                     )));
                 }
-                if !matches!(
-                    diagnostic.code,
-                    PLANNING_UNKNOWN_KEY | PLANNING_INVALID_VALUE
-                ) || planning_validation_keys.insert(diagnostic.key_path.clone())
+                if layer.supplemental_policy
+                    || !matches!(
+                        diagnostic.code,
+                        PLANNING_UNKNOWN_KEY | PLANNING_INVALID_VALUE
+                    )
+                    || planning_validation_keys.insert(diagnostic.key_path.clone())
                 {
                     diagnostics.push(diagnostic.clone());
                 }

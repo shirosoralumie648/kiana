@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::settings::env::EnvSnapshot;
 use crate::settings::layers::{
     ConfigLayer, ConfigLayerSource, ConfigLayers, ConfigPaths, LayerLoadError, LayerLoadMode,
 };
-use crate::settings::strict::StrictDiagnostic;
+use crate::settings::strict::{StrictDiagnostic, StrictDiagnosticKind};
 
 /// 单个配置来源的文件状态、应用状态与诊断。
 #[derive(Debug, Clone)]
@@ -43,55 +44,97 @@ impl ConfigLayerView {
 
     /// 使用显式路径收集配置层级。
     pub fn collect_with_paths(cwd: &Path, paths: &ConfigPaths) -> Self {
-        let (stack, _errors) = ConfigLayers::with_paths(cwd, paths);
-        let (_, _, aggregate) = ConfigLayers::load_for_validation(cwd, paths, |_| true);
-        let mut applied_by_source = HashMap::new();
-        if let Ok(merged) = stack.resolve() {
-            for fingerprint in merged.layer_fingerprints() {
-                applied_by_source.insert(fingerprint.source, fingerprint.applied);
+        let (stack, _, aggregate) = ConfigLayers::load_for_validation(cwd, paths, |_| true);
+        let stack = stack.with_env_defaults(&EnvSnapshot::from_process());
+        let merged = stack.resolve().ok();
+        let applied: HashMap<_, _> = merged
+            .iter()
+            .flat_map(|merged| merged.layer_fingerprints())
+            .map(|layer| ((layer.source, layer.path.as_deref()), layer.applied))
+            .collect();
+        let mut layers = Vec::new();
+        for source in ConfigLayerSource::ALL {
+            let path = source
+                .standard_path_with(paths, cwd)
+                .filter(|path| path.exists());
+            let exists = path.is_some();
+            let base = stack
+                .layers()
+                .iter()
+                .find(|layer| layer.source == source && layer.path == path);
+            let diagnostics = path.as_deref().map_or_else(Vec::new, |path| {
+                match ConfigLayer::load_file(source, path, LayerLoadMode::Strict) {
+                    Ok(Some(layer)) => layer.diagnostics,
+                    Err(LayerLoadError::Parse(diagnostic)) => vec![*diagnostic],
+                    Ok(None) | Err(LayerLoadError::Io { .. }) => Vec::new(),
+                }
+            });
+            layers.push(ConfigLayerViewEntry {
+                source,
+                exists,
+                keys: base
+                    .and_then(|layer| layer.value.as_object())
+                    .map_or(0, Map::len),
+                fingerprint: base
+                    .filter(|layer| layer.path.is_some())
+                    .map(ConfigLayer::fingerprint),
+                strict: source.is_strict_by_default(),
+                applied: applied
+                    .get(&(source, path.as_deref()))
+                    .copied()
+                    .unwrap_or(!exists),
+                diagnostics: diagnostics.into_iter().map(redact_parse_error).collect(),
+                path: path.clone(),
+            });
+            for layer in stack
+                .layers()
+                .iter()
+                .filter(|layer| layer.source == source && layer.path != path)
+            {
+                layers.push(ConfigLayerViewEntry {
+                    source,
+                    path: layer.path.clone(),
+                    exists: true,
+                    keys: layer.value.as_object().map_or(0, Map::len),
+                    fingerprint: Some(layer.fingerprint()),
+                    strict: source.is_strict_by_default(),
+                    applied: applied
+                        .get(&(source, layer.path.as_deref()))
+                        .copied()
+                        .unwrap_or(false),
+                    diagnostics: layer
+                        .diagnostics
+                        .iter()
+                        .cloned()
+                        .map(redact_parse_error)
+                        .collect(),
+                });
+            }
+            for (_, diagnostic) in stack
+                .policy_load_diagnostics()
+                .iter()
+                .filter(|(origin, _)| *origin == source)
+            {
+                if let Some(entry) = layers.iter_mut().find(|entry| {
+                    entry.source == source && entry.path.as_ref() == Some(&diagnostic.file)
+                }) {
+                    entry
+                        .diagnostics
+                        .push(redact_parse_error(diagnostic.clone()));
+                } else {
+                    layers.push(ConfigLayerViewEntry {
+                        source,
+                        path: Some(diagnostic.file.clone()),
+                        exists: std::fs::symlink_metadata(&diagnostic.file).is_ok(),
+                        keys: 0,
+                        fingerprint: None,
+                        strict: true,
+                        applied: false,
+                        diagnostics: vec![redact_parse_error(diagnostic.clone())],
+                    });
+                }
             }
         }
-
-        let layers = ConfigLayerSource::ALL
-            .into_iter()
-            .map(|source| {
-                let path = source
-                    .standard_path_with(paths, cwd)
-                    .filter(|path| path.exists());
-                let exists = path.is_some();
-                let stack_layer = stack
-                    .layers()
-                    .iter()
-                    .rev()
-                    .find(|layer| layer.source == source);
-                let diagnostics = path.as_deref().map_or_else(Vec::new, |path| {
-                    match ConfigLayer::load_file(source, path, LayerLoadMode::Strict) {
-                        Ok(Some(layer)) => layer.diagnostics,
-                        Err(LayerLoadError::Parse(mut diagnostic)) => {
-                            // 解析器的错误消息可能包含输入值。
-                            diagnostic.message = "invalid JSON".to_owned();
-                            vec![*diagnostic]
-                        }
-                        Ok(None) | Err(LayerLoadError::Io { .. }) => Vec::new(),
-                    }
-                });
-
-                ConfigLayerViewEntry {
-                    source,
-                    path,
-                    exists,
-                    keys: stack_layer
-                        .and_then(|layer| layer.value.as_object())
-                        .map_or(0, Map::len),
-                    fingerprint: stack_layer
-                        .filter(|layer| layer.path.is_some())
-                        .map(ConfigLayer::fingerprint),
-                    strict: source.is_strict_by_default(),
-                    applied: applied_by_source.get(&source).copied().unwrap_or(!exists),
-                    diagnostics,
-                }
-            })
-            .collect();
 
         Self {
             fingerprint: aggregate,
@@ -150,6 +193,14 @@ impl ConfigLayerView {
             .collect();
         json!({ "fingerprint": self.fingerprint, "layers": layers })
     }
+}
+
+fn redact_parse_error(mut diagnostic: StrictDiagnostic) -> StrictDiagnostic {
+    if diagnostic.kind == StrictDiagnosticKind::ParseError {
+        // 解析器的错误消息可能包含输入值。
+        diagnostic.message = "invalid JSON".to_owned();
+    }
+    diagnostic
 }
 
 fn format_fingerprint(digest: &[u8]) -> String {

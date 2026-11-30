@@ -90,6 +90,8 @@ pub mod layers;
 
 pub mod layer_view;
 pub mod load_policy;
+mod managed_files;
+pub mod managed_mdm;
 pub mod migrations;
 pub mod permissions;
 pub mod planning;
@@ -998,12 +1000,13 @@ pub fn deep_merge_settings(base: &Settings, overrides: &Settings) -> Settings {
 ///
 /// `create*` 会填入真实路径；`from_storage*` 不知道后端对应哪个文件，两者都是 `None`，
 /// 因此这些 manager 记录的错误条目 `SettingsError::path` 也为 `None`。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct SettingsPaths {
     global: Option<PathBuf>,
     project: Option<PathBuf>,
     local: Option<PathBuf>,
     policy: Vec<(ConfigLayerSource, PathBuf)>,
+    mdm_reader: Option<Arc<dyn managed_mdm::MdmPolicyReader>>,
 }
 
 impl SettingsPaths {
@@ -1012,6 +1015,7 @@ impl SettingsPaths {
             global: Some(global),
             project: Some(project),
             local: ConfigLayerSource::Local.standard_path_with(paths, cwd),
+            mdm_reader: None,
             policy: ConfigLayerSource::ALL
                 .into_iter()
                 .filter(|source| source.is_policy_source())
@@ -1370,9 +1374,27 @@ impl ManagerState {
         clear_legacy: bool,
     ) {
         let mut layers = self.layers_for_update();
-        for (source, load) in global.policy {
-            self.apply_read_only_layer(&mut layers, source, SettingsScope::Global, load);
+        let mut load_diagnostics = Vec::new();
+        for (source, base, load) in global.policy {
+            layers.remove_policy_dropins(source, &base);
+            self.apply_read_only_layer(&mut layers, source, SettingsScope::Global, load.base);
+            for layer in load.dropins {
+                layers.push(layer);
+            }
+            for diagnostic in &load.diagnostics {
+                self.errors.push(SettingsError {
+                    scope: SettingsScope::Global,
+                    path: Some(diagnostic.file.display().to_string()),
+                    error: diagnostic.message.clone(),
+                });
+            }
+            load_diagnostics.extend(
+                load.diagnostics
+                    .into_iter()
+                    .map(|diagnostic| (source, diagnostic)),
+            );
         }
+        layers.set_policy_diagnostics(load_diagnostics);
         self.apply_storage_layer(&mut layers, SettingsScope::Global, global.user);
         self.apply_project_layers(&mut layers, project);
         self.publish_refreshed_layers(layers, clear_legacy);
@@ -1510,7 +1532,7 @@ type StorageLayerLoad = Result<Option<ScopeSnapshot>, SettingsValueError>;
 type ReadOnlyLayerLoad = Result<Option<ConfigLayer>, LayerLoadError>;
 
 struct GlobalLayersLoad {
-    policy: Vec<(ConfigLayerSource, ReadOnlyLayerLoad)>,
+    policy: Vec<(ConfigLayerSource, PathBuf, layers::PolicyLoad)>,
     user: StorageLayerLoad,
 }
 
@@ -1520,10 +1542,20 @@ impl GlobalLayersLoad {
         paths: &SettingsPaths,
         load_policy: SettingsLoadPolicy,
     ) -> Self {
+        let reader = paths
+            .mdm_reader
+            .as_deref()
+            .unwrap_or(&managed_mdm::PlatformMdmPolicyReader);
         let policy = paths
             .policy
             .iter()
-            .map(|(source, path)| (*source, ConfigLayer::load_settings_file(*source, path)))
+            .map(|(source, path)| {
+                (
+                    *source,
+                    path.clone(),
+                    layers::PolicyLoad::for_manager(*source, path, reader),
+                )
+            })
             .collect();
         let user = if load_policy.skip_user_project_local {
             Ok(None)
@@ -2089,17 +2121,37 @@ impl SettingsManager {
         paths: &ConfigPaths,
         policy: SettingsLoadPolicy,
     ) -> Self {
+        Self::create_with_config_paths_and_mdm(
+            cwd,
+            agent_dir,
+            options,
+            paths,
+            policy,
+            Arc::new(managed_mdm::PlatformMdmPolicyReader),
+        )
+    }
+
+    /// 使用注入的 MDM 探测器构造文件设置管理器，重载时继续使用该探测器。
+    pub fn create_with_config_paths_and_mdm(
+        cwd: &str,
+        agent_dir: &str,
+        options: SettingsManagerCreateOptions,
+        paths: &ConfigPaths,
+        policy: SettingsLoadPolicy,
+        reader: Arc<dyn managed_mdm::MdmPolicyReader>,
+    ) -> Self {
         let cwd = storage::resolve_from_cwd(cwd);
         let resolved_agent_dir = storage::resolve_from_cwd(agent_dir);
         let project = FileSettingsStorage::new(&cwd, &resolved_agent_dir);
         let user_path = std::path::absolute(&paths.user_settings)
             .unwrap_or_else(|_| paths.user_settings.clone());
-        let settings_paths = SettingsPaths::for_files(
+        let mut settings_paths = SettingsPaths::for_files(
             Path::new(&cwd),
             user_path.clone(),
             PathBuf::from(project.project_settings_path()),
             paths,
         );
+        settings_paths.mdm_reader = Some(reader);
         let watch_source = SettingsWatchSource {
             cwd: PathBuf::from(&cwd),
             agent_dir: resolved_agent_dir.clone().into(),
@@ -2845,12 +2897,27 @@ impl SettingsManager {
         .map_err(SettingsValueError::from_edit_storage_error)
     }
 
-    /// 按层优先级返回管理员和 Local 文件的当前加载诊断，保留错误队列供其他消费者读取。
+    /// 返回当前管理员和 Local 文件加载诊断，保留错误队列供其他消费者读取。
+    ///
+    /// 托管片段与 MDM 诊断已随 [`MergedConfig::diagnostics`] 与 [`Self::policy_source_diagnostics`]
+    /// 暴露，此处不再重复拼接，避免下游同时消费两者时重复输出。
     pub fn layer_load_diagnostics(&self) -> Vec<String> {
+        let state = self.read_state();
+        state.layer_load_diagnostics.values().cloned().collect()
+    }
+
+    /// 返回当前管理员片段及 MDM 探测诊断。
+    pub fn policy_source_diagnostics(&self) -> Vec<SettingsDiagnostic> {
         self.read_state()
-            .layer_load_diagnostics
-            .values()
-            .cloned()
+            .current_layers()
+            .supplemental_policy_diagnostics()
+            .map(|diagnostic| SettingsDiagnostic {
+                kind: match diagnostic.severity {
+                    strict::Severity::Warning => DiagnosticKind::Warning,
+                    strict::Severity::Error => DiagnosticKind::Error,
+                },
+                message: diagnostic.to_string(),
+            })
             .collect()
     }
 

@@ -17,6 +17,7 @@ use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::layers::{ConfigLayerSource, ConfigLayers, ConfigPaths, MergedConfig};
+use super::managed_files;
 use super::storage::write_settings_atomic;
 use crate::logging::timestamp_now;
 
@@ -246,6 +247,7 @@ pub struct SettingsWatcher {
     agent_dir: PathBuf,
     paths: ConfigPaths,
     files: HashMap<PathBuf, WatchedFile>,
+    dropin_dirs: HashMap<PathBuf, WatchedFile>,
     handles: Vec<(PathBuf, WatchHandle)>,
     identities: HashMap<PathBuf, DirectoryIdentity>,
     missing: BTreeSet<PathBuf>,
@@ -260,11 +262,30 @@ impl SettingsWatcher {
     pub fn start(cwd: &Path, agent_dir: &Path, paths: &ConfigPaths) -> Self {
         let mut files = HashMap::new();
         let mut missing = BTreeSet::new();
+        let mut dropin_dirs = HashMap::new();
         // 来源按优先级从低到高遍历，后写入的层覆盖先写入的层。
         for scope in ConfigLayerSource::ALL {
             let Some(path) = scope.standard_path_with(paths, cwd) else {
                 continue;
             };
+            for directory in managed_files::directories(scope, &path) {
+                let parent = directory
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let (resolved, standard) = path_forms(parent);
+                let name = directory.file_name().expect("drop-in directory has a name");
+                let directory = resolved.join(name);
+                missing.insert(resolved);
+                missing.insert(directory.clone());
+                dropin_dirs.insert(
+                    directory,
+                    WatchedFile {
+                        standard: standard.join(name),
+                        scope,
+                    },
+                );
+            }
             let (resolved, standard) = path_forms(&path);
             if let Some(parent) = resolved.parent() {
                 missing.insert(parent.to_path_buf());
@@ -279,6 +300,7 @@ impl SettingsWatcher {
             agent_dir: agent_dir.to_path_buf(),
             paths: paths.clone(),
             files,
+            dropin_dirs,
             handles: Vec::new(),
             identities: HashMap::new(),
             missing,
@@ -318,8 +340,14 @@ impl SettingsWatcher {
     }
 
     fn retry_watches(&mut self) {
+        let identity = |dir: &Path| {
+            if self.dropin_dirs.contains_key(dir) && !managed_files::is_safe_directory(dir) {
+                return None;
+            }
+            directory_identity(dir)
+        };
         self.handles.retain(|(dir, _)| {
-            if directory_identity(dir) == self.identities.get(dir).copied() {
+            if identity(dir) == self.identities.get(dir).copied() {
                 return true;
             }
             self.identities.remove(dir);
@@ -327,7 +355,7 @@ impl SettingsWatcher {
             false
         });
         self.missing.retain(|dir| {
-            let Some(identity) = directory_identity(dir) else {
+            let Some(identity) = identity(dir) else {
                 return true;
             };
             let event_dir = dir.clone();
@@ -357,8 +385,11 @@ impl SettingsWatcher {
             return;
         };
         let path = event.dir.join(filename);
-        if !self.files.contains_key(&path) || global_internal_writes().consume(&path) {
+        if self.watched_file(&path).is_none() || global_internal_writes().consume(&path) {
             return;
+        }
+        if self.dropin_dirs.contains_key(&path) {
+            self.retry_watches();
         }
         let now = Instant::now();
         match event.kind {
@@ -367,6 +398,23 @@ impl SettingsWatcher {
             }
             WatchEventType::Rename | WatchEventType::Change => self.debouncer.on_remove(now, path),
         }
+    }
+
+    fn watched_file(&self, path: &Path) -> Option<WatchedFile> {
+        if let Some(file) = self.files.get(path).or_else(|| self.dropin_dirs.get(path)) {
+            return Some(WatchedFile {
+                standard: file.standard.clone(),
+                scope: file.scope,
+            });
+        }
+        let name = path
+            .file_name()
+            .filter(|name| managed_files::is_candidate(name))?;
+        let directory = self.dropin_dirs.get(path.parent()?)?;
+        Some(WatchedFile {
+            standard: directory.standard.join(name),
+            scope: directory.scope,
+        })
     }
 
     fn reload(&mut self, event: DebouncedEvent) -> ConfigChange {
@@ -387,10 +435,12 @@ impl SettingsWatcher {
         keys.sort_unstable();
         self.last_keys = next_keys;
 
-        let file = &self.files[&event.path];
+        let file = self
+            .watched_file(&event.path)
+            .expect("debounced path is watched");
         ConfigChange {
             kind: event.kind,
-            file: file.standard.clone(),
+            file: file.standard,
             scope: file.scope,
             keys,
             fingerprint: merged.as_ref().map(|merged| merged.fingerprint().into()),

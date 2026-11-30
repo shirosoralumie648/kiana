@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::thread;
-use std::time::Duration;
 
 use kiana_config::settings::audit::{
     self, ACTOR_CLI, AuditAction, AuditResult, AuditStatus, ConfigAuditEntry,
@@ -303,15 +302,11 @@ fn audit_failure_does_not_fail_the_write() {
     let paths = TestPaths::new();
     let manager = paths.manager();
     fs::create_dir(paths.audit().parent().unwrap()).unwrap();
-    let lock = FileLock::try_acquire_exclusive(paths.audit().with_extension("jsonl.lock"))
+    let _lock = FileLock::try_acquire_exclusive(paths.audit().with_extension("jsonl.lock"))
         .unwrap()
         .unwrap();
-    let release = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        drop(lock);
-    });
+    // 持锁直到写入返回，确保调度延迟不会让审计在超时前取得锁。
     assert_saved(&paths, &manager);
-    release.join().unwrap();
 }
 
 #[test]
