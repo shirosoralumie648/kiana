@@ -152,6 +152,10 @@ pub struct Diagnostic {
 /// 值但保留首次出现的位置），[`Args::diagnostics`] 按解析顺序累积。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Args {
+    /// `--worktree`，空字符串表示自动命名。
+    pub worktree: Option<String>,
+    /// 工作树参数不符合用法。
+    pub worktree_usage_error: bool,
     /// `--provider`。
     pub provider: Option<String>,
     /// `--model`。
@@ -622,6 +626,31 @@ pub fn parse_args(args: &[String]) -> Args {
             break;
         } else if arg == "--help" || arg == "-h" {
             result.help = true;
+        } else if arg == "--worktree" || arg.starts_with("--worktree=") {
+            if result.worktree.is_some() {
+                result.worktree_usage_error = true;
+                push_error(&mut result, "--worktree may only be supplied once");
+            } else if let Some(name) = arg.strip_prefix("--worktree=") {
+                match crate::worktree_cli::slug(name) {
+                    Ok(name) => result.worktree = Some(name),
+                    Err(error) => {
+                        result.worktree_usage_error = true;
+                        push_error(&mut result, error);
+                    }
+                }
+            } else {
+                result.worktree = Some(String::new());
+                if args
+                    .get(i + 1)
+                    .is_some_and(|next| !next.starts_with(['-', '@']))
+                {
+                    result.worktree_usage_error = true;
+                    push_error(
+                        &mut result,
+                        "Use --worktree=<name> to name the worktree, or -- before a prompt",
+                    );
+                }
+            }
         } else if arg == "--version" || arg == "-v" {
             result.version = true;
         } else if arg == "--mode" {
@@ -1186,13 +1215,15 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
   {app} packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
   {app} config [-l]               Deprecated alias for packages
   {app} doctor                    Run read-only environment diagnostics
+  {app} work                      Inspect, check, or audit durable work
+  {app} worktree                  Manage project worktrees
   {app} auth <command>            Print credentials or check provider readiness
   {app} mcp <command>             Manage MCP servers
   {app} memory <command>          Show, edit, and rebuild persistent memory
   {app} sessions <command>        List, diagnose, repair, or purge sessions
   {app} stats                     Show session activity and usage statistics
   {app} protocol migrate          Migrate or roll back host event logs
-  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol
+  {app} <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol/work/worktree
 
 {bold_open}Options:{bold_close}
   --provider <name>              Provider to search for --model (requires --model)
@@ -1223,6 +1254,7 @@ const HELP_TEMPLATE: &str = r##"{bold_open}{app}{bold_close} - AI coding assista
                                  Budgets and loop guard use CLI > session > settings.
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
+  --worktree[=<name>]            Start in a managed Git worktree
   --session <path|id>            Use specific session file or partial UUID
   --session-id <id>              Use exact project session ID, creating it if missing
   --fork <path|id>               Fork specific session file or partial UUID into a new session

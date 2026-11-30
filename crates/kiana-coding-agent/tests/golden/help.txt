@@ -12,13 +12,15 @@ Commands:
   kiana packages [-l]             Open TUI to enable/disable package resources (Tab switches scope)
   kiana config [-l]               Deprecated alias for packages
   kiana doctor                    Run read-only environment diagnostics
+  kiana work                      Inspect, check, or audit durable work
+  kiana worktree                  Manage project worktrees
   kiana auth <command>            Print credentials or check provider readiness
   kiana mcp <command>             Manage MCP servers
   kiana memory <command>          Show, edit, and rebuild persistent memory
   kiana sessions <command>        List, diagnose, repair, or purge sessions
   kiana stats                     Show session activity and usage statistics
   kiana protocol migrate          Migrate or roll back host event logs
-  kiana <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol
+  kiana <command> --help          Help for install/remove/uninstall/update/list/packages/config/doctor/auth/mcp/memory/sessions/stats/protocol/work/worktree
 
 Options:
   --provider <name>              Provider to search for --model (requires --model)
@@ -49,6 +51,7 @@ Options:
                                  Budgets and loop guard use CLI > session > settings.
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
+  --worktree[=<name>]            Start in a managed Git worktree
   --session <path|id>            Use specific session file or partial UUID
   --session-id <id>              Use exact project session ID, creating it if missing
   --fork <path|id>               Fork specific session file or partial UUID into a new session

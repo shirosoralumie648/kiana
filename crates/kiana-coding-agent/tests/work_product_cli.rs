@@ -1,0 +1,565 @@
+mod ops_support;
+
+use std::fs;
+use std::path::Path;
+use std::process::Output;
+
+use kiana_config::trust::manager::ProjectTrustStore;
+use kiana_json::js_object::stringify;
+use kiana_session::subagent::result::{sha256_hex, sha256_json};
+use kiana_session::subagent::work::{
+    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkEvidence, WorkMode,
+    WorkRecovery, WorkRequest, WorkResult, WorkStore, WorkTerminal,
+};
+use kiana_session::subagent::work_store::{DurableWorkStore, WorkLifecycle, WorkRecord};
+use kiana_session::work_ops::canonical_lexical_json;
+use ops_support::{Workspace, code, json_output, run};
+use serde_json::{Value, json};
+
+const SESSION: &str = "slot-3-session";
+
+async fn record(
+    store: &DurableWorkStore,
+    directory: &Path,
+    criterion: &str,
+    evidence: bool,
+    state: Option<WorkLifecycle>,
+) -> i64 {
+    let work_id = store.allocate_work_id(SESSION).await.unwrap();
+    let request = WorkRequest {
+        protocol: WORK_PROTOCOL_VERSION,
+        work_id,
+        run_id: RunId::new(format!("run-{}", work_id.0)),
+        plan_id: None,
+        profile: "general-purpose".to_owned(),
+        prompt: "Write a report with token=fixture-secret-value".to_owned(),
+        mode: WorkMode::Task,
+        approval: WorkApproval::Headless,
+        recovery: WorkRecovery::Fail,
+        acceptance_policy: WorkAcceptancePolicy::ReportOnly,
+        acceptance_criteria: vec![criterion.to_owned()],
+        workdir: Some(directory.display().to_string()),
+        isolation: None,
+        depth: 1,
+        max_turns: None,
+        token_budget: None,
+        timeout_seconds: None,
+        max_calls: None,
+        read_only: false,
+        resumable: false,
+        profile_hash: None,
+    };
+    store
+        .begin(WorkRecord::new(request.clone(), SESSION, None, None, 100))
+        .await
+        .unwrap();
+    let mut result = WorkResult::failure(&request, "fixture", 100, 200);
+    result.terminal = WorkTerminal::Success { output: None };
+    if evidence {
+        let arguments = json!({"command": "cargo test", "password": "raw-password-marker"});
+        let output = json!("test result: ok. 1 passed; 0 failed; 0 ignored");
+        result.evidence.push(WorkEvidence {
+            seq: 1,
+            tool: "bash".to_owned(),
+            tool_call_id: None,
+            args_sha256: sha256_json(&arguments),
+            output_sha256: sha256_json(&output),
+            arguments: Some(arguments),
+            output: Some(output),
+            status: "succeeded".to_owned(),
+        });
+    }
+    store.finish(SESSION, &result).await.unwrap();
+    if let Some(state) = state {
+        store
+            .set_work_state(SESSION, work_id, &[], state)
+            .await
+            .unwrap();
+    }
+    work_id.0
+}
+
+fn invoke(workspace: &Workspace, args: &[&str]) -> Output {
+    run(workspace
+        .command()
+        .env("KIANA_CONTINUITY_DIR", workspace.root().join("continuity"))
+        .args(args))
+}
+
+fn ledger_files(root: &Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(ledger_files(&path));
+        } else {
+            files.push((
+                path.display().to_string(),
+                fs::read(&path).unwrap(),
+                fs::metadata(path).unwrap().modified().unwrap(),
+            ));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+#[tokio::test]
+async fn work_reads_checks_and_audits_an_actual_ledger() {
+    let workspace = Workspace::new();
+    let help = invoke(&workspace, &["work", "--help"]);
+    code(&help, 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("check <id-or-uid>"));
+    let directory = workspace.root().join("continuity/work");
+    let store = DurableWorkStore::new(&directory);
+    fs::write(workspace.cwd.join("report.md"), "report").unwrap();
+    let ids = [
+        record(&store, &workspace.cwd, "file:report.md", true, None).await,
+        record(&store, &workspace.cwd, "file:report.md", false, None).await,
+        record(&store, &workspace.cwd, "file:missing.md", true, None).await,
+        record(&store, &workspace.cwd, "file:../escape", true, None).await,
+        record(
+            &store,
+            &workspace.cwd,
+            "file:report.md",
+            true,
+            Some(WorkLifecycle::NeedsManualReconciliation),
+        )
+        .await,
+        record(
+            &store,
+            &workspace.cwd,
+            "tests_passed:cargo test",
+            true,
+            None,
+        )
+        .await,
+    ];
+    drop(store);
+    let before = ledger_files(&directory);
+    let transcript = workspace.cwd.join("main.jsonl");
+    let entries = [
+        json!({"type":"session","id":SESSION,"cwd":workspace.cwd}),
+        json!({"type":"custom","customType":"kiana.approval.request","data":{
+            "approvalId":"approval-one","workId":ids[0],"tool":"bash",
+            "reason":"token=fixture-secret-value"
+        }}),
+        json!({"type":"custom","customType":"kiana.approval.decision","data":{
+            "approvalId":"approval-one","decision":"approved","decidedAtMs":201
+        }}),
+        json!({"type":"custom","customType":"kiana.work.verification","data":{
+            "workId":ids[0],"verdict":"accepted","decidedAtMs":203,
+        }}),
+    ];
+    let mut data = entries
+        .iter()
+        .map(stringify)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes();
+    data.extend_from_slice(b"\nmalformed entry\n");
+    data.resize(9 * 1024 * 1024, b'x');
+    fs::write(&transcript, data).unwrap();
+
+    let list = || {
+        invoke(
+            &workspace,
+            &["work", "list", "--session", SESSION, "--json"],
+        )
+    };
+    let first = list();
+    code(&first, 0);
+    assert_eq!(first.stdout, list().stdout);
+    let listing = json_output(&first);
+    assert_eq!(listing["schemaVersion"], 1);
+    assert_eq!(listing["works"].as_array().unwrap().len(), ids.len());
+    assert_eq!(listing["works"][0]["workId"], ids[0]);
+    let uid = listing["works"][0]["workUid"].as_str().unwrap();
+    let shown = invoke(
+        &workspace,
+        &["work", "show", uid, "--session", SESSION, "--json"],
+    );
+    code(&shown, 0);
+    assert_eq!(json_output(&shown)["runs"][0]["terminal"], true);
+
+    for (id, expected) in ids.into_iter().zip([0, 2, 1, 2, 2, 0]).chain([(999, 4)]) {
+        let checked = invoke(
+            &workspace,
+            &[
+                "work",
+                "check",
+                &id.to_string(),
+                "--session",
+                SESSION,
+                "--ci",
+            ],
+        );
+        code(&checked, expected);
+        assert!(checked.stderr.is_empty());
+        assert_eq!(
+            checked.stdout.iter().filter(|&&byte| byte == b'\n').count(),
+            1
+        );
+        let checked = json_output(&checked);
+        assert_eq!(checked["exitCode"], expected);
+        assert_eq!(checked["ok"], expected == 0);
+    }
+    code(
+        &invoke(&workspace, &["work", "check", uid, "--ci", "--json"]),
+        5,
+    );
+    code(
+        &invoke(&workspace, &["work", "list", "--session", "missing"]),
+        4,
+    );
+    code(
+        &run(workspace
+            .command()
+            .env("KIANA_CONTINUITY", "0")
+            .args(["work", "list"])),
+        6,
+    );
+
+    let output_path = workspace.cwd.join("bundle.json");
+    let selector = transcript.to_str().unwrap();
+    let persisted = invoke(
+        &workspace,
+        &[
+            "work",
+            "audit",
+            uid,
+            "--session",
+            selector,
+            "--out",
+            output_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    code(&persisted, 0);
+    let stdout = invoke(
+        &workspace,
+        &["work", "audit", uid, "--session", selector, "--json"],
+    );
+    code(&stdout, 0);
+    assert_eq!(persisted.stdout, stdout.stdout);
+    assert_eq!(fs::read(&output_path).unwrap(), stdout.stdout);
+    let bundle = json_output(&stdout);
+    assert_eq!(bundle["bundleVersion"], 1);
+    assert_eq!(bundle["payload"]["transcript"]["truncated"], true);
+    assert_eq!(
+        bundle["payload"]["transcript"]["scannedBytes"],
+        8 * 1024 * 1024
+    );
+    assert_eq!(bundle["payload"]["transcript"]["skippedLines"], 1);
+    assert_eq!(bundle["payload"]["approvals"][0]["decision"], "approved");
+    assert_eq!(bundle["payload"]["verification"][0]["verdict"], "accepted");
+    assert_eq!(
+        bundle["digest"],
+        sha256_hex(canonical_lexical_json(&bundle["payload"]).as_bytes())
+    );
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check_work_audit.py");
+    let verifier = std::process::Command::new("python3")
+        .arg(&script)
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        verifier.status.success(),
+        "check_work_audit.py failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verifier.stdout),
+        String::from_utf8_lossy(&verifier.stderr),
+    );
+    let text = String::from_utf8(stdout.stdout).unwrap();
+    for private in [
+        "fixture-secret-value",
+        "raw-password-marker",
+        workspace.root().to_str().unwrap(),
+    ] {
+        assert!(!text.contains(private), "{text}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert_eq!(
+            fs::metadata(&output_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let link = workspace.cwd.join("link.json");
+        symlink(&output_path, &link).unwrap();
+        let refused = invoke(
+            &workspace,
+            &[
+                "work",
+                "audit",
+                uid,
+                "--session",
+                selector,
+                "--out",
+                link.to_str().unwrap(),
+                "--force",
+            ],
+        );
+        assert!(!refused.status.success());
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&output_path).unwrap(), text);
+    }
+    assert_eq!(ledger_files(&directory), before);
+    #[cfg(unix)]
+    {
+        let lock_path = fs::read_dir(&directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("owner.lock");
+        let lease = fs::File::open(lock_path).unwrap();
+        lease.try_lock().unwrap();
+        code(&list(), 3);
+        let all = invoke(&workspace, &["work", "list", "--all", "--json"]);
+        code(&all, 0);
+        assert_eq!(json_output(&all)["skipped"][0]["reason"], "live");
+        drop(lease);
+        code(&list(), 0);
+        assert_eq!(ledger_files(&directory), before);
+    }
+}
+
+#[test]
+fn doctor_strict_preserves_report_shape_and_detects_warnings() {
+    let workspace = Workspace::new();
+    fs::write(
+        workspace.agent.join("auth.json"),
+        r#"{"anthropic":{"type":"api_key","key":"fixture-auth"}}"#,
+    )
+    .unwrap();
+    kiana_config::settings::watch::write_heartbeat(
+        &workspace.agent,
+        "2099-01-01T00:00:00Z",
+        "2099-01-01T00:00:00Z",
+    )
+    .unwrap();
+    let clean = run(workspace
+        .command()
+        .env_remove("KIANA_OFFLINE")
+        .env("KIANA_SKIP_VERSION_CHECK", "1")
+        .args(["doctor", "--strict", "--json"]));
+    code(&clean, 0);
+    let warning = workspace.run(&["doctor", "--offline", "--json"]);
+    let strict = workspace.run(&["doctor", "--offline", "--strict", "--json"]);
+    code(&warning, 0);
+    code(&strict, 1);
+    let mut warning = json_output(&warning);
+    let mut strict = json_output(&strict);
+    for report in [&mut warning, &mut strict] {
+        for check in report["checks"].as_array_mut().unwrap() {
+            if check["name"] == "disk" {
+                check["detail"] = Value::Null;
+            }
+        }
+    }
+    assert_eq!(warning, strict);
+}
+
+fn seed_git_fixture(workspace: &Workspace) {
+    // 固定的 Git 对象和索引只用于测试，准备夹具无需执行 Git 写命令。
+    let decode = |hex: &str| {
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let git = workspace.cwd.join(".git");
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        git.join("config"),
+        "[core]\nrepositoryformatversion=0\nbare=false\nfilemode=false\n",
+    )
+    .unwrap();
+    fs::write(
+        git.join("refs/heads/main"),
+        "42599c4d646db755ab6465be7fbbe9a7da11cdf9\n",
+    )
+    .unwrap();
+    fs::write(
+        git.join("index"),
+        decode(concat!(
+            "4449524300000002000000020000000000000000000000000000000000000000000000000000",
+            "81a4000000000000000000000020cfe814ad12df55cd85b8546189450ac6eb97141100142e6b",
+            "69616e612f73657474696e67732e6a736f6e0000000000000000000000000000000000000000",
+            "00000000000000000000000081a400000000000000000000000894f3610c08588440112ed977",
+            "376f26a8fba169b0000b747261636b65642e7478740000000000000048f894d41c4587eded27",
+            "63fb13fc5b78e800596f",
+        )),
+    )
+    .unwrap();
+    for (id, raw) in [
+        (
+            "cfe814ad12df55cd85b8546189450ac6eb971411",
+            concat!(
+                "789c4bcac94f52303662a8564acecf2d484c2ec9cccf53b2aa564acd4b4cca494d51b24a4bcc",
+                "294eadad0500135e0e14",
+            ),
+        ),
+        (
+            "94f3610c08588440112ed977376f26a8fba169b0",
+            concat!("789c4bcac94f52b060c82fca4ccfcc4bcc010028ab054d",),
+        ),
+        (
+            "a4f2e54aee6375a10d1698279b9283b383d1dfbe",
+            concat!(
+                "789c2b294a4d5530316430343030333151284e2d29c9cc4b2fd6cb2acecf6338ff4264add0fd",
+                "d0b3ad3b42123b5db98ebd9e2e2208009fb912a0",
+            ),
+        ),
+        (
+            "5be236d450ce92d30697700c2239c6eb9dd9dd7c",
+            concat!(
+                "789c2b294a4d553037623031000205bdecccc4bc4486259f9e7abd4b2e5dc82b36437df6a4e6",
+                "cdcd17efef3334303033315128294a4cce4e4dd12ba9286198f239918723a2c54150ef66b979",
+                "beda8adf0b33370000b13b1f6d",
+            ),
+        ),
+        (
+            "42599c4d646db755ab6465be7fbbe9a7da11cdf9",
+            concat!(
+                "789c4bcecfcdcd2c513034376128294a4d55304d4a3532364b313135484eb5344a313630b334",
+                "37373048363232b64c364b4db24c490122f364aec4d2928cfc2205b7cc8a92d2a254059b3408",
+                "c321b52231b72027552f33af2c312733c50e68b4011428688348ae64b09525a96469e6822ae5",
+                "0200fc0439a8",
+            ),
+        ),
+    ] {
+        let directory = git.join("objects").join(&id[..2]);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(&id[2..]), decode(raw)).unwrap();
+    }
+    fs::create_dir(workspace.cwd.join(".kiana")).unwrap();
+    fs::write(
+        workspace.cwd.join(".kiana/settings.json"),
+        r#"{"compaction":{"enabled":false}}"#,
+    )
+    .unwrap();
+    fs::write(workspace.cwd.join("tracked.txt"), "original").unwrap();
+}
+
+#[test]
+fn worktree_lifecycle_carries_dirty_and_inherits_only_parent_trust() {
+    let workspace = Workspace::new();
+    seed_git_fixture(&workspace);
+    fs::write(workspace.cwd.join("tracked.txt"), "dirty").unwrap();
+    fs::write(workspace.cwd.join("untracked.txt"), "untracked").unwrap();
+    fs::create_dir_all(workspace.cwd.join(".git/info")).unwrap();
+    fs::write(workspace.cwd.join(".git/info/exclude"), "ignored.txt\n").unwrap();
+    fs::write(workspace.cwd.join("ignored.txt"), "ignored").unwrap();
+
+    let help = workspace.run(&["worktree", "--help"]);
+    code(&help, 0);
+    let created = workspace.run(&["worktree", "create", "Bad Name!", "--carry-dirty", "--json"]);
+    code(&created, 0);
+    let created = json_output(&created);
+    assert_eq!(created["branch"], "kiana-worktree-bad-name");
+    assert_eq!(created["created"], true);
+    let reused = workspace.run(&["worktree", "create", "bad-name", "--json"]);
+    code(&reused, 0);
+    assert_eq!(json_output(&reused)["created"], false);
+    let path = workspace.cwd.join(created["path"].as_str().unwrap());
+    let git = kiana_session::integrations::git::detect_repository_identity(&path)
+        .unwrap()
+        .unwrap();
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(git.git_dir.join(".kiana-worktree.json")).unwrap())
+            .unwrap();
+    assert_eq!(metadata["version"], 1);
+    assert!(!path.join("ignored.txt").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("tracked.txt")).unwrap(),
+        "dirty"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("untracked.txt")).unwrap(),
+        "untracked"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.cwd.join("tracked.txt")).unwrap(),
+        "dirty"
+    );
+    let list = workspace.run(&["worktree", "list", "--json"]);
+    code(&list, 0);
+    assert_eq!(json_output(&list)["worktrees"][0]["dirty"], true);
+    code(&workspace.run(&["worktree", "remove", "bad-name"]), 1);
+    let sweep_preview = workspace.run(&["worktree", "sweep", "--dry-run", "--force", "--json"]);
+    code(&sweep_preview, 0);
+    assert_eq!(json_output(&sweep_preview)["kept"][0]["reason"], "recent");
+
+    fs::write(
+        workspace.cwd.join(".kiana/settings.json"),
+        r#"{"compaction":{"enabled":true}}"#,
+    )
+    .unwrap();
+
+    let command = |trusted: bool| {
+        let input = workspace.root().join("requests.jsonl");
+        fs::write(&input, "{\"id\":\"state\",\"type\":\"get_state\"}\n").unwrap();
+        let output = run(workspace
+            .command()
+            .args(["--worktree=bad-name", "--mode", "rpc", "--no-mcp"])
+            .stdin(fs::File::open(input).unwrap()));
+        code(&output, 0);
+        let response = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|line| line["id"] == "state")
+            .unwrap();
+        assert_eq!(
+            response["data"]["autoCompactionEnabled"], !trusted,
+            "{response}"
+        );
+    };
+    command(false);
+    let store = ProjectTrustStore::new(workspace.agent.to_str().unwrap());
+    store
+        .set(workspace.cwd.to_str().unwrap(), Some(true))
+        .unwrap();
+    let prior = fs::read(store.trust_path()).unwrap();
+    command(true);
+    assert_eq!(fs::read(store.trust_path()).unwrap(), prior);
+    assert_eq!(
+        store
+            .get_entry(path.to_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .path,
+        workspace.cwd.to_str().unwrap()
+    );
+    code(&workspace.run(&["--worktree=forbidden", "--resume"]), 5);
+    assert!(!workspace.cwd.join(".kiana/worktrees/forbidden").exists());
+    code(&workspace.run(&["--worktree=help-only", "--help"]), 0);
+    assert!(!workspace.cwd.join(".kiana/worktrees/help-only").exists());
+
+    code(
+        &workspace.run(&["worktree", "remove", "bad-name", "--force"]),
+        0,
+    );
+    assert!(!path.exists());
+    let orphan = workspace.run(&["worktree", "create", "orphan", "--json"]);
+    code(&orphan, 0);
+    fs::remove_dir_all(
+        workspace
+            .cwd
+            .join(json_output(&orphan)["path"].as_str().unwrap()),
+    )
+    .unwrap();
+    let preview = workspace.run(&["worktree", "sweep", "--dry-run", "--json"]);
+    code(&preview, 0);
+    assert_eq!(json_output(&preview)["wouldRemove"][0]["name"], "orphan");
+    assert_eq!(json_output(&preview)["removed"], json!([]));
+    let sweep = workspace.run(&["worktree", "sweep", "--json"]);
+    code(&sweep, 0);
+    assert_eq!(json_output(&sweep)["removed"][0]["name"], "orphan");
+    let empty = workspace.run(&["worktree", "list", "--json"]);
+    code(&empty, 0);
+    assert_eq!(json_output(&empty)["worktrees"], json!([]));
+}

@@ -1746,7 +1746,7 @@ fn escape_control_characters(value: &str) -> String {
 // 命令入口
 // ---------------------------------------------------------------------------
 
-const DOCTOR_USAGE: &str = "Usage: kiana doctor [--help] [--env] [--json]";
+const DOCTOR_USAGE: &str = "Usage: kiana doctor [--help] [--env] [--json] [--strict]";
 
 /// 帮助文本。
 const DOCTOR_HELP: &str = "\
@@ -1755,7 +1755,7 @@ kiana doctor - read-only environment diagnostics
 Usage:
   kiana doctor [--help]
   kiana doctor --env
-  kiana doctor --json
+  kiana doctor [--json] [--strict]
 
 Checks version/platform, terminal capabilities, settings/models/auth files, the
 session directory, free disk space, the sandbox backend, recent crash records,
@@ -1764,6 +1764,7 @@ the rolling log setup, and the configuration audit log. Secrets are never printe
 --env lists registered environment variables, their origins, and masked values.
 --json prints the check results as a single JSON object.
 --offline skips network checks.
+--strict exits with 1 on any warning or failure.
 
 Exit code: 0 for --env or when every check is OK or WARN, 1 when any check FAILs.";
 
@@ -1795,7 +1796,7 @@ pub async fn render_headless_doctor(rest: &[String]) -> Result<(String, i32), St
         && let Some(unknown) = rest.iter().find(|arg| {
             !matches!(
                 arg.as_str(),
-                "" | "--env" | "--json" | "--offline" | "--help" | "-h"
+                "" | "--env" | "--json" | "--offline" | "--strict" | "--help" | "-h"
             )
         })
     {
@@ -1816,6 +1817,11 @@ pub async fn render_headless_doctor(rest: &[String]) -> Result<(String, i32), St
     let checks = collect_checks_with_offline(&agent_dir, &cwd, offline).await;
     let layers = collect_config_layers(&cwd);
     let config_checks = collect_config_checks(&agent_dir);
+    let strict_failure = rest.iter().any(|arg| arg == "--strict")
+        && checks
+            .iter()
+            .chain(&config_checks)
+            .any(|check| check.status != CheckStatus::Ok);
     let report = if rest.iter().any(|arg| arg == "--json") {
         render_json_report_with_config(&checks, &layers, &config_checks)
     } else {
@@ -1833,7 +1839,14 @@ pub async fn render_headless_doctor(rest: &[String]) -> Result<(String, i32), St
         }
         report
     };
-    Ok((format!("{report}\n"), exit_code(&checks)))
+    Ok((
+        format!("{report}\n"),
+        if strict_failure {
+            1
+        } else {
+            exit_code(&checks)
+        },
+    ))
 }
 
 pub use render_headless_doctor as run_doctor_for_headless;

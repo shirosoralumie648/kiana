@@ -279,7 +279,7 @@ fn parse_headless_doctor_args(args: &[String]) -> Option<Vec<String>> {
 }
 
 pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
-    // Doctor returns before loading configuration or writing to an installed logger.
+    // Doctor 在加载配置和初始化日志前返回。
     let print_doctor = parse_headless_doctor_args(&args);
     if crate::doctor::is_doctor_command(&args) || print_doctor.is_some() {
         let doctor_args = print_doctor.as_deref().unwrap_or(&args);
@@ -290,6 +290,8 @@ pub async fn main(args: Vec<String>, options: Option<MainOptions>) -> i32 {
     }
     let output = Output::process();
     match args.first().map(String::as_str) {
+        Some("work") => return crate::work_cli::run(&args[1..], &output).await,
+        Some("worktree") => return crate::worktree_cli::run(&args[1..], &output).await,
         Some("sessions") if args.get(1).is_none_or(|arg| arg != "purge") => {
             return crate::sessions_cli::run_read_only(
                 &args[1..],
@@ -571,7 +573,13 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
             .iter()
             .any(|diagnostic| diagnostic.kind == ArgsDiagnosticKind::Error)
         {
-            return Ok(if parsed.planning_usage_error { 2 } else { 1 });
+            return Ok(if parsed.worktree_usage_error {
+                5
+            } else if parsed.planning_usage_error {
+                2
+            } else {
+                1
+            });
         }
     }
     time("parseArgs", TimingLabel::Main);
@@ -739,6 +747,53 @@ async fn run_main(args: Vec<String>, options: Option<MainOptions>) -> CliResult<
     }
 
     // 16. flag 冲突校验。
+    let (cwd, _restore_directory) = if let Some(name) = &parsed.worktree
+        && !parsed.help
+        && !parsed.version
+        && parsed.list_models.is_none()
+    {
+        if parsed.resume
+            || parsed.r#continue
+            || parsed.session.is_some()
+            || parsed.session_id.is_some()
+            || parsed.fork.is_some()
+        {
+            output.write_line_stderr(
+                "Error: --worktree cannot be combined with session selection or resume",
+            );
+            return Ok(5);
+        }
+        match crate::worktree_cli::prepare_startup(
+            Path::new(&cwd),
+            name,
+            Path::new(&agent_dir),
+            no_config,
+        )
+        .await
+        {
+            Ok((path, trusted, lease)) => {
+                if let Err(error) = std::env::set_current_dir(&path) {
+                    output.write_line_stderr(&format!("Error: could not enter worktree: {error}"));
+                    return Ok(1);
+                }
+                parsed.project_trust_override =
+                    Some(trusted && parsed.project_trust_override != Some(false));
+                (
+                    path.to_string_lossy().into_owned(),
+                    Some(crate::worktree_cli::RestoreDirectory(
+                        PathBuf::from(cwd),
+                        lease,
+                    )),
+                )
+            }
+            Err(error) => {
+                output.write_line_stderr(&format!("Error: {error}"));
+                return Ok(1);
+            }
+        }
+    } else {
+        (cwd, None)
+    };
     validate_fork_flags(&parsed, &output)?;
     validate_session_id_flags(&parsed, &output)?;
 

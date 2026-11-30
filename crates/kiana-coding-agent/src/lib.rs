@@ -120,6 +120,8 @@ pub mod sessions_cli;
 pub mod source_resolver;
 pub mod stats_cli;
 pub mod web;
+mod work_cli;
+mod worktree_cli;
 
 // `index.ts#main` / `MainOptions`。
 pub use app::{MainOptions, main};
