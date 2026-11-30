@@ -213,11 +213,9 @@ skill 来源与诊断以及 hooks 配置和策略状态。
 
 ### Work 工作台
 
-`workbench.enabled: true` 在当前版本启用 [无头 Work 快照](headless.md#work-读取与写入)。
-以下是 WP15 的交互工作台行为。当前已登记键位和斜杠等价命令，内联完成条、备用屏工作台及键位动作
-待接入。TUI 已有的 `/work` 入口以聊天区文本显示结果。
+`workbench.enabled: true` 同时启用 [无头 Work 快照](headless.md#work-读取与写入) 与交互式 TUI 内联四层完成条（挂载在编辑器上方，仅在会话存在 Work 时显示；设置 `workbench.readonly: true` 时保持只读并阻止焦点切换等写操作）。`F2` / `F4–F10` / `Alt+1..9` 快捷键以及 `/work board`、`/work inbox`、`/work receipts`、`/work evidence`、`/work budget`、`/work decisions`、`/work memory`（`workbench.enabled: true` 时含 `/work approvals`）直接打开全视口响应式工作台叠加层（`>=120` 列三栏、`80–119` 列双栏、`<80` 列单栏；叠加层内支持 `Tab`/`Shift+Tab` 切栏、`↑`/`↓`/`j`/`k` 滚动、`r` 刷新、`Esc`/`q` 关闭）。其余 `/work` 子命令（如 `list`/`create`/`use`/`status`/`submit`/`rework`）继续在聊天区返回文本并同步刷新工作台投影。
 
-交互工作台开启后，聊天中的内联完成条会分别显示四层事实：
+交互工作台开启后，内联完成条与工作台时间线会分别显示四层事实：
 
 | 层 | 显示内容 |
 | --- | --- |

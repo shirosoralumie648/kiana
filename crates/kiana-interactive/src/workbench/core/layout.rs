@@ -96,6 +96,14 @@ impl BoardState {
         }
     }
 
+    pub fn close(&mut self) -> ScreenAction {
+        if std::mem::replace(&mut self.open, false) {
+            ScreenAction::LeaveAltScreen
+        } else {
+            ScreenAction::Unhandled
+        }
+    }
+
     pub fn handle_key(&mut self, key: &str) -> ScreenAction {
         if matches_key(key, "f2") {
             return self.open(self.tab);
@@ -174,12 +182,16 @@ impl WorkbenchBoard {
     }
 
     pub fn render_inline(&self, width: usize) -> Vec<String> {
+        self.render_inline_localized(width, false)
+    }
+
+    pub fn render_inline_localized(&self, width: usize, chinese: bool) -> Vec<String> {
         let store = self.store.borrow();
         let mut lines = foreground_header(&store, &self.content);
         lines.extend(completion_strip(
             selected_work(&store, &self.content),
             width,
-            false,
+            chinese,
         ));
         fit(lines, width)
     }

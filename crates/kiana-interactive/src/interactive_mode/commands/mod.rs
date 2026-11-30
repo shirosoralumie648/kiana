@@ -642,6 +642,17 @@ impl InteractiveMode {
                 }),
             );
         }
+        // WP15 v2 Work 工作台快捷键（F2 / F4–F10 / Alt+1..9）。
+        for binding in kiana_config::keybindings::work_keybinding_slash_equivalents() {
+            let weak = self.downgrade();
+            let action_id = binding.id;
+            editor.borrow_mut().set_action_handler(
+                action_id,
+                Box::new(move || {
+                    run_after_dispatch(&weak, move |mode| mode.handle_work_action(action_id));
+                }),
+            );
+        }
 
         // 全局调试处理器（不依赖焦点）。
         {

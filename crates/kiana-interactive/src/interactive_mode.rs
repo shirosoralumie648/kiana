@@ -177,6 +177,7 @@ mod side_state;
 mod status_line;
 #[doc(hidden)]
 pub mod update_prompt;
+mod workbench_runtime;
 
 // ---------------------------------------------------------------------------
 // 模块级类型与常量（TS 210–452 行）
@@ -985,6 +986,7 @@ pub(crate) struct InteractiveModeInner {
     // The built-in above-editor slot has its own key space, outside extension widgets.
     todo_panel: Option<Rc<RefCell<TodoPanel>>>,
     todo_dialog: std::rc::Weak<RefCell<TodoPanel>>,
+    pub(crate) workbench_ui: workbench_runtime::WorkbenchUiState,
     pub(crate) editor_container: Rc<RefCell<Container>>,
     composer_container: Rc<RefCell<Container>>,
     composer_ready: Rc<Cell<bool>>,
@@ -1924,6 +1926,7 @@ impl InteractiveMode {
             widget_container_below,
             todo_panel: None,
             todo_dialog: std::rc::Weak::new(),
+            workbench_ui: workbench_runtime::WorkbenchUiState::default(),
             editor_container,
             composer_container,
             composer_ready,
@@ -4012,6 +4015,7 @@ impl InteractiveMode {
     /// 它置回 `false`）→ 注销信号处理器。`is_shutting_down` 为真时**保留**信号处理器
     /// （原因见函数内 #5724 注释）。
     pub fn stop_with(&mut self, fullscreen_exit_output: FullscreenExitOutput) {
+        self.close_workbench();
         self.dispose_active_selector();
         self.inner.borrow_mut().status_line.cancel();
         if self.settings_manager().get_show_terminal_progress() {

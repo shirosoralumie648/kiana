@@ -90,7 +90,7 @@ Wave D-1 托管配置契约在管理员配置装配点读取 `/etc/kiana/managed
 
 ## 5. TUI 工作台键位与斜杠入口
 
-下表按 [键位注册表](../../../crates/kiana-config/src/keybindings/mod.rs) 列出默认绑定。当前指南注明键位和斜杠等价命令已登记，内联完成条、备用屏和键位动作待接入。已可用的 TUI `/work` 入口以聊天区文本返回。可用范围以当前构建及工作台开关为准，详见 [交互模式指南](../../guide/interactive-mode.md#work-工作台)。
+下表按 [键位注册表](../../../crates/kiana-config/src/keybindings/mod.rs) 列出默认绑定。`InteractiveMode` 已接入全部 `app.work.*` 键位动作、全视口响应式工作台叠加层（`F2` / `F4–F10` / `/work board|inbox|receipts|evidence|budget|decisions|memory`）、`Alt+1..9` 候选焦点切换（受 `workbench.readonly` 保护），以及在 `workbench.enabled: true` 且存在 Work 时挂载在编辑器上方的内联四层完成条；其余 `/work` 文本/写命令仍在聊天区返回并自动刷新工作台投影。详见 [交互模式指南](../../guide/interactive-mode.md#work-工作台)。
 
 | 默认键位 | 动作 ID | 斜杠等价命令 |
 |---|---|---|

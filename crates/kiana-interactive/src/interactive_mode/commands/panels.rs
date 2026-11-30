@@ -24,6 +24,9 @@ impl InteractiveMode {
     /// `text` 已由 `dispatch_submit` 做 JS `trim`；这里仍按防御性再 trim 一次。
     pub(crate) fn try_dispatch_panel_command(&mut self, text: &str) -> bool {
         let text = text.trim();
+        if self.try_dispatch_workbench_slash(text) {
+            return true;
+        }
         // 文本面板共用异步入口。`/work` 与 `/restore` 的输出依赖账本或 checkpoint I/O。
         if text == "/work"
             || text.starts_with("/work ")
@@ -160,6 +163,9 @@ impl InteractiveMode {
             Some(Ok(output)) => self.show_panel_text(&output),
             Some(Err(message)) => self.show_warning(&message),
             None => self.show_warning(kiana_session::panel_commands::WORK_COMMAND_USAGE),
+        }
+        if text == "/work" || text.starts_with("/work ") {
+            self.refresh_workbench_now().await;
         }
     }
 }

@@ -221,6 +221,7 @@ impl InteractiveMode {
         let unsubscribe = session.subscribe(listener);
         self.inner.borrow_mut().unsubscribe = Some(unsubscribe);
         self.refresh_todo_panel();
+        self.schedule_workbench_refresh();
 
         let weak = self.downgrade();
         let task = tokio::task::spawn_local(async move {
@@ -359,6 +360,10 @@ impl InteractiveMode {
                 {
                     self.refresh_todo_panel();
                     return;
+                }
+                if matches!(entry, SessionEntry::Custom(custom) if custom.custom_type.starts_with("kiana.work.") || custom.custom_type.starts_with("kiana.approval."))
+                {
+                    self.schedule_workbench_refresh();
                 }
                 if already_rendered {
                     return;
@@ -746,6 +751,7 @@ impl InteractiveMode {
                     let terminal = self.inner.borrow().ui.terminal();
                     terminal.borrow_mut().set_progress(false);
                 }
+                self.schedule_workbench_refresh();
                 self.clear_status_indicator(Some(
                     crate::components::status_indicator::StatusIndicatorKind::Working,
                 ));
@@ -821,6 +827,7 @@ impl InteractiveMode {
                     let terminal = self.inner.borrow().ui.terminal();
                     terminal.borrow_mut().set_progress(false);
                 }
+                self.schedule_workbench_refresh();
                 // 恢复压缩前暂存的编辑器 Esc 处理器（与 CompactionStart 配对）。
                 let handler = self
                     .inner

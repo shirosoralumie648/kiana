@@ -175,6 +175,7 @@ impl InteractiveMode {
         // 成功后继续：重载键位 → header 展开状态（内置与扩展自定义 header 两条路）→
         // 重新注册主题 → 应用运行时设置与主题 → 重建补全与扩展快捷键 → 刷新资源列表。
         self.reload_keybindings();
+        self.schedule_workbench_refresh();
         if let Some(super::HeaderComponent::BuiltIn(handle)) = &self.inner.borrow().built_in_header
         {
             let expanded = self.inner.borrow().tool_output_expanded;

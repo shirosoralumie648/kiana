@@ -1032,18 +1032,25 @@ impl InteractiveMode {
     /// （`IndexMap`）即渲染顺序。重建只换代理，不 `dispose` 组件——组件仍由
     /// `extension_widgets_*` 表持有。
     pub(crate) fn render_widgets(&mut self) {
-        let (above, below, todo_panel, above_container, below_container) = {
+        let (above, below, builtins, above_container, below_container) = {
             let inner = self.inner.borrow();
+            let mut builtins = Vec::new();
+            if let Some(panel) = &inner.todo_panel {
+                builtins.push(super::super::shared(panel));
+            }
+            if let Some(strip) = inner.workbench_ui.inline_strip_component() {
+                builtins.push(strip);
+            }
             (
                 inner.extension_widgets_above.clone(),
                 inner.extension_widgets_below.clone(),
-                inner.todo_panel.as_ref().map(super::super::shared),
+                builtins,
                 Rc::clone(&inner.widget_container_above),
                 Rc::clone(&inner.widget_container_below),
             )
         };
-        render_widget_container(&above_container, &above, todo_panel, true);
-        render_widget_container(&below_container, &below, None, false);
+        render_widget_container(&above_container, &above, &builtins, true);
+        render_widget_container(&below_container, &below, &[], false);
         self.request_render();
     }
 
@@ -1436,7 +1443,7 @@ fn create_widget(factory: WidgetFactory, handles: &UiHandles) -> Box<dyn Compone
 fn render_widget_container(
     container: &Rc<RefCell<Container>>,
     widgets: &indexmap::IndexMap<String, SharedComponent>,
-    builtin: Option<SharedComponent>,
+    builtins: &[SharedComponent],
     leading_spacer: bool,
 ) {
     let mut container = container.borrow_mut();
@@ -1444,8 +1451,8 @@ fn render_widget_container(
     if leading_spacer {
         container.add_child(Box::new(Spacer::new()));
     }
-    if let Some(component) = builtin {
-        container.add_child(Box::new(SharedComponentProxy::new(component)));
+    for component in builtins {
+        container.add_child(Box::new(SharedComponentProxy::new(Rc::clone(component))));
     }
     for component in widgets.values() {
         container.add_child(Box::new(SharedComponentProxy::new(Rc::clone(component))));

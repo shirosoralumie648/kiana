@@ -111,8 +111,16 @@ impl WorkbenchStore {
         &self.inbox
     }
 
+    pub fn set_inbox(&mut self, inbox: InboxView) {
+        self.inbox = inbox;
+    }
+
     pub fn timeline(&self, work_uid: &str) -> &[String] {
         self.timeline.get(work_uid).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_timeline(&mut self, work_uid: String, entries: Vec<String>) {
+        self.timeline.insert(work_uid, entries);
     }
 
     pub fn error(&self) -> Option<&UiError> {
