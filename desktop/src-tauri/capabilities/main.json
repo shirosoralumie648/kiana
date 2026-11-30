@@ -1,0 +1,26 @@
+{
+  "identifier": "main",
+  "windows": [
+    "main"
+  ],
+  "local": true,
+  "permissions": [
+    "allow-focus-use",
+    "allow-inbox-read",
+    "allow-inbox-ack",
+    "allow-attention-claim",
+    "allow-attention-response",
+    "allow-detail-read",
+    "allow-approval-decide",
+    "allow-notify-ack",
+    "allow-work-command",
+    "allow-settings-describe",
+    "allow-settings-apply",
+    "allow-evidence-open",
+    "allow-approval-decide-batch",
+    "allow-host-status",
+    "allow-host-restart",
+    "allow-logs-tail",
+    "allow-schema-get"
+  ]
+}

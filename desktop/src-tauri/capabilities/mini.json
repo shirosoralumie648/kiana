@@ -1,0 +1,10 @@
+{
+  "identifier": "mini",
+  "windows": [
+    "mini"
+  ],
+  "local": true,
+  "permissions": [
+    "allow-detail-read"
+  ]
+}
