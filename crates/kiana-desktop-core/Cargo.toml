@@ -1,0 +1,31 @@
+[package]
+name = "kiana-desktop-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "WP22/WP23 桌面端核心库（Send，不含 tauri）：HostLink、sidecar 监管、协议快照/增量回放、desktop.json 持久化、深链校验与 R8/R9 更新校验。"
+
+[dependencies]
+getrandom = { workspace = true }
+hex = { workspace = true }
+kiana-config = { workspace = true }
+kiana-json = { workspace = true }
+kiana-session-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -37,7 +37,9 @@ members = [
     "crates/kiana-headless-protocol",
     "crates/kiana-sdk",
     "crates/kiana-host",
+    "crates/kiana-desktop-core",
 ]
+exclude = ["desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -86,6 +88,7 @@ kiana-interactive = { path = "crates/kiana-interactive" }
 kiana-rpc-print = { path = "crates/kiana-rpc-print" }
 kiana-coding-agent = { path = "crates/kiana-coding-agent" }
 kiana-host = { path = "crates/kiana-host" }
+kiana-desktop-core = { path = "crates/kiana-desktop-core" }
 kiana-evals = { path = "crates/kiana-evals" }
 kiana-hooks = { path = "crates/kiana-hooks" }
 kiana-memory = { path = "crates/kiana-memory" }
