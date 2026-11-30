@@ -21,6 +21,8 @@
     "allow-host-status",
     "allow-host-restart",
     "allow-logs-tail",
-    "allow-schema-get"
+    "allow-schema-get",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

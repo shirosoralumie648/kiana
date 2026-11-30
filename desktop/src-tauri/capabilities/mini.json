@@ -5,6 +5,8 @@
   ],
   "local": true,
   "permissions": [
-    "allow-detail-read"
+    "allow-detail-read",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

@@ -11,7 +11,7 @@ Kiana Desktop 是 Work 模式的主前台。WP22 v2 定义 MVP，WP23 v2 扩展�
 | Fact != Chat/RAG | 有版本、来源和证据引用的事实进入账本。对话和检索结果可供阅读，事实投影以账本记录为准。 |
 | Submission != Acceptance | PM 提交候选及其证据，独立验收门写入 `Accepted` 或 `Rejected`。用户可经二次确认记录 `UserAcceptedUnverified`。 |
 
-Tauri 2 主进程位于独立 workspace 的 `desktop/src-tauri`，包名为 `kiana-desktop-shell`。WebView 经类型化 Tauri IPC 调用主进程。根 workspace 中的 `crates/kiana-desktop-core` 承担 `Send` 客户端核心职责，依赖中零 `tauri`。主进程经 stdio JSONL 连接 `kiana-host` sidecar。宿主用 `new_current_thread` 与 `LocalSet` 承载 `!Send` 的 `AgentSessionRuntime`，前台消费宿主投影并提交受控命令。见 [WP22 固定落点](../../plans/plan/v2/WP22-desktop-mvp.v2.md#固定落点)、[核心 crate 清单](../../../crates/kiana-desktop-core/Cargo.toml)和[宿主生命周期](../../../crates/kiana-host/src/lifecycle.rs)。
+Tauri 2 主进程位于独立 workspace 的 `desktop/src-tauri`，包名为 `kiana-desktop-shell`。WebView 经类型化 Tauri IPC 调用主进程，并订阅主进程转发的 `host://event` 快照与增量事件。根 workspace 中的 `crates/kiana-desktop-core` 承担 `Send` 客户端核心职责，依赖中零 `tauri`。主进程通过 `LiveHostBackend` 监管并经 stdio JSONL 连接 `kiana-host` sidecar（支持 `bundle.externalBin` 与 `--host-bin`/`KIANA_DESKTOP_HOST_BIN` 覆盖）。宿主用 `new_current_thread` 与 `LocalSet` 承载 `!Send` 的 `AgentSessionRuntime`，前台消费宿主投影并提交受控命令。见 [WP22 固定落点](../../plans/plan/v2/WP22-desktop-mvp.v2.md#固定落点)、[核心 crate 清单](../../../crates/kiana-desktop-core/Cargo.toml)和[宿主生命周期](../../../crates/kiana-host/src/lifecycle.rs)。
 
 ## 路由与 Work 对象
 

@@ -84,10 +84,30 @@ macro_rules! registry {
             )+
 
             pub fn run(backend: Box<dyn Backend + Send + Sync>) -> tauri::Result<()> {
+                use std::sync::Arc;
+                use tauri::{Emitter, Manager, RunEvent};
+
                 tauri::Builder::default()
-                    .manage(State { backend, request_id: AtomicU64::new(1) })
+                    .manage(State {
+                        backend,
+                        request_id: AtomicU64::new(1),
+                    })
+                    .setup(|app| {
+                        let handle = app.handle().clone();
+                        let state = app.state::<State>();
+                        state.backend.set_event_sink(Arc::new(move |frame| {
+                            let _ = handle.emit("host://event", frame);
+                        }));
+                        Ok(())
+                    })
                     .invoke_handler(tauri::generate_handler![$($invoke),+])
-                    .run(tauri::generate_context!())
+                    .build(tauri::generate_context!())?
+                    .run(|app_handle, event| {
+                        if matches!(event, RunEvent::Exit) {
+                            app_handle.state::<State>().backend.shutdown();
+                        }
+                    });
+                Ok(())
             }
         }
     };
@@ -337,6 +357,10 @@ impl ShellCommand {
 
 /// Main-process services. Evidence IDs are resolved against trusted workspace metadata.
 pub trait Backend {
+    fn set_event_sink(&self, _sink: std::sync::Arc<dyn Fn(Value) + Send + Sync>) {}
+
+    fn shutdown(&self) {}
+
     fn request(&self, _frame: &str) -> Result<Value, ProtocolError> {
         Err(ProtocolError::new(ErrorCode::NotInitialized))
     }

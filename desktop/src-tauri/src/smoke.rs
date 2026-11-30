@@ -34,17 +34,22 @@ pub fn validate_capabilities() -> Result<(), &'static str> {
     if config.pointer("/app/security/capabilities") != Some(&json!(["main", "mini"])) {
         return Err("Tauri config must select the main and mini capabilities");
     }
+    if config.pointer("/bundle/externalBin") != Some(&json!(["binaries/kiana-host"])) {
+        return Err("Tauri config must bundle binaries/kiana-host as externalBin");
+    }
     for (label, role, source) in [
         ("main", WindowRole::Main, MAIN_CAPABILITY),
         ("mini", WindowRole::Mini, MINI_CAPABILITY),
     ] {
         let cap: Capability =
             serde_json::from_str(source).map_err(|_| "invalid capability JSON")?;
-        let expected: Vec<_> = CommandName::ALL
+        let mut expected: Vec<_> = CommandName::ALL
             .iter()
             .filter(|&&command| role.allows(command))
             .map(|command| format!("allow-{}", command.invoke().replace('_', "-")))
             .collect();
+        expected.push("core:event:allow-listen".into());
+        expected.push("core:event:allow-unlisten".into());
         let actual: BTreeSet<_> = cap.permissions.iter().collect();
         if cap.identifier != label
             || cap.windows != [label]

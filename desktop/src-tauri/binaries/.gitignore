@@ -1,0 +1,4 @@
+# Compiled sidecar binaries staged for Tauri bundle.externalBin
+kiana-host*
+!.gitkeep
+!.gitignore

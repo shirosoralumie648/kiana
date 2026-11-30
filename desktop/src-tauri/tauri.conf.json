@@ -6,6 +6,13 @@
   "build": {
     "frontendDist": "../ui/dist"
   },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "externalBin": [
+      "binaries/kiana-host"
+    ]
+  },
   "app": {
     "windows": [
       {

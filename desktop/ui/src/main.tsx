@@ -29,6 +29,7 @@ if (runtime) {
         void runtime.invoke("plugin:event|unlisten", { event: "host://event", eventId })
           .catch(() => {}).finally(() => runtime.unregisterCallback(callback));
       }, { once: true });
+      void runtime.invoke("host_status", {}).catch(() => {});
     }, () => {
       runtime.unregisterCallback(callback);
       store.setDisconnected("event_subscription_unavailable");

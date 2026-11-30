@@ -32,10 +32,10 @@ node --test desktop/ui/tests/*.test.ts
 cargo test --manifest-path desktop/Cargo.toml --offline
 ```
 
-无窗口 `--smoke` 在 `tauri::Builder` 之前运行；不带 `--host-bin` 时仅校验内嵌 `print_schema.json` 快照，传入 `--host-bin <kiana-host 路径>` 时同时调用实时 `kiana-host --print-schema` 校验。`[未核实]` 完整 GUI bundle 构建需在具备目标平台 WebView 与打包工具链的环境中执行；当前 `desktop/src-tauri/tauri.conf.json` 尚未声明 `bundle.externalBin` 与自动 sidecar staging 脚本，打包发布前需按目标三元组补齐 sidecar 打包配置并在安装后的产物上再次运行 `--smoke`。
+无窗口 `--smoke` 在 `tauri::Builder` 之前运行；不带 `--host-bin` 时仅校验内嵌 `print_schema.json` 快照，传入 `--host-bin <kiana-host 路径>` 时同时调用实时 `kiana-host --print-schema` 校验。窗口模式（`--features tauri-runtime`）默认通过 `LiveHostBackend` 启动受监管的 `kiana-host` sidecar（按 `--host-bin`、`KIANA_DESKTOP_HOST_BIN`、应用同目录/资源目录 `binaries/kiana-host-<target-triple>`、`PATH` 顺序解析），支持可选 `--session <路径>`、`--workspace <路径>`、`--locale <语言>`，并向 WebView 推送 `host://event` 快照与增量事件。`desktop/src-tauri/tauri.conf.json` 已声明 `bundle.externalBin: ["binaries/kiana-host"]`，打包前先运行 `bash desktop/scripts/stage-host-sidecar.sh [debug|release]` 按当前目标三元组准备 sidecar 二进制。`[未核实]` 完整 GUI bundle 构建与打包验证需在具备目标平台 WebView（Linux `libwebkit2gtk-4.1-dev` / macOS Xcode / Windows WebView2）与打包工具链的环境中执行，并在安装后的产物上再次运行 `--smoke`。
 
 ```bash
-cargo build --locked --offline --release -p kiana-host
+bash desktop/scripts/stage-host-sidecar.sh release
 cargo run --manifest-path desktop/Cargo.toml --offline -p kiana-desktop-shell -- --smoke --host-bin target/release/kiana-host
 (cd desktop && cargo tauri build --features tauri-runtime)
 ```
