@@ -8,6 +8,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ERRORS = "crates/kiana-session-core/src/work_protocol/errors.rs"
+ERROR_CODE_BLOCK = re.compile(
+    r'\bwire_enum!\s*\(\s*(?:"(?:[^"\\]|\\.)*"\s*,\s*)?ErrorCode\s*\{([^}]*)\}\s*\)'
+)
 FIELD_TYPES = {
     "state": ("UiState", {"$ref": "#/$defs/UiState"}),
     "reason": ("String", {"type": "string"}),
@@ -25,7 +28,7 @@ def check(root):
     source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
     manifest = json.loads((root / "protocol/manifest.json").read_text(encoding="utf-8"))
     errors = []
-    block = re.search(r"wire_enum!\(ErrorCode\s*\{([^}]*)\}\)", source)
+    block = ERROR_CODE_BLOCK.search(source)
     codes = re.findall(r'\w+\s*=>\s*"(E_[A-Z0-9_]+)"', block[1]) if block else []
     if not codes or len(codes) != len(set(codes)):
         errors.append("ErrorCode must map unique Rust wire codes")

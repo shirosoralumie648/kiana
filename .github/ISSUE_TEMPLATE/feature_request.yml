@@ -1,0 +1,36 @@
+name: 功能建议
+description: 描述实际使用场景、当前限制和希望实现的行为。
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        此表单会创建公开 Issue。疑似安全漏洞请按 [SECURITY.md](https://github.com/shirosoralumie648/kiana/security/policy) 私下报告。
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 使用场景
+      description: 谁会使用这项功能，在哪个入口或工作流程中遇到了什么问题？
+    validations:
+      required: true
+
+  - type: textarea
+    id: desired-behavior
+    attributes:
+      label: 期望行为
+      description: 说明用户希望完成的操作、预期结果和验证方式。
+    validations:
+      required: true
+
+  - type: textarea
+    id: current-workaround
+    attributes:
+      label: 目前的做法或其他方案
+      description: 若尝试过其他做法，请说明它们在这个场景中的限制。
+
+  - type: textarea
+    id: supporting-context
+    attributes:
+      label: 补充信息
+      description: 可添加相关 Issue、可公开的示例或影响该场景的平台限制。

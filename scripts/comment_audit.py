@@ -40,7 +40,7 @@ SKIP_DIRS = {
 }
 SKIP_FILES = {
     # 由工作流 journal 汇总生成，内容不是代码注释，且会淹没真正的清单。
-    "docs/UNVERIFIED.md",
+    "docs/archive/UNVERIFIED.md",
     # 本次审计自身的输出。
     "docs/internal/comment-audit/scan.csv",
     "docs/internal/comment-audit/scan-A.csv",
@@ -358,7 +358,7 @@ def write_markdown(findings: list[Finding], files_scanned: int) -> None:
         "1. **中央文档与规范**：`ARCHITECTURE.md`、`README.md`、`docs/START_HERE.md`、`docs/EXECUTION_FLOW.md`、`spec/*.md`。先把“行为完全一致”改成“历史移植目标，已废弃”。"
     )
     lines.append(
-        "2. **正在改的 crate**：`kiana-permissions`、`kiana-sandbox`、`kiana-session`、`kiana-tools`、`kiana-compaction`。随权限/沙箱/工具替换一起清理。"
+        "2. **正在改的 crate**：`kiana-policy`、`kiana-sandbox`、`kiana-session`、`kiana-tools`、`kiana-session-core::compaction`。随权限/沙箱/工具替换一起清理。"
     )
     lines.append(
         "3. **高密度 crate**：A 类行数最多的 crate 分批处理；每批只改注释，不夹带代码改动，便于 review。"

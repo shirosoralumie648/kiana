@@ -1,0 +1,73 @@
+# Review routing template. Replace every @example-org/<team> placeholder with an
+# actual GitHub organization team before enabling code-owner review. Each team
+# must be visible and have explicit write access to this repository.
+# GitHub uses the last matching pattern. Keep specific overrides below defaults.
+
+*                                             @example-org/maintainers
+
+# Core Rust runtime and workspace contracts
+/crates/                                      @example-org/rust-runtime
+/Cargo.toml                                   @example-org/rust-runtime
+/Cargo.lock                                   @example-org/rust-runtime
+/rust-toolchain.toml                          @example-org/rust-runtime
+/ARCHITECTURE.md                              @example-org/rust-runtime @example-org/docs
+
+# Models, agents, and workflows
+/crates/kiana-ai/                             @example-org/models
+/crates/kiana-config/src/models/              @example-org/models
+/crates/kiana-agent-core/                     @example-org/workflows
+/crates/kiana-session/                        @example-org/workflows
+/crates/kiana-session-core/                   @example-org/workflows
+/crates/kiana-coding-agent/src/work_cli.rs     @example-org/workflows
+/crates/kiana-coding-agent/src/worktree_cli.rs @example-org/workflows @example-org/security
+
+# Terminal UI
+/crates/kiana-interactive/                    @example-org/tui
+/crates/kiana-tui/                            @example-org/tui
+
+# Desktop IDE frontend and Tauri shell
+/desktop/                                     @example-org/desktop-shell
+/desktop/ui/                                  @example-org/desktop-ui
+/desktop/src-tauri/                           @example-org/desktop-shell
+/crates/kiana-desktop-core/                   @example-org/desktop-shell
+
+# SDKs, protocol, and schema contracts
+/sdks/                                        @example-org/sdk
+/crates/kiana-sdk/                            @example-org/sdk
+/protocol/                                    @example-org/protocol
+/schemas/                                     @example-org/protocol
+/crates/kiana-protocol/                        @example-org/protocol @example-org/sdk
+/crates/kiana-server/                          @example-org/protocol
+/crates/kiana-host/                            @example-org/protocol @example-org/desktop-shell
+
+# CI, release engineering, and documentation
+/.github/                                    @example-org/release
+/.github/workflows/                          @example-org/release
+/.github/CODEOWNERS                           @example-org/maintainers @example-org/release
+/.config/                                    @example-org/release
+/scripts/                                    @example-org/release
+/desktop/scripts/                            @example-org/desktop-shell @example-org/release
+/CHANGELOG.md                                 @example-org/release @example-org/docs
+/CONTRIBUTING.md                              @example-org/docs
+/README.md                                    @example-org/docs
+/docs/                                        @example-org/docs
+/docs/release/                                @example-org/release @example-org/docs
+/docs/protocol.md                             @example-org/protocol @example-org/docs
+
+# Security policy, sandboxing, permissions, and sensitive overrides
+/SECURITY.md                                  @example-org/security
+/crates/kiana-policy/                         @example-org/security
+/crates/kiana-sandbox/                        @example-org/security
+/crates/kiana-codemode/                       @example-org/security
+/crates/kiana-env/                            @example-org/security @example-org/rust-runtime
+/crates/kiana-tools/src/remote/                @example-org/security @example-org/rust-runtime
+/crates/kiana-config/src/auth/                @example-org/security
+/crates/kiana-config/src/trust/               @example-org/security
+/crates/kiana-ai/src/auth/                    @example-org/security @example-org/models
+/crates/kiana-coding-agent/src/self_update/   @example-org/security @example-org/release
+/desktop/src-tauri/capabilities/              @example-org/security @example-org/desktop-shell
+/desktop/src-tauri/permissions/               @example-org/security @example-org/desktop-shell
+/desktop/src-tauri/src/security.rs            @example-org/security @example-org/desktop-shell
+/desktop/src-tauri/tauri.conf.json            @example-org/security @example-org/desktop-shell
+/scripts/install.sh                          @example-org/security @example-org/release
+/scripts/install.ps1                          @example-org/security @example-org/release

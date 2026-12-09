@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Verify the WP15 command mapping against the closed v3 protocol surface."""
+"""Verify the WP15 mapping and check that live Work adapters handle their commands."""
 
 import argparse
 import json
 from pathlib import Path
 import re
 
+from check_architecture import rust_files
+
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_PLAN = ROOT / "docs/plans/plan/v2/WP15-commands-tui.v2.md"
+PLAN_PATH = "docs/plans/plan/v2/WP15-commands-tui.v2.md"
+CONTROL_PATH = "crates/kiana-server/src/v3_control"
+ERROR_CODE_ALIAS = re.compile(r"\b(?:r#)?ErrorCode\s+as\s+(?:r#)?([^\W\d]\w*)")
+DEFERRED_VARIANT = r"\b(?:r#)?FeatureDeferred\b"
 TABLE_HEADER = "| M30 §7.1 行 |"
 PHASE = r"S[1-6](?:/S[1-6])*"
 DOC = re.compile(r"(?:WP(?:15|21|22|23|24) (?:§[\d.]+|AC\d{2})|模块 (?:30|31) (?:§[\d.]+|D3A))")
@@ -197,20 +202,48 @@ def verify(plan, manifest):
     return len(rows)
 
 
-def main():
+def verify_live_adapters(root):
+    adapters = rust_files(root, (
+        f"{CONTROL_PATH}/**/live_adapter*.rs",
+        f"{CONTROL_PATH}/**/live_adapter/**/*.rs",
+    ))
+    if not adapters and (root / CONTROL_PATH).is_dir():
+        raise ValueError(f"{CONTROL_PATH}: no live adapter Rust sources found")
+    errors = []
+    for source in adapters:
+        enum_names = {"ErrorCode", *ERROR_CODE_ALIAS.findall(source.code)}
+        enum_pattern = "|".join(map(re.escape, sorted(enum_names)))
+        deferred_error = re.compile(
+            rf"\b(?:r#)?(?:{enum_pattern})\s*::\s*(?:\{{[^{{}}]*?)?{DEFERRED_VARIANT}"
+        )
+        for match in deferred_error.finditer(source.code):
+            errors.append(
+                f"{source.path}:{source.line_number(match.start())}: "
+                "live adapter uses an ErrorCode::FeatureDeferred fallback"
+            )
+    if errors:
+        raise ValueError("\n".join(errors))
+    return len(adapters)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", choices=["wp15"], default="wp15")
     parser.add_argument("--plan-file", type=Path, help="override the WP15 Markdown source")
-    parser.add_argument("--manifest", type=Path, default=ROOT / "protocol/manifest.json")
-    args = parser.parse_args()
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args(argv)
     try:
-        plan_path = args.plan_file or DEFAULT_PLAN
+        plan_path = args.plan_file or args.root / PLAN_PATH
         plan = plan_path.read_text(encoding="utf-8") if args.plan_file or plan_path.exists() else CANONICAL_TABLE
-        manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        manifest_path = args.manifest or args.root / "protocol/manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         count = verify(plan, manifest)
+        adapter_count = verify_live_adapters(args.root)
     except (OSError, KeyError, TypeError, AttributeError, ValueError) as exc:
         parser.exit(1, f"WP15 command map: {exc}\n")
-    print(f"WP15 command map: {count} commands verified against the v3 manifest")
+    print(f"WP15 command map: {count} commands verified against the v3 manifest, "
+          f"{adapter_count} live adapter source files checked")
 
 
 # The canonical WP15 table ships with the verifier for source bundles without docs/plans.

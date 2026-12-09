@@ -14,6 +14,23 @@ jobs:
           python-version: "3.x"
       - name: Test the gate record scripts
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Check architecture boundaries and size limits (5/5 full suite)
+        run: python3 scripts/check_architecture.py
+      - name: Check CPO release redlines
+        run: python3 scripts/check_cpo_redlines.py --strict
+      - name: Check WASM portability of the 7 core crates
+        run: python3 scripts/check_wasm_portability.py --strict-all
+      - name: Check desktop isolation
+        run: python3 scripts/check_desktop_isolation.py
+      - name: Check i18n catalogs
+        run: python3 scripts/check_i18n_catalog.py
+      - name: Check the Work command map
+        run: python3 scripts/check_work_command_map.py
+      - name: Check Work structured errors
+        run: python3 scripts/check_work_structured_errors.py
+      - name: Check the Work governance matrix
+        run: python3 scripts/check_work_entry_matrix.py --plan wp15 --governance
+      # Release/tag certification requires check_gate_records.py --require-certified G0.
       - name: Validate gate records against HEAD
         run: python3 scripts/check_gate_records.py
       - name: Preserve checker output
@@ -35,6 +52,8 @@ jobs:
     env:
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
+      TERM: xterm-256color
+      COLORTERM: truecolor
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,36 +70,54 @@ jobs:
           mkdir -p docs/implementation/kiana-v1/evidence/CI
           set -o pipefail
           cargo fmt --all --check 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/format.log
-      - name: Clippy check (core crates)
+      - name: Clippy check (workspace libraries and binaries)
         run: |
           set -o pipefail
-          cargo clippy -p kiana-core -p kiana-agent-core -p kiana-hooks -p kiana-tools \
-            -p kiana-ai -p kiana-builtin-extensions -p kiana-rpc-print --no-deps -- -D warnings 2>&1 \
+          cargo clippy --workspace --lib --bins --no-deps -- -D warnings 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/clippy.log
       - name: Compile the workspace and all test targets
         run: |
           set -o pipefail
           cargo check --workspace --all-targets 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/check.log
+      - name: Build workspace Rust documentation with warnings denied
+        run: |
+          set -o pipefail
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps 2>&1 \
+            | tee docs/implementation/kiana-v1/evidence/CI/rustdoc.log
       - name: Build kiana-env daemon
         run: |
           set -o pipefail
           cargo build -p kiana-env 2>&1 | tee docs/implementation/kiana-v1/evidence/CI/env-build.log
           printf 'KIANA_ENV_DAEMON=%s\n' "$GITHUB_WORKSPACE/target/debug/kiana-env" >> "$GITHUB_ENV"
-      - name: Core runtime and security tests
+      - name: Workspace unit tests (all 28 crates)
         run: |
           set -o pipefail
-          cargo nextest run -p kiana-core -p kiana-permissions -p kiana-agent-core -p kiana-hooks \
-            -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print \
-            -p kiana-session -p kiana-env-client --profile ci 2>&1 \
+          unset NO_COLOR
+          cargo nextest run --workspace --lib --profile ci --test-threads 4 2>&1 \
+            | tee docs/implementation/kiana-v1/evidence/CI/nextest-lib.log
+      - name: Workspace integration tests (all 28 crates)
+        run: |
+          set -o pipefail
+          unset NO_COLOR
+          cargo nextest run --tests -p kiana-core -p kiana-policy -p kiana-agent-core \
+            -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-extensions -p kiana-server \
+            -p kiana-session -p kiana-session-core -p kiana-memory -p kiana-lsp -p kiana-mcp \
+            -p kiana-protocol -p kiana-sdk -p kiana-env \
+            -p kiana-tui -p kiana-interactive -p kiana-coding-agent \
+            -p kiana-evals -p kiana-desktop-core -p kiana-host \
+            -p kiana-ai -p kiana-codemode -p kiana-ext-api -p kiana-json -p kiana-resources -p kiana-telemetry \
+            --profile ci --test-threads 4 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/nextest.log
       - name: Check the non-macOS Seatbelt test gate
         run: |
           set -o pipefail
+          unset NO_COLOR
           cargo nextest run -p kiana-sandbox --test seatbelt_live --no-tests=pass 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/seatbelt-gate.log
       - name: Product smoke E2E (real binary + local mock provider)
         run: |
           set -o pipefail
+          unset NO_COLOR
           cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2 2>&1 \
             | tee docs/implementation/kiana-v1/evidence/CI/product-e2e.log
       - name: Write a CI-bound gate record (G0)
@@ -89,15 +126,23 @@ jobs:
           GATE_REVIEWER_JSON: >-
             {"id":"github-actions-verify","context_id":${{ toJSON(format('github-actions:{0}#{1}', github.workflow, github.run_id)) }},"independent":true,"verdict":"PASS"}
           VERIFY_COMMAND: >-
+            export CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 TERM=xterm-256color COLORTERM=truecolor &&
             cargo fmt --all --check &&
-            cargo clippy -p kiana-core -p kiana-agent-core -p kiana-hooks -p kiana-tools
-            -p kiana-ai -p kiana-builtin-extensions -p kiana-rpc-print --no-deps -- -D warnings &&
+            cargo clippy --workspace --lib --bins --no-deps -- -D warnings &&
             cargo check --workspace --all-targets &&
+            RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps &&
             cargo build -p kiana-env &&
-            KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env"
-            cargo nextest run -p kiana-core -p kiana-permissions -p kiana-agent-core -p kiana-hooks
-            -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-builtin-extensions -p kiana-rpc-print
-            -p kiana-session -p kiana-env-client --profile ci &&
+            export KIANA_ENV_DAEMON="${{ github.workspace }}/target/debug/kiana-env" &&
+            unset NO_COLOR &&
+            cargo nextest run --workspace --lib --profile ci --test-threads 4 &&
+            cargo nextest run --tests -p kiana-core -p kiana-policy -p kiana-agent-core
+            -p kiana-tools -p kiana-sandbox -p kiana-config -p kiana-extensions -p kiana-server
+            -p kiana-session -p kiana-session-core -p kiana-memory -p kiana-lsp -p kiana-mcp
+            -p kiana-protocol -p kiana-sdk -p kiana-env
+            -p kiana-tui -p kiana-interactive -p kiana-coding-agent
+            -p kiana-evals -p kiana-desktop-core -p kiana-host
+            -p kiana-ai -p kiana-codemode -p kiana-ext-api -p kiana-json -p kiana-resources -p kiana-telemetry
+            --profile ci --test-threads 4 &&
             cargo nextest run -p kiana-sandbox --test seatbelt_live --no-tests=pass &&
             cargo test -p kiana-coding-agent --test product_e2e -- --test-threads=2
         run: |
@@ -108,7 +153,9 @@ jobs:
             --evidence evidence/CI/format.log \
             --evidence evidence/CI/clippy.log \
             --evidence evidence/CI/check.log \
+            --evidence evidence/CI/rustdoc.log \
             --evidence evidence/CI/env-build.log \
+            --evidence evidence/CI/nextest-lib.log \
             --evidence evidence/CI/nextest.log \
             --evidence evidence/CI/seatbelt-gate.log \
             --evidence evidence/CI/product-e2e.log \
@@ -126,6 +173,17 @@ jobs:
             docs/implementation/kiana-v1/evidence/CI/
             docs/implementation/kiana-v1/gate-records/
 
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - name: Compile workspace binaries
+        run: cargo check --locked --workspace --bins
+      - name: Run tools, memory, and sandbox tests
+        run: cargo nextest run -p kiana-tools -p kiana-memory -p kiana-sandbox --profile ci
+
   verify-seatbelt-macos:
     runs-on: macos-14
     steps:
@@ -136,3 +194,91 @@ jobs:
         run: cargo nextest run -p kiana-sandbox --test seatbelt_live
       - name: Run sandbox and configuration tests
         run: cargo nextest run -p kiana-sandbox -p kiana-config
+
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build and test the desktop UI
+        working-directory: desktop/ui
+        run: npm ci && npm run build && npm test
+      - name: Lint the Tauri shell
+        run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Test the Tauri shell
+        run: |
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --test live_host_backend
+
+  sdk-real-binary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: kiana-sdk-ci
+      - uses: taiki-e/install-action@nextest
+      - name: Build the Kiana CLI for SDK tests
+        run: |
+          cargo build --locked -p kiana-coding-agent --bin kiana
+          kiana_bin="$GITHUB_WORKSPACE/target/debug/kiana"
+          test -x "$kiana_bin"
+          printf 'KIANA_BIN=%s\n' "$kiana_bin" >> "$GITHUB_ENV"
+      - name: Build and test the TypeScript SDK
+        working-directory: sdks/typescript
+        run: npm ci && npm run build && npm test
+      - name: Test the Python SDK
+        working-directory: sdks/python
+        run: python3 -m unittest discover -s tests -v
+      - name: Test the Rust SDK against the compiled CLI
+        run: cargo nextest run -p kiana-coding-agent --test sdk_real_binary_e2e --locked --profile ci
+
+  supply-chain-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        id: audit-node
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        id: rust-audit-tools
+        with:
+          tool: cargo-deny,cargo-audit
+      - name: Check Rust advisories, licenses, and bans
+        run: |
+          cargo deny check advisories licenses bans
+          cargo deny --manifest-path desktop/Cargo.toml check advisories licenses bans
+      - name: Audit the Rust lockfiles
+        if: ${{ !cancelled() && steps.rust-audit-tools.outcome == 'success' }}
+        run: |
+          cargo audit
+          cargo audit --file desktop/Cargo.lock
+      - name: Audit the desktop npm lockfile
+        if: ${{ !cancelled() && steps.audit-node.outcome == 'success' }}
+        working-directory: desktop/ui
+        run: |
+          if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then
+            npm audit --audit-level=high
+          else
+            echo '::notice::Skipping desktop npm audit because the checkout has no npm lockfile.'
+          fi

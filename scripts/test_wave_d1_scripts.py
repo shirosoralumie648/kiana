@@ -8,6 +8,9 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
+import zipfile
+import check_release_artifacts as release
 import tempfile
 import unittest
 from dataclasses import asdict
@@ -51,6 +54,84 @@ class FixtureTests(unittest.TestCase):
             except SystemExit as error:
                 code = error.code
         return code, output.getvalue(), errors.getvalue()
+
+
+class WorkspaceCoverageTests(unittest.TestCase):
+    def test_current_crate_counts_match_workspace_members(self):
+        members = list((ROOT / "crates").glob("*/Cargo.toml"))
+        for document in ("README.md", "CLAUDE.md", "docs/START_HERE.md"):
+            text = (ROOT / document).read_text(encoding="utf-8")
+            # The last START_HERE mention records historical annotation coverage.
+            if document == "docs/START_HERE.md":
+                text = text.split("**覆盖**")[0]
+            counts = re.findall(r"(\d+) 个 crate", text)
+            self.assertTrue(counts, document)
+            self.assertEqual(set(counts), {str(len(members))}, document)
+
+    def test_product_crates_in_clippy_and_nextest_and_certification_record(self):
+        workflow = (ROOT / ".github/workflows/gate-check.yml").read_text()
+        commands = workflow.replace("\\\n", " ")
+        clippy_runs = re.findall(r"cargo clippy(.*?)--no-deps", commands, re.S)
+        self.assertEqual(len(clippy_runs), 2)
+        for run in clippy_runs:
+            if "--workspace" in run:
+                continue
+            for crate in ("tui", "interactive", "coding-agent", "evals", "desktop-core", "host"):
+                self.assertIn("-p kiana-" + crate, run)
+        all_nextest_runs = re.findall(
+            r"cargo nextest run((?:(?!cargo nextest run|--profile ci).)*?)--profile ci",
+            commands,
+            re.S,
+        )
+        workspace_nextest_runs = [match for match in all_nextest_runs if "--workspace" in match]
+        self.assertEqual(len(workspace_nextest_runs), 2)
+        integration_nextest_runs = [match for match in all_nextest_runs if "--tests" in match]
+        self.assertEqual(len(integration_nextest_runs), 2)
+        manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        members = re.search(r"^members\s*=\s*\[(.*?)\]", manifest, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(members)
+        packages = [Path(member).name for member in re.findall(r'"([^"]+)"', members[1])]
+        for run in integration_nextest_runs:
+            self.assertCountEqual(re.findall(r"-p\s+([\w-]+)", run), packages)
+        self.assertEqual(workflow.count('RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps'), 2)
+        self.assertIn("--evidence evidence/CI/rustdoc.log", workflow)
+        self.assertIn("python3 scripts/check_cpo_redlines.py --strict", workflow)
+        self.assertIn(
+            "cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings",
+            workflow,
+        )
+        self.assertIn("cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib", workflow)
+        self.assertIn(
+            "cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --test live_host_backend",
+            workflow,
+        )
+        self.assertIn("cargo deny --manifest-path desktop/Cargo.toml check advisories licenses bans", workflow)
+        self.assertIn("cargo audit --file desktop/Cargo.lock", workflow)
+
+
+class ReleaseTests(FixtureTests):
+    def test_archive_requires_both_executables(self):
+        for windows in (False, True):
+            archive = self.root / ("stage.zip" if windows else "stage.tar.gz")
+            for binaries, executable in ((0, True), (1, True), (2, True), (3, False), (3, True)):
+                names = ["CHANGELOG.md", "LICENSE", "NOTICE"] + ["kiana", "kiana-rpc", "kiana-host"][:binaries]
+                if windows:
+                    with zipfile.ZipFile(archive, "w") as out:
+                        for name in names:
+                            out.writestr("stage/" + name + (".exe" if name.startswith("kiana") else ""), b"x")
+                else:
+                    with tarfile.open(archive, "w:gz") as out:
+                        for name in names:
+                            entry = tarfile.TarInfo("stage/" + name)
+                            entry.mode = 0o755 if (name.startswith("kiana") and executable) else 0o644
+                            entry.size = 1
+                            out.addfile(entry, io.BytesIO(b"x"))
+                with self.subTest(windows=windows, binaries=binaries, executable=executable):
+                    if binaries == 3 and (windows or executable):
+                        release.check_archive_contents(archive)
+                    else:
+                        with self.assertRaises(ValueError):
+                            release.check_archive_contents(archive)
 
 
 class AuditTests(FixtureTests):

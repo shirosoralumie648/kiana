@@ -12,6 +12,8 @@ Usage: install.ps1 [-Version TAG] [-DryRun] [-Help]
 Installs Kiana from the latest release or the requested tag.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
+KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
+hex Ed25519 public key (requires OpenSSL with Ed25519 support).
 '@
     return
 }
@@ -48,7 +50,76 @@ function Save-Asset([string]$Name, [string]$Destination) {
     if ($assetUri.IsFile) {
         [IO.File]::Copy($assetUri.LocalPath, $Destination)
     } else {
-        Invoke-WebRequest -UseBasicParsing -Uri $assetUri -OutFile $Destination
+        Add-Type -AssemblyName System.Net.Http
+        $handler = [Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect = $false
+        $client = [Net.Http.HttpClient]::new($handler)
+        try {
+            for ($hop = 0; $hop -le 10; $hop++) {
+                if ($assetUri.Scheme -ne 'https') { throw 'Release downloads require HTTPS' }
+                $response = $client.GetAsync($assetUri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                try {
+                    if ([int]$response.StatusCode -in 301,302,303,307,308) {
+                        if (-not $response.Headers.Location) { throw 'Missing redirect location' }
+                        $assetUri = [Uri]::new($assetUri, $response.Headers.Location)
+                        continue
+                    }
+                    $null = $response.EnsureSuccessStatusCode()
+                    $stream = [IO.File]::Create($Destination)
+                    try { $response.Content.CopyToAsync($stream).GetAwaiter().GetResult() } finally { $stream.Dispose() }
+                    return
+                } finally { $response.Dispose() }
+            }
+            throw 'Too many release download redirects'
+        } finally { $client.Dispose() }
+    }
+}
+
+function Confirm-ReleaseManifest([string]$PublicKey, [string]$ArchiveName, [string]$Checksum, [string]$ReleaseVersion) {
+    if ($PublicKey -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+        throw 'KIANA_RELEASE_PUBLIC_KEY must be a 64-character hex Ed25519 public key'
+    }
+    $openssl = Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $openssl) { throw 'OpenSSL is required to verify the release manifest' }
+
+    $manifest = Join-Path $scratch 'manifest.json'
+    $signature = Join-Path $scratch 'manifest.json.sig'
+    $der = Join-Path $scratch 'release-public-key.der'
+    Save-Asset 'manifest.json' $manifest
+    Save-Asset 'manifest.json.sig' $signature
+    if ([IO.FileInfo]::new($signature).Length -ne 64) {
+        throw 'manifest.json.sig must be a raw 64-byte Ed25519 signature'
+    }
+
+    # RFC 8410 SubjectPublicKeyInfo header followed by the 32-byte public key.
+    $keyHex = '302a300506032b6570032100' + $PublicKey
+    $keyDer = [byte[]]::new(44)
+    for ($index = 0; $index -lt $keyDer.Length; $index++) {
+        $keyDer[$index] = [Convert]::ToByte($keyHex.Substring($index * 2, 2), 16)
+    }
+    [IO.File]::WriteAllBytes($der, $keyDer)
+    & $openssl.Source pkeyutl -verify -rawin -pubin -keyform DER -inkey $der -in $manifest -sigfile $signature | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Release manifest signature verification failed' }
+
+    $json = [IO.File]::ReadAllText($manifest)
+    if (-not $json.TrimStart().StartsWith('{')) { throw 'Invalid signed release manifest schema' }
+    $releaseManifest = ConvertFrom-Json -InputObject $json
+    $properties = $releaseManifest.PSObject.Properties
+    $schema = $properties['schemaVersion']
+    $artifacts = $properties['artifacts']
+    if ($schema.Name -cne 'schemaVersion' -or ($schema.Value -isnot [int] -and $schema.Value -isnot [long]) -or
+        $schema.Value -ne 1 -or $artifacts.Name -cne 'artifacts' -or $artifacts.Value -isnot [pscustomobject]) {
+        throw 'Invalid signed release manifest schema'
+    }
+    $version = $properties['version']
+    if ($version.Name -cne 'version' -or $version.Value -isnot [string] -or
+        ($version.Value -creplace '\Av', '') -cne $ReleaseVersion) {
+        throw 'Signed release manifest version does not match SHA256SUMS'
+    }
+    $artifact = $artifacts.Value.PSObject.Properties[$ArchiveName]
+    if ($artifact.Name -cne $ArchiveName -or $artifact.Value -isnot [string] -or
+        $artifact.Value.ToLowerInvariant() -cne $Checksum) {
+        throw "SHA256SUMS does not match the signed release manifest for $ArchiveName"
     }
 }
 
@@ -95,6 +166,10 @@ try {
         }
     }
     if (-not $archiveName) { throw "No Windows archive for $requested in SHA256SUMS" }
+    $publicKey = [Environment]::GetEnvironmentVariable('KIANA_RELEASE_PUBLIC_KEY')
+    if ($null -ne $publicKey) {
+        Confirm-ReleaseManifest $publicKey $archiveName $expected ($assetTag -creplace '\Av', '')
+    }
 
     $archive = Join-Path $scratch $archiveName
     Save-Asset $archiveName $archive
@@ -166,7 +241,7 @@ exit /b %errorlevel%
         $stagedBin = Join-Path $stagedRelease 'bin'
         [IO.Directory]::CreateDirectory($stagedBin) | Out-Null
         [IO.File]::Copy($executable, (Join-Path $stagedBin 'kiana.exe'))
-        foreach ($name in @('kiana-rpc.exe', 'CHANGELOG.md')) {
+        foreach ($name in @('kiana-rpc.exe', 'kiana-host.exe', 'CHANGELOG.md', 'LICENSE', 'NOTICE')) {
             $source = Join-Path $payload $name
             if ([IO.File]::Exists($source)) {
                 [IO.File]::Copy($source, (Join-Path $stagedBin $name))

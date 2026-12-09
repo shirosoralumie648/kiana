@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""Check Rust source, workspace boundaries, and documentation for regressions."""
+
+from __future__ import annotations
+
+import argparse
+from bisect import bisect_left
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cached_property
+from graphlib import CycleError, TopologicalSorter
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+from typing import Iterable, Iterator
+
+
+MAX_NEW_PROD_LINES = 600
+MAX_NEW_FN_LINES = 120
+MAX_NEW_INLINE_TEST_LINES = 150
+NEW_LIMITS = {
+    "prod_lines": MAX_NEW_PROD_LINES,
+    "max_fn_lines": MAX_NEW_FN_LINES,
+    "inline_test_lines": MAX_NEW_INLINE_TEST_LINES,
+}
+BASELINE_KEYS = {
+    "prod_lines": "max_prod_lines",
+    "max_fn_lines": "max_fn_lines",
+    "inline_test_lines": "max_inline_test_lines",
+}
+BASELINE_PATH = ".config/arch-ratchet.json"
+DIRTY_DIRECTORIES = {".git", ".aws", ".codex", ".agents"}
+
+RUST_LITERAL_OR_COMMENT = re.compile(
+    r"(?P<line>//[^\n]*)|(?P<block>/\*)"
+    r'|(?<!\w)(?:br|cr|r)(?P<hashes>\#*)"'
+    r'|(?P<string>(?:(?<!\w)[bc])?")'
+    r"|(?P<char>(?:(?<!\w)b)?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\n])|[^\\'\n])')"
+)
+BLOCK_DELIMITER = re.compile(r"/\*|\*/")
+STRING_DELIMITER = re.compile(r'"|\\[\s\S]')
+EXEMPTION = re.compile(r"^//[ \t]*@arch-exempt:[ \t]*(data-table|serde-display)(?=\s|$)")
+TODO_MARKER = "TODO: 按 TS 源"
+NON_NEWLINES = re.compile(r"[^\n]")
+RUST_STRUCTURE = re.compile(
+    r"(?P<test>#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\])"
+    r"|(?P<function>\bfn\s+(?:r#)?[^\W\d]\w*)"
+    r"|(?P<macro_brace>\b(?:r#)?[^\W\d]\w*\s*!\s*\{)|->|[(){}\[\];<>]"
+)
+CLOSING_DELIMITERS = {")": "(", "]": "[", "}": "{"}
+SERDE_PATH = re.compile(
+    r"\b(?:r#)?serde_json\s*::\s*(?:r#)?(to_(?:string|vec|writer)(?:_pretty)?)\b\s*(\(|::\s*<)"
+)
+TYPE_DELIMITER = re.compile(r"->|[<>{}()\[\]]")
+CALL_OPENING = re.compile(r"\s*\(")
+RUST_PATH_ATTRIBUTE = re.compile(r"\s*(?:r#)?path\s*=(?P<value>\s*)(?=[\],)])")
+RUST_CFG_ATTRIBUTE = re.compile(r"\s*(?:r#)?cfg_attr\s*\(")
+RUST_CFG_DELIMITER = re.compile(r"[(){}\[\],]")
+RUST_MODULE_SCOPE = re.compile(
+    r"(?P<attribute>#\s*\[\s*(?=(?:r#)?(?:path|cfg_attr)\b))"
+    r"|\bmod\s+(?:r#)?(?P<module>[^\W\d]\w*)\s*(?P<body>[{;])|[{};]"
+)
+RUST_PATH_ESCAPE = re.compile(r"\\(?:\n\s*|x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)")
+
+
+@dataclass(frozen=True)
+class RustLex:
+    code: str
+    exemptions: dict[str, set[int]]
+    has_todo_comment: bool
+    strings: dict[int, int]
+
+
+def block_comment_end(source: str, start: int) -> int:
+    depth = 1
+    for marker in BLOCK_DELIMITER.finditer(source, start):
+        depth += 1 if marker[0] == "/*" else -1
+        if depth == 0:
+            return marker.end()
+    return len(source)
+
+
+def lex_rust(source: str, line_number: Callable[[int], int]) -> RustLex:
+    """Blank Rust comments and literals while preserving offsets and newlines."""
+    parts = []
+    exemptions = {"data-table": set(), "serde-display": set()}
+    has_todo_comment = False
+    strings = {}
+    position = 0
+    while match := RUST_LITERAL_OR_COMMENT.search(source, position):
+        start, end = match.span()
+        if match["block"]:
+            end = block_comment_end(source, end)
+        elif match["hashes"] is not None:
+            delimiter = '"' + match["hashes"]
+            closing = source.find(delimiter, end)
+            end = len(source) if closing == -1 else closing + len(delimiter)
+        elif match["string"]:
+            end = next(
+                (token.end() for token in STRING_DELIMITER.finditer(source, end) if token[0] == '"'),
+                len(source),
+            )
+
+        if match["line"] or match["block"]:
+            has_todo_comment = has_todo_comment or TODO_MARKER in source[start:end]
+        if match["line"] and (marker := EXEMPTION.match(match[0])):
+            exemptions[marker[1]].add(line_number(start))
+        if (match["string"] == '"'
+                or (match["hashes"] is not None and source[start] == "r")):
+            strings[start] = end
+        parts.append(source[position:start])
+        parts.append(NON_NEWLINES.sub(" ", source[start:end]))
+        position = end
+    parts.append(source[position:])
+    return RustLex("".join(parts), exemptions, has_todo_comment, strings)
+
+
+@dataclass(frozen=True)
+class RustFile:
+    root: Path
+    path: str
+
+    @cached_property
+    def source(self) -> str:
+        return (self.root / self.path).read_text(encoding="utf-8")
+
+    @cached_property
+    def newlines(self) -> list[int]:
+        return [token.start() for token in re.finditer("\n", self.source)]
+
+    def line_number(self, offset: int) -> int:
+        return bisect_left(self.newlines, offset) + 1
+
+    @cached_property
+    def line_count(self) -> int:
+        return len(self.newlines) + int(bool(self.source) and not self.source.endswith("\n"))
+
+    @cached_property
+    def lexed(self) -> RustLex:
+        return lex_rust(self.source, self.line_number)
+
+    @property
+    def code(self) -> str:
+        return self.lexed.code
+
+    @cached_property
+    def data_table(self) -> bool:
+        return any(line <= 5 for line in self.lexed.exemptions["data-table"])
+
+    @cached_property
+    def production_structure(self) -> tuple[int, int]:
+        """Find the first top-level test attribute and the longest function span."""
+        scopes: list[tuple[str, int | None]] = []
+        pending: dict[int, tuple[int, int]] = {}
+        longest = 0
+
+        for token in RUST_STRUCTURE.finditer(self.code):
+            depth = len(scopes)
+            symbol = "{" if token["macro_brace"] else token[0]
+            if token["test"]:
+                if not scopes:
+                    return token.start(), longest
+                continue
+            if token["function"]:
+                pending[depth] = (self.line_number(token.start()), 0)
+                continue
+
+            function_line, generic_depth = pending.get(depth, (None, 0))
+            starts_body = symbol == "{" and not generic_depth and not token["macro_brace"]
+            if function_line is not None:
+                if symbol == "<":
+                    pending[depth] = (function_line, generic_depth + 1)
+                elif symbol == ">" and generic_depth:
+                    pending[depth] = (function_line, generic_depth - 1)
+                elif symbol == ";" or starts_body:
+                    del pending[depth]
+
+            if symbol in ("{", "(", "["):
+                body_start = function_line if starts_body else None
+                scopes.append((symbol, body_start))
+            elif scopes and CLOSING_DELIMITERS.get(symbol) == scopes[-1][0]:
+                pending.pop(depth, None)
+                _, body_start = scopes.pop()
+                if body_start is not None:
+                    longest = max(longest, self.line_number(token.start()) - body_start + 1)
+
+        return len(self.code), longest
+
+    @cached_property
+    def metrics(self) -> dict[str, int]:
+        if self.path.endswith("/tests.rs") or "/tests/" in self.path:
+            return {
+                "prod_lines": 0,
+                "max_fn_lines": 0,
+                "inline_test_lines": 0,
+            }
+        production_end, max_fn_lines = self.production_structure
+        prod_lines = self.line_count
+        if production_end < len(self.code):
+            prod_lines = self.line_number(production_end) - 1
+        return {
+            "prod_lines": prod_lines,
+            "max_fn_lines": max_fn_lines,
+            "inline_test_lines": self.line_count - prod_lines,
+        }
+
+
+def rust_files(root: Path, patterns: tuple[str, ...]) -> list[RustFile]:
+    paths = {path for pattern in patterns for path in root.glob(pattern) if path.is_file()}
+    return [RustFile(root, path.relative_to(root).as_posix()) for path in sorted(paths)]
+
+
+def read_baseline(path: Path) -> dict[str, dict[str, int]]:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(entries, dict):
+        raise ValueError(f"{BASELINE_PATH} must contain an object keyed by Rust source path")
+    expected_keys = set(BASELINE_KEYS.values())
+    for name, limits in entries.items():
+        if (
+            not isinstance(limits, dict)
+            or limits.keys() != expected_keys
+            or any(type(limit) is not int or limit < 0 for limit in limits.values())
+        ):
+            raise ValueError(f"{BASELINE_PATH}: invalid limits for {name!r}")
+    return entries
+
+
+def exceeded_limits(source: RustFile, limits: dict[str, int]) -> list[str]:
+    return [
+        f"{source.path}: {metric} {value} exceeds limit {limits[metric]}"
+        for metric, value in source.metrics.items()
+        if value > limits[metric] and (metric != "prod_lines" or not source.data_table)
+    ]
+
+
+def write_baseline(path: Path, entries: dict[str, dict[str, int]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+
+def check_ratchet(root: Path, files: list[RustFile], mode: str | None) -> dict:
+    path = root / BASELINE_PATH
+    baseline = {} if mode == "init" else read_baseline(path)
+    next_baseline = {}
+    errors = []
+    for source in files:
+        old_limits = baseline.get(source.path)
+        if mode != "init":
+            limits = NEW_LIMITS if old_limits is None else {
+                metric: old_limits[key] for metric, key in BASELINE_KEYS.items()
+            }
+            errors.extend(exceeded_limits(source, limits))
+
+        if mode == "init" or (mode == "update" and old_limits is not None):
+            if exceeded_limits(source, NEW_LIMITS):
+                next_baseline[source.path] = {
+                    key: source.metrics[metric] if old_limits is None else min(
+                        source.metrics[metric], old_limits[key]
+                    )
+                    for metric, key in BASELINE_KEYS.items()
+                }
+
+    if mode == "init" or (mode == "update" and not errors and next_baseline != baseline):
+        write_baseline(path, next_baseline)
+        baseline = next_baseline
+
+    exempt_files = [source for source in files if source.data_table]
+    return result(
+        errors,
+        scanned_files=len(files),
+        baseline_entries=len(baseline),
+        data_table_exempt_files=len(exempt_files),
+        data_table_prod_lines=sum(source.metrics["prod_lines"] for source in exempt_files),
+    )
+
+
+def check_serde(files: list[RustFile]) -> list[str]:
+    errors = []
+    for source in files:
+        if "serde_json" not in source.source:
+            continue
+        production_end, _ = source.production_structure
+        for match in SERDE_PATH.finditer(source.code, 0, production_end):
+            if match[2] != "(" and not generic_call(source.code, match.end(), production_end):
+                continue
+            line = source.line_number(match.start())
+            if line not in source.lexed.exemptions["serde-display"]:
+                errors.append(f"{source.path}:{line}: use kiana-json instead of serde_json::{match[1]}")
+    return errors
+
+
+def generic_call(code: str, start: int, end: int) -> bool:
+    """Look for a call opening after the explicit type arguments."""
+    angles = 1
+    delimiters = 0
+    for token in TYPE_DELIMITER.finditer(code, start, end):
+        symbol = token[0]
+        if symbol in ("{", "(", "["):
+            delimiters += 1
+        elif symbol in CLOSING_DELIMITERS:
+            delimiters -= 1
+        elif not delimiters:
+            if symbol == "<":
+                angles += 1
+            elif symbol == ">":
+                angles -= 1
+                if angles == 0:
+                    return CALL_OPENING.match(code, token.end(), end) is not None
+    return False
+
+
+def check_hygiene(root: Path, files: list[RustFile]) -> list[str]:
+    errors = []
+    for directory, subdirs, _ in os.walk(root / "docs"):
+        subdirs.sort()
+        for name in sorted(DIRTY_DIRECTORIES.intersection(subdirs)):
+            path = (Path(directory) / name).relative_to(root).as_posix()
+            errors.append(f"{path}: nested local metadata directory")
+            subdirs.remove(name)
+    for source in files:
+        if source.line_count <= 40 and source.lexed.has_todo_comment:
+            errors.append(f"{source.path}: TODO: 按 TS 源 skeleton")
+        elif not source.code.strip():
+            lines = [line.lstrip() for line in source.source.split("\n") if line.strip()]
+            if lines and all(line.startswith("//!") for line in lines):
+                errors.append(f"{source.path}: empty Rust skeleton with only //! documentation")
+    return errors
+
+
+# Only the Cargo TOML statements used by the architecture checks are interpreted.
+# Keep the lexical pass aware of quoted strings, comments, and nested values so
+# that feature arrays and multiline metadata cannot look like table declarations.
+_TOML_STRING = (
+    r'"""(?:\\.|(?!""")[^\\])*"""'
+    r"|'''(?:(?!''').)*'''"
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'[^']*'"
+)
+_TOML_TOKEN = re.compile(
+    rf"(?P<string>{_TOML_STRING})|(?P<comment>\#[^\n]*)|[{{}}\[\],\n]",
+    re.DOTALL,
+)
+_TOML_KEY = r"""(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\])*"|'[^']*')"""
+_TOML_ASSIGNMENT = re.compile(
+    rf"({_TOML_KEY}(?:\s*\.\s*{_TOML_KEY})*)\s*=\s*(.+)", re.DOTALL
+)
+_TOML_HEADER = re.compile(
+    rf"\[\[?\s*({_TOML_KEY}(?:\s*\.\s*{_TOML_KEY})*)\s*\]\]?"
+)
+_TOML_STRINGS = re.compile(_TOML_STRING, re.DOTALL)
+
+# None of the current workspace members declares anyhow, including dev/target
+# declarations. The root workspace dependency alone does not count as a use.
+ANYHOW_LIBRARY_ALLOWLIST: frozenset[str] = frozenset()
+_RESTRICTED_ROOTS = ("kiana-protocol", "kiana-sdk")
+_RESTRICTED_DEPENDENCIES = frozenset(
+    {"kiana-coding-agent", "kiana-session", "kiana-ai", "kiana-tools"}
+)
+_TUI_CRATES = frozenset({"kiana-interactive", "kiana-tui"})
+_HOST_FORBIDDEN = _TUI_CRATES | {"kiana-coding-agent"}
+_HOST_FEATURE_DEPS = frozenset(
+    {
+        "kiana-ext-api", "kiana-tools", "kiana-resources", "kiana-extensions",
+        "kiana-session", "kiana-server",
+    }
+)
+_DEPENDENCY_KINDS = ("dependencies", "build-dependencies", "dev-dependencies")
+_FORMAT_JS_NUMBER_PATH = "crates/kiana-json/src/js_num.rs"
+
+_TOP_LEVEL_DOCS = (
+    "CLAUDE.md",
+    "README.md",
+    "ARCHITECTURE.md",
+    "docs/START_HERE.md",
+    "docs/ARCHITECTURE_OVERVIEW.md",
+    "docs/GLOSSARY.md",
+    "docs/UNDERSTANDING_GUIDE.md",
+)
+_AUXILIARY_BINARIES = frozenset({"kiana-settings-schema", "memory_test_helper"})
+_HISTORICAL_DOC_LINE = re.compile(r"骨架期|2026-1[01]-|统计时点|历史")
+_CRATE_COUNT = re.compile(
+    r"(?<![\d.])(?P<count>\d+)\s*个\s*(?:(?:workspace|rust)\s+)?crates?\b", re.IGNORECASE
+)
+_CHINESE_COUNT = "[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九]"
+_BINARY_COUNT = re.compile(
+    rf"(?<![\d.])(?P<count>\d+|{_CHINESE_COUNT})\s*个\s*"
+    r"(?:(?P<core>核心)\s*(?:可执行(?:二进制)?|二进制)(?:目标)?"
+    r"|(?:可执行(?:二进制)?|二进制)目标)"
+)
+_CHINESE_NUMBERS = "零一二三四五六七八九"
+
+
+@dataclass(frozen=True)
+class WorkspaceMember:
+    name: str
+    manifest_path: str
+    regular_dependencies: frozenset[str]
+    normal_dependencies: frozenset[str]
+    has_anyhow: bool
+    has_library: bool
+    binaries: frozenset[str]
+    dependencies: tuple[DependencyEdge, ...]
+    features: dict[str, frozenset[str]]
+
+
+@dataclass(frozen=True)
+class CargoDependency:
+    name: str
+    path: str | None
+    inherited: bool
+    optional: bool
+    default_features: bool | None
+    features: frozenset[str]
+
+
+@dataclass(frozen=True)
+class DependencyEdge:
+    alias: str
+    name: str
+    internal: str | None
+    kind: str
+    optional: bool
+    default_features: bool
+    explicit_default: bool | None
+    features: frozenset[str]
+
+
+def _toml_fragments(source: str, separator: str = "\n") -> Iterator[str]:
+    start = depth = 0
+    fragments = []
+    for match in _TOML_TOKEN.finditer(source):
+        token = match[0]
+        if match.lastgroup == "comment":
+            fragments.append(source[start : match.start()])
+            start = match.end()
+        elif token in ("[", "{"):
+            depth += 1
+        elif token in ("]", "}"):
+            depth -= 1
+        elif token == separator and depth == 0:
+            fragments.append(source[start : match.start()])
+            yield "".join(fragments).strip()
+            fragments.clear()
+            start = match.end()
+    yield ("".join(fragments) + source[start:]).strip()
+
+
+def _toml_string(raw: str) -> str:
+    if raw.startswith("'"):
+        return raw[1:-1]
+    return json.loads(raw) if raw.startswith('"') else raw
+
+
+def _toml_strings(raw: str) -> frozenset[str]:
+    return frozenset(_toml_string(match[0]) for match in _TOML_STRINGS.finditer(raw))
+
+
+def _toml_key(raw: str) -> tuple[str, ...]:
+    return tuple(_toml_string(match[0]) for match in re.finditer(_TOML_KEY, raw))
+
+
+def _toml_fields(fragments: Iterable[str]) -> dict[tuple[str, ...], str]:
+    fields = {}
+    for fragment in fragments:
+        if match := _TOML_ASSIGNMENT.fullmatch(fragment):
+            fields[_toml_key(match[1])] = match[2]
+    return fields
+
+
+ManifestTables = list[tuple[tuple[str, ...], dict[tuple[str, ...], str]]]
+
+
+def _manifest_tables(path: Path) -> ManifestTables:
+    tables = []
+    section: tuple[str, ...] = ()
+    fields: list[str] = []
+    for fragment in _toml_fragments(path.read_text(encoding="utf-8")):
+        if match := _TOML_HEADER.fullmatch(fragment):
+            tables.append((section, _toml_fields(fields)))
+            section = _toml_key(match[1])
+            fields.clear()
+        else:
+            fields.append(fragment)
+    tables.append((section, _toml_fields(fields)))
+    return tables
+
+
+def _manifest_fields(tables: ManifestTables, prefix: tuple[str, ...]) -> dict[tuple[str, ...], str]:
+    fields = {}
+    for section, assignments in tables:
+        for key, value in assignments.items():
+            qualified = section + key
+            if qualified[: len(prefix)] == prefix:
+                fields[qualified[len(prefix) :]] = value
+    return fields
+
+
+def _dependency_entries(
+    tables: ManifestTables, prefix: tuple[str, ...]
+) -> dict[str, CargoDependency]:
+    entries: dict[str, dict[tuple[str, ...], str]] = {}
+    for key, value in _manifest_fields(tables, prefix).items():
+        if not key:
+            continue
+        attrs = entries.setdefault(key[0], {})
+        if len(key) > 1:
+            attrs[key[1:]] = value
+        elif value.startswith("{"):
+            attrs.update(_toml_fields(_toml_fragments(value[1:-1], ",")))
+    def default_features(attrs: dict[tuple[str, ...], str]) -> bool | None:
+        value = attrs.get(("default-features",), attrs.get(("default_features",)))
+        return None if value is None else value != "false"
+
+    return {
+        alias: CargoDependency(
+            _toml_string(attrs.get(("package",), alias)),
+            _toml_string(attrs[("path",)]) if ("path",) in attrs else None,
+            attrs.get(("workspace",)) == "true",
+            attrs.get(("optional",)) == "true",
+            default_features(attrs),
+            _toml_strings(attrs.get(("features",), "[]")),
+        )
+        for alias, attrs in entries.items()
+    }
+
+
+def _target_dependencies(tables: ManifestTables, kind: str) -> Iterator[tuple[str, CargoDependency]]:
+    prefixes = {
+        qualified[:3]
+        for section, fields in tables
+        for key in fields
+        if (qualified := section + key)[:1] == ("target",)
+        and qualified[2:3] == (kind,)
+    }
+    for prefix in sorted(prefixes):
+        yield from _dependency_entries(tables, prefix).items()
+
+
+def _workspace_dirs(root: Path, tables: ManifestTables) -> list[Path]:
+    workspace = _manifest_fields(tables, ("workspace",))
+    if ("members",) not in workspace:
+        raise ValueError("Cargo.toml: missing workspace.members")
+
+    def expand(key: str) -> set[Path]:
+        dirs = set()
+        for match in _TOML_STRINGS.finditer(workspace.get((key,), "[]")):
+            pattern = _toml_string(match[0])
+            if any(char in pattern for char in "*?["):
+                dirs.update(path for path in root.glob(pattern) if (path / "Cargo.toml").is_file())
+            else:
+                dirs.add(root / pattern)
+        return {path.resolve() for path in dirs}
+
+    return sorted(expand("members") - expand("exclude"))
+
+
+def _binary_targets(
+    directory: Path, name: str, package: dict[tuple[str, ...], str], tables: ManifestTables
+) -> frozenset[str]:
+    explicit = {}
+    for section, fields in tables:
+        if section == ("bin",):
+            if ("name",) not in fields:
+                raise ValueError(f"{directory / 'Cargo.toml'}: missing bin.name")
+            bin_name = _toml_string(fields[("name",)])
+            path = _toml_string(fields.get(("path",), ""))
+            explicit[bin_name] = (directory / path).resolve() if path else None
+    binaries = set(explicit)
+    if package.get(("autobins",)) == "false":
+        return frozenset(binaries)
+
+    src = directory / "src"
+    candidates = [(name, src / "main.rs")]
+    candidates.extend((path.stem, path) for path in (src / "bin").glob("*.rs"))
+    candidates.extend((path.parent.name, path) for path in (src / "bin").glob("*/main.rs"))
+    used_paths = set(explicit.values())
+    binaries.update(
+        bin_name for bin_name, path in candidates if path.is_file() and path.resolve() not in used_paths
+    )
+    return frozenset(binaries)
+
+
+def read_workspace(root: Path) -> list[WorkspaceMember]:
+    root = root.resolve()
+    root_tables = _manifest_tables(root / "Cargo.toml")
+    inherited = _dependency_entries(root_tables, ("workspace", "dependencies"))
+    manifests = {
+        directory: _manifest_tables(directory / "Cargo.toml")
+        for directory in _workspace_dirs(root, root_tables)
+    }
+    packages = {directory: _manifest_fields(tables, ("package",)) for directory, tables in manifests.items()}
+    names = {}
+    for directory, package in packages.items():
+        if ("name",) not in package:
+            raise ValueError(f"{directory.relative_to(root)}/Cargo.toml: missing package.name")
+        names[directory] = _toml_string(package[("name",)])
+
+    def resolve(
+        directory: Path, kind: str, alias: str, spec: CargoDependency
+    ) -> DependencyEdge:
+        shared = inherited.get(alias) if spec.inherited else None
+        package = shared or spec
+        base = root if shared else directory
+        internal = names.get((base / package.path).resolve()) if package.path else None
+        return DependencyEdge(
+            alias, package.name, internal, kind, spec.optional,
+            package.default_features is not False or spec.default_features is True,
+            spec.default_features, package.features | spec.features,
+        )
+
+    members = []
+    for directory, tables in manifests.items():
+        regular = tuple(
+            resolve(directory, "dependencies", alias, spec)
+            for alias, spec in _dependency_entries(tables, ("dependencies",)).items()
+        )
+        normal = regular + tuple(
+            resolve(directory, "dependencies", alias, spec)
+            for alias, spec in _target_dependencies(tables, "dependencies")
+        )
+        dependencies = normal + tuple(
+            resolve(directory, kind, alias, spec)
+            for kind in _DEPENDENCY_KINDS[1:]
+            for alias, spec in (
+                *_dependency_entries(tables, (kind,)).items(), *_target_dependencies(tables, kind)
+            )
+        )
+        package = packages[directory]
+        binaries = _binary_targets(directory, names[directory], package, tables)
+        has_library = any(section == ("lib",) for section, _ in tables) or (
+            package.get(("autolib",)) != "false" and (directory / "src/lib.rs").is_file()
+        )
+        members.append(
+            WorkspaceMember(
+                names[directory],
+                (directory / "Cargo.toml").relative_to(root).as_posix(),
+                frozenset(edge.internal for edge in regular if edge.internal is not None),
+                frozenset(edge.internal for edge in normal if edge.internal is not None),
+                any(edge.name == "anyhow" for edge in normal),
+                has_library,
+                binaries,
+                dependencies,
+                {key[0]: _toml_strings(value)
+                 for key, value in _manifest_fields(tables, ("features",)).items()
+                 if len(key) == 1},
+            )
+        )
+    return members
+
+
+def rust_path_value(literal: str) -> str:
+    if literal.startswith("r"):
+        prefix, _, rest = literal.partition('"')
+        return rest[:-len(prefix)]
+
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}
+
+    def unescape(match: re.Match[str]) -> str:
+        value = match[0][1:]
+        if value.startswith("\n"):
+            return ""
+        if value.startswith("x"):
+            return chr(int(value[1:], 16))
+        if value.startswith("u{"):
+            return chr(int(value[2:-1].replace("_", ""), 16))
+        return escapes.get(value, value)
+
+    return RUST_PATH_ESCAPE.sub(unescape, literal[1:-1])
+
+
+def rust_path_spans(code: str, start: int) -> Iterator[tuple[int, int]]:
+    if match := RUST_PATH_ATTRIBUTE.match(code, start):
+        yield match.span("value")
+    elif match := RUST_CFG_ATTRIBUTE.match(code, start):
+        depth = 0
+        for token in RUST_CFG_DELIMITER.finditer(code, match.end()):
+            if token[0] in "([{":
+                depth += 1
+            elif token[0] in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                # cfg_attr's first argument is the condition. At a top-level comma
+                # the next argument is an attribute, which can itself be cfg_attr.
+                yield from rust_path_spans(code, token.end())
+
+
+def rust_path_literals(source: RustFile, start: int) -> Iterator[str]:
+    for value_start, value_end in rust_path_spans(source.code, start):
+        for begin, finish in source.lexed.strings.items():
+            if value_start <= begin < finish <= value_end:
+                yield source.source[begin:finish]
+                break
+
+
+def check_module_paths(source: RustFile) -> Iterator[str]:
+    if "path" not in source.source or not re.search(r"\bpath\s*=", source.code):
+        return
+
+    # Rust resolves paths in inline modules below the inline module directory.
+    path = source.root / source.path
+    owner = source.root.joinpath(*Path(source.path).parts[:2])
+    owner_path = owner.resolve()
+    relative = path.relative_to(source.root).parts[2:]
+    is_module_root = (
+        path.name in {"lib.rs", "main.rs", "mod.rs", "build.rs"}
+        or (len(relative) == 2 and relative[0] in {"benches", "examples", "tests"})
+        or (len(relative) == 3 and relative[:2] == ("src", "bin"))
+    )
+    inline_base = path.parent if is_module_root else path.with_suffix("")
+    scopes: list[Path | None] = [None]
+    pending = None
+    for token in RUST_MODULE_SCOPE.finditer(source.code):
+        if token["attribute"]:
+            for literal in rust_path_literals(source, token.end()):
+                target = rust_path_value(literal)
+                pending = (scopes[-1] or path.parent) / target.replace("\\", "/")
+                windows_drive = PureWindowsPath(target).drive and not Path(target).is_absolute()
+                if windows_drive or not pending.resolve().is_relative_to(owner_path):
+                    yield (
+                        f"{source.path}:{source.line_number(token.start())}: "
+                        f"#[path] {literal} escapes its owning crate ({owner.relative_to(source.root)})"
+                    )
+        elif token["body"] == "{":
+            scopes.append(pending or (scopes[-1] or inline_base) / token["module"])
+            pending = None
+        elif token[0] == "{":
+            scopes.append(scopes[-1])
+            pending = None
+        elif token[0] == "}" and len(scopes) > 1:
+            scopes.pop()
+            pending = None
+        else:
+            pending = None
+
+
+def _forbidden_paths(
+    graph: dict[str, frozenset[str]], start: str, forbidden: frozenset[str]
+) -> Iterator[str]:
+    paths = [(start,)]
+    seen = {start}
+    for path in paths:
+        for dependency in sorted(graph.get(path[-1], frozenset()) - seen):
+            seen.add(dependency)
+            next_path = (*path, dependency)
+            paths.append(next_path)
+            if dependency in forbidden:
+                yield "forbidden transitive dependency: " + " -> ".join(next_path)
+
+
+def _enabled_dependencies(
+    member: WorkspaceMember, requested: set[str], include_dev: bool
+) -> Iterator[tuple[DependencyEdge, set[str]]]:
+    features = set(requested)
+    pending = sorted(requested)
+    for feature in pending:
+        added = member.features.get(feature, frozenset()) - features
+        pending.extend(sorted(added))
+        features.update(added)
+
+    # dep:alias references suppress Cargo's generated feature of the same name.
+    explicit = {
+        token[4:]
+        for values in member.features.values()
+        for token in values
+        if token.startswith("dep:")
+    }
+    for edge in member.dependencies:
+        if edge.kind == "dev-dependencies" and not include_dev:
+            continue
+        alias = edge.alias
+        forwarded = {token.split("/", 1)[1] for token in features if token.startswith(alias + "/")}
+        enabled = (
+            not edge.optional
+            or bool(forwarded)
+            or "dep:" + alias in features
+            or (alias in features and alias not in explicit and alias not in member.features)
+        )
+        if enabled:
+            forwarded.update(
+                token.split("/", 1)[1] for token in features if token.startswith(alias + "?/")
+            )
+            selected = forwarded | edge.features
+            if edge.default_features:
+                selected.add("default")
+            yield edge, selected
+
+
+def _default_dependency_graph(
+    members: dict[str, WorkspaceMember], start: str
+) -> dict[str, frozenset[str]]:
+    # Consider all target-specific edges so a desktop-only regression is also visible on Linux.
+    # Repeat when multiple parents enable features of the same dependency.
+    requested = {start: {"default"}}
+    graph = {}
+    changed = True
+    while changed:
+        changed = False
+        for name, features in list(requested.items()):
+            dependencies = set()
+            for edge, selected in _enabled_dependencies(members[name], features, name == start):
+                dependencies.add(edge.internal or edge.name)
+                if edge.internal is None:
+                    continue
+                if edge.internal not in requested:
+                    requested[edge.internal] = set()
+                    changed = True
+                previous = requested[edge.internal]
+                if selected - previous:
+                    previous.update(selected)
+                    changed = True
+            graph[name] = frozenset(dependencies)
+    return graph
+
+
+def _headless_boundaries(members: dict[str, WorkspaceMember]) -> Iterator[str]:
+    for name in ("kiana-core", "kiana-config"):
+        graph = {
+            member.name: frozenset(
+                edge.internal or edge.name for edge in member.dependencies
+                if edge.kind != "dev-dependencies" or member.name == name
+            )
+            for member in members.values()
+        }
+        yield from _forbidden_paths(graph, name, _TUI_CRATES)
+
+    if (host := members.get("kiana-host")) is None:
+        return
+    for edge in host.dependencies:
+        name = edge.internal or edge.name
+        if name in _HOST_FORBIDDEN:
+            yield f"{host.manifest_path}: forbidden direct dependency: {host.name} -> {name}"
+        if name in _HOST_FEATURE_DEPS and (
+            edge.explicit_default is not False or edge.default_features or "tui" in edge.features
+        ):
+            yield f"{host.manifest_path}: {edge.alias} must set default-features = false and omit tui"
+    yield from _forbidden_paths(_default_dependency_graph(members, host.name), host.name, _HOST_FORBIDDEN)
+
+
+def check_dag(root: Path, files: list[RustFile]) -> dict:
+    members = read_workspace(root)
+    errors = []
+    try:
+        graph = {member.name: sorted(member.regular_dependencies) for member in members}
+        tuple(TopologicalSorter(graph).static_order())
+    except CycleError as error:
+        errors.append("workspace dependency cycle: " + " -> ".join(error.args[1]))
+
+    graph = {member.name: member.normal_dependencies for member in members}
+    for member in members:
+        bin_only = bool(member.binaries) and not member.has_library
+        if not bin_only and member.has_anyhow and member.name not in ANYHOW_LIBRARY_ALLOWLIST:
+            errors.append(f"{member.manifest_path}: library crate {member.name} depends on anyhow")
+    for start in _RESTRICTED_ROOTS:
+        errors.extend(_forbidden_paths(graph, start, _RESTRICTED_DEPENDENCIES))
+    errors.extend(_headless_boundaries({member.name: member for member in members}))
+
+    for source in files:
+        errors.extend(check_module_paths(source))
+        if source.path == _FORMAT_JS_NUMBER_PATH or "format_js_number" not in source.source:
+            continue
+        for match in re.finditer(r"\bfn\s+(?:r#)?format_js_number\b", source.code):
+            errors.append(
+                f"{source.path}:{source.line_number(match.start())}: "
+                f"format_js_number must be defined only in {_FORMAT_JS_NUMBER_PATH}"
+            )
+    return result(errors, workspace_crates=len(members))
+
+
+def _binary_doc_number(raw: str) -> int:
+    if raw.isdecimal():
+        return int(raw)
+    raw = raw.replace("两", "二")
+    if "十" not in raw:
+        return _CHINESE_NUMBERS.index(raw)
+    tens, _, ones = raw.partition("十")
+    return 10 * (_CHINESE_NUMBERS.index(tens) if tens else 1) + (
+        _CHINESE_NUMBERS.index(ones) if ones else 0
+    )
+
+
+def _crate_subset(line: str, match: re.Match[str]) -> bool:
+    # Architecture notes also count the crates involved in one upstream
+    # package, one compile experiment, or one set of milestone results.
+    prefix = line[: match.start()]
+    return bool(re.search(r"`packages/[^`]+`|`cargo check -p\s|Rust\s*侧把它拆成\s*$", prefix)
+                or re.match(r"\s*的\s*`src/\x60\s*中", line[match.end():]))
+
+
+def check_docs(root: Path) -> list[str]:
+    members = read_workspace(root)
+    binary_count = sum(len(member.binaries) for member in members)
+    core_binary_count = sum(len(member.binaries - _AUXILIARY_BINARIES) for member in members)
+    errors = []
+    for relative in _TOP_LEVEL_DOCS:
+        path = root / relative
+        if not path.is_file():
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if _HISTORICAL_DOC_LINE.search(line):
+                continue
+            for match in _CRATE_COUNT.finditer(line):
+                if int(match["count"]) != len(members) and not _crate_subset(line, match):
+                    errors.append(f"{relative}:{number}: {match[0]} disagrees with {len(members)} workspace crates")
+            for match in _BINARY_COUNT.finditer(line):
+                expected = core_binary_count if match["core"] else binary_count
+                if _binary_doc_number(match["count"]) != expected:
+                    kind = "core binary targets" if match["core"] else "binary targets"
+                    errors.append(f"{relative}:{number}: {match[0]} disagrees with {expected} workspace {kind}")
+    return errors
+
+
+def result(errors: list[str], **counts: int) -> dict:
+    return {"ok": not errors, "errors": errors, **counts}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--json", action="store_true", help="print a JSON result")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init-ratchet", dest="mode", action="store_const", const="init")
+    mode.add_argument("--update-ratchet", dest="mode", action="store_const", const="update")
+    names = ("ratchet", "dag", "serde", "docs", "hygiene")
+    for name in names:
+        parser.add_argument(f"--check-{name}", dest="checks", action="append_const", const=name)
+    args = parser.parse_args()
+    root = args.root.resolve()
+    if not root.is_dir():
+        parser.error(f"--root is not a directory: {root}")
+
+    selected = set(args.checks or (() if args.mode else names))
+    if args.mode:
+        selected.add("ratchet")
+    src = rust_files(root, ("crates/*/src/**/*.rs",)) if selected & {"hygiene", "ratchet", "serde"} else []
+    checks = {
+        "ratchet": lambda: check_ratchet(root, src, args.mode),
+        "dag": lambda: check_dag(root, rust_files(root, (
+            "crates/*/**/*.rs", "desktop/src-tauri/**/*.rs",
+        ))),
+        "serde": lambda: result(check_serde(src), scanned_files=len(src)),
+        "docs": lambda: result(check_docs(root)),
+        "hygiene": lambda: result(check_hygiene(root, src), scanned_files=len(src)),
+    }
+    results = {}
+    for name, run in checks.items():
+        if name in selected:
+            try:
+                results[name] = run()
+            except (OSError, ValueError) as error:
+                results[name] = result([str(error)])
+
+    ok = all(item["ok"] for item in results.values())
+    if args.json:
+        print(json.dumps({"ok": ok, "checks": results}, indent=2, ensure_ascii=False))
+    else:
+        for name, item in results.items():
+            status = "PASS" if item["ok"] else "FAIL"
+            counts = ", ".join(f"{key}={count}" for key, count in item.items() if type(count) is int)
+            print(f"[{status}] {name}" + (f" ({counts})" if counts else ""))
+            for error in item["errors"]:
+                print(f"  {error}")
+        passed = sum(item["ok"] for item in results.values())
+        print(f"Architecture checks: {'PASS' if ok else 'FAIL'} ({passed}/{len(results)})")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

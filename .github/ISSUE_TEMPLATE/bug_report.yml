@@ -1,0 +1,78 @@
+name: 缺陷报告
+description: 报告可复现的 Kiana 缺陷，提供运行环境和脱敏诊断信息。
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        此表单会创建公开 Issue。疑似安全漏洞请按 [SECURITY.md](https://github.com/shirosoralumie648/kiana/security/policy) 私下报告。
+        请勿粘贴或上传 API Key、Token、代理凭据、私有路径或其他敏感数据。请先检查并脱敏正文、日志和附件。
+
+  - type: input
+    id: kiana-version
+    attributes:
+      label: Kiana 版本
+      description: 填写 `kiana --version` 的输出或 Desktop 版本号。源码构建请附提交 SHA。
+    validations:
+      required: true
+
+  - type: input
+    id: operating-system
+    attributes:
+      label: 操作系统、版本和架构
+      placeholder: Ubuntu 24.04 x86_64
+    validations:
+      required: true
+
+  - type: input
+    id: terminal-environment
+    attributes:
+      label: 终端环境
+      description: 填写终端、Shell 和相关的 tmux 或 SSH 环境。未使用终端请填“不适用”。
+      placeholder: Windows Terminal 1.23 / PowerShell 7
+    validations:
+      required: true
+
+  - type: input
+    id: desktop-environment
+    attributes:
+      label: 桌面环境
+      description: 填写桌面环境或显示协议，以及运行 Kiana Desktop 时的安装方式。无桌面环境请填“不适用”。
+      placeholder: GNOME 46 / Wayland / AppImage
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: 复现步骤
+      description: 请按顺序说明如何复现，并用可公开的最小示例替代真实密钥和私有数据。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-and-actual
+    attributes:
+      label: 预期和实际结果
+      description: 说明应发生什么、实际发生了什么，并附脱敏后的错误码或关键错误信息。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: diagnostic-bundle-status
+    attributes:
+      label: 是否附带脱敏诊断包
+      description: 若当前版本支持，请运行 `kiana doctor --bundle kiana-diagnostics.zip`。确认压缩包可公开后再上传。
+      options:
+        - 已附带脱敏诊断包
+        - 当前版本不支持 `--bundle`
+        - 未能生成诊断包
+        - 诊断包包含无法公开的信息
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostic-notes
+    attributes:
+      label: 补充诊断信息 / 脱敏诊断包附件
+      description: 若附带经检查脱敏的 `.zip` 诊断包，可直接拖放上传到此文本框中；否则请说明原因，并可附经脱敏的 `kiana doctor --json --offline` 摘要。

@@ -8,6 +8,8 @@ Usage: install.sh [--version TAG] [--dry-run] [--help]
 Installs Kiana from the latest release or the requested tag.
 KIANA_INSTALL_ROOT sets the install directory (default ~/.kiana).
 KIANA_INSTALL_BASE_URL sets the asset directory (https:// or file://).
+KIANA_RELEASE_PUBLIC_KEY verifies the signed release manifest with a 64-character
+hex Ed25519 public key (requires OpenSSL with Ed25519 support and Python 3).
 HELP
 }
 
@@ -82,6 +84,52 @@ download() {
     fi
 }
 
+verify_release_manifest() {
+    local public_key=$1 archive_name=$2 checksum=$3 version=$4
+    local manifest=$scratch/manifest.json signature=$scratch/manifest.json.sig
+    local der=$scratch/release-public-key.der
+    [[ $public_key =~ ^[[:xdigit:]]{64}$ ]] || die 'KIANA_RELEASE_PUBLIC_KEY must be a 64-character hex Ed25519 public key'
+    command -v openssl >/dev/null 2>&1 || die 'OpenSSL is required to verify the release manifest'
+    command -v python3 >/dev/null 2>&1 || die 'Python 3 is required to read the signed release manifest'
+
+    download manifest.json "$manifest" || die 'could not download manifest.json'
+    download manifest.json.sig "$signature" || die 'could not download manifest.json.sig'
+    [[ $(wc -c < "$signature") -eq 64 ]] || die 'manifest.json.sig must be a raw 64-byte Ed25519 signature'
+
+    # RFC 8410 SubjectPublicKeyInfo header followed by the 32-byte public key.
+    local key_hex=302a300506032b6570032100$public_key offset
+    for ((offset = 0; offset < ${#key_hex}; offset += 2)); do
+        printf '%b' "\\x${key_hex:offset:2}"
+    done > "$der"
+    openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$der" \
+        -in "$manifest" -sigfile "$signature" >/dev/null || die 'release manifest signature verification failed'
+
+    python3 - "$manifest" "$archive_name" "$checksum" "$version" <<'PY'
+import json
+import sys
+
+path, archive, checksum, version = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as source:
+        manifest = json.load(source)
+except (OSError, ValueError) as error:
+    sys.exit(f"install.sh: invalid signed release manifest: {error}")
+
+if (
+    not isinstance(manifest, dict)
+    or type(manifest.get("schemaVersion")) is not int
+    or manifest["schemaVersion"] != 1
+    or not isinstance(manifest.get("artifacts"), dict)
+):
+    sys.exit("install.sh: invalid signed release manifest schema")
+if manifest.get("version") not in (version, "v" + version):
+    sys.exit("install.sh: signed release manifest version does not match SHA256SUMS")
+digest = manifest["artifacts"].get(archive)
+if not isinstance(digest, str) or digest.lower() != checksum:
+    sys.exit(f"install.sh: SHA256SUMS does not match the signed release manifest for {archive}")
+PY
+}
+
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/kiana-install.XXXXXXXX")
 stage=''
 switch_dir=''
@@ -142,6 +190,9 @@ while IFS= read -r line || [[ -n $line ]]; do
     fi
 done < "$scratch/SHA256SUMS"
 [[ -n $archive ]] || die "no archive for ${tag:-latest} ($platform) in SHA256SUMS"
+if [[ ${KIANA_RELEASE_PUBLIC_KEY+x} ]]; then
+    verify_release_manifest "$KIANA_RELEASE_PUBLIC_KEY" "$archive" "$expected" "${asset_tag#v}"
+fi
 
 download "$archive" "$scratch/$archive" || die "could not download $archive"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -207,7 +258,10 @@ else
     chmod 755 "$stage/release" "$stage/release/bin"
     cp -p -- "$payload/kiana" "$stage/release/bin/kiana"
     if [[ -f $payload/kiana-rpc ]]; then cp -p -- "$payload/kiana-rpc" "$stage/release/bin/"; fi
-    if [[ -f $payload/CHANGELOG.md ]]; then cp -- "$payload/CHANGELOG.md" "$stage/release/bin/"; fi
+    if [[ -f $payload/kiana-host ]]; then cp -p -- "$payload/kiana-host" "$stage/release/bin/"; fi
+    for meta in CHANGELOG.md LICENSE NOTICE; do
+        if [[ -f $payload/$meta ]]; then cp -- "$payload/$meta" "$stage/release/bin/"; fi
+    done
     printf '%s\n' "$expected" > "$stage/release/.archive-sha256"
     new_release=$release
     mv -- "$stage/release" "$release"

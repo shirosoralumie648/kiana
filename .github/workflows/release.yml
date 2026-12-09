@@ -1,9 +1,5 @@
 name: release
 
-# Builds the standalone kiana / kiana-rpc binaries for every supported platform
-# and publishes them as GitHub Release assets. The operator runbook (how to cut
-# a release, what is intentionally not wired yet) lives in
-# docs/release/release-process.md.
 on:
   push:
     tags:
@@ -11,60 +7,142 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to publish (for example v0.1.0-alpha)"
+        description: "Existing release tag (for example v1.0.0-rc.1)"
         required: true
         type: string
+      publish:
+        description: "Publish the verified candidate after release environment approval"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
-# Never publish the same tag twice at once. Keying on the tag (not github.ref)
-# makes a tag push and a workflow_dispatch for that same tag share one group;
-# a partially uploaded release would force a manual cleanup, so do not cancel
-# an in-flight run.
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      sha: ${{ steps.meta.outputs.sha }}
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+      prerelease: ${{ steps.changelog.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # Tags are needed to validate a manually dispatched tag.
           fetch-depth: 0
-      - name: Resolve and validate the release tag
-        id: meta
+          persist-credentials: false
+      - name: Resolve and verify the tag
+        id: tag
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$REF_NAME"
-          fi
-          case "$TAG" in
-            v*) ;;
-            *)
-              echo "::error::release tag must start with 'v', got '$TAG'"
-              exit 1
-              ;;
-          esac
-          # workflow_dispatch may be started from any branch; only publish
-          # commits that already carry a tag.
-          if ! SHA=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
-            echo "::error::tag '$TAG' does not exist; push the tag before dispatching this workflow"
+          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "::error::Expected a v-prefixed release version or prerelease"
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          SHA=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$SHA" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+          fi
+          printf 'tag=%s\nsha=%s\n' "$TAG" "$SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Stage versioned release notes and legal files
+        id: changelog
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          KEY_ID: ${{ vars.KIANA_RELEASE_ED25519_KEY_ID }}
+          PUBLIC_KEY: ${{ vars.KIANA_RELEASE_ED25519_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import tomllib
+
+          def read_json(name):
+              return json.loads(Path(name).read_text(encoding="utf-8"))
+
+          tag = os.environ["TAG"]
+          base, separator, prerelease = tag[1:].partition("-")
+          if any(part.isascii() and part.isdecimal() and part.startswith("0") and len(part) > 1
+                 for part in prerelease.split(".")):
+              raise SystemExit("Invalid numeric prerelease identifier")
+          npm_packages = ("desktop/ui", "sdks/typescript")
+          lockfiles = ("Cargo.lock", "desktop/Cargo.lock", *(f"{name}/package-lock.json" for name in npm_packages))
+          missing = [name for name in lockfiles if not Path(name).is_file()]
+          if missing:
+              raise SystemExit(f"The release tag is missing lockfiles: {', '.join(missing)}")
+          for name, table, expected in (
+              ("Cargo.toml", "workspace", base),
+              ("desktop/src-tauri/Cargo.toml", "", tag[1:]),
+          ):
+              manifest = tomllib.loads(Path(name).read_text(encoding="utf-8"))
+              package = (manifest[table] if table else manifest)["package"]
+              if package["version"] != expected:
+                  raise SystemExit(f"{name} version must be {expected}")
+          if read_json("desktop/src-tauri/tauri.conf.json")["version"] != base:
+              raise SystemExit(f"Tauri configuration version must match {base}")
+          for directory in npm_packages:
+              manifest_name = f"{directory}/package.json"
+              lock_name = f"{directory}/package-lock.json"
+              if read_json(manifest_name).get("version") != base:
+                  raise SystemExit(f"{manifest_name} version must be {base}")
+              lock = read_json(lock_name)
+              if lock.get("version") != base or lock["packages"][""].get("version") != base:
+                  raise SystemExit(f"{lock_name} version must be {base}")
+          python_name = "sdks/python/pyproject.toml"
+          python_manifest = tomllib.loads(Path(python_name).read_text(encoding="utf-8"))
+          if python_manifest["project"].get("version") != base:
+              raise SystemExit(f"{python_name} version must be {base}")
+          if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", os.environ["KEY_ID"]):
+              raise SystemExit("Set a valid KIANA_RELEASE_ED25519_KEY_ID repository variable")
+          if not re.fullmatch(r"[0-9a-fA-F]{64}", os.environ["PUBLIC_KEY"]):
+              raise SystemExit("Set KIANA_RELEASE_ED25519_PUBLIC_KEY to the 32-byte hex public key")
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          sections = list(re.finditer(r"^## (.+)$", changelog, re.MULTILINE))
+          heading = re.compile(r"\[v?" + re.escape(tag[1:]) + r"\](?:\s+-\s+.+)?")
+          matches = [index for index, section in enumerate(sections) if heading.fullmatch(section[1])]
+          if len(matches) != 1:
+              raise SystemExit(f"Root CHANGELOG.md needs exactly one section for {tag}")
+          index = matches[0]
+          section = sections[index]
+          end = sections[index + 1].start() if index + 1 < len(sections) else len(changelog)
+          body = re.sub(r"^\[[^\]\n]+\]:.*$", "", changelog[section.end():end], flags=re.MULTILINE).strip()
+          if not body:
+              raise SystemExit(f"Empty root changelog section for {tag}")
+          staging = Path("release-notes")
+          staging.mkdir()
+          (staging / "CHANGELOG.md").write_text(f"{section[0]}\n\n{body}\n", encoding="utf-8")
+          for name in ("LICENSE", "NOTICE"):
+              shutil.copyfile(name, staging / name)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"prerelease={str(bool(separator)).lower()}", file=output)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes/
+          if-no-files-found: error
+          overwrite: true
 
   build:
     name: build (${{ matrix.platform }})
@@ -73,151 +151,484 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-22.04
             platform: linux-x86_64
             target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
             archive: tar.gz
           - runner: macos-latest
             platform: macos-aarch64
             target: aarch64-apple-darwin
+            bundles: dmg
             archive: tar.gz
-          # macos-latest is arm64; Intel hosts use the macos-15-intel label.
-          # Update the label here if GitHub retires the Intel runner image.
           - runner: macos-15-intel
             platform: macos-x86_64
             target: x86_64-apple-darwin
+            bundles: dmg
             archive: tar.gz
           - runner: windows-latest
             platform: windows-x86_64
             target: x86_64-pc-windows-msvc
+            bundles: msi
             archive: zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      BUNDLES: ${{ matrix.bundles }}
+      ARCHIVE: ${{ matrix.archive }}
+      CARGO_INCREMENTAL: "0"
+      KIANA_RELEASE_UPDATE_KEYS: ${{ format('{0}={1}', vars.KIANA_RELEASE_ED25519_KEY_ID, vars.KIANA_RELEASE_ED25519_PUBLIC_KEY) }}
+      KIANA_DESKTOP_UPDATE_KEYS: ${{ format('{0}={1}', vars.KIANA_RELEASE_ED25519_KEY_ID, vars.KIANA_RELEASE_ED25519_PUBLIC_KEY) }}
+      KIANA_DESKTOP_UPDATE_HTTPS_HOSTS: github.com
     steps:
-      # Build the commit that prepare validated, not the branch HEAD of a
-      # manually dispatched run.
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}
-      # Same toolchain setup as gate-check.yml. The workspace MSRV is 1.97
-      # (rust-version in Cargo.toml); rust-toolchain.toml pins the stable channel.
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/ui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: kiana-release-${{ matrix.target }}
-      - name: Build release binaries
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: >-
-          cargo build --release --locked -p kiana-coding-agent
-          --bin kiana --bin kiana-rpc --target ${{ matrix.target }}
-      - name: Package the release (Unix)
-        if: runner.os != 'Windows'
-        env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-          PLATFORM: ${{ matrix.platform }}
+          workspaces: |
+            . -> target
+            desktop -> target
+      - name: Install Linux Desktop build libraries
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          BIN_DIR="target/${TARGET}/release"
-          STAGE="dist/kiana-${TAG}-${PLATFORM}"
-          mkdir -p "$STAGE"
-          cp "$BIN_DIR/kiana" "$BIN_DIR/kiana-rpc" crates/kiana-coding-agent/CHANGELOG.md "$STAGE/"
-          chmod +x "$STAGE/kiana" "$STAGE/kiana-rpc"
-          # profile.release already sets strip = true; strip explicitly as well so
-          # the published artifacts stay stripped if that profile ever changes.
-          if command -v strip >/dev/null 2>&1; then
-            strip "$STAGE/kiana" "$STAGE/kiana-rpc"
-          fi
-          tar -C dist -czf "dist/kiana-${TAG}-${PLATFORM}.tar.gz" "kiana-${TAG}-${PLATFORM}"
-      - name: Package the release (Windows)
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libxdo-dev libssl-dev
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --version 2.13.0 --locked
+      - name: Build three standalone binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p kiana-coding-agent -p kiana-host \
+            --bin kiana --bin kiana-rpc --bin kiana-host
+      - name: Build and scan Desktop web assets
+        run: |
+          set -euo pipefail
+          npm --prefix desktop/ui ci
+          npm --prefix desktop/ui run build
+          python scripts/check_release_artifacts.py --scan-dir desktop/ui/dist
+      - name: Stage the host sidecar and bundle configuration
+        run: |
+          set -euo pipefail
+          extension=
+          if [[ "$PLATFORM" == windows-* ]]; then extension=.exe; fi
+          sidecars=desktop/src-tauri/binaries
+          mkdir -p "$sidecars"
+          cp "target/$TARGET/release/kiana-host$extension" "$sidecars/kiana-host-$TARGET$extension"
+          printf '%s\n' '{"bundle":{"icon":["icons/icon.png","icons/icon.ico"]}}' \
+            > desktop/src-tauri/release.bundle.json
+      - name: Compile the Desktop shell
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          cargo tauri build --ci --no-bundle --features tauri-runtime --target "$TARGET" \
+            --config src-tauri/release.bundle.json -- --locked
+      - name: Bundle Desktop on Linux
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          cargo tauri bundle --ci --features tauri-runtime --target "$TARGET" --bundles "$BUNDLES" \
+            --config src-tauri/release.bundle.json
+      - name: Sign, notarize and verify on macOS
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          : "${APPLE_CERTIFICATE:?Missing APPLE_CERTIFICATE}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?Missing APPLE_CERTIFICATE_PASSWORD}"
+          : "${APPLE_SIGNING_IDENTITY:?Missing APPLE_SIGNING_IDENTITY}"
+          : "${APPLE_ID:?Missing APPLE_ID}"
+          : "${APPLE_PASSWORD:?Missing APPLE_PASSWORD}"
+          : "${APPLE_TEAM_ID:?Missing APPLE_TEAM_ID}"
+          [[ "$APPLE_SIGNING_IDENTITY" == "Developer ID Application: "* ]]
+          [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+
+          umask 077
+          signing=$(mktemp -d)
+          keychain="$signing/release.keychain-db"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -rf "$signing"' EXIT
+          keychain_password=$(openssl rand -hex 32)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$signing/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$signing/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          rm -f "$signing/certificate.p12"
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+
+          verify_signature() {
+            codesign --verify --strict -R "anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\"" "$1"
+          }
+          notarize() {
+            xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" --wait --timeout 30m --output-format json > "$signing/notary.json"
+            python3 -c 'import json,sys; r=json.load(sys.stdin); print("Apple notarization", r.get("id"), r["status"]); sys.exit(r["status"] != "Accepted")' \
+              < "$signing/notary.json"
+          }
+
+          for binary in kiana kiana-rpc kiana-host; do
+            path="target/$TARGET/release/$binary"
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$path"
+            verify_signature "$path"
+            # Submitting all three in one ZIP gives each executable a notarization ticket.
+            cp "$path" "$signing/$binary"
+          done
+          cp "target/$TARGET/release/kiana-host" "desktop/src-tauri/binaries/kiana-host-$TARGET"
+          (cd "$signing" && /usr/bin/zip -q cli.zip kiana kiana-rpc kiana-host)
+          notarize "$signing/cli.zip"
+
+          (
+            cd desktop
+            cargo tauri bundle --ci --features tauri-runtime --target "$TARGET" --bundles "$BUNDLES" \
+              --config src-tauri/release.bundle.json
+          )
+          bundle="desktop/target/$TARGET/release/bundle"
+          app="$bundle/macos/Kiana Desktop.app"
+          codesign --verify --deep --strict "$app"
+          verify_signature "$app"
+          xcrun stapler validate "$app"
+          shopt -s nullglob
+          images=("$bundle"/dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          verify_signature "${images[0]}"
+          notarize "${images[0]}"
+          xcrun stapler staple "${images[0]}"
+          xcrun stapler validate "${images[0]}"
+          verify_signature "${images[0]}"
+      - name: Authenticode sign and verify on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-          PLATFORM: ${{ matrix.platform }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          $stage = "kiana-${env:TAG}-${env:PLATFORM}"
-          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
-          Copy-Item "target/${env:TARGET}/release/kiana.exe" "dist/$stage/kiana.exe"
-          Copy-Item "target/${env:TARGET}/release/kiana-rpc.exe" "dist/$stage/kiana-rpc.exe"
-          Copy-Item "crates/kiana-coding-agent/CHANGELOG.md" "dist/$stage/CHANGELOG.md"
-          # profile.release sets strip = true; MSVC runners have no GNU strip, so
-          # there is no extra strip step here.
-          Push-Location dist
-          try {
-            Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
-          } finally {
-            Pop-Location
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:WINDOWS_CERTIFICATE -or !$env:WINDOWS_CERTIFICATE_PASSWORD) {
+            throw 'Missing Windows signing secrets.'
           }
-      - name: Upload platform archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: kiana-${{ matrix.platform }}
-          path: dist/kiana-${{ needs.prepare.outputs.tag }}-${{ matrix.platform }}.${{ matrix.archive }}
-          if-no-files-found: error
+          $pfx = Join-Path $env:RUNNER_TEMP 'kiana-release.pfx'
+          $cert = $null
+          try {
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password |
+              Where-Object HasPrivateKey
+            if (@($cert).Count -ne 1 -or !$cert) { throw 'Expected one code-signing identity.' }
+            Remove-Item -LiteralPath $pfx
+            Remove-Item Env:\WINDOWS_CERTIFICATE, Env:\WINDOWS_CERTIFICATE_PASSWORD
 
-  release:
-    name: publish release
+            $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $signTool = Get-ChildItem "$sdk\*\x64\signtool.exe" |
+              Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+            if (!$signTool) { throw 'Windows SDK signtool.exe is required.' }
+            $env:TAURI_WINDOWS_SIGNTOOL_PATH = $signTool.FullName
+            $thumbprint = $cert.Thumbprint
+            $timestamp = 'http://timestamp.digicert.com'
+            foreach ($binary in 'kiana.exe', 'kiana-rpc.exe', 'kiana-host.exe') {
+              $path = "target/$env:TARGET/release/$binary"
+              & $signTool.FullName sign /sha1 $thumbprint /fd SHA256 /tr $timestamp /td SHA256 $path
+              & $signTool.FullName verify /pa /all /tw $path
+            }
+            Copy-Item "target/$env:TARGET/release/kiana-host.exe" "desktop/src-tauri/binaries/kiana-host-$env:TARGET.exe"
+
+            $config = @{
+              bundle = @{
+                windows = @{
+                  certificateThumbprint = $thumbprint
+                  digestAlgorithm = 'sha256'
+                  timestampUrl = $timestamp
+                  tsp = $true
+                }
+              }
+            } | ConvertTo-Json -Depth 5
+            Set-Content -Path desktop/src-tauri/release.signing.json -Value $config -Encoding utf8
+            Push-Location desktop
+            try {
+              cargo tauri bundle --ci --features tauri-runtime --target $env:TARGET --bundles $env:BUNDLES --config src-tauri/release.bundle.json --config src-tauri/release.signing.json
+            } finally {
+              Pop-Location
+            }
+            $installers = @(Get-ChildItem "desktop/target/$env:TARGET/release/bundle/msi/*.msi")
+            if ($installers.Count -ne 1) { throw 'Expected exactly one MSI installer.' }
+            & $signTool.FullName verify /pa /all /tw $installers[0].FullName
+            if ((Get-AuthenticodeSignature $installers[0].FullName).SignerCertificate.Thumbprint -ne $thumbprint) {
+              throw 'Unexpected MSI signer.'
+            }
+          } finally {
+            foreach ($identity in $cert) {
+              if ($identity) { Remove-Item "Cert:\CurrentUser\My\$($identity.Thumbprint)" -DeleteKey }
+            }
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx }
+          }
+      - name: Collect installers and package signed binaries
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import tarfile
+          import zipfile
+
+          target, platform, tag, archive = (os.environ[key] for key in ("TARGET", "PLATFORM", "TAG", "ARCHIVE"))
+          dist = Path("dist")
+          dist.mkdir()
+          stem = f"kiana-{tag}-{platform}"
+          stage = Path(stem)
+          stage.mkdir()
+          extension = ".exe" if platform.startswith("windows-") else ""
+          for binary in ("kiana", "kiana-rpc", "kiana-host"):
+              name = binary + extension
+              shutil.copy2(Path("target") / target / "release" / name, stage / name)
+          for name in ("CHANGELOG.md", "LICENSE", "NOTICE"):
+              shutil.copy2(Path("release-notes") / name, stage / name)
+          archive_path = dist / f"{stem}.{archive}"
+          if archive == "zip":
+              with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                  for file in sorted(stage.iterdir()):
+                      bundle.write(file, f"{stem}/{file.name}")
+          else:
+              with tarfile.open(archive_path, "w:gz") as bundle:
+                  bundle.add(stage, arcname=stem)
+
+          bundle_dir = Path("desktop/target") / target / "release" / "bundle"
+          suffixes = {"appimage": ".AppImage", "deb": ".deb", "dmg": ".dmg", "msi": ".msi"}
+          for bundle in os.environ["BUNDLES"].split(","):
+              suffix = suffixes[bundle]
+              installers = list((bundle_dir / bundle).glob(f"*{suffix}"))
+              if len(installers) != 1:
+                  raise SystemExit(f"Expected one {bundle} installer, found {len(installers)}")
+              shutil.copyfile(installers[0], dist / f"kiana-desktop-{tag}-{platform}{suffix}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-platform-${{ matrix.platform }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    name: verify release candidate
     needs: [prepare, build]
     runs-on: ubuntu-latest
-    permissions:
-      # softprops/action-gh-release creates/updates the release with GITHUB_TOKEN.
-      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+      KEY_ID: ${{ vars.KIANA_RELEASE_ED25519_KEY_ID }}
+      PUBLIC_KEY: ${{ vars.KIANA_RELEASE_ED25519_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}
-      - name: Download all platform archives
-        uses: actions/download-artifact@v4
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
-          pattern: kiana-*
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-platform-*
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS
-        working-directory: dist
+      - name: Install Desktop installer inspection tools
         run: |
           set -euo pipefail
-          # One checksum line per archive. Verify a single download with
-          # `sha256sum -c SHA256SUMS --ignore-missing` (GNU) or by comparing the
-          # output of `shasum -a 256` / `Get-FileHash` with the matching line.
-          sha256sum kiana-*.tar.gz kiana-*.zip > SHA256SUMS
-          cat SHA256SUMS
-      - name: Build and verify release manifest
+          sudo apt-get update
+          sudo apt-get install -y 7zip msitools squashfs-tools
+      - uses: anchore/sbom-action/download-syft@v0.20.6
+        id: syft
+        with:
+          syft-version: v1.57.2
+      - name: Generate three CycloneDX JSON SBOMs from locked inputs
         env:
-          TAG: ${{ needs.prepare.outputs.tag }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
         run: |
           set -euo pipefail
-          cp crates/kiana-coding-agent/CHANGELOG.md dist/CHANGELOG.md
-          python3 - <<'PYTHON'
+          inputs=$(mktemp -d)
+          trap 'rm -rf "$inputs"' EXIT
+          mkdir "$inputs/rust" "$inputs/desktop-rust" "$inputs/desktop-ui"
+          cp Cargo.lock "$inputs/rust/"
+          cp desktop/Cargo.lock "$inputs/desktop-rust/"
+          cp desktop/ui/package.json desktop/ui/package-lock.json "$inputs/desktop-ui/"
+          for inventory in rust desktop-rust desktop-ui; do
+            "$SYFT" scan "dir:$inputs/$inventory" --source-name "kiana-$inventory" --source-version "$TAG" \
+              -o "cyclonedx-json=dist/sbom-$inventory.cdx.json"
+          done
+      - name: Sign and verify the release and Desktop update manifests
+        env:
+          PRIVATE_KEY: ${{ secrets.KIANA_RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${PRIVATE_KEY:?Missing KIANA_RELEASE_ED25519_PRIVATE_KEY}"
+          umask 077
+          python3 - <<'PY'
+          import hashlib
           import json
           import os
           from pathlib import Path
+          import subprocess
+          from tempfile import TemporaryDirectory
 
-          directory = Path("dist")
-          artifacts = {}
-          for line in (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines():
-              digest, name = line.split()
-              artifacts[name] = digest
-          manifest = {"schemaVersion": 1, "version": os.environ["TAG"], "artifacts": artifacts}
-          (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-          PYTHON
-          python3 scripts/check_release_artifacts.py dist
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+          def emit(path, value):
+              path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+          def digest(path):
+              with path.open("rb") as file:
+                  return hashlib.file_digest(file, "sha256").hexdigest()
+
+          tag = os.environ["TAG"]
+          root = Path("dist")
+          repository = os.environ["GITHUB_REPOSITORY"]
+          key_id = os.environ["KEY_ID"]
+          platforms = {
+              "linux-x86_64": ("x86_64-unknown-linux-gnu", ("AppImage", "deb")),
+              "macos-aarch64": ("aarch64-apple-darwin", ("dmg",)),
+              "macos-x86_64": ("x86_64-apple-darwin", ("dmg",)),
+              "windows-x86_64": ("x86_64-pc-windows-msvc", ("msi",)),
+          }
+          with TemporaryDirectory() as temporary:
+              key_dir = Path(temporary)
+              private = key_dir / "private.pem"
+              public = key_dir / "public.der"
+              private.write_text(os.environ.pop("PRIVATE_KEY"), encoding="ascii")
+              public.write_bytes(bytes.fromhex("302a300506032b6570032100" + os.environ["PUBLIC_KEY"]))
+
+              def sign_and_verify(payload, signature):
+                  subprocess.run(
+                      ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private, "-in", payload,
+                       "-out", signature], check=True,
+                  )
+                  subprocess.run(
+                      ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                       "-inkey", public, "-in", payload, "-sigfile", signature], check=True,
+                  )
+                  value = signature.read_bytes()
+                  if len(value) != 64:
+                      raise SystemExit("Expected a raw Ed25519 signature")
+                  return value
+
+              archives = {}
+              for platform, (target, suffixes) in platforms.items():
+                  archive = f"kiana-{tag}-{platform}." + ("zip" if platform.startswith("windows-") else "tar.gz")
+                  archives[archive] = digest(root / archive)
+                  for suffix in suffixes:
+                      name = f"kiana-desktop-{tag}-{platform}.{suffix}"
+                      installer = root / name
+                      if installer.stat().st_size > 128 * 1024 * 1024:
+                          raise SystemExit(f"{name} exceeds the Desktop verifier's 128 MiB input limit")
+                      # Keep the field order in UpdateManifest::signing_bytes.
+                      candidate = {
+                          "version": tag[1:],
+                          "source": f"https://github.com/{repository}/releases/download/{tag}/{name}",
+                          "sha256": digest(installer),
+                          "kill_switch": False,
+                          "target_triple": target,
+                          "component": "kiana-desktop-shell",
+                          "key_id": key_id,
+                      }
+                      payload = key_dir / "desktop.json"
+                      payload.write_text(json.dumps(candidate, separators=(",", ":")), encoding="ascii")
+                      candidate["signature"] = sign_and_verify(payload, key_dir / "desktop.sig").hex()
+                      emit(root / f"{name}.update.json", candidate)
+
+              distribution = {asset.name: digest(asset) for asset in sorted(root.iterdir())}
+              sums = root / "SHA256SUMS"
+              sums.write_text("".join(f"{value}  {name}\n" for name, value in distribution.items()), encoding="ascii")
+              manifest = root / "manifest.json"
+              emit(manifest, {
+                  "schemaVersion": 1,
+                  "version": tag,
+                  "commit": os.environ["RELEASE_SHA"],
+                  "keyId": key_id,
+                  "artifacts": archives,
+                  "distribution": distribution,
+                  "compatibility": {"protocol_schema": 3, "ide_daemon_api": "v1", "headless_protocol": "1.x"},
+              })
+              sign_and_verify(manifest, root / "manifest.json.sig")
+          PY
+      - name: Block noncompliant release artifacts
+        run: python3 scripts/check_release_artifacts.py --dir dist
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: Kiana ${{ needs.prepare.outputs.tag }}
-          generate_release_notes: true
-          # Tags like v0.1.0-alpha are prereleases; v1.2.3 publishes normally.
-          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
-          fail_on_unmatched_files: true
-          files: |
-            dist/kiana-*.tar.gz
-            dist/kiana-*.zip
-            dist/SHA256SUMS
-            dist/manifest.json
-            dist/CHANGELOG.md
+          name: release-candidate
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: publish verified release
+    needs: [prepare, verify]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-candidate
+          path: dist
+      - name: Upload as draft, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          (cd dist && sha256sum --strict -c SHA256SUMS)
+          latest=true
+          flags=()
+          if [[ "$PRERELEASE" == true ]]; then
+            flags+=(--prerelease)
+            latest=false
+          fi
+          gh release create "$TAG" --verify-tag --draft --title "Kiana $TAG" \
+            --notes-file dist/CHANGELOG.md "${flags[@]}" dist/*
+          gh release edit "$TAG" --draft=false --latest="$latest"

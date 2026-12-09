@@ -1,0 +1,588 @@
+"""Exercise the architecture guard through its command-line interface."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).with_name("check_architecture.py")
+BASELINE_PATH = ".config/arch-ratchet.json"
+METADATA_DOCS = (
+    "CLAUDE.md",
+    "README.md",
+    "ARCHITECTURE.md",
+    "docs/START_HERE.md",
+    "docs/ARCHITECTURE_OVERVIEW.md",
+    "docs/GLOSSARY.md",
+    "docs/UNDERSTANDING_GUIDE.md",
+)
+
+
+class CheckArchitectureTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def write(self, relative_path, content):
+        path = self.root / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def run_guard(self, *options, expected_status=0):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", str(self.root), *options],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
+        return result
+
+    def check(self, name, *, violations=False):
+        result = self.run_guard(
+            f"--check-{name}", "--json", expected_status=int(violations)
+        )
+        report = json.loads(result.stdout)
+        self.assertEqual(report["ok"], not violations)
+        self.assertEqual(set(report["checks"]), {name})
+        check = report["checks"][name]
+        self.assertEqual(check["ok"], not violations)
+        self.assertEqual(bool(check["errors"]), violations)
+        return "\n".join(check["errors"])
+
+    def baseline(self):
+        return json.loads((self.root / BASELINE_PATH).read_text(encoding="utf-8"))
+
+    def write_workspace(self, *members, extra=""):
+        paths = ",\n".join(f'    "crates/{member}"' for member in members)
+        self.write("Cargo.toml", f"[workspace]\nmembers = [\n{paths}\n]\n{extra}")
+
+    def write_member(self, name, extra="", *, library=True):
+        self.write(
+            f"crates/{name}/Cargo.toml",
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{extra}',
+        )
+        if library:
+            self.write(f"crates/{name}/src/lib.rs", "pub fn run() {}\n")
+
+    def write_docs(self, updates=None):
+        updates = updates or {}
+        for path in METADATA_DOCS:
+            self.write(path, updates.get(path, "# Workspace\n"))
+
+    def test_new_file_over_production_limit(self):
+        path = "crates/example/src/nested/table.rs"
+        self.write(path, "const _: u32 = 0;\n" * 601)
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(path, errors)
+        self.assertIn("prod_lines", errors)
+
+    def test_new_function_over_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(path, "fn long() {\n" + "    let _ = 0;\n" * 119 + "}\n")
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(path, errors)
+        self.assertIn("max_fn_lines", errors)
+
+    def test_function_span_ignores_return_type_macro_and_raw_string_braces(self):
+        path = "crates/example/src/lib.rs"
+        self.write(
+            path,
+            'macro_rules! make_type { () => { u32 } }\n'
+            'fn long() -> make_type! {} {\n'
+            '    let _ = r#"\n#[cfg(test)]\n}\n"#;\n'
+            + '    let _ = 0;\n' * 115
+            + '    0\n}\n',
+        )
+
+        errors = self.check("ratchet", violations=True)
+        self.assertIn(f"{path}: max_fn_lines 122", errors)
+
+    def test_inline_tests_over_limit(self):
+        path = "crates/example/src/lib.rs"
+        self.write(
+            path,
+            "fn run() {}\n#[cfg(test)]\nmod tests {\n"
+            + "    const _: u32 = 0;\n" * 148
+            + "}\n",
+        )
+
+        errors = self.check("ratchet", violations=True)
+
+        self.assertIn(path, errors)
+        self.assertIn("inline_test_lines", errors)
+
+    def test_new_file_at_every_limit_passes(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "fn longest() {\n"
+            + "    let _ = 0;\n" * 118
+            + "}\n"
+            + "const _: u32 = 0;\n" * 480
+            + "#[cfg(test)]\nmod tests {\n"
+            + "    const _: u32 = 0;\n" * 147
+            + "}\n",
+        )
+
+        self.check("ratchet")
+
+    def test_data_table_marker_exempts_production_count(self):
+        self.write(
+            "crates/example/src/table.rs",
+            "// data\n" * 4 + "// @arch-exempt: data-table\n" + "const _: u32 = 0;\n" * 601,
+        )
+
+        self.check("ratchet")
+
+    def test_data_table_marker_after_five_lines_does_not_exempt_production(self):
+        self.write(
+            "crates/example/src/table.rs",
+            "// data\n" * 5 + "// @arch-exempt: data-table\n" + "const _: u32 = 0;\n" * 601,
+        )
+
+        self.assertIn("prod_lines", self.check("ratchet", violations=True))
+
+    def test_data_table_still_checks_function_limit(self):
+        self.write(
+            "crates/example/src/table.rs",
+            "// @arch-exempt: data-table\nfn long() {\n"
+            + "    let _ = 0;\n" * 119
+            + "}\n",
+        )
+
+        self.assertIn("max_fn_lines", self.check("ratchet", violations=True))
+
+    def test_ratchet_init_sorts_paths_and_records_separate_counts(self):
+        last_path = "crates/z-example/src/lib.rs"
+        first_path = "crates/a-example/src/lib.rs"
+        self.write(last_path, "const _: u32 = 0;\n" * 601)
+        self.write(
+            first_path,
+            "fn long() {\n" + "    let _ = 0;\n" * 119 + "}\n#[cfg(test)]\nmod tests {}\n",
+        )
+
+        self.run_guard("--init-ratchet")
+
+        baseline = self.baseline()
+        self.assertEqual(list(baseline), [first_path, last_path])
+        self.assertEqual(
+            baseline[first_path],
+            {"max_prod_lines": 121, "max_fn_lines": 121, "max_inline_test_lines": 2},
+        )
+        self.check("ratchet")
+
+    def test_ratchet_update_tightens_rejects_regrowth_and_removes_shrunken_entry(self):
+        path = "crates/example/src/lib.rs"
+        baseline_path = self.root / BASELINE_PATH
+        self.write(path, "const _: u32 = 0;\n" * 605)
+        self.run_guard("--init-ratchet")
+        self.assertEqual(self.baseline()[path]["max_prod_lines"], 605)
+
+        self.write(path, "const _: u32 = 0;\n" * 604)
+        self.check("ratchet")
+        self.run_guard("--update-ratchet")
+        self.assertEqual(self.baseline()[path]["max_prod_lines"], 604)
+
+        self.write(path, "const _: u32 = 0;\n" * 605)
+        self.assertIn("prod_lines", self.check("ratchet", violations=True))
+        baseline_contents = baseline_path.read_text(encoding="utf-8")
+        self.run_guard("--update-ratchet", expected_status=1)
+        self.assertEqual(baseline_path.read_text(encoding="utf-8"), baseline_contents)
+
+        self.write(path, "const _: u32 = 0;\n" * 599)
+        self.run_guard("--update-ratchet")
+        self.assertEqual(self.baseline(), {})
+
+    def test_dag_detects_cycle_through_workspace_dependency_alias(self):
+        self.write_workspace(
+            "first",
+            "second",
+            extra='[workspace.dependencies]\nsecond_alias = { package = "second", path = "crates/second" }\n',
+        )
+        self.write_member("first", "[dependencies]\nsecond_alias.workspace = true\n")
+        self.write_member("second", '[dependencies.first]\npath = "../first"\n')
+
+        errors = self.check("dag", violations=True)
+
+        for name in ("first", "second"):
+            self.assertIn(name, errors)
+
+    def test_dag_rejects_new_anyhow_in_a_library(self):
+        self.write_workspace("example")
+        self.write_member(
+            "example",
+            "[target.'cfg(windows)'.dependencies]\n"
+            'error_library = { package = "anyhow", version = "1" }\n',
+        )
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("example", errors)
+        self.assertIn("anyhow", errors)
+
+    def test_dag_allows_anyhow_in_dev_dependencies_and_binary_packages(self):
+        self.write_workspace("library", "runner")
+        self.write_member("library", '[dev-dependencies]\nanyhow = "1"\n')
+        self.write_member("runner", '[dependencies]\nanyhow = "1"\n', library=False)
+        self.write("crates/runner/src/main.rs", "fn main() {}\n")
+
+        self.check("dag")
+
+    def test_dag_rejects_transitive_dependency_leaks(self):
+        self.write_workspace("kiana-sdk", "kiana-protocol", "bridge", "kiana-tools")
+        self.write_member("kiana-sdk", '[dependencies]\nbridge = { path = "../bridge" }\n')
+        self.write_member(
+            "kiana-protocol", '[dependencies]\nbridge = { path = "../bridge" }\n'
+        )
+        self.write_member(
+            "bridge", '[dependencies]\nkiana-tools = { path = "../kiana-tools" }\n'
+        )
+        self.write_member("kiana-tools")
+
+        errors = self.check("dag", violations=True)
+
+        for name in ("kiana-sdk", "kiana-protocol", "kiana-tools"):
+            self.assertIn(name, errors)
+
+    def test_dag_keeps_core_and_config_free_of_optional_tui_dependencies(self):
+        self.write_workspace("kiana-core", "kiana-config", "kiana-tui")
+        self.write_member(
+            "kiana-core",
+            '[dependencies]\nconfig = { package = "kiana-config", path = "../kiana-config" }\n',
+        )
+        self.write_member(
+            "kiana-config",
+            "[target.'cfg(windows)'.dependencies]\n"
+            'ui = { package = "kiana-tui", path = "../kiana-tui", optional = true }\n',
+        )
+        self.write_member("kiana-tui")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("kiana-core -> kiana-config -> kiana-tui", errors)
+        self.assertIn("kiana-config -> kiana-tui", errors)
+
+    def test_dag_checks_host_dependency_defaults_and_direct_optional_declarations(self):
+        self.write_workspace(
+            "kiana-host", "kiana-server", "kiana-coding-agent",
+            extra='[workspace.dependencies]\nserver = { package = "kiana-server", '
+                  'path = "crates/kiana-server" }\n',
+        )
+        self.write_member(
+            "kiana-host",
+            '[dependencies]\nserver = { workspace = true, default-features = false }\n'
+            "[target.'cfg(windows)'.dependencies]\ncli = { package = \"kiana-coding-agent\", "
+            'path = "../kiana-coding-agent", optional = true }\n',
+        )
+        self.write_member("kiana-server")
+        self.write_member("kiana-coding-agent")
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn("server must set default-features = false and omit tui", errors)
+        self.assertIn("forbidden direct dependency: kiana-host -> kiana-coding-agent", errors)
+
+    def test_dag_follows_host_default_and_forwarded_features(self):
+        self.write_workspace("kiana-host", "kiana-session", "bridge", "kiana-interactive", "kiana-tui")
+        host = '[dependencies]\nkiana-session = { path = "../kiana-session", default-features = false'
+        self.write_member("kiana-host", host + ' }\n')
+        self.write_member(
+            "kiana-session",
+            '[features]\ndefault = ["tui"]\ntui = ["bridge/visual"]\n'
+            'runtime = ["dep:bridge", "bridge?/visual"]\n'
+            '[dependencies]\nbridge = { path = "../bridge", optional = true }\n',
+        )
+        self.write_member(
+            "bridge",
+            '[features]\nvisual = ["ui"]\n'
+            '[dependencies]\nui = { package = "kiana-interactive", '
+            'path = "../kiana-interactive", optional = true }\n',
+        )
+        self.write_member(
+            "kiana-interactive",
+            '[dependencies]\nkiana-tui = { path = "../kiana-tui" }\n',
+        )
+        self.write_member("kiana-tui")
+        self.check("dag")
+
+        self.write_member("kiana-host", host + ', features = ["runtime"] }\n')
+        errors = self.check("dag", violations=True)
+        self.assertIn("kiana-host -> kiana-session -> bridge -> kiana-interactive -> kiana-tui", errors)
+
+        self.write_member("kiana-host", host + ', features = ["tui"] }\n')
+        errors = self.check("dag", violations=True)
+        self.assertIn("kiana-session must set default-features = false and omit tui", errors)
+        self.assertIn("kiana-host -> kiana-session -> bridge -> kiana-interactive", errors)
+
+    def test_dag_allows_only_reserved_format_js_number_definition(self):
+        self.write_workspace("kiana-json", "example")
+        self.write_member("kiana-json")
+        self.write_member("example")
+        self.write("crates/kiana-json/src/js_num.rs", "pub(crate) fn format_js_number() {}\n")
+        self.check("dag")
+
+        duplicate = "crates/example/src/number.rs"
+        self.write(duplicate, "pub(crate) fn format_js_number() {}\n")
+        errors = self.check("dag", violations=True)
+
+        self.assertIn(duplicate, errors)
+        self.assertIn("format_js_number", errors)
+
+    def test_dag_allows_paths_inside_the_owning_crate(self):
+        self.write_workspace("example")
+        self.write_member("example")
+        self.write("crates/example/tests/support.rs", "pub fn run() {}\n")
+        self.write(
+            "crates/example/src/lib.rs",
+            '#[path /* support */ = r#"../tests/support.rs"#]\nmod support;\n'
+            'mod nested {\n    #[path = "../../tests/support.rs"]\n    mod support;\n}\n',
+        )
+        self.write("desktop/src-tauri/tests/helper.rs", "pub fn run() {}\n")
+        self.write(
+            "desktop/src-tauri/src/lib.rs",
+            '#[path = "../tests/helper.rs"]\nmod helper;\n',
+        )
+
+        result = self.run_guard("--check-dag")
+        self.assertIn("workspace_crates=1", result.stdout)
+
+    def test_dag_ignores_paths_in_rust_comments_and_literals(self):
+        self.write_workspace("example")
+        self.write_member("example")
+        self.write(
+            "crates/example/src/lib.rs",
+            '// #[path = "../../escape.rs"]\n'
+            '/* /* nested */ #[path = "../../escape.rs"] */\n'
+            r'const COOKED: &str = "#[path = \"../../escape.rs\"]";' "\n"
+            'const RAW: &str = r##"\n#[path = "../../escape.rs"]\n"##;\n'
+            '#[cfg_attr(path = "../../escape.rs", allow(dead_code))]\n'
+            'fn local() {}\n',
+        )
+
+        self.check("dag")
+
+    def test_dag_rejects_paths_outside_the_owning_crate(self):
+        self.write_workspace("example", "sibling")
+        self.write_member("example")
+        self.write_member("sibling")
+        test_path = "crates/example/tests/path_import.rs"
+        desktop_path = "desktop/src-tauri/src/lib.rs"
+        self.write(
+            test_path,
+            '# [\n    path = "../../sibling/src/lib.rs"\n]\nmod sibling;\n'
+            r'#[cfg_attr(all(windows, test), path = r"..\..\sibling\src\lib.rs")]' "\n"
+            'mod windows_sibling;\n',
+        )
+        self.write(
+            desktop_path,
+            '#[path = "../../../crates/example/src/lib.rs"]\nmod example;\n',
+        )
+
+        errors = self.check("dag", violations=True)
+
+        self.assertIn(f"{test_path}:1: #[path]", errors)
+        self.assertIn(f"{test_path}:5: #[path]", errors)
+        self.assertIn(f"{desktop_path}:1: #[path]", errors)
+        self.assertEqual(errors.count("escapes its owning crate"), 3)
+
+    def test_serde_reports_both_production_serializers(self):
+        path = "crates/example/src/lib.rs"
+        self.write(
+            path,
+            "fn run() {\n"
+            "    let _ = serde_json::to_string(&42);\n"
+            "    let _ = serde_json::to_string_pretty(&42);\n"
+            "}\n",
+        )
+
+        errors = self.check("serde", violations=True)
+
+        self.assertIn(path, errors)
+        self.assertIn("serde_json::to_string", errors.replace("serde_json::to_string_pretty", ""))
+        self.assertIn("serde_json::to_string_pretty", errors)
+
+    def test_serde_allows_test_code_comments_literals_and_display_exemption(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            'const URL: &str = "https://example.invalid/serde_json::to_string(0)";\n'
+            'const DESCRIPTION: &str = r##"\nserde_json::to_string_pretty(0)\n"##;\n'
+            "/* serde_json::to_string(0) */\n"
+            "fn run() {\n"
+            "    // serde_json::to_string(0)\n"
+            "    let _ = serde_json::to_string(&42); // @arch-exempt: serde-display\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests { fn run() { let _ = serde_json::to_string_pretty(&42); } }\n",
+        )
+
+        self.check("serde")
+
+    def test_nested_test_attribute_does_not_end_production_region(self):
+        self.write(
+            "crates/example/src/lib.rs",
+            "mod nested {\n"
+            "    #[cfg(test)]\n"
+            "    mod tests {}\n"
+            "}\n"
+            "fn run() { let _ = serde_json::to_string(&42); }\n",
+        )
+
+        self.assertIn("serde_json::to_string", self.check("serde", violations=True))
+
+    def test_serde_detects_generic_calls_without_flagging_function_references(self):
+        path = "crates/example/src/lib.rs"
+        self.write(
+            path,
+            "fn run() {\n"
+            "    let serialize = serde_json::to_string::<u32>;\n"
+            "    let _ = serde_json :: r#to_string::<Option<u32>>(&Some(1));\n"
+            "}\n",
+        )
+
+        errors = self.check("serde", violations=True)
+        self.assertIn(f"{path}:3:", errors)
+        self.assertNotIn(f"{path}:2:", errors)
+
+    def test_serde_rejects_to_vec_and_to_writer_in_production_code(self):
+        path = "crates/example/src/lib.rs"
+        self.write(
+            path,
+            "fn run(mut out: Vec<u8>) {\n"
+            "    let _ = serde_json::to_vec(&42);\n"
+            "    let _ = serde_json::to_vec_pretty(&42);\n"
+            "    let _ = serde_json::to_writer(&mut out, &42);\n"
+            "    let _ = serde_json::to_writer_pretty(&mut out, &42);\n"
+            "    let _ = serde_json::to_vec::<u32>(&42);\n"
+            "    let _fn_ref = serde_json::to_vec::<u32>;\n"
+            "    let _ = serde_json::to_vec(&42); // @arch-exempt: serde-display\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn run(mut out: Vec<u8>) {\n"
+            "        let _ = serde_json::to_vec(&42);\n"
+            "        let _ = serde_json::to_writer_pretty(&mut out, &42);\n"
+            "    }\n"
+            "}\n",
+        )
+
+        errors = self.check("serde", violations=True)
+        self.assertIn(f"{path}:2: use kiana-json instead of serde_json::to_vec", errors)
+        self.assertIn(f"{path}:3: use kiana-json instead of serde_json::to_vec_pretty", errors)
+        self.assertIn(f"{path}:4: use kiana-json instead of serde_json::to_writer", errors)
+        self.assertIn(f"{path}:5: use kiana-json instead of serde_json::to_writer_pretty", errors)
+        self.assertIn(f"{path}:6: use kiana-json instead of serde_json::to_vec", errors)
+        self.assertNotIn(f"{path}:7:", errors)
+        self.assertNotIn(f"{path}:8:", errors)
+        self.assertNotIn(f"{path}:13:", errors)
+        self.assertNotIn(f"{path}:14:", errors)
+
+    def test_docs_accepts_current_totals_and_historical_snapshots(self):
+        self.write_workspace("example", "runner")
+        self.write_member("example")
+        self.write_member("runner", '[[bin]]\nname = "other"\npath = "src/other.rs"\n')
+        self.write("crates/runner/src/main.rs", "fn main() {}\n")
+        self.write("crates/runner/src/other.rs", "fn main() {}\n")
+        self.write_docs(
+            {
+                "README.md": "现在有 2 个 crate 和 2 个可执行目标。\n",
+                "docs/START_HERE.md": (
+                    "骨架期为 30 个 crate。\n"
+                    "2026-10-01 有 32 个 crate。\n"
+                    "2026-11-01 有 35 个 crate。\n"
+                    "统计时点有 36 个 crate。\n"
+                    "历史记录有 5 个二进制目标。\n"
+                ),
+            }
+        )
+
+        self.check("docs")
+
+    def test_docs_rejects_stale_crate_and_executable_counts(self):
+        self.write_workspace("example")
+        self.write_member("example", library=False)
+        self.write("crates/example/src/main.rs", "fn main() {}\n")
+        self.write_docs(
+            {
+                "README.md": "现在有 36 个 crate。\n",
+                "docs/GLOSSARY.md": "现在有 5 个二进制目标。\n",
+            }
+        )
+
+        errors = self.check("docs", violations=True)
+
+        self.assertIn("README.md", errors)
+        self.assertIn("36", errors)
+        self.assertIn("docs/GLOSSARY.md", errors)
+        self.assertIn("5", errors)
+
+    def test_hygiene_rejects_nested_dirty_directories_and_empty_skeletons(self):
+        dirty_directories = (".git", ".aws", ".codex", ".agents")
+        for name in dirty_directories:
+            (self.root / "docs" / "nested" / name).mkdir(parents=True)
+        todo_path = "crates/example/src/todo.rs"
+        docs_path = "crates/example/src/docs_only.rs"
+        self.write(todo_path, "// TODO: 按 TS 源补齐\n")
+        self.write(docs_path, "//! 占位说明\n\n//! 等待实现\n")
+
+        errors = self.check("hygiene", violations=True)
+
+        for name in dirty_directories:
+            self.assertIn(f"docs/nested/{name}", errors)
+        self.assertIn(todo_path, errors)
+        self.assertIn(docs_path, errors)
+
+    def test_hygiene_allows_real_source_and_regular_files(self):
+        self.write("docs/nested/.git", "gitdir: reference\n")
+        self.write("crates/example/src/lib.rs", "//! 模块说明\n\npub fn run() {}\n")
+
+        self.check("hygiene")
+
+    def test_default_runs_every_check(self):
+        self.write_workspace("example")
+        self.write_member("example")
+        self.write_docs()
+
+        report = json.loads(self.run_guard("--json").stdout)
+
+        self.assertTrue(report["ok"])
+        self.assertEqual(set(report["checks"]), {"ratchet", "dag", "serde", "docs", "hygiene"})
+
+    def test_standalone_test_submodule_has_zero_production_lines(self):
+        path = "crates/example/src/parser/tests.rs"
+        self.write(path, "".join(f"#[test]\nfn case_{index}() {{}}\n" for index in range(301)))
+
+        options = ("--check-ratchet", "--json")
+        check = json.loads(self.run_guard(*options).stdout)["checks"]["ratchet"]
+        self.assertEqual(check["scanned_files"], 1)
+        self.assertTrue(check["ok"])
+
+        self.write(
+            BASELINE_PATH,
+            json.dumps(
+                {path: {"max_prod_lines": 0, "max_fn_lines": 120, "max_inline_test_lines": 150}}
+            ),
+        )
+        self.check("ratchet")
+
+    def test_inline_tests_in_ordinary_module_still_have_150_line_limit(self):
+        path = "crates/example/src/foo.rs"
+        test_line = "    const _: u32 = 0;\n"
+        source = "fn run() {}\n#[cfg(test)]\nmod tests {\n" + test_line * 147
+        self.write(path, source + "}\n")
+        self.check("ratchet")
+
+        self.write(path, source + test_line + "}\n")
+        errors = self.check("ratchet", violations=True)
+        self.assertEqual(errors, f"{path}: inline_test_lines 151 exceeds limit 150")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 私下报告安全漏洞
+    url: https://github.com/shirosoralumie648/kiana/security/policy
+    about: 请按 SECURITY.md 的说明使用 GitHub Security Advisories 私有渠道提交漏洞报告。
