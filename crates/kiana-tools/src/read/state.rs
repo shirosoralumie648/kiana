@@ -478,3 +478,20 @@ fn metadata_with_identity(path: &Path) -> std::io::Result<(std::fs::Metadata, (u
         ),
     ))
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::metadata_with_identity;
+
+    #[test]
+    fn windows_identity_matches_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::write(&first, "data").unwrap();
+        std::fs::hard_link(&first, &second).unwrap();
+        let (_, identity) = metadata_with_identity(&first).unwrap();
+        assert_ne!(identity.1, 0);
+        assert_eq!(identity, metadata_with_identity(&second).unwrap().1);
+    }
+}

@@ -3,7 +3,7 @@
 //! 依赖宿主环境的测试（bubblewrap）在不可用时显式跳过并打印原因；策略/relay/路径
 //! 门禁是纯逻辑，不依赖内核特性。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -33,6 +33,22 @@ fn workspace_policy(roots: Vec<PathBuf>) -> ExecutionPolicy {
 
 fn write_paths(paths: &[PathBuf]) -> ToolInput<'_> {
     ToolInput::FileWrite { paths }
+}
+
+#[test]
+fn resolve_write_target_returns_the_resolved_path_and_checks_the_tool() {
+    let workspace = tempdir("kiana-policy-resolve-");
+    let root = workspace.path().canonicalize().unwrap();
+    let policy = ExecutionPolicy::new(SandboxPolicy::danger_full_access(), workspace.path());
+    let path = Path::new("sub/../file.txt");
+    let resolved = policy
+        .resolve_write_target("write", path)
+        .expect("danger-full-access allows writes");
+    assert_eq!(resolved, root.join("file.txt"));
+    let denial = policy
+        .resolve_write_target("bash", path)
+        .expect_err("bash is not a write tool");
+    assert_eq!(denial.code, "UNKNOWN_TOOL");
 }
 
 #[test]
@@ -480,8 +496,14 @@ async fn unavailable_bubblewrap_is_backend_unavailable_or_explicitly_skipped() {
             eprintln!("skipping bubblewrap-unavailable test: backend is available on this host");
         }
         Err(error) => {
+            #[cfg(target_os = "linux")]
             assert!(
                 matches!(error, SandboxError::Unavailable { .. }),
+                "{error:?}"
+            );
+            #[cfg(not(target_os = "linux"))]
+            assert!(
+                matches!(error, SandboxError::Unsupported("linux-bubblewrap")),
                 "{error:?}"
             );
             let status = ExecutionStatus::from_sandbox_error(&error);

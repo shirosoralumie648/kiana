@@ -44,7 +44,7 @@ fn create_model(provider: &str, base_url: &str) -> Model {
 
 async fn capture_options(
     model: Model,
-    telemetry_enabled: Option<bool>,
+    telemetry_enabled: bool,
     session_id: Option<String>,
 ) -> CapturedOptions {
     run(async move {
@@ -58,9 +58,7 @@ async fn capture_options(
         let agent_dir = agent_dir.to_string_lossy().into_owned();
 
         let settings_manager = SettingsManager::in_memory(Default::default());
-        if telemetry_enabled == Some(false) {
-            settings_manager.set_enable_install_telemetry(false);
-        }
+        settings_manager.set_enable_install_telemetry(telemetry_enabled);
         let loader = empty_loader(&cwd, &agent_dir, &settings_manager).await;
         let auth_storage = AuthStorage::in_memory(auth_data_from_value(json!({
             model.provider.clone(): { "type": "api_key", "key": "test-api-key" }
@@ -148,7 +146,7 @@ async fn identifies_kiana_with_a_detailed_user_agent_and_attribution_as_a_cli_ag
     }
     let options = capture_options(
         create_model("openrouter", "https://openrouter.ai/api/v1"),
-        None,
+        true,
         None,
     )
     .await;
@@ -206,7 +204,7 @@ async fn turns_attribution_off_when_telemetry_is_disabled() {
     }
     let options = capture_options(
         create_model("nvidia", "https://integrate.api.nvidia.com/v1"),
-        Some(false),
+        false,
         None,
     )
     .await;
@@ -239,7 +237,7 @@ async fn turns_attribution_off_with_kiana_telemetry_zero() {
     }
     let options = capture_options(
         create_model("openrouter", "https://openrouter.ai/api/v1"),
-        None,
+        true,
         None,
     )
     .await;

@@ -73,26 +73,23 @@ async fn exceptions_are_separate_explicit_launches_with_exact_argv() {
     use std::path::Path;
 
     let cwd = tempfile::tempdir().unwrap();
+    let program = "/bin/sh";
+    let approved = ["-c".into(), "exit 0".into()];
     let config = SandboxToml::parse(
-        r#"sandbox.excluded = [["/bin/true", "approved"]]"#,
+        r#"sandbox.excluded = [["/bin/sh", "-c", "exit 0"]]"#,
         cwd.path(),
     )
     .unwrap();
     let rules = config.excluded();
-    assert!(rules[0].matches(Path::new("/bin/true"), &["approved".into()]));
-    assert!(!rules[0].matches(Path::new("/bin/true"), &["anything".into()]));
+    assert!(rules[0].matches(Path::new(program), &approved));
+    assert!(!rules[0].matches(Path::new(program), &["-c".into(), "exit 1".into()]));
     assert!(
         config
-            .spawn_approved_exception(cwd.path(), "/bin/true", &[], &Default::default())
+            .spawn_approved_exception(cwd.path(), program, &[], &Default::default())
             .is_err()
     );
     let mut child = config
-        .spawn_approved_exception(
-            cwd.path(),
-            "/bin/true",
-            &["approved".into()],
-            &Default::default(),
-        )
+        .spawn_approved_exception(cwd.path(), program, &approved, &Default::default())
         .unwrap();
     assert!(child.child_mut().wait().await.unwrap().success());
 }

@@ -27,9 +27,7 @@ use kiana_ai::types::{
     UserRole,
 };
 use serde_json::{Value, json};
-#[cfg(unix)]
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::server::{

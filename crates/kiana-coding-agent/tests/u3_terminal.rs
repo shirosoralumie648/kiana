@@ -137,7 +137,7 @@ fn terminal_color_width_and_palette_matrix() {
             );
         }
         terminal.output.clear();
-        terminal.send("\x0b");
+        terminal.send("\x1bk"); // Legacy Alt+K.
         terminal.wait_for_text("Command palette");
         terminal.output.clear();
         terminal.send("\x1b");

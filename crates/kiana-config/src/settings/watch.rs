@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -20,6 +19,13 @@ use super::layers::{ConfigLayerSource, ConfigLayers, ConfigPaths, MergedConfig};
 use super::managed_files;
 use super::storage::write_settings_atomic;
 use crate::logging::timestamp_now;
+
+mod internal_writes;
+use internal_writes::SuppressedWrite;
+pub(super) use internal_writes::replace_with_internal_mark;
+pub use internal_writes::{
+    InternalWrites, armed_internal_writes, global_internal_writes, mark_internal_write,
+};
 
 pub const DEBOUNCE_MS: u64 = 250;
 pub const DELETION_GRACE_MS: u64 = 1700;
@@ -141,76 +147,10 @@ impl Debouncer {
     }
 }
 
-struct InternalWrite {
-    at: Instant,
-    absolute: PathBuf,
-}
-
-#[derive(Default)]
-pub struct InternalWrites {
-    armed: Mutex<HashMap<PathBuf, InternalWrite>>,
-}
-
-impl InternalWrites {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn mark(&self, path: &Path) {
-        let (resolved, absolute) = path_forms(path);
-        let now = Instant::now();
-        let mut armed = self.unexpired(now);
-        // 两种路径形式合并为一条记录；重新标记同一路径对时只刷新它。
-        armed.retain(|key, write| !matches_write_path(key, write, &resolved, &absolute));
-        armed.insert(resolved, InternalWrite { at: now, absolute });
-    }
-
-    pub fn consume(&self, path: &Path) -> bool {
-        let (resolved, absolute) = path_forms(path);
-        let mut armed = self.unexpired(Instant::now());
-        let previous_len = armed.len();
-        armed.retain(|key, write| !matches_write_path(key, write, &resolved, &absolute));
-        armed.len() != previous_len
-    }
-
-    pub fn armed_len(&self) -> usize {
-        self.unexpired(Instant::now()).len()
-    }
-
-    fn unexpired(&self, now: Instant) -> MutexGuard<'_, HashMap<PathBuf, InternalWrite>> {
-        let mut armed = self
-            .armed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let window = Duration::from_millis(INTERNAL_WRITE_WINDOW_MS);
-        armed.retain(|_, write| now.duration_since(write.at) <= window);
-        armed
-    }
-}
-
-fn matches_write_path(key: &Path, write: &InternalWrite, resolved: &Path, absolute: &Path) -> bool {
-    [key, write.absolute.as_path()]
-        .iter()
-        .any(|&candidate| candidate == resolved || candidate == absolute)
-}
-
 fn path_forms(path: &Path) -> (PathBuf, PathBuf) {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| absolute.clone());
     (resolved, absolute)
-}
-
-pub fn global_internal_writes() -> &'static InternalWrites {
-    static INTERNAL_WRITES: OnceLock<InternalWrites> = OnceLock::new();
-    INTERNAL_WRITES.get_or_init(InternalWrites::new)
-}
-
-pub fn mark_internal_write(path: &Path) {
-    global_internal_writes().mark(path);
-}
-
-pub fn armed_internal_writes() -> usize {
-    global_internal_writes().armed_len()
 }
 
 struct RawEvent {
@@ -254,6 +194,7 @@ pub struct SettingsWatcher {
     raw_tx: UnboundedSender<RawEvent>,
     raw_rx: UnboundedReceiver<RawEvent>,
     debouncer: Debouncer,
+    suppressed: HashMap<PathBuf, SuppressedWrite>,
     last_keys: BTreeMap<String, String>,
     started_at: String,
 }
@@ -294,7 +235,6 @@ impl SettingsWatcher {
         }
         let (raw_tx, raw_rx) = mpsc::unbounded_channel();
         let started_at = timestamp_now();
-        let merged = load_merged(cwd, paths);
         let mut watcher = Self {
             cwd: cwd.to_path_buf(),
             agent_dir: agent_dir.to_path_buf(),
@@ -307,7 +247,8 @@ impl SettingsWatcher {
             raw_tx,
             raw_rx,
             debouncer: Debouncer::new(),
-            last_keys: merged_keys(merged.as_ref()),
+            suppressed: HashMap::new(),
+            last_keys: merged_keys(load_merged(cwd, paths).as_ref()),
             started_at,
         };
         watcher.refresh_heartbeat(&watcher.started_at);
@@ -325,7 +266,11 @@ impl SettingsWatcher {
                 _ = cancel.cancelled() => return,
                 Some(raw) = self.raw_rx.recv() => self.on_raw_event(raw),
                 _ = poll.tick() => {
-                    for event in self.debouncer.poll(Instant::now()) {
+                    let mut ready = self.debouncer.poll(Instant::now()).into_iter().peekable();
+                    while let Some(event) = ready.next() {
+                        if self.suppress_internal_event(&event.path, ready.peek().is_none()) {
+                            continue;
+                        }
                         let change = self.reload(event);
                         if sink.send(change).is_err() {
                             return;
@@ -385,7 +330,7 @@ impl SettingsWatcher {
             return;
         };
         let path = event.dir.join(filename);
-        if self.watched_file(&path).is_none() || global_internal_writes().consume(&path) {
+        if self.watched_file(&path).is_none() || self.suppress_internal_event(&path, true) {
             return;
         }
         if self.dropin_dirs.contains_key(&path) {
@@ -398,6 +343,32 @@ impl SettingsWatcher {
             }
             WatchEventType::Rename | WatchEventType::Change => self.debouncer.on_remove(now, path),
         }
+    }
+
+    fn suppress_internal_event(&mut self, path: &Path, no_other_ready_events: bool) -> bool {
+        if let Some(write) = global_internal_writes().consume_for_event(path) {
+            // A pending event for another file must still diff against the previous baseline.
+            let refresh_baseline = no_other_ready_events
+                && self.debouncer.pending.keys().all(|pending| pending == path);
+            let merged = refresh_baseline.then(|| load_merged(&self.cwd, &self.paths));
+            if write.is_current(path) {
+                if let Some(merged) = merged {
+                    self.last_keys = merged_keys(merged.as_ref());
+                }
+                self.suppressed.insert(path.to_path_buf(), write);
+                self.debouncer.pending.remove(path);
+                return true;
+            }
+        }
+        // Backends may send several notifications for one replacement, even in different batches.
+        // The mark is consumed once, and only repeats for that same file revision are ignored.
+        if let Some(write) = self.suppressed.get(path) {
+            if write.is_current(path) {
+                return true;
+            }
+            self.suppressed.remove(path);
+        }
+        false
     }
 
     fn watched_file(&self, path: &Path) -> Option<WatchedFile> {
@@ -618,3 +589,5 @@ fn pid_is_alive(pid: u64) -> bool {
 fn pid_is_alive(_pid: u64) -> bool {
     true
 }
+
+mod tests;

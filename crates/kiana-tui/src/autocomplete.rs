@@ -2054,7 +2054,7 @@ pub fn resolve_fd_path() -> Option<String> {
 mod tests {
     use super::*;
 
-    const EXPECTED_ENV_CASE: &str = "KIANA_AUTOCOMPLETE_TEST_EXPECTED";
+    const EXPECTED_ENV_CASE: &str = "KIANA_TEST_AUTOCOMPLETE_EXPECTED";
 
     /// Runs one assertion case with an isolated locale or home directory.
     fn run_env_case(test: &str, expected: &str, overrides: &[(&str, Option<&str>)]) {

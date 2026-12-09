@@ -5,11 +5,16 @@
 //! 调用路径。环境变量是进程级的，因此本文件的测试用 [`ENV_LOCK`] 串行化。
 
 use std::cell::RefCell;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+#[cfg(unix)]
+use std::sync::MutexGuard;
+use std::sync::{Mutex, OnceLock};
 
 use kiana_config::settings::schema::SessionShareDestination;
 use kiana_interactive::session_share::{
@@ -20,9 +25,9 @@ use kiana_tui::theme::init_theme;
 use kiana_tui::tui::Tui;
 use serde_json::json;
 
-use crate::common::{
-    FakeTui, FauxSessionOptions, faux_session, lock, run_local, shared, user_msg, yield_tasks,
-};
+use crate::common::{FakeTui, FauxSessionOptions, faux_session, run_local, shared, user_msg};
+#[cfg(unix)]
+use crate::common::{lock, yield_tasks};
 
 mod common;
 
@@ -34,6 +39,7 @@ fn theme() {
 }
 
 /// 假 `gh`：`auth status` 成功；`gist create` 记录参数与上传文件并回显递增的 gist URL。
+#[cfg(unix)]
 struct FakeGh {
     /// 每次 `gist create` 追加写入的上传日志。
     log: PathBuf,
@@ -45,6 +51,7 @@ struct FakeGh {
     _guard: MutexGuard<'static, ()>,
 }
 
+#[cfg(unix)]
 impl Drop for FakeGh {
     fn drop(&mut self) {
         unsafe {
@@ -60,6 +67,7 @@ impl Drop for FakeGh {
     }
 }
 
+#[cfg(unix)]
 impl FakeGh {
     fn install() -> Self {
         Self::install_with(false)
@@ -184,6 +192,7 @@ fn settings(destination: &str) -> kiana_config::settings::schema::Settings {
 }
 
 /// 取出 HTML 里 `<script id="session-data">` 的 base64 内容。
+#[cfg(unix)]
 fn session_data(html: &str) -> &str {
     let Some(index) = html.find("id=\"session-data\"") else {
         return "";
@@ -234,6 +243,7 @@ fn harness(
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn keeps_concurrent_session_exports_isolated() {
     theme();
@@ -323,6 +333,7 @@ async fn keeps_concurrent_session_exports_isolated() {
     .await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn forces_gist_sharing_without_checking_radius_authentication() {
     theme();
@@ -557,6 +568,7 @@ async fn rejects_when_the_temp_directory_cannot_be_created() {
 }
 
 /// `gh auth status` 成功后二进制消失：Node 的 spawn 错误文案是 `spawn gh ENOENT`。
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn reports_node_style_spawn_errors_for_the_gist_upload() {
     theme();

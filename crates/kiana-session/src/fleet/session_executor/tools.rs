@@ -290,7 +290,20 @@ fn scoped_policy(
     writable: Vec<PathBuf>,
 ) -> SandboxPolicy {
     let parent_policy = policy.policy();
-    let unreadable = remap_unreadable_paths(policy, source, root);
+    let canonical_source = (source != root)
+        .then(|| std::fs::canonicalize(source).ok())
+        .flatten();
+    let inherit_unreadable = |scoped: SandboxPolicy| {
+        scoped.with_inherited_unreadable_paths(parent_policy, |path| {
+            remap_unreadable_path(
+                path,
+                policy.cwd(),
+                source,
+                canonical_source.as_deref(),
+                root,
+            )
+        })
+    };
     let writable = match parent_policy.label() {
         "workspace-write" => {
             intersect_writable_roots(parent_policy.writable_roots(), &writable, source, root)
@@ -305,7 +318,7 @@ fn scoped_policy(
         _ => Vec::new(),
     };
     if writable.is_empty() {
-        return SandboxPolicy::read_only().with_unreadable_paths(unreadable);
+        return inherit_unreadable(SandboxPolicy::read_only());
     }
     let mut protected = default_protected_subpaths(root);
     protected.extend(
@@ -331,51 +344,37 @@ fn scoped_policy(
         protected.extend(default_protected_subpaths(root));
     }
     // Read-only mounts and unreadable paths are mandatory for fleet shells.
-    SandboxPolicy::workspace_write_with_roots(writable)
-        .with_read_only_subpaths(protected)
-        .with_unreadable_paths(unreadable)
+    inherit_unreadable(
+        SandboxPolicy::workspace_write_with_roots(writable).with_read_only_subpaths(protected),
+    )
 }
 
-fn remap_unreadable_paths(policy: &ExecutionPolicy, source: &Path, root: &Path) -> Vec<PathBuf> {
-    let mut unreadable = policy.policy().unreadable_paths();
+fn remap_unreadable_path(
+    path: &Path,
+    cwd: &Path,
+    source: &Path,
+    canonical_source: Option<&Path>,
+    root: &Path,
+) -> Vec<PathBuf> {
     if source == root {
-        return unreadable;
+        return Vec::new();
     }
-    let canonical_source = std::fs::canonicalize(source).ok();
     let mut remapped = Vec::new();
-    for path in &unreadable {
-        let absolute = if path.is_absolute() {
-            path.clone()
-        } else {
-            policy.cwd().join(path)
-        };
-        let canonical_path = std::fs::canonicalize(&absolute).ok();
-        for candidate in [Some(&absolute), canonical_path.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            for base in [Some(source), canonical_source.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                let mapped = if let Ok(relative) = candidate.strip_prefix(base) {
-                    Some(root.join(relative))
-                } else if base.starts_with(candidate) {
-                    Some(root.to_path_buf())
-                } else {
-                    None
-                };
-                if let Some(mapped) = mapped
-                    && !unreadable.contains(&mapped)
-                    && !remapped.contains(&mapped)
-                {
-                    remapped.push(mapped);
-                }
+    let absolute = cwd.join(path);
+    let canonical_path = std::fs::canonicalize(&absolute).ok();
+    for candidate in [Some(&absolute), canonical_path.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for base in [Some(source), canonical_source].into_iter().flatten() {
+            if let Ok(relative) = candidate.strip_prefix(base) {
+                remapped.push(root.join(relative));
+            } else if base.starts_with(candidate) {
+                remapped.push(root.to_path_buf());
             }
         }
     }
-    unreadable.extend(remapped);
-    unreadable
+    remapped
 }
 
 fn intersect_writable_roots(

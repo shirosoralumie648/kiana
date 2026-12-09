@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -481,12 +483,14 @@ fn always_on_denies_present() {
     #[cfg(target_os = "macos")]
     assert_eq!(DARWIN_TIOCSTI, libc::TIOCSTI);
 
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_policy = SandboxPolicy::workspace_write(workspace.path().canonicalize().unwrap());
     let ioctl_deny = format!("(deny file-ioctl (ioctl-command {DARWIN_TIOCSTI}))");
     for policy in [
         SandboxPolicy::read_only(),
         SandboxPolicy::read_only_with_network(),
-        workspace_policy(),
-        workspace_policy().with_network_access(true),
+        workspace_policy.clone(),
+        workspace_policy.with_network_access(true),
         SandboxPolicy::danger_full_access(),
     ] {
         for opts in [

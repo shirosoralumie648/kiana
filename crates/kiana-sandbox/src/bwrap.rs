@@ -1,13 +1,13 @@
 //! bubblewrap 后端：参数构造与可用性探测。
 
-use std::io::ErrorKind;
 use std::os::fd::RawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::{SandboxError, SandboxPolicy};
 
 mod probe;
 pub(crate) mod proxy_transport;
+mod unreadable;
 mod wsl;
 
 pub use probe::trusted_executable;
@@ -51,7 +51,7 @@ pub fn build_args_with_wsl(
     }
 
     let mut output = filesystem_args(policy, cwd)?;
-    mask_unreadable(&mut output, policy, cwd, wsl)?;
+    unreadable::mask_unreadable(&mut output, policy, cwd, wsl)?;
     for flag in ["--unshare-user", "--unshare-pid", "--unshare-ipc"] {
         push(&mut output, flag);
     }
@@ -169,74 +169,6 @@ fn filesystem_args(policy: &SandboxPolicy, cwd: &Path) -> Result<Vec<String>, Sa
     Ok(output)
 }
 
-fn mask_unreadable(
-    output: &mut Vec<String>,
-    policy: &SandboxPolicy,
-    cwd: &Path,
-    wsl: WslVersion,
-) -> Result<(), SandboxError> {
-    let paths =
-        policy
-            .unreadable_path_variants(cwd)
-            .map_err(|error| SandboxError::Unavailable {
-                policy: policy.label(),
-                reason: format!("could not resolve unreadable sandbox paths: {error}"),
-            })?;
-    let mut targets = Vec::new();
-    for path in paths {
-        match path.canonicalize() {
-            Ok(resolved) => targets.push((resolved, false)),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(mask_error(policy, &path, error)),
-        }
-    }
-    if wsl == WslVersion::Wsl2 {
-        targets.extend(WSL_PROTECTED_PATHS.map(|path| (PathBuf::from(path), true)));
-    }
-    targets.sort_unstable_by(|(left, _), (right, _)| {
-        left.components()
-            .count()
-            .cmp(&right.components().count())
-            .then_with(|| left.cmp(right))
-    });
-    let mut masked = Vec::<PathBuf>::new();
-    for (path, wsl_directory) in targets {
-        if masked.iter().any(|parent| path.starts_with(parent)) {
-            continue;
-        }
-        let is_directory = match path.metadata() {
-            Ok(metadata) => metadata.is_dir(),
-            Err(error) if error.kind() == ErrorKind::NotFound && wsl_directory => true,
-            Err(error) => return Err(mask_error(policy, &path, error)),
-        };
-        let target = path_string(&path)?;
-        if is_directory {
-            output.extend(
-                [
-                    "--perms",
-                    "000",
-                    "--tmpfs",
-                    &target,
-                    "--remount-ro",
-                    &target,
-                ]
-                .map(String::from),
-            );
-        } else {
-            output.extend(["--ro-bind", "/dev/null", &target].map(String::from));
-        }
-        masked.push(path);
-    }
-    Ok(())
-}
-
-fn mask_error(policy: &SandboxPolicy, path: &Path, error: std::io::Error) -> SandboxError {
-    SandboxError::Unavailable {
-        policy: policy.label(),
-        reason: format!("could not mask unreadable path {}: {error}", path.display()),
-    }
-}
-
 fn push(output: &mut Vec<String>, value: &str) {
     output.push(value.to_string());
 }
@@ -249,6 +181,8 @@ fn path_string(path: &Path) -> Result<String, SandboxError> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     pub(super) fn args_for(policy: &SandboxPolicy, cwd: &Path) -> Vec<String> {

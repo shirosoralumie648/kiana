@@ -96,12 +96,13 @@ fn summaries_show_read_write_denials_network_and_the_effective_backend() {
 
     let degraded = manager(SandboxBackend::Auto, linux_probe(false, true)).summary();
     assert!(degraded.degraded);
+    let protected = Path::new(WORKSPACE).join(".git");
     assert!(
         degraded
             .landlock_degradation_warning
             .as_deref()
             .unwrap()
-            .contains("/workspace/.git")
+            .contains(protected.to_str().unwrap())
     );
     assert_eq!(degraded.backend, Some(SandboxType::LinuxLandlock));
     assert_eq!(degraded.available, Some(true));

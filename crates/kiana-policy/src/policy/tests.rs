@@ -447,6 +447,7 @@ fn cli_path_rules_with_spaces_stay_paths() {
     assert!(matches!(rule, PermissionRule::CommandPrefix { .. }));
 }
 
+#[cfg(unix)]
 #[test]
 fn deny_path_rule_resolves_symlink_targets() {
     let workspace = tempfile::TempDir::new().expect("workspace");

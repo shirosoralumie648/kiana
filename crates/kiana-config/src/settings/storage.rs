@@ -35,9 +35,10 @@ use std::sync::Mutex;
 use kiana_core::config::CONFIG_DIR_NAME;
 use kiana_core::paths::{PathInputOptions, resolve_path};
 
-use crate::atomic_file::{AtomicWriteMode, acquire_lock_sync_with_retry, replace_atomic};
+use crate::atomic_file::{AtomicWriteMode, acquire_lock_sync_with_retry};
 use crate::auth::lock::node_io_error_parts;
 use crate::settings::SettingsScope;
+use crate::settings::watch::replace_with_internal_mark;
 
 /// 存储层的错误（任意 `Error`；`Display` 是 Node 风格的错误文案）。
 ///
@@ -549,7 +550,6 @@ pub(super) fn write_settings_atomic_before_rename<E: From<io::Error>>(
     contents: &[u8],
     before_rename: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
-    super::watch::mark_internal_write(path);
     settings_write_permissions(path, false)?;
     let mode = if path
         .file_name()
@@ -559,9 +559,7 @@ pub(super) fn write_settings_atomic_before_rename<E: From<io::Error>>(
     } else {
         AtomicWriteMode::PreserveOrPrivate
     };
-    if let Err(error) = replace_atomic(path, contents, mode, before_rename, |_, error| {
-        E::from(error)
-    })? {
+    if let Err(error) = replace_with_internal_mark(path, contents, mode, before_rename)? {
         // 文件已替换。继续发布设置状态和审计，避免误走重命名前的失败流程。
         crate::logging::log(
             crate::logging::LogLevel::Warn,

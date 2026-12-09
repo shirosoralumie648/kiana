@@ -407,6 +407,7 @@ async fn import_maps_copyfile_failures_to_node_error_text() {
     .await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn import_preserves_the_source_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -462,6 +463,7 @@ async fn import_preserves_the_source_file_permissions() {
     .await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn import_maps_mkdir_failures_to_node_error_text() {
     use std::os::unix::fs::PermissionsExt;

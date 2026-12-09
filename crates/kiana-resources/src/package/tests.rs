@@ -4,7 +4,7 @@ use super::is_offline_mode_enabled;
 
 #[test]
 fn offline_flag_parsing_matches_ts() {
-    const CHILD_EXPECTED: &str = "KIANA_RESOURCES_OFFLINE_TEST_EXPECTED";
+    const CHILD_EXPECTED: &str = "KIANA_TEST_RESOURCES_OFFLINE_EXPECTED";
     if let Ok(expected) = env::var(CHILD_EXPECTED) {
         assert_eq!(
             is_offline_mode_enabled(),

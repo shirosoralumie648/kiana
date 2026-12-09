@@ -1116,6 +1116,50 @@
           "type": "array",
           "items": {}
         },
+        "authorization": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "cedar": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "managedForbids": {
+                  "type": "string"
+                },
+                "managedForbidsFile": {
+                  "type": "string"
+                },
+                "policy": {
+                  "type": "string"
+                },
+                "policyFile": {
+                  "type": "string"
+                }
+              }
+            },
+            "oap": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "passport": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "passportFile": {
+                  "type": "string"
+                },
+                "trustedIssuers": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            },
+            "principal": {
+              "type": "string"
+            }
+          }
+        },
         "defaultMode": {
           "type": "string",
           "enum": [
@@ -1939,6 +1983,9 @@
           "type": "object",
           "additionalProperties": true,
           "properties": {
+            "diagnosticsOnEdit": {
+              "type": "boolean"
+            },
             "servers": {
               "type": "object",
               "additionalProperties": {

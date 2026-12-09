@@ -326,6 +326,7 @@ async fn does_not_partially_apply_edits_when_one_fails() {
     assert_eq!(read(&file), original);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unreadable_preview_reports_eacces() {
     let temp = TempDir::new().expect("temp");
@@ -359,15 +360,17 @@ async fn readonly_file_reports_eacces() {
     let temp = TempDir::new().expect("temp");
     let file = temp.path().join("edit-readonly.txt");
     write(&file, "hello\n");
-    let mut permissions = fs::metadata(&file).expect("metadata").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o444);
-    fs::set_permissions(&file, permissions).expect("chmod");
+    let original_permissions = fs::metadata(&file).expect("metadata").permissions();
+    let mut readonly_permissions = original_permissions.clone();
+    readonly_permissions.set_readonly(true);
+    fs::set_permissions(&file, readonly_permissions).expect("set read-only permissions");
     if fs::OpenOptions::new().write(true).open(&file).is_ok() {
+        fs::set_permissions(&file, original_permissions).expect("restore permissions");
         return;
     }
-    let error = edit(temp.path(), &file, vec![replace("hello", "world")])
-        .await
-        .expect_err("eacces");
+    let result = edit(temp.path(), &file, vec![replace("hello", "world")]).await;
+    fs::set_permissions(&file, original_permissions).expect("restore permissions");
+    let error = result.expect_err("eacces");
     assert_eq!(
         error.message,
         format!(

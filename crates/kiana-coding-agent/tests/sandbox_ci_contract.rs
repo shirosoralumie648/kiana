@@ -32,7 +32,7 @@ fn ci_sandbox_gate_workflow_runs_sandbox_tests() {
         );
     }
     for expected in [
-        "runs-on: macos-14",
+        "runs-on: macos-15",
         &format!("run: {live}"),
         &format!("run: cargo nextest run {crates}"),
     ] {

@@ -1,5 +1,7 @@
 //! TS: `test/suite/regressions/7497-session-discovery-symlink.test.ts`（3 例）。
 
+#![cfg(unix)]
+
 mod common;
 
 use std::sync::{Mutex, MutexGuard, OnceLock};

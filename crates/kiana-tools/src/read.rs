@@ -1893,17 +1893,4 @@ mod file_safety_tests {
         assert!(write_file_bytes(&alias, b"new").await.is_err());
         assert_eq!(std::fs::read(original).unwrap(), b"old");
     }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_identity_matches_hardlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first");
-        let second = dir.path().join("second");
-        std::fs::write(&first, "data").unwrap();
-        std::fs::hard_link(&first, &second).unwrap();
-        let (_, identity) = metadata_with_identity(&first).unwrap();
-        assert_ne!(identity.1, 0);
-        assert_eq!(identity, metadata_with_identity(&second).unwrap().1);
-    }
 }

@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::SandboxPolicy;
 use crate::execution_policy::{
-    SandboxDenial, normalize_lexical, path_is_within, resolve_real_path,
+    SandboxDenial, normalize_lexical, path_is_within, resolve_ambient_path, resolve_real_path,
 };
 
 const HOME_CREDENTIALS: &[&str] = &[
@@ -176,9 +177,23 @@ fn account_home() -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn path_variants(paths: Vec<PathBuf>, cwd: &Path) -> io::Result<Vec<PathBuf>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathSource {
+    Ambient,
+    Explicit,
+}
+
+pub(crate) fn path_variants(
+    paths: impl IntoIterator<Item = PathBuf>,
+    cwd: &Path,
+    source: PathSource,
+) -> io::Result<BTreeSet<PathBuf>> {
     let cwd = std::path::absolute(cwd)?;
     let mut variants = BTreeSet::new();
+    let resolve = match source {
+        PathSource::Ambient => resolve_ambient_path,
+        PathSource::Explicit => resolve_real_path,
+    };
     for path in paths {
         let path = if path.is_absolute() {
             path
@@ -186,18 +201,18 @@ pub(crate) fn path_variants(paths: Vec<PathBuf>, cwd: &Path) -> io::Result<Vec<P
             cwd.join(path)
         };
         variants.insert(normalize_lexical(&path));
-        variants.insert(resolve_real_path(&path).map_err(|error| {
+        variants.insert(resolve(&path).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("cannot resolve {}: {error}", path.display()),
             )
         })?);
     }
-    Ok(variants.into_iter().collect())
+    Ok(variants)
 }
 
 pub(super) fn check_read_paths(
-    protected: Vec<PathBuf>,
+    policy: &SandboxPolicy,
     cwd: &Path,
     paths: &[PathBuf],
     protect_credential_filenames: bool,
@@ -206,9 +221,13 @@ pub(super) fn check_read_paths(
         code: "PATH_UNRESOLVED",
         reason: error.to_string(),
     };
-    let protected = path_variants(protected, cwd).map_err(deny_unresolved)?;
+    let protected = policy
+        .unreadable_path_variants(cwd)
+        .map_err(deny_unresolved)?;
     let case_insensitive = cfg!(any(windows, target_os = "macos"));
-    for path in path_variants(paths.to_vec(), cwd).map_err(deny_unresolved)? {
+    for path in
+        path_variants(paths.iter().cloned(), cwd, PathSource::Explicit).map_err(deny_unresolved)?
+    {
         if (protect_credential_filenames && credential_filename(&path))
             || protected
                 .iter()
@@ -233,3 +252,7 @@ fn credential_filename(path: &Path) -> bool {
             suffix.eq_ignore_ascii_case(b".pem") || suffix.eq_ignore_ascii_case(b".key")
         })
 }
+
+#[cfg(all(test, unix))]
+#[path = "unreadable/tests.rs"]
+mod tests;

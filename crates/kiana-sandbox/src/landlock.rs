@@ -162,8 +162,14 @@ impl LandlockRuleset {
             .unreadable_path_variants(cwd)
             .map_err(SandboxError::Landlock)?;
         if let Some(home) = launch_home {
-            let paths = unreadable::home_credential_paths(home).collect();
-            denied.extend(unreadable::path_variants(paths, cwd).map_err(SandboxError::Landlock)?);
+            denied.extend(
+                unreadable::path_variants(
+                    unreadable::home_credential_paths(home),
+                    cwd,
+                    unreadable::PathSource::Ambient,
+                )
+                .map_err(SandboxError::Landlock)?,
+            );
         }
         if let Some(path) = scratch
             && denied

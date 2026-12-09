@@ -3569,7 +3569,7 @@ mod tests {
     /// 回归：`initTheme(name, true)` 打开 watcher，文件变化经 100 ms 去抖后重载并通知。
     #[test]
     fn watcher_hot_reloads_a_custom_theme_file() {
-        const CHILD_DIR: &str = "KIANA_THEME_WATCHER_TEST_DIR";
+        const CHILD_DIR: &str = "KIANA_TEST_THEME_WATCHER_DIR";
         let Some(dir) = std::env::var_os(CHILD_DIR).map(PathBuf::from) else {
             let dir = tempfile::tempdir().expect("temp dir");
             let child = std::process::Command::new(std::env::current_exe().expect("test binary"))

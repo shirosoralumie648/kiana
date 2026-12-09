@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
@@ -42,8 +44,10 @@ fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// cwd 守卫（panic 时也恢复）。
+#[cfg(unix)]
 struct CwdGuard(PathBuf);
 
+#[cfg(unix)]
 impl CwdGuard {
     fn enter(path: &std::path::Path) -> Self {
         let previous = std::env::current_dir().expect("capture cwd");
@@ -52,6 +56,7 @@ impl CwdGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for CwdGuard {
     fn drop(&mut self) {
         let _ = std::env::set_current_dir(&self.0);
@@ -353,6 +358,7 @@ fn redacts_nested_secret_values_without_hiding_token_counts() {
 
 /// 回归（review finding）：zip 导出写盘失败时显示 Node fs 的异常文案
 /// （`EACCES: permission denied, open '<path>'`），而不是 Rust `io::Error` 的 Display。
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 #[allow(
     clippy::await_holding_lock,

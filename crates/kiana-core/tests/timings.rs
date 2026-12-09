@@ -8,9 +8,12 @@
 //!
 //! TS: `packages/coding-agent/src/core/timings.ts`。
 
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+    os::fd::AsRawFd,
+};
 
 use kiana_core::timings::{
     TimingLabel, clear_timings_for_test, print_timings, reset_timings, set_timing_enabled_for_test,
@@ -28,12 +31,14 @@ fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// 把 fd 2 重定向到临时文件；`finish`/Drop 恢复。
+#[cfg(unix)]
 struct StderrCapture {
     saved: i32,
     file: std::fs::File,
     restored: bool,
 }
 
+#[cfg(unix)]
 impl StderrCapture {
     fn new() -> Self {
         // 先冲掉 Rust 侧缓冲，避免把先前内容带进捕获文件。
@@ -78,6 +83,7 @@ impl StderrCapture {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StderrCapture {
     fn drop(&mut self) {
         self.restore();
@@ -158,6 +164,7 @@ fn first_time_creates_the_namespace_like_a_reset() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn print_timings_writes_the_report_to_stderr() {
     let _guard = lock_tests();

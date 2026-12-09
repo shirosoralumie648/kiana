@@ -16,6 +16,7 @@
 //! 这个测试会向自身发送真实信号，因此单独放在一个测试二进制里：`cargo test` 的
 //! 其它测试二进制（进程）有自己的信号监听器，不能被这里误伤。
 
+#![cfg(unix)]
 #![allow(clippy::arc_with_non_send_sync)]
 
 use std::pin::Pin;

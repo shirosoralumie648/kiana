@@ -226,7 +226,7 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fn rename_path(path: &Path) -> io::Result<Vec<u16>> {
         let name = path
             .file_name()
-            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let path = fs::canonicalize(
             path.parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
@@ -235,7 +235,7 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
         .join(name);
         let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
-            return Err(io::Error::from(ErrorKind::InvalidInput));
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         wide.push(0);
         Ok(wide)

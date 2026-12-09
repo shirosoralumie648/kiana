@@ -118,8 +118,8 @@ mod tests {
 
     #[test]
     fn provider_env_precedence() {
-        const CHILD_CASE: &str = "KIANA_AI_PROVIDER_ENV_TEST_CASE";
-        const KEY: &str = "KIANA_AI_PROVIDER_ENV_TEST_VALUE";
+        const CHILD_CASE: &str = "KIANA_TEST_AI_PROVIDER_ENV_CASE";
+        const KEY: &str = "KIANA_TEST_AI_PROVIDER_ENV_VALUE";
         let Ok(case) = env::var(CHILD_CASE) else {
             for case in ["set", "unset"] {
                 let mut child = Command::new(env::current_exe().expect("test binary"));

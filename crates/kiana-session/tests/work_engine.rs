@@ -65,17 +65,18 @@ async fn focus_switches_the_prompt_and_filters_the_work_on_unfocus() {
             .await
             .unwrap();
 
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let work_request = common::json_text(&requests[0]).unwrap();
-        let chat_request = common::json_text(&requests[1]).unwrap();
-        assert!(mode_contract(&requests[0]).contains("Work Mode (Master PM)"));
-        assert!(work_request.contains("private-objective"));
-        assert!(work_request.contains("verify output"));
-        assert!(mode_contract(&requests[1]).contains("Agent Mode (Precision Execution)"));
-        assert!(!chat_request.contains("private-objective"));
-        assert!(!chat_request.contains("private-work-turn"));
-        drop(requests);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let work_request = common::json_text(&requests[0]).unwrap();
+            let chat_request = common::json_text(&requests[1]).unwrap();
+            assert!(mode_contract(&requests[0]).contains("Work Mode (Master PM)"));
+            assert!(work_request.contains("private-objective"));
+            assert!(work_request.contains("verify output"));
+            assert!(mode_contract(&requests[1]).contains("Agent Mode (Precision Execution)"));
+            assert!(!chat_request.contains("private-objective"));
+            assert!(!chat_request.contains("private-work-turn"));
+        }
 
         session.set_work_legacy(true);
         engine.focus(work.work_id).await.unwrap();

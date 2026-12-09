@@ -510,6 +510,7 @@ async fn should_prefer_project_resources_over_user_on_name_collisions() {
     let _ = user_theme_path;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn should_load_symlinked_user_and_project_extensions_once() {
     let _harness = LoaderHarness::new();
@@ -1955,6 +1956,7 @@ fn should_skip_the_main_repos_duplicate_when_the_worktree_root_has_its_own_conte
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn should_load_the_worktrees_context_once_when_it_symlinks_to_the_main_repos_file() {
     let dirs = TestDirs::new();
@@ -1976,6 +1978,7 @@ fn should_load_the_worktrees_context_once_when_it_symlinks_to_the_main_repos_fil
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn should_skip_the_main_repos_duplicate_when_the_main_repos_file_is_a_symlink() {
     let dirs = TestDirs::new();

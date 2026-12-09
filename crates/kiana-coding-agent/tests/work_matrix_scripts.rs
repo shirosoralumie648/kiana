@@ -39,7 +39,20 @@ fn plan(script: &str) -> String {
 
 fn verify(script: &Path, cwd: &Path, manifest: Option<&Path>, plan: Option<&Path>) -> Output {
     let mut command = Command::new("python3");
-    command.args(["-I", "-B"]).arg(script).current_dir(cwd);
+    // Isolated Python omits the script directory from its module search path.
+    let launcher = r#"
+import runpy
+import sys
+from pathlib import Path
+
+sys.argv.pop(0)
+sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
+runpy.run_path(sys.argv[0], run_name="__main__")
+"#;
+    command
+        .args(["-I", "-B", "-c", launcher])
+        .arg(script)
+        .current_dir(cwd);
     command.args(["--plan", "wp15"]);
     if let Some(manifest) = manifest {
         command.arg("--manifest").arg(manifest);
@@ -67,7 +80,7 @@ fn verifiers_accept_the_repository_and_stripped_source() {
     let stripped = tempfile::tempdir().unwrap();
     let scripts = stripped.path().join("scripts");
     fs::create_dir(&scripts).unwrap();
-    for script in [COMMAND_MAP, ENTRY_MATRIX] {
+    for script in [COMMAND_MAP, ENTRY_MATRIX, "check_architecture.py"] {
         fs::copy(root.join("scripts").join(script), scripts.join(script)).unwrap();
     }
 

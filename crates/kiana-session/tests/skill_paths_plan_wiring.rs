@@ -1,6 +1,8 @@
 //! 第 5/6 周：`paths` 技能可见性使用**会话 cwd**；plan 状态恢复与 pruning 保护接线。
 
 mod common;
+#[path = "common/large_stack.rs"]
+mod large_stack;
 
 use common::*;
 use indexmap::IndexMap;
@@ -155,8 +157,8 @@ async fn plan_state_is_recovered_from_custom_entries() {
 }
 
 /// active plan 的 read 结果受聚合预算保护；没有 plan 时同一结果会被清除。
-#[tokio::test]
-async fn active_plan_reads_are_protected_from_the_aggregate_budget() {
+#[test]
+fn active_plan_reads_are_protected_from_the_aggregate_budget() {
     async fn run_case(with_plan: bool) -> bool {
         let harness = create_harness(HarnessOptions {
             settings: Some(settings_from_json(
@@ -235,7 +237,7 @@ async fn active_plan_reads_are_protected_from_the_aggregate_budget() {
         cleared
     }
 
-    run(async {
+    large_stack::run(|| async {
         assert!(
             !run_case(true).await,
             "an active plan read must not be cleared by the aggregate budget"
@@ -244,6 +246,5 @@ async fn active_plan_reads_are_protected_from_the_aggregate_budget() {
             run_case(false).await,
             "the same oversized result without a plan must be cleared (control)"
         );
-    })
-    .await;
+    });
 }

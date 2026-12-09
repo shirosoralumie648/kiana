@@ -1389,6 +1389,7 @@ fn apply_patch(repo: &Path, patch: &[u8]) -> Result<(), IsolationError> {
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
+    #[cfg(unix)]
     apply_patch_modes(repo, patch)?;
     Ok(())
 }
@@ -1396,6 +1397,7 @@ fn apply_patch(repo: &Path, patch: &[u8]) -> Result<(), IsolationError> {
 /// `git apply` 对 mode 变更的处理受进程 umask 影响（无内容 hunks 的纯 mode 补丁在
 /// umask 0007 下会得到 0770 而不是 100755 的 0755）。补丁的应用结果必须与 delta
 /// 记录一致，因此按 diff 头里的 `new mode` 再显式 chmod 一次。
+#[cfg(unix)]
 fn apply_patch_modes(repo: &Path, patch: &[u8]) -> Result<(), IsolationError> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1437,6 +1439,7 @@ fn apply_patch_modes(repo: &Path, patch: &[u8]) -> Result<(), IsolationError> {
 ///
 /// 我们处理的补丁两侧路径相同（修改/mode 变更/删除），因此找到把剩余部分
 /// 均分成 `a/<p>` 与 `b/<p>` 的分隔位置；带引号的路径按 git 的 C 风格反转义。
+#[cfg(unix)]
 fn diff_git_target(rest: &[u8]) -> Option<PathBuf> {
     if rest.starts_with(b"\"") {
         let first = unquote_git_path(rest)?;
@@ -1460,6 +1463,7 @@ fn diff_git_target(rest: &[u8]) -> Option<PathBuf> {
 }
 
 /// 解析 git 的 C-quoted 路径；返回 (原始片段长度, 反转义后的字节)。
+#[cfg(unix)]
 fn unquote_git_path(input: &[u8]) -> Option<(usize, Vec<u8>)> {
     let mut output = Vec::new();
     let mut index = 1; // 跳过开头的 `"`
@@ -3125,6 +3129,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn copy_tree_excludes_only_a_state_dir_inside_the_source() {
         let temp = tempfile::tempdir().expect("tempdir");

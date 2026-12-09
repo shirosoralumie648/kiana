@@ -227,13 +227,27 @@ async fn danger_full_access_is_a_passthrough() {
     assert_eq!(manager.sandbox_type(), SandboxType::None);
 
     let outside_file = outside.path().join("outside.txt");
-    let output = run(
-        &manager,
-        r#"printf outside > "$OUTSIDE/outside.txt""#,
-        workspace.path(),
-        vec![("OUTSIDE", outside.path().as_os_str().to_owned())],
-    )
-    .await;
+    #[cfg(unix)]
+    let (program, args) = ("/bin/sh", ["-c", "printf outside > outside.txt"].as_slice());
+    #[cfg(windows)]
+    let (program, args) = (
+        "cmd.exe",
+        ["/D", "/C", "echo outside>outside.txt"].as_slice(),
+    );
+    let output = manager
+        .spawn(
+            program,
+            &args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>(),
+            &SpawnOptions {
+                cwd: Some(outside.path().to_path_buf()),
+                stderr: StdioMode::Pipe,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
     assert!(
         output.status.success(),
         "DangerFullAccess 应放行；stderr={}",

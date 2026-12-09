@@ -1531,13 +1531,15 @@ impl CwdCapture {
         let sequence = CWD_CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let dir = std::path::absolute(base_dir)?.join(format!(".kiana-cwd-{pid}-{sequence}"));
         // 先预留私有目录，避免在共享临时目录中跟随他人创建的链接。
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
 
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(&dir)?;
         let path = dir.join("cwd");
         Ok(Self { dir, path })

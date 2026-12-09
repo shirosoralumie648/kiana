@@ -1,6 +1,7 @@
 //! 沙箱策略。
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use crate::proxy::ManagedProxyConfig;
 
 #[path = "unreadable.rs"]
 pub(crate) mod unreadable;
+use unreadable::PathSource;
 
 /// 一条命令被允许看到/写入的世界。
 ///
@@ -48,6 +50,7 @@ pub enum SandboxPolicy {
 pub struct ConfiguredSandboxPolicy {
     base: SandboxPolicy,
     unreadable_paths: Vec<PathBuf>,
+    inherited_ambient_paths: Vec<PathBuf>,
     network_policy: Option<NetworkPolicy>,
     managed_proxy: Option<ManagedProxyConfig>,
     git_worktree_writes: bool,
@@ -218,15 +221,33 @@ impl SandboxPolicy {
 
     /// 生效的敏感路径，同时包含内置凭证保护和调用方追加的路径。
     pub fn unreadable_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.ambient_unreadable_paths();
+        paths.extend(self.explicit_unreadable_paths().iter().cloned());
+        paths.into_iter().collect()
+    }
+
+    fn ambient_unreadable_paths(&self) -> BTreeSet<PathBuf> {
         let mut paths = if self.requires_sandbox() {
             unreadable::default_unreadable_paths()
         } else {
-            Default::default()
+            BTreeSet::new()
         };
-        if let Self::Configured(settings) = self {
-            paths.extend(settings.unreadable_paths.iter().cloned());
+        paths.extend(self.inherited_ambient_paths().iter().cloned());
+        paths
+    }
+
+    fn explicit_unreadable_paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Configured(settings) => &settings.unreadable_paths,
+            _ => &[],
         }
-        paths.into_iter().collect()
+    }
+
+    fn inherited_ambient_paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Configured(settings) => &settings.inherited_ambient_paths,
+            _ => &[],
+        }
     }
 
     /// 追加敏感路径；相对路径以执行策略的工作目录为基准。
@@ -237,19 +258,77 @@ impl SandboxPolicy {
         self.configure(|settings| settings.unreadable_paths.extend(paths))
     }
 
+    /// Inherit denied paths and add their mapped equivalents in a scoped workspace.
+    pub fn with_inherited_unreadable_paths(
+        self,
+        parent: &Self,
+        mut remap: impl FnMut(&Path) -> Vec<PathBuf>,
+    ) -> Self {
+        let parent_ambient = parent.ambient_unreadable_paths();
+        let mut ambient: BTreeSet<_> = parent_ambient
+            .iter()
+            .flat_map(|path| remap(path))
+            .chain(parent.inherited_ambient_paths().iter().cloned())
+            .collect();
+        if !self.requires_sandbox() {
+            ambient.extend(parent_ambient);
+        }
+        let inherited = parent.explicit_unreadable_paths();
+        let explicit: BTreeSet<_> = inherited
+            .iter()
+            .flat_map(|path| remap(path))
+            .chain(inherited.iter().cloned())
+            .collect();
+        if ambient.is_empty() && explicit.is_empty() {
+            return self;
+        }
+        self.configure(|settings| {
+            settings.inherited_ambient_paths.extend(ambient);
+            settings.unreadable_paths.extend(explicit);
+        })
+    }
+
     // The native Windows CLI can request DangerFullAccess to disable the OS
     // backend. Keep its file tools within the workspace and retain explicit
     // denyRead paths while leaving process launch under the original policy.
     pub(crate) fn for_file_tools(&self, cwd: &Path, native_windows: bool) -> Cow<'_, Self> {
         if native_windows && !self.requires_sandbox() {
-            Cow::Owned(Self::workspace_write(cwd).with_unreadable_paths(self.unreadable_paths()))
+            Cow::Owned(
+                Self::workspace_write(cwd).with_inherited_unreadable_paths(self, |_| Vec::new()),
+            )
         } else {
             Cow::Borrowed(self)
         }
     }
 
     pub(crate) fn unreadable_path_variants(&self, cwd: &Path) -> io::Result<Vec<PathBuf>> {
-        unreadable::path_variants(self.unreadable_paths(), cwd)
+        Ok(self
+            .unreadable_path_variants_by_source(cwd)?
+            .into_keys()
+            .collect())
+    }
+
+    pub(crate) fn unreadable_path_variants_by_source(
+        &self,
+        cwd: &Path,
+    ) -> io::Result<BTreeMap<PathBuf, PathSource>> {
+        let ambient =
+            unreadable::path_variants(self.ambient_unreadable_paths(), cwd, PathSource::Ambient)?;
+        let explicit = unreadable::path_variants(
+            self.explicit_unreadable_paths().iter().cloned(),
+            cwd,
+            PathSource::Explicit,
+        )?;
+        let mut variants: BTreeMap<_, _> = ambient
+            .into_iter()
+            .map(|path| (path, PathSource::Ambient))
+            .collect();
+        variants.extend(
+            explicit
+                .into_iter()
+                .map(|path| (path, PathSource::Explicit)),
+        );
+        Ok(variants)
     }
 
     pub(crate) fn anchor_unreadable_paths(&mut self, cwd: &Path) -> io::Result<()> {
@@ -257,6 +336,7 @@ impl SandboxPolicy {
             for path in settings
                 .unreadable_paths
                 .iter_mut()
+                .chain(&mut settings.inherited_ambient_paths)
                 .filter(|path| path.is_relative())
             {
                 *path = std::path::absolute(cwd.join(&*path))?;
@@ -273,12 +353,14 @@ impl SandboxPolicy {
         if paths.is_empty() {
             return Ok(());
         }
-        let protected = self.unreadable_paths();
         let protect_credential_filenames = self.requires_sandbox();
-        if protected.is_empty() && !protect_credential_filenames {
+        if !protect_credential_filenames
+            && self.explicit_unreadable_paths().is_empty()
+            && self.inherited_ambient_paths().is_empty()
+        {
             return Ok(());
         }
-        unreadable::check_read_paths(protected, cwd, paths, protect_credential_filenames)
+        unreadable::check_read_paths(self, cwd, paths, protect_credential_filenames)
     }
 
     pub(crate) fn resolve_read(&self, cwd: &Path, paths: &[PathBuf]) -> SandboxDecision {
@@ -310,6 +392,7 @@ impl SandboxPolicy {
             base => Box::new(ConfiguredSandboxPolicy {
                 base,
                 unreadable_paths: Vec::new(),
+                inherited_ambient_paths: Vec::new(),
                 network_policy: None,
                 managed_proxy: None,
                 git_worktree_writes: false,

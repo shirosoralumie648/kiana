@@ -775,7 +775,6 @@ async fn mount_release_artifacts(server: &MockServer, target_version: &str) {
         .await;
 }
 
-#[cfg(unix)]
 async fn mount_latest_version(server: &MockServer, version: &str) {
     Mock::given(method("GET"))
         .and(path("/api/latest-version"))

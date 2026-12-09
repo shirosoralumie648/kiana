@@ -8,6 +8,8 @@
 #![allow(clippy::arc_with_non_send_sync)]
 
 mod common;
+#[path = "common/large_stack.rs"]
+mod large_stack;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -414,9 +416,9 @@ async fn routes_each_request_including_retries_while_the_selection_stays_virtual
 }
 
 /// TS: "retries the first request of a turn on the model routed for that turn"
-#[tokio::test]
-async fn retries_the_first_request_of_a_turn_on_the_model_routed_for_that_turn() {
-    run(async {
+#[test]
+fn retries_the_first_request_of_a_turn_on_the_model_routed_for_that_turn() {
+    large_stack::run(|| async {
         let routed = create_routed_harness(
             Arc::new(default_route),
             HarnessOptions {
@@ -465,14 +467,13 @@ async fn retries_the_first_request_of_a_turn_on_the_model_routed_for_that_turn()
             routed.dispatched(),
             vec!["faux/small:off".to_string(), "faux/large:high".to_string()]
         );
-    })
-    .await;
+    });
 }
 
 /// TS: "routes the compact-and-retry after a truncated response as a retry"
-#[tokio::test]
-async fn routes_the_compact_and_retry_after_a_truncated_response_as_a_retry() {
-    run(async {
+#[test]
+fn routes_the_compact_and_retry_after_a_truncated_response_as_a_retry() {
+    large_stack::run(|| async {
         let routed = create_routed_harness(
             Arc::new(default_route),
             HarnessOptions {
@@ -512,8 +513,7 @@ async fn routes_the_compact_and_retry_after_a_truncated_response_as_a_retry() {
         let failed = requests[1].failed.as_ref().expect("failed");
         assert_eq!(failed.model.id, "large");
         assert_eq!(failed.message.stop_reason, StopReason::Length);
-    })
-    .await;
+    });
 }
 
 /// TS: "routes requests after extension messages as continuations"
@@ -699,9 +699,9 @@ async fn checks_compaction_against_the_physical_model_that_produced_the_response
 }
 
 /// TS: "compacts before a request routed to a model with a smaller window"
-#[tokio::test]
-async fn compacts_before_a_request_routed_to_a_model_with_a_smaller_window() {
-    run(async {
+#[test]
+fn compacts_before_a_request_routed_to_a_model_with_a_smaller_window() {
+    large_stack::run(|| async {
         let routed = create_routed_harness(
             Arc::new(default_route),
             HarnessOptions {
@@ -747,14 +747,13 @@ async fn compacts_before_a_request_routed_to_a_model_with_a_smaller_window() {
             routed.dispatched().last().map(String::as_str),
             Some("faux/small:off")
         );
-    })
-    .await;
+    });
 }
 
 /// TS: "compacts between turns of a run when the next request is routed to a smaller window"
-#[tokio::test]
-async fn compacts_between_turns_when_the_next_request_is_routed_to_a_smaller_window() {
-    run(async {
+#[test]
+fn compacts_between_turns_when_the_next_request_is_routed_to_a_smaller_window() {
+    large_stack::run(|| async {
         let route: RouteFn = Arc::new(|request, ctx| {
             if request.reason == ModelRouteReason::Continuation {
                 return Box::pin(async move {
@@ -806,8 +805,7 @@ async fn compacts_between_turns_when_the_next_request_is_routed_to_a_smaller_win
             routed.dispatched(),
             vec!["faux/large:high".to_string(), "faux/small:off".to_string()]
         );
-    })
-    .await;
+    });
 }
 
 /// TS: "stores router state on the branch and passes it to later requests"

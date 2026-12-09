@@ -44,11 +44,26 @@ fn prepare_cli(
     stdin: Stdio,
     name: &str,
 ) -> (Command, PathBuf, PathBuf) {
+    prepare_cli_command(
+        Command::new(env!("CARGO_BIN_EXE_kiana")),
+        args,
+        root,
+        stdin,
+        name,
+    )
+}
+
+fn prepare_cli_command(
+    mut command: Command,
+    args: &[&str],
+    root: &Path,
+    stdin: Stdio,
+    name: &str,
+) -> (Command, PathBuf, PathBuf) {
     let stdout_path = root.join(format!("{name}.out"));
     let stderr_path = root.join(format!("{name}.err"));
     let stdout = fs::File::create(&stdout_path).expect("stdout file");
     let stderr = fs::File::create(&stderr_path).expect("stderr file");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_kiana"));
     command
         .args(args)
         .current_dir(root.join("project"))
@@ -187,55 +202,101 @@ fn trust_store_read_error_aborts_startup_instead_of_warning() {
     );
 }
 
-/// 同一个回调里的 `trustStore.set()`（`remember: true`）失败也必须中止启动。
-///
-/// 个人扩展在预信任阶段返回 `{trusted:"yes", remember:true}`，agent 目录只读使
-/// `trust.json.lock` 无法创建：TS 的 `set` 抛 EACCES，进程退出 1、stdout 为空。
+/// A host-approved trust decision must abort startup if it cannot be saved.
 #[cfg(unix)]
 #[test]
 fn trust_store_write_error_aborts_startup() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = create_workspace();
-    let agent = root.join("agent");
-    fs::create_dir_all(agent.join("extensions")).expect("agent extensions dir");
-    fs::write(
-        agent.join("extensions/trust_yes.ts"),
-        "export default function (kiana) { kiana.on(\"project_trust\", async () => ({ trusted: \"yes\", remember: true })); }\n",
-    )
-    .expect("personal extension");
-    fs::create_dir_all(root.join("project/.kiana/extensions")).expect("project extensions dir");
-    fs::write(
-        root.join("project/.kiana/extensions/myext.ts"),
-        "export default function () {}\n",
-    )
-    .expect("project extension");
-
-    let original_permissions = fs::metadata(&agent).expect("stat agent dir").permissions();
-    let mut read_only = original_permissions.clone();
-    read_only.set_mode(0o555);
-    fs::set_permissions(&agent, read_only).expect("chmod agent dir");
-
-    // root 无视目录权限：此时该回归无法复现，跳过断言。
-    let probe = agent.join(".write-probe");
-    if fs::write(&probe, b"x").is_ok() {
-        let _ = fs::remove_file(&probe);
-        fs::set_permissions(&agent, original_permissions).expect("restore agent dir");
-        return;
+    const CHILD: &str = "KIANA_TEST_TRUST_WRITE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        run_embedded_trust_startup();
     }
 
-    let result = run_cli(&["--help", "--no-session"], &root, None, "trust-write");
-    fs::set_permissions(&agent, original_permissions).expect("restore agent dir");
+    let root = create_workspace();
+    fs::create_dir_all(root.join("project/.kiana/extensions")).expect("project extensions dir");
+    fs::create_dir(root.join("agent/trust.json.lockfile")).expect("obstruct the trust write lock");
+    let (mut command, stdout_path, stderr_path) = prepare_cli_command(
+        Command::new(std::env::current_exe().expect("test executable")),
+        &[
+            "--exact",
+            "trust_store_write_error_aborts_startup",
+            "--nocapture",
+        ],
+        &root,
+        Stdio::null(),
+        "trust-write",
+    );
+    let child = command
+        .env(CHILD, "1")
+        .spawn()
+        .expect("spawn embedded startup");
+    let result = wait_for_child(child, &stdout_path, &stderr_path);
 
-    assert_eq!(result.code, 1);
-    assert!(result.stdout.is_empty(), "stdout must stay empty");
     let stderr = result.stderr_text();
+    assert_eq!(result.code, 1, "stderr was: {stderr}");
+    let stdout = result.stdout_text();
+    assert_eq!(
+        stdout.strip_prefix("\nrunning 1 test\n").unwrap_or(&stdout),
+        ""
+    );
     assert!(
-        stderr.starts_with("Error: EACCES: permission denied, open '")
-            || stderr.starts_with("Error: EACCES: permission denied, mkdir '"),
+        stderr.starts_with("Error: EISDIR: illegal operation on a directory, open '"),
         "stderr was: {stderr}"
     );
-    assert!(stderr.contains("trust.json.lock"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("trust.json.lockfile"),
+        "stderr was: {stderr}"
+    );
+    assert!(!root.join("agent/trust.json").exists());
+}
+
+#[cfg(unix)]
+fn run_embedded_trust_startup() -> ! {
+    use std::sync::Arc;
+
+    use kiana_coding_agent::{MainOptions, Output};
+    use kiana_ext_api::events::{
+        ExtensionEventKind, ExtensionHandler, ProjectTrustEventDecision, ProjectTrustEventResult,
+        ProjectTrustHandler,
+    };
+    use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
+
+    let factory: ExtensionFactory = Arc::new(|kiana| {
+        Box::pin(async move {
+            let handler: ProjectTrustHandler = Arc::new(|_, _| {
+                Box::pin(async {
+                    ProjectTrustEventResult {
+                        trusted: ProjectTrustEventDecision::Yes,
+                        remember: Some(true),
+                    }
+                })
+            });
+            let _ = kiana.on(
+                ExtensionEventKind::ProjectTrust,
+                ExtensionHandler::ProjectTrust(handler),
+            );
+        })
+    });
+
+    kiana_coding_agent::setup_cli();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let local = tokio::task::LocalSet::new();
+    let code = local.block_on(&runtime, async {
+        let _extensions = kiana_extensions::host_runtime::ensure_extension_runtime()
+            .expect("initialize embedded extension runtime");
+        let code = kiana_coding_agent::main(
+            vec!["--help".into(), "--no-session".into()],
+            Some(MainOptions {
+                extension_factories: vec![InlineExtension::Factory(factory)],
+            }),
+        )
+        .await;
+        Output::process().flush().await;
+        code
+    });
+    std::process::exit(code);
 }
 
 /// 在 agent 目录里放一个“属于其它项目”的会话，使 `--session <id>` 走 global → fork 询问。
