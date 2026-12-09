@@ -5,11 +5,10 @@ use crate::cli::args::Args;
 use crate::cli::setup::CliExit;
 use crate::cli::setup::CliResult;
 use crate::cli::setup::Output;
-use crate::cron::build_cron_scheduler;
 use crate::cron::cron_turn_channel;
 use crate::cron::run_cron_loop;
 use crate::cron::run_cron_worker;
-use crate::cron::runner::restrict_sandbox_layers;
+use crate::cron::runner::{build_cron_scheduler_async, restrict_sandbox_layers};
 use crate::cron::{CronSessionHost, SessionJobDispatcher};
 use kiana_ai::models::ModelsRefreshOptions;
 use kiana_config::models::runtime::ModelRuntime;
@@ -270,9 +269,8 @@ async fn start_cron_background(
             .with_sandbox_layers(layers)
             .with_default_workdir(PathBuf::from(&services.cwd)),
     );
-    let scheduler = tokio::task::spawn_blocking(move || build_cron_scheduler(root, dispatcher))
+    let scheduler = build_cron_scheduler_async(root, dispatcher)
         .await
-        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     let scheduler = Arc::new(scheduler);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

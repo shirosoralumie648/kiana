@@ -2,9 +2,9 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use crate::session_writer_lease::{SessionWriterLease, SessionWriterLeaseError};
 
@@ -199,9 +199,11 @@ impl SessionManager {
         let temp_path = atomic_temp_path(path);
         let result = (|| -> Result<(), SessionManagerError> {
             let temp_display = temp_path.to_string_lossy();
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let file = options
                 .open(&temp_path)
                 .map_err(|error| node_fs_error(error, "open", &temp_display))?;
             let mut writer = std::io::BufWriter::new(file);
@@ -363,19 +365,15 @@ pub(super) fn stat_session_file(path: &str) -> Result<SessionFileIdentity, Sessi
     }
 }
 
-/// 同目录原子替换的临时路径：`.<name>.tmp.<pid>.<nanos>`。
+/// 同目录原子替换的临时路径：`.<name>.tmp.<random hex>`。
 ///
 /// 不以 `.jsonl` 结尾，会话发现/列表按 `*.jsonl` 扫描时会忽略残留文件。
 fn atomic_temp_path(session_file: &Path) -> PathBuf {
     let parent = session_file.parent().unwrap_or_else(|| Path::new("."));
     let name = session_file.file_name().unwrap_or_default();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
-    temp_name.push(format!(".tmp.{}.{nanos}", std::process::id()));
+    temp_name.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     parent.join(temp_name)
 }
 

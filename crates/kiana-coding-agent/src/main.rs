@@ -7,6 +7,7 @@ use kiana_coding_agent::cli::args::print_help;
 use kiana_core::config::VERSION;
 
 fn main() -> ExitCode {
+    kiana_core::tracing_init::init_stderr_tracing();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())

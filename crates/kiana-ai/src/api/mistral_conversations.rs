@@ -70,6 +70,7 @@ use crate::api::kiana_messages::{
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
 use crate::api::transform_messages::transform_messages_with;
+use crate::api::upstream_gateway::unsupported_adapter_error;
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{ByteStream, HttpRequest};
@@ -139,13 +140,14 @@ pub struct MistralOptions {
 /// 取消，全部转成一次 `error` 事件后结束流。事件顺序为：
 /// `start`（仅 2xx 之后）→ 若干增量事件 → `done` 或 `error`；两种终态都只出现一次。
 ///
-/// `output` 的初始字段由 `create_output` 填好（api/provider/model/timestamp，
-/// `stop_reason = Pending`）；本函数在后台任务里把它一路改写到终态。
 pub fn stream(
     model: &Model,
     context: &TranscriptContext,
     options: MistralOptions,
 ) -> AssistantMessageEventStream {
+    if options.base.upstream_gateway.is_some() {
+        return lazy_stream_error(model, unsupported_adapter_error("mistral-conversations"));
+    }
     let event_stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -215,6 +217,9 @@ pub fn stream_simple(
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
+    if options.base.upstream_gateway.is_some() {
+        return Err(unsupported_adapter_error("mistral-conversations"));
+    }
     let api_key = options
         .base
         .api_key

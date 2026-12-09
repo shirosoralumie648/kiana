@@ -499,6 +499,41 @@ async fn appends_debug_one_and_reports_response_headers_via_on_response() {
 }
 
 #[tokio::test]
+async fn request_reasoning_is_clamped_to_the_model_capabilities() {
+    use kiana_ai::types::{SimpleStreamOptions, ThinkingLevel};
+
+    let server = common::wiremock_util::start().await;
+    mount_sse(&server, vec![json!({"type": "start"})]).await;
+    let mut model = create_model(&format!("{}/v1", server.uri()));
+    let options = || SimpleStreamOptions {
+        base: StreamOptions {
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        },
+        reasoning: Some(ThinkingLevel::High),
+        ..Default::default()
+    };
+    let _ = stream_simple(&model, &context(), options())
+        .unwrap()
+        .result()
+        .await;
+    model.reasoning = Some(true);
+    model.compat = Some(json!({"thinkingSupportedLevels": ["low"]}));
+    let _ = stream_simple(&model, &context(), options())
+        .unwrap()
+        .result()
+        .await;
+    let requests = server.received_requests().await.unwrap();
+    let bodies: Vec<Value> = requests
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0]["options"].get("reasoning").is_none());
+    assert_eq!(bodies[1]["options"]["reasoning"], "low");
+}
+
+#[tokio::test]
 async fn surfaces_backend_error_responses_with_diagnostics() {
     let server = common::wiremock_util::start().await;
     Mock::given(method("POST"))

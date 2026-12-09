@@ -11,7 +11,7 @@ use std::sync::Arc;
 use directory_keyring::DirectoryKeyring;
 use kiana_ai::auth::types::{ApiKeyCredential, Credential, CredentialStore};
 use kiana_config::auth::keyring::{
-    AutoAuthStorage, ConfiguredCredentialStore, KeyringBackend, KeyringKey,
+    AutoAuthStorage, ConfiguredCredentialStore, KeyringBackend, KeyringError, KeyringKey,
 };
 #[cfg(unix)]
 use kiana_config::auth::lock::{LockOptions, try_lock_sync};
@@ -292,6 +292,42 @@ async fn auto_fallback_does_not_delete_existing_plaintext() {
     #[cfg(unix)]
     assert_eq!(mode(&fixture.path), 0o600);
     assert_eq!(store.warnings(), [FALLBACK_WARNING]);
+}
+
+#[tokio::test]
+async fn unavailable_keyring_allows_deleting_a_plaintext_credential() {
+    let fixture = Fixture::new();
+    fixture.write_plaintext(&old_credentials());
+    fixture.backend.set_unavailable(true);
+
+    let store = fixture.auto();
+    store.delete("anthropic", Default::default()).await.unwrap();
+    assert_eq!(
+        kiana_json::parse(&fs::read_to_string(&fixture.path).unwrap()).unwrap(),
+        json!({"openai": old_credentials()["openai"]})
+    );
+    assert_eq!(fixture.backend.writes(), 0);
+    assert_eq!(store.effective_store(), CredentialsStoreMode::File);
+}
+
+#[tokio::test]
+async fn a_transient_or_unclassified_keyring_failure_preserves_plaintext_on_delete() {
+    for error in [
+        KeyringError::Locked,
+        KeyringError::Timeout,
+        KeyringError::BackendError("test backend failure".into()),
+    ] {
+        let fixture = Fixture::new();
+        let original = fixture.write_plaintext(&old_credentials());
+        let code = error.code();
+        fixture.backend.fail_with(error);
+        let store = fixture.auto();
+
+        let result = store.delete("anthropic", Default::default()).await;
+        assert_eq!(result.unwrap_err().error_code.as_deref(), Some(code));
+        assert_eq!(fs::read_to_string(&fixture.path).unwrap(), original);
+        assert_eq!(fixture.backend.writes(), 0);
+    }
 }
 
 #[tokio::test]

@@ -34,7 +34,7 @@ pub(super) struct RuntimeProject {
     pub(super) resource_loader_reload_options: Option<ResourceLoaderReloadOptions>,
 }
 
-pub(super) fn prepare_runtime_project(
+pub(super) async fn prepare_runtime_project(
     captures: &CreateRuntimeCaptures,
     cwd: &str,
     agent_dir: &str,
@@ -62,14 +62,21 @@ pub(super) fn prepare_runtime_project(
         migrate_project_extension_system(Path::new(cwd));
     }
 
-    let runtime_settings_manager = SettingsManager::create_with_policy_and_options(
-        cwd,
-        agent_dir,
-        captures.settings_policy,
-        SettingsManagerCreateOptions {
-            project_trusted: Some(project_trusted),
-        },
-    );
+    let settings_cwd = cwd.to_owned();
+    let settings_agent_dir = agent_dir.to_owned();
+    let settings_policy = captures.settings_policy;
+    let runtime_settings_manager = tokio::task::spawn_blocking(move || {
+        SettingsManager::create_with_policy_and_options(
+            &settings_cwd,
+            &settings_agent_dir,
+            settings_policy,
+            SettingsManagerCreateOptions {
+                project_trusted: Some(project_trusted),
+            },
+        )
+    })
+    .await
+    .map_err(|error| AgentSessionRuntimeError::Other(format!("Error loading settings: {error}")))?;
     if let Some(layer) = &captures.cli_layer {
         runtime_settings_manager.set_cli_overrides(layer.value.clone());
     }
@@ -98,11 +105,16 @@ pub(super) fn prepare_runtime_project(
         crate::ephemeral::EphemeralPolicy::runtime_settings(&runtime_settings_manager)
     } else {
         if captures.parsed.mode != Some(Mode::Acp) {
-            install_default_mcp_sandbox_for_permissions(
-                &captures.parsed,
-                &runtime_settings_manager,
-                cwd,
-            );
+            let args = captures.parsed.clone();
+            let settings = runtime_settings_manager.clone();
+            let cwd = cwd.to_owned();
+            tokio::task::spawn_blocking(move || {
+                install_default_mcp_sandbox_for_permissions(&args, &settings, &cwd);
+            })
+            .await
+            .map_err(|error| {
+                AgentSessionRuntimeError::Other(format!("cannot probe the MCP sandbox: {error}"))
+            })?;
         }
         runtime_settings_manager
     };

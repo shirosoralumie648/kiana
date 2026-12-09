@@ -1,0 +1,68 @@
+use super::*;
+use crate::logging_bridge::SessionLogBridge;
+use kiana_config::settings::schema::Settings;
+use kiana_telemetry::otel::{OtlpExporter, OtlpSignal};
+
+fn otlp_environment_configured() -> bool {
+    ["", "TRACES_", "METRICS_", "LOGS_"]
+        .into_iter()
+        .any(|signal| {
+            ["ENDPOINT", "PROTOCOL", "HEADERS", "TIMEOUT"]
+                .into_iter()
+                .any(|field| {
+                    std::env::var_os(format!("OTEL_EXPORTER_OTLP_{signal}{field}")).is_some()
+                })
+        })
+}
+
+pub(super) fn create(
+    settings: &Settings,
+    telemetry_override: Option<Arc<SessionTelemetry>>,
+) -> (Arc<SessionTelemetry>, bool, Option<LogSinkGuard>) {
+    let otlp_settings = telemetry_settings::from_settings(settings);
+    let lookup_env = |key: &str| std::env::var(key).ok();
+    let telemetry_enabled =
+        kiana_telemetry::otel::settings::export_enabled(&otlp_settings, &lookup_env);
+    let (telemetry, export_enabled) = if let Some(telemetry) = telemetry_override {
+        (telemetry, telemetry_enabled)
+    } else {
+        let exporter = (telemetry_enabled
+            && (settings.telemetry.is_some() || otlp_environment_configured()))
+        .then(|| {
+            match OtlpExporter::from_settings_with_client_builder(
+                &otlp_settings,
+                lookup_env,
+                kiana_core::http_dispatcher::with_shared_tls,
+            ) {
+                Ok(exporter) => Some(exporter),
+                Err(error) => {
+                    kiana_config::logging::log(
+                        kiana_config::logging::LogLevel::Warn,
+                        "kiana::otel",
+                        &format!("Could not initialize the OTLP exporter: {error}"),
+                    );
+                    None
+                }
+            }
+        })
+        .flatten()
+        .filter(|exporter| {
+            OtlpSignal::ALL
+                .into_iter()
+                .any(|signal| exporter.signal_config(signal).enabled)
+        });
+        match exporter {
+            Some(exporter) => (
+                Arc::new(SessionTelemetry::new().with_exporter(Arc::new(exporter))),
+                true,
+            ),
+            None => (
+                Arc::new(SessionTelemetry::new().with_capture(otlp_settings.content_capture())),
+                false,
+            ),
+        }
+    };
+    let log_sink = (telemetry_enabled && telemetry_settings::log_bridge_enabled(settings))
+        .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));
+    (telemetry, export_enabled, log_sink)
+}

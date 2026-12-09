@@ -233,7 +233,7 @@ impl Wire {
         let initialize = replies.recv().await.unwrap();
         assert_eq!(
             initialize["params"]["capabilities"]["elicitation"],
-            json(r#"{"form":{},"url":{}}"#)
+            json(r#"{"form":{}}"#)
         );
         assert_eq!(initialize["params"]["capabilities"]["sampling"], json("{}"));
         Self {
@@ -266,11 +266,11 @@ impl Wire {
 }
 
 #[tokio::test]
-async fn elicitation_form_and_url_round_trip() {
+async fn elicitation_forms_round_trip_and_url_requests_are_declined_without_ui() {
     LocalSet::new()
         .run_until(async {
             let ui = Arc::new(ScriptedUi {
-                confirm: Mutex::new(VecDeque::from([true, false, true, true, false])),
+                confirm: Mutex::new(VecDeque::from([true, false, true])),
                 selections: Mutex::new(VecDeque::from([
                     Some(0),
                     Some(0),
@@ -313,43 +313,18 @@ async fn elicitation_form_and_url_round_trip() {
                 wire.call("elicitation/create", FORM).await["result"],
                 json(r#"{"action":"cancel"}"#)
             );
-            assert_eq!(
-                wire.call("elicitation/create", URL).await["result"],
-                json(r#"{"action":"accept"}"#)
-            );
-            for invalid in [
+            let prompt_count = ui.prompts.lock().unwrap().len();
+            let file_url = URL.replace(
+                "https://login:password@auth.example/tokenpath?q=secret#private",
                 "file:///private",
-                "https:auth.example",
-                "https:///auth.example",
-            ] {
-                let unsafe_url = URL.replace(
-                    "https://login:password@auth.example/tokenpath?q=secret#private",
-                    invalid,
-                );
+            );
+            for url in [URL, &file_url] {
                 assert_eq!(
-                    wire.call("elicitation/create", &unsafe_url).await["error"]["code"],
-                    -32602
+                    wire.call("elicitation/create", url).await["result"],
+                    json(r#"{"action":"decline"}"#)
                 );
             }
-            assert_eq!(
-                wire.call("elicitation/create", URL).await["result"],
-                json(r#"{"action":"decline"}"#)
-            );
-            assert!(
-                ui.prompts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(title, _)| title.contains("URL"))
-                    .all(|(_, body)| {
-                        body.contains("https://auth.example")
-                            && body.contains("test server")
-                            && body.contains("Sign in at")
-                            && ["login:", "password", "tokenpath", "secret", "private"]
-                                .iter()
-                                .all(|word| !body.contains(word))
-                    })
-            );
+            assert_eq!(ui.prompts.lock().unwrap().len(), prompt_count);
             wire.connection.close().await;
         })
         .await;

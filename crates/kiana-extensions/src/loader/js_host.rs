@@ -237,7 +237,7 @@ pub fn install_with_config(engine: &JsEngine, config: JsHostConfig) -> EngineRes
     register_node_module_sources(engine);
     // 可选的 `WebAssembly`（wasmtime）；默认构建不安装这个全局（设计文档 §7.4）。
     #[cfg(feature = "webassembly")]
-    crate::loader::wasm::install(engine)?;
+    crate::loader::wasm::install_with_capabilities(engine, &policy.config.capabilities)?;
     eval_source(engine, "__kiana_seal_host()", "<seal-host-bridge>")
 }
 

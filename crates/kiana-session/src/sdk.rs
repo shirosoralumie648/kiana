@@ -399,8 +399,16 @@ pub(crate) async fn create_agent_session_with_env(
     } else {
         ModelsPathOption::Default
     };
-    let settings_manager =
-        settings_manager_option.unwrap_or_else(|| SettingsManager::create(&cwd, &agent_dir));
+    let settings_manager = match settings_manager_option {
+        Some(settings) => settings,
+        None => {
+            let cwd = cwd.clone();
+            let agent_dir = agent_dir.clone();
+            tokio::task::spawn_blocking(move || SettingsManager::create(&cwd, &agent_dir))
+                .await
+                .map_err(|error| CreateAgentSessionError::SessionManager(error.to_string()))?
+        }
+    };
     Core::check_policy_version(&settings_manager)?;
     settings_manager
         .check_user_settings_loaded()
@@ -839,7 +847,10 @@ pub(crate) async fn create_agent_session_with_env(
         Some(effective_env),
         warn_prebuilt_runtime,
         remote_tools,
-    )?;
+        true,
+    )
+    .await
+    .map_err(CreateAgentSessionError::Other)?;
     if !cli_agent_definitions.is_empty() {
         session.set_cli_agent_definitions(cli_agent_definitions);
     }

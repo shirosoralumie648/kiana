@@ -229,6 +229,11 @@ pub struct BashExecResult {
 /// 对象安全：`Box<dyn BashOperations>`/`Arc<dyn BashOperations>` 可以使用
 /// （`ARCHITECTURE.md` §5.2 要求 `Box<dyn BashOperations>`）。
 pub trait BashOperations: Send + Sync {
+    /// Whether the caller should seed overrides from the local process environment.
+    fn uses_local_environment(&self) -> bool {
+        true
+    }
+
     /// 执行命令并流式输出。
     ///
     /// `cwd` 是调用方解析好的工作目录（本地实现会先检查其是否存在，不存在则返回错误）；
@@ -253,6 +258,10 @@ pub trait BashOperations: Send + Sync {
 /// 转发只解引用内层实现，不复制任何状态；因此 `Arc<dyn BashOperations>` 可以直接当作
 /// `Box<dyn BashOperations>` 或 `&dyn BashOperations` 使用（`tests/tool_types.rs` 覆盖）。
 impl<T: BashOperations + ?Sized> BashOperations for Arc<T> {
+    fn uses_local_environment(&self) -> bool {
+        (**self).uses_local_environment()
+    }
+
     fn exec<'a>(
         &'a self,
         command: &'a str,

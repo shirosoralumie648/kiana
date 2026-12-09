@@ -1,6 +1,5 @@
 //! Command hook 的执行器：进程组、超时、stdin、输出截断、环境变量白名单。
 
-use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
@@ -13,29 +12,9 @@ use tokio::task::JoinHandle;
 
 use crate::hooks::event::{HookEvent, HookSource};
 
-/// 传给 command hook 的默认环境变量，仅包含启动 shell 和工具所需的非敏感变量。
-/// [`crate::hooks::HookRunnerConfig::env_allowlist`] 可扩展列表，需避免暴露密钥。
-pub const DEFAULT_HOOK_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "LANG",
-    "LANGUAGE",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "PWD",
-    "SystemRoot",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "PATHEXT",
-    "WINDIR",
-];
+mod env;
+pub use env::DEFAULT_HOOK_ENV_ALLOWLIST;
+use env::build_hook_environment;
 
 /// 读取子进程输出时，单个流保留的最大字节数。
 pub const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
@@ -107,37 +86,6 @@ pub(crate) struct CommandRun {
     pub cancelled: bool,
     pub spawn_error: Option<String>,
     pub duration: Duration,
-}
-
-/// 构造白名单过滤后的环境变量。
-///
-/// 纯函数：`source` 是父进程环境（生产路径传 `std::env::vars()`，测试可传任意
-/// 集合），`overrides` 覆盖同名变量（本 crate 注入的 `KIANA_*`）。
-pub(crate) fn build_hook_environment(
-    source: impl IntoIterator<Item = (String, String)>,
-    allowlist: &[String],
-    overrides: &[(String, String)],
-) -> Vec<(String, String)> {
-    let allowed: BTreeSet<&str> = allowlist.iter().map(String::as_str).collect();
-    let mut environment: Vec<(String, String)> = source
-        .into_iter()
-        .filter(|(name, _)| allowed.contains(name.as_str()))
-        .collect();
-
-    let mut index: HashMap<String, usize> = environment
-        .iter()
-        .enumerate()
-        .map(|(position, (name, _))| (name.clone(), position))
-        .collect();
-    for (name, value) in overrides {
-        if let Some(position) = index.get(name).copied() {
-            environment[position].1 = value.clone();
-        } else {
-            index.insert(name.clone(), environment.len());
-            environment.push((name.clone(), value.clone()));
-        }
-    }
-    environment
 }
 
 /// 执行一个 command hook。
@@ -482,29 +430,6 @@ fn kill_process_group(_pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn environment_is_filtered_to_the_allowlist_and_overrides_win() {
-        let source = vec![
-            ("PATH".to_string(), "/usr/bin".to_string()),
-            ("HOME".to_string(), "/home/u".to_string()),
-            ("KIANA_SECRET".to_string(), "s3cret".to_string()),
-        ];
-        let allowlist = vec!["PATH".to_string(), "HOME".to_string()];
-        let overrides = vec![
-            ("HOME".to_string(), "/project".to_string()),
-            ("KIANA_PROJECT_DIR".to_string(), "/project".to_string()),
-        ];
-        let environment = build_hook_environment(source, &allowlist, &overrides);
-        let map: HashMap<_, _> = environment.into_iter().collect();
-        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin"));
-        assert_eq!(map.get("HOME").map(String::as_str), Some("/project"));
-        assert_eq!(
-            map.get("KIANA_PROJECT_DIR").map(String::as_str),
-            Some("/project")
-        );
-        assert!(!map.contains_key("KIANA_SECRET"));
-    }
 
     #[tokio::test]
     async fn capped_reader_keeps_limit_and_counts_all_bytes() {

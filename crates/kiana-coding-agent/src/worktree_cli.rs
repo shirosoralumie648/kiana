@@ -457,22 +457,9 @@ async fn execute(args: &[String]) -> Result<(Value, bool), (i32, String)> {
             json!({"removed": entry.ownership.id, "path": relative_path(&entry.ownership)})
         }
         "sweep" => {
-            let active: Vec<PathBuf> = trees
-                .list(&cancel)
-                .await
-                .map_err(runtime)?
-                .into_iter()
-                .filter_map(|entry| match lease(&entry.ownership, true) {
-                    Ok(guard) => {
-                        drop(guard);
-                        None
-                    }
-                    Err(_) => Some(entry.ownership.workspace_root),
-                })
-                .collect();
             let report = trees
                 .sweep_orphan_worktrees(
-                    Ok(&active),
+                    Ok(&[]),
                     SweepOptions {
                         dry_run,
                         force,

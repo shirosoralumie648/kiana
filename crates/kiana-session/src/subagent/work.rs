@@ -404,6 +404,9 @@ pub struct WorkEvidence {
     /// `None` 为旧账本缺省记录（离线校验 `tests_passed:` 时不得推定为内建 shell）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_builtin: Option<bool>,
+    /// Signed proof from the host tool dispatcher, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_receipt: Option<crate::receipt::ToolReceipt>,
 }
 
 impl From<&ToolReceipt> for WorkEvidence {
@@ -418,6 +421,7 @@ impl From<&ToolReceipt> for WorkEvidence {
             output: receipt.output.clone(),
             status: receipt.status.as_str().to_string(),
             host_builtin: receipt.host_builtin,
+            signed_receipt: receipt.signed_receipt.clone(),
         }
     }
 }
@@ -1345,6 +1349,7 @@ mod tests {
                 output: Some(json!({"content": []})),
                 status: ReceiptStatus::Succeeded,
                 host_builtin: Some(true),
+                signed_receipt: None,
                 seq: 1,
             }],
             output: Some(json!({"answer": 42})),

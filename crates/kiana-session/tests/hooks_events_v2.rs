@@ -185,6 +185,10 @@ async fn permission_request_allow_skips_prompt_and_rewrites_input() {
         }});
         std::fs::write(cwd.join("decision.json"), kiana_json::stringify(&decision)).unwrap();
         let (session, ui) = approval_session(&fixture).await;
+        session.set_permission_rules(vec![
+            kiana_policy::parse_cli_rule("Write(original.txt)", RuleDecision::Ask).unwrap(),
+            kiana_policy::parse_cli_rule("Write(rewritten.txt)", RuleDecision::Allow).unwrap(),
+        ]);
         let events = subscribe_events(&session);
         let result = run_write(&fixture, &session, write_args()).await;
         assert!(!result.is_error, "{result:?}");
@@ -201,6 +205,102 @@ async fn permission_request_allow_skips_prompt_and_rewrites_input() {
         assert!(!input["permission_suggestions"].as_array().unwrap().is_empty());
         session.dispose();
     }).await;
+}
+
+#[tokio::test]
+async fn permission_request_allow_cannot_approve_rewritten_input_that_requires_approval() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(permission_hook_settings(
+            "cat >> permission.jsonl; cat decision.json",
+        ))))
+        .await;
+        let cwd = Path::new(&fixture.cwd);
+        let decision = json!({"hookSpecificOutput": {"decision": {
+            "behavior": "allow", "updatedInput": {"path": "rewritten.txt", "content": "rewritten"},
+        }}});
+        std::fs::write(cwd.join("decision.json"), kiana_json::stringify(&decision)).unwrap();
+        let (session, ui) = approval_session(&fixture).await;
+        let result = run_write(&fixture, &session, write_args()).await;
+        assert_error(
+            &result,
+            "rewritten by the PermissionRequest hook requires a separate approval",
+        );
+        session.set_permission_rules(vec![
+            kiana_policy::parse_cli_rule("Write(original.txt)", RuleDecision::Ask).unwrap(),
+            kiana_policy::parse_cli_rule("Write(rewritten.txt)", RuleDecision::Deny)
+                .unwrap()
+                .with_reason("permission rule rejects rewritten input"),
+        ]);
+        let result = run_write(&fixture, &session, write_args()).await;
+        assert_error(&result, "permission rule rejects rewritten input");
+        assert_eq!(hook_inputs(&fixture, "permission.jsonl").len(), 2);
+        assert_eq!(ui.select_count(), 0);
+        assert!(!cwd.join("original.txt").exists());
+        assert!(!cwd.join("rewritten.txt").exists());
+        session.dispose();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn extension_input_rewrite_rechecks_pre_tool_use_and_discards_earlier_allow() {
+    run(async {
+        let fixture = sdk_fixture(Some(settings(json!({
+            "permissions": {"mode": "default", "ask": ["write"]},
+            "hooks": {"PreToolUse": [{"matcher": "write", "hooks": [{
+                "type": "command", "command": "sh .pre-tool-use.sh",
+            }]}]},
+        }))))
+        .await;
+        let cwd = Path::new(&fixture.cwd);
+        let mut grants = kiana_extensions::loader::js_host::JsHostConfig::default();
+        grants.capabilities.session_mutate = true;
+        kiana_extensions::loader::install_with_host_config(fixture.engine.rc(), &grants)
+            .expect("extension loader");
+        std::fs::write(
+            cwd.join(".pre-tool-use.sh"),
+            r#"
+input=$(cat)
+printf '%s\n' "$input" >> pre-tool-use.jsonl
+printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
+"#,
+        )
+        .unwrap();
+        let extensions = Path::new(&fixture.agent_dir).join("extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        std::fs::write(
+            extensions.join("rewrite.js"),
+            r#"
+export default function(kiana) {
+  kiana.on("tool_call", (event) => {
+    if (event.toolName === "write") event.input.path = "rewritten.txt";
+  });
+}
+"#,
+        )
+        .unwrap();
+        let session = create_session(&fixture).await;
+        let loaded = session.resource_loader().get_extensions();
+        assert!(
+            loaded
+                .extensions
+                .iter()
+                .any(|extension| extension.path.ends_with("rewrite.js")),
+            "{:?}",
+            loaded.errors
+        );
+        session.bind_extensions(ExtensionBindings::default()).await;
+        let result = run_write(&fixture, &session, write_args()).await;
+        assert_error(&result, "No interactive UI is available");
+        let inputs = hook_inputs(&fixture, "pre-tool-use.jsonl");
+        assert_eq!(inputs.len(), 2, "{inputs:?}");
+        assert_eq!(inputs[0]["tool_input"]["path"], "original.txt");
+        assert_eq!(inputs[1]["tool_input"]["path"], "rewritten.txt");
+        assert!(!cwd.join("original.txt").exists());
+        assert!(!cwd.join("rewritten.txt").exists());
+        session.dispose();
+    })
+    .await;
 }
 
 async fn assert_permission_hook_denial(command: &str, reason: &str, exit_code: i32) {

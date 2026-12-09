@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use kiana_core::file_lock::FileLock;
@@ -40,7 +40,7 @@ pub enum SessionWriterLeaseError {
 struct LeaseInner {
     key: PathBuf,
     lock_path: PathBuf,
-    _lock: SessionFileLock,
+    file_lock: Option<SessionFileLock>,
     /// 进程内写串行化。所有通过同一 lease 的 append/rewrite 都必须持有它。
     write_lock: Mutex<()>,
 }
@@ -53,12 +53,9 @@ impl Drop for LeaseInner {
         let mut registry = registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if registry
-            .get(&self.key)
-            .is_some_and(|weak| weak.strong_count() == 0)
-        {
-            registry.remove(&self.key);
-        }
+        drop(self.file_lock.take());
+        registry.remove(&self.key);
+        LEASE_RELEASED.notify_all();
     }
 }
 
@@ -76,10 +73,14 @@ impl SessionWriterLease {
         let mut registry = registry()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // 清理已经释放的弱引用，避免长时间运行的进程累积条目。
-        registry.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
-            return Ok(Self { inner: existing });
+        while let Some(existing) = registry.get(&key) {
+            if let Some(inner) = existing.upgrade() {
+                return Ok(Self { inner });
+            }
+            // The last Arc is dropping. Let it release the kernel lock and remove this entry.
+            registry = LEASE_RELEASED
+                .wait(registry)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         // 持有注册表锁期间取内核锁：同一进程的两个线程不会同时误判“无人持有”。
         let lock_path_display = lock_path.display().to_string();
@@ -91,7 +92,7 @@ impl SessionWriterLease {
                 let inner = Arc::new(LeaseInner {
                     key: key.clone(),
                     lock_path,
-                    _lock: lock,
+                    file_lock: Some(lock),
                     write_lock: Mutex::new(()),
                 });
                 registry.insert(key, Arc::downgrade(&inner));
@@ -123,6 +124,7 @@ impl SessionWriterLease {
 }
 
 static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<LeaseInner>>>> = OnceLock::new();
+static LEASE_RELEASED: Condvar = Condvar::new();
 
 fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<LeaseInner>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -190,5 +192,35 @@ impl Drop for SessionFileLock {
             drop(file);
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn dropping_last_lease_races_with_reacquisition() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..512 {
+                    let lease = SessionWriterLease::acquire(&path).unwrap();
+                    barrier.wait();
+                    drop(lease);
+                    barrier.wait();
+                }
+            });
+            let mut results = Vec::new();
+            for _ in 0..512 {
+                barrier.wait();
+                results.push(SessionWriterLease::acquire(&path).map(drop));
+                barrier.wait();
+            }
+            assert!(results.into_iter().all(|result| result.is_ok()));
+        });
     }
 }

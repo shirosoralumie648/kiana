@@ -404,6 +404,38 @@ async fn logout_with_keyring_unavailable_fails_loudly() {
     assert_eq!(fs::read(workspace.auth_path()).unwrap(), original);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auto_logout_falls_back_to_plaintext_when_the_system_keyring_is_unavailable() {
+    let workspace = Workspace::new("auto");
+    workspace.write_json(
+        "agent/auth.json",
+        &json!({"anthropic": api_key(KEY), "google": api_key("kept")}),
+    );
+    let output = workspace.run(&["auth", "logout"]).await;
+    assert_code(&output, 0);
+    let file = kiana_json::parse(&fs::read_to_string(workspace.auth_path()).unwrap()).unwrap();
+    assert_eq!(file, json!({"google": api_key("kept")}));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auto_logout_preserves_plaintext_when_the_system_keyring_times_out() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = Workspace::new("auto");
+    let command = workspace.path("bin/secret-tool");
+    fs::write(&command, "#!/bin/sh\nexec /bin/sleep 15\n").unwrap();
+    fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
+    workspace.write_json("agent/auth.json", &json!({"anthropic": api_key(KEY)}));
+    let original = fs::read(workspace.auth_path()).unwrap();
+
+    let output = workspace.run(&["auth", "logout"]).await;
+    assert_code(&output, 1);
+    assert!(stderr(&output).contains("keyring_timeout"));
+    assert_eq!(fs::read(workspace.auth_path()).unwrap(), original);
+}
+
 #[tokio::test]
 async fn logout_when_logged_out_is_noop() {
     for mode in ["file", "ephemeral"] {

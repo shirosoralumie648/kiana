@@ -80,10 +80,8 @@ impl MemoryWiringOptions {
         Self {
             enabled: env_truthy("KIANA_MEMORY"),
             auto_extract: env_truthy("KIANA_MEMORY_AUTO_EXTRACT"),
-            root: None,
             user_scope: true,
-            user_root: None,
-            session_dir: None,
+            ..Self::default()
         }
     }
 
@@ -98,13 +96,14 @@ impl MemoryWiringOptions {
 }
 
 pub(crate) fn env_truthy(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => false,
-    }
+    std::env::var(name).is_ok_and(|value| env_value_truthy(&value))
+}
+
+pub(crate) fn env_value_truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

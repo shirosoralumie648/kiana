@@ -143,7 +143,7 @@ impl LspClient {
                 )?;
             }
             None => {
-                let mut doc = self.sync_document(path, &uri, caps, true, cancel).await?;
+                let mut doc = self.sync_document(path, &uri, caps, false, cancel).await?;
                 if ref_delta > 0 {
                     doc.editor_refs = doc.editor_refs.saturating_add(ref_delta);
                     self.store_document(&uri, doc);
@@ -282,7 +282,7 @@ impl LspClient {
         cancel: &CancellationToken,
     ) -> Result<(), LspError> {
         let previous_version = self.document_version(uri);
-        let doc = self.sync_document(path, uri, caps, false, cancel).await?;
+        let doc = self.sync_document(path, uri, caps, true, cancel).await?;
         self.send_did_save(uri, previous_version, &doc, caps)
     }
 
@@ -343,13 +343,13 @@ impl LspClient {
         path: &Path,
         uri: &Url,
         caps: SyncCapabilities,
-        check_disk_stamp: bool,
+        force_disk_refresh: bool,
         cancel: &CancellationToken,
     ) -> Result<OpenDocument, LspError> {
         let full_path = self.inner.root.join(path);
         let previous = self.opened().get(uri).cloned();
         if let Some(doc) = &previous
-            && check_disk_stamp
+            && !force_disk_refresh
             && doc.unsaved
         {
             self.store_document(uri, doc.clone());
@@ -360,7 +360,7 @@ impl LspClient {
             .await?;
         let stamp = read_disk_stamp(&metadata);
         if let Some(doc) = &previous
-            && check_disk_stamp
+            && !force_disk_refresh
             && stamp.is_some()
             && doc.stamp == stamp
         {

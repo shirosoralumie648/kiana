@@ -30,6 +30,69 @@ fn endpoint(kind: UpstreamGatewayKind, base_url: &str, priority: u16) -> Upstrea
     }
 }
 
+#[tokio::test]
+async fn unsupported_chat_adapters_reject_gateway_configuration() {
+    use kiana_ai::api::{
+        azure_openai_responses::azure_openai_responses_api,
+        bedrock_converse_stream::bedrock_converse_stream_api, google_vertex::google_vertex_api,
+        kiana_messages::kiana_messages_api, mistral_conversations::mistral_conversations_api,
+        openai_codex_responses::openai_codex_responses_api,
+    };
+
+    let pool = UpstreamGatewayPool::new(
+        vec![endpoint(
+            UpstreamGatewayKind::NewApi,
+            "https://gateway.example",
+            0,
+        )],
+        60_000,
+    )
+    .unwrap();
+    let gateway = Arc::new(
+        UpstreamGateway::new(pool, vec![UpstreamGatewaySecret::new("fixture").unwrap()]).unwrap(),
+    );
+    let context = normalize_context(&Context::default());
+
+    for (api, provider) in [
+        ("google-vertex", google_vertex_api()),
+        ("bedrock-converse-stream", bedrock_converse_stream_api()),
+        ("azure-openai-responses", azure_openai_responses_api()),
+        ("openai-codex-responses", openai_codex_responses_api()),
+        ("mistral-conversations", mistral_conversations_api()),
+        ("kiana-messages", kiana_messages_api()),
+    ] {
+        let model = Model {
+            id: "gateway-model".into(),
+            provider: "gateway-fixture".into(),
+            api: api.into(),
+            ..Default::default()
+        };
+        let options = || StreamOptions {
+            upstream_gateway: Some(Arc::clone(&gateway)),
+            ..Default::default()
+        };
+        for stream in [
+            provider.stream(&model, &context, options()),
+            provider.stream_simple(
+                &model,
+                &context,
+                SimpleStreamOptions {
+                    base: options(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let message = stream.result().await.unwrap();
+            assert_eq!(message.stop_reason, StopReason::Error, "{api}");
+            let error = message.error_message.unwrap();
+            assert!(
+                error.contains("does not support upstream gateways"),
+                "{api}: {error}"
+            );
+        }
+    }
+}
+
 #[test]
 fn gateway_paths_match_the_protocols() {
     use UpstreamGatewayKind::*;

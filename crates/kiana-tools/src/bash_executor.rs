@@ -329,7 +329,7 @@ pub async fn execute_bash_with_operations(
                 timeout: None,
                 // S0-D：`execute_bash` / RPC user_bash 与工具路径共用同一套敏感环境
                 // 剥离，不能因为调用方没有显式传 env 就退回原始宿主环境。
-                env: Some(scrubbed_shell_env()),
+                env: operations.uses_local_environment().then(scrubbed_shell_env),
                 login: false,
             },
         )

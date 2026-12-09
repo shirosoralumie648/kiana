@@ -109,11 +109,6 @@ impl MemoryService {
             let (kept, archived) = group
                 .split_first()
                 .expect("duplicate group contains at least two entries");
-            batch = batch.replace_if_unchanged(
-                &kept.id,
-                content_digest(&kept.to_file_bytes()),
-                kept.to_draft(),
-            );
             for duplicate in archived {
                 changes.insert(
                     batch.operations.len(),

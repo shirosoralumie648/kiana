@@ -139,7 +139,8 @@ fn publish(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn publish(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     // 标准库的 rename 支持仍有读者持有旧文件句柄时的原子替换。
-    let (_file, name) = temp.keep().map_err(|error| error.error)?;
+    let (file, name) = temp.keep().map_err(|error| error.error)?;
+    drop(file);
     let mut temp_path = tempfile::TempPath::try_from_path(name)?;
     fs::rename(&temp_path, path)?;
     temp_path.disable_cleanup(true);

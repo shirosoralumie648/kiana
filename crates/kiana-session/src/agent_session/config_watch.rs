@@ -95,12 +95,15 @@ impl Core {
             }
         };
         if let Some(reason) = config_change_block_reason(outcome.as_ref()) {
-            if let Some(warning) = self.audit_config_change(
-                &change,
-                AuditAction::Blocked,
-                AuditResult::Blocked,
-                serde_json::json!({ "reason": reason.clone() }),
-            ) {
+            if let Some(warning) = self
+                .audit_config_change(
+                    &change,
+                    AuditAction::Blocked,
+                    AuditResult::Blocked,
+                    serde_json::json!({ "reason": reason.clone() }),
+                )
+                .await
+            {
                 self.emit_config_watch_warning(format!("config change audit failed: {warning}"));
             }
             self.emit_config_watch_warning(format!("config change blocked: {reason}"));
@@ -137,6 +140,7 @@ impl Core {
                 .into_iter()
                 .chain(effective.diagnostics().iter().map(ToString::to_string))
                 .chain(self.config_diagnostics_tail.iter().cloned())
+                .chain(unsupported_setting_warnings(effective.value()))
                 .chain(hook_diagnostics)
                 .collect(),
         };
@@ -146,7 +150,7 @@ impl Core {
     }
 
     /// 写一条配置审计记录；失败返回告警（不阻断热加载）。
-    fn audit_config_change(
+    async fn audit_config_change(
         &self,
         change: &ConfigChange,
         action: AuditAction,
@@ -161,9 +165,7 @@ impl Core {
         )
         .with_file(Some(change.file.display().to_string()))
         .with_detail(detail);
-        audit::append(&self.settings_manager.agent_dir(), &entry)
-            .err()
-            .map(|error| error.to_string())
+        audit::append_async(self.settings_manager.agent_dir(), entry).await
     }
 
     /// 发一条 `ConfigChange` 事件的 warning 通知。
@@ -197,4 +199,23 @@ impl Drop for Core {
         // 即使未调用 `dispose`，空闲 watcher 也能在会话释放时退出。
         self.config_watch_cancel.cancel();
     }
+}
+
+pub(super) fn unsupported_setting_warnings(value: &JsonValue) -> impl Iterator<Item = String> {
+    [
+        ("enableAnalytics", value.get("enableAnalytics")),
+        ("trackingId", value.get("trackingId")),
+        (
+            "tools.read.pdf.extractThresholdBytes",
+            value.pointer("/tools/read/pdf/extractThresholdBytes"),
+        ),
+        ("web.fetch", value.pointer("/web/fetch")),
+        (
+            "planning.approval.clearContextOnAccept",
+            value.pointer("/planning/approval/clearContextOnAccept"),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, setting)| setting.is_some_and(|value| !value.is_null()))
+    .map(|(key, _)| format!("{key}: configured but unsupported at runtime"))
 }

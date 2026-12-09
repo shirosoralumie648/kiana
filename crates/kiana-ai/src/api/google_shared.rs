@@ -310,7 +310,7 @@ fn js_to_number(value: Option<&Value>) -> f64 {
 /// - `gemini-3` 后可跟可选的 `.<数字>` 次版本，再跟 `-pro` 或 `-flash`；
 /// - `gemini-<4..9>`，或 1–9 后跟一位数字（正则 `[1-9]\d` 不锚定结尾，因此
 ///   `gemini-100` 也会命中前两位——保持与 TS 正则一致）；
-/// - 两个固定别名 `gemini-flash-latest`、`gemini-flash-lite-latest`；
+/// - 固定别名 `gemini-pro-latest`、`gemini-flash-latest`、`gemini-flash-lite-latest`；
 /// - `gemma-4...` 与 `gemma4...` 两种 Gemma 4 命名。
 ///
 /// 原实现用三个正则；这里改成逐字符扫描，注释里保留了对应正则。修改时必须保证与正则
@@ -354,9 +354,10 @@ pub fn uses_google_thinking_level(model: &Model) -> bool {
             rest.starts_with('4') || rest.starts_with("-4")
         })
     };
-    // 两个滚动别名无法被上面的前缀模式覆盖，单独比较。
+    // 滚动别名无法被上面的前缀模式覆盖，单独比较。
     gemini3
         || gemini4plus
+        || id == "gemini-pro-latest"
         || id == "gemini-flash-latest"
         || id == "gemini-flash-lite-latest"
         || gemma4
@@ -4264,7 +4265,7 @@ mod tests {
         };
         // 第一个 `gemini-` 是旧版本，后面才是 4.x：不能只看第一次出现。
         assert!(uses("gemini-2.5-gemini-4-pro"));
-        assert!(uses("prefix-gemini-3-flash"));
+        assert!(uses("prefix-gemini-3-flash") && uses("GEMINI-PRO-LATEST"));
         assert!(uses("gemini-2.5-gemma-4-x"));
         assert!(!uses("gemini-2.5-pro"));
     }

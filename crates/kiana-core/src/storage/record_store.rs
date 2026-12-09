@@ -84,6 +84,7 @@ impl JsonRecordStoreError {
 }
 
 /// 同一目录下按 collection 分组的 JSON 记录。
+#[derive(Clone)]
 pub struct JsonRecordStore {
     root: PathBuf,
     background: bool,

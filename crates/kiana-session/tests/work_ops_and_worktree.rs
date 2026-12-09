@@ -73,6 +73,7 @@ fn receipt() -> WorkEvidence {
         output: Some(output),
         status: "succeeded".into(),
         host_builtin: Some(true),
+        signed_receipt: None,
     }
 }
 
@@ -480,6 +481,10 @@ async fn worktree_carry_trust_and_sweep() {
                 .unwrap();
             let record = prunable.record_path();
             let mut metadata: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            assert_eq!(
+                metadata["processStartToken"],
+                json!(prunable.process_start_token)
+            );
             metadata["pid"] = Value::Null;
             fs::write(&record, kiana_json::js_object::stringify(&metadata)).unwrap();
             fs::remove_dir_all(&prunable.workspace_root).unwrap();
@@ -489,6 +494,15 @@ async fn worktree_carry_trust_and_sweep() {
                 now_ms: 1,
                 stale_after_ms: 0,
             };
+            let held = kiana_session::integrations::worktree::lease(&clean, false).unwrap();
+            let locked = manager
+                .sweep_orphan_worktrees(Ok(&[]), sweep, &cancel)
+                .await
+                .unwrap();
+            assert!(locked.kept.iter().any(|entry| {
+                entry.path == clean.workspace_root && entry.reason == SweepReason::LiveSession
+            }));
+            drop(held);
             let plan = manager
                 .sweep_orphan_worktrees(Ok(&[]), sweep, &cancel)
                 .await

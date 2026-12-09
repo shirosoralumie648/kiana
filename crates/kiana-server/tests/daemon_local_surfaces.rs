@@ -56,7 +56,7 @@ impl Host {
     async fn start(scratch: &Scratch, workspace: &Path) -> Self {
         let cwd = workspace.to_str().unwrap();
         let agent = scratch.0.join("agent");
-        fs::create_dir(&agent).unwrap();
+        fs::create_dir_all(&agent).unwrap();
         let mut continuity = ContinuityOptions::new(scratch.0.join("state"));
         continuity.background = false;
         continuity.checkpoints = false;
@@ -360,6 +360,44 @@ async fn extension_dialogs_round_trip_and_expired_responses_are_rejected() {
                 tokio::join!(editor, respond).0.as_deref(),
                 Some("changed\ntext")
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn local_http_binds_session_start_once_with_ui_available() {
+    LocalSet::new()
+        .run_until(async {
+            let _extension_runtime = kiana_extensions::ensure_extension_runtime().unwrap();
+            let scratch = Scratch::new();
+            let extensions = scratch.0.join("agent/extensions");
+            fs::create_dir_all(&extensions).unwrap();
+            fs::write(
+                extensions.join("startup.js"),
+                r#"export default function(kiana) {
+                    kiana.on("session_start", async (event, ctx) => {
+                        const previous = kiana.getSessionName() || "";
+                        const confirmed = await ctx.ui.confirm("Startup", "Proceed?");
+                        kiana.setSessionName(previous + event.reason + ":" + ctx.mode + ":" + ctx.hasUI + ":" + confirmed);
+                    });
+                }"#,
+            )
+            .unwrap();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            assert!(
+                host.session.extension_runner().has_handlers("session_start"),
+                "{:?}",
+                host.session.resource_loader().get_extensions().errors,
+            );
+            let hello = host.request("POST", "/rpc", true, json!({
+                "v": 1, "schema_version": 3, "id": "hello", "method": "hello",
+                "params": {"protocol":{"min":1,"max":1},"protocol_schema":{"min":3,"max":3},"client":{"purpose":"desktop"}}
+            }));
+            let (_, hello) = tokio::time::timeout(EVENT_TIMEOUT, hello).await.unwrap();
+            assert_eq!(hello["result"]["schema_version"], 3, "{hello}");
+            assert_eq!(host.session.session_name().as_deref(), Some("startup:rpc:true:false"));
+            assert_eq!(host.request("GET", "/work", true, Value::Null).await.0, 200);
+            assert_eq!(host.session.session_name().as_deref(), Some("startup:rpc:true:false"));
         })
         .await;
 }

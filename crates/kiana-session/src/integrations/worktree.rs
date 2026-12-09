@@ -477,6 +477,7 @@ impl<'a> ManagedWorktrees<'a> {
         }
         let _lock = lock_directory(&directory).map_err(fs_error)?;
         let ownership = self.read_ownership(name)?.ok_or_else(missing)?;
+        let _lease = lease(&ownership, true)?;
         self.remove_owned(&ownership, force, cancel).await
     }
 
@@ -486,7 +487,6 @@ impl<'a> ManagedWorktrees<'a> {
         force: bool,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
-        let _lease = lease(ownership, true)?;
         let path = &ownership.workspace_root;
         let status = self.status(path, cancel).await?;
         if status == WorktreeStatus::Dirty && !force {
@@ -562,6 +562,10 @@ impl<'a> ManagedWorktrees<'a> {
             };
             let Ok(Some(ownership)) = self.read_ownership(name) else {
                 report.kept.push(kept(SweepReason::CorruptMetadata));
+                continue;
+            };
+            let Ok(_lease) = lease(&ownership, true) else {
+                report.kept.push(kept(SweepReason::LiveSession));
                 continue;
             };
             let reason = if active.iter().any(|reference| {
@@ -747,6 +751,7 @@ impl<'a> ManagedWorktrees<'a> {
             "nestedRepos": record.nested_repos,
             "createdAtMs": record.created_at_ms,
             "pid": record.pid,
+            "processStartToken": record.process_start_token,
             "retained": record.retained,
         });
         value = kiana_json::sort_js_keys(&kiana_json::normalize_numbers(value));
@@ -803,21 +808,8 @@ fn ensure_directories(path: &Path, create: bool) -> io::Result<bool> {
 }
 
 fn lock_directory(path: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    let file = File::open(path)?;
-    #[cfg(not(unix))]
-    let file = {
-        let lock_path = path.join(".worktree.lock");
-        path_metadata(&lock_path)?;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?
-    };
-    file.try_lock().map_err(io::Error::from)?;
-    Ok(file)
+    crate::durable_store::try_lock_directory(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "worktree ownership is locked"))
 }
 
 pub fn lease(entry: &WorkspaceOwnership, exclusive: bool) -> Result<File, String> {

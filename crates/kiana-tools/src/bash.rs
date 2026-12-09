@@ -1169,10 +1169,15 @@ fn resolve_spawn_context(
     cwd: String,
     spawn_hook: Option<&BashSpawnHook>,
     expose_session_environment: bool,
+    uses_local_environment: bool,
     settings_env: &IndexMap<String, String>,
     ctx: &Arc<dyn ExtensionToolContextApi>,
 ) -> BashSpawnContext {
-    let mut env = scrubbed_shell_env();
+    let mut env = if uses_local_environment {
+        scrubbed_shell_env()
+    } else {
+        IndexMap::new()
+    };
     env.retain(|key, _| !is_session_env_name(key));
     env.extend(
         settings_env
@@ -1620,6 +1625,23 @@ struct ShellExecute {
 }
 
 impl ShellExecute {
+    fn spawn_context(
+        &self,
+        command: String,
+        cwd: String,
+        ctx: &Arc<dyn ExtensionToolContextApi>,
+    ) -> BashSpawnContext {
+        resolve_spawn_context(
+            command,
+            cwd,
+            self.spawn_hook.as_ref(),
+            self.expose_session_environment,
+            self.operations.uses_local_environment(),
+            &self.settings_env,
+            ctx,
+        )
+    }
+
     fn exec_with_startup_policy<'a>(
         &'a self,
         project_trusted: bool,
@@ -1679,14 +1701,7 @@ impl ToolDefinitionExecute for ShellExecute {
                 }
                 None => base_cwd,
             };
-            let mut spawn_context = resolve_spawn_context(
-                resolved_command,
-                cwd,
-                self.spawn_hook.as_ref(),
-                self.expose_session_environment,
-                &self.settings_env,
-                &ctx,
-            );
+            let mut spawn_context = self.spawn_context(resolved_command, cwd, &ctx);
             let mut capture_diagnostic = None;
             let cwd_capture = if active_shell_cwd.is_some() {
                 let capture = if let Some(dir) = &self.cwd_capture_temp_dir {
@@ -2128,54 +2143,11 @@ pub fn create_bash_tool(cwd: impl Into<String>, options: Option<BashToolOptions>
 }
 
 #[cfg(test)]
+mod environment_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn settings_env_is_applied_after_scrub() {
-        let name = "KIANA_TEST_BASH_API_KEY";
-        let settings_env = IndexMap::from([(name.to_string(), "configured".to_string())]);
-        assert!(is_sensitive_subprocess_env_name(name));
-        let context = resolve_spawn_context(
-            "true".to_string(),
-            ".".to_string(),
-            None,
-            false,
-            &settings_env,
-            &crate::definition::missing_tool_context(),
-        );
-        assert_eq!(
-            context.env.get(name).map(String::as_str),
-            Some("configured")
-        );
-        assert!(!format!("{context:?}").contains("configured"));
-    }
-
-    #[test]
-    fn project_env_reserved_names_are_dropped() {
-        let mut settings_env: IndexMap<String, String> = SESSION_ENV_NAMES
-            .iter()
-            .map(|name| (name.to_string(), "spoofed".to_string()))
-            .collect();
-        settings_env.insert("kiana_session_id".to_string(), "spoofed".to_string());
-        settings_env.insert("E2E_MARK".to_string(), "project".to_string());
-        let context = resolve_spawn_context(
-            "true".to_string(),
-            ".".to_string(),
-            None,
-            false,
-            &settings_env,
-            &crate::definition::missing_tool_context(),
-        );
-        for key in SESSION_ENV_NAMES {
-            assert!(!context.env.contains_key(*key));
-        }
-        assert!(!context.env.contains_key("kiana_session_id"));
-        assert_eq!(
-            context.env.get("E2E_MARK").map(String::as_str),
-            Some("project")
-        );
-    }
 
     #[test]
     fn timeout_validation_matches_ts() {

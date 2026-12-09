@@ -96,7 +96,18 @@ async fn pull_only_reuses_known_result_and_timeout_distinguishes_no_report() {
     assert!(first.from_pull && !first.from_push);
     assert_eq!(first.version, Some(1));
     assert_eq!(first.diagnostics[0].message, "pulled");
-    std::fs::write(&path, "changed another way").unwrap();
+    let original_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, "other text").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        original_mtime
+    );
     let second = client
         .notify_file_saved_and_diagnose(&path, Duration::ZERO, TEST_TIMEOUT, &token)
         .await

@@ -120,11 +120,32 @@ impl McpClient {
         capabilities: ElicitationCapabilities,
         handler: ElicitationHandler,
     ) -> McpSubscription {
+        self.register_elicitation_handler(capabilities, false, handler)
+    }
+
+    /// Advertise only form support and directly decline requests for a URL flow.
+    pub fn set_form_elicitation_handler(&self, handler: ElicitationHandler) -> McpSubscription {
+        self.register_elicitation_handler(
+            ElicitationCapabilities {
+                form: true,
+                url: false,
+            },
+            true,
+            handler,
+        )
+    }
+
+    fn register_elicitation_handler(
+        &self,
+        capabilities: ElicitationCapabilities,
+        decline_url: bool,
+        handler: ElicitationHandler,
+    ) -> McpSubscription {
         let wrapped: RequestHandler = Arc::new(move |params, context| {
             let handler = Arc::clone(&handler);
             let params = params.cloned();
             Box::pin(async move {
-                let parsed = parse_elicitation_params(params, capabilities)?;
+                let parsed = parse_elicitation_params(params)?;
                 let (form_schema, meta) = match &parsed {
                     ElicitationCreateParams::Form(form) => {
                         (Some(form.requested_schema.clone()), form.meta.as_ref())
@@ -132,7 +153,13 @@ impl McpClient {
                     ElicitationCreateParams::Url(url) => (None, url.meta.as_ref()),
                 };
                 let related_task = RelatedTask::from_meta(meta);
-                let mut result = handler(parsed, context).await?;
+                let mut result = if decline_url && matches!(parsed, ElicitationCreateParams::Url(_))
+                {
+                    ElicitationCreateResult::new(ElicitationAction::Decline, None)
+                } else {
+                    validate_elicitation_params(&parsed, capabilities)?;
+                    handler(parsed, context).await?
+                };
                 validate_elicitation_result(&result, form_schema.as_ref())?;
                 include_related_task(&mut result.meta, related_task);
                 serde_json::to_value(&result).map_err(|error| {
@@ -264,7 +291,6 @@ fn include_related_task(meta: &mut Option<Map<String, Value>>, related_task: Opt
 
 fn parse_elicitation_params(
     params: Option<Value>,
-    capabilities: ElicitationCapabilities,
 ) -> Result<ElicitationCreateParams, McpTransportError> {
     let raw = params.ok_or_else(|| {
         McpError::new(
@@ -272,13 +298,20 @@ fn parse_elicitation_params(
             "Missing elicitation/create params",
         )
     })?;
-    let parsed: ElicitationCreateParams = serde_json::from_value(raw).map_err(|error| {
+    serde_json::from_value(raw).map_err(|error| {
         McpError::new(
             JsonRpcErrorCodes::INVALID_PARAMS,
             format!("Invalid elicitation/create params: {error}"),
         )
-    })?;
-    match &parsed {
+        .into()
+    })
+}
+
+fn validate_elicitation_params(
+    params: &ElicitationCreateParams,
+    capabilities: ElicitationCapabilities,
+) -> Result<(), McpTransportError> {
+    match params {
         ElicitationCreateParams::Form(form) => {
             if !capabilities.form {
                 return Err(McpError::new(
@@ -324,7 +357,7 @@ fn parse_elicitation_params(
             }
         }
     }
-    Ok(parsed)
+    Ok(())
 }
 
 fn validate_elicitation_result(

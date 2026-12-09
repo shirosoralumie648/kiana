@@ -47,7 +47,7 @@ impl AgentSession {
             tools: Some(tools),
         };
         #[cfg(feature = "tui")]
-        let mut renderer = self.export_tool_renderer()?;
+        let mut renderer = self.export_tool_renderer();
         // 导出器会在同步渲染扩展工具时回调会话 API（`kiana.getSessionName()` 等）。
         // 如果此时仍持有 `core.session_manager` 的锁，回调会在同一线程再次加锁并死锁。
         // 导出是只读操作，先克隆一份会话快照、释放锁，再把快照交给导出器。
@@ -61,17 +61,20 @@ impl AgentSession {
             ..Default::default()
         };
         #[cfg(feature = "tui")]
-        let options = ExportOptions {
-            theme_resolver: Some(theme_export_colors_from_theme),
-            tool_renderer: Some(&mut renderer),
-            ..options
+        let options = match renderer.as_mut() {
+            Some(renderer) => ExportOptions {
+                theme_resolver: Some(theme_export_colors_from_theme),
+                tool_renderer: Some(renderer),
+                ..options
+            },
+            None => options,
         };
         export_session_to_html(&manager, Some(&export_state), Some(options))
             .map_err(|error| AgentSessionError::other(error.to_string()))
     }
 
     #[cfg(feature = "tui")]
-    fn export_tool_renderer(&self) -> Result<ExtensionToolHtmlRenderer, AgentSessionError> {
+    fn export_tool_renderer(&self) -> Option<ExtensionToolHtmlRenderer> {
         // TS 直接把**实时** SessionManager 交给导出：会话文件、名称、leaf 与持久化状态
         // 都来自它（内存会话则按 TS 报错）。同时构造扩展工具渲染器。
         let core = Arc::downgrade(&self.core);
@@ -94,9 +97,8 @@ impl AgentSession {
             }
         });
         let theme = kiana_tui::theme::theme::current_theme()
-            .or_else(|| kiana_tui::theme::theme::get_theme_by_name("dark"))
-            .ok_or_else(|| AgentSessionError::other("No theme available"))?;
-        Ok(create_tool_html_renderer(ToolHtmlRendererDeps {
+            .or_else(|| kiana_tui::theme::theme::get_theme_by_name("dark"))?;
+        Some(create_tool_html_renderer(ToolHtmlRendererDeps {
             get_tool_renderers,
             theme,
             cwd: self.core.session_cwd(),

@@ -5,10 +5,8 @@ use kiana_extensions::ExtensionHost;
 #[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 use kiana_extensions::{EngineConfig, loader::js_host::JsHostConfig};
 
-#[cfg(unix)]
 fn trusted_host() -> ExtensionHost {
     ExtensionHost::with_js_host_config(
         EngineConfig::default(),
@@ -146,7 +144,7 @@ async fn repeated_generations_stop_watchers_listeners_and_child_processes() {
 #[test]
 fn wasm_function_imports_unregister_when_the_instance_is_garbage_collected() {
     for _ in 0..3 {
-        let host = ExtensionHost::new().expect("install host");
+        let host = trusted_host();
         let engine = host.engine();
         let baseline = engine.persistent_slot_count();
         engine

@@ -47,7 +47,10 @@ impl AgentSession {
         let model = self.fast_mode_model();
         let runtime = lock(&self.core.fast_mode);
         match runtime.state(model.as_ref()) {
-            FastModeState::On => format!("Fast mode: on ({})", model.unwrap().name),
+            FastModeState::On => model.map_or_else(
+                || "Fast mode: on".into(),
+                |model| format!("Fast mode: on ({})", model.name),
+            ),
             FastModeState::Off if !model.as_ref().is_some_and(model_supports_fast_mode) => {
                 "Fast mode: off (unsupported model)".into()
             }

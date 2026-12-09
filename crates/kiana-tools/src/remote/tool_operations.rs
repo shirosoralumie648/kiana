@@ -492,13 +492,17 @@ struct RemoteBashOperations {
 }
 
 impl BashOperations for RemoteBashOperations {
+    fn uses_local_environment(&self) -> bool {
+        false
+    }
+
     fn exec<'a>(
         &'a self,
         command: &'a str,
-        _cwd: &'a str,
+        cwd: &'a str,
         options: BashExecOptions<'a>,
     ) -> BoxFuture<'a, Result<BashExecResult, BoxError>> {
-        Box::pin(async move { self.run(command, options).await })
+        Box::pin(async move { self.run(command, cwd, options).await })
     }
 }
 
@@ -506,11 +510,15 @@ impl RemoteBashOperations {
     async fn run(
         &self,
         command: &str,
+        cwd: &str,
         options: BashExecOptions<'_>,
     ) -> Result<BashExecResult, BoxError> {
         let signal = AbortSignal::new();
         let (output, mut chunks) = mpsc::unbounded_channel::<String>();
         let shell_options = ShellExecOptions {
+            cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            env: options.env,
+            inherit_env: Some(true),
             timeout: options.timeout,
             on_output: Some(Arc::new(move |text, _, _| {
                 let _ = output.send(text.to_owned());

@@ -2,32 +2,19 @@
 //! 会话内部通过这些方法读取状态、维护上下文证明并派发会话事件。
 
 mod startup_context;
+mod telemetry_init;
 use startup_context::{read_registry, startup_continuity};
 
 use super::*;
 use crate::agent_session_runtime::TelemetryExportLoop;
-use crate::logging_bridge::SessionLogBridge;
 use crate::memory_config::resolve_memory_settings_for_session;
 use kiana_config::logging::LogSinkGuard;
 use kiana_config::settings::ConfigLayersError;
-use kiana_telemetry::otel::{OtlpExporter, OtlpSignal};
 
 pub(super) struct TelemetryLifecycle {
     export_enabled: bool,
     log_sink: Option<LogSinkGuard>,
     export_loop: Option<TelemetryExportLoop>,
-}
-
-fn otlp_environment_configured() -> bool {
-    ["", "TRACES_", "METRICS_", "LOGS_"]
-        .into_iter()
-        .any(|signal| {
-            ["ENDPOINT", "PROTOCOL", "HEADERS", "TIMEOUT"]
-                .into_iter()
-                .any(|field| {
-                    std::env::var_os(format!("OTEL_EXPORTER_OTLP_{signal}{field}")).is_some()
-                })
-        })
 }
 
 impl AgentSession {
@@ -79,13 +66,13 @@ impl Core {
         }
     }
 
-    pub(super) fn new(
+    pub(super) async fn new(
         config: AgentSessionConfig,
-        resource_loader_id: usize,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
-    ) -> Result<Self, ConfigLayersError> {
+        background_probe: bool,
+    ) -> Result<Self, String> {
         let AgentSessionConfig {
             agent,
             mut session_manager,
@@ -116,7 +103,7 @@ impl Core {
         } = config;
         let (config_layers, effective_config, config_profile) =
             settings_manager.resolved_with_layers();
-        Self::check_policy_version(&settings_manager)?;
+        Self::check_policy_version(&settings_manager).map_err(|error| error.to_string())?;
         let memory_resolution = resolve_memory_settings_for_session(
             &settings_manager,
             &cwd,
@@ -320,13 +307,30 @@ impl Core {
         }
 
         let sandbox_override = SandboxSessionOverride::default();
-        let sandbox_resolution = sandbox_config::resolve_on_host(
-            &config_layers,
-            permissions.as_deref(),
-            &cwd,
-            &[],
-            &sandbox_override,
-        );
+        let resolve_sandbox = {
+            let layers = config_layers.clone();
+            let permissions = permissions.clone();
+            let cwd = cwd.clone();
+            let overrides = sandbox_override.clone();
+            let agent_dir = settings_manager.agent_dir();
+            move || {
+                sandbox_config::resolve_on_host(
+                    &layers,
+                    permissions.as_deref(),
+                    &cwd,
+                    &[],
+                    &overrides,
+                    Some(&agent_dir),
+                )
+            }
+        };
+        let sandbox_resolution = if background_probe {
+            tokio::task::spawn_blocking(resolve_sandbox)
+                .await
+                .map_err(|error| format!("cannot probe the session sandbox: {error}"))?
+        } else {
+            resolve_sandbox()
+        };
         let execution_policy = Arc::new(sandbox_resolution.execution_policy.clone());
         let sandbox = sandbox_resolution.execution_manager();
         let config_fingerprint = effective_config.fingerprint().to_string();
@@ -354,6 +358,9 @@ impl Core {
                     .map(ToString::to_string),
             )
             .chain(config_diagnostics_tail.iter().cloned())
+            .chain(super::config_watch::unsupported_setting_warnings(
+                effective_config.value(),
+            ))
             .collect();
         if let Some(engine) = permissions.as_deref() {
             setup::append_permission_rule_diagnostics(
@@ -381,42 +388,10 @@ impl Core {
             diagnostics: config_diagnostics,
         };
 
-        let otlp_settings = telemetry_settings::from_settings(&settings);
-        let telemetry_enabled = otlp_settings.enabled
-            && !std::env::var("KIANA_TELEMETRY").is_ok_and(|value| value.trim() == "0");
-        let (telemetry, export_enabled) = if let Some(telemetry) = telemetry_override {
-            (telemetry, telemetry_enabled)
-        } else {
-            let exporter = (telemetry_enabled
-                && (settings.telemetry.is_some() || otlp_environment_configured()))
-            .then(|| {
-                OtlpExporter::from_settings_with_client_builder(
-                    &otlp_settings,
-                    |key| std::env::var(key).ok(),
-                    kiana_core::http_dispatcher::with_shared_tls,
-                )
-                .ok()
-            })
-            .flatten()
-            .filter(|exporter| {
-                OtlpSignal::ALL
-                    .into_iter()
-                    .any(|signal| exporter.signal_config(signal).enabled)
-            });
-            match exporter {
-                Some(exporter) => (
-                    Arc::new(SessionTelemetry::new().with_exporter(Arc::new(exporter))),
-                    true,
-                ),
-                None => (
-                    Arc::new(SessionTelemetry::new().with_capture(otlp_settings.content_capture())),
-                    false,
-                ),
-            }
-        };
-        let log_sink = (telemetry_enabled && telemetry_settings::log_bridge_enabled(&settings))
-            .then(|| LogSinkGuard::install(Arc::new(SessionLogBridge::new(&telemetry))));
+        let (telemetry, export_enabled, log_sink) =
+            telemetry_init::create(&settings, telemetry_override);
         let shell_cwd = Arc::new(ShellCwdState::new(cwd.as_str()));
+        let resource_loader_id = session_thread::register_loader(&resource_loader);
         Ok(Core {
             agent,
             session_manager: Mutex::new(session_manager),

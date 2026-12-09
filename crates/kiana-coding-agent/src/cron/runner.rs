@@ -17,7 +17,9 @@ use kiana_session::agent_session::sandbox_config::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::scheduler::{CronConfig, CronScheduler, DispatchRequest, JobDispatcher, TickReport};
-use super::store::{CronError, CronJob, CronStore, resolve_script_path};
+use super::store::{
+    CronError, CronJob, CronStore, CronStoreError, FileCronStore, resolve_script_path,
+};
 use super::time::now_secs;
 
 /// 默认 tick 间隔（秒）。
@@ -216,7 +218,12 @@ impl SessionJobDispatcher {
             return Err("script is set but no managed script directory is configured".to_string());
         };
         let path = resolve_script_path(directory, script).map_err(|error| error.to_string())?;
-        let manager = resolve_cron_script_sandbox(&self.sandbox_layers, workdir)?;
+        let layers = self.sandbox_layers.clone();
+        let workdir = workdir.to_owned();
+        let manager =
+            tokio::task::spawn_blocking(move || resolve_cron_script_sandbox(&layers, &workdir))
+                .await
+                .map_err(|error| format!("cannot probe the cron sandbox: {error}"))??;
         let output = run_script_with_cap(
             &manager,
             &path,
@@ -502,19 +509,45 @@ pub async fn run_cron_loop<S, F>(
 pub fn build_cron_scheduler(
     cron_root: impl AsRef<Path>,
     dispatcher: Arc<dyn JobDispatcher>,
-) -> Result<CronScheduler<super::store::FileCronStore>, CronError> {
+) -> Result<CronScheduler<FileCronStore>, CronError> {
     let root = cron_root.as_ref();
-    let scripts = root.join("scripts");
-    for directory in [root, &root.join("jobs"), &root.join("executions"), &scripts] {
-        super::security_fs::ensure_private_directory(directory).map_err(|source| {
-            super::store::CronStoreError::Io {
-                path: directory.to_owned(),
-                source,
-            }
-        })?;
+    validate_cron_directories(root)?;
+    Ok(file_cron_scheduler(FileCronStore::new(root)?, dispatcher))
+}
+
+pub(crate) async fn build_cron_scheduler_async(
+    root: PathBuf,
+    dispatcher: Arc<dyn JobDispatcher>,
+) -> Result<CronScheduler<FileCronStore>, CronError> {
+    let validation_root = root.clone();
+    tokio::task::spawn_blocking(move || validate_cron_directories(&validation_root))
+        .await
+        .map_err(|error| CronStoreError::io(&root, std::io::Error::other(error)))??;
+    Ok(file_cron_scheduler(
+        FileCronStore::new_async(root).await?,
+        dispatcher,
+    ))
+}
+
+fn validate_cron_directories(root: &Path) -> Result<(), CronStoreError> {
+    for directory in [
+        root,
+        &root.join("jobs"),
+        &root.join("executions"),
+        &root.join("scripts"),
+    ] {
+        super::security_fs::ensure_private_directory(directory)
+            .map_err(|error| CronStoreError::io(directory, error))?;
     }
-    let store = super::store::FileCronStore::new(root)?;
-    Ok(CronScheduler::new(
+    Ok(())
+}
+
+fn file_cron_scheduler(
+    store: FileCronStore,
+    dispatcher: Arc<dyn JobDispatcher>,
+) -> CronScheduler<FileCronStore> {
+    let scripts = store.root().join("scripts");
+    CronScheduler::new(
         Arc::new(store),
         super::store::ProcessFingerprint::current(),
         CronConfig {
@@ -522,7 +555,7 @@ pub fn build_cron_scheduler(
             ..Default::default()
         },
         dispatcher,
-    ))
+    )
 }
 
 #[cfg(test)]

@@ -1032,6 +1032,17 @@ async fn execution_sequences_stay_monotonic_across_stages() {
             .map(|evidence| evidence.seq)
             .collect::<Vec<_>>();
         assert_eq!(evidence_seq, vec![1, 2, 3]);
+        assert!(
+            work.result
+                .evidence
+                .iter()
+                .all(|item| item.signed_receipt.is_some())
+        );
+        let proof = kiana_session::subagent::verify::verify_work_at_agent_dir(
+            &work.result,
+            &harness.session.settings_manager().agent_dir(),
+        );
+        assert!(proof.verified, "{proof:?}");
 
         harness.cleanup();
     })

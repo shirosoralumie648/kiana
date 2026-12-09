@@ -89,6 +89,7 @@ impl AgentSession {
         context.allowed_tools = crate::subagent::ToolPermissionSet::all();
         context.permission_policy = policy;
         context.parent_permission_engine = permission_engine;
+        context.receipt_agent_dir = Some(self.settings_manager().agent_dir());
         context.permission_mode = permission_mode;
         context.model = Some(self.core.agent.model());
         context.thinking_level = Some(self.thinking_level());

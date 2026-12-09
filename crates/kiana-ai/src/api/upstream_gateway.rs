@@ -11,6 +11,29 @@ mod dispatch;
 pub(crate) use dispatch::provider_retry_limit;
 pub use dispatch::{UpstreamGateway, UpstreamGatewayMetrics};
 
+pub(crate) fn adapter_support(api: &str) -> Option<bool> {
+    match api {
+        "openai-completions"
+        | "openai-responses"
+        | "anthropic-messages"
+        | "google-generative-ai" => Some(true),
+        "google-vertex"
+        | "bedrock-converse-stream"
+        | "azure-openai-responses"
+        | "openai-codex-responses"
+        | "mistral-conversations"
+        | "kiana-messages" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn unsupported_adapter_error(api: &str) -> crate::error::AiError {
+    crate::error::AiError::new(
+        crate::error::AiErrorKind::Unsupported,
+        format!("The {api} adapter does not support upstream gateways"),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpstreamGatewayKind {

@@ -80,10 +80,11 @@ use futures::StreamExt;
 use serde_json::{Map, Value};
 
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
+use crate::api::upstream_gateway::unsupported_adapter_error;
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{ByteStream, HttpClient, HttpError, HttpRequest};
-use crate::models::ProviderStreams;
+use crate::models::{ProviderStreams, clamp_thinking_level};
 use crate::types::{
     AssistantContentBlock, AssistantMessage, AssistantMessageDiagnostic, AssistantMessageEvent,
     AssistantRole, CacheRetention, DiagnosticErrorInfo, DoneReason, ErrorReason, JsonObject, Model,
@@ -1156,15 +1157,14 @@ fn resolve_cache_retention(
 /// error 事件（`create_error_event`）。`aborted` 同时看错误类型与取消令牌当前状态：取消
 /// 发生在网络错误之后时，仍按调用方取消呈现。
 ///
-/// 并发：事件流的克隆被移交给后台任务，调用方持有原句柄；`push` 保证终态事件与
-/// `result()` 提交在同一临界区完成（见 `AssistantMessageEventStream::push`）。没有 tokio
-/// runtime 时 `spawn_forward` 会新建线程 + current-thread runtime，因此同步调用方不需要
-/// 处于 async 上下文。
 pub fn stream(
     model: &Model,
     context: &TranscriptContext,
     options: KianaMessagesOptions,
 ) -> AssistantMessageEventStream {
+    if options.base.upstream_gateway.is_some() {
+        return lazy_stream_error(model, unsupported_adapter_error("kiana-messages"));
+    }
     let event_stream = AssistantMessageEventStream::new();
     // 转换器必须在调用线程同步创建：它是 timestamp（“开始请求”时刻）的来源。
     let mut converter = EventConverter::new(model);
@@ -1302,7 +1302,9 @@ async fn run_stream(
         if let Some(max_tokens) = base.max_tokens {
             object.insert("maxTokens".into(), Value::from(max_tokens));
         }
-        if let Some(reasoning) = reasoning {
+        if let Some(reasoning) =
+            reasoning.and_then(|level| clamp_thinking_level(model, level.into()).as_reasoning())
+        {
             object.insert(
                 "reasoning".into(),
                 serde_json::to_value(reasoning).unwrap_or(Value::Null),
@@ -1444,7 +1446,7 @@ async fn run_stream(
     )))
 }
 
-/// `streamSimple(model, context, options)`：透传（`SimpleStreamOptions` 已包含 reasoning/toolChoice）。
+/// `streamSimple`：思考档位按模型能力钳制，工具选择随请求转发。
 ///
 /// 与 TS 相同，本适配器把选项原样交给 [`stream`]，`debug` 固定为 false；
 /// `tool_choice` 用 serde 序列化成 JSON（`ToolChoice` 的线格式是 `"auto"`/`"none"`，

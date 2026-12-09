@@ -18,13 +18,13 @@ struct ClockState {
     wake: Condvar,
 }
 
-pub(super) struct EpochClock {
+pub(crate) struct EpochClock {
     state: Arc<ClockState>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl EpochClock {
-    pub(super) fn new(engine: Engine) -> std::io::Result<Self> {
+    pub(crate) fn new(engine: Engine) -> std::io::Result<Self> {
         let state = Arc::new(ClockState::default());
         let worker = Arc::clone(&state);
         let thread = thread::Builder::new()
@@ -49,7 +49,7 @@ impl EpochClock {
         })
     }
 
-    pub(super) fn enter(&self) -> ActiveStore<'_> {
+    pub(crate) fn enter(&self) -> ActiveStore<'_> {
         let mut activity = self.state.activity.lock().unwrap();
         activity.active += 1;
         if activity.active == 1 {
@@ -69,7 +69,7 @@ impl Drop for EpochClock {
     }
 }
 
-pub(super) struct ActiveStore<'a>(&'a EpochClock);
+pub(crate) struct ActiveStore<'a>(&'a EpochClock);
 
 impl Drop for ActiveStore<'_> {
     fn drop(&mut self) {

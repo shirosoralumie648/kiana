@@ -1058,6 +1058,50 @@ fn exec_request_body(log: &str) -> serde_json::Value {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn remote_bash_inherits_daemon_environment_and_applies_cwd_and_overrides() {
+    use kiana_tools::bash::BashExecOptions;
+    use kiana_tools::remote::tool_operations::RemoteToolOperations;
+
+    let root = remote_common::TempDir::new("kiana-env-bash-options-");
+    let subdir = std::path::Path::new(root.path()).join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    std::fs::write(subdir.join("marker"), "cwd").unwrap();
+    let connection = Arc::new(Connection::new(vec![
+        "env".to_owned(),
+        "KIANA_REMOTE_TEST_DAEMON_ENV=inherited".to_owned(),
+        "KIANA_REMOTE_TEST_OVERRIDE=original".to_owned(),
+        remote_common::daemon_path(),
+    ]));
+    let remote = RemoteToolOperations::connect(connection, Some(root.path()))
+        .await
+        .unwrap();
+    let bash = remote.bash_operations(None);
+    let output = Mutex::new(Vec::new());
+    let on_data = |bytes: &[u8]| output.lock().unwrap().extend_from_slice(bytes);
+    let result = bash
+        .exec(
+            r#"test -f marker && printf '%s:%s' "$KIANA_REMOTE_TEST_DAEMON_ENV" "$KIANA_REMOTE_TEST_OVERRIDE""#,
+            "nested",
+            BashExecOptions {
+                on_data: &on_data,
+                signal: None,
+                timeout: Some(5.0),
+                env: Some(indexmap::IndexMap::from([(
+                    "KIANA_REMOTE_TEST_OVERRIDE".to_owned(),
+                    "override".to_owned(),
+                )])),
+                login: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(*output.lock().unwrap(), b"inherited:override");
+    remote.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn remote_exec_inherits_the_daemon_environment_only_when_requested() {
     let dir = remote_common::TempDir::new("kiana-env-exec-env-");
     let connection = Arc::new(Connection::new(vec![

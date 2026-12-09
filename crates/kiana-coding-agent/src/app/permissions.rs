@@ -256,6 +256,7 @@ pub(super) fn install_default_mcp_sandbox_for_permissions(
     ) else {
         return;
     };
+    let policy = policy.with_agent_credentials_unreadable(&settings_manager.agent_dir());
     kiana_extensions::builtins::install_default_mcp_sandbox(Arc::new(SandboxManager::new(
         policy, cwd,
     )));
@@ -305,7 +306,7 @@ pub(super) fn acp_mcp_sandbox(
     let policy = mcp_sandbox_policy_for_mode(restricted_mode, Path::new(cwd), &add_dirs)
         .with_network_access(sandbox.network.enabled);
     Arc::new(SandboxManager::from_config(
-        policy,
+        policy.with_agent_credentials_unreadable(&settings_manager.agent_dir()),
         PathBuf::from(cwd),
         SandboxLaunchConfig {
             requested_backend,

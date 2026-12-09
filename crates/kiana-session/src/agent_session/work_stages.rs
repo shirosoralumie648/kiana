@@ -47,8 +47,7 @@ impl AgentSession {
         let mut usage = SubagentUsage::default();
         let mut receipts: Vec<crate::subagent::ToolReceipt> = Vec::new();
         let mut executions: Vec<crate::acceptance::ExecutionRecord> = Vec::new();
-        // 每个 stage runtime 的 receipt.seq 都从 1 开始；直接串联会让 `tests_passed`
-        // 的“最新一次匹配”选中前一个 stage 的旧执行。跨 stage 重新编号成单调序列。
+        // 工具派发时使用跨 stage 的序号，保留已签名序号及验收的执行顺序。
         let mut next_execution_seq = 1u64;
         // 证据（receipts）与执行记录是两套独立视图，同样必须跨 stage 单调。
         let mut next_receipt_seq = 1u64;
@@ -179,6 +178,7 @@ impl AgentSession {
                     ));
                 }
             };
+            runtime.set_first_evidence_sequences(next_receipt_seq, next_execution_seq);
             let execution_runtime = std::sync::Arc::clone(&runtime);
             let stage_cancel = cancel.child_token();
             let stage_timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -226,17 +226,13 @@ impl AgentSession {
                     .saturating_add(outcome.usage.cache_write_tokens),
             );
             usage.add_snapshot(&outcome.usage);
-            // 每个 stage 的 receipt.seq 也从 1 开始；直接拼接会让 Work evidence 出现
-            // 重复序号，审计无法排序/去重。与 execution seq 一样跨 stage 重新编号。
-            for receipt in &mut outcome.receipts {
-                receipt.seq = next_receipt_seq;
-                next_receipt_seq = next_receipt_seq.saturating_add(1);
-                receipts.push(receipt.clone());
+            if let Some(last) = outcome.receipts.last() {
+                next_receipt_seq = last.seq.saturating_add(1);
             }
-            let mut stage_executions = execution_runtime.execution_records();
-            for execution in &mut stage_executions {
-                execution.receipt.seq = next_execution_seq;
-                next_execution_seq = next_execution_seq.saturating_add(1);
+            receipts.extend(outcome.receipts.iter().cloned());
+            let stage_executions = execution_runtime.execution_records();
+            if let Some(last) = stage_executions.last() {
+                next_execution_seq = last.receipt.seq.saturating_add(1);
             }
             executions.extend(stage_executions);
             if let Some(file) = outcome.session_file.clone() {

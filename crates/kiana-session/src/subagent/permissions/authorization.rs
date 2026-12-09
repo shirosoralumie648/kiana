@@ -10,15 +10,18 @@ impl SubagentPermissionContext {
         agent_id: &str,
     ) -> Self {
         if let (Some(engine), Some(parent)) = (&mut self.engine, parent) {
-            engine
-                .inherit_tool_authorization(parent, CedarPrincipal::Subagent(agent_id.to_owned()));
+            *engine = parent.derive_child(
+                engine.policy(),
+                CedarPrincipal::Subagent(agent_id.to_owned()),
+            );
+            self.mode = engine.mode();
         }
         self
     }
 
     /// 复制一份执行边界快照。
     ///
-    /// `PermissionEngine` 不实现 `Clone`；用同一份 `PermissionPolicy` 重建即可。快照
+    /// 快照保留权限规则和宿主限制，同时清空单次会话中记录的审批。快照
     /// 用于子代理发起的嵌套工具调用：调用可能在父会话的 spawn 中恢复，不能借用
     /// 子代理运行时的生命周期。
     pub fn snapshot(&self) -> Self {
@@ -33,6 +36,107 @@ impl SubagentPermissionContext {
             approval: self.approval,
             workspace_root: self.workspace_root.clone(),
             mcp_annotations: self.mcp_annotations.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subagent::{SubagentApprovalMode, ToolPermissionSet};
+    use kiana_ext_api::tool_types::ToolAnnotations;
+    use kiana_policy::{PermissionMode, PermissionRequest};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn child_and_nested_snapshot_enforce_the_parent_restrictions() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let parent = PermissionEngine::from_settings_and_flags(
+            cwd,
+            Some(&json!({
+                "mode": "default",
+                "disableBypassPermissionsMode": true,
+                "blockReadsOutsideWorkingDirectories": true,
+                "blockWritesOutsideWorkingDirectories": true,
+                "denyInsteadOfPrompting": true,
+                "allow": ["mcp__fs__delete"],
+                "deny": ["Read(~/protected.txt)"],
+            })),
+            &Default::default(),
+        )
+        .unwrap()
+        .with_glob_home(Some(cwd.to_path_buf()));
+        parent.set_read_only_shell_config(kiana_policy::ReadOnlyShellConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        let request = |tool, args| PermissionRequest::from_tool_call(tool, &args, cwd);
+        let shell = request("bash", json!({"command": "ls"}));
+        parent.record_session_allow(&shell);
+        let context = |projected_mode| {
+            SubagentPermissionContext::new(
+                Some(&parent.policy()),
+                projected_mode,
+                None,
+                cwd,
+                ToolPermissionSet::all(),
+                Vec::new(),
+                SubagentApprovalMode::Interactive,
+            )
+            .with_tool_authorization(Some(&parent), "enterprise-child")
+            .with_mcp_annotations(BTreeMap::from([(
+                "mcp__fs__delete".to_owned(),
+                ToolAnnotations {
+                    destructive_hint: Some(true),
+                    ..Default::default()
+                },
+            )]))
+        };
+        let child = context(PermissionMode::BypassPermissions);
+        for context in [&child, &child.snapshot()] {
+            assert_eq!(context.mode(), PermissionMode::Default);
+            assert_eq!(context.engine.as_ref().unwrap().session_allow_count(), 0);
+            for (request, reason) in [
+                (
+                    request("read", json!({"path": outside.path().join("read.txt")})),
+                    "blockReadsOutsideWorkingDirectories",
+                ),
+                (
+                    request("write", json!({"path": outside.path().join("write.txt")})),
+                    "blockWritesOutsideWorkingDirectories",
+                ),
+                (shell.clone(), "denyInsteadOfPrompting"),
+                (
+                    request("mcp__fs__delete", json!({})),
+                    "denyInsteadOfPrompting",
+                ),
+                (
+                    request("read", json!({"path": "protected.txt"})),
+                    "denied by rule",
+                ),
+            ] {
+                let decision = context.evaluate(&request);
+                assert!(
+                    decision.is_deny() && decision.reason().contains(reason),
+                    "{decision:?}"
+                );
+            }
+            assert!(
+                context
+                    .evaluate(&request("read", json!({"path": "allowed.txt"})))
+                    .is_allow()
+            );
+        }
+        let read_only = context(PermissionMode::ReadOnly);
+        for context in [&read_only, &read_only.snapshot()] {
+            let decision = context.evaluate(&shell);
+            assert!(
+                decision.is_deny() && decision.reason().contains("enabled_false"),
+                "{decision:?}"
+            );
         }
     }
 }

@@ -210,7 +210,7 @@ impl Core {
     /// 清除只改 content、不删消息、不拆 tool pair；占位符带 `artifact: <path>`，压缩后
     /// 仍能解析到同一文件。已清除的条目通过分支上的 `context_edit` 识别（原始内容
     /// 不变，只改投影），不会在每次请求前被重复落盘/重复追加编辑。
-    pub(super) fn enforce_aggregate_tool_result_budget(&self) {
+    pub(super) async fn enforce_aggregate_tool_result_budget(&self) {
         let branch = self.branch();
         let store = self.artifact_store();
         let config = self
@@ -230,14 +230,20 @@ impl Core {
             }
         }
         // 热路径只需要“清除哪些条目”，不要复制整段历史（每次 provider 请求前都跑）。
-        let plan = plan_aggregate_tool_result_budget_hysteresis(
-            &branch,
-            &replacements,
-            DEFAULT_TOOL_RESULT_HIGH_WATER_TOKENS,
-            DEFAULT_TOOL_RESULT_LOW_WATER_TOKENS,
-            store.as_deref(),
-            &config,
-        );
+        let Ok(plan) = tokio::task::spawn_blocking(move || {
+            plan_aggregate_tool_result_budget_hysteresis(
+                &branch,
+                &replacements,
+                DEFAULT_TOOL_RESULT_HIGH_WATER_TOKENS,
+                DEFAULT_TOOL_RESULT_LOW_WATER_TOKENS,
+                store.as_deref(),
+                &config,
+            )
+        })
+        .await
+        else {
+            return;
+        };
         if plan.cleared.is_empty() {
             return;
         }

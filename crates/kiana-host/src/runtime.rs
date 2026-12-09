@@ -13,15 +13,15 @@ use kiana_core::http_dispatcher::{
     TlsEnvInput, TlsSettingsInput, apply_http_proxy_settings, configure_http_dispatcher_with_tls,
     resolve_tls_options,
 };
-use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
+use kiana_ext_api::types::InlineExtension;
 use kiana_extensions::builtins::{
     CodemodeExtensionOptions, McpExtensionOptions, create_codemode_extension, create_mcp_extension,
     create_tool_search_extension,
 };
 use kiana_resources::loader::DefaultResourceLoaderOptions;
 use kiana_session::agent_session::sandbox_config::{
-    SandboxEnvSnapshot, SandboxPlatform, SandboxResolveInputs, SandboxResolveSource,
-    resolve_sandbox,
+    SandboxEnvSnapshot, SandboxPlatform, SandboxResolution, SandboxResolveInputs,
+    resolve_host_sandbox,
 };
 use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
 use kiana_session::agent_session_services::{
@@ -40,8 +40,8 @@ fn workspace_requires_trust(cwd: &str) -> bool {
         })
 }
 
-fn workspace_settings(cwd: &str, agent_dir: &str, diagnostics: &Diagnostics) -> SettingsManager {
-    let project_trusted = match ProjectTrustStore::new(agent_dir).get(cwd) {
+fn workspace_trust(cwd: &str, agent_dir: &str, diagnostics: &Diagnostics) -> bool {
+    match ProjectTrustStore::new(agent_dir).get(cwd) {
         Ok(Some(trusted)) => trusted,
         Ok(None) => {
             if workspace_requires_trust(cwd) {
@@ -60,8 +60,7 @@ fn workspace_settings(cwd: &str, agent_dir: &str, diagnostics: &Diagnostics) -> 
             );
             false
         }
-    };
-    settings_with_trust(cwd, agent_dir, project_trusted)
+    }
 }
 
 fn settings_with_trust(cwd: &str, agent_dir: &str, trusted: bool) -> SettingsManager {
@@ -106,17 +105,17 @@ fn configure_http(
     Ok(())
 }
 
-fn sandboxed_mcp(cwd: &str, settings: &SettingsManager) -> Result<ExtensionFactory, String> {
+fn resolve_mcp_sandbox(cwd: &str, settings: &SettingsManager) -> Result<SandboxResolution, String> {
     let effective = settings.resolved();
     let permission = effective.value()["permissions"]["mode"]
         .as_str()
         .and_then(|mode| mode.parse().ok())
         .unwrap_or_default();
     let cwd = PathBuf::from(cwd);
-    let sandbox = resolve_sandbox(
+    let sandbox = resolve_host_sandbox(
         &settings.config_layers(),
         permission,
-        SandboxResolveSource::Host(&SandboxResolveInputs {
+        &SandboxResolveInputs {
             workspace_roots: vec![cwd.clone()],
             cwd,
             additional_roots: Vec::new(),
@@ -124,22 +123,16 @@ fn sandboxed_mcp(cwd: &str, settings: &SettingsManager) -> Result<ExtensionFacto
             env: SandboxEnvSnapshot::from_env(),
             platform: SandboxPlatform::current(),
             probe: Default::default(),
-        }),
+        },
+        &settings.agent_dir(),
     );
     if !settings.is_project_trusted() && !sandbox.policy.requires_sandbox() {
         return Err("untrusted workspace requires sandboxed MCP".to_owned());
     }
-    let manager = sandbox
-        .manager
-        .native_manager()
-        .map_err(|error| error.to_string())?;
-    Ok(create_mcp_extension(McpExtensionOptions {
-        sandbox: Some(Arc::new(manager)),
-        ..Default::default()
-    }))
+    Ok(sandbox)
 }
 
-fn extension_options(
+async fn extension_options(
     cwd: &str,
     settings: &SettingsManager,
     no_extensions: bool,
@@ -159,8 +152,26 @@ fn extension_options(
         replaceable: Some(true),
         builtin: Some(true),
     };
-    match sandboxed_mcp(cwd, settings) {
-        Ok(factory) => options.extension_factories.push(builtin("mcp", factory)),
+    let cwd = cwd.to_owned();
+    let settings = settings.clone();
+    let sandbox = tokio::task::spawn_blocking(move || resolve_mcp_sandbox(&cwd, &settings))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|sandbox| sandbox)
+        .and_then(|sandbox| {
+            sandbox
+                .manager
+                .native_manager()
+                .map_err(|error| error.to_string())
+        });
+    match sandbox {
+        Ok(manager) => options.extension_factories.push(builtin(
+            "mcp",
+            create_mcp_extension(McpExtensionOptions {
+                sandbox: Some(Arc::new(manager)),
+                ..Default::default()
+            }),
+        )),
         Err(error) => {
             options.disabled_builtin_extensions.push("mcp".into());
             diagnostics.write_level(
@@ -192,15 +203,28 @@ pub(crate) async fn create_services(
         &process_cwd.to_string_lossy(),
         &Default::default(),
     );
-    let settings = workspace_settings(&cwd, &agent_dir, diagnostics);
     // The dispatcher is process-wide. ACP can keep several workspaces active at once,
     // and a WP21 workspace switch can overlap requests started by the old session.
-    if settings.is_project_trusted() {
-        configure_http(&settings_with_trust(&cwd, &agent_dir, false), diagnostics)?;
-    } else {
-        configure_http(&settings, diagnostics)?;
-    }
-    let resource_loader_options = extension_options(&cwd, &settings, no_extensions, diagnostics);
+    let trusted = workspace_trust(&cwd, &agent_dir, diagnostics);
+    let (settings, shared_http_settings) = {
+        let cwd = cwd.clone();
+        let agent_dir = agent_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let settings = settings_with_trust(&cwd, &agent_dir, trusted);
+            let shared_http_settings = settings
+                .is_project_trusted()
+                .then(|| settings_with_trust(&cwd, &agent_dir, false));
+            (settings, shared_http_settings)
+        })
+        .await
+        .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?
+    };
+    configure_http(
+        shared_http_settings.as_ref().unwrap_or(&settings),
+        diagnostics,
+    )?;
+    let resource_loader_options =
+        extension_options(&cwd, &settings, no_extensions, diagnostics).await;
     let auth_path = Path::new(&agent_dir)
         .join("auth.json")
         .to_string_lossy()
@@ -280,6 +304,14 @@ mod tests {
     use kiana_config::settings::layers::ConfigLayerSource;
 
     use super::*;
+
+    fn workspace_settings(
+        cwd: &str,
+        agent_dir: &str,
+        diagnostics: &Diagnostics,
+    ) -> SettingsManager {
+        settings_with_trust(cwd, agent_dir, workspace_trust(cwd, agent_dir, diagnostics))
+    }
 
     #[test]
     fn startup_network_follows_the_user_setting_and_truthy_environment() {

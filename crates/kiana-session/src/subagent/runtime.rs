@@ -86,6 +86,7 @@ pub struct SubagentParentContext {
     /// 父会话权限策略；`None` 表示父会话没有启用权限层。
     pub permission_policy: Option<PermissionPolicy>,
     pub(crate) parent_permission_engine: Option<Arc<PermissionEngine>>,
+    pub(crate) receipt_agent_dir: Option<PathBuf>,
     /// 父会话有效权限模式。
     pub permission_mode: PermissionMode,
     /// 父会话模型（用于统计/后续模型选择）。
@@ -146,6 +147,16 @@ impl std::fmt::Debug for SubagentParentContext {
 }
 
 impl SubagentParentContext {
+    fn receipt_signer(&self) -> Result<Option<crate::receipt::ReceiptSigner>, SubagentError> {
+        self.receipt_agent_dir
+            .as_deref()
+            .map(crate::receipt::ReceiptSigner::load_or_create)
+            .transpose()
+            .map_err(|error| SubagentError::Agent {
+                message: format!("Could not load the Work receipt signing key: {error}"),
+            })
+    }
+
     /// 用工具快照构造（默认不限制、无权限层、Default 模式）。
     pub fn new(
         parent_session_id: impl Into<String>,
@@ -159,6 +170,7 @@ impl SubagentParentContext {
             allowed_tools: ToolPermissionSet::all(),
             permission_policy: None,
             parent_permission_engine: None,
+            receipt_agent_dir: None,
             permission_mode: PermissionMode::Default,
             model: None,
             thinking_level: None,
@@ -406,6 +418,7 @@ pub struct SubagentRuntime {
     terminal: TerminalCell,
     usage: Mutex<UsageAccumulator>,
     receipts: Mutex<ReceiptAccumulator>,
+    receipt_signer: Option<(crate::receipt::ReceiptSigner, String)>,
     /// 供 acceptance 判定的运行时执行记录（只保留 shell 类工具）。
     executions: Mutex<Vec<ExecutionRecord>>,
     next_execution_seq: AtomicU64,
@@ -451,6 +464,7 @@ impl SubagentRuntime {
         options: SubagentRuntimeOptions,
     ) -> Result<Self, SubagentError> {
         reject_staged_definition(&definition)?;
+        let receipt_signer = parent.receipt_signer()?;
         // 先建立隔离工作区，再创建子会话：session header 必须记录子代理真实 cwd，
         // 否则 resume 会把 cwd 恢复成父目录。创建 transcript 失败时清理刚建好的
         // worktree/clone，避免留下无人认领的资源。
@@ -492,7 +506,15 @@ impl SubagentRuntime {
                 return Err(error.into());
             }
         };
-        Self::build(definition, parent, options, transcript, isolation, false)
+        Ok(Self::build(
+            definition,
+            parent,
+            options,
+            transcript,
+            isolation,
+            false,
+            receipt_signer,
+        ))
     }
 
     /// 打开已有子会话（按链接恢复）。工具与权限按当前父上下文重建。
@@ -534,6 +556,7 @@ impl SubagentRuntime {
                 ),
             });
         }
+        let receipt_signer = parent.receipt_signer()?;
         let mode = options.isolation.unwrap_or(definition.isolation);
         let (transcript, isolation, adopted_isolation) = resume_workspace(
             transcript,
@@ -558,7 +581,8 @@ impl SubagentRuntime {
             transcript,
             isolation,
             map_workspace_roots,
-        )?;
+            receipt_signer,
+        );
         // 接管的工作区不由本次运行创建：终态收尾由生产入口决定，路径上任何提前
         // 返回（prepare 后失败）都不能让 Drop 删掉上次运行留下的改动。
         runtime.adopted_isolation = adopted_isolation;
@@ -585,7 +609,8 @@ impl SubagentRuntime {
         transcript: SubagentTranscript,
         isolation: Option<IsolatedWorkspace>,
         map_workspace_roots: bool,
-    ) -> Result<Self, SubagentError> {
+        receipt_signer: Option<crate::receipt::ReceiptSigner>,
+    ) -> Self {
         let requested = definition.tools.as_ref();
         let effective = ToolPermissionSet::resolve(
             &parent.allowed_tools,
@@ -641,7 +666,9 @@ impl SubagentRuntime {
             "subagent:{}",
             transcript.child_session_id()
         ));
-        Ok(Self {
+        let receipt_signer =
+            receipt_signer.map(|signer| (signer, transcript.child_session_id().to_owned()));
+        Self {
             definition,
             parent,
             tool_pool,
@@ -651,6 +678,7 @@ impl SubagentRuntime {
             terminal: TerminalCell::new(),
             usage: Mutex::new(UsageAccumulator::new()),
             receipts: Mutex::new(ReceiptAccumulator::new()),
+            receipt_signer,
             executions: Mutex::new(Vec::new()),
             next_execution_seq: AtomicU64::new(1),
             budget,
@@ -663,7 +691,7 @@ impl SubagentRuntime {
             scope_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             on_agent_ready: Mutex::new(None),
             worker_tools,
-        })
+        }
     }
 
     /// 注册子代理 `Agent` 创建后的弱句柄回调（供宿主 `task_send` 使用）。
@@ -879,7 +907,7 @@ impl SubagentRuntime {
         self.receipts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .observe(chunk);
+            .observe_stream(chunk);
         self.sync_budget()
     }
 
@@ -932,6 +960,16 @@ impl SubagentRuntime {
             .to_vec()
     }
 
+    /// Start a stage's evidence sequences before any of its tools are dispatched.
+    pub(crate) fn set_first_evidence_sequences(&self, receipt_seq: u64, execution_seq: u64) {
+        self.receipts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_first_sequence(receipt_seq);
+        self.next_execution_seq
+            .store(execution_seq, Ordering::SeqCst);
+    }
+
     /// 收尾仍在执行的工具调用（取消/超时/截断路径），返回完整 receipts。
     ///
     /// 被中断的调用不会走到 [`Self::dispatch_tool_with`] 的完成分支；不在这里补
@@ -944,7 +982,7 @@ impl SubagentRuntime {
             .receipts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        receipts.finalize_pending(status);
+        receipts.finalize_pending_with_signing(status, self.receipt_signing());
         receipts.receipts().to_vec()
     }
 
@@ -968,22 +1006,32 @@ impl SubagentRuntime {
     fn record_execution(
         &self,
         builtin: bool,
-        tool: &str,
+        call: &SubagentToolCall<'_>,
         args: &JsonValue,
         output: String,
         status: ReceiptStatus,
     ) {
         // 只看名字不够：扩展/SDK 工具可以遮蔽内建 `bash`，它的输出不是 shell 证据
         // （与 `dispatch_tool_with` 的权限判定使用同一个 `builtin`）。
-        if !builtin || !is_shell_tool(tool) {
+        if !builtin || !is_shell_tool(call.name) {
             return;
         }
-        let seq = self.next_execution_seq.fetch_add(1, Ordering::SeqCst);
-        let record = ExecutionRecord::record(tool, args.clone(), output, status, seq);
-        self.executions
+        let mut executions = self
+            .executions
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(record);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = self.next_execution_seq.fetch_add(1, Ordering::SeqCst);
+        let mut record = ExecutionRecord::record(call.name, args.clone(), output, status, seq);
+        if let Some((signer, session_id)) = self.receipt_signing() {
+            record.sign(signer, session_id, call.id);
+        }
+        executions.push(record);
+    }
+
+    fn receipt_signing(&self) -> Option<(&crate::receipt::ReceiptSigner, &str)> {
+        self.receipt_signer
+            .as_ref()
+            .map(|(signer, session_id)| (signer, session_id.as_str()))
     }
 
     /// 尝试写入终态（超时/完成竞争只有一个赢家）。
@@ -1334,7 +1382,7 @@ impl SubagentRuntime {
                 let status = receipt_status(result.is_error == Some(true));
                 self.record_execution(
                     builtin,
-                    tool_name,
+                    call,
                     args,
                     tool_result_text(&result.content),
                     status,
@@ -1343,17 +1391,13 @@ impl SubagentRuntime {
                 self.receipts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .observe(&SubagentStreamChunk::ToolCallFinished {
-                        tool_call_id: tool_call_id.to_string(),
-                        output,
-                        status,
-                    });
+                    .finish_tool(tool_call_id, &output, status, self.receipt_signing());
                 Ok(result)
             }
             Err(error) => {
                 self.record_execution(
                     builtin,
-                    tool_name,
+                    call,
                     args,
                     error.message.clone(),
                     ReceiptStatus::Failed,
@@ -1361,11 +1405,12 @@ impl SubagentRuntime {
                 self.receipts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .observe(&SubagentStreamChunk::ToolCallFinished {
-                        tool_call_id: tool_call_id.to_string(),
-                        output: JsonValue::String(error.message.clone()),
-                        status: ReceiptStatus::Failed,
-                    });
+                    .finish_tool(
+                        tool_call_id,
+                        &JsonValue::String(error.message.clone()),
+                        ReceiptStatus::Failed,
+                        self.receipt_signing(),
+                    );
                 Err(SubagentError::ToolFailed {
                     tool: tool_name.to_string(),
                     message: error.message,

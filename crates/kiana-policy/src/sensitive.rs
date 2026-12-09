@@ -33,6 +33,8 @@ const HOME_DENY_PREFIXES: &[&str] = &[
     ".azure",
     ".gnupg",
     ".kube",
+    ".kiana/keys",
+    ".kiana/agent/keys",
     ".config/gh",
     ".config/gcloud",
     ".config/kiana",
@@ -115,6 +117,15 @@ fn sensitive_path_reason_with_case(
     case_insensitive: bool,
 ) -> Option<String> {
     let resolved = canonical_with_missing(path).unwrap_or_else(|| normalize_path(path));
+    if resolved
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("work-receipt.key"))
+    {
+        return Some(format!(
+            "Permission denied: '{}' stores the Work receipt signing key.",
+            path.display()
+        ));
+    }
     if let Some(home) = home {
         let home = canonical_with_missing(home).unwrap_or_else(|| normalize_path(home));
         for prefix in HOME_DENY_PREFIXES {
@@ -132,6 +143,12 @@ fn sensitive_path_reason_with_case(
         if path_matches_root(&resolved, &auth, case_insensitive) {
             return Some(format!(
                 "Permission denied: '{}' stores Kiana API credentials.",
+                path.display()
+            ));
+        }
+        if path_matches_root(&resolved, &agent_dir.join("keys"), case_insensitive) {
+            return Some(format!(
+                "Permission denied: '{}' is inside the Kiana signing key directory.",
                 path.display()
             ));
         }

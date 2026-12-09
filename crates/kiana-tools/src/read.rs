@@ -995,6 +995,8 @@ impl ReadTextSettings {
 pub struct ReadToolOptions {
     /// 文本读取配置。
     pub text: ReadTextSettings,
+    /// Limits for rendering PDF page attachments.
+    pub pdf: PdfReadSettings,
     /// 是否自动缩放图片。默认 `true`。
     ///
     /// 为 `false` 时 `process_image` 跳过缩放，但仍会做格式规范化，并按（规范化后的）
@@ -1019,6 +1021,7 @@ impl Default for ReadToolOptions {
     fn default() -> Self {
         Self {
             text: ReadTextSettings::default(),
+            pdf: PdfReadSettings::default(),
             auto_resize_images: true,
             resize_options: None,
             operations: None,
@@ -1032,6 +1035,7 @@ impl std::fmt::Debug for ReadToolOptions {
         formatter
             .debug_struct("ReadToolOptions")
             .field("text", &self.text)
+            .field("pdf", &self.pdf)
             .field("auto_resize_images", &self.auto_resize_images)
             .field("resize_options", &self.resize_options)
             .field("operations", &self.operations.is_some())
@@ -1203,6 +1207,7 @@ pub(crate) fn effective_cwd(ctx: &Arc<dyn ExtensionToolContextApi>, fallback: &s
 struct ReadExecute {
     cwd: String,
     text: ReadTextSettings,
+    pdf: PdfReadSettings,
     auto_resize_images: bool,
     resize_options: Option<ModelImageResizeOptions>,
     operations: Arc<dyn ReadOperations>,
@@ -1463,14 +1468,7 @@ impl ReadExecute {
                     "PDF page rendering is unavailable for remote workspace files.",
                 )));
             }
-            let content = match read_pdf_pages(
-                &absolute_path,
-                pages,
-                &PdfReadSettings::default(),
-                signal,
-                None,
-            )
-            .await
+            let content = match read_pdf_pages(&absolute_path, pages, &self.pdf, signal, None).await
             {
                 Ok(content) => content,
                 Err(error) => {
@@ -1793,6 +1791,7 @@ pub fn create_read_tool_definition(
         execute: Arc::new(ReadExecute {
             cwd: cwd.into(),
             text: options.text,
+            pdf: options.pdf,
             auto_resize_images: options.auto_resize_images,
             resize_options: options.resize_options,
             operations: options

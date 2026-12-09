@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::subagent::task_tool::{TASK_TOOL_FAMILY, TASK_TOOL_NAME, is_delegation_tool_name};
-use kiana_config::settings::ConfigLayersError;
+use futures::FutureExt;
 use kiana_core::slash_commands::{SlashCommandInfo, SlashCommandSource};
 use kiana_tools::definition::create_tool_definition_from_agent_tool;
 use nested_host::{
@@ -11,7 +11,6 @@ use nested_host::{
     RegisterNativeProviderAction,
 };
 use provider_config::provider_config_to_input;
-use session_thread::{register_loader, unregister_loader};
 use tool_bridge::SessionTaskDelegator;
 
 impl AgentSession {
@@ -24,36 +23,36 @@ impl AgentSession {
         if let Some(schema) = &config.structured_output_schema {
             validate_structured_output_schema(schema).unwrap_or_else(|error| panic!("{error}"));
         }
-        Self::new_with_env(config, None, false, None).unwrap_or_else(|error| panic!("{error}"))
+        Self::new_with_env(config, None, false, None, false)
+            .now_or_never()
+            .expect("synchronous session initialization")
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    pub(crate) fn new_with_env(
+    pub(crate) async fn new_with_env(
         mut config: AgentSessionConfig,
         effective_env: Option<Arc<EffectiveEnv>>,
         warn_prebuilt_runtime: bool,
         remote_tools: Option<Arc<kiana_tools::remote::tool_operations::RemoteToolOperations>>,
-    ) -> Result<Self, ConfigLayersError> {
+        background_probe: bool,
+    ) -> Result<Self, String> {
         let thread_bridge = SessionThreadBridge::bind();
         if let Some(excluded) = &mut config.excluded_tool_names
             && helpers::create_owned_tool_matcher(excluded.clone())(TASK_TOOL_NAME)
         {
             excluded.extend(TASK_TOOL_FAMILY[1..].iter().map(ToString::to_string));
         }
-        let resource_loader = Arc::clone(&config.resource_loader);
-        let resource_loader_id = register_loader(&resource_loader);
-        let core = match Core::new(
-            config,
-            resource_loader_id,
-            effective_env,
-            warn_prebuilt_runtime,
-            remote_tools,
-        ) {
-            Ok(core) => Arc::new(core),
-            Err(error) => {
-                unregister_loader(resource_loader_id);
-                return Err(error);
-            }
-        };
+        let core = Arc::new(
+            Core::new(
+                config,
+                effective_env,
+                warn_prebuilt_runtime,
+                remote_tools,
+                background_probe,
+            )
+            .await?,
+        );
+        let resource_loader_id = core.resource_loader_id.expect("registered resource loader");
         core.install_structured_output_finish_turn();
         core.install_agent_hooks();
         core.bind_prompt_executor();

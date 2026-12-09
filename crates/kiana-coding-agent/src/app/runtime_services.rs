@@ -8,14 +8,14 @@ use super::support::abort_scope_with_timeout;
 use super::support::lock_map;
 use super::support::lock_option;
 use super::support::process_cwd;
-use crate::cli::args::Mode;
+use crate::cli::args::{Args, Mode};
 use crate::cli::auth_status::read_auth_json;
 use kiana_config::auth::models_store::InMemoryCodingAgentModelsStore;
 use kiana_config::models::runtime::ModelRuntime;
 use kiana_config::models::runtime::{CreateModelRuntimeOptions, ModelsPathOption};
 use kiana_config::settings::IdeSettings;
 use kiana_config::settings::SettingsManager;
-use kiana_ext_api::types::InlineExtension;
+use kiana_ext_api::types::{ExtensionFactory, InlineExtension};
 use kiana_extensions::builtins::{McpExtensionOptions, create_mcp_extension};
 use kiana_resources::loader::DefaultResourceLoaderOptions;
 use kiana_session::agent_session_runtime::AgentSessionRuntimeError;
@@ -65,12 +65,11 @@ pub(super) async fn load_runtime_services(
         .join("auth.json")
         .to_string_lossy()
         .into_owned();
+    let ephemeral = captures.parsed.ephemeral;
     let validate_auth_file = || {
         use kiana_config::settings::CredentialsStoreMode::{Auto, File};
 
-        if !captures.parsed.ephemeral
-            && matches!(credential_settings.get_credentials_store(), File | Auto)
-        {
+        if !ephemeral && matches!(credential_settings.get_credentials_store(), File | Auto) {
             read_auth_json(Path::new(&auth_path))
                 .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
         }
@@ -119,29 +118,7 @@ pub(super) async fn load_runtime_services(
         model_runtime_signal: None,
         model_runtime_signal_factory: Some(|| abort_scope_with_timeout(15_000)),
         extension_flag_values: Some(captures.parsed.unknown_flags.clone()),
-        resource_loader_options: Some(DefaultResourceLoaderOptions {
-            additional_extension_paths: std::mem::take(&mut captures.resolved_extension_paths),
-            additional_skill_paths: std::mem::take(&mut captures.resolved_skill_paths),
-            additional_prompt_template_paths: std::mem::take(
-                &mut captures.resolved_prompt_template_paths,
-            ),
-            additional_theme_paths: std::mem::take(&mut captures.resolved_theme_paths),
-            additional_instruction_dirs: captures.parsed.add_dirs.clone(),
-            no_extensions: captures.parsed.no_extensions,
-            disabled_builtin_extensions: if captures.parsed.no_mcp {
-                vec!["mcp".to_string()]
-            } else {
-                Vec::new()
-            },
-            no_skills: captures.parsed.no_skills,
-            no_prompt_templates: captures.parsed.no_prompt_templates,
-            no_themes: captures.parsed.no_themes,
-            no_context_files: captures.parsed.no_context_files,
-            system_prompt: captures.parsed.system_prompt.clone(),
-            append_system_prompt: captures.parsed.append_system_prompt.clone(),
-            extension_factories,
-            ..Default::default()
-        }),
+        resource_loader_options: Some(runtime_resource_options(captures, extension_factories)),
         resource_loader_reload_options: reload_options,
     });
     let services = ModelRuntime::with_credential_settings(
@@ -163,6 +140,35 @@ pub(super) async fn load_runtime_services(
         services.resource_loader = HostedResources::wrap(sources, host, services.resource_loader);
     }
     Ok((services, integrations))
+}
+
+fn runtime_resource_options(
+    captures: &mut CreateRuntimeCaptures,
+    extension_factories: Vec<InlineExtension>,
+) -> DefaultResourceLoaderOptions {
+    DefaultResourceLoaderOptions {
+        additional_extension_paths: std::mem::take(&mut captures.resolved_extension_paths),
+        additional_skill_paths: std::mem::take(&mut captures.resolved_skill_paths),
+        additional_prompt_template_paths: std::mem::take(
+            &mut captures.resolved_prompt_template_paths,
+        ),
+        additional_theme_paths: std::mem::take(&mut captures.resolved_theme_paths),
+        additional_instruction_dirs: captures.parsed.add_dirs.clone(),
+        no_extensions: captures.parsed.no_extensions,
+        disabled_builtin_extensions: if captures.parsed.no_mcp {
+            vec!["mcp".to_string()]
+        } else {
+            Vec::new()
+        },
+        no_skills: captures.parsed.no_skills,
+        no_prompt_templates: captures.parsed.no_prompt_templates,
+        no_themes: captures.parsed.no_themes,
+        no_context_files: captures.parsed.no_context_files,
+        system_prompt: captures.parsed.system_prompt.clone(),
+        append_system_prompt: captures.parsed.append_system_prompt.clone(),
+        extension_factories,
+        ..Default::default()
+    }
 }
 
 fn runtime_extensions(
@@ -215,16 +221,11 @@ fn runtime_extensions(
                     builtin: Some(true),
                     ..
                 } if name == "mcp" && captures.parsed.mode == Some(Mode::Acp) => {
-                    let args = captures.parsed.clone();
-                    let settings = runtime_settings_manager.clone();
-                    let cwd = cwd.to_owned();
-                    // The final built-in factory runs after workspace trust has been decided.
-                    *factory = Arc::new(move |api| {
-                        create_mcp_extension(McpExtensionOptions {
-                            sandbox: Some(acp_mcp_sandbox(&args, &settings, &cwd)),
-                            ..Default::default()
-                        })(api)
-                    });
+                    *factory = acp_mcp_factory(
+                        captures.parsed.clone(),
+                        runtime_settings_manager.clone(),
+                        cwd.to_owned(),
+                    );
                     extension
                 }
                 InlineExtension::Named { name, .. } if name == "web-tools" => {
@@ -273,6 +274,30 @@ fn runtime_extensions(
             ide_runtime,
         },
     )
+}
+
+fn acp_mcp_factory(args: Args, settings: SettingsManager, cwd: String) -> ExtensionFactory {
+    // The final built-in factory runs after workspace trust has been decided.
+    Arc::new(move |api| {
+        let (args, settings, cwd) = (args.clone(), settings.clone(), cwd.clone());
+        Box::pin(async move {
+            match tokio::task::spawn_blocking(move || acp_mcp_sandbox(&args, &settings, &cwd)).await
+            {
+                Ok(sandbox) => {
+                    create_mcp_extension(McpExtensionOptions {
+                        sandbox: Some(sandbox),
+                        ..Default::default()
+                    })(api)
+                    .await
+                }
+                Err(error) => kiana_config::logging::log(
+                    kiana_config::logging::LogLevel::Warn,
+                    "mcp",
+                    &format!("Cannot probe the MCP sandbox: {error}"),
+                ),
+            }
+        })
+    })
 }
 
 pub(super) fn session_ide_runtime(

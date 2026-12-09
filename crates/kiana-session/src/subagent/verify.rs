@@ -5,7 +5,7 @@
 //! [`crate::subagent::result::EVIDENCE_RAW_CAP_BYTES`]）。逐条重算 sha256：
 //!
 //! - 原始值可用且哈希一致 → [`EvidenceVerdict::Verified`]；
-//! - 哈希不一致、或凭证字段本身畸形 → [`EvidenceVerdict::Mismatch`]；
+//! - 签名或哈希不一致、或凭证字段本身畸形 → [`EvidenceVerdict::Mismatch`]；
 //! - 原始值缺失（超过上限、旧账本或流里没有结果）→
 //!   [`EvidenceVerdict::Unverifiable`]。
 //!
@@ -13,6 +13,9 @@
 //! 一条证据且全部 `Verified`。这与验收报告（`tests_passed:` 等）是两套独立检查：
 //! 前者核对“工具确实执行过且输出未被改写”，后者核对“执行结果满足宿主的 criteria”。
 
+use std::path::Path;
+
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 use super::result::matches_json_digest;
@@ -135,7 +138,22 @@ pub struct WorkAcceptanceDecision {
 /// 调用方应传入从 [`super::WorkStore::load`] 读回的 `WorkResult`；把运行中仍在
 /// 构造的结果传进来不会额外获得可信度——可信度来自运行时打戳 + 落盘后回读。
 pub fn verify_work(result: &WorkResult) -> WorkVerification {
-    let evidence: Vec<EvidenceVerification> = result.evidence.iter().map(verify_evidence).collect();
+    verify_work_at_agent_dir(result, &kiana_core::config::get_agent_dir())
+}
+
+/// Verify persisted receipts using the host key from the configured agent directory.
+pub fn verify_work_at_agent_dir(result: &WorkResult, agent_dir: &Path) -> WorkVerification {
+    let key = result
+        .evidence
+        .iter()
+        .any(|evidence| evidence.signed_receipt.is_some())
+        .then(|| crate::receipt::load_receipt_verifying_key(agent_dir).ok())
+        .flatten();
+    let evidence: Vec<EvidenceVerification> = result
+        .evidence
+        .iter()
+        .map(|evidence| verify_evidence(evidence, key.as_ref()))
+        .collect();
     let mismatches = evidence
         .iter()
         .filter(|item| item.verdict == EvidenceVerdict::Mismatch)
@@ -156,7 +174,7 @@ pub fn verify_work(result: &WorkResult) -> WorkVerification {
     }
 }
 
-fn verify_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
+fn verify_evidence(evidence: &WorkEvidence, key: Option<&VerifyingKey>) -> EvidenceVerification {
     if evidence.seq == 0 || evidence.tool.is_empty() {
         return verdict(
             evidence,
@@ -170,6 +188,24 @@ fn verify_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
             EvidenceVerdict::Mismatch,
             "receipt contains a malformed digest",
         );
+    }
+    if let Some(receipt) = &evidence.signed_receipt {
+        let binding = crate::receipt::ReceiptBinding {
+            seq: evidence.seq,
+            tool: &evidence.tool,
+            tool_call_id: evidence.tool_call_id.as_deref().unwrap_or_default(),
+            args_sha256: &evidence.args_sha256,
+            output_sha256: &evidence.output_sha256,
+            status: &evidence.status,
+            host_builtin: evidence.host_builtin,
+        };
+        if !key.is_some_and(|key| binding.verify(receipt, key)) {
+            return verdict(
+                evidence,
+                EvidenceVerdict::Mismatch,
+                "receipt signature does not match the evidence and trusted Work receipt key",
+            );
+        }
     }
     match &evidence.arguments {
         Some(arguments) => {
@@ -206,6 +242,13 @@ fn verify_evidence(evidence: &WorkEvidence) -> EvidenceVerification {
                 "raw output was not persisted; a digest alone cannot be re-checked",
             );
         }
+    }
+    if evidence.signed_receipt.is_none() && evidence.host_builtin != Some(true) {
+        return verdict(
+            evidence,
+            EvidenceVerdict::Unverifiable,
+            "unsigned receipt lacks host built-in execution provenance",
+        );
     }
     verdict(
         evidence,

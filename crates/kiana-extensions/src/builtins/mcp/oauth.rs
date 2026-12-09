@@ -677,17 +677,14 @@ fn create_lock_dir(lock_dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 更新锁目录的 mtime（Windows 打开目录需要 `FILE_FLAG_BACKUP_SEMANTICS`）。
-///
-/// mtime 就是锁的心跳。心跳任务触碰失败时直接退出，不再上报错误：锁会在 20 s 后变“陈旧”，
-/// 由别的进程接管。
+/// 更新锁目录的 mtime，供刷新锁心跳使用。
 fn touch_lock(lock_path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     let file = {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         std::fs::OpenOptions::new()
-            .read(true)
+            .access_mode(0x0000_0100) // FILE_WRITE_ATTRIBUTES
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(lock_path)?
     };
@@ -2103,17 +2100,4 @@ fn delete_state_key(state: &mut McpOAuthState, key: &str) {
 }
 
 #[cfg(test)]
-mod callback_override_tests {
-    use super::*;
-
-    #[test]
-    fn refuses_wildcard_callback_hosts() {
-        for url in ["http://0.0.0.0/cb", "http://[::]/cb"] {
-            let overrides = LoginOAuthOverrides {
-                callback_url: Some(url),
-                ..Default::default()
-            };
-            assert!(apply_login_oauth_overrides(McpOAuthSettings::default(), &overrides).is_err());
-        }
-    }
-}
+mod tests;

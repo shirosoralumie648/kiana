@@ -49,8 +49,7 @@
 //!
 //! # 失败与边界
 //!
-//! - resolver panic（TS 的抛错）不会被捕获，直接向上展开；`ContinuationGuard` 在展开时
-//!   仍会弹出线程本地栈条目。
+//! - resolver panic 时记录错误并继续使用下一层的结果；已经调用过 `next()` 时复用其结果。
 //! - 没有扩展、或所有 resolver 都返回 `next()` 的结果时：返回 `base()` 的结果；`base`
 //!   返回 `None` 时最终结果也是 `None`。resolver 调用 `next()` 后丢弃结果并返回 `None`
 //!   时，最终结果是 `None`（`base` 可能已被求值，但该结果不被采用）。
@@ -66,6 +65,9 @@ use kiana_ext_api::tool_types::NextToolRenderersFn;
 #[cfg(feature = "tui")]
 use kiana_ext_api::{EntryRenderer, MessageRenderer, ToolRendererResolver, ToolRenderers};
 use kiana_ext_api::{Extension, MarkdownTransformer};
+
+#[cfg(feature = "tui")]
+use super::catch_item;
 
 /// 按扩展加载顺序取第一个注册了该 `customType` 的消息渲染器。
 ///
@@ -97,7 +99,24 @@ pub fn get_markdown_transformers(extensions: &[Extension]) -> Vec<MarkdownTransf
 /// JS 侧把 `next` 存起来稍后调用时，这个 `Rc` 让整条链（解析器快照、工具名、已算出的
 /// base 结果）保持存活（TS 的闭包同样捕获 `resolvers`/`base`）。
 #[cfg(feature = "tui")]
-pub(crate) type NextContinuation = Rc<dyn Fn() -> Option<ToolRenderers>>;
+pub(crate) struct NextContinuation {
+    resolve: Box<dyn Fn() -> Option<ToolRenderers>>,
+    last_result: RefCell<Option<Option<ToolRenderers>>>,
+}
+
+#[cfg(feature = "tui")]
+impl NextContinuation {
+    pub(crate) fn call(&self) -> Option<ToolRenderers> {
+        let result = (self.resolve)();
+        *self.last_result.borrow_mut() = Some(result.clone());
+        result
+    }
+
+    pub(crate) fn fallback(&self) -> Option<ToolRenderers> {
+        let cached = self.last_result.borrow().clone();
+        cached.unwrap_or_else(|| self.call())
+    }
+}
 
 #[cfg(feature = "tui")]
 thread_local! {
@@ -106,7 +125,7 @@ thread_local! {
     /// resolver 只从 `resolve_tool_renderers` 拿到 `&NextToolRenderersFn`，安全 Rust 无法把
     /// 借用变成所有权；loader 的 JS 桥在**同一次同步调用**里用 [`continuation_for`] 取走
     /// `Rc` 副本，随后的延迟调用就不再触碰栈帧。
-    static ACTIVE_CONTINUATIONS: RefCell<Vec<(usize, NextContinuation)>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_CONTINUATIONS: RefCell<Vec<(usize, Rc<NextContinuation>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `next` 指向的续延（仅当它由 [`resolve_tool_renderers`] 创建时）。
@@ -114,7 +133,7 @@ thread_local! {
 /// loader 在把 `next` 物化成 JS 函数时调用：拿到自有 `Rc` 后，即使 JS 扩展把函数存到
 /// 之后（`setTimeout` 等）再调用也只访问堆上的链快照，不会解引用已返回的 Rust 栈帧。
 #[cfg(feature = "tui")]
-pub(crate) fn continuation_for(next: &NextToolRenderersFn) -> Option<NextContinuation> {
+pub(crate) fn continuation_for(next: &NextToolRenderersFn) -> Option<Rc<NextContinuation>> {
     let address = next as *const NextToolRenderersFn as *const () as usize;
     ACTIVE_CONTINUATIONS.with(|stack| {
         stack
@@ -168,7 +187,7 @@ struct Chain {
 /// 解析工具调用/结果的渲染器：扩展 resolver 按加载顺序运行，最后回落到 `base`。
 ///
 /// TS: `runner.ts#resolveToolRenderers`。`next()` 是惰性的：resolver 可以不调用 `next()`
-/// 直接短路返回，也可以 `next() ?? mine`。任意 resolver 抛错会向上传播（无 try/catch）。
+/// 直接短路返回，也可以 `next() ?? mine`。resolver 抛错时继续使用下一层的结果。
 ///
 /// `next` 的续延是堆上自有的（`NextContinuation`）：resolver 可以把它（经 loader 的 JS
 /// 桥）保存到调用返回之后，调用时仍按快照的解析器数组继续。
@@ -244,16 +263,27 @@ fn resolve_at(chain: &Rc<Chain>, index: usize) -> Option<ToolRenderers> {
             // 续延捕获的是链快照与下一层下标：即使 resolver 把它保存到本次调用返回之后，
             // 调用时也能从 i+1 继续，不依赖当前栈帧。
             let next_chain = Rc::clone(chain);
-            let next: NextContinuation = Rc::new(move || resolve_at(&next_chain, index + 1));
-            let address = Rc::as_ptr(&next) as *const () as usize;
+            let next = Rc::new(NextContinuation {
+                resolve: Box::new(move || resolve_at(&next_chain, index + 1)),
+                last_result: RefCell::new(None),
+            });
+            let callback_next = Rc::clone(&next);
+            let next_callback = move || callback_next.call();
+            let next_ref: &NextToolRenderersFn = &next_callback;
+            let address = next_ref as *const NextToolRenderersFn as *const () as usize;
             // loader 的 JS 桥用同一个数据指针地址来认领续延；压栈后必须在 resolver 返回时
             // 弹出，`ContinuationGuard` 保证 panic 展开也执行 pop。
-            ACTIVE_CONTINUATIONS.with(|stack| {
-                stack.borrow_mut().push((address, Rc::clone(&next)));
-            });
-            let _guard = ContinuationGuard;
-            let next_ref: &NextToolRenderersFn = &*next;
-            (**resolver)(&chain.tool_name, next_ref)
+            let output = {
+                ACTIVE_CONTINUATIONS.with(|stack| {
+                    stack.borrow_mut().push((address, Rc::clone(&next)));
+                });
+                let _guard = ContinuationGuard;
+                catch_item(|| resolver(&chain.tool_name, next_ref))
+            };
+            output.unwrap_or_else(|error| {
+                tracing::warn!(%error, "Extension tool renderer resolver failed");
+                next.fallback()
+            })
         }
         None => chain.base.call(),
     }
@@ -278,24 +308,22 @@ mod lifetime_tests {
     use super::*;
 
     #[test]
-    fn unwind_invalidates_saved_continuation() {
+    fn panicking_resolver_falls_back_and_saved_continuation_reuses_the_base() {
         thread_local! {
-            static SAVED: RefCell<Option<NextContinuation>> = const { RefCell::new(None) };
+            static SAVED: RefCell<Option<Rc<NextContinuation>>> = const { RefCell::new(None) };
         }
         let resolver: ToolRendererResolver = std::sync::Arc::new(|_, next| {
             SAVED.with(|slot| slot.replace(continuation_for(next)));
             panic!("unwind before base");
         });
         let calls = Cell::new(0);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            resolve_chain(vec![resolver], "read", &|| {
-                calls.set(calls.get() + 1);
-                None
-            })
-        }));
-        assert!(result.is_err());
+        let result = resolve_chain(vec![resolver], "read", &|| {
+            calls.set(calls.get() + 1);
+            None
+        });
+        assert!(result.is_none());
         let next = SAVED.with(|slot| slot.take()).unwrap();
-        assert!(next().is_none());
-        assert_eq!(calls.get(), 0);
+        assert!(next.call().is_none());
+        assert_eq!(calls.get(), 1);
     }
 }

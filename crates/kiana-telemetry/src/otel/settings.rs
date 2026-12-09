@@ -216,10 +216,8 @@ fn signal_endpoint(
     Some(url.into())
 }
 
-pub(super) fn export_enabled(
-    settings: &TelemetrySettings,
-    env: &impl Fn(&str) -> Option<String>,
-) -> bool {
+/// Reports whether settings and process overrides allow OTLP exports.
+pub fn export_enabled(settings: &TelemetrySettings, env: &impl Fn(&str) -> Option<String>) -> bool {
     settings.enabled
         && !settings.offline
         && !env("KIANA_OFFLINE").is_some_and(|value| parse_env_bool(&value) == Some(true))

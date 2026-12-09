@@ -150,6 +150,7 @@ pub mod terminal_diagnostics;
 pub mod text;
 pub mod timings;
 pub mod tools_manager;
+pub mod tracing_init;
 pub mod updates;
 pub mod zip;
 

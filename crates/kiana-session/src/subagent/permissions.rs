@@ -4,7 +4,7 @@
 //!    allowlist 已经在父工具表里体现，因此这里是最终 schema 与 dispatch 的共同依据。
 //! 2. **显式 denylist**：`disallowedTools` 在 schema 与 dispatch 两处都检查；即使
 //!    父规则里有一条更宽的 `Allow`，也不能把 denied 工具放回来。
-//! 3. **权限引擎**：复用父策略的规则与工作区，但模式取 `min(parent, requested)`；
+//! 3. **权限引擎**：复用父策略的规则、工作区及企业限制，模式取 `min(parent, requested)`；
 //!    父会话的「总是允许」记录**不**继承（参考实现中 `allowedTools` 会替换全部
 //!    allow 规则，避免父代理的批准泄漏给子代理）。
 //!
@@ -217,12 +217,12 @@ impl SubagentPermissionContext {
                 .rules
                 .iter()
                 .any(|rule| rule.decision() == RuleDecision::Deny && rule.matches(request));
-            apply_mcp_annotations(
+            engine.enforce_prompt_policy(apply_mcp_annotations(
                 self.mcp_annotations.get(&request.tool_name),
                 self.mode,
                 decision,
                 explicit_deny,
-            )
+            ))
         } else {
             decision
         };

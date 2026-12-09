@@ -14,6 +14,8 @@ const HOME_CREDENTIALS: &[&str] = &[
     ".kube",
     ".kiana/auth.json",
     ".kiana/agent/auth.json",
+    ".kiana/keys",
+    ".kiana/agent/keys",
     ".git-credentials",
     ".netrc",
     "_netrc",
@@ -89,13 +91,13 @@ pub(super) fn default_unreadable_paths() -> BTreeSet<PathBuf> {
             "KIANA_CODING_AGENT_DIR" => {
                 let directory = Path::new(&value);
                 if let Ok(relative) = directory.strip_prefix("~") {
-                    paths.extend(
-                        homes
-                            .iter()
-                            .map(|home| home.join(relative).join("auth.json")),
-                    );
+                    for home in &homes {
+                        let directory = home.join(relative);
+                        paths.extend([directory.join("auth.json"), directory.join("keys")]);
+                    }
                 } else {
                     add_env_path(&mut paths, &directory.join("auth.json"));
+                    add_env_path(&mut paths, &directory.join("keys"));
                 }
             }
             _ => add_env_path(&mut paths, Path::new(&value)),

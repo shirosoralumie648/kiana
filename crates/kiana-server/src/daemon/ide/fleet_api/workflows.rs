@@ -236,7 +236,10 @@ impl Workflows {
                     .into_iter()
                     .map(GraphEdit::from)
                     .collect::<Vec<_>>();
-                run.engine.patch_live(&edits).map_err(workflow_error)?;
+                run.engine
+                    .patch_live_async(&edits)
+                    .await
+                    .map_err(workflow_error)?;
                 run
             }
             WorkflowAction::ReplayNode => {
@@ -244,7 +247,8 @@ impl Workflows {
                 let run = self.get(id)?;
                 let replay: ReplayRequest = parse(body)?;
                 run.engine
-                    .replay_node(&replay.node_id)
+                    .replay_node_async(&replay.node_id)
+                    .await
                     .map_err(workflow_error)?;
                 run.engine.resume_downstream();
                 run.pause_requested.set(false);
@@ -315,9 +319,10 @@ impl Workflows {
             }
             RunAction::ApproveGate => {
                 run.engine
-                    .decide_gate(GateDecision::Approve {
+                    .decide_gate_async(GateDecision::Approve {
                         output: request.output,
                     })
+                    .await
                     .map_err(workflow_error)?;
                 self.drive(id, &run, state);
             }

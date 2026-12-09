@@ -1266,13 +1266,11 @@ fn build_params(
                 thinking.insert("type".into(), Value::String("disabled".into()));
             }
             params.insert("thinking".into(), Value::Object(thinking));
-            if let Some(level) = reasoning_effort
-                && supports_reasoning_effort
-            {
-                let mapped = mapped_thinking_level(model, to_model_thinking_level(level));
-                let effort = match mapped {
-                    None => Some(thinking_level_str(level).to_string()),
-                    Some(value) => value,
+            if supports_reasoning_effort {
+                let effort = match reasoning_effort {
+                    Some(level) => mapped_thinking_level(model, to_model_thinking_level(level))
+                        .unwrap_or_else(|| Some(thinking_level_str(level).to_string())),
+                    None => mapped_off(model).flatten(),
                 };
                 if let Some(effort) = effort {
                     params.insert("reasoning_effort".into(), Value::String(effort));

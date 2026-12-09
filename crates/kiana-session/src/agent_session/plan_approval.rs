@@ -435,7 +435,7 @@ impl Core {
                 if let Some(fact) = fold.approvals.values().rev().find(|fact| {
                     fact.request.plan_revision == state.revision
                         && fact.request.steps_digest == digest
-                }) && fact.status_at(at_ms) != PlanApprovalStatus::Rejected
+                }) && fact.status_at(at_ms).decision() != Some(PlanApprovalChoice::KeepPlanning)
                 {
                     return Ok((session_id, fact.clone(), None));
                 }

@@ -86,11 +86,12 @@ use crate::api::openai_responses_shared::{
     merge_provider_headers, now_ms, process_responses_stream, provider_event_stream,
     provider_response, request_with_retry, set_header, truthy,
 };
-use crate::api::simple_options::{build_base_options, resolve_sampling_params};
+use crate::api::simple_options::resolve_sampling_params;
+use crate::api::upstream_gateway::unsupported_adapter_error;
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::HttpRequest;
-use crate::models::{ProviderStreams, clamp_thinking_level};
+use crate::models::ProviderStreams;
 use crate::types::{
     AssistantMessage, DoneReason, ErrorReason, Model, ModelThinkingLevel, SimpleStreamOptions,
     StopReason, StreamOptions, ThinkingLevel, TranscriptContext,
@@ -782,6 +783,9 @@ pub fn stream(
     options: impl Into<AzureOpenAIResponsesOptions>,
 ) -> AssistantMessageEventStream {
     let options = options.into();
+    if options.base.upstream_gateway.is_some() {
+        return lazy_stream_error(model, unsupported_adapter_error("azure-openai-responses"));
+    }
     let stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -820,52 +824,10 @@ pub fn stream(
     stream
 }
 
-/// `streamSimple`（导出）：缺鉴权时同步返回 `Err`。
-///
-/// 与 [`stream`] 不同，这个入口在调用线程先校验 API key：缺失或空串立即返回
-/// `AiErrorKind::Auth` + `No API key for provider: <provider>`（TS 的同步 throw 契约）。
-/// 之后把 [`SimpleStreamOptions`] 转成完整选项：`build_base_options` 负责 maxTokens 钳制
-/// 与 sampling params，`reasoning` 先按模型能力 clamp 再映射为 `reasoning_effort`
-/// （`off` → `None`），`tool_choice` 序列化成 JSON；序列化失败时该字段被静默丢弃。
-pub fn stream_simple(
-    model: &Model,
-    context: &TranscriptContext,
-    options: SimpleStreamOptions,
-) -> Result<AssistantMessageEventStream, AiError> {
-    // 这是整个模块唯一的同步错误出口；消息文本是外部契约（改动需同步测试）。
-    let api_key = options
-        .base
-        .api_key
-        .as_deref()
-        .filter(|key| !key.is_empty())
-        .ok_or_else(|| {
-            AiError::new(
-                AiErrorKind::Auth,
-                format!("No API key for provider: {}", model.provider),
-            )
-        })?;
-    let base = build_base_options(model, context, Some(&options), Some(api_key));
-    // 先按模型支持的档位 clamp，再转成 API 档位；clamp 到 Off 时 reasoning_effort 为 None。
-    let clamped_reasoning = options
-        .reasoning
-        .map(|level| clamp_thinking_level(model, to_model_thinking_level(level)));
-    let reasoning_effort = clamped_reasoning.and_then(from_model_thinking_level);
-    let tool_choice = options
-        .tool_choice
-        .and_then(|choice| serde_json::to_value(choice).ok());
-    Ok(stream(
-        model,
-        context,
-        AzureOpenAIResponsesOptions {
-            base,
-            reasoning_effort,
-            tool_choice,
-            ..AzureOpenAIResponsesOptions::default()
-        },
-    ))
-}
+mod simple;
+pub use simple::stream_simple;
 
-/// provider 工厂使用的零状态实现；真正逻辑在模块级 [`stream`] / [`stream_simple`]。
+/// Provider 工厂使用的无状态实现。
 struct AzureOpenAIResponsesStreams;
 
 /// 冻结的 [`ProviderStreams`] 适配：把本模块的两个入口接到 provider 工厂。

@@ -2894,6 +2894,7 @@ fn work_d1_e2e_07_independent_verify_projection_and_cli_agents_flag() {
                     output,
                     status: "succeeded".into(),
                     host_builtin: Some(true),
+                    signed_receipt: None,
                 }],
                 session_file: None,
                 isolation: None,

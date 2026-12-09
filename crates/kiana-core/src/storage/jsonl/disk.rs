@@ -123,7 +123,8 @@ pub(super) fn append(path: &Path, line: &str, fsync: bool) -> Result<bool, BoxEr
     file.write_all(line.as_bytes())
         .map_err(|error| file_error(format!("append to {name}"), error))?;
     if fsync {
-        sync_file(path).map_err(|error| file_error(format!("flush of {name}"), error))?;
+        file.sync_all()
+            .map_err(|error| file_error(format!("flush of {name}"), error))?;
     }
     Ok(created)
 }

@@ -1298,7 +1298,7 @@ async fn maps_zai_glm_5_2_thinking_levels_to_reasoning_effort() {
     for level in [ThinkingLevel::Low, ThinkingLevel::Medium] {
         let params = capture_simple(&model, Some(level)).await;
         assert_eq!(params["thinking"], json!({ "type": "disabled" }));
-        assert!(params.get("reasoning_effort").is_none(), "{level:?}");
+        assert_eq!(params["reasoning_effort"], json!("none"), "{level:?}");
     }
     for (reasoning, effort) in [
         (ThinkingLevel::High, "high"),
@@ -1316,7 +1316,7 @@ async fn maps_zai_glm_5_2_thinking_levels_to_reasoning_effort() {
 }
 
 #[tokio::test]
-async fn preserves_zai_thinking_when_replaying_reasoning_content_and_omits_effort_when_off() {
+async fn preserves_zai_thinking_when_replaying_reasoning_content_and_maps_effort_when_off() {
     let model = mock_http::catalog_model("zai", "glm-5.2");
     let assistant = assistant_with_content(
         vec![
@@ -1357,6 +1357,11 @@ async fn preserves_zai_thinking_when_replaying_reasoning_content_and_omits_effor
         json!({ "type": "enabled", "clear_thinking": false })
     );
 
+    let params = capture_simple(&model, None).await;
+    assert_eq!(params["thinking"], json!({ "type": "disabled" }));
+    assert_eq!(params["reasoning_effort"], json!("none"));
+
+    let model = mock_http::catalog_model("zai", "glm-5.3");
     let params = capture_simple(&model, None).await;
     assert_eq!(params["thinking"], json!({ "type": "disabled" }));
     assert!(params.get("reasoning_effort").is_none());

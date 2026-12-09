@@ -62,6 +62,7 @@ fn next_value(args: &[OsString], index: &mut usize) -> Result<OsString, &'static
 }
 
 fn main() -> ExitCode {
+    kiana_desktop_core::init_stderr_tracing();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match parse_args(&args) {
         Ok(Mode::Smoke(bin)) => match kiana_desktop_shell::smoke::run(bin.as_deref()) {

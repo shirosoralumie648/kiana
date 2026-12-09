@@ -637,7 +637,6 @@ pub(crate) async fn logout_provider(
                 format!("Cannot lock auth.json ({error})"),
             )
         })?;
-
     let file = read_auth_json(auth_path)?;
     let file_exists = file.is_some();
     let mut file = file.unwrap_or_default();
@@ -652,9 +651,10 @@ pub(crate) async fn logout_provider(
                 .unwrap_or(Err(KeyringError::Timeout))
             {
                 Ok(value) => (value, true),
+                Err(KeyringError::Unavailable(_)) if mode == Auto => (None, false),
                 Err(
                     KeyringError::Unavailable(_) | KeyringError::Locked | KeyringError::Timeout,
-                ) if mode == Auto || (mode == File && file_exists) => (None, false),
+                ) if mode == File && file_exists => (None, false),
                 Err(error) => return Err(keyring_error(error)),
             },
             None if mode == Keyring || (mode == File && needs_keyring && !file_exists) => {

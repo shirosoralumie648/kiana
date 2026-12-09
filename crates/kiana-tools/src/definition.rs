@@ -253,14 +253,24 @@ impl AgentToolExecute for BudgetedExecute {
                 Some(max_chars) => SHELL_OUTPUT_MAX_CHARS.scope(max_chars, execute).await?,
                 None => execute.await?,
             };
-            output::apply_budget(
-                &mut result,
-                &self.tool_name,
-                &self.store,
-                max_chars,
-                source_path.as_deref(),
-            );
-            Ok(result)
+            let tool_name = self.tool_name.clone();
+            let store = Arc::clone(&self.store);
+            tokio::task::spawn_blocking(move || {
+                output::apply_budget(
+                    &mut result,
+                    &tool_name,
+                    &store,
+                    max_chars,
+                    source_path.as_deref(),
+                );
+                result
+            })
+            .await
+            .map_err(|error| AgentToolError {
+                message: format!("Output budgeting failed: {error}"),
+                name: None,
+                stack: None,
+            })
         })
     }
 }

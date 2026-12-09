@@ -10,7 +10,8 @@ use std::{
 use agent_client_protocol::{Client, ConnectionTo, Error, Responder, Result, UntypedMessage};
 use agent_client_protocol_schema::v1::{Error as SchemaError, SessionId};
 use futures::{StreamExt, stream::FuturesUnordered};
-use kiana_session::agent_session::AgentSession;
+use kiana_ext_api::types::ExtensionMode;
+use kiana_session::agent_session::{AgentSession, ExtensionBindings};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -297,9 +298,20 @@ impl Sessions {
                 };
                 let future = create_session(cwd.clone());
                 jobs.push(Box::pin(async move {
+                    let agent = future.await;
+                    if let Ok(agent) = &agent
+                        && !response.cancellation().is_cancelled()
+                    {
+                        agent
+                            .bind_extensions(ExtensionBindings {
+                                mode: Some(ExtensionMode::Rpc),
+                                ..Default::default()
+                            })
+                            .await;
+                    }
                     Finished::New(Box::new(CreatedSession {
                         cwd,
-                        agent: future.await,
+                        agent,
                         version,
                         connection,
                         response,

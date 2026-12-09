@@ -52,7 +52,7 @@ impl LspClient {
         let capabilities = self.sync_capabilities();
         match kind {
             FileChangeKind::Changed => {
-                self.sync_document(path, &uri, capabilities, false, cancellation)
+                self.sync_document(path, &uri, capabilities, true, cancellation)
                     .await?;
             }
             FileChangeKind::Saved => {

@@ -433,6 +433,40 @@ fn resolved(decision: &str, revision: u64, at_ms: i64) -> Value {
     json!({"approvalId":"A", "planRevision":revision, "decision":decision, "atMs":at_ms})
 }
 
+#[tokio::test]
+async fn exit_plan_mode_prompts_again_after_an_expired_request() {
+    run(async {
+        let harness = harness("approval", PermissionMode::Default, None).await;
+        enter(&harness).await;
+        add_step(&harness).await;
+        let revision = harness.session.plan_state().revision;
+        harness.session.with_session_manager_mut(|manager| {
+            manager
+                .append_custom_entry(
+                    REQUESTED,
+                    Some(json!({
+                        "approvalId": "expired",
+                        "planRevision": revision,
+                        "stepsDigest": REVIEW_DIGEST,
+                        "atMs": 1000,
+                    })),
+                )
+                .unwrap();
+        });
+        let mut receiver = bind_ui(&harness.session).await;
+        let (result, ()) = tokio::join!(call(&harness, EXIT, json!({})), async {
+            let (_, _, reply) = next_approval(&mut receiver).await;
+            let facts = harness.session.plan_approvals();
+            assert_eq!(facts.approvals.len(), 2);
+            assert_ne!(facts.approvals.last().unwrap().0, "expired");
+            reply.send(AcceptManual).unwrap();
+        });
+        assert_eq!(result, (false, "Exited plan mode".into()));
+        harness.cleanup();
+    })
+    .await;
+}
+
 mod plan_approval_facts {
     use super::*;
 
@@ -646,16 +680,15 @@ async fn approval_replay_handles_duplicates_and_corruption() {
             Some(KeepPlanning)
         );
         let mut receiver = bind_ui(&resumed.session).await;
-        let result = tokio::time::timeout(
-            Duration::from_millis(950),
-            resumed.session.exit_plan_mode(None),
-        )
-        .await
-        .expect("expired approval should fail closed without opening a menu");
+        let (result, ()) = tokio::join!(resumed.session.exit_plan_mode(None), async {
+            let (_, _, reply) = next_approval(&mut receiver).await;
+            reply.send(KeepPlanning).unwrap();
+        });
         assert_eq!(result.unwrap(), "Plan rejected; still in plan mode");
-        assert!(receiver.try_recv().is_err());
         assert_eq!(resumed.session.plan_state(), before);
-        assert_eq!(resumed.session.plan_approvals(), live);
+        let approvals = resumed.session.plan_approvals();
+        assert_eq!(&approvals.approvals["A"], resumed_approval);
+        assert_eq!(approvals.approvals.len(), live.approvals.len() + 1);
         resumed.cleanup();
     })
     .await;

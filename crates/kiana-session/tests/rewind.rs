@@ -3,6 +3,8 @@ mod common;
 use common::*;
 use kiana_ai::providers::faux::faux_tool_call;
 use kiana_ai::types::StopReason;
+use kiana_ext_api::events::{ExtensionEventKind, ExtensionEventResult, SessionBeforeTreeResult};
+use kiana_ext_api::types::ExtensionFactory;
 use kiana_session::agent_session::AgentSessionError;
 use kiana_session::agent_session::checkpoint_mapping::CHECKPOINT_CUSTOM_TYPE;
 use kiana_session::agent_session::rewind::{REWIND_NO_MAPPING_WARNING, RewindError, RewindMode};
@@ -14,6 +16,13 @@ use serde_json::json;
 use std::path::Path;
 
 async fn fixture(data: &Path) -> (Harness, String, String, std::sync::Arc<tokio::sync::Notify>) {
+    fixture_with_extensions(data, Vec::new()).await
+}
+
+async fn fixture_with_extensions(
+    data: &Path,
+    extension_factories: Vec<ExtensionFactory>,
+) -> (Harness, String, String, std::sync::Arc<tokio::sync::Notify>) {
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_str().unwrap();
     let mut manager = SessionManager::create(cwd, data.to_str(), None).unwrap();
@@ -34,11 +43,79 @@ async fn fixture(data: &Path) -> (Harness, String, String, std::sync::Arc<tokio:
         temp_dir: Some(workspace),
         session_manager: Some(manager),
         continuity: Some(ContinuityOptions::checkpoints_only(data.join("continuity"))),
+        extension_factories,
         tools: Some(vec![wait_tool]),
         ..Default::default()
     })
     .await;
     (harness, parent, turn, notify)
+}
+
+#[tokio::test]
+async fn combined_rewind_emits_cancellable_hooks_around_the_restore() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    run(async {
+        let data = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let after_calls = Arc::new(AtomicUsize::new(0));
+        let extension = {
+            let cancel = Arc::clone(&cancel);
+            let after_calls = Arc::clone(&after_calls);
+            factory(move |kiana| {
+                let _ = kiana.on(
+                    ExtensionEventKind::SessionBeforeTree,
+                    standard(move |_, _| {
+                        let cancel = cancel.load(SeqCst);
+                        Box::pin(async move {
+                            Ok(Some(ExtensionEventResult::SessionBeforeTree(
+                                SessionBeforeTreeResult {
+                                    cancel: Some(cancel),
+                                    ..Default::default()
+                                },
+                            )))
+                        })
+                    }),
+                );
+                let _ = kiana.on(
+                    ExtensionEventKind::SessionTree,
+                    standard(move |_, _| {
+                        after_calls.fetch_add(1, SeqCst);
+                        Box::pin(async { Ok(None) })
+                    }),
+                );
+            })
+        };
+        let (harness, parent, turn, _) =
+            fixture_with_extensions(data.path(), vec![extension]).await;
+        let file = harness.temp_dir.path().join("tracked");
+        std::fs::write(&file, "before").unwrap();
+        let sha = checkpoint(&harness, "before edit");
+        record_mapping(&harness, &turn, &sha);
+        std::fs::write(&file, "after").unwrap();
+        record_agent_writes(&harness, &["tracked"]);
+        let rewind = || {
+            harness
+                .session
+                .rewind(&turn, RewindMode::CodeAndConversation)
+        };
+
+        assert!(rewind().await.unwrap().conversation.unwrap().cancelled);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        assert_eq!(after_calls.load(SeqCst), 0);
+
+        cancel.store(false, SeqCst);
+        assert!(!rewind().await.unwrap().conversation.unwrap().cancelled);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+        assert_eq!(
+            harness.session.session_manager().get_leaf_id(),
+            Some(parent.as_str())
+        );
+        assert_eq!(after_calls.load(SeqCst), 1);
+        harness.cleanup();
+    })
+    .await;
 }
 
 fn record_mapping(harness: &Harness, turn: &str, sha: &str) {

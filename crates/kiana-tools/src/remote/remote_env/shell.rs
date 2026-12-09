@@ -1,5 +1,6 @@
 //! 命令执行、输出事件分发与 daemon 执行结果映射。
 
+use std::io::{Write, stderr};
 use std::sync::{Arc, Mutex};
 
 use crate::remote::context::{AbortSignal, Context};
@@ -174,6 +175,12 @@ impl RemoteExecutionEnv {
                         RemoteSandboxPolicy::FEATURE
                     ),
                 ));
+            } else {
+                let _ = writeln!(
+                    stderr(),
+                    "Warning: Remote daemon does not advertise {}. The command will run without the requested sandbox.",
+                    RemoteSandboxPolicy::FEATURE
+                );
             }
             // Only send to the session whose capabilities were checked.
             target.session = Some(session);

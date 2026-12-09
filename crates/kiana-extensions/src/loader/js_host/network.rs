@@ -1,5 +1,5 @@
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,13 +14,23 @@ fn denied() -> io::Error {
 }
 
 fn metadata_host(host: &str) -> bool {
-    host.trim_end_matches('.')
-        .eq_ignore_ascii_case("metadata.google.internal")
+    let host = host.trim_end_matches('.');
+    [
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "instance-data",
+    ]
+    .into_iter()
+    .any(|name| host.eq_ignore_ascii_case(name))
 }
 
 fn metadata_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
-        IpAddr::V4(ip) => ip == Ipv4Addr::new(169, 254, 169, 254),
+        IpAddr::V4(ip) => matches!(
+            ip.octets(),
+            [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200]
+        ),
         IpAddr::V6(ip) => ip == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
     }
 }
@@ -192,15 +202,26 @@ mod tests {
                 "::ffff:169.254.169.254".into(),
                 "fd00:ec2::254".into(),
                 "metadata.google.internal".into(),
+                "100.100.100.200".into(),
+                "169.254.170.2".into(),
+                "::ffff:169.254.170.2".into(),
+                "metadata.goog".into(),
+                "metadata.azure.internal".into(),
+                "instance-data".into(),
+                "METADATA.GOOG.".into(),
             ],
             ..Default::default()
         };
         for host in &capabilities.allowed_hosts {
-            assert_eq!(
-                check_host(&capabilities, false, host).unwrap_err().kind(),
-                ErrorKind::PermissionDenied,
-                "{host}"
-            );
+            for trusted_compatibility in [false, true] {
+                assert_eq!(
+                    check_host(&capabilities, trusted_compatibility, host)
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::PermissionDenied,
+                    "{host}"
+                );
+            }
         }
     }
 }

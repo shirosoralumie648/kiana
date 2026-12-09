@@ -66,3 +66,4 @@ mod tests {
         assert_send::<UpdateError>();
     }
 }
+pub use kiana_core::tracing_init::init_stderr_tracing;

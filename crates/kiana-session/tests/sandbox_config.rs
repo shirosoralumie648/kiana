@@ -708,6 +708,27 @@ async fn create_sandbox_session(root: &Path, user: Value, managed: Option<Value>
 }
 
 #[tokio::test]
+async fn session_sandbox_keeps_the_configured_agent_keys_unreadable() {
+    run(async {
+        let _engine = install_engine();
+        let dir = tempfile::tempdir().unwrap();
+        let session = create_sandbox_session(dir.path(), json!({}), None).await;
+        let keys = dir.path().join("agent/keys");
+        let protects_keys = || {
+            session
+                .execution_policy()
+                .policy()
+                .unreadable_paths()
+                .contains(&keys)
+        };
+        assert!(protects_keys());
+        session.set_permission_mode(ReadOnly);
+        assert!(protects_keys());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn refresh_on_permission_mode_change() {
     run(async {
         let _engine = install_engine();

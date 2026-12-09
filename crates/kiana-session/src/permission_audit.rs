@@ -15,6 +15,22 @@ pub(crate) fn audit_path_for_session(session_file: &Path) -> PathBuf {
     session_file.with_extension("audit.jsonl")
 }
 
+pub(crate) async fn append_async(session_file: PathBuf, record: serde_json::Value) {
+    use kiana_config::logging::{LogLevel, log};
+
+    let result = tokio::task::spawn_blocking(move || append(&session_file, &record)).await;
+    let error = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => error.to_string(),
+    };
+    log(
+        LogLevel::Warn,
+        "permission_audit",
+        &format!("Append failed: {error}"),
+    );
+}
+
 /// 追加一条审计记录。
 pub(crate) fn append(session_file: &Path, record: &serde_json::Value) -> std::io::Result<()> {
     let path = audit_path_for_session(session_file);

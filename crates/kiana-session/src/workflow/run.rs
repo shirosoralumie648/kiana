@@ -1,5 +1,7 @@
 //! Local workflow lifecycle, human gate decisions and checkpoint replay.
 
+mod checkpoint_retry;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -344,29 +346,48 @@ impl WorkflowRun {
                     }
                 }
             };
-            {
+            let completed = {
                 let mut state = self.0.state.borrow_mut();
                 match result {
                     _ if cancel.is_cancelled() || self.0.cancel.is_cancelled() => {
                         state.failure = Some((node.id, CANCELLED_MESSAGE.into()));
+                        None
                     }
-                    Ok(evaluation) => {
-                        let passed = self.persist(
-                            &state,
-                            &state.definition,
-                            state.revision,
-                            &node.id,
-                            inputs,
-                            evaluation,
-                            false,
-                        )?;
-                        state.accept(passed);
+                    Ok(evaluation) => Some((node.id, evaluation)),
+                    Err(error) => {
+                        state.failure = Some((node.id, error.to_string()));
+                        None
                     }
-                    Err(error) => state.failure = Some((node.id, error.to_string())),
                 }
+            };
+            if let Some((node_id, evaluation)) = completed {
+                self.publish_step(&node_id, &inputs, &evaluation).await?;
             }
             drop(guard);
         }
+    }
+
+    async fn publish_step(
+        &self,
+        node_id: &str,
+        inputs: &Value,
+        evaluation: &Evaluation,
+    ) -> Result<(), WorkflowError> {
+        checkpoint_retry::retry(|| {
+            let mut state = self.0.state.borrow_mut();
+            let passed = self.persist(
+                &state,
+                &state.definition,
+                state.revision,
+                node_id,
+                inputs.clone(),
+                evaluation.clone(),
+                false,
+            )?;
+            state.accept(passed);
+            Ok(())
+        })
+        .await
     }
 
     fn prepare_step(&self, state: &mut State) -> Result<Option<PreparedStep>, WorkflowError> {
@@ -545,13 +566,17 @@ impl Drop for ActiveStep<'_> {
 }
 
 #[cfg(test)]
+#[path = "run/contention_test.rs"]
+mod contention_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::workflow::{AgentInvocation, CommandInvocation, CommandOutput};
     use std::cell::Cell;
 
     #[derive(Default)]
-    struct TestHost {
+    pub(super) struct TestHost {
         saw_cancel: Cell<bool>,
     }
 

@@ -335,14 +335,14 @@ pub(super) fn js_entry_renderer<'js>(ctx: &Ctx<'js>, function: Function<'js>) ->
 /// resolver 的 `next()` JS 函数（自有续延：JS 可以把函数保存到解析调用返回之后）。
 fn next_renderers_function<'js>(
     ctx: &Ctx<'js>,
-    next: crate::runner::renderers::NextContinuation,
+    next: Rc<crate::runner::renderers::NextContinuation>,
 ) -> EngineResult<Function<'js>> {
     Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>| -> EngineResult<Value<'js>> {
             // 该函数可能在 JS 事务里被调用（保存下来的 `next()`）：登记当前 `Ctx`，让解析器
             // 桥的 JS 回调同步重入，而不是再借一次 runtime。
-            crate::ui::adapter::with_active_ctx(ctx.clone(), || match next() {
+            crate::ui::adapter::with_active_ctx(ctx.clone(), || match next.call() {
                 Some(renderers) => tool_renderers_value(&ctx, &renderers),
                 None => Ok(Value::new_undefined(ctx.clone())),
             })
@@ -442,7 +442,16 @@ pub(super) fn js_tool_renderer_resolver<'js>(
                     render_result,
                 }))
             });
-            result.ok().flatten()
+            match result {
+                Ok(renderers) => renderers,
+                Err(error) => {
+                    tracing::warn!(%error, "Extension tool renderer resolver failed");
+                    match continuation {
+                        Some(continuation) => continuation.fallback(),
+                        None => next(),
+                    }
+                }
+            }
         },
     )
 }

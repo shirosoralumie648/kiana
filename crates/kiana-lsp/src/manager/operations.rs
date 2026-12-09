@@ -39,7 +39,7 @@ impl LspServerManager {
         path: &Path,
         cancellation: &CancellationToken,
     ) -> Vec<ServerResult<Arc<LspClient>>> {
-        self.for_file_all(path, cancellation, |client| async move { Ok(client) })
+        self.for_file_all(path, cancellation, None, |client| async move { Ok(client) })
             .await
     }
 
@@ -53,7 +53,7 @@ impl LspServerManager {
     ) -> Vec<ServerResult<Value>> {
         let (path_for_request, method, token) =
             (path.to_owned(), method.to_owned(), cancellation.clone());
-        self.for_file_all(path, cancellation, move |client| {
+        self.for_file_all(path, cancellation, None, move |client| {
             let (path, method, params, token) = (
                 path_for_request.clone(),
                 method.clone(),
@@ -69,7 +69,7 @@ impl LspServerManager {
         .await
     }
 
-    /// Synchronizes a saved file to matching configured servers and waits for their diagnostics.
+    /// Synchronizes a saved file to matching servers and waits for their diagnostics.
     /// The per-server timeout covers startup, synchronization and diagnostic collection.
     pub async fn notify_file_saved_and_diagnose(
         &self,
@@ -79,21 +79,27 @@ impl LspServerManager {
         cancellation: &CancellationToken,
     ) -> Vec<ServerResult<DiagnosticReport>> {
         let (saved_path, token) = (path.to_owned(), cancellation.clone());
-        self.run_for_file(
-            path,
-            self.configured_servers_for_file(path),
-            cancellation,
-            Some(timeout),
-            move |client| {
-                let (path, token) = (saved_path.clone(), token.clone());
-                async move {
-                    client
-                        .notify_file_saved_and_diagnose(&path, quiet_window, timeout, &token)
-                        .await
-                }
-            },
-        )
-        .await
+        let run = move |client: Arc<LspClient>| {
+            let (path, token) = (saved_path.clone(), token.clone());
+            async move {
+                client
+                    .notify_file_saved_and_diagnose(&path, quiet_window, timeout, &token)
+                    .await
+            }
+        };
+        if self.config.servers.is_empty() {
+            self.for_file_all(path, cancellation, Some(timeout), run)
+                .await
+        } else {
+            self.run_for_file(
+                path,
+                self.configured_servers_for_file(path),
+                cancellation,
+                Some(timeout),
+                run,
+            )
+            .await
+        }
     }
 
     fn configured_servers_for_file(&self, path: &Path) -> Vec<(String, Launch)> {
@@ -110,6 +116,7 @@ impl LspServerManager {
         &self,
         path: &Path,
         cancellation: &CancellationToken,
+        timeout: Option<Duration>,
         run: impl Fn(Arc<LspClient>) -> F + Send + Sync + Clone + 'static,
     ) -> Vec<ServerResult<T>> {
         let mut configs = self.configured_servers_for_file(path);
@@ -133,7 +140,7 @@ impl LspServerManager {
                 Launch::discovered(config, name, path, self.discovery_policy),
             )
         }));
-        self.run_for_file(path, configs, cancellation, None, run)
+        self.run_for_file(path, configs, cancellation, timeout, run)
             .await
     }
 

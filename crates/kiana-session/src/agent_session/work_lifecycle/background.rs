@@ -1,14 +1,12 @@
 use super::*;
 
 impl AgentSession {
-    pub(super) fn record_background_worker_link(&self, link: &crate::subagent::SubagentLink) {
+    pub(crate) fn record_worker_link(&self, link: &crate::subagent::SubagentLink) {
         self.with_session_manager_mut(|manager| {
             if manager.get_session_id() == link.parent_session_id
                 && let Err(error) = crate::subagent::record_spawn_in_parent(manager, link)
             {
-                self.record_continuity_diagnostic(format!(
-                    "cannot record background worker link: {error}"
-                ));
+                self.record_continuity_diagnostic(format!("cannot record worker link: {error}"));
             }
         });
     }

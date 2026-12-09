@@ -68,6 +68,7 @@ async fn record(
             output: Some(output),
             status: "succeeded".to_owned(),
             host_builtin: Some(true),
+            signed_receipt: None,
         });
     }
     store.finish(SESSION, &result).await.unwrap();
@@ -627,6 +628,7 @@ async fn offline_work_check_requires_host_builtin_provenance_for_tests_passed() 
             output: Some(output),
             status: "succeeded".to_owned(),
             host_builtin,
+            signed_receipt: None,
         });
         store.finish(SESSION, &result).await.unwrap();
         ids.push((work_id.0, host_builtin, live.all_hold()));

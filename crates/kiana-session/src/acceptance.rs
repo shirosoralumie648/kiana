@@ -27,9 +27,10 @@ use std::path::{Component, Path, PathBuf};
 
 use kiana_ai::types::JsonValue;
 
-use crate::subagent::result::{
-    ReceiptStatus, ToolReceipt, matches_json_digest, sha256_hex, sha256_json,
-};
+use crate::subagent::result::ReceiptStatus;
+
+mod execution_record;
+pub use execution_record::ExecutionRecord;
 
 /// 文件检查的最大读取字节数。
 pub const ACCEPTANCE_READ_CAP_BYTES: u64 = 50_000;
@@ -128,88 +129,6 @@ impl AcceptanceReport {
     /// 是否全部可判定且成立。
     pub fn all_hold(&self) -> bool {
         self.status == AcceptanceStatus::Passed
-    }
-}
-
-/// 运行时执行记录。
-///
-/// 只有通过 [`Self::record`] 构造（运行时计算哈希）且 [`Self::verify`] 通过的记录
-/// 才能作为 `tests_passed` 的证据。
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExecutionRecord {
-    /// 工具名。
-    pub tool: String,
-    /// 工具参数（运行时捕获）。
-    pub arguments: JsonValue,
-    /// 工具输出（运行时捕获，尽量保留完整输出而不是 UI 截断版本）。
-    pub output: String,
-    /// 运行时凭证。
-    pub receipt: ToolReceipt,
-}
-
-impl ExecutionRecord {
-    /// 运行时打戳。
-    pub fn record(
-        tool: impl Into<String>,
-        arguments: JsonValue,
-        output: impl Into<String>,
-        status: ReceiptStatus,
-        seq: u64,
-    ) -> Self {
-        let tool = tool.into();
-        let output = output.into();
-        let receipt = ToolReceipt {
-            tool: tool.clone(),
-            tool_call_id: String::new(),
-            args_sha256: sha256_json(&arguments),
-            output_sha256: sha256_hex(output.as_bytes()),
-            arguments: Some(arguments.clone()),
-            output: None,
-            status,
-            host_builtin: Some(true),
-            seq,
-        };
-        Self {
-            tool,
-            arguments,
-            output,
-            receipt,
-        }
-    }
-
-    /// 重新计算并比对凭证（防止持久化后被改写）。
-    pub fn verify(&self) -> bool {
-        if self.receipt.host_builtin != Some(true)
-            || self.receipt.tool != self.tool
-            || self.receipt.seq == 0
-            || self.receipt.tool.is_empty()
-        {
-            return false;
-        }
-        if !is_sha256(&self.receipt.args_sha256) || !is_sha256(&self.receipt.output_sha256) {
-            return false;
-        }
-        matches_json_digest(&self.arguments, &self.receipt.args_sha256)
-            && self.receipt.output_sha256 == sha256_hex(self.output.as_bytes())
-    }
-
-    /// 从参数里取命令字符串。
-    pub fn command(&self) -> Option<String> {
-        if let Some(command) = self
-            .arguments
-            .get("command")
-            .or_else(|| self.arguments.get("cmd"))
-            .and_then(JsonValue::as_str)
-        {
-            return Some(command.to_string());
-        }
-        if let Some(argv) = self.arguments.get("argv").and_then(JsonValue::as_array) {
-            let parts: Vec<&str> = argv.iter().filter_map(JsonValue::as_str).collect();
-            if !parts.is_empty() {
-                return Some(parts.join(" "));
-            }
-        }
-        None
     }
 }
 
@@ -1985,10 +1904,6 @@ fn strip_suffix_word_ci<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
     } else {
         None
     }
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn bound_detail(text: &str, max_chars: usize) -> String {

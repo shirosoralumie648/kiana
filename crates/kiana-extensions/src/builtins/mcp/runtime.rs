@@ -67,6 +67,8 @@
 //! [`ServerState`] → [`ConnectionFields`] → [`McpServerConnection`]（`new`、`get_client`、
 //! `with_client`、`open`、`close`）→ `McpToolCaller`/`McpResourceServer` 两个实现。
 
+mod transport_setup;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -1636,27 +1638,6 @@ impl McpServerConnection {
                 Err(error)
             }
         }
-    }
-
-    /// `connectOnce` 里 `try { ... }` 的部分：调用传输工厂并在失败时抓取 stderr 尾部。
-    async fn setup_client(&self, client: &Arc<McpClient>) -> Result<(), McpTransportError> {
-        // 工厂每轮尝试调用一次；stdio 传输若来自本模块的注册表，在此 take 出来。
-        let transport = (self.inner.create_transport)(
-            &self.entry,
-            &self.inner.cwd,
-            self.inner.auth_provider.clone(),
-        );
-        let stdio = take_registered_stdio(&transport);
-        let result = self
-            .setup_connected_client(client, &transport, stdio.as_ref())
-            .await;
-        if result.is_err()
-            && let Some(stdio) = &stdio
-        {
-            // TS 在 catch 里对任何失败（initialize、tools/list、setup 检查）都抓 stderr 尾部。
-            self.set_stderr_tail(stderr_tail(&stdio.stderr()));
-        }
-        result
     }
 
     /// 连接之后的初始化与状态记录。

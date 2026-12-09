@@ -258,6 +258,14 @@ impl SandboxPolicy {
         self.configure(|settings| settings.unreadable_paths.extend(paths))
     }
 
+    /// Protect the active agent directory's credentials whenever OS isolation is requested.
+    pub fn with_agent_credentials_unreadable(self, agent_dir: &Path) -> Self {
+        if !self.requires_sandbox() {
+            return self;
+        }
+        self.with_unreadable_paths(vec![agent_dir.join("auth.json"), agent_dir.join("keys")])
+    }
+
     /// Inherit denied paths and add their mapped equivalents in a scoped workspace.
     pub fn with_inherited_unreadable_paths(
         self,

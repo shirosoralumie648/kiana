@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use kiana_ext_api::types::ExtensionMode;
-use kiana_session::agent_session::{AgentSession, AgentSessionUnsubscribe};
+use kiana_session::agent_session::{AgentSession, AgentSessionUnsubscribe, ExtensionBindings};
 use kiana_session::agent_session_runtime::AgentSessionRuntime;
 use kiana_session_core::work_protocol::{errors::ErrorCode, hello::Limits};
 use serde_json::{Value, json};
@@ -112,20 +112,23 @@ impl ControlGateway {
             Arc::clone(&local),
             &shutdown,
         );
-        let sessions = LocalSessions {
-            initial,
-            spaces: Mutex::default(),
-            open,
-            local,
-            clock,
-            feed,
-            shutdown: shutdown.clone(),
-        };
-        tokio::task::spawn_local(dispatch_local(
-            Dispatch::Local(Box::new(sessions)),
-            receiver,
-            shutdown,
-        ));
+        tokio::task::spawn_local(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = initial.bind_extensions() => {}
+            }
+            let sessions = LocalSessions {
+                initial,
+                spaces: Mutex::default(),
+                open,
+                local,
+                clock,
+                feed,
+                shutdown: shutdown.clone(),
+            };
+            dispatch_local(Dispatch::Local(Box::new(sessions)), receiver, shutdown).await;
+        });
         Self(sender)
     }
 
@@ -195,6 +198,7 @@ impl Drop for EventBinding {
 }
 
 struct LocalSession {
+    session: AgentSession,
     control: Arc<LocalControl>,
     cockpit: Cockpit,
     _events: EventBinding,
@@ -230,16 +234,23 @@ impl LocalSession {
             &space_id,
             &feed,
         ));
-        let cockpit = Cockpit::new(session, space_id, feed, local);
+        let cockpit = Cockpit::new(session.clone(), space_id, feed, local);
         let _events = EventBinding(Some(control.subscribe()));
         let _cockpit_events = EventBinding(Some(cockpit.subscribe()));
         Self {
+            session,
             control,
             cockpit,
             _events,
             _cockpit_events,
             _ui_shutdown: ui_shutdown.drop_guard(),
         }
+    }
+
+    async fn bind_extensions(&self) {
+        self.session
+            .bind_extensions(ExtensionBindings::default())
+            .await;
     }
 
     async fn dispatch(
@@ -370,6 +381,7 @@ impl LocalSessions {
             Arc::clone(&self.local),
             &self.shutdown,
         ));
+        session.bind_extensions().await;
         spaces.insert(space_id.to_owned(), (Rc::clone(&session), runtime));
         Ok(session)
     }

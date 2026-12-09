@@ -658,7 +658,11 @@ fn installs_a_working_webassembly_backend() {
 #[cfg(feature = "webassembly")]
 #[test]
 fn wasm_import_runs_in_the_calling_js_context() {
-    let host = kiana_extensions::ExtensionHost::new().unwrap();
+    let host = kiana_extensions::ExtensionHost::with_js_host_config(
+        kiana_extensions::EngineConfig::default(),
+        js_host::JsHostConfig::trusted_compatibility(),
+    )
+    .unwrap();
     let answer = host
         .engine()
         .with_js(|ctx| {
@@ -675,6 +679,63 @@ fn wasm_import_runs_in_the_calling_js_context() {
         })
         .unwrap();
     assert_eq!(answer, 42);
+}
+
+#[cfg(feature = "webassembly")]
+#[test]
+fn wasm_async_methods_return_rejected_promises_on_compile_and_link_errors() {
+    let harness = node_harness();
+    assert!(harness.eval::<bool>(
+        r#"(() => {
+            const invalid = new Uint8Array([0]);
+            const importsFunction = new Uint8Array([
+                0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127,
+                2,7,1,1,109,1,102,0,0, 3,2,1,0,
+                7,7,1,3,114,117,110,0,1, 10,6,1,4,0,16,0,11
+            ]);
+            const pending = [
+                WebAssembly.compile(invalid),
+                WebAssembly.instantiate(invalid),
+                WebAssembly.instantiate(new WebAssembly.Module(importsFunction), {}),
+            ];
+            Promise.all(pending.map(p => p.then(() => "resolved", error => error.name)))
+                .then(names => { globalThis.wasmErrorNames = names.join(","); });
+            return pending.every(p => p instanceof Promise);
+        })()"#,
+    ));
+    harness.pump();
+    assert_eq!(
+        harness.eval::<String>("globalThis.wasmErrorNames"),
+        "CompileError,CompileError,LinkError",
+    );
+}
+
+#[cfg(feature = "webassembly")]
+#[test]
+fn wasm_instantiation_uses_the_js_host_memory_grant() {
+    let mut config = js_host::JsHostConfig::default();
+    config.capabilities.memory_max_pages = 1;
+    config.capabilities.fuel = 1000;
+    config.capabilities.timeout_ms = 100;
+    let harness = node_harness_with_config(config);
+    assert_eq!(
+        harness.eval::<String>(
+            r#"(() => {
+                function instantiate(pages) {
+                    const bytes = new Uint8Array([0,97,115,109,1,0,0,0, 5,3,1,0,pages]);
+                    return new WebAssembly.Instance(new WebAssembly.Module(bytes));
+                }
+                if (!(instantiate(1) instanceof WebAssembly.Instance)) return "one page failed";
+                try {
+                    instantiate(2);
+                    return "two pages were allowed";
+                } catch (error) {
+                    return error.name;
+                }
+            })()"#,
+        ),
+        "LinkError"
+    );
 }
 
 #[test]

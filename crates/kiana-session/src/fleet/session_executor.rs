@@ -104,9 +104,10 @@ impl SessionFleetExecutor {
         let cancel = context.cancel_token();
         let mut prompt = initial_prompt(&context, !history.messages.is_empty())?;
         loop {
-            let revision = context.revision();
-            let configuration = context.configuration();
-            let (runtime, model, thinking) = self.prepare(&context, &configuration, &history)?;
+            let (revision, configuration) = (context.revision(), context.configuration());
+            let (runtime, model, thinking) =
+                self.prepare(&context, &configuration, &history).await?;
+            self.session.record_worker_link(&runtime.transcript_link());
             let attempt_cancel = cancel.child_token();
             let (live, mut observation) = observe(&runtime);
             let stream = budgeted_stream(self.stream.clone(), &runtime, &context, &configuration);
@@ -159,7 +160,7 @@ impl SessionFleetExecutor {
         }
     }
 
-    fn prepare(
+    async fn prepare(
         &self,
         context: &FleetContext,
         configuration: &AgentConfiguration,
@@ -198,7 +199,8 @@ impl SessionFleetExecutor {
             &root,
             &self.session.execution_policy(),
             configuration,
-        );
+        )
+        .await;
         let definition = definition(
             configuration,
             history.turns,

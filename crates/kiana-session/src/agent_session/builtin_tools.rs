@@ -153,6 +153,7 @@ impl Core {
             &self.cwd,
             &additional,
             session_override,
+            Some(&self.settings_manager.agent_dir()),
         )
     }
 

@@ -157,6 +157,43 @@ async fn cron_loop_ticks_immediately_and_stops_on_shutdown() {
 }
 
 #[tokio::test]
+async fn cron_tick_waits_for_contended_store_without_blocking_the_runtime() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(FileCronStore::new(temp.path()).unwrap());
+    let now = now_secs();
+    job_due_now(&store, now);
+    let runner = Arc::new(RecordingRunner::default());
+    let scheduler = CronScheduler::new(
+        Arc::clone(&store),
+        crate::cron::store::ProcessFingerprint::current(),
+        CronConfig::default(),
+        Arc::new(SessionJobDispatcher::new(runner.clone(), None)),
+    );
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temp.path().join(".lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let tick = scheduler.tick(now);
+    tokio::pin!(tick);
+    tokio::select! {
+        biased;
+        result = &mut tick => panic!("cron tick settled while the store was locked: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(25)) => {}
+    }
+    assert!(runner.requests.lock().unwrap().is_empty());
+    drop(lock);
+    let report = tick.await.unwrap();
+    assert_eq!(report.dispatched, ["daily"]);
+    assert_eq!(
+        store.list_executions().unwrap()[0].status,
+        ExecutionStatus::Completed
+    );
+}
+
+#[tokio::test]
 async fn cron_loop_exits_when_shutdown_is_already_set() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(FileCronStore::new(temp.path()).expect("store"));

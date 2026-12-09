@@ -38,9 +38,7 @@ impl SettingsManager {
             )
             .with_file(Some(change.file.display().to_string()))
             .with_detail(serde_json::json!({ "reason": reason.clone() }));
-            let audit_warning = audit::append(&self.shared.agent_dir, &entry)
-                .err()
-                .map(|error| error.to_string());
+            let audit_warning = audit::append_async(self.shared.agent_dir.clone(), entry).await;
             return watch::ConfigChangeOutcome {
                 change: change.clone(),
                 applied: false,
@@ -59,6 +57,17 @@ impl SettingsManager {
 
     /// 按优先级重新读取文件层。加载失败时保留该层上一次的值并记录错误。
     pub async fn reload(&self) {
+        let settings = self.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || settings.reload_blocking()).await {
+            crate::logging::log(
+                crate::logging::LogLevel::Warn,
+                "kiana::settings",
+                &format!("Could not reload settings: {error}"),
+            );
+        }
+    }
+
+    fn reload_blocking(&self) {
         let paths = self.read_state().settings_paths.clone();
         let policy = self.load_policy();
         loop {

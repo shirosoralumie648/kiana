@@ -7,7 +7,6 @@ use kiana_agent_core::types::{
     AgentToolError, AgentToolExecute, AgentToolResult, AgentToolUpdateCallback, BoxFuture,
     ToolArguments,
 };
-use kiana_config::logging::{LogLevel::Warn, log};
 use kiana_protocol::permission::{PermissionPromptOutcome, PermissionPromptRequest};
 use kiana_protocol::result::PermissionDenial;
 
@@ -31,10 +30,8 @@ impl AgentSession {
 impl Core {
     // -- 工具钩子 -----------------------------------------------------------
 
-    /// 先检查原始参数的安全地板，再运行 PreToolUse、扩展回调和最终权限判断。
-    ///
-    /// 顺序很重要：hook 与扩展都可以改写 `args`，权限层必须看到最终参数；任何一层的
-    /// deny 都优先，hook 的 `Allow` 不能跳过权限判断。
+    /// 工具参数先经过安全地板和 PreToolUse。扩展改写参数后，两项检查重新运行，
+    /// 最终权限判断基于改写后的请求。
     pub(super) async fn before_tool_call(
         &self,
         context: BeforeToolCallContext,
@@ -43,23 +40,12 @@ impl Core {
         if self.side_active() {
             return Some(blocked_tool_result(side::SIDE_TOOLS_DENIED.to_string()));
         }
-        let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
-        if let Some(reason) = self.safety_floor_refusal(&request).await {
-            self.record_touched_paths(&request);
-            return Some(blocked_tool_result(reason));
-        }
-        let hook_allow = match self
-            .run_pre_tool_hook(
-                &context.tool_call.name,
-                &context.tool_call.id,
-                &context.args,
-            )
-            .await
-        {
+        let mut hook_allow = match self.pre_tool_hook_with_safety_floor(&context).await {
             Ok(allow) => allow,
             Err(result) => return Some(result),
         };
 
+        let pre_extension_args = context.args.get();
         let extension_result = self
             .extension_before_tool_call(&context, parent_tool_call_id)
             .await;
@@ -68,6 +54,12 @@ impl Core {
             .is_some_and(|result| result.block == Some(true))
         {
             return extension_result;
+        }
+        if context.args.get() != pre_extension_args {
+            hook_allow = false;
+            if let Err(result) = self.pre_tool_hook_with_safety_floor(&context).await {
+                return Some(result);
+            }
         }
 
         if let Some(result) = self.permission_before_tool_call(&context, hook_allow).await {
@@ -79,6 +71,23 @@ impl Core {
         self.checkpoint_before_mutating_tool(&context);
 
         extension_result
+    }
+
+    async fn pre_tool_hook_with_safety_floor(
+        &self,
+        context: &BeforeToolCallContext,
+    ) -> Result<bool, BeforeToolCallResult> {
+        let request = self.tool_permission_request(&context.tool_call.name, context.args.get());
+        if let Some(reason) = self.safety_floor_refusal(&request).await {
+            self.record_touched_paths(&request);
+            return Err(blocked_tool_result(reason));
+        }
+        self.run_pre_tool_hook(
+            &context.tool_call.name,
+            &context.tool_call.id,
+            &context.args,
+        )
+        .await
     }
 
     async fn run_pre_tool_hook(
@@ -638,20 +647,27 @@ impl Core {
             .is_some_and(|engine| engine.mode().is_bypass());
         let roots = self.bash_cwd_roots();
         let reason = kiana_policy::request_floor_denial(request, &roots, allow_bypass)?;
-        self.report_permission_denial(request, "safety-floor", &reason);
+        self.report_permission_denial(request, "safety-floor", &reason)
+            .await;
         Some(self.permission_denied_message(request, reason).await)
     }
 
-    fn report_permission_denial(&self, request: &PermissionRequest, source: &str, reason: &str) {
+    async fn report_permission_denial(
+        &self,
+        request: &PermissionRequest,
+        source: &str,
+        reason: &str,
+    ) {
         self.report_permission_denial_with_target(
             request,
             source,
             reason,
             Some(request.target_summary()),
-        );
+        )
+        .await;
     }
 
-    fn report_permission_denial_with_target(
+    async fn report_permission_denial_with_target(
         &self,
         request: &PermissionRequest,
         source: &str,
@@ -674,11 +690,16 @@ impl Core {
             reason: reason.to_owned(),
             target: target.unwrap_or_else(|| request.target_summary()),
         });
-        self.record_permission_audit(request, source, reason);
+        self.record_permission_audit(request, source, reason).await;
     }
 
     /// 追加一条结构化权限审计记录（best effort；失败只写诊断）。
-    fn record_permission_audit(&self, request: &PermissionRequest, source: &str, reason: &str) {
+    async fn record_permission_audit(
+        &self,
+        request: &PermissionRequest,
+        source: &str,
+        reason: &str,
+    ) {
         let Some(session_file) = lock(&self.session_manager)
             .get_session_file()
             .map(PathBuf::from)
@@ -696,9 +717,7 @@ impl Core {
             "target": request.target_summary(),
             "argsSummary": request.redacted_args_summary(),
         });
-        if let Err(error) = crate::permission_audit::append(&session_file, &record) {
-            log(Warn, "permission_audit", &format!("Append failed: {error}"));
-        }
+        crate::permission_audit::append_async(session_file, record).await;
     }
 
     fn tool_permission_decision(
@@ -742,7 +761,8 @@ impl Core {
         let refusal = match decision {
             PermissionDecision::Allow { .. } => None,
             PermissionDecision::Deny { reason } => {
-                self.report_permission_denial(request, "policy", &reason);
+                self.report_permission_denial(request, "policy", &reason)
+                    .await;
                 Some(reason)
             }
             PermissionDecision::Ask { prompt, reason } => {
@@ -790,7 +810,8 @@ impl Core {
                         "no-interactive-ui",
                         &format!("{reason} No interactive UI is available to approve this action."),
                         None,
-                    );
+                    )
+                    .await;
                     return Some(self.permission_denied_message(request, message).await);
                 };
                 // 第 12 周：per-tool 审批卡。默认 trait 实现退化为 select；TUI 覆盖后
@@ -838,7 +859,8 @@ impl Core {
                         match self.persist_approval(engine, request, scope) {
                             Ok(()) => None,
                             Err(error) => {
-                                self.report_permission_denial(request, "persist-approval", &error);
+                                self.report_permission_denial(request, "persist-approval", &error)
+                                    .await;
                                 Some(error)
                             }
                         }
@@ -850,7 +872,8 @@ impl Core {
                             }
                             _ => "Permission denied by the user.".to_string(),
                         };
-                        self.report_permission_denial(request, "user-reject", &message);
+                        self.report_permission_denial(request, "user-reject", &message)
+                            .await;
                         Some(message)
                     }
                 }
@@ -891,8 +914,9 @@ impl Core {
             Ok(PermissionPromptOutcome::Allow { updated_input, .. }) => {
                 let updated_input = updated_input?;
                 if let Some((_, args)) = tool_call {
+                    // The external approver explicitly approves the input in its response.
                     return self
-                        .apply_permission_hook_allow(engine, request, args, Some(updated_input))
+                        .apply_approved_input(engine, request, args, Some(updated_input), true)
                         .await;
                 }
                 (
@@ -906,7 +930,8 @@ impl Core {
             }) => (message, interrupt),
             Err(error) => (error.to_string(), false),
         };
-        self.report_permission_denial(request, "external-permission", &reason);
+        self.report_permission_denial(request, "external-permission", &reason)
+            .await;
         if interrupt {
             lock(&self.invocation).permission_interrupted = true;
             self.request_abort();

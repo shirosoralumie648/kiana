@@ -290,10 +290,15 @@ fn publish_windows(
     // temporary attribute first so the inherited permissions survive publish.
     let (file, name) = staged.keep().map_err(|error| error.error)?;
     let mut cleanup = tempfile::TempPath::try_from_path(name)?;
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions)?;
-    }
-    file.sync_all()?;
+    let prepare = (|| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    prepare?;
+
     let native = |path: &Path| {
         path.as_os_str()
             .encode_wide()
@@ -319,6 +324,27 @@ fn publish_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_publication_releases_the_staged_file_and_cleans_on_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("existing.txt");
+        fs::write(&destination, b"original").unwrap();
+
+        let mut staged = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        staged.write_all(b"replacement").unwrap();
+        let staged_path = staged.path().to_owned();
+        publish_windows(staged, &destination, true, None).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+        assert!(!staged_path.exists());
+
+        let staged = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        let staged_path = staged.path().to_owned();
+        assert!(publish_windows(staged, &destination, false, None).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+        assert!(!staged_path.exists());
+    }
 
     #[test]
     fn abrupt_exit_after_stage_preserves_original() {

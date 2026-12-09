@@ -1641,16 +1641,16 @@ async fn apply_auth(
 ) -> Result<(Model, StreamOptions), AiError> {
     // 先确认 provider 存在：未知 provider 不应该走到凭证解析（错误消息也不同）。
     require_provider(state, model).map_err(ai_error_from_models_error)?;
-    let resolution = if allow_gateway
-        && options.base.upstream_gateway.is_some()
-        && matches!(
-            model.api.as_str(),
-            "openai-completions"
-                | "openai-responses"
-                | "anthropic-messages"
-                | "google-generative-ai"
-        ) {
+    use crate::api::upstream_gateway::{adapter_support, unsupported_adapter_error};
+    let gateway = if allow_gateway && options.base.upstream_gateway.is_some() {
+        adapter_support(&model.api)
+    } else {
+        None
+    };
+    let resolution = if gateway == Some(true) {
         Some(AuthResult::default())
+    } else if gateway == Some(false) {
+        return Err(unsupported_adapter_error(&model.api));
     } else {
         resolve_auth_for_model(
             state,

@@ -91,3 +91,44 @@ async fn forwards_provider_neutral_tool_choice_from_simple_options() {
     assert_eq!(payload["tool_choice"], json!("none"));
     assert_eq!(payload["tools"].as_array().map(Vec::len), Some(1));
 }
+
+#[tokio::test]
+async fn simple_options_preserve_azure_endpoint_and_reasoning_summary_overrides() {
+    let mock = mock_http::MockHttp::single(mock_http::MockResponse::sse(&[json!({
+        "type": "response.completed",
+        "response": { "id": "resp", "status": "completed" },
+    })]));
+    let mut model = model();
+    model.reasoning = Some(true);
+    let options = SimpleStreamOptions {
+        base: StreamOptions {
+            api_key: Some("test-key".into()),
+            fetch: Some(std::sync::Arc::new(mock.clone())),
+            extra: [
+                (
+                    "azureBaseUrl".into(),
+                    json!("https://resource.openai.azure.com/openai/v1"),
+                ),
+                ("azureApiVersion".into(), json!("2025-04-01-preview")),
+                ("azureDeploymentName".into(), json!("fixture-deployment")),
+                ("reasoningSummary".into(), json!("detailed")),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let result = stream_simple(&model, &context(), options)
+        .unwrap()
+        .result()
+        .await
+        .unwrap();
+    assert_eq!(result.stop_reason, kiana_ai::types::StopReason::Stop);
+    let url = url::Url::parse(&mock.last_request().url).unwrap();
+    assert_eq!(url.host_str(), Some("resource.openai.azure.com"));
+    assert_eq!(url.query(), Some("api-version=2025-04-01-preview"));
+    let body = mock.last_body();
+    assert_eq!(body["model"], "fixture-deployment");
+    assert_eq!(body["reasoning"]["summary"], "detailed");
+}

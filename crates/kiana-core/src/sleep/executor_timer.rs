@@ -15,15 +15,13 @@ use std::time::{Duration, Instant};
 /// 都是公开的 `Future`，因此这里用后台线程 + waker 实现：到期时线程唤醒当前任务。
 pub struct TimerSleep {
     deadline: Instant,
-    receiver: Option<std::sync::mpsc::Receiver<()>>,
-    state: Option<Arc<TimerWakeState>>,
-    /// 线程创建失败时的最后手段：直接阻塞当前线程。
-    blocked: bool,
+    state: Option<Arc<Mutex<TimerState>>>,
 }
 
 #[derive(Default)]
-struct TimerWakeState {
-    waker: Mutex<Option<std::task::Waker>>,
+struct TimerState {
+    done: bool,
+    waker: Option<std::task::Waker>,
 }
 
 impl TimerSleep {
@@ -34,9 +32,7 @@ impl TimerSleep {
             deadline: Instant::now()
                 .checked_add(duration)
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365 * 100)),
-            receiver: None,
             state: None,
-            blocked: false,
         }
     }
 }
@@ -46,59 +42,41 @@ impl std::future::Future for TimerSleep {
 
     fn poll(self: Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
         let this = self.get_mut();
-        if this.blocked || Instant::now() >= this.deadline {
+        if Instant::now() >= this.deadline {
             return std::task::Poll::Ready(());
         }
-        if let Some(receiver) = this.receiver.as_ref()
-            && receiver.try_recv().is_ok()
-        {
-            return std::task::Poll::Ready(());
-        }
-        if this.receiver.is_none() {
-            // 首次 poll 才创建线程与通道（构造只记录 deadline）；线程睡到 deadline 后
-            // 唤醒当前 waker 并自行结束（future 提前丢弃时 send 失败被忽略）。
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let state = Arc::new(TimerWakeState::default());
+        if this.state.is_none() {
+            let state = Arc::new(Mutex::new(TimerState::default()));
             let thread_state = Arc::clone(&state);
             let deadline = this.deadline;
             let spawned = std::thread::Builder::new()
                 .name("kiana-tui-timer".to_string())
                 .spawn(move || {
                     std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                    let waker = thread_state
-                        .waker
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .take();
+                    let waker = {
+                        let mut state = thread_state
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        state.done = true;
+                        state.waker.take()
+                    };
                     if let Some(waker) = waker {
                         waker.wake();
                     }
-                    // 接收端可能已随 future 一起丢弃；发送失败无所谓。
-                    let _ = sender.send(());
                 });
             if spawned.is_err() {
                 // 极端资源耗尽：退化为阻塞等待，语义（到期后继续）不变。
-                this.blocked = true;
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 return std::task::Poll::Ready(());
             }
-            this.receiver = Some(receiver);
             this.state = Some(state);
         }
-        if let Some(state) = this.state.as_ref() {
-            *state
-                .waker
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(context.waker().clone());
-        }
-        // 线程可能在存 waker 之前就已到期并发送：再检查一次避免丢唤醒。
-        if this
-            .receiver
-            .as_ref()
-            .is_some_and(|receiver| receiver.try_recv().is_ok())
-        {
+        let state = this.state.as_ref().expect("timer started");
+        let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.done {
             std::task::Poll::Ready(())
         } else {
+            state.waker = Some(context.waker().clone());
             std::task::Poll::Pending
         }
     }
@@ -107,4 +85,33 @@ impl std::future::Future for TimerSleep {
 /// 创建一个 [`TimerSleep`]（`setTimeout(ms)` 之后等待）。
 pub fn sleep_for(duration: Duration) -> TimerSleep {
     TimerSleep::new(duration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Wake, Waker};
+
+    struct Notify(std::sync::mpsc::Sender<()>);
+
+    impl Wake for Notify {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[test]
+    fn pending_near_deadline_always_wakes() {
+        for micros in (1..=64).cycle().take(512) {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let waker = Waker::from(Arc::new(Notify(sender)));
+            let mut timer = sleep_for(Duration::from_micros(micros));
+            let mut context = Context::from_waker(&waker);
+            if Pin::new(&mut timer).poll(&mut context).is_pending() {
+                receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(Pin::new(&mut timer).poll(&mut context).is_ready());
+            }
+        }
+    }
 }

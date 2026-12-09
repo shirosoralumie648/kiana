@@ -43,15 +43,7 @@ impl RemoteLocation {
         let cwd = if address.path().is_empty() {
             None
         } else {
-            let path = Url::parse(&format!("file://{}", address.path()))
-                .map_err(|_| LOCATION_ERROR)?
-                .to_file_path()
-                .map_err(|_| LOCATION_ERROR)?;
-            Some(
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|_| LOCATION_ERROR)?,
-            )
+            Some(decode_remote_path(address.path())?)
         };
         Ok(Self {
             user: address.username().to_owned(),
@@ -91,6 +83,25 @@ impl RemoteLocation {
     }
 }
 
+// SSH URLs use POSIX paths regardless of the local client's platform.
+fn decode_remote_path(path: &str) -> Result<String, &'static str> {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.as_bytes();
+    while let [first, rest @ ..] = bytes {
+        if let [b'%', high, low, tail @ ..] = bytes {
+            let mut escaped = [0];
+            if hex::decode_to_slice([*high, *low], &mut escaped).is_ok() {
+                decoded.push(escaped[0]);
+                bytes = tail;
+                continue;
+            }
+        }
+        decoded.push(*first);
+        bytes = rest;
+    }
+    String::from_utf8(decoded).map_err(|_| LOCATION_ERROR)
+}
+
 pub(crate) fn invalid_cwd(path: &str) -> bool {
     path.is_empty() || path.chars().any(char::is_control)
 }
@@ -125,7 +136,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn parses_url_and_scp_locations() {
         for (input, user, host, port, cwd) in [
             (
@@ -156,6 +166,13 @@ mod tests {
                 None,
                 Some("~/repo"),
             ),
+            (
+                "ssh://alice@example.test//work/part%2F%E2%98%83+a",
+                "alice",
+                "example.test",
+                None,
+                Some("//work/part/☃+a"),
+            ),
             ("alice@[::1]:/work", "alice", "::1", None, Some("/work")),
         ] {
             assert_eq!(
@@ -179,6 +196,7 @@ mod tests {
             "ssh://alice@example.test:0",
             "ssh://alice@example.test/?key=value",
             "ssh://alice@example.test/a%00",
+            "ssh://alice@example.test/a%FF",
             "alice@-host:/repo",
             "alice@example.test:",
         ] {

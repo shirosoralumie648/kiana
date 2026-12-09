@@ -53,6 +53,7 @@ fn evidence(seq: u64, arguments: JsonValue, output: JsonValue) -> WorkEvidence {
         output: Some(output),
         status: "succeeded".to_string(),
         host_builtin: Some(true),
+        signed_receipt: None,
     }
 }
 
@@ -185,6 +186,16 @@ async fn legacy_evidence_without_raw_references_is_unverifiable() {
         assert_eq!(verification.unverifiable, 1);
     })
     .await;
+}
+
+#[test]
+fn an_unsigned_receipt_with_raw_data_requires_host_builtin_provenance() {
+    let request = request(13, "run-13");
+    let mut record = evidence(1, json!({"command": "cargo test"}), json!({"text": "ok"}));
+    record.host_builtin = None;
+    let verification = verify_work(&succeeded(&request, vec![record]));
+    assert!(!verification.verified);
+    assert_eq!(verification.unverifiable, 1);
 }
 
 #[tokio::test]

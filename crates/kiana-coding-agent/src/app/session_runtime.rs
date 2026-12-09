@@ -113,7 +113,8 @@ pub(super) async fn create_runtime_factory(
         &agent_dir,
         is_initial_runtime,
         project_trust_context,
-    )?;
+    )
+    .await?;
     let (services, integrations) =
         load_runtime_services(&mut captures, &mut project, &cwd, &agent_dir).await?;
     let settings_manager = services.settings_manager.clone();

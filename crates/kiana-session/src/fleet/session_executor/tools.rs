@@ -72,7 +72,7 @@ pub(super) fn bind_permission_root(policy: &mut PermissionPolicy, source: &Path,
     policy.rules.extend(rules);
 }
 
-pub(super) fn scoped_pool(
+pub(super) async fn scoped_pool(
     parent: &SubagentParentContext,
     source: &Path,
     root: &Path,
@@ -92,20 +92,24 @@ pub(super) fn scoped_pool(
     let read_state = Arc::new(ReadStateRegistry::new());
     let path_filter = scoped_read_path_filter(parent, &boundary, root, configuration);
 
-    let tools = parent.tools.iter().filter_map(|tool| {
+    let mut tools = Vec::new();
+    for tool in parent.tools.iter() {
         if parent.custom_tools.contains(&tool.name) || !configuration.tools.contains(&tool.name) {
-            return None;
+            continue;
         }
-        match tool.name.as_str() {
+        let scoped = match tool.name.as_str() {
             "grep" | "find" | "ls" => Some(scoped_search_tool(&tool.name, &boundary, &path_filter)),
             "read" => Some(scoped_file_tool(&tool.name, &boundary, &read_state)),
             "write" | "edit" | "apply_patch" if writable => {
                 Some(scoped_file_tool(&tool.name, &boundary, &read_state))
             }
-            "bash" if writable => scoped_shell(parent, source, root, parent_policy, configuration),
+            "bash" if writable => {
+                scoped_shell(parent, source, root, parent_policy, configuration).await
+            }
             _ => None,
-        }
-    });
+        };
+        tools.extend(scoped);
+    }
     ToolPool::new(tools)
 }
 
@@ -248,7 +252,7 @@ fn scoped_file_tool(
     tool
 }
 
-fn scoped_shell(
+async fn scoped_shell(
     parent: &SubagentParentContext,
     source: &Path,
     root: &Path,
@@ -268,7 +272,18 @@ fn scoped_shell(
                 .then_some(target)
         })
         .collect::<Option<Vec<_>>>()?;
-    let sandbox = SandboxManager::new(scoped_policy(policy, source, root, roots), &parent.cwd);
+    let policy = scoped_policy(policy, source, root, roots);
+    let cwd = parent.cwd.clone();
+    let sandbox = tokio::task::spawn_blocking(move || SandboxManager::new(policy, cwd))
+        .await
+        .inspect_err(|error| {
+            kiana_config::logging::log(
+                kiana_config::logging::LogLevel::Warn,
+                "fleet",
+                &format!("Cannot probe the fleet shell sandbox: {error}"),
+            );
+        })
+        .ok()?;
     if !sandbox.sandbox_type().enforces_read_only_subpaths() {
         return None;
     }

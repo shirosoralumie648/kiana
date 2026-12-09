@@ -1,5 +1,10 @@
 //! Resolve sandbox settings, policy limits and backend availability from one input snapshot.
 
+mod host;
+pub use host::resolve_host_sandbox;
+pub(super) use host::resolve_on_host;
+use host::unavailable_backend_override;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -471,36 +476,9 @@ pub fn resolve_sandbox<'a>(
     inputs: impl Into<SandboxResolveSource<'a>>,
 ) -> SandboxResolution {
     match inputs.into() {
-        SandboxResolveSource::Snapshot(inputs) => resolve(layers, permission, inputs, false),
-        SandboxResolveSource::Host(inputs) => resolve(layers, permission, inputs, true),
+        SandboxResolveSource::Snapshot(inputs) => resolve(layers, permission, inputs, false, None),
+        SandboxResolveSource::Host(inputs) => resolve(layers, permission, inputs, true, None),
     }
-}
-
-pub(super) fn resolve_on_host(
-    layers: &ConfigLayers,
-    permissions: Option<&kiana_policy::PermissionEngine>,
-    cwd: &str,
-    additional_roots: &[PathBuf],
-    session_override: &SandboxSessionOverride,
-) -> SandboxResolution {
-    let policy = permissions.map(kiana_policy::PermissionEngine::policy);
-    let permission = policy
-        .as_ref()
-        .map_or(PermissionMode::Default, |policy| policy.mode);
-    resolve_sandbox(
-        layers,
-        permission,
-        SandboxResolveSource::Host(&SandboxResolveInputs {
-            cwd: PathBuf::from(cwd),
-            workspace_roots: policy
-                .map_or_else(|| vec![PathBuf::from(cwd)], |policy| policy.workspace_roots),
-            additional_roots: additional_roots.to_vec(),
-            session_override: session_override.clone(),
-            env: SandboxEnvSnapshot::from_env(),
-            platform: SandboxPlatform::current(),
-            probe: SandboxProbe::default(),
-        }),
-    )
 }
 
 fn resolve(
@@ -508,6 +486,7 @@ fn resolve(
     permission: PermissionMode,
     inputs: &SandboxResolveInputs,
     on_host: bool,
+    agent_dir: Option<&Path>,
 ) -> SandboxResolution {
     let cwd = std::path::absolute(&inputs.cwd).unwrap_or_else(|_| inputs.cwd.clone());
     let mut diagnostics = Vec::new();
@@ -652,6 +631,10 @@ fn resolve(
         legacy_session,
         &mut diagnostics,
     );
+    let policy = match agent_dir {
+        Some(dir) => policy.with_agent_credentials_unreadable(dir),
+        None => policy,
+    };
     let probe =
         (!on_host).then(|| native_probe(inputs, bwrap_path.as_deref().filter(|_| explicit_config)));
     let launch = SandboxLaunchConfig {
@@ -671,26 +654,15 @@ fn resolve(
     } else {
         SandboxManager::from_config(policy.clone(), cwd.clone(), launch.clone())
     };
-    let unavailable_backend_override = inputs
-        .session_override
-        .backend
-        .filter(|backend| {
-            on_host && !matches!(backend, SandboxBackend::Auto | SandboxBackend::None)
-        })
-        .is_some_and(|requested| {
-            if requested == backend && policy.requires_sandbox() {
-                return !native.is_available();
-            }
-            !SandboxManager::from_config(
-                SandboxPolicy::read_only(),
-                cwd.clone(),
-                SandboxLaunchConfig {
-                    requested_backend: native_backend(requested),
-                    ..launch.clone()
-                },
-            )
-            .is_available()
-        });
+    let unavailable_backend_override = on_host
+        && unavailable_backend_override(
+            inputs.session_override.backend,
+            backend,
+            &policy,
+            &native,
+            &cwd,
+            &launch,
+        );
     if !explicit_config
         && native.sandbox_type() == SandboxType::LinuxBubblewrap
         && let Some(override_path) = &launch.bwrap_path
@@ -1215,96 +1187,4 @@ fn diagnostic_order(diagnostic: &SettingsDiagnostic) -> (&str, &str, &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent_session::setup::execution_context_for;
-    use kiana_policy::{PermissionEngine, PermissionPolicy};
-
-    #[test]
-    fn default_sessions_match_legacy_resolution() {
-        const WORKER: &str = "WP08_DEFAULT_PARITY_WORKER";
-        if std::env::var_os(WORKER).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "agent_session::sandbox_config::tests::default_sessions_match_legacy_resolution",
-                ])
-                .env(WORKER, "1")
-                .env_remove("KIANA_SANDBOX")
-                .env_remove("KIANA_SANDBOX_POLICY")
-                .env_remove("KIANA_BWRAP")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
-        let cwd = cwd.to_str().unwrap();
-        let additional = [Path::new(cwd).join("not-created-yet")];
-        let layers = ConfigLayers::new();
-        for mode in [
-            Some(PermissionMode::ReadOnly),
-            Some(PermissionMode::Workspace),
-            Some(PermissionMode::Default),
-            Some(PermissionMode::AcceptEdits),
-            Some(PermissionMode::BypassPermissions),
-            None,
-        ] {
-            let engine = mode.map(|mode| PermissionEngine::new(PermissionPolicy::new(mode, cwd)));
-            let (legacy_policy, legacy_manager) =
-                execution_context_for(engine.as_ref(), cwd, &additional);
-            let result = resolve_on_host(
-                &layers,
-                engine.as_ref(),
-                cwd,
-                &additional,
-                &SandboxSessionOverride::default(),
-            );
-            let policy = &result.execution_policy;
-            assert_eq!(policy.policy(), legacy_policy.policy(), "{mode:?}");
-            assert_eq!(policy.cwd(), legacy_policy.cwd(), "{mode:?}");
-            assert_eq!(
-                policy.policy().network_access(),
-                legacy_policy.policy().network_access()
-            );
-            assert_eq!(
-                policy.policy().writable_roots(),
-                legacy_policy.policy().writable_roots()
-            );
-            assert_eq!(
-                policy.policy().read_only_subpaths(),
-                legacy_policy.policy().read_only_subpaths()
-            );
-            assert_eq!(
-                result.manager.sandbox_type(),
-                legacy_manager
-                    .as_deref()
-                    .map_or(SandboxType::None, SandboxManager::sandbox_type),
-                "{mode:?}"
-            );
-            assert_eq!(
-                result.execution_manager().is_some(),
-                legacy_manager.is_some()
-            );
-            assert_eq!(
-                result.manager.is_available(),
-                legacy_manager
-                    .as_deref()
-                    .is_none_or(SandboxManager::is_available)
-            );
-            assert!(
-                result.diagnostics.is_empty(),
-                "{mode:?}: {:?}",
-                result.diagnostics
-            );
-            assert!(!result.explicit_config);
-        }
-    }
-}
+mod tests;

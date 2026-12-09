@@ -113,17 +113,31 @@ pub(super) async fn load_startup_settings(
     // 信任未决时，启动设置仅加载可信层，Profile 的告警和报错推迟到运行期。
     let profile_selector =
         ProfileSelector::from_inputs(parsed.profile.clone(), std::env::var("KIANA_PROFILE").ok());
-    let startup_project_trust = parsed
-        .project_trust_override
-        .or_else(|| (!has_trust_requiring_project_resources(cwd)).then_some(true));
-    let startup_settings_manager = SettingsManager::create_with_policy_and_options(
-        cwd,
-        agent_dir,
-        settings_policy,
-        SettingsManagerCreateOptions {
-            project_trusted: Some(startup_project_trust.unwrap_or(false)),
-        },
-    );
+    let settings_cwd = cwd.to_owned();
+    let settings_agent_dir = agent_dir.to_owned();
+    let trust_override = parsed.project_trust_override;
+    let (startup_project_trust, startup_settings_manager) =
+        tokio::task::spawn_blocking(move || {
+            let project_trust = trust_override.or_else(|| {
+                (!has_trust_requiring_project_resources(&settings_cwd)).then_some(true)
+            });
+            let settings = SettingsManager::create_with_policy_and_options(
+                &settings_cwd,
+                &settings_agent_dir,
+                settings_policy,
+                SettingsManagerCreateOptions {
+                    project_trusted: Some(project_trust.unwrap_or(false)),
+                },
+            );
+            (project_trust, settings)
+        })
+        .await
+        .map_err(|error| {
+            output.write_line_stderr(
+                &Style::detect().red(&format!("Error loading settings: {error}")),
+            );
+            CliExit::new(1)
+        })?;
     if let Some(error @ ConfigLayersError::UnknownPolicyPlanningKey(_)) =
         startup_settings_manager.resolve_error()
     {

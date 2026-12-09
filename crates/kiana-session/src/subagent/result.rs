@@ -359,8 +359,25 @@ pub struct ToolReceipt {
     /// `None` 表示来源未记录（旧账本或外部流式输入）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_builtin: Option<bool>,
+    /// Cryptographic receipt issued by the tool dispatcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_receipt: Option<crate::receipt::ToolReceipt>,
     /// 稳定的完成序号（1-based）。
     pub seq: u64,
+}
+
+impl ToolReceipt {
+    pub(crate) fn binding(&self) -> crate::receipt::ReceiptBinding<'_> {
+        crate::receipt::ReceiptBinding {
+            seq: self.seq,
+            tool: &self.tool,
+            tool_call_id: &self.tool_call_id,
+            args_sha256: &self.args_sha256,
+            output_sha256: &self.output_sha256,
+            status: self.status.as_str(),
+            host_builtin: self.host_builtin,
+        }
+    }
 }
 
 /// 仅在序列化后不超过 [`EVIDENCE_RAW_CAP_BYTES`] 时保留原始值。
@@ -468,6 +485,10 @@ impl ReceiptAccumulator {
         Self::default()
     }
 
+    pub(crate) fn set_first_sequence(&mut self, seq: u64) {
+        self.next_seq = seq.saturating_sub(1);
+    }
+
     /// 由宿主派发入口直接记录工具启动及是否属于宿主内建工具。
     pub fn observe_tool_started_with_origin(
         &mut self,
@@ -512,62 +533,85 @@ impl ReceiptAccumulator {
                 output,
                 status,
             } => {
-                let pending = self.pending.remove(tool_call_id);
-                let (tool, stored_call_id, args_sha256, arguments, host_builtin) = match pending {
-                    Some(pending) => (
-                        pending.tool,
-                        pending.tool_call_id,
-                        pending.args_sha256,
-                        pending.arguments,
-                        pending.host_builtin,
-                    ),
-                    None => (
-                        String::new(),
-                        tool_call_id.clone(),
-                        sha256_json(&JsonValue::Null),
-                        None,
-                        None,
-                    ),
-                };
-                self.next_seq += 1;
-                self.receipts.push(ToolReceipt {
-                    tool,
-                    tool_call_id: stored_call_id,
-                    args_sha256,
-                    output_sha256: sha256_json(output),
-                    arguments,
-                    output: bounded_evidence_value(output),
-                    status: *status,
-                    host_builtin,
-                    seq: self.next_seq,
-                });
+                self.finish_tool(tool_call_id, output, *status, None);
             }
             _ => {}
         }
     }
 
+    pub(crate) fn observe_stream(&mut self, chunk: &SubagentStreamChunk) {
+        match chunk {
+            SubagentStreamChunk::ToolCallStarted { tool_call_id, .. }
+            | SubagentStreamChunk::ToolCallFinished { tool_call_id, .. }
+                if self
+                    .pending
+                    .get(tool_call_id)
+                    .is_some_and(|call| call.host_builtin.is_some()) => {}
+            _ => self.observe(chunk),
+        }
+    }
+
+    pub(crate) fn finish_tool(
+        &mut self,
+        tool_call_id: &str,
+        output: &JsonValue,
+        status: ReceiptStatus,
+        signing: Option<(&crate::receipt::ReceiptSigner, &str)>,
+    ) {
+        let pending = self
+            .pending
+            .remove(tool_call_id)
+            .unwrap_or_else(|| PendingReceipt {
+                tool: String::new(),
+                tool_call_id: tool_call_id.to_owned(),
+                args_sha256: sha256_json(&JsonValue::Null),
+                arguments: None,
+                host_builtin: None,
+            });
+        self.push_receipt(pending, Some(output), status, signing);
+    }
+
     /// 把仍未结束的调用收尾（取消/崩溃路径），状态由调用方指定。
     pub fn finalize_pending(&mut self, status: ReceiptStatus) {
-        let pending: Vec<(String, PendingReceipt)> =
-            std::mem::take(&mut self.pending).into_iter().collect();
-        for (tool_call_id, pending) in pending {
-            self.next_seq += 1;
-            self.receipts.push(ToolReceipt {
-                tool: pending.tool,
-                tool_call_id: if pending.tool_call_id.is_empty() {
-                    tool_call_id
-                } else {
-                    pending.tool_call_id
-                },
-                args_sha256: pending.args_sha256,
-                output_sha256: sha256_json(&JsonValue::Null),
-                arguments: pending.arguments,
-                output: None,
-                status,
-                host_builtin: pending.host_builtin,
-                seq: self.next_seq,
-            });
+        self.finalize_pending_with_signing(status, None);
+    }
+
+    pub(crate) fn finalize_pending_with_signing(
+        &mut self,
+        status: ReceiptStatus,
+        signing: Option<(&crate::receipt::ReceiptSigner, &str)>,
+    ) {
+        for pending in std::mem::take(&mut self.pending).into_values() {
+            self.push_receipt(pending, None, status, signing);
         }
+    }
+
+    fn push_receipt(
+        &mut self,
+        pending: PendingReceipt,
+        output: Option<&JsonValue>,
+        status: ReceiptStatus,
+        signing: Option<(&crate::receipt::ReceiptSigner, &str)>,
+    ) {
+        self.next_seq += 1;
+        let mut receipt = ToolReceipt {
+            tool: pending.tool,
+            tool_call_id: pending.tool_call_id,
+            args_sha256: pending.args_sha256,
+            output_sha256: sha256_json(output.unwrap_or(&JsonValue::Null)),
+            arguments: pending.arguments,
+            output: output.and_then(bounded_evidence_value),
+            status,
+            host_builtin: pending.host_builtin,
+            signed_receipt: None,
+            seq: self.next_seq,
+        };
+        if receipt.host_builtin.is_some()
+            && let Some((signer, session_id)) = signing
+        {
+            receipt.signed_receipt = Some(signer.sign(session_id, &receipt.binding()));
+        }
+        self.receipts.push(receipt);
     }
 
     /// 已完成的凭证。

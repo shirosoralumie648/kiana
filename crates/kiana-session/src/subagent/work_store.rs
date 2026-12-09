@@ -3290,6 +3290,7 @@ mod tests {
             output: None,
             status: "completed".to_string(),
             host_builtin: Some(true),
+            signed_receipt: None,
         });
         store.finish("session-u64", &result).await.expect("finish");
 

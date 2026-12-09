@@ -249,7 +249,6 @@ impl AgentSession {
         );
         record.recovery_binding = Some(self.work_resume_binding(launch.definition()));
         let resumed_from = record.resumed_from;
-        let background = record.background_task_id.is_some();
         if let Some(store) = &work_options.store {
             match store
                 .begin(record)
@@ -329,8 +328,8 @@ impl AgentSession {
             if let Some(timer) = timer {
                 timer.abort();
             }
-            if background && let Ok(outcome) = &run {
-                self.record_background_worker_link(&outcome.link);
+            if let Ok(outcome) = &run {
+                self.record_worker_link(&outcome.link);
             }
             return Self::finish_work_outcome(
                 &work_options,
@@ -397,9 +396,7 @@ impl AgentSession {
                 token.cancel();
             })
         });
-        if background {
-            self.record_background_worker_link(&runtime.transcript_link());
-        }
+        self.record_worker_link(&runtime.transcript_link());
         let session_file = runtime.session_file();
         if let (Some(store), Some(file)) = (&work_options.store, session_file.clone())
             && let Err(error) = store
@@ -596,12 +593,13 @@ pub(super) fn scoped_recovery_entries(
 
 /// 实际工作区的 revision：`git:<sha>`，有未提交改动时追加 `+dirty`。
 /// 无法读取 git（非仓库、git 不可用）时返回 `None`；调用方据此拒绝 Accepted。
-pub(super) fn git_workspace_revision(workdir: &Path) -> Option<String> {
-    let head = std::process::Command::new("git")
+pub(super) async fn git_workspace_revision(workdir: &Path) -> Option<String> {
+    let head = tokio::process::Command::new("git")
         .arg("-C")
         .arg(workdir)
         .args(["rev-parse", "HEAD"])
         .output()
+        .await
         .ok()?;
     if !head.status.success() {
         return None;
@@ -610,11 +608,12 @@ pub(super) fn git_workspace_revision(workdir: &Path) -> Option<String> {
     if commit.is_empty() {
         return None;
     }
-    let status = std::process::Command::new("git")
+    let status = tokio::process::Command::new("git")
         .arg("-C")
         .arg(workdir)
         .args(["status", "--porcelain"])
         .output()
+        .await
         .ok()?;
     let dirty = status.status.success() && !status.stdout.is_empty();
     Some(if dirty {
@@ -772,6 +771,7 @@ fn evidence_as_execution_requires_host_builtin_shell_provenance() {
             output: Some(output),
             status: "succeeded".to_string(),
             host_builtin,
+            signed_receipt: None,
         }
     };
 

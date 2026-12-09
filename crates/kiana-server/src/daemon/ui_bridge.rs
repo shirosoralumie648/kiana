@@ -248,7 +248,11 @@ impl HttpExtensionUiContext {
     ) -> Option<Answer> {
         let options = options.unwrap_or_default();
         let signal = options.signal.unwrap_or_default();
-        if self.shutdown.is_cancelled() || signal.is_cancelled() {
+        // UI requests are volatile. With no receiver they cannot be answered.
+        if self.shutdown.is_cancelled()
+            || signal.is_cancelled()
+            || self.feed.subscriber_count() == 0
+        {
             return None;
         }
         let timeout = options

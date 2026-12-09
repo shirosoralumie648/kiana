@@ -6,7 +6,22 @@ impl Core {
         &self,
         settings: &kiana_config::settings::schema::Settings,
     ) -> ReadToolOptions {
+        let configured_pdf = settings
+            .tools
+            .as_ref()
+            .and_then(|tools| tools.read.as_ref())
+            .and_then(|read| read.pdf.as_ref());
+        let mut pdf = kiana_tools::pdf::PdfReadSettings::default();
+        if let Some(configured) = configured_pdf {
+            if let Some(max_pages) = configured.max_pages {
+                pdf.max_pages = usize::try_from(max_pages).unwrap_or(usize::MAX);
+            }
+            if let Some(inline_pages) = configured.inline_pages {
+                pdf.inline_pages = usize::try_from(inline_pages).unwrap_or(usize::MAX);
+            }
+        }
         ReadToolOptions {
+            pdf,
             text: settings
                 .raw("tools")
                 .and_then(|tools| tools.get("read").cloned())

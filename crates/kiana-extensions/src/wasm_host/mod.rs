@@ -8,7 +8,7 @@
 //! in `allowed_paths`, and the HTTP key is an absolute HTTP(S) URL.
 
 mod abi;
-mod epoch;
+pub(crate) mod epoch;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

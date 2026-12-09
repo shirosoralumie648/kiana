@@ -12,7 +12,7 @@ use kiana_json::js_string::js_quote;
 use kiana_memory::{MemoryConfig, ScopePaths};
 use serde_json::{Map, Value};
 
-use crate::memory_wiring::{MemoryWiringOptions, env_truthy};
+use crate::memory_wiring::{MemoryWiringOptions, env_truthy, env_value_truthy};
 
 /// 记忆写入的审批策略。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,13 +176,6 @@ pub fn resolve_memory_settings_for_session_with_override(
     enabled_override: Option<bool>,
 ) -> MemoryResolution {
     resolve_memory_settings_for_session(settings, cwd, enabled_override, None, None)
-}
-
-fn env_value_truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
 }
 
 struct MemorySettingsParser<'a> {

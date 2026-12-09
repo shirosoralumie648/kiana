@@ -44,10 +44,12 @@ use serde::{Deserialize, Serialize};
 
 use super::schedule::CompiledSchedule;
 use super::store::{
-    CronError, CronExecution, CronJob, CronStore, DeliveryRecord, ExecutionStatus,
+    CronError, CronExecution, CronJob, CronStore, CronStoreError, DeliveryRecord, ExecutionStatus,
     ProcessFingerprint,
 };
 use super::time::now_secs;
+
+mod maintenance;
 
 /// catch-up 半周期下限（秒）。
 pub const CATCH_UP_MIN_SECS: u64 = 120;
@@ -149,12 +151,19 @@ impl<S: CronStore> CronScheduler<S> {
 
     /// 执行一次 tick。
     pub async fn tick(&self, now: i64) -> Result<TickReport, CronError> {
-        let mut report = TickReport::default();
-        report
-            .unknown
-            .extend(self.recover_orphaned_executions(now)?);
+        let (unknown, jobs) = self
+            .store
+            .run_async(move |store| {
+                let unknown = Self::recover_orphaned(store, now)?;
+                Ok((unknown, store.list_jobs()?))
+            })
+            .await?;
+        let mut report = TickReport {
+            unknown,
+            ..TickReport::default()
+        };
 
-        for job in self.store.list_jobs()? {
+        for job in jobs {
             if !job.enabled {
                 report.skipped.push(job.id);
                 continue;
@@ -174,8 +183,7 @@ impl<S: CronStore> CronScheduler<S> {
             let Some(due) = job.next_run_at else {
                 let mut updated = job.clone();
                 updated.next_run_at = compiled.initial_next(now);
-                let expected = job.version;
-                if self.store.compare_and_swap_job(expected, &updated)? {
+                if self.compare_and_swap_job(updated).await?.is_some() {
                     report.initialized.push(job.id);
                 } else {
                     report.skipped.push(job.id);
@@ -186,7 +194,8 @@ impl<S: CronStore> CronScheduler<S> {
                 continue;
             }
             if Self::exceeded_grace(&job, due, now) {
-                self.record_missed(&job, due, now, "next_run_at exceeded grace", &mut report)?;
+                self.record_missed(&job, due, now, "next_run_at exceeded grace", &mut report)
+                    .await?;
                 continue;
             }
             self.claim_and_dispatch(job, compiled, due, now, &mut report, false)
@@ -205,16 +214,14 @@ impl<S: CronStore> CronScheduler<S> {
         report: &mut TickReport,
         recovered: bool,
     ) -> Result<(), CronError> {
-        let expected = job.version;
         let mut updated = job.clone();
         updated.next_run_at = self.advance(&compiled, slot, now);
         updated.pending_slot = Some(slot);
         updated.pending_owner = Some(self.owner.clone());
-        if !self.store.compare_and_swap_job(expected, &updated)? {
+        let Some(updated) = self.compare_and_swap_job(updated).await? else {
             report.skipped.push(job.id);
             return Ok(());
-        }
-        updated.version = expected + 1;
+        };
         self.dispatch_claimed(&updated, slot, now, report, recovered)
             .await
     }
@@ -230,12 +237,18 @@ impl<S: CronStore> CronScheduler<S> {
         let execution_id = self.execution_id(&job.id, slot, now);
         let mut execution =
             CronExecution::claimed(execution_id.clone(), job, slot, self.owner.clone(), now);
-        self.store.save_execution(&execution)?;
-        execution.status = ExecutionStatus::Running;
-        // 真实开始时间（tick 的 `now` 只是调度槽位时间，长任务用它会让耗时为 0）。
-        execution.started_at = Some(now_secs());
-        execution.attempts = 1;
-        self.store.save_execution(&execution)?;
+        let execution = self
+            .store
+            .run_async(move |store| {
+                store.save_execution(&execution)?;
+                execution.status = ExecutionStatus::Running;
+                // Use the actual start time for the runtime duration.
+                execution.started_at = Some(now_secs());
+                execution.attempts = 1;
+                store.save_execution(&execution)?;
+                Ok(execution)
+            })
+            .await?;
 
         report.dispatched.push(job.id.clone());
         if recovered {
@@ -260,7 +273,7 @@ impl<S: CronStore> CronScheduler<S> {
             }
         }
         finished.finished_at = Some(now_secs());
-        self.store.save_execution(&finished)?;
+        self.save_execution(finished).await?;
 
         let mut cleared = job.clone();
         cleared.pending_slot = None;
@@ -275,8 +288,7 @@ impl<S: CronStore> CronScheduler<S> {
         {
             cleared.enabled = false;
         }
-        let expected = cleared.version;
-        self.store.compare_and_swap_job(expected, &cleared)?;
+        self.compare_and_swap_job(cleared).await?;
         Ok(())
     }
 
@@ -290,7 +302,8 @@ impl<S: CronStore> CronScheduler<S> {
         let Some(slot) = job.pending_slot else {
             return Ok(());
         };
-        let executions = self.store.list_executions()?;
+        let store = &self.store;
+        let executions = store.run_async(|store| store.list_executions()).await?;
         let existing = executions
             .iter()
             .filter(|execution| execution.job_id == job.id && execution.slot == slot)
@@ -309,11 +322,11 @@ impl<S: CronStore> CronScheduler<S> {
                 if let Some(delivery) = execution.delivery.as_mut() {
                     delivery.unknown = true;
                 }
-                self.store.save_execution(&execution)?;
-                report.unknown.push(execution.id.clone());
+                let id = execution.id.clone();
+                self.save_execution(execution).await?;
+                report.unknown.push(id);
             }
             // 已有 execution（无论刚才标 unknown 还是终态）都绝不重派。
-            let expected = job.version;
             let mut updated = job.clone();
             updated.pending_slot = None;
             updated.pending_owner = None;
@@ -321,14 +334,15 @@ impl<S: CronStore> CronScheduler<S> {
             if compiled.is_one_shot() {
                 updated.enabled = false;
             }
-            if self.store.compare_and_swap_job(expected, &updated)? {
+            if self.compare_and_swap_job(updated).await?.is_some() {
                 report.recovered.push(job.id);
             }
             return Ok(());
         }
 
         if Self::exceeded_grace(&job, slot, now) {
-            self.record_missed(&job, slot, now, "pending slot exceeded grace", report)?;
+            self.record_missed(&job, slot, now, "pending slot exceeded grace", report)
+                .await?;
             return Ok(());
         }
         if let Some(owner) = &job.pending_owner
@@ -338,19 +352,17 @@ impl<S: CronStore> CronScheduler<S> {
             return Ok(());
         }
         // 崩在“持久化 pending”与“写 execution”之间：claim owner 后恰好 dispatch 一次。
-        let expected = job.version;
         let mut updated = job.clone();
         updated.pending_owner = Some(self.owner.clone());
-        if !self.store.compare_and_swap_job(expected, &updated)? {
+        let Some(updated) = self.compare_and_swap_job(updated).await? else {
             report.skipped.push(job.id);
             return Ok(());
-        }
-        updated.version = expected + 1;
+        };
         self.dispatch_claimed(&updated, slot, now, report, true)
             .await
     }
 
-    fn record_missed(
+    async fn record_missed(
         &self,
         job: &CronJob,
         slot: i64,
@@ -364,10 +376,9 @@ impl<S: CronStore> CronScheduler<S> {
         execution.status = ExecutionStatus::Missed;
         execution.finished_at = Some(now);
         execution.error = Some(reason.to_string());
-        self.store.save_execution(&execution)?;
+        self.save_execution(execution).await?;
 
         let compiled = job.compile()?;
-        let expected = job.version;
         let mut updated = job.clone();
         updated.pending_slot = None;
         updated.pending_owner = None;
@@ -375,7 +386,7 @@ impl<S: CronStore> CronScheduler<S> {
         if compiled.is_one_shot() {
             updated.enabled = false;
         }
-        if self.store.compare_and_swap_job(expected, &updated)? {
+        if self.compare_and_swap_job(updated).await?.is_some() {
             report.missed.push(job.id.clone());
         } else {
             report.skipped.push(job.id.clone());
@@ -383,88 +394,26 @@ impl<S: CronStore> CronScheduler<S> {
         Ok(())
     }
 
-    /// 把 owner 已死亡的 active execution 标为 `unknown`；返回 execution id。
-    ///
-    /// delivery 已 claim 的同样标 `unknown`，调用方不得再投递。
-    pub fn recover_orphaned_executions(&self, now: i64) -> Result<Vec<String>, CronError> {
-        let mut recovered = Vec::new();
-        for mut execution in self.store.list_executions()? {
-            if !execution.status.is_active() || execution.owner.is_alive() {
-                continue;
-            }
-            execution.status = ExecutionStatus::Unknown;
-            execution.finished_at = Some(now);
-            execution.error = Some("owner process died".to_string());
-            if let Some(delivery) = execution.delivery.as_mut() {
-                delivery.unknown = true;
-            }
-            self.store.save_execution(&execution)?;
-            recovered.push(execution.id);
-        }
-        Ok(recovered)
-    }
-
-    /// 原子 claim 一次 delivery；每行最多一次。
-    pub fn claim_delivery(
+    async fn compare_and_swap_job(
         &self,
-        execution_id: &str,
-        token: impl Into<String>,
-    ) -> Result<DeliveryRecord, CronError> {
-        let now = now_secs();
-        match self
-            .store
-            .claim_delivery(execution_id, &token.into(), now)?
-        {
-            Some(record) => Ok(record),
-            None => {
-                if self.store.get_execution(execution_id)?.is_none() {
-                    Err(CronError::ExecutionNotFound(execution_id.to_string()))
+        mut job: CronJob,
+    ) -> Result<Option<CronJob>, CronStoreError> {
+        self.store
+            .run_async(move |store| {
+                if store.compare_and_swap_job(job.version, &job)? {
+                    job.version += 1;
+                    Ok(Some(job))
                 } else {
-                    Err(CronError::DeliveryAlreadyClaimed(execution_id.to_string()))
+                    Ok(None)
                 }
-            }
-        }
+            })
+            .await
     }
 
-    /// 标记 delivery 已投递；token 必须匹配，unknown 一律拒绝。
-    pub fn mark_delivered(
-        &self,
-        execution_id: &str,
-        token: &str,
-        now: i64,
-    ) -> Result<(), CronError> {
-        let mut execution = self
-            .store
-            .get_execution(execution_id)?
-            .ok_or_else(|| CronError::ExecutionNotFound(execution_id.to_string()))?;
-        let delivery = execution
-            .delivery
-            .as_mut()
-            .ok_or_else(|| CronError::DeliveryAlreadyClaimed(execution_id.to_string()))?;
-        if delivery.unknown {
-            return Err(CronError::DeliveryUnknown(execution_id.to_string()));
-        }
-        if delivery.claim_token != token {
-            return Err(CronError::DeliveryTokenMismatch(execution_id.to_string()));
-        }
-        delivery.delivered_at = Some(now);
-        self.store.save_execution(&execution)?;
-        Ok(())
-    }
-
-    /// 显式取消一次执行；终态保持不变。
-    pub fn cancel_execution(&self, execution_id: &str, now: i64) -> Result<(), CronError> {
-        let mut execution = self
-            .store
-            .get_execution(execution_id)?
-            .ok_or_else(|| CronError::ExecutionNotFound(execution_id.to_string()))?;
-        if execution.status.is_active() {
-            execution.status = ExecutionStatus::Cancelled;
-            execution.finished_at = Some(now);
-            execution.error = Some("cancelled".to_string());
-            self.store.save_execution(&execution)?;
-        }
-        Ok(())
+    async fn save_execution(&self, execution: CronExecution) -> Result<(), CronStoreError> {
+        self.store
+            .run_async(move |store| store.save_execution(&execution))
+            .await
     }
 
     fn exceeded_grace(job: &CronJob, slot: i64, now: i64) -> bool {

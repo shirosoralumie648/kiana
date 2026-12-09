@@ -10,7 +10,9 @@ use super::options::BedrockOptions;
 use super::request::build_command_input;
 use super::retry::{FirstEvent, bedrock_max_attempts, send_with_retry};
 use super::stream_items::{OpenBlocks, flush_open_blocks, handle_stream_item};
+use crate::api::lazy::lazy_stream_error;
 use crate::api::lazy::spawn_forward;
+use crate::api::upstream_gateway::unsupported_adapter_error;
 use crate::event_stream::AssistantMessageEventStream;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, AssistantRole, ErrorReason, Model, StopReason,
@@ -38,6 +40,9 @@ pub fn stream(
     context: &TranscriptContext,
     options: BedrockOptions,
 ) -> AssistantMessageEventStream {
+    if options.base.upstream_gateway.is_some() {
+        return lazy_stream_error(model, unsupported_adapter_error("bedrock-converse-stream"));
+    }
     let event_stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();

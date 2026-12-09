@@ -7,6 +7,7 @@ use kiana_coding_agent::cli::args::print_help;
 use kiana_core::config::{APP_NAME, VERSION};
 
 fn main() -> ExitCode {
+    kiana_core::tracing_init::init_stderr_tracing();
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(
         std::env::args_os()

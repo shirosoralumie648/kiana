@@ -50,22 +50,53 @@ impl PermissionEngine {
         }
     }
 
-    /// Copy the host's tool authorization policy and bind it to the derived caller.
+    /// Copy the host's permission restrictions and bind tool authorization to the caller.
     pub fn inherit_tool_authorization(&mut self, parent: &Self, caller: CedarPrincipal) {
-        self.authorization = parent.authorization.clone();
-        self.authorization_caller = Some(caller);
+        self.inherit_restrictions(parent, Some(caller));
     }
 
-    /// Rebuild the policy without session approvals, preserving the authorization caller.
+    /// Derive a permission engine for another caller without carrying over session approvals.
+    pub fn derive_child(&self, policy: PermissionPolicy, caller: CedarPrincipal) -> Self {
+        let mut engine = Self::new(policy);
+        engine.inherit_tool_authorization(self, caller);
+        engine
+    }
+
+    /// Rebuild the policy without session approvals, retaining the host restrictions and caller.
     pub fn with_policy_snapshot(&self, policy: PermissionPolicy) -> Self {
         let mut engine = Self::new(policy);
-        engine.authorization = self.authorization.clone();
-        engine.authorization_caller = self.authorization_caller.clone();
+        engine.inherit_restrictions(self, self.authorization_caller.clone());
         engine
+    }
+
+    fn inherit_restrictions(&mut self, parent: &Self, caller: Option<CedarPrincipal>) {
+        self.authorization = parent.authorization.clone();
+        self.authorization_caller = caller;
+        self.bypass_disabled = parent.bypass_disabled;
+        self.block_reads_outside_workspace = parent.block_reads_outside_workspace;
+        self.block_writes_outside_workspace = parent.block_writes_outside_workspace;
+        self.deny_instead_of_prompting = parent.deny_instead_of_prompting;
+        self.set_read_only_shell_config(
+            parent
+                .read_only_shell
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        );
+        if self.glob_home != parent.glob_home {
+            self.set_glob_home(parent.glob_home.clone());
+        }
+        self.set_mode(self.mode());
     }
 
     /// 显式设置 glob 的主目录，并用新的主目录重新编译路径 glob。
     pub fn with_glob_home(mut self, home: Option<PathBuf>) -> Self {
+        self.set_glob_home(home);
+        self.clear_session_allow();
+        self
+    }
+
+    fn set_glob_home(&mut self, home: Option<PathBuf>) {
         self.glob_home = home;
         let policy = self
             .policy
@@ -91,8 +122,6 @@ impl PermissionEngine {
             keys,
             parse_diagnostics,
         );
-        self.clear_session_allow();
-        self
     }
 
     /// 使用显式工作区根解析前缀和新增规则；从头处理时替换旧诊断。

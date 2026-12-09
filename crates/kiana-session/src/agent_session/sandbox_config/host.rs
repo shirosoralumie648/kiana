@@ -1,0 +1,67 @@
+use super::*;
+
+/// Resolve against the host while protecting the active agent directory's credentials.
+pub fn resolve_host_sandbox(
+    layers: &ConfigLayers,
+    permission: PermissionMode,
+    inputs: &SandboxResolveInputs,
+    agent_dir: &Path,
+) -> SandboxResolution {
+    resolve(layers, permission, inputs, true, Some(agent_dir))
+}
+
+pub(in crate::agent_session) fn resolve_on_host(
+    layers: &ConfigLayers,
+    permissions: Option<&kiana_policy::PermissionEngine>,
+    cwd: &str,
+    additional_roots: &[PathBuf],
+    session_override: &SandboxSessionOverride,
+    agent_dir: Option<&Path>,
+) -> SandboxResolution {
+    let policy = permissions.map(kiana_policy::PermissionEngine::policy);
+    let permission = policy
+        .as_ref()
+        .map_or(PermissionMode::Default, |policy| policy.mode);
+    resolve(
+        layers,
+        permission,
+        &SandboxResolveInputs {
+            cwd: PathBuf::from(cwd),
+            workspace_roots: policy
+                .map_or_else(|| vec![PathBuf::from(cwd)], |policy| policy.workspace_roots),
+            additional_roots: additional_roots.to_vec(),
+            session_override: session_override.clone(),
+            env: SandboxEnvSnapshot::from_env(),
+            platform: SandboxPlatform::current(),
+            probe: SandboxProbe::default(),
+        },
+        true,
+        agent_dir,
+    )
+}
+
+pub(super) fn unavailable_backend_override(
+    requested: Option<SandboxBackend>,
+    backend: SandboxBackend,
+    policy: &SandboxPolicy,
+    native: &SandboxManager,
+    cwd: &Path,
+    launch: &SandboxLaunchConfig,
+) -> bool {
+    requested
+        .filter(|backend| !matches!(backend, SandboxBackend::Auto | SandboxBackend::None))
+        .is_some_and(|requested| {
+            if requested == backend && policy.requires_sandbox() {
+                return !native.is_available();
+            }
+            !SandboxManager::from_config(
+                SandboxPolicy::read_only(),
+                cwd.to_owned(),
+                SandboxLaunchConfig {
+                    requested_backend: native_backend(requested),
+                    ..launch.clone()
+                },
+            )
+            .is_available()
+        })
+}

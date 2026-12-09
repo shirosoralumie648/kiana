@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
@@ -20,6 +21,7 @@ pub struct DirectoryKeyring {
     writes: AtomicUsize,
     unavailable: AtomicBool,
     pub locked: AtomicBool,
+    failure: Mutex<Option<KeyringError>>,
     corrupt_next_write: AtomicBool,
 }
 
@@ -33,6 +35,7 @@ impl DirectoryKeyring {
             writes: AtomicUsize::new(0),
             unavailable: AtomicBool::new(false),
             locked: AtomicBool::new(false),
+            failure: Mutex::new(None),
             corrupt_next_write: AtomicBool::new(false),
         }
     }
@@ -72,7 +75,14 @@ impl DirectoryKeyring {
             .join(format!("{}-{}", key.service(), key.account()))
     }
 
+    pub fn fail_with(&self, error: KeyringError) {
+        *self.failure.lock().unwrap() = Some(error);
+    }
+
     fn ensure_available(&self) -> Result<(), KeyringError> {
+        if let Some(error) = self.failure.lock().unwrap().clone() {
+            return Err(error);
+        }
         if self.locked.load(Ordering::Relaxed) {
             return Err(KeyringError::Locked);
         }

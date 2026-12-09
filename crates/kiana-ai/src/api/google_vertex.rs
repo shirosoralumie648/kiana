@@ -62,6 +62,7 @@ use crate::api::google_shared::{
 };
 use crate::api::lazy::{lazy_stream_error, spawn_forward};
 use crate::api::simple_options::build_base_options;
+use crate::api::upstream_gateway::unsupported_adapter_error;
 use crate::error::AiError;
 use crate::event_stream::AssistantMessageEventStream;
 use crate::models::ProviderStreams;
@@ -114,6 +115,9 @@ pub fn stream(
     context: &TranscriptContext,
     options: GoogleVertexOptions,
 ) -> AssistantMessageEventStream {
+    if options.base.upstream_gateway.is_some() {
+        return lazy_stream_error(model, unsupported_adapter_error("google-vertex"));
+    }
     let event_stream = AssistantMessageEventStream::new();
     let model = model.clone();
     let context = context.clone();
@@ -298,6 +302,9 @@ pub fn stream_simple(
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
+    if options.base.upstream_gateway.is_some() {
+        return Err(unsupported_adapter_error("google-vertex"));
+    }
     let base = build_base_options(model, context, Some(&options), None);
     let tool_choice = options.tool_choice.map(|choice| match choice {
         crate::types::ToolChoice::Auto => "auto".to_string(),

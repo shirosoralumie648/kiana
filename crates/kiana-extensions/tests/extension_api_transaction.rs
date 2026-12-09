@@ -1063,8 +1063,7 @@ export default function(kiana) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn non_function_handlers_and_renderers_do_not_fail_the_load() {
-    // TS 的注册方法不做运行期类型检查：值原样保存，调用时才抛 TypeError。
+async fn non_function_renderers_and_shortcuts_throw_during_registration() {
     let harness = LoaderHarness::new();
     let (errors, extensions, _) = js_load_result(
         &harness,
@@ -1072,12 +1071,24 @@ async fn non_function_handlers_and_renderers_do_not_fail_the_load() {
 export default function(kiana) {
     kiana.on("agent_start", undefined);
     kiana.on("agent_start", null);
-    kiana.registerMessageRenderer("m", 5);
-    kiana.registerEntryRenderer("e", null);
-    kiana.registerMarkdownTransformer(3);
-    kiana.registerToolRenderer(5);
     kiana.events.on("channel", undefined);
-    kiana.registerShortcut("ctrl+x", {});
+    const registrations = [
+        ["registerMessageRenderer", ["m", 5]],
+        ["registerEntryRenderer", ["e", null]],
+        ["registerMarkdownTransformer", [3]],
+        ["registerToolRenderer", [5]],
+        ["registerShortcut", ["ctrl+x", {}]],
+    ];
+    for (const [name, args] of registrations) {
+        if (kiana[name] === undefined) continue;
+        try {
+            kiana[name](...args);
+        } catch (error) {
+            if (error instanceof TypeError && error.message.includes(name)) continue;
+            throw error;
+        }
+        throw new Error(name + " accepted a non-callable callback");
+    }
 }
 "#,
     )
@@ -1088,8 +1099,7 @@ export default function(kiana) {
         extensions[0].handlers.get("agent_start").map(Vec::len),
         Some(2)
     );
-    #[cfg(feature = "tui")]
-    assert!(extensions[0].message_renderers.contains_key("m"));
+    assert!(extensions[0].markdown_transformer.is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]

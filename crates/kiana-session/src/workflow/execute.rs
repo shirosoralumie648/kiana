@@ -73,6 +73,7 @@ fn transition_destination(transition: &Transition) -> Destination {
     )
 }
 
+#[derive(Clone)]
 pub(super) struct Evaluation {
     pub output: Value,
     pub choice: Choice,

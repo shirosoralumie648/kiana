@@ -10,7 +10,7 @@ use kiana_mcp::client::McpClient;
 use kiana_mcp::jsonrpc::{JsonRpcErrorCodes, McpError};
 use kiana_mcp::protocol_types::{
     CreateSamplingMessageParams, ElicitationAction, ElicitationCreateParams,
-    ElicitationCreateResult, UrlElicitationParams,
+    ElicitationCreateResult, FormElicitationParams,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -49,7 +49,7 @@ pub(super) struct McpRequests {
 enum Prompt {
     Elicitation {
         server: String,
-        params: Box<ElicitationCreateParams>,
+        params: Box<FormElicitationParams>,
         signal: CancellationToken,
         reply: oneshot::Sender<Result<ElicitationCreateResult, McpTransportError>>,
     },
@@ -146,10 +146,13 @@ impl McpRequests {
         let server = display_text(server, 100);
         let requests = self.clone();
         let eliciting_server = server.clone();
-        client.set_elicitation_handler(Arc::new(move |params, context| {
+        client.set_form_elicitation_handler(Arc::new(move |params, context| {
             let requests = requests.clone();
             let server = eliciting_server.clone();
             Box::pin(async move {
+                let ElicitationCreateParams::Form(params) = params else {
+                    return Ok(decision(ElicitationAction::Decline));
+                };
                 let reply = requests
                     .dispatch(context.signal(), |signal, reply| Prompt::Elicitation {
                         server,
@@ -210,7 +213,7 @@ fn decision(action: ElicitationAction) -> ElicitationCreateResult {
 async fn elicit(
     ui: Option<&dyn ExtensionUiContext>,
     server: &str,
-    params: ElicitationCreateParams,
+    params: FormElicitationParams,
     signal: CancellationToken,
 ) -> Result<ElicitationCreateResult, McpTransportError> {
     let Some(ui) = ui else {
@@ -220,44 +223,7 @@ async fn elicit(
         signal: Some(signal),
         timeout: None,
     };
-    match params {
-        ElicitationCreateParams::Form(form) => Ok(form::elicit(ui, server, form, opts).await),
-        ElicitationCreateParams::Url(url) => elicit_url(ui, server, url, opts).await,
-    }
-}
-
-async fn elicit_url(
-    ui: &dyn ExtensionUiContext,
-    server: &str,
-    params: UrlElicitationParams,
-    opts: ExtensionUIDialogOptions,
-) -> Result<ElicitationCreateResult, McpTransportError> {
-    let url = explicit_http_url(&params.url)
-        .ok_or_else(|| invalid_params("URL elicitation requires a valid HTTP or HTTPS URL"))?;
-    // Paths may be bearer links. Display only the origin and remove an echoed link from the message.
-    let safe_url = url.origin().ascii_serialization();
-    let message = display_text(&params.message.replace(&params.url, &safe_url), 600);
-    let prompt =
-        format!("Server: {server}\n{message}\nDestination: {safe_url}\nAllow this URL request?");
-    let accepted = ui.confirm("MCP URL request", &prompt, Some(opts)).await;
-    Ok(decision(if accepted {
-        ElicitationAction::Accept
-    } else {
-        ElicitationAction::Decline
-    }))
-}
-
-fn explicit_http_url(raw: &str) -> Option<url::Url> {
-    let (scheme, authority) = raw.split_once("://")?;
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        || authority.is_empty()
-        || authority.starts_with(['/', '?', '#'])
-        || raw.contains('\\')
-        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return None;
-    }
-    url::Url::parse(raw).ok().filter(url::Url::has_host)
+    Ok(form::elicit(ui, server, params, opts).await)
 }
 
 fn display_text(value: &str, limit: usize) -> String {

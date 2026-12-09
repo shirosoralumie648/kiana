@@ -8,14 +8,16 @@ mod common;
 use std::path::Path;
 
 use common::*;
+use kiana_config::settings::{ConfigPaths, SettingsManager};
+use kiana_session::agent_definition::builtin_agent_definitions;
 use kiana_session::continuity::ContinuityOptions;
 use kiana_session::subagent::WorkStore as _;
 use kiana_session::subagent::result::sha256_json;
 use kiana_session::subagent::work_store::WorkLifecycle;
 use kiana_session::subagent::{
-    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkEvidence, WorkId,
-    WorkMode, WorkRecord, WorkRecovery, WorkRequest, WorkResult, WorkTerminal, WorkUsage,
-    WorkVerdict,
+    IsolationMode, RunId, SubagentRuntimeOptions, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy,
+    WorkApproval, WorkEvidence, WorkId, WorkMode, WorkRecord, WorkRecovery, WorkRequest,
+    WorkResult, WorkTerminal, WorkUsage, WorkVerdict,
 };
 
 fn work_continuity(state_dir: &Path) -> ContinuityOptions {
@@ -83,6 +85,7 @@ fn verified_evidence(path: &str) -> WorkEvidence {
         output: Some(output),
         status: "succeeded".to_string(),
         host_builtin: Some(true),
+        signed_receipt: None,
     }
 }
 
@@ -220,6 +223,78 @@ async fn a_rechecked_success_claim_is_accepted_and_bound_to_the_git_revision() {
         let json = common::json_text(&audit).expect("audit json");
         assert!(json.contains("\"verdict\":\"accepted\""), "{json}");
         assert!(json.contains("\"workspaceRevision\":\"git:"), "{json}");
+        harness.cleanup();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn modified_signed_receipts_are_rejected_even_when_the_raw_digests_match() {
+    run(async {
+        let state = tempfile::tempdir().expect("state");
+        let workdir = tempfile::tempdir().expect("workdir");
+        init_git_repo(workdir.path(), "artifact.txt");
+        let agent_dir = state.path().join("agent");
+        let paths = ConfigPaths {
+            system_dir: state.path().join("system"),
+            managed_settings: state.path().join("managed.json"),
+            enterprise_settings: state.path().join("enterprise.json"),
+            user_settings: agent_dir.join("settings.json"),
+        };
+        let settings = SettingsManager::create_with_config_paths(
+            workdir.path().to_str().unwrap(),
+            agent_dir.to_str().unwrap(),
+            Default::default(),
+            &paths,
+        );
+        let harness = create_harness(HarnessOptions {
+            temp_dir: Some(workdir),
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            settings_manager: Some(settings),
+            ..Default::default()
+        })
+        .await;
+        let definition = builtin_agent_definitions()
+            .into_iter()
+            .find(|definition| definition.name == "general-purpose")
+            .unwrap();
+        let runtime = harness
+            .session
+            .prepare_subagent(
+                definition,
+                SubagentRuntimeOptions {
+                    isolation: Some(IsolationMode::Shared),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        runtime
+            .dispatch_tool(
+                "read-1",
+                "read",
+                serde_json::json!({"path": "artifact.txt"}),
+            )
+            .await
+            .unwrap();
+        let mut evidence = WorkEvidence::from(&runtime.receipts()[0]);
+        let signed = evidence
+            .signed_receipt
+            .as_ref()
+            .expect("dispatch signature");
+        assert_eq!(signed.receipt_id, "read-1");
+
+        let cwd = harness.temp_dir.path();
+        let work_id = submitted_work(&harness, cwd, vec![evidence.clone()]).await;
+        let decision = harness.session.verify_work(work_id).await.unwrap();
+        assert_eq!(decision.verdict, WorkVerdict::Accepted, "{decision:?}");
+
+        let rewritten_output = serde_json::json!("forged content");
+        evidence.output_sha256 = sha256_json(&rewritten_output);
+        evidence.output = Some(rewritten_output);
+        let work_id = submitted_work(&harness, cwd, vec![evidence]).await;
+        let decision = harness.session.verify_work(work_id).await.unwrap();
+        assert_eq!(decision.verdict, WorkVerdict::Rejected, "{decision:?}");
+        assert_eq!(decision.evidence_mismatches, 1);
         harness.cleanup();
     })
     .await;

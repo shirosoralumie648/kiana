@@ -276,7 +276,10 @@ impl AgentSession {
             });
         };
 
-        let evidence = crate::subagent::verify_work(result);
+        let evidence = crate::subagent::verify::verify_work_at_agent_dir(
+            result,
+            &self.settings_manager().agent_dir(),
+        );
         let evidence_verified = evidence
             .evidence
             .iter()
@@ -289,7 +292,8 @@ impl AgentSession {
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(&self.core.cwd)),
-        );
+        )
+        .await;
 
         let base = WorkAcceptanceDecision {
             work_id,
@@ -304,38 +308,24 @@ impl AgentSession {
             reasons: Vec::new(),
         };
 
-        if criteria.is_empty() {
+        if criteria.is_empty() && evidence.mismatches == 0 {
             reasons.push("work has no frozen acceptance criteria".into());
             return Ok(WorkAcceptanceDecision { reasons, ..base });
         }
-        if !matches!(result.terminal, WorkTerminal::Success { .. }) {
+        let succeeded = matches!(result.terminal, WorkTerminal::Success { .. });
+        if !succeeded {
             reasons.push(format!(
                 "the latest run did not succeed ({})",
                 result.terminal.status()
             ));
-            let decision = WorkAcceptanceDecision {
-                verdict: WorkVerdict::Rejected,
-                reasons,
-                ..base
-            };
-            self.record_work_verification_audit(&header, &decision)?;
-            store
-                .set_work_state(
-                    &session_id,
-                    work_id,
-                    &[WorkLifecycle::Submitted],
-                    WorkLifecycle::Rejected,
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            self.core.invalidate_work_scope();
-            return Ok(decision);
         }
         if evidence.mismatches > 0 {
             reasons.push(format!(
-                "{} persisted evidence receipt(s) failed digest re-checking",
+                "{} persisted evidence receipt(s) failed verification",
                 evidence.mismatches
             ));
+        }
+        if !succeeded || evidence.mismatches > 0 {
             let decision = WorkAcceptanceDecision {
                 verdict: WorkVerdict::Rejected,
                 reasons,
@@ -451,6 +441,17 @@ impl AgentSession {
             ));
         }
         let run = header.tip_run();
+        let workspace_revision = if let Some(run) = run {
+            let workdir = run
+                .request
+                .workdir
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(&self.core.cwd));
+            git_workspace_revision(&workdir).await
+        } else {
+            None
+        };
         let data = serde_json::json!({
             "workId": work_id.0.to_string(),
             "workUid": header.work_uid,
@@ -460,11 +461,7 @@ impl AgentSession {
             "criteriaHash": crate::subagent::result::sha256_json(
                 &serde_json::json!(header.acceptance_criteria)
             ),
-            "workspaceRevision": run.and_then(|run| {
-                let workdir = run.request.workdir.clone().map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&self.core.cwd));
-                git_workspace_revision(&workdir)
-            }),
+            "workspaceRevision": workspace_revision,
             "reason": reason,
             "operator": std::env::var("USER")
                 .or_else(|_| std::env::var("USERNAME"))

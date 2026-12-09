@@ -14,7 +14,7 @@ use kiana_ai::utils::abort::AbortScope;
 
 use super::{
     KeyringAuthStorage, KeyringBackend, KeyringError, check_lock, check_writable, document_payload,
-    is_backend_unavailable, update_file_restore_marker, with_read_signal,
+    is_backend_unavailable, update_file_restore_marker, with_read_signal, write_private_file,
 };
 use crate::auth::lock::AsyncLockGuard;
 use crate::auth::storage::{
@@ -107,7 +107,11 @@ impl AutoAuthStorage {
         .await
     }
 
-    async fn snapshot(&self, signal: Option<&AbortScope>) -> Result<Snapshot, AuthError> {
+    async fn snapshot(
+        &self,
+        signal: Option<&AbortScope>,
+        allow_transient_fallback: bool,
+    ) -> Result<Snapshot, AuthError> {
         throw_if_aborted_opt(signal)?;
         // Snapshot the file before querying the backend, so a concurrent migration that removes
         // the file after verification cannot make an older empty keyring lookup hide its data.
@@ -119,9 +123,11 @@ impl AutoAuthStorage {
                 (Destination::Keyring(payload), warning)
             }
             Err(error) => {
-                let auth_error = self.keyring.auth_error(error.clone(), true);
-                if !is_backend_unavailable(&auth_error) {
-                    return Err(auth_error);
+                let allows_fallback = matches!(error, KeyringError::Unavailable(_))
+                    || (allow_transient_fallback
+                        && matches!(error, KeyringError::Locked | KeyringError::Timeout));
+                if !allows_fallback {
+                    return Err(self.keyring.auth_error(error, allow_transient_fallback));
                 }
                 self.unavailable(&error);
                 (Destination::File(error), None)
@@ -191,7 +197,7 @@ impl AutoAuthStorage {
                 self.unavailable(&error);
                 return self.file.write_current(&data.to_json_string());
             }
-            let auth_error = if is_backend_unavailable(&auth_error) {
+            let auth_error = if allow_fallback && is_backend_unavailable(&auth_error) {
                 auth_error.with_error_code("keyring_unavailable")
             } else {
                 auth_error
@@ -259,7 +265,7 @@ impl CredentialStore for AutoAuthStorage {
         options: AuthOperationOptions,
     ) -> Result<Option<Credential>, AuthError> {
         let signal = options.signal.as_ref();
-        self.snapshot(signal)
+        self.snapshot(signal, true)
             .await?
             .data
             .read_credential_with_commands(
@@ -273,7 +279,7 @@ impl CredentialStore for AutoAuthStorage {
 
     async fn list(&self, options: AuthOperationOptions) -> Result<Vec<CredentialInfo>, AuthError> {
         let signal = options.signal.as_ref();
-        let snapshot = self.snapshot(signal).await?;
+        let snapshot = self.snapshot(signal, true).await?;
         throw_if_aborted_opt(signal)?;
         snapshot.data.list_credentials()
     }
@@ -287,7 +293,7 @@ impl CredentialStore for AutoAuthStorage {
         check_writable(self.read_only)?;
         let signal = options.signal.as_ref();
         let lock = self.keyring.lock_for_write(signal).await?;
-        let mut snapshot = self.snapshot(signal).await?;
+        let mut snapshot = self.snapshot(signal, true).await?;
         let current = snapshot.data.stored_credential(provider)?;
         check_lock(&lock, signal)?;
         let next = f(current.clone()).await?;
@@ -304,8 +310,21 @@ impl CredentialStore for AutoAuthStorage {
         check_writable(self.read_only)?;
         let signal = options.signal.as_ref();
         let lock = self.keyring.lock_for_write(signal).await?;
-        let mut snapshot = self.snapshot(signal).await?;
+        let mut snapshot = self.snapshot(signal, false).await?;
         snapshot.data.delete(provider)?;
+        if matches!(
+            snapshot.keyring,
+            Destination::File(KeyringError::Unavailable(_))
+        ) {
+            check_lock(&lock, signal)?;
+            if snapshot.plaintext_exists {
+                write_private_file(
+                    Path::new(self.file.path()),
+                    snapshot.data.to_json_string().as_bytes(),
+                )?;
+            }
+            return Ok(());
+        }
         self.persist(snapshot, false, &lock, signal).await
     }
 }

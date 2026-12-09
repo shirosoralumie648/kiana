@@ -546,7 +546,7 @@ fn check(header: &WorkHeader, options: &Options<'_>) -> (Value, i32) {
         if proof.mismatches > 0 {
             issue(
                 "evidence_digest_mismatch",
-                "Recorded evidence does not match its digest",
+                "Recorded evidence failed signature or digest verification",
             );
             failed = true;
         } else if !proof.verified {
@@ -589,8 +589,8 @@ fn check(header: &WorkHeader, options: &Options<'_>) -> (Value, i32) {
                 .evidence
                 .iter()
                 .filter_map(|evidence| {
-                    // 与实时验收一致：只采信宿主签发 `host_builtin == Some(true)` 的内建 shell 回执；
-                    // 扩展遮蔽 (`Some(false)`) 或旧记录缺失来源 (`None`) 返回 unverifiable。
+                    // The verification above authenticates signed receipts. Both signed and
+                    // legacy shell receipts require host built-in execution provenance.
                     if evidence.host_builtin != Some(true)
                         || !kiana_session::acceptance::is_shell_tool(&evidence.tool)
                     {

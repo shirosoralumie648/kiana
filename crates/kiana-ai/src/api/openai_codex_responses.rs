@@ -97,6 +97,7 @@ use crate::api::openai_responses_shared::{
 };
 use crate::api::simple_options::build_base_options;
 use crate::api::text_verbosity::{TextVerbosity, append_warning_once, resolve_text_verbosity};
+use crate::api::upstream_gateway::unsupported_adapter_error;
 use crate::error::{AiError, AiErrorKind};
 use crate::event_stream::AssistantMessageEventStream;
 use crate::http::{HttpError, HttpRequest, SharedHttpClient};
@@ -451,6 +452,9 @@ pub fn stream(
     context: &TranscriptContext,
     options: OpenAICodexResponsesOptions,
 ) -> AssistantMessageEventStream {
+    if options.base.upstream_gateway.is_some() {
+        return lazy_stream_error(model, unsupported_adapter_error("openai-codex-responses"));
+    }
     ensure_cleanup_registered();
     let stream = AssistantMessageEventStream::new();
     let model = model.clone();
@@ -482,6 +486,9 @@ pub fn stream_simple(
     context: &TranscriptContext,
     options: SimpleStreamOptions,
 ) -> Result<AssistantMessageEventStream, AiError> {
+    if options.base.upstream_gateway.is_some() {
+        return Err(unsupported_adapter_error("openai-codex-responses"));
+    }
     let api_key = options.base.api_key.clone();
     let Some(api_key) = api_key.filter(|key| !key.is_empty()) else {
         return Err(AiError::new(

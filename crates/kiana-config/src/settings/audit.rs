@@ -262,6 +262,13 @@ pub fn append(agent_dir: &Path, entry: &ConfigAuditEntry) -> Result<(), AuditErr
     AuditLock::acquire(&path)?.append(entry)
 }
 
+pub async fn append_async(agent_dir: PathBuf, entry: ConfigAuditEntry) -> Option<String> {
+    match tokio::task::spawn_blocking(move || append(&agent_dir, &entry)).await {
+        Ok(result) => result.err().map(|error| error.to_string()),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
 fn settings_path_matches(audit: &Path, settings: &Path) -> bool {
     if audit == settings {
         return true;

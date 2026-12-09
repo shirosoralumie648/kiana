@@ -2,6 +2,11 @@
 
 use super::*;
 use crate::checkpoint::{CheckpointError, RestoreReport};
+use kiana_ext_api::events::{
+    SessionBeforeTreeEvent, SessionBeforeTreeEventType, SessionTreeEvent, SessionTreeEventType,
+    TreePreparation,
+};
+use kiana_session_core::compaction::branch_summarization::collect_entries_for_branch_summary;
 
 pub const REWIND_NO_MAPPING_WARNING: &str =
     "No checkpoint mapping for this message; restoring the latest checkpoint instead.";
@@ -105,6 +110,37 @@ impl AgentSession {
             .checkpoint_mappings()
             .into_iter()
             .find(|mapping| mapping.turn_entry_id == turn_entry_id);
+        let runner = (mode == RewindMode::CodeAndConversation && mapping.is_some())
+            .then(|| self.core.runner())
+            .flatten();
+        let old_leaf_id = self
+            .core
+            .with_session(|manager| manager.get_leaf_id().map(str::to_owned));
+        if let Some(runner) = &runner
+            && runner.has_handlers("session_before_tree")
+        {
+            if self
+                .rewind_is_cancelled(runner, &turn.id, old_leaf_id.as_deref())
+                .await
+            {
+                return Ok(RewindReport {
+                    conversation: Some(TreeNavigationResult {
+                        cancelled: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            self.check_rewind_ready()?;
+            let current_leaf = self
+                .core
+                .with_session(|manager| manager.get_leaf_id().map(str::to_owned));
+            if current_leaf != old_leaf_id {
+                return Err(RewindError::SessionRefused(
+                    "conversation changed while the rewind hook was running".into(),
+                ));
+            }
+        }
         let (code, warning) = match mapping {
             Some(mapping) => (self.restore_checkpoint_at(&mapping.commit_sha)?, None),
             None if mode == RewindMode::CodeOnly => {
@@ -131,11 +167,54 @@ impl AgentSession {
         } else {
             None
         };
+        if let Some(runner) = runner {
+            let _ = runner
+                .emit(ExtensionEvent::Session(SessionEvent::Tree(
+                    SessionTreeEvent {
+                        event_type: SessionTreeEventType::SessionTree,
+                        new_leaf_id: turn.parent_id,
+                        old_leaf_id,
+                        summary_entry: None,
+                        from_extension: None,
+                    },
+                )))
+                .await;
+        }
         Ok(RewindReport {
             code: Some(code),
             conversation,
             warning,
         })
+    }
+
+    async fn rewind_is_cancelled(
+        &self,
+        runner: &ExtensionRunner,
+        target_id: &str,
+        old_leaf_id: Option<&str>,
+    ) -> bool {
+        let collected = self.core.with_session(|manager| {
+            collect_entries_for_branch_summary(manager, old_leaf_id, target_id)
+        });
+        let result = runner
+            .emit(ExtensionEvent::Session(SessionEvent::BeforeTree(
+                SessionBeforeTreeEvent {
+                    event_type: SessionBeforeTreeEventType::SessionBeforeTree,
+                    preparation: TreePreparation {
+                        target_id: target_id.to_owned(),
+                        old_leaf_id: old_leaf_id.map(str::to_owned),
+                        common_ancestor_id: collected.common_ancestor_id,
+                        entries_to_summarize: collected.entries,
+                        user_wants_summary: false,
+                        custom_instructions: None,
+                        replace_instructions: None,
+                        label: None,
+                    },
+                    signal: CancellationToken::new(),
+                },
+            )))
+            .await;
+        matches!(result, Ok(Some(ExtensionEventResult::SessionBeforeTree(result))) if result.cancel == Some(true))
     }
 
     fn rewind_conversation_to(

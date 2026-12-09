@@ -4,12 +4,8 @@ use std::sync::Arc;
 use kiana_ai::types::JsonValue;
 #[cfg(feature = "tui")]
 use kiana_ext_api::LocalBoxFuture;
-#[cfg(feature = "tui")]
-use kiana_ext_api::tool_types::ToolRendererResolver;
-#[cfg(feature = "tui")]
-use kiana_ext_api::types::{EntryRenderer, MessageRenderer};
-use kiana_ext_api::types::{FlagType, FlagValue, MarkdownTransformer, ShortcutHandler};
-use rquickjs::{Ctx, Function, Object, Value};
+use kiana_ext_api::types::{FlagType, FlagValue, MarkdownTransformer};
+use rquickjs::{Ctx, Exception, Function, Object, Value};
 
 use crate::engine::EngineResult;
 
@@ -215,22 +211,23 @@ pub(super) fn install_shortcut_registration<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, shortcut: String, options: Value<'js>| -> EngineResult<()> {
                     let options_object = options.as_object();
-                    let handler = options_object
-                        .and_then(|options| get_function(options, "handler").ok().flatten());
+                    let handler = match options_object {
+                        Some(options) => get_function(options, "handler")?,
+                        None => None,
+                    };
                     let description = options_object
                         .and_then(|options| get_string(options, "description").ok().flatten());
-                    let handler: ShortcutHandler = match handler {
-                        Some(function) => JsShortcutHandler {
-                            callback: JsCallback::new(&ctx, function),
-                            extension_path: entry.path(),
-                        }
-                        .into_handler(),
-                        // TS 原样保存 `options.handler`（缺失/非函数也保存）；调用时才抛
-                        // `TypeError: handler is not a function`。
-                        None => {
-                            Arc::new(|_| Box::pin(async { panic!("handler is not a function") }))
-                        }
+                    let Some(function) = handler else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "registerShortcut requires a callable handler",
+                        ));
                     };
+                    let handler = JsShortcutHandler {
+                        callback: JsCallback::new(&ctx, function),
+                        extension_path: entry.path(),
+                    }
+                    .into_handler();
                     if let Err(message) =
                         entry.register_shortcut_checked(&shortcut, description, handler)
                     {
@@ -397,13 +394,13 @@ pub(super) fn install_renderers<'js>(
                       custom_type: String,
                       renderer: Value<'js>|
                       -> EngineResult<()> {
-                    // TS 不校验函数类型：值原样保存，调用时才抛 TypeError。
-                    let renderer: MessageRenderer = match renderer.as_function().cloned() {
-                        Some(function) => js_message_renderer(&ctx, function),
-                        None => Arc::new(|_, _, _| -> Option<Box<dyn kiana_tui::Component>> {
-                            panic!("renderer is not a function")
-                        }),
+                    let Some(function) = renderer.as_function().cloned() else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "registerMessageRenderer requires a callable renderer",
+                        ));
                     };
+                    let renderer = js_message_renderer(&ctx, function);
                     if let Err(message) =
                         entry.register_message_renderer_checked(&custom_type, renderer)
                     {
@@ -422,13 +419,13 @@ pub(super) fn install_renderers<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, transformer: Value<'js>| -> EngineResult<()> {
-                    let transformer: MarkdownTransformer = match transformer.as_function().cloned()
-                    {
-                        Some(function) => js_markdown_transformer(&ctx, function),
-                        None => {
-                            Arc::new(|_, _| -> String { panic!("transformer is not a function") })
-                        }
+                    let Some(function) = transformer.as_function().cloned() else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "registerMarkdownTransformer requires a callable transformer",
+                        ));
                     };
+                    let transformer = js_markdown_transformer(&ctx, function);
                     if let Err(message) = entry.register_markdown_transformer_checked(transformer) {
                         return throw_message(&ctx, message);
                     }
@@ -449,12 +446,13 @@ pub(super) fn install_renderers<'js>(
                       custom_type: String,
                       renderer: Value<'js>|
                       -> EngineResult<()> {
-                    let renderer: EntryRenderer = match renderer.as_function().cloned() {
-                        Some(function) => js_entry_renderer(&ctx, function),
-                        None => Arc::new(|_, _, _| -> Option<Box<dyn kiana_tui::Component>> {
-                            panic!("renderer is not a function")
-                        }),
+                    let Some(function) = renderer.as_function().cloned() else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "registerEntryRenderer requires a callable renderer",
+                        ));
                     };
+                    let renderer = js_entry_renderer(&ctx, function);
                     if let Err(message) =
                         entry.register_entry_renderer_checked(&custom_type, renderer)
                     {
@@ -474,12 +472,13 @@ pub(super) fn install_renderers<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, resolver: Value<'js>| -> EngineResult<()> {
-                    let resolver: ToolRendererResolver = match resolver.as_function().cloned() {
-                        Some(function) => js_tool_renderer_resolver(&ctx, function),
-                        None => Arc::new(|_, _| -> Option<kiana_ext_api::ToolRenderers> {
-                            panic!("resolver is not a function")
-                        }),
+                    let Some(function) = resolver.as_function().cloned() else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "registerToolRenderer requires a callable resolver",
+                        ));
                     };
+                    let resolver = js_tool_renderer_resolver(&ctx, function);
                     if let Err(message) = entry.register_tool_renderer_checked(resolver) {
                         return throw_message(&ctx, message);
                     }

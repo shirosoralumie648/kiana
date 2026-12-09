@@ -38,6 +38,13 @@ pub enum WorkflowCheckpointError {
     },
 }
 
+impl WorkflowCheckpointError {
+    /// Whether another writer currently holds the run manifest lock.
+    pub fn is_lock_busy(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == io::ErrorKind::WouldBlock)
+    }
+}
+
 type Result<T> = std::result::Result<T, WorkflowCheckpointError>;
 
 #[derive(Debug, Clone, PartialEq)]
