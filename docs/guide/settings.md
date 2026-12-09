@@ -25,7 +25,7 @@ $EDITOR ~/.kiana/agent/settings.json
   "defaultModel": "gpt-4o-mini",
   "defaultThinkingLevel": "medium",
   "theme": "system",
-  "tuiMode": "fullscreen",
+  "tuiMode": "regular",
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384
@@ -41,6 +41,10 @@ $EDITOR ~/.kiana/agent/settings.json
 - 设置文件是严格 JSON，不支持注释和尾逗号。
 - 文件内容应为 JSON 对象；顶层数组虽然会被按“下标键对象”展开，但不建议使用。
 - 不带子命令的 `kiana config` 打开资源启用与禁用界面。编辑设置可以使用 `/settings` 或直接修改文件。
+
+`--remote <ssh-location>` 在启动时选择执行文件和 shell 工具的 SSH 工作区。
+`--remote-cwd` 可覆盖 SSH 地址中的目录。会话和模型请求仍由本机进程管理。
+参见[远端执行守护进程](../../crates/kiana-env/README.md)。
 
 ## 设置文件与优先级
 
@@ -220,7 +224,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | Auto-resize images | `images.autoResize` | `true` / `false` |
 | Block images | `images.blockImages` | `true` / `false` |
 | Mermaid diagrams | `markdown.mermaid` | `off` / `final` / `streaming` |
-| TUI mode | `tuiMode` | `regular` / `fullscreen` |
+| TUI mode | `tuiMode` | `regular`（默认） / `fullscreen` |
 | Fullscreen exit output | `fullscreenExitOutput` | `transcript` / `resume-hint` |
 | Fullscreen scrollbar | `fullscreenScrollbar` | `auto` / `always` / `hidden` |
 | Fullscreen copy on select | `fullscreenCopyOnSelect` | `true` / `false` |
@@ -235,6 +239,10 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | Terminal progress | `terminal.showTerminalProgress` | `true` / `false` |
 | Desktop notifications | `notifications.enabled` | `true` / `false` |
 
+标准快捷键为 `Alt+B` 打开 Inspector Drawer，`Alt+W` 切换抽屉焦点，`Alt+K` 打开命令面板，
+`Alt+O` 展开 ExecCell，`Alt+S` 实时纠偏。见 [TUI 驾驶舱](interactive-mode.md#tui-透明驾驶舱glass-box-cockpit)。
+使用 `/fleet` 查看集群与派发任务，`/workflow` 管理工作流，`/charter` 查看和选择角色授权书。
+
 ### 启动与行为
 
 | 面板项 | 设置键 | 可选值 |
@@ -246,7 +254,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | Collapse changelog | `collapseChangelog` | `true` / `false` |
 | Quiet startup | `quietStartup` | `true` / `header` / `false` |
 | Anonymous usage analytics | `enableAnalytics` | `true` / `false` |
-| Install telemetry | `enableInstallTelemetry` | `true` / `false` |
+| Install telemetry | `enableInstallTelemetry` | `true` / `false`（默认） |
 | Default project trust | `defaultProjectTrust` | `Ask` / `Always trust` / `Never trust` |
 | Double-escape action | `doubleEscapeAction` | `tree` / `fork` / `none`。WP14 接线后增加 `rewind` |
 | Tree filter mode | `treeFilterMode` | `default` / `no-tools` / `user-only` / `labeled-only` / `all` |
@@ -279,6 +287,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `transport` | `auto` / `sse` / `websocket` / `websocket-cached` | `auto` | 支持多种传输的 provider 的首选传输方式 |
+| `output_language` | string | `auto` | 模型回答语言。`auto` 跟随用户当前输入 |
 | `sessionShareDestination` | `auto` / `gist` / `radius` | `auto` | `/share` 的上传目标；`auto` 优先 Radius，否则 GitHub Gist |
 | `steeringMode` | `all` / `one-at-a-time` | `one-at-a-time` | 流式回复中 Steering 队列的取用方式 |
 | `followUpMode` | `all` / `one-at-a-time` | `one-at-a-time` | Follow-up 队列的取用方式 |
@@ -300,7 +309,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | 键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `theme` | string | — | 主题名，或 `light/dark` 自动形式；未设置时主题控制器使用 `system` |
-| `tuiMode` | `regular` / `fullscreen` | `fullscreen` | 交互界面布局 |
+| `tuiMode` | `regular` / `fullscreen` | `regular` | 交互界面布局。启动时优先采用显式 `--tui-mode`，其次是读屏模式的 `regular`，再采用此设置 |
 | `fullscreenExitOutput` | `transcript` / `resume-hint` | `transcript` | 退出全屏时是否把 transcript 重绘到主屏；恢复提示在任何正常退出都会打印 |
 | `fullscreenScrollbar` | `auto` / `always` / `hidden` | `auto` | 全屏滚动条 |
 | `fullscreenCopyOnSelect` | bool | `true` | 全屏下选中即复制 |
@@ -336,7 +345,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `shellCommandPrefix` | string | — | 每条 shell 命令前追加的字符串 |
 | `npmCommand` | string[] | — | 包管理使用的 npm 命令 argv 覆盖 |
 | `defaultProjectTrust` | `ask` / `always` / `never` | `ask` | 没有扩展或已保存决定时的项目信任策略 |
-| `enableInstallTelemetry` | bool | `true` | 安装/更新后的匿名版本 ping；`KIANA_TELEMETRY` 可覆盖 |
+| `enableInstallTelemetry` | bool | `false` | 安装或更新后的匿名版本上报，可由 `KIANA_TELEMETRY` 覆盖 |
 | `enableAnalytics` | bool | `false` | 使用统计开关；开启且缺少 `trackingId` 时会生成一个 |
 | `trackingId` | string | — | 统计 ID |
 | `deviceId` | string | — | 设备 ID；需要时自动生成 |
@@ -377,7 +386,7 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 ### 持久记忆
 
 `memory: true` 启用记忆，`memory: false` 关闭记忆。对象形式可设置以下各项。没有 `memory` 键时，
-`KIANA_MEMORY` 和 `KIANA_MEMORY_AUTO_EXTRACT` 提供启用回退，两者默认关闭。CLI 开关覆盖设置中的启用状态。
+`KIANA_MEMORY` 和 `KIANA_MEMORY_AUTO_EXTRACT` 分别提供启用和自动提取的缺省值，两者默认关闭。启用状态由显式 SDK 接线选项、`--memory` / `--no-memory`、合并设置、环境变量依次决定。
 
 | 键 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -402,7 +411,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `memory.writes.autoApproveSources` | string[] | `["extraction"]` | 自动批准的来源，支持 `extraction` 和 `tool` |
 
 覆盖记忆根时使用绝对路径。项目、项目本地、Profile 和会话层的根目录覆盖会被忽略。
-抽取和整理沿用当前会话模型，`memory.model` 和 `memory.consolidationModel` 尚无独立配置。
+抽取和整理沿用当前会话模型。启用记忆后可在 TUI 中运行 `/dream` 手动整理，
+或用 `/memory` 查看和维护记忆。`memory.model` 和 `memory.consolidationModel` 尚无独立配置。
 [CLI 记忆管理](cli.md#kiana-memory)
 
 ### 工具配置
@@ -416,7 +426,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 | `tools.find.sort` | `mtime` / `path` | `mtime` | 按修改时间从新到旧，或按路径排序 |
 | `tools.find.maxScanEntries` | integer | `10000` | 为 `mtime` 排序读取元数据的匹配条目上限 |
 | `tools.ls.maxEntries` | integer | `500` | 默认最多返回的目录条目 |
-| `tools.lsp.servers` | record<string, object> | `{}` | 按名称注册 stdio 语言服务器，由 `lsp` 工具按扩展名选择 |
+| `tools.lsp.servers` | record<string, object> | `{}` | 按名称注册 stdio 语言服务器，供 `lsp` 工具、编辑器和 `kiana doctor` 使用 |
+| `tools.lsp.diagnosticsOnEdit` | bool | `true` | 文件写入后向匹配的语言服务器收集最新诊断，最多附加 20 条错误或警告 |
 
 常用 patch 拼写为 `tools.applyPatch`、`tools.apply_patch` 和旧顶层 `apply_patch`。工具的兼容解析器
 也接受顶层 `applyPatch`。在会话设置中使用 `tools` 下的键，两个嵌套拼写同时出现时 `tools.apply_patch` 优先。
@@ -424,6 +435,8 @@ kiana config rollback --scope user|project|local [--to <version>] [--force]
 `tools.lsp.servers.<name>` 要求字符串 `command`。可选的 `args` 与 `fileExtensions` 为字符串数组，
 `env` 与 `extensionToLanguage` 为字符串映射，缺省为空。`startupTimeout`、`requestTimeout` 和
 `shutdownTimeout` 为毫秒整数，默认分别是 `10000`、`15000` 和 `5000`。
+`write`、`edit` 和 `apply_patch` 每次成功调用后最多等待 1.5 秒，补丁涉及的文件共用这个时限。
+把 `diagnosticsOnEdit` 设为 `false` 可关闭此反馈。
 
 `tools.read` 的 schema 包含 `lineNumbers`、`unchangedStub`（布尔），`maxFileBytes`、
 `maxOutputBytes`、`maxOutputTokens`（整数），`encoding`（字符串），以及
@@ -488,7 +501,7 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 #### 进程环境与设置的优先级
 
 - A 类提供设置缺省值。`KIANA_OUTPUT_LANGUAGE` 通过 `EnvDefault` 层提供模型回答语言，空串或全空白视为未设置。`KIANA_CLEAR_ON_SHRINK` 和 `KIANA_HARDWARE_CURSOR` 仍在各自的设置读取路径中作回退。
-- B 类由进程环境控制。所有 settings 层的 `env` 一旦出现 B 类变量名，该条会被忽略并产生警告。例如 `KIANA_TELEMETRY` 在进程环境中只要存在就优先，`1`、`true`、`yes`（大小写不敏感）开启安装遥测，空串、`0` 和其他值关闭。变量缺失时读取类型化的 `enableInstallTelemetry`。
+- B 类由进程环境控制。所有 settings 层的 `env` 一旦出现 B 类变量名，该条会被忽略并产生警告。`KIANA_TELEMETRY` 在进程环境中存在时优先，`1`、`true`、`yes`、`on`（大小写不敏感）开启安装遥测，其他值关闭。变量缺失时读取 `enableInstallTelemetry`。
 - Selector 类用于选择配置档，例如 `KIANA_PROFILE`。Credential 类包含 provider 凭据与相关认证变量。Internal 类包含内部开关、诊断变量及子进程注入名。运行 `kiana doctor --env` 可查看注册表对应的进程环境和常量默认值，凭据值会被掩码。
 
 移除 `env` 条目并新建会话即可撤销对应覆盖，已有设置和会话无需迁移。
@@ -612,11 +625,12 @@ TLS 解析器支持 `CLAUDE_CODE_CLIENT_CERT` / `CLAUDE_CODE_CLIENT_KEY` 作为�
 | 嵌套键 | 类型 | 已知默认 | 说明 |
 | --- | --- | --- | --- |
 | `locale` | string | — | 界面语言标识；缺失时回退旧键 `language`，再回退 `"en"` |
+| `outputLanguage` | string | — | 模型回答语言，顶层 `output_language` 缺省时使用 |
 | `paste.enabled` | bool | `true` | 超过任一阈值时折叠粘贴。设为 `false` 时直接插入全文 |
 | `paste.maxLines` | number | `10` | 折叠前允许的行数 |
 | `paste.maxChars` | number | `1000` | 折叠前允许的字符数 |
 
-模型回答语言的优先级从高到低为显式会话参数、合并设置的顶层 `output_language`、`ui.outputLanguage`、`ui.output_language`，最后是 `EnvDefault` 层的 `KIANA_OUTPUT_LANGUAGE`。空串或全空白的语言值会被跳过。**本次有意调整了优先级**。例如设置文件指定 `ui.outputLanguage=zh` 且进程环境给出 `KIANA_OUTPUT_LANGUAGE=fr` 时，现在使用 `zh`，旧版使用 `fr`。
+模型回答语言依次采用显式会话参数、合并设置中的顶层 `output_language`、`ui.outputLanguage`、旧键 `ui.output_language`，再回退到 `KIANA_OUTPUT_LANGUAGE` 和 `auto`。空串和纯空白值视为未设置。
 
 界面语言由 `ui.locale` 控制。`/settings` 的 `Language` 项会写入该键并立即重载翻译器，内置语言包为 en/zh。详见 [国际化（i18n）](i18n.md)。
 
@@ -792,14 +806,13 @@ OSC 9 由支持该序列的终端本地处理，与 `KIANA_OFFLINE` 无关。
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | 定时任务；默认关闭 |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, work, acceptance, checkpointRetention }` | WP14 启动默认值为交互仅 checkpoints，无头/SDK 关闭。显式 `false` 关闭所有分项 |
 
-其他组件也会从有效配置读取下列键。分层加载对部分键有独立校验，例如严格的管理员层会检查回答语言的类型。
+其他组件也会从有效配置读取下列键。
 
 | 键 | 形状 | 说明 |
 | --- | --- | --- |
 | `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | 循环保护；缺省使用保守默认 guard |
 | `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | 回合/token/墙钟/费用预算；未配置任何 cap 时不启用 |
 | `tools.applyPatch.models` / `tools.apply_patch.models` | string[] | 对指定模型暴露 `apply_patch` 而不是 `edit` |
-| `output_language` | string | 模型回答语言，优先于 `ui.outputLanguage`、`ui.output_language` 和环境默认值 |
 | `skillActivationTtlSeconds` / `skillActivationTtl` | number | 技能激活有效期（秒）；也接受 `skills.activationTtlSeconds` |
 | `language` | string | 旧的 UI 语言键；`ui.locale` 缺失时回退读取 |
 
@@ -824,6 +837,9 @@ Work 账本、后台任务、审批 Broker 与验收记录依赖 continuity。�
   （见 [无头模式 Work 读取与写入](headless.md#work-读取与写入)）；
 - RPC 客户端可使用 `work.approvals`、`work.approve`、`work.deny`。
 
+交互界面用 `/fleet` 查看和派发集群运行，`/workflow` 管理工作流，
+`/charter` 查看和选择角色授权书。详细用法见 [斜杠命令](interactive-mode.md#斜杠命令)。
+
 安全边界不随 continuity 改变：PermissionEngine、凭据安全地板与（显式配置的）沙箱
 仍然生效。Worker 审批默认仍是 Headless（Ask→Deny）；需要人工审批时必须显式选择
 Interactive，并确保存在审批 UI/RPC 客户端。
@@ -835,6 +851,7 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 | `mode` / `defaultMode` | `read-only` / `workspace` / `default` / `accept-edits` / `bypass` / `off` | 权限模式；未知值按 `default` 处理（fail-closed）；`mode` 优先于 `defaultMode` |
 | `rules` | 规则数组 | 支持 `{tool, decision, reason}`、`{command, decision, reason}`、`{path, decision, reason}`、`{glob, actions, decision}`、`{domain, decision}`，以及 `{allow: [...]}` / `{deny: [...]}` / `{ask: [...]}` 简写 |
 | `allow` / `deny` / `ask` | 规则数组 | 简写形式 |
+| `authorization` | object | 可选的 Cedar 策略和 OAP 工具护照 |
 | `addDirs` / `workspaceRoots` / `additionalDirectories` | string[] | 额外可写根目录 |
 | `blockReadsOutsideWorkingDirectories` / `block_reads_outside_working_directories` | bool 或字符串 `"true"` / `"false"` | 启用后拒绝分析不完整的读或执行请求，以及读路径越界的请求（执行请求中的中性路径豁免）。仅 strict 层严格校验 |
 | `blockWritesOutsideWorkingDirectories` / `block_writes_outside_working_directories` | bool 或字符串 `"true"` / `"false"` | 启用后拒绝分析不完整的写或执行请求，以及写路径越界的请求（执行请求中的中性路径豁免）。仅 strict 层严格校验 |
@@ -866,6 +883,32 @@ Interactive，并确保存在审批 UI/RPC 客户端。
 没有 `permissions` 配置（也没有环境变量或命令行覆盖）时，产品会直接安装 `workspace` 模式的工作区审批引擎，而不是枚举里的 `Default`；只有显式 `mode: "off"`（或 `off` 的同义值）才会关闭权限引擎。
 
 `permissions` 通过合并后的有效配置读取。规则数组跨层合并并去重。各层对 `mode` 的覆盖遵循层序，最终权限还受管理员策略约束。无效的 Allow 文本规则会丢弃，可恢复的 Ask / Deny 规则会按原决策收紧。详见[规则诊断](permissions.md#规则诊断)。
+
+#### Cedar 与 OAP
+
+`permissions.authorization` 由宿主配置。任一管理员层配置该对象时，使用优先级最高的管理员对象。其余情况下从 User、CLI 或宿主会话覆盖中选取一个完整对象。文件设置中的相对路径以配置文件所在目录为基准。CLI 和内存配置中的文件引用须使用绝对路径。
+
+```json
+{
+  "permissions": {
+    "authorization": {
+      "principal": "operator",
+      "cedar": {
+        "policyFile": "tools.cedar",
+        "managedForbids": "forbid (principal, action == Action::\"execute\", resource);"
+      }
+    }
+  }
+}
+```
+
+Cedar 使用 `LeadAgent::"<principal>"`（默认 `LeadAgent::"lead"`）或 `Subagent::"<子会话 ID>"` 标识调用者。动作使用 `Action::"read"`、`"write"`、`"execute"`、`"network"`、`"mcp"` 或 `"other"`，资源使用 `Tool::"<工具名>"`。上下文提供 `cwd`、`builtin`、`paths`、`readPaths`、`hosts`、`network` 和 `analysisIncomplete`。
+
+`policy` 与 `policyFile` 二选一。配置普通策略时需要匹配 `permit`。`managedForbids` 与 `managedForbidsFile` 二选一，只接受静态 `forbid`。只配置这组字段时，未命中拒绝的请求继续经过现有权限判断。命中 `forbid` 的拒绝会包含策略 ID。
+
+可在同一对象的 `oap` 字段配置已签发的 `passport` 或 `passportFile`，并在 `trustedIssuers` 中配置签发方 ID 到十六进制 Ed25519 公钥的映射。签发方可使用 Rust API `OapPassport::sign` 创建凭证。签名覆盖调用者身份、受众 `kiana-tool-authorization`、签发与过期时间、状态及工具作用域。每项作用域同时绑定动作和工具名。配置护照后，调用需要有效签名、匹配的调用者和作用域。主会话的护照不会授权子代理。
+
+新会话读取策略文件。配置错误、求值错误和无效护照都会拒绝对应调用。现有权限模式、审批和沙箱继续生效，`bypass` 或 `off` 无法跳过已配置的 Cedar 或 OAP 判定。
 
 ## 未知键保留
 

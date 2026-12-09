@@ -10,15 +10,16 @@
 
 ## 0. 三条主线
 
-不要试图按字母顺序读完 28 个 crate。先选一条主线：
+根工作区有 28 个 crate。可以先沿一条主线阅读。
 
 | 主线 | 涉及 crate | 适合谁 |
 |---|---|---|
-| **请求链** | coding-agent → session → agent-core → ai → tools → interactive/rpc-print | 想理解代理如何工作 |
-| **扩展链** | ext-api → extensions → builtin-extensions → resources → ui-kit | 想写/改扩展 |
-| **持久化链** | session-core → durable → chord → env/env-client | 想理解会话与可恢复执行 |
+| **请求链** | CLI/宿主 → session → agent-core → ai 与 tools | 想理解代理如何工作 |
+| **扩展链** | ext-api → extensions → resources 与 codemode | 想写或改 TypeScript 扩展 |
+| **Work 与远端执行** | WorkEngine → 工作流与检查点，tools::remote → env | 想理解会话、Work 同步和远端执行 |
 
-每条主线都从 `START_HERE.md` 的心智模型开始；读完一条再读另一条。
+每条主线都从 `START_HERE.md` 的心智模型开始。SDK 宿主工具、ACP、Cloud Mesh Sync、
+Cedar / OAP 与网关池等入口见 [七项原生能力](ARCHITECTURE_OVERVIEW.md#七项原生能力)。
 
 ---
 
@@ -43,12 +44,13 @@
 
 ### `kiana-env`
 
-- **职责**：远端执行守护进程（独立二进制），在 stdin/stdout 上跑帧协议。
+- **职责**：供 `kiana --remote` 通过 SSH 启动的远端执行守护进程，在 stdin/stdout 上运行
+  由 `kiana-json` 编解码的帧协议。
 - **顺序**：`Cargo.toml`/`build.rs` → `main.rs` → `frame.rs` → `errors.rs` → `output.rs`
   → `fs.rs`/`list.rs` → `exec.rs`/`pty.rs` → `watch.rs` → `sys/`。
 - **读完应能回答**：一帧的字节布局？为什么 stdout 只有单写线程？control 与 bulk 的优先级？
-- **坑**：这是 bin-only crate，没有 `lib.rs`；`crates/kiana-env/docs/protocol.md` 等文档被测试逐字锁定，
-  不要改动它们来“修注释”。
+- **接口**：二进制处理远端帧。库入口 `lib.rs` 暴露共享的 `BashSession`。
+  协议文档由 `crates/kiana-env/tests/docs.rs` 校验。
 
 ---
 
@@ -56,8 +58,8 @@
 
 ### `kiana-ai`（大，但必须懂）
 
-- **职责**：统一模型/Provider 抽象、42 个 provider、API 适配器、认证/OAuth、HTTP/SSE、
-  流式事件、计费与模型目录。
+- **职责**：统一模型与提供方抽象，负责 API 适配、认证、流式事件、计费和模型目录。
+  模型网关选择与故障转移见 `api/upstream_gateway.rs` 的 `UpstreamGatewayPool`。
 - **顺序**：`lib.rs` → `types.rs`（消息/模型/事件契约）→ `event_stream.rs`
   → `http/mod.rs` + `http/reqwest_client.rs` → `api/lazy.rs` → `api/anthropic_messages.rs`
   （最完整的适配器示例）→ `models/provider.rs` → `providers/catalog.rs`
@@ -74,14 +76,6 @@
   → `transports/in_memory.rs` → `oauth/flow.rs`。
 - **读完应能回答**：请求/通知/响应的判别顺序？连接关闭与超时如何映射成 `McpError`？
 - **坑**：这是逐字行为移植，不是通用 SDK；不要“修正”看似奇怪的空白/正则/键序行为。
-
-### `kiana-chord`
-
-- **职责**：Chord 契约、schema、delta、wire 帧、上下文与取消。
-- **顺序**：`lib.rs` → `errors.rs` → `schema.rs` → `wire.rs` → `delta/`
-  → `contract/`。
-- **读完应能回答**：12 个错误码？delta 如何应用/合并？帧的版本与校验？
-- **坑**：实际有 60 个源文件，但其中二十多个只有 3 行占位说明；不要把占位模块当作可用 API。
 
 ### `kiana-codemode`
 
@@ -123,11 +117,12 @@
 - **读完应能回答**：会话线程辅助函数解决什么问题？事件如何从 Agent 到前端？
 - **坑**：这是业务门面，不要把策略逻辑下沉到 Agent；`!Send` 状态要回到会话线程。
 
-### `kiana-compaction`
+### `kiana-session-core::compaction`
 
 - **职责**：上下文压缩与分支摘要（纯计算，I/O 在 session）。
-- **顺序**：`lib.rs` → `utils.rs`（文件操作集合、UTF-16 截断）→ `compaction.rs`
-  的类型与错误 → token 估算与切点算法 → prompt 与 summary 生成 → `branch_summarization.rs`。- **读完应能回答**：切点如何选？两段式合并解决什么？压缩为何可取消？
+- **顺序**：`compaction/mod.rs` → `utils.rs`（文件操作集合、UTF-16 截断）→
+  类型与错误 → token 估算与切点算法 → prompt 与 summary 生成 → `branch_summarization.rs`。
+- **读完应能回答**：切点如何选？两段式合并解决什么？压缩为何可取消？
 - **坑**：`find_cut_point` 不是生产路径，生产用 `find_projected_cut_point`。
 
 ---
@@ -143,10 +138,10 @@
 - **读完应能回答**：设置写入为什么是选择性的？未信任项目为什么不能写？凭据如何加锁？
 - **坑**：settings 运行期不做 schema 校验；写失败进 `drain_errors`，必须 flush 才能确认落盘。
 
-### `kiana-theme`
+### `kiana-tui::theme`
 
 - **职责**：56 个语义 token、主题 JSON 校验/加载、系统主题、全局单例、热重载。
-- **顺序**：`lib.rs` → `theme_tokens.rs` → `assets.rs` → `theme_schema.rs` → `theme.rs`。
+- **顺序**：`theme/mod.rs` → `theme_tokens.rs` → `assets.rs` → `theme_schema.rs` → `theme.rs`。
 - **读完应能回答**：token 如何映射到颜色？热重载如何通知？全局状态为何要串行测试？
 - **坑**：名字与主题由不同锁保护，不保证原子一致；颜色缓存按 `Arc` 指针身份失效。
 
@@ -159,17 +154,17 @@
 - **坑**：`create_coding_*` 与 `create_all_*` 的工具集合刻意不同；`wrap_tool_definition`
   会丢弃 `promptSnippet`/`renderers`，这是语义要求。
 
-### `kiana-ui-kit`
+### `kiana-tui::ui_kit`
 
 - **职责**：9 个无业务依赖的 TUI 小组件 + `diffWords` 移植。
-- **顺序**：`lib.rs` → `index.rs` → 任选一个组件 → `diff.rs`。
+- **顺序**：`ui_kit/mod.rs` → `index.rs` → 任选一个组件 → `diff.rs`。
 - **坑**：`render_diff` 必须用 `split('\n')`；只有“单删+单增”才做行内词级 diff。
 
-### `kiana-export`
+### `kiana-session-core::export`
 
 - **职责**：把会话快照导出成与 TS 原版逐字节一致的单文件自包含 HTML（模板/CSS/JS 内嵌）。
-- **顺序**：`lib.rs` → `index.rs`（`SessionData` 组装与手写 JS 语义 JSON）→
-  `ansi_to_html.rs` → `tool_renderer.rs` → `assets.rs`（`include_str!` 的内嵌资产）。
+- **顺序**：`export/mod.rs` → `index/mod.rs`（`SessionData` 组装与手写 JS 语义 JSON）→
+  `ansi_to_html.rs` → `assets.rs`（`include_str!` 的内嵌资产）。TUI 渲染由 `kiana-session::export_adapter` 提供。
 - **读完应能回答**：为什么 `SessionData` 有 serde 却仍手写 JSON？工具渲染结果如何进入
   `renderedTools`？ANSI SGR 如何变成内联样式？
 - **坑**：`generate_html` 刻意不走 `serde_json::to_value`（深条目会递归栈溢出，且键序/
@@ -196,10 +191,10 @@
 - **读完应能回答**：扩展如何被发现/编译/加载？JS↔Rust 调用方向？宿主何时关闭？
 - **坑**：单线程、`!Send`；宿主必须早于加载创建；关闭顺序会影响 Drop。
 
-### `kiana-builtin-extensions`
+### `kiana-extensions::builtins`
 
 - **职责**：内建扩展：mcp、codemode、llama、tool-search。
-- **顺序**：`lib.rs` → `index.rs` → 按兴趣选一个子目录 → `tool_search/`（BM25 示例）。
+- **顺序**：`builtins/mod.rs` → `index.rs` → 按兴趣选一个子目录 → `tool_search/`（BM25 示例）。
 - **坑**：它们用与用户扩展相同的 API；不要直接调用其内部函数绕过生命周期。
 
 ### `kiana-resources`
@@ -216,7 +211,7 @@
 ### `kiana-tui`
 
 - **职责**：终端组件协议、主屏/备用屏、布局、输入、文本度量、Markdown/LaTeX、剪贴板。
-- **顺序**：`lib.rs` → `tui.rs`（Component/Tui）→ `terminal_colors.rs` → `terminal.rs`
+- **顺序**：`lib.rs` → `tui/mod.rs`（Component/Tui）→ `terminal_colors.rs` → `terminal.rs`
   + `stdin.rs` → `main_screen.rs` → 需要时看 `text.rs`/`markdown/`。
 - **读完应能回答**：一次按键如何从 stdin 到组件？渲染差分如何工作？为什么要宿主轮询？
 - **坑**：没有 main；宿主必须循环调用 `poll_input`/`poll_timers`/`poll_resize`；
@@ -229,12 +224,28 @@
   `lifecycle`/`events`/`commands` → `components/` → `tui_renderer.rs`。
 - **读完应能回答**：交互模式的事件循环？命令如何分发？崩溃如何恢复终端？
 
-### `kiana-rpc-print`
+### `kiana-server`
 
-- **职责**：print/json/rpc 三种非交互前端。
+- **职责**：print/json/rpc/ACP 模式、daemon 与 v3 控制面分发。
 - **顺序**：`lib.rs` → `print_mode.rs` → `json_event.rs` → `jsonl.rs`
-  → `rpc_mode.rs` → `rpc_types.rs`/`rpc_client.rs`。
+  → `rpc_mode/mod.rs` → `rpc_types.rs`/`rpc_client.rs`。
 - **坑**：协议 stdout 必须经 `RawStdout`/序列化函数；普通输出会被重定向到 stderr。
+
+### `kiana-protocol`
+
+- **职责**：无头 CLI 与三语言 SDK 共用的 JSONL 线协议，含 `call_host_tool`。
+  `mesh_sync/` 定义 Cloud Mesh Sync 的策略、连接帧与状态。
+- **顺序**：`lib.rs` → `jsonl.rs` → `result.rs` → `control.rs` → `permission.rs`。
+  使用方入口见 `crates/kiana-sdk`、`sdks/typescript` 与 `sdks/python`。
+
+### `kiana-host` 与 Desktop
+
+- **职责**：`kiana-host` 负责本地 HTTP、WP21 v3 stdio 与 ACP，依赖闭包不包含 TUI
+  或 `kiana-coding-agent`。Tauri 2 壳的 `LiveHostBackend` 用 `kiana-desktop-core` 监管
+  HTTP sidecar。SolidJS `LiveWorkbench` 调用宿主端点。
+- **顺序**：`crates/kiana-host/src/cli.rs` → `runtime.rs` → `http.rs`，
+  再看 `desktop/src-tauri/src/commands.rs` 和 `desktop/ui/src/ide/LiveWorkbench.tsx`。
+  [桌面实现](implementation/kiana-desktop/README.md)
 
 ### `kiana-coding-agent`
 
@@ -252,6 +263,12 @@
 
 ## 7. 持久化与远端执行（进阶）
 
+### `kiana-session::WorkEngine`
+
+- **职责**：TUI、daemon 与宿主共用的 Work 操作、验收、集群、工作流和授权书入口。
+- **顺序**：`work_engine.rs` → `work_engine/control.rs` → `work_engine/workflows.rs`，
+  再看 `kiana-server` 的 v3 控制面适配器与 TUI 的 `commands/panels/work_engine.rs`。
+
 ### `kiana-core`
 
 - **职责**：路径、配置、子进程、Git、HTTP dispatcher、输出守卫、语法高亮等基础设施。
@@ -260,18 +277,17 @@
 - **坑**：很多签名被冻结为不可失败（TS 的 throw 折叠成 `None`/默认值）；
   `exec_command` 是同步阻塞，不能在 tokio worker 上直接调用。
 
-### `kiana-durable`
+### `kiana-core::storage`
 
-- **职责**：可恢复执行：harness、任务图、存储后端、会话日志、执行环境、图像。
-- **顺序**：`lib.rs` → `types.rs` → `harness/scheduler.rs` → `harness/task_graph.rs`
-  → `harness/tool.rs` → `storage/` → `session/` → `env/`。
-- **读完应能回答**：任务如何恢复？事务边界在哪？SQLite 与 JSONL 后端差异？
-- **坑**：IndexedDB/Cloudflare 是明确不支持的占位；durable 不依赖 agent-core。
+- **职责**：会话文档事务、JSONL 与内存后端、工作流检查点、cron 的 JSON 记录。
+- **顺序**：`storage/mod.rs` → `storage/session.rs` → `storage/jsonl/`，再按需看
+  `storage/workflow_checkpoint.rs` 或 `storage/record_store.rs`。
+- **读完应能回答**：一次文档事务怎样提交？工作流如何恢复？多个进程如何串行写入 cron 记录？
 
-### `kiana-env-client`
+### `kiana-tools::remote`
 
-- **职责**：env daemon 的客户端：帧协议、远端文件/命令/PTY/watch、SSH 部署与主机密钥。
-- **顺序**：`lib.rs` → `connection.rs` → `remote_env.rs` → `ssh.rs`
+- **职责**：本地与远端执行环境、文件/命令/PTY/watch、SSH 部署与主机密钥。
+- **顺序**：`remote/mod.rs` → `env/mod.rs` → `context.rs` → `connection.rs` → `remote_env/mod.rs`
   → `list_files.rs` → `watch.rs`。
 - **坑**：某些类型不在根导出面，要从子模块引用；`Cargo.toml` 里声明但未使用的依赖
   不要当作实现线索。
@@ -299,7 +315,7 @@
 | `kiana-extensions` | `with_js` 不可嵌套；`Persistent` 必须随引擎 Drop | RefCell 嵌套 panic；JS runtime 断言 abort |
 | `kiana-codemode` | VM 跑在 16 MiB 专用线程；两个 Engine 不可合并 | 原生栈耗尽 → SIGSEGV；编译拖垮执行 deadline |
 | `kiana-interactive` | 不跨 `.await` 持有 `RefCell` 借用 | 重入 panic（同线程） |
-| `kiana-durable` | `Storage::commit` 必须在返回前同步 `adopt` | 内存与磁盘不一致，会话可能 fail |
+| `kiana-core::storage` | JSONL 提交成功后，事务结果才对会话可见 | 内存与磁盘可能不一致 |
 | `kiana-resources` | `reload` 的 27 步顺序固定，且不是事务 | 优先级/诊断顺序改变；失败留下部分状态 |
 | `kiana-tui` | 宿主必须循环驱动 `poll_input`/`poll_timers`/`poll_resize` | 动画/输入/渲染不前进 |
 | `kiana-tools` | `create_coding_*` 与 `create_all_*` 的工具集合刻意不同 | 默认工具集与 TS 不一致 |

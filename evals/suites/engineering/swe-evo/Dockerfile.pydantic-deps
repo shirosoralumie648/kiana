@@ -1,0 +1,6 @@
+ARG ACTOR_IMAGE
+FROM ${ACTOR_IMAGE}
+# Upstream's user-facing release note explicitly requires pydantic-core 2.18.2.
+# Make the corresponding wheel available without allowing access to upstream PRs.
+COPY *.whl /opt/benchmark-wheels/
+ENV PIP_FIND_LINKS=/opt/benchmark-wheels PIP_NO_INDEX=1

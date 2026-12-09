@@ -1,24 +1,27 @@
 # CLI 参考
 
-本页讲什么：`kiana` 命令行的完整参考。先说明启动模式和最常用命令，再按会话、模型、工具、权限、
-扩展资源、输出模式、daemon、诊断分组列出 flag，然后给出 `install` / `remove` / `update` /
-`list` / `config` / `auth` / `mcp` / `memory` 子命令、退出码和 stdin/stdout 约定。
+本页讲什么：`kiana` 与 `kiana-host` 命令行的完整参考。先说明启动模式和最常用命令，再按会话、模型、工具、权限、
+扩展资源、输出模式、daemon / `kiana-host --protocol http`、诊断分组列出 flag，然后给出 `config` / `doctor` / `connect` / `sync` / `install` / `remove` / `update` / `list` / `packages` / `auth` / `mcp` / `memory` / `sessions` / `stats` / `protocol` 子命令、退出码和 stdin/stdout 约定。
 
 第一次使用请先看 [快速开始](getting-started.md)。
 
 ## 常用命令
 
 ```bash
-kiana                                   # 交互式会话
+kiana                                   # 交互式 TUI 驾驶舱（默认 regular 主屏模式）
 kiana -p "List all .ts files in src/"   # 一次性运行
 kiana -c "What did we discuss?"         # 继续上一个会话
 kiana -r                                # 选择要恢复的会话
 kiana --model sonnet:high "Solve this"  # 指定模型和思考级别
 kiana --permission-mode read-only -p "Review src/"
+kiana config explain theme --json       # 解释配置键生效层
+kiana doctor --bundle /tmp/diag.zip     # 导出脱敏 ZIP 诊断包
+kiana connect --dry-run --json          # 校验出站 Mesh 连接计划
+kiana sync status --json                # 检查配置与记忆同步边界
 kiana auth check --provider anthropic --no-refresh
 kiana --list-models
 kiana mcp list
-kiana --serve --serve-token "$TOKEN"    # daemon 事件服务
+kiana-host --protocol http --listen 127.0.0.1:0 --print-ready-json
 ```
 
 主程序用法：
@@ -51,8 +54,11 @@ kiana [options] [--] [@files...] [messages...]
 | Flag | 取值 | 说明 |
 | --- | --- | --- |
 | `--help`, `-h` | 无 | 打印帮助并退出 `0`；子命令用 `kiana <command> --help` |
-| `--version`, `-v` | 无 | 打印 workspace 包版本（当前 `0.1.0`）并退出 `0`（见 [快速开始](getting-started.md#版本说明)） |
-| `--tui-mode <mode>` | `fullscreen`（默认）/ `regular` | 本次运行的 TUI 模式；未给时读 settings `tuiMode` |
+| `--version`, `-v` | 无 | 打印 workspace 包版本并退出 `0`（见 [快速开始](getting-started.md#版本说明)） |
+| `--tui-mode <mode>` | `regular` / `fullscreen` | 覆盖本次运行的 TUI 模式。省略时，读屏模式使用 `regular`，其余情况采用 `tuiMode` 设置，缺省为 `regular` |
+| `--remote <ssh-location>` | `ssh://user@host[:port][/path]` 或 `user@host:/path` | 通过 SSH 在目标机器执行工作区工具 |
+| `--remote-cwd <dir>` | 远端目录 | 要求 `--remote`，覆盖地址中的工作目录 |
+| `--ephemeral` | 无 | 零落盘内存模式：凭据与会话状态仅保留在进程内存中，禁用落盘类子命令（如 `work`/`sessions`/`doctor`/`config`） |
 | `--` | 无 | 结束选项解析，其后 token 全部按消息 / `@file` 处理 |
 
 ### 单次运行配置
@@ -198,6 +204,17 @@ kiana --tools read,bash,codemode,'mcp__radius__*'
 kiana --exclude-tools bash
 kiana --no-mcp
 ```
+
+### SSH 远端工作区
+
+```bash
+kiana --remote ssh://user@build-host:2222/srv/project
+kiana --remote user@build-host:/srv/project
+```
+
+`--remote` 通过 SSH 启动目标机器上的 `kiana-env`。内建文件与 shell 工具操作远端工作区，
+会话、模型请求和模型凭据保留在本地。`--remote` 与 `--worktree` 互斥。
+有关主机密钥、守护进程选择和诊断，见 [kiana-env](../../crates/kiana-env/README.md)。
 
 ## 权限
 
@@ -410,6 +427,7 @@ kiana --export session.jsonl output.html
 | `--serve` | 无 | 运行 daemon 事件服务（SSE/WebSocket/REST），收到 SIGINT 后退出 |
 | `--serve-addr <host:port>` | 地址 | 默认 `127.0.0.1:0`（系统分配端口） |
 | `--serve-token <token>` | 字符串 | 覆盖自动生成的 bearer token；空串视为未提供 |
+| `--serve-control` | 无 | 启用配对的桌面宿主控制通道（Enable paired desktop host control） |
 
 启动：
 
@@ -439,10 +457,32 @@ curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
 - `--serve` 在非交互路径上会先做“必须有可用模型”的检查；没有模型时会在进入 daemon 分支前退出
   `1`（服务管理器或重定向 stdin/stdout 启动属于这一类）。
 - token 只打印到 stderr，没有轮换或持久化；默认只监听 loopback。
-- Wave C-1 的旧事件服务仍接受显式的非回环地址，浏览器也可通过查询参数提交 token。
-  WP21 MVP 收紧为仅回环绑定，即使传入 `--serve-allow-remote` 也拒绝非回环地址。
-  [安全边界](../../SECURITY.md#daemon-与-host)
+- 控制面仅允许回环绑定，拒绝非回环监听地址。详见 [安全边界](../../SECURITY.md#daemon-与-host)。
 - 事件 replay 有界（4096），长时间断线可能出现 gap。
+
+### `kiana-host --protocol http`（Desktop IDE 本地宿主）
+
+独立二进制 `kiana-host` 为 Desktop Agent-native IDE、ACP 客户端与控制面提供本地宿主服务：
+
+```text
+kiana-host --protocol http [--listen 127.0.0.1:0] [--token-env <VAR>]
+                           [--print-ready-json] [--cwd <path>] [--log <path>]
+                           [--offline] [--no-extensions]
+kiana-host --protocol acp [--cwd <path>] [--log <path>] [--offline] [--no-extensions]
+kiana-host --print-schema
+```
+
+| 选项 | 说明 |
+| --- | --- |
+| `--protocol http` | 启动本地回环 HTTP / SSE / WebSocket 宿主（IDE Daemon API `v1`），仅允许绑定回环地址 |
+| `--listen <host:port>` | 回环监听地址，默认 `127.0.0.1:0`（仅 `--protocol http`） |
+| `--token-env <VAR>` | 读取会话鉴权 Bearer Token 的环境变量名（默认 `KIANA_HOST_TOKEN`） |
+| `--print-ready-json` | 监听就绪后向 stdout 打印单行 JSON 就绪握手信息（监听端口等，供 Desktop 进程采集） |
+| `--cwd <path>` | 指定工作区根目录，强制限制文件、LSP 与终端边界 |
+| `--protocol acp` | 以 Agent Client Protocol（ACP）stdio 模式运行 |
+| `--print-schema` | 输出宿主控制面 JSON Schema 并退出 `0` |
+
+所有 HTTP 请求均校验 Origin 与会话 Bearer Token，并结合工作区信任（Workspace Trust）隔离未受信仓库。详见 [Desktop IDE 与外部 IDE 集成](ide.md)。
 
 ## 诊断
 
@@ -451,17 +491,24 @@ curl -s -H "Authorization: Bearer my-token" "$ADDR/events/latest"
 | `--verbose` | 强制 verbose 启动，覆盖 settings 的 `quietStartup` |
 | `--offline` | 关闭启动期网络操作，等价于 `KIANA_OFFLINE=1` |
 
-`kiana doctor` 运行只读环境体检，全部检查为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`。`kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，只读取进程环境和注册表中的常量默认值。凭据值显示为 `***`，未设置且没有常量默认值的项显示为 `-`。该视图正常退出码为 `0`。选项见 `kiana doctor --help`。
+`kiana doctor` 完整用法：
 
-`kiana doctor --json` 在 stdout 输出一行紧凑 JSON。顶层依次为 `ok`、`checks`、`config`。
-`checks` 固定有 14 项，每项依次为 `name`、`status`、`detail`、`hint`，其中
-`status` 为 `ok`、`warn` 或 `fail`，无修复提示时 `hint` 为 `null`。末项
-`work_protocol_fixture` 校验 Work 协议清单和 golden fixture。报告中的绝对主目录路径前缀
-（例如 `HOME`）替换为 `~`。
+```text
+kiana doctor [--help]
+kiana doctor --env
+kiana doctor --json [--strict]
+kiana doctor --strict
+kiana doctor --bundle <path>
+kiana doctor --bundle-preview [--bundle <path>]
+```
 
-`kiana -p "/doctor --json"` 和 `kiana --no-session -p "/doctor --json"` 都走同一诊断入口。
-探测值相同时，stdout 与 `kiana doctor --json` 逐字节一致。磁盘可用空间等探测值可能在两次
-执行间变化。详见 [无头模式的 Doctor JSON](headless.md#doctor-json)。
+- 默认运行只读环境体检：检查版本/平台、终端能力、`settings.json` / `models.json` / `models.d` / `auth.json`、会话目录、磁盘余量、沙箱后端、最近崩溃记录、滚动日志与配置审计日志。全部为 OK 或 WARN 时退出 `0`，出现 FAIL 时退出 `1`；加上 `--strict` 时任何 WARN 或 FAIL 均退出 `1`。
+- `kiana doctor --env` 在 stdout 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表，凭据值脱敏为 `***`，未设置且无常量默认值的项显示为 `-`，退出 `0`。
+- `kiana doctor --json` 输出紧凑 JSON（顶层 `ok`、`checks`、`config`），报告中主目录路径前缀替换为 `~`。
+- **`kiana doctor --bundle-preview`**：全程离线采集并向 stdout 输出 JSON，列出拟写入 ZIP 的文件清单与脱敏统计，不写磁盘，退出 `0`。
+- **`kiana doctor --bundle <path.zip>`**：全程离线采集并将脱敏后的诊断包写入指定新路径的 ZIP 归档（自动脱敏 API Key、Bearer Token、代理凭据和隐私路径，不导出 `auth.json` 原始凭据），成功退出 `0`。
+
+`kiana -p "/doctor --json"` 和 `kiana --no-session -p "/doctor --json"` 都走同一只读诊断入口（导出 ZIP 请直接运行 `kiana doctor --bundle <path.zip>`）。详见 [无头模式的 Doctor JSON](headless.md#doctor-json)。
 
 诊断约定：
 
@@ -616,7 +663,8 @@ kiana update --self [--check] [--yes] [--dry-run] [--json]
 ```
 
 `--check` 只检查版本，`--dry-run` 预览计划，`--yes` 执行安装，`--json` 输出机器可读结果。
-Wave C-1 的 `update --self` 仍走包管理路径，原生分支接线及签名前置见发布流程。
+原生更新在读取版本或安装归档前，使用内置的发布公钥验证 `manifest.json` 和同目录下的 `manifest.json.sig`。
+自托管镜像或本地测试可将 `KIANA_RELEASE_UPDATE_KEYS` 设为非空值，用逗号分隔的 `keyId=64位十六进制公钥` 替换内置信任配置。
 [自更新闭环](../release/release-process.md#7-自更新闭环)
 
 ### `kiana list`
@@ -636,20 +684,77 @@ kiana list --approve
 
 ### `kiana config`
 
+`kiana config` 提供结构化设置管理子命令（`get|set|unset|explain|validate|schema|backups|rollback`），同时向下兼容已弃用的资源配置 TUI（建议改用 `kiana packages [-l]`）：
+
 ```text
-kiana config [-l] [--approve|--no-approve]
+kiana config get <key> [--json] [--scope <scope>]
+kiana config set <key> (<value> [--string] | --json-value <json>) [--json] [--scope <scope>] [--approve] [--expected-fingerprint <sha256|none>]
+kiana config unset <key> [--json] [--scope <scope>] [--approve] [--expected-fingerprint <sha256|none>]
+kiana config explain <key> [--json] [--scope <scope>]
+kiana config validate [--json] [--scope <scope>]
+kiana config schema [--json] [--pretty] [--out <path>]
+kiana config backups --scope user|project|local
+kiana config rollback --scope user|project|local [--to <version>] [--force]
+kiana config [-l] [--approve|--no-approve]   # 已弃用，请改用 kiana packages [-l]
 ```
 
-打开资源启用/禁用 TUI。不带 `-l` 时从全局 settings（`~/.kiana/agent/settings.json`）开始；
-在 TUI 里按 `Tab` 在全局和项目本地之间切换。
+| 子命令 | 说明 |
+| --- | --- |
+| `get <key>` | 读取点分配置键的有效值或指定作用域的值；支持 `--json` |
+| `set <key> <val>` | 写入配置键；默认按 JSON 解析，加 `--string` 强制按字符串，或用 `--json-value` 传入 JSON；支持 `--expected-fingerprint` 乐观锁防覆盖 |
+| `unset <key>` | 从目标作用域删除配置键（仅允许 `global`/`user`、`project`、`local` 三个可写作用域） |
+| `explain <key>` | 展示该键在所有配置层中的定义来源、覆盖链与最终生效值 |
+| `validate` | 对原始配置文件执行严格校验并输出错误/警告诊断 |
+| `schema` | 导出确定性的 Settings JSON Schema（`--pretty` 格式化、`--out <path>` 写入文件） |
+| `backups` | 按 JSONL 列出指定作用域（`user`/`project`/`local`）的历史备份版本与 SHA-256 |
+| `rollback` | 将指定作用域回滚到最近或 `--to <version>` 备份；检测到并发编辑时需 `--force` |
+
+示例：
 
 ```bash
-kiana config
-kiana config -l
+kiana config get output_language --json
+kiana config set output_language zh-CN --scope user
+kiana config explain tuiMode
+kiana config validate --json
+kiana config schema --pretty --out settings.schema.json
+kiana config backups --scope user
+kiana config rollback --scope user --to 1
 ```
 
-`-l` 编辑项目覆盖（`.kiana/settings.json`）；此时 `--approve` / `--no-approve` 控制项目本地文件
-是否受信。
+无子命令运行 `kiana config` 或 `kiana config -l` 会打印弃用提示并打开包资源 TUI（与 `kiana packages [-l]` 相同）。
+
+### `kiana connect`
+
+校验或建立出站 Worker Mesh 中继连接（显式 `ws://127.0.0.1` 与 `ws://localhost` 仅用于本地调试）：
+
+```text
+kiana connect [--relay <wss://...>] [--device-id <id>] [--allow-root <dir>]...
+              [--ceiling-readonly] [--allow-write] [--allow-execute] [--allow-network]
+              [--require-e2ee] [--ephemeral] [--dry-run] [--json] [--help]
+```
+
+| 选项 | 说明 |
+| --- | --- |
+| `--relay <url>` | 中继端点 URL（或环境变量 `KIANA_MESH_RELAY`） |
+| `--device-id <id>` | 已注册设备 ID（或环境变量 `KIANA_MESH_DEVICE_ID`） |
+| `--allow-root <dir>` | 允许暴露的当前工作目录下已有目录（可重复；不传时默认拒绝全部工作区路径） |
+| `--ceiling-readonly` | 强制只读权限上限（默认） |
+| `--allow-write` / `--allow-execute` / `--allow-network` | 在连接计划中显式放开写、执行或网络上限 |
+| `--require-e2ee` | 要求端到端加密 |
+| `--ephemeral` | 禁止本地持久化设备身份 |
+| `--dry-run` / `--json` | 仅校验并打印连接计划而不建立连接 |
+
+### `kiana sync`
+
+只读检查本地配置与四层记忆（Account / Project / Device / Ephemeral）同步隔离边界，不发起网络请求：
+
+```text
+kiana sync <status|plan|check-isolation> [--json] [--offline] [--ephemeral]
+```
+
+- `status`：显示本地配置元数据与同步边界；
+- `plan`：显示出站同步资格及当前调用被阻断的原因；
+- `check-isolation`：验证配置隔离状态并报告全部四层记忆策略。
 
 ### `kiana auth`
 
@@ -840,9 +945,7 @@ kiana mcp remove myserver
 
 - Print/JSON 模式的信号处理只覆盖 SIGHUP/SIGTERM，退出码固定为 `129`/`143`，信号路径不等待
   输出队列冲刷。
-- WP13 更改了 `--mode json` 的退出行为。最后一条 `result.is_error` 为 `true` 时退出 `1`，
-  为 `false` 时正常退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。
-  见 [无头退出码](headless.md#退出码)。
+- `--mode json` / `--output-format stream-json` 在最后一条 `result.is_error` 为 `true` 时退出 `1`（或对应的标准化 CI 退出码），为 `false` 时退出 `0`。启动、输入行解析和输出文件写入错误也会退出 `1`。见 [无头退出码](headless.md#退出码)。
 - `kiana mcp list` 在任一服务器连接失败时退出 `1`（即使部分服务器正常）。
 - 包管理路径的 `kiana update`、`kiana install`、`kiana remove`、`kiana config` 成功为 `0`，失败为 `1`。
 - 原生 `kiana update --self --check` 发现可用更新时退出 `10`。检查无更新或安装成功退出 `0`，失败退出 `1`。
@@ -899,7 +1002,7 @@ kiana --permission-mode read-only -p "Review src/"
 | `KIANA_INSTALLER_API_BASE` | 托管更新 release API | 默认 `KIANA_API_BASE_URL + /api/installer/releases` |
 | `KIANA_PACKAGE_DIR` | 覆盖 package 目录（Nix/Guix store 等） | 未设置时由可执行文件位置推断 |
 | `KIANA_OFFLINE` | 关闭启动期网络操作 | `1` / `true` / `yes`（大小写不敏感）；其他值为 false |
-| `KIANA_TELEMETRY` | 覆盖安装遥测 | 只要已定义就覆盖 settings；`1`/`true`/`yes` 为开，空串或其他值为关 |
+| `KIANA_TELEMETRY` | 覆盖安装遥测 | 已定义时覆盖设置，`1`/`true`/`yes`/`on` 开启，其他值关闭 |
 | `KIANA_SHARE_VIEWER_URL` | `/share` 查看器链接的 base URL | 优先使用；否则回退 `KIANA_API_BASE_URL/session/` |
 
 `KIANA_A11Y` 是 Class B 进程环境变量，覆盖 `accessibility.linearMode`。
@@ -911,7 +1014,8 @@ kiana --permission-mode read-only -p "Review src/"
 | 变量 | 作用 |
 | --- | --- |
 | `KIANA_LOG` | 本地滚动日志级别，默认 `info`。可用 `off`、`error`、`warn`、`info`、`debug`、`trace` |
-| `KIANA_SOURCE_BUILD` | `1`、`true`、`yes`、`on` 将当前版本标为源码构建，WP19 版本检查跳过自动检查 |
+| `KIANA_SOURCE_BUILD` | `1`、`true`、`yes`、`on` 将当前版本标为源码构建，跳过自动版本检查 |
+| `KIANA_OUTPUT_LANGUAGE` | 模型回答语言的环境缺省值（如 `auto`、`zh-CN`、`en`） |
 | `OTEL_EXPORTER_OTLP_{ENDPOINT,PROTOCOL,HEADERS,TIMEOUT}` | 通用 OTLP 导出设置，可通过 `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_{ENDPOINT,PROTOCOL,HEADERS,TIMEOUT}` 按信号覆盖 |
 | `OTEL_SDK_DISABLED` / `OTEL_{TRACES,METRICS,LOGS}_EXPORTER` | `true` 禁用全部 OTLP 信号，`none` 禁用所选信号 |
 | `OTEL_SERVICE_NAME` | OTLP 资源的服务名称 |
@@ -949,7 +1053,6 @@ OTLP 环境变量及配置文件的优先级见 [遥测设置](settings.md#telem
 | Mistral | `MISTRAL_API_KEY` |
 | MiniMax | `MINIMAX_API_KEY` |
 | Moonshot | `MOONSHOT_API_KEY` |
-| OpenCode | `OPENCODE_API_KEY` |
 | Kimi | `KIMI_API_KEY` |
 | Meta | `META_API_KEY` |
 | Cloudflare | `CLOUDFLARE_API_KEY`、`CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_GATEWAY_ID` |
@@ -981,9 +1084,9 @@ OTLP 环境变量及配置文件的优先级见 [遥测设置](settings.md#telem
 | 没有配置权限却期望审批 | 默认 `workspace`：工作区内自动放行，区外/不可分析调用才询问；需要逐次询问请显式 `--permission-mode default` |
 | `--fork` / `--session-id` 报冲突 | 按“会话”一节的互斥规则去掉冲突项 |
 | `--serve` 启动失败 | 先确认有可用模型；再检查 `--serve-addr` 是否是合法的 `host:port` |
-| daemon 的默认监听地址 | `127.0.0.1:0`，由系统分配端口。WP21 MVP 仅支持回环访问 |
+| daemon 的默认监听地址 | `127.0.0.1:0`，由系统分配端口。控制面与 `kiana-host --protocol http` 仅支持回环访问 |
 | `--export` 默认文件名不确定 | 本页不固化默认命名；需要稳定文件名时显式传第二个位置参数 |
-| 只有 Linux x86_64 产物 | 当前未构建/验证 macOS/Windows |
+| `kiana doctor --bundle` 报目标已存在 | `--bundle` 只写入新路径，避免覆盖现有文件；请换用新文件名，或先用 `--bundle-preview` 预览 |
 
 ## 相关页面
 

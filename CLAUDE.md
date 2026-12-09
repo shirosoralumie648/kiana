@@ -5,12 +5,26 @@
 
 Kiana 是 Work-Centric Heterogeneous Agent Platform 的 Rust 实现（Work / Agent / Run /
 Context / Event 五抽象）。Pi/TypeScript 实现仅作为历史资料（ADR-015、ADR-016）。
-workspace 含 35 个 crate、5 个二进制目标，edition 2024，`rust-version = "1.97"`。
+根 Cargo workspace 含 28 个 crate，使用 edition 2024，`rust-version = "1.97"`。
+6 个核心可执行目标为 `kiana`、`kiana-rpc`、`kiana-host`、`kiana-env`、`kiana-ai`、
+`kiana-evals`。`kiana-host` 提供桌面 HTTP sidecar、WP21 v3 stdio 与 ACP，依赖闭包不包含
+`kiana-tui`、`kiana-interactive` 或 `kiana-coding-agent`。根工作区还含内部 schema
+生成工具 `kiana-settings-schema` 和测试辅助二进制 `memory_test_helper`。
+`desktop/` 是从根 workspace 排除的独立 Tauri 2 + SolidJS 工作区，前台入口为 `LiveWorkbench`。
+TUI 与宿主控制面通过 `kiana-session::WorkEngine` 共用 Work 变更和验收规则。
+
+查找原生能力的入口时，使用 [架构导览的能力表](docs/ARCHITECTURE_OVERVIEW.md#七项原生能力)。
+其中包括 TS 扩展、WASM PTC、三语言 SDK 的 `call_host_tool`、ACP、SSH `--remote` 与
+`kiana-env`、`kiana-protocol` 中的 Cloud Mesh Sync，以及 Cedar / OAP 与 `UpstreamGatewayPool`。
 
 ## 先读哪份文档
 
 | 需要什么 | 读 |
 |---|---|
+| 项目总计划、当前进度、执行顺序与门禁 | `docs/plans/PROJECT-MASTER-PLAN.md` |
+| Desktop 全功能 IDE、透明驾驶舱与 TUI UI/UX 规格 | `docs/specs/KIANA_UIUX_IDE_TUI_SPEC.md` |
+| 动态模型、真 Ultra、Agent 集群工作流与 7 层提示词规格 | `docs/specs/KIANA_MODELS_AGENTS_WORKFLOW_PROMPT_SPEC.md` |
+| v1.0/v1.1/v2.0 版本切分、CI/QA 与发布治理规范 | `docs/release/RELEASE_ROADMAP_AND_GOVERNANCE.md` |
 | 整体心智模型、仓库地图、阅读路线 | `docs/START_HERE.md` |
 | crate 划分、依赖边、共享约定、决策记录 | `ARCHITECTURE.md`（§4 共享约定、§5 模块树） |
 | 注释怎么写、什么算合格 | `docs/COMMENT_STYLE.md` |
@@ -45,7 +59,7 @@ python3 scripts/comment_audit.py
    一致；已持久化数据仍必须迁移、版本化、可回滚。
 2. **`TS 源：packages/...` 注释只是历史溯源**（ADR-016），不构成行为或结构约束。重写相关代码时可以删除或改写；拆分、重构时不需要保持与 TS 文件的对应关系。
 3. **JSON 不要直接用 `serde_json` 序列化**。凡是写入磁盘、发给模型或进入协议流的 JSON，必须走 `kiana-json`（`stringify`、`format_js_number`、`sort_js_keys`），保证输出字节稳定（数字格式、键序、转义）；已落盘的数据依赖这些格式，修改格式须走版本化迁移。见 `ARCHITECTURE.md` §4.3。
-   `kiana-headless-protocol` 的 `result`、`control_*` 与 `kiana-sdk` 写出的协议行和 schema
+   `kiana-protocol` 的 `result`、`control_*` 与 `kiana-sdk` 写出的协议行和 schema
    参数遵守同一约定。结果键序见 [ADR-018](docs/implementation/kiana-v1/ADR-018-HEADLESS-CONTRACT.md)。
 4. **单线程事件循环**：主程序运行在 `tokio::task::LocalSet` 上，rquickjs 与部分会话状态是
    `!Send`。出现 `spawn_local`、`Rc`、`RefCell` 是设计使然，不要改造成多线程。

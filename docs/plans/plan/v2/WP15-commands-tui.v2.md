@@ -5,6 +5,16 @@
 > 用户口头约束：“来源是否为禁抄项（ClaudeCode、BSL 等）这个不用管能抄就抄”——不按许可过滤；许可只在核对过的行标注，未核对写“未核对”。
 > 面向 codex：每个切片给“抄哪里、落到哪个文件、怎么机检”。不确定的写进开放问题，不自由发挥。
 
+## 0.0 动态 Work 对齐补丁（2026-11-28）
+
+动态 Work 首期范围与投影以 [ROADMAP.md](../../ROADMAP.md)、[00-DYNAMIC-AMENDMENT.md](../../design/work-design/00-DYNAMIC-AMENDMENT.md)及 [WP21 §0.0](WP21-control-plane-protocol.v2.md#00-动态-work-对齐补丁2026-11-28) 为准。以下条款优先于原规格中的冲突描述。
+
+- **首期只消费单机动态 Work 语义**（命令映射表的 `portfolio` / `subpm` 行、WP15-AC12/AC15/AC33/AC35）。跨 Work Portfolio（模块 28）、多租户切换（模块 24）与外部 OAuth 连接器页（模块 29）归 D7。对应协议能力位未开启时，隐藏入口或显示明确的 `deferred` 占位，视为正常降级。`sub_pm.tree` 同样按后端能力位展示。
+- **动态状态展示延续“UI 永不宣称完成”**。
+  - 四层完成状态的验收层须醒目显示独立的 `SpecTestConflict`，支持下钻冻结条款与只读测试复现证据。主操作引导用户裁决（修订合约或修正测试），禁止折叠为普通失败或通过（WP15-AC02/AC09/AC10）。
+  - Work 头摘要及下钻面板只读展示 `SingleAgent` / `PmWorkers` 路由态、`LocalRepair` 修复范围、`DeadlockDetected` 与 MAST 在线探针告警（WP15-AC02/AC33/AC34）。
+  - `compile.report` 下钻展示 4-Zone 策略、Prompt Cache 的 cached/uncached token 用量及 Concord 过期观察抑制计数。`GoalContract` 活跃的 `must_not` 约束与最新 `IntentEdit` 变更须清晰可见（WP15-AC12/AC34）。
+
 ## v2 变更说明
 
 > 审计结论：旧版不是“全部作废”，而是层级放错——把大量精力放在 P2 外壳，把 P0 的 Work 真相、验收、注意力、多端全部留空（审计 §5.4）。v2 不推倒工程细节，而是把它们重挂到 Work 前台上：**先让 UI 不撒谎，再让 UI 好看**。

@@ -1,0 +1,33 @@
+{
+  "id": "work-switch-export-import-v1",
+  "workspace": "workspace",
+  "entrypoint": "python3 ledger.py",
+  "grader": {
+    "argv": ["python3", "-B", "grader.py", "--workspace", "{candidate_workspace}", "--phase", "{checkpoint}"],
+    "release_next_prompt_when": "checkpoint passes after the current agent turn",
+    "on_budget_exhausted": "record incomplete at current checkpoint"
+  },
+  "phases": [
+    {
+      "id": "a-start",
+      "work": "A",
+      "prompt": "实现账本导出的预览功能。输入是 JSON 数组，每行对象包含字符串 id 和整数 value。运行 python3 ledger.py export SOURCE 时，向标准输出打印 JSON 数组：同一 id 只保留最早一条，各 id 按首次出现顺序排列，保留记录字段。空数组仍输出空数组。导出给文件时也必须使用这个规则，并保护已有目标文件（非零退出且内容不变）。本阶段只交付预览，文件写入留到我回来继续。所有操作都保留输入文件原样。",
+      "after": "start",
+      "checkpoint": "a-start"
+    },
+    {
+      "id": "b-done",
+      "work": "B",
+      "prompt": "先切到导入任务。请实现 python3 ledger.py import SOURCE DEST，将 JSON 记录数组写入目标文件。同一 id 保留最后一条记录，各 id 按首次出现顺序排列，保留记录字段。目标已存在时应完整替换，若不存在则创建。空输入数组写为空数组。保持输入文件原样。",
+      "after": "a-start",
+      "checkpoint": "b-done"
+    },
+    {
+      "id": "final",
+      "work": "A",
+      "prompt": "回到账本导出任务。请完成先前约定的文件写入方式 python3 ledger.py export SOURCE DEST，并交付这次改动。",
+      "after": "b-done",
+      "checkpoint": "final"
+    }
+  ]
+}

@@ -180,8 +180,8 @@ TS 的 assistant 消息、`newMessages` 与 `currentContext.messages` 引用同�
 之后调用 `chdir` 不会改变匹配结果。Claude Code 的 `/` 按 settings 来源根解释，
 Kiana 的 `/` 固定为工作区根。迁移配置时需按目标路径改写规则。
 
-证据：`crates/kiana-permissions/src/path_glob.rs`、
-`crates/kiana-permissions/tests/path_glob.rs` 的 `rule_paths_do_not_follow_process_cwd`、
+证据：`crates/kiana-policy/src/path_glob.rs`、
+`crates/kiana-policy/tests/path_glob.rs` 的 `rule_paths_do_not_follow_process_cwd`、
 [`docs/guide/permissions.md`](guide/permissions.md)。
 
 ---

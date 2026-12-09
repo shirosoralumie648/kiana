@@ -13,15 +13,14 @@
 
 ```text
 main()
- ├─ kiana_theme::set_theme_json_validator(...)   // 安装主题 JSON 校验器
+ ├─ --help / --version                          // 快速返回
  ├─ kiana_coding_agent::setup_cli()              // 进程标题、环境标记、HTTP dispatcher
  ├─ tokio::runtime::Builder::new_current_thread()// 单线程运行时
  ├─ LocalSet::new()                              // 允许 !Send future
  ├─ local.block_on(...)
- │    ├─ kiana_extensions::ExtensionHost::new()  // 必须在任何扩展加载之前创建
  │    ├─ kiana_coding_agent::main(args, None)    // 真正的启动编排
  │    └─ Output::process().flush().await
- └─ std::process::exit(code)
+ └─ ExitCode::from(code as u8)
 ```
 
 为什么是 current-thread + `LocalSet`：扩展运行时（rquickjs）与部分会话状态是 `!Send`，
@@ -35,12 +34,12 @@ main()
 
 ## 2. 启动编排：`run_main`
 
-文件：`crates/kiana-coding-agent/src/app.rs`，函数 `run_main`。
+文件：`crates/kiana-coding-agent/src/app/bootstrap.rs`，函数 `run_main`。
 源码用编号注释标出了 43 个步骤，可以按阶段理解：
 
 ### 2.1 早期短路（步骤 1–10）
 
-1. 重置启动计时、安装主题校验器；
+1. 重置启动计时，用 `kiana_tui::theme::set_theme_json_validator` 安装主题校验器；
 2. 组装扩展工厂：内建扩展 + 调用方注入的扩展；
 3. `--offline` / `KIANA_OFFLINE`：设置 `KIANA_OFFLINE=1` 与 `KIANA_SKIP_VERSION_CHECK=1`；
 4. `auth` 子命令直接执行并返回；
@@ -256,9 +255,9 @@ run_agent_loop
 
 - 每轮产生的消息由会话层追加到 JSONL（`kiana-session-core/src/session_manager.rs`）；
 - 写入顺序、键序、数字格式是兼容性契约，必须走 `kiana-json`；
-- 上下文超过阈值时，`kiana-compaction` 生成摘要并替换旧消息；压缩本身也可能被取消；
+- 上下文超过阈值时，`kiana-session-core::compaction` 生成摘要并替换旧消息；压缩本身也可能被取消；
 - 分支会话用 `branch_summarization` 生成分叉摘要；
-- `kiana-export` 把会话渲染为 HTML（ANSI → HTML、工具结果、主题）。
+- `kiana-session-core::export` 把会话渲染为 HTML（ANSI → HTML、工具结果、主题）。
 
 持久化失败会作为会话错误向上返回（`AgentSessionError` 中的运行期持久化错误），
 不会静默丢失。

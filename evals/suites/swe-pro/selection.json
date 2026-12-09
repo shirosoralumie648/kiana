@@ -1,0 +1,671 @@
+{
+  "revision": "66f92766bba642462d4bbe5479e83f91f9211862",
+  "source": "https://github.com/scaleapi/SWE-bench_Pro-os",
+  "suite": "SWE-bench Pro V2 public",
+  "source_checksums_sha256": "9d84f8507c89241d42d8b3ef911600a1ec75dbbb32687ce9b45b93318502c0bd",
+  "sampling": "Purposive repository-balanced subset of ordinary engineering tasks. Six repository strata, one calibration and ten held-out formal IDs per stratum. Candidates ordered with sha256(kiana-swepro-v1: + ID), curated from task instructions, with NodeBB topic sorting as a preselected infrastructure control. Scores apply to these IDs only.",
+  "tasks": [
+    {
+      "id": "instance_NodeBB__NodeBB-05f2236193f407cf8e2072757fbd6bb170bc13f0-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "split": "calibration",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Lack of support for retrieving topics in ascending order by last post date",
+      "task_tree": "059e8c81a6902d2ee03e0d33745a3cd84d12727a",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-05f2236193f407cf8e2072757fbd6bb170bc13f0-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "hard51": false,
+      "image_digest": "sha256:1c0a198f4584d61e37040d0e8d71c6129e2e49d6de4c0c84d06c71037667593b",
+      "compressed_layer_bytes": 831872231
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-f083cd559d69c16481376868c8da65172729c0ca-vnan",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Add support for retrieving sorted-set members *with scores` in the database layer",
+      "task_tree": "5412545b680892a1fa4b7706de2e0474d7604080",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-f083cd559d69c16481376868c8da65172729c0ca-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-00c70ce7b0541cfc94afe567921d7668cdc8f4ac-vnan",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Post cache access and slug existence checks behave inconsistently",
+      "task_tree": "6eed091cf2de28f3e1781557cee0c0331b0448c6",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-00c70ce7b0541cfc94afe567921d7668cdc8f4ac-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-4327a09d76f10a79109da9d91c22120428d3bdb9-vnan",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Cannot retrieve selected fields from objects using `db.getObject` or `db.getObjects`",
+      "task_tree": "17930ce33e22e3b25b68d0c9f292a9852353f76b",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-4327a09d76f10a79109da9d91c22120428d3bdb9-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-84dfda59e6a0e8a77240f939a7cb8757e6eaf945-v2c59007b1005cd5cd14cbb523ca5229db1fd2dd8",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Uploaded files remain on disk after their post is purged",
+      "task_tree": "92d9a83a50c00bdce0cde7a32b88228eccd45d33",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-84dfda59e6a0e8a77240f939a7cb8757e6eaf945-v2c59007b1005cd5cd14cbb523ca5229db1fd2dd8",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-84e065752f6d7fbe5c08cbf50cb173ffb866b8fa-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "System tags disappear when regular user edits their post",
+      "task_tree": "86b91394a6ed0a80bca2d467961061c999694cd8",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-84e065752f6d7fbe5c08cbf50cb173ffb866b8fa-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-0f788b8eaa4bba3c142d171fd941d015c53b65fc-v0ec6d6c2baf3cb4797482ce4829bc25cd5716649",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Topic Thumbnails Not Removed on Topic Deletion",
+      "task_tree": "95c51d6e6af9a3b5ad7c732bc6ce1c97d5dc7d9b",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-0f788b8eaa4bba3c142d171fd941d015c53b65fc-v0ec6d6c2baf3cb4797482ce4829bc25cd5716649",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-6ea3b51f128dd270281db576a1b59270d5e45db0-vnan",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Lack of unified bulk increment support for sorted sets across databases",
+      "task_tree": "381268fc535342f9f081321c15ca29bfc4e1f906",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-6ea3b51f128dd270281db576a1b59270d5e45db0-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-8168c6c40707478f71b8af60300830fe554c778c-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Uploaded group and user cover and profile images are not fully cleaned up from disk when removed or on account deletion",
+      "task_tree": "ff5b848bc6fcd242174cb190e40b0735ff082857",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-8168c6c40707478f71b8af60300830fe554c778c-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "hard51": true
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-6489e9fd9ed16ea743cc5627f4d86c72fbdb3a8a-v2c59007b1005cd5cd14cbb523ca5229db1fd2dd8",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Title Post upload paths are stored inconsistently without the files/ prefix",
+      "task_tree": "9d9e65e195083dfa9d5a91bb2a35aa49ed6d197c",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-6489e9fd9ed16ea743cc5627f4d86c72fbdb3a8a-v2c59007b1005cd5cd14cbb523ca5229db1fd2dd8",
+      "hard51": false
+    },
+    {
+      "id": "instance_NodeBB__NodeBB-be43cd25974681c9743d424238b7536c357dc8d3-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "split": "formal",
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "title": "Posts referencing other topics leave no trace on the referenced topics",
+      "task_tree": "916b1017ff1512df094b374fd462b7668e420bbc",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-be43cd25974681c9743d424238b7536c357dc8d3-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-18c03daa865d3c5b10e52b669cd50be34c67b2e5-vnan",
+      "split": "calibration",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "URLs with several underscores are truncated by markdown processing",
+      "task_tree": "17a538c819289356b64ccb6f5ffc203df957455c",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-18c03daa865d3c5b10e52b669cd50be34c67b2e5-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-aeabf3b18896ac1eb7ae9757e66ce886120f8309-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Duplicated message-preview logic with inconsistent type prefixes and styling.",
+      "task_tree": "5969feaefbaf0b6f7b594b37e8ae91354df969fb",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-aeabf3b18896ac1eb7ae9757e66ce886120f8309-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-53b42e321777a598aaf2bb3eab22d710569f83a8-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "A way to prevent displaying the room options menu",
+      "task_tree": "9fac95493ad93d02b80934ab083354c7d105238a",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-53b42e321777a598aaf2bb3eab22d710569f83a8-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-923ad4323b2006b2b180544429455ffe7d4a6cc3-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Poll history, setup labs setting",
+      "task_tree": "fcadcef5e11ef3f6637543b103b53a84ac6e1428",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-923ad4323b2006b2b180544429455ffe7d4a6cc3-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-27139ca68eb075a4438c18fca184887002a4ffbc-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Selection restoration in the WYSIWYG composer is not available as a reusable utility",
+      "task_tree": "e73f9197f6d48f1d0e5793076671a70168efadae",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-27139ca68eb075a4438c18fca184887002a4ffbc-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-1077729a19c0ce902e713cf6fab42c91fb7907f1-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Room list keeps the previous space's selected room after a space switch",
+      "task_tree": "31f3ef81bd5ae7cafeb213793f019b78e27834f5",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-1077729a19c0ce902e713cf6fab42c91fb7907f1-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-cf3c899dd1f221aa1a1f4c5a80dffc05b9c21c85-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Voice broadcast liveness icon does not consistently reflect playback state.",
+      "task_tree": "d5017027b72487c4fd810821f91dc76579b85451",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-cf3c899dd1f221aa1a1f4c5a80dffc05b9c21c85-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-dae13ac8522fc6d41e64d1ac6e3174486fdcce0c-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Unread indicators diverge between room and thread timelines",
+      "task_tree": "598d8c30cdab449dc1f1ca50597c9c0614a4a524",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-dae13ac8522fc6d41e64d1ac6e3174486fdcce0c-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-7c63d52500e145d6fff6de41dd717f61ab88d02f-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Add placeholder text support to WYSIWYG message composer",
+      "task_tree": "282d8e4bf52cd56e9ae7dfafa1c89e37312100a8",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-7c63d52500e145d6fff6de41dd717f61ab88d02f-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-72a8f8f03b1a01bb70ef8a5bb61759416991b32c-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Provide a way to read current window width from UI state",
+      "task_tree": "35b530628d523a31124a1462d3724431c2b7503c",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-72a8f8f03b1a01bb70ef8a5bb61759416991b32c-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_element-hq__element-web-494d9de6f0a94ffb491e74744d2735bce02dc0ab-vnan",
+      "split": "formal",
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "title": "Widget Room Buttons Do Not Display or Update Correctly",
+      "task_tree": "add1a1bcb24727740f1f6a29904b8aec649149bc",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-494d9de6f0a94ffb491e74744d2735bce02dc0ab-vnan",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-15b76cada1ef29cfa56b0fba36754be36243dded",
+      "split": "calibration",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Title Feature Request: Add caching support for evaluation rollouts",
+      "task_tree": "cf9eeecafa0499cc1e4d086a42f565367ac324b6",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-15b76cada1ef29cfa56b0fba36754be36243dded",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-d966559200183b713cdf3ea5007a7e0ba86a5afb",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Configuration loading does not accept a caller-provided context",
+      "task_tree": "8735000c39e27fa8d6b9c500f8492aedf782466f",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-d966559200183b713cdf3ea5007a7e0ba86a5afb",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-cd2f3b0a9d4d8b8a6d3d56afab65851ecdc408e8",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Support list operators `isoneof` and `isnotoneof` for evaluating constraints on strings and numbers",
+      "task_tree": "25063923ccee6de988dd5c5d56a23a069926f2b6",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-cd2f3b0a9d4d8b8a6d3d56afab65851ecdc408e8",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-2ce8a0331e8a8f63f2c1b555db8277ffe5aa2e63",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Client-Side Version Header Handling in gRPC Middleware",
+      "task_tree": "f314e71a3f34783e09605be882aa9f787c3c4f60",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-2ce8a0331e8a8f63f2c1b555db8277ffe5aa2e63",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-f1bc91a1b999656dbdb2495ccb57bf2105b84920",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Decouple `Evaluate` logic from `RuleStore` by introducing a dedicated `Evaluator` interface",
+      "task_tree": "c8d99dbe9ae38453c629852069af8ad8ac59d6d7",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-f1bc91a1b999656dbdb2495ccb57bf2105b84920",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-c154dd1a3590954dfd3b901555fc6267f646a289",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Flipt Configuration Lacks a Metadata Section for Version Check Preferences",
+      "task_tree": "c55dc4c885c91095110896b111632603c0f31d62",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-c154dd1a3590954dfd3b901555fc6267f646a289",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-524f277313606f8cd29b299617d6565c01642e15",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Support dual-format segment targeting in feature flag rules",
+      "task_tree": "acb89b910de80cb47b7cb9cf1ef057ccc90bb8b6",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-524f277313606f8cd29b299617d6565c01642e15",
+      "hard51": true
+    },
+    {
+      "id": "instance_flipt-io__flipt-af7a0be46d15f0b63f16a868d13f3b48a838e7ce",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Title Deprecate `tracing.jaeger.enabled` in favor of unified tracing configuration",
+      "task_tree": "115db423061975b82f501f59906145e9a6cd4ce5",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-af7a0be46d15f0b63f16a868d13f3b48a838e7ce",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-967855b429f749c28c112b8cb1b15bc79157f973",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Evaluation responses lack contextual reason for the result",
+      "task_tree": "67964b9b55a60be77dce05d430005492fee276fd",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-967855b429f749c28c112b8cb1b15bc79157f973",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-5c7037ececb0bead0a8eb56054e224bcd7ac5922",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Configurable log encoding (console / json)",
+      "task_tree": "cbe272559c1d195f66e13c42e31623672d4f0a57",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-5c7037ececb0bead0a8eb56054e224bcd7ac5922",
+      "hard51": false
+    },
+    {
+      "id": "instance_flipt-io__flipt-e594593dae52badf80ffd27878d2275c7f0b20e9",
+      "split": "formal",
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "title": "Validator errors do not report accurate line numbers when using extended CUE schemas",
+      "task_tree": "a64175eb68c2edf55c08fe8950dc620cd9016615",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-e594593dae52badf80ffd27878d2275c7f0b20e9",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-1351c59fd43689753de1fca32c78d539a116ffc1-v29f82c9cf21d57b242f8d8b0e541525d259e2d63",
+      "split": "calibration",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Inconsistency in author identifier generation when comparing editions.",
+      "task_tree": "f689847344c927054a7814ceb55efb773533f659",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-1351c59fd43689753de1fca32c78d539a116ffc1-v29f82c9cf21d57b242f8d8b0e541525d259e2d63",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-03095f2680f7516fca35a58e665bf2a41f006273-v8717e18970bcdc4e0d2cea3b1527752b21e74866",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Fix source work not reindexed in `Solr` when moving editions.",
+      "task_tree": "505098c0b3b9c8cbd1a8c1fa5b114c82ff0394ad",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-03095f2680f7516fca35a58e665bf2a41f006273-v8717e18970bcdc4e0d2cea3b1527752b21e74866",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-08ac40d050a64e1d2646ece4959af0c42bf6b7b5-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Author roles from MARC records are not normalized or carried into work entries",
+      "task_tree": "dc38d5aa1f27a85a110bf9f8ede0fca2f64d5927",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-08ac40d050a64e1d2646ece4959af0c42bf6b7b5-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-f3b26c2c0721f8713353fe4b341230332e30008d-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Promise item imports allow invalid metadata values to slip through",
+      "task_tree": "98e539cc20c2a6d99c08bb8f3d61ab796a641f0f",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-f3b26c2c0721f8713353fe4b341230332e30008d-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-e010b2a13697de70170033902ba2e27a1e1acbe9-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Expose external identifiers from Project Runeberg in work metadata",
+      "task_tree": "3e56680c9f21fdedc2ec4f2f7c125fefcb30ba9a",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-e010b2a13697de70170033902ba2e27a1e1acbe9-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-6afdb09df692223c3a31df65cfa92f15e5614c01-v08d8e8889ec945ab821fb156c04c7d2e2810debb",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Add support for `Path` and typed lists in `FnToCLI` arguments",
+      "task_tree": "71b15f36a0b6eb6f2d7ece34a570257d2664515c",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-6afdb09df692223c3a31df65cfa92f15e5614c01-v08d8e8889ec945ab821fb156c04c7d2e2810debb",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-9bdfd29fac883e77dcbc4208cab28c06fd963ab2-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Title Work search queries produce incorrect Solr query strings",
+      "task_tree": "b0ca870916193c9b3445b6f7489e9e78ddbe263c",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-9bdfd29fac883e77dcbc4208cab28c06fd963ab2-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-30bc73a1395fba2300087c7f307e54bb5372b60a-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Cover archives cannot be reliably located by cover ID",
+      "task_tree": "69452085569390f994692eb3815e37a83a120ddc",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-30bc73a1395fba2300087c7f307e54bb5372b60a-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-910b08570210509f3bcfebf35c093a48243fe754-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Title Normalize Google Books Responses into Open Library Edition Records",
+      "task_tree": "dac834d5bcdfa711b71898b9b27e1cc0e480bb48",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-910b08570210509f3bcfebf35c093a48243fe754-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+      "hard51": false
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-6e889f4a733c9f8ce9a9bd2ec6a934413adcedb9-ve8c8d62a2b60610a3c4631f5f23ed866bada9818",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Imported book data can lose language and page accuracy",
+      "task_tree": "ccf710f1300d66729c939acd34825622a64d317c",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-6e889f4a733c9f8ce9a9bd2ec6a934413adcedb9-ve8c8d62a2b60610a3c4631f5f23ed866bada9818",
+      "hard51": true
+    },
+    {
+      "id": "instance_internetarchive__openlibrary-c12943be1db80cf1114bc267ddf4f9933aca9b28-v2c55207218fb8a0138425cbf7d9675272e240b90",
+      "split": "formal",
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "title": "Normalize Library of Congress Control Numbers (LCCNs)",
+      "task_tree": "58a8aa0e1b744631fd2a4c4e4d08a8731b1797cc",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-c12943be1db80cf1114bc267ddf4f9933aca9b28-v2c55207218fb8a0138425cbf7d9675272e240b90",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-3977ef6e0f287f598b6e4009876239d6f13b686d",
+      "split": "calibration",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Hasher lacks deterministic seeding needed for stable “random” ordering",
+      "task_tree": "68e2c9567255b8cd62faff2709c2668474c4851d",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-3977ef6e0f287f598b6e4009876239d6f13b686d",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-97434c1789a6444b30aae5ff5aa124a96a88f504",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "[Bug]: Player identification relies on a loosely defined type field",
+      "task_tree": "c03b2094f30e0807923285de993de293e98c227d",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-97434c1789a6444b30aae5ff5aa124a96a88f504",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-9c3b4561652a15846993d477003e111f0df0c585",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Log output on Windows uses line feeds only and is unreadable in standard editors",
+      "task_tree": "a50b0bb9e3a4ede58787219d13bc24776449df1e",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-9c3b4561652a15846993d477003e111f0df0c585",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-669c8f4c49a7ef51ac9a53c725097943f67219eb",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Issue #3292: Refactor Slice Utilities to Use Go 1.23 Iterators",
+      "task_tree": "542156dd9ade70878f2aeff9c5c42aadfeae9434",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-669c8f4c49a7ef51ac9a53c725097943f67219eb",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-d21932bd1b2379b0ebca2d19e5d8bae91040268a",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Refactor Playlist Track Management and Smart Playlist Criteria Building",
+      "task_tree": "d5dedd48754d8e978ec768111e394275a621cf0e",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-d21932bd1b2379b0ebca2d19e5d8bae91040268a",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-28389fb05e1523564dfc61fa43ed8eb8a10f938c",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Navidrome export playlist to M3U from command line option",
+      "task_tree": "a7e803532279671a9ee043c8b676b90fca3a4987",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-28389fb05e1523564dfc61fa43ed8eb8a10f938c",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-87d4db7638b37eeb754b217440ab7a372f669205",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Embedded media-file cover art is ignored, so tracks show a placeholder or an unrelated album cover",
+      "task_tree": "da282871e18a79aaf29dd6d5d94746e0d49949e6",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-87d4db7638b37eeb754b217440ab7a372f669205",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-6c6223f2f9db2c8c253e0d40a192e3519c9037d1",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Issue ** Player `MaxBitRate` configuration not overriding transcoding `DefaultBitRate`",
+      "task_tree": "c4b7d7814f3b4f3c29ad490089e9a18dba2910ea",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-6c6223f2f9db2c8c253e0d40a192e3519c9037d1",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-55730514ea59d5f1d0b8e3f8745569c29bdbf7b4",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Manual backups are not supported natively by Navidrome",
+      "task_tree": "65296342accb80984c29d9f41c72e63ec4d982fc",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-55730514ea59d5f1d0b8e3f8745569c29bdbf7b4",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-5e549255201e622c911621a7b770477b1f5a89be",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Albums need multi-genre support",
+      "task_tree": "5a335ee50f77df0094038ccfcd94d78b50d0fc32",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-5e549255201e622c911621a7b770477b1f5a89be",
+      "hard51": false
+    },
+    {
+      "id": "instance_navidrome__navidrome-812dc2090f20ac4f8ac271b6ed95be5889d1a3ca",
+      "split": "formal",
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "title": "Add support for a time offset in streaming and transcoding logic.",
+      "task_tree": "fa703e238d03db1c7016ffec4cb54faf4b87a31f",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-812dc2090f20ac4f8ac271b6ed95be5889d1a3ca",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-1943fa072ec3df5a87e18a23b0916f134c131016-vafb3e8e01b31319c66c4e666b8a3b1d8ba55db24",
+      "split": "calibration",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Handle tab pinned status in AbstractTab",
+      "task_tree": "2e1fa2af05acfb28d8beafea86f31ae3e65b0ecb",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-1943fa072ec3df5a87e18a23b0916f134c131016-vafb3e8e01b31319c66c4e666b8a3b1d8ba55db24",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-3fd8e12949b8feda401930574facf09dd4180bba",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Standardize command naming with consistent cmd- prefix",
+      "task_tree": "fca5354d641d12080dcdf50f83e403c148628bd9",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-3fd8e12949b8feda401930574facf09dd4180bba",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-2dd8966fdcf11972062c540b7a787e4d0de8d372-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Need utility function to convert QColor objects to QSS-compatible color strings",
+      "task_tree": "5f29c82a5cd5876f2d0c24bdf4a38ccd992fdb4d",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-2dd8966fdcf11972062c540b7a787e4d0de8d372-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-99029144b5109bb1b2a53964a7c129e009980cd9-va0fd88aac89cde702ec1ba84877234da33adce8a",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Add a qt_67 dark mode variant for QtWebEngine 6.7+",
+      "task_tree": "c8b654a39944d11344b5a6f36f835851a163eadf",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-99029144b5109bb1b2a53964a7c129e009980cd9-va0fd88aac89cde702ec1ba84877234da33adce8a",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-fea33d607fde83cf505b228238cf365936437a63-v9f8e9d96c85c85a605e382f1510bd08563afc566",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Version gate for suffix workaround ignores runtime Qt",
+      "task_tree": "6d6305ef58a72c78f12582e5a41a15314736d7ca",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-fea33d607fde83cf505b228238cf365936437a63-v9f8e9d96c85c85a605e382f1510bd08563afc566",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-96b997802e942937e81d2b8a32d08f00d3f4bc4e-v5fc38aaf22415ab0b70567368332beee7955b367",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Bug Report: `parse_duration` accepts invalid formats and miscalculates durations",
+      "task_tree": "5597b037bd99869e853cfb2f64ec354c3f37f4d8",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-96b997802e942937e81d2b8a32d08f00d3f4bc4e-v5fc38aaf22415ab0b70567368332beee7955b367",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-fcfa069a06ade76d91bac38127f3235c13d78eb1-v5fc38aaf22415ab0b70567368332beee7955b367",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Add a packed major/minor user-version value object for SQLite.",
+      "task_tree": "401157904084679ff15037dd38b98fa31f695bbf",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-fcfa069a06ade76d91bac38127f3235c13d78eb1-v5fc38aaf22415ab0b70567368332beee7955b367",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-a84ecfb80a00f8ab7e341372560458e3f9cfffa2-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Report empty command input with a dedicated error",
+      "task_tree": "094dacc67e738206d517104459935249e97d7904",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-a84ecfb80a00f8ab7e341372560458e3f9cfffa2-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-233cb1cc48635130e5602549856a6fa4ab4c087f-v35616345bb8052ea303186706cec663146f0f184",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Add `overlay` option for `scrolling.bar` and gate it by platform/Qt",
+      "task_tree": "f2e8d5caebc2e6742d2d956ff14d31f095aa7372",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-233cb1cc48635130e5602549856a6fa4ab4c087f-v35616345bb8052ea303186706cec663146f0f184",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-35168ade46184d7e5b91dfa04ca42fe2abd82717-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "** Inability to identify configuration dependencies in stylesheet templates",
+      "task_tree": "d313937141c89080cab5469eaba9d54bb1ade3d0",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-35168ade46184d7e5b91dfa04ca42fe2abd82717-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+      "hard51": false
+    },
+    {
+      "id": "instance_qutebrowser__qutebrowser-54bcdc1eefa86cc20790973d6997b60c3bba884c-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+      "split": "formal",
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "title": "Fix resource globbing with Python .egg installs",
+      "task_tree": "9062334405b26e36690cb2d463ba76256f2d7444",
+      "image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-54bcdc1eefa86cc20790973d6997b60c3bba884c-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+      "hard51": false
+    }
+  ]
+}

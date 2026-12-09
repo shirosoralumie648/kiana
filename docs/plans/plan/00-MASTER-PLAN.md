@@ -5,6 +5,8 @@
 > 用途：把 24 个工作包编排成 7 个里程碑、可并行的施工轨道、可逐片派发给 codex 的任务与可判定的验收门。
 > 约定：本文只做编排与门禁。每个 WP 的 AC 原文、可抄来源与切片细节以该 WP 文件为准；本文的 AC 编号一律指该文件内的编号。仓库根为 `/home/ctyun/code/kiana`。
 
+> **当前施工顺序以 [ROADMAP.md](../ROADMAP.md) 为准。** 门 A1 解锁阶段 B 动态 Work，门 A2 与门 B 共同解锁 WP21。阶段 B 实施规格见 `WP-D0..D4-*.md`，动态设计裁决与 D7 延期边界见 [00-DYNAMIC-AMENDMENT.md](../design/work-design/00-DYNAMIC-AMENDMENT.md)，研究依据见 [动态 Work 架构调研](../../research/work-dynamic-architecture-survey.md)。下文保留 v1 历史编排。
+
 ---
 
 ## 1. 一页摘要

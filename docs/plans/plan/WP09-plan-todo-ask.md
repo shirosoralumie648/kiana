@@ -62,6 +62,18 @@
 | 桌面端/控制面渲染计划面板 | WP22/WP23/WP21 消费状态即可；WP09 只保证状态与稳定 JSON 可读。 |
 | 破坏性迁移旧会话 | `kiana.plan.state` 是新增 customType；旧 `plan-mode` 条目、旧 settings（无 `planning`）全部保持可读（AC05/AC09/AC32）。 |
 
+## 动态 Work 衔接补丁（2026-11-28）
+
+WP09 是 [阶段 A1](../ROADMAP.md) 的最后一个工作包。门 A1 验收通过后，按 `WP-D0 → WP-D1` 进入动态 Work。
+
+在 `kiana.plan.state` schema v1 的计划步骤记录上增量预留三组字段。字段均为 `Option`，缺省按空处理，现有行为与测试保持兼容。
+
+1. `reads: Option<Vec<String>>` 与 `writes: Option<Vec<String>>` 声明路径或作用域，供 `WP-D1` 的 `AdaptOrch` 直接复用，计算保守宽度并分析读写冲突。
+2. `wait_for: Option<Vec<WaitFor>>` 预留 `Milestone(step_id)` 和 `ArtifactState(path, predicate)` 两类等待条件，供 `WP-D1` 的 `SyncPlan` 构建 wait-for 图并检测死锁。
+3. `policy_ref: Option<String>` 引用步骤级重试、幂等与局部修复策略，供 `WP-D1` 的 `ALAS` `WorkflowIr` 复用。
+
+`GoalContract` 的不可变 `must_not` 与 `IntentEdit` 墓碑归 `WP-D0`。WP09 只保证计划步骤状态可接入后续契约，todo 始终只是计划状态的视图。
+
 ## 现状（证据）
 
 ### 1. plan 模式 = 权限模式的只读别名，没有状态语义

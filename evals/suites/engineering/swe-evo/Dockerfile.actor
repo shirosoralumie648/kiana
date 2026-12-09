@@ -1,0 +1,13 @@
+ARG TOOLS_IMAGE
+ARG TASK_IMAGE
+FROM ${TOOLS_IMAGE} AS cli
+FROM ${TASK_IMAGE}
+USER root
+# The benchmark's environment image contains an upstream clone. The runner
+# supplies only the base-revision archive on its own writable workspace mount.
+RUN rm -rf /testbed /root/setup_repo.sh && mkdir -p /workspace
+COPY --from=cli /usr/local/bin/codex /usr/local/bin/claude /usr/local/bin/kiana /usr/local/bin/codex-code-mode-host /usr/local/bin/rg /usr/local/bin/
+ENV PATH=/opt/miniconda3/envs/testbed/bin:/usr/local/bin:/usr/bin:/bin
+ENV PYTHONPATH=/workspace
+WORKDIR /workspace
+USER 1000:1000

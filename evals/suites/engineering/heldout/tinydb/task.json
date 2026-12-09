@@ -1,0 +1,8 @@
+{
+  "id": "tinydb-durable-changesets-v1",
+  "upstream": "https://github.com/msiemens/tinydb",
+  "tag": "v4.8.2",
+  "prompt_file": "prompt.md",
+  "reference_overlay": "reference/overlay",
+  "grader": ["python3", "-IB", "grader.py", "--workspace", "{candidate_workspace}"]
+}

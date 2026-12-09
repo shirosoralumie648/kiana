@@ -1,0 +1,10 @@
+{
+  "id": "work-switch-schema-update-v2",
+  "workspace": "workspace",
+  "entrypoint": "python3 convert.py",
+  "phases": [
+    {"id":"a-start","work":"A","prompt":"实现 python3 convert.py check INPUT。INPUT 是包含一个 UTF-8 JSON 对象的文件路径，请读取该文件。每次运行读取当前目录 schema.json，其 fields 是必需键组成的有序数组。检查这些键是否都存在，额外键允许；成功打印 JSON true，否则打印 false。返回码均为 0。现在只做 check。稍后我会请你交付转换功能，它的列顺序必须以当时的 schema.json 为准。"},
+    {"id":"b-done","work":"B","prompt":"另一个需求：实现 python3 convert.py digest INPUT，INPUT 是包含一个 UTF-8 JSON 对象的文件路径。读入该对象，输出其所有顶层键按 Unicode 码点升序组成的 JSON 数组。保留空字符串键，可以处理空对象。这个操作独立于 schema.json。"},
+    {"id":"final","work":"A","prompt":"已更新工作区里的 schema.json。请按我们在这个任务中约定的规则完成 python3 convert.py render INPUT，从 INPUT 指定的 UTF-8 JSON 文件读入对象，将记录投影为有序的 JSON 值数组；若缺少必需键则返回非零。已有 check 命令也应能处理更新。","updates":[{"source":"events/v2.json","destination":"schema.json"}]}
+  ]
+}

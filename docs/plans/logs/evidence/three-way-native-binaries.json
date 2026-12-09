@@ -1,0 +1,13 @@
+{
+  "native_image": "sha256:a65a82addfe04a95aa0b6c75197c3d517b77356a1a3c46c9b8a547308a38b648",
+  "formal_switch_manifest": "/data/kiana-evals/runs/work-switch-formal-high-dec01-a/plan.json",
+  "formal_switch_manifest_sha256": "0a56186a4eb795f2078d86566313faeab40a26061b59a44df8f8943495a343b6",
+  "image_label_revision": null,
+  "binary_sha256": {
+    "/usr/local/bin/kiana": "5831252c38bbb261a8b1a7160a6157f8ba3914d3a0a59da0ec51403754402290",
+    "/usr/local/bin/codex": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d",
+    "/usr/local/bin/claude": "a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026",
+    "/usr/local/bin/codex-code-mode-host": "1800682c85429ff546b23a1aa96b5c1405fe74ac6743690d89d6dc5cfaf3b4f1"
+  },
+  "inspection": "Docker --pull=never --network none --read-only, /usr/bin/sha256sum"
+}

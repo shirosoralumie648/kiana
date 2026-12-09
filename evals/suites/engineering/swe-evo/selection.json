@@ -1,0 +1,16 @@
+{
+  "source": "https://github.com/SWE-EVO/SWE-EVO",
+  "revision": "9b83d5af943ba7a17567336f5b18239f73960219",
+  "split": "test",
+  "instances": [
+    "scikit-learn__scikit-learn_0.21.1_0.21.2",
+    "pydantic__pydantic_v2.7.0_v2.7.1"
+  ],
+  "selection_reason": "Two release-level multi-change engineering tasks from different mature repositories, covering numerical correctness and data validation/compatibility. Selected before running any product. Retain original benchmark grading separately from additional acceptance.",
+  "reserve_instances": [
+    "conan-io__conan_2.0.14_2.0.15"
+  ],
+  "reserve_reason": "The scikit-learn reference missed 25 required regression IDs. The first reserve, Conan, passed 72 changed tests with its gold patch but missed nine required regression IDs. Both remain recorded as excluded.",
+  "next_reserve_instances": ["iterative__dvc_3.12.0_3.13.0", "dask__dask_2023.6.0_2023.6.1"],
+  "next_reserve_reason": "Ordered before any product ran on either instance. DVC combines configuration modules, fetch behavior and dependency compatibility. Dask spans DataFrame, graph generation and groupby semantics. Admit only after official gold resolves and noop fails."
+}

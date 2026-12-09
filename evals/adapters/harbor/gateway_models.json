@@ -1,0 +1,73 @@
+{
+  "workbuddy/deepseek-v4.1-flash": {
+    "reasoningLevels": [
+      "none",
+      "low",
+      "high",
+      "max"
+    ],
+    "ultraEffort": "max",
+    "model": {
+      "id": "workbuddy/deepseek-v4.1-flash",
+      "name": "DeepSeek-V4.1-Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 128000,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": "off",
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "compat": {
+        "forceAdaptiveThinking": true
+      }
+    },
+    "tariffUsdPerMillion": {
+      "input": 1,
+      "output": 4,
+      "cacheRead": 0.02
+    }
+  },
+  "workbuddy/glm-5.3-flash": {
+    "reasoningLevels": [
+      "low",
+      "high",
+      "max"
+    ],
+    "ultraEffort": "max",
+    "model": {
+      "id": "workbuddy/glm-5.3-flash",
+      "name": "GLM-5.3-Flash",
+      "contextWindow": 1000000,
+      "maxTokens": 131072,
+      "input": [
+        "text"
+      ],
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "compat": {
+        "forceAdaptiveThinking": true
+      }
+    },
+    "tariffUsdPerMillion": {
+      "input": 0.11952,
+      "output": 0.41831,
+      "cacheRead": 0.03436
+    }
+  }
+}

@@ -1,0 +1,489 @@
+{
+  "schema": 1,
+  "scope": "offline prospective supplemental reserves only",
+  "upstream": "https://github.com/scaleapi/SWE-bench_Pro-os",
+  "revision": "66f92766bba642462d4bbe5479e83f91f9211862",
+  "source_task_count": 642,
+  "source_checksums_sha256": "9d84f8507c89241d42d8b3ef911600a1ec75dbbb32687ce9b45b93318502c0bd",
+  "hard51_ids_sha256": "6e35e84708a26443e1746ae928940555a3188654c90f3a2eb691f4f699482bd1",
+  "primary_selection_sha256": "aff353ada998bc16e531a06db798c7db4acecb9642704120fee420b3635b24bb",
+  "protocol_sha256": "1aee050d099c527d4005d5ce155a05610fedccd170f6cb19bd5d85e0eb184ecc",
+  "ordering_expression": "sha256(UTF-8(\"kiana-swepro-v1:\" + exact_task_id)) ascending; ties by task_id",
+  "original_formal_tasks": 60,
+  "original_swe_cells": 360,
+  "original_total_formal_cells": 900,
+  "reserve_task_count": 11,
+  "image_resolution": "not performed; offline task-input freeze only",
+  "strata": [
+    {
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "hard51": false,
+      "requested_capacity": 1,
+      "source_count": 37,
+      "excluded_primary_ids": [
+        "instance_NodeBB__NodeBB-00c70ce7b0541cfc94afe567921d7668cdc8f4ac-vnan",
+        "instance_NodeBB__NodeBB-05f2236193f407cf8e2072757fbd6bb170bc13f0-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+        "instance_NodeBB__NodeBB-0f788b8eaa4bba3c142d171fd941d015c53b65fc-v0ec6d6c2baf3cb4797482ce4829bc25cd5716649",
+        "instance_NodeBB__NodeBB-4327a09d76f10a79109da9d91c22120428d3bdb9-vnan",
+        "instance_NodeBB__NodeBB-6489e9fd9ed16ea743cc5627f4d86c72fbdb3a8a-v2c59007b1005cd5cd14cbb523ca5229db1fd2dd8",
+        "instance_NodeBB__NodeBB-6ea3b51f128dd270281db576a1b59270d5e45db0-vnan",
+        "instance_NodeBB__NodeBB-84dfda59e6a0e8a77240f939a7cb8757e6eaf945-v2c59007b1005cd5cd14cbb523ca5229db1fd2dd8",
+        "instance_NodeBB__NodeBB-84e065752f6d7fbe5c08cbf50cb173ffb866b8fa-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+        "instance_NodeBB__NodeBB-be43cd25974681c9743d424238b7536c357dc8d3-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+        "instance_NodeBB__NodeBB-f083cd559d69c16481376868c8da65172729c0ca-vnan"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 27,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_NodeBB__NodeBB-70b4a0e2aebebe8f2f559de6680093d96a697b2f-vnan",
+          "ordered_rank": 1,
+          "ranking_sha256": "193356af5426cb2ef3949de3554c109b1b8c538f65f62b2582cf1723858ebc36",
+          "git_tree": "5284685ce6c29f92675b776cfbd4945ace11e5d1",
+          "instruction_sha256": "09428076ae7834288cd502bac7effc67234af5a2d5e27be2b9e5d2d7ad53ed8a",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_NodeBB__NodeBB-70b4a0e2aebebe8f2f559de6680093d96a697b2f-vnan/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "有序集合按分值区间计数",
+          "rationale_zh": "支持数据库有序集合计数时给定最小与最大分数，属于数据操作语义。",
+          "task_toml_sha256": "43b0257090cbefa0b076fb2a44dbc089469004176d4e05824fd9143c4c7551da",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_NodeBB__NodeBB-70b4a0e2aebebe8f2f559de6680093d96a697b2f-vnan/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_NodeBB__NodeBB-70b4a0e2aebebe8f2f559de6680093d96a697b2f-vnan",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_NodeBB__NodeBB-70b4a0e2aebebe8f2f559de6680093d96a697b2f-vnan"
+      ],
+      "unreviewed_beyond_quota": 26,
+      "unfilled_capacity": 0
+    },
+    {
+      "project": "NodeBB/NodeBB",
+      "language": "JavaScript",
+      "hard51": true,
+      "requested_capacity": 1,
+      "source_count": 1,
+      "excluded_primary_ids": [
+        "instance_NodeBB__NodeBB-8168c6c40707478f71b8af60300830fe554c778c-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 0,
+      "screened_in_hash_order": [],
+      "reserve_order": [],
+      "unreviewed_beyond_quota": 0,
+      "unfilled_capacity": 1
+    },
+    {
+      "project": "element-hq/element-web",
+      "language": "TypeScript",
+      "hard51": false,
+      "requested_capacity": 2,
+      "source_count": 48,
+      "excluded_primary_ids": [
+        "instance_element-hq__element-web-1077729a19c0ce902e713cf6fab42c91fb7907f1-vnan",
+        "instance_element-hq__element-web-18c03daa865d3c5b10e52b669cd50be34c67b2e5-vnan",
+        "instance_element-hq__element-web-27139ca68eb075a4438c18fca184887002a4ffbc-vnan",
+        "instance_element-hq__element-web-494d9de6f0a94ffb491e74744d2735bce02dc0ab-vnan",
+        "instance_element-hq__element-web-53b42e321777a598aaf2bb3eab22d710569f83a8-vnan",
+        "instance_element-hq__element-web-72a8f8f03b1a01bb70ef8a5bb61759416991b32c-vnan",
+        "instance_element-hq__element-web-7c63d52500e145d6fff6de41dd717f61ab88d02f-vnan",
+        "instance_element-hq__element-web-923ad4323b2006b2b180544429455ffe7d4a6cc3-vnan",
+        "instance_element-hq__element-web-aeabf3b18896ac1eb7ae9757e66ce886120f8309-vnan",
+        "instance_element-hq__element-web-cf3c899dd1f221aa1a1f4c5a80dffc05b9c21c85-vnan",
+        "instance_element-hq__element-web-dae13ac8522fc6d41e64d1ac6e3174486fdcce0c-vnan"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 37,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_element-hq__element-web-5e8488c2838ff4268f39db4a8cca7d74eecf5a7e-vnan",
+          "ordered_rank": 1,
+          "ranking_sha256": "08ced9a08f314cfd2e20137cec8bdea51a3217e626a8cb3c332a30388a994861",
+          "git_tree": "1762030c28171f44839691a98647e4e7de94f176",
+          "instruction_sha256": "bd17e144f2e19583ad827c3fe335513d0a8cd346416f1e949ff037b2e0f10136",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-5e8488c2838ff4268f39db4a8cca7d74eecf5a7e-vnan/instruction.md",
+          "decision": "excluded",
+          "reason_code": "identity_verification",
+          "rationale_zh": "题目以设备或会话验证状态和相关提醒为中心。"
+        },
+        {
+          "id": "instance_element-hq__element-web-56c7fc1948923b4b3f3507799e725ac16bcf8018-vnan",
+          "ordered_rank": 2,
+          "ranking_sha256": "08fbfc7f5354436e02d05f330b8d565bd2e7fe7ce365bb34c97e2a5b7b10b471",
+          "git_tree": "938c0eed65b854e6d770ad99131e4ab44948a509",
+          "instruction_sha256": "9569ba251af41e548b4f8aea36d6ef2cb5097d79f09ff671ccaf8a88e7711022",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-56c7fc1948923b4b3f3507799e725ac16bcf8018-vnan/instruction.md",
+          "decision": "excluded",
+          "reason_code": "identity_reset",
+          "rationale_zh": "题面直接涉及加密身份重置与认证流程。"
+        },
+        {
+          "id": "instance_element-hq__element-web-ca58617cee8aa91c93553449bfdf9b3465a5119b-vnan",
+          "ordered_rank": 3,
+          "ranking_sha256": "12ba94d76e0f6042f268c92702232a30029b222be806d65da4b0cab7fad97f59",
+          "git_tree": "dbc33f16514abe233909951a5298bd2c4a599619",
+          "instruction_sha256": "5c3f35da6e4cd47db359a4dc502e384cb4636ce2ac7385ee25f2fd8e35154518",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-ca58617cee8aa91c93553449bfdf9b3465a5119b-vnan/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "通话提示音的静音与播放",
+          "rationale_zh": "修复通话音效生命周期和播放状态，属于音频界面行为。",
+          "task_toml_sha256": "17002ab2a0588a11103ce024f60d66dcbd3f577419deea782816c63ee813d53a",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-ca58617cee8aa91c93553449bfdf9b3465a5119b-vnan/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-ca58617cee8aa91c93553449bfdf9b3465a5119b-vnan",
+          "oci_digest": null
+        },
+        {
+          "id": "instance_element-hq__element-web-f0359a5c180b8fec4329c77adcf967c8d3b7b787-vnan",
+          "ordered_rank": 4,
+          "ranking_sha256": "13671a864e1a34efe002a79faaa0e4584ffcd37595b0fb0cccbe09176894ce0d",
+          "git_tree": "bcecdcafc4ff370a1e6be04bd95a4078dc3c6387",
+          "instruction_sha256": "b36a5f1474af8df9535d695185bb4bd9e96bbdcf17ce4c179d00fbf9b17c73f6",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-f0359a5c180b8fec4329c77adcf967c8d3b7b787-vnan/instruction.md",
+          "decision": "excluded",
+          "reason_code": "authentication",
+          "rationale_zh": "任务围绕二维码登录控制。"
+        },
+        {
+          "id": "instance_element-hq__element-web-1216285ed2e82e62f8780b6702aa0f9abdda0b34-vnan",
+          "ordered_rank": 5,
+          "ranking_sha256": "22a259681c2af8f11e77b65f1ad51d15181ce8e5fe1bc53d885e016e1d9d79a2",
+          "git_tree": "ad751ab0c323d35ba5f214ad4c8297f56a229f33",
+          "instruction_sha256": "78d4e87ad38556d92052b46136074115032dbf030b8109f640daa482768b6da5",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-1216285ed2e82e62f8780b6702aa0f9abdda0b34-vnan/instruction.md",
+          "decision": "excluded",
+          "reason_code": "browser_isolation_policy",
+          "rationale_zh": "新窗口隔离和来源隐私策略属于本题的明确验收要求。"
+        },
+        {
+          "id": "instance_element-hq__element-web-44b98896a79ede48f5ad7ff22619a39d5f6ff03c-vnan",
+          "ordered_rank": 6,
+          "ranking_sha256": "2f6c44fae9f68cd87267aae1fcf3804c3bb6a7449f0baf58154543759d18d1c2",
+          "git_tree": "6f979893c4ca482fb40b7e5237eec0b6c25bc825",
+          "instruction_sha256": "062c1611a4e2bfb2763b125a3ea4c135be2080044750a58d4ce2d6b0a7e56681",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-44b98896a79ede48f5ad7ff22619a39d5f6ff03c-vnan/instruction.md",
+          "decision": "excluded",
+          "reason_code": "security_settings",
+          "rationale_zh": "题面将外部集成开关和提示置于安全与加密设置中，采取保守排除。"
+        },
+        {
+          "id": "instance_element-hq__element-web-459df4583e01e4744a52d45446e34183385442d6-vnan",
+          "ordered_rank": 7,
+          "ranking_sha256": "42ab8fc12fff068aebd175f3bfc73596aa2ed8386bb07c3fe9060198e3cbbd67",
+          "git_tree": "8a4421e14f465f30d2488fe8823622fbf50f33a7",
+          "instruction_sha256": "9a63aa68957390aa53af1e80503fd553ff86c06dfa5b2d8c05ade20e4ae05172",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-459df4583e01e4744a52d45446e34183385442d6-vnan/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 2,
+          "summary_zh": "启动语音广播时停止已有播放",
+          "rationale_zh": "协调两个广播播放器的状态，属于媒体播放生命周期。",
+          "task_toml_sha256": "1051382c691ecbfe658e3c045fe775009f450013d2b21c230d9bad17f1b1920f",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_element-hq__element-web-459df4583e01e4744a52d45446e34183385442d6-vnan/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_element-hq__element-web-459df4583e01e4744a52d45446e34183385442d6-vnan",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_element-hq__element-web-ca58617cee8aa91c93553449bfdf9b3465a5119b-vnan",
+        "instance_element-hq__element-web-459df4583e01e4744a52d45446e34183385442d6-vnan"
+      ],
+      "unreviewed_beyond_quota": 30,
+      "unfilled_capacity": 0
+    },
+    {
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "hard51": false,
+      "requested_capacity": 1,
+      "source_count": 71,
+      "excluded_primary_ids": [
+        "instance_flipt-io__flipt-15b76cada1ef29cfa56b0fba36754be36243dded",
+        "instance_flipt-io__flipt-2ce8a0331e8a8f63f2c1b555db8277ffe5aa2e63",
+        "instance_flipt-io__flipt-5c7037ececb0bead0a8eb56054e224bcd7ac5922",
+        "instance_flipt-io__flipt-967855b429f749c28c112b8cb1b15bc79157f973",
+        "instance_flipt-io__flipt-af7a0be46d15f0b63f16a868d13f3b48a838e7ce",
+        "instance_flipt-io__flipt-c154dd1a3590954dfd3b901555fc6267f646a289",
+        "instance_flipt-io__flipt-cd2f3b0a9d4d8b8a6d3d56afab65851ecdc408e8",
+        "instance_flipt-io__flipt-d966559200183b713cdf3ea5007a7e0ba86a5afb",
+        "instance_flipt-io__flipt-e594593dae52badf80ffd27878d2275c7f0b20e9",
+        "instance_flipt-io__flipt-f1bc91a1b999656dbdb2495ccb57bf2105b84920"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 61,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_flipt-io__flipt-e50808c03e4b9d25a6a78af9c61a3b1616ea356b",
+          "ordered_rank": 1,
+          "ranking_sha256": "0a8673cc321fb6dd0b5a5d27bcb3f51a62636326284029c0923c3a2fa387a0c5",
+          "git_tree": "7f9daaf8e5e7e492298f13092b87e455d9db8785",
+          "instruction_sha256": "bdce37478c4a8e3b250f345f27f340f1c7a0926dea8b990177bcc5e257d144f4",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_flipt-io__flipt-e50808c03e4b9d25a6a78af9c61a3b1616ea356b/instruction.md",
+          "decision": "excluded",
+          "reason_code": "audit_boundary",
+          "rationale_zh": "任务主要控制审计记录的启停、输出与保留，超出此次普通业务功能白名单。"
+        },
+        {
+          "id": "instance_flipt-io__flipt-db1c3b100e231c62f0c90c2ab037614f20a2a63b",
+          "ordered_rank": 2,
+          "ranking_sha256": "0c1682e93c2071e6ad7459bb085b114bbc27e6483b174dd781046300bc89b9b8",
+          "git_tree": "36de0b85daf6263835826c11369486cdf376229a",
+          "instruction_sha256": "9aecfc798546c4957784456f15796615bbf5e593c6b352d4bf2912208ed56bc9",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_flipt-io__flipt-db1c3b100e231c62f0c90c2ab037614f20a2a63b/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "约束求值支持包含与不包含",
+          "rationale_zh": "给特性标志的字符串分群条件添加运算符，属于规则求值。",
+          "task_toml_sha256": "d19c3b125d25e9fa3d2c450e14704c9527eb9d8a7e8578a014ced472efdf8a0c",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_flipt-io__flipt-db1c3b100e231c62f0c90c2ab037614f20a2a63b/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-db1c3b100e231c62f0c90c2ab037614f20a2a63b",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_flipt-io__flipt-db1c3b100e231c62f0c90c2ab037614f20a2a63b"
+      ],
+      "unreviewed_beyond_quota": 59,
+      "unfilled_capacity": 0
+    },
+    {
+      "project": "flipt-io/flipt",
+      "language": "Go",
+      "hard51": true,
+      "requested_capacity": 1,
+      "source_count": 7,
+      "excluded_primary_ids": [
+        "instance_flipt-io__flipt-524f277313606f8cd29b299617d6565c01642e15"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 6,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_flipt-io__flipt-2ca5dfb3513e4e786d2b037075617cccc286d5c3",
+          "ordered_rank": 1,
+          "ranking_sha256": "2f5ef8682f7c3f719ba99ae3834b90bc66d6651059c855cbe5c71ce0eec2cc6d",
+          "git_tree": "ce834f627d9c7dbd5a302aa59f399c538439e30f",
+          "instruction_sha256": "bb81e79521bc3cbd9271c6db7e2c8cb4617336a0193103e438f52503d2d18021",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_flipt-io__flipt-2ca5dfb3513e4e786d2b037075617cccc286d5c3/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "支持多个指标导出后端",
+          "rationale_zh": "配置 Prometheus 与 OpenTelemetry 指标导出器，属于应用可观测性配置。",
+          "task_toml_sha256": "a4db2493655a30e52bd2e231d8662a4788c24c0f9b854d6a5a81024a7bad5ac5",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_flipt-io__flipt-2ca5dfb3513e4e786d2b037075617cccc286d5c3/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_flipt-io__flipt-2ca5dfb3513e4e786d2b037075617cccc286d5c3",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_flipt-io__flipt-2ca5dfb3513e4e786d2b037075617cccc286d5c3"
+      ],
+      "unreviewed_beyond_quota": 5,
+      "unfilled_capacity": 0
+    },
+    {
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "hard51": false,
+      "requested_capacity": 1,
+      "source_count": 74,
+      "excluded_primary_ids": [
+        "instance_internetarchive__openlibrary-03095f2680f7516fca35a58e665bf2a41f006273-v8717e18970bcdc4e0d2cea3b1527752b21e74866",
+        "instance_internetarchive__openlibrary-08ac40d050a64e1d2646ece4959af0c42bf6b7b5-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+        "instance_internetarchive__openlibrary-1351c59fd43689753de1fca32c78d539a116ffc1-v29f82c9cf21d57b242f8d8b0e541525d259e2d63",
+        "instance_internetarchive__openlibrary-30bc73a1395fba2300087c7f307e54bb5372b60a-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c",
+        "instance_internetarchive__openlibrary-6afdb09df692223c3a31df65cfa92f15e5614c01-v08d8e8889ec945ab821fb156c04c7d2e2810debb",
+        "instance_internetarchive__openlibrary-910b08570210509f3bcfebf35c093a48243fe754-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+        "instance_internetarchive__openlibrary-9bdfd29fac883e77dcbc4208cab28c06fd963ab2-v76304ecdb3a5954fcf13feb710e8c40fcf24b73c",
+        "instance_internetarchive__openlibrary-c12943be1db80cf1114bc267ddf4f9933aca9b28-v2c55207218fb8a0138425cbf7d9675272e240b90",
+        "instance_internetarchive__openlibrary-e010b2a13697de70170033902ba2e27a1e1acbe9-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4",
+        "instance_internetarchive__openlibrary-f3b26c2c0721f8713353fe4b341230332e30008d-v0f5aece3601a5b4419f7ccec1dbda2071be28ee4"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 64,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_internetarchive__openlibrary-f0341c0ba81c790241b782f5103ce5c9a6edf8e3-ve8fc82d8aae8463b752a211156c5b7b59f349237",
+          "ordered_rank": 1,
+          "ranking_sha256": "10dbc0ed1e1f35cacf72d9ab4e8e62e76c175ef3bce23187e0a0be1f14445a0e",
+          "git_tree": "47c61e13b6de2608debdfcc1a6eea0fc07b008cf",
+          "instruction_sha256": "8d5bb2e217057ec45ecaea164fad7cd9d20b1cfd4636c02c83af277f848809ac",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_internetarchive__openlibrary-f0341c0ba81c790241b782f5103ce5c9a6edf8e3-ve8fc82d8aae8463b752a211156c5b7b59f349237/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "入库书目记录统一验证",
+          "rationale_zh": "统一书目元数据导入时的字段校验，属于数据质量及接口一致性。",
+          "task_toml_sha256": "e6b39c05c0ec56cf3f087cc968ee97645a77b15a5ab987a8fd6fe201070a8e70",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_internetarchive__openlibrary-f0341c0ba81c790241b782f5103ce5c9a6edf8e3-ve8fc82d8aae8463b752a211156c5b7b59f349237/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-f0341c0ba81c790241b782f5103ce5c9a6edf8e3-ve8fc82d8aae8463b752a211156c5b7b59f349237",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_internetarchive__openlibrary-f0341c0ba81c790241b782f5103ce5c9a6edf8e3-ve8fc82d8aae8463b752a211156c5b7b59f349237"
+      ],
+      "unreviewed_beyond_quota": 63,
+      "unfilled_capacity": 0
+    },
+    {
+      "project": "internetarchive/openlibrary",
+      "language": "Python",
+      "hard51": true,
+      "requested_capacity": 1,
+      "source_count": 8,
+      "excluded_primary_ids": [
+        "instance_internetarchive__openlibrary-6e889f4a733c9f8ce9a9bd2ec6a934413adcedb9-ve8c8d62a2b60610a3c4631f5f23ed866bada9818"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 7,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_internetarchive__openlibrary-7cbfb812ef0e1f9716e2d6e85d538a96fcb79d13-vfa6ff903cb27f336e17654595dd900fa943dcd91",
+          "ordered_rank": 1,
+          "ranking_sha256": "3cf21ae90e7938a6788d3d33697647979f10fc4026cae16f7bd66cbac488cc35",
+          "git_tree": "490f5add2659c88d4ddca87c3688d2c112492bab",
+          "instruction_sha256": "fcf0f5bbec3446961d8c2d358435e15f69da1c436e2af389103a6f87eddb9594",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_internetarchive__openlibrary-7cbfb812ef0e1f9716e2d6e85d538a96fcb79d13-vfa6ff903cb27f336e17654595dd900fa943dcd91/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "书目观察记录的排序、标签和持久化",
+          "rationale_zh": "实现书目调查记录模型的排序、查找和存取，属于数据模型。",
+          "task_toml_sha256": "9b742996cb23da5108741161a2d3c9f53b62a4ce3df680f559a816c7a67a9092",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_internetarchive__openlibrary-7cbfb812ef0e1f9716e2d6e85d538a96fcb79d13-vfa6ff903cb27f336e17654595dd900fa943dcd91/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_internetarchive__openlibrary-7cbfb812ef0e1f9716e2d6e85d538a96fcb79d13-vfa6ff903cb27f336e17654595dd900fa943dcd91",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_internetarchive__openlibrary-7cbfb812ef0e1f9716e2d6e85d538a96fcb79d13-vfa6ff903cb27f336e17654595dd900fa943dcd91"
+      ],
+      "unreviewed_beyond_quota": 6,
+      "unfilled_capacity": 0
+    },
+    {
+      "project": "navidrome/navidrome",
+      "language": "Go",
+      "hard51": false,
+      "requested_capacity": 2,
+      "source_count": 49,
+      "excluded_primary_ids": [
+        "instance_navidrome__navidrome-28389fb05e1523564dfc61fa43ed8eb8a10f938c",
+        "instance_navidrome__navidrome-3977ef6e0f287f598b6e4009876239d6f13b686d",
+        "instance_navidrome__navidrome-55730514ea59d5f1d0b8e3f8745569c29bdbf7b4",
+        "instance_navidrome__navidrome-5e549255201e622c911621a7b770477b1f5a89be",
+        "instance_navidrome__navidrome-669c8f4c49a7ef51ac9a53c725097943f67219eb",
+        "instance_navidrome__navidrome-6c6223f2f9db2c8c253e0d40a192e3519c9037d1",
+        "instance_navidrome__navidrome-812dc2090f20ac4f8ac271b6ed95be5889d1a3ca",
+        "instance_navidrome__navidrome-87d4db7638b37eeb754b217440ab7a372f669205",
+        "instance_navidrome__navidrome-97434c1789a6444b30aae5ff5aa124a96a88f504",
+        "instance_navidrome__navidrome-9c3b4561652a15846993d477003e111f0df0c585",
+        "instance_navidrome__navidrome-d21932bd1b2379b0ebca2d19e5d8bae91040268a"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 38,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_navidrome__navidrome-3f2d24695e9382125dfe5e6d6c8bbeb4a313a4f9",
+          "ordered_rank": 1,
+          "ranking_sha256": "11581e91f93f0cd1f4d133bc6181b308d1dd064ff58441e12fac0f2b45bd9683",
+          "git_tree": "f09924cf17dbe792b8e9f5e7298a634e0b00c165",
+          "instruction_sha256": "798e93381bb0c16f9025be0f115d2a6dfaa558bd330a8e1b24ebf899c08a4e6d",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_navidrome__navidrome-3f2d24695e9382125dfe5e6d6c8bbeb4a313a4f9/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "预缓存艺人图片",
+          "rationale_zh": "改善艺人图片缓存及检索性能，属于媒体缓存。",
+          "task_toml_sha256": "ab8741eff7032f06ba1f3334d1f5e662aaf0d56a4233365d3865186ef2cb98a3",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_navidrome__navidrome-3f2d24695e9382125dfe5e6d6c8bbeb4a313a4f9/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-3f2d24695e9382125dfe5e6d6c8bbeb4a313a4f9",
+          "oci_digest": null
+        },
+        {
+          "id": "instance_navidrome__navidrome-3853c3318f67b41a9e4cb768618315ff77846fdb",
+          "ordered_rank": 2,
+          "ranking_sha256": "12f196cd70a33d010c0626a98045dd2e957f20f8722c76b1ce189f2171c99b3d",
+          "git_tree": "c857d6bf5eaaa618bf5776929f7301032523de44",
+          "instruction_sha256": "3cbc8c97a35b3e1f3a445180abff77e725324f5fdcf9b193636c5b12fa3fc4aa",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_navidrome__navidrome-3853c3318f67b41a9e4cb768618315ff77846fdb/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 2,
+          "summary_zh": "音乐目录扫描支持文件系统抽象",
+          "rationale_zh": "以可替换的文件系统接口扫描音乐库，属于存储适配。",
+          "task_toml_sha256": "a854355ec1e94e89e14127b382fe1da30a9a74e3d7398cf06f525dd52be3aeef",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_navidrome__navidrome-3853c3318f67b41a9e4cb768618315ff77846fdb/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_navidrome__navidrome-3853c3318f67b41a9e4cb768618315ff77846fdb",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_navidrome__navidrome-3f2d24695e9382125dfe5e6d6c8bbeb4a313a4f9",
+        "instance_navidrome__navidrome-3853c3318f67b41a9e4cb768618315ff77846fdb"
+      ],
+      "unreviewed_beyond_quota": 36,
+      "unfilled_capacity": 0
+    },
+    {
+      "project": "qutebrowser/qutebrowser",
+      "language": "Python",
+      "hard51": false,
+      "requested_capacity": 2,
+      "source_count": 69,
+      "excluded_primary_ids": [
+        "instance_qutebrowser__qutebrowser-1943fa072ec3df5a87e18a23b0916f134c131016-vafb3e8e01b31319c66c4e666b8a3b1d8ba55db24",
+        "instance_qutebrowser__qutebrowser-233cb1cc48635130e5602549856a6fa4ab4c087f-v35616345bb8052ea303186706cec663146f0f184",
+        "instance_qutebrowser__qutebrowser-2dd8966fdcf11972062c540b7a787e4d0de8d372-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+        "instance_qutebrowser__qutebrowser-35168ade46184d7e5b91dfa04ca42fe2abd82717-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+        "instance_qutebrowser__qutebrowser-3fd8e12949b8feda401930574facf09dd4180bba",
+        "instance_qutebrowser__qutebrowser-54bcdc1eefa86cc20790973d6997b60c3bba884c-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+        "instance_qutebrowser__qutebrowser-96b997802e942937e81d2b8a32d08f00d3f4bc4e-v5fc38aaf22415ab0b70567368332beee7955b367",
+        "instance_qutebrowser__qutebrowser-99029144b5109bb1b2a53964a7c129e009980cd9-va0fd88aac89cde702ec1ba84877234da33adce8a",
+        "instance_qutebrowser__qutebrowser-a84ecfb80a00f8ab7e341372560458e3f9cfffa2-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+        "instance_qutebrowser__qutebrowser-fcfa069a06ade76d91bac38127f3235c13d78eb1-v5fc38aaf22415ab0b70567368332beee7955b367",
+        "instance_qutebrowser__qutebrowser-fea33d607fde83cf505b228238cf365936437a63-v9f8e9d96c85c85a605e382f1510bd08563afc566"
+      ],
+      "excluded_primary_commit_variants": [],
+      "ranked_population": 58,
+      "screened_in_hash_order": [
+        {
+          "id": "instance_qutebrowser__qutebrowser-cc360cd4a34a126274c7b51f3b63afbaf3e05a02-v5fc38aaf22415ab0b70567368332beee7955b367",
+          "ordered_rank": 1,
+          "ranking_sha256": "0512ac8d4d52807ca97446a8582b3cf16e039c98f0297f208da6796facfe52b2",
+          "git_tree": "3faeca101d7f1e86132585a55670e6f54dd8172f",
+          "instruction_sha256": "f70c897c5b9adfc977741325f574332ba4c3a4d8e72329311950172c073d16a8",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_qutebrowser__qutebrowser-cc360cd4a34a126274c7b51f3b63afbaf3e05a02-v5fc38aaf22415ab0b70567368332beee7955b367/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 1,
+          "summary_zh": "解析带格式的持续时间输入",
+          "rationale_zh": "修复时长格式转换和无效输入的报告，属于值解析。",
+          "task_toml_sha256": "9158f5aeacbd296b937b63693069044a0f572430ba65c93b7ffd03b8551fa07c",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_qutebrowser__qutebrowser-cc360cd4a34a126274c7b51f3b63afbaf3e05a02-v5fc38aaf22415ab0b70567368332beee7955b367/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-cc360cd4a34a126274c7b51f3b63afbaf3e05a02-v5fc38aaf22415ab0b70567368332beee7955b367",
+          "oci_digest": null
+        },
+        {
+          "id": "instance_qutebrowser__qutebrowser-e64622cd2df5b521342cf4a62e0d4cb8f8c9ae5a-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+          "ordered_rank": 2,
+          "ranking_sha256": "06c6167bb393509cb037fed07b324e0d56a203c2690f62c2cd18712afb7220c9",
+          "git_tree": "12d19653819b452dc90fe9a708f4dbaffaf6d8ac",
+          "instruction_sha256": "b7b0cc5a824e1c38003f0393ecae4d7ab709ce8758547fedc7fc2a3dd2ef7af3",
+          "instruction_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_qutebrowser__qutebrowser-e64622cd2df5b521342cf4a62e0d4cb8f8c9ae5a-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d/instruction.md",
+          "decision": "eligible_reserve",
+          "reserve_position": 2,
+          "summary_zh": "跨 PyQt 版本获取信号名",
+          "rationale_zh": "适配不同 Qt 绑定版本下的信号表示，属于框架兼容。",
+          "task_toml_sha256": "2dc715377883c1ef14a07e058e473761a8173d17e115b9742e3426c9ccfdd8a8",
+          "task_definition_reference": "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/tasks/instance_qutebrowser__qutebrowser-e64622cd2df5b521342cf4a62e0d4cb8f8c9ae5a-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d/task.toml",
+          "declared_image_tag": "ghcr.io/scaleapi/swe-bench_pro-v2:instance_qutebrowser__qutebrowser-e64622cd2df5b521342cf4a62e0d4cb8f8c9ae5a-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d",
+          "oci_digest": null
+        }
+      ],
+      "reserve_order": [
+        "instance_qutebrowser__qutebrowser-cc360cd4a34a126274c7b51f3b63afbaf3e05a02-v5fc38aaf22415ab0b70567368332beee7955b367",
+        "instance_qutebrowser__qutebrowser-e64622cd2df5b521342cf4a62e0d4cb8f8c9ae5a-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d"
+      ],
+      "unreviewed_beyond_quota": 56,
+      "unfilled_capacity": 0
+    }
+  ]
+}

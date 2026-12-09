@@ -7,19 +7,33 @@
 
 ## 1. 系统形状
 
-Kiana 是一个终端编程代理：用户给出任务，代理循环调用大模型，模型返回文本或工具调用，
-代理执行工具并把结果回灌给模型，直到任务结束。系统还必须负责：
+Kiana 是以 Work 为中心的编程代理平台。用户从终端、桌面或外部客户端交付任务。代理循环调用
+模型，执行模型请求的工具并把结果带回下一轮。会话承载交互与当前焦点，Work 有自己的标识、
+运行记录、提交和验收。同一会话可以切换 Work。
 
 - 多厂商模型协议（Anthropic、OpenAI、Google、Bedrock、兼容端点……）；
 - 工具（读写文件、搜索、执行命令、MCP、代码沙箱）；
 - 会话持久化、上下文压缩、导出；
-- 交互式 TUI、非交互 print、JSONL、RPC 四种前端；
+- 交互式 TUI、Desktop IDE，以及 print、JSONL、RPC、ACP 等客户端入口；
 - 用户扩展（TS/JS 插件）与内建扩展；
 - 远端执行环境与可恢复的长任务（durable）；
 - 配置、认证、模型目录、信任决策、遥测。
 
-这些职责被拆成 32 个 crate，按依赖方向分层。核心原则是：
-**下层只提供机制，上层决定策略；跨 crate 的契约集中在少数“权威 crate”里。**
+根 workspace 的 28 个 crate 按依赖方向分层。`desktop/` 是独立的 Tauri 2 + SolidJS 工作区。
+SolidJS `LiveWorkbench` 经本地 HTTP sidecar 读取和更新会话与 Work。TUI、daemon 与宿主 v3
+控制面共用 `kiana-session::WorkEngine` 处理 Work 操作、集群、工作流和角色授权书。
+
+### 七项原生能力
+
+| 能力 | 实现入口 |
+|---|---|
+| TS/JS 扩展 | `kiana-ext-api` 定义工具、命令与事件接口，`kiana-extensions` 负责加载与 QuickJS 桥接。 |
+| WASM PTC | `kiana-codemode` 运行 WASM 中的 QuickJS 脚本，模型可用一段脚本批量调用经宿主桥开放的工具。 |
+| 三语言无头 SDK | Rust、TypeScript、Python 复用 `kiana-protocol` 的 `stream-json` 控制协议。宿主在初始化时声明工具，并响应 `call_host_tool`。 |
+| ACP | `kiana --acp` 和 `kiana-host --protocol acp` 使用 `kiana-server` 会话适配器服务 ACP 客户端。 |
+| SSH `--remote` | CLI 用 `kiana-tools::remote` 连接 SSH，在目标机启动 `kiana-env` 处理工作区文件和 shell 工具请求。 |
+| Cloud Mesh Sync | `kiana-protocol::mesh_sync` 定义共享策略、连接帧、relay 帧和状态。CLI 连接入口使用 `kiana-server::mesh_client`，Rust SDK 与桌面桥接复用协议类型。 |
+| 工具授权与上游网关 | `kiana-policy` 执行可配置的 Cedar 策略和 OAP 工具护照检查。模型传输用 `kiana-ai::api::upstream_gateway::UpstreamGatewayPool` 选择端点及判断故障转移。 |
 
 ---
 
@@ -27,42 +41,42 @@ Kiana 是一个终端编程代理：用户给出任务，代理循环调用大�
 
 ```text
 L14  kiana-evals
-L13  kiana-coding-agent                  CLI / 启动编排 / SDK 导出
-L12  kiana-interactive  kiana-rpc-print  四种前端中的两种
-L11  kiana-session                       组装可运行的 AgentSession
-L10  kiana-builtin-extensions  kiana-resources
-L9   kiana-extensions                    扩展加载器 + JS 宿主
-L8   kiana-export  kiana-tools
-L7   kiana-ext-api  kiana-ui-kit
-L6   kiana-theme  kiana-hooks  kiana-memory
-L5   kiana-compaction  kiana-config
-L4   kiana-session-core  kiana-permissions
-L3   kiana-core  kiana-env-client
-L2   kiana-agent-core  kiana-durable
-L1   kiana-ai  kiana-chord  kiana-codemode  kiana-mcp  kiana-tui
-L0   kiana-json  kiana-env  kiana-sandbox  kiana-telemetry
+L13  kiana-coding-agent  kiana-host
+L12  kiana-interactive  kiana-server
+L11  kiana-session  组装可运行的 AgentSession
+L10  kiana-resources
+L9   kiana-extensions  扩展运行时与内建扩展
+L8   kiana-tools
+L7   kiana-desktop-core  kiana-ext-api
+L6   kiana-config
+L5   kiana-policy  kiana-session-core  kiana-tui
+L4   kiana-core
+L3   kiana-agent-core
+L2   kiana-ai  kiana-sdk
+L1   kiana-codemode  kiana-env  kiana-lsp  kiana-mcp  kiana-memory  kiana-protocol  kiana-telemetry
+L0   kiana-json  kiana-sandbox
 ```
 
-依赖只能向下。每一条边都有实际用途，不允许“顺手加依赖”。完整的边表见仓库根
-`ARCHITECTURE.md` §2.2。
+上图按当前 `Cargo.toml` 中常规的 workspace 依赖最长路径分层。依赖只能向下。
+每一条边都有实际用途，不允许“顺手加依赖”。完整的边表见仓库根 `ARCHITECTURE.md` §2.2。
 
-> 校验记录（2026-11-07）：扫描 32 个 crate 的 `Cargo.toml` 依赖键，按上表分层
+> 2026-11-07 历史校验记录：扫描当时 32 个 crate 的 `Cargo.toml` 依赖键，按当时分层检查
 > **没有**一条边指向更高的层。该统计包含 dev/build 依赖，因此比运行期依赖图更严格。
 
 几个容易困惑的点：
 
 - **`kiana-core` 不在最底层**。它包含路径、配置、子进程、Git、HTTP dispatcher 等
-  基础设施，但其中一些实现依赖 `kiana-tui` 的公开 trait 和 `kiana-agent-core` 的类型，
-  因此位于 L3。
+  基础设施，并复用 `kiana-ai` 和 `kiana-agent-core` 的类型，因此位于 L4。
 - **`kiana-ext-api` 位于中层**，因为它定义的扩展 API 类型需要引用消息、配置、主题等
   下层的类型；`kiana-extensions` 才是运行时。
-- **`kiana-durable` 不依赖 `kiana-agent-core`**。durable 有自己的任务/工具抽象；
-  若两者形状需要共享，应上移到 durable 自己的类型，而不是反向依赖。
-- **`kiana-env` 是独立二进制**，零 workspace 依赖，可以被单独部署到远端机器。
-- **`kiana-hooks` 与 `kiana-memory` 是新增 crate**：前者把 hooks 配置变成可执行
-  handler（只依赖 `kiana-json`，位于 `kiana-config` 与 `kiana-ext-api` 之间），后者负责
-  跨会话记忆的存储、召回与整合（当前零 workspace 依赖，被 `kiana-session` 使用）。
+- **`kiana-core::storage`** 提供会话和 Work 使用的文档事务、工作流检查点，以及 cron 的 JSON 记录存储。
+- **`kiana-env` 是独立二进制**，通过 `kiana-json` 编码帧，可以被单独部署到远端机器。
+- **`kiana-policy` 与 `kiana-memory`** 分别负责权限审批和 hooks 派发，以及跨会话记忆的存储、
+  召回和整合。`kiana-memory` 的常规 workspace 依赖是 `kiana-json`，由 `kiana-session` 调用。
   两者都没有 TS 侧的独立包，模块规范见 `docs/history/porting/plan.md` §五。
+- **`kiana-desktop-core`** 提供 HTTP sidecar 监管、兼容的 stdio 控制面客户端和桌面状态持久化。
+  `kiana-host` 支持本地 HTTP、WP21 v3 stdio 与 ACP，依赖闭包不包含 `kiana-tui`、
+  `kiana-interactive` 或 `kiana-coding-agent`。
 
 ---
 
@@ -70,17 +84,14 @@ L0   kiana-json  kiana-env  kiana-sandbox  kiana-telemetry
 
 ### 3.1 单线程 + LocalSet
 
-主程序（`crates/kiana-coding-agent/src/main.rs`）做三件事：
-
-1. 安装主题 JSON 校验器（TS 在模块加载期完成，Rust 没有等价的钩子）；
-2. 创建 **current-thread** tokio 运行时；
-3. 在 `LocalSet` 上创建 `ExtensionHost`，再调用 `kiana_coding_agent::main`。
+主程序（`crates/kiana-coding-agent/src/main.rs`）创建 **current-thread** Tokio 运行时，
+在 `LocalSet` 上调用 `kiana_coding_agent::main`。启动编排从 `kiana_tui::theme` 安装主题 JSON 校验器。
 
 为什么必须单线程：扩展运行时基于 rquickjs，JS 值与宿主对象是 `!Send`；部分会话状态
 也按单线程设计（与 TS 的事件循环一致）。因此：
 
 - 用 `spawn_local` 而不是 `tokio::spawn` 启动 `!Send` 任务；
-- `kiana-durable`、`kiana-extensions`、`kiana-tui` 的公开 API 不要求 `Send` future；
+- `kiana-extensions`、`kiana-tui` 的部分公开 API 接受 `!Send` future；
 - 需要真正并行的重活（HTTP、文件 IO、图片处理）交给 tokio 的多线程运行时或专用线程池，
   通过通道把结果送回单线程。
 
@@ -98,8 +109,8 @@ L0   kiana-json  kiana-env  kiana-sandbox  kiana-telemetry
 
 ### 3.3 错误模型
 
-- 公开错误类型（如 `AiError`、`McpError`、`ChordError`）的 `Display` 文案与 TS 的
-  `error.message` **逐字一致**；实现方式不统一（`AiError`/`ChordError` 手写 `Display`，
+- 公开错误类型（如 `AiError`、`McpError`）的 `Display` 文案与 TS 的
+  `error.message` **逐字一致**；实现方式不统一（`AiError` 手写 `Display`，
   `McpError` 用 `thiserror::Error` 的 `#[error("{message}")]`），但输出契约相同；
 - 叶子 crate 内部可用 `thiserror`，但不允许 `anyhow` 进入库代码；
 - 任何跨进程/进入 JSON 的错误都必须保持字段形状与文本；
@@ -129,7 +140,7 @@ L0   kiana-json  kiana-env  kiana-sandbox  kiana-telemetry
 3. 执行工具，期间可多次推送进度更新；
 4. 结果转为 `toolResult` 消息，进入下一轮。
 
-内建扩展（`kiana-builtin-extensions`）用扩展 API 实现同一协议，因此 MCP、codemode、
+内建扩展（`kiana-extensions::builtins`）用扩展 API 实现同一协议，因此 MCP、codemode、
 tool-search 与普通工具在代理层看起来一致。
 
 ### 4.3 会话与持久化
@@ -138,27 +149,32 @@ tool-search 与普通工具在代理层看起来一致。
 负责把消息与元数据写成 JSONL。写入必须遵守 JS 的键序与数字格式（见 §6.1）。
 读取时按记录类型恢复；损坏/缺失的记录按 TS 的容错行为处理。
 
-上下文过长时，`kiana-compaction` 生成摘要并替换旧消息；分支会话用分支摘要保留语义。
-导出（`kiana-export`）把会话渲染为 HTML，包含 ANSI 转 HTML 与工具结果渲染。
+上下文过长时，`kiana-session-core::compaction` 生成摘要并替换旧消息；分支会话用分支摘要保留语义。
+导出（`kiana-session-core::export`）把会话渲染为 HTML，包含 ANSI 转 HTML 与工具结果渲染。
+Work 的状态变更由 `kiana-session::WorkEngine` 处理，基础文档事务由 `kiana-core::storage` 提供。
 
 ---
 
-## 5. 五个可执行目标与四种模式
+## 5. 六个核心可执行目标与四种主程序模式
 
 | 二进制 | 说明 |
 |---|---|
 | `kiana` | 主程序；`--mode` 分发到 interactive / print / json / rpc |
 | `kiana-rpc` | 先设置进程标题与标记，再走 RPC 模式 |
-| `kiana-env` | 远端执行守护进程，帧协议，零 workspace 依赖 |
+| `kiana-host` | 本地 HTTP sidecar、WP21 v3 stdio 与 ACP（`crates/kiana-host/src/main.rs`） |
+| `kiana-env` | 远端执行守护进程，使用 `kiana-json` 编解码帧协议 |
 | `kiana-ai` | OAuth 认证配置 CLI |
-| `kiana-evals` | 评测运行器（需要 Docker） |
+| `kiana-evals` | 评测运行器，支持 Docker 和原生任务套件 |
+
+根 workspace 还包含设置 JSON Schema 生成工具 `kiana-settings-schema` 和记忆并发测试辅助
+进程 `memory_test_helper`。
 
 四种模式共享同一套会话/代理，只在“输入从哪来、事件到哪去”上不同：
 
 - **interactive**：`kiana-interactive`，全屏 TUI，订阅事件并渲染；
-- **print**：`kiana-rpc-print`，单次执行，最终文本写 stdout；
-- **json**：逐行 JSON 事件写 stdout；
-- **rpc**：行协议 JSON-RPC 风格，供外部程序驱动。
+- **print**：`kiana-server`，单次执行，最终文本写 stdout；
+- **json**：`kiana-server`，逐行 JSON 事件写 stdout；
+- **rpc**：`kiana-server`，行协议 JSON-RPC 风格，供外部程序驱动。
 
 ---
 
@@ -184,15 +200,13 @@ tool-search 与普通工具在代理层看起来一致。
 
 ### 6.3 平台与 feature
 
-- `kiana-tui` 的 native 后端按平台 feature 选择（`x11`/`darwin`/`win32`，另有 `native`
-  聚合开关），默认 `[]`，无后端时返回 `Unavailable` 而不是 panic；
+- `kiana-tui` 的 native 后端按平台 feature 选择（`x11`/`darwin`/`win32`，由默认启用的 `native`
+  聚合），无后端时返回 `Unavailable`；
 - `kiana-codemode` 默认启用 `wasm`；`kiana-extensions` 默认启用 `runtime` + `locale-data`；
-- `kiana-durable` 的 `sqlite` 是可选的；IndexedDB/Cloudflare 是**明确不移植**的占位。
+- 会话和 Work 的文档事务使用 `kiana-core` 的 JSONL 存储，提交默认同步磁盘。
 
 ### 6.4 明确不移植的边界
 
-- IndexedDB 后端：构造即返回 `StorageBackendUnsupported::IndexedDb`；
-- Cloudflare Workers/Durable Object 适配：feature 保留、调用即明确报错；
 - 浏览器/Workers 专用能力不实现。
 
 这些不是“待办”，而是有意的产品边界；修改前先看仓库根 `ARCHITECTURE.md` §8。
@@ -226,8 +240,8 @@ tool-search 与普通工具在代理层看起来一致。
 | 改 TUI | `kiana-tui`、`kiana-interactive` | 单线程、终端能力、ANSI/OSC |
 | 改扩展 API | `kiana-ext-api`（唯一权威） | 先改契约再改运行时与内建扩展 |
 | 改配置/认证 | `kiana-config` | 存储格式、迁移、信任边界 |
-| 改 durable | `kiana-durable/src/harness/` | 可恢复性、事务边界、调度顺序 |
-| 改远端执行 | `kiana-env` + `kiana-env-client` | 帧协议版本、错误码、SSH 安全 |
+| 改持久化 | `kiana-core/src/storage/`、`kiana-session/src/durable_store.rs` | 可恢复性、事务边界、落盘格式 |
+| 改远端执行 | `kiana-env` + `kiana-tools::remote` | 帧协议版本、错误码、SSH 安全 |
 
 ---
 

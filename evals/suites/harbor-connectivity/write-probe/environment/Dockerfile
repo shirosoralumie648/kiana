@@ -1,0 +1,2 @@
+FROM alexgshaw/cancel-async-tasks@sha256:84c7fae6b256dcc56a350790e2a9715eefc7dad662a9d8e8a472363aa71ef18d
+WORKDIR /app

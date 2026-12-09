@@ -1,0 +1,86 @@
+{
+  "anonymous_transfer": {
+    "schema": 1,
+    "budget_bytes": 8388608,
+    "manifest_samples": [
+      {
+        "digest": "sha256:462fdee4f8ea9c200c4719e2bc890c190f356f6f874541c93f2883ab5683e60f",
+        "status": 200,
+        "elapsed_seconds": 2.763,
+        "host": "ghcr.io",
+        "bytes": 4673,
+        "mib_per_second": 0.002,
+        "layer_count": 23,
+        "compressed_bytes": 858397358,
+        "media_type": "application/vnd.oci.image.manifest.v1+json",
+        "descriptor_verified": true
+      },
+      {
+        "digest": "sha256:6a20a96f599a2544c1e4441945d82a8921be38e05ace985e44bf3292d4d1d92d",
+        "status": 200,
+        "elapsed_seconds": 2.4428,
+        "host": "ghcr.io",
+        "bytes": 4673,
+        "mib_per_second": 0.002,
+        "layer_count": 23,
+        "compressed_bytes": 942087025,
+        "media_type": "application/vnd.oci.image.manifest.v1+json",
+        "descriptor_verified": true
+      }
+    ],
+    "range_samples": [
+      {
+        "blob_digest": "sha256:c4ac16dfefcfc974ddce59c14657e4c30c2d1cf07a728299e179cac2afa4fbf2",
+        "blob_size": 267841302,
+        "offset": 4194304,
+        "range_verified": true,
+        "sample_sha256": "ac72bf759a0f0f5c27beb36150349f826470bbd43e577ade5f1540a7a5bf7a5c",
+        "status": 206,
+        "elapsed_seconds": 4.973,
+        "host": "pkg-containers.githubusercontent.com",
+        "content_range": "bytes 4194304-6291455/267841302",
+        "bytes": 2097152,
+        "mib_per_second": 0.402
+      },
+      {
+        "blob_digest": "sha256:d6e62016873b9dada0e6803ee412c6530df67d171d95dcea4555ad306ac0ff9b",
+        "blob_size": 330558466,
+        "offset": 4194304,
+        "range_verified": true,
+        "sample_sha256": "d5c8311baa3ff72a2041556b74585ee856e99b5d04b0e9ab918012bcf0ab8181",
+        "status": 206,
+        "elapsed_seconds": 5.9547,
+        "host": "pkg-containers.githubusercontent.com",
+        "content_range": "bytes 4194304-6291455/330558466",
+        "bytes": 2097152,
+        "mib_per_second": 0.336
+      }
+    ],
+    "anonymous_token_service": {
+      "status": 200,
+      "elapsed_seconds": 1.3983,
+      "host": "ghcr.io",
+      "bytes": 77,
+      "mib_per_second": 0.0
+    },
+    "shared_layers": 1,
+    "shared_compressed_bytes": 32,
+    "response_body_bytes_read": 4203727
+  },
+  "docker_store": {
+    "client_version": "29.1.3",
+    "driver": "overlayfs",
+    "driver_type": "io.containerd.snapshotter.v1",
+    "root": "/var/lib/docker",
+    "local_probe_archive_formats": [
+      "OCI manifest",
+      "Docker schema-2 manifest"
+    ],
+    "digest_only_reference_load_inspect_remove": "verified on host using a synthetic archive",
+    "upstream_image_load_test": null
+  },
+  "free_bytes_at_inspection": {
+    "/": 13469835264,
+    "/data": 90545504256
+  }
+}

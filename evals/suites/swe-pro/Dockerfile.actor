@@ -1,0 +1,24 @@
+ARG TOOLS_IMAGE
+ARG TASK_IMAGE
+FROM ${TOOLS_IMAGE} AS cli
+FROM ${TASK_IMAGE} AS runtime
+USER root
+# Keep installed project dependencies at a read-only path; the only source
+# checkout supplied to the running product is the separately exported base.
+RUN set -eu; mkdir -p /opt/swe-deps; for root in /app /testbed; do \
+        for item in node_modules .venv venv; do \
+            if [ -d "$root/$item" ] && [ ! -L "$root/$item" ]; then mv "$root/$item" /opt/swe-deps/; fi; \
+        done; \
+    done; \
+    rm -rf /app /testbed /workspace /tests /solution /logs /build.sh /preprocess.sh; \
+    find / -xdev -name .git -prune -exec rm -rf {} +; \
+    find / -xdev -type f \( -name gold_patch.diff -o -name test_patch.patch \) -delete; \
+    mkdir /workspace
+# Copy the visible runtime into a fresh image so discarded upstream layers,
+# including the upstream Git object database, are absent from the actor image.
+FROM scratch
+COPY --from=runtime / /
+COPY --from=cli /usr/local/bin/codex /usr/local/bin/claude /usr/local/bin/kiana /usr/local/bin/codex-code-mode-host /usr/local/bin/rg /usr/local/bin/
+ENV NODE_PATH=/opt/swe-deps/node_modules
+ENV PATH=/opt/swe-deps/node_modules/.bin:/opt/swe-deps/.venv/bin:/opt/swe-deps/venv/bin:/opt/venv/bin:/opt/yarn-v1.22.22/bin:/usr/local/go/bin:/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /workspace

@@ -1,0 +1,47 @@
+{
+  "trial_id": "905f3021dbd2eac93d3a76fc8c48bef0f8fed3486bbc76a533591807106696fc",
+  "product": "claude-code",
+  "model": "workbuddy/deepseek-v4.1-flash",
+  "task": "tinydb",
+  "repeat": 1,
+  "requested_effort": "high",
+  "wire_requests_match": false,
+  "external_grade_passed": true,
+  "native_subagents_spawned": 0,
+  "native_terminal": "success",
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "http_status": 200,
+      "effort": "high",
+      "request_count": 24
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages/count_tokens",
+      "http_status": 200,
+      "effort": null,
+      "request_count": 1
+    }
+  ],
+  "missing_effort": [
+    {
+      "turn": "turn-0004",
+      "method": "POST",
+      "endpoint": "/v1/messages/count_tokens",
+      "http_status": 200,
+      "source_filename": "turn-0004.meta.json",
+      "source_sha256": "72cf7a37f26bb292ac549240d8d7d84b13dd78a70ef9fb4eb20af18101414750",
+      "output_text_chars": 0,
+      "thinking_chars": 0,
+      "tool_calls": 0
+    }
+  ],
+  "sources": {
+    "trace_directory": "/data/kiana-evals/wiretap/isolated-actors-dec01/claude-code__905f3021dbd2eac93d3a76fc8c48bef0f8fed3486bbc76a533591807106696fc",
+    "receipt_sha256": "f8ead077231a58ba5b97b5897f74363af60ccebb7b10415438f873359f9b4457",
+    "request_profiles_sha256": "a12366157e25ac47d367156f3b5383e9e174a028ab6e5873f73dde26f54a2bdf",
+    "native_stdout_sha256": "5627b74b9f565a446d881ea18ed54db0cd8ac84a8701cd2f399b4c03efdc1f1e"
+  }
+}

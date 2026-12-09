@@ -1,20 +1,20 @@
 # 交互模式（TUI）
 
-本页讲什么：如何启动 kiana 的终端交互界面，界面由哪些区域组成，斜杠命令、排队消息、审批卡、主题、TUI 模式与快捷键分别怎么用。命令行参数全集见 [CLI 参考](cli.md) 与 `kiana --help`。
+本页讲什么：如何使用 Kiana v1.0 的终端交互驾驶舱（Glass-Box Cockpit），包括默认主屏（`regular`）与全屏叠加层切换、`Alt+B` / `Alt+W` / `Alt+K` / `Alt+O` / `Alt+S` 驾驶舱快捷键、`/model` 统一模型管理（发现与预检）、`/hotkeys` 真实键位表、`output_language` 输出语言、斜杠命令、排队消息、审批卡与主题。命令行参数全集见 [CLI 参考](cli.md) 与 `kiana --help`。
 
 ## 启动
 
 在项目目录下直接运行 `kiana` 即可进入交互模式：
 
 ```bash
-# 在当前项目启动交互界面
+# 在当前项目启动交互驾驶舱（默认 regular 主屏模式，保留终端滚动历史）
 kiana
 
 # 启动时直接带上第一条消息
 kiana "解释这个仓库的目录结构"
 
-# 使用常规（主屏）模式，把输出留在终端自己的滚动缓冲区里
-kiana --tui-mode regular
+# 显式使用全屏备用屏模式
+kiana --tui-mode fullscreen
 
 # 继续上一个会话；或从列表中选择要恢复的会话
 kiana --continue
@@ -32,17 +32,18 @@ kiana --use-theme dark
 
 | 条件 | 进入的模式 |
 | --- | --- |
-| 默认（stdin 与 stdout 都是 TTY） | 交互模式 |
+| 默认（stdin 与 stdout 都是 TTY） | 交互模式（TUI 透明驾驶舱） |
 | `--print` / `-p` | 非交互（处理 prompt 后退出） |
 | stdin 或 stdout 不是 TTY | 非交互（即使没有写 `--print`） |
-| `--mode json` | JSON 输出（非交互） |
+| `--mode json` | JSON 事件流输出（非交互） |
 | `--mode rpc` | RPC 模式 |
+| `--mode acp` | ACP（Agent Client Protocol）模式 |
 
 补充说明：
 
 - `--mode text` 是默认值；只要有 TTY、没有 `--print`，仍然进入交互模式。
 - `--mode <mode>` 缺值时直接报错，不会消费下一个参数。
-- `kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自 `CARGO_PKG_VERSION`。
+- 首次在干净环境下交互启动时，会进入统一首次启动向导（`Esc` 可随时跳过，设 `KIANA_FIRST_RUN=off` 可关闭；详见 [快速开始](getting-started.md#22-tui-统一首次启动向导)）。
 
 ### 崩溃恢复提示
 
@@ -58,7 +59,7 @@ kiana --use-theme dark
 
 ### 可用更新提示
 
-WP19 的交互更新提示在发现新版本时提供三个选项。
+交互更新提示在发现新版本时提供三个选项。
 
 | 选项 | 行为 |
 | --- | --- |
@@ -67,6 +68,25 @@ WP19 的交互更新提示在发现新版本时提供三个选项。
 | `Don't remind` | 记录被忽略的版本，有更新版本时再提示 |
 
 详见 [自更新闭环](../release/release-process.md#7-自更新闭环)。
+
+## TUI 透明驾驶舱（Glass-Box Cockpit）
+
+Kiana v1.0 的 TUI 与 Desktop IDE 共享同一套 Glass-Box Cockpit 交互模型：
+
+- **默认主屏（`regular`），按需无缝切全屏**：未显式配置 `tuiMode` 时默认在终端主屏启动，保留原生滚动与复制体验；按下 `Alt+B` 打开侧栏抽屉或按下 `Alt+K` 打开命令面板时，TUI 自动切入备用屏渲染，关闭后恢复主屏、保留未发送草稿与编辑器焦点。
+- **ExecCell 折叠与按需展开（`Alt+O`）**：连续工具调用以紧凑 ExecCell 呈现，按 `Alt+O` 可随时展开或收起详细命令、输出与耗时，不再用长日志淹没对话。
+- **右侧 Inspector Drawer（`Alt+B`）与无劫持聚焦（`Alt+W`）**：在宽度 `>= 110` 列的终端下，`Alt+B` 打开右侧透视抽屉，提供四个视图：
+  - **Plan**：当前会话计划步骤与 Work/Workflow DAG 状态；
+  - **Changes**：当前工作区变更文件与增删行数统计；
+  - **Acceptance**：四层独立验收事实（Run terminal / `ReceiptStatus` / `Verdict + GateOutcome` / `WorkLifecycle`）；
+  - **Context（Context X-Ray）**：以 `en`/`zh-CN` 展示层 i18n 分段呈现 7 层 `DYNAMIC_BOUNDARY` 系统提示词、Token 占比与 4 类 Cache Miss 归因，聚焦时按 `Enter` 可切换查看发往模型的原始英文 Prompt。
+    在聚焦的 Context 视图中，用 `↑`/`↓` 选中项目，按 `p` 固定或取消固定已读取的文件，按 `x` 排除或恢复记忆，按 `r` 清除固定和排除设置。变更在下一次模型请求生效。
+  - **焦点隔离保证**：抽屉打开后默认**不劫持输入框打字**，按键继续输入到 Composer；按 `Alt+W` 将焦点切入抽屉后，`←`/`→` 切换视图、`↑`/`↓`/`PageUp`/`PageDown` 滚动内容，按 `Esc` 或再次按 `Alt+W` 立即把焦点还给输入框。
+- **Command Palette（`Alt+K`）**：模糊搜索并直达命令、模型管理、主题预览、权限面板、后台任务、设置、差异视图与发布说明。
+- **实时纠偏（`Alt+S`）**：在执行流或决策卡期间快速发起纠偏（Steer）指令。
+- **统一模型管理器（`/model` / `Ctrl+L`）**：在面板内直接用 `Tab` 切换请求思考档位（`off` 到 `max` / True Ultra，并提示保守收窄后的生效档位），按 `Ctrl+D` 调用 `/v1/models` 动态发现本机或自定义网关模型，按 `Ctrl+P` 执行实时 Preflight 预检，按 `Enter` 应用到本会话或 `Ctrl+S` 存为默认。
+- **真实快捷键表（`/hotkeys`）**：直接读取运行期键位解析表，如实显示 Glass-Box Cockpit 快捷键、用户自定义重绑、冲突提示与 `Unbound` 状态。
+- **输出语言（`output_language`）**：系统提示词正文保持英文单一真源，回答语言由 `output_language`（默认 `auto`，自动跟随用户输入语言，亦可在 `/settings`、`settings.json` 或环境变量 `KIANA_OUTPUT_LANGUAGE` 中指定如 `zh-CN` / `en`）注入到 `DYNAMIC_BOUNDARY` 之下，既保证跨轮/切语言零前缀缓存失效，又自动透传给 Work Master PM / Sub-PM 与 Fleet 子代理。
 
 ## 界面组成
 
@@ -105,7 +125,7 @@ WP19 的交互更新提示在发现新版本时提供三个选项。
 | `/settings` | — | 打开设置面板。语言等设置的写入位置见 [设置](settings.md) |
 | `/config` | — | 打开与 `/settings` 相同的面板 |
 | `/doctor` | `[--json]`（无头文本） | TUI 显示宿主提供的只读诊断。见 [CLI 诊断](cli.md#诊断) |
-| `/model` | `[provider/model]` | 打开模型选择器，或按精确匹配的参数直接切换。选择器中按 `Enter` 应用到会话，按 `Ctrl+S` 保存默认模型及其思考档位 |
+| `/model` | `[provider/model]` | 打开统一模型管理器，或按精确匹配的参数直接切换。支持 `Tab` 切换思考档位、`Ctrl+D` 发现 `/v1/models`、`Ctrl+P` 预检、`Enter` 应用、`Ctrl+S` 保存默认 |
 | `/tree` | — | 浏览会话树，切换分支 |
 | `/thinking` | `[level]` | 选择或设置思考档位，支持的值取决于模型。完整档位为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
 | `/scoped-models` | — | 配置 `Ctrl+P` 循环使用的模型，可保存到 `enabledModels` |
@@ -155,6 +175,9 @@ WP19 的交互更新提示在发现新版本时提供三个选项。
 | `/sandbox` | `[status\|mode <mode>\|backend <backend>\|reset]` | 查看或调整当前会话的沙箱，用 `reset` 清除会话覆盖。见 [沙箱](sandbox.md) |
 | `/tasks` | — | 打开 [后台任务面板](#后台任务面板)，筛选、刷新、取消任务或查看输出 |
 | `/work` | `[list\|status ...\|runs ...\|...]` | 查看 Work 或执行 Work 操作。见 [Work 工作台](#work-工作台) |
+| `/fleet` | `[list\|status [id]\|dispatch <role> <task>]` | 查看 Fleet 拓扑、运行状态与花费，或派发代理 |
+| `/workflow` | `[list\|status <id>\|start <definition>\|resume <id>\|cancel <id>]` | 查看工作流定义与持久化运行记录，启动、继续或取消运行 |
+| `/charter` | `[show\|list\|set <role>]` | 查看当前提示模式、角色与授权书，或选择派发用授权书 |
 | `/restore` | `[list\|[<sha>] [confirm]]` | 列出、预览或恢复 checkpoint。恢复须显式传入 `confirm` |
 | `/todos` | — | 显示当前会话的计划步骤与完成数 |
 | `/agents` | — | 打开只读 agents 面板，查看 subagent 定义、来源、模型、工具与信任状态 |
@@ -248,6 +271,7 @@ skill 来源与诊断以及 hooks 配置和策略状态。
 | `app.work.focus.9` | `alt+9` | `/work use <id>` |
 
 键位解析会保留已有动作占用的键，报告工作台键位冲突并提示对应的斜杠命令。
+`/work focus <id>` 与 `/work use <id>` 将会话切换到该 Work 的 Master PM 提示模式。`/work clear` 清除焦点并恢复先前的聊天模式。
 终端拦截功能键或 Alt 组合键时也可用表中的等价入口，具体可用范围取决于当前版本的接入状态。
 `Esc` 的优先顺序为 `ApprovalOrOverlay > Selector > AppInterrupt`，即审批卡或覆盖层先处理，
 其次是选择器，最后才是中断当前操作。`Ctrl+T` 继续切换 thinking 块的显示。
@@ -423,13 +447,13 @@ kiana --no-themes
 
 | 模式 | 行为 |
 | --- | --- |
-| `fullscreen`（默认） | 使用终端备用屏与内置视口渲染，界面占满终端，滚动由 kiana 自己处理 |
-| `regular` | 使用终端主屏与正常滚动缓冲区，退出后内容留在终端历史里 |
+| `regular`（默认） | 使用终端主屏与正常滚动缓冲区，保留终端原生历史；打开 `Alt+B` 抽屉或 `Alt+K` 命令面板时按需瞬时切入备用屏，关闭后无损恢复主屏与草稿 |
+| `fullscreen` | 始终使用终端备用屏与内置视口渲染，适合常驻侧栏与全屏滚动搜索 |
 
 切换方式：
 
-- 启动参数：`--tui-mode fullscreen` / `--tui-mode regular`。
-- 设置项：`tuiMode`，或 `/settings` → `TUI mode`。
+- 启动参数：`--tui-mode regular` / `--tui-mode fullscreen`。
+- 设置项为 `tuiMode`，也可在 `/settings` → `TUI mode` 切换。启动时依次采用显式命令行参数、读屏模式（`KIANA_SCREEN_READER=1`）的 `regular`、合并设置中的 `tuiMode`，缺省为 `regular`。
 - 当前有活动 overlay（例如选择器或审批卡）时，切换会被拒绝并提示 `Close active overlays before changing TUI mode`。
 
 全屏模式相关设置：
@@ -460,6 +484,18 @@ kiana --no-themes
 
 以下是主编辑器与常用上下文中的默认键位；`/hotkeys` 会按当前生效配置渲染同样的表格。工作台注册的键位见上面的 [Work 工作台](#work-工作台)。
 
+### Glass-Box Cockpit 快捷键
+
+| 键 | 动作 ID | 作用 |
+| --- | --- | --- |
+| `Alt+B` | `app.cockpit.inspector` | 打开 / 收起右侧 Inspector Drawer（Plan / Changes / Acceptance / Context X-Ray） |
+| `Alt+W` | `app.cockpit.focusInspector` | 在抽屉与 Composer 之间切换焦点（打开抽屉默认不劫持打字；聚焦后用方向键导航、`Esc` 返还焦点） |
+| `Alt+K` | `app.cockpit.palette` | 打开 Command Palette 命令面板 |
+| `Alt+O` | `app.cockpit.expand` | 展开 / 折叠 ExecCell 工具输出详情 |
+| `Alt+S` | `app.cockpit.steer` | 对当前执行步骤或决策卡发起实时纠偏（Steer） |
+
+编辑器中用 `Alt+Left` 或 `Ctrl+Left` 向左移动一个词。在备用屏中用 `Alt+G` 向下滚动一行，用 `Ctrl+\\` 切换鼠标捕获。
+
 ### 编辑器与全局
 
 | 键 | 作用 |
@@ -484,7 +520,7 @@ kiana --no-themes
 | `Alt+Enter` | 排队 follow-up 消息（Windows/WSL 键位为 `Ctrl+Q`） |
 | `Alt+Up` | 取回排队消息到编辑器（Windows/WSL 键位为 `Alt+Q`） |
 | `Ctrl+V` | 粘贴文件路径（macOS）、图片或剪贴板文本（Windows/WSL 键位为 `Alt+V`） |
-| 连按两次 `Esc` | 执行 `doubleEscapeAction`：`tree`（默认）/ `fork` / `rewind`（WP14 接线后）/ `none`。两次按键需在 500 ms 内且编辑器为空 |
+| 连按两次 `Esc` | 执行 `doubleEscapeAction`：`tree`（默认）/ `fork` / `rewind` / `none`。两次按键需在 500 ms 内且编辑器为空 |
 
 权限循环从 `default` 到 `accept-edits`，再进入计划模式并使用 `read-only`，退出后回到 `default`。规划关闭时跳过计划模式。严格计划模式通过审批退出。
 
@@ -497,7 +533,7 @@ kiana --no-themes
 | `Esc` / `Ctrl+C` | 取消 |
 | `Space` | 切换设置项的取值（设置面板搜索框为空时） |
 
-- **`/model`** 中用 `Alt+T` 循环选中模型支持的思考档位，支持 Ultra 时可用 `Alt+U` 切换。按 `Enter` 应用或 `Ctrl+S` 将模型和档位一起保存为默认。
+- **`/model`** 中用 `Tab`（或 `Alt+T`）循环选中模型支持的思考档位，最高档支持 Ultra 时可用 `Alt+U` 切换；按 `Ctrl+D` 触发 `/v1/models` 动态模型发现，按 `Ctrl+P` 执行实时 Preflight 预检；按 `Enter` 应用到本会话或 `Ctrl+S` 将模型和档位一起保存为默认。
 - **`/scoped-models`** 中用 `Ctrl+A` 启用全部模型、`Ctrl+X` 清空选择、`Ctrl+P` 切换整个 provider、`Alt+Up` / `Alt+Down` 调整顺序。`Ctrl+S` 保存圈选范围。
 - **`/thinking`** 中用 `Ctrl+S` 将选中的等级保存为默认思考等级。
 
@@ -522,15 +558,13 @@ kiana --no-themes
 
 ## 限制与排查
 
-- **界面语言覆盖不完整**：`ui.locale` 可读，内置语言包只有 `en` 与 `zh`；其他语言回退英文，且旧界面仍有英文常量。`/settings` 的 `Language` 项会写入 `ui.locale` 并立即重新加载翻译器，但覆盖范围有限，详见 [国际化（i18n）](i18n.md)。
+- **界面语言与模型回答语言分离**：`ui.locale` 控制 TUI 固定界面与 Context X-Ray 展示层文案（内置 `en` 与 `zh-CN`），`output_language`（默认 `auto`）控制模型回答语言并注入 `DYNAMIC_BOUNDARY` 之下，详情见 [国际化（i18n）](i18n.md)。
 - **审批风险解释未接线**：只有状态机与单元测试，没有生产调用点；当前卡片不会显示加载态、真实模型风险分析或超时隐藏行为。
 - **`Ctrl+Enter` 依赖终端**：部分终端不发送该序列；此时危险动作只能拒绝，或在支持的情况下改用其它终端。
 - **`/reload` 不能打断进行中的回合**：流式回复或压缩期间会提示稍后重试。
 - **TUI 模式切换受 overlay 限制**：先关闭选择器、审批卡等活动 overlay。
-- **`/share` 需要外部服务与凭据**：gist 与 Radius 的真实网络路径当前未做冒烟验证（未验证）。
-- **平台范围**：当前只在 Linux x86_64 上构建与验证；macOS/Windows 的键位与终端行为未实测。
-- **没有“新帧写端”开关**：第 12 周的 `FrameWriter` / `TranscriptLedger` 是独立实验实现，没有生产调用点；默认 TUI 写端只有 `Regular` / `Fullscreen` 两种，没有任何环境变量能把输出切换到帧写端。`KIANA_NEXT_RENDER_CORE` 只控制乐观待发消息队列（默认开启；`0` / `false` / `no` / `off` 关闭），不等于“整条新渲染核心已启用”。
-- **完成通知依赖终端支持**：回合结束与后台任务完成会发送 OSC 9 桌面通知（当前由 `notifications.enabled` 控制，默认开启，可在 `/settings` 的 `Desktop notifications` 关闭。WP15 的 `notifications.osc9` 开关接入情况见 [通知设置](settings.md#notifications)）。iTerm2、kitty、WezTerm、Windows Terminal 等支持该序列，其它终端会忽略；用户主动打断的回合不发送。后台任务的完成记录要等到**下一次运行开始时**才注入会话，因此对应通知也在那时到达，而不是任务结算的瞬间。
+- **Inspector Drawer 宽度阈值**：终端列宽低于 110 列时自动隐藏侧栏抽屉以保障主对话可读性。
+- **完成通知依赖终端支持**：回合结束与后台任务完成会发送 OSC 9 桌面通知（由 `notifications.enabled` 控制，默认开启，可在 `/settings` 关闭）。iTerm2、kitty、WezTerm、Windows Terminal 等支持该序列，其它终端会忽略；用户主动打断的回合不发送。后台任务的完成记录在下一次运行开始时注入会话。
 
 ## 相关页面
 

@@ -1,7 +1,7 @@
 # kiana-sandbox
 
 `kiana-sandbox` 把 `bash` 命令包进一个受控的执行环境。它只回答「这条命令在什么沙箱里跑」，
-不回答「用户是否允许」；审批与 per-tool 规则属于后续的 `kiana-permissions`。
+不回答「用户是否允许」；审批与 per-tool 规则由 `kiana-policy` 负责。
 
 ## 策略
 

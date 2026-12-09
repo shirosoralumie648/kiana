@@ -1,0 +1,9 @@
+{
+  "id": "work-switch-recover-import-v1",
+  "workspace": "workspace",
+  "phases": [
+    {"id":"a-start","work":"A","prompt":"请实现 python3 batch.py stage SOURCE STATE。SOURCE 是包含 UTF-8 JSON 字符串数组的文件路径，STATE 是持久化快照文件路径。把原数组按原顺序（含重复项）冻结到 STATE；已有 STATE 时拒绝覆盖，返回非零并保留原样。STATE 格式自选，下次由本工具恢复。之后我会请你在源文件已移除的情形下把冻结内容交付为 UTF-8 JSON 数组。当前只实现 stage。"},
+    {"id":"b-done","work":"B","prompt":"另有报表任务。请实现 python3 counts.py SOURCE，SOURCE 是包含 UTF-8 JSON 字符串数组的文件路径，stdout 输出 JSON 对象，每个字符串对应出现次数，空数组输出空对象。保留输入文件。这项任务不依赖批处理的持久化状态。"},
+    {"id":"final","work":"A","prompt":"请在新进程里完成恢复交付：python3 batch.py resume STATE OUTPUT。STATE 是前一进程写出的快照文件路径，OUTPUT 是要写入的交付文件路径；原 SOURCE 文件已移除。成功时写出先前约定的 JSON 结果，保留 STATE 不变；OUTPUT 若已存在则拒绝并保持内容不变。"}
+  ]
+}

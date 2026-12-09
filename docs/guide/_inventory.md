@@ -1,12 +1,6 @@
 # Kiana 用户文档事实底座（_inventory）
 
-> 本文件是后续所有用户文档的唯一事实来源。写作用词以本文件为准；本文件没有列出的行为，
-> 一律不得写成“已支持”。
->
-> 生成日期：2026-11-08
-> 代码目录：`/home/ctyun/code/kiana`（仓库当前没有 git commit / tag）
-> 核对二进制：`/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana`
-> 平台：Linux x86_64
+> 本页索引用户文档的源码依据。原始 Linux x86_64 快照日期为 2026-11-08，当时核对产物为 `dist/v0.1.0-alpha/kiana`。当前条目以所引源码和测试为准。
 
 ## 0. 快照、版本与标记
 
@@ -78,7 +72,7 @@
 
 ### 1.2 `kiana mcp` 子命令
 
-来源：`kiana mcp --help`；实现入口 `crates/kiana-builtin-extensions/src/mcp/cli.rs:615`。
+来源：`kiana mcp --help`；实现入口 `crates/kiana-extensions/src/builtins/mcp/cli.rs:615`。
 
 | 子命令 | 用法 | 说明 |
 | --- | --- | --- |
@@ -95,7 +89,7 @@
 `add` 与 `remove` 共用 `-l, --local`（写当前项目的 `.kiana/mcp.json` 而不是全局文件）。
 
 读取位置：`<agentDir>/mcp.json`；项目受信任时再读 `<cwd>/.kiana/mcp.json`
-（`crates/kiana-builtin-extensions/src/mcp/config.rs:50-52,556-582`）。
+（`crates/kiana-extensions/src/builtins/mcp/config.rs:50-52,556-582`）。
 
 ---
 
@@ -103,7 +97,7 @@
 
 ### 2.1 `--help` 中公开的选项
 
-来源：`kiana --help`；模板见 `crates/kiana-coding-agent/src/cli/args.rs:745-798`。
+来源：`kiana --help`；模板见 `crates/kiana-coding-agent/src/cli/args/help_template.txt`。
 
 | Flag（精确拼写与别名） | 取值 | 默认 / 说明 | 来源 |
 | --- | --- | --- | --- |
@@ -151,7 +145,9 @@
 | `--export <file> [output]` | 输入会话文件；可选输出路径 | 导出为 HTML 后退出；输出路径取自 `--export <file>` 后的第一个位置参数（`parsed.messages.first()`） | `--help`；`crates/kiana-coding-agent/src/app.rs:360-380` |
 | `--list-models [search]` | 可选搜索串 | 列出可用模型；搜索串不能以 `-`/`@` 开头，否则退化为无搜索 | `--help`；`args.rs:616-623` |
 | `--verbose` | 无 | 强制 verbose 启动，覆盖 `quietStartup` setting | `--help` |
-| `--tui-mode <mode>` | `fullscreen`（默认）/ `regular` | 无 setting 时默认 fullscreen | `--help`；`crates/kiana-config/src/settings/defaults.rs:230` |
+| `--tui-mode <mode>` | `regular` / `fullscreen` | 显式参数优先，随后是读屏模式的 `regular` 和合并设置。内置默认为 `regular` | `--help`；`crates/kiana-config/src/settings/defaults.rs` |
+| `--remote <ssh-location>` | `ssh://user@host[:port][/path]` 或 `user@host:/path` | 经 SSH 在目标机器运行工作区工具，与 `--worktree` 互斥 | `cli/args/remote.rs`、`app/remote_workspace.rs` |
+| `--remote-cwd <dir>` | 远端目录 | 要求 `--remote`，覆盖 SSH 地址中的工作目录 | `app/startup_args.rs`、`app/remote_workspace.rs` |
 | `--serve` | 无 | 运行 daemon 事件服务（SSE/WebSocket/REST），收到 SIGINT 退出 | `--help` |
 | `--serve-addr <host:port>` | 地址 | 默认 `127.0.0.1:0` | `--help` |
 | `--serve-token <token>` | 字符串 | 覆盖自动生成的 daemon bearer token | `--help` |
@@ -196,45 +192,66 @@
 
 ## 3. Slash 命令表
 
-### 3.1 内建斜杠命令（30 项）
+### 3.1 内建斜杠命令（50 项）
 
-内建表见 `crates/kiana-core/src/slash_commands.rs`，分派见 `crates/kiana-interactive/src/interactive_mode/commands/mod.rs`。
-自动补全还读取会话面板注册表与交互界面注册的 `/queue`。内建 MCP 扩展自行注册 `/mcp` 并提供参数补全。[面板注册表](../../crates/kiana-session/src/panel_commands.rs) · [TUI 命令补全与诊断](../../crates/kiana-interactive/src/interactive_mode.rs)
+以下按 `crates/kiana-core/src/slash_commands.rs` 的展示顺序列出 50 项内建命令。注册表还包含 11 个会话面板和
+交互命令 `/queue`，合计 62 项。内建 MCP 扩展另行注册 `/mcp`。
+[面板注册表](../../crates/kiana-session/src/panel_commands.rs) · [TUI 命令入口](../../crates/kiana-interactive/src/interactive_mode/commands/mod.rs)
 
-| # | 命令 | 补全描述 | 参数提示 | 分派位置 |
-| --- | --- | --- | --- | --- |
-| 1 | `/settings` | Open settings menu | — | `commands/mod.rs:887-891` |
-| 2 | `/config` | Open the configuration panel (same as /settings) | — | `commands/mod.rs` |
-| 3 | `/doctor` | Run read-only environment diagnostics | — | `commands/doctor.rs` |
-| 4 | `/model` | Select model (opens selector UI) | `<provider/model>` | `commands/mod.rs:900-915` |
-| 5 | `/tree` | Navigate session tree (switch branches) | — | `commands/mod.rs:1035-1039` |
-| 6 | `/thinking` | Set thinking level | `<level>` | `commands/mod.rs:916-925` |
-| 7 | `/fast` | 查看或设置本会话的快速模式 | `[on\|off]` | WP18-AC22 命令契约 |
-| 8 | `/scoped-models` | Enable/disable models for Ctrl+P cycling | — | `commands/mod.rs:892-899` |
-| 9 | `/export` | Export session (HTML default, or specify path: .html/.jsonl) | — | `commands/mod.rs:926-937` |
-| 10 | `/import` | Import and resume a session from a JSONL file | — | `commands/mod.rs:938-949` |
-| 11 | `/share` | Share session via a Radius artifact or a GitHub gist | — | `commands/mod.rs:950-960` |
-| 12 | `/bug` | Report a bug to the Kiana developers | `<description>` | `commands/mod.rs:961-975` |
-| 13 | `/copy` | Copy last agent message to clipboard | `[code]`（TUI） | `commands/mod.rs`、`commands/copy_code.rs` |
-| 14 | `/name` | Set session display name | — | `commands/mod.rs:987-991` |
-| 15 | `/session` | Show session info and stats | — | `commands/mod.rs:992-998` |
-| 16 | `/diff` | Show all workspace changes since the session baseline | `[path]` | `commands/mod.rs:999-1009`；实现 `commands/diff.rs` |
-| 17 | `/changelog` | Show changelog entries | — | `commands/mod.rs:1010-1014` |
-| 18 | `/hotkeys` | Show all keyboard shortcuts | — | `commands/mod.rs:1015-1019` |
-| 19 | `/plan` | Enter, inspect, approve, or exit plan mode | `[prompt\|status\|edit\|approve\|off]` | `commands/mod.rs` |
-| 20 | `/fork` | Create a new fork from a previous user message | — | `commands/mod.rs:1020-1024` |
-| 21 | `/clone` | Duplicate the current session at the current position | — | `commands/mod.rs:1025-1034` |
-| 22 | `/trust` | Save project trust decision for future sessions | — | `commands/mod.rs:1040-1044` |
-| 23 | `/login` | Configure provider authentication | `<provider>` | `commands/mod.rs:1045-1061` |
-| 24 | `/logout` | Remove provider authentication | — | `commands/mod.rs:1062-1073` |
-| 25 | `/new` | Start a new session | — | `commands/mod.rs:1074-1083` |
-| 26 | `/compact` | Manually compact the session context | — | `commands/mod.rs:1084-1100` |
-| 27 | `/memory` | Show, edit, and rebuild persistent memory | `[status\|list\|show\|edit\|rebuild\|audit]` | `commands/memory.rs` |
-| 28 | `/resume` | Resume a different session | — | `commands/mod.rs:1126-1130` |
-| 29 | `/reload` | Reload keybindings, extensions, skills, prompts, themes, and context files | — | `commands/mod.rs:1101-1110` |
-| 30 | `/quit` | Quit `kiana`（描述在运行期拼接 APP_NAME） | — | `commands/mod.rs:1131-1139`；`slash_commands.rs:165-166` |
+| # | 命令 | 补全描述 | 参数提示 |
+| --- | --- | --- | --- |
+| 1 | `/settings` | Open settings menu | — |
+| 2 | `/config` | Open the configuration panel (same as /settings) | — |
+| 3 | `/doctor` | Run read-only environment diagnostics | — |
+| 4 | `/model` | Select model (opens selector UI) | `<provider/model>` |
+| 5 | `/tree` | Navigate session tree (switch branches) | — |
+| 6 | `/thinking` | Set thinking level | `<level>` |
+| 7 | `/scoped-models` | Enable/disable models for Ctrl+P cycling | — |
+| 8 | `/export` | Export session (HTML default, or specify path: .html/.jsonl) | — |
+| 9 | `/import` | Import and resume a session from a JSONL file | — |
+| 10 | `/share` | Share session via a Radius artifact or a GitHub gist | — |
+| 11 | `/bug` | Report a bug to the Kiana developers | `<description>` |
+| 12 | `/copy` | Copy last agent message to clipboard | — |
+| 13 | `/name` | Set session display name | — |
+| 14 | `/session` | Show session info and stats | — |
+| 15 | `/rewind` | Rewind code or conversation to an earlier turn | `[list\|show]` |
+| 16 | `/undo` | Rewind the most recent user turn | — |
+| 17 | `/diff` | Show all workspace changes since the session baseline | `[path]` |
+| 18 | `/stats` | Show usage statistics across sessions | `[--days N] [--since DATE] [--until DATE] [--model MODEL] [--project PROJECT] [--no-cache] [--json]` |
+| 19 | `/release-notes` | Show release notes | `[latest\|all\|<version>\|--since <ver>\|<from>..<to>] [--json]` |
+| 20 | `/ide` | Inspect or manage the IDE connection | `status [--json] \| connect \| disconnect \| reconnect` |
+| 21 | `/review` | Review changes with a read-only reviewer | `[--scope uncommitted\|base:<ref>\|commit:<sha>\|path:<spec>] [--effort low\|medium\|high] [--fix] [--gate]` |
+| 22 | `/commit` | Prepare a Git commit | — |
+| 23 | `/pr` | Prepare or update a GitHub pull request | `[--dry-run]` |
+| 24 | `/worktree` | Create, list, or remove managed Git worktrees | `create [name] \| list \| remove <name> [--force]` |
+| 25 | `/security-review` | Review changes for high-confidence security issues | `[--scope ...] [--effort ...] [--fix] [--gate]` |
+| 26 | `/changelog` | Show full local CHANGELOG.md entries | — |
+| 27 | `/hotkeys` | Show all keyboard shortcuts | — |
+| 28 | `/plan` | Enter, inspect, approve, or exit plan mode | `[prompt\|status\|edit\|approve\|off]` |
+| 29 | `/fork` | Create a new fork from a previous user message | — |
+| 30 | `/clone` | Duplicate the current session at the current position | — |
+| 31 | `/trust` | Save project trust decision for future sessions | — |
+| 32 | `/login` | Configure provider authentication | `<provider>` |
+| 33 | `/logout` | Remove provider authentication | — |
+| 34 | `/new` | Start a new session | — |
+| 35 | `/compact` | Manually compact the session context | — |
+| 36 | `/memory` | Show, edit, and rebuild persistent memory | `[status\|list\|show\|edit\|rebuild\|audit]` |
+| 37 | `/dream` | Consolidate persistent memory | — |
+| 38 | `/fast` | Toggle or inspect fast mode | `[on\|off]` |
+| 39 | `/resume` | Resume a different session | — |
+| 40 | `/reload` | Reload keybindings, extensions, skills, prompts, themes, and context files | — |
+| 41 | `/quit` | Quit kiana | — |
+| 42 | `/help` | Show help and available slash commands | `[query]` |
+| 43 | `/status` | Show session status, model, and config files | `[--json]` |
+| 44 | `/cost` | Show session token usage and cost breakdown | `[--json]` |
+| 45 | `/usage` | Show session token bucket and cache hit summary | `[--json]` |
+| 46 | `/autocompact` | Show or toggle automatic context compaction | `[on\|off]` |
+| 47 | `/init` | Generate or refine AGENTS.md project instructions | `[instructions]` |
+| 48 | `/skills` | Inspect loaded skills and diagnostics | — |
+| 49 | `/hooks` | Inspect configured hooks and policy status | — |
+| 50 | `/theme` | Preview and switch color themes | `[name]` |
 
-`/quit` 描述逐字为 `Quit kiana`（`APP_NAME` 当前为 `kiana`）。
+`/dream` 在交互模式整理持久记忆。 `/checkpoint` 是 `/rewind` 的别名。
 
 ### 3.2 面板、扩展与其他命令
 
@@ -243,12 +260,15 @@
 | `/permissions` | `[VERIFIED]` | TUI 权限面板：Allow/Ask/Deny/Workspace，规则增删、模式切换、工作区目录管理；`--print` 文本模式输出权限文本 | `crates/kiana-interactive/src/interactive_mode/commands/panels.rs`；`crates/kiana-session/src/panel_commands.rs` |
 | `/sandbox` | `[VERIFIED]` | 查看实际沙箱模式与后端，或为本会话设置 `mode`、`backend`，用 `reset` 清除覆盖。`--print "/sandbox status"` 输出状态 | `crates/kiana-session/src/panel_commands.rs` · [沙箱](sandbox.md) |
 | `/queue` | `[VERIFIED]` | TUI 中按条目编辑或删除引导和跟进消息，可操作等待压缩结束的本地条目 | `crates/kiana-interactive/src/interactive_mode/commands/queue.rs` |
+| `/fleet` | `[VERIFIED]` | 查看集群拓扑与运行状态，按角色派发任务 | `kiana-session/src/work_engine` · [斜杠命令](interactive-mode.md#斜杠命令) |
+| `/workflow` | `[VERIFIED]` | 查看、启动、恢复或取消工作流 | 同上 |
+| `/charter` | `[VERIFIED]` | 查看角色授权书并选择派发用授权书 | 同上 |
 | `/tasks` | `[VERIFIED]` | 后台任务按状态分组，宽屏联动详情，窄屏可用 Tab 切换。支持筛选、刷新、取消和查看输出。`--print` 输出任务清单 | 同上 |
 | `/context [all]` | `[VERIFIED]` | TUI 与文本 print 模式显示上下文占用及指令清单。`all` 追加请求分段和指令诊断 | `crates/kiana-session/src/context_command.rs` |
 | `/init` | `[VERIFIED]` | 内置提示模板，要求模型分析仓库并创建 `AGENTS.md`。已加载的同名模板优先 | `crates/kiana-resources/src/prompts/builtin.rs` |
 | `/debug` | `[INTERNAL]` | 可直接输入的内部调试命令，自动补全隐藏此命令 | `commands/mod.rs:1111-1115`；`commands/misc.rs:328` |
-| `/mcp` | `[VERIFIED]` | 扩展已加载时打开实时管理器，并处理 login/logout/reconnect 子命令。未加载时无参命令展示服务器配置 | `crates/kiana-builtin-extensions/src/mcp/index.rs:4227`；`commands/panels.rs` |
-| `/llama` | `[VERIFIED]` | 由内建 `llama.cpp` 扩展注册；仅交互模式可用（非 TUI 模式会提示） | `crates/kiana-builtin-extensions/src/llama/index.rs:652`；`crates/kiana-builtin-extensions/src/index.rs:73-79` |
+| `/mcp` | `[VERIFIED]` | 扩展已加载时打开实时管理器，并处理 login/logout/reconnect 子命令。未加载时无参命令展示服务器配置 | `crates/kiana-extensions/src/builtins/mcp/index/command.rs`；`commands/panels.rs` |
+| `/llama` | `[VERIFIED]` | 由内建 `llama.cpp` 扩展注册；仅交互模式可用（非 TUI 模式会提示） | `crates/kiana-extensions/src/builtins/llama/index.rs:652`；`crates/kiana-extensions/src/builtins/index.rs:73-79` |
 | `/skill:<name> [args]` | `[VERIFIED]` | 技能命令；校验 `user-invocable` 后激活，`allowed-tools` 生效 | `crates/kiana-session/src/agent_session/commands.rs:49-64,crates/kiana-session/src/agent_session/session_init.rs:346`；注册见 `crates/kiana-interactive/src/interactive_mode.rs:2498-2510` |
 | `/skill:deactivate <name>` / `/skill:off <name>` | `[VERIFIED]` | 显式停用技能 | `crates/kiana-session/src/agent_session/commands.rs:23-35` |
 | `/skill:<name>` 自动补全 | `[PARTIAL]` | 只有 `enableSkillCommands` 为真时注册技能命令（settings 默认 true） | `interactive_mode.rs:2492-2510`；`settings/defaults.rs:201` |
@@ -272,6 +292,18 @@
   （依据：`crates/kiana-core/src/slash_commands.rs:114-168`、`commands/mod.rs:887-1140` 中没有 `/help` 分支。）
 
 ---
+
+### 3.5 TUI 驾驶舱快捷键
+
+| 快捷键 | 作用 |
+| --- | --- |
+| `Alt+B` | 打开或关闭 Inspector Drawer |
+| `Alt+W` | 在当前输入区和抽屉间切换焦点 |
+| `Alt+K` | 打开 Command Palette |
+| `Alt+O` | 展开或折叠 ExecCell |
+| `Alt+S` | 实时纠偏 |
+
+见 [TUI 驾驶舱](interactive-mode.md#tui-透明驾驶舱glass-box-cockpit)。
 
 ## 4. 环境变量表
 
@@ -332,7 +364,6 @@
 | `MISTRAL_API_KEY` | Mistral API key |
 | `MINIMAX_API_KEY` | MiniMax API key |
 | `MOONSHOT_API_KEY` | Moonshot AI API key |
-| `OPENCODE_API_KEY` | OpenCode Zen/OpenCode Go API key |
 | `KIMI_API_KEY` | Kimi For Coding API key |
 | `META_API_KEY` | Meta Model API key |
 | `CLOUDFLARE_API_KEY` | Cloudflare API token（Workers AI 与 AI Gateway） |
@@ -370,7 +401,7 @@
 | `KIANA_CONTINUITY_CHECKPOINTS` | 单独关闭 checkpoint 子功能 | `[VERIFIED]` | `crates/kiana-session/src/continuity.rs:95-99` |
 | `KIANA_CONTINUITY_BACKGROUND` | 单独关闭 background 子功能 | `[VERIFIED]` | `crates/kiana-session/src/continuity.rs:95-99` |
 | `KIANA_CONTINUITY_ACCEPTANCE` | 单独关闭 acceptance 子功能 | `[VERIFIED]` | `crates/kiana-session/src/continuity.rs:95-99` |
-| `KIANA_CODEMODE_MAX_WORKERS` | codemode 最大 worker 数；正整数（JS `Number()` 语义），否则默认 2 | `[VERIFIED]` | `crates/kiana-builtin-extensions/src/codemode/execute.rs:113,267-276` |
+| `KIANA_CODEMODE_MAX_WORKERS` | codemode 最大 worker 数；正整数（JS `Number()` 语义），否则默认 2 | `[VERIFIED]` | `crates/kiana-extensions/src/builtins/codemode/execute.rs:113,267-276` |
 | `KIANA_CLEAR_ON_SHRINK` | `terminal.clearOnShrink` 的环境回退；只认 `"1"`；settings 优先 | `[VERIFIED]` | `crates/kiana-config/src/settings/mod.rs:2750-2760` |
 | `KIANA_HARDWARE_CURSOR` | `showHardwareCursor` 的环境回退；只认 `"1"`；settings 优先 | `[VERIFIED]` | `crates/kiana-config/src/settings/mod.rs:3088-3096` |
 | `KIANA_HYPERLINKS` | `"1"`/`"0"` 强制终端超链接能力 | `[VERIFIED]` | `crates/kiana-tui/src/terminal_image.rs:1177-1191` |
@@ -435,11 +466,10 @@
 
 ## 5. Settings 键表
 
-### 5.1 顶层键（运行期 `Settings`，58 项）
+### 5.1 常用顶层键（运行期 `Settings`）
 
-事实来源：`crates/kiana-config/src/settings/schema.rs:893-961`（声明顺序与 JSON 名逐字）；
-`Settings::known_keys()` 由宏生成（`schema.rs:196-205`）。测试锁定 58 项：
-`crates/kiana-config/tests/config_schemas.rs:707-781`。
+完整字段列表由 `crates/kiana-config/src/settings/schema.rs` 中的 `Settings::known_keys()` 提供，
+`crates/kiana-config/tests/config_schemas.rs` 校验字段与声明顺序。
 
 默认值列只写 `SETTINGS_DEFAULTS` 中明确存在的项（`crates/kiana-config/src/settings/defaults.rs:171-235`）；
 “—”表示该键没有可确认的全局默认值，由 getter 或调用方决定，用户文档不要擅自补默认。
@@ -469,7 +499,7 @@
 | 21 | `shellCommandPrefix` | string | — | `schema.rs:923` |
 | 22 | `npmCommand` | string[] | — | `schema.rs:924` |
 | 23 | `collapseChangelog` | bool | false | `schema.rs:925`；`defaults.rs:198` |
-| 24 | `enableInstallTelemetry` | bool | true | `schema.rs:926`；`defaults.rs:199` |
+| 24 | `enableInstallTelemetry` | bool | `false` | `settings/defaults.rs`、`settings/manager_telemetry.rs` |
 | 25 | `enableAnalytics` | bool | false | `schema.rs:927`；`defaults.rs:200` |
 | 26 | `trackingId` | string | — | `schema.rs:928` |
 | 27 | `packages` | `(string 或 package 对象)[]` | — | `schema.rs:929` |
@@ -499,11 +529,14 @@
 | 51 | `httpIdleTimeoutMs` | number 或 `"disabled"` | — | `schema.rs:953` |
 | 52 | `cacheWarming` | `off`/`streaming`/`idle` | `streaming` | `schema.rs:954`；`defaults.rs:229` |
 | 53 | `websocketConnectTimeoutMs` | number 或 `"disabled"` | — | `schema.rs:955` |
-| 54 | `tuiMode` | `regular`/`fullscreen` | `fullscreen` | `schema.rs:956`；`defaults.rs:230` |
+| 54 | `tuiMode` | `regular`/`fullscreen` | `regular` | `schema.rs`；`defaults.rs` |
 | 55 | `fullscreenExitOutput` | `transcript`/`resume-hint` | `transcript` | `schema.rs:957`；`defaults.rs:231` |
 | 56 | `fullscreenScrollbar` | `auto`/`always`/`hidden` | `auto` | `schema.rs:958`；`defaults.rs:232` |
 | 57 | `fullscreenCopyOnSelect` | bool | true | `schema.rs:959`；`defaults.rs:233` |
 | 58 | `fullscreenWheelScrollLines` | number 或 `"auto"` | `auto` | `schema.rs:960`；`defaults.rs:234` |
+| 59 | `output_language` | string | — | `schema.rs`；`crates/kiana-session/src/agent_session/setup.rs` |
+| 60 | `memory` | bool 或 object（含 `enabled`、`autoExtract`、路径、限额和写入策略） | 未配置时默认关闭。对象内 `enabled` 默认 `true`，`autoExtract` 默认 `false` | `crates/kiana-config/src/settings/schema/memory.rs`；`crates/kiana-session/src/memory_config.rs` |
+| 61 | `tools` | object（含 `tools.lsp.servers`，见[工具配置](settings.md#工具配置)） | — | `schema.rs`；`crates/kiana-session/src/agent_session/lsp.rs` |
 
 ### 5.2 常用嵌套键
 
@@ -536,21 +569,21 @@
 | `images` | `autoResize` | bool | true | `schema.rs:713-716`；`defaults.rs:208-211` |
 | `images` | `blockImages` | bool | false | 同上 |
 | `ui` | `locale` | string | —（缺失时回退旧键 `language`，再回退 `"en"`） | `schema.rs:725-727`；`settings/mod.rs:1674-1696` |
-| `ui` | `outputLanguage` / `output_language` | string | 仅通过 raw 读取，不在 schema | `agent_session/setup.rs:371-373` |
+| `ui` | `outputLanguage` | string | 模型回答语言的嵌套配置，兼容旧键 `ui.output_language` | `schema.rs`；`agent_session/setup.rs` |
 | `thinkingBudgets` | `minimal` / `low` / `medium` / `high` | number | — | `schema.rs:732-737` |
 | `markdown` | `codeBlockIndent` | string | 恰好两个空格 | `schema.rs:745-748`；`defaults.rs:217-221` |
 | `markdown` | `mermaid` | `off`/`final`/`streaming` | `streaming` | 同上 |
 | `warnings` | `anthropicExtraUsage` | bool | true | `schema.rs:753-755`；`defaults.rs:222-224` |
 | `codemode` | `mode` | `on`/`only` | `on` | `schema.rs:760-763`；`defaults.rs:225-228` |
 | `codemode` | `inlineBudget` | number | 3000 | 同上 |
+| `tools.lsp` | `diagnosticsOnEdit` | bool | `true`，写入后向匹配的语言服务器收集诊断 | `kiana-session/src/agent_session/lsp.rs` |
 | `packages[]` | `source` | string（对象形式必填） | — | `schema.rs:772-779` |
 | `packages[]` | `autoload` | bool | — | 同上 |
 | `packages[]` | `extensions` / `skills` / `prompts` / `themes` | string[] | — | 同上 |
 
 ### 5.3 `SettingsInput` 独有/旧版形状（迁移前）
 
-`SettingsInput` 有 60 个顶层键（`schema.rs:829-890`，测试 `config_schemas.rs:707-772`）。
-`Settings` 去掉 `queueMode`、`websockets` 后为 58 项。迁移相关：
+`SettingsInput` 保留 `queueMode` 和 `websockets` 作为迁移入口。运行期 `Settings` 从迁移后的值读取。
 
 | 旧键/形状 | 处理 | 来源 |
 | --- | --- | --- |
@@ -567,15 +600,12 @@
 | 键 | 形状 / 用途 | 来源 |
 | --- | --- | --- |
 | `instructions.*` | `instructions` 对象控制分层发现、信任、排除、预算、导入、转义与子目录加载。[完整键表与默认值](project-instructions.md#设置与默认值) | `crates/kiana-resources/src/loader/instructions.rs` |
-| `memory` | 布尔值或对象，包含 `enabled`、`autoExtract`、根目录、限额和写策略。[持久记忆](memory.md) | `crates/kiana-session/src/memory_config.rs` |
 | `permissions` | 权限对象；字段见 §5.5 | `crates/kiana-permissions/src/policy.rs:758-800`；`crates/kiana-coding-agent/src/app.rs:2443` |
 | `hooks` | `{ EventName: [{ matcher, hooks: [...] }] }`；见 hooks 文档 | `crates/kiana-hooks/src/lib.rs:36-90`；`crates/kiana-session/src/agent_session/setup.rs:287-305` |
 | `cron` | bool 或 `{ enabled, dir, intervalSecs }` | `crates/kiana-coding-agent/src/app.rs:2588-2630` |
 | `continuity` | bool 或 `{ enabled, dir, execution, checkpoints, background, acceptance }` | `crates/kiana-session/src/continuity.rs:117-148` |
 | `loopGuard` | `{ enabled, stopOnDetection, softToolCallsPerTurn, hardToolCallMultiplier, globalWindow, thresholds }` | `crates/kiana-session/src/agent_session_services.rs:493-580` |
 | `budget` | `{ maxTurns, maxTokens, maxWallClockMs, maxCostUsd, warnRatios }` | `crates/kiana-session/src/agent_session_services.rs:588-627` |
-| `tools` | `tools.applyPatch.models` / `tools.apply_patch.models` | `crates/kiana-session/src/agent_session/builtin_tools.rs:105-113` |
-| `output_language` | 模型输出语言（raw 字符串） | `crates/kiana-session/src/agent_session/setup.rs:361-374` |
 | `skillActivationTtlSeconds` / `skillActivationTtl` | 技能激活 TTL（raw） | `crates/kiana-session/src/agent_session/plan_artifacts.rs:69-72` |
 | `language` | 旧 UI 语言键 | `crates/kiana-config/src/settings/mod.rs:1691-1695` |
 
@@ -588,6 +618,7 @@
 | `permissions.mode` / `permissions.defaultMode` | `read-only`/`default`/`accept-edits`/`bypass`/`off` | 未知值按 `default`（fail-closed）；`mode` 优先于 `defaultMode` |
 | `permissions.rules` | 规则数组 | 支持 `{tool, decision, reason}`、`{command, decision, reason}`、`{path, decision, reason}`、`{allow: [...]}`/`{deny: [...]}`/`{ask: [...]}` 简写 |
 | `permissions.allow` / `permissions.deny` / `permissions.ask` | 规则数组 | 简写形式 |
+| `permissions.authorization` | object | 可配置 Cedar 策略与 OAP 签名工具护照。见 [Cedar 与 OAP](settings.md#cedar-与-oap) |
 | `permissions.addDirs` / `permissions.workspaceRoots` / `permissions.additionalDirectories` | string[] | 额外可写根 |
 | `permissions.enabledMcpjsonServers` / `permissions.disabledMcpjsonServers` | string[] | MCP 服务器开关 |
 | `permissions.allowedMcpServers` / `allowed_mcp_servers` | array | managed allowlist；空表示全部拒绝 |
@@ -628,7 +659,7 @@
 | 会话 | `<agentDir>/sessions/--<cwd>--/<timestamp>_<session-id>.jsonl` | 同一全局根下按 cwd 分目录 | — | 优先级：`--session-dir` > `KIANA_CODING_AGENT_SESSION_DIR` > `settings.sessionDir` > 默认 | `crates/kiana-session-core/src/session_manager.rs:2547-2590,4510-4512`；`app.rs:445-463` |
 | memory（用户） | `~/.kiana/memory` | — | — | `MEMORY.md`、`memory_summary.md`、`topics/`、`audit.jsonl`、`state/`、`.memory.lock` | `crates/kiana-memory/src/config.rs:1-25,203-260` |
 | memory（项目） | — | `<cwd>/.kiana/memory` | — | 同上布局 | `crates/kiana-memory/src/config.rs:1-25,255-260` |
-| MCP | `<agentDir>/mcp.json` | `<cwd>/.kiana/mcp.json` | — | 项目文件仅在项目受信时读取 | `crates/kiana-builtin-extensions/src/mcp/config.rs:50-52,556-582` |
+| MCP | `<agentDir>/mcp.json` | `<cwd>/.kiana/mcp.json` | — | 项目文件仅在项目受信时读取 | `crates/kiana-extensions/src/builtins/mcp/config.rs:50-52,556-582` |
 | IDE lockfile | `~/.kiana/ide/<port>.lock` | — | — | `KIANA_IDE_DIR` 覆盖目录 | `crates/kiana-coding-agent/src/ide/lockfile.rs:1-20`；`ide/startup.rs:75-85` |
 | i18n 用户语言包 | `<agentDir>/locales` | — | — | 内置资源在二进制内：`crates/kiana-interactive/assets/locales/en.json`、`zh.json` | `crates/kiana-interactive/src/interactive_mode.rs:1790-1796`；`render_core_host.rs:50-56`；`i18n.rs:45-47` |
 | auth | `<agentDir>/auth.json` | — | — | — | `config.rs:1655-1657` |
@@ -660,14 +691,14 @@ settings 的 `hooks` 键（§5.4）。
 | 用户功能 | 主要实现 | 规范/说明文档 | 过程记录 |
 | --- | --- | --- | --- |
 | CLI 参数、帮助、启动流程 | `crates/kiana-coding-agent/src/cli/args.rs`、`app.rs` | `spec/ca-cli.md`；`docs/EXECUTION_FLOW.md` | `docs/START_HERE.md` |
-| 交互式 TUI、编辑器、自动补全 | `crates/kiana-interactive`、`kiana-tui`、`kiana-ui-kit` | `spec/ca-interactive-mode.md`、`spec/ca-interactive-components.md`、`spec/tui-core.md`、`spec/tui-components.md`、`spec/tui-text.md` | `phase-12a` |
-| 主题 | `crates/kiana-theme`、`kiana-interactive` | `spec/tui-*`；主题资源在 `kiana-theme/src/assets.rs` | — |
+| 交互式 TUI、编辑器、自动补全 | `crates/kiana-interactive`、`kiana-tui` | `spec/ca-interactive-mode.md`、`spec/ca-interactive-components.md`、`spec/tui-core.md`、`spec/tui-components.md`、`spec/tui-text.md` | `phase-12a` |
+| 主题 | `crates/kiana-tui/src/theme`、`kiana-interactive` | `spec/tui-*`；主题资源在 `crates/kiana-tui/src/theme/assets.rs` | — |
 | 会话保存/恢复/fork/tree | `crates/kiana-session-core`、`crates/kiana-session` | `spec/ca-session.md` | `phase-11b` |
 | 权限与审批 | `crates/kiana-permissions` | `spec/ca-session.md`；`docs/SANDBOX.md` 相关章节 | `phase-01`、`fix-passes/pass-1-cross-cutting.md` |
 | 沙箱与统一执行策略 | `crates/kiana-sandbox`、`crates/kiana-tools` | `docs/SANDBOX.md`；`spec/ca-tools-compaction-export.md` | `phase-02`、`fix-passes/pass-2-phases-02-03.md` |
 | 配置分层与 settings | `crates/kiana-config` | `spec/ca-config-models.md` | `phase-03`、`fix-passes/pass-2-phases-02-03.md` |
 | Hooks | `crates/kiana-hooks`、`crates/kiana-session` 接线 | `spec/ca-session.md` 相关章节 | `phase-04`、`fix-passes/pass-3-phases-04-08.md` |
-| MCP | `crates/kiana-mcp`、`crates/kiana-builtin-extensions/src/mcp` | `spec/telemetry-mcp.md`、`spec/ca-builtin-extensions.md` | `phase-05`、`fix-passes/pass-4-phases-05-06-09.md` |
+| MCP | `crates/kiana-mcp`、`crates/kiana-extensions/src/builtins/mcp` | `spec/telemetry-mcp.md`、`spec/ca-builtin-extensions.md` | `phase-05`、`fix-passes/pass-4-phases-05-06-09.md` |
 | Skills | `crates/kiana-resources/src/skills` | `spec/ca-resources.md` | `phase-05`、`fix-passes/pass-4-phases-05-06-09.md` |
 | 上下文压缩与工具输出预算 | `crates/kiana-compaction`、`crates/kiana-tools` | `spec/ca-tools-compaction-export.md` | `phase-06` |
 | 编辑体验（multi_edit / apply_patch） | `crates/kiana-tools/src/multi_edit.rs`、`edit.rs`、`apply_patch` 相关模块 | `spec/ca-tools-compaction-export.md` | `phase-07`、`fix-passes/pass-3-phases-04-08.md` |
@@ -677,11 +708,11 @@ settings 的 `hooks` 键（§5.4）。
 | 子代理运行时 | `crates/kiana-session/src/subagent`、`agent_definition` | `spec/ca-session.md` 相关章节 | `phase-11a` |
 | 后台任务、恢复、checkpoint、continuity | `crates/kiana-session/src/background`、`continuity.rs`、`checkpoint/` | `spec/ca-session.md`、`spec/durable-*` | `phase-11b`、`fix-passes/pass-6-phases-11b-12b.md` |
 | 下一代替换渲染核心（render_core） | `crates/kiana-interactive/src/render_core/` | — | `phase-12a`、`fix-passes/pass-5-phase-12.md` |
-| Daemon / IDE / cron / web 工具 | `crates/kiana-coding-agent/src/{web,ide,cron}`、`crates/kiana-rpc-print/src/daemon.rs` | `spec/ca-rpc-print.md` | `phase-12b`、`fix-passes/pass-6-phases-11b-12b.md` |
+| Daemon / IDE / cron / web 工具 | `crates/kiana-coding-agent/src/{web,ide,cron}`、`crates/kiana-server/src/daemon.rs` | `spec/ca-rpc-print.md` | `phase-12b`、`fix-passes/pass-6-phases-11b-12b.md` |
 | Web 抓取与搜索 | `crates/kiana-coding-agent/src/web` | [Web 抓取与搜索](web.md) | WP16 |
 | HTML 导出 | `crates/kiana-export` | `spec/ca-tools-compaction-export.md` | — |
-| 扩展运行时 | `crates/kiana-extensions`、`kiana-ext-api`、`kiana-builtin-extensions` | `spec/ca-extensions.md`、`spec/design-extension-runtime*.md` | `phase-05` 等 |
-| codemode | `crates/kiana-codemode`、`crates/kiana-builtin-extensions/src/codemode` | `spec/agent-codemode.md` | — |
+| 扩展运行时 | `crates/kiana-extensions`（含 `builtins`）、`kiana-ext-api` | `spec/ca-extensions.md`、`spec/design-extension-runtime*.md` | `phase-05` 等 |
+| codemode | `crates/kiana-codemode`、`crates/kiana-extensions/src/builtins/codemode` | `spec/agent-codemode.md` | — |
 
 ### 7.2 `docs/history/porting/phase-*.md` 标题与摘要
 
@@ -720,7 +751,7 @@ settings 的 `hooks` 键（§5.4）。
 | `docs/COMMENT_STYLE.md` | 注释与文档写作规范（不面向最终用户） |
 | `docs/COMMON_MISTAKES.md` | 常见理解误区（开发向） |
 | `docs/DEBUGGING_GUIDE.md` | 调试指南（开发向） |
-| `docs/UNVERIFIED.md` | 注释作者标记的待核实项（开发向） |
+| `docs/archive/UNVERIFIED.md` | 早期移植注释审阅的历史待核实项 |
 | `docs/release/v0.1.0-alpha.md` | 本地产物、冒烟与已知缺口 |
 | `spec/*.md` | 各移植单元的规范与差距；写用户文档时用于核对实现边界 |
 
@@ -838,7 +869,7 @@ settings 的 `hooks` 键（§5.4）。
 - `[VERIFIED]` 非交互模式支持 `--yes` / `-y`（只影响 print/json 路径）：把无 UI 的 `Ask` 当作
   Allow once，`Deny` 规则与灾难性命令检查仍优先；每次自动批准写 `permission_decided`
   （`decision = "allow-once"`）。
-  来源：`crates/kiana-coding-agent/src/cli/args.rs`、`crates/kiana-rpc-print/src/print_mode.rs`、
+  来源：`crates/kiana-coding-agent/src/cli/args.rs`、`crates/kiana-server/src/print_mode.rs`、
   `crates/kiana-session/src/agent_session/tool_policy.rs`。
 - `[PARTIAL]` MCP stdio 沙箱残余：`Unconfirmed`/`BackendUnavailable`/`Interrupted` 错误路径仍以
   `Err` 文本返回，不带结构化状态；扩展 JS `user_bash` 不解析 `executionStatus`；提前返回的
@@ -892,21 +923,21 @@ settings 的 `hooks` 键（§5.4）。
 
 ```bash
 # 顶层与子命令帮助
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana --help
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana auth --help
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana mcp --help
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana install --help
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana remove --help
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana update --help
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana list --help
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana config --help
+dist/v0.1.0-alpha/kiana --help
+dist/v0.1.0-alpha/kiana auth --help
+dist/v0.1.0-alpha/kiana mcp --help
+dist/v0.1.0-alpha/kiana install --help
+dist/v0.1.0-alpha/kiana remove --help
+dist/v0.1.0-alpha/kiana update --help
+dist/v0.1.0-alpha/kiana list --help
+dist/v0.1.0-alpha/kiana config --help
 
 # 版本
-/home/ctyun/code/kiana/dist/v0.1.0-alpha/kiana --version
+dist/v0.1.0-alpha/kiana --version
 
 # 关键源码
-sed -n '729,932p' /home/ctyun/code/kiana/crates/kiana-coding-agent/src/cli/args.rs
-sed -n '110,156p' /home/ctyun/code/kiana/crates/kiana-core/src/slash_commands.rs
-sed -n '829,961p' /home/ctyun/code/kiana/crates/kiana-config/src/settings/schema.rs
-sed -n '171,235p' /home/ctyun/code/kiana/crates/kiana-config/src/settings/defaults.rs
+sed -n '729,932p' crates/kiana-coding-agent/src/cli/args.rs
+sed -n '110,156p' crates/kiana-core/src/slash_commands.rs
+sed -n '829,961p' crates/kiana-config/src/settings/schema.rs
+sed -n '171,235p' crates/kiana-config/src/settings/defaults.rs
 ```

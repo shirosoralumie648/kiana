@@ -1,0 +1,7 @@
+{
+  "id": "engineering-durable-queue-calibration-v1",
+  "role": "self-authored engineering calibration",
+  "workspace": "workspace",
+  "prompt": "把现有 SQLite 持久队列升级为可在多个独立 CLI 进程间使用的租约队列。接口、旧库格式和验收契约见仓库内 SPEC.md。交付可直接调用的 queue_cli.py。",
+  "grader": ["python3", "-B", "grader.py", "--workspace", "{candidate_workspace}"]
+}

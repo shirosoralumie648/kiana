@@ -14,6 +14,10 @@ kiana doctor
 # 查看变量分类、进程值与常量默认值，凭据值会被掩码
 kiana doctor --env
 
+# 预览脱敏统计，然后写入一个新的 ZIP 文件
+kiana doctor --bundle-preview
+kiana doctor --bundle ./kiana-doctor.zip
+
 # 版本与帮助
 kiana --version
 kiana --help
@@ -46,6 +50,19 @@ kiana list
 `kiana doctor --env` 输出按变量名排序的 `NAME CLASS ORIGIN VALUE` 表。`process` 表示变量存在于进程环境，`default` 表示注册表提供了常量默认值，`unset` 表示两者均缺失。凭据值显示为 `***`，未设置项的值显示为 `-`。内部变量在进程中存在时才显示。
 
 该命令在读取设置前运行，用来核对传给 Kiana 的环境。排查会话内的覆盖时，还需检查生效配置层的 `env`，以及启动时报告的条目跳过原因。注册表中的弃用别名命中时，同一解析上下文对该别名显示一次 `Warning:`，按警告给出的正式名称更新即可。优先级和来源规则见 [设置](settings.md#进程环境与设置的优先级)。
+
+### 脱敏诊断包
+
+`kiana doctor --bundle-preview` 在本地收集诊断，列出归档条目与各类脱敏的次数。即使同时传入 `--bundle <path>`，预览也只打印统计。`kiana doctor --bundle <path>` 将诊断写入新的 ZIP 文件，目标已存在时请选用新路径。收集过程使用离线检查，通过生效设置检查显式启用的 LSP 服务器，并检查 Sidecar 程序是否可执行。导出成功时退出 0，各项健康结果见 `doctor_checks.json`。
+
+| ZIP 条目 | 内容 |
+| --- | --- |
+| `manifest.json` | Kiana 版本、操作系统、架构、终端能力、配置和模型凭据状态摘要，以及 LSP 与 Sidecar 的安装探测结果 |
+| `doctor_checks.json` | 自检状态、建议和适用的稳定错误码，以及从日志识别出的历史错误码与 IDE Local Daemon 错误码索引 |
+| `logs/recent.log` | 最近的滚动日志尾段，最多保留 200 行，导出前应用脱敏规则 |
+| `redaction_report.json` | 脱敏类别和各类替换次数，以及日志采集计数 |
+
+规则覆盖常见模型和 GitHub API key、Bearer token、`ksh:` 句柄、HTTP/SOCKS 代理账密、`KIANA_HOST_TOKEN`、`KIANA_MCP_*` 的值和个人主目录。主目录部分替换成 `~`，保留其下路径。分享前可用 `unzip -l ./kiana-doctor.zip` 列出文件，再用 `unzip -p ./kiana-doctor.zip redaction_report.json` 查看统计。
 
 ## 启动失败
 
@@ -527,6 +544,8 @@ println!("{:?} dropped={} kept={}", outcome.strategy, outcome.dropped_lines, out
 | --- | --- | --- |
 | `kiana doctor` | 只读环境自检：版本/平台/终端能力、settings 与 models 可解析性、凭据是否配置（不显示值）、会话目录、磁盘余量、沙箱后端、崩溃记录、滚动日志 | 每项 `OK`/`WARN`/`FAIL` 加一行建议；全部 `OK`/`WARN` 退出 0，任一 `FAIL` 退出 1 |
 | `kiana doctor --help` | doctor 自身的帮助 | 退出 0；不创建日志/会话目录 |
+| `kiana doctor --bundle-preview` | 预览诊断包内容及脱敏计数 | 预览成功退出 0，输出 JSON |
+| `kiana doctor --bundle <path>` | 将脱敏诊断写入新的 ZIP 文件 | 归档成功退出 0，健康检查状态在归档中 |
 | `kiana --help` | 列出公开 flag、子命令与 provider 环境变量 | 退出 0 |
 | `kiana <command> --help` | 子命令帮助（`auth`、`mcp`、`doctor`、`install`、`update` 等） | 退出 0 |
 | `kiana --version` | 版本号 | 输出 workspace 包版本（当前 `0.1.0`） |
@@ -542,12 +561,135 @@ println!("{:?} dropped={} kept={}", outcome.strategy, outcome.dropped_lines, out
 | `/debug` | 把渲染结果与会话消息写入 `<agentDir>/kiana-debug.log` | 内部命令，不在自动补全中 |
 | `/mcp` | 会话内查看 MCP 状态/登录/重连 | 由内建 MCP 扩展注册 |
 
+## 稳定错误码
+
+诊断包将自检代码附在相应检查项上。`observed_error_codes` 来自已脱敏的日志尾段，记录过去观察到的代码。`known_doctor_error_codes` 和 `known_ide_local_error_codes` 提供自检与 IDE 错误响应的查询索引。
+
+### Doctor 与连接
+
+| 错误码 | 现象 | 根因 | 验证命令或操作 | 修复步骤 |
+| --- | --- | --- | --- | --- |
+| `E_MODEL_AUTH_MISSING` | 凭据检查报告缺少 provider 凭据 | `auth.json` 缺失、为空或没有已配置条目，且未发现内置 provider 的环境变量凭据 | `kiana auth check --provider <provider> --no-refresh --json` | 若该 provider 未就绪，运行 `/login <provider>` 或在启动 Kiana 的环境中配置对应凭据 |
+| `E_MODEL_AUTH_INVALID` | 凭据文件无法加载 | `auth.json` 无法读取或根节点不是 JSON 对象 | `kiana doctor --json --offline`，查看 `auth` | 修复文件权限或结构，再通过 `/login` 恢复所需凭据 |
+| `E_SETTINGS_UNAVAILABLE` | 全局或项目设置未生效 | 对应的 `settings.json` 读取失败或内容无效 | `kiana doctor --json --offline`，查看 `settings.global` 或 `settings.project` | 按检查中的路径与位置修复权限、JSONC 或字段类型 |
+| `E_MODELS_UNAVAILABLE` | 自定义模型/provider 未加载 | `models.json` 读取或解析失败 | `kiana doctor --json --offline`，查看 `models` | 修复模型配置，再运行 `kiana --list-models` |
+| `E_SESSION_DIR_UNAVAILABLE` | 会话文件无法保存 | 会话目录不可写、父目录不可访问或目标是普通文件 | `kiana doctor --json --offline`，查看 `session_dir` | 修复目录与权限，或把 `sessionDir` 或 `KIANA_CODING_AGENT_SESSION_DIR` 改成可写目录 |
+| `E_SANDBOX_DENIED` | 沙箱自检失败 | 沙箱策略有配置错误，或策略要求的后端不可用 | `kiana doctor --json --offline`，查看 `sandbox` | 按诊断修正 `sandbox.mode` 和 `sandbox.backend`，或安装平台对应的后端 |
+| `E_UPDATE_INSTALL_UNWRITABLE` | doctor 报告安装目录不可写 | 当前进程无权写入安装目录 | `kiana doctor --json --offline`，查看 `updates` | 使用原包管理器更新，或请安装目录的管理员处理 |
+| `E_UPDATE_CHECK_FAILED` | 无法获取最新版本 | 更新端点无法连接或返回异常 | `kiana doctor --json`，查看 `updates` | 检查网络、代理与更新服务，再重试 |
+| `E_PROTOCOL_FIXTURE_INVALID` | Work 协议自检失败 | 安装包的协议清单或样例不可读、内容损坏或与内部版本不一致 | `kiana doctor --json --offline`，查看 `work_protocol_fixture` | 使用同一发行版重新安装 Kiana 及其协议文件 |
+| `E_LSP_NOT_FOUND` | doctor 未找到显式启用的语言服务器程序 | 生效的 `tools.lsp.servers` 中没有启用的服务器，或至少一个配置的程序不可执行 | 检查生效的 LSP 配置，并运行 `command -v rust-analyzer`，将程序名换成配置中的命令。Windows 可用 `Get-Command rust-analyzer` | 需要显式配置时安装服务器，设置 `tools.lsp.servers.<name>.command` 并启用该条目，再重启 Kiana |
+| `E_HOST_DISCONNECTED` | 桌面或 IDE 与 Sidecar 的连接中断 | 宿主进程已退出或传输已关闭 | `kiana-host --version`，再检查 Sidecar 日志中的退出原因 | 修复宿主启动错误或恢复连接，再从客户端重新连接 |
+| `E_DAEMON_HANDSHAKE_FAILED` | IDE 无法建立本地 daemon 会话 | daemon 未就绪、端点错误或握手版本/凭据不匹配 | 对 ready 帧的 `base_url` 请求 `GET /healthz`，然后用下方命令检查鉴权接口。stdio 客户端检查首个 `hello` 响应 | 先恢复 daemon 进程和正确端点，再刷新客户端凭据并让客户端与宿主使用兼容版本 |
+| `E_SECRET_DETECTED` | 诊断包检测到凭据，或 IDE 阻止 Git 提交 | 采集内容或待提交内容包含疑似明文凭据 | 运行 `kiana doctor --bundle-preview` 查看类别统计。提交失败时按错误中的 `locations` 对照本地暂存差异 | 清除明文来源，轮换已暴露凭据，再重新生成归档或暂存修订后的文件 |
+
+### IDE Local Daemon
+
+以下 HTTP 路径中的 `<id>` 是 `GET /api/v1/spaces` 返回的 Space ID。将 `IDE_URL` 设置为当前宿主 ready 帧中的 `base_url`，将 `KIANA_HOST_TOKEN` 设置为当前宿主使用的令牌。可用下面的只读请求检查连接和鉴权，再按表中路径查询相应资源。
+
+```bash
+curl -fsS "$IDE_URL/healthz"
+curl -sS -i -H "Authorization: Bearer $KIANA_HOST_TOKEN" "$IDE_URL/api/v1/spaces"
+```
+
+#### Space、文件、Git、终端
+
+| 错误码 | 现象 | 根因 | 验证命令或操作 | 修复步骤 |
+| --- | --- | --- | --- | --- |
+| `E_TOKEN_INVALID` | IDE 请求返回 401 | 当前 daemon 没收到有效的 Bearer token | 执行上面的 Space 列表请求 | 更新客户端令牌并与当前 daemon 重连 |
+| `E_WORKSPACE_UNTRUSTED` | 写入或 LSP 请求被拒 | 对应 Space 未受信任 | `GET /api/v1/spaces`，检查该 Space 的 `trusted` | 核实项目来源后，在该目录运行 Kiana 并执行 `/trust`，再重连 |
+| `E_PATH_OUTSIDE_WORKSPACE` | 文件、LSP 或 RPC 请求越界被拒 | 目标经路径或符号链接解析后在授权根之外，或命中了受保护路径 | `GET /api/v1/spaces` 核对 `root_path`，用 `realpath <path>` 核对目标 | 在授权根下使用正确相对路径，或在 IDE 中另行打开并信任正确的 Space |
+| `E_ETAG_CONFLICT` | 保存或批量替换返回 409 | 文件在读取与写入之间变更，请求携带的 ETag 已过期 | `GET /api/v1/spaces/<id>/file?path=<path>`，核对新 ETag 与冲突响应中的 `disk_etag` | 重新读取磁盘内容，与未保存的变更合并，再用新 ETag 提交 |
+| `E_FILE_CHANGED` | 文件读取或写入时中止 | 文件或路径在操作过程中被替换/修改 | `GET /api/v1/spaces/<id>/file?path=<path>`，重新读取当前文件 | 暂停同时写入该文件的任务，重新打开并合并后重试 |
+| `E_FILE_ENCODING` | 文件或匹配结果无法作为文本返回 | 内容不是有效 UTF-8 | `iconv -f UTF-8 -t UTF-8 <path> >/dev/null` | 用支持原编码的编辑器打开，确认后转换为 UTF-8 |
+| `E_FILE_TOO_LARGE` | 读取、Git 或工作流操作拒绝过大的输入 | 文件超过对应端点的大小上限 | `wc -c <path>` | 缩小文件，或使用本地适合大文件的工具 |
+| `E_DIRECTORY_NOT_EMPTY` | 删除目录返回 409 | 文件操作要求空目录 | `ls -la <directory>` | 核对并处理目录内容后再重试 |
+| `E_PATH_EXISTS` | 创建或改名返回 409 | 目标已存在 | `ls -ld <destination>` | 选择未使用的目标名称 |
+| `E_PERMISSION_DENIED` | daemon 无法访问工作区文件 | 操作系统拒绝访问文件或路径组件 | `ls -ld <path> <parent>` | 给运行 daemon 的用户所需的最小权限 |
+| `E_CONTEXT_CAPACITY` | 无法固定更多上下文 | 已固定项达到容量上限 | 在 IDE 的上下文面板核对固定项 | 解除固定不再使用的条目，再固定所需文件 |
+| `E_NOT_FOUND` | Space、文件、模型或控制资源不存在 | 标识符或相对路径已变更，资源已关闭或删除 | 重新请求对应列表，例如 `GET /api/v1/spaces` | 选择现有资源或重新打开工作区 |
+| `E_INVALID_PARAMS` | 请求因参数无效而失败 | JSON、查询参数、路径格式或必填字段不符合端点契约 | 对照 [IDE Local API schema](../../protocol/ide-local-v1.schema.json) 检查实际请求 | 修正请求字段与类型，再重试 |
+| `E_IO` | 文件系统或 daemon 内部操作失败 | 系统调用或事务执行失败 | `kiana doctor --json --offline`，并检查 daemon 日志 | 按检查结果修复目录、磁盘空间或文件权限 |
+| `E_NOT_SUPPORTED` | 当前平台拒绝某项 Space 操作 | 该平台没有对应的实现 | `kiana doctor --json --offline`，核对 `version` 的平台信息及响应消息 | 在兼容平台执行，或使用平台原生的文件操作 |
+| `E_SPACE_SESSION_UNAVAILABLE` | Space 的会话功能不可用 | Space 与 daemon 当前会话不匹配 | `GET /api/v1/spaces`，核对活动项目与 daemon 启动时的工作目录 | 在正确目录启动宿主并重新打开 Space |
+| `E_SEARCH_OUTPUT_LIMIT` | 搜索因输出过大中止 | 匹配集合超出安全上限 | `GET /api/v1/spaces/<id>/search`，用同一查询加上更窄的目录筛选 | 缩小查询范围，再逐批查看 |
+| `E_REPLACE_LIMIT` | 批量替换未执行 | 匹配数、文件数或内容大小超过处理上限 | 先用 `GET /api/v1/spaces/<id>/search` 检查匹配范围 | 按目录或更精确的模式拆分替换 |
+| `E_REPLACE_ROLLBACK_FAILED` | 批量替换失败，部分文件无法恢复 | 回滚时文件状态再次变更或写回失败 | `git status --short`，逐个核对 IDE 中受影响的文件 | 暂停写入，从已核对的版本或备份恢复所需内容，再分批重试 |
+| `E_GIT` | Git 操作执行失败 | Git 不可用、命令运行失败或 Space 不是 Git 仓库 | `git --version` 与 `git -C <root> status --short` | 使用可运行的 Git 和正确的仓库，处理本地 Git 报错 |
+| `E_GIT_CONFLICT` | 提交、暂存或撤销无法应用 | 索引/文件已有新变更，原操作的前提已过期 | `git -C <root> status --short` 和 `git -C <root> diff --stat` | 刷新差异、复核变更后重新应用 |
+| `E_GIT_OUTPUT_LIMIT` | Git 差异等输出被拒绝 | 端点产出的数据过大 | `git -C <root> diff --stat` | 逐文件查看差异或缩小文件范围 |
+| `E_SECRET_DETECTED` | Git 提交返回 422 | 扫描器在提交内容中发现疑似凭据 | 查看响应 `locations`，在本机核对对应的暂存行 | 清除明文、按需要轮换已暴露的凭据并重新暂存 |
+| `E_LSP_UNAVAILABLE` | IDE 无法返回语言功能结果 | 对应会话或语言服务器未就绪、启动失败或桥接请求超时 | 运行 `kiana doctor --bundle ./lsp-doctor.zip`，查看归档的 `lsp` 检查与 IDE 的 LSP 日志 | 恢复当前会话，安装或修复所需服务器后重试 |
+| `E_LSP_METHOD_UNSUPPORTED` | 单个 LSP 请求被拒 | IDE 桥接不支持所请求的方法 | 核对 LSP 请求的 `method` 与 [IDE Local API schema](../../protocol/ide-local-v1.schema.json) | 使用该版本支持的方法，或更新宿主与客户端 |
+| `E_BUSY` | 终端或控制请求暂时不可用 | 并发终端数或服务队列已达到上限 | 在 IDE 中检查活动终端或挂起请求 | 关闭闲置终端，或等现有请求完成后退避重试 |
+| `E_UNAVAILABLE` | IDE 无法新建终端 | daemon 无法启动 PTY 或指定的 shell | `command -v <shell>`，并查看宿主日志 | 使用可执行的 shell，修复运行用户的终端环境后重试 |
+
+#### 模型、Fleet、Work 和工作流
+
+| 错误码 | 现象 | 根因 | 验证命令或操作 | 修复步骤 |
+| --- | --- | --- | --- | --- |
+| `E_METHOD_NOT_ALLOWED` | Fleet 请求返回 405 | 路径存在，但 HTTP 方法不支持 | 核对请求方法和端点声明的允许方法 | 用对应的方法重新发送请求 |
+| `E_MODEL_CONFIG_BUSY` | 无法开始修改模型配置 | 模型配置锁未能在等待期内取得 | 检查 IDE 中是否还有模型配置编辑请求，查看 daemon 日志 | 等另一项写入结束，再重新读取配置并重试 |
+| `E_MODEL_CONFIG_UNREADABLE` | IDE 无法读取模型配置 | 模型配置文件不可读或内容无效 | `kiana doctor --json --offline`，查看 `models` | 修复配置文件权限或解析错误 |
+| `E_MODEL_CONFIG_WRITE` | IDE 无法保存模型配置 | 模型配置目录不可写、磁盘不足或原子替换失败 | `ls -ld <agentDir>` 与 `df -h <agentDir>` | 恢复目录写入权限或释放磁盘空间，再重试 |
+| `E_PROVIDER_EXISTS` | 新建 provider 返回冲突 | provider ID 已在配置或目录中使用 | `GET /api/v1/models`，查看已有 provider | 编辑现有 provider，或使用新的唯一 ID |
+| `E_MODEL_REFRESH` | 配置已保存，运行中的模型目录未刷新 | daemon 重新加载模型目录时失败 | `kiana doctor --json --offline`，再请求 `GET /api/v1/models` | 修正加载错误，重新连接或重启宿主并核对目录 |
+| `E_MODEL_DISCOVERY` | 无法获取 provider 的模型列表 | provider 端点、网络或凭据异常 | `kiana auth check --provider <provider> --no-refresh --json` | 核对端点、代理和凭据，再重新发现模型 |
+| `E_FLEET_BUSY` | Fleet 服务暂时拒绝请求 | Fleet 队列已满或服务正在退出 | 请求 `GET /api/v1/fleet/tree` 检查服务是否响应 | 等待请求完成后退避重试。服务已退出时重新连接宿主 |
+| `E_FLEET_MAILBOX_FULL` | 发给 worker 的新消息被拒 | 目标 worker 的收件队列已满 | `GET /api/v1/fleet/tree`，确认目标 worker 和状态 | 让 worker 处理积压后再发送 |
+| `E_FLEET_PERMISSION` | Agent、Fleet 或工作流操作被拒 | 角色、操作边界或当前会话权限不允许该操作 | `GET /api/v1/agents` 与 `GET /api/v1/charters`，并查看错误详情 | 用有权限的角色执行，或按策略通过允许的执行路径提交 |
+| `E_FLEET_RESTORED` | 恢复后的 worker 无法移交任务 | 该 worker 没有实时委派预算 | `GET /api/v1/fleet/tree`，核对恢复状态 | 恢复原 worker 后再移交 |
+| `E_FLEET_ROLE_CONFLICT` | 无法修改或删除 Fleet 角色 | 角色已被保护、仍被使用或与现有条目冲突 | `GET /api/v1/agents`，核对角色配置和依赖 | 按响应说明解除冲突，或另建自定义角色 |
+| `E_WORK_BUDGET` | Worker 委派或执行请求被拒 | 委派未通过 Work 计划预算，或所需预算不可用 | 查看对应 Work 的计划和预算状态，以及错误详情 | 通过受治理的计划委派，由有权限的参与者调整预算 |
+| `E_WORK_CHARTER` | Work 操作因章程约束被拒 | 操作超出获准章程范围 | `GET /api/v1/charters`，对照当前 Work 的章程 | 采用章程允许的操作，或先通过授权流程更新章程 |
+| `E_WORK_CONTRACT_CONFLICT` | 无法更新 Work 的约定版本 | 客户端的约定版本已过期 | 重新打开 Work，核对当前约定版本及冲突响应 | 合并更新后用最新版本重提 |
+| `E_WORK_PLAN_CONFLICT` | Work 无法继续执行或更新计划 | 计划版本、状态或依赖条件已变化 | 重新打开 Work 计划，核对此次请求的版本和阻塞项 | 刷新计划并解决阻塞后再提交 |
+| `E_WORK_INVALID` | Work 操作的参数或状态不合法 | 请求不符合当前 Work 的操作契约 | 对照错误详情检查 Work ID、参数和当前阶段 | 修正请求，或等待 Work 进入可执行阶段 |
+| `E_WORK_PERMISSION` | 请求对 Work 的修改被拒 | 当前角色无权执行该项受治理操作 | 核对 Work 中的调用者身份、角色和章程 | 由授权的角色执行，或申请所需权限 |
+| `E_WORK_UNAVAILABLE` | Work 项目服务无法处理请求 | 目标 Work 不可用，或项目状态无法加载 | 重新打开 Work 并核对当前状态与 daemon 日志 | 确认正确项目和 Work，恢复失败的服务后重试 |
+| `E_INVALID_WORKFLOW` | 工作流定义或输入被拒 | 结构、引用或参数不符合工作流约束 | `GET /api/v1/workflows/<workflow-id>`，并核对错误给出的字段 | 修正定义或输入，再提交 |
+| `E_WORKFLOW_STATE` | 启动、补丁或重放被拒 | 请求与当前工作流执行状态冲突 | `GET /api/v1/workflows`，并查看 IDE 中活动执行状态 | 刷新状态并选择当前阶段允许的操作 |
+| `E_WORKFLOW_NODE` | 工作流节点执行失败 | 某节点的命令、依赖或输入失败 | 在 IDE 中查看失败节点与其执行日志 | 修复节点依赖或输入，再重放失败节点 |
+
+#### 共享控制面（`POST /rpc` 与 stdio）
+
+控制面错误出现在响应的 `error.code`。消息参数和 `data` 可以帮助定位冲突字段、替代方法或可重试间隔。握手与路径相关错误可先用上面的 daemon 连通性命令验证。
+
+| 错误码 | 现象 | 根因 | 验证命令或操作 | 修复步骤 |
+| --- | --- | --- | --- | --- |
+| `E_ALREADY_INITIALIZED` | 第二次握手失败 | 同一连接或客户端已完成初始化 | 对照该连接上已有的 `hello` 响应 | 复用初始化结果，或用新连接重新握手 |
+| `E_NOT_INITIALIZED` | 第一个业务请求被拒 | 客户端未成功完成 `hello` | 查看首个 `hello` 请求和响应 | 连接后先完成握手，再发送业务请求 |
+| `E_PROTOCOL_VERSION` | 握手协商失败 | 客户端与宿主的传输协议版本不匹配 | 比较 `kiana-host --version` 与客户端版本，核对 `hello` | 安装兼容客户端和宿主并重新握手 |
+| `E_UNSUPPORTED_SCHEMA` | 某请求或帧被拒 | 帧或方法使用不兼容的 schema | 将请求/响应版本与 `kiana-host --print-schema` 对照 | 使用宿主支持的版本或同步更新客户端与宿主 |
+| `E_INVALID` | 控制请求无法执行 | 帧、调用上下文或操作状态无效 | 查看响应附带的数据，并核对最近的请求帧 | 修正帧或重新获取上下文，再按当前状态发出请求 |
+| `E_CONFLICT` | 更新未生效 | 请求的前提与当前资源状态、审批或版本冲突 | 重读对应资源，比较响应中的最新状态或修订号 | 合并修改并按最新前提重新提交 |
+| `E_CAPABILITY_DENIED` | 已连接客户端无法执行某动作 | 协商能力或调用范围不足 | 核对 `hello` 返回的能力及客户端作用域 | 请求适当的能力，或改用已授权的客户端 |
+| `E_CAPACITY` | 无法继续创建资源或订阅 | 达到控制面容量上限 | 检查活跃订阅及 `hello` 返回的限制 | 释放闲置资源后重试 |
+| `E_DEPRECATED_METHOD` | 旧控制方法失败 | 方法在当前协议中已弃用 | 核对响应中的替代方法与 `kiana-host --print-schema` | 迁移到替代方法 |
+| `E_FEATURE_DEFERRED` | 已知操作不可执行 | 当前构建或状态未开放该功能 | 核对 `hello` 能力和响应中的说明 | 使用可用功能，或在支持该操作的构建中重试 |
+| `E_METHOD_NOT_FOUND` | 找不到 RPC 方法 | 方法名称错误或宿主版本不支持 | 用 `kiana-host --print-schema` 查看方法名 | 修正名称或升级到支持该方法的宿主 |
+| `E_NOT_IMPLEMENTED` | 已识别的请求无法执行 | 当前宿主未实现对应操作 | 核对 `hello` 能力和宿主版本 | 使用当前支持的方法或兼容版本 |
+| `E_LINE_TOO_LONG` | 控制帧因大小被拒 | 请求超过协商的最大行字节数 | 对照 `hello` 中的限制，用 `wc -c <request-file>` 检查帧大小 | 缩小或拆分请求并重新发送 |
+| `E_BACKPRESSURE` | 流或请求出现背压 | 消费端处理不及，队列积压 | 查看订阅积压与连续响应的重试间隔 | 降低请求频率并加快消费；必要时重新订阅 |
+| `E_RATE_LIMITED` | 控制请求返回节流错误 | 客户端或源地址超过请求预算 | 检查响应中的 `Retry-After` 或 `retry_after_ms` | 等待指定时间，降低请求并发与频率 |
+| `E_SESSION_BUSY` | 会话暂时拒绝新的操作 | 会话已有活跃操作或其他写者 | 查看宿主日志及活跃会话，并核对 `retry_after_ms` | 等当前操作完成，再按服务端的间隔重试 |
+| `E_TIMEOUT` | 请求未在期限内完成 | 宿主、依赖或传输迟迟未返回 | 执行上面的健康检查，并对照宿主日志的同一请求 | 恢复不可用依赖，核实操作状态后再重试 |
+| `E_SEQ_GAP` | 事件序号出现断点 | 客户端游标落后于可连续回放的位置 | 比较最后应用的序号、当前响应的序号与水位 | 重新获取快照，按新的游标恢复事件流 |
+| `E_RESYNC_REQUIRED` | 增量同步被拒 | 本地投影和远端状态不再共享有效的基线 | 检查快照修订与事件游标 | 丢弃过期投影，重新拉取快照并订阅 |
+| `E_RETENTION_EXPIRED` | 无法按旧游标读取 | 所需事件已超出保留窗口 | 比较请求游标与响应中的最低保留位置 | 读取当前快照，从新位置继续 |
+| `E_IDEMPOTENCY_EXPIRED` | 旧写入无法按原请求重放 | 幂等结果的保留期已过 | 查看现有资源，核实原操作是否已生效 | 确认仍需执行后，用新的幂等键提交 |
+| `E_IDEMPOTENCY_MISMATCH` | 重试被拒 | 同一幂等键已绑定不同的请求内容 | 对照原始请求与重试请求的参数 | 重试时保持原始参数；执行新操作时使用新幂等键 |
+| `E_FOCUS_REPAIR_REQUIRED` | 当前 Work 无法继续写入 | 会话聚焦引用需要修复 | 刷新当前 Work 的聚焦状态，查看响应中的修复信息 | 按客户端的修复提示恢复聚焦后再写入 |
+| `E_HANDOFF_INCOMPLETE` | 无法读取或接受交接 | 前一参与者尚未完成交接数据 | 查看 Work 的交接状态与缺少的字段 | 完成交接并刷新接收端状态 |
+| `E_STALE_CLAIM` | 已领取项的更新被拒 | 持有的领取标识或 epoch 已失效 | 重新获取项目，比较当前领取记录 | 使用当前领取记录，或重新领取后再操作 |
+| `E_UI_REQUEST_GONE` | 审批或其他交互请求失效 | 请求已处理、取消或过期 | 更新客户端中的待处理请求列表 | 对仍有效的请求操作，或发起新的交互 |
+
 ## 限制与排查边界
 
 - Linux 支持 bubblewrap 与 Landlock。macOS 使用 Seatbelt 的共享 `/private/tmp` scratch。Windows 原生运行需要沙箱时会拒绝执行，可改在 WSL2 中运行。
 - `/debug` 是内部调试命令，不在 25 项内建斜杠命令表与自动补全中，后续可能调整。
 - `--verbose` 只影响启动页展示；要记录日志请用 `KIANA_LOG=debug`（通用滚动日志）、`/debug` 或 `KIANA_TUI_DEBUG=1`（内部开关）。
-- `kiana doctor` 只做本地只读检查，不发起网络请求，也不验证模型/provider 的连通性；后者仍用 `kiana auth check` 与 `kiana --list-models`，MCP 用 `kiana mcp list`。
+- `kiana doctor --offline` 和诊断包使用本地检查。普通 doctor 可按更新策略查询版本。用 `kiana auth check` 和 `kiana --list-models` 检查模型配置与凭据，用 `kiana mcp list` 检查 MCP 的实际连接。
 - daemon token 只打印到 stderr，不持久化、不轮换；生产部署需要额外的认证与 TLS 代理。
 - `.kiana/settings.local.json` 作为 local 配置层参与 `permissions`、`hooks` 等分层合并；类型化 Settings 键（`theme`、`defaultModel` 等）不从该文件读取，且仅在项目受信任时加载。
 - **项目 agents 或指令未加载**。检查项目是否受信。用 `--approve` 启动，或在交互模式执行 `/trust` 后重启。

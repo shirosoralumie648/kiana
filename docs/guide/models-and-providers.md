@@ -1,11 +1,23 @@
 # 模型与 provider
 
-本页讲什么：kiana 内置哪些 provider、各自认哪些环境变量，`--provider` / `--model` / `--list-models`
-怎样选模型，交互模式里的 `/model`、`/scoped-models`、`/thinking` 怎样切换模型与思考等级，以及
-`kiana auth` 子命令和 `/login`、`/logout` 的当前行为。
+本页讲什么：Kiana v1.0 的 M0 三层动态模型配置（内置目录、`/v1/models` 动态发现与 `models.json` / `models.d/*.json` 叠加）、6 档思考强度与 True Ultra（含保守能力收窄）、内置 42 个 provider 及环境变量、CLI/TUI/Desktop 模型管理与预检，以及 `kiana auth` 子命令。
 
-> 版本与平台口径见 [快速开始](getting-started.md#版本说明)：`kiana --version` 输出 workspace
-> 包版本（当前 `0.1.0`）；当前只在 Linux x86_64 上验证。
+> 版本与平台口径见 [快速开始](getting-started.md#版本说明)。
+
+## M0 动态模型架构概览（三层配置 + 实时发现 + 预检）
+
+Kiana v1.0 采用三层叠加的动态模型目录，不再局限于静态写死的模型列表：
+
+| 层级 | 来源 | 作用 |
+| --- | --- | --- |
+| 1. 内置目录 | 编译内置的 42 个 provider 与标准模型元数据 | 提供开箱即用的上下文窗口、定价、多模态与推理能力元数据 |
+| 2. `/v1/models` 动态发现 | 对本地服务（Ollama / LM Studio / vLLM）与 OpenAI 兼容网关发起 `/v1/models` 探测 | 自动发现未硬编码的新模型或私有部署模型；单 provider 可通过 `discoverModels: false` 关闭 |
+| 3. 用户叠加层 | `<agentDir>/models.json` 与同级 `<agentDir>/models.d/*.json` | 支持数组（`models: [...]`）与映射（`modelOverrides` / 键值映射）叠加，按条目校验并输出精确诊断，坏条目单独跳过而不拖垮整份目录 |
+
+交互式入口：
+
+- **TUI `/model`（或 `Ctrl+L`）**：`Tab` 切换思考档位，`Ctrl+D` 触发 `/v1/models` 动态模型发现，`Ctrl+P` 发起实时 Preflight 预检（探测端点连通性、工具调用与思考能力），`Enter` 应用到本会话，`Ctrl+S` 保存默认。
+- **Desktop IDE 模型设置**：内置 **Ollama（`http://127.0.0.1:11434/v1`）**、**LM Studio**、**vLLM** 与自定义 OpenAI 兼容网关预设，支持一键发现模型与实时预检。
 
 ## 快速开始
 
@@ -111,8 +123,6 @@ provider 源码中核对。`--help` 清单本身可以在 `kiana --help` 中复�
 | `nvidia` | NVIDIA | API key | `NVIDIA_API_KEY` |
 | `openai` | OpenAI | API key + OAuth | `OPENAI_API_KEY` |
 | `openai-codex` | OpenAI Codex (legacy) | 仅 OAuth | —（没有 API key 变量） |
-| `opencode` | OpenCode Zen | API key | `OPENCODE_API_KEY` |
-| `opencode-go` | OpenCode Go | API key | `OPENCODE_API_KEY` |
 | `openrouter` | OpenRouter | API key + OAuth | `OPENROUTER_API_KEY` |
 | `qwen-token-plan` | Qwen Token Plan | API key | `QWEN_TOKEN_PLAN_API_KEY` |
 | `qwen-token-plan-cn` | Qwen Token Plan CN | API key | `QWEN_TOKEN_PLAN_CN_API_KEY` |
@@ -242,16 +252,15 @@ kiana --list-models "openai gpt-4.1"
 
 ### 交互模式：`/model` 与 `/scoped-models`
 
-`/model`：
+`/model`（统一模型管理器）：
 
-- 在编辑器输入 `/model`，或按 `Ctrl+L` 打开模型设置。输入模型名或服务商名称筛选，用上下键选中模型。有圈选模型时，可用 `Tab` 在已圈选模型与全部可用模型之间切换。
-- 参数精确命中当前可用模型（有 scoped models 时只在该范围内找）：直接切换，不写默认设置，
-  状态行显示 `Model: <id>`。
-- 未命中：打开模型选择器，并把参数作为搜索框初值。
-- 按 `Shift+Tab` 循环当前选中模型支持的思考档位。最高档为 `max` 或 `xhigh` 的模型支持 `Alt+U` 切换 Ultra。Ultra 使用该模型的最高档。
-- 按 `Enter` 将选中的模型和思考档位应用到当前会话，按 `Esc` 放弃草稿。要在后续会话沿用两项设置，按 `Ctrl+S`。它会同时保存 `defaultProvider`、`defaultModel` 和 `modelThinkingLevels["provider/id"]`。受信项目已覆盖默认服务商、默认模型或该模型的思考档位时，写入项目设置，其他情况写入用户设置。
-- 模型目录缓存未命中且没有 scoped models 时，会后台刷新目录（15 秒超时）；超时或失败只显示
-  警告，仍用缓存模型。
+- 在编辑器输入 `/model`，或按 `Ctrl+L` 打开统一模型管理器。输入模型名或服务商名称筛选，用上下键选中模型。有圈选模型时，可用 `Tab`（或在模型管理内切换思考档位，以当前界面提示和 `/hotkeys` 为准）与方向键浏览。
+- 参数精确命中当前可用模型（有 scoped models 时只在该范围内找）：直接切换，不写默认设置，状态行显示 `Model: <id>`；未命中则将参数带入搜索框。
+- **`Ctrl+D` 动态发现**：向已配置的自定义网关与本地端点（Ollama / LM Studio / vLLM 等）请求 `/v1/models` 并将发现的新模型实时并入列表。
+- **`Ctrl+P` 实时预检（Preflight）**：对当前选中模型发出轻量探针（包含工具 schema 与推理参数验证），确认鉴权、端点与能力真实可用。
+- **`Tab` / `Alt+T` 切换思考档位 & `Alt+U` True Ultra**：支持从 `off` 到 `max` 的完整档位；当所选模型不支持请求档位时自动保守收窄，并在界面明确展示请求档位与实际生效档位。
+- 按 `Enter` 将选中的模型和思考档位应用到当前会话，按 `Esc` 放弃草稿；按 `Ctrl+S` 保存 `defaultProvider`、`defaultModel` 与 `modelThinkingLevels["provider/id"]`。受信项目已覆盖这些键时写入项目设置，否则写入用户设置。
+- 模型目录缓存未命中且没有 scoped models 时，会后台刷新目录（15 秒超时）；超时或失败只显示警告，仍用缓存模型。
 
 `/scoped-models`：
 
@@ -300,29 +309,28 @@ kiana --model anthropic/claude-sonnet-4-6 \
 支持关闭思考的模型默认使用 `off`。必需推理的模型使用其最低支持档位。显式思考等级、已有会话的选择
 和正数 `thinkingBudgets` 仍按各自的优先级生效。[设置键参考](settings.md#模型与思考)
 
-## Thinking 等级与预算
+## Thinking 等级与预算（6 档推理 + True Ultra）
 
-### 等级
+### 等级与保守收窄
 
-`--thinking`、`--model ...:<level>`、`/thinking` 共用 7 个等级：
+`--thinking`、`--model ...:<level>`、`/thinking` 与 `/model` 共用关闭态 `off` 加 6 档正向推理等级（共 7 个值）：
 
-| 等级 | 含义 |
-| --- | --- |
-| `off` | 关闭思考 |
-| `minimal` | 最小预算 |
-| `low` | 低预算 |
-| `medium` | 中预算（内置默认） |
-| `high` | 高预算 |
-| `xhigh` | 超高；预算复用 `high` |
-| `max` | 最大；预算复用 `high` |
+| 等级 | 含义 | 说明 |
+| --- | --- | --- |
+| `off` | 关闭思考 | 非推理模型唯一支持的档位 |
+| `minimal` | 第 1 档（最小） | 最低延迟轻量思考 |
+| `low` | 第 2 档（低） | 常规快速推理 |
+| `medium` | 第 3 档（中，内置默认） | 日常编码默认平衡点 |
+| `high` | 第 4 档（高） | 复杂问题深度分析 |
+| `xhigh` | 第 5 档（超高） | 原生支持超高推理的模型不再被压成 `high` |
+| `max` | 第 6 档（True Ultra） | 触发模型支持的最高推理档位或最大预算 |
 
-- 具体可用等级由模型目录的 `reasoning` / `thinkingLevelMap` 决定；非 reasoning 模型只支持
-  `off`。
-- 请求的等级超出模型能力时会被收窄到支持范围；界面状态行显示的是**请求值**，可能与实际
-  生效值不同。
-- `--thinking` 的值非法时只打印警告
-  `Invalid thinking level "<x>". Valid values: off, minimal, low, medium, high, xhigh, max`，
-  该值被忽略（不是致命错误）。
+保守收窄规则（Conservative Clamping）：
+
+- 具体可用等级由模型目录的 `reasoning`、`thinkingLevelMap` 与适配器能力共同决定；非 reasoning 模型只支持 `off`。
+- 当请求的档位超出当前模型或适配器实际支持范围时，运行时按能力上限**保守收窄**到最接近的受支持档位，且在 TUI 与 Desktop 状态栏/模型管理器中同时展示请求值与实际生效值，不静默欺骗用户。
+- 相反，对于原生支持 `xhigh` 或 `max` 的模型（含自定义 `compat.thinkingBudgets` 覆写），Kiana 会真实下发对应的推理档位或独立预算，不再统一压回 `high`。
+- `--thinking` 的值非法时只打印警告 `Invalid thinking level "<x>". Valid values: off, minimal, low, medium, high, xhigh, max`，该值被忽略（不是致命错误）。
 
 ### `/thinking`
 
@@ -340,48 +348,57 @@ kiana --model anthropic/claude-sonnet-4-6 \
 
 ### `thinkingBudgets`
 
+全局 `settings.json` 的 `thinkingBudgets` 和单模型的 `compat.thinkingBudgets` 都支持覆盖六档预算。适配器逐档优先使用全局设置，再查找单模型设置，最后使用内置默认值。
+
 ```json
 {
   "thinkingBudgets": {
     "minimal": 1024,
     "low": 2048,
     "medium": 8192,
-    "high": 16384
+    "high": 16384,
+    "xhigh": 32768,
+    "max": 65536
   }
 }
 ```
 
-| 键 | 类型 | 未设置时的实际回退 |
+| 键 | 类型 | 内置默认值 |
 | --- | --- | --- |
 | `thinkingBudgets.minimal` | number | `1024` |
 | `thinkingBudgets.low` | number | `2048` |
 | `thinkingBudgets.medium` | number | `8192` |
 | `thinkingBudgets.high` | number | `16384` |
-| `xhigh` / `max` | — | 没有独立键，复用 `high` 的预算 |
+| `thinkingBudgets.xhigh` | number | `32768` |
+| `thinkingBudgets.max` | number | `65536` |
 
 注意：
 
-- 这四个默认值来自适配器常量 `DEFAULT_THINKING_BUDGETS`；settings schema 本身不写默认值。
-- 只有使用 token budget 的适配器会读它；用 reasoning effort 表达的 provider 通常不读取
-  `thinkingBudgets`。是否生效取决于模型与适配器。
-- 在 thinking 预算与 `maxTokens` 共用上限的适配器里，会为最终回答保留至少
-  `MIN_ANSWER_TOKENS`（1024）个 token；实际预算可能因此被截断。
+- 上述六档默认值来自适配器常量 `DEFAULT_THINKING_BUDGETS`。
+- 使用 token budget 的适配器读取预算；使用 reasoning effort 枚举的适配器直接映射对应档位（含 `xhigh` / `max`）。
+- 在 thinking 预算与 `maxTokens` 共用上限的适配器里，会为最终回答保留至少 `MIN_ANSWER_TOKENS`（1024）个 token；实际预算可能因此被截断。
 
-## 自定义 provider 与模型：`models.json`
+## 自定义 provider、`/v1/models` 发现与模型叠加：`models.json` 与 `models.d/*.json`
 
-`models.json` 默认位于 `<agentDir>/models.json`（默认 `~/.kiana/agent/models.json`，受
-`KIANA_CODING_AGENT_DIR` 影响）。文件是可选的；不存在等同于空配置。
+主配置文件位于 `<agentDir>/models.json`（默认 `~/.kiana/agent/models.json`，受 `KIANA_CODING_AGENT_DIR` 影响）。同目录下的 `<agentDir>/models.d/*.json` 按文件名顺序作为模块化叠加层自动合并，适合拆分团队网关、本机 Ollama 或实验模型而无需编辑主文件。
 
-最小示例：
+示例（结合本地 Ollama 动态发现、自定义网关数组声明与按 id 映射覆写）：
 
 ```jsonc
 {
   "providers": {
+    "ollama": {
+      "name": "Ollama (Local)",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "api": "openai-completions",
+      "discoverModels": true
+    },
     "my-gateway": {
       "name": "My Gateway",
       "baseUrl": "https://gateway.example.com/v1",
       "api": "openai-completions",
       "apiKey": "$MY_GATEWAY_KEY",
+      "discoverModels": true,
       "models": [
         {
           "id": "my-model",
@@ -391,7 +408,12 @@ kiana --model anthropic/claude-sonnet-4-6 \
           "reasoning": true,
           "input": ["text", "image"]
         }
-      ]
+      ],
+      "modelOverrides": {
+        "my-model": {
+          "contextWindow": 200000
+        }
+      }
     }
   }
 }
@@ -402,33 +424,27 @@ kiana --model anthropic/claude-sonnet-4-6 \
 | provider 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | string | 显示名 |
-| `baseUrl` | string | API base URL，也会作用于该 provider 的内置模型 |
+| `baseUrl` | string | API base URL，也会作用于该 provider 的内置模型与 `/v1/models` 发现 |
 | `apiKey` | string | 字面量、`$NAME` / `${NAME}` 环境变量模板，或 `!command` 命令输出 |
 | `api` | string | 适配器名，例如 `openai-completions`、`anthropic-messages`、`openai-responses` |
+| `discoverModels` | bool | 是否启用 `/v1/models` 动态模型发现（设为 `false` 可关闭自动发现） |
 | `oauth` | `"radius"` | 使用内置 Radius OAuth 流程；要求同时提供 `baseUrl` |
 | `headers` | object | 额外请求头；值同样支持 `$NAME` / `!command` |
 | `authHeader` | bool | 把解析出的 API key 作为 `Authorization: Bearer` 发送 |
-| `compat` | object | OpenAI 兼容层开关；字段较多，只在需要覆盖自动探测时使用 |
-| `models` | array | 自定义模型；同 id 的 Chat 条目不重复追加 |
-| `modelOverrides` | object | 按模型 id 覆盖目录字段，如 `name`、`reasoning`、`contextWindow`、`maxTokens` |
+| `compat` | object | OpenAI / 思考兼容层开关（含 `thinkingBudgets` 等） |
+| `models` | array | 自定义模型数组叠加；同 id 条目按顺序 upsert |
+| `modelOverrides` | object | 按模型 id 的映射叠加，覆盖内置或动态发现模型的目录字段（如 `name`、`reasoning`、`contextWindow`、`maxTokens`） |
 
-模型字段至少要有 `id`；常用字段还有 `name`、`api`、`baseUrl`、`reasoning`、
-`thinkingLevelMap`、`input`、`contextWindow`、`maxTokens`、`cost`、`headers`、`compat`、
-`samplingParams`。`contextWindow` / `maxTokens` 等数值字段允许小数，合成模型时截断。
+模型字段至少要有 `id`；常用字段还有 `name`、`api`、`baseUrl`、`reasoning`、`thinkingLevelMap`、`input`、`contextWindow`、`maxTokens`、`cost`、`headers`、`compat`、`samplingParams`。
 
-解析规则：
+解析与叠加规则：
 
 - 支持 JSONC：`//` 行注释和尾逗号会被去掉；**不支持** `/* ... */` 块注释。
-- `$NAME`、`${NAME}`、`$$`→`$`、`$!`→`!`；裸 `$`、未闭合 `${` 按字面保留。
-  任一变量取不到非空值，整个模板解析失败。
-- `!command` 通过 shell 执行，stdout 按 JS `trim()` 裁剪；10 秒超时、1 MiB 输出上限，
-  失败或空输出视为没有值。
-- **整份文件要么全部通过校验，要么整体拒绝**：任何 IO/JSON/schema 错误都会让
-  `models.json` 的 provider 列表为空并记录错误，没有“坏条目跳过”的降级。
-- 同 id 的 provider 会覆盖/合并内置 provider；`models` 按 id upsert。
+- `$NAME`、`${NAME}`、`$$`→`$`、`$!`→`!`；裸 `$`、未闭合 `${` 按字面保留。任一变量取不到非空值，整个模板解析失败。
+- `!command` 通过 shell 执行，stdout 按 JS `trim()` 裁剪；10 秒超时、1 MiB 输出上限，失败或空输出视为没有值。
+- **运行期条目级容错与诊断**：运行期（`ModelConfig::load_overlays`）按顺序合并 `models.json` 与 `models.d/*.json`，同时支持数组与映射覆写；单个损坏条目会被记录为带文件、provider、model 与位置信息的诊断并跳过，**不再拖垮其余有效模型**。`kiana doctor` 与 `--list-models` 均会汇报这些诊断条目。
+- 同 id 的 provider 会覆盖/合并内置 provider；`models` 与 `modelOverrides` 可叠加作用于内置目录和 `/v1/models` 发现的模型。
 - `oauth: "radius"` 缺 `baseUrl` 时，加载阶段能通过，合成 provider 时报错。
-
-`--list-models` 会以警告显示 `models.json` 的加载/解析错误，并继续列出能加载到的模型。
 
 ## `kiana auth` 子命令
 
@@ -574,7 +590,7 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 | `KIANA_INSTALLER_API_BASE` | 托管更新的 release API；默认 `KIANA_API_BASE_URL + /api/installer/releases` |
 | `KIANA_PACKAGE_DIR` | 覆盖包目录（用于 Nix/Guix store 路径） |
 | `KIANA_OFFLINE` | 设为 `1`/`true`/`yes` 时关闭启动期网络操作 |
-| `KIANA_TELEMETRY` | 覆盖安装遥测：只要已定义（含空串）就完全覆盖 settings；`1`/`true`/`yes`（大小写不敏感，不做 trim）开启，任何其他值（含 `0`/`false`/`no`/`on`、空串）关闭；未设置时回退 `enableInstallTelemetry` |
+| `KIANA_TELEMETRY` | 已定义时覆盖安装遥测设置。`1`/`true`/`yes`/`on` 开启（忽略大小写，保留空白），其他值关闭。未设置时读取 `enableInstallTelemetry` |
 | `KIANA_SHARE_VIEWER_URL` | `/share` 查看器链接的基础 URL；默认 `KIANA_API_BASE_URL + /session/` |
 
 ### 斜杠命令
@@ -602,15 +618,11 @@ settings 的分层与写入方式见 [设置（settings）](settings.md)。
 - **`/logout` 不清理环境变量与 models.json**：它只删除 `/login` 写入的凭据。
 - **OAuth 刷新依赖网络**：默认 15 秒刷新超时；刷新失败不会静默回退环境变量。CI 里检查认证
   建议加 `--no-refresh`。
-- **`thinkingBudgets` 不是通用开关**：用 reasoning effort 的 provider 通常不读取它；
-  `xhigh`/`max` 没有独立预算。
+- 使用 reasoning effort 的适配器直接映射 6 档枚举（含 `xhigh` / `max`）。需要显式 token budget 的适配器依次查找 `thinkingBudgets`、模型级 `compat.thinkingBudgets` 和内置默认值。
 - **`--thinking` 拼错不报错**：只警告并忽略。
-- **`models.json` 没有部分降级**：任何错误都会拒绝整份配置；只支持 `//` 行注释与尾逗号，
-  不支持块注释。
+- **`models.json` / `models.d/*.json` 注释语法**：只支持 `//` 行注释与尾逗号，不支持 `/* ... */` 块注释；运行期会跳过坏条目并输出诊断。
 - **`oauth: "radius"` 依赖 `baseUrl`**：缺了会在合成 provider 阶段报错。
-- **没有 `kiana login` / `kiana logout` CLI**：登录登出只在交互模式。
-- **平台**：只验证 Linux x86_64；跨平台行为未实测。
-- **版本**：`kiana --version` 与 workspace 包版本一致，当前为 `0.1.0`。
+- **CLI 登录与登出**：非交互或终端均可使用 `kiana auth login` / `kiana auth logout`（以及 `kiana login --ephemeral --device-code` 临时设备码配对），交互会话内继续支持 `/login` 与 `/logout`。
 
 ### 常见错误
 

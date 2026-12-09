@@ -1,0 +1,8 @@
+{
+  "id": "networkx-incremental-build-plan-v1",
+  "upstream": "https://github.com/networkx/networkx",
+  "tag": "networkx-3.4.2",
+  "prompt_file": "prompt.md",
+  "reference_overlay": "reference/overlay",
+  "grader": ["python3", "-IB", "grader.py", "--workspace", "{candidate_workspace}"]
+}

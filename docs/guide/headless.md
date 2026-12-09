@@ -206,7 +206,7 @@ printf '%s\n' '{"type":"user","message":{"role":"user","content":"用一句话�
 
 ## 结果对象
 
-`--output-format json` 和 `stream-json` 共用 `kiana-headless-protocol` 的 `ResultObject`。
+`--output-format json` 和 `stream-json` 共用 `kiana-protocol` 的 `ResultObject`。
 下面是成功与成本预算耗尽的两条完整记录，键序与线上输出一致。
 
 ```jsonl

@@ -1,8 +1,12 @@
 # ADR: `kiana-durable` 的定位
 
-- 状态：已接受
+- 状态：已被工作区整合 Phase 2a 取代
 - 日期：2026-11-07
 - 相关：`crates/kiana-durable`、`crates/kiana-session`、`crates/kiana-env-client`
+
+当前实现中，`kiana-core::storage` 提供会话和 Work 的文档事务、工作流检查点及 cron 的 JSON 记录。
+`kiana-session` 和 cron 分别负责各自的调度与恢复规则。执行环境与取消上下文由
+`kiana-env-client` 提供。下文保留原移植阶段的决策记录。
 
 ## 背景
 

@@ -1,6 +1,6 @@
 # 控制面协议 v3
 
-协议方法、能力、类型和限额以 manifest 为准，由 `kiana-session-core::work_protocol`、`kiana-rpc-print::v3_control`、`kiana-host` 与 `kiana protocol migrate` 共同实现。
+协议方法、能力、类型和限额以 manifest 为准，由 `kiana-session-core::work_protocol`、`kiana-server::v3_control`、`kiana-host` 与 `kiana protocol migrate` 共同实现。
 [Manifest](../protocol/manifest.json) · [方法示例](../protocol/fixtures/methods/methods.jsonl)
 
 ## 分帧与握手

@@ -18,3 +18,41 @@ not a long-term compatibility target (see
 docs/implementation/kiana-v1/ADR-015-KIANA-NATIVE-PI-EXIT.md). Third-party projects
 under reference_project/ are not vendored into the shipped binaries; their licenses
 remain with their respective copyright holders.
+
+Additional third-party components and design references
+
+- OpenCode (https://github.com/anomalyco/opencode)
+  Copyright (c) 2025 opencode
+  Licensed under the MIT License. Source for the Desktop UI design system,
+  components, and session rendering foundation, and a reference for TUI visuals.
+
+- Monaco Editor (https://github.com/microsoft/monaco-editor)
+  Copyright (c) 2016 - present Microsoft Corporation
+  Licensed under the MIT License. Editor engine for the Desktop IDE.
+
+- @pierre/diffs (https://diffs.com/) and @pierre/trees (https://trees.software/)
+  Copyright 2025 Pierre Computer Company
+  Licensed under the Apache License 2.0. Diff and file tree rendering for the
+  Desktop IDE. See https://github.com/pierrecomputer/pierre/blob/main/LICENSE.md.
+
+- ghostty-web (https://github.com/coder/ghostty-web)
+  Copyright (c) 2025 Coder
+  Licensed under the MIT License. Embedded terminal emulator for the Desktop IDE.
+
+- OpenAI Codex CLI (https://github.com/openai/codex)
+  Copyright 2025 OpenAI
+  Licensed under the Apache License 2.0. Design reference for TUI ExecCell and
+  BottomPane interactions and agent collaboration contracts.
+
+- Orca (https://github.com/stablyai/orca)
+  Copyright (c) 2026 Lovecast Inc.
+  Licensed under the MIT License. Design reference for worktree-isolated
+  multi-agent fleets and orchestration primitives.
+
+- billion-context (https://github.com/ranxianglei/billion-context)
+  Copyright (c) 2026 ranxianglei
+  Licensed under the MIT License (with additional product-surface attribution
+  term). Design reference for clean-room Rust compaction quality improvements
+  (anti-instruction-resurrection framing, cross-generation open objectives,
+  functional summaries for dropped outputs, and source-language preservation)
+  and four-category Cache Ledger miss attribution concepts in Kiana.

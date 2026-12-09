@@ -6,6 +6,16 @@
 > 引用纪律：只引用实际打开或检索到的来源；无法核实处标 `[未核实]`。产品版本只作选型输入，不构成行为约束。
 > 语言：全文简体中文；协议字段、枚举与代码标识保持英文原样。
 
+## 0.0 动态 Work 对齐补丁（2026-11-28）
+
+动态 Work 首期范围与投影以 [ROADMAP.md](../../ROADMAP.md)、[00-DYNAMIC-AMENDMENT.md](../../design/work-design/00-DYNAMIC-AMENDMENT.md)及 [WP21 §0.0](WP21-control-plane-protocol.v2.md#00-动态-work-对齐补丁2026-11-28) 为准。以下条款优先于原规格中的冲突描述。
+
+- **五路由与 D7 延期裁剪**（“与后续 WP 的边界”、产品模型与交互契约第 2 节及第 3 节对象 14、WP22-AC01/AC25）。桌面 MVP 保持同机多客户端架构下的只读消费端与受控交互面定位。真实双客户端联调随 WP23 收口。跨租户身份管理（模块 24）、Portfolio 跨 Work 锁与合并 UI（模块 28）、外部 OAuth 连接器配置页（模块 29）归 D7，MVP 不构建。`sub_pm.tree` 仅在后端能力位开启时渲染。
+- **消费动态 Work 一等对象**。
+  - 主视图与验收详情提供独立的 `SpecTestConflict` 状态卡，绑定冻结条款与只读测试复现证据，引导用户显式裁决（产品模型与交互契约第 1 节、第 3 节对象 6、第 7 节，WP22-AC16/AC18/AC20）。
+  - Work 详情下钻只读展示 `SingleAgent` / `PmWorkers` 路由决策、`LocalRepair` 作用域记录、Concord 观察失效、`compile.report` 缓存命中遥测、`GoalContract` 活跃的 `must_not` 约束与 `IntentEdit` 版本历史（产品模型与交互契约第 3 节对象 2/5/13，WP22-AC19/AC23/AC24）。
+  - 审批 `args` 零泄露，`permission_card` 畸形输入 fail-closed 且不落决定，`Unverified` 与 `SpecTestConflict` 永不渲染为 `Accepted` 或 `Passed`（产品模型与交互契约第 6/11 节，WP22-AC16/AC20/AC31/AC47）。
+
 ## v2 变更说明
 
 一句话：旧计划把工程做对了，把产品做错了。审计结论是 sidecar、协议、打包、fs jail、检查点、设置、更新、CI 都可保留；但交互面假定的是旧 Work 模型（WorkGraph 子代理运行树 + accept/reject 两个按钮）。v2 把 UI 与状态模型换到 Work 账本、回执、验收门、焦点、收件箱上，工程资产保留。下面逐条列出删除、替换与新增，并给出审计条目与模块 D 编号。

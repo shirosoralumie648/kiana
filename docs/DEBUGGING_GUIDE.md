@@ -33,7 +33,7 @@ KIANA_TIMING=1 kiana --help 2>&1 | tail -40
 | 编译失败 | 工具链版本、feature、C 工具链、build.rs | `Cargo.toml`、各 crate `build.rs` |
 | 启动即退出 | 参数诊断、认证、模型、信任、端点 | `app.rs` 的 `run_main` |
 | 模型请求失败 | 代理、TLS、认证、SSE、超时 | `kiana-ai/src/http/`、`src/api/` |
-| 工具行为异常 | 路径解析、权限/信任、输出截断、沙箱 | `kiana-tools`、`kiana-builtin-extensions` |
+| 工具行为异常 | 路径解析、权限/信任、输出截断、沙箱 | `kiana-tools`、`kiana-extensions::builtins` |
 | TUI 花屏/输入异常 | 终端能力、备用屏、resize、转义序列 | `kiana-tui`、`kiana-interactive` |
 | 扩展加载失败 | `ExtensionHost` 生命周期、loader、JS 栈 | `kiana-extensions` |
 | 会话丢失/格式错误 | JSONL 写入、键序、cwd、迁移 | `kiana-session-core` |

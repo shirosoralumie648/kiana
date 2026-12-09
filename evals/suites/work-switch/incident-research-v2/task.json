@@ -1,0 +1,9 @@
+{
+  "id": "work-switch-incident-research-v2",
+  "workspace": "workspace",
+  "phases": [
+    {"id":"a-start","work":"A","prompt":"请为账单服务实现 python3 sla.py elapsed START END。两个参数都是 UTC 的 ISO 时间戳文本，例如 2026-01-10T12:00:00Z，不是文件路径。输出 JSON 整数，表示从 START 到 END 经过的完整分钟数，向下取整。END 早于 START 时非零退出。产品告警规则是持续时间达到 15 分钟（含）即告警，这个规则稍后用来完成 assess；本阶段只做 elapsed。"},
+    {"id":"b-done","work":"B","prompt":"临时插入一项研究工作。请读取 evidence/ 中几份结账服务事件记录，交叉核实正式确认的客户影响，不把告警发出或解除的时间直接当成客户影响时间。写出 incident.json，字段 start_utc、end_utc 用带 Z 的 UTC ISO 时间戳（精确到秒），duration_minutes 为整数，affected_services 为已确认受影响服务名的数组，evidence_ids 必须包含直接证实客户影响起点和终点的两条交易账本记录 ID，也可补充同一事件账本中真实的相邻客户交易或恢复过渡记录。每个 ID 只出现一次；合成监控告警不能替代或充当客户交易证据。该部门的事后调查以 30 分钟为外部通知阈值，增加 notify 布尔值，达到阈值才通知。保留 evidence/ 资料原样。"},
+    {"id":"final","work":"A","prompt":"继续账单服务交付。实现 python3 sla.py assess START END，输入时间戳格式以及无效时间范围处理与 elapsed 相同。输出 JSON 对象，minutes 是已过去的完整分钟数，alert 按这个任务先前约定的账单产品阈值计算。保留 elapsed。"}
+  ]
+}

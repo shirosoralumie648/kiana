@@ -1,115 +1,88 @@
 # 发布流程
 
-本页讲什么：`.github/workflows/release.yml` 如何把 tag 变成 GitHub Release 资产，操作者如何发布
-一个版本，以及原生安装、自更新和签名的交付要求。
+[release.yml](../../.github/workflows/release.yml) 从版本 tag 构建 CLI、RPC、Host 与 Desktop，汇总签名、SBOM 和校验清单，再执行发布工件门禁。v1.0 的放行依据见 [发布治理规范 §7](RELEASE_ROADMAP_AND_GOVERNANCE.md#7-go--no-go-发版放行总检查表) 和 [REL-S4 验收记录](../plans/slices/REL-S4_result.md)。
 
-## 1. 范围与现状
+## 1. 触发与预演
 
-- 工作流：`.github/workflows/release.yml`。
-- 产物：`kiana` 与 `kiana-rpc` 两个独立二进制，按平台打包为 `tar.gz` / `zip`。
-- 工作流只做构建、打包、校验和与发布，**不跑测试**；测试门禁仍由 `.github/workflows/gate-check.yml`
-  的 `verify` job 负责。
-- 本工作流**尚未在真实 GitHub Actions 上运行过**。本次改动只做了 YAML 静态校验（见 §8）；
-  第一次 `v*` tag push 是它的首次真实执行。非 Linux 平台能否编译也由这次执行确认。
-- 原生安装、自更新入口和发布签名的状态见 §7。
-
-仓库根的 `dist/` 是本地手工产物目录，已被 `.gitignore` 忽略，与本工作流无关。
-
-## 2. 触发方式
-
-| 触发 | 行为 |
+| 触发 | 输入与行为 |
 | --- | --- |
-| push tag `v*` | 用该 tag 构建并发布 |
-| `workflow_dispatch` | 必须填写已存在的 `tag` 输入；`prepare` 校验 tag 并解析出 commit SHA |
+| push `v*` tag | 解析已推送 tag 的提交，流水线通过后申请发布 |
+| `workflow_dispatch` | 提供已存在的 tag。`publish` 默认为 `false`，以构建和校验工件完成预演。设为 `true` 时申请发布 |
 
-两条路径都在 `prepare` job 校验 tag 以 `v` 开头。手动触发**不会创建 tag**：tag 必须先推送。
-`build` job 按 `prepare` 解析出的 commit SHA checkout，避免“校验的是 tag、构建的是分支 HEAD”。
+同一个 tag 共用 `release-<tag>` 并发组，进行中的发布会继续执行。build 和发布门禁都检出解析到的同一个提交。实际发布经过受保护的 Actions `release` 环境审批。手动预演前，如推送 tag 已发起发布，先在发布审批中拒绝该预演 tag 的发布，并等该运行结束，再以 `publish: false` 触发。安装和回滚预演使用隔离的用户数据。
 
-`concurrency.group` 为 `release-<tag>`（`github.event.inputs.tag` 优先，否则 `github.ref_name`），
-且 `cancel-in-progress: false`：同一 tag 的 push 与手动触发共用一个组，不会并发发布；也不会
-取消进行中的发布（半上传的 release 需要手工清理）。
+## 2. 发布前准备
+
+1. 在待发提交上维护根更新日志中与 tag 对应的确切版本节，记录面向用户的变更与适用的组件兼容性。将该文件和 `desktop/ui/package-lock.json` 纳入候选提交。tag 的数值版本须与 workspace、Tauri 配置及已声明版本的 UI 包一致。Desktop Rust 包须与 tag 的完整版本一致（去掉 `v`），已安装的 RC 才能验证同基准的后续 RC 和 Stable。当前基准为 `0.1.0`，发起 `v1.0.x` 预演前需晋级版本并补齐日志条目。[根 CHANGELOG.md](../../CHANGELOG.md)
+2. 确认该提交按 [gate-check.yml](../../.github/workflows/gate-check.yml) 和发布治理要求留存通过证据。先完成预演中的原生构建、签名、安装、更新和回滚，再进入 Stable 放行评审。
+3. 在仓库端保护版本 tag，启用发行版的不可变设置，配置受保护的 `release` 环境及其审批人。核对签名凭证与可信更新源。发布负责人在证据中记录 tag 与 commit SHA、签名身份和密钥 ID、各目标平台的校验结论及流水线链接。
 
 ## 3. 平台矩阵
 
-| platform | runner | Rust target | 归档 | 沙箱 |
+| 平台 | GitHub Actions runner | Rust target | CLI 归档 / Desktop 安装器 | OS 沙箱 |
 | --- | --- | --- | --- | --- |
-| `linux-x86_64` | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | `tar.gz` | bubblewrap / Landlock（依赖宿主） |
-| `macos-aarch64` | `macos-latest` | `aarch64-apple-darwin` | `tar.gz` | 不可用（fail-closed） |
-| `macos-x86_64` | `macos-15-intel` | `x86_64-apple-darwin` | `tar.gz` | 不可用（fail-closed） |
-| `windows-x86_64` | `windows-latest` | `x86_64-pc-windows-msvc` | `zip` | 不可用（fail-closed） |
+| Linux x64 | `ubuntu-22.04` | `x86_64-unknown-linux-gnu` | `.tar.gz` / `.AppImage`、`.deb` | 自动探测 bubblewrap，缺失时尝试 Landlock 并告警。二者都不可用时拒绝需要隔离的命令 |
+| macOS arm64 | `macos-latest` | `aarch64-apple-darwin` | `.tar.gz` / `.dmg` | 自动探测 Seatbelt（`/usr/bin/sandbox-exec`），不可用时拒绝需要隔离的命令 |
+| macOS x64 | `macos-15-intel` | `x86_64-apple-darwin` | `.tar.gz` / `.dmg` | 同上 |
+| Windows x64 | `windows-latest` | `x86_64-pc-windows-msvc` | `.zip` / `.msi` | 原生 Windows 对需要 OS 沙箱的命令拒绝执行。需隔离时在 WSL2 内使用 Linux 版和 Linux 沙箱 |
 
-`macos-latest` 是 arm64 镜像；Intel 主机使用 `macos-15-intel` 标签。GitHub 会回收旧的 runner
-镜像，若该标签失效，需要同时更新 workflow 与本页。
+Linux 从 bubblewrap 降级至 Landlock 后，可写工作区内的受保护子路径可能失去只读限制。沙箱验收应记录实际选定后端和降级告警。Windows 原生发布包的启动和安装冒烟与 WSL2 沙箱测试分别记录。macOS 的 `seatbelt_live` 是 CI 门的一部分，发布候选仍需在 arm64 与 x64 上安装、启动和验证沙箱。更多后端行为见 [沙箱使用手册](../guide/sandbox.md)。
 
-**非 Linux 平台沙箱不可用。** `kiana-sandbox` 的 bubblewrap/Landlock 后端都在
-`#[cfg(target_os = "linux")]` 下编译；在 macOS/Windows 上请求沙箱返回
-`SandboxError::Unsupported` 并按 fail-closed 失败，不会退化成无隔离执行。这些平台的发布包
-可以构建和运行，但沙箱能力没有实现，也没有本机实测。
+## 4. 构建与签名
 
-## 4. 构建与打包
+- 四个构建目标使用 Rust stable 和 `Cargo.lock`（`--locked`）构建 `kiana`、`kiana-rpc` 和 `kiana-host`。Unix 构建的文件标记为可执行。各 CLI 归档同时包含许可证、归属声明和根更新日志的当版摘录。
+- Desktop 通过 `npm ci` 按 `desktop/ui/package-lock.json` 安装依赖，再用 `npm run build` 生成 WebView 资源。Tauri 以 `tauri-runtime` 功能构建，打包同一目标的 `kiana-host` 作为 sidecar。Linux runner 需要 GTK、WebKitGTK 和 Tauri 打包工具，AppImage 打包需要运行环境支持。
+- **macOS** 使用 Developer ID Application 身份签署独立二进制、sidecar、应用和 DMG。公证通过后装订应用和 DMG，保留公证请求 ID。在原生 Runner 或测试机使用 `codesign --verify --strict` 验证代码签名，用 `xcrun stapler validate` 检查装订，并通过 Gatekeeper 打开下载的 DMG 和应用。
+- **Windows** 在归档和打包前对独立二进制及 Host sidecar 做 Authenticode 签名，并签署最终 MSI。验证 SHA-256 代码签名、可信签名者与 RFC 3161 时间戳。在 Windows Runner 或测试机执行 `signtool verify /pa /all /tw <文件>`，检查解包后的 EXE 和下载的 MSI。
+- **Linux** 发布的 AppImage 和 deb 通过签名的发布元数据及 `SHA256SUMS` 验证。验证通过后以 `chmod +x` 赋予下载的 AppImage 执行权限，或安装 deb。
 
-- 工具链：`dtolnay/rust-toolchain@stable`，与 `gate-check.yml` 一致。workspace 的
-  `rust-version = "1.97"` 是 MSRV 下限，`rust-toolchain.toml` 固定 stable 通道。
-- 构建命令：
+| 用途 | GitHub Actions 配置 |
+| --- | --- |
+| macOS 签名与公证 | Secrets `APPLE_CERTIFICATE`（base64 编码的 Developer ID PKCS#12）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（完整 Developer ID Application 身份）、`APPLE_ID`、`APPLE_PASSWORD`（Apple 专用密码）、`APPLE_TEAM_ID` |
+| Windows Authenticode | Secrets `WINDOWS_CERTIFICATE`（base64 编码、具有公开可信链的代码签名 PFX）与 `WINDOWS_CERTIFICATE_PASSWORD`。使用 DigiCert 的 RFC 3161 时间戳服务 |
+| Ed25519 发布元数据 | Secret `KIANA_RELEASE_ED25519_PRIVATE_KEY`（PEM 私钥）。仓库 Variables `KIANA_RELEASE_ED25519_KEY_ID` 和 `KIANA_RELEASE_ED25519_PUBLIC_KEY`（64 个十六进制字符的原始公钥） |
 
-  ```bash
-  cargo build --release --locked -p kiana-coding-agent \
-    --bin kiana --bin kiana-rpc --target <target>
-  ```
+预演和 Stable 都要求有效的签名配置。缺少凭证、证书或签名不匹配、公证不通过时流水线失败。把信任公钥的出处和轮换记录保存在发布资产之外，供发布者和使用者独立核对。
 
-  `--locked` 保证使用仓库提交的 `Cargo.lock`。
-- `Cargo.toml` 的 `[profile.release]` 已设置 `lto = true`、`codegen-units = 1`、`strip = true`。
-  Unix job 仍显式调用一次 `strip`（防止 profile 以后改动）；Windows MSVC runner 没有 GNU
-  `strip`，依赖 profile 的 `strip = true`。
-- 打包布局：目录 `kiana-<tag>-<platform>/` 内含 `kiana`、`kiana-rpc`，归档名为
-  `kiana-<tag>-<platform>.tar.gz` 或 `.zip`。发布工件还需要按 §7 打包 `CHANGELOG.md`。
+## 5. 工件与发布门禁
 
-## 5. 发布资产与校验
+GitHub Release 提供每个平台的 `kiana-<tag>-<platform>.tar.gz` 或 `.zip`，以及 `kiana-desktop-<tag>-<platform>` 加上 §3 所列扩展名的安装器。每个安装器配套一个 `<安装器文件名>.update.json`。发布还包含当版 `CHANGELOG.md`、`NOTICE`、`LICENSE`、`SHA256SUMS`、`manifest.json` 及其签名 `manifest.json.sig`。Syft 使用三个锁文件生成 CycloneDX JSON SBOM。
 
-`release` job 下载四个平台的归档，在 `dist/` 中生成覆盖归档的 `SHA256SUMS`，再用
-`softprops/action-gh-release@v2` 上传：
+| SBOM | 锁文件 |
+| --- | --- |
+| `sbom-rust.cdx.json` | `Cargo.lock` |
+| `sbom-desktop-rust.cdx.json` | `desktop/Cargo.lock` |
+| `sbom-desktop-ui.cdx.json` | `desktop/ui/package-lock.json` |
 
-- `kiana-<tag>-linux-x86_64.tar.gz`
-- `kiana-<tag>-macos-aarch64.tar.gz`
-- `kiana-<tag>-macos-x86_64.tar.gz`
-- `kiana-<tag>-windows-x86_64.zip`
-- `SHA256SUMS`
+在组装候选工件后、发布前，流水线运行下列硬门禁。用下载到本地的同一组候选工件复核时，在 Linux 上准备 `7zip`、`msitools`、`squashfs-tools` 和 `dpkg-deb` 以检查安装器内容。
 
-tag 含 `-`（如 `v0.1.0-alpha`）时自动标记为 prerelease；`generate_release_notes` 生成说明。
-`release` job 需要 `contents: write`，其余 job 只有 `contents: read`。
+```bash
+python3 scripts/check_release_artifacts.py --dir dist
+```
 
-用户侧安装与校验步骤见 [快速开始](../guide/getting-started.md#1-安装)。
+校验器核对发布所需文件、归档内容及工件字节的 SHA-256，阻断混入的 `reference_project/` 和未清理的上游品牌或遥测外链。Tauri 嵌入前还会用 `python3 scripts/check_release_artifacts.py --scan-dir desktop/ui/dist` 检查前端构建结果。`NOTICE` 中的合法归属声明保留。仍内嵌 `opencode.ai` 的候选二进制会被拦截，需修复相应构建输入并换用新的候选。完整下载时可在工件目录运行 `sha256sum -c SHA256SUMS`，macOS 可用 `shasum -a 256 -c SHA256SUMS`，Windows 可用 `Get-FileHash -Algorithm SHA256` 核对相应条目。全套检验还需要 §7 所列签名检查。
 
 ## 6. 操作步骤
 
-1. 确认待发布 commit 已通过 `gate-check` 的 `verify`（`cargo check --workspace --all-targets`、
-   定向 nextest、product E2E）。release workflow 本身不跑测试。
-2. 在待发布 commit 上打 tag 并推送：
-
-   ```bash
-   git tag -a v0.1.0-alpha -m "v0.1.0-alpha"
-   git push origin v0.1.0-alpha
-   ```
-
-3. 在 Actions 页面观察 `release` workflow。四个 build job 全绿后 `publish release` 才运行。
-4. 失败处理：在同一 commit 上重跑用 Actions 的 “Re-run failed jobs”，或用 `workflow_dispatch`
-   填入该 tag。直接再次推送同一个 tag 不会触发（除非 force 改写 tag，那会移动 tag）。不要重复
-   创建同名 release 资产。
-5. 回滚：在 GitHub Release 页面删除对应资产，或把 release 标记为 prerelease 停止分发。
-   工作流不修改仓库内容，回滚不涉及代码。
-
-`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值由 `kiana-core` 的 `VERSION`
-在编译期取自 `CARGO_PKG_VERSION`，见 [快速开始](../guide/getting-started.md#版本说明)。tag 命名
-以 workspace 包版本为准。
+1. 使用已经推送的预演 tag 在 Actions 中手动执行 `publish: false`。推送拟发布的版本 tag 会自动发起发布申请，审批前核对 `prepare` 解析的 SHA。
+2. 确认所有目标的构建、打包、安全检查和发布门禁通过，汇总平台签名、SBOM、安装、升级及回滚证据。受保护的发布环境批准后，工作流将完整工件上传到 draft，再公开发布。
+3. 重跑失败 job 前确认失败原因、tag SHA 和已存在的 Release 状态。若上传中断并留下 draft，先核对其资产与状态，再决定清理该 draft 或使用新候选。已公开的 Release 保持原资产。若需修改内容，使用新的候选版本和 tag。
+4. Stable 放行前核对所有治理项目，并汇总 REL-S3 的真实二进制 E2E 以及真机安装、升级、回滚及签名证据。最终 v1.0 Go/No-Go 仍受 REL-S3 E2E 门禁约束。[REL-S3 任务](../plans/slices/REL-S3_task.md) · [REL-S4 验收记录](../plans/slices/REL-S4_result.md)
 
 ## 7. 自更新闭环
 
-原生安装使用平台归档、`SHA256SUMS` 和版本化安装目录。Linux/macOS 用
-[`scripts/install.sh`](../../scripts/install.sh)，Windows 用 [`scripts/install.ps1`](../../scripts/install.ps1)。
-安装脚本、工件校验器 `scripts/check_release_artifacts.py`、原生 CLI 自更新入口（`kiana update --self`）与发布工作流的
-`CHANGELOG.md` / `manifest.json` 打包校验已接入；受管包管理器安装时 `kiana update --self` 继续沿用对应包管理器路径。
+### CLI 原生安装与更新
 
-### 原生更新命令
+Linux/macOS 使用 `install.sh`，Windows 使用 `install.ps1`。发布的 `manifest.json` 沿用 CLI v1 schema（`schemaVersion`、`version`、`artifacts`），并与同目录的 `SHA256SUMS` 一起用于校验平台归档。正式分发前由发布门禁和操作者使用受信任的 Ed25519 公钥验证发布元数据。CLI 与安装脚本内置 SHA-256 校验以确认内容完整性。[install.sh](../../scripts/install.sh) · [install.ps1](../../scripts/install.ps1)
+
+用 OpenSSL 3 和从可信渠道取得的公钥 PEM 验证下载的清单原始字节。`manifest.json.sig` 是 64 字节的 Ed25519 分离签名。
+
+```bash
+openssl pkeyutl -verify -pubin -inkey trusted-release-ed25519.pem \
+  -rawin -in manifest.json -sigfile manifest.json.sig
+```
+
+签名通过后，将所需文件的 SHA-256 与已签名的 `manifest.json` 中 `distribution` 的同名条目逐一比对，并确认与 `SHA256SUMS` 一致。`distribution` 以文件名为键、以 64 个小写十六进制字符为摘要，覆盖归档、安装器、SBOM、Desktop 更新清单及随附文本。任一验证失败时中止。CLI 的 `artifacts` 保留四个原生归档的摘要。
 
 ```text
 kiana update --self [--check] [--yes] [--dry-run] [--json]
@@ -118,55 +91,42 @@ kiana update --self [--check] [--yes] [--dry-run] [--json]
 
 | 参数 | 行为 |
 | --- | --- |
-| `--check` | 仅检查版本，发现可用更新时退出 `10` |
-| `--dry-run` | 预览更新计划，保持安装目录原样 |
-| `--yes` | 跳过交互确认并安装。与 `--check` 或 `--dry-run` 合用时报用法错误 |
+| `--check` | 只检查，发现可用更新时退出 `10` |
+| `--dry-run` | 预览更新计划 |
+| `--yes` | 确认安装。与 `--check` 或 `--dry-run` 合用属于用法错误 |
 | `--json` | 输出机器可读结果 |
 | `--install-root` | 覆盖从当前安装推断的根目录 |
-| `--manifest` | 显式选择发布清单，供镜像或本地发布工件使用 |
+| `--manifest` | 选择显式清单路径或 URL，适用于已验证的本地工件或可信镜像 |
 
-检查无更新或安装成功时退出 `0`，下载、校验或替换失败时退出 `1`。安装时必须从
-`SHA256SUMS` 找到目标平台归档的条目，并在解包前比对 SHA256。清单缺失、条目缺失或
-摘要不匹配时中止，继续使用已有版本。解包拒绝逃逸目标目录的路径。
+检查无更新或安装成功退出 `0`，下载、校验或替换失败退出 `1`。安装命令要求 manifest 和 `SHA256SUMS` 的目标归档摘要一致，并在解包前重算摘要。更新锁保护版本暂存与切换。Unix 原生安装用 `current` 符号链接激活版本，Windows 脚本用 `current` 文件及 `bin/kiana.cmd`。受管包管理器安装仍走各自的更新路径。
 
-安装锁保护切换过程。先将校验通过的归档暂存并放入 `<installRoot>/releases/<version>`，
-再原子替换 `current` 指针。脚本在 Unix 上使用符号链接，在 Windows 上使用版本指针文件，
-由 `bin/kiana.cmd` 读取。切换失败时保留旧入口，二进制替换路径失败时恢复旧文件。已保留的旧版本
-可通过重新激活回滚。
+### Desktop Ed25519 验证
 
-### 发布工件与签名前置
+Desktop 主进程使用构建时注入的 `KIANA_DESKTOP_UPDATE_KEYS`（逗号分隔的 `id=32 字节公钥的十六进制`）与 `KIANA_DESKTOP_UPDATE_HTTPS_HOSTS`（发布构建指定 `github.com`）。每个 `.update.json` 包含该安装器的 Ed25519 签名，绑定语义版本、下载源、摘要、停更状态、目标三元组、组件和密钥 ID。
 
-四个平台归档都应包含 `CHANGELOG.md`。平台打包步骤应先将它复制到各平台目录，再生成归档和
-`SHA256SUMS`。[发布工作流](../../.github/workflows/release.yml)
+从已安装的旧版 Desktop 验证实际下载的候选。在 IPC 测试驱动中调用 `verify_update_package`，将 `.update.json` 解析为 `manifest` 参数，将安装器全文件的十六进制编码作为 `artifact_hex`。安装器原始字节上限为 128 MiB，且候选版本须高于已安装版本。响应为 `state: verified` 时才能继续本次预演的安装。遇到验签、摘要、版本、来源或绑定错误时终止。Desktop 当前提供主进程验证入口，预演由操作者显式发起安装和回滚。
 
-发布前使用
-[`scripts/check_release_artifacts.py`](../../scripts/check_release_artifacts.py) 检查四个归档名称、
-归档内的 CHANGELOG 和哈希，并在工件目录运行 `sha256sum -c SHA256SUMS`。
+### 预演与紧急回滚
 
-R8/R9 要求正式启用原生自更新前完成 macOS 代码签名与公证、Windows 代码签名，并确定
-可信发布源、签名验证及回滚策略。当前工作流产物为未签名构建，macOS 也未公证。
-SHA256 比对验证归档与所取清单的一致性，发行者身份需要另行通过代码签名确认。
-正式签名校验失败时应拒绝安装。
+1. 在隔离的三平台测试机安装上一签名版本，将其安装包、清单、校验和、可信签名公钥、应用数据备份及版本指针留档。Unix 和 Windows CLI 可用 `KIANA_INSTALL_ROOT` 操作独立安装目录。记录旧版本的 `kiana --version`、Desktop 与 Host 握手状态及可重新打开的测试工作区。
+2. 用 Beta 候选验证从安装到回滚的完整链路。验证签名、校验和及平台签名后，对 CLI 执行 `--check`、`--dry-run`、安装和首次运行。对 Desktop 验证目标平台清单、安装并确认能启动 sidecar。分别用篡改后的工件、伪造签名、未知密钥、错误平台或组件与停更清单演练拒绝路径，核实原版本及数据保持可用。
+3. 若发现回归，先暂停候选和自动分发，保留日志与工件摘要。用 `gh release edit <上一版-tag> --latest` 将已审查的上一 Stable 恢复为 GitHub 最新发布，确认 `releases/latest` 指回其签名清单。更新镜像、下载页和支持停更的更新端。对仍可通过固定 URL 下载的故障版本发布停用通知，并核对实际服务的入口。[GitHub 不可变发布](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+4. 真机回退前退出 Desktop、Host 和其他写进程，保存当前工作副本和数据快照。CLI 从已经验签且已下载的上一版目录显式选择旧版本。用 `KIANA_INSTALL_BASE_URL=file://<绝对目录>` 运行 Unix 安装脚本的 `--version <上一版 tag>` 或 Windows 安装脚本的 `-Version <上一版 tag>` 完成受锁保护的重新激活。Desktop 按平台恢复上一版的匹配全套安装器或保留的 AppImage，避免混用不同版本的 UI 和 Host。遇到不兼容的数据迁移时，先保全新数据，再按发布记录恢复兼容备份。
+5. 核对版本指针、签名、Desktop/Host 握手、工作区重开及保留数据，记录从启动回退到恢复可用的耗时和任何遗留问题。以治理规范的上一 Stable 快速回退目标为准，未达标纳入 Go/No-Go。修复应通过新 tag、重新签名、重新校验和完整验收后再恢复分发。
 
-## 8. 本地验证工作流
-
-本次没有真实触发 CI。可以做的静态检查：
+## 8. 本地自测
 
 ```bash
 python3 - <<'PY'
+from pathlib import Path
 import yaml
 
-with open(".github/workflows/release.yml", encoding="utf-8") as fh:
-    doc = yaml.safe_load(fh)
-print(doc)
+workflow = yaml.load(Path(".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+assert "on" in workflow and "jobs" in workflow
 PY
+
+python3 scripts/check_release_artifacts.py --self-test
+python3 scripts/check_architecture.py --check-docs
 ```
 
-若本机安装了 `actionlint`，再运行：
-
-```bash
-actionlint .github/workflows/release.yml
-```
-
-首次真实执行以 GitHub Actions 的结果为准；在 tag push 之前，macOS/Windows 的编译可行性
-没有保证。
+安装了 `actionlint` 时运行 `actionlint .github/workflows/release.yml`。本地自测覆盖工作流静态有效性、工件门禁与文档检查，真实签名凭证、安装器运行、真机回滚和公开发版由对应候选的 CI 和实测证据确认。

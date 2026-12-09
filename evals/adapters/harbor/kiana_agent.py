@@ -1,0 +1,517 @@
+"""Harbor custom agent adapter for Kiana Native (Phase 1 upgraded).
+
+Runs the real Kiana release binary inside the task container with explicit budget,
+loop-guard, and optional wiretap tagging. Preserves raw JSONL trajectory, rich
+per-tool/error diagnostics, token/cache breakdown, and allows Harbor's official
+verifier to evaluate the workspace even when Kiana exits via budget/turn/loop cap.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, override
+
+from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
+from harbor.agents.base import BaseAgent
+from harbor.agents.capabilities import AgentCapabilities
+from harbor.environments.base import BaseEnvironment
+from harbor.models.agent.context import AgentContext, ModelUsage
+from harbor.models.model_api_format import ModelApiFormat
+from harbor.models.task.config import TaskOS
+from harbor.models.trial.paths import EnvironmentPaths
+
+REMOTE_BINARY = "/opt/kiana/kiana"
+DEFAULT_MODEL = "workbuddy/deepseek-v4.1-flash"
+DEFAULT_GATEWAY = "http://host.docker.internal:3426"
+DEFAULT_BINARY = "/data/cargo-target/release/kiana"
+DEFAULT_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+
+# Gateway pricing in USD per million tokens (local DeepSeek V4.1 gateway).
+DEFAULT_COST = {
+    "input": 1.0,
+    "output": 4.0,
+    "cacheRead": 0.02,
+    "cacheWrite": 0.0125,
+}
+
+
+def _tail(path: Path, limit: int = 4000) -> str:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return ""
+    return text[-limit:]
+
+
+def _sha256_file(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _git_head() -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(Path(__file__).resolve().parents[3]),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        return out.strip()
+    except Exception:
+        return None
+
+
+class KianaAgent(BaseAgent):
+    """Run the Kiana Native CLI as a Harbor agent."""
+
+    capabilities = AgentCapabilities(base_url=True)
+    MODEL_CONNECTION = ModelConnectionSpec(
+        supported_api_formats=[
+            ModelApiFormat.ANTHROPIC_MESSAGES,
+            ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
+        ],
+        api_key_destination_names={
+            ModelApiFormat.ANTHROPIC_MESSAGES.value: "ANTHROPIC_AUTH_TOKEN",
+            ModelApiFormat.OPENAI_CHAT_COMPLETIONS.value: "OPENAI_API_KEY",
+        },
+        base_url_destination_names={"default": "KIANA_BASE_URL"},
+        agent_provider_access=ProviderAccess(
+            api_key_candidate_names=[
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+            ],
+            base_url_candidate_names=["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"],
+        ),
+        inject_default_base_url=True,
+    )
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._binary = Path(os.environ.get("KIANA_BINARY", DEFAULT_BINARY))
+        self._ca_bundle = Path(os.environ.get("KIANA_CA_BUNDLE", DEFAULT_CA_BUNDLE))
+        self._permission_mode = os.environ.get("KIANA_PERMISSION_MODE", "bypass")
+        self._thinking = os.environ.get("KIANA_THINKING", "low")
+        self._max_turns = os.environ.get("KIANA_MAX_TURNS", "60")
+        self._max_wall_clock_ms = os.environ.get("KIANA_MAX_WALL_CLOCK_MS", "720000")
+        self._loop_guard_stop = os.environ.get("KIANA_LOOP_GUARD_STOP", "1") == "1"
+        self._wiretap_tag = os.environ.get("KIANA_WIRETAP_TAG", "1") == "1"
+        self._extra_cli = os.environ.get("KIANA_EXTRA_CLI", "")
+        self._binary_sha256: str | None = None
+        self._parsed = False
+
+    @staticmethod
+    @override
+    def name() -> str:
+        return "kiana"
+
+    @override
+    def version(self) -> str:
+        binary = os.environ.get("KIANA_BINARY", DEFAULT_BINARY)
+        return subprocess.check_output(
+            [binary, "--version"], text=True, timeout=10, stderr=subprocess.DEVNULL
+        ).strip()
+
+    def _effective_model(self) -> tuple[str, ModelApiFormat]:
+        access = self.model_connection
+        model = access.model_id or self.model_name or DEFAULT_MODEL
+        fmt = access.model_api_format or ModelApiFormat.ANTHROPIC_MESSAGES
+        return model, fmt
+
+    def _trial_tag(self) -> str:
+        # self.logs_dir is <job>/<trial_name>/agent
+        return self.logs_dir.parent.name or "default"
+
+    def _gateway_url(self, fmt: ModelApiFormat) -> str:
+        raw = (
+            self.model_connection.execution_base_url
+            or os.environ.get("KIANA_GATEWAY_BASE_URL")
+            or DEFAULT_GATEWAY
+        ).rstrip("/")
+        if raw.endswith("/v1"):
+            raw = raw[:-3]
+        if self._wiretap_tag and "/trial/" not in raw:
+            encoded = urllib.parse.quote(f"kiana__{self._trial_tag()}", safe="")
+            raw = f"{raw}/trial/{encoded}"
+        if fmt is ModelApiFormat.ANTHROPIC_MESSAGES:
+            # Kiana posts to <baseUrl>/v1/messages.
+            return raw
+        # Kiana's openai-completions adapter expects a /v1 base.
+        return f"{raw}/v1"
+
+    def _models_json(self) -> tuple[dict[str, Any], str]:
+        model, fmt = self._effective_model()
+        base_url = self._gateway_url(fmt)
+        if fmt is ModelApiFormat.ANTHROPIC_MESSAGES:
+            api = "anthropic-messages"
+            key_env = "ANTHROPIC_AUTH_TOKEN"
+        else:
+            api = "openai-completions"
+            key_env = "OPENAI_API_KEY"
+        provider = {
+            "name": "Harbor Gateway",
+            "baseUrl": base_url,
+            "api": api,
+            "apiKey": f"${key_env}",
+            "authHeader": True,
+            "models": [
+                {
+                    "id": model,
+                    "name": model,
+                    "contextWindow": int(os.environ.get("KIANA_CONTEXT_WINDOW", "1000000")),
+                    "maxTokens": int(os.environ.get("KIANA_MAX_TOKENS", "128000")),
+                    "reasoning": True,
+                    "input": ["text"],
+                    "cost": {
+                        "input": float(os.environ.get("KIANA_COST_INPUT", DEFAULT_COST["input"])),
+                        "output": float(os.environ.get("KIANA_COST_OUTPUT", DEFAULT_COST["output"])),
+                        "cacheRead": float(os.environ.get("KIANA_COST_CACHE_READ", DEFAULT_COST["cacheRead"])),
+                        "cacheWrite": float(os.environ.get("KIANA_COST_CACHE_WRITE", DEFAULT_COST["cacheWrite"])),
+                    },
+                }
+            ],
+        }
+        profile = json.loads(Path(__file__).with_name("gateway_models.json").read_text()).get(model)
+        if profile:
+            entry = provider["models"][0]
+            entry.update(profile["model"])
+            # Gateway publishes input/output/cache-read rates. Separate estimates
+            # from paid bills; no cache-write price is advertised for these routes.
+            entry["cost"] = {**profile["tariffUsdPerMillion"], "cacheWrite": 0}
+            if fmt is not ModelApiFormat.ANTHROPIC_MESSAGES:
+                entry.pop("compat", None)
+        return {"providers": {"harbor": provider}}, key_env
+
+    def _agent_env(self, key_env: str) -> dict[str, str]:
+        access = self.model_connection
+        env = dict(access.env)
+        if access.api_key and key_env not in env:
+            env[key_env] = access.api_key
+        return env
+
+    @override
+    async def setup(self, environment: BaseEnvironment) -> None:
+        if environment.os is TaskOS.WINDOWS:
+            raise RuntimeError("Kiana Harbor adapter only supports Linux containers")
+        if not self._binary.is_file():
+            raise FileNotFoundError(
+                f"Kiana binary not found: {self._binary}. "
+                "Build with `cargo build --release -p kiana-coding-agent` "
+                "or set KIANA_BINARY."
+            )
+        self._binary_sha256 = _sha256_file(self._binary)
+        created = await environment.exec("mkdir -p /opt/kiana", timeout_sec=30)
+        if created.return_code != 0:
+            raise RuntimeError(f"mkdir /opt/kiana failed: {created.stderr}")
+        await environment.upload_file(str(self._binary), REMOTE_BINARY)
+        checked = await environment.exec(
+            f"chmod +x {shlex.quote(REMOTE_BINARY)} && {shlex.quote(REMOTE_BINARY)} --version",
+            timeout_sec=120,
+        )
+        if checked.return_code != 0:
+            raise RuntimeError(
+                "uploaded Kiana binary is not runnable in the task image: "
+                f"{checked.stderr or checked.stdout}"
+            )
+
+        if not self._ca_bundle.is_file():
+            raise FileNotFoundError(f"CA bundle not found: {self._ca_bundle}")
+        env_paths = EnvironmentPaths.for_os(environment.os)
+        remote_ca = str(env_paths.agent_dir / "ca-certificates.crt")
+        await environment.upload_file(str(self._ca_bundle), remote_ca)
+
+    @override
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        env_paths = EnvironmentPaths.for_os(environment.os)
+        container_agent_dir = env_paths.agent_dir
+        container_kiana_home = container_agent_dir / "kiana"
+        host_kiana_home = self.logs_dir / "kiana"
+        host_kiana_home.mkdir(parents=True, exist_ok=True)
+
+        made = await environment.exec(
+            f"mkdir -p {shlex.quote(str(container_kiana_home))}"
+        )
+        if made.return_code != 0:
+            raise RuntimeError(f"cannot create Kiana config dir: {made.stderr}")
+
+        instruction_path = self.logs_dir / "instruction.md"
+        instruction_path.write_text(instruction, encoding="utf-8")
+        remote_instruction = container_agent_dir / "instruction.md"
+        await environment.upload_file(str(instruction_path), str(remote_instruction))
+
+        models, key_env = self._models_json()
+        models_path = host_kiana_home / "models.json"
+        models_path.write_text(json.dumps(models, indent=2), encoding="utf-8")
+        remote_models = container_kiana_home / "models.json"
+        await environment.upload_file(str(models_path), str(remote_models))
+
+        model, _fmt = self._effective_model()
+        jsonl_path = self.logs_dir / "kiana.jsonl"
+        stderr_path = self.logs_dir / "kiana.stderr.log"
+        remote_jsonl = container_agent_dir / "kiana.jsonl"
+        remote_stderr = container_agent_dir / "kiana.stderr.log"
+
+        agent_env = self._agent_env(key_env)
+        agent_env.setdefault(
+            "SSL_CERT_FILE", str(container_agent_dir / "ca-certificates.crt")
+        )
+        if os.environ.get("KIANA_INJECT_PROXY", "0") == "1":
+            proxy = os.environ.get(
+                "KIANA_CONTAINER_PROXY", "http://host.docker.internal:7890"
+            )
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                agent_env.setdefault(name, proxy)
+            bypass = "host.docker.internal,127.0.0.1,localhost,172.17.0.1"
+            agent_env.setdefault("NO_PROXY", bypass)
+            agent_env.setdefault("no_proxy", bypass)
+        if key_env not in agent_env and not os.environ.get("KIANA_ALLOW_KEYLESS"):
+            raise RuntimeError(
+                f"no API key resolved for {key_env}; pass --api-key-name {key_env} "
+                "or set KIANA_ALLOW_KEYLESS=1 for a keyless gateway"
+            )
+
+        preflight = await environment.exec(
+            f"ls -la {shlex.quote(str(container_kiana_home))}; "
+            f"KIANA_CODING_AGENT_DIR={shlex.quote(str(container_kiana_home))} "
+            f"{shlex.quote(REMOTE_BINARY)} --no-extensions --offline "
+            "--list-models harbor",
+            env=agent_env,
+            timeout_sec=120,
+        )
+        (self.logs_dir / "adapter-preflight.log").write_text(
+            f"return_code={preflight.return_code}\n"
+            f"stdout=\n{preflight.stdout}\n"
+            f"stderr=\n{preflight.stderr}\n",
+            encoding="utf-8",
+        )
+
+        cli_flags = [
+            f"--provider harbor",
+            f"--model {shlex.quote(model)}",
+            f"--permission-mode {shlex.quote(self._permission_mode)}",
+            "--no-extensions --no-mcp --no-skills --no-context-files --offline",
+            "--mode json",
+        ]
+        if self._thinking:
+            cli_flags.append(f"--thinking {shlex.quote(self._thinking)}")
+        if self._max_turns and int(self._max_turns) > 0:
+            cli_flags.append(f"--max-turns {int(self._max_turns)}")
+        if self._max_wall_clock_ms and int(self._max_wall_clock_ms) > 0:
+            cli_flags.append(f"--max-wall-clock-ms {int(self._max_wall_clock_ms)}")
+        if self._loop_guard_stop:
+            cli_flags.append("--loop-guard-stop")
+        if self._extra_cli:
+            cli_flags.append(self._extra_cli)
+
+        command = (
+            f"KIANA_CODING_AGENT_DIR={shlex.quote(str(container_kiana_home))} "
+            f"{shlex.quote(REMOTE_BINARY)} {' '.join(cli_flags)} "
+            f"-p \"$(cat {shlex.quote(str(remote_instruction))})\" < /dev/null "
+            f"> {shlex.quote(str(remote_jsonl))} 2> {shlex.quote(str(remote_stderr))}"
+        )
+
+        exec_timeout = int(os.environ.get("KIANA_EXEC_TIMEOUT_SEC", "1800"))
+        started = time.monotonic()
+        result = await environment.exec(
+            command,
+            env=agent_env,
+            timeout_sec=exec_timeout,
+        )
+        latency = time.monotonic() - started
+
+        for remote, local in ((remote_jsonl, jsonl_path), (remote_stderr, stderr_path)):
+            try:
+                await environment.download_file(str(remote), str(local))
+            except Exception:
+                pass
+
+        metadata = {
+            "kiana_version": self.version(),
+            "kiana_binary": str(self._binary),
+            "kiana_binary_sha256": self._binary_sha256,
+            "adapter_checkout_head": _git_head(),
+            "model_id": model,
+            "api_format": _fmt.value,
+            "gateway": self._gateway_url(_fmt),
+            "permission_mode": self._permission_mode,
+            "thinking": self._thinking,
+            "max_turns": self._max_turns,
+            "max_wall_clock_ms": self._max_wall_clock_ms,
+            "loop_guard_stop": self._loop_guard_stop,
+            "latency_sec": latency,
+            "exit_code": result.return_code,
+            "jsonl": str(jsonl_path),
+            "stderr": str(stderr_path),
+        }
+        diag = self._populate_from_logs(context, jsonl_path, metadata)
+
+        # Critical Phase 1 fix: WP13 returns exit_code=1 when Kiana stops due to
+        # max-turns / wall-clock budget / loop-guard. If Kiana actually ran model
+        # turns and produced work, do NOT abort Harbor's official verifier — let
+        # the verifier grade the workspace and record the termination reason!
+        if result.return_code != 0:
+            if diag.get("assistant_messages", 0) == 0:
+                raise RuntimeError(
+                    f"Kiana startup/infra failure (exit {result.return_code}, 0 assistant turns): "
+                    f"{_tail(stderr_path)}"
+                )
+
+    def _populate_from_logs(
+        self, context: AgentContext, jsonl_path: Path, metadata: dict[str, Any]
+    ) -> dict[str, Any]:
+        input_tokens = 0
+        cache_tokens = 0
+        cache_write_tokens = 0
+        output_tokens = 0
+        cost = 0.0
+        assistant_messages = 0
+        tool_calls = 0
+        tool_calls_by_name: dict[str, int] = {}
+        tool_errors: dict[str, int] = {}
+        compactions = 0
+        loop_guard_triggered = False
+        termination_reason = ""
+        last_result_event: dict[str, Any] | None = None
+        messages: list[dict[str, Any]] = []
+
+        if jsonl_path.is_file():
+            for line in jsonl_path.read_text(errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                kind = event.get("type")
+                if kind == "message_end":
+                    message = event.get("message") or {}
+                    if message.get("role") == "assistant":
+                        assistant_messages += 1
+                        usage = message.get("usage") or {}
+                        input_tokens += int(usage.get("input") or 0)
+                        cache_tokens += int(usage.get("cacheRead") or 0)
+                        cache_write_tokens += int(usage.get("cacheWrite") or 0)
+                        output_tokens += int(usage.get("output") or 0)
+                        cost += float((usage.get("cost") or {}).get("total") or 0.0)
+                    messages.append(message)
+                elif kind == "tool_execution_start":
+                    tool_calls += 1
+                    tname = str(event.get("toolName") or event.get("tool_name") or "unknown")
+                    tool_calls_by_name[tname] = tool_calls_by_name.get(tname, 0) + 1
+                elif kind == "tool_execution_end":
+                    if event.get("isError") or event.get("is_error"):
+                        tname = str(event.get("toolName") or event.get("tool_name") or "unknown")
+                        tool_errors[tname] = tool_errors.get(tname, 0) + 1
+                elif kind in ("auto_compaction_end", "compaction_end"):
+                    compactions += 1
+                elif kind == "result":
+                    last_result_event = event
+                    subtype = str(event.get("subtype") or "")
+                    if subtype:
+                        termination_reason = subtype
+                    if "loop" in subtype.lower():
+                        loop_guard_triggered = True
+                    budget = event.get("budget") or {}
+                    if isinstance(budget, dict) and budget.get("reason"):
+                        termination_reason = str(budget["reason"])
+
+        if not termination_reason:
+            if metadata.get("exit_code") == 0:
+                termination_reason = "completed"
+            elif assistant_messages == 0:
+                termination_reason = "startup_error"
+            else:
+                termination_reason = f"nonzero_exit_{metadata.get('exit_code')}"
+
+        self._parsed = True
+        total_in = input_tokens + cache_tokens + cache_write_tokens
+        context.n_input_tokens = total_in
+        context.n_cache_tokens = cache_tokens
+        context.n_output_tokens = output_tokens
+        context.cost_usd = cost if cost > 0 else None
+        model, _fmt = self._effective_model()
+        context.model_usage = {
+            model: ModelUsage(
+                n_input_tokens=total_in,
+                n_cache_tokens=cache_tokens,
+                n_output_tokens=output_tokens,
+                cost_usd=cost if cost > 0 else None,
+            )
+        }
+        diag = {
+            "assistant_messages": assistant_messages,
+            "tool_calls": tool_calls,
+            "tool_calls_by_name": tool_calls_by_name,
+            "tool_errors": tool_errors,
+            "compactions": compactions,
+            "loop_guard_triggered": loop_guard_triggered,
+            "termination_reason": termination_reason,
+            "uncached_input_tokens": input_tokens,
+            "cache_read_tokens": cache_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "output_tokens": output_tokens,
+            "cache_hit_ratio": (cache_tokens / total_in) if total_in > 0 else None,
+            "last_result_event": last_result_event,
+        }
+        context.metadata = {
+            **metadata,
+            **{k: v for k, v in diag.items() if k != "last_result_event"},
+        }
+
+        (self.logs_dir / "diagnostics.json").write_text(
+            json.dumps({**metadata, **diag}, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        trajectory = {
+            "agent": "kiana",
+            "model": model,
+            "metadata": context.metadata,
+            "messages": messages,
+        }
+        (self.logs_dir / "trajectory.json").write_text(
+            json.dumps(trajectory, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return diag
+
+    @override
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        if self._parsed:
+            return
+        jsonl_path = self.logs_dir / "kiana.jsonl"
+        if not jsonl_path.is_file():
+            return
+        model, fmt = self._effective_model()
+        self._populate_from_logs(
+            context,
+            jsonl_path,
+            {
+                "kiana_version": self.version(),
+                "kiana_binary": str(self._binary),
+                "kiana_binary_sha256": self._binary_sha256,
+                "model_id": model,
+                "api_format": fmt.value,
+                "gateway": self._gateway_url(fmt),
+                "permission_mode": self._permission_mode,
+            },
+        )

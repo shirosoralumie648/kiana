@@ -1,0 +1,7 @@
+"""Record converter CLI starter."""
+
+import sys
+
+
+if __name__ == "__main__":
+    sys.exit("unsupported operation")

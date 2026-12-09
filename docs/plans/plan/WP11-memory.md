@@ -6,6 +6,14 @@
 > 抄写来源根：`/home/ctyun/code/kiana/reference_project/`（ClaudeCode / codex / gemini-cli）。按 ADR-016，抄写只作实现素材，不保留 TS 文件结构、函数边界或注释措辞；`TS 源：...` 注释一律不新增。
 > 硬约束：不得用 `cargo fmt` 修改文件（只能 `--check`）；落盘/协议/模型 JSON 一律走 `kiana-json`（`stringify`/`format_js_number`/`sort_js_keys`）；主程序单线程 `LocalSet`，`spawn_local`/`Rc`/`RefCell` 是设计使然；取消用 `CancellationToken`；依赖版本已 pin，不新增外部依赖（本包只需两处 workspace 内 dev-dependency）。
 
+## 动态 Work 衔接补丁（2026-11-28）
+
+按 [ROADMAP.md](../ROADMAP.md)，WP11 后置至 **阶段 A2**，可在满足依赖的前提下与 `WP-D1..D3` 并行，最晚在 `WP21` 前收口。以下增量边界按[动态 Work 调研 §3.2、§4.4](../../research/work-dynamic-architecture-survey.md)对齐，兼容既有 WP11 AC。
+
+1. **仅候选原则（candidates-only）**。记忆召回始终只提供候选上下文，不得覆盖或绕过 `GoalContract`（Zone A）、`Concord` 文件真相或独立验收。
+2. **版本化精确失效接口预留**。记忆条目元数据预留 `source_deps`、`rules_version`、`epoch`、`supersedes` 可选字段，供 `WP-D2` 接入 `Invalidation Contracts` 的行级淘汰与重戳，以及 `TRACE` 的返回视图准入。高成本 LLM 隐式扫描仅作为有预算上限的可选插件。
+3. **与离线 `SkillGen` 的边界**。WP11 的 `autoExtract` 负责常规用户和项目记忆。可验证的流程性技能归 `WP-D3` 后的可选离线管线，由 `SkillGen` 对比轨迹诱导，经独立 holdout 验证净效应后按需加载，避免把技能正文混入在线 `memory_summary.md` 热前缀而击穿 KV Cache。
+
 ## 目标与范围（含明确不做的内容）
 
 ### 目标

@@ -1,0 +1,14 @@
+schema_version = "1.1"
+[task]
+name = "kiana-evals/write-probe"
+description = "Verify agent tool use and independent Harbor grading."
+[agent]
+timeout_sec = 180
+[verifier]
+timeout_sec = 30
+[environment]
+build_timeout_sec = 300
+docker_image = "alexgshaw/cancel-async-tasks:20251031"
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240

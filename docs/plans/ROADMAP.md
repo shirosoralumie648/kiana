@@ -1,40 +1,51 @@
-# Kiana 路线图：Agent 增强 → Work → TUI → Desktop
+# Kiana 历史路线图：Agent 增强 → Work → TUI → Desktop
 
-> 状态基线：`f089dba`（2026-11-27）。本文把 `plan/` 的 24 个 WP、`design/work-design/`
-> 的 D0–D6 与 `plan/v2/` 的五份 v2 规格串成一条施工主线。**施工顺序以本文为准**；
-> 主计划仍是工程细节、AC 与工时的来源。
+> **历史快照提示（2026-12-03新增）**：本文保留2026-11-28的排期、状态与当时决策入口，**不是当前施工顺序或进度权威**。当前请读[项目总计划与进度总账](PROJECT-MASTER-PLAN.md)、[完整切片台账](PROJECT-EXECUTION-LEDGER.md)及[Phase IV / Wave 20–27](plan/2026-12-03-PRD-V2-MASTER-EXECUTION-PLAN.md)。下文的“当前”“下一刀”“未开工”和旧工期均仅对原快照有效；不据此重做已有成果。
+>
+> 状态基线：`f089dba`（2026-11-28）。本文把 `plan/` 的 24 个 WP、`design/work-design/`
+> 的 D0–D7 与 `plan/v2/` 的五份 v2 规格串成当时的施工主线；
+> 原主计划保留当时的工程细节、AC 与工时来源。
+> [动态修订单](design/work-design/00-DYNAMIC-AMENDMENT.md)依据
+> [38 篇论文调研](../research/work-dynamic-architecture-survey.md)修订动态上下文、路由、失效与企业模块延期；
+> v1 WP 和原 29 模块设计的冲突处以修订单为准。
 
 ## 0. 一页结论
 
 - 原 24 WP 计划（709 AC / 263 切片 / 448.5 codex 日）**原样做完只达到 Codex 对等，
   不能证明 Work 模式**。原因不是 WP 质量，而是目标不同：前者优化单 Agent 循环，
   后者要证明四组权威拆分在真实任务上有效（见 `design/work-design/00-OVERVIEW.md`）。
-- 因此顺序不是“24 WP 做完再加 Work”，而是：
-  **A Agent 增强 → B Work（D0 先行、WP12 重写）→ C TUI（协议 v3 先行）→ D Desktop（v2 硬链）**。
-- 五个 WP 的交互语义已被 v2 取代：WP15 / WP21 / WP22 / WP23 / WP24。
-  Work 的领域语义以 work-design 为准；v1 WP 与它冲突处按“逐项衔接”改造。
-- 关键路径（v1 口径）约 218.5 codex 日；加入 D0–D6 与 v2 重拆后，真实工期会显著更长。
-  所有数字都是规划估算，不是承诺；D0 完成后用 pilot 重新校准。
+- **A1 Agent 核心底座 → 门 A1 → B-Core 动态 Work → B-Hardening → 门 B → C TUI → D Desktop**。
+  A2 扩展能力与 B-Core 后半段、B-Hardening 并行，门 A2 须在 WP21 协议冻结前通过。
+- WP15 / WP21 / WP22 / WP23 / WP24 的交互语义以 v2 为准；WP12 并入 D1/D2 重写。
 
-**当前下一刀**：WP05-S4b（`RunnerCore` 动态 cwd，内建工具跨工具跟随）；
-随后按第 2 节的 A2–A12 顺序推进。
+**当前进度 / 下一刀**：WP04-S1–S7、WP05-S1–S8、WP06-S1–S3、WP07-S1–S8 完成；下一刀 WP06-S4。
+WP05 共 9 切片（S1..S8 含 S4a/S4b）。
 
 ## 1. 主线图
 
 ```
-A  Agent 增强
-   WP01 ✅ → WP02 ✅ → WP03 ✅ → WP05 🚧 → WP04 → WP07 → WP06 → WP09 → WP08
-   WP10 ∥ WP11
-   WP16（WP04 后） ∥ WP17（WP07 后） ∥ WP18（WP02 后，最晚 WP21 前）
+A1 Agent 核心底座
+   WP01 ✅ → WP02 ✅ → WP03 ✅ → WP05 ✅ → WP04 → WP07 → WP06 → WP09
         │
-        ▼  门 A：单 Agent 能力与安全边界可验收（WP01–11 + WP16/17/18）
-B  Work
-   WP-D0 → WP-D1/D2（承载 WP12 重写）→ WP-D3 → WP-D4
-                    ├→ WP13（Work API / SDK，工程部分可提前）
-                    └→ WP20（Git / review / 集成，D1 后）
-   WP-D5（条件触发，默认关闭）
+        ▼  门 A1：Work 最小硬前置，提前约 80+ codex 日进入 Work（串行估算）
+B-Core 动态 Work 内核与实证
+   WP-D0（5 组薄契约）
+     → WP-D1（SingleAgent 默认 + 动态路由 + ALAS 局部修复 + MAST 探针）
+     → WP-D2（4-Zone ContextCompiler + Concord + 精确失效 + kiana-evals 4 臂消融）
+     → WP-D3（独立验收 + SpecTestConflict + Incumbent 保护）
+A2 Agent 扩展能力（可与 B-Core 后半段、B-Hardening 并行，遵守 §7）
+   WP08 ∥ WP10 ∥ WP11（版本化记忆）∥ WP17（MemTool 有界工具集）∥ WP16 ∥ WP18（最晚 WP21 前）
+        └→ 门 A2（WP21 前）
+B-Hardening
+   WP-D4（单机授权/审批/信任）∥ WP13 ∥ WP20（待 WP08 / WP12）
         │
-        ▼  门 B：Work v3 账本 / 回执 / 验收 / 审批冻结
+        ▼  门 B（与门 A2 共同解锁 WP21）
+
+   旁支：WP-D5（默认关闭，Elo-per-token 拐点独立重启 / Parallel Agent Teams）
+         SkillGen（D3 后可选离线验证）
+         WP-D7（企业/多租户模块 24/25/28/29，默认不排期）
+        │
+        ▼
 C  TUI
    WP14 → WP21 v2（协议 v3）→ WP15 v2（Work 前台）
    WP19（运维 / 遥测 / 更新）∥
@@ -48,19 +59,28 @@ D  Desktop
         ▼  门 D：桌面 E2E、零泄露、deferred 清单与产品化认证边界
 ```
 
-## 2. 阶段 A：Agent 增强
+## 2. 阶段 A：Agent 核心底座与扩展能力
 
 目标：把单 Agent 的能力面与安全边界做到与 Codex / Claude Code 对等，
 为 Work 提供权限、hook、信任、计划、沙箱、模型与工具底座。
 
+### A1 Agent 核心底座
+
+WP01 / WP02 已完成。
+
 | 序 | WP | 内容 | 规格 | 规模（v1 口径） | 当前状态 |
 |---|---|---|---|---|---|
 | A1 | WP03 | 配置诊断与热加载 | `plan/WP03-*.md` | 8 切片 / 15d / 28 AC | 完成（S1–S8b） |
-| A2 | WP05 | shell 运行时 | `plan/WP05-*.md` | 9 / 11.5d / 19 AC | S1–S4a 完成；S4b–S8 待做 |
-| A3 | WP04 | 权限规则统一解析 | `plan/WP04-*.md` | 7 / 11d / 28 AC | S1–S3 完成；S4–S7 待做 |
-| A4 | WP07 | 项目信任门 | `plan/WP07-*.md` | 8 / 9.5d / 27 AC | S1 完成；S2–S8 待做 |
-| A5 | WP06 | hooks 全链路 | `plan/WP06-*.md` | 12 / 23d / 37 AC | 未开工 |
+| A2 | WP05 | shell 运行时 | `plan/WP05-*.md` | 9 切片（S1..S8 含 S4a/S4b）/ 11.5d / 19 AC | S1–S8 完成 |
+| A3 | WP04 | 权限规则统一解析 | `plan/WP04-*.md` | 7 / 11d / 28 AC | 完成（S1–S7） |
+| A4 | WP07 | 项目信任门 | `plan/WP07-*.md` | 8 / 9.5d / 27 AC | 完成（S1–S8） |
+| A5 | WP06 | hooks 全链路 | `plan/WP06-*.md` | 12 / 23d / 37 AC | 进行中（S1–S3 完成） |
 | A6 | WP09 | 计划模式 / todo / AskUserQuestion | `plan/WP09-*.md` | 9 / 16d / 32 AC | 未开工 |
+
+### A2 Agent 扩展能力
+
+| 序 | WP | 内容 | 规格 | 规模（v1 口径） | 当前状态 |
+|---|---|---|---|---|---|
 | A7 | WP08 | 沙箱 | `plan/WP08-*.md` | 9 / 16d / 30 AC | 未开工 |
 | A8 | WP10 | 项目指令 | `plan/WP10-*.md` | 9 / 13d / 38 AC | 未开工 |
 | A9 | WP11 | 记忆 | `plan/WP11-*.md` | 9 / 14.5d / 17 AC | 未开工 |
@@ -70,55 +90,59 @@ D  Desktop
 
 **顺序说明**
 
-- 唯一必须遵守的是第 7 节的硬边。推荐先收口 WP03/05/04/07/06/09（它们构成 WP12 的硬前置），
-  再并行 WP08/10/11/16/17/18。
-- **未开工的 WP09/10/11 直接按 work-design 的目标形状搭骨架**（WP09 以计划图作唯一计划状态、
-  todo 只是视图；WP10 指令带信任标签；WP11 只产生候选），避免先做一版 v1 再返工。
-- 已完成的 WP01/02/03/04/05/07 不做回溯改造；work-design 对它们的“改造”项
-  （WP04 的 deny-overrides / 授权管线基底、WP05 证据戳、WP07 TrustLabel 等）
-  在 B/C 阶段作为增量落地。
-- A 阶段**不实现 Work 专属语义**（账本、回执、验收门、审批中心），只保证接口不挡路。
+- 按 §7 硬边收口 A1；A2 可与 B-Core 后半段并行，优先交付 WP08 以解锁 WP20。
+- WP09 以计划图为唯一计划状态，todo 只作视图。骨架预留 `reads/writes` 路径范围、
+  `WaitFor::{Milestone, ArtifactState}`、节点 `policy_ref`，供 D1 直接接入 AdaptOrch / SyncPlan / ALAS。
+- WP10 指令带信任标签。WP11 与 WP17 后置至 A2 对接 Work 动态底座：
+  WP11 候选记忆采用 Invalidation Contracts + TRACE 确定性失效与恢复准入；
+  WP17 采用 MemTool 运行时有界有序活跃集与 KV-Cache 分桶稳定策略。
+- 已完成切片保留；WP04 授权基底、WP05 证据戳、WP07 TrustLabel 在 B/C 增量落地。
 
-**门 A（进入 Work 的条件）**
+**门 A1（进入 B-Core 的最小条件）**
 
-- WP01–WP11 完成；WP16/17/18 完成；其中 WP03/04/06/07/09 是 WP12 的硬前置，WP18 是 WP21 的硬前置。
+- WP01–07 / WP09 完成；账本、回执、独立验收和审批中心由 B 阶段交付。
 - `cargo build -p kiana-env && cargo nextest run --workspace --profile ci` 通过
   （已知时序 flake 重试两次并确认，见 `CLAUDE.md`）。
-- 主计划 M0–M2 的演示步骤与判定命令通过；`kiana doctor`、权限规则、hooks、计划模式、
-  指令加载、记忆各自有可复现的验收证据。
-- 明确不把 WP-D0 的领域对象提前塞进 A；A 只交付单 Agent 能力。
+- A1 对应 M0–M2 的判定命令与演示通过，运行时、`kiana doctor`、权限、信任、hooks、计划模式有可复现证据。
 
-## 3. 阶段 B：Work
+**门 A2（WP21 协议前的补齐条件）**
 
-目标：把 Work 从“会话式编码 CLI + 只读侧栏”改成可证明的 Work 模式：
-Work 账本、PM/Worker、派工与回执、事实图、独立验收、授权管线。
+- WP08/10/11/16/17/18 完成，WP18 保持 WP21 硬前置。
+- A2 对应 M0–M2 的判定命令与演示通过，指令加载、记忆、工具治理等有可复现证据。
 
-| 序 | WP | 内容 | 规格 | 规模 | 说明 |
-|---|---|---|---|---|---|
-| B0 | WP-D0 | 领域对象与写权限基线 | work-design P0 | 10–15d | **必须先于 WP12**；`DOMAIN-TYPES.md` + `kiana-domain`、`WORK-RECORDS-V3`、`DispatchGate`、`AcceptanceKey`、`AuthorizationPipeline` 骨架、迁移 dry-run |
-| B1 | WP-D1 | 单 PM 单 Worker 闭环 | work-design P1 | 25–35d | Work v3 账本、PM 封闭决策、typed dispatch、receipt、事实图最小闭环、E2E-01..07 |
-| B1 | WP-D2 | 事实图与上下文编译器 | work-design P2 | 20–30d | 失效闭包/早停/Unknown、attestation、checkpoint 失效、memory candidates-only |
-| B1 | WP12 | Work 与多代理（重写） | `plan/WP12-*.md` + work-design | v1 10 / 17.5d → 并入 D1/D2 | 不再按 v1 语义单独实现；v1 的 Work API 冻结批次只作接口参考 |
-| B2 | WP13 | headless 与 SDK | `plan/WP13-*.md` | 16 / 25.5d | A 后即可启动；Work API 在 D1 账本定型后收口；result 字段在 S3 前决策（R15） |
-| B2 | WP20 | IDE / Git / review 集成 | `plan/WP20-*.md` | 12 / 18d | D1 后；组合集成与 worktree 隔离；Git 干净 ≠ 语义干净 |
-| B2 | WP-D3 | 独立验收、集成、非编码 profile | work-design P3 | 25–35d | 隐藏测试/`SUITE_RAN`/test provenance/受保护测试、组合验收、`UserAcceptedUnverified` |
-| B3 | WP-D4 | 授权管线、信任、审批、连接器 | work-design P4 | 20–25d | 以 WP04 的 rule stage 为基底，不重复规则解析；单次审批令牌、egress 默认拒绝 |
-| B4 | WP-D5 | 调度、预算、并行、Sub-PM | work-design P5 | 30–40d | **条件触发，默认关闭**；只有 P1–P3 的预注册证据成立才开工，且不进任何出口门 |
+## 3. 阶段 B：动态 Work
+
+B-Core 交付持久账本、可校准路由、精确失效和独立验收；B-Hardening 收口本地授权与集成。
+实施契约见[动态修订单](design/work-design/00-DYNAMIC-AMENDMENT.md)。
+
+| 分段 | WP | 内容 | 规模 | 说明 |
+|---|---|---|---|---|
+| B-Core | WP-D0 | 薄内核与写权限 | 6–10d | 先于 WP12，只冻五组契约：`GoalContract`（`must_not`、`IntentEdit` 墓碑）、`WorkLedger v3`、`ObservationRegistry/SourceDep`、四扩展 trait（`ContextCompiler/RoutingPolicy/FailureProbe/BudgetGovernor`）、`VerificationOutcome`（含 `SpecTestConflict`） |
+| B-Core | WP-D1 | 动态派工与局部修复 | 25–35d | `SingleAgent` 默认；验图后动态切换 `PmWorkers`（最多 2 worker）；ALAS 最小受影响子图事务修复，CAS 保护已验收产物；SyncPlan 确定性 wait-for 死锁检测；MAST 在线探针零额外模型调用 |
+| B-Core | WP-D2 | 上下文编译与精确失效 | 12–16d | 4-Zone 编译：A 钉死约束与稳定前缀，B 纯 Rust 机械提取，C 按模型分级并扣减 `max_thinking_reserve`，D 保留近期尾部；Concord 文件版本预组装对账；Invalidation Contracts 行级淘汰/重戳；TRACE LLM 隐式扫描仅为可选插件 |
+| B-Core | WP12 | Work 与多代理重写 | 并入 D1/D2 | v1 的 17.5d 不重复计入；旧 Work API 冻结批次作接口参考 |
+| B-Core | WP-D3 | 独立验收、集成、非编码 profile | 25–35d | ImpossibleBench 只读测试保护与 `SpecTestConflict` 显式退出；PDR 跨波次保留已通过测试的最佳 Incumbent，Judge 不得覆盖或丢弃；D3 后可选 SkillGen 离线对比验证 |
+| B-Hardening | WP-D4 | 单机授权、信任和审批 | 20–25d | 复用 WP04 rule stage，单次令牌、egress 默认拒绝；跨租户（24）和外部 OAuth（29）归 D7 |
+| B-Hardening | WP13 | headless 与 SDK | 16 / 25.5d | 工程切片可提前；Work API 待 D1 账本定型；result 字段在 S3 前决策（R15） |
+| B-Hardening | WP20 | IDE / Git / review 集成 | 12 / 18d | WP08 与 WP12（D1/D2）完成后启动；组合集成与 worktree 隔离 |
+| 条件扩展 | WP-D5 | 动态预算与小并行团队 | 30–40d（条件估算） | 默认关闭；按 scorer 校准 Elo-per-token 收益拐点后独立重启；Parallel Agent Teams 与等预算独立尝试配对；淘汰 AgentSpawn |
+| 延期 | WP-D7 | 企业与多租户扩展 | 默认不排期 | 模块 24/25/28/29，详见 §10 |
 
 **门 B（进入 TUI 的条件）**
 
-- D0：schema / conformance 测试通过；v2→v3 迁移 dry-run 通过；同一对象双写 CI 检查为零；
-  四个崩溃点测试通过。
-- D1：8 条确定性不变量全过；O1 vs O0m 在 20–30 个私有任务、k=3 上有预注册方向；
-  真实二进制 E2E-01..07 通过。
-- D2：过期事实注入拦截率达标、无关变更误失效率达标；`C2 vs C1` 消融完成；
-  attestation 不匹配零请求。
+- D0：schema / conformance、v2→v3 dry-run、四个崩溃点通过，同一对象双写为零。
+- D1：8 条确定性不变量和真实二进制 E2E-01..07 通过；路由对照预注册
+  （20–30 个私有任务，k=3），覆盖回退、死锁、局部修复和迟到结果。
+- D2：过期事实拦截与无关变更误失效率达标，attestation 不匹配零请求。
+  `kiana-evals` 完成四臂配对消融：`O0m+C1` / `O0m+C2_ReFold` /
+  `O0m+C3_SCH` / `O1_Adaptive+C2`。报告独立验收率、pass^k、cached/uncached tokens、
+  成本与耗时，以及假完成和假验收是否满足预注册上限。晋升门槛在 holdout 前冻结，
+  未达标的端点或任务组维持 `SingleAgent+C1`。
 - D3：seeded defect / correct patch 的 false accept / false reject 达标；
-  task / composite / diverged golden fixtures 冻结；非编码 profile 可运行。
-- D4：零越权负测；跨 tenant、过期 grant、egress 绕过全拒；审批重放失败；
-  连接器超时反查不双写。
-- WP13 的 result golden 冻结；WP20 的 worktree 不污染主工作区。
-- 只有以上成立，WP21 才可以开始写协议；否则协议会把未定的 Work 语义冻进 wire format。
+  task / composite / diverged golden 冻结，非编码 profile 可运行，冲突退出与 Incumbent 保留有回归证据。
+- D4：单机零越权负测；越作用域、过期 grant、egress 绕过全拒，审批重放失败。
+- WP13 result golden 冻结，WP20 worktree 不污染主工作区。
+- 门 B 与门 A2 均通过后方可进入 WP21 协议冻结；WP18 保持硬前置。
 
 ## 4. 阶段 C：TUI
 
@@ -173,8 +197,8 @@ Work 账本、PM/Worker、派工与回执、事实图、独立验收、授权管
 
 ## 6. 为什么是这个顺序
 
-1. **Work 需要 Agent 底座**：没有统一的权限规则、hooks、信任门、计划状态与沙箱，
-   Work 的派工、回执与验收只能建在流沙上；WP12 的硬前置正是 WP01/03/04/06/07/09。
+1. **Work 需要 Agent 底座**：门 A1 先交付权限规则、hooks、信任门、计划与运行时。
+   A2 与 B 并行补齐扩展能力；WP08 解锁 WP20，门 A2 须在 WP21 前通过。
 2. **WP-D0 必须先于 WP12**：Work v3 的领域对象、写权限与迁移基线若不先冻结，
    WP12 会把旧语义写进账本，后面每个阶段都要迁移。
 3. **验收必须独立于执行**：D3 的独立验收门先于 TUI/桌面的“完成”展示，
@@ -209,7 +233,9 @@ Work 账本、PM/Worker、派工与回执、事实图、独立验收、授权管
 
 **Work 设计序列**
 
-- D0 → D1/D2 → D3 → D4；D5 只在 D1–D3 的预注册证据成立后触发，默认关闭。
+- 门 A1 → B-Core；D0 → D1 → D2 → D3 → D4。门 A2 与门 B 均须在 WP21 前通过。
+- D5 只在 D1–D3 的预注册证据成立后触发，默认关闭；SkillGen 可在 D3 后离线验证。
+- D7 默认不排期，不进入 A1/A2/B/C/D 阶段门。
 - D6 的恢复、三源对账、迁移/备份演练在 C 出口前；同机多客户端、gate-record v2、
   能力台账与真实入口 E2E 随 D 收口。
 
@@ -234,26 +260,29 @@ R14 已有长期约定，不再单独提问；若用户改变口径，须在对�
 ## 9. 估算与校准
 
 - v1 口径：24 WP、709 AC、263 切片、448.5 codex 日；关键路径约 218.5 日。
-- 阶段 A 的 v1 总估算（WP03–11 + WP16–18）约 178.5 日，不含已完成的 WP01/02；
-  其中 WP03/04/05/07 已完成的切片应从剩余量中扣除，按切片均摊只能近似。
-- Work 设计新增 D0–D6 约 165–225 日；其中 WP12 的 v1 估算 17.5 日被 D1/D2 取代，
-  不重复计入。
+- A1 的 WP03/05/04/07/06/09 合计 86 日（v1，含已完成切片）；A2 合计 92.5 日。
+  提前约 80+ 日指拆去 A2 串行等待的量级，实际提前量取决于并行度及 §7 硬边。
+- Work 必做 D0–D4 与 D6 合计 123–166 日（各包相加，含 D6 跨 C/D 工作）；
+  WP12 的 17.5 日由 D1/D2 取代。D5 条件估算 30–40 日，SkillGen 与 D7 不计入必做工期。
 - v2 的五份规格尚未重新拆分切片；WP15/21/22/23/24 的 v1 数字只作历史参照，
   真实工作量预计高于 v1，不在本表承诺。
 - D0 完成后用 pilot 重新校准 D1/D2 与后续阶段；每次校准更新本节与相关 WP 的切片表。
 
 ## 10. 可裁剪与明确不做
 
-- **WP-D5（调度/并行/Sub-PM）默认不做**；只有 O2 vs O1、C-flat vs 一层 Sub-PM 的
-  预注册收益成立才触发，且不得为了“看起来完整”而开工。
+- **WP-D5 默认关闭**。独立重启须验证 Elo-per-token 拐点，小团队须有同预算增益证据。
+  D5 须通过预注册收益、预算对账、崩溃点和暂停恢复门槛。
+  AgentSpawn 淘汰；SkillGen 仅在 D3 后按独立 holdout 结果决定是否版本化挂载。
+- **WP-D7 默认不排期**。推迟模块 24 多租户/跨主体转移、25 全存储 `StorageEpoch` 注册表、
+  28 跨 Work 组合锁与合并、29 外部 OAuth 连接器；首期保留单机身份、兼容读取、本地隔离与效果对账。
 - **WP24 的 AC41–AC44、AC50、AC51 标 `deferred`**：真实入口 E2E 的认证边界、
   桌面端对等与可用性人测需认证体系（WP-D3/D6）；未解锁不计通过。
-- **Work v3 的身份/数据生命周期/产品入口**留在 D6 之后；WP24 v2 不冒充 Work v3 认证。
+- D6 保留本地恢复、迁移/备份、同机多客户端与真实入口；WP24 v2 的认证边界以门 D 为准。
 - 主计划 §9 的“明确不做”清单继续有效；从清单移出任何一项须先经用户决策并补 AC/切片。
 
 ## 11. 状态维护
 
 - 每完成一个切片：更新第 2–5 节状态表与 `README.md` 的进度段。
 - 每通过一个阶段门：在对应门下列出证据（commit、测试命令、报告路径）。
-- 规格变更：先改 `plan/` 或 `plan/v2/`，再改本文；本文不复制 AC 细节，只保留顺序与门。
+- 动态架构及其延期范围按本轮修订单执行。其他规格变更：先改 `plan/` 或 `plan/v2/`，再改本文；本文不复制 AC 细节，只保留顺序与门。
 - 新增 Work 设计 WP（D 系列）：在 `design/work-design/` 下补切片书，再进 `slices/`。

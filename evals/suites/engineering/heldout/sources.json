@@ -1,0 +1,6 @@
+{
+  "diskcache": {"repo":"grantjenks/python-diskcache","tag":"v5.6.3","base_commit":"323787f507a6456c56cce213156a78b17073fe00","package_path":"."},
+  "networkx": {"repo":"networkx/networkx","tag":"networkx-3.4.2","base_commit":"2acf1590f82757c01a57b81b8c5dfb79e60aa416","package_path":"."},
+  "tinydb": {"repo":"msiemens/tinydb","tag":"v4.8.2","base_commit":"10644a0e07ad180c5b756aba272ee6b0dbd12df8","package_path":"."},
+  "click": {"repo":"pallets/click","tag":"8.1.8","base_commit":"934813e4d421071a1b3db3973c02fe2721359a6e","package_path":"src"}
+}

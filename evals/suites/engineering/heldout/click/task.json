@@ -1,0 +1,9 @@
+{
+  "id": "click-durable-batch-v1",
+  "upstream": "https://github.com/pallets/click",
+  "tag": "8.1.8",
+  "base_commit": "934813e4d421071a1b3db3973c02fe2721359a6e",
+  "prompt_file": "instruction.md",
+  "reference_overlay": "reference",
+  "grader": ["python3", "-IB", "grader.py", "--workspace", "{candidate_workspace}"]
+}

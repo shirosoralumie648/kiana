@@ -2,32 +2,34 @@
 
 本页讲什么：整套 Kiana 用户文档的总索引。按“入门 / 配置 / 安全与权限 / 能力 / 运行方式 / 运维”分组列出全部页面，给出 5 分钟阅读路径，并说明主题重叠时应该先看哪一页。
 
-> **文档快照**：以下全量测试记录来自 2026-11-08 的 TUI 面板轮次。该轮快照为 `sha256:9f545f83f58a39010859a2e04cc7e0828ee7411b943a9981a0a3f3f43785804e`（13328 passed / 0 failed / 401 ignored）。计算范围是 `crates/**/*.rs`、`crates/**/Cargo.toml`、根 `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`，使用本地脚本 `/tmp/kiana-src-hash.sh` 计算；测试结束后并发会话又修改了少量源码，最终以当前工作树与 `kiana --help` 为准。文档页面本身不在哈希范围内。
+> **当前状态：Kiana v1.0**。覆盖终端 CLI/TUI 透明驾驶舱（Glass-Box Cockpit）、由 `kiana-host --protocol http` 驱动的本地 Agent-native Desktop IDE、M0 动态模型与 True Ultra 推理、Agent 集群与实时工作流、`kiana doctor --bundle` 脱敏诊断导出，以及 Rust / TypeScript / Python 三语言官方 SDK。命令行细节与选项以当前二进制的 `kiana --help` 为准。
 >
-> **当前状态：alpha**。`kiana --version` 输出 workspace 包版本（当前 `0.1.0`），该值在编译期取自 `CARGO_PKG_VERSION`。当前只在 Linux x86_64 上验证，macOS/Windows 行为未实测。
->
-> **国际化**：`ui.locale` 已接入 `/settings`（English / 简体中文），主界面、模型设置、设置面板与审批卡等固定文案会随界面语言切换；完整范围见 [国际化（i18n）](i18n.md)。
+> **国际化与回答语言**：界面语言通过 `ui.locale`（English / 简体中文）在 `/settings` 或 Desktop 设置中即时切换；模型回答语言由动态区 `output_language`（默认 `auto`，跟随用户输入语言并透传至 Work PM 与 Fleet 子代理）控制，不破坏系统提示词前缀缓存。完整说明见 [国际化（i18n）](i18n.md)。
 
 首次阅读前，可以先确认本机二进制和可用选项：
 
 ```bash
-# 应输出 workspace 包版本（当前 0.1.0，见上方说明）
+# 查看版本号
 kiana --version
 
 # 查看全部 flag、子命令与内建工具说明
 kiana --help
+
+# 运行只读环境自检
+kiana doctor
 ```
 
 ## 5 分钟阅读路径
 
-按下面顺序读四页，先跑起来，再知道边界，最后固化自己的配置：
+按下面顺序读五页，先跑起来，再熟悉 Desktop / TUI 驾驶舱与安全边界，最后固化自己的配置：
 
 | 顺序 | 页面 | 读完能做什么 |
 | --- | --- | --- |
-| 1 | [快速开始](getting-started.md) | 运行 `dist/v0.1.0-alpha` 产物，完成首次认证，开始第一次交互会话 |
-| 2 | [CLI 参考](cli.md) | 找到要用的 flag、子命令、退出码和 stdin/stdout 约定 |
-| 3 | [权限与审批](permissions.md) | 弄清一次工具调用何时被放行、询问或拒绝 |
-| 4 | [设置](settings.md) | 把模型、工具、权限等偏好写进 settings，并知道改完如何生效 |
+| 1 | [快速开始](getting-started.md) | 启动 Desktop IDE 或 TUI 首次向导，配置模型/本机 Ollama，运行 `kiana doctor --bundle` |
+| 2 | [交互模式（TUI）](interactive-mode.md) | 掌握 Glass-Box Cockpit 快捷键（`Alt+B`、`Alt+W`、`Alt+K`、`Alt+O`、`Alt+S`）与 `/model` |
+| 3 | [Desktop IDE 与外部 IDE 集成](ide.md) | 使用本地 Agent-native Desktop IDE（Monaco + `kiana-lsp`、`@pierre/diffs`、`ghostty-web`）或接入外部编辑器 |
+| 4 | [CLI 参考](cli.md) | 查清所有 flag、`kiana config` / `doctor` / `connect` / `sync` 子命令、`kiana-host --protocol http` 与退出码 |
+| 5 | [权限与审批](permissions.md) | 弄清一次工具调用何时被放行、询问或拒绝，以及工作区信任边界 |
 
 ## 全部页面
 
@@ -37,25 +39,26 @@ kiana --help
 
 | 页面 | 这页讲什么 |
 | --- | --- |
-| [快速开始](getting-started.md) | 从本仓库 `dist/v0.1.0-alpha` 产物启动 `kiana`，完成首次认证、第一次交互式会话、一次性 `-p` 运行和常用权限模式选择。 |
-| [CLI 参考](cli.md) | `kiana` 命令行的完整参考：启动方式、全部 flag、`install`/`remove`/`uninstall`/`update`/`list`/`config`/`auth`/`mcp` 子命令、退出码与 stdin/stdout 约定。 |
-| [交互模式（TUI）](interactive-mode.md) | 终端交互界面的启动方式、界面组成、斜杠命令、排队消息、审批卡、主题、TUI 模式与快捷键。 |
-| [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/clone`、`/compact`、导入导出与分享，以及 continuity 的当前实现和限制。 |
+| [快速开始](getting-started.md) | 安装 `kiana` / `kiana-rpc` / `kiana-host` 与 Desktop IDE，完成冷启动信任与本机 Ollama 检测、TUI 统一首次向导、一次性 `-p` 运行以及 `kiana doctor --bundle` 诊断导出。 |
+| [CLI 参考](cli.md) | `kiana` 命令行与 `kiana-host` 的完整参考：全部 flag、`config` / `doctor` / `connect` / `sync` / `auth` / `mcp` / `memory` / `sessions` / `packages` 子命令、`--ephemeral`、退出码与 stdin/stdout 约定。 |
+| [交互模式（TUI）](interactive-mode.md) | TUI 透明驾驶舱：默认 `regular` 主屏模式、全屏叠加层、`Alt+B` Inspector Drawer、`Alt+W` 聚焦抽屉、`Alt+K` Command Palette、`Alt+O` ExecCell 展开、`Alt+S` 纠偏、`/model` 发现与预检、`/hotkeys` 与 `output_language`。 |
+| [Desktop IDE 与外部 IDE 集成](ide.md) | Kiana Desktop Agent-native IDE（`kiana-host --protocol http`、Monaco + `kiana-lsp`、Glass-Box Cockpit 四层、`@pierre/diffs` 逐块接受/撤销、`ghostty-web` 终端、Workspace Trust），以及外部 IDE 的 `~/.kiana/ide/*.lock` MCP 集成。 |
+| [会话、分支与恢复](sessions.md) | 会话保存在哪里，如何继续/恢复/分叉会话，`/tree`、`/fork`、`/clone`、`/compact`、导入导出与分享。 |
 
 ### 配置
 
 | 页面 | 这页讲什么 |
 | --- | --- |
-| [设置（settings）](settings.md) | settings 文件放在哪里、多层配置如何叠加、`/settings` 面板能改什么，以及顶层/嵌套设置键与运行期读取键的参考。 |
-| [模型与 provider](models-and-providers.md) | 内置哪些 provider、各自认哪些环境变量，`--provider`/`--model`/`--list-models` 如何选模型，thinking 等级、`models.json` 与 `kiana auth` 的行为。 |
-| [国际化（i18n）](i18n.md) | `ui.locale` 与模型回答语言两套设置、内置与自定义语言包的加载和回退，以及当前只覆盖部分界面文案的范围说明。 |
+| [设置（settings）](settings.md) | settings 文件放在哪里、多层配置如何叠加、`kiana config` 与 `/settings` 面板能改什么，以及顶层/嵌套设置键与运行期读取键的参考。 |
+| [模型与 provider](models-and-providers.md) | M0 三层动态模型配置（内置目录、`/v1/models` 动态发现 Ollama/LM Studio/vLLM/OpenAI 兼容网关、`models.json` 与 `models.d/*.json` 叠加）、6 档思考级别（`off`..`max` / True Ultra）与保守收窄、以及 `kiana auth`。 |
+| [国际化（i18n）](i18n.md) | `ui.locale` 展示层语言与动态区 `output_language` 模型回答语言两套机制，以及内置与自定义语言包的加载和回退。 |
 
 ### 安全与权限
 
 | 页面 | 这页讲什么 |
 | --- | --- |
 | [权限与审批](permissions.md) | 权限模式、工具动作分类、规则语法、审批交互、规则持久化与项目信任；回答“这次调用允不允许”。 |
-| [沙箱与执行隔离](sandbox.md) | 沙箱策略与后端（bubblewrap/Landlock）、workspace-write/read-only、网络限制与 fail-closed 行为；回答“允许之后在什么环境里执行”。 |
+| [沙箱与执行隔离](sandbox.md) | 沙箱策略与后端（bubblewrap / Landlock / seatbelt）、`workspace-write` / `read-only`、网络限制与 fail-closed 行为；回答“允许之后在什么环境里执行”。 |
 | [Hooks（钩子）](hooks.md) | 如何用 settings 的 `hooks` 在工具调用前后、权限拒绝、prompt 提交、会话与压缩事件上执行本地命令或 HTTP 请求，以及 matcher、退出码和 JSON 输出契约。 |
 
 ### 能力
@@ -65,47 +68,47 @@ kiana --help
 | [内置工具](tools.md) | `read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls` 的行为与默认激活状态，工具选择和过滤规则，Web 工具，以及工具审批与沙箱的关系。 |
 | [MCP 服务器](mcp.md) | 用 `kiana mcp` 管理 MCP 服务器、`mcp.json` 的字段与作用域、stdio 与 Streamable HTTP 两种传输、OAuth 登录，以及 MCP 子进程的沙箱与环境变量规则。 |
 | [Skills 与扩展](skills-and-extensions.md) | Markdown 技能、prompt 模板、主题，以及扩展与包的安装、启用、禁用和排查；`kiana install` 如何把包写进 settings。 |
-| [子代理](subagents.md) | 子代理运行时与定义加载协议、权限收窄、工作区隔离和后台任务边界。**内建 `task` 工具默认不激活，需 `--tools +task` 或 `defaultTools` 显式启用。** |
-| [项目指令](project-instructions.md) | `AGENTS.md` 的加载顺序、设置、导入与子目录行为，以及 `/init`、`/context`。 |
+| [子代理](subagents.md) | 子代理集群、可编辑 `RoleCharter`、Git Worktree 隔离、运行期热编辑 DAG 工作流与后台任务权限收窄边界。 |
+| [项目指令](project-instructions.md) | `AGENTS.md` / `CLAUDE.md` 的加载顺序、设置、导入与子目录行为，以及 `/init`、`/context` 与 Context X-Ray。 |
 | [持久记忆](memory.md) | 作用域、召回与写入审批。用 `memory.enabled` 或 `--memory` 启用，用 `/memory` 或 `kiana memory` 管理已有条目。 |
 | [Web 抓取与搜索](web.md) | `web_fetch` 和 `web_search` 的用法、搜索凭据与权限规则。 |
-| [IDE 集成](ide.md) | 通过 `~/.kiana/ide/*.lock` 发现编辑器、建立 MCP Streamable HTTP 连接、发送 `ide/contextUpdate` 与处理 diff 通知。**当前仅包含 kiana 侧客户端，需外部 IDE 插件配合。** |
 
 ### 运行方式
 
 | 页面 | 这页讲什么 |
 | --- | --- |
-| [无头模式（`-p`、`--mode json`、RPC）](headless.md) | 在脚本、CI 和编辑器插件里非交互运行：`-p`/`--print` 文本输出、`--mode json` 的 JSONL 事件流、`--mode rpc` 的 JSONL 命令协议、stdin、`@file`、退出码与管道注意事项。 |
-| [Daemon 事件服务（`--serve`）](daemon.md) | 用 `kiana --serve` 把会话事件暴露成本机 HTTP 服务：启动参数、bearer token、SSE/WebSocket/REST 端点、事件与 durable/volatile 通道。 |
+| [无头模式（`-p`、`--mode json`、RPC）](headless.md) | 在脚本、CI 和官方三语言 SDK（Rust / TypeScript / Python）中非交互运行：`-p` 文本输出、`stream-json` JSONL 协议、`--mode rpc`、结构化输出、权限回调与标准化 CI 退出码。 |
+| [Daemon 事件服务（`--serve`）](daemon.md) | 用 `kiana --serve` 或 `kiana-host --protocol http` 把会话事件暴露成本机回环服务：启动参数、Bearer Token、SSE/WebSocket/REST 端点与控制面安全边界。 |
 
 ### 运维
 
 | 页面 | 这页讲什么 |
 | --- | --- |
 | [遥测、离线与外部服务](telemetry-and-offline.md) | Kiana 会访问哪些外部服务、安装遥测与 `enableAnalytics` 分别控制什么、`/share` 查看器链接如何生成，以及离线模式与 OpenTelemetry 导出。 |
-| [故障排查](troubleshooting.md) | 按“现象 → 原因 → 处理”整理启动、权限、沙箱、MCP、daemon、IDE 与磁盘/日志问题，并给出可直接运行的诊断命令。 |
+| [故障排查](troubleshooting.md) | 按“现象 → 原因 → 处理”整理启动、权限、沙箱、MCP、Desktop Host、IDE 与磁盘/日志问题，以及 `kiana doctor --bundle` 诊断包流程。 |
 
 ### 内部资料
 
 | 页面 | 这页讲什么 |
 | --- | --- |
-| [_inventory.md](_inventory.md) | 文档事实底座：写作口径与能力清单的唯一事实来源。它不面向最终用户，不作为教程阅读，也不在下面的阅读路径中。 |
+| [_inventory.md](_inventory.md) | 文档事实底座：写作口径与能力清单的内部参考，不作为终端用户教程阅读。 |
 
 ## 能力状态速览
 
-alpha 阶段各能力的接线程度不同，读具体页面前可以先看这张表：
+Kiana v1.0 核心能力的当前交付状态如下：
 
 | 能力 | 当前状态 | 详情 |
 | --- | --- | --- |
-| CLI、交互模式、无头模式、RPC | 已实现 | [CLI 参考](cli.md)、[交互模式](interactive-mode.md)、[无头模式](headless.md) |
-| 会话保存、恢复、分叉、导入导出、分享 | 已实现 | [会话、分支与恢复](sessions.md) |
-| 权限与沙箱 | 已实现，两层相互独立、可只开一层 | [权限与审批](permissions.md)、[沙箱](sandbox.md) |
-| MCP、Hooks、Skills/扩展/主题 | 已实现 | [MCP](mcp.md)、[Hooks](hooks.md)、[Skills 与扩展](skills-and-extensions.md) |
-| Daemon 事件服务 | 已实现；默认只监听 `127.0.0.1:0`，可用 `--serve-addr` 覆盖 | [Daemon](daemon.md) |
-| 持久记忆 | 默认关闭。用 `memory.enabled` 或 `--memory` 启用，已有数据可用 `/memory` 或 `kiana memory` 管理 | [持久记忆](memory.md) |
-| 子代理 | 运行时与定义加载器已实现；内建 `task` 工具默认不激活，需显式启用 | [子代理](subagents.md) |
-| IDE 集成 | 仅 kiana 侧客户端接线，需要外部 IDE 插件写 lockfile 并提供 MCP 端点 | [IDE 集成](ide.md) |
-| 国际化 | 主界面和常用设置支持中英文，首次向导等界面仍有英文 | [国际化](i18n.md) |
+| CLI、TUI 透明驾驶舱、无头模式、RPC | v1.0 已交付（默认 `regular` 主屏 + 全屏抽屉/面板） | [CLI 参考](cli.md)、[交互模式](interactive-mode.md)、[无头模式](headless.md) |
+| Desktop Agent-native IDE（`kiana-host --protocol http`） | v1.0 已交付（Monaco + `kiana-lsp`、`@pierre/diffs`、`ghostty-web`、Trust Folder） | [IDE 与 Desktop](ide.md) |
+| 动态模型与 True Ultra 推理（M0） | v1.0 已交付（3 层配置、`/v1/models` 发现、`models.d/*.json`、6 档保守收窄） | [模型与 provider](models-and-providers.md) |
+| Agent 集群、DAG 工作流与 7 层提示词（AF） | v1.0 已交付（`RoleCharter`、Worktree 隔离、Context X-Ray、4 类 Cache Miss 归因） | [子代理](subagents.md)、[交互模式](interactive-mode.md) |
+| 诊断与脱敏导出（`kiana doctor --bundle`） | v1.0 已交付（CLI 与 Desktop 均支持预览与脱敏 ZIP 导出） | [CLI 参考](cli.md#诊断)、[快速开始](getting-started.md) |
+| 官方无头 SDK（Rust / TypeScript / Python） | v1.0 已交付（`kiana-sdk`、`@kiana/sdk`、`kiana-sdk` Python） | [无头模式](headless.md)、[仓库 README](../../README.md) |
+| 权限与 OS 沙箱 | 已实现，两层相互独立、默认 `workspace` + `workspace-write` | [权限与审批](permissions.md)、[沙箱](sandbox.md) |
+| MCP、Hooks、Skills / 扩展 / 主题 | 已实现 | [MCP](mcp.md)、[Hooks](hooks.md)、[Skills 与扩展](skills-and-extensions.md) |
+| 持久记忆 | 默认关闭；用 `memory.enabled` 或 `--memory` 启用 | [持久记忆](memory.md) |
+| 国际化与回答语言 | 界面支持 `en` / `zh-CN`；模型回答语言通过 `output_language` 全角色透传 | [国际化（i18n）](i18n.md) |
 
 ## 主题重叠与合并指引
 
@@ -117,26 +120,25 @@ alpha 阶段各能力的接线程度不同，读具体页面前可以先看这�
 | 设置键、文件优先级、项目信任 | [设置](settings.md) | [权限](permissions.md)、[Hooks](hooks.md)、[模型与 provider](models-and-providers.md) 只讲本主题键的语义 |
 | 权限规则与沙箱边界 | [权限与审批](permissions.md) | [沙箱与执行隔离](sandbox.md)；两者独立，推荐同时开启 |
 | 内置工具行为与工具审批 | [内置工具](tools.md) | [权限与审批](permissions.md) 负责动作分类与规则；[MCP](mcp.md) 负责 `mcp` 类工具 |
-| 斜杠命令与会话语义 | [交互模式](interactive-mode.md) | [会话、分支与恢复](sessions.md) 讲 `/tree`、`/fork`、`/compact` 等命令背后的会话行为 |
-| 非交互运行与事件协议 | [无头模式](headless.md) | [Daemon 事件服务](daemon.md) 讲 `--serve` 的端点和通道；事件字段以两页各自章节为准 |
-| MCP 通用配置与 IDE 连接 | [MCP 服务器](mcp.md) | [IDE 集成](ide.md) 是 MCP Streamable HTTP 的一个特定客户端场景 |
+| 斜杠命令、TUI 驾驶舱与会话语义 | [交互模式](interactive-mode.md) | [会话、分支与恢复](sessions.md) 讲 `/tree`、`/fork`、`/compact` 等命令背后的会话行为 |
+| Desktop IDE 与外部编辑器接入 | [IDE 与 Desktop](ide.md) | [CLI 参考](cli.md) 讲 `kiana-host --protocol http` 参数；[MCP 服务器](mcp.md) 讲通用 MCP 配置 |
+| 非交互运行、事件协议与 SDK | [无头模式](headless.md) | [Daemon 事件服务](daemon.md) 讲 `--serve` 的端点和通道；SDK 细则见各语言 README |
 | `/share` 的导出内容与会话行为 | [会话、分支与恢复](sessions.md) | [遥测、离线与外部服务](telemetry-and-offline.md) 讲查看器 URL 与外部服务端点 |
-| 上下文压缩（compaction）行为与压缩前后钩子 | [会话、分支与恢复](sessions.md) | [Hooks](hooks.md) 讲压缩事件如何触发本地命令或 HTTP 请求 |
+| 上下文压缩（compaction）与 Context X-Ray | [会话、分支与恢复](sessions.md) | [交互模式](interactive-mode.md) 讲抽屉与 X-Ray 透视；[Hooks](hooks.md) 讲压缩钩子 |
 | 遥测、离线与外部服务 | [遥测、离线与外部服务](telemetry-and-offline.md) | [设置](settings.md) 提供相关键的索引，[CLI 参考](cli.md) 提供 `--offline` 等 flag |
-| 出问题时的症状排查 | [故障排查](troubleshooting.md) | 各专题页的“限制与排查”章节讲本主题的细节，不重复诊断流程 |
+| 出问题时的症状排查与诊断包 | [故障排查](troubleshooting.md) | [快速开始](getting-started.md) 与 [CLI 参考](cli.md#诊断) 讲 `kiana doctor --bundle` |
 
 ## 限制与排查
 
-- **文档与程序不一致**：命令行 flag、settings key、环境变量和斜杠命令均以当前代码与 `kiana --help` 为准。页面中标注“未验证”的行为不要当作承诺。
-- **半成品能力**：持久记忆、子代理、IDE 集成、国际化都有明确的范围限制，见“能力状态速览”和各页的“限制与排查 / 限制与未验证”章节。
-- **平台范围**：只在 Linux x86_64 上验证；macOS/Windows 未实测。
-- **i18n 范围**：`/settings` 可直接切换 English / 简体中文；当前范围和自定义语言包的用法见 [国际化（i18n）](i18n.md)。
-- **断链检查**：本索引和全部页面已按本快照对应的工作树检查相对链接与页内锚点；新增页面后请同步更新本页分组和链接。
+- **文档与程序不一致**：命令行 flag、settings key、环境变量和斜杠命令均以当前代码与 `kiana --help` 为准。
+- **沙箱平台差异**：Linux 使用 bubblewrap / Landlock，macOS 支持 seatbelt 后端验证路径，Windows 无原生 OS 沙箱后端时按 fail-closed 报告 `Unsupported`；详情见 [沙箱与执行隔离](sandbox.md)。
+- **离线与品牌隔离**：未配置 `KIANA_API_BASE_URL` 时不会访问任何外部托管域名；本地模型（如 Ollama / LM Studio / vLLM）可完全离线运行。
 
 ## 相关页面
 
 - [快速开始](getting-started.md)
+- [交互模式（TUI）](interactive-mode.md)
+- [Desktop IDE 与外部 IDE 集成](ide.md)
 - [CLI 参考](cli.md)
-- [权限与审批](permissions.md)
-- [设置（settings）](settings.md)
+- [模型与 provider](models-and-providers.md)
 - [故障排查](troubleshooting.md)

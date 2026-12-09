@@ -6,6 +6,16 @@
 > 硬约束：单线程 `LocalSet`（`AgentSessionRuntime` 是 `!Send`，`rpc_mode.rs:10-17`）；取消一律 `CancellationToken`，不得用超时替代；落盘/协议/模型 JSON 全部走 `kiana-json`，禁止 `serde_json`（现存违例：`crates/kiana-coding-agent/src/app.rs:3009`）；不升级依赖；新增第三方依赖须同步 `ARCHITECTURE.md` 附录 A；`tauri` 永不进根 workspace。
 > 日期 2026-11-27。本次重写未重新打开外部仓库，外部实现只作为「可抄模式」且标注未核实，不构成行为依据。
 
+## 0.0 动态 Work 对齐补丁（2026-11-28）
+
+权威依据为 [ROADMAP.md](../../ROADMAP.md)、[00-DYNAMIC-AMENDMENT.md](../../design/work-design/00-DYNAMIC-AMENDMENT.md)及 WP-D0..D4（修订单 §3）。原条款与下列五点冲突时，以本补丁为准。门 B（含 `kiana-evals` 四臂消融）与门 A2 均通过后方可冻结 wire format（§3.1、§6.13、WP21v2-AC01/AC40）。
+
+1. **D7 延期字段与分区降级为可选或 `deferred`**（§0.3 N5/N11、§2.1 第 3 项、§3.1、§6.3–§6.4、§6.7、§6.17、WP21v2-AC02/AC09）。协议 v3 首期保留单机 `client_id` 与本地主体。`portfolio.list`（模块 28）、多租户 `tenant_id` 与跨主体转移语义（模块 24）、外部 OAuth 连接器状态（模块 29）、全存储 `StorageEpoch`（模块 25）均不作为必选校验项。字段可选，延期能力可标为关闭，相应读面可返回 `E_FEATURE_DEFERRED` 或空列表。
+2. **验收增补 `SpecTestConflict`**（WP-D3 / ImpossibleBench，§6.5.1 的 `acceptance`、§6.7 的 `acceptance.get`、§6.10）。在 `Passed`、`Failed`、`Unverifiable`、`UserAcceptedUnverified` 之外，增补独立的验收终态/出口 `SpecTestConflict`。绑定冻结条款引用与只读测试复现证据，退出并交由用户裁决，禁止映射为 `Passed` 或普通 `Failed`。
+3. **动态执行与局部修复投影**（WP-D1 / AdaptOrch / ALAS / SyncPlan / MAST，§6.2、§6.5.1、§6.7、§6.11、WP21v2-AC07/AC12/AC21）。`WorkForegroundView` 与事件信封的类型化载荷支持展示当前路由（默认 `SingleAgent`，按条件使用 `PmWorkers`）和回退原因、`LocalRepair` 局部修复作用域与 CAS 代次、`DeadlockDetected` 的 wait-for 环路，以及 `FailureEvent` 在线探针告警。WP-D5 默认关闭期间，`sub_pm.tree` 能力位关闭，投影为空。
+4. **补齐 `compile.report` 遥测**（WP-D2 / Concord / ReFold，§0.3 N12、§6.7、WP21v2-AC12）。增加 4-Zone 编译策略名（`C1`、`C2_ReFold`、`C3_SCH`）、`cached_input_tokens`、`uncached_input_tokens`、`thinking_reserve`、Concord 预组装对账计数（`Fresh`、`Patched`、`Suppressed`）及 Invalidation Contracts 失效计数。
+5. **目标契约修订与意图漂移**（WP-D0 / IntentFlux，§6.7 的 `work.header`、WP21v2-AC09）。`work.header` 的 `GoalContract` 投影携带 `intent_revision` 与激活/墓碑变更记录，供前端展示活跃的 `must_not` 约束。
+
 ## 0. v2 变更说明
 
 旧版的三处根因：①信息模型是「会话式编码 CLI + 只读 Work 侧栏」，把 `runCount/awaitingApproval/ApprovalView/accept-reject` 冻进了 `v=1`（审计 `audit-protocol.md:6`）；②没有前台快照/增量与水位，多端只能各自轮询；③没有 Work 维度的写命令、CAS 与三态验收，WP15/WP22 只能各自造 UI 推断。下表逐条给出处置；「引用」列的 `审计(n)` 指 `audit-protocol.md` §2 的编号，`Dn` 指模块 30/31 的决策编号，`Rn/Mn` 指 `ui-contract.md` 的规则/裁决编号。

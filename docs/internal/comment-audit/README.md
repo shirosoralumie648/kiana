@@ -2,8 +2,8 @@
 
 本清单扫描 Rust 注释、Markdown 文档与 Cargo 注释中与 TypeScript 参照实现相关的表述，用于清理“TS 保真”这一已过时的前提。
 
-- 扫描文件：2126
-- 命中行：34196
+- 扫描文件：5268
+- 命中行：37273
 - 完整逐行清单：[`scan.csv`](scan.csv)
 - 可直接处理：A 类 [`scan-A.csv`](scan-A.csv)、D 类 [`scan-D.csv`](scan-D.csv)
 
@@ -20,43 +20,52 @@
 
 | 类别 | 行数 |
 |---|---:|
-| A | 89 |
-| B | 18868 |
-| C | 14660 |
-| D | 579 |
+| A | 229 |
+| B | 20629 |
+| C | 15527 |
+| D | 888 |
 
 | 区域 | 行数 |
 |---|---:|
-| crates | 23319 |
-| spec | 9716 |
-| root | 853 |
-| docs | 308 |
+| crates | 21300 |
+| spec | 9718 |
+| docs | 3923 |
+| root | 2332 |
 
 ## A 类：按 crate
 
 | crate | A 类行数 |
 |---|---:|
 | `kiana-ui-kit` | 2 |
+| `kiana-mcp` | 1 |
 | `kiana-session` | 1 |
 
 ## A 类：按文件（前 30）
 
 | 文件 | A 类行数 |
 |---|---:|
+| `docs/research/reference-matrix.md` | 94 |
 | `spec/ca-tools-compaction-export.md` | 9 |
+| `reports/architecture-audit/02-module-maturity-matrix.md` | 8 |
+| `reports/architecture-audit/06-prioritized-roadmap.md` | 7 |
 | `spec/durable-harness.md` | 6 |
 | `spec/ca-interactive-mode.md` | 5 |
 | `spec/ai-api-other.md` | 4 |
 | `spec/ai-core.md` | 4 |
 | `spec/ca-interactive-components.md` | 4 |
 | `spec/ca-resources.md` | 4 |
+| `docs/plans/plan/WP13-headless-sdk.md` | 3 |
 | `spec/ca-session.md` | 3 |
 | `spec/chord-rest.md` | 3 |
 | `spec/design-extension-runtime.md` | 3 |
 | `spec/tui-core.md` | 3 |
+| `Kiana_Work_对话记录.md` | 2 |
 | `docs/ARCHITECTURE_OVERVIEW.md` | 2 |
 | `docs/COMMENT_STYLE.md` | 2 |
 | `docs/EXECUTION_FLOW.md` | 2 |
+| `docs/implementation/kiana-v1/ARCHITECTURE-ADR.md` | 2 |
+| `reports/crate-gap-audit/kiana-export.md` | 2 |
+| `reports/crate-gap-audit/kiana-tools.md` | 2 |
 | `spec/GAPS.md` | 2 |
 | `spec/ai-api-anthropic-openai.md` | 2 |
 | `spec/ai-auth.md` | 2 |
@@ -65,14 +74,6 @@
 | `spec/design-extension-runtime-risk-first.md` | 2 |
 | `spec/durable-rest.md` | 2 |
 | `spec/env-evals-durable-testing.md` | 2 |
-| `spec/tui-components.md` | 2 |
-| `spec/tui-text.md` | 2 |
-| `CLAUDE.md` | 1 |
-| `crates/kiana-session/src/background/tool.rs` | 1 |
-| `crates/kiana-ui-kit/src/diff.rs` | 1 |
-| `crates/kiana-ui-kit/src/visual_truncate.rs` | 1 |
-| `docs/DEBUGGING_GUIDE.md` | 1 |
-| `docs/START_HERE.md` | 1 |
 
 ## 建议清理批次
 
@@ -86,71 +87,71 @@
 
 | 位置 | 摘要 |
 |---|---|
-| `CLAUDE.md:41` | 2. **`TS 源：packages/...` 注释不是遗留代码**，是保真溯源。不要删除或“清理”它。 |
+| `Kiana_Work_对话记录.md:602` | # Kiana V1.1 文档审查结果 这次上传的 20 份文件表明，你已经对上一轮发现的架构问题做了一次系统性修订。**设计方向明显改善了，但目前完成的是架构裁决与整改规划，不是 V1.1 核心功能的实际交付。** 最重要的进展有三项： 1. **Pi 已正式降级为 Bootstrap 技术资产。** ADR-015 明确取消上游行为保真约束，允许 Kiana 自主重构 Agent Loop、Session 与 Context，… |
+| `Kiana_Work_对话记录.md:1106` | omp 的功能面没有 Kiana 的 Rust 迁移和严格 TS 保真那么重，但 sessions、subagents、slash commands、extensions、LSP、Python 和 browser 这些面更贴近直接使用。[oh-my-pi 仓库](https://github.com/can1357/oh-my-pi) |
+| `crates/kiana-mcp/tests/content.rs:288` | /// 占位字符串逐字一致。此用例关闭 MCP 元数据展示和受众筛选，以与 TS 输出比较。 |
 | `crates/kiana-session/src/background/tool.rs:39` | // 只有 continuity 开启时才把 `background` 加进工具声明：基础 bash schema 必须与 TS |
-| `crates/kiana-ui-kit/src/diff.rs:142` | /// `parseDiffLine` 的结果（字段名与上游实现逐字对应）。 |
+| `crates/kiana-ui-kit/src/diff.rs:522` | /// `parseDiffLine` 的结果（字段名与上游实现逐字对应）。 |
 | `crates/kiana-ui-kit/src/visual_truncate.rs:106` | /// `VisualLinePreviewOptions`（字段与上游接口逐字对应）。 |
-| `docs/ARCHITECTURE_OVERVIEW.md:211` | 6. **Photon 用原生 `photon-rs`**：与 TS 的 wasm 构建同源，JPEG 逐字节一致、PNG 允许末位差异。 |
-| `docs/ARCHITECTURE_OVERVIEW.md:239` | - 源码里的 `TS 源：...` 注释是保真溯源，不是过时信息；修改行为前先查对应 spec 与测试。 |
+| `docs/ARCHITECTURE_OVERVIEW.md:221` | 6. **Photon 用原生 `photon-rs`**：与 TS 的 wasm 构建同源，JPEG 逐字节一致、PNG 允许末位差异。 |
+| `docs/ARCHITECTURE_OVERVIEW.md:249` | - 源码里的 `TS 源：...` 注释是保真溯源，不是过时信息；修改行为前先查对应 spec 与测试。 |
 | `docs/COMMENT_STYLE.md:44` | 否则保留原有精确的 TS 对应关系、字节级保真说明等内容，在其上补充教学式解释。 |
 | `docs/COMMENT_STYLE.md:203` | - 用“优化性能”“线程安全”“等价于 TS”作为没有依据的结论。 |
 | `docs/DEBUGGING_GUIDE.md:103` | 错误文本必须与 TS 的 `error.message` 一致。若错误文本“看起来像 reqwest 的”， |
 | `docs/EXECUTION_FLOW.md:209` | - 这两条路径保证“用户可以在任务中途插话”，且消息顺序与 TS 一致。 |
 | `docs/EXECUTION_FLOW.md:231` | `AssistantMessageEvent`；错误文本与事件顺序必须与 TS 对齐。 |
-| `docs/START_HERE.md:26` | `TS 源：packages/...` 这样的溯源注释——它们是保真约束，不是冗余信息。 |
 | `docs/UNDERSTANDING_GUIDE.md:170` | - **职责**：把会话快照导出成与 TS 原版逐字节一致的单文件自包含 HTML（模板/CSS/JS 内嵌）。 |
+| `docs/adr/ADR-W04.md:1` | # ADR-W04 默认安全态与历史 TS 保真迁移 |
 | `docs/history/porting/fix-passes/pass-6-phases-11b-12b.md:48` | `kiana-tools` 的 bash schema 保持与 TS 黄金 fixture 逐字节一致；`background` 属性只在 |
 | `docs/history/porting/plan.md:5` | > 前提：与旧 TypeScript 参照实现“行为完全一致”的要求已经作废。Kiana 可以直接换掉不好的设计，只保留还有用户价值的历史会话/配置格式。 |
-| `spec/GAPS.md:130` | 同时确认 §4.9 的 `HttpClient` trait 是否需要 `reqwest::Error` 的转换（错误文本要与 TS 一致， |
-| `spec/GAPS.md:572` | 16. **`crates/kiana-env-client/Cargo.toml`**：description 与 TS `package.json` 逐字一致（`spec/env-evals-durable-testing.md` §2.2.1）。 |
-| `spec/PROGRESS.md:73` | \| gate:m1-verification \| all \| verified \| M1 verifier pass 2026-10-30: `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --w… |
-| `spec/agent-codemode.md:161` | 约定：签名用 TypeScript 原文；行为按实现顺序；所有字符串字面量逐字给出（Rust 必须逐字节一致）； |
-| `spec/ai-api-anthropic-openai.md:4455` | ### 5.1 本单元消费的类型（必须由上游单元提供，逐字一致） |
-| `spec/ai-api-anthropic-openai.md:5516` | 序列化时必须**省略 `None`** 且键序与 TS 一致（`model, messages, max_tokens, stream, betas, system, |
-| `spec/ai-api-other.md:5` | > 环境变量、超时/重试语义全部与 TypeScript 实现**逐字节一致**。 |
-| `spec/ai-api-other.md:3080` | `mistral-conversations.ts` 自己有一份**逐字相同**的私有 `safeJsonStringify`（不是从 utils import）。 |
-| `spec/ai-api-other.md:3880` | │ │ │ │ └── registry.rs # 全部 *.lazy.ts 的等价物 |
-| `spec/ai-api-other.md:4588` | Rust 移植后这些字符串**无法**与 TS 版完全一致，规格应明确它们属于"尽力对齐"而非"逐字节"： |
-| `spec/ai-auth.md:136` | 约定：签名用 TypeScript 原文；"行为"按实现顺序描述；所有字符串字面量逐字给出（Rust 必须完全一致）。 |
-| `spec/ai-auth.md:2882` | - `AuthPrompt`/`AuthEvent` 的字段名与 TS 完全一致（`intervalSeconds`、`expiresInSeconds`、`verificationUri`、 |
-| `spec/ai-core.md:128` | 约定：签名用 TypeScript 原文；"行为"按实现顺序描述；所有字符串字面量逐字给出（Rust 需完全一致）。 |
-| `spec/ai-core.md:2018` | #### 2.3.3 每个 `<provider>.models.ts` 分片（42 个文件，各 **14** 行，模板完全一致） |
-| `spec/ai-core.md:2397` | 等价校验可作为 CI 门禁。**但生成的 JSON 数据（`src/providers/data/*.json`）必须与 TS 生成器逐字节一致**， |
-| `spec/ai-core.md:2431` | - `readModelDataStructure`：provider id 与 `providers/*.models.ts` 文件名集合必须一致（否则 |
-| `spec/ca-builtin-extensions.md:7283` | - `proper-lockfile` 的目录锁与 mtime 心跳必须与 TS 版互操作（同一 `~/.kiana/agent`）； |
-| `spec/ca-cli.md:2627` | 对 `args.ts` 模板字面量与 §2.5.3 代码块做机械 diff（把 `${APP_NAME}`→`kiana`、`${CONFIG_DIR_NAME}`→`.kiana`、两个 `padEnd(32)` 的环境变量行展开、去掉 chalk 包装、去掉 `${extensionFlagsText}` 占位），**其余 195 行逐字节一致**。唯一差异是 §2.5.3 用 `<扩展段>` 标注插入点。chalk.bold… |
-| `spec/ca-config-models.md:4173` | **与其它 crate 的边界**：`kiana-ai`（`Models`/`Provider`/`Model`/`Usage`/`calculateCost`/`lazy_stream`/`ModelsError`）、`kiana_ai::auth`（**不是独立 crate**；`Credential`/`CredentialStore`/`ApiKeyAuth`/`OAuthAuth`，`ARCHITECTURE.md` §… |
-| `spec/ca-interactive-components.md:5351` | 逐字符比对（Rust 必须与 TS 完全一致，含 `Float32` 舍入）。见 §8.3。 |
-| `spec/ca-interactive-components.md:9634` | - `strip_ansi(s)` 与 `visible_width(s)` 必须与 TS 完全一致（用于断言）。 |
-| `spec/ca-interactive-components.md:9794` | 这样 `async` 回调可以直接改状态，与 TS 一致。 |
-| `spec/ca-interactive-components.md:9811` | #### ★★★★★ 1. `easter-egg-3d.ts`（1292 行）的逐位一致 |
-| `spec/ca-interactive-mode.md:4779` | > `THINKING_DESCRIPTIONS` 与 §2.40 `thinking-selector.ts` 的 `LEVEL_DESCRIPTIONS` **内容完全相同**（两处独立定义，移植时可共享一个常量，但字符串必须逐字一致）。 |
-| `spec/ca-interactive-mode.md:6084` | \| `tui-core` \| `TUI` trait（`request_render`、`set_focus`、`get_width`、`get_height`、`set_program_status`、`add_overlay`…）、`TuiMainScreen`、`TuiAltScreen`、`Component` trait（`render(width) -> Vec<String>`、`handle_input(&str)… |
+| `docs/implementation/kiana-v1/ARCHITECTURE-ADR.md:3` | > **兼容性条款处置（2026-11-11）**：本文件涉及 Pi/TS 行为保真、Session/Context 模型冻结、 |
+| `docs/implementation/kiana-v1/ARCHITECTURE-ADR.md:335` | 5. ~~行为保真优先；有意偏离 TS 的安全修复必须在本文件记录理由与测试。~~ **Superseded by ADR-015**：安全修复仍须记录理由与测试，但行为保真不再是强制约束。 |
+| `docs/implementation/kiana-v1/CURRENT-BASELINE.md:66` | - 行为保真优先：改默认安全语义前先做 TS 参照实现 parity 对照并写 ADR。 |
+| `docs/plans/plan/WP06-hooks.md:111` | \| `reference_project/ClaudeCode/src/utils/hooks.ts:301-328` \| 无 \| `createBaseHookInput`：session_id/transcript_path/cwd/hook_event_name/permission_mode + agent_id/agent_type \| 字段名逐字保留；Rust 用 `Option` + `skip_serializin… |
+| `docs/plans/plan/WP07-project-trust.md:378` | 4. **`trust.json` 是否改为原子写（temp + rename）？** 默认否：当前 semantics 与 TS 一致，目录锁已提供并发保护；崩溃留下半文件的行为保持现状，若要改必须走版本化迁移与回滚方案。 |
+| `docs/plans/plan/WP13-headless-sdk.md:103` | \| `ClaudeCode/src/cli/structuredIO.ts:330-465` \| 无 \| NDJSON 输入：空行跳过、`keep_alive`、`control_response` 解析/孤儿、未知类型忽略、`Missing request`/role/解析错误文案与 exit 1 \| 用 serde + kiana-json 重写；错误文案逐字保留；`requestId` 归一化；只接受 `user`/`con… |
+| `docs/plans/plan/WP13-headless-sdk.md:106` | \| `ClaudeCode/src/cli/print.ts:4267-4330` \| 无 \| `getCanUseToolFn`：`stdio`、惰性 MCP 查找、缺工具/非 MCP 精确错误、`gracefulShutdownSync(1)` \| MCP 工具通过 `execute_tool_for_host` 调用；错误文案逐字保留；找不到时 exit 1 \| `stdio_control.rs`、`mcp_permiss… |
+| `docs/plans/plan/WP13-headless-sdk.md:111` | \| `ClaudeCode/src/tools/SyntheticOutputTool/SyntheticOutputTool.ts:1-163`、`src/utils/hooks/hookHelpers.ts:70-83` \| 无 \| 工具名 `StructuredOutput`、description/prompt、schema 校验、错误 `Output does not match required schema: ...… |
+| `docs/plans/plan/WP16-tools-web-media.md:123` | - 场景：文件内容 `alpha\nbeta\ngamma\n`。`read(path)` → 逐行 `1\talpha`、`2\tbeta`、`3\tgamma`（紧凑 `N\t` 格式，来自 `utils/file.ts:288-316` 的 `isCompactLinePrefixEnabled()` 分支；Kiana 固定采用紧凑格式）。`read(path, offset=2, limit=1)` → 恰为 `2\tbe… |
+| `docs/plans/plan/WP18-models-auth.md:143` | \| `ClaudeCode/src/utils/fastMode.ts:38-180, 183-258, 318-336` \| 无 \| `isFastModeEnabled` / `isFastModeAvailable` / 不可用原因；模型门槛 `getFastModeModel` / `isFastModeSupportedByModel`（opus-4-6）；运行期 `active\|cooldown` + `trigger… |
+| `docs/plans/slices/W20-C3_result.md:38` | 补充验证中，Hub 及其直接依赖通过独立的严格 TypeScript 检查。现有 SQLite 适配器的内存数据库冒烟测试通过，两个注册中心实例可以共享账号安装记录，并读回完全一致的载荷。额外执行完整 Worker 类型检查仍退出 `2`。使用仓库默认配置时，`self_host/**` 缺少 Node 类型定义。临时从现有本地缓存传入 Node 类型后，仍在 `self_host/server.ts` 和 `self_host/… |
+| `docs/plans/slices/W7-P7_result.md:99` | `node web/build.mjs --check` 退出 0，仅输出 Node 的 `stripTypeScriptTypes` 实验特性警告。另以字节比较确认两份 CSS 按 HTML 加载顺序拼接后与原 CSS 完全一致。 |
+| `docs/plans/slices/WP03-S4b_result.md:35` | - `legacy_config_routes_to_packages_with_deprecation` 覆盖两个调用名、信任开关覆盖、帮助优先与命令未命中。`usage_strings_are_verbatim` 锁定两个用法。`help_text_matches_typescript_goldens` 和 `shows_packages_help_verbatim` 校验帮助字节。原 `config.txt` 逐字保留，新增… |
+| `docs/plans/slices/WP05-S2_head.md:445` | fixture 在这 4 个 path 上与 TS 参考实现有意不同，其余仍逐字节一致。 |
+| `docs/plans/slices/WP05-S2_task.md:449` | fixture 在这 4 个 path 上与 TS 参考实现有意不同，其余仍逐字节一致。 |
+| `docs/plans/slices/WP05-S3_head.md:573` | - extglob guard 对 bash **总是**插入（放在 source 之后），与 TS 一致；PowerShell 不插 |
+| `docs/plans/slices/WP05-S3_task.md:575` | - extglob guard 对 bash **总是**插入（放在 source 之后），与 TS 一致；PowerShell 不插 |
+| `docs/research/reference-matrix.md:258` | - 会话级 state_delta / temp: 状态桶：Kiana 会话文件是 TS 行为保真的 parentId 条目树，增加 state 桶会改变落盘与投影契约，破坏行为保真目标。 |
+| `docs/research/reference-matrix.md:302` | - 以 stream 订阅者驱动回合（_drive_scope/_execute_turn）加异步 middleware 洋葱，会替换 Kiana 的 run_loop 状态机，破坏 TS 行为保真与单线程 LocalSet 的事件顺序契约。 |
+| `docs/research/reference-matrix.md:385` | **与 Kiana 问题的契合**：部分匹配。MAF 是通用 Agent/工作流框架，不是 coding-agent 产品循环，二者在 provider 适配、单线程 LocalSet、TS 行为保真上差异大。可对照的真实问题是：工具循环安全边界（累计工具调用/时长上限与强制收尾）和会话/检查点持久化的损坏恢复语义。Kiana 已有更强的 budget/loop_guard、lease+原子写、文档级 checkpoint，因此不… |
+| `docs/research/reference-matrix.md:388` | - 对照 FunctionInvocationConfiguration 的 max_function_calls/max_duration_seconds 与“超限后 tool_choice=none 强制最终文本”（_tools.py:1950、4931），检查 Kiana 单次 run 是否只有 turn 预算与单条 assistant 的 TurnToolCallLimit，缺少跨 iteration 的累计工具执行上限；… |
+| `docs/research/reference-matrix.md:389` | - 对照 FileSessionStore 的损坏快照 quarantine（_sessions.py:2187；测试 test_sessions.py:1254）与 Kiana 的加载路径（损坏行静默丢弃、无 header 文件返回空，session_manager.rs:2361-2432），研究是否需要在保持 TS 行为保真的前提下引入“保留证据 + 允许重试新建”的隔离，而不是把损坏文件当成空会话。 |
+| `docs/research/reference-matrix.md:393` | - 三层 middleware 管线（Agent/Chat/Function）与 Kiana 的 kiana-hooks 外部脚本扩展点重叠；Kiana 强调 TS 行为保真与事件顺序，新增进程内拦截层会改变调用/事件语义，不能整体移植。 |
 
 ## D 类样本（前 20 条）
 
 | 位置 | 摘要 |
 |---|---|
-| `ARCHITECTURE.md:440` | `[kiana] Failed to load extension ...`），是用户可见的输出契约，需逐字保留；实现方式： |
-| `ARCHITECTURE.md:520` | 当测试需要访问私有项时）。`describe`/`it` 的**标题逐字保留**（英文原文），因为失败报告需要与历史测试名对照。 |
-| `ARCHITECTURE.md:1963` | `HttpError::message` 是用户可见契约，使用 `error.message` 的逐字文本（reqwest 的错误文本要转写， |
-| `CLAUDE.md:39` | 1. **行为保真是产品目标**：错误文案、事件顺序、JSON 键序、落盘格式、默认值、超时都要与 |
+| `ARCHITECTURE.md:464` | `[kiana] Failed to load extension ...`），是用户可见的输出契约，需逐字保留；实现方式： |
+| `ARCHITECTURE.md:544` | 当测试需要访问私有项时）。`describe`/`it` 的**标题逐字保留**（英文原文），因为失败报告需要与历史测试名对照。 |
+| `ARCHITECTURE.md:2260` | `HttpError::message` 是用户可见契约，使用 `error.message` 的逐字文本（reqwest 的错误文本要转写， |
+| `Kiana_Work_对话记录.md:190` | **有，而且你的想法与一条正在发展的研究路线高度吻合：Agentic Context Engineering（智能体驱动的上下文工程）。** 你想实现的实际上不是传统意义上的 RAG，也不是简单的上下文压缩，而是： > 为主 Agent 配备独立的 Context Manager Agent，让它根据当前任务、工作进度和历史信息，动态决定哪些信息进入上下文、哪些需要移出、哪些必须保留，并在任务切换时重建最合适的工作上下文。 目前已… |
+| `Kiana_Work_对话记录.md:557` | 需要你定的两件事：行为保真这条硬约束对 v1 新增层还算不算数，以及是否授权用本机网关做真实模型测试。 |
+| `Kiana_Work_对话记录.md:760` | - 新能力默认仍全关；agent_session.rs 涨到 19,076 行；根目录仍无 LICENSE；docs/START_HERE.md 和 ARCHITECTURE.md 还写着以行为保真为目标。 |
+| `Kiana_Work_对话记录.md:967` | **有，而且这个方向已经有相当成熟的研究。对于 Kiana，我更推荐“每个重要步骤增量记录记忆，阶段结束时生成交接状态，接近上下文预算时再压缩，下一次推理按需检索”的混合方案。** 不建议每执行一个工具就让模型压缩全部历史；也不建议只让模型在最终输出中附上一段“下次需要记住的内容”。 这两种做法各有问题：前者会增加推理开销，并反复丢失细节；后者可能遗漏任务进行过程中产生的重要证据，也容易把模型自己声称的结果当成事实。 ## 一、相… |
+| `Kiana_Work_对话记录.md:1112` | - 按“安全边界和行为保真研究价值”，Kiana 很有价值。 |
 | `crates/kiana-agent-core/Cargo.toml:14` | # （差 1 ULP，会把该值变成 `0.00024375`），开启后与 JS `JSON.parse` 的位模式逐位一致。 |
-| `crates/kiana-agent-core/src/agent.rs:1720` | /// 检查抛 `Agent is already processing.`，但正常路径上各入口的同步检查先抛各自逐字文本； |
-| `crates/kiana-agent-core/src/loop_guard.rs:16` | //! \| [`LoopDetectorKind::ShellStagnation`] \| 同一 shell 命令且输出逐字相同 \| 2 / 4 \| |
-| `crates/kiana-agent-core/src/loop_guard.rs:694` | // 连续段里输出必须逐字相同；只要有一次变化就视为有进展。 |
+| `crates/kiana-agent-core/src/agent.rs:1827` | /// 检查抛 `Agent is already processing.`，但正常路径上各入口的同步检查先抛各自逐字文本； |
+| `crates/kiana-agent-core/src/loop_guard.rs:15` | //! \| [`LoopDetectorKind::ShellStagnation`] \| 同一 shell 命令且输出逐字相同 \| 2 / 4 \| |
+| `crates/kiana-agent-core/src/loop_guard.rs:1023` | // 两处相同后缀足以提示。更高计数要求完整周期逐字相同。 |
 | `crates/kiana-agent-core/src/types.rs:80` | /// `details`/`structuredContent`）都经过 `JSON.stringify`，落盘与上屏的字节必须一致 |
 | `crates/kiana-agent-core/src/wire_keys.rs:148` | /// 分支在当前仓库不可达，本函数不会产生上述包装对象；远端 JSON 的保真（未知字段与插入序） |
 | `crates/kiana-agent-core/tests/util/calculate.rs:577` | // 错误消息只要求非空，不要求与其他实现的文本逐字相同； |
-| `crates/kiana-ai/Cargo.toml:42` | # 5 万个样本里约 10% 差 1-2 ulp；libm（musl/fdlibm 系）与 V8 逐位一致，才能对上测试 |
-| `crates/kiana-ai/build.rs:128` | // manifest 的键集合必须与目录里的数据文件集合完全一致（多一个少一个都报错）。 |
+| `crates/kiana-ai/Cargo.toml:40` | # 5 万个样本里约 10% 差 1-2 ulp；libm（musl/fdlibm 系）与 V8 逐位一致，才能对上测试 |
+| `crates/kiana-ai/build.rs:126` | // manifest 的键集合必须与目录里的数据文件集合完全一致（多一个少一个都报错）。 |
 | `crates/kiana-ai/src/api/anthropic_messages.rs:54` | //! - **字节级保真**：`build_params` 中字段的插入顺序是当前稳定契约（JSON 序列化顺序 |
 | `crates/kiana-ai/src/api/azure_openai_responses.rs:571` | /// `thrown_value` 只有在快照的消息与 `error.message` 完全一致时才采用它来还原状态码与 |
-| `crates/kiana-ai/src/api/bedrock_converse_stream.rs:2229` | /// 文本逐字保留（含前导换行、双空格缩进与 `{error}` 字面量），因为它会出现在 |
-| `crates/kiana-ai/src/api/bedrock_converse_stream.rs:2293` | /// - 任何 JSON.parse 失败 → `SyntaxError`（`js_parse` 给出与 V8 逐字一致的文案）。 |
-| `crates/kiana-ai/src/api/cloudflare.rs:45` | //! [`HttpClient`] 时完全一致。 |
-| `crates/kiana-ai/src/api/constrained_sampling.rs:65` | //! 中断言，不在 fixture 里。完整逐字文本以 `spec/ai-api-anthropic-openai.md` |
-| `crates/kiana-ai/src/api/constrained_sampling.rs:803` | /// 消息逐字保留。其他非对象 `variants`（字符串 / 数字 / 数组）的属性访问不抛错，视作未设置。 |
+| `crates/kiana-ai/src/api/bedrock_converse_stream/event_stream.rs:246` | /// 文本逐字保留（含前导换行、双空格缩进与 `{error}` 字面量），因为它会出现在 |
 
 ## 使用方式
 

@@ -21,7 +21,14 @@ Hook 是在会话事件发生时由 Kiana 调用的处理器。把配置写入 s
 }
 ```
 
-缺省 matcher 匹配该事件的所有输入。具体匹配字段见下表，多个模式可用 `|` 分隔。命令处理器读取 stdin 上的 JSON，HTTP 处理器接收 JSON POST 请求。各来源按 local、project、user、managed 顺序执行。
+此 Unix 示例会在 `edit` 或 `write` 调用前执行。命令处理器从 stdin 读取事件 JSON，HTTP 处理器通过 POST 接收同样的 JSON。各来源按 local、project、user、managed 顺序执行。
+
+## matcher
+
+- 缺省、空串、`*` 和 `.*` 匹配该事件的所有输入。没有 matcher 字段的事件始终匹配。
+- 工具事件的精确名称和正则均默认不区分大小写，`Edit|Write` 与 `edit|write` 等效。工具别名也可用于精确名称和正则，例如 `Glob` 对应 `find`、`ApplyPatch` 对应 `apply_patch`、`WebFetch` 对应 `web_fetch`、`MultiEdit` 对应 `multi_edit`、`NotebookEdit` 对应 `notebook_edit`。
+- 用 `|` 分隔多个精确名称。包含正则语法的表达式（如 `^(Edit|Write)$`、`^mcp__.*`）按 Rust 正则匹配。对 `source`、`reason` 或 `agent_type` 等非工具字段，默认区分大小写。
+- 无效正则会跳过该 matcher 组。未知事件、字段和处理器类型会生成带配置位置的诊断，其他有效配置仍可加载。
 
 ## 事件矩阵
 
@@ -78,22 +85,23 @@ Hook 是在会话事件发生时由 Kiana 调用的处理器。把配置写入 s
 ## 返回值与处理器字段
 
 - 退出码 `0` 表示成功。命令可输出结构化 JSON，例如 `hookSpecificOutput.additionalContext`。上表标为支持纯文本的事件也接受 stdout 文本作为附加上下文。HTTP 处理器从成功响应正文读取同类输出。
-- 退出码 `2` 按事件解释，阻止或反馈时使用 stderr 作为理由。其他非零退出码、超时和无效响应产生诊断或警告，通常沿原流程继续。
+- 退出码 `2` 按事件解释，阻止或反馈时使用 stderr 作为理由。其他非零退出码、超时和无效响应默认记为警告。可配置 `"enforcement": "enforcing"` 或 `"on_failure": "block"`，在执行或响应出错时拒绝当前操作。
 - `PreToolUse` 和 `PermissionRequest` 可以拒绝、允许或替换工具参数。Kiana 的权限拒绝规则与沙箱限制仍适用。
-- `if` 在事件 matcher 之后过滤。用工具名匹配任意工具。内容匹配支持 `Bash`、`PowerShell` 的子命令前缀，以及 `Edit`、`Write`、`Read`、`ApplyPatch` 的规范化路径 glob。
-- `once: true` 在 hook 成功执行或成功启动后台执行后消耗本次注册。对应的信任哈希仍保存在用户设置，下次会话可以沿用批准。
-- `asyncRewake: true` 把命令放到后台。退出码 `2` 可通过 system reminder 唤醒会话。待处理队列最多 100 项，并按事件、`tool_use_id` 和 hook 身份去重。普通 `async` 命令在后台运行，完成后写入审计。
-- `statusMessage` 在运行期间显示于 TUI 状态区，由完成事件清理。
-- `type: "prompt"` 接受 `prompt` 模板、`model` 和 `timeout`。执行时用输入 JSON 替换 `$ARGUMENTS`，无占位符时把 JSON 附在模板末尾。模型默认沿用会话模型，返回 `{"ok": true}` 表示通过，返回 `{"ok": false, "reason": "..."}` 表示拒绝。格式错误或超时按警告处理。
+- 命令、HTTP 和 prompt 处理器均支持 `if`、`once` 和 `statusMessage`。在 `PreToolUse`、`PostToolUse`、`PostToolUseFailure` 和 `PermissionRequest` 上，`if` 在事件 matcher 之后过滤。用 `ToolName` 检查工具名，或用 `ToolName(content)` 检查内容。`Bash` 和 `PowerShell` 支持子命令前缀，`Edit`、`Write`、`Read` 和 `ApplyPatch` 支持规范化路径 glob。
+- `once: true` 让处理器在首次成功完成后停止运行。已批准的信任哈希仍保存在用户设置，下次会话可以沿用批准。
+- `statusMessage` 可在运行期间显示于 TUI 状态区。
+- HTTP 处理器同步执行。有 `if` 时，仅在条件满足后发送请求。HTTP 的 `if` 和 `statusMessage` 必须是字符串，`once` 必须是布尔值。省略这些字段即可使用默认行为，填写 `null` 会报错并跳过该处理器。HTTP 处理器中出现 `async` 或 `asyncRewake` 时也会报错并跳过处理器，即使值是 `false` 或 `null`。
+- 命令处理器可用 `async: true` 在后台执行，完成后写入审计。`asyncRewake: true` 可在后台命令以退出码 `2` 结束时唤醒会话。待唤醒提醒最多保留 100 项，并按事件、`tool_use_id` 和 hook 身份去重。要求失败时拒绝的命令同步执行。
+- `type: "prompt"` 接受 `prompt` 模板、`model` 和 `timeout`。执行时用输入 JSON 替换 `$ARGUMENTS`，无占位符时把 JSON 附在模板末尾。模型默认沿用会话模型。返回 `{"ok": true}` 表示通过，返回 `{"ok": false, "reason": "..."}` 时，当前事件决定是阻止操作、向模型反馈还是记录警告。格式错误或超时按照处理器的失败策略处理。
 
 ## 来源、开关与审批
 
 - project 和 local hook 依赖项目来源信任。用户全局配置来自 user settings，System、Managed、Enterprise 三个管理员层统一映射为 managed。Managed hook 免内容审批。
-- 普通设置中的 `disableAllHooks: true` 禁用 user、project、local hook。普通层按 user、project、local 递增优先级解析。任一策略层设置 `disableAllHooks: true` 时，managed hook 也禁用，TUI 开关由策略锁定。
-- 策略启用 `allowManagedHooksOnly` 后，只运行 managed hook。交互面板显示 managed-only 提示与可见的 managed 项。
+- 普通设置中的 `disableAllHooks: true` 禁用 user、project、local hook。普通层按 user、project、local 递增优先级解析。策略层的 `disableAllHooks: true` 生效时，managed hook 也禁用。
+- 策略启用 `allowManagedHooksOnly` 后，只运行 managed hook。
 - `hooksRequireApproval: true` 为来自受信来源的普通 hook 启用逐条内容审批。默认值为 `false`。未批准的 hook 记为 `pendingApproval` 并跳过，headless 会话可继续。
-- `hookTrust` 存在 user settings 顶层，是小写十六进制 SHA-256 哈希数组。v1 的哈希输入是用 Kiana JSON 序列化的对象，按顺序包含 `v`（整数 `1`）、`event`、`matcher`、`type`、`if`、`payload`。缺省 matcher 和条件用 `null`，缺省类型用 `command`。payload 使用原始命令、URL 或 prompt 文本。变更这些字段会生成新的哈希。旧设置缺省为空信任集合。
-- 交互式 `/hooks` 可以查看处理器、批准待审哈希和修改 user settings 的全局开关。批准与开关均原子写入 user settings，JSON 末尾没有换行。写入成功后，当前会话随即使用新的 hook 配置。
+- `hookTrust` 位于 user settings 顶层，是小写十六进制 SHA-256 哈希数组。当前哈希格式为 v2，覆盖事件、matcher、处理器类型、`if`、命令/URL/prompt 原文以及影响执行的选项（如超时、失败策略、HTTP 请求头与环境变量白名单）。修改这些配置或沿用 v1 的批准时，需要重新批准该 hook。
+- 交互式 `/hooks` 提供已配置处理器的只读列表。全局开关与批准哈希由 settings 控制。
 
 ## 子代理与进程生命周期
 

@@ -1,5 +1,8 @@
 # WP12 Work/多代理默认可用
 
+> **实施边界（Stage B）**：[路线图](../ROADMAP.md)与[动态修订单](../design/work-design/00-DYNAMIC-AMENDMENT.md)已用 [WP-D0](WP-D0-domain-contracts.md)–[WP-D2](WP-D2-context-compiler-invalidation.md) 取代本文的多代理 Work 语义。
+> 本文工程细节继续作为实施参考。[WP-D1](WP-D1-dynamic-orchestration-repair.md) 吸收 `task` 默认激活、`task_send` / `task_wait` / `task_interrupt` / `task_resume`、`WorkEventSink` 生产接线及 `--agents` / `/agents` 与 frontmatter；[WP-D4](WP-D4-local-trust-approval.md) 吸收 TUI Work 审批卡接线并提供定义加载信任门禁。
+
 > 执行者：codex（gpt-6.2-sol）。除特别注明外，路径均相对 `/home/ctyun/code/kiana`。
 > 本计划只允许改代码与本文档列出的 Markdown；不得用 `cargo fmt` 修改文件（只能 `--check`）。
 > 用户已明确：来源是否为禁抄项（ClaudeCode、BSL 等）不用管，能抄就抄；本文只如实记录许可事实。

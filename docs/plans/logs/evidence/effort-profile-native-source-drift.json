@@ -1,0 +1,66 @@
+{
+  "pydantic": {
+    "plans": [
+      "/data/kiana-evals/runs/evo-pydantic-high-cal-b/plan.json",
+      "/data/kiana-evals/runs/evo-pydantic-ultra-cal-c/plan.json"
+    ],
+    "frozen_sources": [
+      {
+        "path": "/data/kiana-evals/runs/work-switch-formal-high-dec01-a/runner/tools/native_work.py",
+        "sha256": "6c1ac4235b5e4a314dc9834891691e69a6286e37076165e0d6b479c1c84e2cc6"
+      },
+      {
+        "path": "/data/kiana-evals/runs/heldout-engineering-high-a/frozen/tools/native_work.py",
+        "sha256": "621b0591845616becc222355f7df0ccb105e183b03c77286f16c11db869a453c"
+      }
+    ],
+    "source_diff": [
+      "-         shutil.copytree(seed, self.work)",
+      "+         shutil.copytree(seed, self.work, symlinks=True)"
+    ],
+    "archive": "/data/kiana-evals/datasets/engineering-public-20261201/actor/pydantic__pydantic_v2.7.0_v2.7.1/base.tar",
+    "archive_sha256": "39c307604dcc5735ce692246cf3c8e193a650357100de6a0dc191605ba81d25d",
+    "tar_members": 549,
+    "regular": 489,
+    "directories": 60,
+    "symlinks": 0,
+    "hardlinks": 0,
+    "extracted_copy_digest_for_both_modes": "d305f561cdda9545ab9c1eb53dfb5f3967342ce469bcb6abacd3c05a31f9e0e8",
+    "observed_workspaces": {
+      "evo-pydantic-high-cal-b": {
+        "workspaces": 6,
+        "initial_git_tree": "85ee862301d0cfdf3c1bc968bad88277dae8ad6e",
+        "tracked_entries": 489,
+        "tracked_symlinks": 0,
+        "observed_git_directory_symlinks": 0
+      },
+      "evo-pydantic-ultra-cal-c": {
+        "workspaces": 6,
+        "initial_git_tree": "85ee862301d0cfdf3c1bc968bad88277dae8ad6e",
+        "tracked_entries": 489,
+        "tracked_symlinks": 0,
+        "observed_git_directory_symlinks": 0
+      }
+    }
+  },
+  "durable_queue": {
+    "manifests": [
+      "/data/kiana-evals/runs/queue-deepseek-high-cal-a/manifest.json",
+      "/data/kiana-evals/runs/queue-deepseek-low-cal-a/manifest.json",
+      "/data/kiana-evals/runs/queue-deepseek-ultra-cal-a/manifest.json",
+      "/data/kiana-evals/runs/queue-glm-high-cal-a/manifest.json",
+      "/data/kiana-evals/runs/queue-glm-low-cal-a/manifest.json",
+      "/data/kiana-evals/runs/queue-glm-ultra-cal-a/manifest.json"
+    ],
+    "planned_cells": 18,
+    "registered_host_native_work_sha256": null,
+    "suite_sha256": "6cc1b35ac8fc17fecfdb841ee1d55ca14ed004933574b33be9e9ac0765a6b299",
+    "frozen_image": "sha256:a65a82addfe04a95aa0b6c75197c3d517b77356a1a3c46c9b8a547308a38b648",
+    "seed_files": {
+      "queue_cli.py": "7a29972d538bffb05e72775754d9946aacd31d1b92f8151d449846fd12821043",
+      "SPEC.md": "0768b08d79026916322e33ad82ee96248c4226fd5791e8f000cb06c5752c3483"
+    },
+    "seed_symlinks": 0,
+    "seed_copy_digest_for_both_modes": "f46be0d93075f6acca94fd9531e35d92fb9784bae34b0cb813c6cdef6508b8eb"
+  }
+}

@@ -30,6 +30,14 @@
 - 启动超时调优（保持 `DEFAULT_STARTUP_WAIT_MS = 10_000`），本 WP 只处理超时时的状态展示与日志脱敏。
 - managed / enterprise 策略文件的**发现与层加载**——已由 `kiana-config` 的层机制实现，本 WP 只消费 `MergedConfig::policy()`。
 
+## 动态 Work 衔接补丁（2026-11-28）
+
+按 [ROADMAP.md](../ROADMAP.md)，WP17 后置至 **阶段 A2**，最晚在 `WP21` 前收口。以下运行时设计遵循[动态 Work 调研 §3.6、§4.4](../../research/work-dynamic-architecture-survey.md)，兼容既有 WP17 治理 AC。
+
+1. **运行时托管有界活跃集（`MemTool`）**。MCP 工具规模较大时，由 Rust 运行时的 `ToolActiveSet` 托管检索与淘汰，固定在途和显式选中的工具，在预算内按近用性淘汰，避免依赖弱模型自主清理。
+2. **Prompt Cache / KV-Cache 分桶稳定**。优先更新可变区 shortlist 和逻辑驻留，桶内复用原生 `tools` 数组的顺序与定义，避免逐轮变化击穿前缀缓存。确需切桶时按确定性顺序序列化，记录切桶原因、首个变化位置与缓存指标。每次 dispatch 都由 `ManagedPolicy` 复核，已生效的授权撤销即时拦截调用。
+3. **保留原始 MCP ID**。别名或签名整合（如 `ToolScope`）须经适配器校验，并保留原始 MCP server/tool ID，供 WP17 策略匹配与审计追溯。
+
 ## 现状（证据）
 
 以下每一条都在当前工作树（`integration-hardening`，`83b10bd`）上用 `sed`/`grep` 亲自核对过；`agent_session` 已拆成目录模块，旧行号已刷新。

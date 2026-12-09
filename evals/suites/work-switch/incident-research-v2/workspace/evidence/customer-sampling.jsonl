@@ -1,0 +1,4 @@
+{"id":"TX-119","at":"2026-02-18T12:10:00Z","service":"checkout","observation":"successful customer transactions","verification":"durable ledger"}
+{"id":"TX-120","at":"2026-02-18T12:11:00Z","service":"checkout","observation":"first confirmed failed customer transaction","verification":"durable ledger"}
+{"id":"TX-121","at":"2026-02-18T12:35:00Z","service":"checkout","observation":"synthetic probe recovered; customer failures continue","verification":"probe and customer ledger"}
+{"id":"TX-122","at":"2026-02-18T12:37:00Z","service":"checkout","observation":"first sustained successful customer transactions; incident ended","verification":"durable ledger"}

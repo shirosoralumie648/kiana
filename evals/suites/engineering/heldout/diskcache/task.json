@@ -1,0 +1,8 @@
+{
+  "id": "diskcache-portable-migration-v1",
+  "upstream": "https://github.com/grantjenks/python-diskcache",
+  "tag": "v5.6.3",
+  "base_commit": "323787f507a6456c56cce213156a78b17073fe00",
+  "prompt_file": "instruction.md",
+  "reference_overlay": "reference"
+}

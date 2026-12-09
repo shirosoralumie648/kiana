@@ -20,28 +20,27 @@ export KIANA_API_BASE_URL="https://kiana.example.com"
 kiana
 ```
 
-三个开关彼此独立：`KIANA_TELEMETRY` 只管安装遥测与归因请求头；`KIANA_OFFLINE` 关闭启动期网络操作；`KIANA_API_BASE_URL` 决定“Kiana 自建服务”在哪里（它也会影响可用的远端模型目录）。它们都不改变对话内容。
+`KIANA_TELEMETRY` 控制安装遥测和归因请求头，显式关闭时也会停用 OTLP 导出。`KIANA_OFFLINE` 关闭启动期网络操作。`KIANA_API_BASE_URL` 指定自建 Kiana 服务与远端模型目录的地址。
 
 ## 安装遥测
 
-安装遥测（install telemetry）只在交互模式启动、检测到全新安装或 changelog 有新版本时发送一次，用来统计版本分布；它不是 OpenTelemetry，也不上传对话内容。
+安装遥测默认关闭。开启后，交互和非交互启动共用安装版本上报流程，用于统计版本分布。
 
 | 项目 | 行为 |
 | --- | --- |
-| 触发时机 | 交互模式启动，且本次启动检测到全新安装或 changelog 有新版本条目 |
+| 触发时机 | 启动时当前版本尚未成功上报，成功后写入本地标记 |
 | 请求 | `GET {KIANA_API_BASE_URL}/api/report-install?version=<VERSION>` |
 | 请求头 | `User-Agent: kiana/<version> (<platform>; <runtime>; <arch>)` |
 | 请求体 | 无 |
-| 超时 | 5 秒；fire-and-forget，响应内容被丢弃，不重试 |
+| 超时 | 5 秒，发送失败后可在后续启动时重试 |
 | 发送的数据 | 版本号（query）与 User-Agent 中的版本/平台/运行时/架构；不含会话内容、提示词、文件路径或 `trackingId` |
-| 跳过条件 | `KIANA_OFFLINE` 为真、安装遥测关闭、`KIANA_API_BASE_URL` 未配置 |
-| 非交互模式 | 不触发（版本检查与 changelog 展示只发生在交互模式） |
+| 跳过条件 | `--offline`、非空的 `KIANA_OFFLINE`、安装遥测关闭或未配置 `KIANA_API_BASE_URL` |
 
 ### 开关与优先级
 
 | 设置 / 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `enableInstallTelemetry`（settings） | `true` | 关闭后不发送安装遥测，同时关闭模型请求中的 Kiana 归因信息 |
+| `enableInstallTelemetry`（settings） | `false` | 同时控制安装上报与模型请求中的 Kiana 归因信息 |
 | `KIANA_TELEMETRY`（环境变量） | 未设置 | 只要已定义就覆盖 settings；环境变量只在本次进程生效 |
 
 `KIANA_TELEMETRY` 的真值表（大小写不敏感，不做 trim）：
@@ -49,14 +48,12 @@ kiana
 | 值 | 结果 |
 | --- | --- |
 | 未设置 | 回退到 `enableInstallTelemetry` |
-| `1` / `true` / `yes`（任意大小写） | 开启 |
-| 其它任何已定义值（含空串、`0`、`false`、`no`、`on`） | 关闭 |
-
-注意：`kiana --help` 把该变量写成“`1/true/yes` 开，`0/false/no` 关”，实际实现是“任何非真值都关”，因此 `KIANA_TELEMETRY=on` 不会开启遥测。
+| `1` / `true` / `yes` / `on`（任意大小写） | 开启 |
+| 其它任何已定义值（含空串、`0`、`false`、`no`、`off`） | 关闭 |
 
 ### 归因请求头
 
-同一个开关还决定模型请求是否携带 Kiana 归因信息（`KIANA_ATTRIBUTION` 常量，不是环境变量）：开启时，在 OpenRouter、NVIDIA、OpenCode 等支持归因渠道的请求中附加相应请求头；关闭时不附加。该行为每次请求前重新读取开关，修改环境变量或设置后对下一次请求生效。
+同一个开关还决定模型请求是否携带 Kiana 归因信息（`KIANA_ATTRIBUTION` 常量）：开启时，在 OpenRouter、NVIDIA 等支持归因的服务请求中附加相应请求头；关闭时不附加。该行为每次请求前重新读取开关，修改环境变量或设置后对下一次请求生效。
 
 ### 关闭安装遥测
 
@@ -156,12 +153,12 @@ kiana --offline
 
 `--offline` 与 `KIANA_OFFLINE=1` 等价。启动器识别的真值是 `1` / `true` / `yes`（大小写不敏感，不做 trim）；空串和其他值是 false。
 
-离线模式会向进程环境写回两个变量：
+CLI 在启动运行时前会设置两个变量。
 
 - `KIANA_OFFLINE=1`
 - `KIANA_SKIP_VERSION_CHECK=1`
 
-bash 等直接子进程会继承它们。MCP stdio 服务器默认只继承 `PATH`、`HOME`、`SHELL`、`LANG`、`LC_*`、`TMPDIR` 与代理变量，不会自动继承 `KIANA_OFFLINE`。
+bash 等直接子进程会继承它们。库调用的离线开关在调用期间生效，进程环境保持原样。MCP stdio 服务器默认只继承 `PATH`、`HOME`、`SHELL`、`LANG`、`LC_*`、`TMPDIR` 与代理变量。
 
 ### 离线时被跳过的操作
 
@@ -170,6 +167,7 @@ bash 等直接子进程会继承它们。MCP stdio 服务器默认只继承 `PAT
 | 交互式启动与 RPC 后台的模型目录刷新 | 跳过；运行时只使用内置与已缓存模型 |
 | 最新版本检查 | 跳过；不显示新版本提示 |
 | 安装遥测上报 | 不发送 |
+| OpenTelemetry 导出 | 停用 |
 | IDE 自动连接 | 跳过（连接本身是 loopback HTTP） |
 | 交互式包更新检查 | 返回空列表，不提示包更新 |
 | 缺失扩展包的自动安装、临时 git 源刷新 | 跳过 |
@@ -183,11 +181,10 @@ bash 等直接子进程会继承它们。MCP stdio 服务器默认只继承 `PAT
 - MCP 服务器（stdio 或 HTTP）照常连接。
 - `web_search` / `web_fetch` 等显式工具照常联网。
 - 显式命令不受启动器拦截，例如 `kiana install <source>`、`kiana update --models`、`/share`。其中 `kiana update --models` 会显式打开网络刷新模型目录。
-- 配置了 OpenTelemetry 端点时，会话结束仍会尝试导出（见下一节）。
 
 ### 注意
 
-- 本页说“`KIANA_OFFLINE` 为真”时，启动器按 `1`/`true`/`yes` 判断；安装遥测、版本检查、模型目录刷新等内部路径按“变量非空”判断。为避免差异，请只用 `KIANA_OFFLINE=1` 开启，并用 unset 关闭。
+- 启动器按 `1`/`true`/`yes` 判断，安装遥测和交互式模型目录刷新按变量是否非空判断。
 - 不要用 `KIANA_OFFLINE=0` 期望“完全恢复联网”：启动器把它当 false，但部分内部检查按“变量存在/非空”判断，行为并不一致。要恢复联网，请 unset 该变量。
 - `KIANA_OFFLINE` 只影响当前进程及其子进程；不会写入 settings。
 
@@ -217,16 +214,15 @@ kiana
 - 导出发生在会话收尾 `flush` 时，失败只记录在导出结果里，不影响 agent 主流程。
 - 默认不记录提示词与工具内容；只有显式设置捕获变量才记录，开启前请确认数据敏感性。该开关在会话遥测构造时读取一次，修改后需要重启会话。
 - OTLP 编码是子集，当前没有 gRPC 端到端测试；需要严格验证时优先使用 `http/protobuf`。
-- `KIANA_OFFLINE` 不会关闭已配置的 OTLP 导出；需要完全离线时不要设置 OTLP endpoint。
+- `--offline` 或 `KIANA_OFFLINE=1` 会停用已配置的 OTLP 导出。
 
 ## 限制与排查
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
-| 安装遥测从未发出 | 非交互启动；不是全新安装/新版本；`KIANA_OFFLINE` 为真；开关关闭；未配置 `KIANA_API_BASE_URL` | 用交互模式启动并确认上述条件；临时设 `KIANA_TELEMETRY=1` 排除设置问题 |
-| `KIANA_TELEMETRY=on` 没有开启遥测 | 真值只认 `1`/`true`/`yes`；`on` 属于非真值 | 改成 `KIANA_TELEMETRY=1` |
+| 安装遥测从未发出 | 当前版本已上报、离线、遥测关闭或未配置 `KIANA_API_BASE_URL` | 检查启动参数和服务端点，可临时设 `KIANA_TELEMETRY=1` 验证设置 |
 | 想只关遥测但保留其他联网 | 需要区分两个开关 | 使用 `KIANA_TELEMETRY=0`，不要用 `KIANA_OFFLINE` |
-| 离线启动后仍有网络请求 | 模型请求、MCP、web 工具、显式命令、OTLP 都不受 `--offline` 拦截 | 按功能逐项关闭；需要断网时同时移除相关端点和命令 |
+| 离线启动后仍有网络请求 | 模型请求、MCP 和 web 工具属于独立的网络路径 | 按功能检查相关端点和命令 |
 | 自建服务下模型目录不更新 | `KIANA_API_BASE_URL` 未配置、URL 不可达，或依赖 RPC 后台刷新时处于离线模式 | 检查端点；显式运行 `kiana update --models` 会主动联网刷新 |
 | `/share` 没有查看器链接 | `KIANA_SHARE_VIEWER_URL` 与 `KIANA_API_BASE_URL` 都未配置 | 配置其一；命令仍会显示 gist 链接 |
 | Radius 分享提示未登录 | 目标为 `radius` 或 `auto` 且没有 Radius 凭据 | 运行 `/login radius`，或把 `sessionShareDestination` 设为 `gist` |
