@@ -1,0 +1,311 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  allowPermission,
+  assertResultOk,
+  buildCliArgs,
+  CiExitCode,
+  denyPermission,
+  KianaAuthError,
+  KianaBinaryNotFoundError,
+  KianaBudgetError,
+  KianaCancelledError,
+  KianaClient,
+  KianaConfigError,
+  KianaPermissionError,
+  KianaProcessExitError,
+  KianaTimeoutError,
+  KianaUnsupportedProtocolError,
+  validateOptions,
+} from "../dist/index.js";
+import type { KianaOptions } from "../dist/index.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FAKE_SCRIPT = path.join(__dirname, "fake-kiana.mjs");
+
+function fakeKianaOptions(mode: string, extra: KianaOptions = {}): KianaOptions {
+  return {
+    executable: FAKE_SCRIPT,
+    extraArgs: [mode],
+    ...extra,
+  };
+}
+
+test("default options enforce safe read-only baseline and validate conflicts", () => {
+  const { args } = buildCliArgs({});
+  assert.deepEqual(args, [
+    "--print",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--permission-mode",
+    "read-only",
+  ]);
+
+  const withCaps = buildCliArgs({
+    capabilities: { writeWorkspace: true, execute: true, network: false },
+  });
+  assert.ok(withCaps.args.includes("--permission-mode"));
+  assert.ok(withCaps.args.includes("workspace"));
+  assert.ok(withCaps.args.includes("--sandbox"));
+  assert.ok(withCaps.args.includes("workspace-write"));
+  assert.ok(withCaps.args.includes("--deny=tool:web_fetch"));
+  assert.ok(!withCaps.args.includes("bypass"));
+
+  assert.throws(() => validateOptions({ noTools: true, tools: ["read"] }), KianaConfigError);
+  assert.throws(() => validateOptions({ autoApproveAsk: true }), KianaConfigError);
+  assert.throws(() => validateOptions({ sandbox: "danger-full-access" }), KianaConfigError);
+  assert.throws(
+    () =>
+      validateOptions({
+        permissionMode: "bypass",
+        onPermission: () => allowPermission(),
+      }),
+    KianaConfigError,
+  );
+  assert.throws(() => validateOptions({ maxCostUsd: -1 }), KianaConfigError);
+  assert.throws(
+    () => validateOptions({ session: { type: "continue" }, sessionId: "abc" }),
+    KianaConfigError,
+  );
+});
+
+test("connect exposes binary-not-found and startup crashes immediately with CiExitCode", async () => {
+  await assert.rejects(
+    () => KianaClient.connect({ executable: "/nonexistent/kiana-binary-xyz" }),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaBinaryNotFoundError);
+      assert.equal(err.ciExitCode, CiExitCode.UsageOrConfigError);
+      assert.match(err.message, /KIANA_BIN/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => KianaClient.connect(fakeKianaOptions("startup_auth_crash")),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaAuthError);
+      assert.equal(err.ciExitCode, CiExitCode.AuthError);
+      assert.match(err.message, /ANTHROPIC_API_KEY/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => KianaClient.connect(fakeKianaOptions("startup_permission_crash")),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaPermissionError);
+      assert.equal(err.ciExitCode, CiExitCode.PermissionDenied);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => KianaClient.connect(fakeKianaOptions("startup_budget_crash")),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaBudgetError);
+      assert.equal(err.ciExitCode, CiExitCode.BudgetOrTimeoutExceeded);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => KianaClient.connect(fakeKianaOptions("startup_exit_crash")),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaProcessExitError);
+      assert.equal(err.exitCode, 42);
+      assert.match(err.stderr ?? "", /fatal startup failure/);
+      return true;
+    },
+  );
+});
+
+test("streaming textDeltas merges both wire formats and captures sessionId & stderr", async () => {
+  const stderrLines: string[] = [];
+  const session = await KianaClient.connect(
+    fakeKianaOptions("delta_stream", {
+      onStderrLine: (line) => stderrLines.push(line),
+    }),
+  );
+
+  // sessionId is populated right after connect().
+  assert.equal(session.sessionId, "ts-fixture-session");
+
+  const query = await session.query("hello", { queryId: "q-ts-1" });
+  const chunks: string[] = [];
+  for await (const delta of query.textDeltas()) {
+    chunks.push(delta);
+  }
+  const res = await query.result();
+  assert.equal(chunks.join(""), "Hello, TypeScript!");
+  assert.equal(res.query_id, "q-ts-1");
+
+  const diag = await session.close();
+  assert.match(diag.stderr, /project not trusted/);
+  assert.ok(stderrLines.some((line) => line.includes("project not trusted")));
+});
+
+test("one-shot prompt and promptStructured work cleanly with multimodal blocks", async () => {
+  const answer = await KianaClient.prompt(fakeKianaOptions("delta_stream"), "hi");
+  assert.equal(answer.text, "Hello, TypeScript!");
+  assert.match(answer.diagnostics.stderr, /project not trusted/);
+
+  interface StructuredReply {
+    ok: boolean;
+    count: number;
+  }
+  const structured = await KianaClient.promptStructured<StructuredReply>(
+    fakeKianaOptions("structured"),
+    "return json",
+    { type: "object", properties: { ok: { type: "boolean" }, count: { type: "number" } } },
+  );
+  assert.deepEqual(structured.data, { ok: true, count: 2 });
+
+  const echo = await KianaClient.promptStructured<{
+    permissionMode: string;
+    blocks: Array<{ type: string; text?: string; media_type?: string; data?: string }>;
+  }>(fakeKianaOptions("multimodal_echo"), [
+    { type: "text", text: "inspect screenshot" },
+    { type: "image", media_type: "image/png", data: "iVBORw0K" },
+  ]);
+  assert.equal(echo.data.permissionMode, "read-only");
+  assert.equal(echo.data.blocks.length, 2);
+  assert.equal(echo.data.blocks[1].media_type, "image/png");
+});
+
+test("bidirectional permission callback, cancel signal, and custom host tool work end-to-end", async () => {
+  const session = await KianaClient.connect(
+    fakeKianaOptions("permission_and_tool", {
+      onPermission: async (req) => {
+        assert.equal(req.tool_name, "Write");
+        return denyPermission("read-only policy");
+      },
+      toolHandlers: {
+        get_version: async (req) => ({
+          content: { env: (req.input as { env: string }).env, version: "2.0.0" },
+        }),
+      },
+    }),
+  );
+
+  const res = await session.promptStructured<{
+    permissionBehavior: string;
+    permissionToolUseID: string;
+    toolContent: { env: string; version: string };
+  }>("trigger callbacks");
+  assert.equal(res.data.permissionBehavior, "deny");
+  assert.equal(res.data.permissionToolUseID, "tu-perm-1");
+  assert.deepEqual(res.data.toolContent, { env: "prod", version: "2.0.0" });
+  await session.close();
+
+  let startedResolve!: () => void;
+  const started = new Promise<void>((r) => {
+    startedResolve = r;
+  });
+  let aborted = false;
+  const cancelSession = await KianaClient.connect(
+    fakeKianaOptions("permission_cancel", {
+      onPermission: async (_req, signal) => {
+        startedResolve();
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return allowPermission();
+      },
+    }),
+  );
+  const q = await cancelSession.query("cancel me");
+  await started;
+  await cancelSession.interrupt();
+  const cancelledResult = await q.result();
+  assert.equal(cancelledResult.result, "cancelled cleanly");
+  assert.equal(aborted, true);
+  await cancelSession.close();
+});
+
+test("collectTurn aggregates tool calls, permission events, bash output, and thinking", async () => {
+  const session = await KianaClient.connect(fakeKianaOptions("turn_summary"));
+  const turn = await session.runTurn("run suite");
+  assert.equal(turn.text, "Done.");
+  assert.equal(turn.thinking, "plan ");
+  assert.equal(turn.bashOutput, "PASS\n");
+  assert.equal(turn.toolCalls.length, 1);
+  assert.equal(turn.toolCalls[0].toolName, "Bash");
+  assert.equal(turn.toolCalls[0].completed, true);
+  assert.equal(turn.toolCalls[0].durationMs, 25);
+  assert.equal(turn.permissionEvents.length, 2);
+  assert.equal(turn.permissionEvents[0].kind, "requested");
+  assert.equal(turn.permissionEvents[1].decision, "allow-once");
+  await session.close();
+});
+
+test("initialize handshake, structured result error classification, and timeout/cancel", async () => {
+  const session = await KianaClient.connect(
+    fakeKianaOptions("delta_stream", {
+      initialize: {
+        protocol_version: { min: "1.0", max: "1.0" },
+        client_info: { name: "ts-test", version: "0.1.0" },
+        event_profile: "compact",
+      },
+    }),
+  );
+  assert.equal(session.initializeResponse?.protocol_version, "1.0");
+  assert.equal(session.initializeResponse?.event_profile, "compact");
+  await session.close();
+
+  await assert.rejects(
+    () =>
+      KianaClient.connect(
+        fakeKianaOptions("delta_stream", {
+          initialize: { protocol_version: { min: "9.0", max: "9.1" } },
+        }),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaUnsupportedProtocolError);
+      assert.equal(err.ciExitCode, CiExitCode.UsageOrConfigError);
+      return true;
+    },
+  );
+
+  const budgetPrompt = await KianaClient.prompt(fakeKianaOptions("error_budget"), "go");
+  assert.throws(
+    () => assertResultOk(budgetPrompt.result),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaBudgetError);
+      assert.equal(err.ciExitCode, CiExitCode.BudgetOrTimeoutExceeded);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => KianaClient.promptStructured(fakeKianaOptions("error_auth"), "go"),
+    (err: unknown) => {
+      assert.ok(err instanceof KianaAuthError);
+      assert.equal(err.ciExitCode, CiExitCode.AuthError);
+      return true;
+    },
+  );
+
+  const slowSession = await KianaClient.connect(fakeKianaOptions("slow_turn"));
+  const slowQuery = await slowSession.query("wait");
+  await assert.rejects(() => slowQuery.result(30), KianaTimeoutError);
+  await slowSession.close();
+
+  const abortController = new AbortController();
+  const abortSession = await KianaClient.connect(fakeKianaOptions("slow_turn"));
+  const abortQuery = await abortSession.query("wait", { signal: abortController.signal });
+  setTimeout(() => abortController.abort(), 20);
+  await assert.rejects(() => abortQuery.result(), KianaCancelledError);
+  await abortSession.close();
+});

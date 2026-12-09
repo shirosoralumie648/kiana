@@ -1,0 +1,261 @@
+"""Deterministic unittest suite for the official Python kiana-sdk."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import stat
+import sys
+import threading
+import unittest
+
+SDK_ROOT = Path(__file__).resolve().parents[1]
+if str(SDK_ROOT) not in sys.path:
+    sys.path.insert(0, str(SDK_ROOT))
+
+from kiana_sdk import (  # noqa: E402
+    CapabilitiesConfig,
+    CiExitCode,
+    ClientInfo,
+    ImageBlock,
+    InitializeRequest,
+    KianaAuthError,
+    KianaBinaryNotFoundError,
+    KianaBudgetError,
+    KianaClient,
+    KianaConfigError,
+    KianaOptions,
+    KianaPermissionError,
+    KianaProcessExitError,
+    KianaTimeoutError,
+    KianaUnsupportedProtocolError,
+    PermissionOutcome,
+    TextBlock,
+    ToolCallOutput,
+    VersionRange,
+    assert_result_ok,
+    build_cli_args,
+    validate_options,
+)
+
+FAKE_SCRIPT = Path(__file__).resolve().parent / "fake_kiana.py"
+
+
+def _ensure_executable(path: Path) -> None:
+    mode = path.stat().st_mode
+    if not (mode & stat.S_IXUSR):
+        path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def fixture_options(mode: str, **kwargs: object) -> KianaOptions:
+    _ensure_executable(FAKE_SCRIPT)
+    extra_args = list(kwargs.pop("extra_args", []))  # type: ignore[arg-type]
+    extra_args.append(mode)
+    return KianaOptions(executable=str(FAKE_SCRIPT), extra_args=extra_args, **kwargs)  # type: ignore[arg-type]
+
+
+class KianaPythonSdkTests(unittest.TestCase):
+    def test_default_read_only_baseline_and_validation_conflicts(self) -> None:
+        argv = build_cli_args(KianaOptions())
+        self.assertEqual(
+            argv[1:],
+            [
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--permission-mode",
+                "read-only",
+            ],
+        )
+
+        caps_argv = build_cli_args(
+            KianaOptions(capabilities=CapabilitiesConfig.workspace_execute())
+        )
+        self.assertIn("--permission-mode", caps_argv)
+        self.assertIn("workspace", caps_argv)
+        self.assertIn("--sandbox", caps_argv)
+        self.assertIn("workspace-write", caps_argv)
+        self.assertIn("--deny=tool:web_fetch", caps_argv)
+        self.assertNotIn("bypass", caps_argv)
+
+        bad_cases = [
+            KianaOptions(no_tools=True, tools=["read"]),
+            KianaOptions(auto_approve_ask=True),
+            KianaOptions(sandbox="danger-full-access"),
+            KianaOptions(
+                permission_mode="bypass",
+                on_permission=lambda _req, _ev: PermissionOutcome.allow(),
+            ),
+            KianaOptions(max_cost_usd=-1.0),
+            KianaOptions(session_mode="continue", session_id="abc"),
+            KianaOptions(tools=["read", "edit"], exclude_tools=["edit"]),
+        ]
+        for bad in bad_cases:
+            with self.assertRaises(KianaConfigError) as ctx:
+                validate_options(bad)
+            self.assertEqual(ctx.exception.ci_exit_code, CiExitCode.USAGE_OR_CONFIG_ERROR)
+
+    def test_connect_exposes_binary_not_found_and_startup_crashes(self) -> None:
+        with self.assertRaises(KianaBinaryNotFoundError) as ctx:
+            KianaClient.connect(KianaOptions(executable="/nonexistent/kiana-xyz"))
+        self.assertEqual(ctx.exception.ci_exit_code, CiExitCode.USAGE_OR_CONFIG_ERROR)
+        self.assertIn("KIANA_BIN", str(ctx.exception))
+
+        with self.assertRaises(KianaAuthError) as auth_ctx:
+            KianaClient.connect(fixture_options("startup_auth_crash"))
+        self.assertEqual(auth_ctx.exception.ci_exit_code, CiExitCode.AUTH_ERROR)
+        self.assertIn("ANTHROPIC_API_KEY", str(auth_ctx.exception))
+
+        with self.assertRaises(KianaPermissionError) as perm_ctx:
+            KianaClient.connect(fixture_options("startup_permission_crash"))
+        self.assertEqual(perm_ctx.exception.ci_exit_code, CiExitCode.PERMISSION_DENIED)
+
+        with self.assertRaises(KianaBudgetError) as budget_ctx:
+            KianaClient.connect(fixture_options("startup_budget_crash"))
+        self.assertEqual(
+            budget_ctx.exception.ci_exit_code, CiExitCode.BUDGET_OR_TIMEOUT_EXCEEDED
+        )
+
+        with self.assertRaises(KianaProcessExitError) as exit_ctx:
+            KianaClient.connect(fixture_options("startup_exit_crash"))
+        self.assertEqual(exit_ctx.exception.exit_code, 42)
+        self.assertIn("fatal python fixture startup failure", exit_ctx.exception.stderr or "")
+
+    def test_streaming_text_deltas_session_id_and_stderr_callback(self) -> None:
+        stderr_lines: list[str] = []
+        with KianaClient.connect(
+            fixture_options("delta_stream", on_stderr_line=stderr_lines.append)
+        ) as session:
+            self.assertEqual(session.session_id, "py-fixture-session")
+            query = session.query("hello", query_id="q-py-1")
+            chunks = list(query.iter_text_deltas())
+            res = query.result()
+            self.assertEqual("".join(chunks), "Hello, Python!")
+            self.assertEqual(res.query_id, "q-py-1")
+            self.assertEqual(res.duration_ms, 14)
+
+        self.assertTrue(any("project not trusted" in line for line in stderr_lines))
+
+    def test_one_shot_prompt_structured_and_multimodal_blocks(self) -> None:
+        answer = KianaClient.prompt(fixture_options("delta_stream"), "hi")
+        self.assertEqual(answer.text, "Hello, Python!")
+        self.assertIn("project not trusted", answer.diagnostics.stderr)
+
+        structured = KianaClient.prompt_structured(
+            fixture_options("structured"),
+            "return json",
+            schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+        )
+        self.assertEqual(structured.data, {"ok": True, "items": [1, 2]})
+
+        echo = KianaClient.prompt_structured(
+            fixture_options("multimodal_echo"),
+            [
+                TextBlock("inspect image"),
+                ImageBlock.from_bytes("image/png", b"\x89PNG\r\n"),
+            ],
+        )
+        self.assertEqual(echo.data["permission_mode"], "read-only")
+        self.assertEqual(len(echo.data["blocks"]), 2)
+        self.assertEqual(echo.data["blocks"][1]["media_type"], "image/png")
+        self.assertEqual(echo.data["blocks"][1]["data"], "iVBORw0K")
+
+    def test_permission_callback_cancellation_and_custom_host_tool(self) -> None:
+        with KianaClient.connect(
+            fixture_options(
+                "permission_and_tool",
+                on_permission=lambda req, _cancel: PermissionOutcome.deny(
+                    f"blocked {req.tool_name}"
+                ),
+                tool_handlers={
+                    "lookup_env": lambda req, _cancel: ToolCallOutput(
+                        content={"key": req.input["key"], "value": "production"}
+                    )
+                },
+            )
+        ) as session:
+            res = session.prompt_structured("trigger callbacks")
+            self.assertEqual(res.data["permission_behavior"], "deny")
+            self.assertEqual(res.data["permission_tool_use_id"], "tu-perm-1")
+            self.assertEqual(
+                res.data["tool_content"], {"key": "stage", "value": "production"}
+            )
+
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def blocking_handler(_req: object, cancel: threading.Event) -> PermissionOutcome:
+            started.set()
+            if cancel.wait(timeout=3.0):
+                cancelled.set()
+            return PermissionOutcome.allow()
+
+        with KianaClient.connect(
+            fixture_options("permission_cancel", on_permission=blocking_handler)
+        ) as session:
+            q = session.query("cancel me")
+            self.assertTrue(started.wait(timeout=3.0))
+            session.interrupt()
+            self.assertTrue(cancelled.wait(timeout=3.0))
+            self.assertEqual(q.result().result, "cancelled cleanly")
+
+    def test_collect_turn_aggregates_tools_permissions_bash_and_thinking(self) -> None:
+        with KianaClient.connect(fixture_options("turn_summary")) as session:
+            turn = session.run_turn("run tests")
+            self.assertEqual(turn.text, "All green.")
+            self.assertEqual(turn.thinking, "plan ")
+            self.assertEqual(turn.bash_output, "2 passed\n")
+            self.assertEqual(len(turn.tool_calls), 1)
+            self.assertEqual(turn.tool_calls[0].tool_name, "Bash")
+            self.assertTrue(turn.tool_calls[0].completed)
+            self.assertEqual(turn.tool_calls[0].duration_ms, 33.5)
+            self.assertEqual(len(turn.permission_events), 2)
+            self.assertEqual(turn.permission_events[0].kind, "requested")
+            self.assertEqual(turn.permission_events[1].decision, "allow-once")
+
+    def test_initialize_handshake_result_error_classification_and_timeout(self) -> None:
+        with KianaClient.connect(
+            fixture_options(
+                "delta_stream",
+                initialize=InitializeRequest(
+                    protocol_version=VersionRange("1.0", "1.0"),
+                    client_info=ClientInfo(name="py-test", version="0.1.0"),
+                    event_profile="compact",
+                ),
+            )
+        ) as session:
+            assert session.initialize_response is not None
+            self.assertEqual(session.initialize_response.protocol_version, "1.0")
+            self.assertEqual(session.initialize_response.event_profile, "compact")
+
+        with self.assertRaises(KianaUnsupportedProtocolError) as ver_ctx:
+            KianaClient.connect(
+                fixture_options(
+                    "delta_stream",
+                    initialize=InitializeRequest(protocol_version=VersionRange("9.0", "9.1")),
+                )
+            )
+        self.assertEqual(ver_ctx.exception.ci_exit_code, CiExitCode.USAGE_OR_CONFIG_ERROR)
+
+        budget_answer = KianaClient.prompt(fixture_options("error_budget"), "go")
+        with self.assertRaises(KianaBudgetError) as b_ctx:
+            assert_result_ok(budget_answer.result)
+        self.assertEqual(b_ctx.exception.ci_exit_code, CiExitCode.BUDGET_OR_TIMEOUT_EXCEEDED)
+
+        with self.assertRaises(KianaAuthError) as a_ctx:
+            KianaClient.prompt_structured(fixture_options("error_auth"), "go")
+        self.assertEqual(a_ctx.exception.ci_exit_code, CiExitCode.AUTH_ERROR)
+
+        with KianaClient.connect(fixture_options("slow_turn")) as session:
+            q = session.query("wait")
+            with self.assertRaises(KianaTimeoutError) as t_ctx:
+                q.result(timeout=0.05)
+            self.assertEqual(
+                t_ctx.exception.ci_exit_code, CiExitCode.BUDGET_OR_TIMEOUT_EXCEEDED
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

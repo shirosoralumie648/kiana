@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kiana-sdk"
+version = "1.0.0"
+description = "Official pure-stdlib Python SDK for driving the Kiana CLI over stream-json JSONL."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["kiana_sdk*"]
