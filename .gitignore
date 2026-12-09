@@ -30,6 +30,7 @@ __pycache__/
 /docs/plans/**/*.pid
 /docs/plans/logs/*.exit
 /docs/plans/logs/*.final.md
+/docs/plans/logs/three-way-*.md
 /docs/plans/scratch/
 
 # 注释审计生成的中间 CSV 与分片工作单（保留 README 与 reports，生成物不入库）
