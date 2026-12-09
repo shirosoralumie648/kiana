@@ -1,37 +1,40 @@
-import { createRoot } from "react-dom/client";
-import { App } from "./App.tsx";
-import type { DesktopBridge } from "./api/client.ts";
-import { createWorkbenchStore } from "./state/store.ts";
+import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { render } from "solid-js/web";
+import { WorkbenchErrorBoundary } from "./WorkbenchErrorBoundary.tsx";
+import { ThemeProvider } from "./kit/theme/index.ts";
+import { LiveWorkbench } from "./ide/LiveWorkbench.tsx";
+import { CockpitLab } from "./lab/CockpitLab.tsx";
 import "./styles.css";
+import "./kit/kit.css";
 
-type Frame = Parameters<ReturnType<typeof createWorkbenchStore>["applyFrame"]>[0];
-type NativeInvoke = (method: string, args: Readonly<Record<string, unknown>>) => Promise<unknown>;
-type NativeRuntime = {
-  invoke: NativeInvoke;
-  transformCallback(handler: (event: { payload: Frame }) => void): number;
-  unregisterCallback(id: number): void;
-};
+function isLabRoute(): boolean {
+  return new URLSearchParams(window.location.search).get("lab") === "1";
+}
 
-const runtime = (window as Window & { __TAURI_INTERNALS__?: NativeRuntime }).__TAURI_INTERNALS__;
-const store = createWorkbenchStore();
-const bridge: DesktopBridge | undefined = runtime && {
-  invoke: (method, params) => runtime.invoke(method, params),
-};
+function DesktopRoot() {
+  const [inLab, setInLab] = createSignal(isLabRoute());
+  onMount(() => {
+    const sync = () => setInLab(isLabRoute());
+    window.addEventListener("popstate", sync);
+    onCleanup(() => window.removeEventListener("popstate", sync));
+  });
+  function exitLab() {
+    window.history.pushState(null, "", "/");
+    setInLab(false);
+  }
+  return (
+    <Show when={!inLab()} fallback={<CockpitLab onExit={exitLab} />}>
+      <LiveWorkbench />
+    </Show>
+  );
+}
+
 const container = document.getElementById("root");
 if (!container) throw new Error("Desktop root element is missing");
-createRoot(container).render(<App store={store} bridge={bridge} />);
-
-if (runtime) {
-  const callback = runtime.transformCallback(({ payload }) => store.applyFrame(payload));
-  void runtime.invoke("plugin:event|listen", { event: "host://event", target: { kind: "Any" }, handler: callback })
-    .then(eventId => {
-      window.addEventListener("pagehide", () => {
-        void runtime.invoke("plugin:event|unlisten", { event: "host://event", eventId })
-          .catch(() => {}).finally(() => runtime.unregisterCallback(callback));
-      }, { once: true });
-      void runtime.invoke("host_status", {}).catch(() => {});
-    }, () => {
-      runtime.unregisterCallback(callback);
-      store.setDisconnected("event_subscription_unavailable");
-    });
-}
+render(() => (
+  <WorkbenchErrorBoundary>
+    <ThemeProvider persist>
+      <DesktopRoot />
+    </ThemeProvider>
+  </WorkbenchErrorBoundary>
+), container);

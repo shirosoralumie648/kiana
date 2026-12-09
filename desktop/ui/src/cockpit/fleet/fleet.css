@@ -1,0 +1,40 @@
+.fleet-tree {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.fleet-tree :where(ul, li) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+.fleet-tree ul { margin-inline-start: 0.6rem; padding-inline-start: 0.6rem; border-inline-start: 1px solid var(--cockpit-border); }
+.fleet-row {
+  display: flex;
+  align-items: center;
+  min-block-size: 2.25rem;
+  gap: 0.45rem;
+  padding: 0.1rem 0.4rem;
+  border-block-end: 1px solid var(--cockpit-border);
+  white-space: nowrap;
+}
+.fleet-row [data-worktree] { overflow: hidden; text-overflow: ellipsis; max-inline-size: 12rem; }
+.fleet-row button { white-space: nowrap; }
+.fleet-agent-form { position: sticky; inset-inline-start: 0; }
+.fleet-fields, .fleet-fields label, .fleet-node-list, .fleet-node-list li {
+  display: grid;
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+.fleet-fields label { flex: 1 1 8rem; color: var(--cockpit-muted); }
+.fleet-fields :where(input, select, textarea) {
+  min-inline-size: 0;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid var(--cockpit-border);
+  border-radius: 0.35rem;
+  color: var(--cockpit-strong);
+  background: var(--kiana-island-elevated);
+  font: inherit;
+}
+.fleet-fields textarea { resize: vertical; }
+.fleet-fields [data-source] { font-family: ui-monospace, monospace; }
+.fleet-node-list li { border-block-start: 1px solid var(--cockpit-border); padding-block: 0.35rem; }

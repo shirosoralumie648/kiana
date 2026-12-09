@@ -1,54 +1,10 @@
 [[permission]]
-identifier = "allow-focus-use"
-commands.allow = ["focus_use"]
+identifier = "allow-get-daemon-endpoint"
+commands.allow = ["get_daemon_endpoint"]
 
 [[permission]]
-identifier = "allow-inbox-read"
-commands.allow = ["inbox_read"]
-
-[[permission]]
-identifier = "allow-inbox-ack"
-commands.allow = ["inbox_ack"]
-
-[[permission]]
-identifier = "allow-attention-claim"
-commands.allow = ["attention_claim"]
-
-[[permission]]
-identifier = "allow-attention-response"
-commands.allow = ["attention_response"]
-
-[[permission]]
-identifier = "allow-detail-read"
-commands.allow = ["detail_read"]
-
-[[permission]]
-identifier = "allow-approval-decide"
-commands.allow = ["approval_decide"]
-
-[[permission]]
-identifier = "allow-notify-ack"
-commands.allow = ["notify_ack"]
-
-[[permission]]
-identifier = "allow-work-command"
-commands.allow = ["work_command"]
-
-[[permission]]
-identifier = "allow-settings-describe"
-commands.allow = ["settings_describe"]
-
-[[permission]]
-identifier = "allow-settings-apply"
-commands.allow = ["settings_apply"]
-
-[[permission]]
-identifier = "allow-evidence-open"
-commands.allow = ["evidence_open"]
-
-[[permission]]
-identifier = "allow-approval-decide-batch"
-commands.allow = ["approval_decide_batch"]
+identifier = "allow-pick-folder"
+commands.allow = ["pick_folder"]
 
 [[permission]]
 identifier = "allow-host-status"
@@ -63,5 +19,9 @@ identifier = "allow-logs-tail"
 commands.allow = ["logs_tail"]
 
 [[permission]]
-identifier = "allow-schema-get"
-commands.allow = ["schema_get"]
+identifier = "allow-get-sync-status"
+commands.allow = ["get_sync_status"]
+
+[[permission]]
+identifier = "allow-verify-update-package"
+commands.allow = ["verify_update_package"]

@@ -5,25 +5,15 @@ fn main() {
     }
     #[cfg(feature = "tauri-runtime")]
     {
-        // 在 Tauri v2 ACL 层显式注册全部 17 条 IPC 命令，确保 mini 窗口能力清单生效。
+        // Register native IPC commands with the main window capability.
         const COMMANDS: &[&str] = &[
-            "focus_use",
-            "inbox_read",
-            "inbox_ack",
-            "attention_claim",
-            "attention_response",
-            "detail_read",
-            "approval_decide",
-            "notify_ack",
-            "work_command",
-            "settings_describe",
-            "settings_apply",
-            "evidence_open",
-            "approval_decide_batch",
+            "get_daemon_endpoint",
+            "pick_folder",
             "host_status",
             "host_restart",
             "logs_tail",
-            "schema_get",
+            "get_sync_status",
+            "verify_update_package",
         ];
         tauri_build::try_build(
             tauri_build::Attributes::new()

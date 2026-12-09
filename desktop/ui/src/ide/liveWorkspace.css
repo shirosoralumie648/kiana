@@ -1,0 +1,56 @@
+.live-panel-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+}
+.live-panel-controls .wb-select { color: var(--kiana-text-secondary); }
+.live-panel-controls select { max-inline-size: 15rem; }
+.live-file-button > span { flex: 1 1 auto; min-inline-size: 0; }
+.live-git-status { margin-inline-start: auto; color: var(--kiana-text-secondary); }
+.live-file { block-size: 100%; }
+.live-space-editor { display: flex; block-size: 100%; min-block-size: 0; }
+.live-space-editor[hidden] { display: none; }
+.live-space-editor .editor-workspace { min-block-size: 0; }
+.live-file .wb-file-path small { color: var(--kiana-text-secondary); }
+.live-file-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 10px;
+  border-block-end: 1px solid var(--kiana-island-border);
+}
+.live-file-fallback, .live-diff-note textarea {
+  inline-size: 100%;
+  padding: 8px;
+  color: var(--kiana-text-strong);
+  background: var(--kiana-island);
+  border: 1px solid var(--kiana-island-border);
+}
+.live-file-fallback { flex: 1; font: 13px/1.55 var(--kiana-mono-font, monospace); resize: none; }
+.live-diff-group { padding: 7px 10px; }
+.live-diff-group header, .live-diff-file {
+  border-block-end: 1px solid var(--kiana-island-border);
+  overflow-wrap: anywhere;
+}
+.live-diff-group header span, .live-diff-counts { color: var(--kiana-text-secondary); }
+.live-diff-file { margin-block-end: 7px; }
+.live-diff-note { padding: 7px 10px; }
+.live-diff-note textarea { display: block; margin-block: 4px; }
+.live-git-changes h3 { padding-inline: 8px; }
+.live-terminals, .live-terminal-card {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  block-size: 100%;
+}
+.live-terminal-controls { flex: none; padding-inline: 0; }
+.live-terminal-tabs { display: flex; flex-wrap: wrap; gap: 3px; }
+.live-terminal-tabs [role="tab"][aria-selected="true"] { background: var(--kiana-strip-active-bg); }
+.live-terminal-card { flex: 1; }
+.live-terminal-card[hidden] { display: none; }
+.live-terminal-card > [role="status"] { padding: 2px 6px; color: var(--kiana-text-secondary); }
+.live-terminal-card .session-terminal { flex: 1; min-block-size: 0; }
+.live-terminal-card .session-terminal-surface { overflow: hidden; }

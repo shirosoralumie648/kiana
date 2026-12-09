@@ -1,0 +1,51 @@
+.kiana-monaco-merge,
+.kiana-monaco {
+  min-inline-size: 0;
+  min-block-size: 0;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  background: var(--kiana-island);
+}
+
+.kiana-monaco {
+  position: relative;
+  overflow: hidden;
+}
+
+.kiana-monaco-surface,
+.kiana-monaco-merge-fallback {
+  position: absolute;
+  inset: 0;
+}
+
+.kiana-monaco-surface[hidden] { display: none; }
+
+.kiana-monaco-fallback {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  min-block-size: 0;
+  padding: 0.75rem;
+  resize: none;
+  border: 0;
+  background: var(--kiana-island);
+  color: var(--kiana-text-base);
+  font-family: var(--kiana-mono-font, monospace);
+}
+
+.kiana-monaco-merge-heading,
+.kiana-monaco-merge-fallback {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.kiana-monaco-merge-heading {
+  align-items: center;
+  border-block-end: 1px solid var(--kiana-island-border);
+  color: var(--kiana-text-muted);
+  font-size: 0.8rem;
+}
+
+.kiana-monaco-merge-heading > * { padding: 0.35rem 0.55rem; }
+.kiana-monaco-merge-heading button { margin-inline-end: 0.35rem; }
+.kiana-monaco-merge-fallback > :first-child { border-inline-end: 1px solid var(--kiana-island-border); }

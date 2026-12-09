@@ -1,23 +1,35 @@
 {
   "name": "kiana-desktop-ui",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "npm run test:node",
-    "test:node": "node --test tests/*.test.ts"
+    "test": "npm run test:node && npm run test:components",
+    "test:node": "node --test tests/*.test.ts",
+    "test:components": "vitest run",
+    "test:e2e": "playwright test",
+    "check:branding": "node scripts/check-branding.mjs"
   },
   "dependencies": {
-    "react": "19.2.7",
-    "react-dom": "19.2.7"
+    "@kobalte/core": "^0.13.15",
+    "@pierre/diffs": "^1.7.2",
+    "fuzzysort": "^4.0.2",
+    "ghostty-web": "^0.4.0",
+    "marked": "^18.4.0",
+    "monaco-editor": "^0.58.0",
+    "solid-js": "^1.9.20"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.0.0",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
+    "jsdom": "^31.0.1",
+    "tailwindcss": "^4.3.5",
     "typescript": "6.0.3",
     "vite": "8.3.5",
+    "vite-plugin-solid": "^2.11.17",
     "vitest": "4.1.12"
   }
 }

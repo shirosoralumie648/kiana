@@ -10,14 +10,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    commands::{CommandName, WORK_COMMANDS},
-    security::{TAURI_CONFIG, WindowRole, validate_csp},
+    commands::CommandName,
+    security::{TAURI_CONFIG, validate_csp},
 };
 
 const OPERATION_MAP: &str = include_str!("../../../protocol/fixtures/operation_map.json");
 const SCHEMA: &str = include_str!("../../../crates/kiana-host/tests/snapshots/print_schema.json");
 const MAIN_CAPABILITY: &str = include_str!("../capabilities/main.json");
-const MINI_CAPABILITY: &str = include_str!("../capabilities/mini.json");
 const PERMISSIONS_TOML: &str = include_str!("../permissions/commands.toml");
 
 #[derive(Deserialize)]
@@ -31,131 +30,77 @@ struct Capability {
 
 pub fn validate_capabilities() -> Result<(), &'static str> {
     let config: Value = serde_json::from_str(TAURI_CONFIG).map_err(|_| "invalid Tauri config")?;
-    if config.pointer("/app/security/capabilities") != Some(&json!(["main", "mini"])) {
-        return Err("Tauri config must select the main and mini capabilities");
+    if config.pointer("/app/security/capabilities") != Some(&json!(["main"])) {
+        return Err("Tauri config must select the main capability");
     }
     if config.pointer("/bundle/externalBin") != Some(&json!(["binaries/kiana-host"])) {
         return Err("Tauri config must bundle binaries/kiana-host as externalBin");
     }
-    for (label, role, source) in [
-        ("main", WindowRole::Main, MAIN_CAPABILITY),
-        ("mini", WindowRole::Mini, MINI_CAPABILITY),
-    ] {
-        let cap: Capability =
-            serde_json::from_str(source).map_err(|_| "invalid capability JSON")?;
-        let mut expected: Vec<_> = CommandName::ALL
-            .iter()
-            .filter(|&&command| role.allows(command))
-            .map(|command| format!("allow-{}", command.invoke().replace('_', "-")))
-            .collect();
-        expected.push("core:event:allow-listen".into());
-        expected.push("core:event:allow-unlisten".into());
-        let actual: BTreeSet<_> = cap.permissions.iter().collect();
-        if cap.identifier != label
-            || cap.windows != [label]
-            || !cap.local
-            || cap.permissions.len() != actual.len()
-            || actual != expected.iter().collect()
-        {
-            return Err("window capability differs from Rust command policy");
-        }
+    let capability: Capability =
+        serde_json::from_str(MAIN_CAPABILITY).map_err(|_| "invalid capability JSON")?;
+    let expected: BTreeSet<_> = CommandName::ALL
+        .iter()
+        .map(|command| format!("allow-{}", command.invoke().replace('_', "-")))
+        .collect();
+    if capability.identifier != "main"
+        || capability.windows != ["main"]
+        || !capability.local
+        || capability.permissions.len() != expected.len()
+        || capability.permissions.into_iter().collect::<BTreeSet<_>>() != expected
+    {
+        return Err("window capability differs from Rust command policy");
     }
-    for command in CommandName::ALL {
-        let perm = format!(
-            "identifier = \"allow-{}\"",
-            command.invoke().replace('_', "-")
-        );
-        let allow = format!("commands.allow = [\"{}\"]", command.invoke());
-        if !PERMISSIONS_TOML.contains(&perm) || !PERMISSIONS_TOML.contains(&allow) {
-            return Err("permissions/commands.toml missing command declaration");
-        }
+    let declared: BTreeSet<_> = PERMISSIONS_TOML
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("commands.allow = [\"")
+                .and_then(|line| line.strip_suffix("\"]"))
+        })
+        .collect();
+    if declared
+        != CommandName::ALL
+            .iter()
+            .map(|command| command.invoke())
+            .collect()
+    {
+        return Err("permissions/commands.toml differs from Rust command policy");
     }
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Ord, PartialOrd, Eq, PartialEq)]
 struct Operation {
-    tauri_invoke: Option<String>,
+    operation_id: String,
     wire_command: String,
     v1_status: String,
-    command: Option<String>,
-}
-
-const PLAN_EXTENSIONS: [CommandName; 8] = [
-    CommandName::SettingsDescribe,
-    CommandName::SettingsApply,
-    CommandName::EvidenceOpen,
-    CommandName::ApprovalDecideBatch,
-    CommandName::HostStatus,
-    CommandName::HostRestart,
-    CommandName::LogsTail,
-    CommandName::SchemaGet,
-];
-
-fn invoke_map(operations: &[Operation]) -> BTreeSet<(&str, &str)> {
-    operations
-        .iter()
-        .filter(|row| row.v1_status == "in")
-        .filter_map(|row| Some((row.tauri_invoke.as_deref()?, row.wire_command.as_str())))
-        .collect()
 }
 
 pub fn validate_operation_map() -> Result<(), &'static str> {
-    let operations: Vec<Operation> =
+    let schema = serde_json::from_str(SCHEMA).map_err(|_| "invalid bundled host schema")?;
+    validate_schema(&schema)
+}
+
+fn validate_schema(schema: &Value) -> Result<(), &'static str> {
+    let expected: BTreeSet<Operation> =
         serde_json::from_str(OPERATION_MAP).map_err(|_| "invalid operation map")?;
-    let expected = invoke_map(&operations);
-    let declared = CommandName::ALL
-        .iter()
-        .filter(|command| !PLAN_EXTENSIONS.contains(command))
-        .map(|command| command.wire().map(|wire| (command.invoke(), wire)))
-        .collect::<Option<BTreeSet<_>>>()
-        .ok_or("fixture-backed command lacks a wire method")?;
-    if declared != expected {
-        return Err("IPC registry differs from fixture");
-    }
-    validate_schema(&schema_snapshot()?, &expected)
-}
-
-pub fn schema_snapshot() -> Result<Value, &'static str> {
-    serde_json::from_str(SCHEMA).map_err(|_| "invalid bundled host schema")
-}
-
-fn validate_schema(schema: &Value, expected: &BTreeSet<(&str, &str)>) -> Result<(), &'static str> {
-    let operations: Vec<Operation> = serde_json::from_value(schema["operations"].clone())
+    let operations: BTreeSet<Operation> = serde_json::from_value(schema["operations"].clone())
         .map_err(|_| "invalid host schema operations")?;
-    if schema["schema_version"] != SCHEMA_VERSION || &invoke_map(&operations) != expected {
-        return Err("host schema version or IPC mappings differ");
-    }
-    let work_commands: BTreeSet<_> = operations
-        .iter()
-        .filter(|row| row.v1_status == "in" && row.wire_command == "work.command")
-        .map(|row| {
-            row.command
-                .as_deref()
-                .ok_or("host operation lacks work command")
-        })
-        .collect::<Result<_, _>>()?;
-    if work_commands
-        != WORK_COMMANDS
-            .iter()
-            .map(|command| command.as_str())
-            .collect()
-    {
-        return Err("work command allowlist differs from host schema");
+    if schema["schema_version"] != SCHEMA_VERSION || operations != expected {
+        return Err("host schema version or Work protocol operation map differs");
     }
     let methods = schema["methods"]
         .as_array()
         .ok_or("invalid host schema methods")?;
-    if CommandName::ALL
+    if operations
         .iter()
-        .filter_map(|command| command.wire())
-        .any(|wire| {
-            !methods
-                .iter()
-                .any(|method| method["name"] == wire && method["schema"]["kind"] == "method")
+        .filter(|row| row.v1_status == "in")
+        .any(|row| {
+            !methods.iter().any(|method| {
+                method["name"] == row.wire_command && method["schema"]["kind"] == "method"
+            })
         })
     {
-        return Err("IPC registry targets an unregistered host method");
+        return Err("operation targets an unregistered host method");
     }
     Ok(())
 }
@@ -189,9 +134,7 @@ pub fn run(host_bin: Option<&Path>) -> Result<Value, &'static str> {
         }
         let live: Value =
             serde_json::from_slice(&stdout).map_err(|_| "invalid live host schema")?;
-        let operations: Vec<Operation> =
-            serde_json::from_str(OPERATION_MAP).map_err(|_| "invalid operation map")?;
-        validate_schema(&live, &invoke_map(&operations))?;
+        validate_schema(&live)?;
     }
     Ok(json!({
         "ok": true,

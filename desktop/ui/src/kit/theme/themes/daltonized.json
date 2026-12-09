@@ -1,0 +1,40 @@
+{
+  "id": "daltonized",
+  "name": "Color Vision Accessible",
+  "dark": {
+    "palette": {
+      "neutral": "#171B23",
+      "ink": "#E7EAF0",
+      "primary": "#9F9DF8",
+      "accent": "#CCA2E3",
+      "success": "#55B6E8",
+      "warning": "#F1D868",
+      "error": "#F69A64",
+      "info": "#8DC3F5",
+      "diffAdd": "#2D6486",
+      "diffDelete": "#834C2E"
+    },
+    "overrides": {
+      "kiana-pulse-executing": "#9F9DF8",
+      "kiana-pulse-verifying": "#CCA2E3"
+    }
+  },
+  "light": {
+    "palette": {
+      "neutral": "#EEF0F6",
+      "ink": "#191E2D",
+      "primary": "#4E3B9D",
+      "accent": "#6C3C88",
+      "success": "#006086",
+      "warning": "#6C5100",
+      "error": "#924010",
+      "info": "#125287",
+      "diffAdd": "#B4DEF8",
+      "diffDelete": "#FFD3B8"
+    },
+    "overrides": {
+      "kiana-pulse-executing": "#4E3B9D",
+      "kiana-pulse-verifying": "#6C3C88"
+    }
+  }
+}

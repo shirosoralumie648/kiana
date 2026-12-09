@@ -9,7 +9,7 @@ enum Mode {
     Smoke(Option<PathBuf>),
 }
 
-const USAGE: &str = "usage: kiana-desktop-shell [--host-bin PATH] [--session PATH] [--workspace PATH] [--locale LOCALE]\n       kiana-desktop-shell --smoke [--host-bin PATH]";
+const USAGE: &str = "usage: kiana-desktop-shell [--host-bin PATH] [--workspace PATH]\n       kiana-desktop-shell --smoke [--host-bin PATH]";
 
 fn parse_args(args: &[OsString]) -> Result<Mode, &'static str> {
     let mut index = 0;
@@ -17,6 +17,8 @@ fn parse_args(args: &[OsString]) -> Result<Mode, &'static str> {
     let mut options = HostLaunchOptions::default();
     while index < args.len() {
         match args[index].to_str() {
+            #[cfg(target_os = "macos")]
+            Some(arg) if arg.starts_with("-psn_") => index += 1,
             Some("--smoke") => {
                 if smoke {
                     return Err(USAGE);
@@ -31,13 +33,6 @@ fn parse_args(args: &[OsString]) -> Result<Mode, &'static str> {
                 }
                 options.host_bin = Some(PathBuf::from(value));
             }
-            Some("--session") => {
-                let value = next_value(args, &mut index)?;
-                if options.session.is_some() {
-                    return Err(USAGE);
-                }
-                options.session = Some(PathBuf::from(value));
-            }
             Some("--workspace") => {
                 let value = next_value(args, &mut index)?;
                 if options.workspace.is_some() {
@@ -45,19 +40,11 @@ fn parse_args(args: &[OsString]) -> Result<Mode, &'static str> {
                 }
                 options.workspace = Some(PathBuf::from(value));
             }
-            Some("--locale") => {
-                let value = next_value(args, &mut index)?;
-                if options.locale.is_some() {
-                    return Err(USAGE);
-                }
-                let locale = value.into_string().map_err(|_| USAGE)?;
-                options.locale = Some(locale);
-            }
             _ => return Err(USAGE),
         }
     }
     if smoke {
-        if options.session.is_some() || options.workspace.is_some() || options.locale.is_some() {
+        if options.workspace.is_some() {
             return Err(USAGE);
         }
         return Ok(Mode::Smoke(options.host_bin));
@@ -104,11 +91,20 @@ fn main() -> ExitCode {
 #[cfg(feature = "tauri-runtime")]
 fn launch_desktop(options: HostLaunchOptions) -> Result<(), String> {
     use kiana_desktop_shell::{commands::runtime, live_backend::LiveHostBackend};
-    let backend = LiveHostBackend::start(options)?;
+    let backend = LiveHostBackend::start_with_daemon(options)?;
     runtime::run(Box::new(backend)).map_err(|error| error.to_string())
 }
 
 #[cfg(not(feature = "tauri-runtime"))]
 fn launch_desktop(_options: HostLaunchOptions) -> Result<(), String> {
     Err("GUI requires the tauri-runtime feature".into())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn accepts_launch_services_process_serial_number() {
+    assert!(matches!(
+        parse_args(&["-psn_0_1234".into()]),
+        Ok(Mode::Desktop(_))
+    ));
 }

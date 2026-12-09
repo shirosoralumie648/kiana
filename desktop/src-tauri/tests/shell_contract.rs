@@ -1,32 +1,29 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use kiana_desktop_shell::{
-    commands::{Backend, CommandName},
-    security::{CSP, TAURI_CONFIG, WindowRole, allows_external_url, validate_csp},
+    commands::CommandName,
+    security::{CSP, TAURI_CONFIG, validate_csp, validate_window},
     smoke::{validate_capabilities, validate_operation_map},
 };
-use kiana_session_core::work_protocol::{
-    MAX_SAFE_SEQ,
-    commands::ApprovalDecision,
-    errors::{ErrorCode, ProtocolError},
-};
+use kiana_session_core::work_protocol::errors::ErrorCode;
 use serde_json::{Value, json};
 
 #[test]
 fn config_matches_golden_and_grants_only_scoped_ipc() {
     validate_csp(TAURI_CONFIG).unwrap();
     let config: Value = serde_json::from_str(TAURI_CONFIG).unwrap();
-    assert_eq!(
-        config["app"]["security"]["capabilities"],
-        json!(["main", "mini"])
-    );
-    assert!(!CSP.contains("unsafe-inline"));
-    assert!(!CSP.contains("unsafe-eval"));
+    assert_eq!(config["app"]["security"]["capabilities"], json!(["main"]));
+    assert_eq!(CSP.matches("'unsafe-inline'").count(), 1);
+    assert!(CSP.contains("style-src 'self' 'unsafe-inline';"));
+    assert!(CSP.contains("script-src 'self' 'wasm-unsafe-eval';"));
+    assert!(CSP.contains("worker-src 'self' blob:;"));
+    assert!(CSP.contains("http://127.0.0.1:* ws://127.0.0.1:* data:;"));
+    assert!(!CSP.contains("'unsafe-eval'"));
     assert!(
         validate_csp(&TAURI_CONFIG.replace("http://ipc.localhost", "https://example.com")).is_err()
     );
@@ -34,145 +31,46 @@ fn config_matches_golden_and_grants_only_scoped_ipc() {
 }
 
 #[test]
-fn operation_map_matches_registry_and_wire_envelope() {
-    validate_operation_map().unwrap();
-    let args = json!({"work_uid": "w-1", "command": "run.pause", "payload": {},
-        "idempotency_key": "key-1"});
-    let command = CommandName::WorkCommand
-        .decode(WindowRole::Main, args.clone())
-        .unwrap();
-    let frame = command.wire_json(WindowRole::Main, "c-1").unwrap().unwrap();
-    assert!(frame.ends_with('\n'));
-    assert_eq!(frame.lines().count(), 1);
-    let wire: Value = serde_json::from_str(&frame).unwrap();
-    assert_eq!(wire["v"], 1);
-    assert_eq!(wire["schema_version"], 3);
-    assert_eq!(wire["kind"], "command");
-    assert_eq!(wire["method"], "work.command");
-    assert_eq!(wire["id"], "c-1");
-    assert_eq!(wire["params"]["command"], "run.pause");
-    assert_eq!(wire["params"]["idempotency_key"], "key-1");
-
-    let mut injected = args.clone();
-    let extra = ["operation", "id"].join("_");
-    injected[&extra] = json!("pause");
-    assert!(wire["params"].get(&extra).is_none());
+fn native_ipc_is_limited_to_the_live_workbench() {
     assert_eq!(
-        CommandName::WorkCommand
-            .decode(WindowRole::Main, injected)
+        CommandName::ALL
+            .iter()
+            .map(|command| command.invoke())
+            .collect::<Vec<_>>(),
+        [
+            "host_status",
+            "host_restart",
+            "logs_tail",
+            "get_sync_status",
+            "verify_update_package",
+            "get_daemon_endpoint",
+            "pick_folder",
+        ]
+    );
+    assert_eq!(validate_window("main"), Ok(()));
+    for label in ["mini", "unknown"] {
+        assert_eq!(validate_window(label), Err(ErrorCode::CapabilityDenied));
+    }
+    assert!(CommandName::HostStatus.decode(json!({})).is_ok());
+    assert!(
+        CommandName::HostStatus
+            .decode(json!({"refresh": true}))
+            .is_ok()
+    );
+    assert!(CommandName::LogsTail.decode(json!({"limit": 25})).is_ok());
+    assert_eq!(
+        CommandName::LogsTail
+            .decode(json!({"limit": 25, "path": "foo"}))
             .unwrap_err(),
         ErrorCode::InvalidParams
     );
-
-    let mut injected = args.clone();
-    injected["payload"][&extra] = json!("pause");
-    let command = CommandName::WorkCommand
-        .decode(WindowRole::Main, injected)
-        .unwrap();
     assert_eq!(
-        command.wire_json(WindowRole::Main, "c-1"),
-        Err(ErrorCode::InvalidParams)
-    );
-
-    for (disallowed, expected) in [
-        ("context.expand", ErrorCode::CapabilityDenied),
-        ("work.verify", ErrorCode::DeprecatedMethod),
-        ("unknown", ErrorCode::MethodNotFound),
-        ("pause", ErrorCode::MethodNotFound),
-    ] {
-        let mut input = args.clone();
-        input["command"] = json!(disallowed);
-        let result = CommandName::WorkCommand
-            .decode(WindowRole::Main, input)
-            .and_then(|call| call.wire_json(WindowRole::Main, "c-1"));
-        assert_eq!(result, Err(expected), "{disallowed}");
-    }
-    let mut missing_work = args;
-    missing_work["work_uid"] = json!(" ");
-    let command = CommandName::WorkCommand
-        .decode(WindowRole::Main, missing_work)
-        .unwrap();
-    assert_eq!(
-        command.wire_json(WindowRole::Main, "c-1"),
-        Err(ErrorCode::InvalidParams)
-    );
-}
-
-#[test]
-fn mini_grants_only_open_view_reads() {
-    assert_eq!(
-        WindowRole::from_label("unknown"),
-        Err(ErrorCode::CapabilityDenied)
-    );
-    for &name in CommandName::ALL {
-        if name != CommandName::DetailRead {
-            assert_eq!(
-                name.decode(WindowRole::Mini, json!({})).unwrap_err(),
-                ErrorCode::CapabilityDenied,
-                "{}",
-                name.invoke()
-            );
-        }
-    }
-    let open = CommandName::DetailRead
-        .decode(
-            WindowRole::Mini,
-            json!({"kind": "return_view", "id": "work-1"}),
-        )
-        .unwrap();
-    assert!(open.wire_json(WindowRole::Mini, "c-1").unwrap().is_some());
-    let approval = CommandName::DetailRead
-        .decode(
-            WindowRole::Mini,
-            json!({"kind": "approval", "id": "approval-1"}),
-        )
-        .unwrap();
-    assert_eq!(
-        approval.wire_json(WindowRole::Mini, "c-1"),
-        Err(ErrorCode::CapabilityDenied)
-    );
-}
-
-#[test]
-fn only_deny_is_valid_for_batches_and_sequences_are_checked() {
-    let frame = |decision| {
-        let args = json!({"items": [{"approval_id": "a-1", "decision_seq": 0}],
-            "reason": "user declined", "decision": decision});
-        CommandName::ApprovalDecideBatch
-            .decode(WindowRole::Main, args)
-            .and_then(|call| call.wire_json(WindowRole::Main, "c-1"))
-    };
-    let wire: Value =
-        serde_json::from_str(&frame(ApprovalDecision::Deny).unwrap().unwrap()).unwrap();
-    assert_eq!(wire["method"], "approval.decide_batch");
-    assert_eq!(
-        wire["params"]["items"][0],
-        json!({"approval_id": "a-1", "decision_seq": 0})
-    );
-    assert!(wire["params"].get("decision").is_none());
-    for decision in [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways] {
-        assert_eq!(frame(decision), Err(ErrorCode::InvalidParams));
-    }
-    let nested_decision = json!({
-        "items": [{"approval_id": "a-1", "decision_seq": 0, "decision": ApprovalDecision::AllowAlways}],
-        "reason": "user declined",
-    });
-    assert_eq!(
-        CommandName::ApprovalDecideBatch
-            .decode(WindowRole::Main, nested_decision)
+        CommandName::GetDaemonEndpoint
+            .decode(json!({"token": "override"}))
             .unwrap_err(),
-        ErrorCode::InvalidParams,
+        ErrorCode::InvalidParams
     );
-    for args in [
-        json!({"approval_id": "", "decision_seq": 0, "decision": ApprovalDecision::Deny}),
-        json!({"approval_id": "a-1", "decision_seq": MAX_SAFE_SEQ + 1, "decision": ApprovalDecision::Deny}),
-        json!({"approval_id": "a-1", "decision": ApprovalDecision::Deny}),
-    ] {
-        let result = CommandName::ApprovalDecide
-            .decode(WindowRole::Main, args)
-            .and_then(|call| call.wire_json(WindowRole::Main, "c-1"));
-        assert_eq!(result, Err(ErrorCode::InvalidParams));
-    }
+    validate_operation_map().unwrap();
 }
 
 struct Sandbox(PathBuf);
@@ -201,80 +99,6 @@ impl Drop for Sandbox {
     }
 }
 
-struct EvidenceBackend {
-    root: PathBuf,
-    opened: AtomicUsize,
-}
-
-impl Backend for EvidenceBackend {
-    fn resolve_evidence(&self, id: &str) -> Result<(PathBuf, PathBuf), ProtocolError> {
-        Ok((self.root.clone(), PathBuf::from(id)))
-    }
-
-    fn open_evidence(&self, path: &Path) -> Result<(), ProtocolError> {
-        assert_eq!(path, self.root.join("ok.txt").canonicalize().unwrap());
-        self.opened.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-}
-
-#[test]
-fn evidence_dispatch_checks_the_jail_before_opening() {
-    let sandbox = Sandbox::new();
-    let root = sandbox.0.join("workspace");
-    fs::create_dir(&root).unwrap();
-    fs::write(root.join("ok.txt"), "ok").unwrap();
-    let outside = sandbox.0.join("outside.txt");
-    fs::write(&outside, "outside").unwrap();
-    let backend = EvidenceBackend {
-        root,
-        opened: AtomicUsize::new(0),
-    };
-
-    let open = |id: &str| {
-        CommandName::EvidenceOpen
-            .decode(WindowRole::Main, json!({"evidence_id": id}))
-            .unwrap()
-            .dispatch(WindowRole::Main, "c-1", &backend)
-    };
-
-    assert_eq!(
-        open("../outside.txt").unwrap_err().code,
-        ErrorCode::InvalidParams
-    );
-    assert_eq!(
-        open(outside.to_str().unwrap()).unwrap_err().code,
-        ErrorCode::InvalidParams
-    );
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&outside, backend.root.join("escape.txt")).unwrap();
-        assert_eq!(
-            open("escape.txt").unwrap_err().code,
-            ErrorCode::CapabilityDenied
-        );
-    }
-    assert_eq!(backend.opened.load(Ordering::Relaxed), 0);
-    assert_eq!(open("ok.txt").unwrap(), json!({"opened": true}));
-    assert_eq!(backend.opened.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn only_http_and_https_are_external_urls() {
-    for url in [
-        "file:///tmp/evidence",
-        "javascript:alert(1)",
-        "data:text/plain,test",
-        "https://",
-        "https:///example.com",
-        "https://example.com\n",
-    ] {
-        assert!(!allows_external_url(url), "{url:?}");
-    }
-    assert!(allows_external_url("https://example.com/work?id=1"));
-    assert!(allows_external_url("http://example.com"));
-}
-
 #[test]
 fn smoke_binary_runs_headless_and_emits_deterministic_json() {
     let bin = env!("CARGO_BIN_EXE_kiana-desktop-shell");
@@ -301,4 +125,56 @@ fn smoke_binary_runs_headless_and_emits_deterministic_json() {
     assert!(!output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ok"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn stages_the_binary_for_the_requested_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Sandbox::new();
+    let scripts = dir.0.join("desktop/scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    let script = scripts.join("stage-host-sidecar.sh");
+    fs::write(&script, include_str!("../../scripts/stage-host-sidecar.sh")).unwrap();
+    let cargo = dir.0.join("cargo");
+    fs::write(
+        &cargo,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+  build)
+    test "$*" = "build --locked --target fixture-windows -p kiana-host --release"
+    mkdir -p build/fixture-windows/release
+    echo fixture > build/fixture-windows/release/kiana-host.exe
+    ;;
+  metadata) cat metadata.json ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        dir.0.join("metadata.json"),
+        kiana_json::js_object::stringify(&json!({"target_directory":dir.0.join("build")})),
+    )
+    .unwrap();
+    let paths = std::iter::once(dir.0.clone())
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))
+        .collect::<Vec<_>>();
+    let result = Command::new("bash")
+        .arg(script)
+        .args(["release", "fixture-windows"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read(
+            dir.0
+                .join("desktop/src-tauri/binaries/kiana-host-fixture-windows.exe")
+        )
+        .unwrap(),
+        b"fixture\n"
+    );
 }

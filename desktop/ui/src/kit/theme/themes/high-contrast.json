@@ -1,0 +1,38 @@
+{
+  "id": "high-contrast",
+  "name": "High Contrast",
+  "dark": {
+    "palette": {
+      "neutral": "#000000",
+      "ink": "#FFFFFF",
+      "primary": "#8DC4FF",
+      "accent": "#E3AEFF",
+      "success": "#8CFFB2",
+      "warning": "#FFD86C",
+      "error": "#FF9696",
+      "info": "#9EE7FF"
+    },
+    "overrides": {
+      "kiana-island-border": "#B3B3B3",
+      "kiana-text-muted": "#D5D5D5",
+      "kiana-text-subtle": "#C2C2C2"
+    }
+  },
+  "light": {
+    "palette": {
+      "neutral": "#EEEEEE",
+      "ink": "#000000",
+      "primary": "#003B9D",
+      "accent": "#690092",
+      "success": "#004522",
+      "warning": "#643400",
+      "error": "#970013",
+      "info": "#004068"
+    },
+    "overrides": {
+      "kiana-island-border": "#383838",
+      "kiana-text-muted": "#282828",
+      "kiana-text-subtle": "#404040"
+    }
+  }
+}

@@ -6,6 +6,7 @@ export type MessageKey = keyof typeof en;
 type ParamValue = string | number | boolean;
 type Params = Readonly<Record<string, ParamValue>>;
 type PositionalParams = readonly (ParamValue | null | undefined)[];
+export type Translator = (key: string, args?: PositionalParams) => string;
 
 const catalogs = { en, "zh-CN": zh } satisfies Record<Locale, Record<MessageKey, string>>;
 

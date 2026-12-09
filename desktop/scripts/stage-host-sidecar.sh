@@ -18,7 +18,7 @@ case "${PROFILE}" in
     ;;
 esac
 
-CARGO_ARGS=(build --locked -p kiana-host)
+CARGO_ARGS=(build --locked --target "${TARGET_TRIPLE}" -p kiana-host)
 if [[ "${PROFILE}" == "release" ]]; then
   CARGO_ARGS+=(--release)
 fi
@@ -34,7 +34,7 @@ if [[ "${TARGET_TRIPLE}" == *windows* ]]; then
   EXT=".exe"
 fi
 
-SRC_BIN="${TARGET_DIR}/${PROFILE}/kiana-host${EXT}"
+SRC_BIN="${TARGET_DIR}/${TARGET_TRIPLE}/${PROFILE}/kiana-host${EXT}"
 if [[ ! -f "${SRC_BIN}" ]]; then
   echo "error: built kiana-host not found at ${SRC_BIN}" >&2
   exit 1
