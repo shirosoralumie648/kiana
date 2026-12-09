@@ -80,7 +80,8 @@ export function createLiveWorkspace(options: LiveWorkspaceOptions) {
   }
 
   const props = { client: options.client, spaceId, connected: options.connected, revision, t: options.t };
-  const projectPanel = <LiveFileTree {...props} activeFile={activeFile} openFile={openFile} />;
+  const projectPanel = <LiveFileTree {...props} activeFile={activeFile} openFile={openFile}
+    writable={() => options.space()?.trusted === true} />;
   const filePanel = <For each={[...visited().keys()]}>{id => {
     const space = createMemo(() => visited().get(id)!);
     const request = createMemo(() => requests().get(id));

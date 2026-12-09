@@ -1,10 +1,11 @@
 /** Provides desktop host diagnostics, update verification, and maintenance actions. */
 
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import type { DiagnosticBundlePreview, KianaDaemonClient } from "../api/kianaClient.ts";
 import { getHostLogs, getHostStatus, getSyncStatus, restartHost } from "../api/native.ts";
 import type { HostStatus } from "../api/native.ts";
 import type { SyncStatus } from "../api/syncStatus.ts";
-import { readUpdatePackage, verifyUpdatePackage } from "../api/updateVerification.ts";
+import { verifyUpdatePackage } from "../api/updateVerification.ts";
 import type { VerifiedUpdate } from "../api/updateVerification.ts";
 import { Button, Dialog } from "../kit/index.ts";
 import type { Translator } from "../i18n/index.ts";
@@ -46,20 +47,75 @@ function SyncSummary(props: { status: SyncStatus; t: Translator }) {
   </section>;
 }
 
+function Diagnostics(props: { client: HostMaintenanceProps["client"]; t: Translator }) {
+  const [preview, setPreview] = createSignal<DiagnosticBundlePreview>();
+  const [pending, setPending] = createSignal(false);
+  const [status, setStatus] = createSignal<"downloaded" | "failed">();
+  let mounted = true;
+  onCleanup(() => { mounted = false; });
+
+  async function load(action: "preview" | "export") {
+    if (pending()) return;
+    setPending(true);
+    setStatus(undefined);
+    try {
+      if (action === "preview") {
+        const result = await props.client.previewDiagnosticBundle();
+        if (mounted) setPreview(result);
+      } else {
+        const archive = await props.client.exportDiagnosticBundle();
+        if (!mounted) return;
+        const url = URL.createObjectURL(archive);
+        try {
+          const anchor = document.createElement("a");
+          anchor.href = url;
+          anchor.download = "kiana-diagnostics.zip";
+          anchor.click();
+          setStatus("downloaded");
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+      }
+    } catch {
+      if (mounted) setStatus("failed");
+    } finally {
+      if (mounted) setPending(false);
+    }
+  }
+
+  const t = props.t;
+  return <section aria-label={t("ide.maintenance.diagnostics")}>
+    <h3>{t("ide.maintenance.diagnostics")}</h3>
+    <div class="live-maintenance-actions">
+      <Button type="button" variant="secondary" disabled={pending()} onClick={() => void load("preview")}>{t("ide.maintenance.bundle_preview")}</Button>
+      <Button type="button" variant="secondary" disabled={pending()} onClick={() => void load("export")}>{t("ide.maintenance.bundle_export")}</Button>
+    </div>
+    <Show when={preview()}>{result => <>
+      <p role="status">{t("ide.maintenance.bundle_redactions", [result().redaction.total])}</p>
+      <Show when={result().redaction.log?.omitted}><p>{t("ide.maintenance.bundle_logs_omitted")}</p></Show>
+      <ul><For each={result().entries}>{entry => <li><code>{entry}</code></li>}</For></ul>
+    </>}</Show>
+    <Show when={status() === "downloaded"}><p role="status">{t("ide.maintenance.bundle_downloaded")}</p></Show>
+    <Show when={status() === "failed"}><p role="alert">{t("ide.maintenance.bundle_failed")}</p></Show>
+  </section>;
+}
+
 /** Renders the workbench maintenance panel and its host commands. */
-export function HostMaintenance(props: {
+interface HostMaintenanceProps {
+  client: Pick<KianaDaemonClient, "previewDiagnosticBundle" | "exportDiagnosticBundle">;
   t: Translator;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onRestart: (restart: typeof restartHost) => Promise<HostStatus>;
-}) {
+}
+
+export function HostMaintenance(props: HostMaintenanceProps) {
   const [host, setHost] = createSignal<HostStatus>();
   const [logs, setLogs] = createSignal<Awaited<ReturnType<typeof getHostLogs>>>();
   const [sync, setSync] = createSignal<SyncStatus>();
   const [loading, setLoading] = createSignal(false);
   const [restarting, setRestarting] = createSignal(false);
   const [restartFailed, setRestartFailed] = createSignal(false);
-  const [file, setFile] = createSignal<File>();
   const [verifying, setVerifying] = createSignal(false);
   const [verified, setVerified] = createSignal<VerifiedUpdate>();
   const [updateError, setUpdateError] = createSignal<string>();
@@ -99,16 +155,12 @@ export function HostMaintenance(props: {
   }
 
   async function verify() {
-    const selected = file();
-    if (!selected || verifying()) return;
+    if (verifying()) return;
     setVerifying(true);
     setVerified(undefined);
     setUpdateError(undefined);
     try {
-      const candidate = await readUpdatePackage(selected).catch(() => {
-        throw { message_key: "update_verification.invalid_artifact" };
-      });
-      const result = await verifyUpdatePackage(candidate);
+      const result = await verifyUpdatePackage();
       if (alive) setVerified(result);
     } catch (error) {
       if (alive) setUpdateError((error as { message_key: string }).message_key);
@@ -153,15 +205,13 @@ export function HostMaintenance(props: {
         t(loading() ? "ide.maintenance.loading" : "sync_status.health.unavailable")}</p></section>}>
         {value => <SyncSummary status={value()} t={t} />}
       </Show>
+      <Diagnostics client={props.client} t={t} />
       <section aria-label={t("ide.maintenance.update_title")}>
         <h3>{t("ide.maintenance.update_title")}</h3>
-        <form onSubmit={event => { event.preventDefault(); void verify(); }}>
-          <label>{t("ide.maintenance.package")}<input type="file" accept=".json,application/json" disabled={verifying()}
-            onChange={event => { setFile(event.currentTarget.files?.[0]); setVerified(undefined); setUpdateError(undefined); }} /></label>
-          <Button type="submit" variant="primary" disabled={!file() || verifying()}>
-            {t(verifying() ? "ide.maintenance.verifying" : "ide.maintenance.verify")}
-          </Button>
-        </form>
+        <p>{t("ide.maintenance.package")}</p>
+        <Button type="button" variant="primary" disabled={verifying()} onClick={() => void verify()}>
+          {t(verifying() ? "ide.maintenance.verifying" : "ide.maintenance.verify")}
+        </Button>
         <Show when={updateError()}>{key => <p role="alert">{t(key())}</p>}</Show>
         <Show when={verified()}>{update => <p role="status">{t("ide.maintenance.verified", [
           update().version, update().component, update().target_triple, update().key_id,

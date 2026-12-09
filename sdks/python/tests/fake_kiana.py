@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from typing import Any
 
 
@@ -82,6 +83,8 @@ def main() -> int:
     )
 
     last_failed = False
+    turn_count = 0
+    delayed_interrupt_ack = None
 
     def next_msg() -> dict[str, Any] | None:
         line = sys.stdin.readline()
@@ -156,6 +159,10 @@ def main() -> int:
 
         if msg.get("type") != "user":
             continue
+        turn_count += 1
+        if delayed_interrupt_ack is not None:
+            send(delayed_interrupt_ack)
+            delayed_interrupt_ack = None
 
         if mode == "delta_stream":
             sys.stderr.write("warning: project not trusted\n")
@@ -333,6 +340,27 @@ def main() -> int:
                     exit_code=3,
                 )
             )
+        elif mode == "stderr_long_line":
+            sys.stderr.buffer.write(b"x" * (128 * 1024) + b"\r\nafter\r\ntail")
+            sys.stderr.buffer.flush()
+            send(ok_result("logged"))
+        elif mode in ("delayed_interrupt", "stalled_interrupt") and turn_count == 1:
+            send({"type": "text_delta", "delta": "started"})
+            interrupt = next_msg()
+            assert interrupt is not None and interrupt["request"]["subtype"] == "interrupt"
+            ack = {
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": interrupt["request_id"]},
+            }
+            if mode == "delayed_interrupt":
+                time.sleep(0.07)
+                send({"type": "text_delta", "delta": "stale delta"})
+                send(ok_result("abandoned result"))
+                delayed_interrupt_ack = ack
+            else:
+                send(ack)
+        elif mode in ("delayed_interrupt", "stalled_interrupt"):
+            send(ok_result(f"Turn {turn_count}", query_id=msg.get("query_id")))
         elif mode == "slow_turn":
             intr = next_msg()
             if intr and intr.get("type") == "control_request":

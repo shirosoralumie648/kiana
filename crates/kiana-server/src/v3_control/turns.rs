@@ -11,8 +11,9 @@ use kiana_session::agent_session::{
     AgentSession, AgentSessionError, AgentSessionEvent, AgentSessionUnsubscribe, PromptOptions,
 };
 use kiana_session_core::work_protocol::{
-    commands::{PromptAccepted, PromptAttachment, SessionPrompt},
-    errors::ErrorCode,
+    commands::{PromptAccepted, PromptAttachment, SessionCompacted, SessionPrompt},
+    errors::{ErrorCode, ProtocolError},
+    partitions::HandoffPacket,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -29,6 +30,7 @@ pub(super) struct LiveTurns {
     active: Arc<Mutex<Option<ActiveTurn>>>,
 }
 
+#[derive(Clone)]
 struct ActiveTurn {
     id: String,
     session_id: String,
@@ -43,37 +45,50 @@ impl Drop for Reservation {
     }
 }
 
+pub(super) enum PromptBuiltin<'a> {
+    Compact(Option<&'a str>),
+    Handoff(Option<&'a str>),
+}
+
+impl<'a> PromptBuiltin<'a> {
+    pub(super) fn parse(text: &'a str) -> Option<Self> {
+        let text = text.trim();
+        let (command, tail) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let tail = Some(tail.trim()).filter(|tail| !tail.is_empty());
+        match command {
+            "/compact" => Some(Self::Compact(tail)),
+            "/handoff" => Some(Self::Handoff(tail)),
+            _ => None,
+        }
+    }
+}
+
 impl LiveTurns {
     pub(super) fn prompt(
         &self,
         session: AgentSession,
         prompt: SessionPrompt,
+        handoff: Option<HandoffPacket>,
         context: &RequestContext<'_>,
         fanout: &Arc<Fanout>,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> ProtocolResult<Mutation<Value>> {
+        let builtin = PromptBuiltin::parse(&prompt.text).is_some();
+        if builtin && !prompt.attachments.is_empty() {
+            return Err(wire_error(ErrorCode::InvalidParams));
+        }
         let images = prompt_images(prompt.attachments)?;
         if images.is_none() && prompt.text.trim().is_empty() {
             return Err(wire_error(ErrorCode::InvalidParams));
         }
         check_cancelled(context.cancellation)?;
         check_cancelled(&self.shutdown)?;
-        let turn = ActiveTurn {
-            id: context.trace_id.into(),
-            session_id: session.session_id(),
-            cancel: self.shutdown.child_token(),
-        };
-        let turn_id = turn.id.clone();
-        let session_id = turn.session_id.clone();
-        let cancel = turn.cancel.clone();
-        {
-            let mut active = crate::lock_unpoisoned(&self.active);
-            if active.is_some() || !session.is_idle() {
-                return Err(wire_error(ErrorCode::SessionBusy));
-            }
-            *active = Some(turn);
-        }
-        let reservation = Reservation(Arc::clone(&self.active));
+        let (turn, reservation) = self.reserve(&session, context.trace_id)?;
+        let ActiveTurn {
+            id: turn_id,
+            session_id,
+            cancel,
+        } = turn;
         let accepted_seq = fanout.publish(
             session_fact(
                 "run.accepted",
@@ -97,23 +112,69 @@ impl LiveTurns {
                 source: Some(InputSource::Rpc),
                 ..Default::default()
             };
-            if let Err(error) = drive_prompt(&session, prompt.text, options, &cancel).await {
-                let failure = json!({"session_id": session_id, "turn_id": turn_id,
-                    "accepted_seq": accepted_seq, "error": {"code": failure_code(&error)}});
-                if let Err(publish_error) = fanout.publish(
-                    session_fact("run.failed", failure),
-                    "srv",
-                    &turn_id,
-                    clock.now_ms(),
-                ) {
-                    crate::logging::stderr_line(format_args!(
-                        "v3 run.failed: {}",
-                        publish_error.code
-                    ));
+            let outcome = match drive_turn(&session, prompt.text, options, handoff, &cancel).await {
+                Ok(Some(result)) => Some(("run.finished", json!({"result": result}))),
+                Ok(None) => None,
+                Err(code) => Some(("run.failed", json!({"error": {"code": code}}))),
+            };
+            let publish = |kind, mut payload: Value| {
+                payload["session_id"] = json!(session_id);
+                payload["turn_id"] = json!(turn_id);
+                payload["accepted_seq"] = json!(accepted_seq);
+                if let Err(error) =
+                    fanout.publish(session_fact(kind, payload), "srv", &turn_id, clock.now_ms())
+                {
+                    crate::logging::stderr_line(format_args!("v3 {kind}: {}", error.code));
                 }
+            };
+            if let Some((kind, payload)) = outcome {
+                publish(kind, payload);
+            }
+            if builtin {
+                publish("run.settled", json!({"aborted": cancel.is_cancelled()}));
             }
         });
         Ok(Mutation::unchanged(accepted))
+    }
+
+    pub(super) async fn compact(
+        &self,
+        session: AgentSession,
+        custom_instructions: Option<String>,
+        context: &RequestContext<'_>,
+    ) -> ProtocolResult<Mutation<Value>> {
+        check_cancelled(context.cancellation)?;
+        check_cancelled(&self.shutdown)?;
+        let (turn, _reservation) = self.reserve(&session, context.trace_id)?;
+        let compact = drive_compact(&session, custom_instructions, &turn.cancel);
+        tokio::pin!(compact);
+        let result = tokio::select! {
+            result = &mut compact => result,
+            () = context.cancellation.cancelled() => {
+                turn.cancel.cancel();
+                compact.await
+            }
+        };
+        let result = result.map_err(compaction_error)?;
+        Ok(Mutation::unchanged(value(result)?))
+    }
+
+    fn reserve(
+        &self,
+        session: &AgentSession,
+        id: &str,
+    ) -> ProtocolResult<(ActiveTurn, Reservation)> {
+        let mut active = crate::lock_unpoisoned(&self.active);
+        if active.is_some() || !session.is_idle() {
+            return Err(wire_error(ErrorCode::SessionBusy));
+        }
+        let turn = ActiveTurn {
+            id: id.into(),
+            session_id: session.session_id(),
+            cancel: self.shutdown.child_token(),
+        };
+        *active = Some(turn.clone());
+        Ok((turn, Reservation(Arc::clone(&self.active))))
     }
 
     pub(super) fn interrupt(
@@ -150,6 +211,80 @@ struct Listener(AgentSessionUnsubscribe);
 impl Drop for Listener {
     fn drop(&mut self) {
         (self.0)();
+    }
+}
+
+async fn drive_turn(
+    session: &AgentSession,
+    text: String,
+    options: PromptOptions,
+    handoff: Option<HandoffPacket>,
+    cancel: &CancellationToken,
+) -> Result<Option<Value>, &'static str> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    match PromptBuiltin::parse(&text) {
+        Some(PromptBuiltin::Compact(instructions)) => {
+            let result = drive_compact(session, instructions.map(str::to_owned), cancel)
+                .await
+                .map_err(|error| compaction_failure(&error))?;
+            value(result).map(Some).map_err(|_| "compaction_failed")
+        }
+        Some(PromptBuiltin::Handoff(_)) => handoff
+            .map(|handoff| json!({"handoff": handoff}))
+            .map(Some)
+            .ok_or("handoff_incomplete"),
+        None => drive_prompt(session, text, options, cancel)
+            .await
+            .map(|()| None)
+            .map_err(|error| failure_code(&error)),
+    }
+}
+
+async fn drive_compact(
+    session: &AgentSession,
+    instructions: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<SessionCompacted, AgentSessionError> {
+    if cancel.is_cancelled() {
+        return Err(AgentSessionError::CompactionCancelled);
+    }
+    let compact = session.compact(instructions);
+    tokio::pin!(compact);
+    let result = tokio::select! {
+        biased;
+        result = &mut compact => result,
+        () = cancel.cancelled() => {
+            session.abort_compaction();
+            compact.await
+        }
+    }?;
+    Ok(SessionCompacted {
+        summary: result.summary,
+        tokens_before: result.tokens_before,
+        estimated_tokens_after: result.estimated_tokens_after,
+    })
+}
+
+fn compaction_error(error: AgentSessionError) -> ProtocolError {
+    let code = match error {
+        AgentSessionError::NothingToCompact | AgentSessionError::AlreadyCompacted => {
+            ErrorCode::Conflict
+        }
+        AgentSessionError::CompactionInProgress => ErrorCode::SessionBusy,
+        _ => ErrorCode::Invalid,
+    };
+    ProtocolError::with_data(code, json!({"reason": compaction_failure(&error)}))
+}
+
+fn compaction_failure(error: &AgentSessionError) -> &'static str {
+    match error {
+        AgentSessionError::NothingToCompact => "nothing_to_compact",
+        AgentSessionError::AlreadyCompacted => "already_compacted",
+        AgentSessionError::CompactionCancelled => "compaction_cancelled",
+        AgentSessionError::CompactionFailed { .. } => "compaction_failed",
+        _ => failure_code(error),
     }
 }
 

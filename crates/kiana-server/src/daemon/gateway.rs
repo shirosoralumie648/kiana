@@ -1,6 +1,8 @@
 //! Adapts HTTP, SSE, and WebSocket connections to the v3 control dispatcher.
 
 use std::collections::HashMap;
+use std::io;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,7 +21,12 @@ use crate::v3_control::{Connection, LiveAdapter, V3Dispatcher};
 use crate::v3_control::{dispatcher::error_frame, traits::wire_error};
 
 use super::control::ControlClock;
-use super::transport::{LocalHttp, SpaceSessionFactory, cockpit::Cockpit, tool_paths};
+use super::transport::{
+    IdeError, LocalHttp, SpaceSessionFactory,
+    cockpit::Cockpit,
+    fleet_api::{self, FleetApi, FleetRequest},
+    tool_paths,
+};
 use super::ui_bridge::HttpExtensionUiContext;
 use super::work_http::{WorkRequest, space_session_unavailable};
 
@@ -43,12 +50,18 @@ struct ControlRequest {
     input: ControlInput,
     client: Arc<Connection>,
     cancel: CancellationToken,
-    response: oneshot::Sender<Value>,
+    response: oneshot::Sender<ControlOutput>,
 }
 
 enum ControlInput {
     Rpc(Value),
     Work(WorkRequest),
+    Fleet(FleetRequest),
+}
+
+enum ControlOutput {
+    Frame(Value),
+    Fleet(Result<Value, IdeError>),
 }
 
 impl ControlGateway {
@@ -100,9 +113,10 @@ impl ControlGateway {
         session: AgentSession,
         feed: EventFeed,
         local: Arc<LocalHttp>,
+        initial_root: &Path,
         open: Option<SpaceSessionFactory>,
         shutdown: CancellationToken,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel(MAX_QUEUED_REQUESTS);
         let initial = LocalSession::new(
             session,
@@ -110,8 +124,9 @@ impl ControlGateway {
             Arc::clone(&clock),
             feed.clone(),
             Arc::clone(&local),
+            initial_root,
             &shutdown,
-        );
+        )?;
         tokio::task::spawn_local(async move {
             tokio::select! {
                 biased;
@@ -129,7 +144,7 @@ impl ControlGateway {
             };
             dispatch_local(Dispatch::Local(Box::new(sessions)), receiver, shutdown).await;
         });
-        Self(sender)
+        Ok(Self(sender))
     }
 
     pub(super) async fn dispatch(
@@ -138,7 +153,10 @@ impl ControlGateway {
         frame: Value,
         cancel: CancellationToken,
     ) -> Option<Value> {
-        self.send(client, ControlInput::Rpc(frame), cancel).await
+        match self.send(client, ControlInput::Rpc(frame), cancel).await? {
+            ControlOutput::Frame(frame) => Some(frame),
+            ControlOutput::Fleet(_) => None,
+        }
     }
 
     pub(super) async fn dispatch_work(
@@ -147,7 +165,28 @@ impl ControlGateway {
         request: WorkRequest,
         cancel: CancellationToken,
     ) -> Option<Value> {
-        self.send(client, ControlInput::Work(request), cancel).await
+        match self
+            .send(client, ControlInput::Work(request), cancel)
+            .await?
+        {
+            ControlOutput::Frame(frame) => Some(frame),
+            ControlOutput::Fleet(_) => None,
+        }
+    }
+
+    pub(super) async fn dispatch_fleet(
+        &self,
+        client: Arc<Connection>,
+        request: FleetRequest,
+        cancel: CancellationToken,
+    ) -> Option<Result<Value, IdeError>> {
+        match self
+            .send(client, ControlInput::Fleet(request), cancel)
+            .await?
+        {
+            ControlOutput::Fleet(result) => Some(result),
+            ControlOutput::Frame(_) => None,
+        }
     }
 
     async fn send(
@@ -155,7 +194,7 @@ impl ControlGateway {
         client: Arc<Connection>,
         input: ControlInput,
         cancel: CancellationToken,
-    ) -> Option<Value> {
+    ) -> Option<ControlOutput> {
         let (response, reply) = oneshot::channel();
         self.0
             .try_send(ControlRequest {
@@ -201,6 +240,7 @@ struct LocalSession {
     session: AgentSession,
     control: Arc<LocalControl>,
     cockpit: Cockpit,
+    fleet: FleetApi,
     _events: EventBinding,
     _cockpit_events: EventBinding,
     _ui_shutdown: tokio_util::sync::DropGuard,
@@ -213,8 +253,16 @@ impl LocalSession {
         clock: ControlClock,
         feed: EventFeed,
         local: Arc<LocalHttp>,
+        root: &Path,
         shutdown: &CancellationToken,
-    ) -> Self {
+    ) -> io::Result<Self> {
+        let fleet = FleetApi::new(
+            space_id.clone(),
+            root,
+            session.clone(),
+            feed.clone(),
+            shutdown.child_token(),
+        )?;
         tool_paths::confine_file_tools(&session);
         let ui_shutdown = shutdown.child_token();
         session.set_extension_ui(
@@ -237,14 +285,15 @@ impl LocalSession {
         let cockpit = Cockpit::new(session.clone(), space_id, feed, local);
         let _events = EventBinding(Some(control.subscribe()));
         let _cockpit_events = EventBinding(Some(cockpit.subscribe()));
-        Self {
+        Ok(Self {
             session,
             control,
             cockpit,
+            fleet,
             _events,
             _cockpit_events,
             _ui_shutdown: ui_shutdown.drop_guard(),
-        }
+        })
     }
 
     async fn bind_extensions(&self) {
@@ -310,6 +359,27 @@ impl LocalSessions {
         }
     }
 
+    async fn dispatch_fleet(
+        &self,
+        client: &Connection,
+        request: FleetRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Value, IdeError> {
+        if let Some(space) = request.space_id.as_deref()
+            && space != self.local.ide.default_space_id()
+        {
+            if client.expires_at_ms().is_some() {
+                return Err(fleet_api::space_error(ErrorCode::CapabilityDenied));
+            }
+            let session = self
+                .session(space, cancel)
+                .await
+                .map_err(fleet_api::space_error)?;
+            return session.fleet.execute(request, cancel).await;
+        }
+        self.initial.fleet.execute(request, cancel).await
+    }
+
     async fn dispatch(
         &self,
         client: &Connection,
@@ -373,14 +443,21 @@ impl LocalSessions {
             runtime.dispose().await;
             return Err(ErrorCode::CapabilityDenied);
         }
-        let session = Rc::new(LocalSession::new(
+        let session = match LocalSession::new(
             session,
             space_id.to_owned(),
             Arc::clone(&self.clock),
             self.feed.clone(),
             Arc::clone(&self.local),
+            &root,
             &self.shutdown,
-        ));
+        ) {
+            Ok(session) => Rc::new(session),
+            Err(_) => {
+                runtime.dispose().await;
+                return Err(ErrorCode::Invalid);
+            }
+        };
         session.bind_extensions().await;
         spaces.insert(space_id.to_owned(), (Rc::clone(&session), runtime));
         Ok(session)
@@ -424,15 +501,23 @@ async fn dispatch_local(
                     if !request.cancel.is_cancelled() {
                         let frame = match (&*dispatcher, request.input) {
                             (Dispatch::Local(sessions), ControlInput::Rpc(frame)) => {
-                                sessions.dispatch(&request.client, frame, &request.cancel).await
+                                ControlOutput::Frame(sessions.dispatch(&request.client, frame, &request.cancel).await)
                             }
                             (Dispatch::Local(sessions), ControlInput::Work(work)) => {
-                                sessions.dispatch_work(&request.client, work, &request.cancel).await
+                                ControlOutput::Frame(sessions.dispatch_work(&request.client, work, &request.cancel).await)
+                            }
+                            (Dispatch::Local(sessions), ControlInput::Fleet(fleet)) => {
+                                ControlOutput::Fleet(sessions.dispatch_fleet(&request.client, fleet, &request.cancel).await)
                             }
                             (Dispatch::Standard(dispatcher), ControlInput::Rpc(frame)) => {
-                                dispatcher.dispatch(&request.client, frame, &request.cancel).await
+                                ControlOutput::Frame(dispatcher.dispatch(&request.client, frame, &request.cancel).await)
                             }
-                            (Dispatch::Standard(_), ControlInput::Work(_)) => error_frame("", space_session_unavailable()),
+                            (Dispatch::Standard(_), ControlInput::Work(_)) => {
+                                ControlOutput::Frame(error_frame("", space_session_unavailable()))
+                            }
+                            (Dispatch::Standard(_), ControlInput::Fleet(_)) => {
+                                ControlOutput::Fleet(Err(fleet_api::space_error(ErrorCode::FeatureDeferred)))
+                            }
                         };
                         let _ = request.response.send(frame);
                     }

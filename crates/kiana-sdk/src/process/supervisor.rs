@@ -230,8 +230,10 @@ impl StderrTail {
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8]) {
-        let discard = (self.bytes.len() + bytes.len()).saturating_sub(Self::LIMIT);
-        self.truncated |= discard != 0;
+        let skip = bytes.len().saturating_sub(Self::LIMIT);
+        let bytes = &bytes[skip..];
+        let discard = self.bytes.len().saturating_sub(Self::LIMIT - bytes.len());
+        self.truncated |= skip != 0 || discard != 0;
         self.bytes.drain(..discard);
         self.bytes.extend(bytes);
     }
@@ -254,7 +256,7 @@ pub(super) async fn read_stderr(
     stop: CancellationToken,
 ) -> io::Result<()> {
     let mut chunk = [0; 8192];
-    let mut line_buffer = Vec::new();
+    let mut line_output = on_line.map(|callback| (StderrTail::new(), callback));
     loop {
         let read = tokio::select! {
             _ = stop.cancelled() => break,
@@ -265,33 +267,34 @@ pub(super) async fn read_stderr(
         }
         let slice = &chunk[..read];
         crate::lock_unpoisoned(&tail).append(slice);
-        if let Some(callback) = &on_line {
-            emit_stderr_lines(&mut line_buffer, slice, callback);
+        if let Some((buffer, callback)) = &mut line_output {
+            emit_stderr_lines(buffer, slice, callback);
         }
     }
-    if let Some(callback) = &on_line
-        && !line_buffer.is_empty()
+    if let Some((mut buffer, callback)) = line_output
+        && !buffer.bytes.is_empty()
     {
-        let line = String::from_utf8_lossy(&line_buffer);
-        invoke_stderr_callback(callback, line.trim_end_matches('\r'));
+        emit_stderr_line(&mut buffer, &callback);
     }
     Ok(())
 }
 
-fn emit_stderr_lines(buffer: &mut Vec<u8>, chunk: &[u8], callback: &StderrLineCallback) {
-    for &byte in chunk {
-        if byte == b'\n' {
-            let line = String::from_utf8_lossy(buffer);
-            invoke_stderr_callback(callback, line.trim_end_matches('\r'));
-            buffer.clear();
-        } else {
-            buffer.push(byte);
+fn emit_stderr_lines(buffer: &mut StderrTail, chunk: &[u8], callback: &StderrLineCallback) {
+    for segment in chunk.split_inclusive(|&byte| byte == b'\n') {
+        let line_end = segment.strip_suffix(b"\n");
+        buffer.append(line_end.unwrap_or(segment));
+        if line_end.is_some() {
+            emit_stderr_line(buffer, callback);
         }
     }
 }
 
-fn invoke_stderr_callback(callback: &StderrLineCallback, line: &str) {
+fn emit_stderr_line(buffer: &mut StderrTail, callback: &StderrLineCallback) {
+    let text = String::from_utf8_lossy(buffer.bytes.make_contiguous());
+    let line = text.trim_end_matches('\r');
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| callback(line)));
+    buffer.bytes.clear();
+    buffer.truncated = false;
 }
 
 #[cfg(test)]
@@ -302,6 +305,44 @@ mod tests {
     use std::os::windows::process::ExitStatusExt;
 
     use super::*;
+
+    #[test]
+    fn oversized_stderr_chunks_keep_only_the_tail() {
+        let mut stderr = StderrTail::new();
+        let mut chunk = vec![b'x'; StderrTail::LIMIT * 2];
+        chunk.extend_from_slice(b"end");
+        stderr.append(b"previous output");
+        stderr.append(&chunk);
+        assert_eq!(stderr.bytes.len(), StderrTail::LIMIT);
+        assert_eq!(
+            stderr.snapshot(),
+            format!(
+                "[stderr truncated]\n{}end",
+                "x".repeat(StderrTail::LIMIT - 3)
+            )
+        );
+    }
+
+    #[test]
+    fn oversized_stderr_line_keeps_its_end_and_the_next_line() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let captured = lines.clone();
+        let callback: StderrLineCallback = Arc::new(move |line| {
+            crate::lock_unpoisoned(&captured).push(line.to_owned());
+        });
+        let mut buffer = StderrTail::new();
+        emit_stderr_lines(&mut buffer, &vec![b'x'; StderrTail::LIMIT * 2], &callback);
+        assert_eq!(buffer.bytes.len(), StderrTail::LIMIT);
+        emit_stderr_lines(&mut buffer, b"tail\r\nnext\r\npartial", &callback);
+        assert_eq!(
+            *crate::lock_unpoisoned(&lines),
+            [
+                format!("{}tail", "x".repeat(StderrTail::LIMIT - b"tail\r".len())),
+                "next".to_owned(),
+            ]
+        );
+        assert_eq!(buffer.snapshot(), "partial");
+    }
 
     #[test]
     #[cfg(any(unix, windows))]

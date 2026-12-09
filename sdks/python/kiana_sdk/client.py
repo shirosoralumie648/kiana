@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 import json
 import math
 import os
@@ -12,7 +13,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Concatenate, Generic, Iterator, Optional, ParamSpec, TypeVar, overload
 
 from .errors import (
     CiExitCode,
@@ -89,8 +90,8 @@ class CapabilitiesConfig:
 class KianaOptions:
     """Settings for launching a Kiana headless stream-json subprocess.
 
-    The default permission mode is read-only. Set permission_mode to None
-    to inherit CLI configuration or pass capabilities to derive the mode.
+    Permissions default to read-only. Pass capabilities to derive the mode,
+    or set permission_mode explicitly to override the derived mode.
 
     Args:
         executable: Binary path or name. Defaults to KIANA_BIN, then kiana.
@@ -101,7 +102,7 @@ class KianaOptions:
         json_schema: Default JSON Schema for structured output.
         extra_args: Additional arguments appended to the generated command.
         capabilities: Declarative settings used to derive permissions and sandbox.
-        permission_mode: CLI permission preset, or None to use CLI defaults.
+        permission_mode: Explicit CLI permission preset. None enables SDK defaults.
         sandbox: Explicit CLI sandbox mode.
         permission_allow: Rules that allow matching tool operations.
         permission_deny: Rules that deny matching tool operations.
@@ -143,7 +144,7 @@ class KianaOptions:
     json_schema: Optional[dict[str, Any]] = None
     extra_args: list[str] = field(default_factory=list)
     capabilities: Optional[CapabilitiesConfig] = None
-    permission_mode: Optional[str] = "read-only"
+    permission_mode: Optional[str] = None
     sandbox: Optional[str] = None
     permission_allow: list[str] = field(default_factory=list)
     permission_deny: list[str] = field(default_factory=list)
@@ -208,12 +209,12 @@ def _resolve_config(
     else:
         env_bin = os.environ.get("KIANA_BIN", "").strip()
         executable = env_bin if env_bin else "kiana"
-    permission_mode = options.permission_mode
+    permission_mode = "read-only" if options.permission_mode is None else options.permission_mode
     sandbox = options.sandbox
     permission_deny = list(options.permission_deny)
     if options.capabilities is not None:
         caps = options.capabilities
-        if permission_mode == "read-only" and (caps.write_workspace or caps.execute):
+        if options.permission_mode is None and (caps.write_workspace or caps.execute):
             permission_mode = "workspace" if caps.execute else "accept-edits"
         if sandbox is None:
             sandbox = (
@@ -409,6 +410,13 @@ class _PendingControl:
         self.error: Optional[KianaSdkError] = None
 
 
+class _AbandonedQuery:
+    def __init__(self, grace: float, expire: Callable[[_AbandonedQuery], None]) -> None:
+        self.completed = threading.Event()
+        self.timer = threading.Timer(grace, expire, args=(self,))
+        self.timer.daemon = True
+
+
 class KianaQuery:
     """Streaming handle for a single turn returned by KianaSession.query.
 
@@ -426,6 +434,22 @@ class KianaQuery:
         self._on_cancel = on_cancel
         self._result: Optional[ResultObject] = None
         self._finished = False
+        self._abandon_error: Optional[KianaSdkError] = None
+        self._state_lock = threading.Lock()
+        self._owner: Optional[KianaSession] = None
+
+    def cancel(self) -> None:
+        """Interrupt the turn and abandon its event stream."""
+        self._abandon(KianaCancelledError())
+
+    def _abandon(self, error: KianaSdkError) -> None:
+        with self._state_lock:
+            if self._finished:
+                return
+            self._on_cancel()
+            self._finished = True
+            self._abandon_error = error
+            self._queue.put(error)
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """Iterate over remaining events in delivery order."""
@@ -438,29 +462,37 @@ class KianaQuery:
         Expiry interrupts the turn and raises KianaTimeoutError.
         """
         deadline = time.monotonic() + timeout if timeout is not None else None
-        while not self._finished:
+        while True:
+            with self._state_lock:
+                if self._abandon_error is not None:
+                    raise self._abandon_error
+                if self._finished:
+                    return
             remaining = None
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self._finished = True
-                    self._on_cancel()
-                    raise KianaTimeoutError()
+                    error = KianaTimeoutError()
+                    self._abandon(error)
+                    raise error
             try:
                 item = self._queue.get(timeout=remaining)
             except queue.Empty:
-                self._finished = True
-                self._on_cancel()
-                raise KianaTimeoutError() from None
-            if item is _END_OF_STREAM:
-                self._finished = True
-                return
-            if isinstance(item, KianaSdkError):
-                self._finished = True
-                raise item
-            if isinstance(item, dict) and item.get("type") == "result":
-                self._result = ResultObject.from_dict(item)
-                self._finished = True
+                error = KianaTimeoutError()
+                self._abandon(error)
+                raise error from None
+            with self._state_lock:
+                if self._abandon_error is not None:
+                    raise self._abandon_error
+                if item is _END_OF_STREAM:
+                    self._finished = True
+                    return
+                if isinstance(item, KianaSdkError):
+                    self._finished = True
+                    raise item
+                if isinstance(item, dict) and item.get("type") == "result":
+                    self._result = ResultObject.from_dict(item)
+                    self._finished = True
             yield item
 
     def iter_text_deltas(self, *, timeout: Optional[float] = None) -> Iterator[str]:
@@ -625,12 +657,8 @@ class KianaQuery:
         raise KianaProtocolError("Kiana session closed before delivering a result")
 
 
-class KianaSession:
-    """Running Kiana subprocess that retains context across sequential turns.
-
-    Open a session through KianaClient.connect. Use it as a context manager
-    or call close when finished.
-    """
+class _SessionProcess:
+    """Subprocess state shared by the session and its background readers."""
 
     def __init__(self, proc: subprocess.Popen[bytes], options: KianaOptions) -> None:
         """Wrap a piped subprocess and start the background stream readers."""
@@ -642,6 +670,7 @@ class KianaSession:
         self._startup_events: deque[dict[str, Any]] = deque()
         self._startup_delivered = False
         self._active_queue: Optional[queue.Queue[Any]] = None
+        self._abandoned_query: Optional[_AbandonedQuery] = None
         self._pending_controls: dict[str, _PendingControl] = {}
         self._inbound_cancels: dict[str, threading.Event] = {}
         self._next_control_id = 0
@@ -667,51 +696,6 @@ class KianaSession:
         self._stdout_thread.start()
         self._stderr_thread.start()
         self._wait_thread.start()
-
-    @classmethod
-    def spawn(cls, options: KianaOptions) -> KianaSession:
-        """Validate the options, launch Kiana, and verify startup before returning."""
-        validate_options(options)
-        argv = build_cli_args(options)
-        env = dict(os.environ)
-        env.update(options.env)
-        try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=options.cwd,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        except FileNotFoundError:
-            raise KianaBinaryNotFoundError(argv[0]) from None
-        except OSError as exc:
-            raise KianaSdkError(
-                f"Failed to spawn Kiana binary at '{argv[0]}': {exc}",
-                ci_exit_code=CiExitCode.USAGE_OR_CONFIG_ERROR,
-            ) from exc
-
-        session = cls(proc, options)
-        try:
-            session._verify_startup()
-        except Exception:
-            session._force_kill_and_wait()
-            raise
-        return session
-
-    def __enter__(self) -> KianaSession:
-        """Return this session for use inside a with block."""
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Close the session and preserve any exception already raised in the block."""
-        try:
-            self.close()
-        except Exception:
-            if exc_type is None:
-                raise
-            self._force_kill_and_wait()
 
     @property
     def session_id(self) -> Optional[str]:
@@ -755,91 +739,59 @@ class KianaSession:
                 raise KianaConfigError("json_schema", "per-turn json_schema must be a dict")
             envelope["json_schema"] = json_schema
 
+        line = json.dumps(envelope, separators=(",", ":"))
         ev_queue: queue.Queue[Any] = queue.Queue()
-        with self._lock:
-            if self._terminal_error is not None:
-                raise self._terminal_error
-            if self._closing:
-                raise KianaSdkError("Kiana session is closed")
-            if self._active_queue is not None:
-                raise KianaProtocolError("A query is already in progress")
-            if not self._startup_delivered:
-                self._startup_delivered = True
-                while self._startup_events:
-                    ev_queue.put(self._startup_events.popleft())
-            self._active_queue = ev_queue
-
-        self._write_line(json.dumps(envelope, separators=(",", ":")))
-
-        def cancel_query() -> None:
+        while True:
             with self._lock:
-                if self._active_queue is ev_queue:
-                    self._active_queue = None
-                should_send = not self._closing and self._terminal_error is None
-            if should_send:
-                self._send_control("interrupt", None, track_reply=False)
+                if self._terminal_error is not None:
+                    raise self._terminal_error
+                if self._closing:
+                    raise KianaSdkError("Kiana session is closed")
+                if self._active_queue is not None:
+                    raise KianaProtocolError("A query is already in progress")
+                abandoned = self._abandoned_query
+                if abandoned is None:
+                    if not self._startup_delivered:
+                        self._startup_delivered = True
+                        while self._startup_events:
+                            ev_queue.put(self._startup_events.popleft())
+                    self._active_queue = ev_queue
+                    break
+            abandoned.completed.wait()
 
-        return KianaQuery(ev_queue, cancel_query)
+        self._write_line(line)
+        return KianaQuery(ev_queue, lambda: self._abandon_query(ev_queue))
 
-    def prompt(
-        self,
-        prompt: QueryInput,
-        *,
-        query_id: Optional[str] = None,
-        timeout: Optional[float] = None,
-    ) -> PromptResult:
-        """Submit a prompt and collect text, the terminal result, and diagnostics.
+    def _abandon_query(self, ev_queue: queue.Queue[Any]) -> None:
+        with self._lock:
+            if self._active_queue is not ev_queue or self._closing:
+                return
+            self._active_queue = None
+            abandoned = _AbandonedQuery(
+                self._options.graceful_shutdown_timeout, self._expire_abandoned_query
+            )
+            self._abandoned_query = abandoned
+            _, line, _ = self._register_control_locked("interrupt", None, track_reply=False)
+            abandoned.timer.start()
+        # A result can arrive while another thread is writing. Skip the interrupt if
+        # the turn already finished, and hold the write lock so it cannot follow a new query.
+        with self._write_lock:
+            with self._lock:
+                if self._abandoned_query is not abandoned or self._closing:
+                    return
+            self._write_line_locked(line)
 
-        Pass query_id to correlate the turn and timeout to limit collection in
-        seconds. The result can describe a failed turn.
-        """
-        streamed: list[str] = []
-        q = self.query(prompt, query_id=query_id)
-        res = q.collect_text(streamed.append, timeout=timeout)
-        return PromptResult(
-            text=res.result if res.result else "".join(streamed),
-            result=res,
-            diagnostics=self.diagnostics(),
-        )
+    def _expire_abandoned_query(self, abandoned: _AbandonedQuery) -> None:
+        error = KianaTimeoutError("Kiana did not finish the interrupted query")
+        if self._fail_session(error, abandoned=abandoned):
+            self._kill_only()
 
-    def prompt_structured(
-        self,
-        prompt: QueryInput,
-        *,
-        schema: Optional[dict[str, Any]] = None,
-        query_id: Optional[str] = None,
-        timeout: Optional[float] = None,
-    ) -> StructuredPromptResult:
-        """Collect non-null structured output from a successful turn.
-
-        Pass schema to override the session schema, query_id to correlate the
-        turn, and timeout to limit collection in seconds. A failed turn or a
-        result without structured output raises KianaSdkError.
-        """
-        streamed: list[str] = []
-        q = self.query(prompt, query_id=query_id, json_schema=schema)
-        res = assert_result_ok(q.collect_text(streamed.append, timeout=timeout))
-        if res.structured_output is None:
-            raise KianaProtocolError("Result does not contain structured_output")
-        return StructuredPromptResult(
-            data=res.structured_output,
-            text=res.result if res.result else "".join(streamed),
-            result=res,
-            diagnostics=self.diagnostics(),
-        )
-
-    def run_turn(
-        self,
-        prompt: QueryInput,
-        *,
-        query_id: Optional[str] = None,
-        timeout: Optional[float] = None,
-    ) -> TurnSummary:
-        """Run a prompt and collect a summary of events and the terminal result.
-
-        Pass query_id to correlate the turn and timeout to limit collection in seconds.
-        """
-        return self.query(prompt, query_id=query_id).collect_turn(timeout=timeout)
+    def _release_abandoned_query_locked(self) -> None:
+        abandoned = self._abandoned_query
+        if abandoned is not None:
+            self._abandoned_query = None
+            abandoned.timer.cancel()
+            abandoned.completed.set()
 
     def interrupt(self, *, timeout: Optional[float] = 5.0) -> None:
         """Interrupt the active turn and wait up to timeout seconds for acknowledgment.
@@ -858,8 +810,6 @@ class KianaSession:
         """
         pending: Optional[_PendingControl] = None
         with self._lock:
-            if self._closing and self._terminal_error is not None:
-                raise self._terminal_error
             if not self._closing and self._terminal_error is None:
                 self._closing = True
                 pending = self._register_control_locked("end_session", None, track_reply=True)
@@ -884,9 +834,9 @@ class KianaSession:
             )
             terminal_error = self._terminal_error
 
+        if terminal_error is not None:
+            raise terminal_error
         if escalated or (exit_code != 0 and not expected_failed):
-            if terminal_error is not None:
-                raise terminal_error
             raise classify_exit_error(exit_code, self._stderr_tail.snapshot())
         if pending_entry is not None:
             self._await_control(pending_entry, self._options.graceful_shutdown_timeout)
@@ -941,7 +891,8 @@ class KianaSession:
 
     def _read_stderr_loop(self) -> None:
         assert self._proc.stderr is not None
-        remainder = ""
+        remainder = bytearray()
+        previous_cr = False
         try:
             while True:
                 chunk = self._proc.stderr.read(4096)
@@ -949,16 +900,17 @@ class KianaSession:
                     break
                 self._stderr_tail.append(chunk)
                 if self._options.on_stderr_line is not None:
-                    remainder += chunk.decode("utf-8", errors="replace")
-                    lines = remainder.splitlines(keepends=True)
-                    remainder = ""
-                    for part in lines:
-                        if part.endswith(("\n", "\r")):
-                            self._invoke_stderr_callback(part.rstrip("\r\n"))
-                        else:
-                            remainder = part
-            if remainder and self._options.on_stderr_line is not None:
-                self._invoke_stderr_callback(remainder.rstrip("\r\n"))
+                    if previous_cr and chunk.startswith(b"\n"):
+                        chunk = chunk[1:]
+                    previous_cr = chunk.endswith(b"\r")
+                    for part in chunk.splitlines(keepends=True):
+                        segment = part.rstrip(b"\r\n")
+                        remainder.extend(segment[:_STDERR_LIMIT_BYTES - len(remainder)])
+                        if len(segment) < len(part):
+                            self._invoke_stderr_callback(remainder.decode("utf-8", errors="replace"))
+                            remainder.clear()
+            if remainder:
+                self._invoke_stderr_callback(remainder.decode("utf-8", errors="replace"))
         except OSError:
             pass
 
@@ -978,10 +930,12 @@ class KianaSession:
         self._close_pipes()
         with self._lock:
             self._exit_code = code
+            self._closing = True
             expected_failed = code == 1 and self._end_session_acked and self._last_result_failed
         if code == 0 or expected_failed:
             self._startup_ready.set()
             with self._lock:
+                self._release_abandoned_query_locked()
                 if self._active_queue is not None:
                     self._active_queue.put(_END_OF_STREAM)
                     self._active_queue = None
@@ -1029,6 +983,7 @@ class KianaSession:
                 if res.session_id:
                     self._session_id = res.session_id
                 self._last_result_failed = bool(res.is_error or res.subtype != "success")
+                self._release_abandoned_query_locked()
                 active = self._active_queue
                 self._active_queue = None
             if active is not None:
@@ -1249,24 +1204,30 @@ class KianaSession:
         )
 
     def _write_line(self, line: str) -> None:
+        with self._write_lock:
+            self._write_line_locked(line)
+
+    def _write_line_locked(self, line: str) -> None:
         stdin = self._proc.stdin
         if stdin is None or stdin.closed:
             return
-        with self._write_lock:
-            if stdin.closed:
-                return
-            try:
-                stdin.write((line + "\n").encode("utf-8"))
-                stdin.flush()
-            except (OSError, ValueError):
-                # BrokenPipe or closed pipe is handled via child process exit diagnostics.
-                pass
+        try:
+            stdin.write((line + "\n").encode("utf-8"))
+            stdin.flush()
+        except (OSError, ValueError):
+            # BrokenPipe or closed pipe is handled via child process exit diagnostics.
+            pass
 
-    def _fail_session(self, error: KianaSdkError) -> None:
+    def _fail_session(
+        self, error: KianaSdkError, *, abandoned: Optional[_AbandonedQuery] = None
+    ) -> bool:
         with self._lock:
-            if self._terminal_error is not None:
-                return
+            if self._terminal_error is not None or (
+                abandoned is not None and self._abandoned_query is not abandoned
+            ):
+                return False
             self._terminal_error = error
+            self._release_abandoned_query_locked()
             active = self._active_queue
             self._active_queue = None
             controls = list(self._pending_controls.values())
@@ -1281,6 +1242,7 @@ class KianaSession:
             pending.event.set()
         for cancel in cancels:
             cancel.set()
+        return True
 
     def _terminate_process(self) -> None:
         try:
@@ -1302,6 +1264,164 @@ class KianaSession:
         self._exited.wait(timeout=2.0)
 
 
+class KianaSession:
+    """Running Kiana subprocess that retains context across sequential turns.
+
+    Open a session through KianaClient.connect. Use it as a context manager
+    or call close when finished.
+    """
+
+    def __init__(self, proc: subprocess.Popen[bytes], options: KianaOptions) -> None:
+        self._process = _SessionProcess(proc, options)
+
+    @classmethod
+    def spawn(cls, options: KianaOptions) -> KianaSession:
+        """Validate the options, launch Kiana, and verify startup before returning."""
+        validate_options(options)
+        argv = build_cli_args(options)
+        env = dict(os.environ)
+        env.update(options.env)
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=options.cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            raise KianaBinaryNotFoundError(argv[0]) from None
+        except OSError as exc:
+            raise KianaSdkError(
+                f"Failed to spawn Kiana binary at '{argv[0]}': {exc}",
+                ci_exit_code=CiExitCode.USAGE_OR_CONFIG_ERROR,
+            ) from exc
+
+        session = cls(proc, options)
+        try:
+            session._process._verify_startup()
+        except BaseException:
+            session._process._force_kill_and_wait()
+            raise
+        return session
+
+    def __enter__(self) -> KianaSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self.close()
+        except Exception:
+            if exc_type is None:
+                raise
+            self._process._force_kill_and_wait()
+
+    def __del__(self) -> None:
+        # The independent waiter reaps the child. Finalization must not block.
+        process = getattr(self, "_process", None)
+        if process is not None and not process._exited.is_set():
+            process._kill_only()
+
+    @property
+    def session_id(self) -> Optional[str]:
+        """Session identifier reported by Kiana, or None before it is available."""
+        return self._process.session_id
+
+    @property
+    def initialize_response(self) -> Optional[InitializeResponse]:
+        """Negotiated protocol settings, or None when no response was received."""
+        return self._process.initialize_response
+
+    def diagnostics(self) -> SessionDiagnostics:
+        """Return the current bounded stderr snapshot."""
+        return self._process.diagnostics()
+
+    def query(
+        self,
+        prompt: QueryInput,
+        *,
+        query_id: Optional[str] = None,
+        json_schema: Optional[dict[str, Any]] = None,
+    ) -> KianaQuery:
+        """Send one turn and return its streaming handle.
+
+        An abandoned turn is drained before this query is sent. Pass query_id
+        to correlate the result and json_schema to request structured output.
+        """
+        query = self._process.query(prompt, query_id=query_id, json_schema=json_schema)
+        query._owner = self
+        return query
+
+    def prompt(
+        self,
+        prompt: QueryInput,
+        *,
+        query_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> PromptResult:
+        """Submit a prompt and collect text, the terminal result, and diagnostics.
+
+        Pass query_id to correlate the turn and timeout to limit collection in
+        seconds. The result can describe a failed turn.
+        """
+        streamed: list[str] = []
+        q = self.query(prompt, query_id=query_id)
+        res = q.collect_text(streamed.append, timeout=timeout)
+        return PromptResult(
+            text=res.result if res.result else "".join(streamed),
+            result=res,
+            diagnostics=self.diagnostics(),
+        )
+
+    def prompt_structured(
+        self,
+        prompt: QueryInput,
+        *,
+        schema: Optional[dict[str, Any]] = None,
+        query_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> StructuredPromptResult:
+        """Collect non-null structured output from a successful turn.
+
+        Pass schema to override the session schema, query_id to correlate the
+        turn, and timeout to limit collection in seconds. A failed turn or a
+        result without structured output raises KianaSdkError.
+        """
+        streamed: list[str] = []
+        q = self.query(prompt, query_id=query_id, json_schema=schema)
+        res = assert_result_ok(q.collect_text(streamed.append, timeout=timeout))
+        if res.structured_output is None:
+            raise KianaProtocolError("Result does not contain structured_output")
+        return StructuredPromptResult(
+            data=res.structured_output,
+            text=res.result if res.result else "".join(streamed),
+            result=res,
+            diagnostics=self.diagnostics(),
+        )
+
+    def run_turn(
+        self,
+        prompt: QueryInput,
+        *,
+        query_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> TurnSummary:
+        """Run a prompt and collect a summary of events and the terminal result.
+
+        Pass query_id to correlate the turn and timeout to limit collection in seconds.
+        """
+        return self.query(prompt, query_id=query_id).collect_turn(timeout=timeout)
+
+    def interrupt(self, *, timeout: Optional[float] = 5.0) -> None:
+        """Interrupt the active turn and wait for acknowledgment, in seconds."""
+        self._process.interrupt(timeout=timeout)
+
+    def close(self) -> SessionDiagnostics:
+        """End the session and return the final stderr diagnostics."""
+        return self._process.close()
+
+
 def _normalize_input_blocks(prompt: QueryInput) -> list[dict[str, Any]]:
     if isinstance(prompt, str):
         return [{"type": "text", "text": prompt}]
@@ -1316,6 +1436,40 @@ def _normalize_input_blocks(prompt: QueryInput) -> list[dict[str, Any]]:
     return out
 
 
+_OperationArgs = ParamSpec("_OperationArgs")
+_OperationResult = TypeVar("_OperationResult")
+_ClassOperation = TypeVar("_ClassOperation", bound=Callable[..., object])
+
+
+class _ClientOperation(Generic[_ClassOperation, _OperationArgs, _OperationResult]):
+    """Expose an operation with explicit options on the class, bound on an instance."""
+
+    def __init__(
+        self,
+        for_class: _ClassOperation,
+        for_instance: Callable[Concatenate[KianaClient, _OperationArgs], _OperationResult],
+    ) -> None:
+        self._for_class = for_class
+        self._for_instance = for_instance
+
+    @overload
+    def __get__(
+        self, client: None, owner: type[KianaClient]
+    ) -> _ClassOperation: ...
+
+    @overload
+    def __get__(
+        self, client: KianaClient, owner: type[KianaClient]
+    ) -> Callable[_OperationArgs, _OperationResult]: ...
+
+    def __get__(
+        self, client: Optional[KianaClient], owner: type[KianaClient]
+    ) -> _ClassOperation | Callable[_OperationArgs, _OperationResult]:
+        if client is None:
+            return self._for_class
+        return partial(self._for_instance, client)
+
+
 class KianaClient:
     """Entry point for connecting to Kiana sessions or running one-shot prompts."""
 
@@ -1324,12 +1478,12 @@ class KianaClient:
         self._options = options or KianaOptions()
 
     @staticmethod
-    def connect(options: Optional[KianaOptions] = None) -> KianaSession:
+    def _connect(options: Optional[KianaOptions] = None) -> KianaSession:
         """Open a reusable session with the supplied options or SDK defaults."""
         return KianaSession.spawn(options or KianaOptions())
 
     @staticmethod
-    def prompt(
+    def _prompt(
         options: Optional[KianaOptions],
         prompt: QueryInput,
         *,
@@ -1363,7 +1517,7 @@ class KianaClient:
         )
 
     @staticmethod
-    def prompt_structured(
+    def _prompt_structured(
         options: Optional[KianaOptions],
         prompt: QueryInput,
         *,
@@ -1403,6 +1557,31 @@ class KianaClient:
             diagnostics=diagnostics,
         )
 
-    def open_session(self) -> KianaSession:
-        """Open a reusable session with the launch settings stored on this client."""
-        return KianaClient.connect(self._options)
+    def open_session(self, options: Optional[KianaOptions] = None) -> KianaSession:
+        """Open a reusable session using the stored settings or an explicit override."""
+        return self._connect(self._options if options is None else options)
+
+    def _prompt_using_options(
+        self,
+        prompt: QueryInput,
+        *,
+        query_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> PromptResult:
+        """Run one prompt in a temporary session using this client's settings."""
+        return self._prompt(self._options, prompt, query_id=query_id, timeout=timeout)
+
+    def _prompt_structured_using_options(
+        self,
+        prompt: QueryInput,
+        *,
+        schema: Optional[dict[str, Any]] = None,
+        query_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> StructuredPromptResult:
+        """Collect structured output in a temporary session using this client's settings."""
+        return self._prompt_structured(self._options, prompt, schema=schema, query_id=query_id, timeout=timeout)
+
+    connect = _ClientOperation(_connect, open_session)
+    prompt = _ClientOperation(_prompt, _prompt_using_options)
+    prompt_structured = _ClientOperation(_prompt_structured, _prompt_structured_using_options)

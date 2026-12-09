@@ -26,7 +26,7 @@ class TestSocket extends EventTarget {
   }
 }
 
-test("event replay resumes from applied sequence and resnapshots on overflow", { timeout: 5_000 }, async t => {
+test("event replay resnapshots on overflow and a regressed watermark from the same session", { timeout: 8_000 }, async t => {
   const arrival = new EventTarget();
   const sockets: TestSocket[] = [];
   let snapshots = 0;
@@ -62,7 +62,7 @@ test("event replay resumes from applied sequence and resnapshots on overflow", {
       }
       case "/events/latest": {
         assert.equal(headers.get("authorization"), "Bearer local-test-token");
-        const since = pages++ === 0 ? 1 : 12;
+        const since = [1, 12, 4][pages++];
         return Response.json({ since, events: [{ type: "workspace.fs_changed", seq: since }] });
       }
       case "/events/ticket":
@@ -105,6 +105,18 @@ test("event replay resumes from applied sequence and resnapshots on overflow", {
   assert.deepEqual(statuses, ["connecting", "online", "reconnecting", "online", "reconnecting", "online"]);
   assert.equal(pages, 2);
   assert.equal(snapshots, 3);
+  sockets[2].close();
+
+  await once(arrival, "socket", { signal: AbortSignal.timeout(3_000) });
+  assert.equal(sockets[3].url.searchParams.get("from_seq"), "12");
+  sockets[3].frame({ type: "server.connected", seq: 4, session_id: "test" });
+
+  await once(arrival, "socket", { signal: AbortSignal.timeout(3_000) });
+  assert.equal(sockets[4].url.searchParams.get("from_seq"), "4");
+  sockets[4].frame({ type: "server.connected", seq: 4, session_id: "test" });
+  assert.equal(statuses.at(-1), "online");
+  assert.deepEqual(received, [1, 2, 12, 4]);
+  assert.equal(pages, 3);
 });
 
 test("online requires both IDE WebSocket and WP21 stream admission", { timeout: 5_000 }, async t => {

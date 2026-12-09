@@ -90,19 +90,99 @@ impl ProcessGroup {
 }
 
 impl ProcessGroup {
+    #[cfg(not(unix))]
     pub(super) async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
-        let status = child.wait().await?;
-        // The child has been reaped. Its numeric PID may now identify an unrelated group.
-        #[cfg(unix)]
-        {
-            self.0 = None;
+        child.wait().await
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        use std::time::Duration;
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let Some(pid) = self.0.filter(|pid| *pid > 1) else {
+            return child.wait().await;
+        };
+        let mut exits = signal(SignalKind::child())?;
+        loop {
+            let abnormal = {
+                // SAFETY: zeroed siginfo_t supplies writable storage and a no-status sentinel.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: WNOWAIT leaves our specific child unreaped and keeps its PID reserved.
+                if unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                } < 0
+                {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if error.raw_os_error() == Some(libc::ECHILD) {
+                        self.0 = None;
+                    }
+                    return Err(error);
+                }
+                // SAFETY: successful waitid supplies either an exit notification or the zero sentinel.
+                (unsafe { info.si_pid() } != 0).then(|| {
+                    // SAFETY: the notification supplies the exit code or terminating signal.
+                    info.si_code != libc::CLD_EXITED || unsafe { info.si_status() } != 0
+                })
+            };
+            if let Some(abnormal) = abnormal {
+                if abnormal {
+                    // SAFETY: the unreaped leader still reserves the process group ID.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                }
+                self.0 = None;
+                return child.wait().await;
+            }
+            // Periodically recheck if SIGCHLD was delivered before the listener subscribed.
+            let _ = tokio::time::timeout(Duration::from_millis(25), exits.recv()).await;
         }
-        Ok(status)
     }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{process::Stdio, time::Duration};
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn abnormal_exit_closes_descendants_in_the_process_group() {
+        for exit in ["exit 7", "kill -TERM $$"] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", &format!("sleep 5 & {exit}")])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true);
+            ProcessGroup::configure(&mut command);
+            let mut child = command.spawn().unwrap();
+            let mut group = ProcessGroup::attach(&child).unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+
+            assert!(!group.wait(&mut child).await.unwrap().success());
+            assert!(group.0.is_none());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), stdout.read(&mut [0]))
+                    .await
+                    .expect("descendant still holds the sidecar's stdout")
+                    .unwrap(),
+                0,
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 mod context;
 mod files;
-pub(super) mod fleet_api;
+pub(in crate::daemon) mod fleet_api;
 mod git;
 pub(super) mod lsp_bridge;
 pub(super) mod models_api;
@@ -22,6 +22,7 @@ use std::time::Duration;
 use hyper::body::Incoming;
 use hyper::header::{ETAG, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
+use kiana_config::trust::manager::ProjectTrustStore;
 use kiana_session::cockpit_projection::{ContextControls, FileTouch, TouchScope};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -67,8 +68,14 @@ fn default_true() -> bool {
 }
 
 impl Ide {
+    #[cfg(test)]
     pub(crate) fn new(cwd: &Path) -> io::Result<Self> {
-        let default = Arc::new(Space::open(cwd)?);
+        Self::with_agent_dir(cwd, &kiana_core::config::get_agent_dir())
+    }
+
+    pub(in crate::daemon) fn with_agent_dir(cwd: &Path, agent_dir: &Path) -> io::Result<Self> {
+        let trust = ProjectTrustStore::new(&agent_dir.to_string_lossy());
+        let default = Arc::new(Space::open_with_trust(cwd, trust)?);
         let spaces = RwLock::new(BTreeMap::from([(default.id.clone(), Arc::clone(&default))]));
         Ok(Self {
             default,
@@ -344,7 +351,10 @@ impl Ide {
                 "Open an existing worktree directory",
             ));
         }
-        let candidate = Arc::new(Space::open(&self.default.root.join(&request.path))?);
+        let candidate = Arc::new(Space::open_with_trust(
+            &self.default.root.join(&request.path),
+            self.default.trust.clone(),
+        )?);
         let mut spaces = self.spaces.write().expect("registered spaces");
         let space = spaces.get(&candidate.id).unwrap_or(&candidate);
         self.watch_space(space)?;

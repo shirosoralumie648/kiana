@@ -9,8 +9,8 @@ use futures::StreamExt;
 use kiana_sdk::{
     BoxFuture, CancellationToken, ControlResponse, KianaClient, KianaOptions, KianaSession,
     PermissionError, PermissionHandler, PermissionPromptOutcome, PermissionPromptOutcomeExt,
-    PermissionPromptRequest, ProtocolEvent, Query, ResultObject, SdkError, StreamEvent,
-    StreamEventExt, TypedProtocolEvent,
+    PermissionPromptRequest, ProtocolEvent, Query, QueryOptions, ResultObject, SdkError,
+    StreamEvent, StreamEventExt, TypedProtocolEvent,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -232,6 +232,32 @@ async fn timed_out_query_interrupts_even_when_the_handle_is_retained() {
         };
         assert_eq!(result.result, "second result");
         drop(first);
+        close(session).await.unwrap();
+        assert_reaped(child_pid).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn typed_stream_wakes_when_the_query_token_is_cancelled() {
+    timeout(TEST_TIMEOUT, async {
+        let session = connect("timed_out_query").await;
+        let cancel = CancellationToken::new();
+        let mut first = session
+            .query_with_options("first", QueryOptions::new().cancel(cancel.clone()))
+            .await
+            .unwrap();
+        let child_pid = pid(&mut first).await;
+        let (event, ()) = tokio::join!(first.next(), async {
+            tokio::task::yield_now().await;
+            cancel.cancel();
+        });
+        assert!(matches!(event, Some(Err(SdkError::Cancelled))));
+        assert!(first.next().await.is_none());
+
+        let mut second = session.query("second").await.unwrap();
+        assert_eq!(second.result().await.unwrap().result, "second result");
         close(session).await.unwrap();
         assert_reaped(child_pid).await;
     })

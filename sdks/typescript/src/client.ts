@@ -329,6 +329,12 @@ export function validateOptions(options: KianaOptions): void {
       "Use `permissionMode: 'default'` or `'workspace'` so `onPermission` is consulted.",
     );
   }
+  const declaredTools = new Set(options.initialize?.host_tools?.map((tool) => tool.name));
+  for (const name of Object.keys(options.toolHandlers ?? {})) {
+    if (!declaredTools.has(name)) {
+      throw new KianaConfigError("toolHandlers", `Host tool '${name}' must be declared in initialize.host_tools`);
+    }
+  }
 }
 
 /**
@@ -510,11 +516,14 @@ class EventQueue {
     }
   }
 
-  fail(error: KianaSdkError): void {
+  fail(error: KianaSdkError, discardBuffered = false): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    if (discardBuffered) {
+      this.buffered.length = 0;
+    }
     const waiter = this.waiters.shift();
     if (waiter) {
       waiter.reject(error);
@@ -576,13 +585,7 @@ export class KianaQuery implements AsyncIterable<ProtocolEvent> {
     this.onCancel = onCancel;
     this.signal = signal;
     if (signal) {
-      this.abortListener = () => {
-        if (!this.finished) {
-          this.finished = true;
-          this.onCancel();
-          this.queue.fail(new KianaCancelledError());
-        }
-      };
+      this.abortListener = () => this.abandon(new KianaCancelledError());
       if (signal.aborted) {
         this.abortListener();
       } else {
@@ -593,7 +596,13 @@ export class KianaQuery implements AsyncIterable<ProtocolEvent> {
 
   /** Reads the next event, or returns `undefined` when the stream closes. */
   async nextEvent(): Promise<ProtocolEvent | undefined> {
-    const step = await this.queue.next();
+    let step;
+    try {
+      step = await this.queue.next();
+    } catch (error) {
+      this.cleanup();
+      throw error;
+    }
     if (step.done) {
       this.cleanup();
       return undefined;
@@ -786,25 +795,14 @@ export class KianaQuery implements AsyncIterable<ProtocolEvent> {
     if (timeoutMs === undefined) {
       return waitResult();
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        waitResult(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            if (!this.finished) {
-              this.finished = true;
-              this.onCancel();
-              this.queue.fail(new KianaTimeoutError());
-            }
-            reject(new KianaTimeoutError());
-          }, timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) {
-        clearTimeout(timer);
-      }
+    return withTimeout(waitResult(), timeoutMs, () => this.abandon(new KianaTimeoutError()));
+  }
+
+  private abandon(error: KianaSdkError): void {
+    if (!this.finished) {
+      this.cleanup();
+      this.onCancel();
+      this.queue.fail(error, true);
     }
   }
 
@@ -821,6 +819,11 @@ interface PendingControlEntry {
   isEndSession: boolean;
 }
 
+interface AbandonedQuery {
+  completed: Deferred<void>;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /**
  * A running Kiana subprocess that accepts sequential turns and retains conversation state.
  * Open a session with {@link KianaClient.connect} and close it when finished.
@@ -832,6 +835,7 @@ export class KianaSession {
   private readonly startupEvents: ProtocolEvent[] = [];
   private startupDelivered = false;
   private activeQueue: EventQueue | undefined;
+  private abandonedQuery: AbandonedQuery | undefined;
   private readonly pendingControls = new Map<string, PendingControlEntry>();
   private readonly pendingInboundAbort = new Map<string, AbortController>();
   private nextControlId = 0;
@@ -845,7 +849,7 @@ export class KianaSession {
   private startupSettled = false;
   private readonly exited = createDeferred<{ code: number | null; signal: NodeJS.Signals | null }>();
   private readonly rl: readline.Interface;
-  private stderrLineRemainder = "";
+  private stderrLineRemainder = Buffer.alloc(0);
 
   private constructor(child: ChildProcessWithoutNullStreams, options: KianaOptions) {
     this.child = child;
@@ -926,14 +930,9 @@ export class KianaSession {
    * @throws {KianaProtocolError} A query is already active.
    */
   async query(input: QueryInput, queryOptions: QueryOptions = {}): Promise<KianaQuery> {
-    if (this.terminalError) {
-      throw this.terminalError;
-    }
-    if (this.closing) {
-      throw new KianaSdkError("Kiana session is closed");
-    }
-    if (this.activeQueue) {
-      throw new KianaProtocolError("A query is already in progress");
+    const signal = queryOptions.signal;
+    if (signal?.aborted) {
+      throw new KianaCancelledError();
     }
 
     const blocks: InputBlock[] =
@@ -951,6 +950,22 @@ export class KianaSession {
     if (queryOptions.jsonSchema) {
       envelope.json_schema = queryOptions.jsonSchema;
     }
+    const line = JSON.stringify(envelope);
+    while (this.abandonedQuery && !this.closing && !signal?.aborted) {
+      await waitForDrain(this.abandonedQuery.completed.promise, signal);
+    }
+    if (signal?.aborted) {
+      throw new KianaCancelledError();
+    }
+    if (this.terminalError) {
+      throw this.terminalError;
+    }
+    if (this.closing) {
+      throw new KianaSdkError("Kiana session is closed");
+    }
+    if (this.activeQueue) {
+      throw new KianaProtocolError("A query is already in progress");
+    }
 
     const queue = new EventQueue();
     if (!this.startupDelivered) {
@@ -960,20 +975,36 @@ export class KianaSession {
       }
     }
     this.activeQueue = queue;
-    this.writeLine(JSON.stringify(envelope));
+    this.writeLine(line);
 
     return new KianaQuery(
       queue,
-      () => {
-        if (this.activeQueue === queue) {
-          this.activeQueue = undefined;
-        }
-        if (!this.closing && !this.terminalError) {
-          this.sendControl("interrupt", undefined, false);
-        }
-      },
-      queryOptions.signal,
+      () => this.abandonQuery(queue),
+      signal,
     );
+  }
+
+  private abandonQuery(queue: EventQueue): void {
+    if (this.activeQueue !== queue || this.closing || this.terminalError) {
+      return;
+    }
+    this.activeQueue = undefined;
+    const completed = createDeferred<void>();
+    const graceMs = this.options.gracefulShutdownTimeoutMs ?? DEFAULT_GRACEFUL_SHUTDOWN_MS;
+    const timer = setTimeout(() => {
+      this.forceKill();
+      this.failSession(new KianaTimeoutError("Kiana did not finish the interrupted query"));
+    }, graceMs);
+    this.abandonedQuery = { completed, timer };
+    void this.sendControl("interrupt", undefined, false);
+  }
+
+  private releaseAbandonedQuery(): void {
+    if (this.abandonedQuery) {
+      clearTimeout(this.abandonedQuery.timer);
+      this.abandonedQuery.completed.resolve();
+      this.abandonedQuery = undefined;
+    }
   }
 
   /**
@@ -1058,6 +1089,9 @@ export class KianaSession {
     const exitOutcome = await this.waitForExitWithEscalation(gracefulMs, termMs);
     this.rl.close();
 
+    if (this.terminalError) {
+      throw this.terminalError;
+    }
     if (exitOutcome.escalated) {
       throw classifyExitError(exitOutcome.code, exitOutcome.signal, this.stderrTail.snapshot());
     }
@@ -1084,6 +1118,8 @@ export class KianaSession {
   private async verifyStartup(): Promise<void> {
     const startupTimeoutMs = this.options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     if (this.options.initialize) {
+      // The handshake waits for a control response. Handle startup failure even without a header.
+      void this.startupReady.promise.catch(() => {});
       const payload: Record<string, unknown> = {
         protocol_version: this.options.initialize.protocol_version ?? { min: "1.0", max: "1.0" },
       };
@@ -1136,27 +1172,13 @@ export class KianaSession {
     this.child.stderr.on("data", (chunk: Buffer) => {
       this.stderrTail.append(chunk);
       if (this.options.onStderrLine) {
-        this.stderrLineRemainder += chunk.toString("utf8");
-        const lines = this.stderrLineRemainder.split(/\r?\n/);
-        this.stderrLineRemainder = lines.pop() ?? "";
-        for (const line of lines) {
-          try {
-            this.options.onStderrLine(line);
-          } catch {
-            // Isolate host logging callback errors.
-          }
-        }
+        this.readStderrLines(chunk);
       }
     });
 
     this.child.stderr.on("end", () => {
-      if (this.options.onStderrLine && this.stderrLineRemainder.length > 0) {
-        try {
-          this.options.onStderrLine(this.stderrLineRemainder);
-        } catch {
-          // Isolate host logging callback errors.
-        }
-        this.stderrLineRemainder = "";
+      if (this.stderrLineRemainder.length > 0) {
+        this.emitStderrLine();
       }
     });
 
@@ -1178,6 +1200,8 @@ export class KianaSession {
 
     this.child.once("close", (code, signal) => {
       this.exited.resolve({ code, signal });
+      this.closing = true;
+      this.releaseAbandonedQuery();
       const expectedFailedTurn = code === 1 && this.endSessionAcked && this.lastResultFailed;
       if (code === 0 || expectedFailedTurn) {
         this.settleStartupOk();
@@ -1201,6 +1225,35 @@ export class KianaSession {
     this.child.stdin.on("error", () => {
       // BrokenPipe errors are reported via child close with exit code & stderr.
     });
+  }
+
+  private readStderrLines(chunk: Buffer): void {
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(10, start);
+      const end = newline === -1 ? chunk.length : newline;
+      const remaining = STDERR_LIMIT_BYTES - this.stderrLineRemainder.length;
+      if (remaining > 0 && end > start) {
+        this.stderrLineRemainder = Buffer.concat([
+          this.stderrLineRemainder,
+          chunk.subarray(start, Math.min(end, start + remaining)),
+        ]);
+      }
+      if (newline !== -1) {
+        this.emitStderrLine();
+      }
+      start = end + 1;
+    }
+  }
+
+  private emitStderrLine(): void {
+    const line = this.stderrLineRemainder.toString("utf8").replace(/\r+$/, "");
+    this.stderrLineRemainder = Buffer.alloc(0);
+    try {
+      this.options.onStderrLine?.(line);
+    } catch {
+      // Isolate host logging callback errors.
+    }
   }
 
   private handleInboundFrame(frame: ProtocolEvent): void {
@@ -1236,6 +1289,7 @@ export class KianaSession {
         this._sessionId = res.session_id;
       }
       this.lastResultFailed = Boolean(res.is_error || res.subtype !== "success");
+      this.releaseAbandonedQuery();
       const queue = this.activeQueue;
       this.activeQueue = undefined;
       if (queue) {
@@ -1362,7 +1416,8 @@ export class KianaSession {
     this.pendingInboundAbort.set(requestId, controller);
     const toolName = String(req.tool_name ?? req.toolName ?? req.name ?? "");
     const toolUseId = (req.tool_use_id ?? req.toolUseId ?? req.toolUseID ?? null) as string | null;
-    const handler = this.options.toolHandlers?.[toolName];
+    const handlers = this.options.toolHandlers;
+    const handler = handlers && Object.hasOwn(handlers, toolName) ? handlers[toolName] : undefined;
     void (async () => {
       try {
         if (!handler) {
@@ -1453,6 +1508,7 @@ export class KianaSession {
       return;
     }
     this.terminalError = error;
+    this.releaseAbandonedQuery();
     if (!this.startupSettled) {
       this.startupSettled = true;
       this.startupReady.reject(error);
@@ -1499,6 +1555,20 @@ export class KianaSession {
     } catch {
       // Ignore already exited child.
     }
+  }
+}
+
+async function waitForDrain(completed: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return completed;
+  }
+  const cancelled = createDeferred<never>();
+  const onAbort = () => cancelled.reject(new KianaCancelledError());
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([completed, cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
 }
 

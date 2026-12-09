@@ -1,3 +1,4 @@
+import { createRoot, createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CharterDocument, FleetAgent, WorkflowDocument, WorkflowRun } from "../src/api/fleet.ts";
@@ -21,6 +22,9 @@ afterEach(() => {
   }
 });
 import type { FileReadResponse, GitDiffResponse, GitStatusResponse, SpaceInfo } from "../src/api/kianaClient.ts";
+import { DaemonError } from "../src/api/kianaClient.ts";
+import type { AcceptanceKey } from "../src/api/schema.ts";
+import { createLiveAcceptance } from "../src/ide/liveCockpit.tsx";
 import { LiveWorkbench } from "../src/ide/LiveWorkbench.tsx";
 import { createTranslator } from "../src/i18n/index.ts";
 import { ThemeProvider } from "../src/kit/index.ts";
@@ -50,7 +54,11 @@ const diff: GitDiffResponse = { groups: [{ title: "Source", summary: "1 file", f
 ] }] };
 const submittedWork = { work_uid: "fixture-work", title: "Check count", lifecycle: "Submitted",
   run_terminal: { state: "Success" }, last_receipt_status: "Completed", acceptance: { submission_seq: 3 } };
-const submittedHeader = { workId: 7, workUid: submittedWork.work_uid, objective: submittedWork.title, revision: 1 };
+const submittedHeader = { workId: 7, workUid: submittedWork.work_uid, objective: submittedWork.title,
+  revision: 1, ownerEpoch: 1, state: "submitted", control: { paused: false } };
+const acceptanceKey: AcceptanceKey = { work_uid: submittedWork.work_uid, run_id: "run", submission_seq: 3,
+  epoch: 1, criteria_version: 1, criteria_hash: "criteria", base: "base", head: "head", test_source_hash: "test",
+  artifact_digest: "artifact", env: "local", runner_id: "fixture", policy_version: 1, hash_scheme: "fixture" };
 
 const builder: FleetAgent = { agent_id: "builder-id", parent_id: "lead-id", role: "builder", model: "fixture/model",
   requested_thinking: "ultra", effective_thinking: "high", worktree: "/workspace/alternate", status: "running",
@@ -162,12 +170,14 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
         if (body.method === "sessions.messages") return reply({ items: [], next_cursor: null, as_of_seq: 0 });
         if (body.method === "steer") return reply({ accepted: true, queued: true });
         if (body.method === "session.prompt") return reply({ accepted: true, turn_id: "turn-cmd" });
+        if (body.method === "session.compact") return reply({ summary: "Context is smaller.", tokens_before: 900, estimated_tokens_after: 300 });
+        if (body.method === "session.handoff") return reply({ handoff: { summary: "Handoff for the current conversation.", next_steps: ["Review the result."] } });
         if (body.method === "focus.use") return reply({ focus_epoch: 1, work_uid: body.params.work_uid,
           lease_expires_at_ms: Date.now() + 30_000 });
         if (body.method === "focus.release") return reply({ released: true, focus_epoch: 1 });
         if (body.method === "session.interrupt") return reply({ accepted: true });
         if (body.method === "approval.decide") return reply({ status: "applied" });
-        if (body.method === "acceptance.get") return reply({ view: { verdict: "Passed", gate_outcome: "Accept",
+        if (body.method === "acceptance.get") return reply({ view: { verdict: "Passed", gate_outcome: "Accept", acceptance_key: acceptanceKey,
           verification_submission_seq: 3, build: "passed", unit_test: "passed",
           build_evidence: [{ command: "npm run build", exit_code: 0 }],
           unit_test_evidence: [{ command: "npm test", exit_code: 0 }],
@@ -206,7 +216,7 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
       case "/events/ticket": return Response.json({ ticket: "fixture-ticket" });
       case "/work": {
         if (init.method === "POST") {
-          const work = { workId: 8, workUid: "new-work", objective: body.objective, revision: 1 };
+          const work = { ...submittedHeader, workId: 8, workUid: "new-work", objective: body.objective, state: "open" };
           workList = [...workList, work];
           return Response.json({ work, active_work_id: activeWorkId });
         }
@@ -218,7 +228,21 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
       case "/work/unfocus":
         activeWorkId = null;
         return Response.json({ active_work_id: activeWorkId });
+      case "/work/command": {
+        const work = workList.find(item => item.workUid === body.work_uid);
+        if (!work || work.revision !== body.expected_revision || body.command === "acceptance.prove") {
+          return Response.json({ code: "E_CONFLICT" }, { status: 409 });
+        }
+        const states: Record<string, string> = { "acceptance.submit": "submitted", "acceptance.replan": "open",
+          "acceptance.accept_unverified": "user_accepted_unverified", "acceptance.close_or_reconcile": "closed" };
+        workList = workList.map(item => item !== work ? item : { ...work, revision: work.revision + 1,
+          state: states[body.command] ?? work.state, control: { paused: body.command === "run.pause" } });
+        return Response.json({ state: "committed" });
+      }
       case "/extension/ui/respond": return Response.json({ ok: true });
+      case "/api/v1/diagnostics/bundle/preview": return Response.json({ format: "zip", entries: ["health.json", "redaction-report.json"],
+        redaction: { total: 2 } });
+      case "/api/v1/diagnostics/bundle/export": return new Response("archive bytes", { headers: { "Content-Type": "application/zip" } });
       case "/api/v1/models": return Response.json({
         providers: [{ id: "ollama", label: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", api: "openai-completions", configured: true, hasCredential: false, discoverModels: true }],
         models: [{ provider: "ollama", id: "qwen3:8b", displayName: "Qwen3 8B", source: "discovered", modelType: "chat", configured: false }],
@@ -263,6 +287,13 @@ function mountWorkbench(options: { initialTrusted?: boolean } = {}) {
         return Response.json(currentSpace);
       case `${spaceRoute}/tree`: return Response.json(filePaths.map(path => ({ path, kind: "file", agent_touch: null,
         size: file.size_bytes, git_status: "modified" })));
+      case `${spaceRoute}/file-ops`: {
+        if (body.path === "blocked.txt") return Response.json({ code: "E_CONFLICT" }, { status: 409 });
+        if (body.op === "delete") filePaths = filePaths.filter(path => path !== body.path);
+        else if (body.op === "rename") filePaths = filePaths.map(path => path === body.path ? body.to_path : path);
+        else filePaths = [...filePaths, body.path];
+        return Response.json({ ok: true });
+      }
       case `${spaceRoute}/file`: return Response.json(file);
       case `${spaceRoute}/search`: return Response.json([{ path, matches: [
         { line: 1, col: 14, preview: initialContent.trimEnd(), submatches: [{ start: 13, end: 18 }] },
@@ -376,7 +407,7 @@ it("hydrates the fleet and keeps a steer draft across live tree updates, then op
   expect(worker.textContent).toContain("72 tokens");
   expect(steer.value).toBe("Keep the current result");
   button(worker, "Apply").click();
-  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/fleet/send", method: "POST",
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: `/api/v1/fleet/send?space_id=${space.space_id}`, method: "POST",
     body: { agent_id: "builder-id", kind: "steer", text: "Keep the current result" } }));
   await vi.waitFor(() => expect(button(worker, "Handoff").disabled).toBe(false));
   button(worker, "Handoff").click();
@@ -385,7 +416,7 @@ it("hydrates the fleet and keeps a steer draft across live tree updates, then op
   fill(field<HTMLInputElement>("Successor charter ID", worker), "reviewer-charter");
   fill(field<HTMLInputElement>("Successor budget (USD)", worker), "0.25");
   button(worker, "Apply").click();
-  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/fleet/handoff", method: "POST", body: {
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: `/api/v1/fleet/handoff?space_id=${space.space_id}`, method: "POST", body: {
     agent_id: "builder-id", request: { role: "reviewer", task: "Cross-check the result", charter_id: "reviewer-charter", overrides: { max_budget_usd: 0.25 } },
   } }));
 
@@ -412,7 +443,7 @@ it("updates workflow node state over the socket and sends pause, hot insertion a
   await vi.waitFor(() => expect(panel.textContent).toContain("Graph revision 1"));
   expect(panel.querySelector("[data-work-budget]")).toBeNull();
   button(panel, "Pause downstream").click();
-  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/workflows/review-count/run", method: "POST", body: { action: "pause" } }));
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: `/api/v1/workflows/review-count/run?space_id=${space.space_id}`, method: "POST", body: { action: "pause" } }));
   const insert = Array.from(panel.querySelectorAll("details")).find(item => item.querySelector("summary")?.textContent === "Insert a live step")!;
   insert.open = true;
   const predecessor = field<HTMLSelectElement>("Insert after", insert);
@@ -421,7 +452,7 @@ it("updates workflow node state over the socket and sends pause, hot insertion a
   fill(field<HTMLInputElement>("New step ID", insert), "cross-check");
   await vi.waitFor(() => expect(button(insert, "Apply live patch").disabled).toBe(false));
   button(insert, "Apply live patch").click();
-  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/workflows/review-count/patch_live", method: "POST",
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: `/api/v1/workflows/review-count/patch_live?space_id=${space.space_id}`, method: "POST",
     body: { edits: [{ kind: "insert_after", after: "review", node: { id: "cross-check", type: "agent", role: "reviewer", prompt: "" } }] } }));
 
   const changedGraph = { ...workflowDefinition, nodes: [...workflowDefinition.nodes, { id: "cross-check", type: "agent", end: "passed" }] };
@@ -442,7 +473,7 @@ it("updates workflow node state over the socket and sends pause, hot insertion a
   expect(node('[role="status"]', budget).textContent).toBe("The 80% Work budget threshold has been reached.");
   await vi.waitFor(() => expect(panel.querySelector('[data-node-id="cross-check"][data-node-state="failed"]')).not.toBeNull());
   button(node('[data-node-id="cross-check"]', panel), "Replay from this step").click();
-  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/workflows/review-count/replay_node", method: "POST",
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: `/api/v1/workflows/review-count/replay_node?space_id=${space.space_id}`, method: "POST",
     body: { node_id: "cross-check" } }));
 
   const source = Array.from(panel.querySelectorAll("details")).find(item => item.querySelector("summary")?.textContent === "Edit workflow definition")!;
@@ -450,20 +481,20 @@ it("updates workflow node state over the socket and sends pause, hot insertion a
   button(source, "Step form").click();
   fill(field<HTMLInputElement>("Agent role", source), "reviewer");
   button(source, "Save").click();
-  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/workflows/review-count", method: "PUT",
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: `/api/v1/workflows/review-count?space_id=${space.space_id}`, method: "PUT",
     body: { definition: { ...workflowDefinition, nodes: [{ ...workflowDefinition.nodes[0], role: "reviewer" }, workflowDefinition.nodes[1]] } } }));
   await vi.waitFor(() => expect(source.textContent).toContain("Saved."));
   button(source, "YAML").click();
   const editedYaml = "id: review-count\nschema_version: 1\nentry: review\nnodes:\n  - id: review\n    type: human_gate\n    end: passed\n";
   fill(field<HTMLTextAreaElement>("YAML", source), editedYaml);
   button(source, "Save").click();
-  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/workflows/review-count", method: "PUT", body: { yaml: editedYaml } }));
+  await vi.waitFor(() => expect(live.requests).toContainEqual({ route: `/api/v1/workflows/review-count?space_id=${space.space_id}`, method: "PUT", body: { yaml: editedYaml } }));
 });
 
 it("opens the daemon-backed Models & Providers dialog from Settings", async () => {
   const live = mountWorkbench();
   await live.open();
-  button(live.host, "Workspace settings").click();
+  button(live.host, "Models & Providers").click();
   await vi.waitFor(() => expect(node('[role="dialog"] [data-kit="dialog-title"]').textContent).toBe("Models & Providers"));
   await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/api/v1/models", method: "GET", body: undefined }));
 });
@@ -475,17 +506,9 @@ it("diagnoses and restarts the native host, and verifies a signed update via Tau
   const dialog = node('[role="dialog"]');
   await vi.waitFor(() => expect(dialog.textContent).toContain("Host daemon ready"));
   expect(dialog.textContent).toContain("Sync status is unavailable.");
-  const candidate = { manifest: { version: "4.5.6", source: "https://updates.example.test/4.5.6", sha256: "checksum",
-    signature: "signature", target_triple: "x86_64-unknown-linux-gnu", component: "kiana-desktop-shell", key_id: "release" },
-    artifact_hex: "1234abcd" };
-  const file = new File([JSON.stringify(candidate)], "update.json");
-  Object.defineProperty(file, "text", { value: async () => JSON.stringify(candidate) });
-  const picker = node<HTMLInputElement>('input[type="file"]', dialog);
-  Object.defineProperty(picker, "files", { value: [file] });
-  picker.dispatchEvent(new Event("change", { bubbles: true }));
   button(dialog, "Verify update package").click();
   await vi.waitFor(() => expect(dialog.textContent).toContain("Verified version 4.5.6"));
-  expect(live.nativeCalls).toContainEqual({ method: "verify_update_package", args: candidate });
+  expect(live.nativeCalls).toContainEqual({ method: "verify_update_package", args: {} });
   button(dialog, "Restart Sidecar").click();
   await vi.waitFor(() => expect(live.nativeCalls.filter(call => call.method === "get_daemon_endpoint").length).toBeGreaterThan(1));
   expect(live.nativeCalls.map(call => call.method)).toEqual(expect.arrayContaining(["host_status", "host_restart", "logs_tail", "get_sync_status"]));
@@ -524,6 +547,115 @@ it("loads Work from the daemon and creates, focuses, prompts, and unfocuses with
     body: expect.objectContaining({ method: "focus.release", params: expect.objectContaining({ expected_focus_epoch: 1 }) }),
   })));
   expect(focus.value).toBe("");
+});
+
+it("previews and downloads the authenticated redacted diagnostic bundle", async () => {
+  const live = mountWorkbench();
+  await live.open();
+  const archiveUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:fixture-diagnostics");
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+    expect(this.download).toBe("kiana-diagnostics.zip");
+    expect(this.href).toBe("blob:fixture-diagnostics");
+  });
+  button(live.host, "Desktop maintenance").click();
+  const dialog = node('[role="dialog"]');
+  button(dialog, "Preview bundle").click();
+  await vi.waitFor(() => expect(dialog.textContent).toContain("Redactions in the bundle: 2"));
+  expect(dialog.textContent).toContain("redaction-report.json");
+  button(dialog, "Export ZIP").click();
+  await vi.waitFor(() => expect(dialog.textContent).toContain("Diagnostic ZIP downloaded."));
+  expect((archiveUrl.mock.calls[0][0] as Blob).type).toBe("application/zip");
+  expect(download).toHaveBeenCalledOnce();
+  expect(live.requests).toContainEqual({ route: "/api/v1/diagnostics/bundle/preview", method: "GET", body: undefined });
+  expect(live.requests).toContainEqual({ route: "/api/v1/diagnostics/bundle/export", method: "POST", body: undefined });
+});
+
+it("reloads acceptance and evidence on a Space change even when the session and Work IDs match", async () => {
+  const rpc = vi.fn(async (method: string, params: Readonly<Record<string, unknown>>) => {
+    if (params.space_id === "failing-space") throw new DaemonError("E_CAPABILITY_DENIED", 403);
+    if (method === "detail.read") throw new DaemonError("E_NOT_FOUND", 404);
+    return { view: { findings: [{ evidence_refs: ["count-proof"] }] } };
+  });
+  const [spaceId, setSpaceId] = createSignal("startup");
+  const result = createRoot(dispose => {
+    cleanups.push(dispose);
+    const t = createTranslator("en").t;
+    return createLiveAcceptance({ client: { rpc: async <T,>(method: string, params = {}) => await rpc(method, params) as T },
+      connected: () => true, work: () => submittedWork,
+      sessionId: () => "same-id", spaceId, t: (key, args) => t(key as Parameters<typeof t>[0], args) });
+  });
+  for (const id of ["startup", "secondary"]) {
+    setSpaceId(id);
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith("acceptance.get", { work_uid: submittedWork.work_uid, space_id: id }));
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith("detail.read", { id: "count-proof", space_id: id,
+      kind: "evidence", view: { kind: "text", max_bytes: 16000 } }));
+    await vi.waitFor(() => expect(result().error).toBe("Some verification evidence could not be loaded (E_NOT_FOUND)."));
+  }
+  setSpaceId("failing-space");
+  await vi.waitFor(() => expect(result().error).toBe("Acceptance could not be loaded (E_CAPABILITY_DENIED)."));
+});
+
+it("passes the current Work revision to pause, resume, submit, verify, rework, accept, and close", async () => {
+  const live = mountWorkbench();
+  await live.open();
+  button(live.host, "Works & Fleet").click();
+  const focus = await vi.waitFor(() => {
+    const select = field<HTMLSelectElement>("Focused Work", live.host);
+    expect(select.options.length).toBe(2);
+    return select;
+  });
+  focus.value = submittedHeader.workUid;
+  focus.dispatchEvent(new Event("change", { bubbles: true }));
+  await vi.waitFor(() => expect(field<HTMLSelectElement>("Operating mode", live.host).value).toBe("work"));
+  const command = async (root: HTMLElement, label: string, command: string, expectedRevision: number, options = {}) => {
+    await vi.waitFor(() => expect(button(root, label).disabled).toBe(false));
+    button(root, label).click();
+    await vi.waitFor(() => expect(live.requests).toContainEqual({ route: "/work/command", method: "POST",
+      body: expect.objectContaining({ space_id: space.space_id, work_uid: submittedHeader.workUid, command,
+        expected_revision: expectedRevision, expected_owner_epoch: 1, idempotency_key: expect.any(String), ...options }) }));
+  };
+  await command(live.host, "Pause Work", "run.pause", 1);
+  await command(live.host, "Resume Work", "run.resume", 2);
+  button(live.host, "Review").click();
+  const panel = node('[role="tabpanel"] [data-cockpit="acceptance"]', live.host);
+  const bound = { acceptance_key: acceptanceKey };
+  await command(panel, "Verify submission", "acceptance.prove", 3, bound);
+  await vi.waitFor(() => expect(panel.textContent).toContain("The Work action failed (E_CONFLICT)."));
+  await command(panel, "Request rework", "acceptance.replan", 3, bound);
+  await command(live.host, "Submit Work", "acceptance.submit", 4);
+  await command(panel, "Accept without verification", "acceptance.accept_unverified", 5, { ...bound, payload: { confirm: true } });
+  await command(panel, "Close Work", "acceptance.close_or_reconcile", 6, { ...bound, payload: { confirm: true } });
+  await vi.waitFor(() => expect(panel.textContent).not.toContain("Close Work"));
+});
+
+it("creates, renames, and deletes files and creates folders through the selected Space", async () => {
+  const live = mountWorkbench();
+  await live.open();
+  const operate = async (trigger: string, label: string, value?: string) => {
+    button(live.host, trigger).click();
+    const dialog = node('[role="dialog"]');
+    if (value !== undefined) fill(field<HTMLInputElement>("Workspace-relative path", dialog), value);
+    node<HTMLButtonElement>('button[type="submit"]', dialog).click();
+    expect(dialog.textContent).toContain(label);
+    return dialog;
+  };
+  const blocked = await operate("New file", "New file", "blocked.txt");
+  await vi.waitFor(() => expect(blocked.textContent).toContain("The file operation failed (E_CONFLICT)."));
+  fill(field<HTMLInputElement>("Workspace-relative path", blocked), "draft.txt");
+  node<HTMLButtonElement>('button[type="submit"]', blocked).click();
+  const tree = node(".live-file-tree", live.host);
+  await vi.waitFor(() => expect(tree.textContent).toContain("draft.txt"));
+  await operate("Rename draft.txt", "Rename", "review.txt");
+  await vi.waitFor(() => expect(tree.textContent).toContain("review.txt"));
+  const remove = await operate("Delete review.txt", "Delete");
+  expect(remove.textContent).toContain("Permanently delete review.txt");
+  await vi.waitFor(() => expect(tree.textContent).not.toContain("review.txt"));
+  await operate("New folder", "New folder", "src/notes");
+  await vi.waitFor(() => expect(tree.textContent).toContain("notes"));
+  for (const body of [{ op: "create", path: "draft.txt" }, { op: "mkdir", path: "src/notes" },
+    { op: "rename", path: "draft.txt", to_path: "review.txt" }, { op: "delete", path: "review.txt" }]) {
+    expect(live.requests).toContainEqual({ route: live.spaceRoute + "/file-ops", method: "POST", body });
+  }
 });
 
 it("refreshes the file tree and Git diff only for the Space named by a watcher event", async () => {
@@ -849,10 +981,16 @@ it("wires cockpit controls: PlanDagDrawer, MissionPulseBar, ExecCellGroup, Conte
   await vi.waitFor(() => expect(live.requests).toContainEqual(expect.objectContaining({
     route: "/rpc", method: "POST",
     body: expect.objectContaining({
-      method: "session.prompt",
-      params: expect.objectContaining({ session_id: "fixture-session", text: "/compact" }),
+      method: "session.compact",
+      params: expect.objectContaining({ session_id: "fixture-session", expected_focus_epoch: 0 }),
     }),
   })));
+  await vi.waitFor(() => expect(contextPanel.textContent).toContain("Context is smaller."));
+  button(contextPanel, "Handoff").click();
+  await vi.waitFor(() => expect(contextPanel.textContent).toContain("Handoff for the current conversation."));
+  expect(contextPanel.textContent).toContain("Review the result.");
+  expect(live.requests).toContainEqual(expect.objectContaining({ body: expect.objectContaining({ method: "session.handoff" }) }));
+  expect(live.requests.some(request => (request.body as { method?: string } | undefined)?.method === "session.prompt")).toBe(false);
 
   // 4. MissionPulseBar renders live budget, steer, and stop
   const missionBar = node('[data-cockpit="mission"]', live.host);

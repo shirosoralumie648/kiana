@@ -9,6 +9,7 @@ import type { CockpitProps } from "./shared.tsx";
 import "./fleet/fleet.css";
 
 interface RoleCharterEditorProps extends CockpitProps {
+  spaceId: string;
   client: Pick<KianaDaemonClient, "listCharters" | "charter" | "saveCharter">;
   issued?: ReadonlyMap<string, CharterDocument>;
   selected?: string;
@@ -19,7 +20,7 @@ export function RoleCharterEditor(props: RoleCharterEditorProps) {
   const t = () => translator(props.locale);
   const ready = () => (props.availability ?? "ready") === "ready";
   const [ids] = createResource(ready, async () => {
-    try { return await props.client.listCharters(); }
+    try { return await props.client.listCharters(props.spaceId); }
     catch (error) { return { ids: [], error }; }
   });
   const choices = createMemo(() => [...new Set([...(ids()?.ids ?? []), ...props.issued?.keys() ?? [],
@@ -35,7 +36,7 @@ export function RoleCharterEditor(props: RoleCharterEditorProps) {
       <IdPicker ids={choices()} selected={props.selected} onSelect={props.onSelect} label={t()("cockpit.charter.select")} locale={props.locale} />
     </Show>
     <Show when={props.selected} keyed fallback={<Show when={ready()}><p class="cockpit-empty">{t()("cockpit.charter.empty")}</p></Show>}>
-      {id => <CharterAssignment id={id} client={props.client} event={props.issued?.get(id)} ready={ready()} locale={props.locale} />}
+      {id => <CharterAssignment id={id} spaceId={props.spaceId} client={props.client} event={props.issued?.get(id)} ready={ready()} locale={props.locale} />}
     </Show>
   </Panel>;
 }
@@ -46,6 +47,7 @@ const nonblank = (entries: readonly string[]) => entries.filter(line => line.tri
 
 function CharterAssignment(props: {
   id: string;
+  spaceId: string;
   client: RoleCharterEditorProps["client"];
   event?: CharterDocument;
   ready: boolean;
@@ -53,7 +55,7 @@ function CharterAssignment(props: {
 }) {
   const t = () => translator(props.locale);
   const [result, { mutate, refetch }] = createResource(() => props.ready, async () => {
-    try { return { document: await props.client.charter(props.id) }; }
+    try { return { document: await props.client.charter(props.spaceId, props.id) }; }
     catch (error) { return { error }; }
   });
   const [draft, setDraft] = createSignal<RoleCharter>();
@@ -117,7 +119,7 @@ function CharterAssignment(props: {
     setPending(true);
     setError(undefined);
     try {
-      const document = await props.client.saveCharter(next);
+      const document = await props.client.saveCharter(props.spaceId, next);
       mutate({ document });
       load(document.charter);
       setSaved(true);

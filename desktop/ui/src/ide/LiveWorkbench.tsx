@@ -1,10 +1,11 @@
 /** Composes the daemon-backed desktop workbench and its reactive controllers. */
 
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { DaemonError, hasDaemonFolderPicker, KianaDaemonClient, pickDaemonFolder } from "../api/kianaClient.ts";
 import type { AgentFileHunk, DaemonStatus, GitDiffHunk, LiveWorkHeader, SpaceInfo } from "../api/kianaClient.ts";
 import { isNativeDesktop } from "../api/native.ts";
 import type { HostStatus } from "../api/native.ts";
+import type { WorkCommand } from "../api/schema.ts";
 import { DecisionCard, ExecCellGroup, FourLayerAcceptance, InlineApprovalCard, MissionPulseBar, PlanDagDrawer } from "../cockpit/index.ts";
 import { FleetTreePanel } from "../cockpit/FleetTreePanel.tsx";
 import { RoleCharterEditor } from "../cockpit/RoleCharterEditor.tsx";
@@ -18,7 +19,7 @@ import { Button, Dialog, Icon, themes, useTheme } from "../kit/index.ts";
 import { LiveChat } from "../session/LiveChat.tsx";
 import { flattenFleetAgents, projectFleetWorkers, projectMission, projectMissionStep, projectPlan } from "../state/cockpitProjection.ts";
 import { contextLimit, contextReportFromEvent, contextTotal } from "../state/contextXRay.ts";
-import { string, workPulse } from "../state/liveProjection.ts";
+import { number, record, string, workPulse } from "../state/liveProjection.ts";
 import { createLiveSession } from "../state/liveSession.ts";
 import type { ChatMode } from "../state/liveSession.ts";
 import type { MissionWorkView } from "../state/cockpitProjection.ts";
@@ -95,6 +96,9 @@ export function LiveWorkbench() {
   const extension = createExtensionUi(() => spaceId() ?? startupSpace(), session.sessionId);
   const liveCockpit = createLiveCockpit();
   const liveFleet = createLiveFleet();
+  const fleetTree = () => liveFleet.tree(spaceId(), currentSpaceIsSession());
+  const fleetRuns = () => liveFleet.runs(spaceId(), currentSpaceIsSession());
+  const fleetCharters = () => liveFleet.charters(spaceId(), currentSpaceIsSession());
   const revision = () => workspaceRevision() + (session.fileChanges().get(spaceId() ?? "") ?? 0);
   const availability = (): CockpitAvailability => usable() ? "ready" : "offline";
   const currentSpaceIsSession = () => spaceId() !== undefined && spaceId() === startupSpace();
@@ -119,7 +123,7 @@ export function LiveWorkbench() {
   const focusedWork = createMemo(() => session.mode() === "work" && currentSpaceHasSession()
     ? workViews().find(view => view.work_uid === activeWorkUid()) : undefined);
   const fleetAvailability = (): CockpitAvailability => usable() && currentSpaceHasSession() ? "ready" : "offline";
-  const acceptance = createLiveAcceptance({ client, connected: usable, work: focusedWork, sessionId: session.sessionId, t });
+  const acceptance = createLiveAcceptance({ client, connected: usable, work: focusedWork, sessionId: session.sessionId, spaceId, t });
   const openSessionFile = (reference: FileReference) => workspace.openFile(reference.path, reference.line);
   const sessionOpenFile = createMemo(() => currentSpaceHasSession() ? openSessionFile : undefined);
   const sessionExecSteer = createMemo(() => currentSpaceHasSession()
@@ -128,10 +132,42 @@ export function LiveWorkbench() {
   const sessionPlanComment = createMemo(() => currentSpaceHasSession()
     ? (stepId: string, note: string) => session.steer(note, { kind: "plan_step", step_id: stepId })
     : undefined);
-  const sessionContextCommand = createMemo(() => currentSpaceHasSession() ? session.sendCommand : undefined);
+  const sessionContextCommand = createMemo(() => currentSpaceHasSession() ? session.sendContextCommand : undefined);
   const sessionChangesFeedback = createMemo(() => currentSpaceHasSession() ? session.steerMany : undefined);
-  const renderAcceptance = () => <FourLayerAcceptance data={acceptance()} availability={availability()} locale={locale()}
-    onOpenFile={sessionOpenFile()} />;
+  const acceptanceActions = createMemo(() => {
+    if (!focusedWork() || !acceptance().key || acceptance().data?.specTestConflict) return [];
+    const lifecycle = works.active()?.state;
+    const actions: { command: WorkCommand; label: MessageKey }[] = [];
+    if (lifecycle === "submitted") actions.push({ command: "acceptance.prove", label: "ide.works.verify" });
+    if (lifecycle === "submitted" || lifecycle === "rejected") actions.push(
+      { command: "acceptance.accept_unverified", label: "ide.works.accept_unverified" },
+      { command: "acceptance.replan", label: "ide.works.rework" },
+    );
+    if (["submitted", "rejected", "accepted", "user_accepted_unverified"].includes(lifecycle ?? "")) {
+      actions.push({ command: "acceptance.close_or_reconcile", label: "ide.works.close" });
+    }
+    return actions;
+  });
+  async function mutateWork(work: LiveWorkHeader, command: WorkCommand) {
+    const target = spaceId();
+    const view = workViews().find(item => item.work_uid === work.workUid);
+    const success = await works.command(work, command, {
+      repairGeneration: number(record(view?.local_repair).generation),
+      acceptanceKey: command.startsWith("acceptance.") && command !== "acceptance.submit" ? acceptance().key : undefined,
+      payload: command === "acceptance.accept_unverified" || command === "acceptance.close_or_reconcile" ? { confirm: true } : {},
+    });
+    if (success && target === spaceId() && currentSpaceHasSession()) await session.refreshSnapshot();
+  }
+  const acceptanceCommandError = () => {
+    const error = works.error();
+    if (error?.key === "ide.works.command_failed") return t(error.key, error.args);
+  };
+  const renderAcceptance = () => <FourLayerAcceptance data={acceptance().data} readError={acceptance().error}
+    commandError={acceptanceCommandError()} actions={acceptanceActions()} actionsDisabled={!canManageWorks() || works.pending()}
+    availability={availability()} locale={locale()} onOpenFile={sessionOpenFile()} onCommand={command => {
+      const work = works.active();
+      if (work) void mutateWork(work, command);
+    }} />;
 
   const workspace = createLiveWorkspace({ client, space, connected: usable, spaceConnected, revision, mode: theme.mode, t,
     verification: renderAcceptance,
@@ -274,6 +310,7 @@ export function LiveWorkbench() {
   createEffect(() => { document.documentElement.lang = locale(); });
   createEffect(() => { if (session.needsModel()) setModelsOpen(true); });
   createEffect(() => client.selectSessionSpace(selectedSessionSpace()));
+  createEffect(on(spaceId, () => { setCharterId(undefined); setWorkflowId(undefined); }, { defer: true }));
   createEffect(() => {
     if (session.runStartedAt() === undefined) return;
     setNow(Date.now());
@@ -348,7 +385,7 @@ export function LiveWorkbench() {
   }
 
   const activeWorkflowEntry = createMemo(() => {
-    const runs = liveFleet.runs();
+    const runs = fleetRuns();
     const selected = workflowId();
     if (selected && runs.has(selected)) return [selected, runs.get(selected)!] as const;
     const workUid = string(focusedWork()?.work_uid);
@@ -382,7 +419,7 @@ export function LiveWorkbench() {
     const phases = stages.length ? stages : session.execution(spaceId());
     const projected = work?.budget_summary && work.run_terminal && work.acceptance
       ? projectMission(work as unknown as MissionWorkView, goal, phases) : undefined;
-    const fleetSummary = projectFleetWorkers(liveFleet.tree());
+    const fleetSummary = projectFleetWorkers(fleetTree());
     const mergedWorkers = new Map((projected?.workers ?? []).map(worker => [worker.id, worker]));
     for (const worker of fleetSummary.workers) mergedWorkers.set(worker.id, worker);
     const workers = mergedWorkers.size ? [...mergedWorkers.values()] : undefined;
@@ -411,15 +448,16 @@ export function LiveWorkbench() {
   });
 
   function pauseMission() {
-    if (!usable() || !currentSpaceHasSession()) return;
+    const space = spaceId();
+    if (!space || !usable() || !currentSpaceHasSession()) return;
     const workflow = activeWorkflowEntry();
     if (workflow && workflow[1].status === "running" && !workflow[1].pause_requested) {
-      void client.controlWorkflow(workflow[0], { action: "run", command: "pause" }).catch(() => {});
+      void client.controlWorkflow(space, workflow[0], { action: "run", command: "pause" }).catch(() => {});
       return;
     }
-    const runningAgent = flattenFleetAgents(liveFleet.tree()).find(agent => agent.status === "running");
+    const runningAgent = flattenFleetAgents(fleetTree()).find(agent => agent.status === "running");
     if (runningAgent) {
-      void client.controlFleet({ action: "pause", agent_id: runningAgent.agent_id }).catch(() => {});
+      void client.controlFleet(space, { action: "pause", agent_id: runningAgent.agent_id }).catch(() => {});
       return;
     }
     void session.interrupt().catch(() => {});
@@ -559,23 +597,23 @@ export function LiveWorkbench() {
           onStop={sessionMissionStop()} />;
       }}
       projectPanel={workspace.projectPanel} worksPanel={<LiveWorks work={works} connected={canManageWorks()} t={t}
-        onSelect={selectWork} />} cockpitPanel={cockpit()} structurePanel={workspace.structurePanel}
-      fleetPanel={<Show when={currentSpaceHasSession()}><FleetTreePanel client={client} tree={liveFleet.tree()}
+        onSelect={selectWork} onCommand={mutateWork} />} cockpitPanel={cockpit()} structurePanel={workspace.structurePanel}
+      fleetPanel={<Show when={currentSpaceHasSession() && spaceId()} keyed>{id => <FleetTreePanel client={client} spaceId={id} tree={fleetTree()}
         availability={fleetAvailability()} locale={locale()} onOpenCharter={id => {
           setCharterId(id);
           setRightToolRequest({ tool: "context" });
-        }} /></Show>}
+        }} />}</Show>}
       planPanel={<div class="cockpit-pane"><PlanDagDrawer data={plan()} availability={availability()} locale={locale()}
         onComment={sessionPlanComment()} />
-        <Show when={currentSpaceHasSession()}><WorkflowStepsPanel client={client} selected={workflowId()} onSelect={setWorkflowId} runs={liveFleet.runs()}
-          availability={fleetAvailability()} locale={locale()} /></Show>
+        <Show when={currentSpaceHasSession() && spaceId()} keyed>{id => <WorkflowStepsPanel client={client} spaceId={id} selected={workflowId()} onSelect={setWorkflowId} runs={fleetRuns()}
+          availability={fleetAvailability()} locale={locale()} />}</Show>
       </div>}
       contextPanel={<div class="cockpit-pane">
         <LiveContextXRay spaceId={spaceId()} wireReport={liveCockpit.contextReport(spaceId(), startupSpace())}
           sessionSpace={currentSpaceHasSession()} availability={availability()} locale={locale()}
           onCommand={sessionContextCommand()} />
-        <Show when={currentSpaceHasSession()}><RoleCharterEditor client={client} selected={charterId()} onSelect={setCharterId} issued={liveFleet.charters()}
-          availability={fleetAvailability()} locale={locale()} /></Show>
+        <Show when={currentSpaceHasSession() && spaceId()} keyed>{id => <RoleCharterEditor client={client} spaceId={id} selected={charterId()} onSelect={setCharterId} issued={fleetCharters()}
+          availability={fleetAvailability()} locale={locale()} />}</Show>
       </div>}
       problemsPanel={workspace.problemsPanel} verificationPanel={renderAcceptance()}
       sharedChangesPanel={() => <LiveChangesDiff spaceId={spaceId()} connected={usable()} revision={revision()} mode={theme.mode()}
@@ -611,12 +649,12 @@ export function LiveWorkbench() {
         <For each={extension.statuses()}>{status => <span class="live-extension-status" role="status">{status.text}</span>}</For>
         <Show when={isNativeDesktop() && usable()}>
           <button type="button" class="wb-icon-button" aria-label={t("ide.maintenance.title")}
-            title={t("ide.maintenance.title")} onClick={() => setMaintenanceOpen(true)}><Icon name="settings" size={15} /></button>
+            title={t("ide.maintenance.title")} onClick={() => setMaintenanceOpen(true)}><Icon name="problems" size={15} /></button>
         </Show>
       </div>}
     />
     <Show when={isNativeDesktop()}>
-      <HostMaintenance t={t} open={maintenanceOpen()} onOpenChange={setMaintenanceOpen} onRestart={restartConnection} />
+      <HostMaintenance client={client} t={t} open={maintenanceOpen()} onOpenChange={setMaintenanceOpen} onRestart={restartConnection} />
     </Show>
     <Show when={extension.prompt()} keyed>{prompt => <ExtensionPrompt prompt={prompt} t={t}
       connected={extensionConnected()}

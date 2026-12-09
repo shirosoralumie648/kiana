@@ -19,6 +19,7 @@ use super::{Ide, IdeError, git, paths, replace};
 pub(super) struct Space {
     pub(super) id: String,
     pub(super) root: PathBuf,
+    pub(super) trust: ProjectTrustStore,
     name: String,
     pub(super) git_undo: Mutex<git::UndoStack>,
     pub(super) replacement_history: Mutex<replace::ReplaceHistory>,
@@ -55,7 +56,13 @@ impl Ide {
 }
 
 impl Space {
+    #[cfg(test)]
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let trust = ProjectTrustStore::new(&kiana_core::config::get_agent_dir().to_string_lossy());
+        Self::open_with_trust(path, trust)
+    }
+
+    pub(super) fn open_with_trust(path: &Path, trust: ProjectTrustStore) -> io::Result<Self> {
         let root = path.canonicalize()?;
         if root.iter().any(paths::is_git_metadata) {
             return Err(io::Error::new(
@@ -81,6 +88,7 @@ impl Space {
         Ok(Self {
             id,
             root,
+            trust,
             name,
             git_undo: Mutex::default(),
             replacement_history: Mutex::default(),
@@ -106,7 +114,7 @@ impl Space {
     }
 
     pub(super) fn trusted(&self) -> bool {
-        ProjectTrustStore::new(&kiana_core::config::get_agent_dir().to_string_lossy())
+        self.trust
             .get(&self.root.to_string_lossy())
             .ok()
             .flatten()
@@ -114,7 +122,7 @@ impl Space {
     }
 
     pub(super) fn set_trusted(&self, trusted: bool) -> Result<(), IdeError> {
-        ProjectTrustStore::new(&kiana_core::config::get_agent_dir().to_string_lossy())
+        self.trust
             .set(&self.root.to_string_lossy(), Some(trusted))
             .map_err(|_| {
                 IdeError::new(

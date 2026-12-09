@@ -1,3 +1,9 @@
+use std::{
+    fs::{self, File},
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
 use kiana_desktop_shell::{
     commands::{Backend, CommandName},
     security::UpdateVerifier,
@@ -19,19 +25,32 @@ const FORGED_SIGNATURE: &str = concat!(
     "1556d8847260871b64f88f11bd463caa12a16b0c330516fd7147fa52a4d9c0e",
 );
 
-struct VerifyingBackend(UpdateVerifier);
+struct VerifyingBackend {
+    verifier: UpdateVerifier,
+    selection: Option<PathBuf>,
+}
 
 impl Backend for VerifyingBackend {
     fn update_verifier(&self) -> Result<&UpdateVerifier, ProtocolError> {
-        Ok(&self.0)
+        Ok(&self.verifier)
+    }
+
+    fn pick_update_file(&self) -> Result<Option<PathBuf>, ProtocolError> {
+        Ok(self.selection.clone())
     }
 }
 
-fn backend() -> VerifyingBackend {
-    VerifyingBackend(
-        UpdateVerifier::from_config("1.0.0", TARGET, &format!("fixture={PUBLIC_KEY}"), HOST)
-            .unwrap(),
-    )
+fn backend(selection: Option<PathBuf>) -> VerifyingBackend {
+    VerifyingBackend {
+        verifier: UpdateVerifier::from_config(
+            "1.0.0",
+            TARGET,
+            &format!("fixture={PUBLIC_KEY}"),
+            HOST,
+        )
+        .unwrap(),
+        selection,
+    }
 }
 
 fn package() -> Value {
@@ -49,11 +68,44 @@ fn package() -> Value {
     })
 }
 
-fn verify(backend: &impl Backend, package: Value) -> Result<Value, ProtocolError> {
+fn dispatch(backend: &impl Backend) -> Result<Value, ProtocolError> {
     CommandName::VerifyUpdatePackage
-        .decode(package)
+        .decode(json!({}))
         .map_err(ProtocolError::new)?
         .dispatch(backend)
+}
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "kiana-update-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn verify_combined(package: &Value) -> Result<Value, ProtocolError> {
+    let directory = Sandbox::new();
+    let path = directory.0.join("combined.json");
+    fs::write(&path, kiana_json::stringify(package)).unwrap();
+    dispatch(&backend(Some(path)))
 }
 
 fn assert_rejected(result: Result<Value, ProtocolError>, code: ErrorCode, reason: &str) {
@@ -68,7 +120,7 @@ fn assert_rejected(result: Result<Value, ProtocolError>, code: ErrorCode, reason
 #[test]
 fn valid_signature_and_digest_return_only_verified_metadata() {
     assert_eq!(
-        verify(&backend(), package()).unwrap(),
+        verify_combined(&package()).unwrap(),
         json!({
             "state": "verified",
             "version": "2.0.0",
@@ -80,31 +132,84 @@ fn valid_signature_and_digest_return_only_verified_metadata() {
 }
 
 #[test]
-fn forged_unsigned_and_tampered_candidates_never_return_verified_metadata() {
-    let backend = backend();
-    for signature in ["", FORGED_SIGNATURE] {
-        let mut args = package();
-        args["manifest"]["signature"] = json!(signature);
-        assert_rejected(verify(&backend, args), ErrorCode::TokenInvalid, "signature");
-    }
-    let mut args = package();
-    args["manifest"]["source"] = json!(format!("https://{HOST}/changed"));
-    assert_rejected(verify(&backend, args), ErrorCode::TokenInvalid, "signature");
-    let mut args = package();
-    args["artifact_hex"] = json!("4142");
-    assert_rejected(verify(&backend, args), ErrorCode::Invalid, "digest");
-    let mut args = package();
-    args["artifact_hex"] = json!("zz");
+fn can_verify_the_detached_manifest_and_bounds_the_installer_size() {
+    let directory = Sandbox::new();
+    let manifest = directory.0.join("installer.update.json");
+    let installer = directory.0.join("installer");
+    fs::write(&manifest, kiana_json::stringify(&package()["manifest"])).unwrap();
+    let backend = backend(Some(manifest));
+    assert_rejected(dispatch(&backend), ErrorCode::Invalid, "io");
+
+    fs::write(&installer, b"Kiana W19-S3 test artifact\n").unwrap();
+    assert_eq!(dispatch(&backend).unwrap()["state"], "verified");
+    fs::write(&installer, b"tampered installer").unwrap();
+    assert_rejected(dispatch(&backend), ErrorCode::Invalid, "digest");
+
+    File::create(&installer)
+        .unwrap()
+        .set_len(128 * 1024 * 1024 + 1)
+        .unwrap();
     assert_rejected(
-        verify(&backend, args),
+        dispatch(&backend),
         ErrorCode::InvalidParams,
         "invalid_artifact",
     );
 }
 
 #[test]
+fn combined_packages_allow_field_order_and_json_escapes() {
+    let directory = Sandbox::new();
+    let path = directory.0.join("combined.update.json");
+    let package = package();
+    let hex = package["artifact_hex"].as_str().unwrap();
+    let manifest = kiana_json::stringify(&package["manifest"]);
+    fs::write(
+        &path,
+        format!(
+            "\u{feff}{{\"artifact_hex\":\"\\u0034{}\", \"manifest\":{manifest}}}\n",
+            &hex[1..]
+        ),
+    )
+    .unwrap();
+    assert_eq!(dispatch(&backend(Some(path))).unwrap()["state"], "verified");
+}
+
+#[test]
+fn ipc_selects_the_package_and_does_not_accept_path_or_payload_arguments() {
+    assert_eq!(dispatch(&backend(None)).unwrap(), Value::Null);
+    for args in [package(), json!({"path": "/tmp/installer.update.json"})] {
+        assert_eq!(
+            CommandName::VerifyUpdatePackage.decode(args).unwrap_err(),
+            ErrorCode::InvalidParams,
+        );
+    }
+}
+
+#[test]
+fn forged_unsigned_and_tampered_candidates_never_return_verified_metadata() {
+    for signature in ["", FORGED_SIGNATURE] {
+        let mut args = package();
+        args["manifest"]["signature"] = json!(signature);
+        assert_rejected(verify_combined(&args), ErrorCode::TokenInvalid, "signature");
+    }
+    let mut args = package();
+    args["manifest"]["source"] = json!(format!("https://{HOST}/changed"));
+    assert_rejected(verify_combined(&args), ErrorCode::TokenInvalid, "signature");
+    let mut args = package();
+    args["artifact_hex"] = json!("4142");
+    assert_rejected(verify_combined(&args), ErrorCode::Invalid, "digest");
+    for hex in ["zz", "f", "0a0"] {
+        args["artifact_hex"] = json!(hex);
+        assert_rejected(
+            verify_combined(&args),
+            ErrorCode::InvalidParams,
+            "invalid_artifact",
+        );
+    }
+}
+
+#[test]
 fn verification_rejects_outside_sources_wrong_bindings_and_disabled_releases() {
-    let backend = backend();
     for (field, value, code, reason) in [
         (
             "source",
@@ -134,7 +239,7 @@ fn verification_rejects_outside_sources_wrong_bindings_and_disabled_releases() {
     ] {
         let mut args = package();
         args["manifest"][field] = value;
-        assert_rejected(verify(&backend, args), code, reason);
+        assert_rejected(verify_combined(&args), code, reason);
     }
 }
 
@@ -153,9 +258,10 @@ fn verification_rejects_external_trust_configuration_and_excess_metadata() {
     let mut oversized = package();
     oversized["manifest"]["source"] = json!("x".repeat(4097));
     for args in [outer_injection, manifest_injection, oversized] {
-        assert_eq!(
-            CommandName::VerifyUpdatePackage.decode(args).unwrap_err(),
+        assert_rejected(
+            verify_combined(&args),
             ErrorCode::InvalidParams,
+            "invalid_artifact",
         );
     }
 }

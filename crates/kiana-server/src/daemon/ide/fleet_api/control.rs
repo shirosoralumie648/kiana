@@ -16,7 +16,9 @@ use kiana_session::work_pm_v2::{WorkActor, WorkPackage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::event_feed::{EventChannel, EventFeed};
+use crate::event_feed::EventChannel;
+
+use super::SpaceFeed;
 
 use super::catalog::{Catalog, CharterView};
 use super::{FleetAction, IdeError, State, engine_error, fleet_error, work_governance::work_error};
@@ -163,7 +165,7 @@ impl Control {
         catalog: &Catalog,
         agent: AgentId,
         charter: RoleCharter,
-        feed: &EventFeed,
+        feed: &SpaceFeed,
     ) {
         if self.requested.borrow().contains_key(&agent) {
             return;
@@ -201,7 +203,7 @@ impl Control {
         json!({"tree": tree})
     }
 
-    pub(super) fn project(&self, fleet: &Fleet, feed: &EventFeed) {
+    pub(super) fn project(&self, fleet: &Fleet, feed: &SpaceFeed) {
         let current = self.tree(fleet);
         let mut state = current.clone();
         let mut elapsed_seconds = Vec::new();
@@ -216,7 +218,7 @@ impl Control {
             return;
         };
         published.elapsed_seconds = elapsed_seconds;
-        let _ = feed.publish(channel, "fleet.tree_updated", &current);
+        feed.publish(channel, "fleet.tree_updated", current);
     }
 
     pub(super) async fn mutate(
@@ -303,7 +305,7 @@ impl Control {
     fn remember(
         &self,
         catalog: &Catalog,
-        feed: &EventFeed,
+        feed: &SpaceFeed,
         id: AgentId,
         info: Requested,
         charter: Option<CharterView>,

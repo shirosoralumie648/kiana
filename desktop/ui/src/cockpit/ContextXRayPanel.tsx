@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { DaemonError } from "../api/kianaWire.ts";
+import type { HandoffPacket } from "../api/schema.ts";
 import { ideSpaceRoute, requestIde } from "../ide/search/ideTransport.ts";
 import type { IdeTransport } from "../ide/search/ideTransport.ts";
 import { Button } from "../kit/index.ts";
@@ -15,6 +16,14 @@ export type { ContextXRayReport } from "../state/contextXRay.ts";
 
 const COMMANDS = ["/compact", "/handoff"] as const;
 export type ContextCommand = typeof COMMANDS[number];
+export type ContextCommandFeedback = Pick<HandoffPacket, "summary">
+  & Partial<Pick<HandoffPacket, "completed" | "outstanding" | "next_steps">>;
+
+const HANDOFF_SECTIONS = [
+  ["completed", "cockpit.context_handoff_completed"],
+  ["outstanding", "cockpit.context_handoff_outstanding"],
+  ["next_steps", "cockpit.context_handoff_next_steps"],
+] as const;
 
 function nonempty(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -47,7 +56,7 @@ interface ContextXRayPanelProps extends CockpitProps {
   controls?: ContextControls;
   onExcludeMemory?: (id: string) => void;
   onPinFile?: (path: string) => void;
-  onCommand?: (command: ContextCommand) => unknown | Promise<unknown>;
+  onCommand?: (command: ContextCommand) => ContextCommandFeedback | void | Promise<ContextCommandFeedback | void>;
 }
 
 export function ContextXRayPanel(props: ContextXRayPanelProps) {
@@ -59,6 +68,7 @@ export function ContextXRayPanel(props: ContextXRayPanelProps) {
   const [fileSelections, setFileSelections] = createSignal<ReadonlyMap<string, boolean>>(new Map());
   const [pending, setPending] = createSignal<ReadonlySet<string>>(new Set());
   const [error, setError] = createSignal<string>();
+  const [commandResult, setCommandResult] = createSignal<ContextCommandFeedback>();
   const [pinPath, setPinPath] = createSignal("");
   let scope = 0;
   createEffect(on([() => props.spaceId, controls], () => {
@@ -67,6 +77,7 @@ export function ContextXRayPanel(props: ContextXRayPanelProps) {
     setMemorySelections(new Map());
     setFileSelections(new Map());
     setError(undefined);
+    setCommandResult(undefined);
     setPinPath("");
   }, { defer: true }));
   onCleanup(() => { scope += 1; });
@@ -108,11 +119,22 @@ export function ContextXRayPanel(props: ContextXRayPanelProps) {
       if (activeScope === scope) {
         const code = failure instanceof DaemonError ? failure.code : undefined;
         const detail = failure instanceof DaemonError ? nonempty(failure.details.message) : undefined;
-        setError(detail ?? (code ? t()("cockpit.context_action_failed_code", { code }) : t()("cockpit.context_action_failed")));
+        const message = failure instanceof Error ? nonempty(failure.message) : undefined;
+        setError(detail ?? (code ? t()("cockpit.context_action_failed_code", { code }) : message ?? t()("cockpit.context_action_failed")));
       }
     } finally {
       if (activeScope === scope) setPending(previous => new Set([...previous].filter(item => item !== key)));
     }
+  }
+
+  function runCommand(command: ContextCommand) {
+    const activeScope = scope;
+    setCommandResult(undefined);
+    void act(command, async () => {
+      const result = await props.onCommand?.(command);
+      if (activeScope === scope) setCommandResult({ ...result, summary: nonempty(result?.summary)
+        ?? t()(command === "/compact" ? "cockpit.context_compacted" : "cockpit.context_handoff_ready") });
+    });
   }
 
   function changeMemory(memory: ContextMemory, excluded: boolean) {
@@ -248,10 +270,16 @@ export function ContextXRayPanel(props: ContextXRayPanelProps) {
     </Show>
     <Show when={props.onCommand}>
       <div class="cockpit-card-line"><For each={COMMANDS}>{command => <Button variant="secondary" size="sm" title={command}
-        disabled={!canWrite() || COMMANDS.some(item => pending().has(item))} onClick={() => void act(command, () => props.onCommand?.(command))}>
+        disabled={!canWrite() || COMMANDS.some(item => pending().has(item))} onClick={() => runCommand(command)}>
         {t()(command === "/compact" ? "cockpit.compact" : "cockpit.handoff")}
       </Button>}</For></div>
     </Show>
+    <Show when={commandResult()}>{result => <div class="cockpit-secondary" role="status">
+      <p>{result().summary}</p>
+      <For each={HANDOFF_SECTIONS}>{([field, label]) => <Show when={result()[field]?.length}>
+        <p><strong>{t()(label)}</strong></p><ul><For each={result()[field]}>{item => <li>{item}</li>}</For></ul>
+      </Show>}</For>
+    </div>}</Show>
     <Show when={error()}>{message => <p class="cockpit-state" data-state="error" role="alert">{message()}</p>}</Show>
   </Panel>;
 }

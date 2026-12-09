@@ -37,6 +37,9 @@ use super::{
 #[path = "cockpit.rs"]
 pub(in crate::daemon) mod cockpit;
 
+#[path = "diagnostics_http.rs"]
+mod diagnostics_http;
+
 pub(in crate::daemon) type SpaceSessionFactory = Rc<
     dyn Fn(PathBuf) -> kiana_ext_api::LocalBoxFuture<'static, Result<AgentSessionRuntime, String>>,
 >;
@@ -46,7 +49,7 @@ pub(in crate::daemon) struct LocalHttp {
     pub(super) terminals: Terminals,
     lsp: Option<LspBridge>,
     models: models_api::ModelsApi,
-    fleet: fleet_api::FleetApi,
+    diagnostics: diagnostics_http::Diagnostics,
     pub(in crate::daemon) ui: Arc<UiBridge>,
 }
 
@@ -101,20 +104,21 @@ impl DaemonServer {
                     "local HTTP requires a bearer token",
                 )
             })?;
+        let agent_dir = session.settings_manager().agent_dir();
         let local = Arc::new(LocalHttp {
             ide: Arc::new(
-                Ide::new(cwd)?.with_watch(self.feed.clone(), self.shutdown.child_token())?,
+                Ide::with_agent_dir(cwd, &agent_dir)?
+                    .with_watch(self.feed.clone(), self.shutdown.child_token())?,
             ),
             terminals: Terminals::default(),
             lsp,
             models: models_api::ModelsApi::new(session.model_runtime().clone()),
+            diagnostics: diagnostics_http::Diagnostics::new(
+                agent_dir,
+                cwd.to_owned(),
+                token.clone(),
+            ),
             ui: Arc::new(UiBridge::default()),
-            fleet: fleet_api::FleetApi::new(
-                cwd,
-                session.clone(),
-                self.feed.clone(),
-                self.shutdown.child_token(),
-            )?,
         });
         let options = DaemonControlOptions {
             serve_control: true,
@@ -126,9 +130,10 @@ impl DaemonServer {
             session,
             self.feed.clone(),
             Arc::clone(&local),
+            cwd,
             open,
             self.shutdown.child_token(),
-        );
+        )?;
         let control = ControlPlane::local_http(options, clock, gateway, local);
         control.register_bearer(ClientPurpose::DaemonRpc, token, None);
         self.control = Some(Arc::new(control));
@@ -157,6 +162,7 @@ impl DaemonServer {
         let ide_path = path == "/api/v1/spaces" || path.starts_with("/api/v1/spaces/");
         let models_path = models_api::is_path(path);
         let fleet_path = fleet_api::is_path(path);
+        let diagnostics = diagnostics_http::Endpoint::at(path);
         let work = work_http::Endpoint::at(path);
         let ui_respond = path == ui_bridge::RESPOND_PATH;
         let response = if !self
@@ -165,21 +171,21 @@ impl DaemonServer {
         {
             text_response(StatusCode::TOO_MANY_REQUESTS, "too many requests")
         } else if request.method() == Method::OPTIONS {
-            if models_path || fleet_path || work.is_some() || ui_respond {
-                let methods = if let Some(work) = work {
-                    work.methods()
-                } else if ui_respond {
-                    &["POST"]
-                } else if models_path {
-                    models_api::allowed_methods(path)
-                } else {
-                    fleet_api::allowed_methods(path)
-                };
+            if let Some(methods) = local_api_methods(path) {
                 security::preflight_response(&request, origin.as_ref(), methods)
             } else if ide_path {
                 security::preflight_ide(&request, origin.as_ref())
             } else {
                 security::preflight(&request, origin.as_ref(), is_control)
+            }
+        } else if let Some(endpoint) = diagnostics {
+            if self.authorized_ide(&request, &transport, false) {
+                local
+                    .diagnostics
+                    .route(endpoint, request.method(), &cancel)
+                    .await
+            } else {
+                unauthorized_ide()
             }
         } else if let Some(work) = work {
             if !self.authorized_ide(&request, &transport, false) {
@@ -189,18 +195,8 @@ impl DaemonServer {
                     .await
             }
         } else if ui_respond {
-            if !self.authorized_ide(&request, &transport, false) {
-                unauthorized_ide()
-            } else if request.method() != Method::POST {
-                text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
-            } else if !crate::daemon::control::json_content_type(&request) {
-                text_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected JSON")
-            } else {
-                local
-                    .ui
-                    .respond(request, &cancel, self.config.body_timeout)
-                    .await
-            }
+            self.route_ui_response(request, transport, &cancel, local)
+                .await
         } else if models_path || fleet_path {
             if !self.authorized_ide(&request, &transport, false) {
                 unauthorized_ide()
@@ -210,10 +206,7 @@ impl DaemonServer {
                     .route(request, &cancel, self.config.body_timeout, &self.feed)
                     .await
             } else {
-                local
-                    .fleet
-                    .route(request, &cancel, self.config.body_timeout)
-                    .await
+                self.route_fleet(request, transport, &cancel, control).await
             }
         } else if ide_path {
             self.route_ide(request, transport, cancel, local).await
@@ -249,6 +242,57 @@ impl DaemonServer {
             self.route(request, transport, cancel).await
         };
         security::with_cors(response, origin)
+    }
+
+    async fn route_ui_response(
+        &self,
+        request: Request<Incoming>,
+        transport: Transport,
+        cancel: &CancellationToken,
+        local: &LocalHttp,
+    ) -> Response<ServerBody> {
+        if !self.authorized_ide(&request, &transport, false) {
+            unauthorized_ide()
+        } else if request.method() != Method::POST {
+            text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        } else if !crate::daemon::control::json_content_type(&request) {
+            text_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected JSON")
+        } else {
+            local
+                .ui
+                .respond(request, cancel, self.config.body_timeout)
+                .await
+        }
+    }
+
+    async fn route_fleet(
+        &self,
+        request: Request<Incoming>,
+        transport: Transport,
+        cancel: &CancellationToken,
+        control: &ControlPlane,
+    ) -> Response<ServerBody> {
+        use kiana_session_core::work_protocol::errors::ErrorCode;
+        match control.authenticate(
+            &request,
+            transport.endpoint.port(),
+            self.config.requests_per_client_per_minute,
+        ) {
+            Ok(client) => {
+                fleet_api::route(
+                    request,
+                    client,
+                    &control.gateway,
+                    cancel,
+                    self.config.body_timeout,
+                )
+                .await
+            }
+            Err(ErrorCode::RateLimited) => {
+                rpc_error(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited)
+            }
+            Err(_) => unauthorized_ide(),
+        }
     }
 
     async fn route_work(
@@ -401,6 +445,22 @@ impl DaemonServer {
             StatusCode::OK,
             &json!({"events": events, "since": since, "has_more": page.has_more}),
         )
+    }
+}
+
+fn local_api_methods(path: &str) -> Option<&'static [&'static str]> {
+    if let Some(work) = work_http::Endpoint::at(path) {
+        Some(work.methods())
+    } else if let Some(diagnostics) = diagnostics_http::Endpoint::at(path) {
+        Some(diagnostics.methods())
+    } else if path == ui_bridge::RESPOND_PATH {
+        Some(&["POST"])
+    } else if models_api::is_path(path) {
+        Some(models_api::allowed_methods(path))
+    } else if fleet_api::is_path(path) {
+        Some(fleet_api::allowed_methods(path))
+    } else {
+        None
     }
 }
 

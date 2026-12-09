@@ -11,6 +11,7 @@ import type { CockpitProps } from "./shared.tsx";
 import "./fleet/fleet.css";
 
 interface WorkflowStepsPanelProps extends CockpitProps {
+  spaceId: string;
   client: Pick<KianaDaemonClient, "listWorkflows" | "workflow" | "saveWorkflow" | "controlWorkflow">;
   runs?: ReadonlyMap<string, WorkflowRun>;
   selected?: string;
@@ -21,7 +22,7 @@ export function WorkflowStepsPanel(props: WorkflowStepsPanelProps) {
   const t = () => translator(props.locale);
   const ready = () => (props.availability ?? "ready") === "ready";
   const [ids, { mutate }] = createResource(ready, async () => {
-    try { return await props.client.listWorkflows(); }
+    try { return await props.client.listWorkflows(props.spaceId); }
     catch (error) { return { ids: [], error }; }
   });
   const choices = createMemo(() => [...new Set([...(ids()?.ids ?? []), ...props.runs?.keys() ?? [],
@@ -37,7 +38,7 @@ export function WorkflowStepsPanel(props: WorkflowStepsPanelProps) {
       <IdPicker ids={choices()} selected={props.selected} onSelect={props.onSelect} label={t()("cockpit.workflow.select")} locale={props.locale} allowNew />
     </Show>
     <Show when={props.selected} keyed fallback={<Show when={ready()}><p class="cockpit-empty">{t()("cockpit.workflow.empty")}</p></Show>}>
-      {id => <WorkflowView id={id} client={props.client} liveRun={props.runs?.get(id)} ready={ready()} locale={props.locale}
+      {id => <WorkflowView id={id} spaceId={props.spaceId} client={props.client} liveRun={props.runs?.get(id)} ready={ready()} locale={props.locale}
         onSaved={() => mutate(previous => ({ ids: [...new Set([...(previous?.ids ?? []), id])] }))} />}
     </Show>
   </Panel>;
@@ -66,6 +67,7 @@ function destinations(node: WorkflowNode) {
 
 function WorkflowView(props: {
   id: string;
+  spaceId: string;
   client: WorkflowStepsPanelProps["client"];
   liveRun?: WorkflowRun;
   ready: boolean;
@@ -75,7 +77,7 @@ function WorkflowView(props: {
   const t = () => translator(props.locale);
   const [result, { mutate, refetch }] = createResource(() => props.ready, async () => {
     const previousProjection = props.liveRun;
-    try { return { document: await props.client.workflow(props.id), previousProjection }; }
+    try { return { document: await props.client.workflow(props.spaceId, props.id), previousProjection }; }
     catch (error) { return { error }; }
   });
   const [pending, setPending] = createSignal(false);
@@ -107,7 +109,7 @@ function WorkflowView(props: {
     setPending(true);
     setError(undefined);
     try {
-      await props.client.controlWorkflow(props.id, action);
+      await props.client.controlWorkflow(props.spaceId, props.id, action);
       await refetch();
       return true;
     } catch (failure) {
@@ -122,7 +124,7 @@ function WorkflowView(props: {
     const previousProjection = props.liveRun;
     setPending(true);
     try {
-      const document = await props.client.saveWorkflow(props.id, source);
+      const document = await props.client.saveWorkflow(props.spaceId, props.id, source);
       mutate({ document, previousProjection });
       props.onSaved();
       return document;

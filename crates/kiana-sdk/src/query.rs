@@ -1,4 +1,4 @@
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -7,6 +7,7 @@ use futures::Stream;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio_util::sync::WaitForCancellationFutureOwned;
 
 use crate::turn::{TurnAccumulator, TurnSummary};
 use crate::{
@@ -200,7 +201,7 @@ pub struct Query {
     events: Option<mpsc::UnboundedReceiver<Result<ProtocolEvent, SdkError>>>,
     result: Option<ResultObject>,
     registration: Option<crate::process::QueryRegistration>,
-    cancel: Option<CancellationToken>,
+    cancel: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
 }
 
 impl Query {
@@ -213,42 +214,20 @@ impl Query {
             events: Some(events),
             result: None,
             registration: Some(registration),
-            cancel,
+            cancel: cancel.map(|token| Box::pin(token.cancelled_owned())),
         }
     }
 
     /// 按协议顺序读取下一条事件。收到结果或会话结束后，流会关闭。
     pub async fn next_event(&mut self) -> Option<Result<ProtocolEvent, SdkError>> {
-        if let Some(cancel) = self.cancel.clone() {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finish();
-                    Some(Err(SdkError::Cancelled))
-                }
-                event = poll_fn(|cx| self.poll_event(cx)) => event,
-            }
-        } else {
-            poll_fn(|cx| self.poll_event(cx)).await
-        }
+        poll_fn(|cx| self.poll_event(cx)).await
     }
 
     /// 按协议顺序读取下一条类型化事件，与 [`Self::next_event`] 共享读取位置。
     ///
     /// 已知事件携带无效字段时，本次读取返回协议错误，仍可继续读取后续事件或结果。
     pub async fn next_typed_event(&mut self) -> Option<Result<TypedProtocolEvent, SdkError>> {
-        if let Some(cancel) = self.cancel.clone() {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    self.finish();
-                    Some(Err(SdkError::Cancelled))
-                }
-                event = futures::StreamExt::next(self) => event,
-            }
-        } else {
-            futures::StreamExt::next(self).await
-        }
+        futures::StreamExt::next(self).await
     }
 
     /// 读取下一段助手文本，与原始和类型化事件读取共享位置。
@@ -353,6 +332,7 @@ impl Query {
     fn finish(&mut self) {
         self.registration.take();
         self.events.take();
+        self.cancel.take();
     }
 
     fn poll_event(
@@ -362,6 +342,12 @@ impl Query {
         let Some(events) = &mut self.events else {
             return Poll::Ready(None);
         };
+        if let Some(cancel) = &mut self.cancel
+            && cancel.as_mut().poll(cx).is_ready()
+        {
+            self.finish();
+            return Poll::Ready(Some(Err(SdkError::Cancelled)));
+        }
         let event = ready!(events.poll_recv(cx));
         match &event {
             Some(Ok(ProtocolEvent::Result(result))) => {

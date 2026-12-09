@@ -192,6 +192,8 @@ impl LocalControl {
             frame["method"].as_str(),
             Some(
                 "session.prompt"
+                    | "session.compact"
+                    | "session.handoff"
                     | "session.interrupt"
                     | "focus.use"
                     | "focus.release"

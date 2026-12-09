@@ -1,13 +1,13 @@
+use std::path::PathBuf;
+
 use kiana_session_core::work_protocol::errors::{ErrorCode, ProtocolError};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::security::{UpdateVerifier, VerifiedUpdate, VerifyUpdatePackage};
+use crate::security::UpdateVerifier;
 
 macro_rules! registry {
-    (@decode $args:ident) => { decode_args($args) };
-    (@decode $args:ident, $decode:path) => { $decode($args) };
-    ($( $variant:ident($args:ty) => $invoke:ident $(, $decode:path)?; )+) => {
+    ($( $variant:ident($args:ty) => $invoke:ident; )+) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum CommandName { $( $variant, )+ }
 
@@ -19,8 +19,12 @@ macro_rules! registry {
             }
 
             pub fn decode(self, args: Value) -> Result<ShellCommand, ErrorCode> {
+                self.decode_ref(&args)
+            }
+
+            fn decode_ref(self, args: &Value) -> Result<ShellCommand, ErrorCode> {
                 match self {
-                    $(Self::$variant => registry!(@decode args $(, $decode)?).map(ShellCommand::$variant),)+
+                    $(Self::$variant => decode_args(args).map(ShellCommand::$variant),)+
                 }
             }
         }
@@ -49,7 +53,7 @@ macro_rules! registry {
                         return Err(ProtocolError::new(ErrorCode::InvalidParams));
                     };
                     let call = CommandName::$variant
-                        .decode(params.clone())
+                        .decode_ref(params)
                         .map_err(ProtocolError::new)?;
                     let backend = state.backend.clone();
                     tauri::async_runtime::spawn_blocking(move || call.dispatch(backend.as_ref()))
@@ -82,7 +86,7 @@ registry! {
     HostRestart(NoParams) => host_restart;
     LogsTail(LogsTail) => logs_tail;
     GetSyncStatus(NoParams) => get_sync_status;
-    VerifyUpdatePackage(VerifyUpdatePackage) => verify_update_package, VerifyUpdatePackage::decode;
+    VerifyUpdatePackage(NoParams) => verify_update_package;
     GetDaemonEndpoint(NoParams) => get_daemon_endpoint;
     PickFolder(NoParams) => pick_folder;
 }
@@ -104,11 +108,11 @@ pub struct StatusParams {
     _refresh: bool,
 }
 
-fn decode_args<T: DeserializeOwned>(args: Value) -> Result<T, ErrorCode> {
+fn decode_args<T: DeserializeOwned>(args: &Value) -> Result<T, ErrorCode> {
     if !args.is_object() {
         return Err(ErrorCode::InvalidParams);
     }
-    serde_json::from_value(args).map_err(|_| ErrorCode::InvalidParams)
+    T::deserialize(args).map_err(|_| ErrorCode::InvalidParams)
 }
 
 impl ShellCommand {
@@ -120,10 +124,13 @@ impl ShellCommand {
             Self::GetSyncStatus(_) => backend.get_sync_status(),
             Self::GetDaemonEndpoint(_) => backend.get_daemon_endpoint(),
             Self::PickFolder(_) => crate::folder_picker::pick_folder().map(|path| json!(path)),
-            Self::VerifyUpdatePackage(args) => backend
-                .update_verifier()?
-                .verify(args)
-                .map(VerifiedUpdate::into_value),
+            Self::VerifyUpdatePackage(_) => {
+                let Some(path) = backend.pick_update_file()? else {
+                    return Ok(Value::Null);
+                };
+                let verified = backend.update_verifier()?.verify_file(&path)?;
+                Ok(verified.into_value())
+            }
         }
     }
 }
@@ -149,6 +156,10 @@ pub trait Backend {
 
     fn update_verifier(&self) -> Result<&UpdateVerifier, ProtocolError> {
         UpdateVerifier::application()
+    }
+
+    fn pick_update_file(&self) -> Result<Option<PathBuf>, ProtocolError> {
+        crate::folder_picker::pick_update_file()
     }
 
     fn logs_tail(&self, _limit: u32) -> Result<Value, ProtocolError> {

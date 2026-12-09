@@ -25,6 +25,25 @@ it("projects enveloped latest-page events and subsequent flat socket events", ()
   expect(projection.runs().size).toBe(0);
 });
 
+it("isolates Fleet, workflow, and charter projections across Spaces with the same IDs", () => {
+  const projection = createLiveFleet();
+  projection.onEvent({ type: "fleet.tree_updated", seq: 1, data: { tree: [] } });
+  expect(projection.tree("startup", true)).toEqual([]);
+  expect(projection.tree("secondary")).toBeUndefined();
+
+  for (const space of ["startup", "secondary"]) {
+    projection.onEvent({ type: "fleet.tree_updated", seq: 1, data: { space_id: space, tree: [{ agent_id: space }] } });
+    projection.onEvent({ type: "charter.issued", seq: 2, space_id: space, charter_id: charter.charter_id,
+      charter: { ...charter, mission: space }, estimated_tokens: 116, token_limit: 400 });
+    projection.onEvent({ type: "workflow.node_updated", seq: 3, space_id: space, workflow_id: "review", run: { run_id: space } });
+  }
+  for (const space of ["startup", "secondary"]) {
+    expect(projection.tree(space)?.[0].agent_id).toBe(space);
+    expect(projection.charters(space).get(charter.charter_id)?.charter.mission).toBe(space);
+    expect(projection.runs(space).get("review")?.run_id).toBe(space);
+  }
+});
+
 it("counts the serialized charter and includes weighted Unicode text in the estimate", () => {
   const ascii = estimateCharterTokens(charter);
   expect(ascii).toBeGreaterThan(90);

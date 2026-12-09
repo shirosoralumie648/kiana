@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use kiana_ai::types::{AssistantContentBlock, Message, UserContent, UserContentBlock};
 use kiana_session::{
     agent_session::{AgentSession, AgentSessionUnsubscribe},
     approval_broker::{ApprovalStatus, fold_approvals},
@@ -28,8 +29,10 @@ use kiana_session_core::{
     recovery::RecoveryTrigger,
     session_manager::SessionEntry,
     work_protocol::{
-        SCHEMA_VERSION,
-        commands::{AcceptanceKey, WorkCommandRequest},
+        SCHEMA_VERSION, WireState,
+        commands::{
+            AcceptanceKey, SessionCompact, SessionHandoff, SessionPrompt, WorkCommandRequest,
+        },
         envelope::Request,
         errors::{ErrorCode, ProtocolError},
         foreground::{
@@ -42,11 +45,12 @@ use kiana_session_core::{
             AcceptanceDecider, AcceptanceSnapshot, BudgetNode, BudgetSnapshot, BudgetThreshold,
             CompileReport, CompileStrategy, DecisionRecord, DetailKind, DetailReadParams,
             EvidenceHandle, EvidencePreview, EvidencePreviewParams, EvidenceStatus,
-            EvidenceVerdict, FactState, FactVersion, GoalContract, InboxItem, InboxKind,
-            MustNotChange, MustNotChangeKind, PreviewRequest, PreviewResponse, ReceiptsListParams,
-            ReturnView, ReturnWorkRef, SessionHeader, SessionMessage, SubPmTree, WorkHeader,
+            EvidenceVerdict, FactState, FactVersion, GoalContract, HandoffPacket, InboxItem,
+            InboxKind, MustNotChange, MustNotChangeKind, PreviewRequest, PreviewResponse,
+            ReceiptsListParams, ReturnView, ReturnWorkRef, SessionHeader, SessionMessage,
+            SubPmTree, WorkHeader,
         },
-        sanitize::message_key,
+        sanitize::{message_key, sanitize_text},
     },
 };
 use serde_json::{Value, json};
@@ -61,7 +65,7 @@ use super::{
         ApprovalSink, Fact, ForegroundSource, Mutation, ProtocolResult, ReadData, RequestContext,
         WorkCommandSink, check_cancelled, wire_error,
     },
-    turns::LiveTurns,
+    turns::{LiveTurns, PromptBuiltin},
 };
 
 /// A session can be replaced by legacy RPC at any time. Resolve it at the call boundary.
@@ -250,6 +254,27 @@ impl LiveAdapter {
                 }
             })
             .collect())
+    }
+
+    async fn session_handoff(
+        &self,
+        session: &AgentSession,
+        uid: Option<&str>,
+        token: &CancellationToken,
+    ) -> ProtocolResult<HandoffPacket> {
+        let uid = match uid {
+            Some(uid) if !uid.is_empty() => uid.to_owned(),
+            Some(_) => return Err(wire_error(ErrorCode::InvalidParams)),
+            None => match session.work_engine().active_work_uid().await {
+                Ok(Some(uid)) => uid.0,
+                Ok(None) => {
+                    check_cancelled(token)?;
+                    return Ok(session_handoff_packet(session));
+                }
+                Err(_) => return Err(wire_error(ErrorCode::HandoffIncomplete)),
+            },
+        };
+        self.work(session, &uid, token).await?.handoff()
     }
 
     async fn work(
@@ -1165,6 +1190,61 @@ fn compile_report<'a>(work: &'a LiveWork, run: &str) -> ProtocolResult<&'a Compi
         .ok_or_else(|| wire_error(ErrorCode::NotFound))
 }
 
+fn session_handoff_packet(session: &AgentSession) -> HandoffPacket {
+    let manager = session.session_manager();
+    let branch = manager.get_branch(None);
+    let summary = branch.iter().rev().find_map(|entry| match entry {
+        SessionEntry::Compaction(entry) => handoff_text(&entry.summary),
+        SessionEntry::Message(entry) => match entry.message.as_standard()? {
+            Message::User(message) => match &message.content {
+                UserContent::Text(text) => handoff_text(text),
+                UserContent::Blocks(blocks) => blocks.iter().find_map(|block| match block {
+                    UserContentBlock::Text(text) => handoff_text(&text.text),
+                    UserContentBlock::Image(_) => None,
+                }),
+            },
+            _ => None,
+        },
+        _ => None,
+    });
+    let completed = branch.iter().rev().find_map(|entry| match entry {
+        SessionEntry::Message(entry) => {
+            entry
+                .message
+                .as_assistant()?
+                .content
+                .iter()
+                .find_map(|block| match block {
+                    AssistantContentBlock::Text(text) => handoff_text(&text.text),
+                    _ => None,
+                })
+        }
+        _ => None,
+    });
+    let source_version = digest(&json!([session.session_id(), manager.get_leaf_id()]));
+    HandoffPacket {
+        state: "session".into(),
+        severity: WireState::UnsupportedState("Unknown".into()),
+        summary: summary
+            .unwrap_or_else(|| "No conversation has been recorded in this session.".into()),
+        completed: completed.into_iter().collect(),
+        outstanding: Vec::new(),
+        risks: Vec::new(),
+        unknowns: Vec::new(),
+        next_steps: Vec::new(),
+        evidence: Vec::new(),
+        assumptions: Vec::new(),
+        do_nothing: None,
+        source_version,
+    }
+}
+
+fn handoff_text(text: &str) -> Option<String> {
+    let text = kiana_core::redact::redact(text.trim(), &[]);
+    let text = sanitize_text(&text, &[]);
+    (!text.is_empty()).then(|| text.chars().take(2_000).collect())
+}
+
 fn session_header(session: &AgentSession) -> SessionHeader {
     SessionHeader {
         session_id: session.session_id(),
@@ -1193,6 +1273,8 @@ impl WorkCommandSink for LiveAdapter {
             "session.prompt",
             "session.prompt.image",
             "session.interrupt",
+            "session.compact",
+            "session.handoff",
             "session.events",
             "approval.scoped_once",
             "approval.revoke_grant",
@@ -1218,13 +1300,47 @@ impl WorkCommandSink for LiveAdapter {
         match request.method.as_str() {
             "config.set" => self.set_config(params(request)?, context),
             "session.interrupt" => self.turns.interrupt(self.session()?, context, fanout),
-            "session.prompt" => self.turns.prompt(
-                self.session()?,
-                params(request)?,
-                context,
-                fanout,
-                Arc::clone(&self.clock),
-            ),
+            "session.prompt" => {
+                let session = self.session()?;
+                let prompt: SessionPrompt = params(request)?;
+                let handoff =
+                    if let Some(PromptBuiltin::Handoff(uid)) = PromptBuiltin::parse(&prompt.text) {
+                        if !prompt.attachments.is_empty() {
+                            return Err(wire_error(ErrorCode::InvalidParams));
+                        }
+                        Some(
+                            self.session_handoff(&session, uid, context.cancellation)
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                self.turns.prompt(
+                    session,
+                    prompt,
+                    handoff,
+                    context,
+                    fanout,
+                    Arc::clone(&self.clock),
+                )
+            }
+            "session.compact" => {
+                let compact: SessionCompact = params(request)?;
+                self.turns
+                    .compact(self.session()?, compact.custom_instructions, context)
+                    .await
+            }
+            "session.handoff" => {
+                let handoff: SessionHandoff = params(request)?;
+                let handoff = self
+                    .session_handoff(
+                        &self.session()?,
+                        handoff.work_uid.as_deref(),
+                        context.cancellation,
+                    )
+                    .await?;
+                Ok(Mutation::unchanged(json!({"handoff": handoff})))
+            }
             "shutdown" => {
                 self.stop_turns();
                 Ok(Mutation::unchanged(json!({"accepted": true})))

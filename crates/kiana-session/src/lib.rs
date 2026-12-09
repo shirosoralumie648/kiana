@@ -68,6 +68,7 @@ pub mod command_registry;
 pub mod context_command;
 pub mod context_shadow;
 pub mod continuity;
+pub mod doctor;
 pub(crate) mod durable_store;
 pub mod execution;
 #[cfg(feature = "tui")]

@@ -14,6 +14,7 @@ import type {
 } from "./models.ts";
 import type { CharterDocument, FleetAction, FleetTree, RoleCharter, WorkflowAction, WorkflowDefinition, WorkflowDocument } from "./fleet.ts";
 import { invokeNative, isNativeDesktop } from "./native.ts";
+import type { CommandAccepted, SessionCompact, SessionCompacted, SessionHandoff, SessionHandoffResult, WorkCommandRequest } from "./schema.ts";
 
 export type * from "./kianaWire.ts";
 export { DaemonError } from "./kianaWire.ts";
@@ -37,6 +38,16 @@ export interface LiveWorkHeader {
   readonly workUid: string;
   readonly objective: string;
   readonly revision: number;
+  readonly ownerEpoch?: number;
+  readonly state?: string;
+  readonly control?: { readonly paused?: boolean };
+}
+
+/** File list and redaction counts for a safe-to-share diagnostic bundle. */
+export interface DiagnosticBundlePreview {
+  readonly format: "zip";
+  readonly entries: readonly string[];
+  readonly redaction: { readonly total: number; readonly log?: { readonly omitted: boolean } };
 }
 
 /** Available Works and current focus reported by the daemon. */
@@ -79,6 +90,7 @@ const MODELS = "/api/v1/models";
 const PROVIDERS = "/api/v1/providers";
 const REQUEST_TIMEOUT = 10_000;
 const MODEL_PROBE_TIMEOUT = 45_000;
+const SESSION_OPERATION_TIMEOUT = 120_000;
 const STREAM_TIMEOUT = 45_000;
 const MIN_RECONNECT = 250;
 const MAX_RECONNECT = 8_000;
@@ -208,24 +220,25 @@ export class KianaDaemonClient {
   }
 
   /** Negotiates the protocol and sends an RPC request, retrying after a daemon restart when required. */
-  async rpc<T = unknown>(method: string, params: Readonly<Record<string, unknown>> = {}): Promise<T> {
-    if (method === "hello") return this.#sendRpc<T>(method, params);
-    await this.#negotiate();
-    const hello = this.#hello;
-    try {
-      return await this.#sendRpc<T>(method, params);
-    } catch (error) {
-      if (!(error instanceof DaemonError) || error.code !== "E_NOT_INITIALIZED") throw error;
-      // A fixed browser URL and token can be reused after an independent daemon restart.
-      if (this.#hello === hello) this.#hello = undefined;
-      await this.#negotiate();
-      return this.#sendRpc<T>(method, params);
-    }
+  rpc<T = unknown>(method: string, params: Readonly<Record<string, unknown>> = {}): Promise<T> {
+    const send = () => this.#sendRpc<T>(method, params);
+    return method === "hello" ? send() : this.#withNegotiation(send);
   }
 
   /** Reads and validates the foreground snapshot for the selected space. */
   async snapshot(spaceId?: string): Promise<DaemonSnapshot> {
     return readSnapshot(await this.rpc("foreground.snapshot", spaceId ? { space_id: spaceId } : {}));
+  }
+
+  /** Compacts the selected conversation with its current focus binding. */
+  compactSession(spaceId: string | undefined, request: SessionCompact): Promise<SessionCompacted> {
+    const params = { ...request, space_id: spaceId };
+    return this.#withNegotiation(() => this.#sendRpc("session.compact", params, SESSION_OPERATION_TIMEOUT));
+  }
+
+  /** Builds a handoff for the selected session and Work. */
+  handoffSession(spaceId: string | undefined, request: SessionHandoff): Promise<SessionHandoffResult> {
+    return this.rpc("session.handoff", { ...request, space_id: spaceId });
   }
 
   /** Changes the space whose session events the active observer receives. */
@@ -253,6 +266,28 @@ export class KianaDaemonClient {
   /** Clears Work focus in the space. */
   unfocusWork(spaceId: string): Promise<LiveWorkFocus> {
     return this.#request("POST", "/work/unfocus", { space_id: spaceId });
+  }
+
+  /** Executes a Work mutation against the revision displayed in the selected space. */
+  workCommand(spaceId: string, request: WorkCommandRequest & { expected_revision: number }): Promise<CommandAccepted> {
+    const body = { ...request, space_id: spaceId };
+    const timeout = request.command === "acceptance.prove" ? SESSION_OPERATION_TIMEOUT : REQUEST_TIMEOUT;
+    return this.#withNegotiation(() => this.#request("POST", "/work/command", body, undefined, true, undefined, timeout));
+  }
+
+  /** Previews the files and redaction count in the daemon's diagnostic bundle. */
+  previewDiagnosticBundle(): Promise<DiagnosticBundlePreview> {
+    return this.#request("GET", "/api/v1/diagnostics/bundle/preview");
+  }
+
+  /** Downloads the daemon's redacted diagnostic archive. */
+  async exportDiagnosticBundle(): Promise<Blob> {
+    const response = await this.#fetch("POST", "/api/v1/diagnostics/bundle/export", undefined, AbortSignal.timeout(REQUEST_TIMEOUT));
+    if (!response.ok) throw wireError(await responseBody(response), response.status);
+    if (response.headers.get("content-type")?.split(";", 1)[0] !== "application/zip") {
+      throw new DaemonError("E_INVALID_DIAGNOSTIC_BUNDLE", response.status);
+    }
+    return response.blob();
   }
 
   /** Sends the user's decision for a pending extension prompt. */
@@ -361,48 +396,48 @@ export class KianaDaemonClient {
   }
 
   /** Loads the current agent fleet hierarchy. */
-  fleetTree(): Promise<FleetTree> {
-    return this.#request("GET", "/api/v1/fleet/tree");
+  fleetTree(spaceId: string): Promise<FleetTree> {
+    return this.#request("GET", query("/api/v1/fleet/tree", { space_id: spaceId }));
   }
 
   /** Sends a fleet action with its target and parameters. */
-  controlFleet({ action, ...request }: FleetAction): Promise<unknown> {
-    return this.#request("POST", `/api/v1/fleet/${action}`, request);
+  controlFleet(spaceId: string, { action, ...request }: FleetAction): Promise<unknown> {
+    return this.#request("POST", query(`/api/v1/fleet/${action}`, { space_id: spaceId }), request);
   }
 
   /** Lists saved role charter identifiers. */
-  listCharters(): Promise<{ ids: readonly string[] }> {
-    return this.#request("GET", "/api/v1/charters");
+  listCharters(spaceId: string): Promise<{ ids: readonly string[] }> {
+    return this.#request("GET", query("/api/v1/charters", { space_id: spaceId }));
   }
 
   /** Loads the saved role charter with the given identifier. */
-  charter(id: string): Promise<CharterDocument> {
-    return this.#request("GET", `/api/v1/charters/${encodeURIComponent(id)}`);
+  charter(spaceId: string, id: string): Promise<CharterDocument> {
+    return this.#request("GET", query(`/api/v1/charters/${encodeURIComponent(id)}`, { space_id: spaceId }));
   }
 
   /** Persists a role charter under its identifier. */
-  saveCharter(charter: RoleCharter): Promise<CharterDocument> {
-    return this.#request("PUT", `/api/v1/charters/${encodeURIComponent(charter.charter_id)}`, charter);
+  saveCharter(spaceId: string, charter: RoleCharter): Promise<CharterDocument> {
+    return this.#request("PUT", query(`/api/v1/charters/${encodeURIComponent(charter.charter_id)}`, { space_id: spaceId }), charter);
   }
 
   /** Lists saved workflow identifiers. */
-  listWorkflows(): Promise<{ ids: readonly string[] }> {
-    return this.#request("GET", "/api/v1/workflows");
+  listWorkflows(spaceId: string): Promise<{ ids: readonly string[] }> {
+    return this.#request("GET", query("/api/v1/workflows", { space_id: spaceId }));
   }
 
   /** Loads the workflow document with the given identifier. */
-  workflow(id: string): Promise<WorkflowDocument> {
-    return this.#request("GET", `/api/v1/workflows/${encodeURIComponent(id)}`);
+  workflow(spaceId: string, id: string): Promise<WorkflowDocument> {
+    return this.#request("GET", query(`/api/v1/workflows/${encodeURIComponent(id)}`, { space_id: spaceId }));
   }
 
   /** Persists a workflow from YAML or a structured definition. */
-  saveWorkflow(id: string, document: { yaml: string } | { definition: WorkflowDefinition }): Promise<WorkflowDocument> {
-    return this.#request("PUT", `/api/v1/workflows/${encodeURIComponent(id)}`, document);
+  saveWorkflow(spaceId: string, id: string, document: { yaml: string } | { definition: WorkflowDefinition }): Promise<WorkflowDocument> {
+    return this.#request("PUT", query(`/api/v1/workflows/${encodeURIComponent(id)}`, { space_id: spaceId }), document);
   }
 
   /** Runs a workflow command, applies a live edit, or replays a node. */
-  controlWorkflow(id: string, request: WorkflowAction): Promise<unknown> {
-    const path = `/api/v1/workflows/${encodeURIComponent(id)}/${request.action}`;
+  controlWorkflow(spaceId: string, id: string, request: WorkflowAction): Promise<unknown> {
+    const path = query(`/api/v1/workflows/${encodeURIComponent(id)}/${request.action}`, { space_id: spaceId });
     switch (request.action) {
       case "run": return this.#request("POST", path, { action: request.command, inputs: request.inputs });
       case "patch_live": return this.#request("POST", path, { edits: [request.edit] });
@@ -447,10 +482,24 @@ export class KianaDaemonClient {
     return result as T;
   }
 
-  async #sendRpc<T>(method: string, params: Readonly<Record<string, unknown>>): Promise<T> {
+  async #sendRpc<T>(method: string, params: Readonly<Record<string, unknown>>, timeout = REQUEST_TIMEOUT): Promise<T> {
     const id = `ui-${++this.#requestId}`;
-    const response = await this.#fetch("POST", "/rpc", rpcFrame(id, method, params), AbortSignal.timeout(REQUEST_TIMEOUT));
+    const response = await this.#fetch("POST", "/rpc", rpcFrame(id, method, params), AbortSignal.timeout(timeout));
     return readReply<T>(await responseBody(response), id, response.status);
+  }
+
+  async #withNegotiation<T>(send: () => Promise<T>): Promise<T> {
+    await this.#negotiate();
+    const hello = this.#hello;
+    try {
+      return await send();
+    } catch (error) {
+      if (!(error instanceof DaemonError) || error.code !== "E_NOT_INITIALIZED") throw error;
+      // A fixed browser URL and token can be reused after an independent daemon restart.
+      if (this.#hello === hello) this.#hello = undefined;
+      await this.#negotiate();
+      return send();
+    }
   }
 
   async #negotiate(): Promise<void> {
@@ -614,12 +663,16 @@ export class KianaDaemonClient {
           clearTimeout(timer);
           timer = setTimeout(close, STREAM_TIMEOUT);
           if (event.type === "server.connected") {
+            if (event.seq < (cursors.ide ?? 0)) {
+              close(new DaemonError("E_DAEMON_IDE_RESNAPSHOT", 0));
+              return;
+            }
             connected = true;
             // This notice arrives before durable replay. Display its watermark
             // while retaining the previous cursor until replay has been read.
             watermark = event.seq;
             this.#sequence(observer, watermark);
-            if (watermark >= (cursors.ide ?? 0)) ready();
+            ready();
           } else if (needsSnapshot(event, event.data)) {
             close(new DaemonError("E_DAEMON_IDE_RESNAPSHOT", 0));
           } else if (connected && event.seq > (cursors.ide ?? -1)) {

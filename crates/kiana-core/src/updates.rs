@@ -10,6 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod install;
+pub use install::{
+    active_release, normalize_release_version, process_install_root, standalone_root,
+};
+
 use crate::changelog::LatestKianaRelease;
 use crate::management_http::FetchError;
 use crate::release_notes::{load_cached_release, save_cached_release};

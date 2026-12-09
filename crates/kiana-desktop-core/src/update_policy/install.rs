@@ -2,13 +2,12 @@
 
 use std::{
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use kiana_json::js_object::stringify;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use super::{UpdateError, UpdateManifest, UpdateStageStatus, Version};
@@ -228,21 +227,12 @@ impl InstalledRelease {
     }
 
     fn matches(&self, target: &Path) -> Result<bool, UpdateError> {
-        let mut file = match open_regular(target) {
+        let file = match open_regular(target) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
         };
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 16 * 1024];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            hash.update(&buffer[..read]);
-        }
-        Ok(hash.finalize()[..] == self.digest()?)
+        Ok(super::artifact_sha256(file)? == self.digest()?)
     }
 }
 
@@ -280,7 +270,8 @@ fn publish(file: NamedTempFile, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
+/// Opens an update file without following a final symlink or blocking on a Unix FIFO.
+pub fn open_regular(path: &Path) -> io::Result<File> {
     let file = regular_options().read(true).open(path)?;
     require_regular(&file)?;
     Ok(file)

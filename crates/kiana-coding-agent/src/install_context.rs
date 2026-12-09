@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use kiana_core::updates::standalone_root;
+pub(crate) use kiana_core::updates::{active_release, process_install_root};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMethod {
@@ -60,49 +63,4 @@ impl InstallMethod {
             Self::Other => "other",
         }
     }
-}
-
-/// The running executable may already have resolved the launcher symlink through
-/// current to releases/<version>/bin. Accept both paths for the same install.
-pub(crate) fn standalone_root(path: &Path) -> Option<PathBuf> {
-    path.ancestors()
-        .find_map(|ancestor| {
-            let root = match ancestor.file_name()?.to_str()? {
-                "current" | "releases" => ancestor.parent()?,
-                _ => return None,
-            };
-            active_release(root).map(|_| root.to_owned())
-        })
-        .or_else(|| {
-            let bin = path
-                .parent()
-                .filter(|parent| parent.file_name().is_some_and(|name| name == "bin"))?;
-            let root = bin.parent()?;
-            active_release(root).map(|_| root.to_owned())
-        })
-}
-
-pub(crate) fn active_release(root: &Path) -> Option<PathBuf> {
-    let current = root.join("current");
-    let releases = root.join("releases").canonicalize().ok()?;
-    #[cfg(windows)]
-    if current
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.is_file())
-    {
-        let version = std::fs::read_to_string(&current).ok()?;
-        let version = crate::self_update::action::normalize_version(&version).ok()?;
-        let target = releases.join(version);
-        return target.join("bin/kiana.exe").is_file().then_some(target);
-    }
-    let target = current.canonicalize().ok()?;
-    (target.parent()? == releases && target.join("bin").is_dir()).then_some(target)
-}
-
-pub(crate) fn process_install_root() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(standalone_root)
-        .or_else(|| standalone_root(&kiana_core::config::get_package_dir()))
 }

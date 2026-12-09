@@ -1,10 +1,15 @@
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from kiana_sdk import (
+SDK_ROOT = Path(__file__).resolve().parents[1]
+if str(SDK_ROOT) not in sys.path:
+    sys.path.insert(0, str(SDK_ROOT))
+
+from kiana_sdk import (  # noqa: E402
     InitializeRequest, KianaClient, KianaOptions, KianaSdkError, ToolCallOutput, ToolDefinition,
 )
 

@@ -5,6 +5,7 @@ import { DaemonError } from "../api/kianaClient.ts";
 import type { DaemonEvent, DaemonSessionEvent, DaemonSnapshot, KianaDaemonClient, SteerAnchor } from "../api/kianaClient.ts";
 import { isChangedPath, workspaceFileChanges } from "../api/kianaWire.ts";
 import type { ApprovalInput, ApprovalResult, PulseStatus } from "../cockpit/model.ts";
+import type { ContextCommand } from "../cockpit/ContextXRayPanel.tsx";
 import type { Translator } from "../i18n/index.ts";
 import { list, number, projectApproval, projectCell, projectDecision, projectExecution, projectMessages, record, string } from "./liveProjection.ts";
 import type { ApprovalReview, ChatMessage } from "./liveProjection.ts";
@@ -130,7 +131,7 @@ export function createLiveSession(
     const id = next.session_id;
     const switched = spaceId !== selectedSpace;
     spaceId = selectedSpace;
-    if (previous && previous !== id) {
+    if (previous && (previous !== id || switched)) {
       setHistory(current => [...current, ...[provisional(), streaming()].filter((item): item is ChatMessage => Boolean(item))]);
       setProvisional(undefined);
       setStreaming(undefined);
@@ -171,9 +172,12 @@ export function createLiveSession(
   async function refreshSnapshot() {
     const generation = ++snapshotVersion;
     const session = sessionId();
+    const targetSpace = spaceId;
     try {
-      const next = await client.snapshot(spaceId);
-      if (generation === snapshotVersion && sessionId() === session && next.session_id === session) acceptSnapshot(next, false, spaceId);
+      const next = await client.snapshot(targetSpace);
+      if (generation === snapshotVersion && targetSpace === spaceId && sessionId() === session && next.session_id === session) {
+        acceptSnapshot(next, false, targetSpace);
+      }
     } catch {
       // The stream reconnect path also refreshes the snapshot.
     }
@@ -349,24 +353,29 @@ export function createLiveSession(
       return 0;
     }
     if (ownedFocus?.work_uid !== selected || ownedFocus.lease_expires_at_ms <= Date.now()) {
-      ownedFocus = await rpc<NonNullable<typeof ownedFocus>>("focus.use", {
+      const targetSpace = spaceId;
+      const id = sessionId();
+      const acquired = await rpc<NonNullable<typeof ownedFocus>>("focus.use", {
         work_uid: selected, expected_focus_epoch: focusEpoch,
       });
+      if (targetSpace !== spaceId || id !== sessionId()) throw new Error(translate("ide.live.session_unavailable"));
+      ownedFocus = acquired;
       focusEpoch = ownedFocus.focus_epoch;
     }
     return ownedFocus.focus_epoch;
   }
 
-  async function sendCommand(command: string) {
+  async function sendContextCommand(command: ContextCommand) {
     const id = sessionId();
-    const text = command.trim();
-    if (!id || !text || !ready()) throw new Error(translate("ide.live.session_unavailable"));
+    const targetSpace = spaceId;
+    if (!id || !ready()) throw new Error(translate("ide.live.session_unavailable"));
     const selected = mode() === "work" ? workId() : undefined;
     if (mode() === "work" && !selected) throw new Error(translate("ide.live.select_work"));
     const expectedFocusEpoch = await promptFocus(selected);
-    return rpc<{ turn_id: string }>("session.prompt", {
-      session_id: id, text, attachments: [], expected_focus_epoch: expectedFocusEpoch, idempotency_key: requestKey(),
-    });
+    if (targetSpace !== spaceId || id !== sessionId()) throw new Error(translate("ide.live.session_unavailable"));
+    const request = { session_id: id, expected_focus_epoch: expectedFocusEpoch, idempotency_key: requestKey() };
+    if (command === "/handoff") return (await client.handoffSession(targetSpace, { ...request, work_uid: selected })).handoff;
+    return client.compactSession(targetSpace, request);
   }
 
   async function interrupt() {
@@ -434,7 +443,7 @@ export function createLiveSession(
     if (nextEffort && (nextEffort.requested || nextEffort.effective)) setEffort(nextEffort);
   }
 
-  return { acceptSnapshot, refreshSnapshot, onEvent, onSessionEvent, sessionId, draft, setDraft, error, setError, needsModel, clearModelRequired, sending, submit, sendCommand, interrupt, steer, steerMany, decide,
+  return { acceptSnapshot, refreshSnapshot, onEvent, onSessionEvent, sessionId, draft, setDraft, error, setError, needsModel, clearModelRequired, sending, submit, sendContextCommand, interrupt, steer, steerMany, decide,
     status, activeRun, runStartedAt, lastRunElapsedSeconds, work, mode, setMode, releaseFocus, effort, setEffort, reviews, decisions, planComments, fileChanges,
     execution: (space: string | undefined) => projectExecution(cells().values(), space),
     runStages: (space: string | undefined) => {

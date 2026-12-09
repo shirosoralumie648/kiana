@@ -14,6 +14,7 @@ const handoffEligible = new Set(["running", "pausing", "paused", "completed", "f
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 
 interface FleetTreePanelProps extends CockpitProps {
+  spaceId: string;
   client: Pick<KianaDaemonClient, "fleetTree" | "controlFleet">;
   tree?: readonly FleetAgent[];
   onOpenCharter?: (id: string) => void;
@@ -24,7 +25,7 @@ export function FleetTreePanel(props: FleetTreePanelProps) {
   const ready = () => (props.availability ?? "ready") === "ready";
   const [snapshot, { refetch }] = createResource(ready, async () => {
     const previousProjection = props.tree;
-    try { return { tree: (await props.client.fleetTree()).tree, previousProjection }; }
+    try { return { tree: (await props.client.fleetTree(props.spaceId)).tree, previousProjection }; }
     catch (error) { return { error }; }
   });
   const agents = () => {
@@ -86,7 +87,7 @@ function FleetRow(props: { agent: FleetAgent; panel: FleetTreePanelProps; refres
     setPending(true);
     setError(undefined);
     try {
-      await props.panel.client.controlFleet(action);
+      await props.panel.client.controlFleet(props.panel.spaceId, action);
       setEditor(undefined);
       void props.refresh();
     } catch (failure) {

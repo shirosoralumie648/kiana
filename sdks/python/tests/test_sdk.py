@@ -8,6 +8,7 @@ import stat
 import sys
 import threading
 import unittest
+import weakref
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 if str(SDK_ROOT) not in sys.path:
@@ -22,6 +23,7 @@ from kiana_sdk import (  # noqa: E402
     KianaAuthError,
     KianaBinaryNotFoundError,
     KianaBudgetError,
+    KianaCancelledError,
     KianaClient,
     KianaConfigError,
     KianaOptions,
@@ -79,6 +81,10 @@ class KianaPythonSdkTests(unittest.TestCase):
         self.assertIn("workspace-write", caps_argv)
         self.assertIn("--deny=tool:web_fetch", caps_argv)
         self.assertNotIn("bypass", caps_argv)
+        explicit_argv = build_cli_args(KianaOptions(
+            capabilities=CapabilitiesConfig.workspace_execute(), permission_mode="read-only",
+        ))
+        self.assertEqual(explicit_argv[explicit_argv.index("--permission-mode") + 1], "read-only")
 
         bad_cases = [
             KianaOptions(no_tools=True, tools=["read"]),
@@ -161,6 +167,70 @@ class KianaPythonSdkTests(unittest.TestCase):
         self.assertEqual(len(echo.data["blocks"]), 2)
         self.assertEqual(echo.data["blocks"][1]["media_type"], "image/png")
         self.assertEqual(echo.data["blocks"][1]["data"], "iVBORw0K")
+
+    def test_client_instance_uses_its_options_and_unclosed_session_is_reaped(self) -> None:
+        client = KianaClient(fixture_options("multimodal_echo", permission_mode="workspace"))
+        self.assertEqual(client.prompt("prompt").text, "echo")
+        self.assertEqual(client.prompt_structured("prompt").data["permission_mode"], "workspace")
+        with client.open_session() as session:
+            self.assertEqual(session.prompt("prompt").text, "echo")
+
+        session = client.connect()
+        process = session._process
+        reference = weakref.ref(session)
+        del session
+        self.assertIsNone(reference())
+        self.assertTrue(process._exited.wait(timeout=2))
+
+    def test_cancelled_and_timed_out_queries_drain_before_the_next_turn(self) -> None:
+        for method in ("cancel", "timeout"):
+            with self.subTest(method=method), KianaClient.connect(
+                fixture_options("delayed_interrupt")
+            ) as session:
+                first = session.query("first")
+                if method == "cancel":
+                    first.cancel()
+                    with self.assertRaises(KianaCancelledError):
+                        first.result()
+                else:
+                    with self.assertRaises(KianaTimeoutError):
+                        first.result(timeout=0.01)
+                second = session.query("second", query_id="next")
+                self.assertEqual([event["type"] for event in second.iter_events(timeout=1)], ["result"])
+                result = second.result()
+                self.assertEqual(result.result, "Turn 2")
+                self.assertEqual(result.query_id, "next")
+
+    def test_stalled_abandoned_query_shuts_down_before_another_turn(self) -> None:
+        session = KianaClient.connect(fixture_options("stalled_interrupt", graceful_shutdown_timeout=0.1))
+        first = session.query("wait")
+        with self.assertRaises(KianaTimeoutError):
+            first.result(timeout=0.01)
+        with self.assertRaisesRegex(KianaTimeoutError, "did not finish the interrupted query"):
+            session.query("must not run")
+        with self.assertRaises(KianaTimeoutError):
+            session.close()
+
+    def test_abandoned_query_watchdog_can_kill_while_a_writer_is_blocked(self) -> None:
+        session = KianaClient.connect(fixture_options("stalled_interrupt", graceful_shutdown_timeout=0.1))
+        first = session.query("wait")
+        process = session._process
+        cancel = threading.Thread(target=first.cancel, daemon=True)
+        with process._write_lock:
+            cancel.start()
+            self.assertNotEqual(process._proc.wait(timeout=2), 0)
+        cancel.join(timeout=2)
+        self.assertFalse(cancel.is_alive())
+        with self.assertRaisesRegex(KianaTimeoutError, "did not finish the interrupted query"):
+            session.query("must not run")
+        with self.assertRaises(KianaTimeoutError):
+            session.close()
+
+    def test_stderr_callback_bounds_oversized_lines_and_preserves_following_lines(self) -> None:
+        lines: list[str] = []
+        answer = KianaClient.prompt(fixture_options("stderr_long_line", on_stderr_line=lines.append), "log")
+        self.assertEqual(lines, ["x" * (64 * 1024), "after", "tail"])
+        self.assertTrue(answer.diagnostics.stderr.startswith("[stderr truncated]"))
 
     def test_permission_callback_cancellation_and_custom_host_tool(self) -> None:
         with KianaClient.connect(

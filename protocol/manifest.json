@@ -631,6 +631,45 @@
       ],
       "example": "fixtures/methods/methods.jsonl"
     },
+    "session.compact": {
+      "kind": "method",
+      "scope": "session",
+      "since": 3,
+      "access": "control",
+      "request": "SessionCompact",
+      "response": "SessionCompacted",
+      "errors": [
+        "E_INVALID_PARAMS",
+        "E_UNSUPPORTED_SCHEMA",
+        "E_CAPABILITY_DENIED",
+        "E_CONFLICT",
+        "E_SESSION_BUSY",
+        "E_NOT_FOUND",
+        "E_INVALID",
+        "E_IDEMPOTENCY_MISMATCH",
+        "E_IDEMPOTENCY_EXPIRED"
+      ],
+      "example": "fixtures/methods/methods.jsonl"
+    },
+    "session.handoff": {
+      "kind": "method",
+      "scope": "session",
+      "since": 3,
+      "access": "control",
+      "request": "SessionHandoff",
+      "response": "SessionHandoffResult",
+      "errors": [
+        "E_INVALID_PARAMS",
+        "E_UNSUPPORTED_SCHEMA",
+        "E_CAPABILITY_DENIED",
+        "E_CONFLICT",
+        "E_NOT_FOUND",
+        "E_HANDOFF_INCOMPLETE",
+        "E_IDEMPOTENCY_MISMATCH",
+        "E_IDEMPOTENCY_EXPIRED"
+      ],
+      "example": "fixtures/methods/methods.jsonl"
+    },
     "session.interrupt": {
       "kind": "method",
       "scope": "session",
@@ -4277,6 +4316,42 @@
         "server_time_ms",
         "trace_id"
       ]
+    },
+    "SessionCompact": {
+      "type": "object",
+      "properties": {
+        "session_id": { "type": "string" },
+        "expected_focus_epoch": { "type": "integer", "minimum": 0 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "custom_instructions": { "type": "string" }
+      },
+      "required": ["expected_focus_epoch", "idempotency_key"]
+    },
+    "SessionCompacted": {
+      "type": "object",
+      "properties": {
+        "summary": { "type": "string" },
+        "tokens_before": { "type": "integer", "minimum": 0 },
+        "estimated_tokens_after": { "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] }
+      },
+      "required": ["summary", "tokens_before", "estimated_tokens_after"]
+    },
+    "SessionHandoff": {
+      "type": "object",
+      "properties": {
+        "session_id": { "type": "string" },
+        "expected_focus_epoch": { "type": "integer", "minimum": 0 },
+        "idempotency_key": { "type": "string", "minLength": 1 },
+        "work_uid": { "type": "string", "minLength": 1 }
+      },
+      "required": ["expected_focus_epoch", "idempotency_key"]
+    },
+    "SessionHandoffResult": {
+      "type": "object",
+      "properties": {
+        "handoff": { "$ref": "#/$defs/HandoffPacket" }
+      },
+      "required": ["handoff"]
     },
     "SessionInterrupt": {
       "type": "object",

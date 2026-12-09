@@ -87,8 +87,8 @@ fn write_u32(buffer: &mut [u8], offset: usize, value: u32) {
     buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-/// TS: `createZipArchive(entries)`。
-fn create_zip_archive(entries: &[ZipEntry]) -> io::Result<Vec<u8>> {
+/// Creates a small classic ZIP archive in memory.
+pub fn create_zip_archive(entries: &[ZipEntry]) -> io::Result<Vec<u8>> {
     let mut files: Vec<u8> = Vec::new();
     let mut directory: Vec<u8> = Vec::new();
     let (time, day) = dos_date_time(&Local::now());

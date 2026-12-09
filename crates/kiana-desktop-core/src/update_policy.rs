@@ -3,7 +3,7 @@
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod install;
+
+pub use install::open_regular as open_regular_update_file;
 
 /// Signed metadata binding a release version and platform to its update artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +171,26 @@ impl UpdatePolicy {
         artifact: Vec<u8>,
         verifier: &dyn SignatureVerifier,
     ) -> Result<StagedUpdate, UpdateError> {
+        let status = self.verify(
+            current_version,
+            &manifest,
+            || Ok(Sha256::digest(&artifact).into()),
+            verifier,
+        )?;
+        Ok(StagedUpdate {
+            manifest,
+            artifact: (status == UpdateStageStatus::ReadyToInstall).then_some(artifact),
+        })
+    }
+
+    /// Verifies the signed manifest and digest without retaining an artifact for installation.
+    pub fn verify(
+        &self,
+        current_version: &str,
+        manifest: &UpdateManifest,
+        artifact_digest: impl FnOnce() -> Result<[u8; 32], UpdateError>,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<UpdateStageStatus, UpdateError> {
         if self.kill_switch || manifest.kill_switch {
             return Err(UpdateError::Disabled);
         }
@@ -184,7 +206,7 @@ impl UpdatePolicy {
         self.validate_source(&manifest.source)?;
         let mut digest = [0; 32];
         hex::decode_to_slice(&manifest.sha256, &mut digest).map_err(|_| UpdateError::Digest)?;
-        if Sha256::digest(&artifact)[..] != digest {
+        if artifact_digest()? != digest {
             return Err(UpdateError::Digest);
         }
         if manifest.signature.is_empty()
@@ -192,10 +214,7 @@ impl UpdatePolicy {
         {
             return Err(UpdateError::Signature);
         }
-        Ok(StagedUpdate {
-            manifest,
-            artifact: (status == UpdateStageStatus::ReadyToInstall).then_some(artifact),
-        })
+        Ok(status)
     }
 
     /// Accepts only the configured HTTPS origins or allowed local update sources.
@@ -227,6 +246,20 @@ impl UpdatePolicy {
             return Ok(());
         }
         Err(UpdateError::Source)
+    }
+}
+
+/// Computes SHA-256 with a fixed-size buffer.
+pub fn artifact_sha256(mut artifact: impl Read) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        match artifact.read(&mut buffer) {
+            Ok(0) => return Ok(hash.finalize().into()),
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 

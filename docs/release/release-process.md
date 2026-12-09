@@ -104,7 +104,7 @@ kiana update --self [--check] [--yes] [--dry-run] [--json]
 
 Desktop 主进程使用构建时注入的 `KIANA_DESKTOP_UPDATE_KEYS`（逗号分隔的 `id=32 字节公钥的十六进制`）与 `KIANA_DESKTOP_UPDATE_HTTPS_HOSTS`（发布构建指定 `github.com`）。每个 `.update.json` 包含该安装器的 Ed25519 签名，绑定语义版本、下载源、摘要、停更状态、目标三元组、组件和密钥 ID。
 
-从已安装的旧版 Desktop 验证实际下载的候选。在 IPC 测试驱动中调用 `verify_update_package`，将 `.update.json` 解析为 `manifest` 参数，将安装器全文件的十六进制编码作为 `artifact_hex`。安装器原始字节上限为 128 MiB，且候选版本须高于已安装版本。响应为 `state: verified` 时才能继续本次预演的安装。遇到验签、摘要、版本、来源或绑定错误时终止。Desktop 当前提供主进程验证入口，预演由操作者显式发起安装和回滚。
+从已安装的旧版 Desktop 验证实际下载的候选。将安装器与其对应的 `<安装器文件名>.update.json` 放在同一目录，在「桌面维护」中点击「校验更新包」并选择清单。主进程按文件流计算安装器摘要，也支持旧版合并 JSON 更新包。安装器原始字节上限为 128 MiB，且候选版本须高于已安装版本。界面显示已校验的版本后才能继续本次预演的安装。遇到验签、摘要、版本、来源或绑定错误时终止。预演由操作者显式发起安装和回滚。
 
 ### 预演与紧急回滚
 

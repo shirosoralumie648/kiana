@@ -4,10 +4,10 @@ use kiana_core::config::get_agent_dir;
 
 use crate::cli::{CliResult, Output};
 
-use super::{
-    CheckStatus, bundle, collect_checks_with_offline, collect_config_checks, collect_config_layers,
-    diagnostic_env_snapshot, exit_code, render_environment, render_json_report_with_config,
-    render_report,
+use kiana_session::doctor::{
+    Bundle, CheckStatus, collect_checks_with_offline, collect_config_checks, collect_config_layers,
+    diagnostic_env_snapshot, exit_code, export_error, render_environment,
+    render_json_report_with_config, render_report,
 };
 
 const DOCTOR_USAGE: &str =
@@ -81,11 +81,14 @@ async fn render_doctor(rest: &[String], allow_export: bool) -> Result<(String, i
         }
         let agent_dir = get_agent_dir();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let bundle = bundle::Bundle::collect(&agent_dir, &cwd).await;
+        let bundle = Bundle::collect(&agent_dir, &cwd).await;
         return match mode {
-            BundleMode::Preview => Ok((bundle.preview(), 0)),
+            BundleMode::Preview => Ok((
+                format!("{}\n", kiana_json::js_object::stringify(&bundle.preview())),
+                0,
+            )),
             BundleMode::Export(path) => {
-                bundle.write_zip(path).map_err(bundle::export_error)?;
+                bundle.write_zip(path).map_err(export_error)?;
                 Ok(("Redacted doctor bundle written (ZIP).\n".into(), 0))
             }
         };

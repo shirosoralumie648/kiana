@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::event_feed::{EventChannel, EventFeed};
+use crate::event_feed::EventChannel;
+
+use super::SpaceFeed;
 
 use super::work_governance::{WorkGovernance, WorkStart, WorkflowStart};
 use super::{CheckpointAction, IdeError, State, WorkflowAction, engine_error, wire_error};
@@ -510,14 +512,14 @@ impl Run {
         })
     }
 
-    fn project(&self, workflow: &str, feed: &EventFeed) -> Value {
+    fn project(&self, workflow: &str, feed: &SpaceFeed) -> Value {
         let view = self.view();
         let mut published = self.published.borrow_mut();
         if published.as_ref() != Some(&view) {
-            let _ = feed.publish(
+            feed.publish(
                 EventChannel::Durable,
                 "workflow.node_updated",
-                &json!({
+                json!({
                     "workflow_id": workflow, "node_id": view["node_id"], "run": view,
                 }),
             );

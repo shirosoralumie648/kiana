@@ -61,22 +61,7 @@ impl OpsStatusSnapshot {
         let offline = offline || offline_from_env();
         let merged = config.resolve().ok();
         let value = merged.as_ref().map(MergedConfig::value);
-        let telemetry_enabled = value
-            .and_then(|value| value.pointer("/telemetry/enabled"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        let otel_disabled = std::env::var("OTEL_SDK_DISABLED")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
-            || std::env::var("KIANA_TELEMETRY").is_ok_and(|value| value.trim() == "0");
-        let disabled_reason = if offline {
-            Some("offline")
-        } else if otel_disabled {
-            Some("environment")
-        } else if !telemetry_enabled {
-            Some("settings")
-        } else {
-            None
-        };
+        let disabled_reason = kiana_session::doctor::telemetry_disabled_reason(value, offline);
         let updates_enabled = value
             .and_then(|value| value.pointer("/updates/check"))
             .and_then(serde_json::Value::as_bool)

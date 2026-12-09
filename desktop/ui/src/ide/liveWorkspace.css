@@ -8,6 +8,8 @@
 .live-panel-controls .wb-select { color: var(--kiana-text-secondary); }
 .live-panel-controls select { max-inline-size: 15rem; }
 .live-file-button > span { flex: 1 1 auto; min-inline-size: 0; }
+.live-file-row { display: flex; gap: 0.25rem; align-items: center; }
+.live-file-row > .live-file-button { flex: 1 1 auto; min-inline-size: 0; }
 .live-git-status { margin-inline-start: auto; color: var(--kiana-text-secondary); }
 .live-file { block-size: 100%; }
 .live-space-editor { display: flex; block-size: 100%; min-block-size: 0; }

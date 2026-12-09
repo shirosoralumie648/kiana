@@ -1,6 +1,7 @@
 //! Authenticates connections and dispatches v3 reads, commands, and mutations.
 
 mod hello;
+mod session_actions;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use kiana_session_core::work_protocol::{
         ApprovalBatchOutcome, ApprovalDecide, ApprovalDecideBatch, ApprovalDecision,
         AttentionClaim, AttentionLease, AttentionOutcome, AttentionResponse, AttentionTimeout,
         FocusLease, FocusRelease, FocusRenew, FocusUse, IDEMPOTENCY_RETENTION_MS, InboxAck,
-        InboxRead, NotifyAck, SessionInterrupt, SessionPrompt, WorkCommand, WorkCommandRequest,
+        InboxRead, NotifyAck, WorkCommand, WorkCommandRequest,
     },
     envelope::{EventEnvelope, Frame, Request},
     errors::{ErrorCode, ProtocolError},
@@ -1111,41 +1112,6 @@ where
             }
             _ => self.session_command(request, context).await,
         }
-    }
-
-    async fn session_command(
-        &self,
-        request: &Request,
-        context: &RequestContext<'_>,
-    ) -> ProtocolResult<Mutation<Value>> {
-        match request.method.as_str() {
-            "session.prompt" => {
-                let prompt: SessionPrompt = params(request)?;
-                if prompt
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|session| session != &self.domain.session_id())
-                {
-                    return Err(wire_error(ErrorCode::NotFound));
-                }
-                self.check_focus(
-                    context.client_id,
-                    prompt.expected_focus_epoch,
-                    None,
-                    context.now_ms,
-                )?;
-            }
-            "session.interrupt" => {
-                let interrupt: SessionInterrupt = params(request)?;
-                if interrupt.session_id != self.domain.session_id() {
-                    return Err(wire_error(ErrorCode::NotFound));
-                }
-            }
-            _ => {}
-        }
-        self.domain
-            .session_command_with_events(request, context, &self.fanout)
-            .await
     }
 
     fn check_focus(

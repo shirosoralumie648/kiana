@@ -1,25 +1,7 @@
-/** Reads signed update packages and invokes native verification. */
+/** Selects and verifies signed update packages through the native application. */
 
 import type { MessageKey } from "../i18n/index.ts";
 import { invokeNative } from "./native.ts";
-
-/** Metadata signed as part of a desktop update. */
-export interface UpdateManifest {
-  readonly version: string;
-  readonly source: string;
-  readonly sha256: string;
-  readonly signature: string;
-  readonly kill_switch?: boolean;
-  readonly target_triple: string;
-  readonly component: string;
-  readonly key_id: string;
-}
-
-/** Candidate update manifest and accompanying payload. */
-export interface UpdatePackage {
-  readonly manifest: UpdateManifest;
-  readonly artifact_hex: string;
-}
 
 /** Validated metadata returned by the native verifier. */
 export interface VerifiedUpdate {
@@ -64,28 +46,11 @@ export function safeUpdateVerificationError(error: unknown) {
   };
 }
 
-/** Submits an update package to the native verifier and validates its reply. */
-export async function verifyUpdatePackage(candidate: UpdatePackage): Promise<VerifiedUpdate> {
-  const value = await invokeNative("verify_update_package", { ...candidate })
+/** Opens the native package picker and validates the result. */
+export async function verifyUpdatePackage(): Promise<VerifiedUpdate | undefined> {
+  const value = await invokeNative("verify_update_package")
     .catch(error => { throw safeUpdateVerificationError(error); });
-  return readVerifiedUpdate(value);
-}
-
-/** Parses a selected update package file into the verification request. */
-export async function readUpdatePackage(file: File): Promise<UpdatePackage> {
-  // The host caps artifact hex at 256 MiB. Leave room for the JSON manifest.
-  if (file.size > 256 * 1024 * 1024 + 16 * 1024) throw new Error("Invalid update package size");
-  const value: unknown = JSON.parse(await file.text());
-  if (!object(value) || !object(value.manifest) || typeof value.artifact_hex !== "string") {
-    throw new Error("Invalid update package");
-  }
-  const manifest = value.manifest;
-  const fields = ["version", "source", "sha256", "signature", "target_triple", "component", "key_id"] as const;
-  if (fields.some(field => typeof manifest[field] !== "string")
-    || (manifest.kill_switch !== undefined && typeof manifest.kill_switch !== "boolean")) {
-    throw new Error("Invalid update manifest");
-  }
-  return value as unknown as UpdatePackage;
+  return value === null ? undefined : readVerifiedUpdate(value);
 }
 
 /** Validates the response from the native update verifier. */

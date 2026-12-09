@@ -62,14 +62,14 @@ impl RecentLogs {
     }
 }
 
-fn open_log(path: &Path) -> io::Result<File> {
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
     fn ensure_regular(metadata: fs::Metadata) -> io::Result<()> {
         if metadata.is_file() {
             Ok(())
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "log must be a regular file",
+                "diagnostics source must be a regular file",
             ))
         }
     }
@@ -87,7 +87,7 @@ fn open_log(path: &Path) -> io::Result<File> {
 }
 
 fn read_complete_tail(path: &Path) -> io::Result<String> {
-    let mut file = open_log(path)?;
+    let mut file = open_regular(path)?;
     let len = file.metadata()?.len();
     let start = len.saturating_sub(MAX_BYTES_PER_FILE as u64);
     let mut bytes = Vec::new();

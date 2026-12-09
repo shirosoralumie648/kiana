@@ -35,7 +35,7 @@ use crate::event_feed::{
 
 use super::security::{Endpoint, RateSource, one_header, require_loopback};
 use super::{DaemonServer, ServerBody, full_body, query_param, text_response};
-pub(super) use ide::tool_paths;
+pub(super) use ide::{IdeError, fleet_api, tool_paths};
 pub(super) use local_http::LocalHttp;
 pub(super) use local_http::SpaceSessionFactory;
 pub(super) use local_http::cockpit;

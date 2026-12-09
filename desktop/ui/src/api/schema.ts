@@ -304,6 +304,30 @@ export interface PromptAccepted {
   readonly trace_id: string;
 }
 
+export interface SessionCompact {
+  readonly session_id?: string;
+  readonly expected_focus_epoch: number;
+  readonly idempotency_key: string;
+  readonly custom_instructions?: string;
+}
+
+export interface SessionCompacted {
+  readonly summary: string;
+  readonly tokens_before: number;
+  readonly estimated_tokens_after: number | null;
+}
+
+export interface SessionHandoff {
+  readonly session_id?: string;
+  readonly expected_focus_epoch: number;
+  readonly idempotency_key: string;
+  readonly work_uid?: string;
+}
+
+export interface SessionHandoffResult {
+  readonly handoff: HandoffPacket;
+}
+
 export interface SessionInterrupt {
   readonly session_id: string;
   readonly idempotency_key: string;

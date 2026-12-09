@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -184,6 +185,9 @@ test("bidirectional permission callback, cancel signal, and custom host tool wor
         assert.equal(req.tool_name, "Write");
         return denyPermission("read-only policy");
       },
+      initialize: {
+        host_tools: [{ name: "get_version", description: "Read version", inputSchema: { type: "object" } }],
+      },
       toolHandlers: {
         get_version: async (req) => ({
           content: { env: (req.input as { env: string }).env, version: "2.0.0" },
@@ -232,6 +236,119 @@ test("bidirectional permission callback, cancel signal, and custom host tool wor
   assert.equal(cancelledResult.result, "cancelled cleanly");
   assert.equal(aborted, true);
   await cancelSession.close();
+});
+
+test("host tool handlers must be declared during initialization", () => {
+  const toolHandlers = { get_version: () => ({ content: "2.0.0" }) };
+  for (const initialize of [undefined, { host_tools: [] }]) {
+    assert.throws(
+      () => validateOptions({ toolHandlers, initialize }),
+      /get_version.*initialize\.host_tools/,
+    );
+  }
+});
+
+test("a pre-aborted query never writes a user frame", async () => {
+  await using session = await KianaClient.connect(fakeKianaOptions("count_turns"));
+  await assert.rejects(
+    session.query("skip", { signal: AbortSignal.abort() }),
+    KianaCancelledError,
+  );
+  const controller = new AbortController();
+  await assert.rejects(session.query([{
+    type: "text",
+    get text() {
+      controller.abort();
+      return "skip";
+    },
+  }], { signal: controller.signal }), KianaCancelledError);
+  assert.equal((await session.prompt("send")).text, "Turn 1");
+});
+
+test("serialization cannot overwrite a query it starts synchronously", async () => {
+  await using session = await KianaClient.connect(fakeKianaOptions("count_turns"));
+  let nested: ReturnType<typeof session.query> | undefined;
+  const outer = session.query([{
+    type: "text",
+    get text() {
+      nested = session.query("nested");
+      return "outer";
+    },
+  }]);
+  await assert.rejects(outer, /query is already in progress/);
+  assert.ok(nested);
+  assert.equal((await (await nested).result()).result, "Turn 1");
+  assert.equal((await session.prompt("next")).text, "Turn 2");
+});
+
+test("a queued query aborts without interrupting the preceding turn's drain", async () => {
+  await using session = await KianaClient.connect(fakeKianaOptions("delayed_interrupt"));
+  const firstController = new AbortController();
+  const first = await session.query("first", { signal: firstController.signal });
+  firstController.abort();
+  await assert.rejects(first.result(), KianaCancelledError);
+
+  const queuedController = new AbortController();
+  const queued = assert.rejects(session.query("skip", { signal: queuedController.signal }), KianaCancelledError);
+  queuedController.abort();
+  const settledBeforeIo = await Promise.race([
+    queued.then(() => true),
+    new Promise<boolean>((resolve) => setImmediate(resolve, false)),
+  ]);
+  assert.equal(settledBeforeIo, true);
+  assert.equal(getEventListeners(queuedController.signal, "abort").length, 0);
+  assert.equal((await session.prompt("send")).text, "Turn 2");
+});
+
+for (const method of ["cancel", "timeout"]) {
+  test(`an abandoned query drains its late result after ${method}`, async () => {
+    await using session = await KianaClient.connect(fakeKianaOptions("delayed_interrupt"));
+    const controller = new AbortController();
+    const first = await session.query("first", { signal: controller.signal });
+    if (method === "cancel") {
+      controller.abort();
+      await assert.rejects(first.result(), KianaCancelledError);
+    } else {
+      await assert.rejects(first.result(10), KianaTimeoutError);
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    }
+    const second = await session.query("second", { queryId: "next" });
+    const types: string[] = [];
+    for await (const event of second) {
+      types.push(event.type);
+    }
+    assert.deepEqual(types, ["result"]);
+    const result = await second.result();
+    assert.equal(result.result, "Turn 2");
+    assert.equal(result.query_id, "next");
+  });
+}
+
+test("a stalled abandoned query closes the subprocess before another turn can run", async () => {
+  await using session = await KianaClient.connect(
+    fakeKianaOptions("stalled_interrupt", { gracefulShutdownTimeoutMs: 100 }),
+  );
+  const first = await session.query("wait");
+  await assert.rejects(first.result(10), KianaTimeoutError);
+  await assert.rejects(session.query("must not run"), /did not finish the interrupted query/);
+  await assert.rejects(session.close(), KianaTimeoutError);
+});
+
+test("initialize timeout cleans up when no startup header was received", async () => {
+  await assert.rejects(
+    KianaClient.connect(fakeKianaOptions("startup_timeout", { initialize: {}, startupTimeoutMs: 100 })),
+    KianaTimeoutError,
+  );
+});
+
+test("oversized lines are bounded and following stderr lines still arrive", async () => {
+  const lines: string[] = [];
+  const answer = await KianaClient.prompt(
+    fakeKianaOptions("stderr_long_line", { onStderrLine: (line) => lines.push(line) }),
+    "log",
+  );
+  assert.deepEqual(lines, ["x".repeat(64 * 1024), "after", "tail"]);
+  assert.match(answer.diagnostics.stderr, /^\[stderr truncated\]/);
 });
 
 test("collectTurn aggregates tool calls, permission events, bash output, and thinking", async () => {

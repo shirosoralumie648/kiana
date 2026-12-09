@@ -2,7 +2,9 @@
 
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import type { Accessor } from "solid-js";
+import { DaemonError } from "../api/kianaClient.ts";
 import type { KianaDaemonClient, LiveWorkHeader, LiveWorkList } from "../api/kianaClient.ts";
+import type { AcceptanceKey, WorkCommand } from "../api/schema.ts";
 import { Button, Dialog } from "../kit/index.ts";
 import type { Translator } from "../i18n/index.ts";
 
@@ -13,7 +15,7 @@ export function createLiveWorks(client: KianaDaemonClient, spaceId: Accessor<str
   const [lists, setLists] = createSignal<ReadonlyMap<string, LiveWorkList>>(new Map());
   const [pending, setPending] = createSignal<string>();
   const [loading, setLoading] = createSignal<string>();
-  const [error, setError] = createSignal<{ space: string; key: string }>();
+  const [error, setError] = createSignal<{ space: string; key: string; args?: string[] }>();
   const list = createMemo(() => lists().get(spaceId() ?? "") ?? empty);
   const active = createMemo(() => list().works.find(item => item.workId === list().active_work_id));
   let readVersion = 0;
@@ -55,8 +57,9 @@ export function createLiveWorks(client: KianaDaemonClient, spaceId: Accessor<str
       if (!disposed) setLists(current => new Map(current).set(space, next));
       success = !disposed && space === spaceId();
       return success;
-    } catch {
-      if (!disposed) setError({ space, key });
+    } catch (failure) {
+      const args = key === "ide.works.command_failed" ? [failure instanceof DaemonError ? failure.code : "—"] : undefined;
+      if (!disposed) setError({ space, key, args });
       return false;
     } finally {
       if (!disposed) {
@@ -83,11 +86,26 @@ export function createLiveWorks(client: KianaDaemonClient, spaceId: Accessor<str
     });
   }
 
+  function command(work: LiveWorkHeader, command: WorkCommand, options: {
+    acceptanceKey?: AcceptanceKey;
+    repairGeneration?: number;
+    payload?: object;
+  } = {}) {
+    return mutate("ide.works.command_failed", async space => {
+      await client.workCommand(space, {
+        work_uid: work.workUid, command, expected_revision: work.revision,
+        expected_owner_epoch: work.ownerEpoch, expected_repair_generation: options.repairGeneration,
+        acceptance_key: options.acceptanceKey, payload: options.payload ?? {}, idempotency_key: crypto.randomUUID(),
+      });
+      return client.listWork(space);
+    });
+  }
+
   return {
-    list, active, refresh, select, create,
+    list, active, refresh, select, create, command,
     pending: () => Boolean(pending()),
     loading: () => loading() !== undefined && loading() === spaceId(),
-    error: () => error()?.space === spaceId() ? error()?.key : undefined,
+    error: () => error()?.space === spaceId() ? error() : undefined,
     reset() {
       ++readVersion;
       setLists(new Map());
@@ -103,12 +121,14 @@ export function LiveWorks(props: {
   connected: boolean;
   t: Translator;
   onSelect: (work?: LiveWorkHeader) => Promise<void>;
+  onCommand: (work: LiveWorkHeader, command: WorkCommand) => Promise<unknown>;
 }) {
   const [open, setOpen] = createSignal(false);
   const [objective, setObjective] = createSignal("");
   const [criteria, setCriteria] = createSignal("");
   const t = props.t;
   const disabled = () => !props.connected || props.work.pending();
+  const lifecycle = () => props.work.active()?.state;
   let selector: HTMLSelectElement | undefined;
   createEffect(() => {
     const list = props.work.list();
@@ -136,7 +156,7 @@ export function LiveWorks(props: {
         {t("ide.works.refresh")}
       </Button>
     </div>
-    <Show when={!open() && props.work.error()}>{key => <p role="alert">{t(key())}</p>}</Show>
+    <Show when={!open() && props.work.error()}>{error => <p role="alert">{t(error().key, error().args)}</p>}</Show>
     <Show when={props.work.list().works.length}
       fallback={<p class="wb-empty">{t(props.work.loading() ? "ide.works.loading" : "ide.live.no_works")}</p>}>
       <label>{t("ide.live.focus_work")}<select ref={selector} disabled={disabled()} onChange={event => {
@@ -149,6 +169,18 @@ export function LiveWorks(props: {
         <For each={props.work.list().works}>{work => <option value={work.workUid}>{work.objective}</option>}</For>
       </select></label>
     </Show>
+    <Show when={props.work.active()}>{work => <div class="live-maintenance-actions">
+      <Show when={["open", "rejected"].includes(lifecycle() ?? "")}>
+        <Button type="button" size="sm" variant="secondary" disabled={disabled()}
+          onClick={() => void props.onCommand(work(), "acceptance.submit")}>{t("ide.works.submit")}</Button>
+      </Show>
+      <Show when={["open", "running", "awaiting_approval", "submitted", "rejected"].includes(lifecycle() ?? "")}>
+        <Button type="button" size="sm" variant="secondary" disabled={disabled()}
+          onClick={() => void props.onCommand(work(), work().control?.paused ? "run.resume" : "run.pause")}>
+          {t(work().control?.paused ? "ide.works.resume" : "ide.works.pause")}
+        </Button>
+      </Show>
+    </div>}</Show>
     <Dialog open={open()} onOpenChange={next => { if (!props.work.pending()) setOpen(next); }}
       title={t("ide.works.create")} closeLabel={t("app.dismiss")} class="live-extension-dialog">
       <form onSubmit={event => { event.preventDefault(); void submit(); }}>
@@ -156,7 +188,7 @@ export function LiveWorks(props: {
           onInput={event => setObjective(event.currentTarget.value)} /></label>
         <label>{t("ide.works.criteria")}<textarea value={criteria()} disabled={disabled()}
           onInput={event => setCriteria(event.currentTarget.value)} /></label>
-        <Show when={props.work.error()}>{key => <p role="alert">{t(key())}</p>}</Show>
+        <Show when={props.work.error()}>{error => <p role="alert">{t(error().key, error().args)}</p>}</Show>
         <Button type="submit" variant="primary" disabled={disabled() || !objective().trim()}>{t("ide.works.create")}</Button>
       </form>
     </Dialog>

@@ -258,6 +258,30 @@ export type PromptAccepted = {
   trace_id: string;
 };
 
+export type SessionCompact = {
+  session_id?: string;
+  expected_focus_epoch: number;
+  idempotency_key: string;
+  custom_instructions?: string;
+};
+
+export type SessionCompacted = {
+  summary: string;
+  tokens_before: number;
+  estimated_tokens_after: number | null;
+};
+
+export type SessionHandoff = {
+  session_id?: string;
+  expected_focus_epoch: number;
+  idempotency_key: string;
+  work_uid?: string;
+};
+
+export type SessionHandoffResult = {
+  handoff: HandoffPacket;
+};
+
 export type SessionInterrupt = {
   session_id: string;
   idempotency_key: string;
@@ -1464,6 +1488,8 @@ export interface ProtocolMethods {
   "auth.revoke": { request: AuthRevoke; response: Accepted; };
   "config.set": { request: ConfigSet; response: VersionApplied; };
   "session.prompt": { request: SessionPrompt; response: PromptAccepted; };
+  "session.compact": { request: SessionCompact; response: SessionCompacted; };
+  "session.handoff": { request: SessionHandoff; response: SessionHandoffResult; };
   "session.interrupt": { request: SessionInterrupt; response: Interrupted; };
   "work.command": { request: WorkCommandRequest; response: CommandAccepted; };
   "focus.use": { request: FocusUse; response: FocusSlot; };

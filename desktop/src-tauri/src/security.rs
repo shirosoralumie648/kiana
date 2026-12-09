@@ -1,65 +1,14 @@
-use std::sync::OnceLock;
+use std::{io, path::Path, sync::OnceLock};
 
-use kiana_desktop_core::update_policy::{
-    Ed25519SignatureVerifier, UpdateError, UpdateManifest, UpdatePolicy,
-};
+use kiana_desktop_core::update_policy::{Ed25519SignatureVerifier, UpdateError, UpdatePolicy};
 use kiana_session_core::work_protocol::errors::{ErrorCode, ProtocolError};
-use serde::Deserialize;
 use serde_json::{Value, json};
+
+mod update_file;
 
 pub const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; worker-src 'self' blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:* data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 pub const TAURI_CONFIG: &str = include_str!("../tauri.conf.json");
-const MAX_ARTIFACT_HEX_BYTES: usize = 2 * 128 * 1024 * 1024;
 const UPDATE_COMPONENT: &str = env!("CARGO_PKG_NAME");
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VerifyUpdatePackage {
-    manifest: UpdateManifest,
-    artifact_hex: String,
-}
-
-impl VerifyUpdatePackage {
-    pub fn decode(args: Value) -> Result<Self, ErrorCode> {
-        let manifest = args["manifest"]
-            .as_object()
-            .ok_or(ErrorCode::InvalidParams)?;
-        if manifest.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "version"
-                    | "source"
-                    | "sha256"
-                    | "signature"
-                    | "kill_switch"
-                    | "target_triple"
-                    | "component"
-                    | "key_id"
-            )
-        }) {
-            return Err(ErrorCode::InvalidParams);
-        }
-        let package: Self = serde_json::from_value(args).map_err(|_| ErrorCode::InvalidParams)?;
-        package.validate_sizes()?;
-        Ok(package)
-    }
-
-    fn validate_sizes(&self) -> Result<(), ErrorCode> {
-        let manifest = &self.manifest;
-        if self.artifact_hex.len() > MAX_ARTIFACT_HEX_BYTES
-            || manifest.version.len() > 256
-            || manifest.source.len() > 4096
-            || manifest.sha256.len() > 64
-            || manifest.signature.len() > 128
-            || manifest.target_triple.len() > 128
-            || manifest.component.len() > 128
-            || manifest.key_id.len() > 128
-        {
-            return Err(ErrorCode::InvalidParams);
-        }
-        Ok(())
-    }
-}
 
 pub struct VerifiedUpdate {
     version: String,
@@ -150,25 +99,22 @@ impl UpdateVerifier {
         })
     }
 
-    pub fn verify(&self, package: &VerifyUpdatePackage) -> Result<VerifiedUpdate, ProtocolError> {
-        package.validate_sizes().map_err(ProtocolError::new)?;
-        let artifact = decode_hex(&package.artifact_hex)
-            .ok_or_else(|| update_rejection(ErrorCode::InvalidParams, "invalid_artifact"))?;
-        let staged = self
-            .policy
-            .stage(
+    pub fn verify_file(&self, path: &Path) -> Result<VerifiedUpdate, ProtocolError> {
+        let (manifest, artifact) =
+            update_file::read(path).map_err(|error| update_failure(error.into()))?;
+        self.policy
+            .verify(
                 &self.current_version,
-                package.manifest.clone(),
-                artifact,
+                &manifest,
+                || artifact.digest().map_err(UpdateError::from),
                 &self.signatures,
             )
             .map_err(update_failure)?;
-        let manifest = staged.manifest();
         Ok(VerifiedUpdate {
-            version: manifest.version.clone(),
-            target_triple: manifest.target_triple.clone(),
-            component: manifest.component.clone(),
-            key_id: manifest.key_id.clone(),
+            version: manifest.version,
+            target_triple: manifest.target_triple,
+            component: manifest.component,
+            key_id: manifest.key_id,
         })
     }
 }
@@ -203,6 +149,14 @@ fn update_failure(error: UpdateError) -> ProtocolError {
         UpdateError::PublicKey => (ErrorCode::NotInitialized, "public_key"),
         UpdateError::Digest => (ErrorCode::Invalid, "digest"),
         UpdateError::Signature => (ErrorCode::TokenInvalid, "signature"),
+        UpdateError::Io(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            (ErrorCode::InvalidParams, "invalid_artifact")
+        }
         UpdateError::HealthCheck
         | UpdateError::PendingBackup
         | UpdateError::Rollback(_)

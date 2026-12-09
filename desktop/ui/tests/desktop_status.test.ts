@@ -4,7 +4,7 @@ import type { TestContext } from "node:test";
 import { getHostLogs, getHostStatus, getSyncStatus, restartHost } from "../src/api/native.ts";
 import type { SyncStatus } from "../src/api/syncStatus.ts";
 import { verifyUpdatePackage } from "../src/api/updateVerification.ts";
-import type { UpdatePackage, VerifiedUpdate } from "../src/api/updateVerification.ts";
+import type { VerifiedUpdate } from "../src/api/updateVerification.ts";
 
 function native(t: TestContext, invoke: (method: string, args: unknown) => Promise<unknown>) {
   const original = Object.getOwnPropertyDescriptor(globalThis, "__TAURI_INTERNALS__");
@@ -37,13 +37,6 @@ const projectedSync = {
   recentError: "invalid_device_settings",
 } as const satisfies SyncStatus;
 
-const candidate = {
-  manifest: {
-    version: "2.0.0", source: "https://updates.example.test/2.0.0", sha256: "digest", signature: "signature",
-    target_triple: "x86_64-unknown-linux-gnu", component: "kiana-desktop-shell", key_id: "key-1",
-  },
-  artifact_hex: "0123abcd",
-} as const satisfies UpdatePackage;
 const verified = {
   state: "verified", version: "2.0.0", target_triple: "x86_64-unknown-linux-gnu",
   component: "kiana-desktop-shell", key_id: "key-1",
@@ -97,30 +90,32 @@ test("missing sync or malformed recent errors produce safe unavailable states", 
   });
 });
 
-test("signed package verification forwards the original package and accepts only a verified result", async t => {
-  let result: unknown = { ...verified, manifest: candidate.manifest };
+test("signed package verification sends empty IPC args and accepts verification or cancellation", async t => {
+  let result: unknown = { ...verified, path: "/home/private/installer" };
   native(t, async (method, args) => {
     assert.equal(method, "verify_update_package");
-    assert.deepEqual(args, candidate);
+    assert.deepEqual(args, {});
     return result;
   });
-  assert.deepEqual(await verifyUpdatePackage(candidate), verified);
+  assert.deepEqual(await verifyUpdatePackage(), verified);
+  result = null;
+  assert.equal(await verifyUpdatePackage(), undefined);
   result = { state: "unverified" };
-  await assert.rejects(verifyUpdatePackage(candidate), { message_key: "update_verification.failed" });
+  await assert.rejects(verifyUpdatePackage(), { message_key: "update_verification.failed" });
 });
 
 test("signed package verification exposes localized error codes without raw IPC diagnostics", async t => {
   let failure: unknown = { data: { update_error: "signature", path: "/home/private" }, message_args: ["private"] };
   native(t, async () => { throw failure; });
-  await assert.rejects(verifyUpdatePackage(candidate), {
+  await assert.rejects(verifyUpdatePackage(), {
     state: "error", reason: "signature", message_key: "update_verification.signature", message_args: [],
   });
   failure = { code: "E_INVALID_PARAMS" };
-  await assert.rejects(verifyUpdatePackage(candidate), {
+  await assert.rejects(verifyUpdatePackage(), {
     state: "error", reason: "E_INVALID_PARAMS", message_key: "update_verification.invalid_artifact", message_args: [],
   });
   failure = { data: { update_error: "/home/private" } };
-  await assert.rejects(verifyUpdatePackage(candidate), {
+  await assert.rejects(verifyUpdatePackage(), {
     state: "error", reason: "update_verification_failed", message_key: "update_verification.failed", message_args: [],
   });
 });

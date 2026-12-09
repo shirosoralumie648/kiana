@@ -80,7 +80,7 @@ impl Host {
                 ..Default::default()
             }),
             session_manager: Some(SessionManager::create(cwd, agent.to_str(), None).unwrap()),
-            settings_manager: Some(SettingsManager::in_memory(Default::default())),
+            settings_manager: Some(SettingsManager::create(cwd, agent.to_str().unwrap())),
             continuity: Some(continuity),
             no_tools: Some(NoTools::All),
             memory_enabled_override: Some(false),
@@ -146,6 +146,34 @@ impl Host {
         let mut socket = BufReader::new(socket);
         event(&mut socket, "server.connected").await;
         socket
+    }
+
+    async fn session_events(&self, session_id: &Value) -> BufReader<TcpStream> {
+        let body = kiana_json::stringify(&json!({
+            "v": 1, "schema_version": 3, "id": "session-events", "method": "sessions.subscribe",
+            "params": {"session_id": session_id, "since": 0},
+        }));
+        let mut socket = TcpStream::connect(self.address).await.unwrap();
+        socket.write_all(format!(
+            "POST /rpc?stream=1 HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {AUTH}\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            self.address, body.len(),
+        ).as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(socket);
+        tokio::time::timeout(EVENT_TIMEOUT, async {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        reader
     }
 
     async fn websocket(&self) -> WebSocketStream<TcpStream> {
@@ -471,6 +499,185 @@ async fn work_http_uses_the_live_session_and_dispatcher() {
 }
 
 #[tokio::test]
+async fn diagnostics_preview_requires_bearer_and_masks_the_daemon_credential() {
+    LocalSet::new()
+        .run_until(async {
+            const PREVIEW: &str = "/api/v1/diagnostics/bundle/preview";
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let log = kiana_config::logging::log_path(&scratch.0.join("agent"));
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            fs::write(&log, format!("diagnostic runtime credential {AUTH}\n")).unwrap();
+
+            assert_eq!(
+                host.request("GET", PREVIEW, false, Value::Null).await.0,
+                401
+            );
+            let (status, preview) = host.request("GET", PREVIEW, true, Value::Null).await;
+            assert_eq!(status, 200, "{preview}");
+            assert_eq!(preview["format"], "zip");
+            assert_eq!(
+                preview["entries"],
+                json!([
+                    "manifest.json",
+                    "doctor_checks.json",
+                    "logs/recent.log",
+                    "redaction_report.json"
+                ])
+            );
+            assert!(preview["redaction"]["total"].as_u64().unwrap() >= 1);
+            assert_eq!(preview["redaction"]["log"]["lines"], 1);
+            assert!(!kiana_json::stringify(&preview).contains(AUTH));
+            assert_eq!(
+                fs::read_to_string(log).unwrap(),
+                format!("diagnostic runtime credential {AUTH}\n")
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn context_commands_run_locally_in_an_unfocused_session() {
+    use kiana_session::agent_session::AgentSessionEvent;
+    use std::sync::Arc;
+
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let hello = host.v3("hello", v3_hello()).await;
+            let session_id = &hello["result"]["session_id"];
+            assert!(session_id.is_string(), "{hello}");
+            let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let _unsubscribe = host.session.subscribe(Arc::new(move |event| {
+                let marker = match event {
+                    AgentSessionEvent::CompactionStart { .. } => "compaction",
+                    AgentSessionEvent::AgentStart => "model",
+                    _ => return,
+                };
+                let _ = events.send(marker);
+            }));
+            let explicit = host.v3("session.compact", json!({
+                "session_id": session_id, "expected_focus_epoch": 0, "idempotency_key": "empty-compact",
+            })).await;
+            assert_eq!(explicit["error"]["data"]["reason"], "nothing_to_compact", "{explicit}");
+            assert_eq!(observed.try_recv().unwrap(), "compaction");
+            let handoff = host.v3("session.handoff", json!({
+                "session_id": session_id, "expected_focus_epoch": 0, "idempotency_key": "empty-handoff",
+            })).await;
+            assert_eq!(handoff["result"]["handoff"]["state"], "session", "{handoff}");
+            assert!(handoff["result"]["handoff"]["summary"].is_string(), "{handoff}");
+            let mut stream = host.session_events(session_id).await;
+            for (text, key) in [("  /compact\tKeep the tests", "raw-compact"), ("/handoff", "raw-handoff")] {
+                let result = host.v3("session.prompt", json!({
+                    "session_id": session_id, "expected_focus_epoch": 0, "idempotency_key": key,
+                    "attachments": [], "text": text,
+                })).await;
+                assert!(result["result"]["turn_id"].is_string(), "{result}");
+                let settled = event(&mut stream, "run.settled").await;
+                assert_eq!(settled["payload"]["turn_id"], result["result"]["turn_id"], "{settled}");
+                assert_eq!(settled["payload"]["aborted"], false, "{settled}");
+                if key == "raw-compact" {
+                    assert_eq!(tokio::time::timeout(EVENT_TIMEOUT, observed.recv()).await.unwrap(), Some("compaction"));
+                    tokio::time::timeout(EVENT_TIMEOUT, host.session.wait_for_idle()).await.unwrap();
+                }
+            }
+            assert!(host.session.session_manager().get_branch(None).iter().all(|entry| entry.kind() != "message"));
+            assert!(observed.try_recv().is_err());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn manual_compaction_commits_once_and_replays_its_typed_result() {
+    use kiana_agent_core::AgentMessage;
+    use kiana_ai::types::{
+        AssistantContentBlock, AssistantMessage, Message, StopReason, TextContent, UserContent,
+        UserMessage,
+    };
+
+    LocalSet::new()
+        .run_until(async {
+            let _extension_runtime = kiana_extensions::ensure_extension_runtime().unwrap();
+            let scratch = Scratch::new();
+            let agent = scratch.0.join("agent");
+            fs::create_dir_all(agent.join("extensions")).unwrap();
+            fs::write(
+                agent.join("settings.json"),
+                r#"{"compaction":{"keepRecentTokens":1}}"#,
+            )
+            .unwrap();
+            fs::write(
+                agent.join("extensions/compact.js"),
+                r#"export default function(kiana) {
+                    kiana.on("session_before_compact", async (event) => ({ compaction: {
+                        summary: event.customInstructions,
+                        firstKeptEntryId: event.preparation.firstKeptEntryId,
+                        tokensBefore: event.preparation.tokensBefore,
+                    } }));
+                }"#,
+            )
+            .unwrap();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            assert!(
+                host.session
+                    .extension_runner()
+                    .has_handlers("session_before_compact")
+            );
+            host.session.with_session_manager_mut(|manager| {
+                for timestamp in [1, 2, 3] {
+                    manager
+                        .append_message(AgentMessage::Standard(Message::User(UserMessage {
+                            role: Default::default(),
+                            content: UserContent::Text(
+                                "Keep this old context available to compaction.".repeat(12),
+                            ),
+                            timestamp,
+                        })))
+                        .unwrap();
+                    manager
+                        .append_message(AgentMessage::Standard(Message::Assistant(
+                            AssistantMessage {
+                                content: vec![AssistantContentBlock::Text(TextContent {
+                                    text: "The response has been recorded.".into(),
+                                    ..Default::default()
+                                })],
+                                stop_reason: StopReason::Stop,
+                                ..Default::default()
+                            },
+                        )))
+                        .unwrap();
+                }
+            });
+            let hello = host.v3("hello", v3_hello()).await;
+            let request = json!({
+                "session_id": hello["result"]["session_id"],
+                "expected_focus_epoch": 0,
+                "idempotency_key": "compaction-replay",
+                "custom_instructions": "Preserve the existing test conclusions.",
+            });
+            let applied = host.v3("session.compact", request.clone()).await;
+            assert_eq!(
+                applied["result"]["summary"], request["custom_instructions"],
+                "{applied}"
+            );
+            assert!(applied["result"]["tokens_before"].as_u64().unwrap() > 0);
+            assert!(applied["result"]["estimated_tokens_after"].is_u64());
+            let repeated = host.v3("session.compact", request).await;
+            assert_eq!(repeated["result"], applied["result"]);
+            let entries = host.session.session_manager().get_branch(None);
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| entry.kind() == "compaction")
+                    .count(),
+                1
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn config_rpc_updates_the_whitelisted_scope_with_a_version_guard() {
     use kiana_server::v3_control::{Connection, LiveAdapter, V3Dispatcher};
 
@@ -627,6 +834,13 @@ async fn live_read_partitions_project_committed_v3_outcomes_and_decisions() {
                 "{handoff}"
             );
             assert_eq!(handoff["result"]["view"]["state"], "Submitted");
+            let requested = host.v3("session.handoff", json!({
+                "work_uid": uid.0, "expected_focus_epoch": 0, "idempotency_key": "handoff-v3",
+            })).await;
+            assert_eq!(
+                requested["result"]["handoff"], handoff["result"]["view"],
+                "{requested}"
+            );
             let foreground = host.v3("foreground.snapshot", json!({})).await;
             assert_eq!(
                 foreground["result"]["work_views"][0]["last_receipt_status"], "Completed",

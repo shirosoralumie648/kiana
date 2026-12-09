@@ -4229,6 +4229,11 @@
           "description": "Monotonic event sequence used to resume the shared stream.",
           "minimum": 0
         },
+        "space_id": {
+          "type": "string",
+          "description": "Space that owns this Fleet, workflow, or charter update.",
+          "minLength": 1
+        },
         "type": {
           "const": "fleet.tree_updated",
           "description": "Event discriminator."
@@ -4239,6 +4244,7 @@
       },
       "required": [
         "seq",
+        "space_id",
         "type",
         "tree"
       ],
@@ -5061,6 +5067,11 @@
           "description": "Monotonic event sequence used to resume the shared stream.",
           "minimum": 0
         },
+        "space_id": {
+          "type": "string",
+          "description": "Space that owns this Fleet, workflow, or charter update.",
+          "minLength": 1
+        },
         "type": {
           "const": "workflow.node_updated",
           "description": "Event discriminator."
@@ -5102,6 +5113,7 @@
       },
       "required": [
         "seq",
+        "space_id",
         "type",
         "workflow_id",
         "run_id",
@@ -5223,6 +5235,11 @@
           "description": "Monotonic event sequence used to resume the shared stream.",
           "minimum": 0
         },
+        "space_id": {
+          "type": "string",
+          "description": "Space that owns this Fleet, workflow, or charter update.",
+          "minLength": 1
+        },
         "type": {
           "const": "charter.issued",
           "description": "Event discriminator."
@@ -5233,6 +5250,7 @@
       },
       "required": [
         "seq",
+        "space_id",
         "type",
         "charter"
       ],

@@ -58,7 +58,9 @@ const permissionMode = pmIdx >= 0 ? args[pmIdx + 1] : null;
 const schemaIdx = args.indexOf("--json-schema");
 const cliSchema = schemaIdx >= 0 ? args[schemaIdx + 1] : null;
 
-send({ type: "session", id: "ts-fixture-session", pid: process.pid, permission_mode: permissionMode });
+if (mode !== "startup_timeout") {
+  send({ type: "session", id: "ts-fixture-session", pid: process.pid, permission_mode: permissionMode });
+}
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const lines = [];
@@ -86,6 +88,9 @@ async function handleCommonControl(msg) {
   const reqId = msg.request_id ?? msg.requestId;
   const subtype = msg.request?.subtype;
   if (subtype === "initialize") {
+    if (mode === "startup_timeout") {
+      return true;
+    }
     const min = msg.request?.protocol_version?.min ?? "1.0";
     const max = msg.request?.protocol_version?.max ?? "1.0";
     if (min !== "1.0" || max !== "1.0") {
@@ -132,6 +137,8 @@ async function handleCommonControl(msg) {
 }
 
 let lastFailed = false;
+let turnCount = 0;
+let delayedInterruptAck;
 
 while (true) {
   const raw = await nextLine();
@@ -141,6 +148,11 @@ while (true) {
   }
   if (msg.type !== "user") {
     continue;
+  }
+  turnCount += 1;
+  if (delayedInterruptAck) {
+    await handleCommonControl(delayedInterruptAck);
+    delayedInterruptAck = undefined;
   }
 
   if (mode === "delta_stream") {
@@ -280,6 +292,26 @@ while (true) {
       error_category: "auth_error",
       exit_code: 3,
     });
+  } else if (mode === "stderr_long_line") {
+    const stderr = `${"x".repeat(128 * 1024)}\r\nafter\r\ntail`;
+    await new Promise((resolve) => process.stderr.write(stderr, resolve));
+    send(okResult("logged"));
+  } else if ((mode === "delayed_interrupt" || mode === "stalled_interrupt") && turnCount === 1) {
+    send({ type: "text_delta", delta: "started" });
+    const interrupt = JSON.parse(await nextLine());
+    if (interrupt.request?.subtype !== "interrupt") {
+      throw new Error("Expected an interrupt before the next user frame");
+    }
+    if (mode === "delayed_interrupt") {
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      send({ type: "text_delta", delta: "stale delta" });
+      send(okResult("abandoned result"));
+      delayedInterruptAck = interrupt;
+    } else {
+      await handleCommonControl(interrupt);
+    }
+  } else if (mode === "delayed_interrupt" || mode === "stalled_interrupt" || mode === "count_turns") {
+    send(okResult(`Turn ${turnCount}`, { query_id: msg.query_id ?? null }));
   } else if (mode === "slow_turn") {
     const intr = JSON.parse(await nextLine());
     if (intr.type === "control_request" && intr.request?.subtype === "interrupt") {

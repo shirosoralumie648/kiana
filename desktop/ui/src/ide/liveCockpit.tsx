@@ -3,9 +3,10 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import type { Accessor } from "solid-js";
 import type { DaemonEvent, KianaDaemonClient } from "../api/kianaClient.ts";
-import { isChangedPath, workspaceFileChanges } from "../api/kianaWire.ts";
+import { DaemonError, isChangedPath, workspaceFileChanges } from "../api/kianaWire.ts";
+import type { AcceptanceResponse, AcceptanceSnapshot } from "../api/schema.ts";
 import { ContextXRayPanel, contextReportFromEvent, createContextControls } from "../cockpit/ContextXRayPanel.tsx";
-import type { ContextCommand } from "../cockpit/ContextXRayPanel.tsx";
+import type { ContextCommand, ContextCommandFeedback } from "../cockpit/ContextXRayPanel.tsx";
 import type { CockpitAvailability } from "../cockpit/model.ts";
 import type { Locale } from "../i18n/index.ts";
 import { projectAcceptance, verificationReferences } from "../state/cockpitProjection.ts";
@@ -72,7 +73,7 @@ interface LiveContextProps {
   availability: CockpitAvailability;
   locale: Locale;
   request?: IdeTransport;
-  onCommand?: (command: ContextCommand) => unknown | Promise<unknown>;
+  onCommand?: (command: ContextCommand) => Promise<ContextCommandFeedback>;
 }
 
 /** Renders the current session context report and available context controls. */
@@ -93,6 +94,7 @@ interface LiveAcceptanceOptions {
   connected: Accessor<boolean>;
   work: Accessor<Readonly<Record<string, unknown>> | undefined>;
   sessionId: Accessor<string | undefined>;
+  spaceId: Accessor<string | undefined>;
   t: Translator;
 }
 
@@ -102,42 +104,50 @@ export function createLiveAcceptance(options: LiveAcceptanceOptions) {
   const identity = createMemo(() => {
     const work = options.work();
     const session = options.sessionId();
-    if (!work || !session || !workId()) return;
-    return JSON.stringify([session, workId(), work.header_revision, work.as_of_seq, work.timeline_cursor,
+    const space = options.spaceId();
+    if (!work || !session || !space || !workId()) return;
+    return JSON.stringify([space, session, workId(), work.header_revision, work.as_of_seq, work.timeline_cursor,
       work.lifecycle, record(work.acceptance).verdict, record(work.acceptance).gate_outcome]);
   });
-  const [snapshot, setSnapshot] = createSignal<{ identity: string; view: unknown; details?: ReadonlyMap<string, unknown> }>();
+  const [snapshot, setSnapshot] = createSignal<{ identity: string; view?: AcceptanceSnapshot; details?: ReadonlyMap<string, unknown>; error?: string }>();
   createEffect(() => {
     const key = identity();
     const uid = workId();
-    if (!key || !uid || !options.connected()) return;
+    const space = options.spaceId();
+    if (!key || !uid || !space || !options.connected()) return;
     let active = true;
     onCleanup(() => { active = false; });
-    void options.client.rpc<{ view: unknown }>("acceptance.get", { work_uid: uid }).then(async result => {
-      if (!active || !result?.view) return;
+    const errorCode = (error: unknown) => error instanceof DaemonError ? error.code : undefined;
+    void options.client.rpc<AcceptanceResponse>("acceptance.get", { work_uid: uid, space_id: space }).then(async result => {
+      if (!active) return;
+      if (!result || !("view" in result) || !result.view) throw new Error("Acceptance view missing");
       const { view } = result;
       const details = new Map<string, unknown>();
       setSnapshot({ identity: key, view });
-      // Resolve bounded daemon text previews for the advertised independent-verification references.
-      const references = verificationReferences(view);
-      for (const id of references) {
+      let error: string | undefined;
+      for (const id of verificationReferences(view)) {
         if (!active) return;
         try {
-          const detail = await options.client.rpc("detail.read", { id, kind: "evidence", view: { kind: "text", max_bytes: 16000 } });
+          const detail = await options.client.rpc("detail.read", {
+            space_id: space, id, kind: "evidence", view: { kind: "text", max_bytes: 16000 },
+          });
           details.set(id, record(record(detail).view).data);
-        } catch {
-          // An external artifact may be referenced by the verifier without a populated detail route.
+        } catch (failure) {
+          error ??= options.t("ide.works.evidence_failed", [errorCode(failure) ?? "—"]);
         }
-        if (active) setSnapshot({ identity: key, view, details: new Map(details) });
+        if (active) setSnapshot({ identity: key, view, details: new Map(details), error });
       }
-    }).catch(() => {
-      // Keep the matching foreground summary when acceptance details are unavailable.
+    }).catch(failure => {
+      if (active) setSnapshot({ identity: key, error: options.t("ide.works.acceptance_failed", [errorCode(failure) ?? "—"]) });
     });
   });
   return createMemo(() => {
     const current = snapshot();
-    return current && current.identity === identity()
-      ? projectAcceptance(options.work(), current.view, current.details, options.t)
-      : projectAcceptance(options.work(), undefined, undefined, options.t);
+    const selected = current?.identity === identity() ? current : undefined;
+    return {
+      data: projectAcceptance(options.work(), selected?.view, selected?.details, options.t),
+      key: selected?.view?.acceptance_key ?? undefined,
+      error: selected?.error,
+    };
   });
 }

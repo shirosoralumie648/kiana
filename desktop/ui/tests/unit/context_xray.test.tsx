@@ -196,6 +196,7 @@ it("accepts alias cache_ledger keys and invokes /compact and /handoff commands",
   expect(handoff?.textContent?.trim()).toBe(en["cockpit.handoff"]);
   compact!.click();
   await vi.waitFor(() => expect(onCommand).toHaveBeenCalledWith("/compact"));
+  await vi.waitFor(() => expect((handoff as HTMLButtonElement).disabled).toBe(false));
   handoff!.click();
   await vi.waitFor(() => expect(onCommand).toHaveBeenCalledWith("/handoff"));
 });

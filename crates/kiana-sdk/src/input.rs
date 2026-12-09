@@ -96,7 +96,48 @@ impl InputBlock {
                 path,
                 media_type,
                 label,
-            } => load_attachment(path, media_type.as_deref(), label.as_deref()),
+            } => {
+                if let Some(media_type) = attachment_image_type(path, media_type.as_deref()) {
+                    Ok(InputBlock::image_wire(media_type, &std::fs::read(path)?))
+                } else {
+                    Ok(attachment_text(
+                        path,
+                        label.as_deref(),
+                        std::fs::read_to_string(path)?,
+                    ))
+                }
+            }
+        }
+    }
+
+    async fn to_protocol_block_async(&self) -> Result<UserInputBlock, SdkError> {
+        match self {
+            Self::Attachment {
+                path,
+                media_type,
+                label,
+            } => {
+                if let Some(media_type) = attachment_image_type(path, media_type.as_deref()) {
+                    Ok(InputBlock::image_wire(
+                        media_type,
+                        &tokio::fs::read(path).await?,
+                    ))
+                } else {
+                    Ok(attachment_text(
+                        path,
+                        label.as_deref(),
+                        tokio::fs::read_to_string(path).await?,
+                    ))
+                }
+            }
+            _ => self.to_protocol_block(),
+        }
+    }
+
+    fn image_wire(media_type: &str, bytes: &[u8]) -> UserInputBlock {
+        UserInputBlock::Image {
+            media_type: media_type.to_owned(),
+            data: encode_base64(bytes),
         }
     }
 }
@@ -144,7 +185,7 @@ impl QueryInput {
         self
     }
 
-    pub(crate) fn to_json_line(&self, options: &QueryOptions) -> Result<String, SdkError> {
+    pub(crate) async fn to_json_line(&self, options: &QueryOptions) -> Result<String, SdkError> {
         if self.blocks.is_empty() {
             return Err(SdkError::invalid_config(
                 "input",
@@ -163,7 +204,7 @@ impl QueryInput {
         }
         let mut content = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
-            let wire = match block.to_protocol_block()? {
+            let wire = match block.to_protocol_block_async().await? {
                 UserInputBlock::Text { text } => {
                     let mut object = Map::new();
                     object.insert("type".into(), "text".into());
@@ -250,32 +291,21 @@ impl QueryOptions {
     }
 }
 
-fn load_attachment(
-    path: &Path,
-    explicit_media_type: Option<&str>,
-    label: Option<&str>,
-) -> Result<UserInputBlock, SdkError> {
-    let media_type = explicit_media_type
-        .map(str::to_owned)
-        .or_else(|| infer_image_media_type(path).map(str::to_owned));
-    if let Some(media_type) = media_type
-        && media_type.starts_with("image/")
-    {
-        let bytes = std::fs::read(path)?;
-        return Ok(UserInputBlock::Image {
-            media_type,
-            data: encode_base64(&bytes),
-        });
-    }
-    let text = std::fs::read_to_string(path)?;
+fn attachment_image_type<'a>(path: &Path, explicit_media_type: Option<&'a str>) -> Option<&'a str> {
+    explicit_media_type
+        .or_else(|| infer_image_media_type(path))
+        .filter(|media_type| media_type.starts_with("image/"))
+}
+
+fn attachment_text(path: &Path, label: Option<&str>, text: String) -> UserInputBlock {
     let name = label.map(str::to_owned).unwrap_or_else(|| {
         path.file_name()
             .and_then(|name| name.to_str())
             .map_or_else(|| path.display().to_string(), str::to_owned)
     });
-    Ok(UserInputBlock::Text {
+    UserInputBlock::Text {
         text: format!("<attachment name=\"{name}\">\n{text}\n</attachment>"),
-    })
+    }
 }
 
 fn infer_image_media_type(path: &Path) -> Option<&'static str> {

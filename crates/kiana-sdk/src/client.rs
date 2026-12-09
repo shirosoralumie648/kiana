@@ -327,7 +327,7 @@ impl KianaSession {
         input: impl Into<QueryInput>,
         options: QueryOptions,
     ) -> Result<Query, SdkError> {
-        let line = input.into().to_json_line(&options)?;
+        let line = input.into().to_json_line(&options).await?;
         self.transport.query(line, options.cancel).await
     }
 

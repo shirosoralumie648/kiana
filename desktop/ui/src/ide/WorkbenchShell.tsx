@@ -157,7 +157,11 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
     .map(item => [item.id, item])).values()]);
   const resolvedChildren = children(() => props.children);
   const hasWorkspace = () => props.workspaceReady ?? (project() !== undefined || resolvedChildren() != null);
-  const activeTool = (edge: Edge) => layout().tools[edge];
+  const toolAvailable = (tool: Tool) => tool !== "inbox" || props.inboxPanel !== undefined;
+  const activeTool = (edge: Edge) => {
+    const tool = layout().tools[edge];
+    return tool && toolAvailable(tool) ? tool : undefined;
+  };
   const compact = () => dimensions().width <= 860;
   const drawerOpen = (edge: Edge) => Boolean(activeTool(edge)) && (edge === "bottom" || inspected()[edge] || hasWorkspace() && !compact());
   const leftOpen = () => drawerOpen("left");
@@ -181,6 +185,7 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
     const previous = layout();
     let nextAction = action;
     if (action.type === "toggle-tool" || action.type === "open-tool") {
+      if (action.tool === "inbox" && props.inboxPanel === undefined) return;
       if (action.edge !== "bottom" && (!hasWorkspace() || compact()) && !inspected()[action.edge]) {
         setInspected(state => compact() ? { [action.edge]: true } : { ...state, [action.edge]: true });
         nextAction = { ...action, type: "open-tool" };
@@ -304,7 +309,7 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
   });
 
   const searchItems = createMemo<readonly SearchEntry[]>(() => {
-    const toolEntries = Object.values(toolActions).flatMap(actions => actions.map(action => ({
+    const toolEntries = Object.values(toolActions).flatMap(actions => actions.filter(action => toolAvailable(action.tool)).map(action => ({
       id: toolId(action.edge, action.tool), category: "Actions" as const, label: props.t(`ide.${action.tool}`),
       detail: keymap?.scheme() === "vscode" ? toolDetails[action.tool].vscodeShortcut : toolDetails[action.tool].shortcut,
       onSelect: () => dispatch({ ...action, type: "open-tool" }),
@@ -353,7 +358,7 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
 
   function ToolStrip(strip: { edge: Edge; label: string }) {
     return <nav class={`wb-strip wb-strip-${strip.edge}`} aria-label={strip.label}>
-      <For each={toolActions[strip.edge] as readonly ToolAction[]}>{action => {
+      <For each={(toolActions[strip.edge] as readonly ToolAction[]).filter(action => toolAvailable(action.tool))}>{action => {
         const details = toolDetails[action.tool];
         const shortcut = () => keymap?.scheme() === "vscode" ? details.vscodeShortcut : details.shortcut;
         const active = () => activeTool(strip.edge) === action.tool && drawerOpen(strip.edge);
@@ -454,7 +459,7 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
             </ul>
           </Show>
         </section>
-        <a class="wb-lab-link" href="/?lab=1">{props.t("ide.lab")}</a>
+        <Show when={import.meta.env.DEV}><a class="wb-lab-link" href="/?lab=1">{props.t("ide.lab")}</a></Show>
       </div>
     </div>;
   }
@@ -652,8 +657,8 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
       </Show>
       <Show when={!localProject() && props.worktree}><span><Icon name="branch" size={14} />{props.worktree}</span></Show>
       <div>{props.status}</div>
-      <Show when={props.onConfigure}><button type="button" class="wb-icon-button" aria-label={props.t("ide.maintenance")}
-        title={props.t("ide.maintenance")} onClick={props.onConfigure}><Icon name="settings" size={15} /></button></Show>
+      <Show when={props.onConfigure}><button type="button" class="wb-icon-button" aria-label={props.t("ide.models.title")}
+        title={props.t("ide.models.title")} onClick={props.onConfigure}><Icon name="settings" size={15} /></button></Show>
     </footer>
     <Show when={!keymap}>
       <SearchEverywhere open={searchOpen()} onOpenChange={setSearch} entries={searchItems()} t={props.t} />

@@ -1,24 +1,8 @@
-use std::sync::LazyLock;
-
 use kiana_core::config::PACKAGE_NAME;
-use regex::Regex;
 
 use crate::install_context::InstallMethod;
 
-static RELEASE_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z")
-        .expect("release version pattern is valid")
-});
-
-pub(crate) fn normalize_version(version: &str) -> Result<&str, &'static str> {
-    let trimmed = kiana_json::js_trim(version);
-    let version = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    if RELEASE_VERSION.is_match(version) {
-        Ok(version)
-    } else {
-        Err("invalid release version")
-    }
-}
+pub(crate) use kiana_core::updates::normalize_release_version as normalize_version;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateAction {

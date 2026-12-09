@@ -74,6 +74,13 @@ describe("Workbench layout", () => {
 });
 
 describe("WorkbenchShell", () => {
+  it("shows Inbox only when the shell has an Inbox panel", () => {
+    const withoutInbox = fixture();
+    expect(withoutInbox.querySelector('[aria-label="Inbox"]')).toBeNull();
+    const withInbox = fixture({ inboxPanel: <p>Waiting for review</p> });
+    button(withInbox, "Inbox")?.click();
+    expect(withInbox.textContent).toContain("Waiting for review");
+  });
   it("allows longer abbreviations without hiding a valid subsequence", () => {
     const settings = { id: "settings", category: "Settings", label: "Settings", onSelect: vi.fn() } as const;
     expect(searchEntries([settings], "All", "sttng")).toEqual([settings]);

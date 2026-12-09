@@ -188,3 +188,7 @@
 {"v":1,"id":"c-93","error":{"code":"E_DEPRECATED_METHOD","message_key":"error_code.e_deprecated_method","message_args":[],"retryable":false,"data":{"replaced_by":"work.command:acceptance.prove"}}}
 {"type":"extension_ui_response","id":"c-94"}
 {"type":"response","command":"extension_ui_response","success":true,"id":"c-94"}
+{"v":1,"id":"session-compact","method":"session.compact","params":{"session_id":"example","expected_focus_epoch":0,"idempotency_key":"compact-example"}}
+{"v":1,"id":"session-compact","result":{"summary":"example","tokens_before":100,"estimated_tokens_after":20}}
+{"v":1,"id":"session-handoff","method":"session.handoff","params":{"session_id":"example","expected_focus_epoch":0,"idempotency_key":"handoff-example","work_uid":"example"}}
+{"v":1,"id":"session-handoff","result":{"handoff":{"state":"example","severity":"P0","summary":"example","completed":[],"outstanding":[],"risks":[],"unknowns":[],"next_steps":[],"evidence":[],"assumptions":[],"source_version":"example"}}}

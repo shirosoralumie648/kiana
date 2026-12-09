@@ -1321,6 +1321,92 @@
         "trace_id"
       ]
     },
+    "SessionCompact": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "expected_focus_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "custom_instructions": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expected_focus_epoch",
+        "idempotency_key"
+      ]
+    },
+    "SessionCompacted": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string"
+        },
+        "tokens_before": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_tokens_after": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "summary",
+        "tokens_before",
+        "estimated_tokens_after"
+      ]
+    },
+    "SessionHandoff": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "expected_focus_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "work_uid": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "expected_focus_epoch",
+        "idempotency_key"
+      ]
+    },
+    "SessionHandoffResult": {
+      "type": "object",
+      "properties": {
+        "handoff": {
+          "$ref": "#/$defs/HandoffPacket"
+        }
+      },
+      "required": [
+        "handoff"
+      ]
+    },
     "SessionInterrupt": {
       "type": "object",
       "properties": {

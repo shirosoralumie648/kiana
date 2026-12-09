@@ -175,7 +175,7 @@ async fn roundtrip() {
             lookup_call("lookup-1"),
             result_observed("lookup-1", r#"{"ticket":"resolved"}"#, false),
             lookup_call("lookup-2"),
-            result_observed("lookup-2", "Host tool execution failed", true),
+            result_observed("lookup-2", "Ticket request timed out [redacted]", true),
             lookup_call("lookup-3"),
             faux_assistant_message("Ready after interrupt", Default::default()).into(),
         ],
@@ -235,7 +235,8 @@ async fn roundtrip() {
     send(
         &mut client,
         json!({"type":"control_response", "response":{
-            "subtype":"error", "request_id":failed["request_id"], "error":"private host diagnostic"
+            "subtype":"error", "request_id":failed["request_id"],
+            "error":"\u{1b}[31mTicket request timed out\u{1b}[0m password=secret"
         }}),
     )
     .await;

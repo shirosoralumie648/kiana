@@ -214,6 +214,34 @@ pub struct PromptAccepted {
     pub trace_id: String,
 }
 
+/// Request to compact the selected session's context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCompact {
+    pub session_id: Option<String>,
+    pub expected_focus_epoch: u64,
+    pub idempotency_key: String,
+    pub custom_instructions: Option<String>,
+}
+
+/// Result of a committed manual compaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCompacted {
+    pub summary: String,
+    pub tokens_before: u64,
+    pub estimated_tokens_after: Option<u64>,
+}
+
+/// Request to prepare the current or explicitly selected Work handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHandoff {
+    pub session_id: Option<String>,
+    pub expected_focus_epoch: u64,
+    pub idempotency_key: String,
+    pub work_uid: Option<String>,
+}
+
 /// Request to interrupt the specified active session turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInterrupt {

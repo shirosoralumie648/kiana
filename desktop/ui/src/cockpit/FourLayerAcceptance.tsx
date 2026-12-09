@@ -1,5 +1,7 @@
 import { createMemo, For, Show } from "solid-js";
-import type { SpecTestConflict } from "../api/schema.ts";
+import type { SpecTestConflict, WorkCommand } from "../api/schema.ts";
+import type { MessageKey } from "../i18n/index.ts";
+import { Button } from "../kit/index.ts";
 import { currentAcceptance } from "./model.ts";
 import type { AcceptanceState, FileReference, VerificationEvidence } from "./model.ts";
 import { FileChip, Panel, count, translator } from "./shared.tsx";
@@ -19,7 +21,15 @@ function currentCheck(state?: CheckState, evidence?: readonly VerificationEviden
   return evidence?.some(item => item.exitCode !== undefined && item.exitCode !== 0) ? "failed" : state;
 }
 
-export function FourLayerAcceptance(props: CockpitProps & { data?: AcceptancePanelState; onOpenFile?: (reference: FileReference) => void }) {
+export function FourLayerAcceptance(props: CockpitProps & {
+  data?: AcceptancePanelState;
+  onOpenFile?: (reference: FileReference) => void;
+  readError?: string;
+  commandError?: string;
+  actions?: readonly { command: WorkCommand; label: MessageKey }[];
+  actionsDisabled?: boolean;
+  onCommand?: (command: WorkCommand) => void;
+}) {
   const t = () => translator(props.locale);
   const projected = createMemo(() => {
     const data = props.data ?? {};
@@ -77,6 +87,12 @@ export function FourLayerAcceptance(props: CockpitProps & { data?: AcceptancePan
     <Evidence title={t()("cockpit.acceptance.build_evidence")} items={props.data?.buildEvidence} locale={props.locale} onOpenFile={props.onOpenFile} />
     <Evidence title={t()("cockpit.acceptance.unit_test_evidence")} items={props.data?.unitTestEvidence} locale={props.locale} onOpenFile={props.onOpenFile} />
     <Evidence title={t()("cockpit.verification_evidence")} items={projected().currentEvidence ? props.data?.evidence : undefined} locale={props.locale} onOpenFile={props.onOpenFile} />
+    <Show when={props.readError}>{message => <p role="alert">{message()}</p>}</Show>
+    <Show when={props.actions?.length}>
+      <div class="cockpit-card-line"><For each={props.actions}>{action => <Button type="button" variant="secondary" size="sm"
+        disabled={props.actionsDisabled} onClick={() => props.onCommand?.(action.command)}>{t()(action.label)}</Button>}</For></div>
+    </Show>
+    <Show when={props.commandError}>{message => <p role="alert">{message()}</p>}</Show>
   </Panel>;
 }
 

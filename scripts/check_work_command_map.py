@@ -23,7 +23,7 @@ ACTIVE = {"已接入", "部分接入"}
 OTHER_METHODS = frozenset("""
     approval.decide_batch approval.request attention.ask attention.claim attention.response
     attention.timeout auth.renew auth.revoke config.set evidence.preview extension.ui.request
-    inbox.list.counts notify.ack session.ack session.interrupt shutdown
+    inbox.list.counts notify.ack session.ack session.compact session.handoff session.interrupt shutdown
 """.split())
 OTHER_ACTIONS = frozenset("""
     acceptance.accept_unverified acceptance.replan context.expand context.recompile

@@ -7,6 +7,7 @@ mod workflows;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -19,8 +20,13 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::{ServerBody, body::read_rpc_body, json_response, percent_decode};
-use crate::event_feed::EventFeed;
+use crate::daemon::{
+    ServerBody, body::read_rpc_body, gateway::ControlGateway, has_query_param, json_response,
+    percent_decode, query_param,
+};
+use crate::event_feed::{EventChannel, EventFeed};
+use crate::v3_control::Connection;
+use kiana_session_core::work_protocol::errors::ErrorCode;
 
 use super::IdeError;
 
@@ -30,11 +36,29 @@ const MAX_IN_FLIGHT: usize = 32;
 pub(in crate::daemon) struct FleetApi(mpsc::Sender<Pending>);
 
 struct Pending {
+    request: FleetRequest,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<Result<Value, IdeError>>,
+}
+
+pub(in crate::daemon) struct FleetRequest {
+    pub(in crate::daemon) space_id: Option<String>,
     method: Method,
     route: Route,
     body: Vec<u8>,
-    cancel: CancellationToken,
-    reply: oneshot::Sender<Result<Value, IdeError>>,
+}
+
+#[derive(Clone)]
+struct SpaceFeed {
+    space_id: String,
+    feed: EventFeed,
+}
+
+impl SpaceFeed {
+    fn publish(&self, channel: EventChannel, event: &str, mut payload: Value) {
+        payload["space_id"] = json!(self.space_id);
+        let _ = self.feed.publish(channel, event, &payload);
+    }
 }
 
 struct State {
@@ -45,11 +69,12 @@ struct State {
     catalog: catalog::Catalog,
     control: control::Control,
     workflows: workflows::Workflows,
-    feed: EventFeed,
+    feed: SpaceFeed,
 }
 
 impl FleetApi {
     pub(in crate::daemon) fn new(
+        space_id: String,
         root: &Path,
         session: AgentSession,
         feed: EventFeed,
@@ -66,70 +91,114 @@ impl FleetApi {
             session,
             engine,
             fleet,
-            feed,
+            feed: SpaceFeed { space_id, feed },
         };
         let (sender, receiver) = mpsc::channel(MAX_IN_FLIGHT);
         tokio::task::spawn_local(service(state, shutdown, receiver));
         Ok(Self(sender))
     }
 
-    pub(in crate::daemon) async fn route(
+    pub(in crate::daemon) async fn execute(
         &self,
-        request: Request<Incoming>,
+        request: FleetRequest,
         cancel: &CancellationToken,
-        timeout: Duration,
-    ) -> Response<ServerBody> {
-        let result = self.request(request, cancel, timeout).await;
-        match result {
-            Ok(result) => json_response(&result),
-            Err(response) => *response,
+    ) -> Result<Value, IdeError> {
+        let (reply, response) = oneshot::channel();
+        self.0
+            .try_send(Pending {
+                request,
+                cancel: cancel.clone(),
+                reply,
+            })
+            .map_err(|_| busy())?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(busy()),
+            result = response => result.unwrap_or_else(|_| Err(busy())),
         }
     }
+}
 
-    async fn request(
-        &self,
-        request: Request<Incoming>,
-        cancel: &CancellationToken,
-        timeout: Duration,
-    ) -> Result<Value, Box<Response<ServerBody>>> {
-        let route = Route::parse(request.uri().path())
-            .ok_or_else(|| Box::new(unknown_endpoint().into_response()))?;
-        let method = request.method().clone();
-        if !route.methods().contains(&method.as_str()) {
-            return Err(Box::new(
-                IdeError::new(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "E_METHOD_NOT_ALLOWED",
-                    "Unsupported method for this endpoint",
-                )
-                .into_response(),
-            ));
-        }
-        let body = if matches!(method, Method::POST | Method::PUT) {
-            read_rpc_body(request.into_body(), cancel, timeout).await?
-        } else {
-            Vec::new()
-        };
-        let (reply, response) = oneshot::channel();
-        let pending = Pending {
-            method,
-            route,
-            body,
-            cancel: cancel.clone(),
-            reply,
-        };
-        self.0.try_send(pending).map_err(|_| {
-            Box::new(
-                IdeError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "E_FLEET_BUSY",
-                    "The local fleet service cannot accept this request",
-                )
-                .into_response(),
+pub(in crate::daemon) async fn route(
+    request: Request<Incoming>,
+    client: Arc<Connection>,
+    gateway: &ControlGateway,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Response<ServerBody> {
+    match decode(request, cancel, timeout).await {
+        Ok(request) => match gateway
+            .dispatch_fleet(client, request, cancel.clone())
+            .await
+        {
+            Some(Ok(result)) => json_response(&result),
+            Some(Err(error)) => error.into_response(),
+            None => busy().into_response(),
+        },
+        Err(response) => *response,
+    }
+}
+
+async fn decode(
+    request: Request<Incoming>,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> Result<FleetRequest, Box<Response<ServerBody>>> {
+    let route = Route::parse(request.uri().path())
+        .ok_or_else(|| Box::new(unknown_endpoint().into_response()))?;
+    let method = request.method().clone();
+    if !route.methods().contains(&method.as_str()) {
+        return Err(Box::new(
+            IdeError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "E_METHOD_NOT_ALLOWED",
+                "Unsupported method for this endpoint",
             )
-        })?;
-        let response = response.await.unwrap_or_else(|_| Err(IdeError::internal()));
-        response.map_err(|error| Box::new(error.into_response()))
+            .into_response(),
+        ));
+    }
+    let query = request.uri().query();
+    let space_id = query_param(query, "space_id").filter(|space| !space.is_empty());
+    if space_id.is_none() && has_query_param(query, "space_id") {
+        return Err(Box::new(
+            IdeError::invalid("Expected a single, nonempty Space ID").into_response(),
+        ));
+    }
+    let body = if matches!(method, Method::POST | Method::PUT) {
+        read_rpc_body(request.into_body(), cancel, timeout).await?
+    } else {
+        Vec::new()
+    };
+    Ok(FleetRequest {
+        method,
+        route,
+        body,
+        space_id,
+    })
+}
+
+fn busy() -> IdeError {
+    IdeError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "E_FLEET_BUSY",
+        "The local fleet service cannot accept this request",
+    )
+}
+
+pub(in crate::daemon) fn space_error(code: ErrorCode) -> IdeError {
+    match code {
+        ErrorCode::NotFound => IdeError::not_found("Space not found"),
+        ErrorCode::CapabilityDenied => IdeError::new(
+            StatusCode::FORBIDDEN,
+            "E_CAPABILITY_DENIED",
+            "The selected Space is unavailable to this client",
+        ),
+        ErrorCode::FeatureDeferred => IdeError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "E_FEATURE_DEFERRED",
+            "The selected Space has no local session",
+        ),
+        _ => IdeError::internal(),
     }
 }
 
@@ -163,19 +232,20 @@ impl State {
         if pending.cancel.is_cancelled() {
             return;
         }
-        let result = match pending.route {
+        let FleetRequest {
+            method,
+            route,
+            body,
+            ..
+        } = pending.request;
+        let result = match route {
             Route::Agents => Ok(self.catalog.agents()),
-            Route::Agent(id) => self.catalog.role(&pending.method, &id, &pending.body),
+            Route::Agent(id) => self.catalog.role(&method, &id, &body),
             Route::Tree => Ok(self.control.tree(&self.fleet)),
-            Route::Fleet(action) => self.fleet_action(action, &pending.body).await,
-            Route::Tasks => self
-                .control
-                .tasks(&self.fleet, &pending.method, &pending.body),
+            Route::Fleet(action) => self.fleet_action(action, &body).await,
+            Route::Tasks => self.control.tasks(&self.fleet, &method, &body),
             Route::Charters => self.catalog.charters(),
-            Route::Charter(id) => {
-                self.catalog
-                    .charter(&pending.method, &id, &pending.body, &self.feed)
-            }
+            Route::Charter(id) => self.catalog.charter(&method, &id, &body, &self.feed),
             Route::Workflows => self
                 .engine
                 .workflow_ids()
@@ -183,7 +253,7 @@ impl State {
                 .map_err(engine_error),
             Route::Workflow(id, action) => {
                 self.workflows
-                    .dispatch(self, &pending.method, &id, action, &pending.body)
+                    .dispatch(self, &method, &id, action, &body)
                     .await
             }
             Route::WorkflowRuns => self

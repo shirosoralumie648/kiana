@@ -15,7 +15,9 @@ use kiana_session::work_engine::{WorkCharter, WorkEngine, WorkEngineError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::event_feed::{EventChannel, EventFeed};
+use crate::event_feed::EventChannel;
+
+use super::SpaceFeed;
 
 use super::{IdeError, engine_error, wire_error};
 use crate::daemon::transport::ide::parse;
@@ -161,7 +163,7 @@ impl Catalog {
         method: &Method,
         id: &str,
         body: &[u8],
-        feed: &EventFeed,
+        feed: &SpaceFeed,
     ) -> Result<Value, IdeError> {
         if *method == Method::PUT {
             let charter: RoleCharter = parse(body)?;
@@ -219,7 +221,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn issued(&self, view: CharterView, feed: &EventFeed) {
+    pub(super) fn issued(&self, view: CharterView, feed: &SpaceFeed) {
         let id = view.charter.charter_id.clone();
         let mut charters = self.charters.borrow_mut();
         if charters
@@ -231,7 +233,7 @@ impl Catalog {
         let mut wire = view.wire();
         wire["charter_id"] = json!(id);
         charters.insert(id, view);
-        let _ = feed.publish(EventChannel::Durable, "charter.issued", &wire);
+        feed.publish(EventChannel::Durable, "charter.issued", wire);
     }
 
     pub(super) fn saved_charter(&self, id: &str) -> Result<RoleCharter, IdeError> {
