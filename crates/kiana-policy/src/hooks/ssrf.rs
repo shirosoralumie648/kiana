@@ -197,10 +197,7 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
         return true;
     }
     // 240.0.0.0/4，reserved（含 255.255.255.255）。
-    if a >= 240 {
-        return true;
-    }
-    false
+    a >= 240
 }
 
 fn is_blocked_v6(ip: Ipv6Addr) -> bool {
@@ -227,10 +224,7 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         return true;
     }
     // fe80::/10，link-local。
-    if (segments[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    false
+    (segments[0] & 0xffc0) == 0xfe80
 }
 
 /// 从 NAT64（`64:ff9b::/96`）或 6to4（`2002::/16`）地址里取出被嵌入的 IPv4。

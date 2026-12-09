@@ -188,10 +188,7 @@ impl Validator {
         } else {
             self.group_count += 1;
         }
-        if !self.parse_disjunction(true) || !self.eat(')') {
-            return false;
-        }
-        true
+        self.parse_disjunction(true) && self.eat(')')
     }
 
     /// `GroupName`：`(?<name>...)`，允许 `\uXXXX` / `\u{...}` 转义。

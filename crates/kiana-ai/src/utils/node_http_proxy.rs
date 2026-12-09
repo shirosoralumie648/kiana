@@ -242,10 +242,7 @@ fn should_proxy_hostname(hostname: &str, port: u16, env: Option<&ProviderEnv>) -
             if normalized_target_host == domain {
                 return false;
             }
-            if normalized_target_host.ends_with(&format!(".{domain}")) {
-                return false;
-            }
-            true
+            !normalized_target_host.ends_with(&format!(".{domain}"))
         })
 }
 

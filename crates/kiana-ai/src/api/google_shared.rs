@@ -1189,10 +1189,7 @@ impl GoogleClientConfig {
             return false;
         }
         // 路径已经是完整资源名（`projects/...`）时不再补前缀。
-        if path.starts_with("projects/") {
-            return false;
-        }
-        true
+        !path.starts_with("projects/")
     }
 
     /// `tModel(apiClient, model)` 的 `_url.model` 片段。

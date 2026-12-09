@@ -251,14 +251,11 @@ fn is_retryable_failure(failure: &BedrockFailure) -> bool {
     if name == "InvalidSignatureException" && failure.message().contains("Signature expired") {
         return true;
     }
-    if status.is_some_and(|status| {
+    status.is_some_and(|status| {
         u16::try_from(status as i64)
             .ok()
             .is_some_and(|status| TRANSIENT_ERROR_STATUS_CODES.contains(&status))
-    }) {
-        return true;
-    }
-    false
+    })
 }
 
 /// `parseRetryAfterHeader`：返回可用的提示延迟（毫秒）。

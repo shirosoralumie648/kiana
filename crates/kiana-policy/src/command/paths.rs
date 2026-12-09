@@ -309,14 +309,7 @@ fn is_indirect_writer(word: &str) -> bool {
 
 /// 提取出的路径是否相对（不依赖 cwd 反而说明它需要 cwd 才能落盘）。
 fn is_relative_path(path: &str) -> bool {
-    if path.starts_with(['/', '~', '@']) {
-        return false;
-    }
-    #[cfg(windows)]
-    if path.len() >= 2 && path.as_bytes()[1] == b':' {
-        return false;
-    }
-    true
+    !path.starts_with(['/', '~', '@']) && (!cfg!(windows) || path.as_bytes().get(1) != Some(&b':'))
 }
 
 /// 选项的取值：`-o FILE` / `-oFILE` / `--output FILE` / `--output=FILE`。

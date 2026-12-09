@@ -398,10 +398,6 @@ pub(super) fn check_schema(
         return false;
     }
     // `unevaluatedProperties` 的门控是 `G.IsObject(value)`（数组也算 object）。
-    if (value.is_object() || value.is_array())
-        && !check_unevaluated_properties(schema, value, frame, context)
-    {
-        return false;
-    }
-    true
+    !(value.is_object() || value.is_array())
+        || check_unevaluated_properties(schema, value, frame, context)
 }

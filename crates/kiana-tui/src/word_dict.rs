@@ -1517,10 +1517,7 @@ fn has_boundary_before(c: char) -> bool {
     if (0x1161..=0x1175).contains(&v) || (0x11A8..=0x11C2).contains(&v) {
         return false;
     }
-    if v == 0xFF9E || v == 0xFF9F {
-        return false;
-    }
-    true
+    !matches!(v, 0xFF9E | 0xFF9F)
 }
 
 /// 把词段的字符做 NFKC 归一化并建立"归一化码点 → 原段 UTF-16 偏移"映射。

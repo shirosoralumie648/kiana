@@ -327,10 +327,7 @@ fn is_blocked_v4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
         return true;
     }
     // 224.0.0.0/4 组播与 240.0.0.0/4 保留段。
-    if (224..=239).contains(&a) || a >= 240 {
-        return true;
-    }
-    false
+    (224..=239).contains(&a) || a >= 240
 }
 
 fn is_blocked_v6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
@@ -356,10 +353,7 @@ fn is_blocked_v6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
         return true;
     }
     // fe80::/10，link-local。
-    if (segments[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    false
+    (segments[0] & 0xffc0) == 0xfe80
 }
 
 /// 从 NAT64（`64:ff9b::/96`）或 6to4（`2002::/16`）地址里取出被嵌入的 IPv4。

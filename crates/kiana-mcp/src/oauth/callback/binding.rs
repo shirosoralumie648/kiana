@@ -119,18 +119,21 @@ pub(super) fn address_family_unavailable(error: &io::Error) -> bool {
         return true;
     }
     #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
-    ) {
-        return true;
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+        )
     }
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10047 | 10043)) {
+    {
         // Winsock WSAEAFNOSUPPORT and WSAEPROTONOSUPPORT.
-        return true;
+        matches!(error.raw_os_error(), Some(10047 | 10043))
     }
-    false
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 fn is_localhost(host: &str) -> bool {

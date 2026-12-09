@@ -1923,11 +1923,7 @@ impl CombinedAutocompleteProvider {
 
         // 行首的斜杠命令（尚未输入空格）不触发文件补全。
         let trimmed = trim_js(&text_before_cursor);
-        if trimmed.starts_with('/') && !trimmed.contains(' ') {
-            return false;
-        }
-
-        true
+        !trimmed.starts_with('/') || trimmed.contains(' ')
     }
 }
 

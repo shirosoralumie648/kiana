@@ -20,10 +20,10 @@
 //! 3. 两者都缺 → `panic!`（等价 TS 的 `check:model-data` 门禁；**不要**生成空表静默通过）。
 //!
 //! 校验（等价 `scripts/model-data.ts` 的 `validateModelDataDirectory` 的编译期部分）：
-//! 每个 `<provider>.json` 的字节 sha256 与 `.manifest.json` 逐一对过；manifest 的 `schemaVersion`、
-//! `structureHash`（把每个文件重新摊平成 `{provider: {"type:id": api}}`，两侧键都按码元序排序后
-//! `JSON.stringify` 再 sha256）、`files` 键集合都必须吻合；每个模型对象再过 `validateModelValue`
-//! 的全部字段检查（错误按 TS 的 `Invalid generated model data:` 汇总格式一次性抛出）。
+//! 每个 `<provider>.json` 的字节 sha256 与 `.manifest.json` 逐一对过（兼容检出时的 CRLF 换行）。
+//! manifest 的 `schemaVersion`、`structureHash`（把每个文件重新摊平成 `{provider: {"type:id": api}}`，
+//! 两侧键都按码元序排序后 `JSON.stringify` 再 sha256）、`files` 键集合都必须吻合。每个模型对象再过
+//! `validateModelValue` 的全部字段检查（错误按 TS 的 `Invalid generated model data:` 汇总格式一次性抛出）。
 //! `generatedAt` 非法在 TS 的运行时 getter（`getBuiltinModelDataGeneratedAt()`）里得到
 //! `undefined`，Rust 侧沿用该语义输出 `null`（TS 的 `check:model-data` 另有独立校验）。
 
@@ -169,9 +169,7 @@ fn main() {
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
 
-        // sha256 用原始字节：TS 的 `sha256(readFileSync(path, "utf8"))` 对 UTF-8 文本与字节一一对应。
-        let actual_hash = hex_sha256(&bytes);
-        if &actual_hash != expected_hash {
+        if !matches_manifest_hash(&bytes, expected_hash) {
             panic!("{filename} does not match its manifest hash");
         }
 
@@ -309,6 +307,18 @@ fn resolve_data_dir() -> PathBuf {
          in the TypeScript repo run `npm run hydrate-model-data`)",
         vendored.display()
     );
+}
+
+fn matches_manifest_hash(bytes: &[u8], expected_hash: &str) -> bool {
+    if hex_sha256(bytes) == expected_hash {
+        return true;
+    }
+
+    // 兼容启用 core.autocrlf 的旧检出。只还原 CRLF 换行，其他字节仍须匹配清单。
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    text.contains("\r\n") && hex_sha256(text.replace("\r\n", "\n").as_bytes()) == expected_hash
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {

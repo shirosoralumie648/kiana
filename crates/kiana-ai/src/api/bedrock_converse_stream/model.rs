@@ -203,10 +203,7 @@ pub fn supports_prompt_caching(model: &Model, env: Option<&ProviderEnv>) -> bool
     if any(&["claude-3-7-sonnet"]) {
         return true;
     }
-    if any(&["claude-3-5-haiku"]) {
-        return true;
-    }
-    false
+    any(&["claude-3-5-haiku"])
 }
 
 /// `supportsThinkingSignature(model)`。

@@ -229,10 +229,7 @@ fn is_unicode_label(value: &str) -> bool {
         }
     }
     // RFC 5892 A.7：出现片假名中点时必须同时出现日文假名/汉字。
-    if value.contains('\u{30fb}') && !has_japanese {
-        return false;
-    }
-    true
+    !value.contains('\u{30fb}') || has_japanese
 }
 
 /// RFC 3492 的 punycode 编码（只用于长度检查）。
