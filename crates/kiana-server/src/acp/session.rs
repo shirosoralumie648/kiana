@@ -1,7 +1,7 @@
 //! Tracks ACP sessions, request dispatch, and outstanding turns.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     future::Future,
     path::PathBuf,
     sync::Arc,
@@ -10,6 +10,7 @@ use std::{
 use agent_client_protocol::{Client, ConnectionTo, Error, Responder, Result, UntypedMessage};
 use agent_client_protocol_schema::v1::{Error as SchemaError, SessionId};
 use futures::{StreamExt, stream::FuturesUnordered};
+use indexmap::IndexMap;
 use kiana_ext_api::types::ExtensionMode;
 use kiana_session::agent_session::{AgentSession, ExtensionBindings};
 use serde_json::{Value, json};
@@ -35,6 +36,8 @@ pub(super) struct IncomingRequest {
     pub connection: ConnectionTo<Client>,
 }
 
+const MAX_INSERTED_TURNS: usize = 4096;
+
 struct Session {
     agent: AgentSession,
     cwd: PathBuf,
@@ -43,7 +46,12 @@ struct Session {
     active_turn: Option<CancellationToken>,
     waiting: VecDeque<WaitingTurn>,
     closing: Vec<Responder>,
-    inserted: HashMap<String, String>,
+    inserted: IndexMap<String, InsertedTurn>,
+}
+
+struct InsertedTurn {
+    message_id: String,
+    digest: [u8; 32],
 }
 
 struct WaitingTurn {
@@ -72,6 +80,8 @@ impl Session {
     fn cancel(&mut self) -> Result<()> {
         if let Some(cancel) = &self.active_turn {
             cancel.cancel();
+        } else {
+            self.agent.request_abort();
         }
         for waiting in self.waiting.drain(..) {
             waiting.reject()?;
@@ -89,14 +99,24 @@ impl Session {
             return response.respond_with_error(invalid("a prompt is already active"));
         }
         if let Some(key) = &turn.idempotency_key {
-            if let Some(id) = self.inserted.get(key) {
-                return response.respond(json!({"messageId": id}));
+            if let Some(inserted) = self.inserted.get(key) {
+                if inserted.digest != turn.digest {
+                    return response.respond_with_error(invalid(
+                        "idempotencyKey was used with a different prompt",
+                    ));
+                }
+                return response.respond(json!({"messageId": inserted.message_id}));
             }
             if let Some(waiting) = self
                 .waiting
                 .iter_mut()
                 .find(|waiting| waiting.turn.idempotency_key.as_ref() == Some(key))
             {
+                if waiting.turn.digest != turn.digest {
+                    return response.respond_with_error(invalid(
+                        "idempotencyKey was used with a different prompt",
+                    ));
+                }
                 if waiting.responses.len() >= 64 {
                     return response.respond_with_error(
                         Error::request_cancelled().data("prompt retry queue full"),
@@ -140,7 +160,16 @@ impl Session {
                     response.respond(json!({"messageId": id}))?;
                 }
                 if let Some(key) = turn.idempotency_key.take() {
-                    self.inserted.insert(key, id.clone());
+                    if self.inserted.len() == MAX_INSERTED_TURNS {
+                        self.inserted.shift_remove_index(0);
+                    }
+                    self.inserted.insert(
+                        key,
+                        InsertedTurn {
+                            message_id: id.clone(),
+                            digest: turn.digest,
+                        },
+                    );
                 }
                 self.publisher.record(json!({
                     "sessionUpdate": "user_message", "messageId": id, "content": turn.content,
@@ -170,7 +199,7 @@ impl Session {
     fn replay(&self) -> Result<()> {
         let history = crate::lock_unpoisoned(&self.publisher.history);
         let mut messages = HashSet::new();
-        for update in &*history {
+        for update in history.replay_updates()? {
             if update["sessionUpdate"] == "agent_message_chunk"
                 && let Some(id) = update["messageId"].as_str()
                 && messages.insert(id)
@@ -224,7 +253,7 @@ type Jobs = FuturesUnordered<futures::future::LocalBoxFuture<'static, Finished>>
 #[derive(Default)]
 struct Sessions {
     version: Option<Version>,
-    sessions: indexmap::IndexMap<SessionId, Session>,
+    sessions: IndexMap<SessionId, Session>,
 }
 
 pub(super) async fn run<F, Fut>(
@@ -428,7 +457,7 @@ impl Sessions {
                         active_turn: None,
                         waiting: VecDeque::new(),
                         closing: Vec::new(),
-                        inserted: HashMap::new(),
+                        inserted: IndexMap::new(),
                     },
                 );
                 response.respond(json!({"sessionId": id}))?;

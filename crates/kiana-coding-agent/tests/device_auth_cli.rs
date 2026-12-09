@@ -290,6 +290,7 @@ async fn cli_pairs_over_loopback_without_printing_or_persisting_secrets() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{args:?} {stderr}");
         assert!(stdout.contains(SESSION_ID));
+        assert!(stderr.contains("discards its credential"), "{stderr}");
         for secret in [TOKEN, DEVICE_CODE] {
             assert!(!stderr.contains(secret));
             assert!(!stdout.contains(secret));

@@ -304,7 +304,12 @@ fn break_long_word(word: &str, width: usize, tracker: &mut AnsiCodeTracker) -> V
                     continue;
                 }
                 let grapheme_w = visible_width(grapheme);
-                if current_width + grapheme_w > width {
+                // A wide grapheme can occupy a narrow row by itself. Only emit a row
+                // before it if there is already visible content.
+                if current_width + grapheme_w > width
+                    && (current_width > 0
+                        || (width == 0 && grapheme_w <= 1 && !current_line.is_empty()))
+                {
                     let line_end_reset = tracker.get_line_end_reset();
                     if !line_end_reset.is_empty() {
                         current_line.push_str(&line_end_reset);

@@ -169,6 +169,15 @@ fn cached_helper() -> &'static OnceLock<Option<SharedNativeClipboard>> {
     &HELPER
 }
 
+/// Whether the current platform's native clipboard backend was compiled in.
+pub const fn native_backend_compiled() -> bool {
+    cfg!(any(
+        all(target_os = "linux", feature = "x11"),
+        all(target_os = "macos", feature = "darwin"),
+        all(target_os = "windows", feature = "win32"),
+    ))
+}
+
 /// `getNativePlatformHelper()`：darwin/win32 的 helper（Linux 恒 `None`）。
 ///
 /// TS 在非 darwin/win32 上直接返回 `undefined`；Rust 没有对应后端时同样返回 `None`。

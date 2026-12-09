@@ -74,7 +74,11 @@ async fn run_online(output: &Output) -> Result<(), &'static str> {
     with_device_session(
         output,
         async |path, body| request(&client, &base, path, body).await,
-        async |_| (),
+        async |_| {
+            output.write_line_stderr(
+                "Device-code preview: authorization succeeded. This command ends the temporary session and discards its credential.",
+            );
+        },
     )
     .await
 }
@@ -84,7 +88,7 @@ pub(crate) async fn run(args: &[String], ephemeral: bool, output: &Output) -> i3
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
-        output.write_line_stdout("Usage: kiana auth device-code [--ephemeral] [--offline]\n       kiana login --ephemeral --device-code\n\nPair a temporary device through KIANA_API_BASE_URL. Credentials stay in memory.");
+        output.write_line_stdout("Usage: kiana auth device-code [--ephemeral] [--offline]\n       kiana login --ephemeral --device-code\n\nPreview temporary device pairing through KIANA_API_BASE_URL. The credential stays in memory for this command and is discarded when it ends.");
         return 0;
     }
     let offline = kiana_core::config::offline_override_enabled()

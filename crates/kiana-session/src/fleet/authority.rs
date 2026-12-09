@@ -64,11 +64,7 @@ pub(super) fn prepare_role(
                 "charter issuer does not match the caller".into(),
             ));
         }
-        let mode = if role.id == "verifier" {
-            PromptMode::IndependentVerifier
-        } else {
-            PromptMode::AgentPrecision
-        };
+        let mode = PromptMode::for_role(&role.id);
         let validated = validate_role_charter(charter, &role.id, mode, &ceiling)
             .map_err(|err| FleetError::Permission(err.to_string()))?;
         ceiling = validated.authority().clone();

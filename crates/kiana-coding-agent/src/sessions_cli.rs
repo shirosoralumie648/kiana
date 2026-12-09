@@ -406,7 +406,7 @@ fn preview(path: &Path, diagnosis: SessionFileDiagnosis) -> Result<SessionRepair
 pub(crate) fn purge(
     args: &[String],
     agent_dir: &Path,
-    settings: &SettingsManager,
+    settings_manager: &SettingsManager,
     output: &Output,
     cancel: &CancellationToken,
 ) -> i32 {
@@ -421,9 +421,9 @@ pub(crate) fn purge(
         Ok(options) => options,
         Err(error) => return usage_error(&error, output),
     };
-    let errors = settings.drain_errors();
-    let diagnostics = settings.layer_load_diagnostics();
-    if !errors.is_empty() || !diagnostics.is_empty() || settings.resolve_error().is_some() {
+    let errors = settings_manager.drain_errors();
+    let diagnostics = settings_manager.layer_load_diagnostics();
+    if !errors.is_empty() || !diagnostics.is_empty() || settings_manager.resolve_error().is_some() {
         for error in errors {
             output.write_line_stderr(&format!(
                 "Invalid {} settings: {}",
@@ -433,12 +433,12 @@ pub(crate) fn purge(
         for diagnostic in diagnostics {
             output.write_line_stderr(&diagnostic);
         }
-        if let Some(error) = settings.resolve_error() {
+        if let Some(error) = settings_manager.resolve_error() {
             output.write_line_stderr(&error.to_string());
         }
         return 1;
     }
-    let mut settings = match settings.resolved().value().get("sessionRetention") {
+    let mut settings = match settings_manager.resolved().value().get("sessionRetention") {
         Some(value) => {
             match kiana_session_core::session_retention::parse_session_retention(value) {
                 Ok(settings) => settings,
@@ -450,7 +450,7 @@ pub(crate) fn purge(
         }
         None => kiana_session_core::session_retention::SessionRetentionSettings::default(),
     };
-    let root = agent_dir.join("sessions");
+    let root = crate::app::all_sessions_root(agent_dir, settings_manager);
     let result = (|| {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

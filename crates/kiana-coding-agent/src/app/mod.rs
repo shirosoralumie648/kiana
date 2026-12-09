@@ -91,7 +91,7 @@ mod tests;
 
 pub use session_runtime::default_interactive_continuity;
 pub use session_selection::create_session_manager;
-pub(crate) use session_selection::resolve_session_dir;
+pub(crate) use session_selection::{all_sessions_root, resolve_session_dir};
 pub(crate) use support::is_truthy_env_flag;
 
 fn offline_requested(args: &[String]) -> bool {

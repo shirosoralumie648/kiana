@@ -185,6 +185,15 @@ impl ContinuityOptions {
         }
     }
 
+    /// Enable checkpoints, durable Work records, and acceptance receipts for a local host.
+    pub fn local_host(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            work: true,
+            acceptance: true,
+            ..Self::checkpoints_only(state_dir)
+        }
+    }
+
     pub(crate) fn resolve_default(mut default: Self) -> Option<Self> {
         if [
             "KIANA_CONTINUITY",
@@ -262,32 +271,19 @@ impl ContinuityOptions {
         }
     }
 
-    /// 应用部署侧环境变量覆盖（单个能力的 kill-switch）。
-    ///
-    /// settings 提供 `continuity` 时仍要尊重 `KIANA_CONTINUITY_EXECUTION` 等开关：
-    /// 这些是运维开关，不能因为 settings 里写了 `continuity` 就完全失效。这里的
-    /// 环境变量只能把 settings 已启用的分项关掉，不能重新打开 settings 未启用或显式
-    /// 关闭的分项（显式 false 优先于隐式开启）；分项的独立开启走 [`Self::from_env`]
-    /// 的纯环境变量路径。目录与 `enabled` 仍由 settings 决定
-    /// （`KIANA_CONTINUITY_DIR` 只在纯环境变量启用时生效）。
-    pub(crate) fn with_env_overrides(mut self) -> Self {
-        self.execution = env_kill_switch("KIANA_CONTINUITY_EXECUTION", self.execution);
-        self.checkpoints = env_kill_switch("KIANA_CONTINUITY_CHECKPOINTS", self.checkpoints);
-        self.background = env_kill_switch("KIANA_CONTINUITY_BACKGROUND", self.background);
-        self.work = env_kill_switch("KIANA_CONTINUITY_WORK", self.work);
-        self.acceptance = env_kill_switch("KIANA_CONTINUITY_ACCEPTANCE", self.acceptance);
+    /// Deployment feature switches can disable a feature enabled by settings.
+    /// The settings path keeps its configured state directory.
+    pub fn with_env_overrides(mut self) -> Self {
+        self.execution &= env_flag("KIANA_CONTINUITY_EXECUTION", true);
+        self.checkpoints &= env_flag("KIANA_CONTINUITY_CHECKPOINTS", true);
+        self.background &= env_flag("KIANA_CONTINUITY_BACKGROUND", true);
+        let work_default = env_flag("KIANA_CONTINUITY", true);
+        self.work &= env_flag("KIANA_CONTINUITY_WORK", work_default);
+        self.acceptance &= env_flag("KIANA_CONTINUITY_ACCEPTANCE", work_default);
         self
     }
 
-    /// settings 是否**显式**关闭 continuity。
-    ///
-    /// 只有“无法从 settings 打开任何分项”时才算关闭：`false`、不带显式分项 `true` 的
-    /// 对象 `{ "enabled": false }`、五个分项都被显式关闭的对象，以及 `enabled` 类型
-    /// 不符。`{ "enabled": false, "checkpoints": true }` 会独立开启 checkpoint，因此
-    /// 这里返回 `false`，让 [`Self::from_settings`] 的结果生效。
-    ///
-    /// `from_settings` 对“键不存在/类型不符”和“显式关闭”都返回 `None`；生产接线必须
-    /// 区分两者，否则显式关闭会被 `KIANA_CONTINUITY=1` 的环境回退重新打开。
+    /// An explicitly disabled setting suppresses the environment fallback.
     pub fn settings_disable_continuity(value: Option<&JsonValue>) -> bool {
         match value {
             Some(JsonValue::Bool(false)) => true,
@@ -424,13 +420,8 @@ impl FeatureSet {
     }
 }
 
-/// 单个能力的部署侧开关：只能把 settings 已启用的能力关掉，不能重新打开
-/// settings 显式关闭的能力（`KIANA_CONTINUITY_WORK=1` 不能覆盖 `work:false`）。
-fn env_kill_switch(name: &str, enabled: bool) -> bool {
-    match std::env::var(name) {
-        Ok(value) => enabled && env_truthy(&value),
-        Err(_) => enabled,
-    }
+fn env_flag(name: &str, fallback: bool) -> bool {
+    std::env::var(name).map_or(fallback, |value| env_truthy(&value))
 }
 
 fn env_truthy(value: &str) -> bool {
@@ -1448,6 +1439,11 @@ mod tests {
             run_with_continuity_env(test, &[]);
             run_with_continuity_env(test, &[("KIANA_CONTINUITY_WORK", "0")]);
             run_with_continuity_env(test, &[("KIANA_CONTINUITY_WORK", "1")]);
+            run_with_continuity_env(test, &[("KIANA_CONTINUITY", "0")]);
+            run_with_continuity_env(
+                test,
+                &[("KIANA_CONTINUITY", "0"), ("KIANA_CONTINUITY_WORK", "1")],
+            );
             return;
         }
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1462,7 +1458,10 @@ mod tests {
         let overridden = options.with_env_overrides();
         assert_eq!(
             overridden.work,
-            std::env::var("KIANA_CONTINUITY_WORK").as_deref() != Ok("0"),
+            std::env::var("KIANA_CONTINUITY_WORK")
+                .or_else(|_| std::env::var("KIANA_CONTINUITY"))
+                .as_deref()
+                != Ok("0"),
             "only the disabling value should turn Work off"
         );
         assert!(

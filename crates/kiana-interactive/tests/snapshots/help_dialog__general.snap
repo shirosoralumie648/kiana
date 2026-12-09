@@ -25,4 +25,31 @@ alt+6  /work use
 alt+7  /work use
 alt+8  /work use
 alt+9  /work use
+Cockpit shortcuts
+alt+b  Toggle cockpit inspector drawer
+alt+w  Focus or unfocus cockpit inspector
+alt+k  Open command palette
+alt+o  Toggle recent execution cell expansion
+alt+s  Steer active agent turn
+Fullscreen transcript shortcuts
+pageUp  Scroll transcript up one page
+pageDown, alt+i  Scroll transcript down one page
+alt+h  Scroll transcript up half a page
+alt+l  Scroll transcript down half a page
+alt+j  Scroll transcript up one line
+alt+g  Scroll transcript down one line
+alt+,, ctrl+home  Jump to top of transcript
+alt+., ctrl+end  Jump to latest message
+alt+/, ctrl+shift+f  Find text in transcript
+enter, ctrl+g  Next match while search is focused
+alt+r, shift+enter, ctrl+shift+g  Previous match while search is focused
+escape  Close focused transcript search
+alt+m, ctrl+up  Jump to previous user prompt
+alt+n, ctrl+down  Jump to next user prompt
+ctrl+\  Toggle app mouse capture and native terminal selection
+Model selector shortcuts
+Alt+U  Toggle Ultra effort when supported
+Ctrl+D  Discover provider models
+Ctrl+P  Run preflight for the selected model
+Run /hotkeys for editor and extension shortcuts.
 Tab switch · ↑↓ scroll · Esc close

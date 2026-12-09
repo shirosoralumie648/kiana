@@ -554,9 +554,17 @@ async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<Str
         [] | ["status"] => format_work_status(session).await,
         ["list"] => format_work_list(session).await,
         ["status", raw] => {
-            let work_id = parse_work_id(raw)?;
-            let header = engine.status(work_id).await?;
-            Ok(format_work_header_status(session, &header))
+            if let Ok(work_id) = parse_work_id(raw) {
+                match engine.status_id(work_id).await {
+                    Ok(record) => return format_work_record_status(session, &record),
+                    Err(crate::work_engine::WorkEngineError::WorkNotFound(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let record = engine
+                .status_uid(&crate::work_d0::WorkUid::new(*raw)?)
+                .await?;
+            format_work_record_status(session, &record)
         }
         ["runs", raw] => {
             let work_id = parse_work_id(raw)?;
@@ -578,7 +586,10 @@ async fn execute_work_read(session: &AgentSession, parts: &[&str]) -> Result<Str
         }
         ["focus"] => Ok(match engine.active_work() {
             Some(id) => format!("Active work: {}", id.0),
-            None => "Active work: (none)".to_string(),
+            None => engine.active_work_uid().await?.map_or_else(
+                || "Active work: (none)".to_string(),
+                |uid| format!("Active work: {uid}"),
+            ),
         }),
         ["approvals"] => format_work_approvals(session, false).await,
         ["approvals", "--all"] => format_work_approvals(session, true).await,
@@ -609,9 +620,16 @@ pub async fn execute_work(session: &AgentSession, args: &str) -> Result<String, 
             ))
         }
         ["use" | "focus", raw] => {
-            let work_id = parse_work_id(raw)?;
-            engine.focus(work_id).await?;
-            Ok(format!("Active work: {}", work_id.0))
+            if let Ok(work_id) = parse_work_id(raw) {
+                match engine.focus(work_id).await {
+                    Ok(()) => return Ok(format!("Active work: {}", work_id.0)),
+                    Err(crate::work_engine::WorkEngineError::WorkNotFound(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let uid = crate::work_d0::WorkUid::new(*raw)?;
+            engine.focus_uid(&uid).await?;
+            Ok(format!("Active work: {uid}"))
         }
         ["submit", raw] => {
             let work_id = parse_work_id(raw)?;
@@ -884,10 +902,13 @@ async fn format_work_status(session: &AgentSession) -> Result<String, String> {
 
     let engine = session.work_engine();
     let Some(work_id) = engine.active_work() else {
-        return Ok("Active work: (none)".to_string());
+        return match engine.active_work_uid().await? {
+            Some(uid) => format_work_record_status(session, &engine.status_uid(&uid).await?),
+            None => Ok("Active work: (none)".to_string()),
+        };
     };
-    match engine.status(work_id).await {
-        Ok(header) => Ok(format_work_header_status(session, &header)),
+    match engine.status_id(work_id).await {
+        Ok(record) => format_work_record_status(session, &record),
         Err(WorkEngineError::LedgerDisabled) => Ok(format!(
             "Active work: {} (work ledger is not enabled; state unavailable)",
             work_id.0
@@ -898,6 +919,25 @@ async fn format_work_status(session: &AgentSession) -> Result<String, String> {
         )),
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn format_work_record_status(
+    session: &AgentSession,
+    record: &crate::work_engine::WorkEngineRecord,
+) -> Result<String, String> {
+    if let Some(current) = &record.current {
+        return Ok(format!(
+            "Work {}\n  state: {}\n  revision: {}",
+            record.uid,
+            current.lifecycle.as_str(),
+            current.revision.0
+        ));
+    }
+    record
+        .legacy
+        .as_ref()
+        .map(|header| format_work_header_status(session, header))
+        .ok_or_else(|| "Work has no header".into())
 }
 
 fn format_work_header_status(
@@ -939,23 +979,40 @@ async fn format_work_list(session: &AgentSession) -> Result<String, String> {
     use crate::work_engine::WorkEngineError;
 
     let engine = session.work_engine();
-    let headers = match engine.list().await {
-        Ok(headers) => headers,
+    let records = match engine.list_records().await {
+        Ok(records) => records,
         Err(WorkEngineError::LedgerDisabled) => {
             return Ok(WorkEngineError::LedgerDisabled.to_string());
         }
         Err(error) => return Err(error.to_string()),
     };
-    if headers.is_empty() {
+    if records.is_empty() {
         return Ok("No works.".to_string());
     }
     let active = engine.active_work();
-    let mut lines = vec![format!("Works ({}):", headers.len())];
-    for header in &headers {
-        let marker = if active == Some(header.work_id) {
+    let active_uid = engine.active_work_uid().await.ok().flatten();
+    let mut lines = vec![format!("Works ({}):", records.len())];
+    for record in &records {
+        let marker = if active_uid.as_ref() == Some(&record.uid)
+            || record
+                .legacy
+                .as_ref()
+                .is_some_and(|header| active == Some(header.work_id))
+        {
             " (active)"
         } else {
             ""
+        };
+        if let Some(current) = &record.current {
+            lines.push(format!(
+                "  [{}] {}{marker}",
+                record.uid,
+                current.lifecycle.as_str()
+            ));
+            continue;
+        }
+        let Some(header) = &record.legacy else {
+            continue;
         };
         let tip = header
             .tip_run()

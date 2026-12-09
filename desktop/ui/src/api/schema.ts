@@ -427,6 +427,11 @@ export interface GrantRevoked {
   readonly effective_at_ms: number;
 }
 
+export interface ApprovalGrantRevoked {
+  readonly grant_id: string;
+  readonly effective_at_ms: number;
+}
+
 export interface FocusUse {
   readonly work_uid: string;
   readonly expected_focus_epoch: number;
@@ -1747,4 +1752,4 @@ export const IN_TAURI_INVOKES = ["focus_use","inbox_read","inbox_ack","attention
 
 export const V1_WORK_COMMANDS = ["plan.approve","plan.reject","plan.change_goal","plan.force_accept","run.pause","run.resume","acceptance.submit","acceptance.prove","acceptance.replan","acceptance.close_or_reconcile","acceptance.accept_unverified","budget.topup_temporary","budget.topup_permanent","budget.accept_partial","budget.wait","memory.candidate.promote","memory.candidate.discard"] as const satisfies readonly WorkCommand[];
 
-export const WIRE_EVENT_TYPES = ["foreground.snapshot","foreground.delta","server.connected","server.heartbeat","overflow","config.changed","client.revoked","work.routing_changed","work.local_repair","work.deadlock_detected","work.failure_event","approval.requested","approval.decided","approval.expired","approval.invalidated","approval.superseded","approval.execution_started","approval.execution_result","acceptance.submitted","acceptance.verdict","acceptance.decided","acceptance.reconciled","acceptance.superseded"] as const;
+export const WIRE_EVENT_TYPES = ["foreground.snapshot","foreground.delta","server.connected","server.heartbeat","overflow","config.changed","client.revoked","work.routing_changed","work.local_repair","work.deadlock_detected","work.failure_event","approval.requested","approval.decided","approval.expired","approval.grant_revoked","approval.invalidated","approval.superseded","approval.execution_started","approval.execution_result","acceptance.submitted","acceptance.verdict","acceptance.decided","acceptance.reconciled","acceptance.superseded"] as const;

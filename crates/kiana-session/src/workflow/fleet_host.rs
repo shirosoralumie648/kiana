@@ -25,6 +25,7 @@ enum CommandHost {
     Authorized(Box<CommandAuthorization>),
     Session {
         session: AgentSession,
+        owner: String,
         root: PathBuf,
     },
 }
@@ -53,14 +54,19 @@ impl FleetWorkflowHost {
 
     /// Use the originating session's shell policy and sandbox for workspace commands.
     pub fn for_session(fleet: Fleet, session: AgentSession, root: PathBuf) -> Self {
+        let owner = session.session_id();
         Self {
             fleet,
             parent: None,
-            commands: CommandHost::Session { session, root },
+            commands: CommandHost::Session {
+                session,
+                owner,
+                root,
+            },
         }
     }
 
-    fn request(&self, invocation: &AgentInvocation) -> SpawnRequest {
+    fn request(&self, invocation: &AgentInvocation) -> Result<SpawnRequest, String> {
         let task = format!(
             "{}\n\nWorkflow inputs:\n{}\n\nOutput schema:\n{}",
             invocation.prompt,
@@ -73,7 +79,11 @@ impl FleetWorkflowHost {
         request.overrides.thinking.clone_from(&invocation.thinking);
         request.overrides.write_scope = Some(invocation.write_scope.clone());
         request.isolation = invocation.isolation;
-        request
+        if let CommandHost::Session { session, owner, .. } = &self.commands {
+            check_owner(session, owner)?;
+            session.work_engine().prepare_dispatch(&mut request)?;
+        }
+        Ok(request)
     }
 
     async fn finish(&self, id: AgentId) -> Result<Value, String> {
@@ -123,7 +133,7 @@ impl FleetWorkflowHost {
             remaining -= 1;
             id = self
                 .fleet
-                .spawn(self.request(&member))
+                .spawn(self.request(&member)?)
                 .await
                 .map_err(|error| error.to_string())?;
             active.insert(id);
@@ -166,7 +176,7 @@ impl WorkflowHost for FleetWorkflowHost {
         }
         let id = self
             .fleet
-            .spawn(self.request(&invocation))
+            .spawn(self.request(&invocation)?)
             .await
             .map_err(|error| error.to_string())?;
         let active = ActiveAgents::new(&self.fleet, [id]);
@@ -190,7 +200,12 @@ impl WorkflowHost for FleetWorkflowHost {
                     .run_at_with_cancel(&authorize(&invocation)?, cancel)
                     .await
             }
-            CommandHost::Session { session, root } => {
+            CommandHost::Session {
+                session,
+                owner,
+                root,
+            } => {
+                check_owner(session, owner)?;
                 run_session_command(session, root, invocation, cancel).await
             }
         }
@@ -205,7 +220,10 @@ impl WorkflowHost for FleetWorkflowHost {
         if cancel.is_cancelled() {
             return Err(CANCELLED_MESSAGE.into());
         }
-        let requests = members.iter().map(|member| self.request(member)).collect();
+        let requests = members
+            .iter()
+            .map(|member| self.request(member))
+            .collect::<Result<_, _>>()?;
         let ids = self
             .fleet
             .spawn_many(requests)
@@ -253,6 +271,16 @@ impl WorkflowHost for FleetWorkflowHost {
     }
 }
 
+fn check_owner(session: &AgentSession, owner: &str) -> Result<(), String> {
+    if session.session_id() != owner {
+        return Err("Workflow belongs to another conversation".into());
+    }
+    if let Some(refusal) = session.execution_refusal() {
+        return Err(refusal.to_string());
+    }
+    Ok(())
+}
+
 async fn run_session_command(
     session: &AgentSession,
     root: &Path,
@@ -298,21 +326,18 @@ async fn run_session_command(
     } else {
         command
     };
-    let exec = session.execute_bash(
+    let bash_cancel = cancel.child_token();
+    let exec = session.execute_bash_with_cancel(
         command,
         None,
         Some(ExecuteBashOptions {
             exclude_from_context: Some(true),
             ..Default::default()
         }),
+        bash_cancel.clone(),
     );
     tokio::pin!(exec);
-    // Declared after `exec` so reverse drop order cancels the active bash token
-    // before `BashAbortRegistration` inside `exec` unregisters it.
-    let mut abort_guard = AbortBashOnDrop {
-        session,
-        active: true,
-    };
+    let _abort_guard = bash_cancel.clone().drop_guard();
     let result = match invocation.timeout_ms {
         Some(milliseconds) => {
             let sleep = tokio::time::sleep(Duration::from_millis(milliseconds));
@@ -321,11 +346,11 @@ async fn run_session_command(
                 biased;
                 result = &mut exec => result.map_err(|error| error.to_string()),
                 () = cancel.cancelled() => {
-                    abort_and_drain(session, exec.as_mut()).await;
+                    abort_and_drain(&bash_cancel, exec.as_mut()).await;
                     Err(CANCELLED_MESSAGE.into())
                 }
                 () = &mut sleep => {
-                    abort_and_drain(session, exec.as_mut()).await;
+                    abort_and_drain(&bash_cancel, exec.as_mut()).await;
                     Err(format!("execution timed out after {milliseconds} ms"))
                 }
             }
@@ -334,13 +359,15 @@ async fn run_session_command(
             biased;
             result = &mut exec => result.map_err(|error| error.to_string()),
             () = cancel.cancelled() => {
-                abort_and_drain(session, exec.as_mut()).await;
+                abort_and_drain(&bash_cancel, exec.as_mut()).await;
                 Err(CANCELLED_MESSAGE.into())
             }
         },
     };
-    abort_guard.active = false;
     let result = result?;
+    if result.cancelled {
+        return Err(CANCELLED_MESSAGE.into());
+    }
     Ok(CommandOutput {
         snapshot: invocation.snapshot,
         stdout: result.output,
@@ -353,22 +380,9 @@ async fn run_session_command(
     })
 }
 
-async fn abort_and_drain<F: Future>(session: &AgentSession, exec: Pin<&mut F>) {
-    session.abort_bash();
+async fn abort_and_drain<F: Future>(cancel: &CancellationToken, exec: Pin<&mut F>) {
+    cancel.cancel();
     let _ = tokio::time::timeout(CANCEL_DRAIN_TIMEOUT, exec).await;
-}
-
-struct AbortBashOnDrop<'a> {
-    session: &'a AgentSession,
-    active: bool,
-}
-
-impl Drop for AbortBashOnDrop<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            self.session.abort_bash();
-        }
-    }
 }
 
 struct ActiveAgents<'a> {

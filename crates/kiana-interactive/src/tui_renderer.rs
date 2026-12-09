@@ -195,6 +195,11 @@ pub enum InteractiveRenderer {
 }
 
 impl InteractiveRenderer {
+    pub(crate) fn set_viewport_shortcut_deferral(&mut self, defer: Rc<dyn Fn() -> bool>) {
+        if let Self::Fullscreen(renderer) = self {
+            renderer.set_viewport_shortcut_deferral(defer);
+        }
+    }
     /// 当前渲染器（[`Tui`] 视图）。
     fn as_tui(&mut self) -> &mut dyn Tui {
         match self {

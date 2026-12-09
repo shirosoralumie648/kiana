@@ -509,8 +509,10 @@ async fn run_headless_mode(dispatch: ModeDispatch) -> CliResult<i32> {
         let doctor_hook = (!parsed.ephemeral).then(|| -> kiana_server::DoctorReportHook {
             Arc::new(|doctor_args: String| {
                 Box::pin(async move {
-                    let mut argv = vec!["doctor".to_owned()];
-                    argv.extend(doctor_args.split_whitespace().map(str::to_owned));
+                    let argv = doctor_args
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
                     crate::doctor::run_doctor_for_headless(&argv).await
                 })
             })

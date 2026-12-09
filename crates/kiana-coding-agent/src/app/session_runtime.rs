@@ -77,8 +77,7 @@ pub(super) struct CreateRuntimeCaptures {
 pub(super) type IdeRuntimes =
     Arc<Mutex<HashMap<String, (IdeSettings, Weak<crate::ide::IdeRuntime>)>>>;
 
-/// TS `createRuntime` 函数体。
-/// 默认 continuity 策略：仅纯交互模式启用 `checkpoints_only`，headless/serve/help/list-models 保持关闭。
+/// Local interactive and server sessions default to checkpoints and durable Work receipts.
 pub fn default_interactive_continuity(
     app_mode: AppMode,
     serve: bool,
@@ -86,8 +85,8 @@ pub fn default_interactive_continuity(
     has_list_models: bool,
     agent_dir: &Path,
 ) -> Option<kiana_session::continuity::ContinuityOptions> {
-    (app_mode == AppMode::Interactive && !serve && !help && !has_list_models).then(|| {
-        kiana_session::continuity::ContinuityOptions::checkpoints_only(agent_dir.join("continuity"))
+    ((app_mode == AppMode::Interactive || serve) && !help && !has_list_models).then(|| {
+        kiana_session::continuity::ContinuityOptions::local_host(agent_dir.join("continuity"))
     })
 }
 

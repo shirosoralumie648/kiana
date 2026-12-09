@@ -366,3 +366,13 @@ pub(crate) fn resolve_session_dir(
         })
         .or_else(|| settings.get_session_dir())
 }
+
+/// Resolve the configured session root for commands that scan all projects by default.
+pub(crate) fn all_sessions_root(
+    agent_dir: &std::path::Path,
+    settings: &SettingsManager,
+) -> std::path::PathBuf {
+    resolve_session_dir(None, settings)
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| agent_dir.join("sessions"), std::path::PathBuf::from)
+}

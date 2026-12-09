@@ -52,6 +52,14 @@ impl InteractiveMode {
     /// 失败路径只有一条：`set_model` 返回 `Err`（例如该 provider 没有 API key），此时
     /// `show_error` 展示错误文本，会话当前模型不变。
     pub(crate) async fn handle_model_command(&mut self, search_term: Option<String>) {
+        self.handle_model_with_effort(search_term, None).await;
+    }
+
+    pub(in crate::interactive_mode) async fn handle_model_with_effort(
+        &mut self,
+        search_term: Option<String>,
+        thinking: Option<ModelThinkingLevel>,
+    ) {
         let Some(search_term) = search_term else {
             self.show_model_selector(None);
             return;
@@ -74,6 +82,14 @@ impl InteractiveMode {
             .await;
         match result {
             Ok(()) => {
+                if let Some(level) = thinking {
+                    self.session().set_thinking_level(
+                        level,
+                        kiana_session::agent_session::ModelMutationOptions {
+                            persist: Some(false),
+                        },
+                    );
+                }
                 self.inner.borrow().footer.borrow_mut().invalidate();
                 self.update_editor_border_color();
                 let translator = self.inner.borrow().render_core_host.translator();

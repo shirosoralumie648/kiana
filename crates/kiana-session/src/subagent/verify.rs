@@ -207,48 +207,39 @@ fn verify_evidence(evidence: &WorkEvidence, key: Option<&VerifyingKey>) -> Evide
             );
         }
     }
-    match &evidence.arguments {
-        Some(arguments) => {
-            if !matches_json_digest(arguments, &evidence.args_sha256) {
-                return verdict(
-                    evidence,
-                    EvidenceVerdict::Mismatch,
-                    "argument digest does not match the recorded arguments",
-                );
-            }
-        }
-        None => {
+    for (raw, digest, label) in [
+        (&evidence.arguments, &evidence.args_sha256, "argument"),
+        (&evidence.output, &evidence.output_sha256, "output"),
+    ] {
+        if raw
+            .as_ref()
+            .is_some_and(|value| !matches_json_digest(value, digest))
+        {
             return verdict(
                 evidence,
-                EvidenceVerdict::Unverifiable,
-                "raw arguments were not persisted; a digest alone cannot be re-checked",
+                EvidenceVerdict::Mismatch,
+                format!("{label} digest does not match the recorded {label}"),
             );
         }
     }
-    match &evidence.output {
-        Some(output) => {
-            if !matches_json_digest(output, &evidence.output_sha256) {
-                return verdict(
-                    evidence,
-                    EvidenceVerdict::Mismatch,
-                    "output digest does not match the recorded output",
-                );
-            }
-        }
-        None => {
-            return verdict(
-                evidence,
-                EvidenceVerdict::Unverifiable,
-                "raw output was not persisted; a digest alone cannot be re-checked",
-            );
-        }
-    }
-    if evidence.signed_receipt.is_none() && evidence.host_builtin != Some(true) {
+    if evidence.host_builtin != Some(true) {
         return verdict(
             evidence,
             EvidenceVerdict::Unverifiable,
-            "unsigned receipt lacks host built-in execution provenance",
+            "receipt lacks host built-in execution provenance",
         );
+    }
+    for (raw, label) in [
+        (&evidence.arguments, "arguments"),
+        (&evidence.output, "output"),
+    ] {
+        if raw.is_none() {
+            return verdict(
+                evidence,
+                EvidenceVerdict::Unverifiable,
+                format!("raw {label} were not persisted; a digest alone cannot be re-checked"),
+            );
+        }
     }
     verdict(
         evidence,
@@ -272,4 +263,43 @@ fn verdict(
 
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Reconstruct a shell execution after validating the receipt's signature and available digests.
+/// A matching command with a capped output supersedes older executions but cannot prove success.
+pub(crate) fn evidence_as_execution(
+    evidence: &WorkEvidence,
+) -> Option<crate::acceptance::ExecutionRecord> {
+    use super::result::ReceiptStatus;
+
+    if evidence.host_builtin != Some(true) || !crate::acceptance::is_shell_tool(&evidence.tool) {
+        return None;
+    }
+    let arguments = evidence.arguments.clone()?;
+    let output_text = evidence.output.as_ref().map_or_else(String::new, |output| {
+        if let Some(content) = output.get("content").and_then(serde_json::Value::as_array) {
+            return content
+                .iter()
+                .filter_map(|block| block.get("text")?.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        output
+            .as_str()
+            .or_else(|| output.get("text")?.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let status = if evidence.status == "succeeded" || evidence.output.is_none() {
+        ReceiptStatus::Succeeded
+    } else {
+        ReceiptStatus::Failed
+    };
+    Some(crate::acceptance::ExecutionRecord::record(
+        &evidence.tool,
+        arguments,
+        output_text,
+        status,
+        evidence.seq,
+    ))
 }

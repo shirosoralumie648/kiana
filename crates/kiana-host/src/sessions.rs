@@ -13,7 +13,8 @@ use kiana_session::agent_session_runtime::{
     create_agent_session_runtime,
 };
 use kiana_session::agent_session_services::{
-    CreateAgentSessionFromServicesOptions, create_agent_session_from_services,
+    CreateAgentSessionFromServicesOptions, SessionRuntimeExtensions,
+    create_agent_session_from_services_with_continuity_default,
 };
 use kiana_session_core::session_manager::{NewSessionOptions, SessionManager};
 use kiana_session_core::session_writer_lease::{SessionWriterLease, SessionWriterLeaseError};
@@ -62,7 +63,10 @@ pub(crate) async fn open_wp21(
             }
         }
     }
-    let cwd = workspace_directory(cwd.unwrap_or(parent))?;
+    let cwd = match cwd {
+        Some(path) => workspace_directory(path)?,
+        None => workspace_directory(&std::env::current_dir()?)?,
+    };
     let cwd = utf8(&cwd)?.to_owned();
     let path = utf8(&session)?;
     match fs::metadata(&session) {
@@ -230,22 +234,29 @@ async fn create_session(
 ) -> Result<CreateAgentSessionRuntimeResult, AgentSessionRuntimeError> {
     let services = runtime::create_services(cwd, agent_dir, no_extensions, diagnostics).await?;
     runtime::refresh_catalog(&services, Arc::clone(diagnostics));
-    let result = create_agent_session_from_services(CreateAgentSessionFromServicesOptions {
-        services: services.clone(),
-        session_manager,
-        session_start_event,
-        model: None,
-        thinking_level: None,
-        scoped_models: Vec::new(),
-        tools: None,
-        exclude_tools: None,
-        no_tools: None,
-        custom_tools: Vec::new(),
-        loop_guard: None,
-        budget_config: None,
-        budget_overrides: None,
-        loop_guard_overrides: None,
-    })
+    let defaults = kiana_session::continuity::ContinuityOptions::local_host(
+        Path::new(&services.agent_dir).join("continuity"),
+    );
+    let result = create_agent_session_from_services_with_continuity_default(
+        CreateAgentSessionFromServicesOptions {
+            services: services.clone(),
+            session_manager,
+            session_start_event,
+            model: None,
+            thinking_level: None,
+            scoped_models: Vec::new(),
+            tools: None,
+            exclude_tools: None,
+            no_tools: None,
+            custom_tools: Vec::new(),
+            loop_guard: None,
+            budget_config: None,
+            budget_overrides: None,
+            loop_guard_overrides: None,
+        },
+        SessionRuntimeExtensions::default(),
+        Some(defaults),
+    )
     .await
     .map_err(|error| AgentSessionRuntimeError::Other(error.to_string()))?;
     for diagnostic in &services.diagnostics {

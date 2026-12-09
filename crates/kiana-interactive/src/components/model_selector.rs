@@ -1055,13 +1055,6 @@ impl ModelSelectorInner {
         result: Result<ModelsRefreshResult, AiError>,
         timed_out: bool,
     ) {
-        let previous = if self.settings.is_some() {
-            self.filtered_models
-                .get(self.selected_index)
-                .map(|item| item.model.clone())
-        } else {
-            None
-        };
         match result {
             Ok(result) => {
                 self.refresh_status_message.clear();
@@ -1103,18 +1096,7 @@ impl ModelSelectorInner {
                         self.refresh_status_success = true;
                     }
                 }
-                // 快照可能删除了当前模型；load_models_from_snapshot 会重算选中行。
-                self.load_models_from_snapshot();
-                let query = self.search_input.get_value().to_string();
-                self.filter_models(&query);
-                if let Some(index) = self
-                    .filtered_models
-                    .iter()
-                    .position(|item| models_equal(previous.as_ref(), &item.model))
-                {
-                    self.selected_index = index;
-                    self.update_list();
-                }
+                self.reload_models(self.settings.is_some());
             }
             Err(error) => {
                 // 与 TS 的 catch 一样不重载快照：缓存列表继续可用，错误行说明失败原因。
@@ -1127,6 +1109,25 @@ impl ModelSelectorInner {
                 });
                 self.update_list();
             }
+        }
+    }
+
+    fn reload_models(&mut self, preserve_selection: bool) {
+        let previous = self
+            .filtered_models
+            .get(self.selected_index)
+            .filter(|_| preserve_selection)
+            .map(|item| item.model.clone());
+        self.load_models_from_snapshot();
+        let query = self.search_input.get_value().to_owned();
+        self.filter_models(&query);
+        if let Some(index) = self
+            .filtered_models
+            .iter()
+            .position(|item| models_equal(previous.as_ref(), &item.model))
+        {
+            self.selected_index = index;
+            self.update_list();
         }
     }
 
@@ -1462,6 +1463,14 @@ impl ModelSelectorComponent {
             .filtered_models
             .get(inner.selected_index)
             .map(|item| item.model.clone())
+    }
+
+    pub(crate) fn reload_models(&mut self) {
+        self.inner.borrow_mut().reload_models(true);
+    }
+
+    pub(crate) fn has_bottom_border(&self) -> bool {
+        self.inner.borrow().settings.is_none()
     }
 
     pub(crate) fn selected_thinking_level(&self) -> Option<ModelThinkingLevel> {

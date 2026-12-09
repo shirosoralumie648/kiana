@@ -234,6 +234,39 @@ fn sessions_purge_applies_retention_and_keeps_named_sessions() {
 }
 
 #[test]
+fn stats_and_purge_share_the_session_directory_override() {
+    let workspace = Workspace::new();
+    let configured = workspace.root().join("configured");
+    let overridden = workspace.root().join("overridden");
+    let configured_session = configured.join("configured.jsonl");
+    let overridden_session = overridden.join("overridden.jsonl");
+    session(&configured_session, "configured", DATE, 1);
+    session(&overridden_session, "overridden", DATE, 1);
+    set_file_mtime(&overridden_session, FileTime::from_unix_time(1_000, 0)).unwrap();
+    fs::write(
+        workspace.agent.join("settings.json"),
+        kiana_json::stringify(&serde_json::json!({
+            "sessionDir": configured,
+            "sessionRetention": {"cleanupPeriodDays": 1},
+        })),
+    )
+    .unwrap();
+
+    let from_config = workspace.run(&["stats", "--no-cache", "--json"]);
+    code(&from_config, 0);
+    assert_eq!(json_output(&from_config)["sessions"], 1);
+    let output = ops_support::run(
+        workspace
+            .command()
+            .env("KIANA_CODING_AGENT_SESSION_DIR", &overridden)
+            .args(["sessions", "purge", "--apply"]),
+    );
+    code(&output, 0);
+    assert!(!overridden_session.exists());
+    assert!(configured_session.exists());
+}
+
+#[test]
 fn sessions_purge_locked_returns_quickly() {
     let w = Workspace::new();
     let old = old_session(&w, "old");
@@ -307,7 +340,7 @@ fn headless_does_not_enable_checkpoints() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn interactive_app_mode_requests_checkpoints_only() {
+fn interactive_and_serve_default_to_checkpoints_and_work_receipts() {
     use kiana_coding_agent::app::default_interactive_continuity;
     use kiana_config::trust::project_trust::AppMode;
     use std::process::Stdio;
@@ -315,22 +348,21 @@ fn interactive_app_mode_requests_checkpoints_only() {
     let w = Workspace::new();
     let interactive =
         default_interactive_continuity(AppMode::Interactive, false, false, false, &w.agent)
-            .expect("interactive mode must default to checkpoints_only");
+            .expect("interactive mode must default to continuity");
     assert!(interactive.checkpoints);
     assert!(!interactive.execution);
     assert!(!interactive.background);
-    assert!(!interactive.work);
-    assert!(!interactive.acceptance);
+    assert!(interactive.work);
+    assert!(interactive.acceptance);
     assert_eq!(interactive.state_dir, w.agent.join("continuity"));
     assert!(default_interactive_continuity(AppMode::Rpc, false, false, false, &w.agent).is_none());
     assert!(
         default_interactive_continuity(AppMode::Print, false, false, false, &w.agent).is_none()
     );
     assert!(default_interactive_continuity(AppMode::Json, false, false, false, &w.agent).is_none());
-    assert!(
-        default_interactive_continuity(AppMode::Interactive, true, false, false, &w.agent)
-            .is_none()
-    );
+    let serve = default_interactive_continuity(AppMode::Rpc, true, false, false, &w.agent)
+        .expect("serve mode must default to continuity");
+    assert!(serve.work && serve.acceptance);
 
     let mut kiana = w.command();
     kiana.args(["--no-session"]);

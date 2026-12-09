@@ -19,6 +19,39 @@ impl AgentSession {
     }
 }
 
+impl WorkScopeSnapshot {
+    pub(super) fn add_records(&mut self, records: Vec<crate::work_engine::WorkEngineRecord>) {
+        for record in records {
+            if let Some(header) = record.legacy {
+                if let Some(run) = header.tip_run() {
+                    self.checkpoint_runs
+                        .insert(record.uid.0.clone(), run.run_id.0.clone());
+                }
+                let current = record.current.as_ref();
+                self.headers.push(crate::work_context::WorkScopeHeader {
+                    work_id: header.work_id,
+                    work_uid: record.uid.0.clone(),
+                    owner_conversation_id: current
+                        .map_or(header.owner_conversation_id, |work| work.owner.0.clone()),
+                    detached: current.map_or(header.detached, |work| work.detached),
+                    created_by: header.created_by,
+                });
+            } else if let Some(current) = record.current.as_ref() {
+                self.current_works.push(current.clone());
+            }
+            if let Some(current) = record.current {
+                self.checkpoint_runs.remove(record.uid.as_str());
+                if let Some(run) = current
+                    .active_run
+                    .or_else(|| current.run_terminal.map(|terminal| terminal.run_id))
+                {
+                    self.checkpoint_runs.insert(record.uid.0, run.0);
+                }
+            }
+        }
+    }
+}
+
 // Register before writing Running so recovery never mistakes a new live Run for an orphan.
 pub(super) fn register_live_run(
     options: &crate::subagent::WorkOptions,
@@ -27,10 +60,10 @@ pub(super) fn register_live_run(
     cancel: tokio_util::sync::CancellationToken,
 ) -> (
     Option<crate::subagent::work_store::WorkLiveGuard>,
-    Option<crate::work_engine::control::RuntimeControlGuard>,
+    Option<crate::work_engine::WorkRuntime>,
 ) {
     use crate::subagent::work_store::WorkLiveGuard;
-    use crate::work_engine::control::RuntimeControlGuard;
+    use crate::work_engine::WorkRuntime;
     if options.store.is_none() {
         return (None, None);
     }
@@ -40,7 +73,7 @@ pub(super) fn register_live_run(
             request.work_id,
             &request.run_id,
         )),
-        RuntimeControlGuard::register(session_id, request.work_id, &request.run_id, cancel),
+        WorkRuntime::register(session_id, request.work_id, &request.run_id, cancel),
     )
 }
 

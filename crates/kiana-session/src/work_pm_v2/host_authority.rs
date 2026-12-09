@@ -90,12 +90,7 @@ pub fn validate_host_charter(
             "charter issuer does not match the authenticated PM".into(),
         ));
     }
-    let mode = match role.id.as_str() {
-        "master-pm" => PromptMode::WorkMasterPm,
-        "sub-pm" => PromptMode::WorkSubPm,
-        "verifier" => PromptMode::IndependentVerifier,
-        _ => PromptMode::AgentPrecision,
-    };
+    let mode = PromptMode::for_role(&role.id);
     let mut ceiling = parent.rules.clone();
     let permission_mode = stricter_mode(ceiling.permission_mode, role.permission_mode);
     ceiling.tools = role_tools(role, &ceiling, permission_mode);

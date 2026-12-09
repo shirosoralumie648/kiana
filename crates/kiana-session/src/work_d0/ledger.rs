@@ -57,7 +57,7 @@ pub(super) fn legacy_absent(draft: &JsonObject) -> bool {
     draft.len() == 1 && draft.get("version") == Some(&Value::Null)
 }
 
-pub(super) fn legacy_cutover_marker() -> JsonObject {
+pub(crate) fn legacy_cutover_marker() -> JsonObject {
     // 旧写入器要求 records 键存在。标记与新账本在同一个批次生效。
     JsonObject::from_iter([(
         "version".to_owned(),
@@ -81,6 +81,21 @@ pub enum WorkLifecycleV3 {
 }
 
 impl WorkLifecycleV3 {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Submitted => "submitted",
+            Self::Accepted => "accepted",
+            Self::UserAcceptedUnverified => "user_accepted_unverified",
+            Self::NeedsManualReconciliation => "needs_manual_reconciliation",
+            Self::Rejected => "rejected",
+            Self::Closed => "closed",
+            Self::Archived => "archived",
+        }
+    }
+
     pub(super) fn requires_active_run(self) -> bool {
         matches!(self, Self::Running | Self::AwaitingApproval)
     }
@@ -278,6 +293,9 @@ impl Default for LedgerSnapshot {
 }
 
 impl LedgerSnapshot {
+    pub(crate) fn archived_legacy(&self) -> Option<&str> {
+        self.legacy_archive.as_deref()
+    }
     pub fn journal_watermark(&self) -> JournalSeq {
         self.journal
             .last()

@@ -50,8 +50,10 @@ Filter:
 /scoped-models  Enable/disable models for Ctrl+P cycling
 /security-review  Review changes for high-confidence security issues
 /session  Show session info and stats
+/sessions  Preview or apply session retention · purge [--apply|--dry-run]
 /settings  Open settings menu
 /share  Share session via a Radius artifact or a GitHub gist
+/side  Open, discard, or save a tool-free side conversation · [exit|save]
 /skills  Inspect loaded skills and diagnostics
 /stats  Show usage statistics across sessions
 /status  Show session status, model, and config files

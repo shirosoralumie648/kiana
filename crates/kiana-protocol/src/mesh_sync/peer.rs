@@ -62,7 +62,9 @@ impl E2eeEnvelope {
     /// Decodes and validates the encrypted envelope from wire JSON.
     pub fn from_json(json: &str) -> Result<Self, MeshProtocolError> {
         validate_frame_size(json)?;
-        let envelope: Self = serde_json::from_str(json)?;
+        let envelope: Self = serde_json::from_value(
+            kiana_json::parse(json).map_err(<serde_json::Error as serde::de::Error>::custom)?,
+        )?;
         envelope.validate()?;
         Ok(envelope)
     }
@@ -190,7 +192,9 @@ impl MeshFrame {
     /// 在解析 JSON 前检查原始 UTF-8 字节数，包括空白及转义。
     pub fn from_json(json: &str) -> Result<Self, MeshProtocolError> {
         validate_frame_size(json)?;
-        let frame: Self = serde_json::from_str(json)?;
+        let frame: Self = serde_json::from_value(
+            kiana_json::parse(json).map_err(<serde_json::Error as serde::de::Error>::custom)?,
+        )?;
         frame.validate()?;
         Ok(frame)
     }

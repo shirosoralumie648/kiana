@@ -42,6 +42,8 @@ async fn fleet_submit_reports_workers_and_validates_dispatch() {
         let bad = submit(&mut mode, "/fleet dispatch unknown-role inspect this").await;
         assert!(bad.contains("unknown-role"), "{bad}");
         assert!(bad.to_ascii_lowercase().contains("role"), "{bad}");
+        let invalid_cancel = submit(&mut mode, "/fleet cancel not-an-id").await;
+        assert!(invalid_cancel.contains("invalid"), "{invalid_cancel}");
         assert_eq!(host.faux.state().call_count(), 0);
     })
     .await;
@@ -61,6 +63,7 @@ async fn workflow_submit_reads_and_cancels_a_persisted_run() {
         let mut mode = mode(host.runtime);
         let started = submit(&mut mode, "/workflow start review").await;
         assert!(started.contains("Started workflow"), "{started}");
+        assert!(started.contains("awaiting approval"), "{started}");
         let engine = mode.session().work_engine();
         let runs = engine.workflow_runs().unwrap();
         assert_eq!(runs.len(), 1);
@@ -78,6 +81,27 @@ async fn workflow_submit_reads_and_cancels_a_persisted_run() {
         assert_eq!(host.faux.state().call_count(), 0);
     })
     .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workflow_approval_and_rerun_show_the_resulting_states() {
+    common::run_local(async {
+        let host = common::runtime_host(common::RuntimeHostOptions::new()).await;
+        let directory = Path::new(&host.cwd).join(".kiana/workflows");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("review.yaml"),
+            "schema_version: 1\nid: review\nentry: ask\nnodes:\n  - {id: ask, type: human_gate, prompt: \"Review?\", output_schema: {type: string}, end: passed}\n",
+        ).unwrap();
+        let mut mode = mode(host.runtime);
+        submit(&mut mode, "/workflow start review").await;
+        let engine = mode.session().work_engine();
+        let id = engine.workflow_runs().unwrap().pop().unwrap();
+        let approved = submit(&mut mode, &format!("/workflow approve {id} \"reviewed\"")).await;
+        assert!(approved.contains("Approved workflow") && approved.contains("finished · Passed"), "{approved}");
+        let rerun = submit(&mut mode, &format!("/workflow rerun {id} ask")).await;
+        assert!(rerun.contains("Rerunning workflow") && rerun.contains("awaiting approval"), "{rerun}");
+    }).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

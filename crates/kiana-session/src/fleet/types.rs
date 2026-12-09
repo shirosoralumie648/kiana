@@ -244,7 +244,7 @@ pub enum FleetError {
     Io(#[from] std::io::Error),
 }
 
-pub(super) mod uuid_wire {
+pub(crate) mod uuid_wire {
     use serde::{Deserialize, Deserializer, Serializer};
     use uuid::Uuid;
 

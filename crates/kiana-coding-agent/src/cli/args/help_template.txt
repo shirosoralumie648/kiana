@@ -35,6 +35,7 @@
   --system-prompt <text>         System prompt (default: coding assistant prompt)
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
   --mode <mode>                  Mode: text (default), json, rpc, or acp (Agent Client Protocol)
+  --acp                          Alias for --mode acp
   --print, -p                    Non-interactive mode: process prompt and exit
   --output-format <format>       Set headless output to text (default), json, or stream-json
   --input-format <format>        Set headless input to text (default) or stream-json

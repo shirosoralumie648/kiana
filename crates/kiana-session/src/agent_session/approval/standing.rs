@@ -1,11 +1,60 @@
-use super::{AgentSessionError, Core};
+use super::{AgentSessionError, CommitTransaction, Core};
 use crate::approval_broker::{
-    APPROVAL_DECISION_CUSTOM_TYPE, ApprovalDecisionKind, ApprovalDecisionRecord, decision_data,
+    APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_GRANT_REVOKED_CUSTOM_TYPE, ApprovalDecisionKind,
+    ApprovalDecisionRecord, GrantRevocation, GrantRevokeError, decision_data, fold_approvals,
+    now_ms, revoked_at,
 };
+use kiana_session_core::session_manager::SessionEntry;
 
 impl Core {
-    pub(crate) fn approval_branch(&self) -> Vec<kiana_session_core::session_manager::SessionEntry> {
+    pub(crate) fn approval_branch(&self) -> Vec<SessionEntry> {
         self.branch()
+    }
+
+    pub(crate) fn approval_entries(&self) -> Vec<SessionEntry> {
+        self.with_session_mut(|manager| manager.get_entries())
+    }
+
+    pub(crate) fn revoke_standing_grant(
+        &self,
+        grant_id: &str,
+        actor: &str,
+    ) -> Result<GrantRevocation, GrantRevokeError> {
+        self.with_session_mut(|manager| {
+            let entries = manager.get_entries();
+            if let Some(effective_at_ms) = revoked_at(&entries, grant_id) {
+                return Ok(GrantRevocation {
+                    effective_at_ms,
+                    modified: false,
+                });
+            }
+            let now = now_ms();
+            if !fold_approvals(&entries, now).into_iter().any(|view| {
+                view.record.approval_id == grant_id
+                    && view.decision.is_some_and(|decision| {
+                        decision.decision == ApprovalDecisionKind::ApprovedAlways
+                    })
+            }) {
+                return Err(GrantRevokeError::NotFound);
+            }
+            let transaction = CommitTransaction::begin(manager);
+            if manager
+                .append_custom_entry(
+                    APPROVAL_GRANT_REVOKED_CUSTOM_TYPE,
+                    Some(serde_json::json!({
+                        "grantId": grant_id, "effectiveAtMs": now, "actor": actor,
+                    })),
+                )
+                .is_err()
+            {
+                transaction.rollback(manager);
+                return Err(GrantRevokeError::Storage);
+            }
+            Ok(GrantRevocation {
+                effective_at_ms: now,
+                modified: true,
+            })
+        })
     }
 
     // Record the audit decision before transitioning the Work. A retry can apply

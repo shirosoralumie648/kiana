@@ -2,11 +2,40 @@
 //! 选择手势更新坐标，渲染应用高亮，宿主可通过公开方法读取选区状态或发起复制。
 
 use super::*;
-use crate::clipboard::{ClipboardOutcome, copy_text};
+use crate::clipboard::{ClipboardOutcome, PreparedClipboardCopy, copy_text, prepare_text_copy};
 use crate::selection_metadata::{SelectionMetadata, capture, decode_screen};
+use tokio::sync::oneshot;
 
 /// 等待复制最终 `bool` 的完成槽（TS `Promise<boolean>` 的 resolve；同步路径返回前取出调用）。
 type CopyCompletionSlot = Rc<RefCell<Option<Box<dyn FnOnce(bool)>>>>;
+
+struct QueuedClipboardCopy {
+    text: String,
+    completion: CopyCompletionSlot,
+}
+
+struct PendingClipboardCopy {
+    result: oneshot::Receiver<PreparedClipboardCopy>,
+    completion: CopyCompletionSlot,
+}
+
+#[derive(Default)]
+pub(super) struct ClipboardCopies {
+    pending: Option<PendingClipboardCopy>,
+    queue: std::collections::VecDeque<QueuedClipboardCopy>,
+}
+
+impl ClipboardCopies {
+    pub(super) fn cancel(&mut self) {
+        let pending = self.pending.take().map(|copy| copy.completion);
+        let queued = self.queue.drain(..).map(|copy| copy.completion);
+        for completion in pending.into_iter().chain(queued) {
+            if let Some(callback) = completion.borrow_mut().take() {
+                callback(false);
+            }
+        }
+    }
+}
 
 /// 把复制结果映射成 flash 消息与时长（TS `copyTextToClipboard` 的三元表达式）。
 ///
@@ -255,7 +284,7 @@ impl TuiAltScreen {
         done: Option<Box<dyn FnOnce(bool)>>,
     ) -> CopySelectionStatus {
         let completion: CopyCompletionSlot = Rc::new(RefCell::new(done));
-        if let Some(copy_selection) = self.copy_selection.clone() {
+        if let Some(copy_selection) = self.input_controls.copy_selection.clone() {
             let flashes = Rc::clone(&self.state.borrow().flashes);
             let delivered = Rc::new(Cell::new(false));
             let done_callback: CopySelectionDone = {
@@ -294,6 +323,16 @@ impl TuiAltScreen {
                 }
                 CopySelectionDispatch::Pending => CopySelectionStatus::Pending,
             }
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            self.input_controls
+                .clipboard_copies
+                .queue
+                .push_back(QueuedClipboardCopy {
+                    text: text.to_owned(),
+                    completion,
+                });
+            self.start_clipboard_copy(&runtime);
+            CopySelectionStatus::Pending
         } else {
             let result = CopySelectionResult::Outcome(copy_text(text, |sequence| {
                 self.base
@@ -309,6 +348,70 @@ impl TuiAltScreen {
             }
             CopySelectionStatus::Complete(ok)
         }
+    }
+
+    fn start_clipboard_copy(&mut self, runtime: &tokio::runtime::Handle) {
+        if self.input_controls.clipboard_copies.pending.is_some() {
+            return;
+        }
+        let Some(QueuedClipboardCopy { text, completion }) =
+            self.input_controls.clipboard_copies.queue.pop_front()
+        else {
+            return;
+        };
+        let result = prepare_text_copy(runtime, text);
+        self.input_controls.clipboard_copies.pending =
+            Some(PendingClipboardCopy { result, completion });
+    }
+
+    pub(super) fn poll_clipboard_copy(&mut self) {
+        let Some(pending) = &mut self.input_controls.clipboard_copies.pending else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(copy) => CopySelectionResult::Outcome(copy.deliver(|sequence| {
+                self.base
+                    .terminal
+                    .borrow_mut()
+                    .write_clipboard_sequence(sequence)
+            })),
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => CopySelectionResult::Failed,
+        };
+        let completion = self
+            .input_controls
+            .clipboard_copies
+            .pending
+            .take()
+            .expect("polled clipboard copy")
+            .completion;
+        let (message, duration) = copy_selection_flash(&result);
+        self.flash(&message, duration);
+        if let Some(callback) = completion.borrow_mut().take() {
+            callback(copy_confirmed(&result));
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            self.start_clipboard_copy(&runtime);
+        }
+    }
+
+    pub(super) fn clipboard_poll_deadline(&self, now: Instant) -> Option<Instant> {
+        self.input_controls
+            .clipboard_copies
+            .pending
+            .as_ref()
+            .map(|_| now + Duration::from_millis(25))
+    }
+
+    /// 选择自动滚动的下一个 tick 时刻（TS `setInterval(() => this.autoScrollSelection(), 50)`）。
+    pub(super) fn selection_auto_scroll_deadline(&self) -> Option<Instant> {
+        let state = self.state.borrow();
+        if state.selection_auto_scroll_direction == 0 {
+            return None;
+        }
+        state
+            .selection_auto_scroll_last_tick
+            .map(|last| last + Duration::from_millis(AUTO_SCROLL_INTERVAL_MS))
     }
 
     fn apply_selection_highlight(&self, text: &str) -> String {

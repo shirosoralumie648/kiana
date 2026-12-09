@@ -284,11 +284,7 @@ fn definition(
         sections.insert("project_context".into(), project_context);
     }
     sections.insert("output_language".into(), output_language_rule);
-    let mode = if configuration.role == "verifier" {
-        PromptMode::IndependentVerifier
-    } else {
-        PromptMode::AgentPrecision
-    };
+    let mode = PromptMode::for_role(&configuration.role);
     let prompt = build_delegated_system_prompt(
         mode,
         &BuildSystemPromptOptions {

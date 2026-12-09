@@ -1,8 +1,10 @@
 //! Initiation and frozen planning of a governed Work.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 
 use crate::fleet::{AgentId, Fleet, FleetAuthority, FleetError, scope};
 use crate::role_charter::{RoleCharter, RoleCharterError};
@@ -12,9 +14,10 @@ use crate::workflow::WorkflowError;
 use serde::{Deserialize, Serialize};
 
 use super::budget::BudgetLedger;
-use super::change_control::WorkerChange;
+use super::change_control::ChangeRecord;
 use super::{PlanRevision, WorkStrategy};
-#[derive(Debug, Clone, PartialEq, Eq)]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EarsAcceptance {
     pub id: ClauseId,
     pub statement: String,
@@ -27,7 +30,7 @@ pub struct FrozenInterface {
     pub protected_paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenPlan {
     pub revision: PlanRevision,
     pub interfaces: BTreeMap<String, FrozenInterface>,
@@ -41,7 +44,7 @@ pub struct WorkInitiation {
     pub strategy: WorkStrategy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkPhase {
     Initiated,
     Planned,
@@ -63,6 +66,8 @@ pub enum WorkProjectError {
     Fleet(#[from] FleetError),
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
+    #[error("Work project storage: {0}")]
+    Storage(#[from] std::io::Error),
 }
 
 /// The caller binds this actor to its authenticated principal before invoking a Work operation.
@@ -74,25 +79,59 @@ pub enum WorkActor {
 #[derive(Clone)]
 pub struct WorkProject(pub(super) Rc<Project>);
 
+pub(crate) struct WeakWorkProject(Weak<Project>);
+
+impl WeakWorkProject {
+    pub(crate) fn upgrade(&self) -> Option<WorkProject> {
+        self.0.upgrade().map(WorkProject)
+    }
+}
+
 pub(super) struct Project {
     pub(super) work: WorkUid,
     pub(super) fleet: Fleet,
     pub(super) authority: FleetAuthority,
     pub(super) strategy: WorkStrategy,
     pub(super) state: RefCell<ProjectState>,
+    pub(super) pending_dispatches: Cell<usize>,
+    persistence: RefCell<Option<ProjectPersistence>>,
 }
 
+struct ProjectPersistence {
+    path: PathBuf,
+    _lease: File,
+}
+
+impl ProjectPersistence {
+    fn acquire(path: &Path) -> Result<Self, WorkProjectError> {
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        let lease = crate::work_engine::storage::try_lease(&path.with_extension("lease"))?;
+        Ok(Self {
+            path: path.to_owned(),
+            _lease: lease,
+        })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ProjectState {
     pub(super) goal: GoalContract,
     pub(super) acceptance: Vec<EarsAcceptance>,
     pub(super) phase: WorkPhase,
     pub(super) plan: Option<FrozenPlan>,
     pub(super) budget: BudgetLedger,
+    #[serde(with = "super::snapshot::uuid_keys")]
     pub(super) agent_charters: BTreeMap<AgentId, RoleCharter>,
-    pub(super) changes: BTreeMap<String, WorkerChange>,
+    pub(super) changes: BTreeMap<String, ChangeRecord>,
 }
 
 impl WorkProject {
+    pub(crate) fn downgrade(&self) -> WeakWorkProject {
+        WeakWorkProject(Rc::downgrade(&self.0))
+    }
+
     /// Bind the existing Fleet and its authenticated root authority to the Work governance layer.
     pub fn new(
         fleet: Fleet,
@@ -106,6 +145,8 @@ impl WorkProject {
             fleet,
             authority,
             strategy: initiation.strategy,
+            persistence: RefCell::default(),
+            pending_dispatches: Cell::default(),
             state: RefCell::new(ProjectState {
                 goal: initiation.goal,
                 acceptance: initiation.acceptance,
@@ -163,8 +204,11 @@ impl WorkProject {
             revision: PlanRevision(1),
             interfaces,
         };
-        state.plan = Some(plan.clone());
-        state.phase = WorkPhase::Planned;
+        let mut draft = state.clone();
+        draft.plan = Some(plan.clone());
+        draft.phase = WorkPhase::Planned;
+        self.persist(&draft)?;
+        *state = draft;
         Ok(plan)
     }
 
@@ -189,6 +233,68 @@ impl WorkProject {
             .as_ref()
             .map(|plan| plan.revision)
             .ok_or_else(|| blocked("plan missing"))
+    }
+
+    pub(crate) fn bind_snapshot(&self, path: &Path) -> Result<(), WorkProjectError> {
+        let mut persistence = self.0.persistence.borrow_mut();
+        if persistence.as_ref().is_some_and(|bound| bound.path == path) {
+            return Ok(());
+        }
+        if persistence.is_some() {
+            return Err(blocked("Work already has a governed project snapshot"));
+        }
+        let lease = ProjectPersistence::acquire(path)?;
+        if path.try_exists()? {
+            return Err(blocked("Work already has a governed project snapshot"));
+        }
+        self.save(path, &self.0.state.borrow())?;
+        *persistence = Some(lease);
+        Ok(())
+    }
+
+    pub(crate) fn restore_snapshot(
+        path: &Path,
+        work: &WorkUid,
+        fleet: Fleet,
+        mut authority: FleetAuthority,
+    ) -> Result<Self, WorkProjectError> {
+        let lease = ProjectPersistence::acquire(path)?;
+        let snapshot = super::snapshot::load(path, work, &authority.issuer)?;
+        authority.rules.verification_checks.extend(
+            snapshot
+                .state
+                .acceptance
+                .iter()
+                .map(|clause| clause.id.as_str().to_owned()),
+        );
+        let initiation = WorkInitiation {
+            work: work.clone(),
+            goal: snapshot.state.goal.clone(),
+            acceptance: snapshot.state.acceptance.clone(),
+            max_budget_usd: snapshot.state.budget.limit(),
+            strategy: snapshot.strategy,
+        };
+        let project = Self::new(fleet, authority, initiation)?;
+        *project.0.state.borrow_mut() = snapshot.state;
+        *project.0.persistence.borrow_mut() = Some(lease);
+        Ok(project)
+    }
+
+    pub(super) fn persist(&self, state: &ProjectState) -> Result<(), WorkProjectError> {
+        if let Some(bound) = self.0.persistence.borrow().as_ref() {
+            self.save(&bound.path, state)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, path: &Path, state: &ProjectState) -> Result<(), WorkProjectError> {
+        super::snapshot::save(
+            path,
+            &self.0.work,
+            &self.0.authority.issuer,
+            self.0.strategy,
+            state,
+        )
     }
 }
 

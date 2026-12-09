@@ -2147,6 +2147,23 @@ impl DurableWorkStore {
         Self::project_headers(parent_session_id, &value)
     }
 
+    /// A cutover marker means the canonical ledger now holds this session's Works.
+    pub(crate) async fn legacy_headers(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Vec<WorkHeader>>, WorkStoreError> {
+        let value = self
+            .store
+            .snapshot(session_id, &work_target())
+            .await
+            .map_err(WorkStoreError::new)?;
+        match value {
+            None => Ok(Some(Vec::new())),
+            Some(value) if value == crate::work_d0::ledger::legacy_cutover_marker() => Ok(None),
+            Some(value) => Self::project_headers(session_id, &value).map(Some),
+        }
+    }
+
     pub(crate) fn offline_session_path(&self, session_id: &str) -> PathBuf {
         self.store.session_path(session_id)
     }
@@ -2173,7 +2190,7 @@ impl DurableWorkStore {
         )
     }
 
-    fn project_headers(
+    pub(crate) fn project_headers(
         parent_session_id: &str,
         value: &JsonObject,
     ) -> Result<Vec<WorkHeader>, WorkStoreError> {

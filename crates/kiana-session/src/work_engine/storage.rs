@@ -6,17 +6,17 @@ use kiana_config::atomic_file::{AtomicWriteMode, write_atomic};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub(super) fn load<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     serde_json::from_reader(open_regular(path)?).map_err(io::Error::other)
 }
 
-pub(super) fn save(path: &Path, document: &impl Serialize) -> io::Result<()> {
+pub(crate) fn save(path: &Path, document: &impl Serialize) -> io::Result<()> {
     let value = serde_json::to_value(document).map_err(io::Error::other)?;
     let bytes = kiana_json::stringify_native(&value);
     write_atomic(path, bytes.as_bytes(), AtomicWriteMode::Private)
 }
 
-pub(super) fn try_lease(path: &Path) -> io::Result<File> {
+pub(crate) fn try_lease(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

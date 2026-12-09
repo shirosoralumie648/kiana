@@ -25,8 +25,9 @@ const USAGE: &str = "\
 Usage: kiana connect [--relay <wss://...>] [--device-id <id>] [--allow-root <dir>]...
                      [--ceiling-readonly] [--allow-write] [--allow-execute] [--allow-network]
                      [--require-e2ee] [--ephemeral] [--dry-run] [--json] [--help]
+                     [--token-env <name>] [--max-reconnects <n>] [--auto-approve-readonly]
 
-Validate a plan for an outbound Mesh connection. Explicit ws://127.0.0.1 and
+Open a preview outbound Mesh session or inspect its plan. Explicit ws://127.0.0.1 and
 ws://localhost endpoints are accepted for local debugging.
   --relay <url>       Relay endpoint (or KIANA_MESH_RELAY).
   --device-id <id>    Enrolled device identifier (or KIANA_MESH_DEVICE_ID).
@@ -39,10 +40,15 @@ ws://localhost endpoints are accepted for local debugging.
   --require-e2ee      Require end-to-end encryption in the connection plan.
   --ephemeral        Disallow device identity storage in the connection plan.
   --dry-run          Validate and display the plan without connecting.
-  --json             Output just the dry-run JSON object.
+  --token-env <name>  Read a live device credential from this variable (default KIANA_MESH_TOKEN).
+  --max-reconnects n Maximum number of live reconnect attempts.
+  --auto-approve-readonly
+                     Permit eligible read-only requests without an interactive approval.
+  --json             Output one JSON object for a dry-run plan or live-session summary.
   --help             Show this help.
 
-Live remote control requires Mesh frame I/O support. Use --dry-run to inspect the plan.";
+Live preview supports read-only workspace tools. Write, execution, network, and E2EE
+flags describe plan capabilities. Use --dry-run to inspect them without connecting.";
 
 #[derive(Default)]
 struct ConnectOptions {

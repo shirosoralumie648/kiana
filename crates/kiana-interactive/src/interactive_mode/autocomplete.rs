@@ -151,7 +151,11 @@ impl InteractiveMode {
         )
     }
 
-    const EXTRA_INTERACTIVE_COMMANDS: &[(&str, &str, Option<&str>)] = &[
+    pub(in crate::interactive_mode) const EXTRA_INTERACTIVE_COMMANDS: &[(
+        &str,
+        &str,
+        Option<&str>,
+    )] = &[
         ("queue", "Edit or delete individual queued messages", None),
         (
             "side",

@@ -212,6 +212,20 @@ fn should_truncate_trailing_whitespace_that_exceeds_width() {
 }
 
 #[test]
+fn narrow_cjk_wrap_keeps_each_grapheme_without_empty_rows() {
+    for width in [0, 1] {
+        let lines = wrap_text_with_ansi("\x1b[31m世界\x1b[0m", width);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| kiana_tui::text::strip_terminal_sequences(line))
+                .collect::<Vec<_>>(),
+            ["世", "界"]
+        );
+    }
+}
+
+#[test]
 fn should_preserve_color_codes_across_wraps() {
     let red = "\x1b[31m";
     let reset = "\x1b[0m";

@@ -10,8 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::fleet::{Fleet, scope};
-use crate::work_d0::WorkUid;
-use crate::work_pm_v2::{WorkActor, WorkProject, WorkWorkflowRequest};
+use crate::subagent::result::sha256_hex;
+use crate::work_d0::{PlanRevision, WorkUid};
+use crate::work_pm_v2::{
+    ChangeApproval, ChangeRecord, WeakWorkProject, WorkActor, WorkPackage, WorkPhase, WorkProject,
+    WorkWorkflowRequest,
+};
 use crate::workflow::{
     AgentInvocation, CommandInvocation, CommandOutput, FleetWorkflowHost, WeakWorkflowRun,
     WorkflowDefinition, WorkflowError, WorkflowHost, WorkflowRun, WorkflowStatus,
@@ -23,6 +27,7 @@ type LiveRuns = BTreeMap<(PathBuf, String), (String, WeakWorkflowRun)>;
 
 thread_local! {
     static LIVE_RUNS: RefCell<LiveRuns> = RefCell::default();
+    static LIVE_PROJECTS: RefCell<BTreeMap<PathBuf, WeakWorkProject>> = RefCell::default();
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,8 +36,18 @@ struct SavedRun {
     inputs: Value,
     scope: Vec<String>,
     work_uid: Option<WorkUid>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    governance: Option<SavedGovernance>,
     created_at_ms: u64,
     cancelled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedGovernance {
+    revision: PlanRevision,
+    packages: Vec<WorkPackage>,
 }
 
 impl WorkEngine {
@@ -99,14 +114,27 @@ impl WorkEngine {
         project: &WorkProject,
         request: WorkWorkflowRequest,
     ) -> Result<WorkflowRun, WorkEngineError> {
-        let (host, scope) = project.prepare_workflow_host(WorkActor::MasterPm, request.packages)?;
+        self.ensure_execution()?;
+        let (host, scope) =
+            project.prepare_workflow_host(WorkActor::MasterPm, request.packages.clone())?;
+        let revision = project
+            .plan()
+            .ok_or_else(|| WorkEngineError::State("Work plan is missing.".into()))?
+            .revision;
+        let host = host.with_command_host(self.workflow_host(&project.fleet())?);
         self.start_run(
             request.definition,
             &request.run_id,
             request.inputs,
             scope,
             Rc::new(host),
-            Some(project.work_uid().clone()),
+            Some((
+                project,
+                SavedGovernance {
+                    revision,
+                    packages: request.packages,
+                },
+            )),
         )
     }
 
@@ -117,7 +145,7 @@ impl WorkEngine {
         inputs: Value,
         scope: Vec<String>,
         host: Rc<dyn WorkflowHost>,
-        work_uid: Option<WorkUid>,
+        governed: Option<(&WorkProject, SavedGovernance)>,
     ) -> Result<WorkflowRun, WorkEngineError> {
         self.ensure_execution()?;
         let path = self.run_path(run_id)?;
@@ -137,11 +165,23 @@ impl WorkEngine {
                 "Workflow run {run_id:?} already exists."
             )));
         }
+        let (work_uid, governance) = match governed {
+            Some((project, governance)) => {
+                let uid = project.work_uid().clone();
+                let path = self.project_path(&uid)?;
+                project.bind_snapshot(&path)?;
+                remember_project(path, project);
+                (Some(uid), Some(governance))
+            }
+            None => (None, None),
+        };
         let saved = SavedRun {
             definition: definition.as_value().clone(),
             inputs: inputs.clone(),
             scope: scope.clone(),
             work_uid,
+            owner: Some(self.session.session_id()),
+            governance,
             created_at_ms: crate::approval_broker::now_ms(),
             cancelled: false,
         };
@@ -173,6 +213,7 @@ impl WorkEngine {
     pub fn resume_workflow(&self, fleet: &Fleet, id: &str) -> Result<WorkflowRun, WorkEngineError> {
         self.ensure_execution()?;
         let (id, saved) = self.find_run(id)?;
+        self.require_saved_owner(&id, &saved)?;
         if saved.cancelled {
             return Err(WorkEngineError::State(format!(
                 "Workflow run {id:?} was cancelled."
@@ -181,35 +222,157 @@ impl WorkEngine {
         self.ensure_workflow_scope(&saved.scope)?;
         if let Some((owner, run)) = self.live_run(&id)? {
             self.require_run_owner(&id, &owner)?;
+            if let Some(governance) = &saved.governance {
+                self.executable_project(fleet, &saved, governance.revision)?;
+            }
             run.resume_downstream();
             return Ok(run);
         }
-        if saved.work_uid.is_some() {
-            return Err(WorkEngineError::State(
-                "Resuming this Work requires its authenticated plan and remaining budget in the originating host.".into(),
-            ));
-        }
         let lease = self.run_lease(&id)?;
         let saved = self.load_run(&id)?;
+        self.require_saved_owner(&id, &saved)?;
         if saved.cancelled {
             return Err(WorkEngineError::State(format!(
                 "Workflow run {id:?} was cancelled."
             )));
         }
-        let host = Rc::new(FleetWorkflowHost::for_session(
-            fleet.clone(),
-            self.session.clone(),
-            self.root()?,
-        ));
+        self.ensure_workflow_scope(&saved.scope)?;
+        let host = self.resume_workflow_host(fleet, &saved)?;
         let run = self.restore_run(&id, saved, host)?;
         run.inspect_status()?;
         self.register_run(&run, lease)?;
         Ok(run)
     }
 
+    /// Reopen governance for review after the originating workflow host has exited.
+    pub fn restore_governed_project(
+        &self,
+        fleet: &Fleet,
+        id: &str,
+    ) -> Result<WorkProject, WorkEngineError> {
+        self.ensure_execution()?;
+        let (id, saved) = self.find_run(id)?;
+        self.require_saved_owner(&id, &saved)?;
+        self.restore_saved_project(fleet, &saved)
+    }
+
+    pub fn pending_changes(
+        &self,
+        fleet: &Fleet,
+        workflow_id: &str,
+    ) -> Result<Vec<ChangeRecord>, WorkEngineError> {
+        Ok(self
+            .restore_governed_project(fleet, workflow_id)?
+            .pending_changes())
+    }
+
+    pub fn approve_change(
+        &self,
+        fleet: &Fleet,
+        workflow_id: &str,
+        change_id: &str,
+        approval: ChangeApproval,
+    ) -> Result<ChangeRecord, WorkEngineError> {
+        Ok(self
+            .restore_governed_project(fleet, workflow_id)?
+            .approve_change(change_id, approval)?)
+    }
+
+    pub fn reject_change(
+        &self,
+        fleet: &Fleet,
+        workflow_id: &str,
+        change_id: &str,
+        approval: ChangeApproval,
+    ) -> Result<(), WorkEngineError> {
+        Ok(self
+            .restore_governed_project(fleet, workflow_id)?
+            .reject_change(change_id, approval)?)
+    }
+
+    fn resume_workflow_host(
+        &self,
+        fleet: &Fleet,
+        saved: &SavedRun,
+    ) -> Result<Rc<dyn WorkflowHost>, WorkEngineError> {
+        let command_host = self.workflow_host(fleet)?;
+        let Some(governance) = &saved.governance else {
+            if saved.work_uid.is_some() {
+                return Err(WorkEngineError::State(
+                    "The saved Work has no authenticated project snapshot.".into(),
+                ));
+            }
+            return Ok(Rc::new(command_host));
+        };
+        let project = self.executable_project(fleet, saved, governance.revision)?;
+        let (host, _) =
+            project.prepare_workflow_host(WorkActor::MasterPm, governance.packages.clone())?;
+        Ok(Rc::new(host.with_command_host(command_host)))
+    }
+
+    fn executable_project(
+        &self,
+        fleet: &Fleet,
+        saved: &SavedRun,
+        revision: PlanRevision,
+    ) -> Result<WorkProject, WorkEngineError> {
+        let project = self.restore_saved_project(fleet, saved)?;
+        if project.plan().is_none_or(|plan| plan.revision != revision) {
+            return Err(WorkEngineError::State(
+                "The saved workflow's Work plan revision is stale.".into(),
+            ));
+        }
+        if !matches!(project.phase(), WorkPhase::Planned | WorkPhase::Executing) {
+            return Err(WorkEngineError::State(
+                "The governed workflow awaits change review.".into(),
+            ));
+        }
+        Ok(project)
+    }
+
+    fn restore_saved_project(
+        &self,
+        fleet: &Fleet,
+        saved: &SavedRun,
+    ) -> Result<WorkProject, WorkEngineError> {
+        let uid = saved
+            .work_uid
+            .as_ref()
+            .filter(|_| saved.governance.is_some())
+            .ok_or_else(|| {
+                WorkEngineError::State("The saved workflow has no governed Work snapshot.".into())
+            })?;
+        let path = self.project_path(uid)?;
+        if let Some(project) = LIVE_PROJECTS
+            .with_borrow(|projects| projects.get(&path).and_then(WeakWorkProject::upgrade))
+        {
+            return Ok(project);
+        }
+        let project = WorkProject::restore_snapshot(&path, uid, fleet.clone(), self.authority())?;
+        remember_project(path, &project);
+        Ok(project)
+    }
+
+    fn project_path(&self, uid: &WorkUid) -> io::Result<PathBuf> {
+        Ok(self
+            .storage()?
+            .join("projects")
+            .join(sha256_hex(self.session.session_id().as_bytes()))
+            .join(format!("{}.json", sha256_hex(uid.as_str().as_bytes()))))
+    }
+
+    fn workflow_host(&self, fleet: &Fleet) -> Result<FleetWorkflowHost, WorkEngineError> {
+        Ok(FleetWorkflowHost::for_session(
+            fleet.clone(),
+            self.session.clone(),
+            self.root()?,
+        ))
+    }
+
     pub fn cancel_workflow(&self, id: &str) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let (id, saved) = self.find_run(id)?;
+        self.require_saved_owner(&id, &saved)?;
         if saved.cancelled {
             return Ok(());
         }
@@ -337,6 +500,13 @@ impl WorkEngine {
         Ok(())
     }
 
+    fn require_saved_owner(&self, id: &str, saved: &SavedRun) -> Result<(), WorkEngineError> {
+        if let Some(owner) = &saved.owner {
+            self.require_run_owner(id, owner)?;
+        }
+        Ok(())
+    }
+
     fn run_directory(&self) -> io::Result<PathBuf> {
         Ok(self.storage()?.join("workflows").join("sessions"))
     }
@@ -368,6 +538,13 @@ impl WorkEngine {
 }
 
 struct InspectOnly;
+
+fn remember_project(path: PathBuf, project: &WorkProject) {
+    LIVE_PROJECTS.with_borrow_mut(|projects| {
+        projects.retain(|_, project| project.upgrade().is_some());
+        projects.insert(path, project.downgrade());
+    });
+}
 
 #[async_trait::async_trait(?Send)]
 impl WorkflowHost for InspectOnly {

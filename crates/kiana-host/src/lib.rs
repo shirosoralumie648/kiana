@@ -78,6 +78,9 @@ fn report_io(result: io::Result<()>) -> ExitCode {
 }
 
 fn write_cli_stderr(args: fmt::Arguments<'_>) {
-    writeln!(io::stderr().lock(), "{args}")
-        .unwrap_or_else(|error| panic!("failed printing to stderr: {error}"));
+    if let Err(error) = writeln!(io::stderr().lock(), "{args}")
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        panic!("failed printing to stderr: {error}");
+    }
 }

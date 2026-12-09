@@ -623,36 +623,6 @@ pub(super) async fn git_workspace_revision(workdir: &Path) -> Option<String> {
     })
 }
 
-/// 把已复核的持久化证据转成验收执行记录。
-///
-/// 只采信宿主显式签发 `host_builtin == Some(true)` 的内建 shell 回执，且原始参数与
-/// 原始输出完整；缺失来源或扩展遮蔽的条目绝不会伪造成可信 `ExecutionRecord`。
-pub(super) fn evidence_as_execution(
-    evidence: &crate::subagent::WorkEvidence,
-) -> Option<crate::acceptance::ExecutionRecord> {
-    if evidence.host_builtin != Some(true) || !crate::acceptance::is_shell_tool(&evidence.tool) {
-        return None;
-    }
-    let arguments = evidence.arguments.clone()?;
-    let output = evidence.output.as_ref()?;
-    let output_text = match output {
-        kiana_ai::types::JsonValue::String(text) => text.clone(),
-        other => kiana_json::stringify(other),
-    };
-    let status = if evidence.status == "succeeded" {
-        crate::subagent::result::ReceiptStatus::Succeeded
-    } else {
-        crate::subagent::result::ReceiptStatus::Failed
-    };
-    Some(crate::acceptance::ExecutionRecord::record(
-        &evidence.tool,
-        arguments,
-        output_text,
-        status,
-        evidence.seq,
-    ))
-}
-
 pub(super) fn work_store_subagent_error(
     error: crate::subagent::WorkStoreError,
 ) -> crate::subagent::SubagentError {
@@ -758,6 +728,7 @@ pub(super) fn apply_work_timeout(
 
 #[test]
 fn evidence_as_execution_requires_host_builtin_shell_provenance() {
+    use crate::subagent::verify::evidence_as_execution;
     let make = |tool: &str, host_builtin: Option<bool>| {
         let arguments = serde_json::json!({ "command": "cargo test" });
         let output = serde_json::json!("test result: ok. 1 passed; 0 failed");

@@ -20,8 +20,8 @@ const MAX_PENDING_EVENTS: usize = 1024;
 const MAX_BATCH_PATHS: usize = 256;
 
 #[derive(Serialize)]
-struct WorkspaceFilesChanged<'a> {
-    space_id: &'a str,
+struct WorkspaceFilesChanged {
+    space_id: String,
     paths: BTreeSet<String>,
     rescan: bool,
 }
@@ -62,7 +62,6 @@ impl WorkspaceWatch {
         };
         let root = watcher.root.clone();
         watcher.register(&root).map_err(io::Error::other)?;
-        watcher.register_descendants(&root);
         let cancel = shutdown.child_token();
         tokio::spawn(publish_changes(
             watcher,
@@ -91,53 +90,94 @@ impl WorkspaceDirectories {
         Ok(())
     }
 
-    fn register_descendants(&mut self, directory: &Path) {
+    fn register_descendants(&mut self, directory: &Path, cancel: &CancellationToken) -> bool {
+        let mut complete = true;
         let mut directories = vec![directory.to_owned()];
         while let Some(directory) = directories.pop() {
+            if cancel.is_cancelled() {
+                return false;
+            }
             let Ok(entries) = directory.read_dir() else {
+                complete = false;
                 continue;
             };
-            for entry in entries.flatten() {
-                if ignored(&entry.file_name()) || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-                {
+            for entry in entries {
+                if cancel.is_cancelled() {
+                    return false;
+                }
+                let Ok(entry) = entry else {
+                    complete = false;
+                    continue;
+                };
+                if ignored(&entry.file_name()) {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    complete = false;
+                    continue;
+                };
+                if !kind.is_dir() {
                     continue;
                 }
                 let path = entry.path();
-                if path.canonicalize().is_ok_and(|canonical| canonical == path)
-                    && (self.watched.contains(&path) || self.register(&path).is_ok())
-                {
-                    directories.push(path);
+                match path.canonicalize() {
+                    Ok(canonical) if canonical == path => {
+                        if self.watched.contains(&path) || self.register(&path).is_ok() {
+                            directories.push(path);
+                        } else {
+                            complete = false;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => complete = false,
                 }
             }
         }
+        complete
     }
 
-    fn update_directory(&mut self, path: &Path) {
-        let is_directory = path
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_dir())
-            && path.canonicalize().is_ok_and(|canonical| canonical == path);
-        if is_directory {
-            if !self.watched.contains(path) && self.register(path).is_ok() {
-                self.register_descendants(path);
+    fn update_directory(&mut self, path: &Path, cancel: &CancellationToken) -> bool {
+        let directory = match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => match path.canonicalize() {
+                Ok(canonical) => canonical == path,
+                Err(_) => return false,
+            },
+            Ok(_) => false,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return false,
+        };
+        if directory {
+            if !self.watched.contains(path) {
+                return self.register(path).is_ok() && self.register_descendants(path, cancel);
             }
         } else if self.watched.contains(path) {
-            self.unregister_tree(path);
+            return self.unregister_tree(path);
         }
+        true
     }
 
-    fn unregister_tree(&mut self, directory: &Path) {
+    fn unregister_tree(&mut self, directory: &Path) -> bool {
+        let mut complete = true;
         self.watched.retain(|path| {
             if path.starts_with(directory) {
-                let _ = self.backend.unwatch(path);
+                if let Err(error) = self.backend.unwatch(path) {
+                    // A backend may remove the watch automatically when deleting a directory.
+                    complete &= matches!(error.kind, notify::ErrorKind::WatchNotFound);
+                }
                 false
             } else {
                 true
             }
         });
+        complete
     }
 
-    fn collect(&mut self, event: notify::Result<Event>, batch: &mut WorkspaceFilesChanged<'_>) {
+    fn collect(
+        &mut self,
+        event: notify::Result<Event>,
+        batch: &mut WorkspaceFilesChanged,
+        cancel: &CancellationToken,
+    ) {
         let Ok(event) = event else {
             batch.rescan = true;
             return;
@@ -163,7 +203,7 @@ impl WorkspaceDirectories {
                 || event.kind.is_remove()
                 || event.kind.is_other()
             {
-                self.update_directory(&path);
+                batch.rescan |= !self.update_directory(&path, cancel);
             }
             if batch.paths.len() >= MAX_BATCH_PATHS {
                 batch.rescan = true;
@@ -187,19 +227,45 @@ fn ignored(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    [".git", "target", "targets", "node_modules", "data"]
+    [".git", "target", "targets", "node_modules"]
         .iter()
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
 async fn publish_changes(
-    mut watcher: WorkspaceDirectories,
+    watcher: WorkspaceDirectories,
     mut events: mpsc::Receiver<notify::Result<Event>>,
     overflow: Arc<AtomicBool>,
     space_id: String,
     feed: EventFeed,
     cancel: CancellationToken,
 ) {
+    let initial = tokio::task::spawn_blocking({
+        let cancel = cancel.clone();
+        move || {
+            let mut watcher = watcher;
+            let root = watcher.root.clone();
+            let complete = watcher.register_descendants(&root, &cancel);
+            (watcher, complete)
+        }
+    });
+    let Ok((mut watcher, complete)) = initial.await else {
+        return;
+    };
+    if cancel.is_cancelled() {
+        return;
+    }
+    if !complete {
+        let _ = feed.publish(
+            EventChannel::Durable,
+            FILES_CHANGED,
+            &WorkspaceFilesChanged {
+                space_id: space_id.clone(),
+                paths: BTreeSet::new(),
+                rescan: true,
+            },
+        );
+    }
     loop {
         let first = tokio::select! {
             biased;
@@ -207,31 +273,49 @@ async fn publish_changes(
             Some(event) = events.recv() => event,
             else => return,
         };
-        let mut batch = WorkspaceFilesChanged {
-            space_id: &space_id,
-            paths: BTreeSet::new(),
-            rescan: false,
-        };
+        let mut pending = vec![first];
+        let mut lost = false;
         let deadline = tokio::time::sleep(DEBOUNCE);
         tokio::pin!(deadline);
-        watcher.collect(first, &mut batch);
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
                 () = &mut deadline => break,
                 event = events.recv() => match event {
-                    Some(event) => watcher.collect(event, &mut batch),
+                    Some(event) if pending.len() < MAX_PENDING_EVENTS => pending.push(event),
+                    Some(_) => lost = true,
                     None => return,
                 },
             }
         }
-        if overflow.swap(false, Ordering::AcqRel) {
-            batch.rescan = true;
-        }
-        if batch.rescan {
-            let root = watcher.root.clone();
-            watcher.register_descendants(&root);
+        let mut batch = WorkspaceFilesChanged {
+            space_id: space_id.clone(),
+            paths: BTreeSet::new(),
+            rescan: lost | overflow.swap(false, Ordering::AcqRel),
+        };
+        let collected = tokio::task::spawn_blocking({
+            let cancel = cancel.clone();
+            move || {
+                for event in pending {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    watcher.collect(event, &mut batch, &cancel);
+                }
+                if batch.rescan && !cancel.is_cancelled() {
+                    let root = watcher.root.clone();
+                    watcher.register_descendants(&root, &cancel);
+                }
+                (watcher, batch)
+            }
+        });
+        let Ok((next, batch)) = collected.await else {
+            return;
+        };
+        watcher = next;
+        if cancel.is_cancelled() {
+            return;
         }
         if batch.rescan || !batch.paths.is_empty() {
             let _ = feed.publish(EventChannel::Durable, FILES_CHANGED, &batch);

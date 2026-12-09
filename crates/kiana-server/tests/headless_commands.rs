@@ -456,6 +456,30 @@ async fn doctor_via_host_hook() {
                 assert_eq!(outcome.doctor_args, ["--json"]);
                 assert!(outcome.prompts.is_empty());
             }
+            for mode in [PrintOutputMode::Json, PrintOutputMode::JsonResult] {
+                let report = "{\"checks\":[]}";
+                let outcome = invoke(
+                    &session,
+                    mode,
+                    "/doctor --json",
+                    Some(Ok((report.to_owned(), 0))),
+                )
+                .await;
+                outcome.assert_local_success();
+                assert_eq!(outcome.doctor_args, ["--json"]);
+                let rows = outcome
+                    .stdout
+                    .lines()
+                    .map(|line| kiana_json::parse(line).unwrap())
+                    .collect::<Vec<_>>();
+                if mode == PrintOutputMode::Json {
+                    assert_eq!(rows[0]["type"], "session");
+                }
+                let result = rows.last().unwrap();
+                assert_eq!(result["type"], "result");
+                assert_eq!(result["result"], report);
+                assert_eq!(result["num_turns"], 0);
+            }
             let bogus = text(&session, "/doctor --bogus").await;
             assert_eq!(bogus.exit, 1);
             assert_eq!(bogus.stderr, "Usage: /doctor [--json]\n");
@@ -473,7 +497,7 @@ async fn json_modes_do_not_intercept_wp15_builtin_commands() {
             let project = Project::new();
             let session = project.empty_session().await;
             for mode in [PrintOutputMode::Json, PrintOutputMode::JsonResult] {
-                for input in ["/help", "/status", "/doctor --json", "/queue", "/rewind"] {
+                for input in ["/help", "/status", "/queue", "/rewind"] {
                     let outcome = invoke(&session, mode, input, None).await;
                     assert_eq!(outcome.exit, 0, "{outcome:?}");
                     assert_eq!(outcome.prompts, [input]);

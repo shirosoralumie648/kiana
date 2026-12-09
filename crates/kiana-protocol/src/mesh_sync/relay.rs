@@ -150,7 +150,9 @@ pub fn encode_mesh_frame(frame: &MeshWireFrame) -> Result<String, MeshRelayWireE
 /// Decodes a relay text frame within the wire size and integer limits.
 pub fn decode_mesh_frame(text: &str) -> Result<MeshWireFrame, MeshRelayWireError> {
     check_frame_size(text)?;
-    let frame = serde_json::from_str(text)?;
+    let frame = serde_json::from_value(
+        kiana_json::parse(text).map_err(<serde_json::Error as serde::de::Error>::custom)?,
+    )?;
     validate_wire_integers(&frame)?;
     Ok(frame)
 }

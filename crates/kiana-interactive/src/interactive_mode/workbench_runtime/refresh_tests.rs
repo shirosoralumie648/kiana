@@ -1,6 +1,7 @@
 use kiana_config::keybindings::KeybindingsManager;
 
 use super::overlay::workbench_hint;
+use super::receipts::digest_prefix;
 use super::*;
 
 #[test]

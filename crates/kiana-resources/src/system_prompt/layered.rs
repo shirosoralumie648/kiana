@@ -53,6 +53,16 @@ pub enum PromptMode {
 }
 
 impl PromptMode {
+    /// Select the locked prompt contract for a host-defined role.
+    pub fn for_role(role_id: &str) -> Self {
+        match role_id {
+            "master-pm" => Self::WorkMasterPm,
+            "sub-pm" => Self::WorkSubPm,
+            "verifier" => Self::IndependentVerifier,
+            _ => Self::AgentPrecision,
+        }
+    }
+
     /// Returns the locked, host-authored instructions for this mode.
     pub fn contract(self) -> &'static str {
         match self {
@@ -245,4 +255,15 @@ fn mentions_hidden_tool(text: &str, hidden_names: &[String]) -> bool {
             !previous.is_some_and(identifier_byte) && !next.is_some_and(identifier_byte)
         })
     })
+}
+
+#[test]
+fn pm_roles_use_their_locked_contracts() {
+    assert_eq!(PromptMode::for_role("sub-pm"), PromptMode::WorkSubPm);
+    assert_eq!(PromptMode::for_role("master-pm"), PromptMode::WorkMasterPm);
+    assert_eq!(
+        PromptMode::for_role("verifier"),
+        PromptMode::IndependentVerifier
+    );
+    assert_eq!(PromptMode::for_role("custom"), PromptMode::AgentPrecision);
 }

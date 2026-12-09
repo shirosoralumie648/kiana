@@ -1094,6 +1094,45 @@ fn supports_configurable_keyboard_viewport_navigation_with_four_rows_of_page_ove
     stop(&mut tui);
 }
 
+#[test]
+fn inline_focus_defers_viewport_keys_but_keeps_transcript_search() {
+    let (mut tui, _) = alt(40, 8);
+    tui.add_child(Box::new(text(
+        (1..=24)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )));
+    let focused = Rc::new(Cell::new(true));
+    let inline_focus = focused.clone();
+    tui.set_viewport_shortcut_deferral(Rc::new(move || inline_focus.get()));
+    let input = Rc::new(RefCell::new(Vec::new()));
+    let captured = input.clone();
+    tui.add_input_listener(Box::new(move |key| {
+        captured.borrow_mut().push(key.to_owned());
+        None
+    }));
+    tui.start();
+    tui.render_now(false);
+    let bottom = tui.viewport_top();
+
+    tui.handle_terminal_input("\x1b[5~");
+    tui.handle_terminal_input("\x1bu");
+    assert_eq!(tui.viewport_top(), bottom);
+    assert_eq!(*input.borrow(), ["\x1b[5~", "\x1bu"]);
+    tui.handle_terminal_input("\x1b/");
+    tui.render_now(false);
+    assert_eq!(input.borrow().len(), 2);
+    tui.handle_terminal_input("\x1b");
+
+    focused.set(false);
+    tui.handle_terminal_input("\x1bu");
+    assert_eq!(tui.viewport_top(), bottom);
+    tui.handle_terminal_input("\x1b[5~");
+    assert!(tui.viewport_top() < bottom);
+    stop(&mut tui);
+}
+
 /// 18 `scrolls the transcript by half a page with custom bindings`
 #[test]
 fn scrolls_the_transcript_by_half_a_page_with_custom_bindings() {
@@ -2482,6 +2521,46 @@ fn selects_visible_text_with_the_mouse_and_copies_it_with_osc_52_after_a_generic
         assert!(!view.contains("Copied!"));
     } else {
         assert!(view.contains("Clipboard unavailable") || view.contains("Copied!"));
+    }
+    stop(&mut tui);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn clipboard_fallback_completes_through_the_fullscreen_render_loop() {
+    let (mut tui, output) = alt_with(
+        80,
+        4,
+        TuiAltScreenOptions {
+            copy_on_select: Some(false),
+            ..Default::default()
+        },
+    );
+    tui.add_child(Box::new(text("alpha\nbeta\ngamma\ndelta")));
+    tui.start();
+    tui.render_now(false);
+    tui.handle_terminal_input("\x1b[<0;1;1M");
+    tui.handle_terminal_input("\x1b[<32;4;2M");
+    tui.handle_terminal_input("\x1b[<3;4;2m");
+    let copied = Rc::new(Cell::new(None));
+    let completed = copied.clone();
+    assert_eq!(
+        tui.copy_active_selection_to_clipboard_with(Some(Box::new(
+            move |ok| completed.set(Some(ok))
+        ))),
+        CopySelectionStatus::Pending,
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while copied.get().is_none() {
+            if tui.take_render_decision_now() {
+                tui.render_now(false);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if output.borrow().contains("\x1b]52;c;") {
+        assert_eq!(copied.get(), Some(false));
     }
     stop(&mut tui);
 }

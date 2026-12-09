@@ -131,6 +131,17 @@ async fn tampered_arguments_are_a_mismatch() {
     .await;
 }
 
+#[test]
+fn missing_raw_arguments_cannot_hide_an_output_digest_mismatch() {
+    let request = request(14, "run-14");
+    let mut record = evidence(1, json!({"command": "cargo test"}), json!({"text": "pass"}));
+    record.arguments = None;
+    record.output = Some(json!({"text": "modified"}));
+    let verification = verify_work(&succeeded(&request, vec![record]));
+    assert_eq!(verification.mismatches, 1);
+    assert_eq!(verification.evidence[0].verdict, EvidenceVerdict::Mismatch);
+}
+
 #[tokio::test]
 async fn a_digest_without_raw_output_is_unverifiable() {
     run(async {

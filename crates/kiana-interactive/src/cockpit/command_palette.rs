@@ -1,5 +1,6 @@
 //! Shared search, selection and preview for cockpit commands.
 
+use kiana_ai::types::ModelThinkingLevel;
 use kiana_tui::components::input::{Input, InputOptions};
 use kiana_tui::fuzzy::fuzzy_match;
 use kiana_tui::keybindings::get_keybindings;
@@ -16,7 +17,10 @@ use crate::workbench::operations::i18n::{Locale, MessageKey};
 pub(crate) enum Action {
     OpenModels,
     OpenThemes,
-    SelectModel(String),
+    SelectModel {
+        reference: String,
+        thinking: Option<ModelThinkingLevel>,
+    },
     SelectTheme(String),
     Command(&'static str),
     Diff,
@@ -118,6 +122,14 @@ impl CommandPalette {
         if matches_key(data, "enter") {
             return self
                 .selected_action()
+                .map(|mut action| {
+                    if let (Action::SelectModel { thinking, .. }, Some(models)) =
+                        (&mut action, &self.models)
+                    {
+                        *thinking = Some(models.requested_effort());
+                    }
+                    action
+                })
                 .map_or(InputEffect::None, InputEffect::Run);
         }
         let previous = self.selected_action();
@@ -214,10 +226,18 @@ impl CommandPalette {
     }
 
     fn update_models(&mut self) {
+        let previous = self.selected_action();
         if let Some(models) = &mut self.models
             && models.update(&mut self.entries)
         {
             self.filter();
+            if let Some(index) = self
+                .matches
+                .iter()
+                .position(|&index| previous.as_ref() == Some(&self.entries[index].action))
+            {
+                self.selected = index;
+            }
         }
     }
 }
@@ -267,7 +287,10 @@ mod tests {
     #[test]
     fn model_palette_filters_entries_and_cycles_preflight_effort() {
         let entries = ["openai/seed", "local/gateway"].map(|reference| Entry {
-            action: Action::SelectModel(reference.into()),
+            action: Action::SelectModel {
+                reference: reference.into(),
+                thinking: None,
+            },
             label: reference.into(),
             detail: reference.into(),
         });
@@ -277,7 +300,10 @@ mod tests {
             Vec::from(entries),
             20,
         );
-        let selected = Action::SelectModel("local/gateway".into());
+        let selected = Action::SelectModel {
+            reference: "local/gateway".into(),
+            thinking: None,
+        };
         assert_eq!(
             palette.handle_input("local"),
             InputEffect::Preview(Some(selected.clone()))
@@ -290,7 +316,13 @@ mod tests {
         assert!(rendered.contains("Requested effort minimal"));
         assert!(rendered.contains("Ctrl+D discover"));
         assert!(!rendered.contains("openai/seed"));
-        assert_eq!(palette.handle_input("\r"), InputEffect::Run(selected));
+        assert_eq!(
+            palette.handle_input("\r"),
+            InputEffect::Run(Action::SelectModel {
+                reference: "local/gateway".into(),
+                thinking: Some(ModelThinkingLevel::Minimal),
+            })
+        );
     }
     #[test]
     fn palette_close_respects_the_configured_binding() {

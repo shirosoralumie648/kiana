@@ -9,15 +9,19 @@ mod change_control;
 mod dispatch;
 mod native_budget;
 mod project;
+mod snapshot;
 mod ultra_work;
 mod workflow_dispatch;
 
 pub use crate::work_d0::PlanRevision;
 pub use budget::WorkBudgetStatus;
-pub use change_control::{ChangeProposal, ChangeRequest};
+pub use change_control::{
+    ChangeApproval, ChangeOrigin, ChangeProposal, ChangeRecord, ChangeRequest, ChangeStatus,
+};
 #[doc(hidden)]
 pub use dispatch::ActiveFleetAgents;
 pub use dispatch::WorkPackage;
+pub(crate) use project::WeakWorkProject;
 pub use project::{
     EarsAcceptance, FrozenInterface, FrozenPlan, WorkActor, WorkInitiation, WorkPhase, WorkProject,
     WorkProjectError,

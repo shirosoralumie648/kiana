@@ -153,26 +153,33 @@ impl InteractiveMode {
 
     /// 执行文本面板命令并把稳定文本写进聊天区。错误显示为警告。
     pub(crate) async fn handle_text_command(&mut self, text: &str) {
-        use kiana_session::panel_commands::{WORK_COMMAND_USAGE, execute_headless, execute_work};
+        use kiana_session::panel_commands::{
+            WORK_COMMAND_USAGE, execute_headless, execute_work, work_headless_policy,
+        };
 
         let session = self.session();
         let work_args = text
             .strip_prefix("/work")
             .filter(|args| args.is_empty() || args.starts_with(char::is_whitespace));
-        let focus_change = work_args.filter(|args| {
-            let mut parts = args.split_whitespace();
-            match parts.next() {
-                Some("use" | "clear") => true,
-                Some("focus") => parts.next().is_some(),
-                _ => false,
-            }
-        });
-        let output = if let Some(args) = focus_change {
-            if self.settings_manager().get_workbench_settings().readonly {
-                self.show_warning("Workbench is read-only; focus change blocked.");
+        let output = if let Some(args) = work_args {
+            if self.settings_manager().get_workbench_settings().readonly
+                && work_headless_policy(args)
+                    == Some(kiana_session::command_registry::HeadlessPolicy::Unsupported)
+            {
+                let message = match args.split_whitespace().next() {
+                    Some("focus" | "use" | "clear") => {
+                        "Workbench is read-only. Work focus change blocked."
+                    }
+                    _ => "Workbench is read-only. Work change blocked.",
+                };
+                self.show_warning(message);
                 return;
             }
-            Some(execute_work(&session, args).await)
+            if args.trim() == "handoff" {
+                Some(super::super::workbench_runtime::focused_work_handoff(&session).await)
+            } else {
+                Some(execute_work(&session, args).await)
+            }
         } else {
             execute_headless(&session, text).await
         };

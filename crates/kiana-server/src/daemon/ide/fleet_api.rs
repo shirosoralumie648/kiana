@@ -400,7 +400,7 @@ fn engine_error(error: WorkEngineError) -> IdeError {
         WorkEngineError::Workflow(error) => workflows::workflow_error(error),
         WorkEngineError::Project(error) => work_governance::work_error(error),
         WorkEngineError::Io(error) => error.into(),
-        WorkEngineError::Store(_) => IdeError::internal(),
+        WorkEngineError::Store(_) | WorkEngineError::Commit(_) => IdeError::internal(),
         WorkEngineError::NotFound(_) | WorkEngineError::WorkNotFound(_) => {
             wire_error(StatusCode::NOT_FOUND, "E_NOT_FOUND", error)
         }

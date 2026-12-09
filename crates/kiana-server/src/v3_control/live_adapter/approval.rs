@@ -73,9 +73,14 @@ fn approval_detail(
     let mut scope = view.record.resource_scope.clone();
     kiana_session_core::work_protocol::sanitize::sanitize_display(&mut scope, &[]);
     let args = args.filter(|args| arguments_match(view, args));
-    let size = args
-        .as_ref()
-        .map_or(0, |args| kiana_json::js_object::stringify(args).len());
+    let size = args.as_ref().map_or_else(
+        || {
+            view.argument_summary
+                .as_ref()
+                .map_or(0, |summary| summary.size)
+        },
+        |args| kiana_json::js_object::stringify(args).len(),
+    );
     let args = args.filter(|args| display_without_redaction(args, size));
     let complete = args.is_some();
     let can_grant = grant_eligible && complete && cas.status == ApprovalState::Pending;
@@ -112,6 +117,9 @@ fn approval_detail(
         recovery: vec![],
     })?;
     data["approval_id"] = json!(view.record.approval_id);
+    if let Some(summary) = &view.argument_summary {
+        data["argument_summary"] = value(summary)?;
+    }
     if let Some(args) = args {
         data["args"] = args;
         data["decision_scope"] = value(approval_scope(view))?;
@@ -173,7 +181,9 @@ pub(super) fn approval_cas(view: &ApprovalView, entries: &[SessionEntry]) -> App
                             && data["approvalId"] == *id
                             && data["phase"] == "result")
                             .then(|| {
-                                data["result"]["is_error"] == true || data["status"] == "failed"
+                                data["result"]["is_error"] == true
+                                    || data["status"] == "failed"
+                                    || data["data"]["status"] == "failed"
                             })
                     })
                     .unwrap_or(false);
@@ -196,6 +206,61 @@ pub(super) fn approval_cas(view: &ApprovalView, entries: &[SessionEntry]) -> App
 
 #[async_trait(?Send)]
 impl ApprovalSink for LiveAdapter {
+    async fn revoke_grant(
+        &self,
+        request: &kiana_session_core::work_protocol::commands::ApprovalRevokeGrant,
+        context: &RequestContext<'_>,
+    ) -> ProtocolResult<Mutation<kiana_session_core::work_protocol::commands::GrantRevoked>> {
+        use kiana_session::approval_broker::GrantRevokeError;
+        use kiana_session_core::work_protocol::commands::{ApprovalGrantRevoked, GrantRevoked};
+
+        if request.grant_id.is_empty() {
+            return Err(wire_error(ErrorCode::InvalidParams));
+        }
+        let session = self.session()?;
+        let view = find_approval(
+            &session.session_manager().get_entries(),
+            &request.grant_id,
+            context.now_ms,
+        )?;
+        let uid = view
+            .record
+            .work_uid
+            .as_deref()
+            .ok_or_else(|| wire_error(ErrorCode::NotFound))?;
+        let work = self
+            .work(&session, uid, context.cancellation)
+            .await?
+            .header();
+        check_cancelled(context.cancellation)?;
+        let revoked = session
+            .approval_broker()
+            .revoke_grant(&request.grant_id, context.client_id)
+            .map_err(|error| {
+                wire_error(match error {
+                    GrantRevokeError::NotFound => ErrorCode::NotFound,
+                    GrantRevokeError::Storage => ErrorCode::SessionBusy,
+                })
+            })?;
+        let result = GrantRevoked {
+            effective_at_ms: revoked.effective_at_ms,
+        };
+        if !revoked.modified {
+            return Ok(Mutation::unchanged(result));
+        }
+        Ok(Mutation {
+            result,
+            fact: Some(Fact {
+                event_type: "approval.grant_revoked",
+                work: Some(work),
+                payload: value(ApprovalGrantRevoked {
+                    grant_id: request.grant_id.clone(),
+                    effective_at_ms: revoked.effective_at_ms,
+                })?,
+            }),
+        })
+    }
+
     async fn decide(
         &self,
         request: &ApprovalDecide,

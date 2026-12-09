@@ -19,6 +19,7 @@ mod projection;
 pub use projection::{
     resolve_scope, scope_projection_with_history, scope_projection_with_history_for,
 };
+pub(crate) use projection::{resolve_scope_with_current, scope_projection_with_uid};
 
 use kiana_agent_core::types::AgentMessage;
 use kiana_ai::types::JsonValue;
@@ -83,6 +84,29 @@ pub fn active_work_from_entries(entries: &[SessionEntry]) -> Option<WorkId> {
     entries.iter().filter_map(focus_work_id).next_back()?
 }
 
+pub(crate) fn focus_work_uid(entry: &SessionEntry) -> Option<&str> {
+    let SessionEntry::Custom(custom) = entry else {
+        return None;
+    };
+    if custom.custom_type != ACTIVE_WORK_CUSTOM_TYPE {
+        return None;
+    }
+    custom
+        .data
+        .as_ref()?
+        .get("workUid")?
+        .as_str()
+        .filter(|uid| !uid.trim().is_empty())
+}
+
+pub(crate) fn active_work_uid_from_entries(entries: &[SessionEntry]) -> Option<&str> {
+    let entry = entries
+        .iter()
+        .rev()
+        .find(|entry| focus_work_id(entry).is_some())?;
+    focus_work_uid(entry)
+}
+
 /// `/work legacy on|off` 的 custom entry data。
 pub fn legacy_marker_data(enabled: bool) -> JsonValue {
     serde_json::json!({"enabled": enabled})
@@ -100,16 +124,21 @@ pub fn legacy_mode_from_entries(entries: &[SessionEntry]) -> bool {
 /// Explicit engine focus temporarily takes precedence over the underlying chat mode.
 pub(crate) fn scope_focus<'a>(
     newest_first: impl Iterator<Item = &'a SessionEntry>,
-) -> (Option<WorkId>, bool) {
+) -> (Option<WorkId>, Option<&'a str>, bool) {
     let mut focus = None;
+    let mut uid = None;
     let mut legacy = None;
     for entry in newest_first {
         if focus.is_none()
             && let Some(work) = focus_work_id(entry)
         {
             focus = Some(work);
-            if legacy.is_none() && engine_focus(entry).is_some_and(|work| work.is_some()) {
-                return (work, false);
+            uid = focus_work_uid(entry);
+            if legacy.is_none()
+                && engine_focus(entry).is_some()
+                && (work.is_some() || uid.is_some())
+            {
+                return (work, uid, false);
             }
         }
         if legacy.is_none() {
@@ -119,7 +148,7 @@ pub(crate) fn scope_focus<'a>(
             break;
         }
     }
-    (focus.flatten(), legacy.unwrap_or(false))
+    (focus.flatten(), uid, legacy.unwrap_or(false))
 }
 
 /// Inspect focus markers without cloning transcript contents.
@@ -159,7 +188,7 @@ fn engine_unfocused(entries: &[SessionEntry]) -> bool {
         .iter()
         .rev()
         .find(|entry| focus_work_id(entry).is_some())
-        .is_some_and(|entry| engine_focus(entry) == Some(None))
+        .is_some_and(|entry| engine_focus(entry) == Some(None) && focus_work_uid(entry).is_none())
 }
 
 /// Work-scoped 压缩 checkpoint 的持久化载荷。
@@ -390,10 +419,10 @@ pub fn latest_work_checkpoint(
             continue;
         };
         let version = data.get("policyVersion").and_then(JsonValue::as_u64);
-        if version.is_some_and(|version| version <= 2)
-            || (data.get("workUid").and_then(JsonValue::as_str) != Some(work_uid)
-                && data.get("workId").and_then(JsonValue::as_str) != Some(work_id.as_str()))
-        {
+        let uid_matches = data.get("workUid").and_then(JsonValue::as_str) == Some(work_uid);
+        let id_matches = active != UNFOCUSED_CHECKPOINT_ID
+            && data.get("workId").and_then(JsonValue::as_str) == Some(work_id.as_str());
+        if version.is_some_and(|version| version <= 2) || !(uid_matches || id_matches) {
             continue;
         }
         let metadata = work_checkpoint(entry)?;
@@ -454,6 +483,13 @@ impl ScopedProjection {
             (
                 Some(UNFOCUSED_CHECKPOINT_ID),
                 Some(unfocused_checkpoint_uid(conversation_id)),
+            )
+        } else if self.status == ScopeStatus::Applied && self.work_uid.is_some() {
+            // UID-only Works use the reserved numeric checkpoint slot. The UID
+            // remains part of checkpoint validation and distinguishes them.
+            (
+                self.work_id.or(Some(UNFOCUSED_CHECKPOINT_ID)),
+                self.work_uid.clone(),
             )
         } else {
             (self.work_id, self.work_uid.clone())

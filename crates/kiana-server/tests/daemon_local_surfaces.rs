@@ -169,6 +169,20 @@ impl Host {
         assert_eq!(status, 200, "{spaces}");
         spaces[0]["space_id"].clone()
     }
+
+    async fn v3(&self, method: &str, params: Value) -> Value {
+        self.request(
+            "POST",
+            "/rpc",
+            true,
+            json!({
+                "v": 1, "schema_version": 3, "id": Uuid::new_v4().to_string(),
+                "method": method, "params": params,
+            }),
+        )
+        .await
+        .1
+    }
 }
 
 impl Drop for Host {
@@ -224,7 +238,7 @@ async fn file_watcher_delivers_external_edits_over_both_transports() {
             let host = Host::start(&scratch, &root).await;
             let mut sse = host.sse().await;
             let mut ws = host.websocket().await;
-            for ignored in [".git/objects", "target", "node_modules", "data"] {
+            for ignored in [".git/objects", "target", "node_modules"] {
                 fs::write(root.join(ignored).join("hidden"), "ignore").unwrap();
             }
             fs::write(root.join("source.rs"), "first").unwrap();
@@ -235,6 +249,12 @@ async fn file_watcher_delivers_external_edits_over_both_transports() {
             assert_eq!(changed["rescan"], false);
             let ws_changed = ws_event(&mut ws, "workspace.files.changed").await;
             assert_eq!(changed, ws_changed);
+
+            fs::write(root.join("data/notes.txt"), "user workspace data").unwrap();
+            assert_eq!(
+                event(&mut sse, "workspace.files.changed").await["paths"],
+                json!(["data/notes.txt"])
+            );
 
             fs::create_dir(root.join("nested")).unwrap();
             assert_eq!(
@@ -448,4 +468,271 @@ async fn work_http_uses_the_live_session_and_dispatcher() {
         assert_eq!(status, 200, "{archived}");
         assert_eq!(host.session.work_engine().list().await.unwrap()[0].state.as_str(), "archived");
     }).await;
+}
+
+#[tokio::test]
+async fn config_rpc_updates_the_whitelisted_scope_with_a_version_guard() {
+    use kiana_server::v3_control::{Connection, LiveAdapter, V3Dispatcher};
+
+    LocalSet::new().run_until(async {
+        let scratch = Scratch::new();
+        let host = Host::start(&scratch, &scratch.workspace()).await;
+        let cancel = CancellationToken::new();
+        let connection = Connection::stdio(cancel.clone());
+        let dispatcher = V3Dispatcher::new(LiveAdapter::new(host.session.clone()));
+        let rpc = |method: &str, params| dispatcher.dispatch(&connection, json!({
+            "v": 1, "id": Uuid::new_v4().to_string(), "method": method, "params": params,
+        }), &cancel);
+        let hello = rpc("hello", v3_hello()).await;
+        assert_eq!(hello["result"]["schema_version"], 3, "{hello}");
+        let events = dispatcher.fanout().subscribe(connection.client_id(), 16, dispatcher.fanout().watermark(), 0).unwrap();
+        let before = rpc("config.get", json!({"scope": "global"})).await;
+        let version = &before["result"]["version"];
+        assert!(version.is_u64(), "{before}");
+        let request = json!({"scope": "global", "key": "auto_retry", "value": false, "expected_version": version});
+        let applied = rpc("config.set", request.clone()).await;
+        let new_version = &applied["result"]["version"];
+        assert!(new_version.is_u64(), "{applied}");
+        assert_ne!(new_version, version);
+        let fact = events.try_recv().expect("config change fact");
+        assert_eq!(fact.event_type, "config.changed");
+        assert_eq!(fact.payload, json!({"scope": "global", "key": "auto_retry", "version": new_version}));
+        assert_eq!(rpc("config.set", request).await["error"]["code"], "E_CONFLICT");
+
+        let read = rpc("config.get", json!({"scope": "global", "key": "auto_retry"})).await;
+        assert_eq!(read["result"]["values"], json!({"auto_retry": false}));
+        assert_eq!(read["result"]["version"], *new_version);
+        assert_eq!(rpc("config.set", json!({
+            "scope": "global", "key": "api_key", "value": "blocked", "expected_version": new_version,
+        })).await["error"]["code"], "E_INVALID_PARAMS");
+        assert!(events.try_recv().is_none());
+    }).await;
+}
+
+#[tokio::test]
+async fn live_read_partitions_project_committed_v3_outcomes_and_decisions() {
+    use kiana_session::subagent::work::RunId;
+    use kiana_session::work_d0::control::WorkControlChange;
+    use kiana_session::work_d0::ledger::{
+        DurableWorkLedgerV3, LedgerChange, LedgerRequest, RunTerminalOutcome, RunTerminalProjection,
+    };
+    use kiana_session::work_d0::{ConversationId, WorkRevision, WorkUid};
+    use kiana_session_core::work_protocol::commands::WorkCommand;
+
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let store = host.session.durable_work_store().unwrap();
+            let slot = host.session.session_id();
+            let ledger = DurableWorkLedgerV3::new(store.root(), &slot);
+            let uid = WorkUid("work-ledger-projections".into());
+            let owner = ConversationId(slot);
+            let request = |revision| LedgerRequest {
+                work_uid: uid.clone(),
+                caller: owner.clone(),
+                expected: WorkRevision(revision),
+            };
+            ledger
+                .commit_async(
+                    WorkRevision(0),
+                    LedgerChange::CreateWork {
+                        request: request(0),
+                        owner: owner.clone(),
+                        detached: false,
+                    },
+                )
+                .await
+                .unwrap();
+            for (index, (command, payload)) in [
+                (
+                    WorkCommand::PlanChangeGoal,
+                    json!({"confirm": true, "objective": "Ship the release"}),
+                ),
+                (WorkCommand::PlanApprove, json!({})),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let revision = index as u64 + 1;
+                ledger
+                    .commit_async(
+                        WorkRevision(revision),
+                        LedgerChange::ApplyControl {
+                            request: request(revision),
+                            change: Box::new(WorkControlChange {
+                                command,
+                                payload,
+                                actor: "fixture".into(),
+                                at_ms: revision,
+                                command_id: format!("decision-{revision}"),
+                                submission: None,
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            let run_id = RunId("run-committed".into());
+            ledger
+                .commit_async(
+                    WorkRevision(3),
+                    LedgerChange::BeginTopLevelRun {
+                        request: request(3),
+                        run_id: run_id.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            ledger
+                .commit_async(
+                    WorkRevision(4),
+                    LedgerChange::FinishTopLevelRun {
+                        request: request(4),
+                        terminal: RunTerminalProjection {
+                            run_id,
+                            outcome: RunTerminalOutcome::Success,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+
+            let hello = host.v3("hello", v3_hello()).await;
+            assert_eq!(hello["result"]["schema_version"], 3, "{hello}");
+            let decisions = host.v3("decisions.list", json!({"work_uid": uid.0})).await;
+            let items = decisions["result"]["items"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{decisions}"));
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[1]["decision_id"], "decision-2");
+            let receipts = host
+                .v3(
+                    "receipts.list",
+                    json!({"work_uid": uid.0, "status": "Completed"}),
+                )
+                .await;
+            let receipt = &receipts["result"]["items"][0];
+            assert_eq!(receipt["status"], "Completed", "{receipts}");
+            let read = host
+                .v3(
+                    "receipts.get",
+                    json!({"work_uid": uid.0, "receipt_id": receipt["receipt_id"]}),
+                )
+                .await;
+            assert_eq!(&read["result"]["view"], receipt, "{read}");
+            let handoff = host.v3("handoff.get", json!({"work_uid": uid.0})).await;
+            assert_eq!(
+                handoff["result"]["view"]["summary"], "Ship the release",
+                "{handoff}"
+            );
+            assert_eq!(handoff["result"]["view"]["state"], "Submitted");
+            let foreground = host.v3("foreground.snapshot", json!({})).await;
+            assert_eq!(
+                foreground["result"]["work_views"][0]["last_receipt_status"], "Completed",
+                "{foreground}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn revoke_grant_appends_a_fact_and_replays_the_original_effective_time() {
+    use kiana_server::v3_control::{Connection, LiveAdapter, V3Dispatcher};
+    use kiana_session::approval_broker::{
+        APPROVAL_DECISION_CUSTOM_TYPE, APPROVAL_GRANT_REVOKED_CUSTOM_TYPE,
+        APPROVAL_REQUEST_CUSTOM_TYPE, ApprovalDecisionKind, ApprovalDecisionRecord, ApprovalRecord,
+        decision_data, request_data,
+    };
+
+    LocalSet::new()
+        .run_until(async {
+            let scratch = Scratch::new();
+            let host = Host::start(&scratch, &scratch.workspace()).await;
+            let work = host
+                .session
+                .create_work("Standing grant", Vec::new())
+                .await
+                .unwrap();
+            let approval = ApprovalRecord {
+                approval_id: "original-grant".into(),
+                work_uid: Some(work.work_uid),
+                work_id: work.work_id.0,
+                run_id: "run-a".into(),
+                tool_call_id: "read-a".into(),
+                tool: "read".into(),
+                prompt: "Read a.txt".into(),
+                reason: "workspace policy".into(),
+                args_digest: "digest".into(),
+                resource_scope: json!({"paths": ["a.txt"]}),
+                policy_version: 1,
+                profile_hash: None,
+                permission_mode: "default".into(),
+                created_at_ms: 1,
+                expires_at_ms: 2,
+            };
+            let decision = ApprovalDecisionRecord {
+                approval_id: approval.approval_id.clone(),
+                decision: ApprovalDecisionKind::ApprovedAlways,
+                decided_by: "user".into(),
+                decided_at_ms: 1,
+                reason: None,
+            };
+            host.session.with_session_manager_mut(|manager| {
+                manager
+                    .append_custom_entry(
+                        APPROVAL_REQUEST_CUSTOM_TYPE,
+                        Some(request_data(&approval)),
+                    )
+                    .unwrap();
+                manager
+                    .append_custom_entry(
+                        APPROVAL_DECISION_CUSTOM_TYPE,
+                        Some(decision_data(&decision)),
+                    )
+                    .unwrap();
+            });
+            let cancel = CancellationToken::new();
+            let client = Connection::stdio(cancel.clone());
+            let dispatcher = V3Dispatcher::new(LiveAdapter::new(host.session.clone()));
+            let rpc = |method: &str, params| {
+                dispatcher.dispatch(&client, json!({
+            "v": 1, "id": Uuid::new_v4().to_string(), "method": method, "params": params,
+        }), &cancel)
+            };
+            let hello = rpc("hello", v3_hello()).await;
+            assert_eq!(hello["result"]["schema_version"], 3, "{hello}");
+            let events = dispatcher
+                .fanout()
+                .subscribe(client.client_id(), 16, dispatcher.fanout().watermark(), 0)
+                .unwrap();
+            let params = json!({"grant_id": approval.approval_id});
+            let first = rpc("approval.revoke_grant", params.clone()).await;
+            let effective = &first["result"]["effective_at_ms"];
+            assert!(effective.is_u64(), "{first}");
+            let second = rpc("approval.revoke_grant", params).await;
+            assert_eq!(second["result"], first["result"]);
+            let fact = events.try_recv().expect("standing grant revocation fact");
+            assert_eq!(fact.event_type, "approval.grant_revoked");
+            assert_eq!(
+                fact.payload,
+                json!({"grant_id": approval.approval_id, "effective_at_ms": effective})
+            );
+            assert!(events.try_recv().is_none());
+            let entries = host.session.session_manager().get_entries();
+            let persisted = entries
+                .iter()
+                .filter(|entry| {
+                    matches!(entry,
+            kiana_session_core::session_manager::SessionEntry::Custom(entry)
+                if entry.custom_type == APPROVAL_GRANT_REVOKED_CUSTOM_TYPE)
+                })
+                .count();
+            assert_eq!(persisted, 1);
+        })
+        .await;
+}
+
+fn v3_hello() -> Value {
+    json!({"protocol":{"min":1,"max":1},"protocol_schema":{"min":3,"max":3},"client":{"purpose":"desktop"}})
 }

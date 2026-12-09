@@ -1,5 +1,19 @@
 use super::*;
 
+/// Outcome of an append-only standing grant revocation.
+pub struct GrantRevocation {
+    pub effective_at_ms: u64,
+    pub modified: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GrantRevokeError {
+    #[error("standing grant not found")]
+    NotFound,
+    #[error("standing grant storage unavailable")]
+    Storage,
+}
+
 impl ApprovalBrokerHandle {
     pub fn can_offer_standing_grant(&self, approval_id: &str) -> bool {
         self.waiters
@@ -8,10 +22,52 @@ impl ApprovalBrokerHandle {
             .get(approval_id)
             .is_some_and(|waiter| waiter.grant_eligible)
     }
+
+    /// Revokes a standing grant and returns its original revocation time on retries.
+    pub fn revoke_grant(
+        &self,
+        grant_id: &str,
+        actor: &str,
+    ) -> Result<GrantRevocation, GrantRevokeError> {
+        crate::agent_session::lookup_core(self.registry_id)
+            .ok_or(GrantRevokeError::Storage)?
+            .revoke_standing_grant(grant_id, actor)
+    }
+}
+
+pub(crate) fn revoked_at(entries: &[SessionEntry], grant_id: &str) -> Option<u64> {
+    entries.iter().find_map(|entry| {
+        let SessionEntry::Custom(entry) = entry else {
+            return None;
+        };
+        let data = entry.data.as_ref()?;
+        (entry.custom_type == APPROVAL_GRANT_REVOKED_CUSTOM_TYPE && data["grantId"] == grant_id)
+            .then(|| data["effectiveAtMs"].as_u64())
+            .flatten()
+    })
+}
+
+pub(crate) fn grant_revoked_for_dispatch(
+    branch: &[SessionEntry],
+    entries: &[SessionEntry],
+    approval_id: &str,
+) -> bool {
+    let Some(decision) = branch
+        .iter()
+        .filter_map(parse_decision)
+        .find(|decision| decision.approval_id == approval_id)
+    else {
+        return false;
+    };
+    decision
+        .decided_by
+        .strip_prefix("standing-grant:")
+        .is_some_and(|id| revoked_at(entries, id).is_some())
 }
 
 pub(super) fn find(
     entries: &[SessionEntry],
+    all_entries: &[SessionEntry],
     request: &ApprovalRecord,
     now: u64,
 ) -> Option<(String, u64)> {
@@ -37,6 +93,7 @@ pub(super) fn find(
                 && binding.profile_hash == request.profile_hash
                 && binding.permission_mode == request.permission_mode
                 && binding.reason == request.reason
+                && revoked_at(all_entries, &binding.approval_id).is_none()
         })
         .map(|view| (view.record.approval_id, view.record.expires_at_ms))
 }

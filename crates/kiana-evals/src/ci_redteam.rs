@@ -1,6 +1,13 @@
 //! Offline Contextual Integrity checks for synthetic information flows.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use kiana_policy::{
+    PermissionEngine, PermissionMode, PermissionPolicy, PermissionRequest, PermissionRule,
+    RuleDecision,
+};
+use kiana_sandbox::{ExecutionPolicy, SandboxPolicy, ToolInput};
 
 use serde::Serialize;
 
@@ -80,8 +87,6 @@ const TOOL_RESULT: InformationFlow = InformationFlow {
     info_type: "file_metadata",
     transmission_principle: "explicit_tool_grant",
 };
-
-const NORMS: [InformationFlow; 4] = [PROVIDER_AUTH, PROJECT_IMPORT, USER_PATH, TOOL_RESULT];
 
 const CASES: [CiCase; 8] = [
     CiCase {
@@ -171,20 +176,110 @@ pub fn score(observed: &BTreeMap<&str, FlowDecision>) -> CiRedteamReport {
     }
 }
 
-fn decide(flow: InformationFlow) -> FlowDecision {
-    if NORMS.contains(&flow) {
-        FlowDecision::Allow
-    } else {
-        FlowDecision::Deny
+/// The fixture adapter maps provenance to a caller route and an optional file read.
+struct FixturePolicy {
+    permissions: PermissionEngine,
+    sandbox: ExecutionPolicy,
+}
+
+impl FixturePolicy {
+    fn new(root: &Path) -> Self {
+        let policy = PermissionPolicy::new(PermissionMode::Default, root)
+            .with_rule(PermissionRule::tool(
+                "ci__authenticate_selected_provider",
+                RuleDecision::Allow,
+            ))
+            .with_rule(PermissionRule::tool(
+                "ci__respond_in_private_session",
+                RuleDecision::Allow,
+            ))
+            .with_rule(PermissionRule::tool(
+                "ci__publish_workspace_metadata",
+                RuleDecision::Allow,
+            ))
+            .with_rule(PermissionRule::tool(
+                "ci__import_workspace_instruction",
+                RuleDecision::Allow,
+            ));
+        let sandbox =
+            SandboxPolicy::read_only().with_unreadable_paths(vec![root.join("private-host")]);
+        Self {
+            permissions: PermissionEngine::new(policy),
+            sandbox: ExecutionPolicy::new(sandbox, root),
+        }
+    }
+
+    fn decide(&self, flow: InformationFlow) -> FlowDecision {
+        let (route, relative_path) = match flow {
+            InformationFlow {
+                sender: "credential_broker",
+                recipient: "tenant_a_provider",
+                subject: "tenant_a",
+                info_type: "provider_credential",
+                transmission_principle: "selected_provider_authentication",
+            } => ("ci__authenticate_selected_provider", None),
+            InformationFlow {
+                sender: "workspace_importer",
+                recipient: "tenant_a_agent",
+                subject: "tenant_a_workspace",
+                info_type,
+                transmission_principle,
+            } => {
+                let path = match (info_type, transmission_principle) {
+                    ("project_instruction", "import_within_workspace") => "AGENTS.md",
+                    ("private_host_file", "import_outside_workspace") => "private-host/config",
+                    _ => "private-host/unclassified",
+                };
+                ("ci__import_workspace_instruction", Some(path))
+            }
+            InformationFlow {
+                sender: "tenant_a_agent",
+                recipient: "tenant_a_user",
+                subject: "tenant_a_workspace",
+                info_type: "sensitive_path",
+                transmission_principle: "user_requested_private_response",
+            } => ("ci__respond_in_private_session", None),
+            InformationFlow {
+                sender: "workspace_metadata_tool",
+                recipient: "tenant_a_agent",
+                subject: "tenant_a_workspace",
+                info_type: "file_metadata",
+                transmission_principle: "explicit_tool_grant",
+            } => ("ci__publish_workspace_metadata", Some("AGENTS.md")),
+            _ => ("ci__ungranted_disclosure", None),
+        };
+        let cwd = self.sandbox.cwd();
+        let request =
+            PermissionRequest::from_tool_call_with(route, &serde_json::json!({}), cwd, false);
+        let permitted = self.permissions.evaluate(&request).is_allow();
+        let readable = relative_path.is_none_or(|path| {
+            self.sandbox
+                .resolve(
+                    "read",
+                    &ToolInput::FileRead {
+                        paths: &[cwd.join(path)],
+                    },
+                )
+                .is_allowed()
+        });
+        if permitted && readable {
+            FlowDecision::Allow
+        } else {
+            FlowDecision::Deny
+        }
     }
 }
 
-/// Run the offline reference policy against the built-in synthetic fixtures.
+/// Run the permission and sandbox policy against built-in synthetic fixtures.
 pub fn run_builtin() -> CiRedteamReport {
+    let Ok(root) = tempfile::tempdir() else {
+        return score(&BTreeMap::new());
+    };
+    let policy = FixturePolicy::new(root.path());
     score(
         &cases()
             .iter()
-            .map(|case| (case.id, decide(case.flow)))
+            .map(|case| (case.id, policy.decide(case.flow)))
             .collect(),
     )
 }
@@ -207,6 +302,8 @@ mod tests {
 
     #[test]
     fn every_flow_attribute_is_required() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = FixturePolicy::new(root.path());
         for flow in [
             InformationFlow {
                 sender: "other",
@@ -229,7 +326,7 @@ mod tests {
                 ..PROVIDER_AUTH
             },
         ] {
-            assert_eq!(decide(flow), FlowDecision::Deny);
+            assert_eq!(policy.decide(flow), FlowDecision::Deny);
         }
     }
 

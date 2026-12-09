@@ -174,7 +174,7 @@ mod portable_tests {
     fn viewport_and_undo_bindings_work_with_legacy_sequences() {
         let bindings = KeybindingsManager::with_defaults();
         for (name, input) in [
-            ("pageUp", "\x1bu"),
+            ("pageUp", "\x1b[5~"),
             ("pageDown", "\x1bi"),
             ("halfPageUp", "\x1bh"),
             ("halfPageDown", "\x1bl"),
@@ -194,6 +194,7 @@ mod portable_tests {
         }
         assert!(bindings.matches("\x1f", "tui.editor.undo"));
         assert!(!bindings.matches("\x1bd", "tui.altScreen.pageDown"));
+        assert!(!bindings.matches("\x1bu", "tui.altScreen.pageUp"));
     }
 
     #[test]

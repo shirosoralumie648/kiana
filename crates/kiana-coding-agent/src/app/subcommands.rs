@@ -29,6 +29,7 @@ fn blocked_in_ephemeral(command: &str) -> bool {
             | "update"
             | "install"
             | "remove"
+            | "uninstall"
             | "list"
             | "config"
             | "packages"

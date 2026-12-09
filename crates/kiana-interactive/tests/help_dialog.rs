@@ -25,12 +25,17 @@ async fn tabs_filter_and_close() {
         mode.test_dispatch_submit("/help");
         let general = mode.test_selector_render_text().replace(&host.cwd, "<cwd>");
         assert!(general.contains("f2  /work board"));
+        assert!(general.contains("Jump to previous user prompt"));
+        assert!(general.contains("Jump to next user prompt"));
+        let general = general
+            .replace("ctrl+shift+up, ", "")
+            .replace("ctrl+shift+down, ", "");
         insta::assert_snapshot!("general", general);
         mode.test_ui_handle_input("\t");
         let commands = mode.test_selector_render_text();
         assert!(commands.contains("/autocompact"));
         assert!(commands.contains("/usage"));
-        for command in ["/fleet", "/workflow", "/charter"] {
+        for command in ["/fleet", "/workflow", "/charter", "/side", "/sessions"] {
             assert!(
                 commands.contains(command),
                 "{command} is missing from /help"

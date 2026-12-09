@@ -154,11 +154,11 @@ impl ModelManager {
                     .to_owned(),
             )
         });
+        let mut changed = update.runtime.is_some();
         if let Some(runtime) = update.runtime {
             self.runtime = Some(runtime);
         }
         self.status = update.status;
-        let mut changed = false;
         for entry in update.entries {
             if !entries.iter().any(|current| current.action == entry.action) {
                 entries.push(entry);
@@ -244,7 +244,10 @@ impl ModelManager {
                 .map(|model| {
                     let reference = format!("{provider}/{}", model.id);
                     Entry {
-                        action: Action::SelectModel(reference.clone()),
+                        action: Action::SelectModel {
+                            reference: reference.clone(),
+                            thinking: None,
+                        },
                         label: model.name,
                         detail: reference,
                     }
@@ -315,6 +318,10 @@ impl ModelManager {
         }
     }
 
+    pub(crate) fn requested_effort(&self) -> ModelThinkingLevel {
+        self.requested
+    }
+
     pub(crate) fn help(&self) -> &str {
         self.text(
             "Tab effort · Ctrl+D discover · Ctrl+P preflight",
@@ -366,13 +373,20 @@ impl CockpitModelSelector {
 
     fn selected_action(&mut self) -> Option<Action> {
         let model = self.selector.selected_model()?;
-        if let Some(level) = self.selector.selected_thinking_level() {
+        let thinking = self.selector.selected_thinking_level();
+        if let Some(level) = thinking {
             self.manager.requested = level;
         }
-        Some(Action::SelectModel(format!(
-            "{}/{}",
-            model.provider, model.id
-        )))
+        Some(Action::SelectModel {
+            reference: format!("{}/{}", model.provider, model.id),
+            thinking,
+        })
+    }
+
+    fn update_models(&mut self) {
+        if self.manager.update(&mut self.discovered) {
+            self.selector.reload_models();
+        }
     }
 
     fn footer_lines(&self, width: usize, selected: Option<&Action>) -> Vec<String> {
@@ -400,11 +414,11 @@ impl CockpitModelSelector {
 
 impl Component for CockpitModelSelector {
     fn render(&mut self, width: usize) -> Vec<String> {
-        self.manager.update(&mut self.discovered);
+        self.update_models();
         let mut lines = self.selector.render(width);
         let selected = self.selected_action();
         let footer = self.footer_lines(width, selected.as_ref());
-        if lines.len() >= 2 {
+        if self.selector.has_bottom_border() && !lines.is_empty() {
             let insert_at = lines.len() - 1;
             lines.splice(insert_at..insert_at, footer);
         } else {
@@ -414,7 +428,7 @@ impl Component for CockpitModelSelector {
     }
 
     fn handle_input(&mut self, data: &str) {
-        self.manager.update(&mut self.discovered);
+        self.update_models();
         if matches_key(data, "ctrl+d") || matches_key(data, "ctrl+p") {
             let selected = self.selected_action();
             let query = self.selector.get_search_input().get_value().to_owned();
@@ -467,7 +481,7 @@ impl Focusable for CockpitModelSelector {
 
 fn model_reference(action: Option<&Action>) -> Option<(&str, &str)> {
     match action? {
-        Action::SelectModel(reference) => reference.split_once('/'),
+        Action::SelectModel { reference, .. } => reference.split_once('/'),
         _ => None,
     }
 }
@@ -520,9 +534,12 @@ mod tests {
     use kiana_ai::auth::types::CredentialStore;
     use kiana_config::auth::storage::{AuthStorage, auth_data_from_value};
     use kiana_config::models::runtime::ModelsPathOption;
+    use kiana_session_core::virtual_models::VirtualModelDefinition;
     use serde_json::json;
 
     use super::*;
+    use crate::components::model_selector::ModelSelectorSettings;
+    use crate::render_core::i18n::{Translator, builtin_pack};
 
     async fn in_memory_runtime() -> ModelRuntime {
         ModelRuntime::create(CreateModelRuntimeOptions {
@@ -587,6 +604,72 @@ mod tests {
                 let mut entries = Vec::new();
                 manager.update(&mut entries);
                 assert_eq!(manager.status(), Some("Preflight passed · high → high"));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn catalog_update_refreshes_the_borderless_picker_in_place() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                kiana_tui::theme::init_theme(Some("dark"), false);
+                let runtime = in_memory_runtime().await;
+                let add_model = |id: &str| {
+                    runtime
+                        .register_virtual_model(VirtualModelDefinition {
+                            provider: "test-models".into(),
+                            id: id.into(),
+                            name: id.into(),
+                            thinking_levels: None,
+                            context_window: None,
+                            max_tokens: None,
+                            input: None,
+                            route: None,
+                        })
+                        .unwrap()
+                };
+                add_model("remote-alpha");
+                add_model("remote-bravo");
+                let english = builtin_pack("en").unwrap();
+                let selector = ModelSelectorComponent::with_model_settings(
+                    Rc::new(|| {}),
+                    None,
+                    runtime.clone(),
+                    Vec::new(),
+                    Box::new(|| {}),
+                    Some("remote".into()),
+                    None,
+                    ModelSelectorSettings {
+                        translator: Translator::new(english.clone(), english),
+                        thinking_for_model: Box::new(|_| ModelThinkingLevel::Off),
+                        on_apply: Box::new(|_, _, _| {}),
+                        terminal_rows: Box::new(|| 24),
+                    },
+                );
+                let mut picker = CockpitModelSelector::new(
+                    selector,
+                    Locale::En,
+                    runtime.clone(),
+                    ModelThinkingLevel::Off,
+                    Rc::new(|| {}),
+                );
+                picker.handle_input("\x1b[B");
+                let selected = picker.selector.selected_model().expect("query results").id;
+                add_model("remote-aardvark");
+                picker.manager.start(async move {
+                    Update {
+                        runtime: Some(runtime),
+                        entries: vec![],
+                        status: None,
+                    }
+                });
+                tokio::task::yield_now().await;
+
+                let lines = picker.render(100);
+                assert_eq!(picker.selector.get_search_input().get_value(), "remote");
+                assert_eq!(picker.selector.selected_model().unwrap().id, selected);
+                assert!(lines.iter().any(|line| line.contains("remote-aardvark")));
+                assert!(lines.last().unwrap().contains("Ctrl+D discover"));
             })
             .await;
     }

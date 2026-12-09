@@ -67,8 +67,11 @@ use crate::report::{self, EvalObservation, EvalRunIdentity};
 mod commands;
 
 pub(crate) fn write_stdout_line(args: fmt::Arguments<'_>) {
-    writeln!(io::stdout().lock(), "{args}")
-        .unwrap_or_else(|error| panic!("failed printing to stdout: {error}"));
+    if let Err(error) = writeln!(io::stdout().lock(), "{args}")
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        panic!("failed printing to stdout: {error}");
+    }
 }
 
 /// 环境变量查询函数（`NodeJS.ProcessEnv` 的只读视图）。

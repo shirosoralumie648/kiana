@@ -3,20 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kiana_config::settings::load_policy::SettingsLoadPolicy;
 use kiana_config::settings::{SettingsManager, SettingsManagerCreateOptions};
 use kiana_core::config::get_agent_dir;
 use kiana_json::js_object::{stringify, stringify_pretty};
-use kiana_session::acceptance::{AcceptanceContext, ExecutionRecord, evaluate_acceptance};
 use kiana_session::continuity::ContinuityOptions;
-use kiana_session::subagent::result::{ReceiptStatus, sha256_hex};
-use kiana_session::subagent::verify::verify_work;
+use kiana_session::subagent::result::sha256_hex;
 use kiana_session::subagent::work_store::{DurableWorkStore, WorkHeader, WorkLifecycle};
 use kiana_session::work_ops::{
-    WorkOpsError, canonical_lexical_json, export_work_audit, write_audit_bundle_atomic,
+    WorkOpsError, canonical_lexical_json, export_work_audit, verify_work_header,
+    write_audit_bundle_atomic,
 };
 use kiana_session_core::session_manager::get_default_session_dir_path;
 use kiana_session_core::work_protocol::sanitize::sanitize_display;
@@ -452,291 +451,25 @@ fn show(header: &WorkHeader) -> Value {
     data
 }
 
-fn normalized_file_criterion(criterion: &str) -> Result<(String, Option<&str>), &'static str> {
-    let Some((family, rest)) = criterion.split_once(':') else {
-        return Ok((criterion.to_owned(), None));
-    };
-    let rest = rest.trim();
-    let lower = rest.to_ascii_lowercase();
-    let (path, normalized) = if family.eq_ignore_ascii_case("file") {
-        if let Some(index) = lower.rfind(" csv-columns:") {
-            (&rest[..index], criterion.to_owned())
-        } else if let Some((path, columns)) = rest.rsplit_once(":col=") {
-            let columns: Vec<_> = columns.split(',').map(str::trim).collect();
-            (
-                path,
-                format!("file:{path} csv-columns:{}", stringify(&json!(columns))),
-            )
-        } else if let Some(suffix) = [" exists", " non-empty", " json-valid"]
-            .into_iter()
-            .find(|suffix| lower.ends_with(suffix))
-        {
-            (&rest[..rest.len() - suffix.len()], criterion.to_owned())
-        } else if lower.ends_with(".json") {
-            (rest, format!("file:{rest} json-valid"))
-        } else {
-            (rest, format!("file:{rest} exists"))
-        }
-    } else if family.eq_ignore_ascii_case("file_written") {
-        (rest, criterion.to_owned())
-    } else {
-        return Ok((criterion.to_owned(), None));
-    };
-    let path = path.trim();
-    if path.is_empty()
-        || path.contains(['\\', ':'])
-        || !Path::new(path)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-    {
-        return Err("path_outside_workdir");
-    }
-    Ok((normalized, Some(path)))
-}
-
-fn path_within_workdir(root: &Path, path: &str) -> bool {
-    let mut current = root.to_owned();
-    for part in Path::new(path).components() {
-        current.push(part);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_symlink() => {
-                let Ok(target) = current.canonicalize() else {
-                    return false;
-                };
-                if !target.starts_with(root) {
-                    return false;
-                }
-                current = target;
-            }
-            // 普通文件的存在性和 I/O 错误由验收检查器判定。
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    true
-}
-
-fn check(header: &WorkHeader, options: &Options<'_>) -> (Value, i32) {
-    let mut leaves = Vec::new();
-    let mut failures = Vec::new();
-    let mut failed = false;
-    let mut unchecked = false;
-    let mut verified = false;
-    let mut issue = |code, detail: &str| failures.push(json!({"code": code, "detail": detail}));
-    let terminal = header
-        .tip_run()
-        .and_then(|run| run.terminal_result().map(|result| (run, result)));
-    let blocked = match header.state {
-        WorkLifecycle::AwaitingApproval | WorkLifecycle::NeedsManualReconciliation => {
-            Some(header.state.as_str())
-        }
-        _ if terminal.is_some_and(|(_, result)| result.terminal.status() == "suspended") => {
-            Some("blocked")
-        }
-        _ => None,
-    };
-    if let Some(reason) = blocked {
-        issue(
-            reason,
-            "Work requires approval, reconciliation, or recovery",
-        );
-    } else if let Some((run, result)) = terminal {
-        let proof = verify_work(result);
-        verified = proof.verified;
-        if proof.mismatches > 0 {
-            issue(
-                "evidence_digest_mismatch",
-                "Recorded evidence failed signature or digest verification",
-            );
-            failed = true;
-        } else if !proof.verified {
-            let (code, detail) = if proof.evidence.is_empty() {
-                ("no_evidence", "No recorded evidence")
-            } else {
-                (
-                    "evidence_unverifiable",
-                    "Recorded evidence does not include the raw data needed for verification",
-                )
-            };
-            issue(code, detail);
-            unchecked = true;
-        }
-        if result.terminal.status() != "success" {
-            issue("run_failed", "The latest run did not succeed");
-            failed = true;
-        }
-        let workdir = options
-            .workdir
-            .or_else(|| {
-                result
-                    .isolation
-                    .as_ref()
-                    .map(|isolation| isolation.path.as_str())
-            })
-            .or(run.request.workdir.as_deref())
-            .and_then(|directory| {
-                Path::new(directory)
-                    .canonicalize()
-                    .ok()
-                    .filter(|path| path.is_dir())
-            });
-        let has_unproven_shell = result.evidence.iter().any(|evidence| {
-            kiana_session::acceptance::is_shell_tool(&evidence.tool)
-                && evidence.host_builtin != Some(true)
-        });
-        let executions = if verified {
-            result
-                .evidence
-                .iter()
-                .filter_map(|evidence| {
-                    // The verification above authenticates signed receipts. Both signed and
-                    // legacy shell receipts require host built-in execution provenance.
-                    if evidence.host_builtin != Some(true)
-                        || !kiana_session::acceptance::is_shell_tool(&evidence.tool)
-                    {
-                        return None;
-                    }
-                    let status = serde_json::from_value::<ReceiptStatus>(json!(evidence.status))
-                        .unwrap_or(ReceiptStatus::Failed);
-                    let output_text = evidence
-                        .output
-                        .as_ref()
-                        .and_then(|output| {
-                            output
-                                .as_str()
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    output
-                                        .get("text")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                })
-                                .or_else(|| {
-                                    Some(
-                                        output
-                                            .get("content")?
-                                            .as_array()?
-                                            .iter()
-                                            .filter_map(|block| {
-                                                block.get("text").and_then(Value::as_str)
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                    )
-                                })
-                        })
-                        .unwrap_or_default();
-                    Some(ExecutionRecord::record(
-                        &evidence.tool,
-                        evidence.arguments.clone()?,
-                        output_text,
-                        status,
-                        evidence.seq,
-                    ))
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        for criterion in header
-            .acceptance_criteria
-            .iter()
-            .map(|c| c.trim())
-            .filter(|c| !c.is_empty())
-        {
-            let (status, code, detail) = match normalized_file_criterion(criterion) {
-                Err(code) => (
-                    "unchecked",
-                    code,
-                    "Expected a relative path within the workdir".to_owned(),
-                ),
-                Ok((_, Some(_))) if workdir.is_none() => (
-                    "unchecked",
-                    "workdir_unknown",
-                    "Work directory is unavailable".to_owned(),
-                ),
-                Ok((_, Some(path)))
-                    if workdir
-                        .as_ref()
-                        .is_some_and(|root| !path_within_workdir(root, path)) =>
-                {
-                    (
-                        "unchecked",
-                        "path_outside_workdir",
-                        "A symlink in the file path escapes the workdir or cannot be resolved"
-                            .to_owned(),
-                    )
-                }
-                Ok((normalized, _)) => {
-                    let context =
-                        AcceptanceContext::new(workdir.clone().unwrap_or_default(), &executions);
-                    let report = evaluate_acceptance(&[normalized], &context);
-                    let leaf = &report.leaves[0];
-                    if leaf.holds {
-                        ("holds", "ok", leaf.detail.clone())
-                    } else if leaf.checked {
-                        let code = if leaf.detail.starts_with("file does not exist:") {
-                            "file_missing"
-                        } else {
-                            "criterion_failed"
-                        };
-                        ("failed", code, leaf.detail.clone())
-                    } else {
-                        let (code, detail) = if leaf.detail.starts_with("path is outside")
-                            || leaf.detail.starts_with("refusing to follow symlink")
-                        {
-                            ("path_outside_workdir", leaf.detail.clone())
-                        } else if criterion.starts_with("tests_passed:") && has_unproven_shell {
-                            (
-                                "criterion_unverifiable",
-                                "Recorded shell receipt lacks host built-in execution provenance"
-                                    .to_owned(),
-                            )
-                        } else {
-                            ("criterion_unverifiable", leaf.detail.clone())
-                        };
-                        ("unchecked", code, detail)
-                    }
-                }
-            };
-            failed |= status == "failed";
-            unchecked |= status == "unchecked";
-            if status != "holds" {
-                issue(code, &detail);
-            }
-            leaves.push(
-                json!({"criterion": criterion, "status": status, "code": code, "detail": detail}),
-            );
-        }
-        if leaves.is_empty() {
-            issue("no_criteria", "No acceptance criteria were recorded");
-            unchecked = true;
-        }
-    } else {
-        issue(
-            "not_terminal",
-            "Work has no terminal result for its latest run",
-        );
-        unchecked = true;
-    }
-    let (code, status) = if blocked.is_some() {
-        (2, "blocked")
-    } else if failed {
-        (1, "fail")
-    } else if unchecked {
-        (2, "unverifiable")
-    } else {
-        (0, "pass")
-    };
+fn check(header: &WorkHeader, options: &Options<'_>, cwd: &Path, agent_dir: &Path) -> (Value, i32) {
+    let report = verify_work_header(
+        header,
+        options.workdir.map(Path::new),
+        Some(cwd),
+        agent_dir,
+        true,
+    );
     let mut data = summary(header);
-    data["schemaVersion"] = json!(1);
-    data["ok"] = json!(code == 0);
-    data["status"] = json!(status);
-    data["exitCode"] = json!(code);
-    data["failures"] = json!(failures);
-    data["acceptance"] = json!(leaves);
-    data["verification"] = json!({"verified": verified});
-    (data, code)
+    data["schemaVersion"] = json!(report.schema_version);
+    data["ok"] = json!(report.ok);
+    data["status"] = json!(report.status);
+    data["exitCode"] = json!(report.exit_code);
+    data["failures"] = json!(report.failures);
+    data["acceptance"] = json!(report.criteria);
+    data["verification"] = json!({
+        "verified": report.evidence.is_some_and(|proof| proof.verified)
+    });
+    (data, i32::from(report.exit_code))
 }
 
 pub(crate) fn path_label(path: &Path) -> String {
@@ -784,14 +517,7 @@ async fn execute(options: &Options<'_>) -> Result<(Value, i32), CliError> {
     let config = settings.resolved();
     let configured = config.value().get("continuity");
     let continuity = if configured.is_some() {
-        ContinuityOptions::from_settings(configured).filter(|_| {
-            std::env::var("KIANA_CONTINUITY_WORK").map_or(true, |value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-        })
+        ContinuityOptions::from_settings(configured).map(ContinuityOptions::with_env_overrides)
     } else {
         ContinuityOptions::from_env().or_else(|| {
             let state_dir = std::env::var_os("KIANA_CONTINUITY_DIR")
@@ -846,7 +572,7 @@ async fn execute(options: &Options<'_>) -> Result<(Value, i32), CliError> {
         .ok_or_else(|| (4, "Work not found".to_owned()))?;
     match options.command {
         "show" => Ok((show(header), 0)),
-        "check" => Ok(check(header, options)),
+        "check" => Ok(check(header, options, &cwd, &agent)),
         "audit" => {
             let store = DurableWorkStore::new(&root);
             let raw = export_work_audit(

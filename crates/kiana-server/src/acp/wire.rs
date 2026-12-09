@@ -9,6 +9,7 @@ use kiana_ext_api::events::InputSource;
 use kiana_session::agent_session::PromptOptions;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Version {
@@ -140,6 +141,15 @@ impl Prompt {
                 _ => return Err(invalid("unsupported prompt content block")),
             }
         }
+        let idempotency_key = self.idempotency_key.filter(|_| version == Version::V2);
+        let digest = if idempotency_key.is_some() {
+            let prompt =
+                serde_json::to_value(&self.prompt).map_err(|error| invalid(error.to_string()))?;
+            let content = kiana_session::work_d0::canonical_json_string(&prompt);
+            Sha256::digest(content.as_bytes()).into()
+        } else {
+            [0; 32]
+        };
         Ok(Turn {
             text: text.join("\n"),
             options: PromptOptions {
@@ -148,7 +158,8 @@ impl Prompt {
                 ..Default::default()
             },
             content: self.prompt,
-            idempotency_key: self.idempotency_key.filter(|_| version == Version::V2),
+            idempotency_key,
+            digest,
         })
     }
 }
@@ -158,4 +169,5 @@ pub(super) struct Turn {
     pub options: PromptOptions,
     pub content: Vec<schema::ContentBlock>,
     pub idempotency_key: Option<String>,
+    pub digest: [u8; 32],
 }

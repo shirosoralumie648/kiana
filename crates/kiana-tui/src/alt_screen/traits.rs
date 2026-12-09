@@ -349,6 +349,7 @@ impl Tui for TuiAltScreen {
     /// `stop(options)`：先走 `TuiBase.stop`（触发 `beforeTerminalStop` 清理、显示光标、停终端），
     /// 返回后再处理备用屏退出与主屏文档输出（见 `after_terminal_stop_alt`）。
     fn stop(&mut self, options: TuiStopOptions) {
+        self.input_controls.clipboard_copies.cancel();
         self.base.stop(options);
         self.after_terminal_stop_alt(options);
     }
@@ -357,6 +358,7 @@ impl Tui for TuiAltScreen {
     ///
     /// `force` 为真时先丢弃上一帧快照（下一帧全量重绘）。
     fn render_now(&mut self, force: bool) {
+        self.poll_clipboard_copy();
         if force {
             self.reset_render_state_alt();
         }

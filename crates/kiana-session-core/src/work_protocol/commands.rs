@@ -12,9 +12,10 @@ mod approval;
 
 pub use approval::{
     ApprovalBatchItem, ApprovalBatchOutcome, ApprovalBinding, ApprovalCas, ApprovalDecide,
-    ApprovalDecideBatch, ApprovalDecided, ApprovalDecision, ApprovalGate, ApprovalPayload,
-    ApprovalRequest, ApprovalRevokeGrant, ApprovalState, GrantPreview, GrantRevoked,
-    RecoveryAction, RecoveryProposal, Reversibility, RiskLevel, SecretUse, StandingGrant,
+    ApprovalDecideBatch, ApprovalDecided, ApprovalDecision, ApprovalGate, ApprovalGrantRevoked,
+    ApprovalPayload, ApprovalRequest, ApprovalRevokeGrant, ApprovalState, GrantPreview,
+    GrantRevoked, RecoveryAction, RecoveryProposal, Reversibility, RiskLevel, SecretUse,
+    StandingGrant,
 };
 
 /// Lifetime of an active focus lease in milliseconds.

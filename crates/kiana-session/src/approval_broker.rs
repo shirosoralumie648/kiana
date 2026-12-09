@@ -21,7 +21,12 @@ use kiana_policy::PermissionRequest;
 use kiana_session_core::session_manager::SessionEntry;
 use serde::{Deserialize, Serialize};
 
+mod argument_summary;
 mod standing_grant;
+
+pub use argument_summary::{ApprovalArgumentKind, ApprovalArgumentSummary};
+pub use standing_grant::{GrantRevocation, GrantRevokeError};
+pub(crate) use standing_grant::{grant_revoked_for_dispatch, revoked_at};
 
 /// 审批请求 custom entry 类型。
 pub const APPROVAL_REQUEST_CUSTOM_TYPE: &str = "kiana.approval.request";
@@ -29,6 +34,8 @@ pub const APPROVAL_REQUEST_CUSTOM_TYPE: &str = "kiana.approval.request";
 pub const APPROVAL_DECISION_CUSTOM_TYPE: &str = "kiana.approval.decision";
 /// 审批执行阶段 custom entry 类型（dispatch / result / outcome_unknown）。
 pub const APPROVAL_EXECUTION_CUSTOM_TYPE: &str = "kiana.approval.execution";
+/// Durable revocation of a standing grant, applied across the session's branches.
+pub const APPROVAL_GRANT_REVOKED_CUSTOM_TYPE: &str = "kiana.approval.grant_revoked";
 /// 审批绑定/记录策略版本。
 pub const APPROVAL_POLICY_VERSION: u32 = 1;
 
@@ -158,6 +165,8 @@ pub struct ApprovalView {
     pub decision: Option<ApprovalDecisionRecord>,
     /// 派生状态。
     pub status: ApprovalStatus,
+    /// Bounded metadata for review after the original arguments leave memory.
+    pub argument_summary: Option<ApprovalArgumentSummary>,
 }
 
 /// 当前 Unix 毫秒。
@@ -228,6 +237,7 @@ pub fn fold_approvals(entries: &[SessionEntry], now: u64) -> Vec<ApprovalView> {
     let mut order: Vec<String> = Vec::new();
     let mut requests: HashMap<String, ApprovalRecord> = HashMap::new();
     let mut decisions: HashMap<String, ApprovalDecisionRecord> = HashMap::new();
+    let mut summaries = HashMap::new();
     let mut recovery_expired = std::collections::HashSet::new();
     for entry in entries {
         if let SessionEntry::Custom(custom) = entry
@@ -240,6 +250,15 @@ pub fn fold_approvals(entries: &[SessionEntry], now: u64) -> Vec<ApprovalView> {
             && !requests.contains_key(&request.approval_id)
         {
             order.push(request.approval_id.clone());
+            if let SessionEntry::Custom(entry) = entry
+                && let Some(summary) = entry
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("argumentSummary"))
+                && let Ok(summary) = serde_json::from_value(summary.clone())
+            {
+                summaries.insert(request.approval_id.clone(), summary);
+            }
             requests.insert(request.approval_id.clone(), request);
         }
         if let Some(decision) = parse_decision(entry) {
@@ -273,6 +292,7 @@ pub fn fold_approvals(entries: &[SessionEntry], now: u64) -> Vec<ApprovalView> {
                 record,
                 decision,
                 status,
+                argument_summary: summaries.remove(&approval_id),
             })
         })
         .collect()
@@ -543,9 +563,7 @@ impl ApprovalBrokerHandle {
             expires_at_ms: now.saturating_add(self.ttl_ms),
         };
         let grant_eligible = grant_eligible && record.work_uid.is_some();
-        let grant = grant_eligible
-            .then(|| standing_grant::find(&core.approval_branch(), &record, now))
-            .flatten();
+        let argument_summary = ApprovalArgumentSummary::new(&input.args);
         let approval_id = record.approval_id.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.waiters
@@ -563,12 +581,18 @@ impl ApprovalBrokerHandle {
             waiters: &self.waiters,
             id: &approval_id,
         };
-        if let Err(error) = core.begin_approval(record.clone()).await {
+        if let Err(error) = core.begin_approval(record.clone(), argument_summary).await {
             return ApprovalOutcome::Unavailable {
                 reason: error.to_string(),
             };
         }
-        if let Some((source, expires_at)) = grant
+        if grant_eligible
+            && let Some((source, expires_at)) = standing_grant::find(
+                &core.approval_branch(),
+                &core.approval_entries(),
+                &record,
+                now_ms(),
+            )
             && now_ms() < expires_at
             && !signal.as_ref().is_some_and(|token| token.is_cancelled())
         {

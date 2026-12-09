@@ -1,6 +1,7 @@
 //! Resolve Work focus and filter the request transcript.
 
 use super::*;
+use crate::work_d0::ledger::WorkLedgerV3;
 
 /// 解析一次请求的作用域（唯一判定入口；`scope_projection` 只负责过滤）。
 ///
@@ -13,6 +14,16 @@ pub fn resolve_scope(
     projection: &SessionProjection,
     history: &[SessionEntry],
     input: &WorkScopeInput<'_>,
+) -> Result<ScopedProjection, ContextScopeError> {
+    resolve_scope_with_current(projection, history, input, None, &[])
+}
+
+pub(crate) fn resolve_scope_with_current(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    input: &WorkScopeInput<'_>,
+    active_uid: Option<&str>,
+    current_works: &[WorkLedgerV3],
 ) -> Result<ScopedProjection, ContextScopeError> {
     let degraded = |reason: String| -> Result<ScopedProjection, ContextScopeError> {
         if !input.allow_degraded {
@@ -33,6 +44,15 @@ pub fn resolve_scope(
     }
     if let Some(error) = &input.ledger_error {
         return degraded(format!("work ledger is unreadable: {error}"));
+    }
+    if let Some(uid) = active_uid.filter(|_| input.active_work.is_none()) {
+        let writable = current_works.iter().any(|work| {
+            work.work_uid.as_str() == uid && !work.detached && work.owner.0 == input.conversation_id
+        });
+        if !writable || !input.focus_history {
+            return degraded(format!("Work {uid} is unavailable in this conversation"));
+        }
+        return Ok(scope_projection_with_uid(projection, history, uid));
     }
     let header = |work_id: WorkId| {
         input
@@ -66,6 +86,9 @@ pub fn resolve_scope(
                         active.0
                     ));
                 }
+                if active_uid.is_some_and(|uid| uid != header.work_uid) {
+                    return degraded(format!("work {} has a mismatched focus UID", active.0));
+                }
                 Some(header)
             } else {
                 None
@@ -89,36 +112,62 @@ pub fn resolve_scope(
             scoped.status = ScopeStatus::Applied;
             Ok(scoped)
         }
-        None => {
-            if engine_unfocused(history) {
-                let uid = unfocused_checkpoint_uid(input.conversation_id);
-                return Ok(scope_projection_for_focus(
-                    projection,
-                    history,
-                    None,
-                    Some(&uid),
-                ));
-            }
-            let has_user_work = input
-                .headers
-                .iter()
-                .any(|header| header.created_by != "delegate" && !header.detached);
-            if input.work_enabled || has_user_work {
-                let mut work_ids: Vec<String> = input
-                    .headers
-                    .iter()
-                    .filter(|header| header.created_by != "delegate")
-                    .map(|header| header.work_id.0.to_string())
-                    .collect();
-                work_ids.sort();
-                work_ids.dedup();
-                return Err(ContextScopeError::WorkFocusRequired { work_ids });
-            }
-            let mut unscoped = unscoped_projection(projection);
-            unscoped.marker_found = input.focus_history;
-            Ok(unscoped)
-        }
+        None => resolve_unfocused(projection, history, input, current_works),
     }
+}
+
+pub(crate) fn scope_projection_with_uid(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    uid: &str,
+) -> ScopedProjection {
+    scope_projection_for_focus(
+        projection,
+        history,
+        Some(FocusIdentity::Uid(uid)),
+        Some(uid),
+    )
+}
+
+fn resolve_unfocused(
+    projection: &SessionProjection,
+    history: &[SessionEntry],
+    input: &WorkScopeInput<'_>,
+    current_works: &[WorkLedgerV3],
+) -> Result<ScopedProjection, ContextScopeError> {
+    if engine_unfocused(history) {
+        let uid = unfocused_checkpoint_uid(input.conversation_id);
+        return Ok(scope_projection_for_focus(
+            projection,
+            history,
+            None,
+            Some(&uid),
+        ));
+    }
+    let has_user_work = input
+        .headers
+        .iter()
+        .any(|header| header.created_by != "delegate" && !header.detached);
+    if input.work_enabled || has_user_work || current_works.iter().any(|work| !work.detached) {
+        let mut work_ids: Vec<String> = input
+            .headers
+            .iter()
+            .filter(|header| header.created_by != "delegate")
+            .map(|header| header.work_id.0.to_string())
+            .collect();
+        work_ids.extend(
+            current_works
+                .iter()
+                .filter(|work| !work.detached)
+                .map(|work| work.work_uid.0.clone()),
+        );
+        work_ids.sort();
+        work_ids.dedup();
+        return Err(ContextScopeError::WorkFocusRequired { work_ids });
+    }
+    let mut unscoped = unscoped_projection(projection);
+    unscoped.marker_found = input.focus_history;
+    Ok(unscoped)
 }
 
 /// 按 `branch` 历史给投影条目归属，过滤掉其它 Work 的片段。
@@ -140,31 +189,50 @@ pub fn scope_projection_with_history_for(
     active: WorkId,
     work_uid: Option<&str>,
 ) -> ScopedProjection {
-    scope_projection_for_focus(projection, history, Some(active), work_uid)
+    scope_projection_for_focus(
+        projection,
+        history,
+        Some(FocusIdentity::Legacy(active)),
+        work_uid,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusIdentity<'a> {
+    Legacy(WorkId),
+    Uid(&'a str),
 }
 
 fn scope_projection_for_focus(
     projection: &SessionProjection,
     history: &[SessionEntry],
-    active: Option<WorkId>,
+    active: Option<FocusIdentity<'_>>,
     work_uid: Option<&str>,
 ) -> ScopedProjection {
-    let mut owners: std::collections::HashMap<String, Option<WorkId>> =
-        std::collections::HashMap::new();
-    let mut current: Option<WorkId> = None;
+    let mut owners = std::collections::HashMap::new();
+    let mut current = None;
     let mut marker_found = false;
     for entry in history {
         if let Some(marker) = focus_work_id(entry) {
             marker_found = true;
-            current = marker;
+            current = marker
+                .map(FocusIdentity::Legacy)
+                .or_else(|| focus_work_uid(entry).map(FocusIdentity::Uid));
             continue;
         }
         if active.is_none() || !marker_found || current.is_some() {
             owners.insert(entry.id().to_string(), current);
         }
     }
-    let checkpoint =
-        latest_work_checkpoint(history, active.unwrap_or(UNFOCUSED_CHECKPOINT_ID), work_uid);
+    let legacy_id = active.and_then(|identity| match identity {
+        FocusIdentity::Legacy(id) => Some(id),
+        FocusIdentity::Uid(_) => None,
+    });
+    let checkpoint = latest_work_checkpoint(
+        history,
+        legacy_id.unwrap_or(UNFOCUSED_CHECKPOINT_ID),
+        work_uid,
+    );
     let covered: std::collections::HashSet<&str> = checkpoint
         .as_ref()
         .map(|(_, checkpoint)| {
@@ -217,9 +285,9 @@ fn scope_projection_for_focus(
         included_entry_ids,
         excluded_entries,
         focus_applied: active.is_some(),
-        work_id: active,
+        work_id: legacy_id,
         status: active.map_or(ScopeStatus::Unfocused, |_| ScopeStatus::Applied),
-        work_uid: None,
+        work_uid: active.and(work_uid).map(str::to_owned),
         degraded_reason: None,
         marker_found,
     }

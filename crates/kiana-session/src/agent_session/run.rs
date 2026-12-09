@@ -459,7 +459,7 @@ impl Core {
         &self,
         trigger: BeforeAgentStartTrigger,
     ) -> Result<Vec<AgentMessage>, AgentSessionError> {
-        let last_assistant = if self.active_work_id().is_some() {
+        let last_assistant = if self.work_focus_state().0 {
             self.scoped_request_projection()
                 .1
                 .messages

@@ -1299,6 +1299,32 @@ impl PrintRun {
         )
     }
 
+    async fn try_doctor(&self, session: &dyn PrintSession, args: &str) -> Result<i32, String> {
+        if !valid_doctor_headless_args(args) {
+            return Err("Usage: /doctor [--json]".to_owned());
+        }
+        let report = self.host.doctor_report(args).await;
+        if self.shared.signal_triggered.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let Some(report) = report else {
+            self.errors
+                .write_line("/doctor is not available in non-interactive mode");
+            return Ok(2);
+        };
+        let (stdout, exit_code) = report?;
+        if self.mode == PrintOutputMode::Text {
+            self.io.write_raw(&stdout);
+        } else {
+            let mut result = panel_result(session.session_id(), stdout, self.shared.query_id());
+            if exit_code != 0 {
+                result.subtype = ResultSubtype::ErrorDuringExecution;
+            }
+            self.io.write_raw(&result.to_json_line());
+        }
+        Ok(exit_code)
+    }
+
     async fn try_headless_command(
         &self,
         session: &dyn PrintSession,
@@ -1306,6 +1332,12 @@ impl PrintRun {
         args: &str,
         interrupt: Option<&CancellationToken>,
     ) -> Option<Result<i32, String>> {
+        if metadata.headless_policy == HeadlessPolicy::Host {
+            return Some(self.try_doctor(session, args).await);
+        }
+        if self.mode == PrintOutputMode::Json {
+            return None;
+        }
         let name = metadata.name;
         if name == "work" {
             let workbench_enabled = session
@@ -1339,23 +1371,7 @@ impl PrintRun {
         let output = match metadata.headless_policy {
             HeadlessPolicy::Prompt => return None,
             HeadlessPolicy::Unsupported => return unavailable(),
-            HeadlessPolicy::Host => {
-                if !valid_doctor_headless_args(args) {
-                    return Some(Err("Usage: /doctor [--json]".to_owned()));
-                }
-                let report = self.host.doctor_report(args).await;
-                if self.shared.signal_triggered.load(Ordering::SeqCst) {
-                    return Some(Ok(0));
-                }
-                return match report {
-                    Some(Ok((stdout, exit_code))) => {
-                        self.io.write_raw(&stdout);
-                        Some(Ok(exit_code))
-                    }
-                    Some(Err(stderr)) => Some(Err(stderr)),
-                    None => unavailable(),
-                };
-            }
+            HeadlessPolicy::Host => unreachable!("host commands are handled before text commands"),
             HeadlessPolicy::Text if name == "work" => {
                 let session = session.agent_session();
                 if !session.settings_manager().get_workbench_settings().enabled {
@@ -1530,9 +1546,6 @@ impl PrintRun {
         last_message: Option<&mut LastMessageWriter>,
         interrupt: Option<&CancellationToken>,
     ) -> Option<Result<i32, String>> {
-        if self.mode == PrintOutputMode::Json {
-            return None;
-        }
         if let Some(slash) = text.trim().strip_prefix('/') {
             let (name, args) = slash
                 .split_once(char::is_whitespace)
@@ -1546,6 +1559,9 @@ impl PrintRun {
                 self.shared.clear_projection_failed();
                 return Some(exit);
             }
+        }
+        if self.mode == PrintOutputMode::Json {
+            return None;
         }
         if panel_commands::is_panel_command_text(text)
             && let Some(output) =

@@ -21,10 +21,5 @@ where
     F: Fn(PathBuf) -> Fut + 'static,
     Fut: Future<Output = Result<AgentSessionRuntime, String>> + 'static,
 {
-    DaemonServer::new(feed, config).with_local_http_lsp_and_spaces(
-        cwd,
-        session,
-        super::lsp_bridge::execute,
-        open_space,
-    )
+    DaemonServer::new(feed, config).with_local_http_lsp_and_spaces(cwd, session, open_space)
 }

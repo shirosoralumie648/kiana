@@ -8,9 +8,9 @@ use crate::subagent::IsolationMode;
 
 use super::project::{blocked, invalid};
 use super::roles::WorkerRole;
-use super::{ChangeRequest, PlanRevision, WorkActor, WorkPhase, WorkProject, WorkProjectError};
+use super::{ChangeRequest, PlanRevision, WorkActor, WorkProject, WorkProjectError};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkPackage {
     pub charter: RoleCharter,
     pub task: String,
@@ -75,12 +75,9 @@ impl WorkProject {
         }
         let request = self.prepare_request(actor, revision, &package)?;
         let charter = projected_charter(&request, &package)?;
-        let hold = self.hold_budget(package.max_budget_usd)?;
+        let hold = self.hold_budget(revision, &[package.max_budget_usd])?;
         let id = self.0.fleet.handoff(source, request).await?;
-        hold.commit(id);
-        let mut state = self.0.state.borrow_mut();
-        state.agent_charters.insert(id, charter);
-        state.phase = WorkPhase::Executing;
+        self.register_workers(revision, hold, &[id], vec![charter])?;
         Ok(id)
     }
 
@@ -105,6 +102,10 @@ impl WorkProject {
             let request: ChangeRequest = serde_json::from_value(report.clone())
                 .map_err(|error| invalid(format!("worker change request: {error}")))?;
             self.request_worker_change(id, request)?;
+        } else {
+            let mut state = self.0.state.borrow_mut();
+            state.budget.refresh(&self.0.fleet)?;
+            self.persist(&state)?;
         }
         Ok((snapshot, read))
     }
@@ -128,20 +129,27 @@ impl WorkProject {
             .zip(&packages)
             .map(|(request, package)| projected_charter(request, package))
             .collect::<Result<Vec<_>, WorkProjectError>>()?;
-        {
-            let mut state = self.0.state.borrow_mut();
-            state.budget.refresh(&self.0.fleet)?;
-            state.budget.ensure_available(&limits)?;
-        }
+        let hold = self.hold_budget(revision, &limits)?;
         // AF-S2 admits every member before launch. No Work-owned worker loop.
         let ids = self.0.fleet.spawn_many(requests).await?;
-        let mut state = self.0.state.borrow_mut();
-        for ((id, charter), limit) in ids.iter().copied().zip(charters).zip(limits) {
-            state.budget.register(id, limit);
-            state.agent_charters.insert(id, charter);
-        }
-        state.phase = WorkPhase::Executing;
+        self.register_workers(revision, hold, &ids, charters)?;
         Ok(ids)
+    }
+
+    fn register_workers(
+        &self,
+        revision: PlanRevision,
+        hold: super::budget::BudgetHold,
+        ids: &[AgentId],
+        charters: Vec<RoleCharter>,
+    ) -> Result<(), WorkProjectError> {
+        let mut active = ActiveFleetAgents::new(self.0.fleet.clone(), ids.to_vec());
+        hold.commit(ids.iter().copied().zip(charters))?;
+        if self.dispatch_revision()? != revision {
+            return Err(blocked("Work plan changed while admitting workers"));
+        }
+        active.ids.clear();
+        Ok(())
     }
 
     pub(super) fn prepare_request(

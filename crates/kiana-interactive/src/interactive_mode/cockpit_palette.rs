@@ -204,7 +204,10 @@ impl InteractiveMode {
             .map(|model| {
                 let reference = format!("{}/{}", model.provider, model.id);
                 Entry {
-                    action: Action::SelectModel(reference.clone()),
+                    action: Action::SelectModel {
+                        reference: reference.clone(),
+                        thinking: None,
+                    },
                     label: model.name,
                     detail: reference,
                 }
@@ -248,11 +251,15 @@ impl InteractiveMode {
     pub(in crate::interactive_mode) fn run_cockpit_action(&mut self, action: Action) {
         match action {
             Action::OpenModels | Action::OpenThemes => {}
-            Action::SelectModel(model) => {
+            Action::SelectModel {
+                reference,
+                thinking,
+            } => {
                 let mut mode = self.clone();
-                tokio::task::spawn_local(
-                    async move { mode.handle_model_command(Some(model)).await },
-                );
+                tokio::task::spawn_local(async move {
+                    mode.handle_model_with_effort(Some(reference), thinking)
+                        .await
+                });
             }
             Action::SelectTheme(theme) => self.handle_theme_command(&theme),
             Action::Command(command) => self.run_cockpit_command(command),

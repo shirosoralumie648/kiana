@@ -58,33 +58,19 @@ impl DaemonServer {
     }
 
     /// Enable IDE LSP routes on the host session's shared language-server pool.
-    /// The callback argument is retained for existing host callers.
-    pub fn with_local_http_and_lsp<F, Fut>(
-        self,
-        cwd: &Path,
-        session: AgentSession,
-        _execute: F,
-    ) -> io::Result<Self>
-    where
-        F: Fn(AgentSession, String, Value, PathBuf, CancellationToken) -> Fut + 'static,
-        Fut: Future<Output = Result<Value, &'static str>> + 'static,
-    {
+    pub fn with_local_http_and_lsp(self, cwd: &Path, session: AgentSession) -> io::Result<Self> {
         let lsp = LspBridge::new(&session);
         self.configure_local_http(cwd, session, Some(lsp), None)
     }
 
     /// Enable LSP and create agent sessions for newly selected trusted Spaces.
-    /// The callback argument is retained for existing host callers.
-    pub fn with_local_http_lsp_and_spaces<F, Fut, Open, Opening>(
+    pub fn with_local_http_lsp_and_spaces<Open, Opening>(
         self,
         cwd: &Path,
         session: AgentSession,
-        _execute: F,
         open: Open,
     ) -> io::Result<Self>
     where
-        F: Fn(AgentSession, String, Value, PathBuf, CancellationToken) -> Fut + 'static,
-        Fut: Future<Output = Result<Value, &'static str>> + 'static,
         Open: Fn(PathBuf) -> Opening + 'static,
         Opening: Future<Output = Result<AgentSessionRuntime, String>> + 'static,
     {

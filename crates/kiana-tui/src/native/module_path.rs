@@ -177,9 +177,7 @@ fn dedupe_preserving_order(items: Vec<PathBuf>) -> Vec<PathBuf> {
 /// 这是 `cfg!` 的编译期常量表达式，不读取运行期状态：Linux 上它只表示“x11 后端被编译进来”，
 /// 不代表当前 `DISPLAY` 可用（那是 [`crate::native::get_native_clipboard`] 的判断）。
 pub fn native_backend_compiled() -> bool {
-    cfg!(all(target_os = "linux", feature = "x11"))
-        || cfg!(all(target_os = "macos", feature = "darwin"))
-        || cfg!(all(target_os = "windows", feature = "win32"))
+    kiana_core::native::native_backend_compiled()
 }
 
 /// 未实现的后端统一返回 `Unavailable`（`undefined`），而不是伪造数据。

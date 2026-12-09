@@ -934,6 +934,13 @@ where
                     fact: mutation.fact,
                 })
             }
+            "approval.revoke_grant" => {
+                let mutation = self.domain.revoke_grant(&params(request)?, context).await?;
+                Ok(Mutation {
+                    result: value(mutation.result)?,
+                    fact: mutation.fact,
+                })
+            }
             "approval.decide_batch" => {
                 let batch: ApprovalDecideBatch = params(request)?;
                 if batch.items.is_empty() || batch.items.len() > 200 {

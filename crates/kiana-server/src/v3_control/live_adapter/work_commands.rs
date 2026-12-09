@@ -3,11 +3,8 @@
 use async_trait::async_trait;
 use kiana_session::{
     subagent::work_store::ReconciliationResolution,
-    work_d0::{
-        ConversationId,
-        control::{PlanDisposition, WorkControl, WorkControlChange},
-        ledger::{LedgerChange, LedgerRequest},
-    },
+    work_d0::control::{PlanDisposition, WorkControl, WorkControlChange},
+    work_engine::WorkEngineRecord,
 };
 use kiana_session_core::work_protocol::{
     commands::{WorkCommand, WorkCommandRequest, check_acceptance_key},
@@ -92,41 +89,20 @@ impl LiveAdapter {
         context: &RequestContext<'_>,
     ) -> ProtocolResult<LiveWork> {
         check_cancelled(context.cancellation)?;
-        let write = if let Some(current) = &work.current {
-            let ledger = Self::ledger(session).ok_or_else(|| wire_error(ErrorCode::NotFound))?;
-            ledger
-                .commit_async(
-                    current.revision,
-                    LedgerChange::ApplyControl {
-                        request: LedgerRequest {
-                            work_uid: current.work_uid.clone(),
-                            caller: ConversationId(session.session_id()),
-                            expected: current.revision,
-                        },
-                        change: Box::new(change),
-                    },
-                )
-                .await
-                .map(|_| None)
-        } else {
-            let legacy = work
-                .legacy
-                .as_ref()
-                .ok_or_else(|| wire_error(ErrorCode::NotFound))?;
-            session
-                .work_engine()
-                .apply_control(legacy, change)
-                .await
-                .map(Some)
+        let observed = WorkEngineRecord {
+            uid: WorkUid(work.uid.clone()),
+            current: work.current.take(),
+            legacy: work.legacy.take(),
         };
-        match write {
-            Ok(Some(header)) => {
-                work.legacy = Some(header);
+        match session
+            .work_engine()
+            .apply_control_record(&observed, change)
+            .await
+        {
+            Ok(record) => {
+                work.current = record.current;
+                work.legacy = record.legacy;
                 Ok(work)
-            }
-            Ok(None) => {
-                self.work(session, &work.uid, &CancellationToken::new())
-                    .await
             }
             Err(error) => {
                 let error = commit_error(error);

@@ -656,6 +656,23 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_explicit_mode(arg: &str, args: &[String], index: &mut usize, result: &mut Args) -> bool {
+    match option_value(arg.strip_prefix("--mode="), args, index) {
+        None => push_error(result, "--mode requires text, json, rpc, or acp"),
+        Some(mode) => match Mode::parse(mode) {
+            Some(parsed) => {
+                result.mode = Some(parsed);
+                return parsed != Mode::Acp;
+            }
+            None => push_error(
+                result,
+                format!("Invalid mode \"{mode}\". Valid values: text, json, rpc, acp"),
+            ),
+        },
+    }
+    false
+}
+
 /// `parseArgs(args)`（逐字规则见 spec/ca-cli.md §2.5.2）。
 ///
 /// # 输入与输出
@@ -683,6 +700,8 @@ fn split_list(value: &str) -> Vec<String> {
 pub fn parse_args(args: &[String]) -> Args {
     let mut result = Args::default();
     let mut used_plan_alias = false;
+    let mut acp_alias = false;
+    let mut saw_non_acp_mode = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -726,17 +745,10 @@ pub fn parse_args(args: &[String]) -> Args {
             }
         } else if arg == "--version" || arg == "-v" {
             result.version = true;
+        } else if arg == "--acp" {
+            acp_alias = true;
         } else if arg == "--mode" || arg.starts_with("--mode=") {
-            match option_value(arg.strip_prefix("--mode="), args, &mut i) {
-                None => push_error(&mut result, "--mode requires text, json, rpc, or acp"),
-                Some(mode) => match Mode::parse(mode) {
-                    Some(parsed) => result.mode = Some(parsed),
-                    None => push_error(
-                        &mut result,
-                        format!("Invalid mode \"{mode}\". Valid values: text, json, rpc, acp"),
-                    ),
-                },
-            }
+            saw_non_acp_mode |= parse_explicit_mode(arg, args, &mut i, &mut result);
         } else if arg == "--continue" || arg == "-c" {
             result.r#continue = true;
         } else if arg == "--resume" || arg == "-r" {
@@ -1244,34 +1256,19 @@ pub fn parse_args(args: &[String]) -> Args {
         }
     }
 
+    if acp_alias {
+        if saw_non_acp_mode {
+            push_error(
+                &mut result,
+                "--acp cannot be combined with a non-ACP --mode",
+            );
+        }
+        result.mode = Some(Mode::Acp);
+    }
     validate_api_key_flags(&mut result);
     validate_headless_combinations(&mut result);
     result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_stdin_policy_matrix() {
-        for (is_terminal, prompt_from_stdin, expected) in [
-            (false, false, None),
-            (
-                false,
-                true,
-                Some("--settings - cannot share stdin with the prompt"),
-            ),
-            (true, false, Some("cannot read --settings from a terminal")),
-            (true, true, Some("cannot read --settings from a terminal")),
-        ] {
-            assert_eq!(
-                settings_stdin_policy(is_terminal, prompt_from_stdin)
-                    .err()
-                    .map(|error| error.to_string())
-                    .as_deref(),
-                expected
-            );
-        }
-    }
-}
+mod tests;

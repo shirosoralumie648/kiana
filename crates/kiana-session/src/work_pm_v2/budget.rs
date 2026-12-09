@@ -1,5 +1,6 @@
 //! Aggregate Work budget reservations over shared Fleet execution.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::fleet::{AgentId, Fleet};
@@ -17,14 +18,18 @@ pub struct WorkBudgetStatus {
     pub warning: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct BudgetLedger {
     limit: f64,
     // Keep settled agents as well: their retained spend belongs to this Work.
+    #[serde(with = "super::snapshot::uuid_keys")]
     agents: BTreeMap<AgentId, Charge>,
+    #[serde(with = "super::snapshot::uuid_keys")]
     holds: BTreeMap<uuid::Uuid, Charge>,
     warning: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Charge {
     limit: f64,
     spent: f64,
@@ -32,6 +37,24 @@ struct Charge {
 }
 
 impl BudgetLedger {
+    pub(super) fn limit(&self) -> f64 {
+        self.limit
+    }
+
+    pub(super) fn update_limit(
+        &mut self,
+        limit: f64,
+        ceiling: Option<f64>,
+    ) -> Result<(), WorkProjectError> {
+        validate_amount(limit)?;
+        if ceiling.is_some_and(|ceiling| limit > ceiling) || self.exposure() > limit {
+            return Err(budget_error("budget is outside the Work's allowed limits"));
+        }
+        self.limit = limit;
+        self.warn();
+        Ok(())
+    }
+
     pub(super) fn new(limit: f64, ceiling: Option<f64>) -> Result<Self, WorkProjectError> {
         validate_amount(limit)?;
         if ceiling.is_some_and(|ceiling| limit > ceiling) {
@@ -48,7 +71,7 @@ impl BudgetLedger {
     pub(super) fn refresh(&mut self, fleet: &Fleet) -> Result<(), WorkProjectError> {
         for (&id, charge) in &mut self.agents {
             let snapshot = fleet.inspect(id)?;
-            charge.spent = snapshot.cost_usd;
+            charge.spent = charge.spent.max(snapshot.cost_usd);
             charge.active = !snapshot.status.is_terminal();
         }
         self.warn();
@@ -66,20 +89,7 @@ impl BudgetLedger {
         Ok(())
     }
 
-    pub(super) fn register(&mut self, id: AgentId, limit: f64) {
-        self.agents.insert(
-            id,
-            Charge {
-                limit,
-                spent: 0.0,
-                active: true,
-            },
-        );
-        self.warn();
-    }
-
-    fn hold(&mut self, limit: f64) -> Result<uuid::Uuid, WorkProjectError> {
-        self.ensure_available(&[limit])?;
+    fn hold(&mut self, limit: f64) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         self.holds.insert(
             id,
@@ -90,7 +100,7 @@ impl BudgetLedger {
             },
         );
         self.warn();
-        Ok(id)
+        id
     }
 
     pub(super) fn active_ids(&self) -> Vec<AgentId> {
@@ -143,40 +153,73 @@ impl WorkProject {
         Ok(state.budget.status())
     }
 
-    pub(super) fn hold_budget(&self, limit: f64) -> Result<BudgetHold, WorkProjectError> {
-        self.dispatch_revision()?;
+    pub(super) fn hold_budget(
+        &self,
+        revision: super::PlanRevision,
+        limits: &[f64],
+    ) -> Result<BudgetHold, WorkProjectError> {
+        if self.dispatch_revision()? != revision {
+            return Err(super::project::blocked("Work plan revision is stale"));
+        }
         let mut state = self.0.state.borrow_mut();
-        state.budget.refresh(&self.0.fleet)?;
+        let mut draft = state.clone();
+        draft.budget.refresh(&self.0.fleet)?;
+        draft.budget.ensure_available(limits)?;
+        let ids = limits
+            .iter()
+            .map(|&limit| draft.budget.hold(limit))
+            .collect();
+        self.persist(&draft)?;
+        *state = draft;
+        self.0.pending_dispatches.update(|count| count + 1);
         Ok(BudgetHold {
             project: self.clone(),
-            id: state.budget.hold(limit)?,
+            ids,
         })
     }
 }
 
 pub(super) struct BudgetHold {
     project: WorkProject,
-    id: uuid::Uuid,
+    ids: Vec<uuid::Uuid>,
 }
 
 impl BudgetHold {
-    pub(super) fn commit(self, id: AgentId) {
+    pub(super) fn commit(
+        mut self,
+        agents: impl IntoIterator<Item = (AgentId, crate::role_charter::RoleCharter)>,
+    ) -> Result<(), WorkProjectError> {
         let mut state = self.project.0.state.borrow_mut();
-        if let Some(hold) = state.budget.holds.remove(&self.id) {
-            state.budget.agents.insert(id, hold);
+        for (held, (agent, charter)) in self.ids.drain(..).zip(agents) {
+            let hold = state
+                .budget
+                .holds
+                .remove(&held)
+                .expect("budget hold is registered");
+            state.budget.agents.insert(agent, hold);
+            state.agent_charters.insert(agent, charter);
         }
+        if state.phase != super::WorkPhase::ChangeControl {
+            state.phase = super::WorkPhase::Executing;
+        }
+        self.project.persist(&state)
     }
 }
 
 impl Drop for BudgetHold {
     fn drop(&mut self) {
-        self.project
-            .0
-            .state
-            .borrow_mut()
-            .budget
-            .holds
-            .remove(&self.id);
+        self.project.0.pending_dispatches.update(|count| count - 1);
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut state = self.project.0.state.borrow_mut();
+        let mut draft = state.clone();
+        for id in &self.ids {
+            draft.budget.holds.remove(id);
+        }
+        if self.project.persist(&draft).is_ok() {
+            *state = draft;
+        }
     }
 }
 

@@ -35,7 +35,17 @@ impl AgentSession {
         on_chunk: Option<BashChunkCallback>,
         options: Option<ExecuteBashOptions>,
     ) -> Result<BashResult, AgentSessionError> {
-        let token = CancellationToken::new();
+        self.execute_bash_with_cancel(command, on_chunk, options, CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn execute_bash_with_cancel(
+        &self,
+        command: String,
+        on_chunk: Option<BashChunkCallback>,
+        options: Option<ExecuteBashOptions>,
+        token: CancellationToken,
+    ) -> Result<BashResult, AgentSessionError> {
         let bash_id = self.core.next_bash_id.fetch_add(1, Ordering::SeqCst);
         lock(&self.core.bash_abort).push((bash_id, token.clone()));
         // 任何返回路径（包括 future 被丢弃）都由 Drop 注销。

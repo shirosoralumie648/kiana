@@ -117,7 +117,7 @@ impl Core {
             &settings_manager,
             &settings,
             continuity_options,
-            continuity_disabled,
+            continuity_disabled || remote_tools.is_some(),
         );
         // I-02：先取会话文件 writer lease，再取 execution claim，最后才允许 canonical
         // 恢复修复。顺序不可交换：被拒绝的进程（另一个 writer/执行者）绝不能写合成
@@ -670,7 +670,16 @@ impl Core {
                         &branch,
                         active,
                     ),
-                    None => crate::work_context::unscoped_projection(&projection),
+                    None => crate::work_context::active_work_uid_from_entries(&branch).map_or_else(
+                        || crate::work_context::unscoped_projection(&projection),
+                        |uid| {
+                            crate::work_context::scope_projection_with_uid(
+                                &projection,
+                                &branch,
+                                uid,
+                            )
+                        },
+                    ),
                 }
             }
         };
@@ -696,25 +705,9 @@ impl Core {
             .cloned();
         if let Some(store) = store {
             snapshot.store_present = true;
-            match store.list_work_headers(&self.session_id()).await {
-                Ok(headers) => {
-                    snapshot.checkpoint_runs = headers
-                        .iter()
-                        .filter_map(|header| {
-                            Some((header.work_uid.clone(), header.tip_run()?.run_id.0.clone()))
-                        })
-                        .collect();
-                    snapshot.headers = headers
-                        .into_iter()
-                        .map(|header| crate::work_context::WorkScopeHeader {
-                            work_id: header.work_id,
-                            work_uid: header.work_uid,
-                            owner_conversation_id: header.owner_conversation_id,
-                            detached: header.detached,
-                            created_by: header.created_by,
-                        })
-                        .collect();
-                }
+            let session_id = self.session_id();
+            match crate::work_engine::records::read_records(&store, &session_id).await {
+                Ok(records) => snapshot.add_records(records),
                 Err(error) => snapshot.ledger_error = Some(error.to_string()),
             }
         }
@@ -733,7 +726,8 @@ impl Core {
     ) -> Result<crate::work_context::ScopedProjection, crate::work_context::ContextScopeError> {
         let snapshot = lock(&self.work_scope).clone();
         let branch = self.branch();
-        let (active, legacy_enabled) = crate::work_context::scope_focus(branch.iter().rev());
+        let (active, active_uid, legacy_enabled) =
+            crate::work_context::scope_focus(branch.iter().rev());
         let focus_history = crate::work_context::has_focus_history(&branch);
         let work_enabled = focus_history
             || snapshot
@@ -754,7 +748,13 @@ impl Core {
             focus_history,
             work_enabled,
         };
-        crate::work_context::resolve_scope(projection, &branch, &input)
+        crate::work_context::resolve_scope_with_current(
+            projection,
+            &branch,
+            &input,
+            active_uid,
+            &snapshot.current_works,
+        )
     }
 
     pub(super) fn bind_work_checkpoint(

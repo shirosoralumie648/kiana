@@ -126,6 +126,18 @@ impl InteractiveMode {
     pub(in crate::interactive_mode) fn bind_cockpit_shortcuts(&self) {
         let weak = self.downgrade();
         self.inner
+            .borrow()
+            .renderer
+            .borrow_mut()
+            .set_viewport_shortcut_deferral(Rc::new(move || {
+                weak.upgrade().is_some_and(|inner| {
+                    let mode = InteractiveMode { inner };
+                    mode.inner.borrow().active_selector_token.is_some()
+                        || mode.cockpit_inspector_focused()
+                })
+            }));
+        let weak = self.downgrade();
+        self.inner
             .borrow_mut()
             .ui
             .add_input_listener(Box::new(move |data| {

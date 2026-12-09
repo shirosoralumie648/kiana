@@ -12,21 +12,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiana_session::agent_session::AgentSession;
 use kiana_session::approval_broker::{ApprovalStatus, fold_approvals};
-use kiana_session::subagent::WorkId;
 use kiana_session::subagent::work::WorkTerminal;
 use kiana_session::subagent::work_store::{
     WorkHeader as StoredHeader, WorkLifecycle as StoredLifecycle,
 };
 use kiana_session::work_d0::WorkUid;
-use kiana_session::work_d0::ledger::{
-    DurableWorkLedgerV3, RunTerminalOutcome, WorkLedgerV3, WorkLifecycleV3,
-};
+use kiana_session::work_d0::ledger::{RunTerminalOutcome, WorkLedgerV3, WorkLifecycleV3};
+use kiana_session::work_engine::WorkEngineRecord;
 use kiana_session_core::session_manager::SessionEntry;
 use kiana_session_core::work_protocol::SCHEMA_VERSION;
 use kiana_session_core::work_protocol::foreground::{
     AcceptanceView, AttentionSummary, BudgetSummary, FocusCandidate, FocusResolution, FocusSlot,
-    ForegroundSnapshot, GateOutcome, InboxCounts, ReceiptStatus, RunState, RunTerminal,
-    TerminalOutcome, Verdict, WorkForegroundView, WorkLifecycle,
+    ForegroundSnapshot, GateOutcome, InboxCounts, RunState, RunTerminal, TerminalOutcome, Verdict,
+    WorkForegroundView, WorkLifecycle,
 };
 use kiana_session_core::work_protocol::partitions::{InboxItem, InboxKind};
 use kiana_session_core::work_protocol::sanitize::message_key;
@@ -38,6 +36,7 @@ use crate::workbench::core::layout::{WorkbenchBoard, WorkbenchTab};
 use crate::workbench::core::store::{SharedWorkbenchStore, WorkbenchStore};
 
 mod overlay;
+mod receipts;
 
 use self::overlay::WorkbenchOverlay;
 use super::{InteractiveMode, SharedComponent};
@@ -99,8 +98,7 @@ impl WorkbenchLens {
 
 #[derive(Clone, Debug)]
 pub(crate) struct WorkCandidateRef {
-    pub(crate) work_id: Option<WorkId>,
-    pub(crate) work_uid: String,
+    pub(crate) work_uid: WorkUid,
     pub(crate) label: String,
 }
 
@@ -325,12 +323,15 @@ impl InteractiveMode {
 
     /// Switches active Work focus to the `index`-th candidate (`Alt+1..Alt+9`).
     pub(crate) async fn focus_work_candidate(&mut self, index: usize) {
-        let settings = self.settings_manager().get_workbench_settings();
-        if settings.readonly {
-            self.show_warning("Workbench is read-only; focus change blocked.");
+        let session = self.session();
+        self.refresh_workbench_now().await;
+        if session.session_id() != self.session().session_id() {
             return;
         }
-        self.refresh_workbench_now().await;
+        if self.settings_manager().get_workbench_settings().readonly {
+            self.show_warning("Workbench is read-only. Work focus change blocked.");
+            return;
+        }
         let candidate = self
             .inner
             .borrow()
@@ -342,15 +343,8 @@ impl InteractiveMode {
             self.show_warning(&format!("No Work candidate in slot {}", index + 1));
             return;
         };
-        let Some(work_id) = candidate.work_id else {
-            self.show_warning(&format!(
-                "Work {} cannot be focused without a local numeric WorkId.",
-                candidate.work_uid
-            ));
-            return;
-        };
-        if let Err(error) = self.session().work_engine().focus(work_id).await {
-            self.show_warning(&error.to_string());
+        if let Err(error) = session.work_engine().focus_uid(&candidate.work_uid).await {
+            self.show_warning(&sanitize_single_line(&error.to_string()));
             return;
         }
         self.refresh_workbench_now().await;
@@ -540,7 +534,7 @@ async fn project_live_session(
     let pending_count = u32::try_from(pending_approvals.len()).unwrap_or(u32::MAX);
     let inbox = InboxView::from_rows(inbox_rows);
 
-    let Some(store) = session.durable_work_store() else {
+    if session.durable_work_store().is_none() {
         return ProjectedWorkbench {
             snapshot: ForegroundSnapshot {
                 schema_version: SCHEMA_VERSION,
@@ -566,68 +560,47 @@ async fn project_live_session(
                     .into(),
             ],
         };
-    };
+    }
 
-    let ledger = DurableWorkLedgerV3::new(store.root(), &session_id);
-    let snapshot = ledger.snapshot().await;
-    let headers = store.list_work_headers(&session_id).await;
-    let incomplete = snapshot.is_err() || headers.is_err();
-    let mut v3_works = snapshot
-        .ok()
-        .flatten()
-        .map(|snap| snap.works)
-        .unwrap_or_default();
-    let legacy_works = headers.unwrap_or_default();
-    let active_work_id = session.active_work();
+    let engine = session.work_engine();
+    let records = engine.list_records().await;
+    let active_uid = engine.active_work_uid().await;
+    let incomplete = records.is_err() || active_uid.is_err();
+    let records = records.unwrap_or_default();
+    let active_uid = active_uid.unwrap_or_default();
 
     let mut work_views = Vec::new();
     let mut candidates = Vec::new();
     let mut candidate_refs = Vec::new();
     let mut timelines = HashMap::new();
-    let mut active_uid: Option<String> = None;
-
-    for header in &legacy_works {
-        let v3 = v3_works.remove(&WorkUid(header.work_uid.clone()));
-        let pending = pending_by_work.get(&header.work_uid).copied().unwrap_or(0);
-        if active_work_id == Some(header.work_id) {
-            active_uid = Some(header.work_uid.clone());
-        }
-        let view = project_work_view(Some(header), v3.as_ref(), &entries, pending);
-        let reference =
-            sanitize_single_line(&format!("#{} {}", header.work_id.0, header.objective));
+    for record in &records {
+        let work_uid = &record.uid;
+        let pending = pending_by_work.get(&work_uid.0).copied().unwrap_or(0);
+        let view = project_work_view(
+            record.legacy.as_ref(),
+            record.current.as_ref(),
+            &entries,
+            pending,
+        );
+        let reference = format_work_reference(record);
         candidates.push(FocusCandidate {
-            work_uid: header.work_uid.clone(),
+            work_uid: work_uid.0.clone(),
             reference: reference.clone(),
         });
         candidate_refs.push(WorkCandidateRef {
-            work_id: Some(header.work_id),
-            work_uid: header.work_uid.clone(),
+            work_uid: work_uid.clone(),
             label: reference,
         });
-        let run_lines = build_work_timeline(header);
-        timelines.insert(header.work_uid.clone(), run_lines);
+        timelines.insert(work_uid.0.clone(), build_work_timeline(record));
         work_views.push(view);
     }
 
-    for (uid, v3) in v3_works {
-        let pending = pending_by_work.get(&uid.0).copied().unwrap_or(0);
-        let view = project_work_view(None, Some(&v3), &entries, pending);
-        let reference = sanitize_single_line(&uid.0);
-        candidates.push(FocusCandidate {
-            work_uid: uid.0.clone(),
-            reference: reference.clone(),
-        });
-        candidate_refs.push(WorkCandidateRef {
-            work_id: None,
-            work_uid: uid.0.clone(),
-            label: reference,
-        });
-        work_views.push(view);
-    }
-
-    let focus = if let Some(work_uid) = active_uid {
+    let focused = active_uid
+        .as_ref()
+        .and_then(|uid| records.iter().find(|work| &work.uid == uid));
+    let focus = if let Some(record) = focused {
         FocusResolution::Applied(FocusSlot {
-            work_uid,
+            work_uid: record.uid.0.clone(),
             focus_epoch: 1,
             owner_client_id: "tui-local".into(),
             lease_expires_at_ms: now_ms.saturating_add(60_000),
@@ -638,10 +611,12 @@ async fn project_live_session(
         FocusResolution::None
     };
 
-    let focused_header = active_work_id
-        .and_then(|id| legacy_works.iter().find(|h| h.work_id == id))
-        .or_else(|| legacy_works.first());
-    let drawer = build_lens_drawer(lens, focused_header, &approvals, &entries);
+    let drawer = build_lens_drawer(
+        lens,
+        focused.or_else(|| records.first()),
+        &approvals,
+        &entries,
+    );
 
     ProjectedWorkbench {
         snapshot: ForegroundSnapshot {
@@ -663,6 +638,62 @@ async fn project_live_session(
         timelines,
         drawer,
     }
+}
+
+fn format_work_reference(record: &WorkEngineRecord) -> String {
+    let objective = work_objective(record);
+    let mut label = record.legacy.as_ref().map_or_else(
+        || record.uid.0.clone(),
+        |header| format!("#{}", header.work_id.0),
+    );
+    if let Some(objective) = objective {
+        label.push(' ');
+        label.push_str(objective);
+    }
+    sanitize_single_line(&label)
+}
+
+fn work_objective(record: &WorkEngineRecord) -> Option<&str> {
+    record
+        .current
+        .as_ref()
+        .and_then(|work| work.control.objective.as_deref())
+        .or_else(|| {
+            record
+                .legacy
+                .as_ref()
+                .map(|legacy| legacy.objective.as_str())
+        })
+}
+
+pub(super) async fn focused_work_handoff(session: &AgentSession) -> Result<String, String> {
+    let engine = session.work_engine();
+    let Some(uid) = engine
+        .active_work_uid()
+        .await
+        .map_err(|error| sanitize_single_line(&error.to_string()))?
+    else {
+        return Ok("No focused Work for handoff.".into());
+    };
+    let record = engine
+        .status_uid(&uid)
+        .await
+        .map_err(|error| sanitize_single_line(&error.to_string()))?;
+    let mut lines = vec![format!("Work handoff · {}", format_work_reference(&record))];
+    let (legacy, current) = (record.legacy.as_ref(), record.current.as_ref());
+    let lifecycle = project_lifecycle(legacy, current);
+    lines.push(format!("State · {}", lifecycle.as_str()));
+    if let Some(outcome) = project_terminal(legacy, current) {
+        lines.push(format!("Run outcome · {}", outcome.as_str()));
+    }
+    if let Some(legacy) = legacy {
+        lines.extend(
+            legacy.acceptance_criteria.iter().map(|criterion| {
+                sanitize_single_line(&format!("Acceptance criterion · {criterion}"))
+            }),
+        );
+    }
+    Ok(lines.join("\n"))
 }
 
 fn project_work_view(
@@ -707,24 +738,7 @@ fn project_work_view(
                 .filter(|_| state == RunState::Terminal)
                 .map(Into::into),
         },
-        last_receipt_status: legacy.and_then(|header| {
-            header
-                .runs
-                .values()
-                .filter_map(|run| Some((run.run_seq, run.terminal_result()?)))
-                .max_by_key(|(seq, _)| *seq)
-                .map(|(_, result)| {
-                    match result.terminal {
-                        WorkTerminal::Success { .. } => ReceiptStatus::Completed,
-                        WorkTerminal::Failed { .. } | WorkTerminal::TimedOut { .. } => {
-                            ReceiptStatus::Failed
-                        }
-                        WorkTerminal::Cancelled { .. } => ReceiptStatus::Cancelled,
-                        _ => ReceiptStatus::Interrupted,
-                    }
-                    .into()
-                })
-        }),
+        last_receipt_status: receipts::latest_receipt_status(legacy, v3),
         acceptance,
         budget_summary: BudgetSummary {
             used_micro_usd,
@@ -865,7 +879,13 @@ fn project_acceptance(
     view
 }
 
-fn build_work_timeline(header: &StoredHeader) -> Vec<String> {
+fn build_work_timeline(record: &WorkEngineRecord) -> Vec<String> {
+    let Some(header) = record.legacy.as_ref() else {
+        return work_objective(record)
+            .map(|objective| sanitize_single_line(&format!("Objective · {objective}")))
+            .into_iter()
+            .collect();
+    };
     let mut lines = vec![sanitize_single_line(&format!(
         "Objective · {}",
         header.objective
@@ -895,11 +915,12 @@ fn build_work_timeline(header: &StoredHeader) -> Vec<String> {
 
 fn build_lens_drawer(
     lens: WorkbenchLens,
-    header: Option<&StoredHeader>,
+    record: Option<&WorkEngineRecord>,
     approvals: &[kiana_session::approval_broker::ApprovalView],
     entries: &[SessionEntry],
 ) -> Vec<String> {
     let mut lines = vec![format!("Lens · {}", lens.title())];
+    let header = record.and_then(|record| record.legacy.as_ref());
     match lens {
         WorkbenchLens::Approvals => {
             if approvals.is_empty() {
@@ -934,49 +955,8 @@ fn build_lens_drawer(
                 lines.push("No focused Work for budget summary.".into());
             }
         }
-        WorkbenchLens::Evidence => {
-            if let Some(header) = header {
-                let mut count = 0usize;
-                for (run_id, run) in &header.runs {
-                    if let Some(res) = run.terminal_result() {
-                        for item in &res.evidence {
-                            count += 1;
-                            lines.push(sanitize_single_line(&format!(
-                                "{run_id}#{} · {} · {}",
-                                item.seq,
-                                item.tool,
-                                digest_prefix(&item.output_sha256)
-                            )));
-                        }
-                    }
-                }
-                if count == 0 {
-                    lines.push("No tool evidence recorded for this Work.".into());
-                }
-            } else {
-                lines.push("Select a Work to inspect evidence.".into());
-            }
-        }
-        WorkbenchLens::Receipts => {
-            if let Some(header) = header {
-                if header.runs.is_empty() {
-                    lines.push("No run receipts recorded yet.".into());
-                } else {
-                    for (run_id, run) in &header.runs {
-                        let summary = run
-                            .terminal_result()
-                            .map(|res| format!("{} evidence", res.evidence.len()))
-                            .unwrap_or_else(|| "in progress".into());
-                        lines.push(sanitize_single_line(&format!(
-                            "Run #{} ({run_id}) · {summary}",
-                            run.run_seq
-                        )));
-                    }
-                }
-            } else {
-                lines.push("Select a Work to inspect receipts.".into());
-            }
-        }
+        WorkbenchLens::Evidence => lines.extend(receipts::evidence_lines(record)),
+        WorkbenchLens::Receipts => lines.extend(receipts::receipt_lines(record)),
         WorkbenchLens::Decisions => {
             let verifications: Vec<_> = entries
                 .iter()
@@ -1012,24 +992,25 @@ fn build_lens_drawer(
         }
         WorkbenchLens::Memory => {
             lines.push("Memory candidates are managed via /work memory & /memory.".into());
-            if let Some(header) = header {
-                lines.push(sanitize_single_line(&format!(
-                    "Focused Work · #{} {}",
-                    header.work_id.0, header.objective
-                )));
+            if let Some(record) = record {
+                lines.push(format!("Focused Work · {}", format_work_reference(record)));
             }
         }
         WorkbenchLens::Board | WorkbenchLens::Inbox => {
-            if let Some(header) = header {
-                lines.push(sanitize_single_line(&format!(
-                    "Work #{} · {:?}",
-                    header.work_id.0, header.state
-                )));
-                lines.push(sanitize_single_line(&format!(
-                    "Objective · {}",
-                    header.objective
-                )));
-                for criterion in &header.acceptance_criteria {
+            if let Some(record) = record {
+                let id = header.map_or_else(
+                    || record.uid.0.clone(),
+                    |header| format!("#{}", header.work_id.0),
+                );
+                let lifecycle = project_lifecycle(header, record.current.as_ref());
+                lines.push(sanitize_single_line(&format!("Work {id} · {lifecycle:?}")));
+                if let Some(objective) = work_objective(record) {
+                    lines.push(sanitize_single_line(&format!("Objective · {objective}")));
+                }
+                for criterion in header
+                    .into_iter()
+                    .flat_map(|work| &work.acceptance_criteria)
+                {
                     lines.push(sanitize_single_line(&format!("Accept · {criterion}")));
                 }
             } else {
@@ -1044,10 +1025,6 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-fn digest_prefix(value: &str) -> String {
-    value.chars().take(12).collect()
 }
 
 #[cfg(test)]

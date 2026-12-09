@@ -26,6 +26,7 @@ impl TuiAltScreen {
     ///
     /// 因此，只有走定时器分支时才应把本方法当作"推进定时器"的入口，而不是纯查询。
     pub fn render_decision(&mut self) -> RenderDecision {
+        self.poll_clipboard_copy();
         let decision = self.base.frame_decision();
         if !matches!(decision, RenderDecision::Idle) {
             return self.base.with_paste_wakeup(decision);
@@ -39,6 +40,9 @@ impl TuiAltScreen {
             merge(deadline);
         }
         if let Some(deadline) = self.selection_auto_scroll_deadline() {
+            merge(deadline);
+        }
+        if let Some(deadline) = self.clipboard_poll_deadline(now) {
             merge(deadline);
         }
         for scroll_view in self.layout_scroll_views() {
@@ -59,17 +63,6 @@ impl TuiAltScreen {
             None => RenderDecision::Idle,
         };
         self.base.with_paste_wakeup(decision)
-    }
-
-    /// 选择自动滚动的下一个 tick 时刻（TS `setInterval(() => this.autoScrollSelection(), 50)`）。
-    fn selection_auto_scroll_deadline(&self) -> Option<Instant> {
-        let state = self.state.borrow();
-        if state.selection_auto_scroll_direction == 0 {
-            return None;
-        }
-        state
-            .selection_auto_scroll_last_tick
-            .map(|last| last + Duration::from_millis(AUTO_SCROLL_INTERVAL_MS))
     }
 
     /// 当前布局树里的全部滚动视图（按出现顺序去重）。

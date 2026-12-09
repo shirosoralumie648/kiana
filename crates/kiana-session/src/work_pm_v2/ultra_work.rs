@@ -82,7 +82,7 @@ impl WorkProject {
             return Err(invalid("cross-check requires a read-only reviewer role"));
         }
         self.prepare_request(WorkActor::MasterPm, revision, &reviewer)?;
-        let followup = self.hold_budget(reviewer.max_budget_usd)?;
+        let followup = self.hold_budget(revision, &[reviewer.max_budget_usd])?;
         let packages = alternatives
             .iter()
             .map(|alternative| {

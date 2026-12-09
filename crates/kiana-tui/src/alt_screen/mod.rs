@@ -221,7 +221,7 @@ pub struct TuiAltScreen {
     open_url: Option<OpenUrlFn>,
     on_right_click_paste: Option<RightClickPasteFn>,
     copy_on_select: bool,
-    copy_selection: Option<CopySelectionFn>,
+    input_controls: Box<input::InputControls>,
     /// 测试钩子：覆盖 `process.platform`（TS 测试用 `Object.defineProperty` 改平台）。
     platform_override: Option<String>,
 }
@@ -333,7 +333,7 @@ impl TuiAltScreen {
             open_url: options.open_url,
             on_right_click_paste: options.on_right_click_paste,
             copy_on_select,
-            copy_selection: options.copy_selection,
+            input_controls: Box::new(input::InputControls::new(options.copy_selection)),
             platform_override: None,
         }
     }

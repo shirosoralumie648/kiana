@@ -100,21 +100,57 @@ fn standing_approval_matches_only_the_same_scope_until_the_original_deadline() {
         decision_entry("e2", "a", "approved_always", 20),
     ];
     assert_eq!(
-        standing_grant::find(&entries, &matching, 30),
+        standing_grant::find(&entries, &entries, &matching, 30),
         Some(("a".into(), 100))
     );
-    assert_eq!(standing_grant::find(&entries, &matching, 100), None);
+    assert_eq!(
+        standing_grant::find(&entries, &entries, &matching, 100),
+        None
+    );
     assert_eq!(
         standing_grant::find(
             &[request, decision_entry("e2", "a", "approved", 20)],
+            &entries,
             &matching,
             30
         ),
         None
     );
     matching.run_id = "run-2".into();
-    assert_eq!(standing_grant::find(&entries, &matching, 30), None);
+    assert_eq!(
+        standing_grant::find(&entries, &entries, &matching, 30),
+        None
+    );
     matching.run_id = "run-1".into();
     matching.args_digest = "different".into();
-    assert_eq!(standing_grant::find(&entries, &matching, 30), None);
+    assert_eq!(
+        standing_grant::find(&entries, &entries, &matching, 30),
+        None
+    );
+}
+
+#[test]
+fn standing_approval_cannot_be_reused_after_another_branch_revokes_it() {
+    let request = request_entry("e1", "original", 100);
+    let mut later = parse_request(&request).unwrap();
+    later.approval_id = "later".into();
+    let mut auto = decision_entry("e3", "later", "approved", 23);
+    if let SessionEntry::Custom(entry) = &mut auto {
+        entry.data.as_mut().unwrap()["decidedBy"] = serde_json::json!("standing-grant:original");
+    }
+    let branch = vec![
+        request,
+        decision_entry("e2", "original", "approved_always", 20),
+        auto,
+    ];
+    let revocation = serde_json::from_value(serde_json::json!({
+        "type": "custom", "customType": APPROVAL_GRANT_REVOKED_CUSTOM_TYPE, "id": "e4",
+        "data": {"grantId": "original", "effectiveAtMs": 25}
+    }))
+    .unwrap();
+    let mut entries = branch.clone();
+    entries.push(revocation);
+    assert_eq!(standing_grant::find(&branch, &entries, &later, 30), None);
+    assert!(grant_revoked_for_dispatch(&branch, &entries, "later"));
+    assert!(!grant_revoked_for_dispatch(&branch, &entries, "original"));
 }

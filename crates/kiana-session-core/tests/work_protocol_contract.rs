@@ -449,6 +449,7 @@ fn assert_rust_shape(name: &str, value: &Value) {
         ApprovalDecide => ApprovalDecide,
         ApprovalDecideBatch => ApprovalDecideBatch,
         ApprovalDecided => ApprovalDecided,
+        ApprovalGrantRevoked => ApprovalGrantRevoked,
         ApprovalRequest => ApprovalRequest,
         ApprovalRevokeGrant => ApprovalRevokeGrant,
         AttentionAnswered => AttentionAnswered,

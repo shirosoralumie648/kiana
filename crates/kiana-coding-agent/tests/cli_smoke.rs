@@ -118,6 +118,55 @@ fn print_mode_work_command_reports_state_without_a_model_request() {
 }
 
 #[test]
+fn headless_doctor_dispatches_to_the_diagnostic_hook() {
+    let root = create_workspace();
+    let binary = env!("CARGO_BIN_EXE_kiana");
+    for args in [
+        &["--mode", "json", "/doctor --json --offline"][..],
+        &[
+            "-p",
+            "--model",
+            "openai/gpt-4o-mini",
+            "/doctor --json --offline",
+        ][..],
+    ] {
+        let result = run_cli(binary, args, &root, &[], "doctor-hook");
+        let stdout = result.stdout_text();
+        let report =
+            kiana_json::parse(stdout.lines().last().unwrap_or_default()).unwrap_or_else(|error| {
+                panic!(
+                    "{error}; exit={}, stdout={}, stderr={}",
+                    result.code,
+                    result.stdout_text(),
+                    result.stderr_text()
+                );
+            });
+        let report = match report["result"].as_str() {
+            Some(doctor_result) => {
+                assert_eq!(report["type"], "result");
+                assert_eq!(report["num_turns"], 0);
+                kiana_json::parse(doctor_result.trim()).unwrap()
+            }
+            None => report,
+        };
+        assert!(report["checks"].is_array(), "{report}");
+    }
+
+    let human = run_cli(
+        binary,
+        &["-p", "--model", "openai/gpt-4o-mini", "/doctor"],
+        &root,
+        &[],
+        "doctor-human",
+    );
+    assert!(
+        human.stdout_text().starts_with("Kiana doctor (read-only)"),
+        "{}",
+        human.stderr_text()
+    );
+}
+
+#[test]
 fn version_prints_the_release_and_exits_zero() {
     let root = create_workspace();
     let result = run_cli(
@@ -509,14 +558,7 @@ async fn acp_stdio_negotiates_and_creates_fresh_workspace_sessions() {
     fs::create_dir(&agent_dir).unwrap();
     fs::create_dir(&workspace).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_kiana"))
-        .args([
-            "--mode",
-            "acp",
-            "--offline",
-            "--no-config",
-            "--no-mcp",
-            "-ne",
-        ])
+        .args(["--acp", "--offline", "--no-config", "--no-mcp", "-ne"])
         .current_dir(root.path())
         .env_clear()
         .env("HOME", root.path())

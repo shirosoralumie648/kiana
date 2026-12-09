@@ -382,6 +382,7 @@ struct WorkScopeSnapshot {
     store_present: bool,
     ledger_error: Option<String>,
     headers: Vec<crate::work_context::WorkScopeHeader>,
+    current_works: Vec<crate::work_d0::ledger::WorkLedgerV3>,
     checkpoint_runs: HashMap<String, String>,
 }
 

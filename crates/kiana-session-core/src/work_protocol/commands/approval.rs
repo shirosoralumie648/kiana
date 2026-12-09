@@ -199,6 +199,13 @@ pub struct GrantRevoked {
     pub effective_at_ms: u64,
 }
 
+/// Fact identifying the standing grant revoked by an approval command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalGrantRevoked {
+    pub grant_id: String,
+    pub effective_at_ms: u64,
+}
+
 /// Tracks pending approval state, expiration, and single decision application.
 #[derive(Debug)]
 pub struct ApprovalGate {

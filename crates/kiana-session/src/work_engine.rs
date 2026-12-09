@@ -2,7 +2,9 @@
 
 mod charters;
 pub(crate) mod control;
-mod storage;
+mod read_projection;
+pub(crate) mod records;
+pub(crate) mod storage;
 mod workflows;
 
 use std::cell::RefCell;
@@ -19,11 +21,17 @@ use crate::fleet::{AgentId, Fleet, FleetAuthority, FleetError, SpawnRequest, Wea
 use crate::subagent::result::sha256_hex;
 use crate::subagent::work_store::{DurableWorkStore, WorkHeader};
 use crate::subagent::{WorkAcceptanceDecision, WorkId, WorkRecord, WorkStoreError};
-use crate::work_context::{ACTIVE_WORK_CUSTOM_TYPE, focus_marker_data};
+use crate::work_context::{
+    ACTIVE_WORK_CUSTOM_TYPE, active_work_uid_from_entries, focus_marker_data,
+};
+use crate::work_d0::{CommitError, WorkUid};
 use crate::work_pm_v2::{WorkProjectError, host_authority::session_authority};
 use crate::workflow::WorkflowError;
 
 pub use charters::WorkCharter;
+pub use control::WorkRuntime;
+pub use read_projection::project_record_receipts;
+pub use records::WorkEngineRecord;
 
 thread_local! {
     static FLEETS: RefCell<BTreeMap<(PathBuf, String), WeakFleet>> = RefCell::default();
@@ -47,6 +55,8 @@ pub enum WorkEngineError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Store(#[from] WorkStoreError),
+    #[error(transparent)]
+    Commit(#[from] CommitError),
     #[error(transparent)]
     Fleet(#[from] FleetError),
     #[error(transparent)]
@@ -162,36 +172,63 @@ impl WorkEngine {
         self.session.active_work()
     }
 
+    pub async fn active_work_uid(&self) -> Result<Option<WorkUid>, WorkEngineError> {
+        let entries = self.session.session_manager().get_branch(None);
+        if let Some(uid) = active_work_uid_from_entries(&entries) {
+            return Ok(Some(WorkUid(uid.into())));
+        }
+        let Some(id) = crate::work_context::active_work_from_entries(&entries) else {
+            return Ok(None);
+        };
+        Ok(Some(self.status_id(id).await?.uid))
+    }
+
     pub async fn focus(&self, work_id: WorkId) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let session_id = self.session.session_id();
-        let header = self
-            .ledger()?
-            .load_work(&session_id, work_id)
-            .await?
-            .ok_or(WorkEngineError::WorkNotFound(work_id))?;
-        if header.reference_only || header.detached || header.owner_conversation_id != session_id {
+        self.focus_record(self.status_id(work_id).await?, &session_id)
+    }
+
+    pub async fn focus_uid(&self, uid: &WorkUid) -> Result<(), WorkEngineError> {
+        self.ensure_execution()?;
+        let session_id = self.session.session_id();
+        let record = self.status_uid(uid).await?;
+        self.focus_record(record, &session_id)
+    }
+
+    fn focus_record(
+        &self,
+        record: WorkEngineRecord,
+        session_id: &str,
+    ) -> Result<(), WorkEngineError> {
+        self.ensure_execution()?;
+        if !record.is_writable_by(session_id) {
             return Err(WorkEngineError::Refused(format!(
                 "Work {} is read-only in this session.",
-                work_id.0
+                record.uid
             )));
         }
-        self.write_focus(&session_id, Some(work_id))
+        let work_id = record.legacy.as_ref().map(|header| header.work_id);
+        self.write_focus(session_id, work_id, Some(&record.uid))
     }
 
     pub fn unfocus(&self) -> Result<(), WorkEngineError> {
         self.ensure_execution()?;
         let session_id = self.session.session_id();
-        if self.active_work().is_none() {
+        let entries = self.session.session_manager().get_branch(None);
+        if active_work_uid_from_entries(&entries).is_none()
+            && crate::work_context::active_work_from_entries(&entries).is_none()
+        {
             return Ok(());
         }
-        self.write_focus(&session_id, None)
+        self.write_focus(&session_id, None, None)
     }
 
     fn write_focus(
         &self,
         session_id: &str,
         work_id: Option<WorkId>,
+        uid: Option<&WorkUid>,
     ) -> Result<(), WorkEngineError> {
         if self.session.is_streaming() || self.session.is_compacting() {
             return Err(WorkEngineError::State(
@@ -200,6 +237,9 @@ impl WorkEngine {
         }
         let mut data = focus_marker_data(work_id);
         data["engineFocus"] = json!(true);
+        if let Some(uid) = uid {
+            data["workUid"] = json!(uid);
+        }
         self.session
             .append_work_control(session_id, ACTIVE_WORK_CUSTOM_TYPE, data)
             .map_err(WorkEngineError::State)
@@ -216,14 +256,16 @@ impl WorkEngine {
     /// The native Fleet and its workspace lease. Retain the handle while using the fleet.
     pub fn fleet(&self) -> Result<Fleet, FleetError> {
         let storage = self.storage()?;
-        let key = (storage.clone(), self.session.session_id());
+        let session_id = self.session.session_id();
+        let durable_id = sha256_hex(session_id.as_bytes());
+        let key = (storage.clone(), durable_id.clone());
         FLEETS.with_borrow_mut(|fleets| {
             fleets.retain(|_, fleet| fleet.upgrade().is_some());
             if let Some(fleet) = fleets.get(&key).and_then(WeakFleet::upgrade) {
                 return Ok(fleet);
             }
             let fleet = self.session.work_fleet(self.authority());
-            fleet.attach_durable(&storage, "local")?;
+            fleet.attach_durable(&storage, &durable_id)?;
             fleets.insert(key, fleet.downgrade());
             Ok(fleet)
         })

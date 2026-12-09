@@ -200,9 +200,11 @@ impl AgentSession {
 }
 
 impl Core {
-    pub(super) fn work_focus_state(&self) -> (Option<crate::subagent::WorkId>, bool) {
+    pub(super) fn work_focus_state(&self) -> (bool, bool) {
         self.with_session(|manager| {
-            crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager))
+            let (work_id, uid, legacy) =
+                crate::work_context::scope_focus(crate::work_context::work_branch_rev(manager));
+            (work_id.is_some() || uid.is_some(), legacy)
         })
     }
 
@@ -218,8 +220,8 @@ impl Core {
     pub(super) fn prompt_mode(&self) -> kiana_resources::system_prompt::PromptMode {
         use kiana_resources::system_prompt::PromptMode;
 
-        let (work_id, legacy) = self.work_focus_state();
-        if work_id.is_some() && !legacy {
+        let (focused, legacy) = self.work_focus_state();
+        if focused && !legacy {
             PromptMode::WorkMasterPm
         } else {
             PromptMode::AgentPrecision

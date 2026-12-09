@@ -1887,6 +1887,23 @@
         "effective_at_ms"
       ]
     },
+    "ApprovalGrantRevoked": {
+      "type": "object",
+      "properties": {
+        "grant_id": {
+          "type": "string"
+        },
+        "effective_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "grant_id",
+        "effective_at_ms"
+      ]
+    },
     "FocusUse": {
       "type": "object",
       "properties": {
@@ -9411,6 +9428,96 @@
         },
         "payload": {
           "$ref": "#/$defs/ApprovalCas"
+        },
+        "trace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "v",
+        "schema_version",
+        "kind",
+        "type",
+        "work_uid",
+        "contract_hash",
+        "revision",
+        "owner_epoch",
+        "seq",
+        "watermark",
+        "origin",
+        "ids",
+        "invalidates",
+        "evidence_refs",
+        "payload",
+        "trace_id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 4294967295
+        },
+        "kind": {
+          "$ref": "#/$defs/EventKind"
+        },
+        "type": {
+          "const": "approval.grant_revoked"
+        },
+        "work_uid": {
+          "type": "string"
+        },
+        "contract_hash": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "owner_epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "watermark": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "origin": {
+          "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "invalidates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "payload": {
+          "$ref": "#/$defs/ApprovalGrantRevoked"
         },
         "trace_id": {
           "type": "string"

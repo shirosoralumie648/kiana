@@ -381,6 +381,11 @@ export type GrantRevoked = {
   effective_at_ms: number;
 };
 
+export type ApprovalGrantRevoked = {
+  grant_id: string;
+  effective_at_ms: number;
+};
+
 export type FocusUse = {
   work_uid: string;
   expected_focus_epoch: number;
@@ -1539,6 +1544,7 @@ export interface ProtocolEvents {
   "approval.requested": { payload: ApprovalRequest; };
   "approval.decided": { payload: ApprovalDecided; };
   "approval.expired": { payload: ApprovalCas; };
+  "approval.grant_revoked": { payload: ApprovalGrantRevoked; };
   "approval.invalidated": { payload: ApprovalCas; };
   "approval.superseded": { payload: ApprovalCas; };
   "approval.execution_started": { payload: ApprovalCas; };

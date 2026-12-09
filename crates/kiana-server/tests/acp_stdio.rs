@@ -178,8 +178,11 @@ async fn preview_v2_negotiates_and_replays_live_session() {
                 let id = &setup["sessionId"];
                 let prompt = json!({"sessionId": id, "prompt": [{"type": "text", "text": "hello"}], "idempotencyKey": "turn-1"});
                 let first = raw_request(&cx, "session/prompt", prompt.clone()).await?;
-                let retry = raw_request(&cx, "session/prompt", prompt).await?;
+                let retry = raw_request(&cx, "session/prompt", prompt.clone()).await?;
                 assert_eq!(first, retry);
+                let mut conflict = prompt;
+                conflict["prompt"][0]["text"] = json!("different prompt");
+                assert!(raw_request(&cx, "session/prompt", conflict).await.is_err());
                 assert_v2_turn(&mut updates, &first["messageId"]).await;
                 raw_request(&cx, "session/close", json!({"sessionId": id})).await?;
                 let list = raw_request(&cx, "session/list", json!({"cwd": cwd})).await?;

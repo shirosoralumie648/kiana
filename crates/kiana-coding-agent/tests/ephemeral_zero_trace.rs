@@ -309,6 +309,7 @@ async fn ephemeral_rejects_persistent_subcommands_with_global_flags_on_either_si
     let before = workspace.snapshot();
     for args in [
         &["--ephemeral", "work", "list"][..],
+        &["--ephemeral", "uninstall", "some-package"],
         &["--offline", "--ephemeral", "--no-config", "doctor", "--env"],
         &["doctor", "--ephemeral", "--env"],
     ] {

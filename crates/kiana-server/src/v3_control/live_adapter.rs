@@ -1,6 +1,8 @@
 //! Adapts the active agent session and Work projections to the v3 control interfaces.
 
 mod approval;
+mod read_partitions;
+mod settings;
 mod work_commands;
 
 use std::collections::{HashMap, HashSet};
@@ -38,11 +40,11 @@ use kiana_session_core::{
         },
         partitions::{
             AcceptanceDecider, AcceptanceSnapshot, BudgetNode, BudgetSnapshot, BudgetThreshold,
-            CompileReport, CompileStrategy, DetailKind, DetailReadParams, EvidenceHandle,
-            EvidencePreview, EvidencePreviewParams, EvidenceStatus, EvidenceVerdict, FactState,
-            FactVersion, GoalContract, InboxItem, InboxKind, MustNotChange, MustNotChangeKind,
-            PreviewRequest, PreviewResponse, ReturnView, ReturnWorkRef, SessionHeader,
-            SessionMessage, SubPmTree, WorkHeader,
+            CompileReport, CompileStrategy, DecisionRecord, DetailKind, DetailReadParams,
+            EvidenceHandle, EvidencePreview, EvidencePreviewParams, EvidenceStatus,
+            EvidenceVerdict, FactState, FactVersion, GoalContract, InboxItem, InboxKind,
+            MustNotChange, MustNotChangeKind, PreviewRequest, PreviewResponse, ReceiptsListParams,
+            ReturnView, ReturnWorkRef, SessionHeader, SessionMessage, SubPmTree, WorkHeader,
         },
         sanitize::message_key,
     },
@@ -220,54 +222,34 @@ impl LiveAdapter {
         cancel: &CancellationToken,
     ) -> ProtocolResult<Vec<LiveWork>> {
         check_cancelled(cancel)?;
-        let Some(store) = session.durable_work_store() else {
-            return Ok(Vec::new());
-        };
-        let session_id = session.session_id();
-        let ledger = DurableWorkLedgerV3::new(store.root(), &session_id);
-        let mut current = match ledger.snapshot().await {
-            Ok(snapshot) => snapshot.unwrap_or_default().works,
-            Err(CommitError::UnsupportedSchema(_)) => Default::default(),
-            Err(error) => return Err(commit_error(error)),
-        };
-        check_cancelled(cancel)?;
-        let legacy = store.list_work_headers(&session_id).await;
-        let legacy = match legacy {
-            Ok(legacy) => legacy,
-            // The D0 adoption marker is no longer a v2 records document.
-            Err(_) if !current.is_empty() => Vec::new(),
+        let records = match session.work_engine().list_records().await {
+            Ok(records) => records,
+            Err(kiana_session::work_engine::WorkEngineError::LedgerDisabled) => {
+                return Ok(Vec::new());
+            }
+            Err(kiana_session::work_engine::WorkEngineError::Commit(error)) => {
+                return Err(commit_error(error));
+            }
             Err(_) => return Err(wire_error(ErrorCode::UnsupportedSchema)),
         };
         check_cancelled(cancel)?;
+        let session_id = session.session_id();
         let projections = crate::lock_unpoisoned(&self.projections);
-        let mut works = Vec::with_capacity(current.len() + legacy.len());
-        for legacy in legacy {
-            let uid = legacy.work_uid.clone();
-            let state = current.remove(&WorkUid(uid.clone()));
-            let projection = projections
-                .get(&(session_id.clone(), uid.clone()))
-                .cloned()
-                .unwrap_or_default();
-            works.push(LiveWork {
-                uid,
-                current: state,
-                legacy: Some(legacy),
-                projection,
-            });
-        }
-        for (uid, state) in current {
-            let projection = projections
-                .get(&(session_id.clone(), uid.0.clone()))
-                .cloned()
-                .unwrap_or_default();
-            works.push(LiveWork {
-                uid: uid.0,
-                current: Some(state),
-                legacy: None,
-                projection,
-            });
-        }
-        Ok(works)
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let projection = projections
+                    .get(&(session_id.clone(), record.uid.0.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                LiveWork {
+                    uid: record.uid.0,
+                    current: record.current,
+                    legacy: record.legacy,
+                    projection,
+                }
+            })
+            .collect())
     }
 
     async fn work(
@@ -276,11 +258,31 @@ impl LiveAdapter {
         uid: &str,
         cancel: &CancellationToken,
     ) -> ProtocolResult<LiveWork> {
-        self.works(session, cancel)
-            .await?
-            .into_iter()
-            .find(|work| work.uid == uid)
-            .ok_or_else(|| wire_error(ErrorCode::NotFound))
+        use kiana_session::work_engine::WorkEngineError;
+
+        check_cancelled(cancel)?;
+        let record = session
+            .work_engine()
+            .status_uid(&WorkUid(uid.to_owned()))
+            .await
+            .map_err(|error| match error {
+                WorkEngineError::NotFound(_) | WorkEngineError::LedgerDisabled => {
+                    wire_error(ErrorCode::NotFound)
+                }
+                WorkEngineError::Commit(error) => commit_error(error),
+                _ => wire_error(ErrorCode::UnsupportedSchema),
+            })?;
+        check_cancelled(cancel)?;
+        let projection = crate::lock_unpoisoned(&self.projections)
+            .get(&(session.session_id(), uid.to_owned()))
+            .cloned()
+            .unwrap_or_default();
+        Ok(LiveWork {
+            uid: record.uid.0,
+            current: record.current,
+            legacy: record.legacy,
+            projection,
+        })
     }
 
     fn inbox(&self, session: &AgentSession) -> ProtocolResult<ReadData> {
@@ -594,7 +596,12 @@ impl LiveWork {
         })
     }
 
-    fn return_view(&self, entries: &[SessionEntry], now_ms: u64) -> ReturnView {
+    fn return_view(
+        &self,
+        entries: &[SessionEntry],
+        last_decision: Option<DecisionRecord>,
+        now_ms: u64,
+    ) -> ReturnView {
         let acceptance = self.acceptance(entries);
         let owed = matches!(
             self.lifecycle(),
@@ -607,8 +614,7 @@ impl LiveWork {
             },
             objective: self.header().goal_contract.objective,
             acceptance: owed.then_some(acceptance).into_iter().collect(),
-            last_decision: None,
-            // A run result is not a receipt, and a tool evidence digest is not a receipt id.
+            last_decision,
             unseen_receipts: Vec::new(),
             stale_facts: Vec::new(),
             generated_at_ms: now_ms,
@@ -659,7 +665,7 @@ impl LiveWork {
                     .filter(|_| state == RunState::Terminal)
                     .map(Into::into),
             },
-            last_receipt_status: None,
+            last_receipt_status: self.receipts().pop().map(|receipt| receipt.status),
             acceptance: self.acceptance(entries).acceptance,
             budget_summary: BudgetSummary {
                 used_micro_usd: budget.used_micro_usd,
@@ -850,23 +856,7 @@ impl ForegroundSource for LiveAdapter {
         let session = (self.session)();
         match request.method.as_str() {
             "config.get" => {
-                let mut values = session.as_ref().map_or_else(|| json!({}), |session| {
-                    let settings = session.settings_manager();
-                    json!({"auto_compaction": settings.get_compaction_enabled(), "auto_retry": settings.get_retry_enabled()})
-                });
-                if let Some(key) = request.params.get("key").filter(|value| !value.is_null()) {
-                    let key = key
-                        .as_str()
-                        .ok_or_else(|| wire_error(ErrorCode::InvalidParams))?;
-                    values
-                        .as_object_mut()
-                        .expect("config object")
-                        .retain(|name, _| name == key);
-                }
-                return Ok(ReadData::View(json!({
-                    "schema_version": SCHEMA_VERSION, "work_ledger_schema": self.ledger_schema().await?,
-                    "version": 0, "values": values,
-                })));
+                return self.read_config(session.as_ref(), params(request)?).await;
             }
             "inbox.list" => {
                 return session.as_ref().map_or_else(
@@ -930,7 +920,15 @@ impl ForegroundSource for LiveAdapter {
         }
         let uid = required(request, "work_uid")?;
         let work = self.work(&session, uid, token).await?;
-        self.read_work(request, &work, &entries)
+        let history = if matches!(
+            request.method.as_str(),
+            "decisions.list" | "return_view.get"
+        ) {
+            self.control_history(&session, &work, token).await?
+        } else {
+            Vec::new()
+        };
+        self.read_work(request, &work, &entries, &history)
     }
 }
 
@@ -940,11 +938,16 @@ impl LiveAdapter {
         request: &Request,
         work: &LiveWork,
         entries: &[SessionEntry],
+        history: &[kiana_session::work_d0::control::WorkControlChange],
     ) -> ProtocolResult<ReadData> {
         let view = match request.method.as_str() {
             "work.header" | "work.get" => value(work.header())?,
             "acceptance.get" => value(work.acceptance(entries))?,
-            "return_view.get" => value(work.return_view(entries, self.clock.now_ms()))?,
+            "return_view.get" => value(work.return_view(
+                entries,
+                work.decisions(entries, history).pop(),
+                self.clock.now_ms(),
+            ))?,
             "budget.get" => value(work.budget())?,
             "sub_pm.tree" => value(SubPmTree {
                 work_uid: work.uid.clone(),
@@ -988,8 +991,35 @@ impl LiveAdapter {
                         .collect::<ProtocolResult<_>>()?,
                 ));
             }
-            "decisions.list" | "receipts.list" => {
-                return Ok(ReadData::Page(Vec::new()));
+            "decisions.list" => {
+                return Ok(ReadData::Page(
+                    work.decisions(entries, history)
+                        .into_iter()
+                        .map(|decision| {
+                            Ok((
+                                format!("{:016}:{}", decision.decided_at_ms, decision.decision_id),
+                                value(decision)?,
+                            ))
+                        })
+                        .collect::<ProtocolResult<_>>()?,
+                ));
+            }
+            "receipts.list" => {
+                let filter = params::<ReceiptsListParams>(request)?.status;
+                return Ok(ReadData::Page(
+                    work.receipts()
+                        .into_iter()
+                        .filter(|receipt| {
+                            filter.is_none_or(|status| receipt.status == status.into())
+                        })
+                        .map(|receipt| {
+                            Ok((
+                                format!("{:016}:{}", receipt.finished_at_ms, receipt.receipt_id),
+                                value(receipt)?,
+                            ))
+                        })
+                        .collect::<ProtocolResult<_>>()?,
+                ));
             }
             "evidence.list" => {
                 let mut items = Vec::new();
@@ -1006,9 +1036,18 @@ impl LiveAdapter {
                 work.evidence_preview(required(request, "evidence_id")?, None, false)?
                     .evidence,
             )?,
-            "handoff.get" => return Err(wire_error(ErrorCode::HandoffIncomplete)),
+            "handoff.get" => value(work.handoff()?)?,
             "plan.frontier" => value(work.plan_frontier())?,
-            "receipts.get" | "plan.diff" => {
+            "receipts.get" => {
+                let id = required(request, "receipt_id")?;
+                let receipt = work
+                    .receipts()
+                    .into_iter()
+                    .find(|receipt| receipt.receipt_id == id)
+                    .ok_or_else(|| wire_error(ErrorCode::NotFound))?;
+                value(receipt)?
+            }
+            "plan.diff" => {
                 return Err(wire_error(ErrorCode::NotFound));
             }
             _ => return Err(wire_error(ErrorCode::NotImplemented)),
@@ -1030,7 +1069,12 @@ impl LiveAdapter {
                 let data = if request.kind == DetailKind::Budget {
                     value(work.budget())?
                 } else {
-                    value(work.return_view(entries, self.clock.now_ms()))?
+                    let history = self.control_history(session, &work, token).await?;
+                    value(work.return_view(
+                        entries,
+                        work.decisions(entries, &history).pop(),
+                        self.clock.now_ms(),
+                    ))?
                 };
                 (data, work.header().revision.to_string())
             }
@@ -1085,8 +1129,24 @@ impl LiveAdapter {
                 (data, version)
             }
             DetailKind::Handoff => {
-                self.work(session, id, token).await?;
-                return Err(wire_error(ErrorCode::HandoffIncomplete));
+                let handoff = self.work(session, id, token).await?.handoff()?;
+                let version = handoff.source_version.clone();
+                (value(handoff)?, version)
+            }
+            DetailKind::Receipt => {
+                let receipt = self
+                    .works(session, token)
+                    .await?
+                    .iter()
+                    .find_map(|work| {
+                        work.receipts()
+                            .into_iter()
+                            .find(|receipt| receipt.receipt_id == *id)
+                    })
+                    .ok_or_else(|| wire_error(ErrorCode::NotFound))?;
+                let data = value(receipt)?;
+                let version = digest(&data);
+                (data, version)
             }
             _ => return Err(wire_error(ErrorCode::NotFound)),
         };
@@ -1135,6 +1195,8 @@ impl WorkCommandSink for LiveAdapter {
             "session.interrupt",
             "session.events",
             "approval.scoped_once",
+            "approval.revoke_grant",
+            "config.set",
         ]
     }
 
@@ -1154,6 +1216,7 @@ impl WorkCommandSink for LiveAdapter {
     ) -> ProtocolResult<Mutation<Value>> {
         check_cancelled(context.cancellation)?;
         match request.method.as_str() {
+            "config.set" => self.set_config(params(request)?, context),
             "session.interrupt" => self.turns.interrupt(self.session()?, context, fanout),
             "session.prompt" => self.turns.prompt(
                 self.session()?,

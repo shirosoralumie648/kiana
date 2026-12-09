@@ -16,8 +16,8 @@ pub(super) fn startup_continuity(
 ) -> Option<Arc<ContinuityRuntime>> {
     let continuity_setting = settings.raw("continuity");
     let mut continuity_options = match continuity_options {
+        _ if continuity_disabled => None,
         Some(options) => Some(options.with_env_overrides()),
-        None if continuity_disabled => None,
         None if continuity_setting.is_some() => {
             ContinuityOptions::from_settings(continuity_setting.as_ref())
                 .map(ContinuityOptions::with_env_overrides)

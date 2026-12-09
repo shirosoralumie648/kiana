@@ -23,7 +23,9 @@
 
 use std::rc::Rc;
 
-use kiana_config::keybindings::{canonical_chord, cockpit_keybindings};
+use kiana_config::keybindings::{
+    canonical_chord, cockpit_keybindings, work_keybinding_slash_equivalents,
+};
 use kiana_core::changelog::{get_changelog_path, normalize_changelog_links, parse_changelog};
 use kiana_core::config::{APP_NAME, get_debug_log_path};
 use kiana_json::js_trim;
@@ -38,6 +40,7 @@ use kiana_tui::ui_kit::keybinding_hints::{
 use kiana_tui::ui_kit::themed_text::ThemedText;
 
 use super::super::InteractiveMode;
+use super::help::{FULLSCREEN_HOTKEYS, MODEL_PICKER_HOTKEYS};
 
 /// 按主题给文本着色/加粗；主题未初始化时 panic（TS 在同样位置抛错）。
 fn fg(color: ThemeColor, text: &str) -> String {
@@ -281,29 +284,7 @@ impl InteractiveMode {
         );
 
         for (heading, rows) in [
-            (
-                "Fullscreen transcript",
-                &[
-                    ("tui.altScreen.search", "Find text in transcript"),
-                    (
-                        "tui.altScreen.searchNext",
-                        "Next match while search is focused",
-                    ),
-                    (
-                        "tui.altScreen.searchPrevious",
-                        "Previous match while search is focused",
-                    ),
-                    (
-                        "tui.altScreen.searchClose",
-                        "Close focused transcript search",
-                    ),
-                    (
-                        "tui.altScreen.previousPrompt",
-                        "Jump to previous user prompt",
-                    ),
-                    ("tui.altScreen.nextPrompt", "Jump to next user prompt"),
-                ][..],
-            ),
+            ("Fullscreen transcript", FULLSCREEN_HOTKEYS),
             (
                 "Session picker (`/resume` or `kiana --resume`)",
                 &[("app.session.preview", "Toggle selected session preview")][..],
@@ -317,6 +298,15 @@ impl InteractiveMode {
             .map(|binding| (binding.id, binding.description))
             .collect();
         append_hotkey_table(&mut hotkeys, "Cockpit", &cockpit_rows, &[]);
+        let work_rows: Vec<_> = work_keybinding_slash_equivalents()
+            .iter()
+            .map(|binding| (binding.id, binding.slash_equivalent))
+            .collect();
+        append_hotkey_table(&mut hotkeys, "Workbench", &work_rows, &[]);
+        hotkeys.push_str("\n**Model selector (`/model`)**\n| Key | Action |\n|-----|--------|\n");
+        for (key, action) in MODEL_PICKER_HOTKEYS {
+            hotkeys.push_str(&format!("| `{key}` | {action} |\n"));
+        }
 
         // 扩展注册的快捷键。
         let extension_runner = self.session().extension_runner();

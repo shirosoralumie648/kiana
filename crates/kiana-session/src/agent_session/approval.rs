@@ -284,6 +284,15 @@ impl Core {
         });
         self.with_session_mut(|manager| {
             let transaction = CommitTransaction::begin(manager);
+            if phase == "dispatch"
+                && crate::approval_broker::grant_revoked_for_dispatch(
+                    &manager.get_branch(None),
+                    &manager.get_entries(),
+                    approval_id,
+                )
+            {
+                return Err("standing approval grant was revoked".to_string());
+            }
             let result = manager.append_custom_entry(
                 crate::approval_broker::APPROVAL_EXECUTION_CUSTOM_TYPE,
                 Some(payload),
@@ -291,10 +300,9 @@ impl Core {
             if result.is_err() {
                 transaction.rollback(manager);
             }
-            result
+            result.map_err(|error| error.to_string())
         })
         .map(|_| ())
-        .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn freeze_unknown_approval_execution(&self, approval_id: &str) {
@@ -332,6 +340,7 @@ impl Core {
     pub(crate) async fn begin_approval(
         &self,
         mut record: crate::approval_broker::ApprovalRecord,
+        argument_summary: crate::approval_broker::ApprovalArgumentSummary,
     ) -> Result<(), AgentSessionError> {
         use crate::subagent::work_store::WorkLifecycle;
         if record.work_uid.is_none()
@@ -360,15 +369,21 @@ impl Core {
             state_set = true;
             self.invalidate_work_scope();
         }
-        let data = crate::approval_broker::request_data(&record);
+        let mut data = crate::approval_broker::request_data(&record);
+        data["argumentSummary"] = serde_json::json!(argument_summary);
         let appended = self.with_session_mut(|manager| {
-            manager
+            let transaction = CommitTransaction::begin(manager);
+            let result = manager
                 .append_custom_entry(
                     crate::approval_broker::APPROVAL_REQUEST_CUSTOM_TYPE,
                     Some(data),
                 )
                 .map(|_| ())
-                .map_err(|error| AgentSessionError::other(error.to_string()))
+                .map_err(|error| AgentSessionError::other(error.to_string()));
+            if result.is_err() {
+                transaction.rollback(manager);
+            }
+            result
         });
         if let Err(error) = appended {
             if state_set && let Some(store) = self.approval_store() {

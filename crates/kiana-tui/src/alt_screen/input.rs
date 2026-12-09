@@ -3,6 +3,22 @@
 
 use super::*;
 
+#[derive(Default)]
+pub(super) struct InputControls {
+    pub(super) clipboard_copies: selection::ClipboardCopies,
+    pub(super) copy_selection: Option<CopySelectionFn>,
+    defer_viewport_shortcuts: Option<Rc<dyn Fn() -> bool>>,
+}
+
+impl InputControls {
+    pub(super) fn new(copy_selection: Option<CopySelectionFn>) -> Self {
+        Self {
+            copy_selection,
+            ..Default::default()
+        }
+    }
+}
+
 impl TuiAltScreen {
     // -- 输入 -------------------------------------------------------------
 
@@ -85,7 +101,14 @@ impl TuiAltScreen {
                 return consume();
             }
         }
-        if self.should_defer_viewport_input_to_overlay() {
+        if !self.active_search_overlay_focused()
+            && (self.base.is_overlay_focused()
+                || self
+                    .input_controls
+                    .defer_viewport_shortcuts
+                    .as_ref()
+                    .is_some_and(|defer| defer()))
+        {
             return None;
         }
         if keybindings.matches(data, "tui.altScreen.pageUp") {
@@ -155,10 +178,9 @@ impl TuiAltScreen {
         None
     }
 
-    /// `shouldDeferViewportInputToOverlay()`：有 overlay 聚焦且它不是搜索 overlay 时，视口
-    /// 快捷键让位给 overlay（搜索快捷键已在此之前处理）。
-    fn should_defer_viewport_input_to_overlay(&self) -> bool {
-        self.base.is_overlay_focused() && !self.active_search_overlay_focused()
+    /// Installs the host check for inline components that handle viewport shortcuts themselves.
+    pub fn set_viewport_shortcut_deferral(&mut self, defer: Rc<dyn Fn() -> bool>) {
+        self.input_controls.defer_viewport_shortcuts = Some(defer);
     }
 
     /// `scrollToPrompt(direction)`：从主滚动视图当前顶部向 `direction` 方向逐行扫描内容，

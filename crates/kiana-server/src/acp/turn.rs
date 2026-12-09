@@ -1,6 +1,9 @@
 //! Drives one ACP prompt and maps agent completion to the wire stop reason.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex},
+};
 
 use agent_client_protocol::{Error, Responder, Result};
 use agent_client_protocol_schema::v1::StopReason;
@@ -67,15 +70,19 @@ pub(super) async fn run_turn(
 }
 
 async fn drive_turn(agent: &AgentSession, turn: Turn, cancel: &CancellationToken) -> Result<()> {
-    let prompt = agent.prompt(turn.text, turn.options);
+    let started = Cell::new(false);
+    let prompt = async {
+        started.set(true);
+        agent.prompt(turn.text, turn.options).await
+    };
     tokio::pin!(prompt);
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => {
-            if !agent.is_streaming() {
+            agent.request_abort();
+            if !started.get() {
                 return Ok(());
             }
-            agent.request_abort();
             prompt.await
         }
         result = &mut prompt => result,

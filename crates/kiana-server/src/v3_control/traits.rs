@@ -3,7 +3,9 @@
 use async_trait::async_trait;
 use kiana_session_core::work_protocol::{
     SCHEMA_VERSION,
-    commands::{ApprovalCas, ApprovalDecide, WorkCommandRequest},
+    commands::{
+        ApprovalCas, ApprovalDecide, ApprovalRevokeGrant, GrantRevoked, WorkCommandRequest,
+    },
     envelope::Request,
     errors::{ErrorCode, ProtocolError},
     foreground::ForegroundSnapshot,
@@ -199,6 +201,14 @@ pub trait ApprovalSink {
         request: &ApprovalDecide,
         context: &RequestContext<'_>,
     ) -> ProtocolResult<Mutation<ApprovalCas>>;
+
+    async fn revoke_grant(
+        &self,
+        _request: &ApprovalRevokeGrant,
+        _context: &RequestContext<'_>,
+    ) -> ProtocolResult<Mutation<GrantRevoked>> {
+        Err(wire_error(ErrorCode::NotImplemented))
+    }
 
     async fn expire(&self, _context: &RequestContext<'_>) -> ProtocolResult<Vec<Fact>> {
         Ok(Vec::new())

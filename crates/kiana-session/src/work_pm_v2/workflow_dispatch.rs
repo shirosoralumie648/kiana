@@ -6,11 +6,12 @@ use std::rc::Rc;
 use futures::stream::{FuturesUnordered, StreamExt};
 use kiana_core::storage::workflow_checkpoint::WorkflowCheckpointStore;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::fleet::{AgentId, AgentStatus, scope};
 use crate::workflow::{
-    AgentInvocation, CommandInvocation, CommandOutput, WorkflowDefinition, WorkflowHost,
-    WorkflowRun,
+    AgentInvocation, CommandInvocation, CommandOutput, FleetWorkflowHost, WorkflowDefinition,
+    WorkflowHost, WorkflowRun,
 };
 
 use super::dispatch::ActiveFleetAgents;
@@ -32,6 +33,7 @@ pub struct WorkWorkflowHost {
     work: WorkProject,
     revision: PlanRevision,
     packages: BTreeMap<String, WorkPackage>,
+    command_host: Option<FleetWorkflowHost>,
 }
 
 impl WorkProject {
@@ -74,12 +76,18 @@ impl WorkProject {
             work: self.clone(),
             revision,
             packages,
+            command_host: None,
         };
         Ok((host, self.0.authority.rules.write_scope.clone()))
     }
 }
 
 impl WorkWorkflowHost {
+    pub(crate) fn with_command_host(mut self, command_host: FleetWorkflowHost) -> Self {
+        self.command_host = Some(command_host);
+        self
+    }
+
     #[doc(hidden)]
     pub fn check_revision(&self) -> Result<(), WorkProjectError> {
         if self.work.dispatch_revision()? != self.revision {
@@ -249,9 +257,24 @@ impl WorkflowHost for WorkWorkflowHost {
         self.finish(id).await
     }
 
-    async fn command(&self, _invocation: CommandInvocation) -> Result<CommandOutput, String> {
+    async fn command(&self, invocation: CommandInvocation) -> Result<CommandOutput, String> {
+        self.command_with_cancel(invocation, &CancellationToken::new())
+            .await
+    }
+
+    async fn command_with_cancel(
+        &self,
+        invocation: CommandInvocation,
+        cancel: &CancellationToken,
+    ) -> Result<CommandOutput, String> {
         self.check_revision().map_err(error_text)?;
-        Err("no Work command executor was authorized".into())
+        let host = self
+            .command_host
+            .as_ref()
+            .ok_or("no Work command executor was authorized")?;
+        let result = host.command_with_cancel(invocation, cancel).await?;
+        self.check_revision().map_err(error_text)?;
+        Ok(result)
     }
 
     async fn fleet(

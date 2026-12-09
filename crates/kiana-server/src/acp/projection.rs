@@ -21,12 +21,47 @@ use tokio_util::sync::CancellationToken;
 
 use super::wire::{Version, parse};
 
+const MAX_HISTORY_UPDATES: usize = 4096;
+const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct History {
+    updates: Vec<Value>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl History {
+    fn retain(&mut self, update: &Value) {
+        if self.truncated {
+            return;
+        }
+        let bytes = kiana_json::js_object::stringify(update).len();
+        if self.updates.len() >= MAX_HISTORY_UPDATES || bytes > MAX_HISTORY_BYTES - self.bytes {
+            self.truncated = true;
+            self.updates = Vec::new();
+            return;
+        }
+        self.bytes += bytes;
+        self.updates.push(update.clone());
+    }
+
+    pub(super) fn replay_updates(&self) -> Result<impl Iterator<Item = &Value>> {
+        if self.truncated {
+            return Err(super::wire::invalid(
+                "session replay from start is no longer available",
+            ));
+        }
+        Ok(self.updates.iter())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Publisher {
     pub version: Version,
     pub id: SessionId,
     pub connection: ConnectionTo<Client>,
-    pub history: Arc<Mutex<Vec<Value>>>,
+    pub history: Arc<Mutex<History>>,
 }
 
 impl Publisher {
@@ -40,7 +75,7 @@ impl Publisher {
 
     /// Adds an update to replay history and sends it to the ACP client.
     pub fn record(&self, update: Value) -> Result<()> {
-        crate::lock_unpoisoned(&self.history).push(update.clone());
+        crate::lock_unpoisoned(&self.history).retain(&update);
         self.update(update)
     }
 

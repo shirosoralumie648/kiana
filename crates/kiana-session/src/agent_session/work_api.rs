@@ -3,7 +3,7 @@
 
 use super::*;
 use kiana_session_core::work_protocol::commands::WorkCommand;
-use work_lifecycle::{evidence_as_execution, git_workspace_revision};
+use work_lifecycle::git_workspace_revision;
 
 impl AgentSession {
     /// 用户直接创建一个零 Run 的 Work（`/work create` 的编程入口）。
@@ -207,7 +207,7 @@ impl AgentSession {
     /// 与 `finish_work_verification` 的裸状态转换不同，本方法必须：
     /// 1. 只验证 `Submitted` 的 Work；
     /// 2. 使用创建时冻结的 `acceptance_criteria`；
-    /// 3. 重算持久化证据的 digest（`verify_work`），至少一条 Verified 且无 Mismatch；
+    /// 3. 复核持久化工具凭证，并从匹配的原始输出判定命令验收条件；
     /// 4. 用实际工作区的 `git` revision 绑定结论；
     /// 5. 把结论写入 `kiana.work.verification` 审计条目后才改变状态。
     ///
@@ -217,11 +217,9 @@ impl AgentSession {
         &self,
         work_id: crate::subagent::WorkId,
     ) -> Result<crate::subagent::WorkAcceptanceDecision, String> {
-        use crate::acceptance::{AcceptanceContext, AcceptanceStatus, evaluate_acceptance};
         use crate::subagent::work_store::WorkLifecycle;
-        use crate::subagent::{
-            EvidenceVerdict, WorkAcceptanceDecision, WorkState, WorkTerminal, WorkVerdict,
-        };
+        use crate::subagent::{EvidenceVerdict, WorkAcceptanceDecision, WorkVerdict};
+        use crate::work_ops::{CheckWorkOutcome, verify_work_header};
 
         let Some(store) = self.durable_work_store() else {
             return Err("Work ledger is not enabled for this session.".to_string());
@@ -241,151 +239,54 @@ impl AgentSession {
                 header.state.as_str()
             ));
         }
-        let criteria = header.acceptance_criteria.clone();
-        let criteria_hash = crate::subagent::result::sha256_json(&serde_json::json!(criteria));
-        let mut reasons: Vec<String> = Vec::new();
-
-        let Some(record) = header.tip_run() else {
-            reasons.push("work has no runs; a claim without execution cannot be verified".into());
-            return Ok(WorkAcceptanceDecision {
-                work_id,
-                run_id: None,
-                verdict: WorkVerdict::Unverified,
-                criteria,
-                criteria_hash,
-                workspace_revision: None,
-                evidence_verified: 0,
-                evidence_mismatches: 0,
-                evidence_unverifiable: 0,
-                reasons,
-            });
-        };
-        let WorkState::Terminal { result, .. } = &record.state else {
-            reasons.push("the latest run is not terminal".into());
-            return Ok(WorkAcceptanceDecision {
-                work_id,
-                run_id: Some(record.run_id.0.clone()),
-                verdict: WorkVerdict::Unverified,
-                criteria,
-                criteria_hash,
-                workspace_revision: None,
-                evidence_verified: 0,
-                evidence_mismatches: 0,
-                evidence_unverifiable: 0,
-                reasons,
-            });
-        };
-
-        let evidence = crate::subagent::verify::verify_work_at_agent_dir(
-            result,
+        let report = verify_work_header(
+            &header,
+            None,
+            Some(Path::new(&self.core.cwd)),
             &self.settings_manager().agent_dir(),
+            true,
         );
-        let evidence_verified = evidence
-            .evidence
-            .iter()
-            .filter(|item| item.verdict == EvidenceVerdict::Verified)
-            .count();
-        let workspace_revision = git_workspace_revision(
-            &record
-                .request
-                .workdir
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&self.core.cwd)),
-        )
-        .await;
-
-        let base = WorkAcceptanceDecision {
-            work_id,
-            run_id: Some(record.run_id.0.clone()),
-            verdict: WorkVerdict::Unverified,
-            criteria: criteria.clone(),
-            criteria_hash: criteria_hash.clone(),
-            workspace_revision: workspace_revision.clone(),
-            evidence_verified,
-            evidence_mismatches: evidence.mismatches,
-            evidence_unverifiable: evidence.unverifiable,
-            reasons: Vec::new(),
+        let workspace_revision = match report.workdir.as_deref() {
+            Some(workdir) => git_workspace_revision(workdir).await,
+            None => None,
         };
-
-        if criteria.is_empty() && evidence.mismatches == 0 {
-            reasons.push("work has no frozen acceptance criteria".into());
-            return Ok(WorkAcceptanceDecision { reasons, ..base });
-        }
-        let succeeded = matches!(result.terminal, WorkTerminal::Success { .. });
-        if !succeeded {
-            reasons.push(format!(
-                "the latest run did not succeed ({})",
-                result.terminal.status()
-            ));
-        }
-        if evidence.mismatches > 0 {
-            reasons.push(format!(
-                "{} persisted evidence receipt(s) failed verification",
-                evidence.mismatches
-            ));
-        }
-        if !succeeded || evidence.mismatches > 0 {
-            let decision = WorkAcceptanceDecision {
-                verdict: WorkVerdict::Rejected,
-                reasons,
-                ..base
-            };
-            self.record_work_verification_audit(&header, &decision)?;
-            store
-                .set_work_state(
-                    &session_id,
-                    work_id,
-                    &[WorkLifecycle::Submitted],
-                    WorkLifecycle::Rejected,
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            self.core.invalidate_work_scope();
-            return Ok(decision);
-        }
-        if evidence_verified == 0 || !evidence.verified {
-            reasons.push(
-                "no complete, re-checkable tool evidence; a digest alone is not verification"
-                    .to_string(),
-            );
-            return Ok(WorkAcceptanceDecision { reasons, ..base });
-        }
-        let Some(revision) = workspace_revision else {
-            reasons.push("the workspace revision is unknown; the result cannot be bound".into());
-            return Ok(WorkAcceptanceDecision { reasons, ..base });
-        };
-        let executions: Vec<crate::acceptance::ExecutionRecord> = result
-            .evidence
+        let evidence_verified = report.evidence.as_ref().map_or(0, |proof| {
+            proof
+                .evidence
+                .iter()
+                .filter(|item| item.verdict == EvidenceVerdict::Verified)
+                .count()
+        });
+        let mut reasons: Vec<String> = report
+            .failures
             .iter()
-            .filter(|item| {
-                evidence.evidence.iter().any(|checked| {
-                    checked.seq == item.seq && checked.verdict == EvidenceVerdict::Verified
-                })
-            })
-            .filter_map(evidence_as_execution)
+            .filter_map(|failure| failure["detail"].as_str().map(str::to_owned))
             .collect();
-        let workdir = record
-            .request
-            .workdir
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&self.core.cwd));
-        let report = evaluate_acceptance(&criteria, &AcceptanceContext::new(&workdir, &executions));
         let verdict = match report.status {
-            AcceptanceStatus::Passed => WorkVerdict::Accepted,
-            AcceptanceStatus::Failed => WorkVerdict::Rejected,
-            AcceptanceStatus::Unverified => WorkVerdict::Unverified,
+            CheckWorkOutcome::Fail => WorkVerdict::Rejected,
+            CheckWorkOutcome::Pass if workspace_revision.is_none() => {
+                reasons
+                    .push("the workspace revision is unknown; the result cannot be bound".into());
+                WorkVerdict::Unverified
+            }
+            CheckWorkOutcome::Pass => WorkVerdict::Accepted,
+            _ => WorkVerdict::Unverified,
         };
-        if verdict == WorkVerdict::Unverified {
-            reasons
-                .push("acceptance criteria could not be decided from independent evidence".into());
-        }
+        let criteria = header.acceptance_criteria.clone();
         let decision = WorkAcceptanceDecision {
+            work_id,
+            run_id: header.tip_run().map(|run| run.run_id.0.clone()),
             verdict,
-            workspace_revision: Some(revision),
+            criteria_hash: crate::subagent::result::sha256_json(&serde_json::json!(criteria)),
+            criteria,
+            workspace_revision,
+            evidence_verified,
+            evidence_mismatches: report.evidence.as_ref().map_or(0, |proof| proof.mismatches),
+            evidence_unverifiable: report
+                .evidence
+                .as_ref()
+                .map_or(0, |proof| proof.unverifiable),
             reasons,
-            ..base
         };
         self.record_work_verification_audit(&header, &decision)?;
         if verdict != WorkVerdict::Unverified {

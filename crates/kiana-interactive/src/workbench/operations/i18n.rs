@@ -81,7 +81,7 @@ messages! {
     CockpitDecisionAlternative => ("cockpit.decision.alternative", "Alternative dropped · {}", "放弃备选 · {}"),
     CockpitDecisionEvidence => ("cockpit.decision.evidence", "Evidence · {}", "依据 · {}"),
     CockpitDecisionPivot => ("cockpit.decision.pivot", "Attempt {} · {}", "尝试 {} · {}"),
-    CockpitDecisionSteer => ("cockpit.decision.steer", "[s] Steer (Alt+S)", "[s] 纠偏（Alt+S）"),
+    CockpitDecisionSteer => ("cockpit.decision.steer", "[Alt+S] Steer", "[Alt+S] 纠偏"),
     CockpitDecisionApproved => ("cockpit.decision.approved", "Permission granted · {}", "已授权 · {}"),
     CockpitDecisionDenied => ("cockpit.decision.denied", "Permission denied · {}", "已拒绝 · {}"),
     CockpitDecisionOverride => ("cockpit.decision.override", "User correction · {}", "用户纠偏 · {}"),

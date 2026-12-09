@@ -27,7 +27,7 @@ Usage: kiana sync <status|plan|check-isolation> [--json] [--offline] [--ephemera
   --json             Output one JSON report.
   --offline          Disable outbound activity (also honors KIANA_OFFLINE).
   --ephemeral        Disable outbound activity and local persistence.
-All three inspection commands are read-only and perform zero network requests.";
+Sync preview inspects local state only. All three commands are read-only and perform zero network requests.";
 
 const MEMORY_LAYERS: [(&str, &str, &str); 4] = [
     ("Account", "account_opt_in", "local"),

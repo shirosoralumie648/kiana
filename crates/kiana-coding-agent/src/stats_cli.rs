@@ -1,4 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use kiana_config::settings::{
+    SettingsManager, SettingsManagerCreateOptions, load_policy::SettingsLoadPolicy,
+};
 
 use kiana_session_core::stats::{StatsError, StatsFilter, report_to_json};
 use kiana_session_core::stats_cache::StatsCache;
@@ -30,8 +34,20 @@ pub fn run(
         }
         Err(None) => return report_error(StatsError::InvalidRange, output),
     };
+    let settings = SettingsManager::create_with_policy_and_options(
+        &std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy(),
+        &agent_dir.to_string_lossy(),
+        SettingsLoadPolicy {
+            read_only: true,
+            ..SettingsLoadPolicy::default()
+        },
+        SettingsManagerCreateOptions::default(),
+    );
+    let root = crate::app::all_sessions_root(agent_dir, &settings);
     let report = match StatsCache::new(agent_dir.join("stats-cache.json")).scan_with_cancel(
-        agent_dir.join("sessions"),
+        root,
         &filter,
         || cancel.is_cancelled(),
     ) {

@@ -13,7 +13,7 @@ use kiana_server::rpc_mode::{AgentSessionFacade, RpcServer, RpcSessionHost};
 use kiana_session::agent_session::AgentSession;
 use kiana_session::agent_session_runtime::{ForkSessionResult, SessionReplacementResult};
 use kiana_session::approval_broker::{
-    ApprovalBinding, ApprovalOutcome, ApprovalRequestInput, parse_decision,
+    ApprovalBinding, ApprovalOutcome, ApprovalRequestInput, fold_approvals, parse_decision,
 };
 use kiana_session::sdk::{CreateAgentSessionOptions, create_agent_session};
 use kiana_session_core::session_manager::SessionManager;
@@ -260,6 +260,27 @@ async fn work_d4_rpc_explicit_transport_negotiation_and_cas_decision_seq() {
                 outcome(waiter).await,
                 ApprovalOutcome::Denied { .. }
             ));
+            let id = pending["approvalId"].as_str().unwrap();
+            assert!(
+                fixture
+                    .session
+                    .approval_broker()
+                    .review_arguments(id)
+                    .is_none()
+            );
+            let entries = fixture.session.session_manager().get_entries();
+            let view = fold_approvals(&entries, 0)
+                .pop()
+                .expect("recorded approval");
+            let summary = view.argument_summary.expect("durable argument summary");
+            assert_eq!(summary.fields, ["command"]);
+            assert_eq!(summary.field_count, 1);
+            assert_eq!(
+                summary.size,
+                kiana_json::stringify(&json!({"command": "run --token argument-value"})).len()
+            );
+            let persisted = kiana_json::stringify(&json!(summary));
+            assert!(!persisted.contains("argument-value"));
             let reasons = fixture.session.with_session_manager_mut(|manager| {
                 manager
                     .get_entries()

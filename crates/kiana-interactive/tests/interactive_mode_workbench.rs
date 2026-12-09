@@ -13,8 +13,8 @@ use std::time::Duration;
 use kiana_config::settings::TuiMode;
 use kiana_interactive::interactive_mode::{InteractiveMode, InteractiveModeOptions};
 use kiana_session::subagent::{
-    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkId, WorkMode, WorkRecord,
-    WorkRecovery, WorkRequest, WorkResult, WorkStore,
+    RunId, WORK_PROTOCOL_VERSION, WorkAcceptancePolicy, WorkApproval, WorkEvidence, WorkId,
+    WorkMode, WorkRecord, WorkRecovery, WorkRequest, WorkResult, WorkStore,
 };
 use serde_json::{Value, json};
 
@@ -80,10 +80,16 @@ async fn inline_four_layer_strip_mounts_when_workbench_enabled_and_stays_hidden_
             "workbench": { "enabled": true }
         }))
         .await;
+        enabled.test_dispatch_submit("/work create ship release --accept file:README.md");
+        common::wait_until(|| enabled.chat_render_text().contains("Created work")).await;
         let header = enabled
             .session()
-            .create_work("ship release", vec!["file:README.md".into()])
+            .work_engine()
+            .list_records()
             .await
+            .unwrap()
+            .pop()
+            .and_then(|work| work.legacy)
             .unwrap();
         enabled.session().set_active_work(Some(header.work_id));
         enabled.test_refresh_workbench().await;
@@ -220,6 +226,23 @@ async fn readonly_workbench_blocks_focus_shortcut_mutation() {
         })
         .await;
         assert_eq!(mode.session().active_work(), None);
+        let before = mode.chat_render_text();
+        mode.test_dispatch_submit("/work create another objective");
+        common::wait_until(|| {
+            mode.chat_render_text()
+                .strip_prefix(&before)
+                .is_some_and(|output| output.contains("Work change blocked"))
+        })
+        .await;
+        assert_eq!(
+            mode.session()
+                .work_engine()
+                .list_records()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     })
     .await;
 }
@@ -272,20 +295,94 @@ async fn strip_replays_latest_finished_run_from_the_ledger() {
             ))
             .await
             .unwrap();
-        store
-            .finish(
-                &session.session_id(),
-                &WorkResult::failure(&request, "failed", 1, 2),
-            )
-            .await
-            .unwrap();
+        let mut result = WorkResult::failure(&request, "failed", 1, 2);
+        result.evidence.push(WorkEvidence {
+            seq: 1,
+            tool: "example_tool".into(),
+            tool_call_id: Some("call-1".into()),
+            args_sha256: "abc".into(),
+            output_sha256: "def".into(),
+            arguments: None,
+            output: None,
+            status: "partial".into(),
+            host_builtin: None,
+            signed_receipt: None,
+        });
+        store.finish(&session.session_id(), &result).await.unwrap();
         session.set_active_work(Some(header.work_id));
         mode.test_refresh_workbench().await;
         let strip = mode.test_workbench_inline_lines(160).join("\n");
         assert!(
-            strip.contains("Failed") && !strip.contains("No receipt"),
+            strip.contains("Failed") && strip.contains("Partial") && !strip.contains("No receipt"),
             "{strip}"
         );
+        mode.test_dispatch_submit("/work receipts");
+        common::wait_until(|| mode.test_workbench_is_open()).await;
+        let board = mode.test_workbench_board_lines(160, 24).join("\n");
+        assert!(
+            board.contains("example_tool") && board.contains("Partial"),
+            "{board}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn uid_only_work_can_be_focused_from_the_workbench_and_rendered_in_handoff() {
+    use kiana_session::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerRequest};
+    use kiana_session::work_d0::{ConversationId, WorkRevision, WorkUid};
+
+    let _theme = theme();
+    common::run_local(async {
+        let mut mode = fixture_with_settings(json!({
+            "continuity": { "enabled": true },
+            "workbench": { "enabled": true }
+        }))
+        .await;
+        let session = mode.session();
+        let owner = ConversationId(session.session_id());
+        let store = session.durable_work_store().unwrap();
+        let uid = WorkUid("uid-only-work".into());
+        DurableWorkLedgerV3::new(store.root(), &owner.0)
+            .commit_async(
+                WorkRevision::ZERO,
+                LedgerChange::CreateWork {
+                    request: LedgerRequest {
+                        work_uid: uid.clone(),
+                        caller: owner.clone(),
+                        expected: WorkRevision::ZERO,
+                    },
+                    owner,
+                    detached: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        mode.test_dispatch_submit("/work handoff");
+        common::wait_until(|| {
+            mode.chat_render_text()
+                .contains("No focused Work for handoff")
+        })
+        .await;
+        mode.test_trigger_work_action("app.work.focus.1");
+        common::wait_until(|| {
+            mode.chat_render_text()
+                .contains("Focused Work uid-only-work")
+        })
+        .await;
+        assert_eq!(
+            session.work_engine().active_work_uid().await.unwrap(),
+            Some(uid)
+        );
+        assert_eq!(session.active_work(), None);
+
+        mode.test_dispatch_submit("/work handoff");
+        common::wait_until(|| {
+            mode.chat_render_text()
+                .contains("Work handoff · uid-only-work")
+        })
+        .await;
     })
     .await;
 }

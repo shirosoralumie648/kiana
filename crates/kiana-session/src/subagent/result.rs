@@ -331,7 +331,7 @@ impl ReceiptStatus {
 /// 原始参数/输出在凭证里保留的上限（字节）。
 ///
 /// 超过上限时只保留 sha256：账本不能被一次工具输出撑爆。`verify_work` 对没有
-/// 原始数据的条目返回 `Unverifiable`，绝不把“只有 hash”冒充成“已复核”。
+/// 原始数据的条目返回 `Unverifiable`。验收只要求匹配 criterion 的命令有原始输出。
 pub const EVIDENCE_RAW_CAP_BYTES: usize = 8 * 1024;
 
 /// 从流式 chunk 累积出的工具执行凭证。

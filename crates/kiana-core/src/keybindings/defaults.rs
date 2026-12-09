@@ -158,7 +158,7 @@ fn add_input_and_select_keybindings(mut add: impl FnMut(&str, KeyIdList, &str)) 
 fn add_alt_screen_keybindings(mut add: impl FnMut(&str, KeyIdList, &str)) {
     add(
         "tui.altScreen.pageUp",
-        ["pageUp", "alt+u"].into(),
+        "pageUp".into(),
         "Scroll viewport up one page",
     );
     add(

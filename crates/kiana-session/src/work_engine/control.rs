@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use kiana_agent_core::{agent::WeakAgent, types::AgentMessage};
@@ -7,16 +8,24 @@ use kiana_session_core::work_protocol::commands::WorkCommand;
 use tokio_util::sync::CancellationToken;
 
 use crate::subagent::{RunId, WorkId, work_store::WorkHeader};
-use crate::work_d0::{CommitError, control::WorkControlChange};
+use crate::work_d0::ledger::{DurableWorkLedgerV3, LedgerChange, LedgerRequest};
+use crate::work_d0::{CommitError, ConversationId, WorkUid, control::WorkControlChange};
 
-use super::WorkEngine;
+use super::{WorkEngine, WorkEngineError, WorkEngineRecord};
 
-type RunKey = (String, WorkId, RunId);
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RuntimeWork {
+    Legacy(WorkId),
+    Current(WorkUid),
+}
+
+type RunKey = (String, RuntimeWork, RunId);
 static RUN_CONTROLS: LazyLock<Mutex<HashMap<RunKey, Arc<RuntimeControl>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) struct RuntimeControl {
     cancel: CancellationToken,
+    paused: AtomicBool,
     steering: Mutex<Steering>,
 }
 
@@ -26,12 +35,22 @@ struct Steering {
     pending: Vec<AgentMessage>,
 }
 
-pub(crate) struct RuntimeControlGuard(RunKey, Arc<RuntimeControl>);
+/// Keep the runtime registered while the host owns its Work Run.
+pub struct WorkRuntime(RunKey, Arc<RuntimeControl>);
 
-impl RuntimeControlGuard {
+impl WorkRuntime {
     pub(crate) fn register(
         session: &str,
         work: WorkId,
+        run: &RunId,
+        cancel: CancellationToken,
+    ) -> Option<Self> {
+        Self::register_key(session, RuntimeWork::Legacy(work), run, cancel)
+    }
+
+    fn register_key(
+        session: &str,
+        work: RuntimeWork,
         run: &RunId,
         cancel: CancellationToken,
     ) -> Option<Self> {
@@ -42,14 +61,25 @@ impl RuntimeControlGuard {
         }
         let control = Arc::new(RuntimeControl {
             cancel,
+            paused: AtomicBool::new(false),
             steering: Mutex::default(),
         });
         controls.insert(key.clone(), Arc::clone(&control));
         Some(Self(key, control))
     }
+
+    /// Deliver steer requests to the worker as it begins model execution.
+    pub fn attach_worker(&self, agent: WeakAgent) {
+        self.1.attach_worker(agent);
+    }
+
+    /// Runners consult this at scheduling boundaries before starting more work.
+    pub fn is_paused(&self) -> bool {
+        self.1.paused.load(Ordering::Acquire)
+    }
 }
 
-impl Drop for RuntimeControlGuard {
+impl Drop for WorkRuntime {
     fn drop(&mut self) {
         let mut controls = lock(&RUN_CONTROLS);
         if controls
@@ -63,6 +93,10 @@ impl Drop for RuntimeControlGuard {
 
 impl RuntimeControl {
     pub(crate) fn find(session: &str, work: WorkId, run: &RunId) -> Option<Arc<Self>> {
+        Self::find_key(session, RuntimeWork::Legacy(work), run)
+    }
+
+    fn find_key(session: &str, work: RuntimeWork, run: &RunId) -> Option<Arc<Self>> {
         lock(&RUN_CONTROLS)
             .get(&(session.to_owned(), work, run.clone()))
             .cloned()
@@ -110,12 +144,70 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl WorkEngine {
+    /// Register an active UID-addressed Run with its cancellation and steering host.
+    pub async fn register_run_runtime(
+        &self,
+        uid: &WorkUid,
+        run: &RunId,
+        cancel: CancellationToken,
+    ) -> Result<WorkRuntime, WorkEngineError> {
+        self.ensure_execution()?;
+        let session_id = self.session.session_id();
+        let record = self.status_uid(uid).await?;
+        if self.session.session_id() != session_id
+            || !record.is_writable_by(&session_id)
+            || record
+                .current
+                .as_ref()
+                .and_then(|work| work.active_run.as_ref())
+                != Some(run)
+        {
+            return Err(WorkEngineError::State(
+                "Work Run is no longer active in this session.".into(),
+            ));
+        }
+        let control = &record
+            .current
+            .as_ref()
+            .expect("active current Work")
+            .control;
+        let runtime =
+            WorkRuntime::register_key(&session_id, RuntimeWork::Current(uid.clone()), run, cancel)
+                .ok_or_else(|| {
+                    WorkEngineError::State("Work Run already has a runtime attached.".into())
+                })?;
+        runtime.1.paused.store(control.paused, Ordering::Release);
+        if control.cancel_run.as_deref() == Some(run.0.as_str()) {
+            runtime.1.cancel.cancel();
+        }
+        Ok(runtime)
+    }
+
     /// Apply a control decision against the observed Work revision and ownership epoch.
     pub async fn apply_control(
         &self,
         work: &WorkHeader,
         change: WorkControlChange,
     ) -> Result<WorkHeader, CommitError> {
+        self.apply_control_record(
+            &WorkEngineRecord {
+                uid: WorkUid(work.work_uid.clone()),
+                current: None,
+                legacy: Some(work.clone()),
+            },
+            change,
+        )
+        .await?
+        .legacy
+        .ok_or_else(|| CommitError::Storage("no updated legacy header".into()))
+    }
+
+    /// Commit against the caller's observed header, then deliver runtime controls.
+    pub async fn apply_control_record(
+        &self,
+        work: &WorkEngineRecord,
+        change: WorkControlChange,
+    ) -> Result<WorkEngineRecord, CommitError> {
         self.ensure_execution()
             .map_err(|error| CommitError::InvalidTransition(error.to_string()))?;
         let command = change.command;
@@ -124,8 +216,21 @@ impl WorkEngine {
             .map_err(|error| CommitError::Storage(error.to_string()))?;
         let session_id = self.session.session_id();
         let runtime = work
-            .active_run()
-            .and_then(|run| RuntimeControl::find(&session_id, work.work_id, &run.run_id));
+            .current
+            .as_ref()
+            .and_then(|current| {
+                let run = current.active_run.as_ref()?;
+                RuntimeControl::find_key(&session_id, RuntimeWork::Current(work.uid.clone()), run)
+            })
+            .or_else(|| {
+                work.legacy.as_ref().and_then(|legacy| {
+                    let run = match &work.current {
+                        Some(current) => current.active_run.as_ref(),
+                        None => legacy.active_run().map(|run| &run.run_id),
+                    }?;
+                    RuntimeControl::find(&session_id, legacy.work_id, run)
+                })
+            });
         if command == WorkCommand::RunPause
             && runtime
                 .as_ref()
@@ -140,20 +245,70 @@ impl WorkEngine {
                 "the Work Run is not attached to this host".into(),
             ));
         }
-        let written = store.apply_control(&session_id, work, change).await?;
+        let at_ms = change.at_ms;
+        let steering = (command == WorkCommand::RunSteer)
+            .then(|| {
+                change.payload["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let written = if let Some(current) = &work.current {
+            let ledger = DurableWorkLedgerV3::new(store.root(), &session_id);
+            ledger
+                .commit_async(
+                    current.revision,
+                    LedgerChange::ApplyControl {
+                        request: LedgerRequest {
+                            work_uid: work.uid.clone(),
+                            caller: ConversationId(session_id),
+                            expected: current.revision,
+                        },
+                        change: Box::new(change),
+                    },
+                )
+                .await?;
+            None
+        } else {
+            let legacy = work
+                .legacy
+                .as_ref()
+                .ok_or_else(|| CommitError::InvalidChange("missing Work header".into()))?;
+            Some(store.apply_control(&session_id, legacy, change).await?)
+        };
         self.session.invalidate_work_control_scope();
-        if command == WorkCommand::ContextRecompile && self.active_work() == Some(work.work_id) {
-            self.session.refresh_context();
-        }
         if let Some(runtime) = runtime {
             if command == WorkCommand::RunCancel {
                 runtime.cancel.cancel();
-            } else if command == WorkCommand::RunSteer
-                && let Some(message) = written.control.steering.clone()
-            {
-                runtime.steer(message, written.updated_at_ms);
+            } else if matches!(command, WorkCommand::RunPause | WorkCommand::RunResume) {
+                runtime
+                    .paused
+                    .store(command == WorkCommand::RunPause, Ordering::Release);
+            } else if let Some(message) = steering {
+                runtime.steer(message, at_ms);
             }
         }
-        Ok(written)
+        if command == WorkCommand::ContextRecompile
+            && self
+                .active_work_uid()
+                .await
+                .is_ok_and(|uid| uid.as_ref() == Some(&work.uid))
+        {
+            self.session.refresh_context();
+        }
+        if let Some(legacy) = written {
+            return Ok(WorkEngineRecord {
+                uid: work.uid.clone(),
+                current: None,
+                legacy: Some(legacy),
+            });
+        }
+        self.status_uid(&work.uid)
+            .await
+            .map_err(|error| match error {
+                WorkEngineError::Commit(error) => error,
+                error => CommitError::Storage(error.to_string()),
+            })
     }
 }

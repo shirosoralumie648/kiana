@@ -229,6 +229,83 @@ async fn a_rechecked_success_claim_is_accepted_and_bound_to_the_git_revision() {
 }
 
 #[tokio::test]
+async fn persisted_agent_tool_result_verifies_in_worktree_with_capped_unrelated_output() {
+    use kiana_agent_core::types::AgentToolResult;
+    use kiana_ai::types::{TextContent, UserContentBlock};
+    use kiana_session::subagent::isolation::IsolationBackend;
+    use kiana_session::subagent::result::{
+        EVIDENCE_RAW_CAP_BYTES, ReceiptAccumulator, ReceiptStatus, SubagentStreamChunk,
+    };
+    use kiana_session::subagent::work::WorkIsolation;
+    use serde_json::json;
+
+    run(async {
+        let state = tempfile::tempdir().unwrap();
+        let checkout = state.path().join("checkout");
+        let worktree = state.path().join("isolated");
+        std::fs::create_dir(&checkout).unwrap();
+        init_git_repo(&checkout, "original.txt");
+        assert!(std::process::Command::new("git")
+            .arg("-C").arg(&checkout)
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&worktree)
+            .status().unwrap().success());
+        std::fs::write(worktree.join("isolated.txt"), "written in worktree").unwrap();
+
+        let harness = create_harness(HarnessOptions {
+            continuity: Some(work_continuity(&state.path().join("continuity"))),
+            ..Default::default()
+        }).await;
+        let criteria = vec!["file:isolated.txt exists".to_owned(), "tests_passed:cargo test".to_owned()];
+        let created = harness.session.create_work("verify isolated output", criteria.clone()).await.unwrap();
+        let mut request = request(created.work_id, &checkout);
+        request.acceptance_criteria = criteria;
+        let mut receipts = ReceiptAccumulator::new();
+        for (id, command, text) in [
+            ("tests", "cargo test", "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n".to_owned()),
+            ("unrelated", "cargo metadata", "x".repeat(EVIDENCE_RAW_CAP_BYTES + 1)),
+        ] {
+            let result = AgentToolResult {
+                content: vec![UserContentBlock::Text(TextContent { text, ..Default::default() })],
+                details: serde_json::Value::Null,
+                structured_content: None,
+                usage: None,
+                is_error: None,
+                terminate: None,
+            };
+            receipts.observe_tool_started_with_origin(id.into(), "bash".into(), &json!({"command": command}), true);
+            receipts.observe(&SubagentStreamChunk::ToolCallFinished {
+                tool_call_id: id.into(), output: json!(result), status: ReceiptStatus::Succeeded,
+            });
+        }
+        let evidence: Vec<_> = receipts.receipts().iter().map(WorkEvidence::from).collect();
+        assert!(evidence[0].output.is_some());
+        assert!(evidence[1].output.is_none());
+
+        let store = harness.session.durable_work_store().unwrap();
+        let session_id = harness.session.session_id();
+        store.begin_run(WorkRecord::new(request.clone(), &session_id, None, None, 1)).await.unwrap();
+        let mut result = success_result(&request, evidence);
+        result.isolation = Some(WorkIsolation {
+            path: worktree.to_string_lossy().into_owned(),
+            backend: IsolationBackend::GitWorktree,
+            retained: true,
+            retain_error: None,
+            delta: None,
+            delta_error: None,
+        });
+        store.finish(&session_id, &result).await.unwrap();
+
+        let decision = harness.session.verify_work(created.work_id).await.unwrap();
+        assert_eq!(decision.verdict, WorkVerdict::Accepted, "{decision:?}");
+        assert_eq!(decision.evidence_verified, 1);
+        assert_eq!(decision.evidence_unverifiable, 1);
+        assert!(decision.workspace_revision.unwrap().ends_with("+dirty"));
+        harness.cleanup();
+    }).await;
+}
+
+#[tokio::test]
 async fn modified_signed_receipts_are_rejected_even_when_the_raw_digests_match() {
     run(async {
         let state = tempfile::tempdir().expect("state");

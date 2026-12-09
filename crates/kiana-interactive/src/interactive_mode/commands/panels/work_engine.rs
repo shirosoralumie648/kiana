@@ -1,17 +1,18 @@
 use std::fmt::{Display, Write};
-use std::{cell::RefCell, rc::Weak};
 
-use kiana_session::fleet::{AgentSnapshot, AgentTree, Fleet, SpawnRequest};
+use kiana_session::fleet::{AgentSnapshot, AgentTree, CancelPolicy, Fleet, SpawnRequest};
 use kiana_session::panel_commands::sanitize_status_text;
 use kiana_session::work_engine::WorkEngine;
-use kiana_session::workflow::{WorkflowRun, WorkflowStatus};
+use kiana_session::workflow::{GateDecision, WorkflowRun, WorkflowStatus};
 
-use super::{super::InteractiveModeInner, InteractiveMode};
+use super::InteractiveMode;
 
 pub(in crate::interactive_mode) fn work_engine_subcommands(name: &str) -> &'static [&'static str] {
     match name {
-        "fleet" => &["status", "list", "dispatch"],
-        "workflow" => &["list", "status", "start", "resume", "cancel"],
+        "fleet" => &["status", "list", "dispatch", "cancel"],
+        "workflow" => &[
+            "list", "status", "start", "resume", "cancel", "approve", "rerun",
+        ],
         "charter" => &["show", "list", "set"],
         _ => &[],
     }
@@ -39,7 +40,7 @@ impl InteractiveMode {
             let refusal = session.execution_refusal();
             let output = match name.as_str() {
                 "fleet" => fleet_command(&mode, &engine, &args, refusal).await,
-                "workflow" => workflow_command(&mode, &engine, &args, refusal),
+                "workflow" => workflow_command(&mode, &engine, &args, refusal).await,
                 "charter" => charter_command(&engine, &args),
                 _ => unreachable!("checked Work command"),
             };
@@ -113,7 +114,16 @@ async fn fleet_command(
                 sanitize_status_text(role)
             ))
         }
-        _ => Err("Usage: /fleet [list|status [id]|dispatch <role> <task>]".into()),
+        ("cancel", id) if !id.is_empty() => {
+            ensure_execution(refusal)?;
+            let id = uuid::Uuid::parse_str(id).map_err(display_error)?;
+            mode.retain_work_fleet(engine)?
+                .cancel(id, CancelPolicy::Retain)
+                .await
+                .map_err(display_error)?;
+            Ok(format!("Cancelled fleet worker {id}"))
+        }
+        _ => Err("Usage: /fleet [list|status [id]|dispatch <role> <task>|cancel <id>]".into()),
     }
 }
 
@@ -146,7 +156,7 @@ fn format_worker(worker: &AgentSnapshot) -> String {
     )
 }
 
-fn workflow_command(
+async fn workflow_command(
     mode: &InteractiveMode,
     engine: &WorkEngine,
     args: &str,
@@ -175,7 +185,7 @@ fn workflow_command(
             let run = engine
                 .start_workflow(&fleet, definition, &run_id, serde_json::json!({}))
                 .map_err(display_error)?;
-            drive_workflow(engine.clone(), run, mode.downgrade());
+            drive_workflow(mode, engine.clone(), run);
             Ok(format!("Started workflow {run_id}"))
         }
         ("resume", id) if !id.is_empty() => {
@@ -183,25 +193,67 @@ fn workflow_command(
             let fleet = mode.retain_work_fleet(engine)?;
             let run = engine.resume_workflow(&fleet, id).map_err(display_error)?;
             let run_id = run.id().to_owned();
-            drive_workflow(engine.clone(), run, mode.downgrade());
+            drive_workflow(mode, engine.clone(), run);
             Ok(format!("Resumed workflow {run_id}"))
         }
         ("cancel", id) if !id.is_empty() => {
             engine.cancel_workflow(id).map_err(display_error)?;
             Ok(format!("Cancelled workflow {id}"))
         }
-        _ => Err(
-            "Usage: /workflow [list|status <id>|start <definition>|resume <id>|cancel <id>]".into(),
-        ),
+        ("approve", arguments) if !arguments.is_empty() => {
+            ensure_execution(refusal)?;
+            let (id, output) = split_argument(arguments);
+            let output = (!output.is_empty()).then(|| kiana_json::parse_native(output))
+                .transpose().map_err(display_error)?;
+            let fleet = mode.retain_work_fleet(engine)?;
+            let run = engine.resume_workflow(&fleet, id).map_err(display_error)?;
+            run.decide_gate_async(GateDecision::Approve { output })
+                .await
+                .map_err(display_error)?;
+            let run_id = run.id().to_owned();
+            drive_workflow(mode, engine.clone(), run);
+            Ok(format!("Approved workflow {run_id}"))
+        }
+        ("rerun", arguments) => {
+            let (id, node) = split_argument(arguments);
+            if id.is_empty() || node.is_empty() {
+                return Err("Usage: /workflow rerun <id> <node>".into());
+            }
+            ensure_execution(refusal)?;
+            let fleet = mode.retain_work_fleet(engine)?;
+            let run = engine.resume_workflow(&fleet, id).map_err(display_error)?;
+            run.replay_node_async(node).await.map_err(display_error)?;
+            let run_id = run.id().to_owned();
+            drive_workflow(mode, engine.clone(), run);
+            Ok(format!("Rerunning workflow {run_id} from {}", sanitize_status_text(node)))
+        }
+        _ => Err("Usage: /workflow [list|status <id>|start <definition>|resume <id>|cancel <id>|approve <id> [output-json]|rerun <id> <node>]".into()),
     }
 }
 
-fn drive_workflow(engine: WorkEngine, run: WorkflowRun, ui: Weak<RefCell<InteractiveModeInner>>) {
+fn drive_workflow(mode: &InteractiveMode, engine: WorkEngine, run: WorkflowRun) {
+    let ui = mode.downgrade();
+    let session_id = mode.session().session_id();
     tokio::task::spawn_local(async move {
-        if let Err(error) = engine.advance_workflow(&run).await
-            && let Some(inner) = ui.upgrade()
-        {
-            InteractiveMode { inner }.show_warning(&display_error(error));
+        let result = engine.advance_workflow(&run).await;
+        if let Some(inner) = ui.upgrade() {
+            let mut mode = InteractiveMode { inner };
+            if mode.session().session_id() != session_id {
+                return;
+            }
+            let id = sanitize_status_text(run.id());
+            match result {
+                Ok(WorkflowStatus::Running { .. } | WorkflowStatus::Ready) => {}
+                Ok(status @ WorkflowStatus::Failed { .. }) => {
+                    mode.show_warning(&format!("Workflow {id} · {}", workflow_status(status)));
+                }
+                Ok(status) => {
+                    mode.show_panel_text(&format!("Workflow {id} · {}", workflow_status(status)));
+                }
+                Err(error) => {
+                    mode.show_warning(&format!("Workflow {id} · {}", display_error(error)))
+                }
+            }
         }
     });
 }

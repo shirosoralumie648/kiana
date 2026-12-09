@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 use crate::terminal_osc::{Multiplexer, env_present, query_tmux};
 
@@ -124,6 +126,41 @@ pub fn copy_text(
     )
 }
 
+pub(crate) struct PreparedClipboardCopy {
+    outcome: ClipboardOutcome,
+    sequence: Option<String>,
+}
+
+impl PreparedClipboardCopy {
+    /// Writes any prepared terminal escape where the terminal is owned.
+    pub(crate) fn deliver(
+        self,
+        write_terminal: impl FnOnce(&str) -> io::Result<()>,
+    ) -> ClipboardOutcome {
+        match self.sequence.map(|sequence| write_terminal(&sequence)) {
+            Some(Err(error)) => terminal_write_error(error),
+            _ => self.outcome,
+        }
+    }
+}
+
+/// Runs native helper and tmux polling off the async executor and prepares any OSC fallback.
+pub(crate) fn prepare_text_copy(
+    runtime: &Handle,
+    text: String,
+) -> oneshot::Receiver<PreparedClipboardCopy> {
+    let (send, result) = oneshot::channel();
+    runtime.spawn_blocking(move || {
+        let mut sequence = None;
+        let outcome = copy_text(&text, |escape| {
+            sequence = Some(escape.to_owned());
+            Ok(())
+        });
+        let _ = send.send(PreparedClipboardCopy { outcome, sequence });
+    });
+    result
+}
+
 fn copy_text_with(
     text: &str,
     commands: &[ClipboardCommand],
@@ -151,9 +188,13 @@ fn copy_text_with(
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     match send(text, &format!("52;c;{encoded}")) {
         Ok(()) => ClipboardOutcome::SentOsc52Unconfirmed,
-        Err(error) => ClipboardOutcome::Unavailable {
-            reason: format!("Could not send to the terminal clipboard: {error}"),
-        },
+        Err(error) => terminal_write_error(error),
+    }
+}
+
+fn terminal_write_error(error: io::Error) -> ClipboardOutcome {
+    ClipboardOutcome::Unavailable {
+        reason: format!("Could not send to the terminal clipboard: {error}"),
     }
 }
 
